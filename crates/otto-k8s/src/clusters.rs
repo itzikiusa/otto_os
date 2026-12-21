@@ -80,6 +80,24 @@ pub struct PatchK8sClusterReq {
     pub color: Option<String>,
     #[serde(default)]
     pub known_namespaces: Option<Vec<String>>,
+    /// A full replacement kubeconfig for an `imported` (pasted) cluster. Blank
+    /// or absent keeps the stored file. Validated like an import, then swapped
+    /// in atomically under the same `<data_dir>/kube/<id>.yaml` (the id — and
+    /// everything keyed by it — survives). Never echoed back.
+    #[serde(default)]
+    pub kubeconfig_yaml: Option<String>,
+}
+
+/// `POST /k8s/discover` body: the contexts of a kubeconfig that is not saved
+/// yet — pasted YAML, or a file path — so the Edit dialog can offer the NEW
+/// file's contexts before a replace. Exactly one of the two.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreviewKubeconfigReq {
+    #[serde(default)]
+    pub kubeconfig_yaml: Option<String>,
+    #[serde(default)]
+    pub kubeconfig_path: Option<String>,
 }
 
 /// `POST /k8s/clusters/import` body.
@@ -278,6 +296,11 @@ pub fn validated_kubeconfig_path(raw: &str, data_dir: &Path) -> Result<PathBuf> 
 /// [`check_kubeconfig_yaml`] over a kubeconfig file on disk (a validated
 /// user path, or a stored one Otto wrote itself).
 pub fn check_kubeconfig_file(path: &Path, context: Option<&str>) -> Result<()> {
+    check_kubeconfig_yaml(&read_kubeconfig(path)?, context)
+}
+
+/// The text of a kubeconfig file, through the [`readable_kubeconfig`] gate.
+fn read_kubeconfig(path: &Path) -> Result<String> {
     let canonical = readable_kubeconfig(path)?;
     use std::io::Read;
     let mut text = String::new();
@@ -287,7 +310,58 @@ pub fn check_kubeconfig_file(path: &Path, context: Option<&str>) -> Result<()> {
                 .read_to_string(&mut text)
         })
         .map_err(|e| Error::Invalid(format!("kubeconfig {}: {e}", path.display())))?;
-    check_kubeconfig_yaml(&text, context)
+    Ok(text)
+}
+
+/// Contexts of kubeconfig YAML (names, clusters, servers, namespaces only —
+/// [`parse_config_view`] never reads key/cert/token material). The error
+/// never quotes the YAML.
+pub fn contexts_from_yaml(yaml: &str, kubeconfig_path: &str) -> Result<Vec<DiscoveredContext>> {
+    if yaml.len() as u64 > KUBECONFIG_MAX_BYTES {
+        return Err(Error::Invalid("kubeconfig exceeds the size limit".into()));
+    }
+    let v: Value = serde_yaml::from_str(yaml)
+        .map_err(|e| Error::Invalid(format!("kubeconfig is not valid YAML: {e}")))?;
+    Ok(parse_config_view(&v, kubeconfig_path))
+}
+
+/// `POST /k8s/discover` — the contexts of a kubeconfig not saved yet (the Edit
+/// dialog's "Replace kubeconfig…"). Pasted YAML is checked against the
+/// exec-plugin allow-list like an import (every user), so a refused plugin
+/// shows before the save; a path goes through [`validated_kubeconfig_path`].
+/// Root only, like discovery. Nothing is written and no kubectl runs.
+pub async fn preview_contexts(
+    data_dir: &Path,
+    req: PreviewKubeconfigReq,
+) -> Result<Vec<DiscoveredContext>> {
+    let yaml = req.kubeconfig_yaml.filter(|y| !y.trim().is_empty());
+    let path = clean(req.kubeconfig_path);
+    let data_dir = data_dir.to_path_buf();
+    match (yaml, path) {
+        (Some(yaml), None) => {
+            if yaml.trim().len() > IMPORT_MAX_BYTES {
+                return Err(Error::PayloadTooLarge(
+                    "kubeconfig_yaml exceeds 1 MiB".into(),
+                ));
+            }
+            tokio::task::spawn_blocking(move || {
+                let yaml = yaml.trim();
+                check_kubeconfig_yaml(yaml, None)?;
+                contexts_from_yaml(yaml, "")
+            })
+            .await
+            .map_err(|e| Error::Internal(format!("kubeconfig preview task: {e}")))?
+        }
+        (None, Some(raw)) => tokio::task::spawn_blocking(move || {
+            let abs = validated_kubeconfig_path(&raw, &data_dir)?;
+            contexts_from_yaml(&read_kubeconfig(&abs)?, &abs.to_string_lossy())
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("kubeconfig preview task: {e}")))?,
+        _ => Err(Error::Invalid(
+            "send exactly one of kubeconfig_yaml or kubeconfig_path".into(),
+        )),
+    }
 }
 
 /// `cluster` pointed at another kubeconfig file (same context name).
@@ -629,7 +703,18 @@ impl<'a> Clusters<'a> {
                 "Cluster changed. Reopen it before saving.".into(),
             ));
         }
+        // Blank = keep the stored kubeconfig.
+        let replace_yaml = req
+            .kubeconfig_yaml
+            .take()
+            .map(|y| y.trim().to_string())
+            .filter(|y| !y.is_empty());
         if !otto_core::auth::root_authority(user) {
+            if replace_yaml.is_some() {
+                return Err(Error::Forbidden(
+                    "only root can change Kubernetes identity or execution configuration".into(),
+                ));
+            }
             let path_changed = req.kubeconfig_path.as_deref().is_some_and(|p| {
                 let p = p.trim();
                 let normalized = if p.is_empty() {
@@ -694,9 +779,46 @@ impl<'a> Clusters<'a> {
                 return Err(Error::Invalid("context_name cannot be empty".into()));
             }
         }
+        // A replacement kubeconfig is fully validated in a private temp file
+        // before anything changes; the context it will use is resolved against
+        // the NEW file (the requested one, else the current one if it is still
+        // there).
+        let staged = match &replace_yaml {
+            None => None,
+            Some(yaml) => {
+                match cur.source {
+                    K8sClusterSource::Imported => {}
+                    K8sClusterSource::Eks => {
+                        return Err(Error::Invalid(
+                            "an EKS cluster's kubeconfig is generated from its linked AWS account — refresh it from AWS instead".into(),
+                        ))
+                    }
+                    K8sClusterSource::Kubeconfig => {
+                        return Err(Error::Invalid(
+                            "this cluster reads a kubeconfig file in place — change kubeconfig_path instead".into(),
+                        ))
+                    }
+                }
+                if yaml.len() > IMPORT_MAX_BYTES {
+                    return Err(Error::PayloadTooLarge(
+                        "kubeconfig_yaml exceeds 1 MiB".into(),
+                    ));
+                }
+                let wanted = req
+                    .context_name
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or(&cur.context_name)
+                    .to_string();
+                Some(self.stage_kubeconfig(id, yaml, &wanted).await?)
+            }
+        };
+        if let Some(st) = &staged {
+            req.context_name = Some(st.context.clone());
+        }
         // S11-303: re-pointing the cluster (path or context) re-checks the
-        // credential plugin it will run.
-        if kubeconfig_path.is_some() || req.context_name.is_some() {
+        // credential plugin it will run (a staged file was checked already).
+        if staged.is_none() && (kubeconfig_path.is_some() || req.context_name.is_some()) {
             let path = match &kubeconfig_path {
                 Some(p) => p.clone(),
                 None => cur.kubeconfig_path.clone(),
@@ -715,12 +837,28 @@ impl<'a> Clusters<'a> {
                 .map_err(|e| Error::Internal(format!("kubeconfig check task: {e}")))??;
             }
         }
-        let c = self
+        // Publish the staged file (atomic rename over `<id>.yaml`), then the
+        // row — pinned to the revision read above, so a competing edit can't
+        // be overwritten. A failed row update puts the previous file back.
+        let mut kubeconfig_path = kubeconfig_path;
+        let mut expected_updated_at = req.expected_updated_at;
+        let previous = match &staged {
+            None => None,
+            Some(st) => {
+                let target = st.target.to_string_lossy().to_string();
+                if cur.kubeconfig_path.as_deref() != Some(target.as_str()) {
+                    kubeconfig_path = Some(Some(target));
+                }
+                expected_updated_at = expected_updated_at.or(Some(cur.updated_at));
+                Some(st.commit().await?)
+            }
+        };
+        let updated = self
             .repo
             .update(
                 id,
                 K8sClusterPatch {
-                    expected_updated_at: req.expected_updated_at,
+                    expected_updated_at,
                     name: req.name,
                     kubeconfig_path,
                     context_name: req.context_name.map(|c| c.trim().to_string()),
@@ -730,10 +868,26 @@ impl<'a> Clusters<'a> {
                     known_namespaces: req.known_namespaces.as_deref().map(normalise_namespaces),
                 },
             )
-            .await?;
+            .await;
+        let replaced = staged.is_some();
+        let c = match (updated, staged, previous) {
+            (Ok(c), _, _) => c,
+            (Err(e), Some(st), Some(previous)) => {
+                st.restore(previous).await;
+                return Err(e);
+            }
+            (Err(e), _, _) => return Err(e),
+        };
+        // Any change of the file or context drops what was cached for the
+        // old target: list caches + the console's list `kubectl proxy`, EKS
+        // token overlays, pod-HTTP proxies (the repo already cleared the
+        // probed capabilities). The monitor's gateway restarts on its own (its
+        // fingerprint includes the kubeconfig's mtime) and its scheduler wakes
+        // on the broadcast below.
         if c.kubeconfig_path != cur.kubeconfig_path
             || c.context_name != cur.context_name
             || reloaded
+            || replaced
         {
             self.forget_target(id).await;
         }
@@ -762,6 +916,71 @@ impl<'a> Clusters<'a> {
         self.forget_target(id).await;
         self.broadcast(id, false);
         Ok(updated)
+    }
+
+    /// Validate replacement YAML for cluster `id` the way an import does —
+    /// size, the exec-plugin allow-list over EVERY user, then
+    /// `kubectl config view` on a private (0600) temp file beside the stored
+    /// one — and resolve `wanted_context` against the new file's contexts.
+    /// Nothing visible changes until [`StagedKubeconfig::commit`]; dropping the
+    /// stage (any error) removes the temp file.
+    async fn stage_kubeconfig(
+        &self,
+        id: &Id,
+        yaml: &str,
+        wanted_context: &str,
+    ) -> Result<StagedKubeconfig> {
+        let kube_dir = self.kube_dir();
+        let yaml_owned = yaml.to_string();
+        let id_owned = id.clone();
+        let mut staged = tokio::task::spawn_blocking(move || -> Result<StagedKubeconfig> {
+            check_kubeconfig_yaml(&yaml_owned, None)?;
+            let tmp = write_kubeconfig_tmp(&kube_dir, &id_owned, &yaml_owned)?;
+            Ok(StagedKubeconfig {
+                tmp,
+                target: kube_dir.join(format!("{id_owned}.yaml")),
+                context: String::new(),
+            })
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("kubeconfig stage task: {e}")))??;
+        let program = kubectl_program(self.ctx.data_dir());
+        let view = cli::run(
+            &program,
+            &[
+                "--kubeconfig".into(),
+                staged.tmp.to_string_lossy().to_string(),
+                "config".into(),
+                "view".into(),
+                "-o".into(),
+                "json".into(),
+            ],
+            &[],
+            Duration::from_secs(15),
+            None,
+        )
+        .await
+        .and_then(|o| cli::parse_json(&o.stdout))
+        .map_err(|e| match e {
+            Error::Invalid(m) if m.contains("not installed") => Error::Invalid(m),
+            other => Error::Invalid(format!("kubeconfig did not validate: {other}")),
+        })?;
+        let contexts = parse_config_view(&view, "");
+        if contexts.is_empty() {
+            return Err(Error::Invalid("kubeconfig has no contexts".into()));
+        }
+        if !contexts.iter().any(|c| c.name == wanted_context) {
+            return Err(Error::Invalid(format!(
+                "context '{wanted_context}' not found in the new kubeconfig (has: {}) — choose one of them",
+                contexts
+                    .iter()
+                    .map(|x| x.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+        staged.context = wanted_context.to_string();
+        Ok(staged)
     }
 
     async fn forget_target(&self, id: &Id) {
@@ -1072,6 +1291,92 @@ fn write_kubeconfig_in(dir: &Path, id: &Id, yaml: &str) -> Result<PathBuf> {
     }
     let path = dir.join(format!("{id}.yaml"));
     write_private(&path, yaml.as_bytes())?;
+    Ok(path)
+}
+
+/// A validated replacement kubeconfig waiting in a private temp file next to
+/// the stored `<id>.yaml` (same directory ⇒ the rename is atomic).
+struct StagedKubeconfig {
+    tmp: PathBuf,
+    target: PathBuf,
+    /// The context the cluster will use (present in the new file).
+    context: String,
+}
+
+impl StagedKubeconfig {
+    /// Swap the new file in with one `rename` (readers see the old or the new
+    /// file, never a partial one). Returns the previous bytes for
+    /// [`Self::restore`] (`None` when there was no file).
+    async fn commit(&self) -> Result<Option<Vec<u8>>> {
+        let (tmp, target) = (self.tmp.clone(), self.target.clone());
+        tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>> {
+            let previous = match std::fs::read(&target) {
+                Ok(b) => Some(b),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(Error::Internal(format!("read {}: {e}", target.display()))),
+            };
+            std::fs::rename(&tmp, &target)
+                .map_err(|e| Error::Internal(format!("replace {}: {e}", target.display())))?;
+            Ok(previous)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("kubeconfig commit task: {e}")))?
+    }
+
+    /// Best-effort undo of [`Self::commit`] (the row update failed).
+    async fn restore(&self, previous: Option<Vec<u8>>) {
+        let target = self.target.clone();
+        let res = tokio::task::spawn_blocking(move || -> Result<()> {
+            match previous {
+                Some(bytes) => {
+                    let dir = target.parent().unwrap_or(Path::new("."));
+                    let tmp = dir.join(format!(".restore.{}.tmp.yaml", new_id()));
+                    write_private(&tmp, &bytes)?;
+                    std::fs::rename(&tmp, &target).map_err(|e| {
+                        let _ = std::fs::remove_file(&tmp);
+                        Error::Internal(format!("restore {}: {e}", target.display()))
+                    })
+                }
+                None => std::fs::remove_file(&target)
+                    .map_err(|e| Error::Internal(format!("restore {}: {e}", target.display()))),
+            }
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!("k8s: kubeconfig restore failed: {e}"),
+            Err(e) => tracing::warn!("k8s: kubeconfig restore task failed: {e}"),
+        }
+    }
+}
+
+impl Drop for StagedKubeconfig {
+    /// An uncommitted stage leaves nothing behind (after a commit the temp
+    /// path is gone and this is a no-op).
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_file(&self.tmp) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::debug!("k8s: could not remove staged kubeconfig: {e}");
+            }
+        }
+    }
+}
+
+/// Write `<dir>/.<id>.<rand>.tmp.yaml` (dir 0700, file 0600, flushed to disk).
+fn write_kubeconfig_tmp(dir: &Path, id: &Id, yaml: &str) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| Error::Internal(format!("create {}: {e}", dir.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let path = dir.join(format!(".{id}.{}.tmp.yaml", new_id()));
+    write_private(&path, yaml.as_bytes())?;
+    if let Err(e) = std::fs::File::open(&path).and_then(|f| f.sync_all()) {
+        let _ = std::fs::remove_file(&path);
+        return Err(Error::Internal(format!("sync {}: {e}", path.display())));
+    }
     Ok(path)
 }
 

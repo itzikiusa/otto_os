@@ -1996,8 +1996,13 @@ registry and its installers are global, like connections. Emitted by
 ```
 
 - `k8s_cluster_updated` — after `POST /k8s/clusters`, `POST /k8s/clusters/import`,
-  `PATCH /k8s/clusters/{id}` (`deleted: false`) and `DELETE /k8s/clusters/{id}`
-  (`deleted: true`). Clients re-fetch `GET /k8s/clusters` (or drop the row).
+  `PATCH /k8s/clusters/{id}` (including a `kubeconfig_yaml` replace),
+  `POST /k8s/clusters/{id}/refresh-kubeconfig`, the AWS EKS import
+  (`deleted: false`) and `DELETE /k8s/clusters/{id}` (`deleted: true`); a
+  refused write emits nothing. Clients re-fetch `GET /k8s/clusters` (or drop the
+  row; a view open on a deleted cluster returns to the list). The event is the
+  only cue, so a client re-fetches the list after the socket reconnects or the
+  server sends `resync` (events may have been missed).
 - `k8s_install_updated` — `tool ∈ kubectl | k9s`, `state ∈ running | done | failed`
   (`idle` is never broadcast). Clients polling `GET /k8s/status` every 1.5 s during
   an install can stop on `done`/`failed`; the full `InstallJob` (log tail, error)

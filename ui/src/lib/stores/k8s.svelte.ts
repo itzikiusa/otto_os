@@ -23,6 +23,8 @@ import { resourcesPollMs, resourcesValidator } from '../k8s/resourcePoll';
 import { TickCoalescer, browserTickEnv } from '../k8s/monitor/tickCoalescer';
 import { parseClusterUi, type K8sClusterUi, type K8sDrawerTab, type K8sMonitorUi } from '../k8s/viewState';
 import { matchesLabelSelector } from '../k8s/labelSelector';
+import { rowHaystack } from '../k8s/rowFilter';
+export { rowHaystack, rowMatches } from '../k8s/rowFilter';
 import type {
   ImportK8sClusterReq,
   K8sCapabilities,
@@ -34,9 +36,11 @@ import type {
   K8sStatus,
   K8sTool,
   OttoEvent,
+  PatchK8sClusterReq,
   UpsertK8sClusterReq,
 } from '../api/types';
 import { announceModule } from '../lazyModule';
+import { appLive } from '../live';
 
 export type { K8sDrawerTab, K8sMonitorUi, K8sClusterUi } from '../k8s/viewState';
 /** How many (cluster, kind, namespace) row sets stay cached so switching back
@@ -85,29 +89,6 @@ function lsSet(key: string, value: string): void {
 function knownNamespaces(clusterId: string): string[] {
   const v = safeJsonParse<unknown>(lsGet(KNOWN_NS_KEY(clusterId)), null);
   return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x !== '') : [];
-}
-
-/** The lowercased text a filter matches against: the columns a user would
- *  scan (name, namespace, status, node, ip, extra values, images, labels). */
-export function rowHaystack(r: K8sRow): string {
-  return [
-    r.name,
-    r.namespace,
-    r.status,
-    r.node ?? '',
-    r.ip ?? '',
-    ...Object.values(r.extra ?? {}),
-    ...(r.images ?? []),
-    ...Object.entries(r.labels ?? {}).map(([k, v]) => `${k}=${v}`),
-  ]
-    .join('\n')
-    .toLowerCase();
-}
-
-/** Case-insensitive substring match over [`rowHaystack`]. */
-export function rowMatches(r: K8sRow, q: string): boolean {
-  if (!q) return true;
-  return rowHaystack(r).includes(q);
 }
 
 class K8sStore {
@@ -174,6 +155,8 @@ class K8sStore {
   clustersError = $state('');
   /** cluster id → last probe (seeded from the row's cached `capabilities`). */
   capabilities: Record<string, K8sCapabilities> = $state.raw({});
+  /** A cluster gone from this list (deleted here or elsewhere, or missing on a refetch); the page leaves its open view. */
+  removed: { id: string; name: string } | null = $state.raw(null);
 
   // --- workspace selection ------------------------------------------------------
   clusterId: string | null = $state(null);
@@ -292,13 +275,19 @@ class K8sStore {
     try {
       const list = await k8sApi.listClusters(signal);
       if (signal.aborted || revision !== this.accessRevision) return;
+      const before = new Map(this.clusters.map(c => [c.id, c]));
       const previous = new Map(this.clusters.map(c => [c.id, targetKey(c)]));
       this.clusters = list; this.clustersError = ''; this.clustersLoadedAt = Date.now(); this.clustersLoadedRev = revision;
       for (const c of list) {
-        if (previous.has(c.id) && previous.get(c.id) !== targetKey(c)) this.invalidateTarget(c.id, true);
+        // Same file + context but the probe was dropped: the kubeconfig was replaced.
+        const reprobed = !!before.get(c.id)?.capabilities && !c.capabilities;
+        if (previous.has(c.id) && (previous.get(c.id) !== targetKey(c) || reprobed)) this.invalidateTarget(c.id, true);
         previous.delete(c.id);
       }
-      for (const id of previous.keys()) this.invalidateTarget(id, false);
+      for (const id of previous.keys()) {
+        this.invalidateTarget(id, false);
+        this.noteRemoved(before.get(id));
+      }
       // Seed capability chips from the cached probe on each row.
       const seeded = { ...this.capabilities };
       for (const c of list) if (c.capabilities && !seeded[c.id]) seeded[c.id] = c.capabilities;
@@ -330,11 +319,13 @@ class K8sStore {
   async importCluster(body: ImportK8sClusterReq): Promise<K8sCluster> {
     return this.upsertRow(await k8sApi.importCluster(body));
   }
-  async updateCluster(id: string, body: Partial<UpsertK8sClusterReq>): Promise<K8sCluster> {
+  async updateCluster(id: string, body: PatchK8sClusterReq): Promise<K8sCluster> {
     const c = await k8sApi.updateCluster(id, body);
     const old = this.clusters.find(row => row.id === id);
+    // A replaced kubeconfig may keep path + context, but every read through it is stale.
+    const replaced = !!body.kubeconfig_yaml?.trim() || body.kubeconfig_path !== undefined;
     this.upsertRow(c);
-    if (old && targetKey(old) !== targetKey(c)) this.invalidateTarget(id, true);
+    if (old && (replaced || targetKey(old) !== targetKey(c))) this.invalidateTarget(id, true);
     return c;
   }
   // A changed target invalidates responses and resources but keeps UI preferences.
@@ -359,7 +350,18 @@ class K8sStore {
   private dropCluster(id: string): void {
     this.clusterReads.invalidate('');
     this.invalidateTarget(id, false);
+    this.noteRemoved(this.clusters.find((c) => c.id === id));
     this.clusters = this.clusters.filter((c) => c.id !== id);
+  }
+  private noteRemoved(c: K8sCluster | undefined): void {
+    if (c) this.removed = { id: c.id, name: c.name };
+  }
+
+  /** Events socket reconnected / `resync`: `k8s_cluster_updated` may be lost, so a loaded list is re-read. */
+  resyncAfterGap(): void {
+    if (!this.clustersLoaded && this.clusters.length === 0) return;
+    void this.loadClusters(true);
+    if (this.status) void this.loadStatus(true);
   }
   private upsertRow(c: K8sCluster): K8sCluster {
     this.clusterReads.invalidate('');
@@ -792,3 +794,4 @@ export const k8s = new K8sStore();
 // however it was first imported.
 announceModule('k8s', k8s);
 resourceAccess.subscribe(change=>k8s.onAccessChange(change));
+appLive.onResync(() => k8s.resyncAfterGap());

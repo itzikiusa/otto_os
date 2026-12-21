@@ -28,6 +28,7 @@
   import { monitorPath, parseK8sRoute } from '../../lib/k8s/viewState';
   import { registry } from '../../lib/commands.svelte';
   import { usePageActive } from '../../lib/pageActive.svelte';
+  import { toasts } from '../../lib/toast.svelte';
   const isPageActive = usePageActive();
 
   // perf K8s R5: the Monitor views (and MonitorInsights → `marked`) load on
@@ -99,6 +100,21 @@
       } else if (k8s.selected) {
         k8s.select(null);
       }
+    });
+  });
+
+  // A cluster removed while its view is open (on this or another device — the
+  // `k8s_cluster_updated` event, or a refetch after the socket reconnected):
+  // go back to the list with a calm notice instead of a "not found" page.
+  $effect(() => {
+    const gone = k8s.removed;
+    if (!gone || !isPageActive()) return;
+    const open = routeClusterId ?? monitorClusterId;
+    untrack(() => {
+      k8s.removed = null;
+      if (open !== gone.id) return;
+      router.replace('kubernetes');
+      toasts.info('Cluster removed', `“${gone.name}” was removed, so Otto went back to the cluster list.`);
     });
   });
 

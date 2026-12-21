@@ -3,8 +3,10 @@
   // `/k8s/discover` (multi-select), paste a kubeconfig, or jump to AWS/EKS;
   // (2) name (single pick), default namespace, environment → save, then a
   // best-effort connectivity test toasts per cluster. Edit = step 2 only,
-  // PATCHing the row.
-  import { untrack } from 'svelte';
+  // PATCHing the row; root can also "Replace kubeconfig…" (pasted clusters:
+  // new YAML; file clusters: another path) — the Context field then offers
+  // the NEW file's contexts. The stored kubeconfig is never shown or prefilled.
+  import { onDestroy, untrack } from 'svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import Icon from '../../lib/components/Icon.svelte';
@@ -17,13 +19,17 @@
   import { k8sApi } from '../../lib/api/k8s';
   import { toasts } from '../../lib/toast.svelte';
   import { loadErrorText } from '../../lib/loadError';
-  import type { Environment, K8sCluster, K8sDiscoveredContext } from '../../lib/api/types';
+  import { confirmer } from '../../lib/confirm.svelte';
+  import { plural } from '../../lib/plural';
+  import type { Environment, K8sCluster, K8sDiscoveredContext, PatchK8sClusterReq } from '../../lib/api/types';
 
   interface Props {
     existing?: K8sCluster | null;
     onclose: () => void;
+    /** EKS rows: open the existing "Update kubeconfig" (refresh from AWS) flow. */
+    onrefresheks?: () => void;
   }
-  let { existing = null, onclose }: Props = $props();
+  let { existing = null, onclose, onrefresheks }: Props = $props();
 
   type Mode = 'contexts' | 'paste' | 'eks';
   const ENVS: Environment[] = ['dev', 'staging', 'prod'];
@@ -67,6 +73,59 @@
   let knownNsText = $state((init?.known_namespaces ?? []).join(', '));
   const knownNsList = (): string[] => [...new Set(knownNsText.split(/[,\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean))];
   let env = $state<Environment>(init?.environment ?? 'dev');
+
+  // edit — replace kubeconfig (root only). Blank = keep the stored one.
+  const source = init?.source;
+  let replaceOpen = $state(false);
+  let newYaml = $state('');
+  let newPath = $state('');
+  /** Contexts of the NEW kubeconfig (`POST /k8s/discover`); null = not read. */
+  let newContexts = $state.raw<K8sDiscoveredContext[] | null>(null);
+  let newContext = $state('');
+  let previewing = $state(false);
+  let previewError = $state('');
+  const replacement = $derived(
+    !init || !auth.isRoot ? '' : source === 'imported' ? newYaml.trim() : source === 'kubeconfig' ? newPath.trim() : '',
+  );
+  const replacing = $derived(!!replacement && !(source === 'kubeconfig' && replacement === init?.kubeconfig_path));
+  const previewStatus = $derived(
+    !replacing ? '' : previewError || (previewing ? 'Reading the new kubeconfig…'
+      : newContexts?.length === 0 ? 'The new kubeconfig has no contexts.'
+      : newContexts ? `${plural(newContexts.length, 'context')} found.` : ''),
+  );
+  const replaceReady = $derived(!replacing || (!previewing && !!newContexts?.length && !!newContext));
+
+  // Read the new file's contexts shortly after the input settles; only the
+  // latest input's answer lands.
+  let previewSeq = 0;
+  let previewTimer: ReturnType<typeof setTimeout> | null = null;
+  onDestroy(() => { previewSeq++; if (previewTimer) clearTimeout(previewTimer); });
+  $effect(() => {
+    const value = replacing ? replacement : '';
+    untrack(() => schedulePreview(value));
+  });
+  function schedulePreview(value: string): void {
+    if (previewTimer) clearTimeout(previewTimer);
+    const seq = ++previewSeq;
+    newContexts = null;
+    previewError = '';
+    previewing = !!value;
+    if (!value) return;
+    previewTimer = setTimeout(async () => {
+      try {
+        const r = await k8sApi.previewKubeconfig(source === 'imported' ? { kubeconfig_yaml: value } : { kubeconfig_path: value });
+        if (seq !== previewSeq) return;
+        newContexts = r.contexts;
+        // Keep the current context when the new file still has it.
+        const keep = contextName.trim();
+        newContext = r.contexts.some((c) => c.name === keep) ? keep : '';
+      } catch (e) {
+        if (seq === previewSeq) previewError = loadErrorText(e);
+      } finally {
+        if (seq === previewSeq) previewing = false;
+      }
+    }, 400);
+  }
 
   $effect(() => {
     if (existing || !auth.isRoot) return;
@@ -113,7 +172,7 @@
   }
 
   const singleName = $derived(existing !== null || mode === 'paste' || pickedList.length <= 1);
-  const canSave = $derived(!busy && (singleName ? name.trim().length > 0 : true));
+  const canSave = $derived(!busy && (singleName ? name.trim().length > 0 : true) && replaceReady);
 
   async function testAndToast(c: K8sCluster): Promise<void> {
     try {
@@ -132,13 +191,34 @@
     error = '';
     try {
       if (existing) {
-        const c = await k8s.updateCluster(existing.id, {
+        const body: PatchK8sClusterReq = {
           name: name.trim(),
           known_namespaces: knownNsList(),
-          ...(auth.isRoot ? {context_name:contextName.trim() || existing.context_name,default_namespace:defaultNs.trim().toLowerCase() || null,environment:env} : {}),
-        });
-        toasts.success('Cluster updated', c.name);
+          ...(auth.isRoot ? {context_name:(replacing ? newContext : contextName.trim()) || existing.context_name,default_namespace:defaultNs.trim().toLowerCase() || null,environment:env} : {}),
+        };
+        if (replacing) {
+          const ok = await confirmer.ask(
+            'Everyone with access to this cluster will connect with the new kubeconfig. Otto keeps the cluster, its access rules and its settings.',
+            {
+              title: 'Replace kubeconfig?',
+              confirmLabel: 'Replace',
+              detail: {
+                label: existing.name,
+                text: `${source === 'imported' ? 'Pasted kubeconfig (replaces Otto’s stored copy)' : replacement}\nContext: ${newContext}`,
+                audience: 'Everyone with access to this saved cluster will use this kubeconfig.',
+              },
+            },
+          );
+          if (!ok) return;
+          // Pinned to the row this dialog opened, so a concurrent edit is never overwritten.
+          body.expected_updated_at = existing.updated_at;
+          if (source === 'imported') body.kubeconfig_yaml = newYaml;
+          else body.kubeconfig_path = replacement;
+        }
+        const c = await k8s.updateCluster(existing.id, body);
+        toasts.success(replacing ? 'Kubeconfig replaced' : 'Cluster updated', c.name);
         onclose();
+        if (replacing) void testAndToast(c);
         return;
       }
       const created: K8sCluster[] = [];
@@ -272,9 +352,47 @@
         {#if existing || mode === 'contexts'}
           <div class="field">
             <label for="k8s-ctx">Context</label>
-            <input dir="ltr" id="k8s-ctx" class="input mono" bind:value={contextName} readonly={!existing || !auth.isRoot} />
-            {#if kubeconfigPath}<span class="hint mono">{kubeconfigPath}</span>{/if}
+            {#if replacing && newContexts?.length}
+              <select dir="ltr" id="k8s-ctx" class="input mono" bind:value={newContext} disabled={busy} data-testid="k8s-new-context">
+                <option value="" disabled>Choose a context from the new kubeconfig…</option>
+                {#each newContexts as c (c.name)}
+                  <option value={c.name}>{c.name}{c.namespace ? ` · ns ${c.namespace}` : ''}</option>
+                {/each}
+              </select>
+              {#if !newContext}<span class="hint">The current context isn’t in the new kubeconfig. Choose one.</span>{/if}
+            {:else}
+              <input dir="ltr" id="k8s-ctx" class="input mono" bind:value={contextName} readonly={!existing || !auth.isRoot || replacing} />
+            {/if}
+            {#if kubeconfigPath && !replacing}<span class="hint mono">{kubeconfigPath}</span>{/if}
           </div>
+        {/if}
+        {#if existing && auth.isRoot}
+          <details class="replace" bind:open={replaceOpen} data-testid="k8s-replace-kubeconfig">
+            <summary>Replace kubeconfig…</summary>
+            <div class="replace-body">
+            {#if source === 'imported'}
+              <div class="field">
+                <label for="k8s-new-yaml">New kubeconfig YAML</label>
+                <textarea dir="ltr" id="k8s-new-yaml" class="input mono" rows="8" bind:value={newYaml} disabled={busy}
+                  placeholder="Paste a new kubeconfig to replace the stored one" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+                <span class="hint">Leave it empty to keep the stored kubeconfig. Otto never shows the stored file.</span>
+              </div>
+            {:else if source === 'kubeconfig'}
+              <div class="field">
+                <label for="k8s-new-path">Kubeconfig file</label>
+                <input dir="ltr" id="k8s-new-path" class="input mono" bind:value={newPath} disabled={busy}
+                  placeholder={init?.kubeconfig_path || '~/.kube/config'} autocapitalize="off" autocorrect="off" spellcheck={false} />
+                <span class="hint">A file on the computer running Otto. Leave it empty to keep the current file. Otto reads it in place and never changes it.</span>
+              </div>
+            {:else}
+              <p class="hint">Otto generates this kubeconfig from the linked AWS account, so it can’t be pasted over. Refresh it from AWS instead.</p>
+              {#if onrefresheks}
+                <button type="button" class="btn small refresh-eks" onclick={onrefresheks}>Refresh from AWS…</button>
+              {/if}
+            {/if}
+            <p class="hint preview" class:err={!!previewError} role="status">{previewStatus}</p>
+            </div>
+          </details>
         {/if}
       {/if}
       <div class="field">
@@ -435,6 +553,24 @@
     background: color-mix(in srgb, var(--status-exited) 18%, transparent);
     border-color: color-mix(in srgb, var(--status-exited) 55%, transparent);
     color: var(--danger);
+  }
+  .replace summary {
+    cursor: pointer;
+    font-size: var(--fs-s);
+    color: var(--accent-text);
+    inline-size: fit-content;
+  }
+  .replace-body {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-block-start: 8px;
+  }
+  .refresh-eks {
+    align-self: flex-start;
+  }
+  .preview:empty {
+    display: none;
   }
   .err {
     color: var(--danger);
