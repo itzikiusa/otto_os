@@ -19,6 +19,7 @@ use otto_core::auth::RoleChecker;
 
 pub mod client;
 pub mod contexts;
+pub mod host_access;
 pub mod install;
 pub mod routes;
 pub mod runtime;

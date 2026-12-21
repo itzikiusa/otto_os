@@ -12,7 +12,7 @@ use axum::{Extension, Json, Router};
 use bytes::Bytes;
 use futures_util::stream;
 use otto_core::api::Problem;
-use otto_core::auth::AuthUser;
+use otto_core::auth::{AuthContext, AuthUser};
 use otto_core::domain::{Session, WorkspaceRole};
 use otto_core::{Error, Result};
 use otto_pty::CommandSpec;
@@ -254,6 +254,8 @@ async fn list_containers(
 
 async fn run_container(
     State(ctx): State<Arc<dyn ContainersCtx>>,
+    user: Option<Extension<AuthUser>>,
+    auth: Option<Extension<AuthContext>>,
     Json(req): Json<RunContainerReq>,
 ) -> ApiResult<Json<RunContainerResp>> {
     // Reject non-human agent credentials: bind-mounting host paths into a new
@@ -265,6 +267,13 @@ async fn run_container(
         )
         .into());
     }
+    // Host bind mounts / the Docker socket are host authority: root only,
+    // never a device token (AZ-01).
+    crate::host_access::require_host_access(
+        &req,
+        user.as_ref().map(|Extension(AuthUser(u))| u),
+        auth.as_ref().map(|Extension(a)| a),
+    )?;
     with_client(&ctx, |c| async move { c.run_container(&req).await }).await
 }
 

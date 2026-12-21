@@ -1036,7 +1036,9 @@ fn simulators_policy(p: &str, get: bool) -> Option<PolicyDecision> {
 /// Containers console (`/containers/*`): View = daemon status, contexts,
 /// lists, inspect, logs, stats; Edit = lifecycle, exec PTY, run, pull, delete,
 /// prune; Admin = switch active Docker context & start/stop/restart embedded
-/// Kiri runtime.
+/// Kiri runtime. `run` with a host bind mount / the Docker socket is host
+/// authority: the body-level gate `otto_containers::host_access` makes it
+/// root-only (never a device token) — a route template cannot see the body.
 fn containers_policy(p: &str, get: bool) -> Option<PolicyDecision> {
     use Capability::{Admin, Edit, View};
     use Feature::Containers;
