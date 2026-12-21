@@ -122,6 +122,9 @@ export interface IdeOpenTab {
   /** SSH draft and undo key. Local files use their path. */
   historyKey?: string;
   path: string; name: string; content: string; savedContent: string; dirty?: boolean;
+  /** The last save of this buffer failed (not a conflict): why. Shown as "Not saved" on
+   *  the tab until a save succeeds; the buffer itself is kept. */
+  saveError?: string;
   eol?: '\r\n' | '\n';
   /** Per-line terminators of the file as last read/written, kept only when it MIXES
    *  styles (CRLF + LF, lone CR): saving then keeps each untouched line's ending. */

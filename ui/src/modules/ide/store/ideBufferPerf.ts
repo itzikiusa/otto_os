@@ -12,7 +12,7 @@ import { confirmer } from '../../../lib/confirm.svelte';
 import { normalizeMacPrivatePath } from '../../../lib/fileUri';
 import { loadErrorText } from '../../../lib/loadError';
 import { toasts } from '../../../lib/toast.svelte';
-import { toastError } from '../../../lib/toastError';
+import { toastError } from '../../../lib/toastError'; import { markSaveFailed, markSaveSucceeded } from './ideSaveFailureNotice';
 import { findContainingRoot, isPathExternal } from '../shell/ideProjectHelpers';
 import {
   detectIdeLanguage, detectTextEol, diskEolsOf, ideBasename, ideTabLanguage, isReadOnlySdkOrCachePath,
@@ -671,7 +671,7 @@ async function saveFileNow(
     perf.conflictedPaths.delete(targetPath);
     if (tab.dirty) { perf.flush(host, targetPath); perf.scheduleAutoSave(host, targetPath); }
     else removeIdeUndoDraft(tab.historyKey ?? targetPath);
-    notifySaved(targetPath, contentToSave);
+    notifySaved(targetPath, contentToSave); markSaveSucceeded(tab, targetPath);
     if (!opts.silent) toasts.success('Saved to shared session', tab.name);
     return true;
   }
@@ -700,7 +700,7 @@ async function saveFileNow(
     // Rebase any remaining edit on the text that actually reached the disk.
     if (tab.dirty) { perf.flush(host, targetPath); perf.scheduleAutoSave(host, targetPath); }
     else removeIdeUndoDraft(tab.historyKey ?? targetPath);
-    notifySaved(targetPath, contentToSave);
+    notifySaved(targetPath, contentToSave); markSaveSucceeded(tab, targetPath);
     void host.loadGutter(targetPath, latest); void host.loadSymbols(targetPath, latest);
     return true;
   } catch (e) {
@@ -735,7 +735,7 @@ async function saveFileNow(
         return false;
       }
     }
-    if (!opts.silent) toastError(`Couldn’t save ${tab.name}`, e);
+    if (opts.silent) markSaveFailed(tab, targetPath, e, () => void host.saveFile(targetPath, false, {})); else { tab.saveError = loadErrorText(e); toastError(`Couldn’t save ${tab.name}`, e); }
     return false;
   }
 }

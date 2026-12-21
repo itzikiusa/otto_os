@@ -8,9 +8,10 @@ import { safeJsonParse } from '../../../lib/safeJson.ts';
 // reviewed change on an access-enforced connection. The result shows read-only in
 // the SQL dock tab (no cell edits: those stay in the Explorer's reviewed path).
 
-import { api } from '../../../lib/api/client';
+import { api, withDeadline, READ_DEADLINE_MS } from '../../../lib/api/client';
 import { newId } from '../../../lib/id';
-import type { Connection, QueryResult, RunQueryReq } from '../../../lib/api/types';
+import type { Connection, DbCancelOutcome, QueryResult, RunQueryReq } from '../../../lib/api/types';
+import { sqlStopNote, type SqlStopNote } from './ideSqlStop';
 import { confirmer } from '../../../lib/confirm.svelte';
 import { loadErrorText } from '../../../lib/loadError';
 import { router } from '../../../lib/router.svelte';
@@ -49,6 +50,10 @@ class IdeSqlRun {
   error = $state<string | null>(null);
   running = $state(false);
   startedAt = $state<number | null>(null);
+  /** Stop was pressed and the engine-side cancel has not answered yet. */
+  stopping = $state(false);
+  /** What the cancel did — shown until the next run. */
+  stopNote = $state<SqlStopNote | null>(null);
   private seq = 0;
   private inflight: { controller: AbortController; queryId: string; connId: string } | null = null;
 
@@ -95,12 +100,12 @@ class IdeSqlRun {
     const id = sqlConnectionIdFor(path);
     const conn = conns.find((c) => c.id === id) ?? (await this.chooseConnection(path));
     if (!conn || !(await confirmSqlRun(statement, conn))) return;
-    this.stop();
+    this.supersede();
     const seq = ++this.seq;
     const controller = new AbortController();
     const queryId = `ide-sql-${newId()}`;
     this.inflight = { controller, queryId, connId: conn.id };
-    Object.assign(this, { path, conn, statement, result: null, error: null, running: true, startedAt: Date.now() });
+    Object.assign(this, { path, conn, statement, result: null, error: null, running: true, startedAt: Date.now(), stopping: false, stopNote: null });
     ide.openBottomTab('sql');
     const post = (confirmWrite: boolean) => {
       const body: RunQueryReq = {
@@ -138,14 +143,44 @@ class IdeSqlRun {
     }
   }
 
-  /** Stop the run in flight: the engine-side cancel, then drop the wait. */
-  stop(): void {
+  /** A new run replaces the one in flight: cancel it engine-side and drop its wait now
+   *  (the new run's own result is what the dock shows next). */
+  private supersede(): void {
     const run = this.inflight;
     if (!run) return;
     this.inflight = null;
     this.seq += 1;
     this.running = false;
     void api.post(`/connections/${encodeURIComponent(run.connId)}/db/cancel`, { query_id: run.queryId }).catch(() => {});
+    run.controller.abort();
+  }
+
+  /** Stop the run in flight: ask the engine to cancel and show "Stopping…" until it
+   *  answers; then say what happened (the statement may still be running). */
+  async stop(): Promise<void> {
+    const run = this.inflight;
+    if (!run || this.stopping) return;
+    this.stopping = true;
+    this.stopNote = null;
+    const deadline = withDeadline(READ_DEADLINE_MS);
+    let note: SqlStopNote;
+    try {
+      const out = await api.post<DbCancelOutcome | undefined>(
+        `/connections/${encodeURIComponent(run.connId)}/db/cancel`, { query_id: run.queryId }, deadline.signal,
+      );
+      note = sqlStopNote(out?.status);
+    } catch (e) {
+      note = sqlStopNote('failed', loadErrorText(e));
+    } finally {
+      deadline.done();
+    }
+    this.stopping = false;
+    // The run already settled on its own (or a new one started): leave it alone.
+    if (this.inflight !== run) { this.stopNote = note; return; }
+    this.inflight = null;
+    this.seq += 1;
+    this.running = false;
+    this.stopNote = note;
     run.controller.abort();
   }
 }

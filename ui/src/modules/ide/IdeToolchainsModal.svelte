@@ -19,6 +19,7 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { runStatus } from '../../lib/status';
   import { toasts } from '../../lib/toast.svelte';
+  import { toastError } from '../../lib/toastError';
   import {
     ide,
     type IdeInstalledSdk,
@@ -208,11 +209,14 @@
     cancellingJobIds.add(job.id);
     try {
       await api.post(`/ide/toolchains/jobs/${encodeURIComponent(job.id)}/cancel`, {});
-    } catch {
-      /* daemon may not expose cancel endpoint yet — dismiss running row locally */
-    } finally {
+    } catch (e) {
+      // No fake success: if the daemon refused (it has no cancel route today) the install
+      // is still running, so the row keeps its real status and the person is told.
       cancellingJobIds.delete(job.id);
+      toastError('Couldn’t cancel the install — it is still running', e);
+      return;
     }
+    cancellingJobIds.delete(job.id);
     ide.installJobs = ide.installJobs.map((j) =>
       j.id === job.id && j.status === 'running' ? { ...j, status: 'error', error: 'Canceled by user' } : j,
     );

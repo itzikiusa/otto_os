@@ -636,7 +636,9 @@ test('panels, ClusterWorkspace, and ideSqlRun encode session and connection IDs'
   const { ideSqlRun } = loadSource(src('modules/ide/sql/ideSqlRun.svelte.ts'), {
     '../../../lib/api/client': {
       api: { post: async (u: string) => { calls.push(`POST ${u}`); return { columns: [], rows: [] }; } },
+      withDeadline: () => ({ signal: undefined, done() {} }), READ_DEADLINE_MS: 20_000,
     },
+    './ideSqlStop': { sqlStopNote: (o?: string) => ({ tone: 'info', text: String(o) }) },
     '../../../lib/id': { newId: () => '1' },
     '../../../lib/confirm.svelte': { confirmer: { ask: async () => true, choose: async () => ({ value: 'conn/1?c' }) } },
     '../../../lib/loadError': { loadErrorText: String },

@@ -350,6 +350,7 @@ test('ideBufferPerf: crash recovery preserves draft on SHA change, split establi
       '../../../lib/loadError': { loadErrorText: (e: unknown) => (e instanceof Error ? e.message : String(e)) },
       '../../../lib/toast.svelte': { toasts: { error: () => {}, success: () => {}, info: () => {}, warn: () => {} } },
       '../../../lib/toastError': { toastError: () => {} },
+      './ideSaveFailureNotice': { markSaveFailed: () => {}, markSaveSucceeded: () => {} },
       '../shell/ideProjectHelpers': {
         findContainingRoot: () => ({ path: '/repo', name: 'repo', isPrimary: true }),
         isPathExternal: () => false,
