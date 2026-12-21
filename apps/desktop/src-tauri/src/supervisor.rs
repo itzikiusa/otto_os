@@ -81,6 +81,23 @@ fn installed_bin() -> PathBuf {
     data_dir().join("bin/ottod")
 }
 
+/// Once per app run, after the daemon answered healthy, remove week-old
+/// `ottod.bak.<ts>` / swap-temp leftovers from `bin/` (see [`crate::bin_prune`]).
+/// The live `ottod` and the one `ottod.prev` rollback copy are never touched.
+fn sweep_bin_leftovers_once() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        std::thread::spawn(|| {
+            let bin = data_dir().join("bin");
+            crate::bin_prune::prune(
+                &bin,
+                crate::bin_prune::MIN_AGE,
+                std::time::SystemTime::now(),
+            );
+        });
+    });
+}
+
 fn plist_path() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("/tmp"))
@@ -1320,6 +1337,7 @@ async fn ensure_daemon(start_gen: u64, progress: impl Fn(&DaemonReport)) -> Daem
         probe_health().await
     };
     if can_fast_return_healthy(healthy, fast_check) {
+        sweep_bin_leftovers_once();
         return DaemonReport {
             healthy: true,
             installed: installed_bin().exists(),
@@ -1344,6 +1362,7 @@ async fn ensure_daemon(start_gen: u64, progress: impl Fn(&DaemonReport)) -> Daem
 
     match recovery_plan(&needs_install, healthy, loaded) {
         Recovery::Healthy => {
+            sweep_bin_leftovers_once();
             return DaemonReport {
                 healthy: true,
                 installed: installed_bin().exists(),

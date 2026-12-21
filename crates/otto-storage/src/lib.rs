@@ -58,6 +58,14 @@ pub enum Source {
     Paths(&'static [&'static str]),
     /// What no other category of that store claims.
     Rest(Store),
+    /// Top-level data-dir files whose names start with one of these (size
+    /// only: loose copies a person or an incident left behind).
+    Loose(&'static [&'static str]),
+    /// One part per `<provider>/<project>` bundle under the agent context
+    /// root (`~/.otto/context`), outside the data dir.
+    AgentContext,
+    /// Otto's own `otto-*` entries in the system temp dir.
+    OttoTemp,
 }
 
 pub enum Store {
@@ -86,7 +94,8 @@ pub enum Clean {
 pub struct Category {
     pub id: &'static str,
     pub label: &'static str,
-    /// `database` (otto.db), `usage` (the ClickHouse store) or `files`.
+    /// `database` (otto.db), `usage` (the ClickHouse store), `files` (the
+    /// data dir) or `outside` (Otto's folders outside the data dir, size only).
     pub group: &'static str,
     pub hint: &'static str,
     pub sources: &'static [Source],
@@ -99,6 +108,11 @@ const DB_FILES: [&str; 3] = ["otto.db", "otto.db-wal", "otto.db-shm"];
 const CH_DIR: &str = "clickhouse";
 const FLOW_EVIDENCE: &str = "otto-runs/thread-flow-evidence";
 const FLOW_WORKTREES: &str = "otto-runs/thread-flow-worktrees";
+/// Name prefixes of loose database copies in the data dir. `otto.db.` never
+/// matches the live `otto.db`, `otto.db-wal` or `otto.db-shm`.
+const LOOSE_COPIES: [&str; 2] = ["otto.db.", "usage-codex-reconcile-backup"];
+/// The prefix of Otto's entries in the system temp dir.
+const TEMP_PREFIX: &str = "otto-";
 
 pub const CATEGORIES: &[Category] = &[
     // ── otto.db ──
@@ -227,7 +241,37 @@ pub const CATEGORIES: &[Category] = &[
         sources: &[Source::Rest(Store::ClickHouse)],
         clean: Clean::No,
     },
+    // ── outside the data dir (size only) ──
+    Category {
+        id: "agent-context",
+        label: "Agent context folders",
+        group: "outside",
+        hint: "The skills and instructions Otto hands each agent, one folder per provider and project in \
+               ~/.otto/context. A Codex folder also holds anything Codex made there (worktrees, sessions). \
+               Otto removes a folder on its own only when its project folder is gone, it has been unused for \
+               the grace window and it holds no agent history; delete others in Finder.",
+        sources: &[Source::AgentContext],
+        clean: Clean::No,
+    },
+    Category {
+        id: "otto-temp",
+        label: "Otto temp folders",
+        group: "outside",
+        hint: "Otto's otto-* entries in the system temp folder: scratch space of sessions, reviews and test \
+               runs. macOS clears the temp folder on its own schedule.",
+        sources: &[Source::OttoTemp],
+        clean: Clean::No,
+    },
     // ── files ──
+    Category {
+        id: "db-copies",
+        label: "Loose database copies",
+        group: "files",
+        hint: "Copies of otto.db or the usage data made by hand or while recovering from a problem. Otto never \
+               removes them; delete one in Finder once you are sure you no longer need it.",
+        sources: &[Source::Loose(&LOOSE_COPIES)],
+        clean: Clean::No,
+    },
     Category {
         id: "backups",
         label: "Database snapshots",
@@ -425,7 +469,13 @@ pub(crate) async fn measure_with_wake(
         )
     };
     let ch_fut = ch::table_bytes(ctx, wake_ch);
-    let fs_fut = tokio::task::spawn_blocking(move || files::measure(&dir, &claimed_paths()));
+    let fs_fut = tokio::task::spawn_blocking(move || {
+        let mut fs = files::measure(&dir, &claimed_paths());
+        let now = std::time::SystemTime::now();
+        fs.context = files::measure_context(&context_root(), now);
+        fs.temp = files::measure_prefixed(&std::env::temp_dir(), TEMP_PREFIX);
+        fs
+    });
 
     let (db_res, (ch_tables, usage_store_note), fs_res) = tokio::join!(db_fut, ch_fut, fs_fut);
     let (tables, stats) = db_res?;
@@ -448,6 +498,26 @@ pub(crate) async fn measure_with_wake(
         usage_store_bytes: top(CH_DIR),
         usage_store_note,
         categories: assemble(&tables, &ch_tables, &fs),
+    })
+}
+
+/// The agent context root. Mirrors `otto_context::materialize::
+/// default_context_root` (otto-storage does not depend on otto-context).
+fn context_root() -> std::path::PathBuf {
+    if let Some(root) = std::env::var_os("OTTO_CONTEXT_ROOT").filter(|r| !r.is_empty()) {
+        return root.into();
+    }
+    match std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        Some(home) => Path::new(&home).join(".otto").join("context"),
+        None => std::env::temp_dir().join("otto").join("context"),
+    }
+}
+
+/// Whether a top-level data-dir entry is a loose copy some category claims.
+fn loose(name: &str) -> bool {
+    CATEGORIES.iter().flat_map(|c| c.sources).any(|s| match s {
+        Source::Loose(ps) => ps.iter().any(|p| name.starts_with(p)),
+        _ => false,
     })
 }
 
@@ -503,6 +573,16 @@ fn assemble(
                             .map(|(t, b)| part(t, *b)),
                     ),
                     Source::Paths(ps) => parts.extend(ps.iter().map(|p| part(p, path_bytes(p)))),
+                    Source::Loose(ps) => parts.extend(
+                        fs.top
+                            .iter()
+                            .filter(|(n, _)| ps.iter().any(|p| n.starts_with(p)))
+                            .map(|(n, b)| part(n, *b)),
+                    ),
+                    Source::AgentContext => {
+                        parts.extend(fs.context.iter().map(|(n, b)| part(n, *b)))
+                    }
+                    Source::OttoTemp => parts.extend(fs.temp.iter().map(|(n, b)| part(n, *b))),
                     Source::Rest(Store::Db) => parts.extend(
                         tables
                             .iter()
@@ -529,7 +609,9 @@ fn assemble(
                         parts.extend(
                             fs.top
                                 .iter()
-                                .filter(|(n, _)| n != CH_DIR && !DB_FILES.contains(&n.as_str()))
+                                .filter(|(n, _)| {
+                                    n != CH_DIR && !DB_FILES.contains(&n.as_str()) && !loose(n)
+                                })
                                 .map(|(n, b)| {
                                     let inner: u64 = claimed
                                         .iter()

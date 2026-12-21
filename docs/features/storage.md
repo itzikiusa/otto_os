@@ -21,12 +21,22 @@ the next refresh or clean-up:
   says so and counts its folder under "Usage store files".
 - **Files**: every entry of Otto's data folder, sized by the space it takes on
   disk. Symlinks are counted as links, never followed.
+- **Outside the data folder** (size only, nothing here is deleted from the
+  page): **Agent context folders** — one line per `<provider>/<project>` bundle
+  under `~/.otto/context` (`$OTTO_CONTEXT_ROOT` when set), with its last use (the
+  bundle's `.otto-cwd` marker, else its newest change). A Codex bundle's
+  `codex-home` also holds whatever Codex itself created there (its `worktrees/`
+  can reach gigabytes); ottod's own bundle sweep removes a bundle only when its
+  project folder is gone, it sat unused for the grace window and it holds no
+  agent history, so such a bundle stays until you delete it in Finder. **Otto
+  temp folders** — the `otto-*` entries in the system temp folder.
 
 | Group | Categories |
 |---|---|
 | State database | Code reviews, Thread Flows, Run history, Self-improvement, Vault index, Memories, Activity trail, Audit & event logs, CI/CD build history, Other tables |
 | Usage data | Usage history, Kubernetes monitoring, Telemetry, Usage store files |
-| Files | Database snapshots, Caches, Logs, Toolchains & SDKs, Tools & binaries, Design assets, Provider accounts, Updates, CI/CD deploy repositories, CI/CD build logs, CI/CD saved answers, Other files |
+| Files | Loose database copies (`otto.db.*`, never removed by Otto), Database snapshots, Caches, Logs, Toolchains & SDKs, Tools & binaries, Design assets, Provider accounts, Updates, CI/CD deploy repositories, CI/CD build logs, CI/CD saved answers, Other files |
+| Outside the data folder | Agent context folders, Otto temp folders |
 
 Every table and folder is counted once. What no category claims lands in the
 group's "other" category, whose details list its largest pieces.

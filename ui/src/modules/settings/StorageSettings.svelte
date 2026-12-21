@@ -105,7 +105,8 @@
   });
 
   const total = $derived(report?.data_dir_bytes ?? 0);
-  const share = (bytes: number): string => `${total > 0 ? Math.max(0.5, (bytes / total) * 100) : 0}%`;
+  const share = (bytes: number): string =>
+    `${total > 0 ? Math.min(100, Math.max(0.5, (bytes / total) * 100)) : 0}%`;
   const measuredAt = $derived(
     report ? fmtStorTime(report.computed_at) : '',
   );

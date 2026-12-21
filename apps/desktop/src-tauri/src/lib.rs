@@ -5,6 +5,7 @@
 
 mod appkit_guard;
 mod bar;
+mod bin_prune;
 mod browser;
 mod browser_file;
 mod clipboard;
