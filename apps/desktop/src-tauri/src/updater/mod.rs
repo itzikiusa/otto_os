@@ -1418,7 +1418,7 @@ fn download(app: &AppHandle, is_background: bool) {
         };
         let need = stage::needed_bytes(&i.paths.app);
         let _ = stage::private_dir(&i.paths.updates());
-        let guard = fetch::DiskHeadroomGuard::for_critical_state(&i.paths.updates());
+        let guard = fetch::DiskHeadroomGuard::for_critical_state(i.paths.updates());
         match guard.check(need) {
             Ok(report) => {
                 i.state.disk_headroom = report;
@@ -1508,7 +1508,7 @@ fn download_newer(app: &AppHandle, background: bool) {
         };
         let need = stage::needed_bytes(&i.paths.app);
         let _ = stage::private_dir(&i.paths.updates());
-        let guard = fetch::DiskHeadroomGuard::for_critical_state(&i.paths.updates());
+        let guard = fetch::DiskHeadroomGuard::for_critical_state(i.paths.updates());
         match guard.check(need) {
             Ok(report) => {
                 i.state.disk_headroom = report;
@@ -1786,7 +1786,7 @@ pub fn update_clear_work(id: String) -> ReadinessInventory {
 #[allow(dead_code)]
 pub fn update_disk_headroom() -> Option<DiskHeadroomReport> {
     with(|i| {
-        let guard = fetch::DiskHeadroomGuard::for_critical_state(&i.paths.updates());
+        let guard = fetch::DiskHeadroomGuard::for_critical_state(i.paths.updates());
         let need = stage::needed_bytes(&i.paths.app);
         let avail = guard.available_bytes()?;
         let report = guard.evaluate(avail, need);

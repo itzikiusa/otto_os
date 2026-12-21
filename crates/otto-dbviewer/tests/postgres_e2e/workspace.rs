@@ -6,6 +6,12 @@ use serde_json::Value;
 
 /// Separate opt-in from the normal driver suite: no accidental fallback to
 /// another process listening on the default developer port.
+fn workspace_gated() -> bool {
+    gated()
+        || std::env::var("OTTO_DBV_WORKSPACE_PORT").is_err()
+        || std::env::var("OTTO_DBV_WORKSPACE_PASSWORD").is_err()
+}
+
 fn cfg() -> otto_dbviewer::types::ResolvedConfig {
     let mut conf = super::cfg();
     conf.port = std::env::var("OTTO_DBV_WORKSPACE_PORT")
@@ -51,7 +57,7 @@ async fn run(driver: &PostgresDriver, tx: &str, statement: String) -> Value {
 #[tokio::test]
 #[ignore = "requires OTTO_DBV_E2E disposable PostgreSQL fixture"]
 async fn explicit_workspace_holds_isolated_edits_until_rollback() {
-    if gated() {
+    if workspace_gated() {
         return;
     }
     let driver = PostgresDriver::default();
@@ -106,7 +112,7 @@ async fn explicit_workspace_holds_isolated_edits_until_rollback() {
 #[tokio::test]
 #[ignore = "requires OTTO_DBV_E2E disposable PostgreSQL fixture and 122 seconds"]
 async fn expired_workspace_cannot_commit_unfinished_edits() {
-    if gated() {
+    if workspace_gated() {
         return;
     }
     let driver = PostgresDriver::default();
@@ -137,7 +143,7 @@ async fn expired_workspace_cannot_commit_unfinished_edits() {
 #[tokio::test]
 #[ignore = "requires OTTO_DBV_E2E disposable PostgreSQL fixture"]
 async fn measured_plan_uses_identical_filter_and_reports_observed_rows() {
-    if gated() {
+    if workspace_gated() {
         return;
     }
     let d = PostgresDriver::default();
@@ -167,7 +173,7 @@ async fn measured_plan_uses_identical_filter_and_reports_observed_rows() {
 #[tokio::test]
 #[ignore = "requires OTTO_DBV_E2E disposable PostgreSQL fixture"]
 async fn export_uses_one_snapshot_across_concurrent_inserts_and_deletes() {
-    if gated() {
+    if workspace_gated() {
         return;
     }
     let driver = PostgresDriver::default();

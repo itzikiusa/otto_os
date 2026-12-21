@@ -320,6 +320,7 @@ fn content_range_matches_offset(header: Option<&str>, expected_offset: u64) -> b
     start_s.trim().parse::<u64>().ok() == Some(expected_offset)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn persist_partial(
     part_bin: &Path,
     part_meta: &Path,

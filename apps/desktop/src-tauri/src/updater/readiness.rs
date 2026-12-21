@@ -417,6 +417,8 @@ mod tests {
     use super::*;
     use crate::updater::testkit::temp_dir;
 
+    static CHECKPOINT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn blocks_blind_restart_during_uncheckpointed_workflow_write_and_draft_until_checkpointed_or_forced(
     ) {
@@ -512,6 +514,9 @@ mod tests {
 
     #[test]
     fn waits_for_checkpoint_flush_and_aborts_when_flush_fails() {
+        let _guard = CHECKPOINT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("readiness-flush");
         let edit_id = format!("test-edit-{}", std::process::id());
         let wf_id = format!("test-wf-{}", std::process::id());
@@ -606,6 +611,9 @@ mod tests {
 
     #[test]
     fn silent_window_timeout_aborts_normal_restart_instead_of_setting_windows_flushed_ot38_01() {
+        let _guard = CHECKPOINT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("silent-window-timeout");
         // No window acknowledges the checkpoint request; timeout MUST abort normal restart.
         let res = coordinate_restart_checkpoint(

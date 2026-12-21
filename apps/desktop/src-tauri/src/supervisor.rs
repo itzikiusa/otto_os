@@ -1,7 +1,7 @@
 //! Daemon supervisor: installs ottod under launchd, health-checks it, and
 //! exposes status/restart commands to the SPA.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::{fs::File, io::Read};
 
@@ -295,7 +295,7 @@ fn clonefile_or_copy(src: &std::path::Path, dst: &std::path::Path) -> std::io::R
 /// is left alone, and so is `ottod.prev`: a reinstall triggered by a slow or
 /// failed health probe must never overwrite the real rollback copy with the
 /// binary that is already running.
-fn install_binary(src: &PathBuf, dst: &PathBuf) -> Result<bool, String> {
+fn install_binary(src: &Path, dst: &Path) -> Result<bool, String> {
     if dst.exists() && !files_differ(src, dst).map_err(|e| format!("compare ottod: {e}"))? {
         return Ok(false);
     }

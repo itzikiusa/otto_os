@@ -437,7 +437,7 @@ fn poll_once(app: &AppHandle) {
         let pb = NSPasteboard::generalPasteboard();
         let (count, access) = (pb.changeCount(), mac::access(&pb));
         let read = (capture && count != last && access == mac::Access::Allowed)
-            .then(|| mac::frontmost())
+            .then(mac::frontmost)
             .filter(|source| with_store(|s| s.settings.captures(source.as_ref())).unwrap_or(false))
             .map(|source| (mac::read(&pb), source));
         (count, access, read)
