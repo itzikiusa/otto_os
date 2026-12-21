@@ -159,7 +159,11 @@ file change (`Cargo.toml`, `Cargo.lock`, `.cargo/`, `.config/`) selects the whol
 workspace. Options: `--base REF` (e.g. your batch branch), `--all` (exactly
 CI), `--check` (fmt check, no rewrite), `--no-clippy`, `--no-test`, `--no-ui`,
 `--dry-run` (print the plan). `CARGO=<wrapper>` routes builds through a
-throttle wrapper.
+throttle wrapper. Order: the cheap guards (fmt, LOC ratchet, repo-guards,
+perf-guards, ~1 s) run first and fail fast; then the UI gates run in the
+background (output captured, printed whole at the end) while clippy — with
+CI's `--features otto-server/test-util` when otto-server is in scope — and the
+tests build; the script fails if either phase fails.
 
 Changes under `examples/plugins/team-performance/` also run that plugin's
 unit, server and browser suites serially. Install `ui/` dependencies and

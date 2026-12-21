@@ -123,7 +123,82 @@ echo "rust tested:   ${RUST_TESTED:-none}"
 echo "ui changed:    $( [ "$UI_CHANGED" = 1 ] && echo yes || echo no)"
 echo "plugin changed: $( [ "$PLUGIN_CHANGED" = 1 ] && echo yes || echo no)"
 
-# ── Rust ──────────────────────────────────────────────────────────────────────
+# ── Cheap guards first (~1 s, no compilation) ────────────────────────────────
+# fmt + the static ratchets run before any build so a LOC-ratchet or guard
+# failure shows up in seconds, not after a 5-20 min clippy/nextest build.
+if [ -n "$RUST_CHANGED" ] || [ -n "$RUST_TESTED" ]; then
+  step "rustfmt"
+  # cargo fmt, as CI: each crate at its own edition (otto-flows is 2024).
+  FMT_PKGS=$([ "$RUST_CHANGED" = all ] && echo --all || pkg_args "$RUST_CHANGED")
+  if [ -z "$RUST_CHANGED" ]; then
+    echo "(no changed crates)"
+  elif [ "$FMT_CHECK" = 1 ]; then
+    # shellcheck disable=SC2086
+    run "$CARGO" fmt $FMT_PKGS --check
+  else
+    # shellcheck disable=SC2086
+    run "$CARGO" fmt $FMT_PKGS
+  fi
+fi
+
+# God-module LOC ratchet (CI: Rust job) — cheap, so whenever Rust changed.
+if [ -n "$RUST_CHANGED" ]; then
+  step "rust LOC ratchet"
+  run python3 scripts/loc-ratchet.py
+fi
+
+# Repo-wide static ratchet guards (keyed-lock, OTTO_E2E, prompt-submit, raw C0
+# control bytes, UI module→lib re-export shims) — shared with CI
+# (.github/workflows/ci.yml) so local and CI enforce the exact same rules.
+if [ -n "$RUST_CHANGED" ] && [ "$UI_CHANGED" = 1 ]; then
+  step "repo static guards (rust + ui + control bytes)"
+  run python3 scripts/repo-guards.py --all
+elif [ -n "$RUST_CHANGED" ]; then
+  step "repo static guards (rust + control bytes)"
+  run python3 scripts/repo-guards.py --rust
+elif [ "$UI_CHANGED" = 1 ]; then
+  step "repo static guards (ui + control bytes)"
+  run python3 scripts/repo-guards.py --ui
+else
+  step "repo static guards (control bytes)"
+  run python3 scripts/repo-guards.py --only c0-bytes
+fi
+
+# Tier A deterministic performance regression guards (SQLite migration query
+# plans + cross-stack constant/AST ratchets, ~0.4s, zero compilation).
+step "perf regression guards (Tier A: SQLite plans + static ratchets)"
+run python3 scripts/perf-guards.py
+
+# ── UI (in the background while Rust builds) ─────────────────────────────────
+ui_phase() {
+  run npm --prefix ui run check
+  run npm --prefix ui run test:unit
+  # CI's UI job also builds and checks the gzip bundle budget; a deleted or
+  # grown chunk fails there, so catch it here too (S12-303).
+  run npm --prefix ui run build
+  run node ui/scripts/bundle-budget.mjs
+}
+RUST_HEAVY=0
+if [ -n "$RUST_CHANGED" ] || [ -n "$RUST_TESTED" ]; then
+  if { [ "$CLIPPY" = 1 ] && [ -n "$RUST_CHANGED" ]; } || [ "$TEST" = 1 ] || [ "$ALL" = 1 ]; then RUST_HEAVY=1; fi
+fi
+UI_RUN=0
+if [ "$UI" = 1 ] && [ "$UI_CHANGED" = 1 ]; then UI_RUN=1; fi
+UI_PID="" UI_LOG=""
+if [ "$UI_RUN" = 1 ] && [ "$RUST_HEAVY" = 1 ] && [ "$DRY" != 1 ]; then
+  # Both phases selected: the UI gates run concurrently, captured to a log
+  # that is printed whole after the Rust phase (never interleaved).
+  UI_LOG=$(mktemp "${TMPDIR:-/tmp}/check-ui.XXXXXX")
+  step "ui: npm run check + test:unit + build + bundle budget (background → $UI_LOG)"
+  ( set -e; ui_phase ) >"$UI_LOG" 2>&1 &
+  UI_PID=$!
+elif [ "$UI_RUN" = 1 ]; then
+  step "ui: npm run check + test:unit + build + bundle budget"
+  ui_phase
+fi
+
+# ── Rust build phase (clippy, tests, rustdoc) ────────────────────────────────
+rust_phase() {
 if [ -n "$RUST_CHANGED" ] || [ -n "$RUST_TESTED" ]; then
   # 30 GB must stay free at all times (scripts/disk-guard.sh says why): a
   # workspace test build peaks at ~35 GB of target/, a few crates at ~15.
@@ -145,23 +220,14 @@ if [ -n "$RUST_CHANGED" ] || [ -n "$RUST_TESTED" ]; then
     GUARD_PID=$!
     trap 'kill "$GUARD_PID" 2>/dev/null || true' EXIT
   fi
-  step "rustfmt"
-  # cargo fmt, as CI: each crate at its own edition (otto-flows is 2024).
-  FMT_PKGS=$([ "$RUST_CHANGED" = all ] && echo --all || pkg_args "$RUST_CHANGED")
-  if [ -z "$RUST_CHANGED" ]; then
-    echo "(no changed crates)"
-  elif [ "$FMT_CHECK" = 1 ]; then
-    # shellcheck disable=SC2086
-    run "$CARGO" fmt $FMT_PKGS --check
-  else
-    # shellcheck disable=SC2086
-    run "$CARGO" fmt $FMT_PKGS
-  fi
-
   if [ "$CLIPPY" = 1 ] && [ -n "$RUST_CHANGED" ]; then
     step "clippy (changed crates, all targets, -D warnings)"
-    # shellcheck disable=SC2046
-    run "$CARGO" clippy $(pkg_args "$RUST_CHANGED") --all-targets -- -D warnings
+    # CI's feature set (`--features otto-server/test-util`) whenever otto-server
+    # is in scope, so local clippy reuses CI-shaped artifacts and results.
+    CLIPPY_FEATURES=""
+    case " $RUST_CHANGED " in *" all "* | *" otto-server "*) CLIPPY_FEATURES="--features otto-server/test-util" ;; esac
+    # shellcheck disable=SC2046,SC2086
+    run "$CARGO" clippy $(pkg_args "$RUST_CHANGED") --all-targets $CLIPPY_FEATURES -- -D warnings
   fi
 
   if [ "$TEST" = 1 ]; then
@@ -200,50 +266,28 @@ for p in json.load(sys.stdin)["packages"]:
   fi
 fi
 
-# God-module LOC ratchet (CI: Rust job) — cheap, so whenever Rust changed.
-if [ -n "$RUST_CHANGED" ]; then
-  step "rust LOC ratchet"
-  run python3 scripts/loc-ratchet.py
-fi
-
-# Repo-wide static ratchet guards (keyed-lock, OTTO_E2E, prompt-submit, raw C0
-# control bytes, UI module→lib re-export shims) — shared with CI
-# (.github/workflows/ci.yml) so local and CI enforce the exact same rules.
-if [ -n "$RUST_CHANGED" ] && [ "$UI_CHANGED" = 1 ]; then
-  step "repo static guards (rust + ui + control bytes)"
-  run python3 scripts/repo-guards.py --all
-elif [ -n "$RUST_CHANGED" ]; then
-  step "repo static guards (rust + control bytes)"
-  run python3 scripts/repo-guards.py --rust
-elif [ "$UI_CHANGED" = 1 ]; then
-  step "repo static guards (ui + control bytes)"
-  run python3 scripts/repo-guards.py --ui
-else
-  step "repo static guards (control bytes)"
-  run python3 scripts/repo-guards.py --only c0-bytes
-fi
-
-# Tier A deterministic performance regression guards (SQLite migration query
-# plans + cross-stack constant/AST ratchets, ~0.4s, zero compilation).
-step "perf regression guards (Tier A: SQLite plans + static ratchets)"
-run python3 scripts/perf-guards.py
-
 # Intra-doc links that point at renamed or deleted items (maintainability-3-11)
 # — only in --all (a full doc build is not cheap).
 if [ "$ALL" = 1 ]; then
   step "rustdoc: broken intra-doc links"
   run env RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" "$CARGO" doc --workspace --no-deps
 fi
-
-# ── UI ────────────────────────────────────────────────────────────────────────
-if [ "$UI" = 1 ] && [ "$UI_CHANGED" = 1 ]; then
-  step "ui: npm run check + test:unit + build + bundle budget"
-  run npm --prefix ui run check
-  run npm --prefix ui run test:unit
-  # CI's UI job also builds and checks the gzip bundle budget; a deleted or
-  # grown chunk fails there, so catch it here too (S12-303).
-  run npm --prefix ui run build
-  run node ui/scripts/bundle-budget.mjs
+}
+RUST_RC=0
+set +e
+( set -e; rust_phase )
+RUST_RC=$?
+set -e
+UI_RC=0
+if [ -n "$UI_PID" ]; then
+  wait "$UI_PID" || UI_RC=$?
+  step "ui: output (exit $UI_RC)"
+  cat "$UI_LOG"
+  rm -f "$UI_LOG"
+fi
+if [ "$RUST_RC" != 0 ] || [ "$UI_RC" != 0 ]; then
+  echo "check.sh: FAILED (rust exit $RUST_RC, ui exit $UI_RC)" >&2
+  exit 1
 fi
 
 if [ "$TEST" = 1 ] && [ "$PLUGIN_CHANGED" = 1 ]; then
