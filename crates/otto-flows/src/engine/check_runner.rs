@@ -682,7 +682,7 @@ mod tests {
         assert_eq!(e.run_by, CheckRunBy::Agent);
         assert!(e.duration_secs.is_none() && !e.timed_out && e.blocked.is_none());
         let config: FlowPresetConfig = serde_json::from_value(serde_json::json!({})).unwrap();
-        assert!(config.checks_run_by_daemon);
+        assert!(!config.checks_run_by_daemon, "opt-in");
     }
 
     /// The sandbox an agent session gets is the one the command runs under:

@@ -87,7 +87,7 @@ export interface FlowPresetConfig {
   checks: FlowPresetCheck[];
   /** Security Review with live targets (the `security-audit` preset); absent = static review. */
   security?: SecurityRunConfig | null;
-  /** Otto runs command checks itself, sandboxed like a session (default true). */
+  /** Otto runs command checks itself, sandboxed like a session (default false: opt-in). */
   checks_run_by_daemon?: boolean;
   /** quick | standard | deep (default standard); fills every budget left null. */
   depth?: FlowDepth;

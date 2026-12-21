@@ -8708,7 +8708,8 @@ the preceding Git source checkpoint.
 (0..=500, default 0), `speedup_target` (null or a multiplier greater than 1
 up to 10000), `verify_fix_rounds` (0..=20, default 3),
 `pause_after_planning` (default false), `checks_run_by_daemon` (default
-true: the daemon runs command checks itself), `explore_on_miss` and
+false; true: the daemon runs command checks itself, under the verifier
+provider's session sandbox), `explore_on_miss` and
 `keep_only_measured_wins` (default false), `min_gain_pct` (0..=1000, default
 5), `explore_rounds` (0..=20, default 4), `depth` (`quick` | `standard` |
 `deep`, default `standard`), `turn_budgets` (`{planner, plan_reviewer,

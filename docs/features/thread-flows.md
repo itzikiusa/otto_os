@@ -200,8 +200,10 @@ file or to open binary evidence in a compatible app.
 
 ### Run by Otto
 
-Command checks are run by Otto itself, not by a verifier agent (the
-preset's `checks_run_by_daemon`, on by default). A pass then costs seconds
+A preset can have command checks run by Otto itself instead of a verifier
+agent (the preset's `checks_run_by_daemon`, off by default: Otto runs them
+under the verifier's sandbox only, not the strictest of the run's agents,
+and also runs a check an agent added, so it is opt-in). A pass then costs seconds
 of machine time and no agent turn; the evidence says **Run by Otto · 6s**
 (an agent-run check says **Run by the agent**).
 

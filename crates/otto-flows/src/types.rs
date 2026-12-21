@@ -361,8 +361,10 @@ pub struct FlowPresetConfig {
     /// A Security Review's set-up (the `security-audit` preset); `None` is
     /// the static source review.
     pub security: Option<crate::security::SecurityRunConfig>,
-    /// Otto runs command checks itself, sandboxed like an agent session,
-    /// instead of asking a verifier agent to run them (default on).
+    /// Otto runs command checks itself, sandboxed like the verifier's
+    /// session, instead of asking a verifier agent to run them. Off by
+    /// default: the daemon does not yet pick the strictest sandbox among the
+    /// run's agents, nor hold back a check an agent added, so it is opt-in.
     pub checks_run_by_daemon: bool,
     /// How much the run does: Quick, Standard (default) or Deep. Fills in
     /// every budget below that is left `None`.
@@ -488,7 +490,7 @@ impl Default for FlowPresetConfig {
             explore_rounds: 4,
             checks: Vec::new(),
             security: None,
-            checks_run_by_daemon: true,
+            checks_run_by_daemon: false,
             depth: FlowDepth::Standard,
             turn_budgets: TurnBudgets::default(),
             run_budget_secs: None,
