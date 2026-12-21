@@ -267,6 +267,13 @@ pub(crate) async fn retire(checkout: &Path, path: &Path, branch: &str, own: &Pat
         prune_own(checkout, own).await;
         return Ok(true);
     }
+    if !inside_own(path, own).await {
+        tracing::warn!(
+            path = %path.display(),
+            "not removing a flow worktree outside Otto's own folder"
+        );
+        return Ok(false);
+    }
     on_branch(path, branch).await?;
     commit_all(path, "wip: Otto flow leftovers").await?;
     // What is left is ignored output or private artifacts of Otto's own
@@ -291,6 +298,25 @@ pub(crate) async fn retire(checkout: &Path, path: &Path, branch: &str, own: &Pat
     let cwd = if checkout.is_dir() { checkout } else { path };
     git_slow(cwd, &["worktree", "remove", "--force", "--", target]).await?;
     Ok(true)
+}
+
+/// Whether `path` is a real folder inside Otto's own worktrees folder `own`:
+/// not a symlink itself, and still inside `own` once every link on the way
+/// is resolved. Only such a folder is ever committed in and removed.
+pub(crate) async fn inside_own(path: &Path, own: &Path) -> bool {
+    let Ok(meta) = tokio::fs::symlink_metadata(path).await else {
+        return false;
+    };
+    if !meta.is_dir() {
+        return false;
+    }
+    let (Ok(path), Ok(own)) = (
+        tokio::fs::canonicalize(path).await,
+        tokio::fs::canonicalize(own).await,
+    ) else {
+        return false;
+    };
+    path != own && path.starts_with(&own)
 }
 
 /// Forget registrations of Otto's own worktrees (folders under `own`) that
@@ -566,5 +592,54 @@ pub(crate) async fn merge_task(
             "could not merge the task into the flow's branch: {}",
             clip(String::from_utf8_lossy(&out.stderr).trim(), 1000)
         ))),
+    }
+}
+
+#[cfg(test)]
+mod own_folder_tests {
+    use super::*;
+
+    /// Only a real folder under Otto's own worktrees folder counts: never
+    /// the folder itself, a folder elsewhere, or a link pointing out of it.
+    #[tokio::test]
+    async fn only_folders_inside_otto_own_worktrees_are_retired() {
+        let tmp = tempfile::tempdir().unwrap();
+        let own = tmp.path().join("own");
+        let inside = own.join("run-1").join("repo");
+        let outside = tmp.path().join("person").join("repo");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        assert!(inside_own(&inside, &own).await);
+        assert!(!inside_own(&own, &own).await, "the root itself");
+        assert!(!inside_own(&outside, &own).await, "a folder elsewhere");
+        assert!(
+            !inside_own(
+                &own.join("run-1")
+                    .join("..")
+                    .join("..")
+                    .join("person")
+                    .join("repo"),
+                &own
+            )
+            .await,
+            "a path that climbs out"
+        );
+        let link = own.join("run-2");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(!inside_own(&link, &own).await, "a link out of the folder");
+        let through = own.join("run-3");
+        std::os::unix::fs::symlink(outside.parent().unwrap(), &through).unwrap();
+        assert!(
+            !inside_own(&through.join("repo"), &own).await,
+            "a folder reached through a link out"
+        );
+        assert!(!inside_own(&own.join("missing"), &own).await);
+        // retire() refuses such a path without touching it.
+        std::fs::write(outside.join(".git"), "gitdir: nowhere").unwrap();
+        let kept = retire(&outside, &outside, "otto/flow-x", &own)
+            .await
+            .unwrap();
+        assert!(!kept);
+        assert!(outside.join(".git").exists());
     }
 }
