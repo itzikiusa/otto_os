@@ -9,7 +9,7 @@
 import { api } from '../../../lib/api/client';
 import { listIssueAccounts } from '../../../lib/api/issues';
 import { loadErrorText } from '../../../lib/loadError';
-import type { ApiOverviewRequest, BrokerCluster, Connection, IssueAccount, ProviderSkillInfo, Repo, TopicSummary } from '../../../lib/api/types';
+import type { BrokerCluster, Connection, IssueAccount, ProviderSkillInfo, Repo, TopicSummary } from '../../../lib/api/types';
 import type { ProductStory } from '../../../lib/api/types/product';
 
 export interface Named {
@@ -66,9 +66,6 @@ export class OptionCache<T> {
 const DB_QUERY_KINDS = new Set(['mysql', 'postgres', 'redis', 'mongodb', 'clickhouse']);
 
 export class InspectorOptions {
-  readonly requests = new OptionCache<ApiOverviewRequest>((wsId) =>
-    api.get<ApiOverviewRequest[]>(`/workspaces/${encodeURIComponent(wsId)}/api-client/requests/summaries`),
-  );
   readonly repos = new OptionCache<Repo>((wsId) => api.get<Repo[]>(`/workspaces/${encodeURIComponent(wsId)}/repos`));
   readonly dbConnections = new OptionCache<Connection>((wsId) =>
     api.get<Connection[]>(`/workspaces/${encodeURIComponent(wsId)}/connections`).then((all) => all.filter((c) => DB_QUERY_KINDS.has(c.kind))),

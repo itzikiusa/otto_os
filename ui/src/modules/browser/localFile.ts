@@ -44,16 +44,11 @@ export async function readFileInput(input: FileInput, readPath: (address: string
 
 // An opaque frame keeps file markup outside Otto's DOM. The initial CSP only
 // permits inline styles and embedded images. No sibling files or external assets.
-// When `scripts` is true and `cspReportToken` is given, injects a lightweight
-// `securitypolicyviolation` reporter tagged with the current frame token so
-// `LocalFileView` / `LocalPreviewInspector` can observe real runtime CSP blocks
-// without ever leaking stale violations from previous frames (OT-23.21).
 export function frameDocument(
   content: string,
   scripts: boolean,
   markdown: boolean,
   scheme: 'light' | 'dark' | 'auto' = 'auto',
-  cspReportToken?: string,
 ): string {
   const csp = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'; " +
     (scripts ? "script-src 'unsafe-inline'" : "script-src 'none'");
@@ -62,12 +57,8 @@ export function frameDocument(
   const style = markdown
     ? 'body{color-scheme:' + cs + ';background:Canvas;color:CanvasText;font:16px/1.65 system-ui;max-width:78ch;margin:1.25rem auto;padding:0 1rem;overflow-wrap:anywhere}pre{max-width:100%;overflow:auto;padding:.85em;border:1px solid GrayText;border-radius:8px;box-sizing:border-box}code{overflow-wrap:anywhere}table{display:block;max-width:100%;overflow-x:auto;border-collapse:collapse}th{white-space:nowrap}th,td{padding:.4em .6em;border:1px solid GrayText;overflow-wrap:break-word}img{max-width:100%;height:auto}'
     : 'body{font-family:system-ui;overflow-wrap:anywhere}';
-  const cspReporter = scripts && cspReportToken
-    ? '<script>(function(){var T=' + JSON.stringify(cspReportToken) + ';document.addEventListener("securitypolicyviolation",function(e){try{window.parent.postMessage({ottoPreviewCsp:T,blockedUri:String(e.blockedURI||""),effectiveDirective:String(e.effectiveDirective||e.violatedDirective||"CSP")},"*");}catch(_){}});})();</script>'
-    : '';
   return '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
     metaScheme + '<meta http-equiv="Content-Security-Policy" content="' + csp +
     '"><meta name="referrer" content="no-referrer"><style>' + style + '</style>' +
-    cspReporter +
     content.replace(/<meta\b[^>]*http-equiv\s*=\s*["\x27]?refresh\b[^>]*>/gi, '');
 }

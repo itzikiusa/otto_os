@@ -582,8 +582,8 @@ class PersonalAgentsStore {
     }
   }
 
-  async postMessage(roomId: string, text: string, members?: string[]): Promise<void> {
-    const msg = await personalAgentsApi.postMessage(roomId, text, members);
+  async postMessage(roomId: string, text: string): Promise<void> {
+    const msg = await personalAgentsApi.postMessage(roomId, text);
     // Append the stored message the POST returned — no refetch. The WS
     // broadcast of the same message dedupes by id in appendMessage. A reply
     // that isn't a message of this room falls back to the cursor fetch.

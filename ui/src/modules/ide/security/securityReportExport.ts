@@ -1,36 +1,11 @@
 import { api, rawRequest } from '../../../lib/api/client';
-import { plural } from '../../../lib/plural';
 import { downloadBlob } from '../../../lib/downloadBlob';
 import type { RouteDiscoveryReport } from '../../../lib/api/types';
 import { savedReviewCounts } from './savedReviewCounts';
 import { sarifExportOutcome, type ExportOutcome } from './sarifCompleteness.ts';
-import {
-  serializeSanitizedExport,
-  type SanitizedExportPreview,
-} from './reportQualityGovernance.ts';
 
 function triggerDownload(content: string, mime: string, filename: string): Promise<boolean> {
   return downloadBlob(new Blob([content], { type: mime }), filename);
-}
-
-/**
- * Download the EXACT sanitized JSON payload previewed in Report Quality so the
- * exported file never diverges from the previewed redactions (OT-18.20).
- */
-export async function downloadSanitizedJsonReport(
-  preview: SanitizedExportPreview,
-): Promise<ExportOutcome | null> {
-  const serialized = serializeSanitizedExport(preview);
-  const saved = await triggerDownload(
-    serialized,
-    'application/json',
-    `otto-security-${preview.report_id}-sanitized.json`,
-  );
-  return saved
-    ? {
-        message: `Exported sanitized JSON report (${plural(preview.total_removed, 'field')} removed)`,
-      }
-    : null;
 }
 
 export async function downloadSarifReport(base: string, scanId: string): Promise<ExportOutcome | null> {

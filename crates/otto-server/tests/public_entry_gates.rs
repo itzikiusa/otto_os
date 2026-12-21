@@ -34,28 +34,21 @@ struct Fixture {
 async fn fixture() -> (Fixture, otto_core::domain::User) {
     let tmp = tempfile::TempDir::new().unwrap();
     let pool = otto_server::test_support::mem_pool().await;
-    let mut ctx = ServerCtx::for_tests(&pool, tmp.path().join("data")).await;
+    let ctx = ServerCtx::for_tests(&pool, tmp.path().join("data")).await;
     let root = UsersRepo::new(pool.clone())
         .create("root", "unused", "Root", true)
         .await
         .unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("http://{}/api/v1", listener.local_addr().unwrap());
-    // Spawned fixtures must call this isolated host, never the installed daemon.
-    ctx.plugins = std::sync::Arc::new(otto_server::plugins::PluginManager::new(
-        otto_state::PluginsRepo::new(pool.clone()),
-        tmp.path().join("plugins"),
-        tmp.path().join("data"),
-        format!("{origin}/plugin-host"),
-    ));
     let (api_extras, root_extras) = otto_server::modules::module_routers(&ctx);
     let app = otto_server::build_router(ctx.clone(), api_extras, root_extras);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}/api/v1", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (
         Fixture {
             ctx,
             origin,
-            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            client: reqwest::Client::new(),
             server,
             _tmp: tmp,
         },
@@ -432,15 +425,6 @@ async fn plugin_host_routes_need_an_enabled_plugins_bearer_token() {
             .is_empty(),
         "no session was created"
     );
-    // This case checks the next gate (unknown repo) after authentication.
-    // An absent manifest would correctly stop earlier at the capability gate.
-    std::fs::write(
-        f._tmp.path().join("otto-plugin.json"),
-        json!({"slug":"fixture","name":"Fixture","exec":["/bin/false"],
-               "capabilities":["repos:prs:read"]})
-        .to_string(),
-    )
-    .unwrap();
     repo.set_enabled("fixture", true).await.unwrap();
     // The enabled plugin's token passes the gate on the read routes (the
     // agent route is not run for real).
@@ -547,209 +531,5 @@ async fn ide_collab_guest_routes_require_room_tokens_and_enforce_viewer_role() {
         .status();
     assert_eq!(forged_status, 401, "forged peer_secret must 401");
 
-    f.server.abort();
-}
-
-const BROKER_SLUG: &str = "fixture-one-jira-read";
-const JIRA_CANARY: &str = "fixture-only-jira-canary";
-
-/// The sample sidecar receives an account id and its ephemeral plugin bearer.
-/// Reuse this test executable so the fixture needs no interpreter or package install.
-async fn serve_jira_sample() {
-    use axum::http::{HeaderMap, StatusCode, Uri};
-
-    let port: u16 = std::env::var("OTTO_PLUGIN_PORT").unwrap().parse().unwrap();
-    let host = std::env::var("OTTO_HOST_API").unwrap();
-    assert!(host.starts_with("http://127.0.0.1:") && host.ends_with("/api/v1/plugin-host"));
-    let account = std::fs::read_to_string("account-id").unwrap();
-    let token = std::env::var("OTTO_PLUGIN_TOKEN").unwrap();
-    assert!(!token.is_empty());
-    assert!(!std::env::vars_os().any(|(_, v)| v.to_string_lossy().contains(JIRA_CANARY)));
-    let http = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
-    let app = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
-        let token = token.clone();
-        let host = host.clone();
-        let account = account.clone();
-        let http = http.clone();
-        async move {
-            assert!(
-                headers
-                    .get("x-otto-plugin-token")
-                    .and_then(|v| v.to_str().ok())
-                    == Some(token.as_str())
-            );
-            assert!(!headers.contains_key("authorization"));
-            let request = match uri.path() {
-                "/health" => return (StatusCode::OK, String::new()),
-                "/read" | "/write" => {
-                    let read = uri.path() == "/read";
-                    http.post(format!("{host}/jira/proxy")).json(&json!({
-                        "account":account, "method":if read { "GET" } else { "POST" },
-                        "path":if read { "/rest/api/3/issue/ENG-1" } else { "/rest/api/3/issue" }
-                    }))
-                }
-                "/credentials" => http.get(format!("{host}/jira/credentials?account={account}")),
-                "/repos" => http.get(format!("{host}/repos")),
-                _ => return (StatusCode::NOT_FOUND, String::new()),
-            };
-            let response = request.bearer_auth(token).send().await.unwrap();
-            assert!(!response.headers().contains_key("set-cookie"));
-            assert!(!response.headers().contains_key("authorization"));
-            (response.status(), response.text().await.unwrap())
-        }
-    });
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-        .await
-        .unwrap();
-    axum::serve(listener, app).await.unwrap();
-}
-
-#[tokio::test]
-async fn single_operation_jira_plugin_revokes_live() {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-    use wiremock::{
-        matchers::{header, method, path},
-        Mock, MockServer, ResponseTemplate,
-    };
-
-    if std::env::var("OTTO_PLUGIN_SLUG").as_deref() == Ok(BROKER_SLUG) {
-        return serve_jira_sample().await;
-    }
-    let (f, root) = fixture().await;
-    let jira = MockServer::start().await;
-    let email = "read@example.invalid";
-    let encoded = STANDARD.encode(format!("{email}:{JIRA_CANARY}"));
-    Mock::given(method("GET"))
-        .and(path("/rest/api/3/issue/ENG-1"))
-        .and(header("authorization", format!("Basic {encoded}")))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("set-cookie", "fixture=private")
-                .set_body_json(json!({"key":"ENG-1"})),
-        )
-        .expect(1)
-        .mount(&jira)
-        .await;
-    f.ctx.secrets.put("jira-fixture-ref", JIRA_CANARY).unwrap();
-    let account = f
-        .ctx
-        .issues_store
-        .create_account(otto_state::NewIssueAccount {
-            user_id: root.id.clone(),
-            provider: otto_core::domain::IssueProviderKind::Jira,
-            label: "Isolated Jira".into(),
-            email: email.into(),
-            token_ref: "jira-fixture-ref".into(),
-            base_url: jira.uri(),
-            token_expires_at: None,
-        })
-        .await
-        .unwrap();
-
-    let source = f._tmp.path().join(BROKER_SLUG);
-    std::fs::create_dir(&source).unwrap();
-    std::fs::write(source.join("account-id"), &account.id).unwrap();
-    let exec = vec![
-        std::env::current_exe()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned(),
-        "--exact".into(),
-        "public_entry_gates::single_operation_jira_plugin_revokes_live".into(),
-    ];
-    std::fs::write(source.join("otto-plugin.json"), json!({
-        "slug":BROKER_SLUG, "name":"Jira fixture", "exec":exec, "capabilities":["jira:proxy:read"]
-    }).to_string()).unwrap();
-    let repo = f.ctx.plugins.repo();
-    repo.upsert(NewPlugin {
-        slug: BROKER_SLUG.into(),
-        name: "Jira fixture".into(),
-        icon: "box".into(),
-        version: "1".into(),
-        description: String::new(),
-        source: source.to_string_lossy().into_owned(),
-        exec,
-        ui_dir: None,
-        health: "/health".into(),
-        token: "unused-install-token".into(),
-    })
-    .await
-    .unwrap();
-    repo.set_enabled(BROKER_SLUG, true).await.unwrap();
-    let rec = repo.get(BROKER_SLUG).await.unwrap().unwrap();
-    f.ctx.plugins.spawn(&rec).await.unwrap();
-    let pid = f.ctx.plugins.snapshot_of(BROKER_SLUG, true).pid.unwrap();
-    let (admin, _) = otto_rbac::AuthRepo::new(f.ctx.pool.clone())
-        .issue_api_token(&root.id, Some("fixture"))
-        .await
-        .unwrap();
-    let session: serde_json::Value = f
-        .client
-        .post(format!("{}/plugins/{BROKER_SLUG}/iframe-token", f.origin))
-        .bearer_auth(&admin)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let iframe = session["token"].as_str().unwrap();
-    let api = format!(
-        "{}{}",
-        f.origin.strip_suffix("/api/v1").unwrap(),
-        session["api_base"].as_str().unwrap()
-    );
-    let call = |op: &str| {
-        f.client
-            .get(format!("{api}/{op}"))
-            .bearer_auth(iframe)
-            .send()
-    };
-    let direct = f
-        .client
-        .post(format!("{}/plugin-host/jira/proxy", f.origin))
-        .bearer_auth(iframe)
-        .json(&json!({"account":account.id,"path":"/rest/api/3/issue/ENG-1"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        direct.status(),
-        401,
-        "iframe credentials cannot authenticate a sidecar"
-    );
-    let response = call("read").await.unwrap();
-    assert_eq!(response.status(), 200);
-    let body = response.text().await.unwrap();
-    let envelope: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(envelope["status"], 200);
-    assert_eq!(envelope["body"]["key"], "ENG-1");
-    assert!(!body.contains(JIRA_CANARY) && !body.contains(&encoded));
-    assert_eq!(jira.received_requests().await.unwrap().len(), 1);
-    for forbidden in ["write", "credentials", "repos"] {
-        assert_eq!(call(forbidden).await.unwrap().status(), 403, "{forbidden}");
-    }
-    // Keep the iframe alive to prove the host rechecks the sidecar's grant.
-    f.client
-        .post(format!("{}/plugin-admin/{BROKER_SLUG}/revoke", f.origin))
-        .bearer_auth(&admin)
-        .json(&json!({"capabilities":["jira:proxy:read"],"revoke_iframe_sessions":false}))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    let revoked = call("read").await.unwrap();
-    assert_eq!(revoked.status(), 403);
-    assert!(revoked.text().await.unwrap().contains("revoked"));
-    assert_eq!(f.ctx.plugins.snapshot_of(BROKER_SLUG, true).pid, Some(pid));
-    assert_eq!(jira.received_requests().await.unwrap().len(), 1);
-    f.ctx.plugins.stop(BROKER_SLUG).await;
     f.server.abort();
 }

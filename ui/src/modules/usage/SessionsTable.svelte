@@ -11,7 +11,6 @@
   import { getCollator } from '../../lib/intlCache';
   import LoadState from '../../lib/components/LoadState.svelte';
   import VirtualList from '../../lib/components/VirtualList.svelte';
-  import { displayPrice } from './pricing';
   import { formatCount, formatUsd } from '../../lib/metric-format';
   import { openAgentSession } from '../../lib/openAgentSession';
   import { breakdownTitle, featureLabel, fmtLastActive } from './tokenParts';
@@ -205,7 +204,7 @@
             <span class="meta">No token data</span>
           {:else}
             <span class="value" title={breakdownTitle(s)}>
-              {estimate ? displayPrice(s.cost_usd, s.price_bases, formatUsd) : formatCount(s.total_tokens) + ' tokens'}
+              {estimate ? '≈ ' + formatUsd(s.cost_usd) : formatCount(s.total_tokens) + ' tokens'}
             </span>
           {/if}
         </div>
@@ -215,7 +214,7 @@
         {#if s.workspace_name || s.model}
           <div class="meta ellip">{[s.workspace_name, s.model].filter(Boolean).join(' · ')}</div>
         {/if}
-        <div class="meta time">{span(s)}{#if estimate && !s.unmetered} · <span class:fallback={s.fallback_priced}>{s.price_bases?.join(' + ') || (s.fallback_priced ? 'Fallback rate' : 'Unknown basis')}</span>{/if}</div>
+        <div class="meta time">{span(s)}{#if estimate && s.fallback_priced && !s.unmetered} · <span class="fallback">Fallback rate</span>{/if}</div>
       </div>
     {/snippet}
   </VirtualList>

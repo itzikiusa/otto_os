@@ -9,17 +9,16 @@ use std::time::Duration;
 use otto_core::{Error, Result};
 
 use crate::types::{
-    IdeFileRangeResp, IdeFileReadResp, IdeFileWriteResp, IdeFsMutateOp, IdeFsMutateResp,
-    IdeFsTreeListing, IdeFsTreeResp, IdeGitBaseResp, IdePlatformInfo,
+    IdeFileReadResp, IdeFileWriteResp, IdeFsMutateOp, IdeFsMutateResp, IdeFsTreeListing,
+    IdeFsTreeResp, IdeGitBaseResp, IdePlatformInfo,
 };
 
 use super::fs_ops::{
     build_file_read_resp_owned, build_remote_tree_entries, entry_byte_weight,
     invalidate_dir_listing_cache, list_local_dir_canonical_sync, mutate_local_fs_in_roots,
     mutate_remote_fs, normalize_arch_name, normalize_os_name, parse_uname_output,
-    read_and_verify_local_expected_sha, read_local_file_line_range_sync, read_local_file_sync,
-    resolve_local_existing_in_roots, sha256_hex, verify_remote_expected_sha, write_local_atomic,
-    HistoryWriteOpts,
+    read_and_verify_local_expected_sha, read_local_file_sync, resolve_local_existing_in_roots,
+    sha256_hex, verify_remote_expected_sha, write_local_atomic, HistoryWriteOpts,
 };
 use super::sdk_paths::{
     is_virtual_archive_uri, read_virtual_java_archive, resolve_local_readable_lazy,
@@ -676,100 +675,6 @@ impl TargetManager {
         }
     }
 
-    /// Stream ONLY a bounded `[start_line..=end_line]` (1-based inclusive) slice from a
-    /// target file without downloading or loading the whole payload (OT-16.18).
-    pub async fn read_file_line_range(
-        &self,
-        target: &ResolvedTarget,
-        path: &str,
-        start_line: usize,
-        end_line: usize,
-    ) -> Result<IdeFileRangeResp> {
-        let start = start_line.max(1);
-        let end = end_line.max(start).min(start.saturating_add(199));
-        match target {
-            ResolvedTarget::Local {
-                root,
-                additional_roots,
-                readonly_roots,
-                is_root_user,
-                ..
-            } => {
-                let root_buf = root.clone();
-                let add_roots_buf = additional_roots.clone();
-                let ro_roots = readonly_roots.clone();
-                let is_root = *is_root_user;
-                let path_owned = path.to_string();
-                tokio::task::spawn_blocking(move || {
-                    let (canonical, _) = resolve_local_readable_lazy(
-                        &root_buf,
-                        &add_roots_buf,
-                        &ro_roots,
-                        is_root,
-                        &path_owned,
-                    )?;
-                    read_local_file_line_range_sync(&canonical, start, end)
-                })
-                .await
-                .map_err(|e| Error::Internal(format!("read_file_line_range join: {e}")))?
-            }
-            ResolvedTarget::Ssh {
-                root,
-                additional_roots,
-                ..
-            } => {
-                let (remote_path, _) =
-                    resolve_remote_in_roots_or_sdk(root, additional_roots, path)?;
-                let q = shell_words::quote(&remote_path);
-                let script = format!(
-                    "wc -lc -- {q} 2>/dev/null; printf '\\n---OTTO-RANGE---\\n'; sed -n '{start},{end}p' -- {q}"
-                );
-                let out = self
-                    .exec_shell(
-                        target,
-                        &script,
-                        Some(root),
-                        &BTreeMap::new(),
-                        Duration::from_secs(12),
-                    )
-                    .await?;
-                if !out.success() {
-                    return Err(Error::Upstream(format!(
-                        "remote file range read failed: {}",
-                        out.stderr.trim()
-                    )));
-                }
-                let (meta_part, body_part) = out
-                    .stdout
-                    .split_once("\n---OTTO-RANGE---\n")
-                    .unwrap_or(("", out.stdout.as_str()));
-                let mut nums = meta_part.split_whitespace();
-                let total_lines = nums
-                    .next()
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(0);
-                let total_bytes = nums.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-                let lines: Vec<String> = body_part
-                    .lines()
-                    .map(|l| l.trim_end_matches('\r').to_string())
-                    .collect();
-                let actual_end = if lines.is_empty() {
-                    start.saturating_sub(1)
-                } else {
-                    start + lines.len() - 1
-                };
-                Ok(IdeFileRangeResp {
-                    path: remote_path,
-                    start_line: start,
-                    end_line: actual_end,
-                    total_lines: total_lines.max(actual_end),
-                    total_bytes,
-                    lines,
-                })
-            }
-        }
-    }
-
     /// Atomically write a UTF-8 file to `target` with optional `expected_sha256`
     /// optimistic concurrency check (`409 Conflict` on mismatch) and Local History capture.
     pub async fn write_file(
@@ -995,22 +900,6 @@ impl TargetManager {
         dest_path: Option<&str>,
         history_opts: HistoryWriteOpts,
     ) -> Result<IdeFsMutateResp> {
-        self.mutate_fs_with_expected_sha(target, op, path, dest_path, None, history_opts)
-            .await
-    }
-
-    /// Perform filesystem tree mutations with optional `expected_sha256` optimistic
-    /// concurrency check on `delete` (`409 Conflict` if disk content changed) and
-    /// explicit [`HistoryWriteOpts`].
-    pub async fn mutate_fs_with_expected_sha(
-        &self,
-        target: &ResolvedTarget,
-        op: IdeFsMutateOp,
-        path: &str,
-        dest_path: Option<&str>,
-        expected_sha256: Option<&str>,
-        history_opts: HistoryWriteOpts,
-    ) -> Result<IdeFsMutateResp> {
         match target {
             ResolvedTarget::Local {
                 root,
@@ -1025,7 +914,6 @@ impl TargetManager {
                     op,
                     path,
                     dest_path,
-                    expected_sha256,
                     self.history.as_ref(),
                     history_opts,
                     self.lsp_pool.as_deref(),
@@ -1051,7 +939,6 @@ impl TargetManager {
                     op,
                     path,
                     dest_path,
-                    expected_sha256,
                 )
                 .await
             }

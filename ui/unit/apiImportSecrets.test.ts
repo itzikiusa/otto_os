@@ -4,7 +4,7 @@ import { loadSource } from './sourceHarness.ts';
 
 const importers = loadSource(new URL('../src/lib/api/importers.ts', import.meta.url), {
   './types': { isSecretRef: (v: unknown) => typeof v === 'object' && v !== null && typeof (v as { $secret?: unknown }).$secret === 'string' },
-}, { URLSearchParams }, { relative: true });
+});
 
 const env = {
   name: 'Prod',

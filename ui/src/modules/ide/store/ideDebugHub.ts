@@ -40,8 +40,6 @@ export class IdeDebugHub {
   private stash = new Map<string, { repl: IdeReplEntry[]; vars: Record<number, IdeVariable[]>; snap: Snap }>();
   /** What each session launched here ran: Restart of an ended session repeats it. */
   private memos = new Map<string, IdeDebugLaunchMemo>();
-  /** True while an ended-session restart is awaiting a successful launch so retention applies on success (OT-17.10). */
-  private pendingRestartRetention = false;
 
   constructor(private readonly host: IdeDebugHubHost) {}
 
@@ -70,10 +68,6 @@ export class IdeDebugHub {
         : routeDebugSnapshot(h.debugSessions, selectedId, known, snap, opts.launched);
       const sessions = upsertDebugSession(h.debugSessions, snap);
       h.debugState.sessions = opts.launched ? withoutEndedTwins(sessions, snap) : sessions;
-      if (opts.launched && this.pendingRestartRetention) {
-        this.pendingRestartRetention = false;
-        m.applyWatchRetentionOnRestart?.(h);
-      }
       if (opts.launched && h.lastDebugLaunch) this.memos.set(snap.id, h.lastDebugLaunch);
       const merged = mergedBreakpoints(h.debugSessions);
       m.syncSnapshotBreakpointsToStore(h, { state: merged ? 'running' : 'terminated', breakpoints: merged ?? [] });
@@ -159,34 +153,14 @@ export class IdeDebugHub {
   }
 
   /** A live session restarts server-side with its own (unredacted) launch spec; an ended one is launched
-   *  again — and so is one whose Stop is in flight, after it is killed.
-   *  OT-17.10: applies persisted watch retention and clears provenance on successful restart
-   *  (including in-place restarts that reuse the same session ID). */
+   *  again — and so is one whose Stop is in flight, after it is killed. */
   async restart(id: string): Promise<void> {
     const s = this.find(id);
     if (!s) return;
     if (this.host.debugState.stopping.includes(id)) await this.stop(id);
-    if (isEndedDebug(s) || this.host.debugState.stopping.includes(id)) {
-      this.pendingRestartRetention = true;
-      try {
-        await this.host.startDebug(this.memos.get(id) ?? launchMemoOf(s));
-      } finally {
-        this.pendingRestartRetention = false;
-      }
-      return;
-    }
+    if (isEndedDebug(s) || this.host.debugState.stopping.includes(id)) { await this.host.startDebug(this.memos.get(id) ?? launchMemoOf(s)); return; }
     if (idePreferences.current.autoSave) await this.host.flushAutoSave();
-    const m = await loadDebugEnvMod();
-    await m.sendDebugAction(
-      this.host,
-      'restart',
-      {},
-      (x) => {
-        m.applyWatchRetentionOnRestart?.(this.host);
-        this.apply(x);
-      },
-      s,
-    );
+    await (await loadDebugEnvMod()).sendDebugAction(this.host, 'restart', {}, (x) => this.apply(x), s);
   }
 
   /** Stop; pressed again while that Stop is in flight, `kill` (no graceful `terminate`). */

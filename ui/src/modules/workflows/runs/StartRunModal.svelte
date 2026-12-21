@@ -9,9 +9,6 @@
   import { tick, untrack, onDestroy } from 'svelte';
   import ReceiptRecovery from '../../../lib/receipts/ReceiptRecovery.svelte';
   import { intended, actionError, recovery } from '../../../lib/receipts/send';
-  import { bodyLabel } from '../inspector/variables';
-  import { startPreviews } from './startPreviews.svelte';
-  import LoadState from '../../../lib/components/LoadState.svelte';
   import Modal from '../../../lib/components/Modal.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { api } from '../../../lib/api/client';
@@ -22,8 +19,7 @@
   import { router } from '../../../lib/router.svelte';
   import { elapsed } from '../../../lib/statusWords';
   import type { ReviewMode, RunWorkflowReq, Workflow, WorkflowRun, WorkflowValidationIssue } from '../../../lib/api/types';
-  import RehearsalModal from './RehearsalModal.svelte';
-  import { describeBound, graphSideEffects } from '../sideEffects';
+  import { graphSideEffects } from '../sideEffects';
   import { resultDestinations } from '../runInput';
   import { issueBlocks } from '../editor/stepRules';
   import { buildInput, chatOrigin, EXTERNAL_ROUTING_KEYS, fieldValue, fromJson, prefill as prefillState, startFields, startProblem, stripExternalRouting, type FormState } from './startForm';
@@ -135,17 +131,7 @@
   /** "Only this page" (default, also on Run again) or the original thread. */
   let sendTo = $state<'page' | 'origin'>('page');
   const input = $derived(buildInput(fields, form, sendTo === 'origin' ? origin : null));
-  const bindings = startPreviews(() => wf, () => input);
-  const problem = $derived(startProblem(fields, form, input) ?? bindings.problem);
-  async function focusInput(path: string) {
-    const key = path.split('.')[1];
-    const field = [...(formEl?.querySelectorAll<HTMLElement>('[data-testid]') ?? [])]
-      .find(el => el.dataset.testid === 'wf-start-field-' + key);
-    if (field) return field.focus();
-    jsonOpen = true;
-    await tick();
-    jsonInputEl?.focus();
-  }
+  const problem = $derived(startProblem(fields, form, input));
 
   function openRecentMenu(e: MouseEvent): void {
     if (!recentInputs.length) return;
@@ -247,14 +233,12 @@
     form = { values: {}, extra: {} };
   }
 
-  let rehearsing = $state(false);
   let busy = $state(false);
   let error = $state('');
   let unresolved = $state.raw<unknown>();
   /** Run was pressed: a missing field is said from now on. */
   let tried = $state(false);
   async function run(): Promise<void> {
-    if (rehearsing) return;
     tried = true;
     validationFailed = false;
     if (jsonError) {
@@ -310,12 +294,11 @@
 
 <Modal title={workflow ? `Run ${workflow.name}` : 'Run a workflow'} width={520} bottom dismissable={!busy} {onclose}>
   <form bind:this={formEl} class="sr" data-testid="wf-start-form" onsubmit={(e) => { e.preventDefault(); void run(); }}>
-    <div class="sr-top-tools">
-      <button type="button" class="btn small" disabled={!wf || busy || !!jsonError} onclick={() => rehearsing = true}>Rehearse…</button>
-      {#if recentInputs.length}
+    {#if recentInputs.length}
+      <div class="sr-top-tools">
         <button type="button" class="btn small" onclick={openRecentMenu}>Recent inputs ▾</button>
-      {/if}
-    </div>
+      </div>
+    {/if}
     {#if !workflow}
       <label class="sr-field">
         <span class="sr-label">Workflow</span>
@@ -364,20 +347,10 @@
       {#if fullAccess}
         <p><Icon name="shieldOff" size={13} />New threads with Full access can run commands and edit files without asking. Change access in the step settings.</p>
       {/if}
-      <strong>What this run could do</strong>
+      <strong>This run will</strong>
       {#each touches as t, i (`${t.nodeId}:${i}`)}
-        <p class:danger={t.danger}><Icon name="external" size={12} />
-          <span class="sr-effect">{t.nodeName} · {t.summary}
-            {#if t.bound}<span class="sr-bound">{describeBound(t.bound, t.kind)}</span>{/if}
-          </span>
-        </p>
+        <p class:danger={t.danger}><Icon name="external" size={12} />{t.summary}</p>
       {/each}
-      {#if kinds.has('script') || THREAD_KINDS.some(kind => kinds.has(kind))}
-        <span class="sr-fixed">External calls made inside scripts or agent sessions have an unknown limit.</span>
-      {/if}
-      {#if touches.some(t => t.bound?.loop)}
-        <span class="sr-fixed">Each loop step counts once per iteration before retries. The loop may finish early when its goal is met or time runs out. Extending the budget can raise these limits.</span>
-      {/if}
       <label class="sr-dest">
         <Icon name="bell" size={12} /><span class="sr-nowrap">Send the result to:</span>
         <select value={sendTo} data-testid="wf-start-send-to" onchange={(e) => onDestinationChange(e.currentTarget.value as 'page' | 'origin')}>
@@ -390,29 +363,6 @@
       {/if}
       {#if fixedDest.length}<p class="sr-fixed">The Start step also posts it to {fixedDest.join(' and ')}.</p>{/if}
     </div>
-
-    {#if bindings.error}
-      <LoadState what="saved requests" variant="compact" empty error={bindings.error} onretry={bindings.retry} />
-    {:else if bindings.rows.length}
-      <details class="sr-bindings" open>
-        <summary>Step previews</summary>
-        {#each bindings.rows as row (row.id)}
-          <div class="sr-preview">
-            <strong>{row.title}</strong>
-            {#if row.meta} · {row.meta.name} · {bodyLabel(row.meta.mode)}{/if}
-            <pre dir="auto">{row.text}</pre>
-            {#each row.sources as source (source.path)}
-              {#if source.path.startsWith('input.')}
-                <button type="button" class="sr-link" onclick={() => void focusInput(source.path)}>{source.name} · {source.path}</button>
-              {:else}
-                <span>{source.name} · {source.path}</span>
-              {/if}
-            {/each}
-            {#if row.issue}<p class="sr-err">{row.issue}</p>{/if}
-          </div>
-        {/each}
-      </details>
-    {/if}
 
     <details class="sr-json" bind:open={jsonOpen}>
       <summary>
@@ -455,22 +405,7 @@
   {/snippet}
 </Modal>
 
-{#if rehearsing && wf}
-  <RehearsalModal workflow={wf} {input} onclose={() => rehearsing = false} />
-{/if}
-
 <style>
-  .sr-bindings { min-inline-size: 0; font-size: var(--fs-s); }
-  .sr-bindings summary { cursor: pointer; font-weight: 600; }
-  .sr-preview { margin-block-start: var(--sp-3); overflow-wrap: anywhere; }
-  .sr-preview pre { font-size: var(--fs-s); white-space: pre-wrap; overflow: auto; max-block-size: 20vh;
-    padding: var(--sp-2); background: var(--surface-2); border-radius: var(--radius-s); margin-block: var(--sp-2); }
-  .sr-preview :is(span, button) { display: block; text-align: start; white-space: normal; color: var(--text-dim); }
-  .sr-preview button { color: var(--accent-text); }
-  @media (max-width: 640px) {
-    .sr-preview button, .sr-bindings summary { min-block-size: 36px; }
-  }
-
   .sr {
     display: flex;
     flex-direction: column;
@@ -478,7 +413,6 @@
   }
   .sr-top-tools {
     display: flex;
-    gap: var(--sp-2);
     justify-content: flex-end;
   }
   .sr-field {
@@ -573,8 +507,6 @@
     padding: 2px 6px;
     font-size: var(--fs-s);
   }
-  .sr-effect { min-inline-size: 0; overflow-wrap: anywhere; }
-  .sr-bound { display: block; color: var(--text-dim); overflow-wrap: anywhere; }
   .sr-fixed {
     color: var(--text-dim);
   }

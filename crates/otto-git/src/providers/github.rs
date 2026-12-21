@@ -196,8 +196,9 @@ impl Github {
     /// 20 pages × 100 rows: a full 2,000-row list may be cut, so it is marked
     /// `truncated` instead of passing as the whole PR.
     async fn pr_files_diff(&self, r: &RemoteRef, number: u64) -> Result<DiffResp> {
-        let (rows_res, pr_res) = tokio::join!(
-            self.http.paginate_json_cached(
+        let rows = self
+            .http
+            .paginate_json_cached(
                 self.req(
                     reqwest::Method::GET,
                     &format!("{}/{number}/files", Self::prs_path(r)),
@@ -205,15 +206,9 @@ impl Github {
                 .query(&[("per_page", "100")]),
                 self.http.client(),
                 self.auth_header(),
-            ),
-            self.pr_raw(r, number),
-        );
-        let rows = rows_res?;
-        let reported_total = pr_res
-            .ok()
-            .and_then(|pr| pr.get("changed_files").and_then(Value::as_u64));
-        let truncated =
-            rows.len() >= 2_000 || reported_total.is_some_and(|total| total > rows.len() as u64);
+            )
+            .await?;
+        let truncated = rows.len() >= 2_000;
         let mut d =
             crate::local::off_runtime(usize::MAX, move || diff_from_pr_files(&rows)).await?;
         if truncated {
@@ -540,7 +535,6 @@ pub(crate) fn checks_from_check_run_pages(pages: &[Value]) -> Vec<PrCheck> {
             url: None,
             started_at: None,
             completed_at: None,
-            target_sha: None,
         });
     }
     rows
@@ -554,7 +548,6 @@ fn unread_row(what: &str) -> PrCheck {
         url: None,
         started_at: None,
         completed_at: None,
-        target_sha: None,
     }
 }
 
@@ -621,7 +614,6 @@ pub(crate) fn checks_from_check_runs(v: &Value) -> Vec<PrCheck> {
                 url: vstr_opt(run, &["html_url"]),
                 started_at: vstr_opt(run, &["started_at"]),
                 completed_at: vstr_opt(run, &["completed_at"]),
-                target_sha: None,
             }
         })
         .collect()
@@ -649,7 +641,6 @@ pub(crate) fn checks_from_statuses(v: &Value) -> Vec<PrCheck> {
             url: vstr_opt(item, &["target_url"]),
             started_at: None,
             completed_at: None,
-            target_sha: None,
         });
     }
     out
@@ -833,13 +824,13 @@ pub(crate) fn quote_reply(author: &str, parent: &str, reply: &str) -> String {
 }
 
 /// A submitted review's summary body as a general comment (`review-<id>`),
-/// with its verdict in `review_state`. `None` for a review that is still
-/// pending, or for non-dismissed reviews with an empty body. A `DISMISSED`
-/// review is ALWAYS preserved (even with an empty body) so downstream verdict
-/// classification distinguishes dismissed approvals from pending reviews
-/// (OT-14.17).
+/// with its verdict in `review_state`. `None` for an empty body or a review
+/// that is still pending (only its author can see it).
 pub(crate) fn review_body_comment(rv: &Value) -> Option<PrComment> {
     let body = vstr(rv, &["body"]);
+    if body.trim().is_empty() {
+        return None;
+    }
     let state = match vstr(rv, &["state"]).as_str() {
         "APPROVED" => "approved",
         "CHANGES_REQUESTED" => "changes_requested",
@@ -847,9 +838,6 @@ pub(crate) fn review_body_comment(rv: &Value) -> Option<PrComment> {
         "DISMISSED" => "dismissed",
         _ => return None,
     };
-    if body.trim().is_empty() && state != "dismissed" {
-        return None;
-    }
     let id = super::vu64(rv, &["id"]);
     Some(PrComment {
         id: format!("review-{id}"),
@@ -1333,21 +1321,21 @@ impl super::GitProvider for Github {
         // best-effort second call. A failure must not fail the (already open)
         // PR; it surfaces as a warning on the response instead.
         if let Some(reviewers) = req.reviewers.as_ref().filter(|l| !l.is_empty()) {
-            if let Some(payload) = reviewers::reviewer_request_body(reviewers) {
-                let path = format!(
-                    "{}/{}/requested_reviewers",
-                    Self::prs_path(r),
-                    summary.number
-                );
-                if let Err(e) = self
-                    .http
-                    .ok(self.req(reqwest::Method::POST, &path).json(&payload))
-                    .await
-                {
-                    summary
-                        .reviewer_warnings
-                        .push(reviewer_warning(reviewers, &e.to_string()));
-                }
+            let path = format!(
+                "{}/{}/requested_reviewers",
+                Self::prs_path(r),
+                summary.number
+            );
+            if let Err(e) = self
+                .http
+                .ok(self
+                    .req(reqwest::Method::POST, &path)
+                    .json(&json!({ "reviewers": reviewers })))
+                .await
+            {
+                summary
+                    .reviewer_warnings
+                    .push(reviewer_warning(reviewers, &e.to_string()));
             }
         }
         Ok(summary)
@@ -1707,15 +1695,6 @@ impl super::GitProvider for Github {
         }
     }
 
-    async fn pr_diff_meta(&self, r: &RemoteRef, number: u64) -> Result<super::PrDiffMeta> {
-        let pr = self.pr_raw(r, number).await?;
-        Ok(super::PrDiffMeta {
-            head_sha: vstr_opt(&pr, &["head", "sha"]),
-            base_sha: vstr_opt(&pr, &["base", "sha"]),
-            total_files: pr.get("changed_files").and_then(Value::as_u64),
-        })
-    }
-
     async fn ci_status(&self, r: &RemoteRef, number: u64) -> CiStatus {
         self.fetch_ci_status(r, number).await
     }
@@ -1740,103 +1719,6 @@ impl super::GitProvider for Github {
             Err(_) => rows.push(unread_row("commit statuses")),
         }
         Ok(rows)
-    }
-
-    /// Coherent single-head snapshot of GitHub PR checks, aggregate CI status,
-    /// synthetic merge-commit evidence (`refs/pull/{n}/merge`), and merge
-    /// requirements (OT-14.18 / OT-14.19).
-    async fn pr_checks_snapshot(
-        &self,
-        r: &RemoteRef,
-        number: u64,
-    ) -> Result<super::PrChecksSnapshot> {
-        let pr = self
-            .http
-            .json(self.req(
-                reqwest::Method::GET,
-                &format!("{}/{number}", Self::prs_path(r)),
-            ))
-            .await?;
-        let head_sha = vstr_opt(&pr, &["head", "sha"]);
-        let base_sha = vstr_opt(&pr, &["base", "sha"]);
-        let merge_commit_sha = vstr_opt(&pr, &["merge_commit_sha"]);
-        let merge_checks = merge_checks_from(&pr);
-        let Some(sha) = head_sha.as_deref() else {
-            return Ok(super::PrChecksSnapshot {
-                ci: CiStatus::none(),
-                checks: Vec::new(),
-                head_sha,
-                base_sha,
-                tested_sha: None,
-                ci_ref: None,
-                merge_commit_sha,
-                merge_checks,
-            });
-        };
-
-        let (runs, statuses) = tokio::join!(
-            self.check_run_rows(r, sha, false),
-            self.status_rows(r, sha, false),
-        );
-        let mut head_rows = runs?;
-        match statuses {
-            Ok(v) => head_rows.extend(v),
-            Err(e) if head_rows.is_empty() => return Err(e),
-            Err(_) => head_rows.push(unread_row("commit statuses")),
-        }
-        for row in &mut head_rows {
-            row.target_sha = Some(sha.to_string());
-        }
-
-        // Check whether GitHub Actions / CI ran against the synthetic merge
-        // commit (`refs/pull/{number}/merge`) when `merge_commit_sha` differs
-        // from `head.sha`. Preserve check identity by `(name, target_sha)` and
-        // ensure the aggregate `ci` verdict strictly matches the displayed
-        // `tested_sha` (OT-14.19).
-        let mut tested_sha = Some(sha.to_string());
-        let mut ci_ref = Some(format!("refs/pull/{number}/head"));
-        let mut rows = head_rows;
-        let mut verdict_rows: Option<Vec<PrCheck>> = None;
-        if let Some(msha) = merge_commit_sha
-            .as_deref()
-            .filter(|m| !m.eq_ignore_ascii_case(sha))
-        {
-            if let Ok(mut merge_runs) = self.check_run_rows(r, msha, false).await {
-                if !merge_runs.is_empty() {
-                    for mr in &mut merge_runs {
-                        mr.target_sha = Some(msha.to_string());
-                    }
-                    tested_sha = Some(msha.to_string());
-                    ci_ref = Some(format!("refs/pull/{number}/merge"));
-                    // Put the tested synthetic-merge checks first and preserve
-                    // head-commit checks with distinct `target_sha` identity
-                    // instead of collapsing same-name checks across commits.
-                    let mut combined = merge_runs.clone();
-                    for hr in rows {
-                        let dup_same_target = combined.iter().any(|existing| {
-                            existing.name == hr.name && existing.target_sha == hr.target_sha
-                        });
-                        if !dup_same_target {
-                            combined.push(hr);
-                        }
-                    }
-                    rows = combined;
-                    verdict_rows = Some(merge_runs);
-                }
-            }
-        }
-
-        let ci = ci_from_checks(verdict_rows.as_deref().unwrap_or(&rows));
-        Ok(super::PrChecksSnapshot {
-            ci,
-            checks: rows,
-            head_sha,
-            base_sha,
-            tested_sha,
-            ci_ref,
-            merge_commit_sha,
-            merge_checks,
-        })
     }
 
     /// GitHub returns `github-authentication-token-expiration` on any
@@ -2455,56 +2337,6 @@ mod tests {
         assert_eq!(
             super::Github::repo_path(&r),
             "/repos/acme%2Fevil%3Fx%3D1/app%23frag"
-        );
-    }
-
-    #[test]
-    fn inline_comment_body_preserves_deletion_and_addition_sides_and_commit_id() {
-        use super::inline_comment_body;
-        use otto_core::api::{NewPrCommentReq, PrCommentSide};
-        let del = NewPrCommentReq {
-            body: "removed guard".into(),
-            path: Some("src/auth.rs".into()),
-            line: Some(11),
-            in_reply_to: None,
-            side: Some(PrCommentSide::Old),
-            old_line: Some(11),
-            commit_id: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
-            old_path: None,
-        };
-        let add = NewPrCommentReq {
-            body: "new branch".into(),
-            path: Some("src/auth.rs".into()),
-            line: Some(11),
-            in_reply_to: None,
-            side: Some(PrCommentSide::New),
-            old_line: None,
-            commit_id: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
-            old_path: None,
-        };
-        let del_body = inline_comment_body(
-            &del,
-            "src/auth.rs",
-            11,
-            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-        );
-        let add_body = inline_comment_body(
-            &add,
-            "src/auth.rs",
-            11,
-            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-        );
-        assert_eq!(del_body["side"], "LEFT");
-        assert_eq!(del_body["line"], 11);
-        assert_eq!(
-            del_body["commit_id"],
-            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-        );
-        assert_eq!(add_body["side"], "RIGHT");
-        assert_eq!(add_body["line"], 11);
-        assert_eq!(
-            add_body["commit_id"],
-            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
         );
     }
 }

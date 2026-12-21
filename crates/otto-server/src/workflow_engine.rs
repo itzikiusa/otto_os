@@ -1127,19 +1127,40 @@ impl otto_workflows::WorkflowCtx for ServerCtx {
     }
 }
 
-#[cfg(test)]
-use otto_workflows::run_queue::wait::park_until_permit_or_cancel;
-
-const TRIGGER_EXPIRED: &str = "Maximum queue age exceeded before the first step";
-
-async fn refuse_trigger_run(ctx: &ServerCtx, workspace: &Id, run_id: &Id, reason: &str) {
-    let repo = WorkflowsRepo::new(ctx.pool.clone());
-    match repo.fail_pending_run(run_id, reason).await {
-        Ok(Some(rev)) => {
-            emit_run_updated(ctx, workspace, run_id, "error", None, rev, None, &[], false)
+/// Wait for a run-gate permit — keeping the run's FIFO place — unless the
+/// queued run is canceled first (`None`; also `None` when the gate closed).
+async fn park_until_permit_or_cancel<'a>(
+    gate: &'a tokio::sync::Semaphore,
+    pool: &otto_state::DbPool,
+    run_id: &Id,
+) -> Option<tokio::sync::SemaphorePermit<'a>> {
+    use tokio::sync::broadcast::error::RecvError;
+    let mut cancels = otto_state::workflows::subscribe_cancels();
+    let repo = WorkflowsRepo::new(pool.clone());
+    let acquire = gate.acquire();
+    tokio::pin!(acquire);
+    let canceled = tokio::select! {
+        biased;
+        permit = &mut acquire => return permit.ok(),
+        canceled = repo.is_canceled(run_id) => canceled,
+    };
+    if canceled {
+        return None;
+    }
+    loop {
+        tokio::select! {
+            permit = &mut acquire => return permit.ok(),
+            ev = cancels.recv() => {
+                let ours = match ev {
+                    Ok(id) => id == *run_id,
+                    Err(RecvError::Lagged(_)) => true,
+                    Err(RecvError::Closed) => false,
+                };
+                if ours && repo.is_canceled(run_id).await {
+                    return None;
+                }
+            }
         }
-        Ok(None) => {}
-        Err(e) => tracing::warn!(%run_id, "could not refuse queued trigger run: {e}"),
     }
 }
 
@@ -1216,14 +1237,6 @@ pub fn spawn_run(
         let (gate, mut parked_at) = (otto_workflows::run_queue::gate_for(lane), None);
         // Drop large workflow/input/prior_nodes payloads before parking in the
         // queue; reload on admission so 1,000 queued tasks keep minimal RAM.
-        // The absolute event/schedule deadline survives both queues and a
-        // restart. Once a step ran, a retry or approval resume is not new work.
-        let deadline = input
-            .get("trigger_deadline")
-            .and_then(Value::as_i64)
-            .filter(|_| {
-                prior_nodes.as_ref().is_none_or(Vec::is_empty) && scope.start_node.is_none()
-            });
         let mut payload = Some((workflow, input, prior_nodes));
         let mut queued_notice = None;
         let permit = match gate.try_acquire() {
@@ -1243,18 +1256,9 @@ pub fn spawn_run(
                         }));
                     }
                 }
-                match otto_workflows::run_queue::wait::wait_for_slot(
-                    gate, &ctx.pool, &run_id, deadline,
-                )
-                .await
-                {
-                    Err(_) => {
-                        refuse_trigger_run(&ctx, &ws_id, &run_id, TRIGGER_EXPIRED).await;
-                        run::chat::drain(&mut queued_notice).await;
-                        return;
-                    }
-                    Ok(Some(p)) => p,
-                    Ok(None) => {
+                match park_until_permit_or_cancel(gate, &ctx.pool, &run_id).await {
+                    Some(p) => p,
+                    None => {
                         run::chat::drain(&mut queued_notice).await;
                         let repo = WorkflowsRepo::new(ctx.pool.clone());
                         if let Ok(r) = repo.get_run(&run_id).await {
@@ -1302,25 +1306,6 @@ pub fn spawn_run(
                 return;
             }
         };
-        if otto_workflows::triggers::check_review_access(&ctx.pool, &workflow, &run_id, &input)
-            .await
-            .is_err()
-        {
-            refuse_trigger_run(
-                &ctx,
-                &ws_id,
-                &run_id,
-                "Review target or permissions are no longer available",
-            )
-            .await;
-            run::chat::drain(&mut queued_notice).await;
-            return;
-        }
-        if deadline.is_some_and(|until| chrono::Utc::now().timestamp() >= until) {
-            refuse_trigger_run(&ctx, &ws_id, &run_id, TRIGGER_EXPIRED).await;
-            run::chat::drain(&mut queued_notice).await;
-            return;
-        }
         let prelude = parked_at
             .filter(|_| resolve_chat_target(&workflow, &input).is_some())
             .map(|at| {
@@ -2293,16 +2278,7 @@ async fn run_node_agent(
     log_tx: &tokio::sync::mpsc::UnboundedSender<String>,
     activity_tx: &tokio::sync::mpsc::UnboundedSender<NodeActivity>,
 ) -> Result<(String, Id)> {
-    // Each actual prompt (including checkers and retries) qualifies at
-    // launch. Cached replies do not consume a reservation.
-    crate::budget::unattended::admit(ctx).await?;
     if step_thread::runner_for(ctx, run_id, provider).await == "pty" {
-        let task = crate::budget::admit_spend(&ctx.pool, &ctx.usage, &ws.id, provider).await?;
-        if task.is_some() {
-            let reason = "Task budget paused. Choose a structured agent with per-step usage.";
-            crate::budget::runner::pause_task(&ctx.pool, run_id, &node.id, reason).await?;
-            return Err(otto_core::Error::Invalid(reason.into()));
-        }
         return otto_core::heap(|| {
             step_pty::run(
                 ctx,

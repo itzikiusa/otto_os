@@ -317,7 +317,7 @@ test('NavFoot and Navigator confirmReset abort when sidebarEditMode turns off du
   }
 });
 
-// 12. modules/home/HomeRecent.svelte & PinnedDashboard.svelte — guards across confirmer
+// 12. modules/home/HomeRecent.svelte & HomePage.svelte — guards across confirmer
 test('HomeRecent clear and HomePage removeView block duplicate confirms and protect last space', async () => {
   {
     const ask = deferred<boolean>();
@@ -348,7 +348,7 @@ test('HomeRecent clear and HomePage removeView block duplicate confirms and prot
       views: [{ id: 'v1', name: 'Main', boxes: [] }, { id: 'v2', name: 'Two', boxes: [] }],
       removeView: () => { removed++; },
     };
-    const c = componentFunctions(src('modules/home/PinnedDashboard.svelte'), ['removeView'], {
+    const c = componentFunctions(src('modules/home/HomePage.svelte'), ['removeView'], {
       viewConfirming: false,
       destroyed: false,
       home,

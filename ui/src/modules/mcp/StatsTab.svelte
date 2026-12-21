@@ -12,7 +12,6 @@
   import { loadErrorText } from '../../lib/loadError';
   import { mcpCpApi } from '../../lib/api/mcp';
   import type { McpToolStats } from '../../lib/api/types';
-  import DiagnosticsPanel from './DiagnosticsPanel.svelte';
 
   const STATS_TIME_FMT = getDateTimeFormat(undefined, {
     year: 'numeric',
@@ -70,8 +69,6 @@
     <span class="grow"></span>
     <button class="icon-btn" onclick={() => void load()} disabled={loading} title="Refresh stats" aria-label="Refresh stats"><Icon name="refresh" size={13} /></button>
   </div>
-
-  <DiagnosticsPanel {refreshKey} />
 
   <LoadState what="tool stats" {loading} error={loadError} empty={stats.length === 0} onretry={() => void load()}>
     {#snippet emptyView()}

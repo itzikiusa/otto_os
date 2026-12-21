@@ -245,98 +245,26 @@ export function bucketSessions(sessions: readonly Session[], byId?: ReadonlyMap<
   return b;
 }
 
-/** The exact sessions counted by the green "Agents N" badge: of the row groups
- *  the Agents section renders (current workspace agents, "No workspace", and —
- *  with All workspaces on — every other workspace's group), the rows whose dot
- *  is the green "working" one — live status `working` (events-fed, else row's
- *  own) and not flagged needs-you, whose dot wins (`sessionState`). */
-export function visibleWorkingSessions(
-  groups: readonly (readonly Session[])[],
-  statusMap: Readonly<Record<string, string>>,
-  needsYou: Readonly<Record<string, boolean>>,
-): Session[] {
-  const seen = new Set<string>();
-  const out: Session[] = [];
-  for (const rows of groups) {
-    for (const s of rows) {
-      if (seen.has(s.id)) continue;
-      seen.add(s.id);
-      if ((statusMap[s.id] ?? s.status) === 'working' && needsYou[s.id] !== true) out.push(s);
-    }
-  }
-  return out;
-}
-
-/** The "Agents N" badge count over the exact {@link visibleWorkingSessions}. */
+/** The "Agents N" badge: of the row groups the Agents section renders (the
+ *  current workspace's agents, "No workspace" and, with the all-workspaces
+ *  toggle, every other workspace's group), the rows whose dot is the green
+ *  "working" one — live status `working` (events-fed, else the row's own)
+ *  and not flagged needs-you, whose dot wins (`sessionState`). Counting any
+ *  other set (connection terminals, the current workspace only) made the
+ *  badge say 1 next to three green rows. */
 export function visibleWorkingCount(
   groups: readonly (readonly Session[])[],
   statusMap: Readonly<Record<string, string>>,
   needsYou: Readonly<Record<string, boolean>>,
 ): number {
-  return visibleWorkingSessions(groups, statusMap, needsYou).length;
-}
-
-/** The exact "waiting on you" count over the same deduplicated agent scope as
- *  {@link visibleWorkingSessions} so both halves of the Agents badge agree
- *  across single-workspace and all-workspaces scope (OT-05.31). */
-export function visibleNeedsYouCount(
-  groups: readonly (readonly Session[])[],
-  needsYou: Readonly<Record<string, boolean>>,
-): number {
   const seen = new Set<string>();
-  let count = 0;
+  let n = 0;
   for (const rows of groups) {
     for (const s of rows) {
       if (seen.has(s.id)) continue;
       seen.add(s.id);
-      if (needsYou[s.id] === true) count++;
+      if ((statusMap[s.id] ?? s.status) === 'working' && needsYou[s.id] !== true) n++;
     }
   }
-  return count;
-}
-
-/** Saved filter state while temporarily revealing the exact working sessions
- *  counted by the green Agents badge ("Show N working"). */
-export interface WorkingRevealState {
-  savedNeedsYouFilter: boolean;
-  savedQuery: string;
-  returnRoute: string | null;
-}
-
-/** Enter working-session reveal without clobbering an already-saved prior
- *  filter if the reveal action is triggered more than once. */
-export function beginWorkingReveal(
-  existing: WorkingRevealState | null,
-  current: { needsYouFilter: boolean; query: string; returnRoute: string | null },
-): WorkingRevealState {
-  if (existing) return existing;
-  return {
-    savedNeedsYouFilter: current.needsYouFilter,
-    savedQuery: current.query,
-    returnRoute: current.returnRoute,
-  };
-}
-
-/** True when `reveal` paused an explicit filter (search query or Needs-you). */
-export function hasPausedFilter(reveal: WorkingRevealState | null | undefined): boolean {
-  if (!reveal) return false;
-  return reveal.savedNeedsYouFilter || reveal.savedQuery.trim() !== '';
-}
-
-/** Count how many badge-counted working sessions are currently hidden by active
- *  inbox filters or collapsed workspace groups. */
-export function hiddenWorkingCount(
-  working: readonly Pick<Session, 'id'>[],
-  visibleIds: ReadonlySet<string>,
-): number {
-  let hidden = 0;
-  for (const s of working) {
-    if (!visibleIds.has(s.id)) hidden++;
-  }
-  return hidden;
-}
-
-/** Row-menu label for revealing the exact sessions counted by the green badge. */
-export function showWorkingMenuLabel(workingCount: number): string {
-  return `Show ${workingCount} working`;
+  return n;
 }

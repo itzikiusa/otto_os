@@ -13,14 +13,10 @@
   import { loadErrorText } from '../../../lib/loadError';
   import { toastError } from '../../../lib/toastError';
   import { plural } from '../../../lib/plural';
-  import { api } from '../../../lib/api/client';
   import { ghaApi } from '../../../lib/api/gha';
   import type { GhaAnnotations, GhaArtifact, GhaArtifacts, GhaChanges, GhaJob, GhaRun } from '../../../lib/api/types';
   import { formatBytes, streamArtifactDownload } from '../jenkins/artifactDownload';
   import { keepScroll } from '../argocd/keepScroll';
-  import CiArtifactProvenanceCard from '../CiArtifactProvenanceCard.svelte';
-  import { resolveGhaArtifactProvenanceMap, type ArtifactProvenance } from '../ciAnalysisModel';
-  import { provenanceLedger } from '../provenanceLedger.svelte';
   import { ghaStatus } from './ghaModel';
   import type { GhaTab } from './ghaViewState';
 
@@ -38,7 +34,6 @@
   let { tab, connection, run, attempt, jobs, scroll, onscroll, onjob }: Props = $props();
 
   let data = $state.raw<GhaAnnotations | GhaArtifacts | GhaChanges | null>(null);
-  let serverProvenance = $state.raw<readonly ArtifactProvenance[] | null>(null);
   let error = $state('');
   let loading = $state(true);
   // Read on open, again when the run, attempt or tab changes (and when a running run ends).
@@ -49,30 +44,9 @@
     const r = ++rev;
     loading = true;
     error = '';
-    serverProvenance = null;
     try {
-      if (tab === 'artefacts') {
-        const qs = new URLSearchParams({
-          repo: run.repo,
-          run_id: String(run.id),
-          attempt: String(attempt),
-        }).toString();
-        const [artsRes, provRes] = await Promise.all([
-          ghaApi.artifacts(connection, run.repo, run.id),
-          api
-            .get<{ artifacts: ArtifactProvenance[] }>(
-              `/gha/connections/${encodeURIComponent(connection)}/run/provenance?${qs}`,
-            )
-            .catch(() => null),
-        ]);
-        if (r === rev) {
-          data = artsRes;
-          serverProvenance = provRes?.artifacts ?? null;
-        }
-      } else {
-        const next = tab === 'summary' ? await ghaApi.annotations(connection, run.repo, run.id, attempt) : await ghaApi.changes(connection, run.repo, run.id);
-        if (r === rev) data = next;
-      }
+      const next = tab === 'summary' ? await ghaApi.annotations(connection, run.repo, run.id, attempt) : tab === 'artefacts' ? await ghaApi.artifacts(connection, run.repo, run.id) : await ghaApi.changes(connection, run.repo, run.id);
+      if (r === rev) data = next;
     } catch (e) {
       if (r === rev) error = loadErrorText(e);
     } finally {
@@ -91,15 +65,6 @@
   const notes = $derived(data && 'annotations' in data ? data : null);
   const arts = $derived(data && 'artifacts' in data ? data : null);
   const changes = $derived(data && 'commits' in data ? data : null);
-  const artifactProvenance = $derived.by(() => {
-    if (!arts) return new Map<number, ArtifactProvenance>();
-    return resolveGhaArtifactProvenanceMap(connection, run, jobs, arts.artifacts, serverProvenance);
-  });
-  $effect(() => {
-    const list = [...artifactProvenance.values()];
-    if (list.length > 0) untrack(() => provenanceLedger.record(list));
-  });
-  let openProv = $state<number | null>(null);
   const fileUrl = (path: string, line: number) => `https://github.com/${run.repo}/blob/${run.head_sha}/${path}#L${line}`;
   const LEVEL = { failure: { icon: 'x', tone: 'danger', word: 'Error' }, warning: { icon: 'warning', tone: 'warning', word: 'Warning' }, notice: { icon: 'info', tone: 'info', word: 'Notice' } } as const;
   const failedJobs = $derived(jobs.filter((j) => ghaStatus(j).key === 'failed'));
@@ -171,36 +136,16 @@
     {:else}
       <ul class="list">
         {#each arts.artifacts as a (a.id)}
-          {@const prov = artifactProvenance.get(a.id)}
-          {@const chain = prov ? provenanceLedger.trace(prov) : null}
-          {@const showProv = openProv === a.id || chain?.integrity_status === 'substituted'}
-          <li class="gr-art">
-            <div class="gr-row">
-              <Icon name="archive" size={14} />
-              <span class="grow mono" dir="ltr">{a.name}</span>
-              {#if a.digest}<span class="meta mono" title={a.digest}>{a.digest.slice(0, 15)}…</span>{/if}
-              <span class="meta">{formatBytes(a.size_in_bytes)}</span>
-              {#if prov}
-                <button
-                  type="button"
-                  class="btn small ghost"
-                  aria-expanded={showProv}
-                  onclick={() => (openProv = openProv === a.id ? null : a.id)}
-                  data-testid="gha-artifact-provenance-btn"
-                >
-                  {showProv ? 'Hide provenance' : 'Provenance'}
-                </button>
-              {/if}
-              {#if a.expired}
-                <span class="meta">Expired</span>
-              {:else if busy[a.id] !== undefined}
-                <span class="meta">{busy[a.id] ? formatBytes(busy[a.id]) : 'Downloading…'}</span>
-              {:else}
-                <button type="button" class="btn small" onclick={() => void download(a)}><Icon name="download" size={12} /> Download</button>
-              {/if}
-            </div>
-            {#if showProv && chain}
-              <CiArtifactProvenanceCard {chain} />
+          <li class="gr-row">
+            <Icon name="archive" size={14} />
+            <span class="grow mono" dir="ltr">{a.name}</span>
+            <span class="meta">{formatBytes(a.size_in_bytes)}</span>
+            {#if a.expired}
+              <span class="meta">Expired</span>
+            {:else if busy[a.id] !== undefined}
+              <span class="meta">{busy[a.id] ? formatBytes(busy[a.id]) : 'Downloading…'}</span>
+            {:else}
+              <button type="button" class="btn small" onclick={() => void download(a)}><Icon name="download" size={12} /> Download</button>
             {/if}
           </li>
         {/each}
@@ -246,12 +191,6 @@
     list-style: none;
     margin: 0;
     padding: 0;
-  }
-  .gr-art {
-    border-block-end: 1px solid var(--separator);
-  }
-  .gr-art .gr-row {
-    border-block-end: 0;
   }
   .gr-row,
   .problem {

@@ -1,4 +1,4 @@
-import { formatNumber, getDateTimeFormat } from '../../lib/intlCache.ts';
+import { formatNumber } from '../../lib/intlCache.ts';
 // Wording for the Usage page's "Remaining" section (GET /usage/limits): one
 // row per provider login, one bar per window. Pure (no Svelte imports), so
 // `node --test` can load it.
@@ -55,12 +55,6 @@ export function isStale(a: Pick<AccountLimits, 'status' | 'taken_at'>, staleAfte
   return at !== null && now - at > staleAfterSecs * 1000;
 }
 
-/** A secondary model bucket may come from an older snapshot than its login. */
-export function windowStale(w: WindowLimit, staleAfterSecs: number, now: number): boolean {
-  const t = ms(w.observed_at);
-  return t !== null && now - t >= staleAfterSecs * 1000;
-}
-
 /** A window's reset passed (on the server or since the page loaded). */
 export function windowReset(w: WindowLimit, now: number): boolean {
   if (w.reset_since_snapshot) return true;
@@ -91,34 +85,10 @@ export function limitReachedShown(a: Pick<AccountLimits, 'limit_reached' | 'wind
 
 /** The percent line for one window. */
 export function windowText(w: WindowLimit, stale: boolean, takenAt: string | null, now: number): string {
-  if (windowReset(w, now)) {
-    const reset = ms(w.resets_at);
-    const observed = ms(w.observed_at ?? takenAt);
-    const clock = getDateTimeFormat(undefined, {
-      month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
-    });
-    return [
-      'Reset since the last reading · awaiting refresh',
-      reset === null ? 'Reset time unavailable' : 'Reported reset ' + clock.format(reset),
-      observed === null ? 'Observation time unavailable' : 'Last observed ' + clock.format(observed),
-    ].join(' · ');
-  }
+  if (windowReset(w, now)) return 'Reset since the last reading';
   if (w.left_percent === null) return 'Allowance not reported';
   const line = percentLine(w, stale, takenAt, now);
-  if (w.active === false) return `${line} · not in effect now`;
-  const pace = w.pace;
-  const reset = ms(w.resets_at);
-  const observed = ms(w.observed_at ?? takenAt);
-  const start = ms(pace?.since);
-  if (stale || !pace || observed === null || observed > now || start === null || observed <= start || reset === null) return line;
-  const hours = (reset - observed) / HOUR;
-  const left = w.left_percent;
-  const estimate = (rate: number) => Math.max(0, left - rate * hours);
-  const n = (x: number) => formatNumber(x, { maximumFractionDigits: 1 });
-  const low = n(estimate(pace.fast)), high = n(estimate(pace.slow));
-  const range = low === high ? low : `${low}–${high}`;
-  const risk = estimate(pace.fast) === 0 && left > 0 ? ' · May run out before reset' : '';
-  return `${line} · ${n(pace.points_per_hour)} points/h over ${formatSpan(observed - start)} · Est. ${range}% left at reset${risk}`;
+  return w.active === false ? `${line} · not in effect now` : line;
 }
 
 function leftText(n: number): string {
@@ -223,18 +193,16 @@ export function providerMeter(
 ): { short: string; used: number; tone: 'danger' | 'warning' | 'ok'; lines: string[]; partial: boolean; atLimit: string[] } | null {
   const a = accounts.find((x) => x.provider === provider && (accountId ? x.account_id === accountId : x.source === 'default'));
   if (a?.status !== 'ok' || isStale(a, staleAfterSecs, now)) return null;
-  const fresh = { ...a, windows: a.windows.filter((w) => !windowStale(w, staleAfterSecs, now)) };
-  const summary = limitSummary(fresh, false, now);
+  const summary = limitSummary(a, false, now);
   const partial = summary.kind === 'partial';
-  const pool = partial ? summary.available.flatMap((g) => g.windows) : fresh.windows;
+  const pool = partial ? summary.available.flatMap((g) => g.windows) : a.windows;
   const live = pool.filter((w) => w.active !== false && !windowReset(w, now) && w.used_percent !== null);
   if (live.length === 0) return null;
   const top = live.reduce((x, y) => ((y.used_percent ?? 0) > (x.used_percent ?? 0) ? y : x));
   const raw = top.used_percent ?? 0;
   const used = raw >= 99.5 && raw < 100 ? Math.min(99.9, Math.round(raw * 10) / 10) : Math.round(raw);
   const tone = used >= 95 ? 'danger' : used >= 80 || partial ? 'warning' : 'ok';
-  const lines = [`${providerName(a.provider)} · ${a.label}`, ...(summary.text ? [summary.text] : []), ...(usingCredits(fresh, now) ? [creditsLine(fresh, false, now)] : []),
-    ...a.windows.map((w) => `${w.name}: ${windowText(w, windowStale(w, staleAfterSecs, now), w.observed_at ?? a.taken_at, now)}`)];
+  const lines = [`${providerName(a.provider)} · ${a.label}`, ...(summary.text ? [summary.text] : []), ...(usingCredits(a, now) ? [creditsLine(a, false, now)] : []), ...a.windows.map((w) => `${w.name}: ${windowText(w, false, a.taken_at, now)}`)];
   return { short: windowShort(top), used, tone, lines, partial, atLimit: summary.blocked.map((g) => g.name) };
 }
 

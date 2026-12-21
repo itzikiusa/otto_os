@@ -365,9 +365,7 @@ test('Daemon save blocks overlapping confirms and supersedes in-flight load', as
   const getReq = deferred<Record<string, unknown>>();
   const ask = deferred<boolean>();
   let puts = 0;
-  const c = componentFunctions(src('modules/settings/Daemon.svelte'), ['load', 'save', 'commitSave'], {
-    idlePreviewLoading: false,
-    idlePreviewOpen: false,
+  const c = componentFunctions(src('modules/settings/Daemon.svelte'), ['load', 'save'], {
     loading: false,
     loadError: '',
     saving: false,

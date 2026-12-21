@@ -2,9 +2,6 @@
   // One "Import" sheet for every way in: paste a curl command (opens it as a
   // request tab), a Postman / OpenAPI / HAR file (becomes a collection), or a
   // whole Postman account (every collection + environment via the Postman API).
-  import ImportPreview from './ImportPreview.svelte';
-  import { parseImportFile, type ImportedDoc } from '../../lib/api/importers';
-  import { curlPreview } from '../../lib/stores/apiClient/curl';
   import Icon from '../../lib/components/Icon.svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import Modal from '../../lib/components/Modal.svelte';
@@ -34,9 +31,6 @@
   ];
 
   let curl = $state('');
-  const options = $derived(curlPreview(curl));
-  let review = $state.raw<{ doc: ImportedDoc; workspace: string } | null>(null);
-  let fileError = $state('');
   let busy = $state(false);
   let pmKey = $state('');
   let pmRemember = $state(true);
@@ -59,34 +53,10 @@
     const file = input.files?.[0];
     input.value = '';
     if (!file) return;
-    busy = true;
-    review = null;
-    fileError = '';
-    const workspace = homeWs;
-    try {
-      if (!workspace) throw new Error('Choose a workspace and try again.');
-      if (file.size > 16 * 1024 * 1024) throw new Error('Choose a file smaller than 16 MB.');
-      const doc = await parseImportFile(await file.text(), file.name);
-      review = { doc, workspace };
-    } catch (error) {
-      fileError = error instanceof Error ? error.message : 'Couldn’t read this file. Choose a different export.';
-    } finally {
-      busy = false;
-    }
-  }
-
-  async function applyFile(): Promise<void> {
-    if (busy || !review || review.workspace !== homeWs || !canEdit) return;
-    busy = true;
-    try {
-      const result = await apiClient.importParsed(review.doc, false, review.workspace);
-      if (result.created) onclose();
-      else fileError = 'Couldn’t save the import. Check access and try again.';
-    } catch {
-      fileError = 'Import interrupted. Check the collection list before trying again.';
-    } finally {
-      busy = false;
-    }
+    // Close right away — folders + requests are created and the
+    // result is reported with a toast.
+    onclose();
+    await apiClient.importFile(file);
   }
 
   async function syncPostman(): Promise<void> {
@@ -110,37 +80,20 @@
 
 </script>
 
-<Modal title="Import" width={560} dismissable={!busy} {onclose}>
-  <Tabs size="s" label="Import from" tabs={MODES} value={mode} onchange={(id) => { if (!busy) mode = id; }} {idBase} />
+<Modal title="Import" width={520} {onclose}>
+  <Tabs size="s" label="Import from" tabs={MODES} value={mode} onchange={(id) => (mode = id)} {idBase} />
   <div class="imp" role="tabpanel" id="{idBase}-panel-{mode}" aria-labelledby="{idBase}-tab-{mode}">
     {#if mode === 'curl'}
       <p class="lead">Paste a <code>curl</code> command, for example from your browser’s dev tools (“Copy as cURL”). It opens as a new, unsaved request.</p>
       <textarea dir="ltr" class="input mono curl" rows="6" bind:value={curl} spellcheck="false" aria-label="curl command"
         placeholder={"curl https://api.example.com/v1/users \\\n  -H 'Authorization: Bearer {{api_token}}'"}></textarea>
-      {#if options.skipped.length}
-        <div class="pm-summary" use:announceShown={'Some curl options will be skipped'}>
-          <strong>Skipped options</strong>
-          <code dir="ltr">{options.skipped.join(', ')}</code>
-          Check the URL, authentication and request settings before sending.
-        </div>
-      {/if}
-      {#if options.settings?.verify_ssl === false}<p class="pm-summary">This command turns off TLS certificate verification.</p>{/if}
       <p class="hint">Tip: pasting a curl command straight into the URL field works too.</p>
     {:else if mode === 'file'}
-      {#if !review}
-      <p class="lead">Turn an exported file into a collection with its folders and requests. Otto recognizes <strong>Postman v2.1</strong> collections and environments, <strong>OpenAPI 3 / Swagger</strong> (JSON or YAML) and <strong>HAR</strong> recordings.</p>
-      {/if}
-      <input bind:this={fileInput} type="file" accept=".json,.har,.yaml,.yml" hidden disabled={!canEdit || busy} onchange={(e) => void importFile(e.currentTarget as HTMLInputElement)} />
-      <button type="button" class="btn pick" disabled={!canEdit || busy} onclick={() => fileInput?.click()}>
-        <Icon name="file" size={13} />{review ? "Choose another file…" : "Choose file…"}
+      <p class="lead">Turn an exported file into a collection with its folders and requests. Otto recognises <strong>Postman v2.1</strong> collections and environments, <strong>OpenAPI 3 / Swagger</strong> (JSON or YAML) and <strong>HAR</strong> recordings.</p>
+      <input bind:this={fileInput} type="file" accept=".json,.har,.yaml,.yml" hidden disabled={!canEdit} onchange={(e) => void importFile(e.currentTarget as HTMLInputElement)} />
+      <button type="button" class="btn pick" disabled={!canEdit} onclick={() => fileInput?.click()}>
+        <Icon name="file" size={13} />Choose file…
       </button>
-      {#if fileError}<p class="pm-summary" use:announceShown={fileError}>{fileError}</p>{/if}
-      {#if review}
-        {#key review}<ImportPreview doc={review.doc} />{/key}
-        {#if review.workspace !== homeWs}<p class="pm-summary">Workspace changed. Choose the file again.</p>{/if}
-      {:else if busy}
-        <p class="hint" use:announceShown={'Reading file'}>Reading file…</p>
-      {/if}
       {#if !canEdit}<p class="hint">You have viewer access, so you can’t add collections.</p>{/if}
     {:else}
       <p class="lead">Fetch <strong>every collection and environment</strong> from your Postman account in one go, using a Postman API key (postman.co → Settings → API keys). Otto calls api.getpostman.com from the daemon.</p>
@@ -172,13 +125,9 @@
     {/if}
   </div>
   {#snippet footer()}
-    <button class="btn" disabled={busy} onclick={onclose}>{pmSummary ? 'Close' : 'Cancel'}</button>
+    <button class="btn" onclick={onclose}>{pmSummary ? 'Close' : 'Cancel'}</button>
     {#if mode === 'curl'}
       <button class="btn primary" onclick={importCurl} disabled={busy || !curl.trim()}>{busy ? 'Importing…' : 'Open as request'}</button>
-    {:else if mode === 'file' && review}
-      <button class="btn primary" onclick={applyFile} disabled={busy || !canEdit || homeWs !== review.workspace || (review.doc.format !== 'postman-env' && !review.doc.requests.length)}>
-        {busy ? 'Importing…' : review.doc.format === 'postman-env' ? 'Import environment' : 'Import collection'}
-      </button>
     {:else if mode === 'postman'}
       <button class="btn primary" onclick={syncPostman} disabled={busy || !canEdit}>{busy ? 'Importing…' : pmSummary ? 'Import again' : 'Import everything'}</button>
     {/if}
@@ -190,7 +139,6 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
-    overflow-wrap: anywhere;
     padding-block-start: 10px;
   }
   .lead {

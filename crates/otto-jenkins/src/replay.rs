@@ -457,164 +457,6 @@ pub fn deploy_markers(text: &str) -> Vec<DeployMarker> {
         .collect()
 }
 
-/// Stage-scoped deployment-effect warning shown before replaying a stage
-/// whose steps deploy, publish, bind credentials, or trigger downstream jobs (OT-25.16).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct StageDeployWarning {
-    pub stage: String,
-    /// `high` (deploy/publish on prod or destructive rollout), `medium` (non-prod deploy/credentials), `low` (input).
-    pub risk_level: &'static str,
-    pub requires_acknowledgement: bool,
-    pub effects: Vec<DeployMarker>,
-    pub summary: String,
-}
-
-/// Review entry for a shared-library script loaded by the replayed build (OT-25.28).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct SharedLibraryScriptDiff {
-    pub name: String,
-    pub changed: bool,
-    pub added_lines: usize,
-    pub removed_lines: usize,
-    pub preview_hunks: Vec<String>,
-    pub deploy_markers: Vec<DeployMarker>,
-}
-
-/// Group deploy markers by enclosing stage and evaluate replay risk (OT-25.16).
-///
-/// Jenkins Replay submits the entire pipeline script (not a single isolated stage),
-/// so `target_stage` is treated as informational context only and NEVER narrows
-/// out deployment, publish, or credential stages that will still execute.
-pub fn stage_deploy_warnings(
-    markers: &[DeployMarker],
-    is_prod: bool,
-    target_stage: Option<&str>,
-) -> Vec<StageDeployWarning> {
-    let mut by_stage: std::collections::BTreeMap<String, Vec<DeployMarker>> =
-        std::collections::BTreeMap::new();
-    for m in markers {
-        let stage_name = m
-            .stage
-            .clone()
-            .unwrap_or_else(|| "Top-level / Pipeline".to_string());
-        by_stage.entry(stage_name).or_default().push(m.clone());
-    }
-    by_stage
-        .into_iter()
-        .map(|(stage, effects)| {
-            let has_deploy_or_publish = effects
-                .iter()
-                .any(|e| matches!(e.kind, "deploy" | "publish"));
-            let has_creds = effects.iter().any(|e| e.kind == "credentials");
-            let risk_level = if has_deploy_or_publish && is_prod {
-                "high"
-            } else if has_deploy_or_publish || has_creds {
-                "medium"
-            } else {
-                "low"
-            };
-            let requires_acknowledgement = has_deploy_or_publish || (is_prod && has_creds);
-            let kinds: Vec<&str> = effects.iter().map(|e| e.kind).collect();
-            let scope_note = target_stage
-                .map(str::trim)
-                .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case(&stage))
-                .map(|t| format!(" (Replay submits the full script, not only \"{t}\")"))
-                .unwrap_or_default();
-            let summary = format!(
-                "Stage \"{stage}\" contains {} external effect(s) ({}){scope_note} — review before replaying.",
-                effects.len(),
-                kinds.join(", ")
-            );
-            StageDeployWarning {
-                stage,
-                risk_level,
-                requires_acknowledgement,
-                effects,
-                summary,
-            }
-        })
-        .collect()
-}
-
-/// Ensure every stage requiring acknowledgement in `stage_warnings` was explicitly
-/// acknowledged by the caller before Replay submits the script (OT-25.16).
-pub fn validate_replay_deploy_acknowledgements(
-    stage_warnings: &[StageDeployWarning],
-    acknowledged: &[String],
-) -> otto_core::Result<()> {
-    for w in stage_warnings {
-        if w.requires_acknowledgement
-            && !acknowledged
-                .iter()
-                .any(|s| s.trim().eq_ignore_ascii_case(&w.stage))
-        {
-            return Err(Error::Invalid(format!(
-                "{} Acknowledge stage \"{}\" in acknowledge_deploy_stages before replaying.",
-                w.summary, w.stage
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Diff edited shared-library scripts against the base build's loaded scripts
-/// and scan each changed library script for deploy markers (OT-25.28).
-pub fn diff_shared_library_scripts(
-    base_loaded: &[(String, String)],
-    edited: &[(String, String)],
-) -> Vec<SharedLibraryScriptDiff> {
-    let mut out = Vec::new();
-    for (name, base_text) in base_loaded {
-        let maybe_edited = edited
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, t)| t.as_str());
-        let next_text = maybe_edited.unwrap_or(base_text.as_str());
-        let changed = next_text != base_text.as_str();
-        let mut added_lines = 0usize;
-        let mut removed_lines = 0usize;
-        let mut preview_hunks = Vec::new();
-        if changed {
-            let base_lines: Vec<&str> = base_text.lines().collect();
-            let next_lines: Vec<&str> = next_text.lines().collect();
-            let max_len = base_lines.len().max(next_lines.len());
-            for i in 0..max_len {
-                let b = base_lines.get(i).copied();
-                let n = next_lines.get(i).copied();
-                if b != n {
-                    if let Some(old) = b {
-                        removed_lines += 1;
-                        if preview_hunks.len() < 24 {
-                            preview_hunks.push(format!("- L{}: {old}", i + 1));
-                        }
-                    }
-                    if let Some(new_line) = n {
-                        added_lines += 1;
-                        if preview_hunks.len() < 24 {
-                            preview_hunks.push(format!("+ L{}: {new_line}", i + 1));
-                        }
-                    }
-                }
-            }
-        }
-        let mut lib_markers = deploy_markers(next_text);
-        for m in &mut lib_markers {
-            if m.stage.is_none() {
-                m.stage = Some(format!("library:{name}"));
-            }
-        }
-        out.push(SharedLibraryScriptDiff {
-            name: name.clone(),
-            changed,
-            added_lines,
-            removed_lines,
-            preview_hunks,
-            deploy_markers: lib_markers,
-        });
-    }
-    out
-}
-
 // ---- preview and replay ----
 
 #[derive(Debug, Deserialize)]
@@ -624,12 +466,6 @@ pub struct PreviewReq {
     /// The edited script; absent: the base build's own.
     #[serde(default)]
     pub script: Option<String>,
-    /// Optional edited shared-library scripts to include in the Replay review (OT-25.28).
-    #[serde(default)]
-    pub edited_scripts: Vec<(String, String)>,
-    /// Optional stage name being replayed to highlight stage-scoped deploy warnings (OT-25.16).
-    #[serde(default)]
-    pub target_stage: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -643,18 +479,9 @@ pub struct ReplayPreview {
     pub user: String,
     /// The script the base build ran (empty without Run/Replay).
     pub base_script: String,
-    /// Library scripts Jenkins also loaded.
+    /// Library scripts Jenkins also loaded (replayed unchanged).
     pub loaded_scripts: Vec<String>,
-    /// Full base source of loaded shared-library scripts for editing/review (OT-25.28).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub loaded_script_sources: Vec<(String, String)>,
-    /// Diff & deploy-effect summary of loaded/edited shared-library scripts (OT-25.28).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub loaded_script_diffs: Vec<SharedLibraryScriptDiff>,
     pub markers: Vec<DeployMarker>,
-    /// Stage-scoped deployment-effect warnings (OT-25.16).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub stage_deploy_warnings: Vec<StageDeployWarning>,
     /// The controller's Declarative linter on the edited script (empty for a
     /// Scripted one, which it cannot check).
     pub lint_errors: Vec<LintError>,
@@ -699,27 +526,13 @@ async fn preview(
     } else {
         Vec::new()
     };
-    let loaded_script_diffs =
-        diff_shared_library_scripts(&form.loaded_scripts, &req.edited_scripts);
-    let mut markers = deploy_markers(script);
-    for diff in &loaded_script_diffs {
-        if diff.changed {
-            markers.extend(diff.deploy_markers.clone());
-        }
-    }
-    let is_prod = ctl.environment == otto_core::domain::Environment::Prod;
-    let warnings = stage_deploy_warnings(&markers, is_prod, req.target_stage.as_deref());
-    let loaded_names: Vec<String> = form.loaded_scripts.iter().map(|(n, _)| n.clone()).collect();
     Ok(Json(ReplayPreview {
         can_replay: form.can_replay,
         reason,
         user,
-        markers,
-        stage_deploy_warnings: warnings,
+        markers: deploy_markers(script),
         lint_errors: lint,
-        loaded_scripts: loaded_names,
-        loaded_script_sources: form.loaded_scripts,
-        loaded_script_diffs,
+        loaded_scripts: form.loaded_scripts.into_iter().map(|(n, _)| n).collect(),
         base_script: form.main_script,
     }))
 }
@@ -736,15 +549,6 @@ pub struct ReplayReq {
     /// so the caller follows the replayed build separately without holding the POST open.
     #[serde(default)]
     pub wait: Option<bool>,
-    /// Changed shared-library scripts to include in the Replay submission (OT-25.28).
-    #[serde(default)]
-    pub edited_scripts: Vec<(String, String)>,
-    /// Optional stage targeted for replay (OT-25.16).
-    #[serde(default)]
-    pub target_stage: Option<String>,
-    /// Stage names whose deployment effects the user explicitly acknowledged (OT-25.16).
-    #[serde(default)]
-    pub acknowledge_deploy_stages: Vec<String>,
 }
 
 /// The replayed build: its queue item while it waits, its number once it
@@ -819,24 +623,13 @@ fn replayed_in(builds: &Value, queue: &Value, job: &str, base: u64, next: u64) -
 /// the value is the build number the replay should get at the earliest
 /// (the job's `nextBuildNumber` before, for [`follow_replayed`]).
 pub async fn post_replay(c: &JenkinsClient, job: &str, number: u64, script: &str) -> JResult<u64> {
-    post_replay_with_scripts(c, job, number, script, &[]).await
-}
-
-/// Replay `number` with `script` and any edited shared-library scripts (OT-25.28).
-pub async fn post_replay_with_scripts(
-    c: &JenkinsClient,
-    job: &str,
-    number: u64,
-    script: &str,
-    edited_scripts: &[(String, String)],
-) -> JResult<u64> {
     let next = c
         .get_json::<Value>(&format!("{}api/json?tree=nextBuildNumber", job_path(job)))
         .await
         .ok()
         .and_then(|v| v.get("nextBuildNumber").and_then(Value::as_u64))
         .unwrap_or(number + 1);
-    actions::replay(c, job, number, script, edited_scripts).await?;
+    actions::replay(c, job, number, script, &[]).await?;
     Ok(next)
 }
 
@@ -938,21 +731,8 @@ async fn run(
         ))
         .into());
     }
-    let mut markers = deploy_markers(&req.script);
-    for (name, body) in &req.edited_scripts {
-        let mut lib_markers = deploy_markers(body);
-        for m in &mut lib_markers {
-            if m.stage.is_none() {
-                m.stage = Some(format!("library:{name}"));
-            }
-        }
-        markers.extend(lib_markers);
-    }
-    let is_prod = ctl.environment == otto_core::domain::Environment::Prod;
-    let stage_warnings = stage_deploy_warnings(&markers, is_prod, req.target_stage.as_deref());
-    validate_replay_deploy_acknowledgements(&stage_warnings, &req.acknowledge_deploy_stages)?;
-    let next = post_replay_with_scripts(&c, &req.job, req.number, &req.script, &req.edited_scripts)
-        .await?;
+    let markers = deploy_markers(&req.script);
+    let next = post_replay(&c, &req.job, req.number, &req.script).await?;
     // Jenkins replayed: the audit row comes first, whatever the reads after it do.
     audit(
         ctx.as_ref(),
@@ -963,7 +743,6 @@ async fn run(
             "job": req.job,
             "base": req.number,
             "script_bytes": req.script.len(),
-            "edited_libraries": req.edited_scripts.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
             "markers": markers.iter().map(|m| format!("{} line {}", m.kind, m.line)).collect::<Vec<_>>(),
         }),
     )

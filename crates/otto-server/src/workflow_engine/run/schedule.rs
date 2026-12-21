@@ -491,40 +491,18 @@ async fn run_attempts(
                 })
                 .await
             } else {
-                // Bind by source ID from this run's board. Never fall back to a
-                // sibling, a skipped step or an output from a different run.
-                let upstream = std::sync::OnceLock::new();
-                let lookup = |id: &str| {
-                    let graph = &cx.workflow.graph;
-                    let sources =
-                        upstream.get_or_init(|| otto_workflows::graph::ancestors(graph, &node.id));
-                    if !sources.contains(id) {
-                        return None;
-                    }
-                    let index = graph.nodes.iter().position(|n| n.id == id)?;
-                    board.with(index, |s| {
-                        if s.status == NodeStatus::Success {
-                            s.output.clone()
-                        } else {
-                            None
-                        }
-                    })
-                };
-                nodes::dispatch_with(
-                    nodes::NodeCall {
-                        ctx,
-                        ws,
-                        user,
-                        node,
-                        input: node_input.clone(),
-                        env,
-                        scope,
-                        session_tx: sess_tx,
-                        log_tx,
-                        activity_tx,
-                        progress,
-                    },
-                    &lookup,
+                execute_node(
+                    ctx,
+                    ws,
+                    user,
+                    node,
+                    node_input.clone(),
+                    env,
+                    scope,
+                    sess_tx,
+                    log_tx,
+                    activity_tx,
+                    progress,
                 )
                 .await
             }
@@ -670,12 +648,7 @@ async fn run_attempts(
                     sleep_ms,
                     &reason,
                 ));
-                let note = format!(
-                    "attempt {} of {} in {sleep_ms}ms, {}ms active time left — {reason}",
-                    attempt + 1,
-                    max_eff + 1,
-                    env.budget.remaining().as_millis()
-                );
+                let note = format!("attempt {} of {} — {reason}", attempt + 1, max_eff + 1);
                 otto_workflows::step_util::note_mark(
                     st,
                     otto_core::workflows::StepPhase::Queued,

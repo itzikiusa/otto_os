@@ -227,33 +227,6 @@ test('⋯ skips the version (row hides), Settings ▸ Updates unskips it and tog
   await expect(page.locator('.navigator [data-testid="update-row"]')).toHaveText(/Update to 0\.5\.4/);
 });
 
-test('a deferred restart stays quiet after relaunch and Settings clears background failures on recovery', async ({ page }) => {
-  const now = Math.floor(Date.now() / 1000);
-  const staged = { ...AVAILABLE, phase: 'staged' };
-  await shell(page, {
-    scheme: 'dark',
-    state: {
-      ...staged,
-      restart_deferral: { version: staged.version, until_epoch_secs: now + 3600, set_at: now, reason: 'for_hours' },
-      failure_history: {
-        consecutive_failures: 2,
-        explanation: 'Two background checks failed.',
-        remediation: 'Check your connection and try again.',
-      },
-    },
-  });
-  await page.goto('/#/settings/updates');
-  const warning = page.getByTestId('updates-background-failure');
-  await expect(warning).toContainText('Two background checks failed.');
-  await expect(warning).toContainText('Check your connection and try again.');
-  const reminder = page.locator('.navigator [data-testid="update-restart"]');
-  await expect(reminder).toHaveCount(0);
-  await expect(page.getByTestId('updates-staged-row').getByRole('button', { name: /Restart to update/ })).toBeEnabled();
-  await fx(page).emit(staged);
-  await expect(warning).toHaveCount(0);
-  await expect(reminder).toBeVisible();
-});
-
 test('after relaunch: a rolled-back update shows inline in the collapsed rail; a good one toasts', async ({ page }) => {
   await shell(page, {
     rail: true,

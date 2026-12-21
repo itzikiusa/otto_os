@@ -17,7 +17,6 @@
   import { ctxMenu } from '../../../lib/contextmenu.svelte';
   import { ideGit } from '../git/ideGitController.svelte';
   import { ide, ideBasename, type IdeNamedProject } from '../ideStore.svelte';
-  import { openProjectContextMenu } from './ideProjectContextMenu';
   import { projectListEntries, scratchesMenuItems, SCRATCHES_LOCKED } from './ideProjectList';
   import { onScratches, openScratches } from './ideScratches.svelte';
   import { ideProjectRecents, ideSwitcherFolders, realWorkspaceId, RECENT_ID_PREFIX } from './ideProjectRecents.svelte';
@@ -26,9 +25,10 @@
     triggerEl: HTMLButtonElement | undefined;
     onclose: () => void;
     onpickfolder: (mode: 'open' | 'attach') => void;
+    onprojectcontextmenu: (e: MouseEvent, proj: IdeNamedProject) => void;
   }
 
-  let { triggerEl, onclose, onpickfolder }: Props = $props();
+  let { triggerEl, onclose, onpickfolder, onprojectcontextmenu }: Props = $props();
 
   let query = $state('');
   let popEl = $state<HTMLDivElement | undefined>(undefined);
@@ -352,7 +352,7 @@
             class="ws-proj-select"
             onpointermove={(event) => hoverRow(event, pIdx)}
             onclick={() => void pickNamedProject(proj)}
-            oncontextmenu={(e) => openProjectContextMenu(e, proj, onclose)}
+            oncontextmenu={(e) => onprojectcontextmenu(e, proj)}
             use:rowMenu
             data-testid="ide-named-project-option"
           >

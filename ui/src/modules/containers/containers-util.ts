@@ -364,20 +364,18 @@ export function buildOfflineDetail(
   runtimeError: string | null = null,
 ): string {
   const lines: string[] = [];
-  const socketDenied = /permission denied|operation not permitted|eacces|eperm/i.test(status.error || '');
-  if (socketDenied) lines.push('Socket access denied. Check the socket owner and your Docker context before retrying.');
   if (runtime?.installing) {
     lines.push(runtime.install_progress || 'Installing the embedded Kiri runtime…');
   } else if (runtimeError) {
-    lines.push(`Kiri startup failed · ${runtimeError}`);
+    lines.push(runtimeError);
   } else if (runtime?.install_error) {
     lines.push(runtime.install_error);
   } else if (runtime?.last_error) {
     lines.push(runtime.last_error);
-  } else if (status.error && !socketDenied) {
+  } else if (status.error) {
     lines.push(status.error);
   } else {
-    if (!socketDenied) lines.push('No container runtime answered on the active Docker socket.');
+    lines.push('No container runtime answered on the active Docker socket.');
   }
 
   lines.push(`Context: ${status.active_context} · Socket: ${status.socket_path}`);

@@ -816,22 +816,12 @@ fn comment_path(r: &RemoteRef, number: u64, comment_id: &str) -> Result<String> 
 
 /// `inline` object of a Bitbucket comment: `to` anchors a new-side line,
 /// `from` a deleted (old-side) one — sending a deleted line as `to` pins the
-/// comment to whatever new line shares the number. For a deletion on a renamed
-/// file, `path` carries `old_path` when supplied.
+/// comment to whatever new line shares the number.
 pub(crate) fn inline_anchor(c: &NewPrCommentReq, path: &str) -> Value {
     let mut inline = serde_json::Map::new();
-    let side = c.side.unwrap_or_default();
-    let anchor_path = match side {
-        PrCommentSide::Old => c
-            .old_path
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(path),
-        PrCommentSide::New => path,
-    };
-    inline.insert("path".into(), json!(anchor_path));
+    inline.insert("path".into(), json!(path));
     if let Some(line) = c.line {
-        let key = match side {
+        let key = match c.side.unwrap_or_default() {
             PrCommentSide::Old => "from",
             PrCommentSide::New => "to",
         };
@@ -1237,48 +1227,6 @@ impl super::GitProvider for Bitbucket {
         Ok(Some(diff))
     }
 
-    async fn pr_diff_meta(&self, r: &RemoteRef, number: u64) -> Result<super::PrDiffMeta> {
-        let pr_path = Self::pr_path(r, &format!("/{number}"));
-        let pr = self.get_json_cached(&pr_path).await?;
-        Ok(super::PrDiffMeta {
-            head_sha: vstr_opt(&pr, &["source", "commit", "hash"]),
-            base_sha: vstr_opt(&pr, &["destination", "commit", "hash"]),
-            total_files: None,
-        })
-    }
-
-    /// Revision-bound single-file diff for Bitbucket (OT-14.26): verifies the
-    /// live PR head and destination base commits BEFORE fetching or caching the
-    /// single-file patch so a push or base update between summary and file read
-    /// is refused with 409 Conflict instead of caching revision B under A.
-    async fn get_pr_file_diff_checked(
-        &self,
-        r: &RemoteRef,
-        number: u64,
-        path: &str,
-        old_path: Option<&str>,
-        expected_head_sha: Option<&str>,
-        expected_base_sha: Option<&str>,
-    ) -> Result<Option<(DiffResp, super::PrDiffMeta)>> {
-        let pr_path = Self::pr_path(r, &format!("/{number}"));
-        let pr = self.send_json(reqwest::Method::GET, &pr_path, None).await?;
-        let meta = super::PrDiffMeta {
-            head_sha: vstr_opt(&pr, &["source", "commit", "hash"]),
-            base_sha: vstr_opt(&pr, &["destination", "commit", "hash"]),
-            total_files: None,
-        };
-        if let Some(want_head) = expected_head_sha.map(str::trim).filter(|s| !s.is_empty()) {
-            super::check_head(meta.head_sha.as_deref(), want_head)?;
-        }
-        if let Some(want_base) = expected_base_sha.map(str::trim).filter(|s| !s.is_empty()) {
-            super::check_head(meta.base_sha.as_deref(), want_base)?;
-        }
-        let Some(diff) = self.get_pr_file_diff(r, number, path, old_path).await? else {
-            return Ok(None);
-        };
-        Ok(Some((diff, meta)))
-    }
-
     async fn create_pr(&self, r: &RemoteRef, req: &CreatePrReq) -> Result<PrSummary> {
         // Resolve reviewer names (nickname or display name, case-insensitive)
         // to workspace-member uuids. Names that don't resolve become warnings
@@ -1342,21 +1290,6 @@ impl super::GitProvider for Bitbucket {
     }
 
     async fn comment(&self, r: &RemoteRef, number: u64, c: &NewPrCommentReq) -> Result<PrComment> {
-        // When an inline comment is pinned to a reviewed commit_id, check the
-        // PR's live head first so a push since review never mis-anchors it.
-        if c.in_reply_to.is_none() && c.path.is_some() && c.line.is_some() {
-            if let Some(sha) = c.commit_id.as_deref().filter(|s| !s.trim().is_empty()) {
-                let pr = self
-                    .send_json(
-                        reqwest::Method::GET,
-                        &Self::pr_path(r, &format!("/{number}")),
-                        None,
-                    )
-                    .await?;
-                let actual = vstr_opt(&pr, &["source", "commit", "hash"]);
-                super::check_head(actual.as_deref(), sha)?;
-            }
-        }
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!({ "raw": c.body }));
         if let Some(path) = &c.path {
@@ -1728,80 +1661,6 @@ impl super::GitProvider for Bitbucket {
             &serde_json::json!({ "values": values }),
         ))
     }
-
-    /// Coherent single-head snapshot of Bitbucket PR build statuses, aggregate
-    /// CI, live head/base SHAs, and re-evaluated merge checks (OT-14.18).
-    async fn pr_checks_snapshot(
-        &self,
-        r: &RemoteRef,
-        number: u64,
-    ) -> Result<super::PrChecksSnapshot> {
-        let pr_path = Self::pr_path(r, &format!("/{number}"));
-        let statuses_path = format!(
-            "{}?pagelen=100",
-            Self::pr_path(r, &format!("/{number}/statuses"))
-        );
-        let (pr_res, values_res, rules) = tokio::join!(
-            self.send_json(reqwest::Method::GET, &pr_path, None),
-            self.paginate_values_with(&statuses_path, true),
-            self.merge_rules(r),
-        );
-        let pr = pr_res?;
-        let values = values_res?;
-        let head_sha = vstr_opt(&pr, &["source", "commit", "hash"]);
-        let base_sha = vstr_opt(&pr, &["destination", "commit", "hash"]);
-        let payload = serde_json::json!({ "values": values });
-        let checks = checks_from_statuses(&payload);
-        let mut passed = 0u32;
-        let mut failed = 0u32;
-        let mut pending = 0u32;
-        let mut url: Option<String> = None;
-        for ck in &checks {
-            if url.is_none() {
-                url = ck.url.clone();
-            }
-            match ck.state.as_str() {
-                "success" => passed += 1,
-                "failure" => failed += 1,
-                "pending" => pending += 1,
-                _ => {}
-            }
-        }
-        let total = checks.len() as u32;
-        let state = if total == 0 {
-            "none"
-        } else if failed > 0 {
-            "failure"
-        } else if pending > 0 {
-            "pending"
-        } else if passed > 0 {
-            "success"
-        } else {
-            "unknown"
-        };
-        let ci = CiStatus {
-            state: state.to_string(),
-            total,
-            passed,
-            failed,
-            url,
-        };
-        let dest_branch = vstr(&pr, &["destination", "branch", "name"]);
-        let mc = rules
-            .as_ref()
-            .map(|r| merge_checks(r, &dest_branch, &pr, &ci, None))
-            .unwrap_or_default();
-        Ok(super::PrChecksSnapshot {
-            ci,
-            checks,
-            tested_sha: head_sha.clone(),
-            head_sha,
-            base_sha,
-            ci_ref: None,
-            merge_commit_sha: None,
-            merge_checks: mc,
-        })
-    }
 }
 
 /// Parse a small inline build-statuses JSON fixture into a CiStatus aggregate.
@@ -1872,7 +1731,6 @@ pub(crate) fn checks_from_statuses(v: &Value) -> Vec<PrCheck> {
                 url: vstr_opt(item, &["url"]),
                 started_at: vstr_opt(item, &["created_on"]),
                 completed_at: vstr_opt(item, &["updated_on"]),
-                target_sha: None,
             }
         })
         .collect()
@@ -2204,100 +2062,5 @@ mod merge_202_tests {
             raw_url.contains("q=name~%22foo%5C%22%20OR%20is_private%3Dtrue%22"),
             "double quotes in query must be escaped before encoding: {raw_url}"
         );
-    }
-
-    #[tokio::test]
-    async fn inline_comment_preserves_deletion_addition_sides_and_checks_commit_id() {
-        use crate::providers::GitProvider as _;
-        use otto_core::api::{NewPrCommentReq, PrCommentSide};
-        use serde_json::Value;
-        let server = MockServer::start().await;
-        let pr_url = "/repositories/acme/app/pullrequests/7";
-        let comments_url = "/repositories/acme/app/pullrequests/7/comments";
-
-        Mock::given(method("GET"))
-            .and(path(pr_url))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(
-                    json!({"id": 7, "source": {"commit": {"hash": "abc123456789"}}}),
-                ),
-            )
-            .mount(&server)
-            .await;
-
-        // 1. Moved head → Conflict before any POST is sent.
-        let bb = Bitbucket::with_base("user".into(), "tok".into(), server.uri());
-        let moved = NewPrCommentReq {
-            body: "stale".into(),
-            path: Some("src/auth.rs".into()),
-            line: Some(11),
-            in_reply_to: None,
-            side: Some(PrCommentSide::Old),
-            old_line: Some(11),
-            commit_id: Some("deadbeef1234".into()),
-            old_path: Some("src/old_auth.rs".into()),
-        };
-        let err = bb.comment(&rr(), 7, &moved).await.unwrap_err();
-        assert!(matches!(err, Error::Conflict(_)), "{err:?}");
-        assert_eq!(
-            server
-                .received_requests()
-                .await
-                .unwrap()
-                .iter()
-                .filter(|r| r.method.as_str() == "POST")
-                .count(),
-            0
-        );
-
-        // 2. Matching head → deletion uses `from` + `old_path`, addition uses `to` + `path`.
-        Mock::given(method("POST"))
-            .and(path(comments_url))
-            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
-                "id": 99,
-                "content": {"raw": "ok"},
-                "user": {"display_name": "u"},
-                "created_on": "2026-12-20T00:00:00Z",
-                "inline": {"path": "src/old_auth.rs", "from": 11}
-            })))
-            .mount(&server)
-            .await;
-        let del_req = NewPrCommentReq {
-            body: "removed check".into(),
-            path: Some("src/auth.rs".into()),
-            line: Some(11),
-            in_reply_to: None,
-            side: Some(PrCommentSide::Old),
-            old_line: Some(11),
-            commit_id: Some("abc1234567890000".into()),
-            old_path: Some("src/old_auth.rs".into()),
-        };
-        let add_req = NewPrCommentReq {
-            body: "added branch".into(),
-            path: Some("src/auth.rs".into()),
-            line: Some(11),
-            in_reply_to: None,
-            side: Some(PrCommentSide::New),
-            old_line: None,
-            commit_id: Some("abc1234567890000".into()),
-            old_path: Some("src/old_auth.rs".into()),
-        };
-        bb.comment(&rr(), 7, &del_req).await.unwrap();
-        bb.comment(&rr(), 7, &add_req).await.unwrap();
-
-        let posts: Vec<Value> = server
-            .received_requests()
-            .await
-            .unwrap()
-            .into_iter()
-            .filter(|r| r.method.as_str() == "POST")
-            .map(|r| serde_json::from_slice(&r.body).unwrap())
-            .collect();
-        assert_eq!(posts.len(), 2);
-        assert_eq!(
-            posts[0]["inline"],
-            json!({"path": "src/old_auth.rs", "from": 11})
-        );
-        assert_eq!(posts[1]["inline"], json!({"path": "src/auth.rs", "to": 11}));
     }
 }

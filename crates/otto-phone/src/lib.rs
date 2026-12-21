@@ -9,10 +9,6 @@
 //!   device-token narrowing ([`policy::device_gate`]).
 //! * [`ua`] — a human device label from a `User-Agent`.
 
-pub mod budget;
-pub mod handoff;
-pub mod identity;
-pub mod mobile_ops;
 pub mod policy;
 pub mod routes;
 pub mod tailscale;
@@ -54,24 +50,4 @@ pub trait PhoneCtx: Send + Sync + 'static {
     fn is_human(&self, auth: &AuthContext) -> bool;
     /// Best-effort audit append.
     fn audit(&self, entry: NewAuditEntry) -> BoxFuture<'_, ()>;
-    /// Optional explicit machine identity override (falls back to Tailscale DNS / host + port).
-    fn machine_id(&self) -> Option<String> {
-        None
-    }
-    /// Optional SHA-256 TLS certificate fingerprint for the direct network listener.
-    fn machine_fingerprint(&self) -> Option<String> {
-        None
-    }
-    /// Optional human-friendly machine label.
-    fn machine_label(&self) -> Option<String> {
-        None
-    }
-    /// Optional active sessions currently attached to a paired device (OT-36.09).
-    fn active_sessions_for_device(
-        &self,
-        _user_id: &otto_core::Id,
-        _device_id: &otto_core::Id,
-    ) -> BoxFuture<'_, Vec<mobile_ops::AffectedSessionPreview>> {
-        Box::pin(async { Vec::new() })
-    }
 }

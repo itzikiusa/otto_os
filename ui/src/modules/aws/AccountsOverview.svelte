@@ -1,6 +1,4 @@
 <script lang="ts">
-  import { toastError } from '../../lib/toastError';
-  import { confirmer } from '../../lib/confirm.svelte';
   import { rowMenu } from '../../lib/rowMenu';
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
@@ -29,7 +27,6 @@
     ondelete: (a: AwsAccount) => void;
     onsignin: (a: AwsAccount) => void;
   }
-  const Compare = lazyComponent(() => import('./CompareRegions.svelte'));
   const Access = lazyComponent(() => import('../../lib/components/ResourceAccess.svelte'));
 
   let { onadd, onedit, ondelete, onsignin }: Props = $props();
@@ -52,22 +49,6 @@
     );
   });
 
-  let compareId = $state('');
-  const comparing = $derived(aws.accounts.find(a => a.id === compareId));
-  async function exportInventory() {
-    const selected = visible;
-    if (!await confirmer.ask(`Save ${selected.length} visible accounts to a local JSON file? It includes aliases, environments, default regions and cached service access. Check aliases for sensitive information before sharing.`,
-      { title: 'Export redacted inventory', danger: false, confirmLabel: 'Save JSON' })) return;
-    try {
-      const [{ inventory }, { downloadBlob }] = await Promise.all([import('./operations'), import('../../lib/downloadBlob')]);
-      if (probeLife.signal.aborted) return;
-      if (visible !== selected) throw new Error('The account list changed. Review the selection and try again.');
-      const data = inventory(selected);
-      await downloadBlob(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }), 'aws-inventory.json');
-    }
-    catch (e) { toastError('Couldn’t save inventory', e); }
-  }
-
   let accessFor = $state<string | null>(null);
   $effect(() => { for (const resource of aws.accounts) void resourceAccess.load('aws_account', resource.id); });
 
@@ -75,8 +56,6 @@
     ctxMenu.show(e, [
       ...(resourceAccess.can('aws_account', a.id, 'manage_access', 'aws', 'admin')
         ? [{ label: 'Manage access…', icon: 'key', action: () => { accessFor = a.id; } }] : []),
-      { label: 'Compare regions…', disabled: !resourceAccess.can('aws_account', a.id, 'configure', 'aws', 'view'), icon: 'cloud', action: () => { compareId = a.id; } },
-      { label: 'Export visible inventory…', icon: 'download', action: () => void exportInventory() },
       { label: 'Re-check permissions', disabled: !resourceAccess.can('aws_account', a.id, 'configure', 'aws', 'view'), icon: 'refresh', action: () => void aws.loadPermissions(a.id, true) },
       ...(resourceAccess.can('aws_account', a.id, 'configure', 'aws', 'edit') && a.auth_mode === 'profile'
         ? [{ label: 'Sign in (aws sso login)', icon: 'key', action: () => onsignin(a) }]
@@ -187,7 +166,7 @@
               {a.auth_mode === 'profile' ? `profile ${a.profile ?? ''}` : `keys ${a.access_key_id ?? ''}`}
               {#if a.role_arn}<span class="dim"> → {a.role_arn.split('/').pop()}</span>{/if}
             </dd>
-            <dt>Default region</dt>
+            <dt>Region</dt>
             <dd class="mono">{a.region}</dd>
             {#if a.endpoint_url}
               <dt>Endpoint</dt>
@@ -249,13 +228,6 @@
     </div>
   {/if}
 </div>
-
-{#if comparing && resourceAccess.can('aws_account', comparing.id, 'configure', 'aws', 'view')}
-  {#key comparing.target_revision}
-    <LazyMount lazy={Compare} what="region comparison" quiet onerror={() => compareId = ''}
-      props={{ account: comparing, onclose: () => compareId = '' }} />
-  {/key}
-{/if}
 
 {#if accessFor}
   <Modal title="Manage access" width={780} onclose={() => (accessFor = null)}>

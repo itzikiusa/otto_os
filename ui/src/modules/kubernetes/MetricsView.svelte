@@ -17,23 +17,19 @@
   import { isAbortError } from '../../lib/api/client';
   import { k8sApi } from '../../lib/api/k8s';
   import type { K8sMonitorSeries, K8sPodMetrics } from '../../lib/api/types';
-  import { requests, sustained, type Manifest } from './investigation';
   import { formatBytes, formatMillicores } from './k8s-util';
 
   interface Props {
     clusterId: string;
     ns: string;
     pod: string;
-    manifest?: unknown;
     /** The pod's owning workload (from its ownerReferences), when known. */
     workload?: string;
   }
-  let { clusterId, ns, pod, manifest, workload = '' }: Props = $props();
+  let { clusterId, ns, pod, workload = '' }: Props = $props();
 
   // --- History (Monitor) ------------------------------------------------------
   let history = $state<{ mem: K8sMonitorSeries | null; rps: K8sMonitorSeries | null } | null>(null);
-  const current = $derived((manifest ?? {}) as Manifest);
-  let observations = $state.raw<K8sMonitorSeries[]>([]);
   let historyError = $state('');
   let historyLoading = $state(true);
   let historySeq = 0;
@@ -46,15 +42,11 @@
     const [cid, n, p] = [clusterId, ns, pod];
     historyLoading = true;
     try {
-      observations = [];
-      const [ws, rps, ...extra] = await Promise.all([
+      const [ws, rps] = await Promise.all([
         k8sApi.monitorSeries(cid, { metric: 'mem_working_set_bytes', pod: p, ns: n || undefined, window: '1h' }, ac.signal),
         k8sApi.monitorSeries(cid, { metric: 'http_requests_total', pod: p, ns: n || undefined, window: '1h' }, ac.signal),
-        ...['cpu_millis', 'otto_probe_response_bytes', 'otto_probe_slowest_ms'].map(metric =>
-          k8sApi.monitorSeries(cid, { metric, pod: p, ns: n, window: '1h' }, ac.signal)),
       ]);
       if (seq !== historySeq || ac.signal.aborted) return;
-      observations = [ws, ...extra];
       let mem: K8sMonitorSeries | null = ws.points.length ? ws : null;
       if (!mem) {
         const sys = await k8sApi.monitorSeries(cid, { metric: 'mem_sys_bytes', pod: p, ns: n || undefined, window: '1h' }, ac.signal);
@@ -195,29 +187,13 @@
       what="Monitor history"
       loading={historyLoading}
       error={historyError}
-      empty={!history?.mem && !history?.rps && !observations.some(m => m.points.length)}
+      empty={!history?.mem && !history?.rps}
       rows={2}
       onretry={() => void loadHistory()}
     >
       {#snippet emptyView()}
         <div class="dim">No Monitor samples for this pod in the last hour. Enable monitoring for this cluster (Monitor › Settings) to keep history.</div>
       {/snippet}
-      {#each observations as reading (reading.metric)}
-        {@const key = reading.metric === 'cpu_millis' ? 'cpu' : reading.metric === 'mem_working_set_bytes' ? 'memory' : null}
-        {#if key}
-          {@const request = requests(current, key)}
-          {@const peak = sustained(reading, current.metadata?.creationTimestamp)}
-          {@const format = key === 'cpu' ? formatMillicores : formatBytes}
-          <div class="small">{key === 'cpu' ? 'CPU' : 'Memory'} · app containers request {request == null ? 'unknown' : format(request)} · sustained pod peak over {reading.step_secs * 3}s {peak == null ? 'needs 3 consecutive samples' : format(peak)}{#if peak != null && request != null && peak > request} · above request{/if}</div>
-        {:else if reading.points.length}
-          {@const bytes = reading.metric.endsWith('bytes')}
-          <div class="hist-row">
-            <span class="lbl">{bytes ? 'Probe bodies' : 'Slowest probe'}</span>
-            <Sparkline points={reading.points.map(p => p.v)} width={260} height={36} label={bytes ? 'Probe bytes per cycle' : 'Slowest probe latency'} />
-            <span class="val mono">{bytes ? formatBytes(reading.points.at(-1)!.v) : reading.points.at(-1)!.v.toFixed(1) + ' ms'}</span>
-          </div>
-        {/if}
-      {/each}
       {#if history?.mem}
         <div class="hist-row"><span class="lbl">mem</span><Sparkline points={history.mem.points.map((p) => p.v)} width={260} height={36} label="memory history" /><span class="val mono">{formatBytes(history.mem.points[history.mem.points.length - 1]?.v ?? 0)}</span></div>
       {/if}
@@ -319,23 +295,9 @@
   }
   .hist-row {
     display: grid;
-    grid-template-columns: 64px minmax(0, 1fr) minmax(90px, max-content);
+    grid-template-columns: 40px minmax(0, 1fr) 90px;
     gap: 8px;
     align-items: center;
-  }
-  .hist-row .lbl {
-    width: auto;
-  }
-  /* Fit the sparkline to its grid track in a narrow drawer. The SVG's
-     intrinsic 260px width must never paint under the latest value. */
-  .hist-row :global(svg) {
-    min-width: 0;
-    width: 100%;
-    max-width: 260px;
-  }
-  .hist-row .val {
-    max-width: 16ch;
-    overflow-wrap: anywhere;
   }
   .mono {
     font-family: var(--font-mono);

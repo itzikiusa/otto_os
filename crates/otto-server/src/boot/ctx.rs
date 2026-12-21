@@ -17,10 +17,6 @@
 //! That touches every `ctx.<field>` use across the crate, so it belongs after
 //! the split agents have moved their subsystems out.
 
-mod delegated_worktrees;
-mod flow_resets;
-mod turn_context;
-
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -103,23 +99,11 @@ impl ServerCtx {
         };
 
         let bus = events.clone();
-        let mcp = Arc::new(otto_mcp::McpService::new(pool.clone(), secrets.clone()));
-        let ui_control = mcp.ui_control().clone();
         let agent_runtime =
             otto_agent_protocol::daemon_runtime(pool.clone(), manager.clone(), &data_dir, {
-                move |ev| {
-                    crate::mcp_outward::observe_runtime_turn(&ui_control, &ev);
-                    crate::ws_fanout::publish_stream(&bus, ev)
-                }
+                move |ev| crate::ws_fanout::publish_stream(&bus, ev)
             });
         agent_runtime.set_usage_engine(usage.clone());
-        agent_runtime.set_turn_context_hook(Arc::new(turn_context::WorkspaceTurns::new()));
-        agent_runtime.set_worktree_provisioner(Arc::new(delegated_worktrees::GitWorktrees::new(
-            data_dir.clone(),
-        )));
-        let check = crate::budget::spend_check(pool.clone(), usage.clone());
-        manager.set_spend_check(check.clone());
-        agent_runtime.set_spend_check(check);
         let ide = Arc::new(otto_ide::IdeEngine::new(data_dir.clone()));
         let simulators = Arc::new(otto_simulators::SimulatorsService::new_with_data_dir(
             data_dir.clone(),
@@ -132,18 +116,12 @@ impl ServerCtx {
             Some(events.clone()),
         ));
         let scratches_home = crate::routes::scratches::default_home();
-        let flows = otto_flows::FlowsService::daemon_with_resets_and_runner(
+        let flows = otto_flows::FlowsService::daemon(
             pool.clone(),
             events.clone(),
             agent_runtime.clone(),
             manager.clone(),
             &data_dir,
-            Some(flow_resets::lookup(
-                pool.clone(),
-                manager.clone(),
-                data_dir.clone(),
-            )),
-            |runner| crate::budget::runner::wrap(pool.clone(), usage.clone(), runner),
         );
         flows.set_security_host(Arc::new(crate::modules::SecurityReviewHost {
             pool: pool.clone(),
@@ -183,7 +161,7 @@ impl ServerCtx {
             // MCP Control Plane: outbound MCP client + governance pipeline.
             // Server config is the augmented `mcp_servers`; secrets resolve
             // from the same store.
-            mcp,
+            mcp: Arc::new(otto_mcp::McpService::new(pool.clone(), secrets.clone())),
             spawner,
             git_store: otto_state::GitStore::new(pool.clone()),
             issues_store: otto_state::IssuesRepo::new(pool.clone()),

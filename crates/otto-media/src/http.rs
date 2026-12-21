@@ -47,20 +47,11 @@ use otto_state::WorkspacesRepo;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::checkpoints::{ReconcileProviderJobReq, ResumeMedia3dJobReq};
-use crate::diagnostics::{
-    compare_3d_silhouettes, compare_voice_takes_matched_loudness, detect_animation_foot_sliding,
-    highlight_words_without_mouth_cues, preview_model_export_transforms,
-    report_mesh_and_texture_budget, track_generated_media_usage, FootKeyframe, GeneratedMediaAsset,
-    Mesh3dSample, MeshAssetSpec, MeshBudgetLimits, ModelTransformSpec, SceneMediaPlacement,
-    SpokenWordTiming, VoiceTakeInput,
-};
 use crate::productions::{AgentPick, ProductionPlanner};
 use crate::service::MediaService;
 use crate::types::{
     builtin_game_asset_presets, CreateMedia3dProviderReq, CreateTtsProviderReq, ExportWorkspaceReq,
-    StartMedia3dJobReq, SynthesizeTtsReq, TtsVisemeCue, UpdateMedia3dProviderReq,
-    UpdateTtsProviderReq,
+    StartMedia3dJobReq, SynthesizeTtsReq, UpdateMedia3dProviderReq, UpdateTtsProviderReq,
 };
 
 /// Allow base64-encoded reference images (up to 12 MB raw ≈ 16 MB base64) + multi-modal controls.
@@ -215,34 +206,8 @@ pub fn api_router(ctx: Arc<dyn MediaCtx>) -> Router {
         .route("/design/3d/jobs/{id}", get(get_3d_job))
         .route("/design/3d/jobs/{id}/cancel", post(cancel_3d_job))
         .route(
-            "/design/3d/jobs/{id}/checkpoints",
-            get(get_3d_job_checkpoints),
-        )
-        .route(
-            "/design/3d/jobs/{id}/reconcile",
-            post(reconcile_3d_job_provider).layer(DefaultBodyLimit::max(JOB_BODY_LIMIT)),
-        )
-        .route("/design/3d/jobs/{id}/resume", post(resume_3d_job))
-        .route(
             "/design/3d/artifacts/{id}/export-workspace",
             post(export_3d_artifact),
-        )
-        // ── 3D & Voice QA Diagnostics ───────────────────────────────────────
-        .route("/design/3d/diagnostics/usage", post(diag_media_usage))
-        .route("/design/3d/diagnostics/silhouette", post(diag_silhouette))
-        .route("/design/3d/diagnostics/budget", post(diag_mesh_budget))
-        .route(
-            "/design/3d/diagnostics/export-preview",
-            post(diag_export_preview),
-        )
-        .route("/design/3d/diagnostics/foot-slide", post(diag_foot_slide))
-        .route(
-            "/product/tts/diagnostics/loudness",
-            post(diag_voice_loudness),
-        )
-        .route(
-            "/product/tts/diagnostics/viseme-coverage",
-            post(diag_viseme_coverage),
         )
         // ── TTS Providers, Voices, Synthesis & Clips ────────────────────────
         .route(
@@ -427,63 +392,6 @@ async fn cancel_3d_job(
         .await?;
     let updated = ctx.media().cancel_3d_job(&id).await?;
     Ok(Json(updated).into_response())
-}
-
-async fn get_3d_job_checkpoints(
-    State(ctx): State<Arc<dyn MediaCtx>>,
-    Extension(AuthUser(user)): Extension<AuthUser>,
-    Path(IdPath { id }): Path<IdPath>,
-) -> ApiResult<Response> {
-    let job = ctx.media().store().require_3d_job(&id).await?;
-    ctx.roles()
-        .check(&user, &job.workspace_id, WorkspaceRole::Viewer)
-        .await?;
-    let ledger = ctx.media().get_3d_job_checkpoints(&id).await?;
-    Ok(Json(ledger).into_response())
-}
-
-async fn reconcile_3d_job_provider(
-    State(ctx): State<Arc<dyn MediaCtx>>,
-    Extension(AuthUser(user)): Extension<AuthUser>,
-    Path(IdPath { id }): Path<IdPath>,
-    Json(req): Json<ReconcileProviderJobReq>,
-) -> ApiResult<Response> {
-    let job = ctx.media().store().require_3d_job(&id).await?;
-    ctx.roles()
-        .check(&user, &job.workspace_id, WorkspaceRole::Editor)
-        .await?;
-    let cp = ctx.media().reconcile_3d_job_provider(&id, req).await?;
-    Ok(Json(cp).into_response())
-}
-
-async fn resume_3d_job(
-    State(ctx): State<Arc<dyn MediaCtx>>,
-    Extension(AuthUser(user)): Extension<AuthUser>,
-    Path(IdPath { id }): Path<IdPath>,
-    body: Option<Json<ResumeMedia3dJobReq>>,
-) -> ApiResult<Response> {
-    let job = ctx.media().store().require_3d_job(&id).await?;
-    ctx.roles()
-        .check(&user, &job.workspace_id, WorkspaceRole::Editor)
-        .await?;
-    let req = body.map(|b| b.0).unwrap_or_default();
-    let prior_ledger = ctx.media().get_3d_job_checkpoints(&id).await.ok();
-    let needs_export = req.export_relative_path.is_some()
-        || job.exported_path.is_some()
-        || prior_ledger
-            .as_ref()
-            .and_then(|l| l.requested_export_path.as_ref())
-            .is_some();
-    let ws_root = if needs_export {
-        workspace_root_of(&ctx, &job.workspace_id).await.ok()
-    } else {
-        None
-    };
-    let resumed = ctx
-        .media()
-        .resume_3d_job(&id, req, &user.id, ws_root)
-        .await?;
-    Ok((StatusCode::ACCEPTED, Json(resumed)).into_response())
 }
 
 async fn export_3d_artifact(
@@ -781,192 +689,4 @@ async fn export_tts_clip(
         .export_tts_clip_to_workspace(&rec, &ws_root, &req.relative_path, req.overwrite)
         .await?;
     Ok(Json(res).into_response())
-}
-
-// ---------------------------------------------------------------------------
-// 3D & Voice QA Diagnostics routes (OT-34.16 .. OT-34.22)
-// ---------------------------------------------------------------------------
-
-#[derive(Deserialize)]
-struct DiagUsageReq {
-    workspace_id: Id,
-    assets: Vec<GeneratedMediaAsset>,
-    placements: Vec<SceneMediaPlacement>,
-}
-
-async fn diag_media_usage(
-    State(ctx): State<Arc<dyn MediaCtx>>,
-    Extension(AuthUser(user)): Extension<AuthUser>,
-    Json(req): Json<DiagUsageReq>,
-) -> ApiResult<Response> {
-    ctx.roles()
-        .check(&user, &req.workspace_id, WorkspaceRole::Viewer)
-        .await?;
-    Ok(Json(track_generated_media_usage(&req.assets, &req.placements)).into_response())
-}
-
-#[derive(Deserialize)]
-struct DiagSilhouetteReq {
-    workspace_id: Id,
-    left: Mesh3dSample,
-    right: Mesh3dSample,
-    #[serde(default = "default_grid_res")]
-    grid_res: usize,
-}
-
-fn default_grid_res() -> usize {
-    32
-}
-
-async fn diag_silhouette(
-    State(ctx): State<Arc<dyn MediaCtx>>,
-    Extension(AuthUser(user)): Extension<AuthUser>,
-    Json(req): Json<DiagSilhouetteReq>,
-) -> ApiResult<Response> {
-    ctx.roles()
-        .check(&user, &req.workspace_id, WorkspaceRole::Viewer)
-        .await?;
-    Ok(Json(compare_3d_silhouettes(&req.left, &req.right, req.grid_res)).into_response())
-}
-
-#[derive(Deserialize)]
-struct DiagBudgetReq {
-    workspace_id: Id,
-    assets: Vec<MeshAssetSpec>,
-    limits: MeshBudgetLimits,
-}
-
-async fn diag_mesh_budget(
-    State(ctx): State<Arc<dyn MediaCtx>>,
-    Extension(AuthUser(user)): Extension<AuthUser>,
-    Json(req): Json<DiagBudgetReq>,
-) -> ApiResult<Response> {
-    ctx.roles()
-        .check(&user, &req.workspace_id, WorkspaceRole::Viewer)
-        .await?;
-    Ok(Json(report_mesh_and_texture_budget(&req.assets, &req.limits)).into_response())
-}
-
-#[derive(Deserialize)]
-struct DiagExportPreviewReq {
-    workspace_id: Id,
-    version_seq: i64,
-    source: ModelTransformSpec,
-    target_preset: String,
-    target: ModelTransformSpec,
-}
-
-async fn diag_export_preview(
-    State(ctx): State<Arc<dyn MediaCtx>>,
-    Extension(AuthUser(user)): Extension<AuthUser>,
-    Json(req): Json<DiagExportPreviewReq>,
-) -> ApiResult<Response> {
-    ctx.roles()
-        .check(&user, &req.workspace_id, WorkspaceRole::Viewer)
-        .await?;
-    Ok(Json(preview_model_export_transforms(
-        req.version_seq,
-        &req.source,
-        &req.target_preset,
-        &req.target,
-    ))
-    .into_response())
-}
-
-#[derive(Deserialize)]
-struct DiagFootSlideReq {
-    workspace_id: Id,
-    version_seq: i64,
-    keyframes: Vec<FootKeyframe>,
-    #[serde(default)]
-    ground_y: f64,
-    #[serde(default = "default_contact_tol")]
-    contact_height_tol: f64,
-    #[serde(default = "default_max_slide")]
-    max_slide_speed_mps: f64,
-}
-
-fn default_contact_tol() -> f64 {
-    0.05
-}
-fn default_max_slide() -> f64 {
-    0.08
-}
-
-async fn diag_foot_slide(
-    State(ctx): State<Arc<dyn MediaCtx>>,
-    Extension(AuthUser(user)): Extension<AuthUser>,
-    Json(req): Json<DiagFootSlideReq>,
-) -> ApiResult<Response> {
-    ctx.roles()
-        .check(&user, &req.workspace_id, WorkspaceRole::Viewer)
-        .await?;
-    Ok(Json(detect_animation_foot_sliding(
-        req.version_seq,
-        &req.keyframes,
-        req.ground_y,
-        req.contact_height_tol,
-        req.max_slide_speed_mps,
-    ))
-    .into_response())
-}
-
-#[derive(Deserialize)]
-struct DiagLoudnessReq {
-    workspace_id: Id,
-    take_a: VoiceTakeInput,
-    take_b: VoiceTakeInput,
-    #[serde(default = "default_target_lufs")]
-    target_lufs: f64,
-}
-
-fn default_target_lufs() -> f64 {
-    -16.0
-}
-
-async fn diag_voice_loudness(
-    State(ctx): State<Arc<dyn MediaCtx>>,
-    Extension(AuthUser(user)): Extension<AuthUser>,
-    Json(req): Json<DiagLoudnessReq>,
-) -> ApiResult<Response> {
-    ctx.roles()
-        .check(&user, &req.workspace_id, WorkspaceRole::Viewer)
-        .await?;
-    Ok(Json(compare_voice_takes_matched_loudness(
-        &req.take_a,
-        &req.take_b,
-        req.target_lufs,
-    ))
-    .into_response())
-}
-
-#[derive(Deserialize)]
-struct DiagVisemeCoverageReq {
-    workspace_id: Id,
-    version_seq: i64,
-    words: Vec<SpokenWordTiming>,
-    cues: Vec<TtsVisemeCue>,
-    #[serde(default = "default_min_overlap")]
-    min_overlap_sec: f64,
-}
-
-fn default_min_overlap() -> f64 {
-    0.02
-}
-
-async fn diag_viseme_coverage(
-    State(ctx): State<Arc<dyn MediaCtx>>,
-    Extension(AuthUser(user)): Extension<AuthUser>,
-    Json(req): Json<DiagVisemeCoverageReq>,
-) -> ApiResult<Response> {
-    ctx.roles()
-        .check(&user, &req.workspace_id, WorkspaceRole::Viewer)
-        .await?;
-    Ok(Json(highlight_words_without_mouth_cues(
-        req.version_seq,
-        &req.words,
-        &req.cues,
-        req.min_overlap_sec,
-    ))
-    .into_response())
 }

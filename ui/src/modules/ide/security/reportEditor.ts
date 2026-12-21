@@ -3,7 +3,6 @@ import type { IdeFileReadResp, IdeOpenTab } from '../store/ideTypes';
 import type { IdeOpenFileOpts } from '../store/ideBufferPerf';
 import { api } from '../../../lib/api/client';
 import { loadErrorText } from '../../../lib/loadError';
-import { applyRepoMoveMapping, loadRepoMoveMappings } from './reportQualityStore.ts';
 
 type Editor = {
   readonly activeProjectId: string | null;
@@ -34,12 +33,9 @@ export async function openReportFile(
   editor: Editor, finding: SecurityFinding, signal: AbortSignal, isReportActive: () => boolean, finish: () => void,
 ): Promise<string | undefined> {
   const id = editor.activeProjectId;
-  // Reports can use /private/var while the same IDE root is /var on macOS,
-  // or a repository may have been relocated since the report was saved (OT-18.21).
-  // Apply persisted repo move mappings before resolving the editor's spelling.
-  const moveMappings = id ? loadRepoMoveMappings(id) : [];
-  const relocated = applyRepoMoveMapping(finding.root, moveMappings);
-  const root = editor.resolvePath(relocated.replace(/\/+$/, '') || '/');
+  // Reports can use /private/var while the same IDE root is /var on macOS.
+  // Use the editor's canonical project spelling for membership and tab reuse.
+  const root = editor.resolvePath(finding.root.replace(/\/+$/, '') || '/');
   const available = () => editor.projectRoots.some(r => (r.path.replace(/\/+$/, '') || '/') === root);
   const current = () => !signal.aborted && isReportActive() && editor.activeProjectId === id;
   if (!current()) return;

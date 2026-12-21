@@ -252,7 +252,6 @@ impl IntoResponse for ApiErr {
             Error::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Error::UnsupportedMedia(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Error::Upstream(_) => StatusCode::BAD_GATEWAY,
-            Error::Internal(_) if self.0.is_credential_store_locked() => StatusCode::BAD_GATEWAY,
             Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let problem = Problem {
@@ -398,10 +397,6 @@ pub fn api_router(ctx: Arc<dyn DbViewerCtx>) -> Router {
         .route("/connections/{id}/db/schema-graph", post(schema_graph))
         .route("/connections/{id}/db/schema-context", get(schema_context))
         .route("/connections/{id}/db/query", post(run_query))
-        .route(
-            "/connections/{id}/db/postgres-workspace",
-            post(pg_workspace),
-        )
         .route("/connections/{id}/db/query-plan", post(query_plan))
         .route("/connections/{id}/db/mcp-query", post(mcp_query))
         .route("/connections/{id}/db/export", post(export_query))
@@ -1228,26 +1223,6 @@ async fn result_response(result: crate::types::QueryResult) -> Response {
             ApiErr(Error::Internal(format!("encode task failed: {e}"))).into_response()
         }
     }
-}
-
-async fn pg_workspace(
-    State(ctx): State<Arc<dyn DbViewerCtx>>,
-    Extension(AuthUser(user)): Extension<AuthUser>,
-    Extension(auth): Extension<otto_core::auth::AuthContext>,
-    Path(id): Path<Id>,
-    Json(req): Json<crate::types::PgWorkspaceRequest>,
-) -> ApiResult<Response> {
-    if !auth.is_person() || auth.real_user.id != user.id {
-        return Err(ApiErr(Error::Forbidden(
-            "Use your own desktop session".into(),
-        )));
-    }
-    let snap = ctx
-        .db()
-        .load_request_snapshot(&id, &user.id, ctx.grant_cache().as_ref())
-        .await?;
-    check_conn_role_snap(&ctx, &user, &snap, WorkspaceRole::Editor).await?;
-    Ok(Json(ctx.db().pg_workspace(&snap, &user.id, req).await?).into_response())
 }
 
 /// Request body for the structured query-plan endpoint.

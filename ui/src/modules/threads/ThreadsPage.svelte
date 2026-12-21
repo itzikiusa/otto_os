@@ -1,6 +1,4 @@
 <script lang="ts">
-  import { trackDocument } from '../../lib/openDocument.svelte';
-  import { consumeThreadStarter } from './threadStarter';
   import { rightPanel } from '../../lib/stores/rightPanel.svelte';
   import { computerPane } from '../../lib/stores/computerPane.svelte';
   import { onMount, untrack } from 'svelte';
@@ -54,7 +52,6 @@
   import { relatedPopover } from './relatedPopover.svelte';
   import { threadPrefs } from './runtime/threadPrefs.svelte';
   import { isRuntimeThread, runtimeThreads } from './runtime/runtimeThreads.svelte';
-  import { childLifecycle } from './runtime/childLifecycleStore.svelte';
   import { mcpServersSheet } from './runtime/mcpServersSheet.svelte';
   import { isThreadSession, projectName } from './threadsHelpers';
   import { threadOrigin } from './threadOrigins';
@@ -145,11 +142,7 @@
   // The header's phone button used to learn this at mount; with the handoff
   // only in ⋯ now, a paired phone must know before the first menu opens.
   onMount(() => void phoneDevice.ensure());
-  onMount(() => {
-    const unmountRt = runtimeThreads.mount();
-    const detachLc = childLifecycle.attachRuntimeThreads(runtimeThreads);
-    return () => { detachLc(); unmountRt(); };
-  });
+  onMount(() => runtimeThreads.mount());
   // Reacquiring this when the empty sidebar remounts starts another refresh.
   onMount(() => ws.includeSources('thread_flow'));
   onMount(() => {
@@ -170,10 +163,8 @@
     if (wid) void threads.seedWorkspaceTrail(wid);
   });
 
-  let starterPick = $state.raw<{ provider: string; account: string; request: number } | null>(null);
   $effect(() => {
     if (router.module !== 'threads') return;
-    if (untrack(() => consumeThreadStarter((pick) => { starterPick = pick; }))) return;
     const handoff = untrack(() => consumeThreadDraftHandoff());
     if (handoff) untrack(() => threads.startNewThread({ workspaceId: handoff.workspaceId ?? ws.currentId, draft: handoff.draft }));
   });
@@ -390,7 +381,6 @@
     return cwd ? projectName(cwd, ws.current?.name ?? 'Workspace') : (ws.current?.name ?? 'Scratch');
   });
   const crumbTitle = $derived(showWelcomeStage ? 'New thread' : (focused?.title ?? 'Thread'));
-  trackDocument('threads', () => focused?.title);
   async function renameFocusedThread(): Promise<void> {
     if (!focused) return;
     const id = focused.id, prev = focused.title;
@@ -589,9 +579,7 @@
             {:else if threadsChrome.stageView === 'prs'}
               <LazyMount lazy={PullRequestsView} what="pull requests" variant="panel" props={{ repo: contextRepo }} />
             {:else if showWelcomeStage}
-              {#key starterPick}
-                <LazyMount lazy={NewThreadStageView} what="the new thread" variant="panel" props={{ starter: starterPick?.request === threads.draftRequestSeq && threads.draftText ? starterPick : null }} />
-              {/key}
+              <LazyMount lazy={NewThreadStageView} what="the new thread" variant="panel" props={{}} />
             {:else}
               <LazyMount lazy={ThreadCanvas} what="the conversation" variant="panel" props={{ reading, onstartroom: (sid: string) => (roomSessionId = sid) }} />
             {/if}

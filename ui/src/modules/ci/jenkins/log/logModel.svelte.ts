@@ -10,7 +10,7 @@ import { pollWhileVisible, type Poller } from '../../../../lib/poll';
 import { loadErrorText } from '../../../../lib/loadError';
 import { isAbortError } from '../../../../lib/api/client';
 import type { JenkinsLogBlock, JenkinsLogLine, JenkinsLogOutline, JenkinsLogSearch, JenkinsLogFilter } from '../../../../lib/api/types';
-import { buildStem, logApi, type LogApi, type LogFilterQuery, type LogSource } from './logApi';
+import { logApi, type LogApi, type LogFilterQuery, type LogSource } from './logApi';
 import { logViewKey } from './logViewState.svelte';
 import { tailPatches, type BodyRow, type StagePage } from './logRows';
 import { scanTerminalLinks } from '../../../../lib/components/terminalLinks';
@@ -20,13 +20,6 @@ import { normalizeRemote } from '../../../../lib/jenkins/replayModel';
 import { git } from '../../../../lib/stores/git.svelte';
 import { renderBody } from './renderers';
 import { ensureHljsLanguage } from '../../../../lib/hl';
-import {
-  computeResumedStartOffset,
-  createReconnectOffsetMarker,
-  resolveLogSourceBinding,
-  type AttemptRevisionBinding,
-  type ReconnectOffsetMarker,
-} from '../../p5InsightsModel';
 
 export const WINDOW = 500;
 export const MAX_WINDOWS = 200;
@@ -73,17 +66,13 @@ const kept = new Map<string, LogModel>();
 if (typeof window !== 'undefined') window.addEventListener('otto:auth-changed', () => kept.clear());
 
 /** The log `source` names: a finished one seen lately (the last 30) comes back whole, with no read. */
-export function logModelFor(source: Pick<LogSource, 'key' | 'api' | 'remote' | 'stem' | 'binding'>): LogModel {
-  const cached = kept.get(source.key);
-  if (!cached) return new LogModel(source);
-  // The outline can be primed before Jenkins supplies the build revision.
-  if (source.binding) cached.setBinding(source.binding);
-  return cached;
+export function logModelFor(source: Pick<LogSource, 'key' | 'api' | 'remote'>): LogModel {
+  return kept.get(source.key) ?? new LogModel(source);
 }
 
 /** A Jenkins build is being opened on its Log tab: read its outline beside the build (the view takes this model when it mounts). */
 export function primeJenkinsLog(controller: string, job: string, n: number): void {
-  const m = logModelFor({ key: logViewKey(controller, job, n), api: logApi(controller, job, n), stem: buildStem(job, n) });
+  const m = logModelFor({ key: logViewKey(controller, job, n), api: logApi(controller, job, n) });
   kept.set(m.key, m);
   m.prime();
 }
@@ -110,8 +99,6 @@ export class LogModel {
   readonly forced = new SvelteSet<number>();
   /** Bumped when a window of lines arrives. */
   linesVersion = $state(0);
-  /** Set when a streaming log reconnects after a transient failure (OT-25.17). */
-  reconnectMarker = $state.raw<ReconnectOffsetMarker | null>(null);
   search = $state.raw<SearchState | null>(null);
   filter = $state.raw<FilterState | null>(null);
   /** The job's repository when it is open as an IDE project: file:line references in the log open there. */
@@ -123,7 +110,6 @@ export class LogModel {
   readonly key: string;
   readonly api: LogApi;
   private readonly remote?: string;
-  private binding: AttemptRevisionBinding;
   private windows = new Map<number, JenkinsLogLine[]>();
   private busy = new Set<string>();
   private dirtyBodies = new Set<number>();
@@ -139,15 +125,10 @@ export class LogModel {
   private slow = false;
   private pagePaused = false;
 
-  constructor(source: Pick<LogSource, 'key' | 'api' | 'remote' | 'stem' | 'binding'>) {
+  constructor(source: Pick<LogSource, 'key' | 'api' | 'remote'>) {
     this.key = source.key;
     this.api = source.api;
     this.remote = source.remote;
-    this.binding = resolveLogSourceBinding({ key: source.key, stem: source.stem, binding: source.binding });
-  }
-
-  setBinding(binding: AttemptRevisionBinding): void {
-    this.binding = binding;
   }
 
   /** Pause/resume polling when the kept-alive CI page leaves/returns to view. */
@@ -262,22 +243,8 @@ export class LogModel {
     const read = ++this.outlineRead;
     try {
       const prev = this.outline;
-      const wasDisconnected = !!this.outlineError;
       const next = await this.api.outline(signal, kept);
       if (signal.aborted || read !== this.outlineRead) return true;
-      if (wasDisconnected && prev) {
-        const resumedStart = computeResumedStartOffset(
-          prev.fetched,
-          next.fetched,
-          (next as { resumed_offset?: number }).resumed_offset,
-        );
-        this.reconnectMarker = createReconnectOffsetMarker(
-          this.binding,
-          prev.fetched,
-          resumedStart,
-          prev.lines,
-        );
-      }
       this.quiet = prev && prev.lines === next.lines && prev.fetched === next.fetched ? this.quiet + 1 : 0;
       this.outline = next;
       this.outlineError = '';

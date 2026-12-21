@@ -4,31 +4,7 @@
 // (shell/installShell.svelte.ts) and hosts load it through here.
 import type { Component } from 'svelte';
 
-export interface BrowserDraftTarget {
-  threadId: string;
-  title: string;
-  workspaceId: string | null;
-}
-
-export interface BrowserAskDraftPayload {
-  targetThreadId: string;
-  targetWorkspaceId: string | null;
-  url: string;
-  title?: string;
-  question: string;
-  excerpt?: string;
-  marks?: readonly { id?: string; selector?: string; excerpt?: string; text?: string; comment?: string }[];
-  pageText?: string;
-}
-
-type BrowserViewModule = {
-  default: Component<{
-    embedded?: boolean;
-    targetSessionId?: string | null;
-    draftTarget?: BrowserDraftTarget | null;
-    onattachdraft?: (payload: BrowserAskDraftPayload) => boolean;
-  }>;
-};
+type BrowserViewModule = { default: Component<{ embedded?: boolean; targetSessionId?: string | null }> };
 let loader: (() => Promise<BrowserViewModule>) | null = null;
 
 export function registerBrowserView(load: () => Promise<BrowserViewModule>): void {

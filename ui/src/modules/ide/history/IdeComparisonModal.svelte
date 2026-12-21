@@ -9,22 +9,12 @@
   import { api, isAbortError } from '../../../lib/api/client';
   import { gitApi } from '../../../lib/api/git';
   import type { CommitInfo, RefBranch, Repo } from '../../../lib/api/types';
-  import Badge from '../../../lib/components/Badge.svelte';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
-  import LazyMount from '../../../lib/components/LazyMount.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import Modal from '../../../lib/components/Modal.svelte';
   import PaneDivider from '../../../lib/components/PaneDivider.svelte';
-  import { lazyComponent } from '../../../lib/lazy-component.svelte';
   import { confirmer } from '../../../lib/confirm.svelte';
-  import {
-    computeChangedRegionsSinceHistoryEntry,
-    extractDeletedFolderPrefixes,
-    planSelectiveHistoryRevert,
-  } from './ideHistoryRecoveryAndSymlinks';
-
-  const DeletedFolderRecoveryLazy = lazyComponent(() => import('./IdeDeletedFolderRecoveryPanel.svelte'));
   import { loadErrorText } from '../../../lib/loadError';
   import { loadPaneWidth } from '../../../lib/paneResizer';
   import { toasts } from '../../../lib/toast.svelte';
@@ -61,9 +51,6 @@
     initialClipboardText?: string;
     /** What the left side is when it is not the clipboard ("On disk" from the disk-changed banner). */
     sourceLabel?: string | null;
-    /** Optional last shared revision (base) shown for 3-way save conflict comparisons. */
-    baseText?: string | null;
-    baseLabel?: string | null;
     onclose: () => void;
   }
 
@@ -77,8 +64,6 @@
     initialRef = null,
     initialClipboardText,
     sourceLabel = null,
-    baseText = null,
-    baseLabel = null,
     onclose,
   }: Props = $props();
 
@@ -449,68 +434,6 @@
   const targetDisplay = $derived(
     targetPath === root ? ideBasename(root) : ide.relativePath(targetPath) || ideBasename(targetPath),
   );
-  let folderRecoveryOpen = $state(false);
-  let selectedDeletedFolderPrefix = $state('');
-  const folderRelPrefix = $derived.by(() => {
-    if (!isDir || targetPath === root) return '';
-    return ide.relativePath(targetPath).replace(/^\/+|\/+$/g, '');
-  });
-  const deletedFolderPrefixes = $derived.by(() =>
-    mode === 'local-history' && isDir ? extractDeletedFolderPrefixes(entries, folderRelPrefix) : [],
-  );
-  const effectiveFolderRecoveryPrefix = $derived.by(() => {
-    if (folderRelPrefix) return folderRelPrefix;
-    if (
-      selectedDeletedFolderPrefix &&
-      deletedFolderPrefixes.some((opt) => opt.prefix === selectedDeletedFolderPrefix)
-    ) {
-      return selectedDeletedFolderPrefix;
-    }
-    return deletedFolderPrefixes[0]?.prefix ?? '';
-  });
-  const canRecoverDeletedFolder = $derived(
-    mode === 'local-history' && isDir && Boolean(effectiveFolderRecoveryPrefix),
-  );
-  const historyChangedReport = $derived.by(() => {
-    if (mode !== 'local-history' || !selectedEntry || !selectionLoaded) return null;
-    const comparePath = activeComparePath || targetPath;
-    const openTab = ide.tabs.find((t) => t.path === ide.resolvePath(comparePath));
-    const currentSource: 'unsaved_buffer' | 'disk' =
-      openTab && openTabBuffer(openTab.path) !== null ? 'unsaved_buffer' : 'disk';
-    return computeChangedRegionsSinceHistoryEntry({
-      baseline: {
-        id: selectedEntry.id,
-        path: comparePath,
-        relPath: selectedEntry.rel_path,
-        label: selectedEntry.label || selectedEntry.event_kind,
-        eventKind: selectedEntry.event_kind,
-        timestampMs: selectedEntry.timestamp_ms,
-        sha256: selectedEntry.sha256,
-        content: leftText,
-      },
-      currentText: rightText,
-      currentSource,
-      openTabBaseText: openTab?.savedContent ?? null,
-      externalDiskText: rightDisk,
-    });
-  });
-
-  async function revertHistoryRegion(regionId: string, hasOverlap: boolean): Promise<void> {
-    if (!historyChangedReport || !selectionLoaded) return;
-    if (hasOverlap) {
-      const ok = await confirmer.ask(
-        'This changed region overlaps an external disk edit. Revert this region anyway?',
-        { title: 'Overlapping external edit', confirmLabel: 'Revert region', danger: true },
-      );
-      if (!ok) return;
-    }
-    const planned = planSelectiveHistoryRevert(historyChangedReport, rightText, {
-      revertRegionIds: new Set([regionId]),
-      cancelled: false,
-    });
-    if (!planned.applied) return;
-    await applyToCurrent(planned.text, 'Reverted region from Local History');
-  }
   const modalTitle = $derived(ideCompareTitle(mode, ideBasename(targetPath), targetDisplay, sourceLabel, ideLayout.stack));
   const restoreLabel = $derived(restoring ? 'Restoring…' : !rightExists ? 'Restore deleted file' : 'Revert whole file');
 </script>
@@ -568,39 +491,6 @@
           {/if}
         </div>
       {/if}
-      {#if mode === 'local-history' && effectiveFolderRecoveryPrefix && (folderRecoveryOpen || (isDir && !selectedEntry && initialFilter === 'deleted'))}
-        <LazyMount
-          lazy={DeletedFolderRecoveryLazy}
-          what="deleted folder recovery"
-          variant="compact"
-          props={{
-            root,
-            folderRelPrefix: effectiveFolderRecoveryPrefix,
-            availablePrefixes: folderRelPrefix ? [] : deletedFolderPrefixes,
-            onselectprefix: (next: string) => { selectedDeletedFolderPrefix = next; },
-            onrestored: () => { folderRecoveryOpen = false; reloadSeq += 1; },
-            oncancel: () => { folderRecoveryOpen = false; },
-          }}
-        />
-      {/if}
-      {#if historyChangedReport && historyChangedReport.regions.length > 0}
-        <div class="icm-regions" data-testid="ide-history-changed-regions">
-          <span class="icm-regions-summary">{historyChangedReport.summary}</span>
-          <div class="icm-regions-chips">
-            {#each historyChangedReport.regions.slice(0, 6) as reg (reg.id)}
-              <button
-                type="button"
-                class="btn small ghost"
-                title={reg.hasExternalOverlap ? 'Overlaps external disk edit — click to revert this region' : 'Revert only this changed region'}
-                onclick={() => void revertHistoryRegion(reg.id, reg.hasExternalOverlap)}
-              >
-                L{reg.region.newStart} (+{reg.addedCount}/-{reg.removedCount})
-                {#if reg.hasExternalOverlap}<Badge tone="warn" label="Overlap" />{/if}
-              </button>
-            {/each}
-          </div>
-        </div>
-      {/if}
       {#if mode === 'local-history' && !selectedEntry}
         <EmptyState icon="clock" title="Select a snapshot" body="Pick any timestamped snapshot on the start pane to compare and revert individual hunks or the whole file." headingLevel={3} />
       {:else if detailError}
@@ -615,8 +505,6 @@
             rightLabel={`Current · ${ideBasename(activeComparePath || targetPath)}`}
             {leftText}
             {rightText}
-            {baseText}
-            {baseLabel}
             {rightExists}
             canEditRight={selectionLoaded && Boolean(activeComparePath || !isDir)}
             onApplyRight={applyToCurrent}
@@ -632,16 +520,6 @@
 
 {#snippet footer()}
     <button type="button" class="btn ghost" disabled={restoring} onclick={() => void requestModalClose()}>Close</button>
-    {#if canRecoverDeletedFolder}
-      <button
-        type="button"
-        class="btn ghost"
-        onclick={() => { folderRecoveryOpen = !folderRecoveryOpen; }}
-        data-testid="ide-local-history-folder-recovery-btn"
-      >
-        {folderRecoveryOpen ? 'Hide folder recovery' : 'Recover deleted folder…'}
-      </button>
-    {/if}
     {#if mode === 'local-history'}
       <button
         type="button"
@@ -674,9 +552,6 @@
   }
   .icm-back, .icm-step-act { min-block-size: var(--hit-min); flex-shrink: 0; }
   .icm-step-what { flex: 1; min-inline-size: 0; font-size: var(--fs-xs); color: var(--text-dim); }
-  .icm-regions { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); flex-wrap: wrap; padding: var(--sp-2) var(--sp-3); background: var(--surface-2); border-block-end: 1px solid var(--border); font-size: var(--fs-xs); color: var(--text-dim); }
-  .icm-regions-summary { font-weight: 500; color: var(--text); }
-  .icm-regions-chips { display: flex; align-items: center; gap: var(--sp-1); flex-wrap: wrap; }
   /* The sheet's ✕ is a 24 px glyph; on this phone sheet it is the only way out,
      so it gets a full 44 px target. */
   :global(.sheet:has(> .sheet-body > .icm-root.compact) > header .icon-btn) { min-inline-size: 44px; min-block-size: 44px; }

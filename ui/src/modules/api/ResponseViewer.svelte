@@ -3,34 +3,69 @@
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { ResponseDiffHistory } from './responseDiff';
   const LazyResponseDiffView = lazyComponent(() => import('./ResponseDiffView.svelte'));
-  const HistoryComparison = lazyComponent(() => import('./ResponseHistoryComparison.svelte'));
   const StreamConsole = lazyComponent(() => import('./StreamConsole.svelte'));
   const diffHistory = new ResponseDiffHistory();
   const lastRespByTab = new Map<string, ApiResponse>();
   const filterByTab = new Map<string, string>();
+  interface ParsedBodyEntry {
+    parsed?: unknown;
+    parsedOk?: boolean;
+    pretty?: string;
+    xmlPretty?: string;
+    bytes: number;
+  }
+  const PARSED_BODY_CACHE_MAX_BYTES = 4 * 1024 * 1024;
+  const parsedBodyCache = new Map<ApiResponse, ParsedBodyEntry>();
+  let parsedBodyCacheBytes = 0;
+  function estimateEntryBytes(r: ApiResponse, e: ParsedBodyEntry): number {
+    return (
+      (e.pretty ? e.pretty.length * 2 : 0) +
+      (e.xmlPretty ? e.xmlPretty.length * 2 : 0) +
+      (e.parsed !== undefined ? r.body.length * 4 : 0)
+    );
+  }
+  function touchBodyCache(r: ApiResponse, e: ParsedBodyEntry): void {
+    const nextBytes = estimateEntryBytes(r, e);
+    parsedBodyCacheBytes = Math.max(0, parsedBodyCacheBytes - e.bytes) + nextBytes;
+    e.bytes = nextBytes;
+    parsedBodyCache.delete(r);
+    parsedBodyCache.set(r, e);
+    for (const [k, v] of parsedBodyCache) {
+      if (parsedBodyCacheBytes <= PARSED_BODY_CACHE_MAX_BYTES) break;
+      if (k === r) continue;
+      parsedBodyCache.delete(k);
+      parsedBodyCacheBytes = Math.max(0, parsedBodyCacheBytes - v.bytes);
+    }
+  }
+  function pruneParsedBodyCache(live: Set<ApiResponse>): void {
+    for (const [k, v] of parsedBodyCache) {
+      if (!live.has(k)) {
+        parsedBodyCache.delete(k);
+        parsedBodyCacheBytes = Math.max(0, parsedBodyCacheBytes - v.bytes);
+      }
+    }
+  }
 </script>
 
 <script lang="ts">
-  import { untrack, type Snippet } from 'svelte'; import { getDateTimeFormat } from '../../lib/intlCache';
+  import { untrack } from 'svelte'; import { getDateTimeFormat } from '../../lib/intlCache';
   import { announceShown } from '../../lib/announce.svelte';
   import { toastError } from '../../lib/toastError';
   import { downloadBlob, downloadBlobUrl } from '../../lib/downloadBlob';
   import { plural } from '../../lib/plural';
   import Icon from '../../lib/components/Icon.svelte';
+  import EmptyState from '../../lib/components/EmptyState.svelte';
   import Tabs from '../../lib/components/Tabs.svelte';
   import LazyCodeEditor from '../../lib/components/LazyCodeEditor.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import ContextPacketDialog from '../../lib/components/ContextPacketDialog.svelte';
   import StatusChip from './StatusChip.svelte';
   import JsonTree from './JsonTree.svelte';
-  import { getBodyCache, getCachedParsed, pruneParsedBodyCache, touchBodyCache } from './responseBodyCache';
-  import ResponseFields from './ResponseFields.svelte';
-  import GraphqlErrors from './GraphqlErrors.svelte';
-  import { exampleMarker } from './exampleSchema';
   import { snapshotFromResponse } from './responseDiff';
   import { formatResponseTextSize, looksBinary, mimeOf } from './responseKind';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
   import { safeJsonParseResult } from '../../lib/safeJson';
+  import { isTouchFirst } from '../../lib/enterSends';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { loadErrorText } from '../../lib/loadError';
@@ -42,7 +77,7 @@
   import { authedBlobUrl, authedText } from '../../lib/api/client';
   import {
     base64ToBlob,
-    searchJsonPath,
+    evalJsonPath,
     extForContentType,
     filterTextMatches,
     isJsonPathQuery,
@@ -56,15 +91,13 @@
 
   interface Props {
     compact?: boolean;
-    empty: Snippet;
     /** Open the request's Settings tab (from the error hints). */
     onsettings?: () => void;
     /** Open the request's Scripts tab (from a pre-request script failure). */
     onscripts?: () => void;
   }
-  let { compact = false, onsettings, onscripts, empty }: Props = $props();
+  let { compact = false, onsettings, onscripts }: Props = $props();
 
-  let fields = $state<'redact' | 'contract' | null>(null);
   let sendToAgentOpen = $state(false);
   const resp = $derived(apiClient.lastResponse);
   const failure = $derived(apiClient.lastError);
@@ -95,13 +128,36 @@
   type BodyView = 'pretty' | 'raw' | 'tree' | 'preview';
   let bodyView = $state<BodyView>('pretty');
   const needsJsonFormat = $derived(tab === 'body' && (bodyView === 'pretty' || bodyView === 'tree'));
+  // Byte-budgeted LRU cache per ApiResponse so tab switches / filters / tree
+  // reuse parsed/formatted text without retaining unbounded RAM across open tabs.
+  function getBodyCache(r: ApiResponse): ParsedBodyEntry {
+    let entry = parsedBodyCache.get(r);
+    if (!entry) {
+      entry = { bytes: 0 };
+      parsedBodyCache.set(r, entry);
+    } else {
+      // Refresh LRU recency.
+      parsedBodyCache.delete(r);
+      parsedBodyCache.set(r, entry);
+    }
+    return entry;
+  }
+  function getCachedParsed(r: ApiResponse): unknown {
+    const entry = getBodyCache(r);
+    if (!entry.parsedOk) {
+      entry.parsedOk = true;
+      const res = safeJsonParseResult(r.body);
+      entry.parsed = res.ok ? res.value : undefined;
+      touchBodyCache(r, entry);
+    }
+    return entry.parsed;
+  }
   const parsed = $derived.by(() => {
     if (!resp || !isJsonResp || !needsJsonFormat) return undefined;
     if (resp.body.length <= PRETTY_SIZE_LIMIT) return getCachedParsed(resp);
     return manualFormatted?.body === resp.body ? manualFormatted.parsed : undefined;
   });
 
-  let compareHistory = $state(false);
   function formatLargeJson(): void {
     if (!resp || formattingLarge) return;
     const targetBody = resp.body;
@@ -132,8 +188,6 @@
     const k = diffTabKey;
     if (k !== lastFilterTabKey) {
       lastFilterTabKey = k;
-      fields = null;
-      compareHistory = false;
       const saved = filterByTab.get(k) ?? '';
       untrack(() => {
         filter = saved;
@@ -180,7 +234,11 @@
     const f = filterDebounced.trim();
     if (!f || bodyView === 'tree') return { output: base, badge: '' };
     if (bodyView === 'pretty' && parsed !== undefined && isJsonPathQuery(f)) {
-      return searchJsonPath(parsed, f);
+      const result = evalJsonPath(parsed, f);
+      return {
+        output: result === undefined ? `// Nothing at ${f}` : JSON.stringify(result, null, 2),
+        badge: result === undefined ? 'No match' : 'JSONPath',
+      };
     }
     const hit = filterTextMatches(base, f);
     return {
@@ -210,7 +268,7 @@
   const respWrap = $derived.by(
     () => !!resp && (respLang !== 'json' || bodyView === 'raw' || parsed === undefined || isLargeUnformattedJson),
   );
-  const effectiveWrap = $derived(searchResult.badge === 'Invalid path' || (wrapOverride ?? respWrap));
+  const effectiveWrap = $derived(wrapOverride ?? respWrap);
   // Live elapsed timer while a request is in flight (U39).
   let sendingElapsedMs = $state(0);
   $effect(() => {
@@ -235,7 +293,7 @@
     const r = resp;
     if (!r || lastRespByTab.get(k) === r) return;
     lastRespByTab.set(k, r);
-    diffHistory.observe(k, snapshotFromResponse(r, 'Current'), !fromHistory);
+    diffHistory.observe(k, snapshotFromResponse(r, 'Current'));
     diffTick++;
   });
   // Prune per-tab maps when tabs close so old responses aren't retained in memory.
@@ -251,8 +309,8 @@
       pruneParsedBodyCache(liveResponses);
     });
   });
-  const diffState = $derived((void diffTick, { ...diffHistory.get(diffTabKey) }));
-  const currentSnap = $derived(resp ? snapshotFromResponse(resp, 'Current') : null);
+  const diffState = $derived((void diffTick, diffHistory.get(diffTabKey)));
+  const currentSnap = $derived(resp ? (diffState.latest ?? snapshotFromResponse(resp, 'Current')) : null);
   const hasDiff = $derived(!!(diffState.pinned || diffState.previous));
   function pinBaseline(): void {
     if (!resp) return;
@@ -384,7 +442,7 @@
     const lang = respExt(resp.content_type, resp.body);
     const block = `\n\n## Example response\n\n\`${resp.status}${resp.status_text ? ` ${resp.status_text}` : ''}\`${resp.content_type ? ` · ${resp.content_type}` : ''}\n\n\`\`\`${lang === 'txt' ? '' : lang}\n${body}\n\`\`\`\n`;
     const d = apiClient.draft;
-    apiClient.draft = { ...d, docs: `${(d.docs ?? '').trimEnd()}${block}\n${exampleMarker(d)}\n`.trimStart() };
+    apiClient.draft = { ...d, docs: `${(d.docs ?? '').trimEnd()}${block}`.trimStart() };
     toasts.success('Added to the request’s Docs', 'Save the request to keep it.');
   }
 
@@ -394,12 +452,9 @@
       ...(hasDiff ? [{ label: 'Diff vs baseline / previous', icon: 'columns' as const, action: () => (tab = 'diff') }] : []),
       ...(diffState.pinned ? [{ label: 'Clear pinned baseline', icon: 'x' as const, action: unpinBaseline }] : []),
       { separator: true },
-      { label: 'Response contract and assertions…', action: () => (fields = 'contract'), disabled: !diffState.pinned && !isJsonResp },
-      { label: 'Copy redacted JSON…', icon: 'copy', action: () => (fields = 'redact'), disabled: !isJsonResp || !!resp?.too_large || !!resp?.truncated },
       { label: 'Add to Docs as example', icon: 'note', action: addAsExample, disabled: !resp || resp.too_large || isImage },
       { label: 'Download response…', icon: 'download', action: () => void saveToDisk(), disabled: !canDownload },
     ];
-    if (resp && resp.status >= 400) items.unshift({ label: 'Compare with last success in history…', icon: 'columns', action: () => (compareHistory = true) });
     if (resp && isBodyFiltered) {
       const disabled = resp.too_large || isImage || copyingBody;
       const preview = resp.truncated && !canFetchFullBody;
@@ -444,7 +499,6 @@
 {/snippet}
 
 <div class="viewer" class:compact>
-  <span class="sr-only" aria-live="polite">{tab === 'body' && resp ? (searchResult.badge === 'Invalid path' ? searchResult.output : searchResult.badge) : ''}</span>
   {#if isStream}
     <LazyMount lazy={StreamConsole} what="the event console" variant="panel" props={{ streamKind, tabId: apiClient.draft.tabId }} />
   {:else if failure}
@@ -454,15 +508,6 @@
       <div class="f-body">
         <div class="f-title">{failureTitle}</div>
         <p class="f-detail mono">{failure}</p>
-        {#if diffState.lastSuccess && !fromHistory}
-          {@const success = diffState.lastSuccess}
-          <details class="last-success">
-            <summary>Last success in this tab · HTTP {success.status} · {formatSeconds(success.duration_ms / 1000)} · {formatBytes(success.size_bytes)}</summary>
-            <pre class="console-log mono" dir="ltr">{success.body.slice(0, 4096)}</pre>
-            {#if success.truncated || success.body.length > 4096}Partial response{/if}
-          </details>
-        {/if}
-        <div class="f-actions"><button class="btn small" onclick={() => (compareHistory = true)}>Compare with last success in history…</button></div>
         {#if blockedPrivate}
           <p class="f-hint">Otto blocks localhost and private-network addresses by default, so a request can’t reach internal services by accident.</p>
           <div class="f-actions"><button class="btn small" onclick={allowPrivate}>Allow private addresses…</button></div>
@@ -485,7 +530,8 @@
       {#if apiClient.sending}
         <p use:announceShown={'Sending…'}>Sending… <span class="meta mono num">{(sendingElapsedMs / 1000).toFixed(1)}s</span></p>
       {:else}
-        {@render empty()}
+        <EmptyState variant="panel" icon="send" title="No response yet"
+          body={compact ? undefined : isTouchFirst() ? 'Tap Send to see the status, timing, headers and body.' : 'Press ⌘↵ or click Send. You’ll see the status, timing, headers and body.'} />
       {/if}
     </div>
   {:else}
@@ -514,7 +560,7 @@
       {#snippet trailing()}
         {#if tab === 'body' && resp && !resp.too_large && !isBinary}
           <div class="body-tools">
-            {#if showEditor && searchResult.badge !== 'Invalid path'}
+            {#if showEditor}
               <button
                 type="button"
                 class="pill-toggle small"
@@ -589,9 +635,6 @@
               </button>
             </div>
           {/if}
-          {#if apiClient.draft.body_mode === 'graphql'}
-            <GraphqlErrors value={parsed} onpath={path => { bodyView = 'pretty'; filter = path; }} />
-          {/if}
           {#if bodyView !== 'preview'}
             <label class="filter">
               <Icon name="search" size={12} />
@@ -599,7 +642,6 @@
                 class="mono"
                 placeholder={bodyView === 'tree' ? 'Find a key or value…' : bodyView === 'pretty' && parsed !== undefined ? 'Search text or JSONPath ($.data[0].id)…' : 'Search response text…'}
                 aria-label={bodyView === 'tree' ? 'Find in the response' : bodyView === 'pretty' && parsed !== undefined ? 'Search response text or JSONPath' : 'Search response text'}
-                aria-invalid={searchResult.badge === 'Invalid path'}
                 bind:value={filter}
                 spellcheck="false"
               />
@@ -649,18 +691,13 @@
           props={{
             current: currentSnap,
             pinned: diffState.pinned,
-            success: currentSnap.status >= 400 && !fromHistory ? diffState.lastSuccess : null,
             previous: diffState.previous,
-            oncontract: () => (fields = 'contract'),
             onpin: pinBaseline,
             onunpin: unpinBaseline,
           }}
         />
       {:else}
         <div class="tests-pane">
-          {#if resp.truncated || resp.too_large}
-            <p class="notice warn">Tests received only {formatResponseTextSize(resp.body)} of text. Body checks may be incomplete.</p>
-          {/if}
           {#if tests.length === 0}
             <p class="empty-line">No tests ran. Add <code>pm.test(…)</code> calls to the request’s post-response script.</p>
           {:else}
@@ -692,17 +729,6 @@
     </div>
   {/if}
 </div>
-
-{#if compareHistory && (failure || currentSnap)}
-  <LazyMount lazy={HistoryComparison} what="response history" quiet onerror={() => (compareHistory = false)}
-    props={{ current: failure ? null : currentSnap, failure, recordedAt: fromHistory?.at,
-      requestLine: resp?.trace?.find(t => t.label === 'Request')?.detail, onclose: () => (compareHistory = false) }} />
-{/if}
-{#if fields && currentSnap}
-  {#key currentSnap}
-    <ResponseFields current={currentSnap} pinned={diffState.pinned} redact={fields === 'redact'} onclose={() => (fields = null)} {onscripts} />
-  {/key}
-{/if}
 
 {#if sendToAgentOpen && resp && ws.current}
   <ContextPacketDialog
@@ -739,8 +765,6 @@
   .rbody { flex: 1; min-height: 0; overflow: auto; padding-top: 8px; display: flex; flex-direction: column; gap: 8px; }
   .filter { display: flex; align-items: center; gap: 6px; height: 32px; padding-block: 0; padding-inline: 8px 4px; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text-dim); flex-shrink: 0; }
   .filter:focus-within { border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong); }
-  .filter:has(input[aria-invalid="true"]) { border-color: var(--danger); background: var(--danger-soft); box-shadow: none; }
-  .filter input[aria-invalid="true"] ~ .filter-badge { color: var(--danger); font-weight: 600; }
   .filter input { flex: 1; min-width: 0; border: none; background: transparent; color: var(--text); outline: none; }
   .filter input::placeholder { color: var(--text-dim); opacity: 1; }
   .filter-badge { font-size: var(--fs-xs); color: var(--text-dim); white-space: nowrap; flex-shrink: 0; }

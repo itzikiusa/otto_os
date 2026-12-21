@@ -368,41 +368,6 @@ export interface BrandStudioCount {
   count: number;
 }
 
-export interface ApprovedBrandException {
-  artifact_id: Id;
-  tokens: string[];
-  override_values: Record<string, string>;
-  reason: string;
-  status: string;
-  approved_by: Id;
-  approved_at: string;
-  kit_version_id?: Id | null;
-}
-
-interface BrandPropagationItem {
-  artifact_id: Id;
-  title: string;
-  studio: string;
-  policy: string;
-  action: string;
-  propagated_tokens: string[];
-  preserved_overrides: string[];
-  approved_exception?: ApprovedBrandException | null;
-  requires_approval: boolean;
-  preview_summary: string;
-}
-
-export interface BrandPropagationPlan {
-  kit_id: Id;
-  base_version_id?: Id | null;
-  changes: BrandTokenChange[];
-  items: BrandPropagationItem[];
-  to_propagate_count: number;
-  preserved_exception_count: number;
-  pinned_count: number;
-  requires_approval_count: number;
-}
-
 export interface BrandConsumer {
   artifact: DesignArtifact;
   /** `follow_approved` moves when a kit version is approved; `follow_latest`
@@ -417,12 +382,6 @@ export interface BrandConsumer {
   affected: string[];
   /** false = the head isn't readable text (counted as whole-kit). */
   scanned: boolean;
-  /** Absent on older impact responses. An empty exception covers the whole artifact. */
-  approved_exception?: ApprovedBrandException | null;
-  overridden_tokens?: string[];
-  propagated_tokens?: string[];
-  propagation_action?: string;
-  requires_approval?: boolean;
 }
 
 export type BrandContrastLevel = 'AAA' | 'AA' | 'AA-large' | 'fail';
@@ -468,7 +427,6 @@ export interface BrandImpactResp {
   consumers: BrandConsumer[];
   /** Consumers in workspaces the caller can't view. */
   hidden_count: number;
-  propagation_plan?: BrandPropagationPlan;
   contrast: BrandContrastReport;
   warnings: string[];
 }

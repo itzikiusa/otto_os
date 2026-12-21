@@ -9,12 +9,12 @@ import { api, isAbortError, newHostConfirmHost } from '../../api/client';
 import { appLive } from '../../live';
 import { toasts } from '../../toast.svelte';
 import { loadErrorText, providerErrorText } from '../../loadError';
-import { mergeVariableWrites, type VariableWrites, type PreRequestReq } from '../../api/scripts';
+import { mergeVariableWrites, type PreRequestReq } from '../../api/scripts';
 import { runScript } from '../../api/scriptRunner';
 import { parseGraphqlVariables } from '../../api/graphqlVars';
 import type { ApiResponse, ExecuteApiReq, GrpcInvokeReq, Id } from '../../api/types';
 import type { ApiClientStore } from '../apiClient.svelte';
-import { confirmNewHost, draftSecrets, liveKv, snapshotFiles, cookieStamp, issuedStamps, type ApiCookie, type ApiDraft } from './model';
+import { confirmNewHost, draftSecrets, liveKv, type ApiDraft } from './model';
 import { safeJsonParseArray, safeJsonParseResult } from '../../safeJson.ts';
 
 /** The store members this part reads and calls (its whole contract with the façade). */
@@ -39,59 +39,15 @@ export class ApiExecute {
   private replayIssueCache = new WeakMap<ApiDraft, string | null>();
   constructor(private readonly host: ExecuteHost) {}
 
-  // A clean tab can be reused immediately. Keep only a bounded set of
-  // digests from live sends, independent of response tabs or saved history.
-  private issued = $state.raw(new Map<string, string>());
-  clearCookieOrigins(wid: string): void {
-    this.issued = new Map([...this.issued].filter(([key]) => !key.startsWith(wid + '|')));
-  }
-  async cookieSources(
-    cookies: ApiCookie[], requests: {id: string; collection_id: string | null; name: string}[], requestId: string | null,
-  ): Promise<Map<ApiCookie, string>> {
-    const sources = new Map<ApiCookie, string>();
-    const collection = requestId && requests.find(r => r.id === requestId)?.collection_id;
-    const wid = this.host.wsId();
-    if (!collection || !wid) return sources;
-    const siblings = new Map(requests.filter(r => r.collection_id === collection && r.id !== requestId).map(r => [r.id, r.name]));
-    const issued = this.issued;
-    const stamps = await Promise.all(cookies.map(cookieStamp));
-    stamps.forEach((stamp, i) => {
-      const id = issued.get(wid + '|' + stamp);
-      const name = id && siblings.get(id);
-      if (name) sources.set(cookies[i], name);
-    });
-    return sources;
-  }
-
-  // Provenance is local to this session. Never retain code or variable values.
-  private origins = $state.raw<Record<string, Record<string, string>>>({});
-  variableOrigin(key: string): string | null {
-    const scope = this.origins[this.host.wsId() ?? ''];
-    return scope && Object.hasOwn(scope, key) ? scope[key] : null;
-  }
-  private publish(wid: string, writes: VariableWrites, source: string): void {
-    if (!Object.keys(writes).length) return;
-    const origins = Object.assign(Object.create(null), this.origins[wid]);
-    for (const [name, value] of Object.entries(writes)) {
-      if (value === null) delete origins[name];
-      else origins[name] = source;
-    }
-    this.origins = { ...this.origins, [wid]: origins };
-    this.runtimeScopes = {...this.runtimeScopes, [wid]: mergeVariableWrites(this.runtimeScopes[wid] ?? {}, writes)};
-  }
-
   /** Runtime/session variables (set by scripts or by hand) sent as overrides. */
   private runtimeScopes: Record<string, Record<string, string>> = $state.raw({});
   get runtimeVars(): Record<string, string> { return this.runtimeScopes[this.host.wsId() ?? ''] ?? {}; }
   set runtimeVars(vars: Record<string, string>) {
     const id = this.host.wsId();
-    if (!id) return;
-    this.origins = { ...this.origins, [id]: {} };
-    this.runtimeScopes = {...this.runtimeScopes, [id]: vars};
+    if (id) this.runtimeScopes = {...this.runtimeScopes, [id]: vars};
   }
   setRuntimeVar(key: string, value: string): void {
-    const id = this.host.wsId();
-    if (id) this.publish(id, { [key]: value }, 'Manual edit');
+    this.runtimeVars = { ...this.runtimeVars, [key]: value };
   }
   renameRuntimeVar(oldKey: string, newKey: string): string {
     const key = newKey.trim();
@@ -100,13 +56,15 @@ export class ApiExecute {
       toasts.error(key ? 'Variable name already in use' : 'Enter a variable name');
       return oldKey;
     }
-    const id = this.host.wsId();
-    if (id) this.publish(id, { [oldKey]: null, [key]: this.runtimeVars[oldKey] }, 'Manual rename');
+    const next = { ...this.runtimeVars, [key]: this.runtimeVars[oldKey] };
+    delete next[oldKey];
+    this.runtimeVars = next;
     return key;
   }
   removeRuntimeVar(key: string): void {
-    const id = this.host.wsId();
-    if (id) this.publish(id, { [key]: null }, 'Manual edit');
+    const next = { ...this.runtimeVars };
+    delete next[key];
+    this.runtimeVars = next;
   }
   /** Explain why a history snapshot cannot be sent as a complete request.
    *  Memoized per draft reference so repeated template reads stay O(1). */
@@ -200,7 +158,6 @@ export class ApiExecute {
     // Snapshot reactive fields so editing another draft cannot alter this send.
     draft = $state.snapshot(draft);
     const wid = this.host.wsId()!, tabId = draft.tabId ?? this.host.draft.tabId;
-    const startedAt = Date.now();
     const environmentId = this.host.activeEnv?.id ?? null;
     // Only this tab's previous send is replaced; other tabs keep theirs.
     this.host.tabSet.cancelExecute(tabId);
@@ -217,7 +174,6 @@ export class ApiExecute {
     // Plain environment values are readable by scripts; only explicit writes
     // become session overrides. Keychain values remain on the daemon.
     const plainEnv = {...this.host.activeEnv?.variables};
-    const source = [draft.name || 'Untitled request', this.host.activeEnv?.name || 'No environment'].join(' · ');
     let scriptVars = {...plainEnv, ...runtimeVars};
     const logs: string[] = [];
     let reqCtx: PreRequestReq = {
@@ -235,7 +191,7 @@ export class ApiExecute {
         if (!pre.request) throw new Error('Pre-request script returned no request.');
         reqCtx = pre.request; scriptVars = pre.vars;
         runtimeVars = mergeVariableWrites(runtimeVars, pre.run.writes ?? {});
-        this.publish(wid, pre.run.writes ?? {}, 'Before sending · ' + source);
+        this.runtimeScopes = {...this.runtimeScopes, [wid]: mergeVariableWrites(this.runtimeScopes[wid] ?? {}, pre.run.writes ?? {})};
       }
       checkCurrent();
       let effectiveBody = reqCtx.body;
@@ -244,7 +200,7 @@ export class ApiExecute {
       }
       const settings = draft.settings;
       const body: ExecuteApiReq = {
-        method:reqCtx.method, url:reqCtx.url, headers:liveKv(reqCtx.headers), query:liveKv(draft.query, true),
+        method:reqCtx.method, url:reqCtx.url, headers:liveKv(reqCtx.headers), query:liveKv(draft.query),
         body_mode:draft.body_mode, body:effectiveBody, auth:draft.auth,
         environment_id:environmentId,
         timeout_ms:settings?.timeout_ms ?? null, follow_redirects:settings?.follow_redirects ?? true,
@@ -272,33 +228,7 @@ export class ApiExecute {
         resp = await api.long.post<ApiResponse>(`${base}/execute`, { ...body, confirm_new_host: true }, signal);
       }
       checkCurrent();
-      if (resp.headers?.some(h => h.key.toLowerCase() === 'set-cookie')) {
-        const stamps = await issuedStamps(resp).catch(() => []);
-        checkCurrent();
-        const issued = new Map(this.issued);
-        for (const stamp of stamps) {
-          const key = wid + '|' + stamp;
-          issued.delete(key);
-          if (draft.requestId) issued.set(key, draft.requestId);
-        }
-        while (issued.size > 512) issued.delete(issued.keys().next().value!);
-        this.issued = issued;
-      }
-      // Fingerprint the body the pre-request script actually submitted.
-      // A missing digest must never suppress a received response.
-      const files = draft.body_mode === 'multipart'
-        ? await snapshotFiles(safeJsonParseArray(effectiveBody, [])).catch(() => undefined)
-        : undefined;
-      checkCurrent();
-      this.host.tabSet.patchSlot(tabId, { resp, error: null, history: null, files });
-      // The opt-in workflow recorder listens only while active. Never expose
-      // draft contents, environment, credentials or response data here.
-      if (draft.requestId && draft.kind === 'http' && draft.method === 'GET' && body.method === 'GET'
-          && typeof window !== 'undefined' && typeof CustomEvent !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('otto:saved-api-read', {
-          detail: { workspace: wid, request: draft.requestId, at: startedAt },
-        }));
-      }
+      if (ownsView()) this.host.tabSet.patchSlot(tabId, { resp, error: null, history: null });
       // Skip redundant history fetch ONLY while the live WS is actively connected
       // and delivering `api_history_appended` updates (reconciled on reconnect).
       if (!(appLive.connected() && this.host.isHistoryWsLive?.())) void this.host.loadHistory();
@@ -315,7 +245,7 @@ export class ApiExecute {
             : post.run.tests;
           if (ownsView()) this.host.tabSet.patchSlot(tabId, { tests });
           if (post.run.error) logs.push(`[test] error: ${post.run.error}`);
-          else this.publish(wid, post.run.writes ?? {}, 'After response · ' + source);
+          else this.runtimeScopes = {...this.runtimeScopes, [wid]: mergeVariableWrites(this.runtimeScopes[wid] ?? {}, post.run.writes ?? {})};
         } catch (postErr) {
           if (isAbortError(postErr) || !ownsExecution()) throw postErr;
           // Preserve the already-received HTTP response when post-response script throws (UX #75).
@@ -397,7 +327,7 @@ export class ApiExecute {
       const resp = await api.long.post<ApiResponse>(`${base}/execute`, {
         method: 'POST', url: draft.url,
         headers,
-        query: liveKv(draft.query, true),
+        query: liveKv(draft.query),
         body_mode: 'json', body: JSON.stringify({ query: q }),
         auth: draft.auth, environment_id: environmentId,
         timeout_ms: settings?.timeout_ms ?? null,

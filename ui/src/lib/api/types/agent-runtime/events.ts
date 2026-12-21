@@ -228,8 +228,6 @@ export interface ProviderTurn {
   started_at: string | null;
   completed_at: string | null;
   turn_token_usage?: TurnTokenUsage;
-  /** Latest measured occupancy during this turn only. */
-  context_used_tokens?: number;
   origin?: TurnOrigin;
   /** Omitted when unavailable, including earlier snapshots. */
   input?: TurnInput;

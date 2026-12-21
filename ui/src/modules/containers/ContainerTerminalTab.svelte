@@ -16,12 +16,11 @@
 
   interface Props {
     containerId: string;
-    contextKey: string;
     containerName: string;
     running: boolean;
     dockerCliAvailable: boolean;
   }
-  let { contextKey, containerId, containerName, running, dockerCliAvailable }: Props = $props();
+  let { containerId, containerName, running, dockerCliAvailable }: Props = $props();
 
   let sessionId = $state<string | null>(null);
   let status = $state.raw<SessionStatus | null>(null);
@@ -32,7 +31,7 @@
   let customCommand = $state('');
   let openSeq = 0;
 
-  async function openShell(target?: string): Promise<void> {
+  async function openShell(): Promise<void> {
     if (!running || opening) return;
     const wsId = ws.currentId;
     if (!wsId) {
@@ -46,10 +45,8 @@
       const parsedCmd = parseCommandArgs(customCommand);
       const session = await containersApi.exec(containerId, {
         workspace_id: wsId,
-        command: parsedCmd.length === 1 && ['sh', 'bash', 'zsh'].includes(parsedCmd[0])
-          ? [parsedCmd[0], '-c', 'echo "Shell PID $$"; exec "$0" -i', parsedCmd[0]]
-          : parsedCmd.length > 0 ? parsedCmd : null,
-      }, target);
+        command: parsedCmd.length > 0 ? parsedCmd : null,
+      });
       if (seq !== openSeq) {
         void api.del(`/sessions/${encodeURIComponent(session.id)}`).catch(() => {});
         return;
@@ -130,7 +127,7 @@
     </div>
   {:else if sessionId}
     <div class="ct-exec-bar">
-      <span class="ct-exec-title" dir="ltr" title={`Container ${containerId} · PTY ${sessionId}`}>{containerName} · {containerId.slice(0, 12)} · {parseCommandArgs(customCommand)[0] || 'bash / sh'} · {sessionId.slice(0, 10)}</span>
+      <span class="ct-exec-title" dir="ltr">{containerName}</span>
       {#if status}
         <span class="ct-exec-status">{status}</span>
       {/if}
@@ -158,7 +155,7 @@
           restartable
           onrestart={() => {
             void closeShell().then((closed) => {
-              if (closed) void openShell(contextKey);
+              if (closed) void openShell();
             });
           }}
           onstatus={(s) => (status = s)}
@@ -172,15 +169,6 @@
         (defaults to <code dir="ltr">bash</code> when installed, otherwise <code dir="ltr">sh</code>).
       </p>
 
-      <div class="field">
-        <label for="ct-exec-shell">Shell process</label>
-        <select class="input" id="ct-exec-shell" disabled={opening}
-          value={['sh', 'bash', 'zsh'].includes(customCommand) ? customCommand : ''}
-          onchange={(e) => customCommand = e.currentTarget.value}>
-          <option value="">Automatic or custom command</option>
-          {#each ['sh', 'bash', 'zsh'] as shell}<option value={shell}>{shell}</option>{/each}
-        </select>
-      </div>
       <div class="field ct-exec-cmd">
         <label for="ct-exec-cmd-input">Command (optional)</label>
         <input
@@ -193,7 +181,7 @@
         />
       </div>
 
-      <button type="button" class="btn primary" onclick={() => void openShell(contextKey)} disabled={opening}>
+      <button type="button" class="btn primary" onclick={() => void openShell()} disabled={opening}>
         <Icon name="terminal" size={13} />
         {opening ? 'Opening shell…' : 'Open shell'}
       </button>
@@ -222,7 +210,6 @@
     flex-shrink: 0;
   }
   .ct-exec-title {
-    min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     font-family: var(--font-mono);
     font-weight: 500;
   }

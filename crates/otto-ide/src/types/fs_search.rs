@@ -142,47 +142,6 @@ impl IdeFileQuery {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct IdeFileRangeQuery {
-    #[serde(default)]
-    pub kind: Option<IdeTargetKind>,
-    #[serde(default)]
-    pub workspace_id: Option<Id>,
-    pub root: String,
-    #[serde(default)]
-    pub connection_id: Option<Id>,
-    pub path: String,
-    /// 1-based inclusive start line.
-    pub start_line: usize,
-    /// 1-based inclusive end line.
-    pub end_line: usize,
-}
-
-impl IdeFileRangeQuery {
-    pub fn target_spec(&self) -> Result<IdeTargetSpec> {
-        let spec = IdeTargetSpec {
-            kind: self.kind.unwrap_or(IdeTargetKind::Local),
-            workspace_id: self.workspace_id.clone(),
-            root: self.root.clone(),
-            connection_id: self.connection_id.clone().filter(|c| !c.trim().is_empty()),
-            additional_roots: Vec::new(),
-            project_folders: Vec::new(),
-        };
-        spec.validate()?;
-        Ok(spec)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IdeFileRangeResp {
-    pub path: String,
-    pub start_line: usize,
-    pub end_line: usize,
-    pub total_lines: usize,
-    pub total_bytes: u64,
-    pub lines: Vec<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IdeGitBaseQuery {
     #[serde(default)]
     pub kind: Option<IdeTargetKind>,
@@ -303,10 +262,6 @@ pub struct IdeFsMutateReq {
     pub path: String,
     #[serde(default)]
     pub dest_path: Option<String>,
-    /// Optional SHA-256 hex digest expected on disk before deleting a file (`op = delete`).
-    /// When provided and the current file on disk hashes differently, delete fails with 409 Conflict.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_sha256: Option<String>,
     #[serde(default = "default_true", alias = "record_local_history")]
     pub local_history_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -347,9 +302,6 @@ pub struct IdeSearchReq {
     pub file_glob: Option<String>,
     #[serde(default)]
     pub limit: Option<usize>,
-    /// One-shot dependency tree exclusion applied BEFORE enforcing `limit` (OT-16.20).
-    #[serde(default)]
-    pub exclude_dependency_trees: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

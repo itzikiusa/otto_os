@@ -199,18 +199,13 @@ export interface SlackWriteTarget {
   channel: string;
 }
 
-/** Server-supplied snapshot on governed writes, never an MCP input. */
-export interface SlackAudience { channel: string; count: number; digest: string }
-
 export interface SlackPostRequest extends SlackWriteTarget {
-  slack_audience?: SlackAudience;
   text: string;
   thread_ts?: string;
 }
 
 // Personal account only. MCP binds the sender and content before approval.
 export interface SlackUploadRequest {
-  slack_audience?: SlackAudience;
   channel: string;
   path: string;
   team?: string;

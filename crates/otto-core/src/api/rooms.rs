@@ -38,26 +38,13 @@ pub struct RoomCredential {
     pub token: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RoomInvitationStatus {
-    pub id: String,
-    pub role: RoomRole,
-    pub expires_at: String,
-    pub opened_by: Option<String>,
-    pub opened_name: Option<String>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomInvite {
-    pub id: String,
     pub invite: String,
     pub url: String,
     pub expires_at: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomMember {
-    #[serde(default)]
-    pub microphone_error: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recap_speaker: Option<String>,
     pub id: String,
     pub name: String,
     pub role: RoomRole,
@@ -82,8 +69,6 @@ pub struct RoomMessage {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomPresentation {
-    #[serde(default)]
-    pub frozen_by_host: bool,
     pub id: String,
     pub member_id: String,
     pub generation: u64,
@@ -128,10 +113,6 @@ pub struct RoomAnnotation {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomSnapshot {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub owner_member_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub invitations: Option<Vec<RoomInvitationStatus>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recap: Option<super::RecapCapture>,
     pub room_id: String,
@@ -181,18 +162,11 @@ pub enum RoomSubscriptionTier {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RoomAction {
     Heartbeat,
-    RecapSpeaker {
-        recap_id: String,
-        label: String,
-    },
     RecapConsent {
         epoch: u64,
         allow: bool,
     },
     RecapStart {
-        epoch: u64,
-    },
-    RecapSpeechStart {
         epoch: u64,
     },
     RecapPause,
@@ -213,20 +187,8 @@ pub enum RoomAction {
         role: RoomRole,
     },
     RequestControl,
-    RevokeInvite {
-        id: String,
-    },
-    TransferHost {
-        member_id: String,
-        generation: u64,
-    },
-    MicrophoneError {
-        failed: bool,
-    },
     GrantControl {
         member_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        generation: Option<u64>,
     },
     ReleaseControl,
     Chat {
@@ -247,11 +209,6 @@ pub enum RoomAction {
         muted: bool,
     },
     RequestPresent,
-    FreezePresent {
-        source_id: String,
-        generation: u64,
-        frozen: bool,
-    },
     GrantPresent {
         member_id: String,
         allowed: bool,

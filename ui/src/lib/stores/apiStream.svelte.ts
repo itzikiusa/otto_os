@@ -12,10 +12,6 @@ import { safeJsonParse } from '../safeJson';
 import { baseUrl, getToken, WS_BEARER_SUBPROTOCOL } from '../api/client';
 import type { ExecuteApiReq } from '../api/types';
 import { confirmNewHost } from './apiClient.svelte';
-import {
-  continuity, correlate, excerptRows, validCorrelation, validResumeId,
-  type PendingReplies, type StreamExcerpt, type StreamReading,
-} from './streamAnalysis';
 
 export type StreamStatus = 'idle' | 'connecting' | 'open' | 'closed' | 'error';
 export type StreamItemKind = 'open' | 'event' | 'message' | 'error' | 'closed';
@@ -23,7 +19,7 @@ export type StreamItemKind = 'open' | 'event' | 'message' | 'error' | 'closed';
 /** Maximum number of simultaneously open/connecting streams across tabs. */
 export const MAX_OPEN_STREAMS = 4;
 
-export interface StreamItem extends StreamReading {
+export interface StreamItem {
   t: number;
   kind: StreamItemKind;
   /** SSE event name (for kind==='event'). */
@@ -44,15 +40,6 @@ interface DaemonMsg {
   dir?: 'in' | 'out';
   binary?: boolean;
   message?: string;
-  id_reset?: boolean;
-  elapsed_ms?: number;
-}
-
-export interface StreamTarget {
-  envName?: string;
-  resolvedUrl: string;
-  isProd: boolean;
-  reason: string;
 }
 
 interface LastConnect {
@@ -60,8 +47,6 @@ interface LastConnect {
   tabId?: string;
   kind: 'sse' | 'websocket';
   request: ExecuteApiReq;
-  target?: StreamTarget;
-  resume_from?: string;
 }
 
 class StreamSlot {
@@ -82,15 +67,6 @@ class StreamSlot {
   flushQueued = false;
   openedAt: number;
   last: LastConnect | null;
-  readonly target?: StreamTarget;
-  readonly requestKey: string;
-  sequence = 0;
-  lastNumber = $state(0);
-  excerpt = $state.raw<StreamExcerpt>([]);
-  field = $state('');
-  pending: PendingReplies = new Map();
-  cursor = '';
-  checkingResume = false;
 
   constructor(workspaceId: string, tabId: string, mode: 'sse' | 'websocket', openedAt: number, last: LastConnect) {
     this.workspaceId = workspaceId;
@@ -98,8 +74,6 @@ class StreamSlot {
     this.mode = mode;
     this.openedAt = openedAt;
     this.last = last;
-    this.target = last.target;
-    this.requestKey = mode === 'sse' ? JSON.stringify({ ...last.request, confirm_new_host: undefined }) : '';
   }
 }
 
@@ -136,56 +110,6 @@ class ApiStreamStore {
   /** The active tab's console messages, oldest first — replaced at most once per animation frame. */
   get items(): StreamItem[] {
     return this.currentSlot?.items ?? EMPTY_ITEMS;
-  }
-  get epoch(): number {
-    return this.currentSlot?.openedAt ?? 0;
-  }
-  get target(): StreamTarget | undefined {
-    return this.currentSlot?.target;
-  }
-  get lastNumber(): number {
-    return this.currentSlot?.lastNumber ?? 0;
-  }
-  get excerpt(): StreamExcerpt {
-    return this.currentSlot?.excerpt ?? [];
-  }
-  pin(from: number, to: number): boolean {
-    const slot = this.currentSlot;
-    if (!slot || to > slot.lastNumber) return false;
-    const rows = excerptRows(slot.items, from, to);
-    if (!rows.length) return false;
-    slot.excerpt = rows;
-    return true;
-  }
-  unpin(): void {
-    const slot = this.currentSlot;
-    if (slot) slot.excerpt = [];
-  }
-  get correlationField(): string {
-    return this.currentSlot?.field ?? '';
-  }
-  setCorrelationField(field: string): void {
-    const slot = this.currentSlot;
-    if (!slot || slot.mode !== 'websocket' || (field && !validCorrelation(field))) return;
-    if (slot.field !== field) slot.pending.clear();
-    slot.field = field;
-  }
-  // Read the plain cursor only after the reactive state transitions to closed
-  // or error. Receiving an ID must not trigger a paint outside the ring flush.
-  get resumeId(): string {
-    const slot = this.currentSlot;
-    return slot?.mode === 'sse' && !isSlotActive(slot) ? slot.cursor : '';
-  }
-  canResume(workspaceId: string | null, tabId: string | undefined, request: ExecuteApiReq, target: StreamTarget): boolean {
-    const slot = this.currentSlot;
-    return !!slot && !!this.resumeId && slot.workspaceId === workspaceId && slot.tabId === (tabId ?? DEFAULT_TAB)
-      && slot.target?.resolvedUrl === target.resolvedUrl && slot.target.envName === target.envName
-      && slot.target.isProd === target.isProd && slot.requestKey === JSON.stringify(request);
-  }
-  resume(workspaceId: string, tabId: string | undefined, request: ExecuteApiReq, target: StreamTarget, epoch: number): boolean {
-    if (epoch !== this.epoch || !this.canResume(workspaceId, tabId, request, target)) return false;
-    this.openRelay({ workspaceId, tabId, kind: 'sse', request, target, resume_from: this.resumeId });
-    return true;
   }
   get error(): string {
     return this.currentSlot?.error ?? '';
@@ -230,7 +154,7 @@ class ApiStreamStore {
   }
 
   /** Open a streaming connection for `tabId` (or the default slot when omitted). */
-  connect(workspaceId: string, kind: 'sse' | 'websocket', request: ExecuteApiReq, tabId?: string, target?: StreamTarget): void {
+  connect(workspaceId: string, kind: 'sse' | 'websocket', request: ExecuteApiReq, tabId?: string): void {
     if (this.currentWorkspaceId && this.currentWorkspaceId !== workspaceId) {
       this.closeAllSlots();
     }
@@ -239,15 +163,12 @@ class ApiStreamStore {
     this.activeTabId = tabId;
     this.currentKey = key;
 
-    this.openRelay({ workspaceId, tabId, kind, request, target });
+    this.openRelay({ workspaceId, tabId, kind, request });
   }
 
   /** Retry an existing slot without switching the foreground composer to it. */
   private openRelay(last: LastConnect): void {
-    // Detach reactive draft objects before the handshake or a new-host retry.
-    const request = safeJsonParse<ExecuteApiReq>(JSON.stringify(last.request), last.request);
-    last = { ...last, request };
-    const { workspaceId, tabId, kind } = last;
+    const { workspaceId, tabId, kind, request } = last;
     const key = tabId ?? DEFAULT_TAB;
     // Tear down any previous socket owned by this same tab first.
     const prev = this.slots.get(key);
@@ -257,19 +178,6 @@ class ApiStreamStore {
     this.evictOldestActiveIfFull(key);
 
     const slot = new StreamSlot(workspaceId, key, kind, ++this.openSeq, last);
-    if (prev && last.resume_from) {
-      // Resume extends this log. A rejected attempt keeps the confirmed ID,
-      // excerpt and local numbering available for another explicit attempt.
-      slot.sequence = prev.sequence;
-      slot.cursor = last.resume_from;
-      slot.checkingResume = true;
-      slot.excerpt = prev.excerpt;
-      slot.ring = prev.ring.slice(prev.head);
-      slot.bytes = prev.bytes;
-      slot.dropped = prev.dropped + prev.pendingDrops;
-      this.flush(slot);
-    }
-    if (prev?.mode === kind && kind === 'websocket') slot.field = prev.field;
     this.slots.set(key, slot);
     this.touch();
 
@@ -299,7 +207,6 @@ class ApiStreamStore {
       sock.send(
         JSON.stringify({
           action: 'open',
-          resume_from: last.resume_from,
           kind,
           request,
         }),
@@ -327,7 +234,7 @@ class ApiStreamStore {
   /** Send a message to the upstream (WebSocket only, scoped to the active or given tab). */
   send(data: string, tabId?: string): void {
     const slot = this.slots.get(tabId ?? this.currentKey);
-    if (slot?.ws && slot.mode === 'websocket' && slot.status === 'open') {
+    if (slot?.ws && slot.status === 'open') {
       slot.ws.send(JSON.stringify({ action: 'send', data }));
     }
   }
@@ -446,7 +353,6 @@ class ApiStreamStore {
     slot.pendingDrops = 0;
     slot.items = [];
     slot.dropped = 0;
-    slot.pending.clear();
   }
 
   private fail(slot: StreamSlot, msg: string): void {
@@ -466,8 +372,6 @@ class ApiStreamStore {
 
   private push(slot: StreamSlot, item: Omit<StreamItem, 't'>): void {
     const entry: StreamItem = { t: Date.now(), ...item, data: item.data.slice(0, 64 * 1024) };
-    if (item.kind === 'event' || item.kind === 'message') entry.number = ++slot.sequence;
-    if (entry.data.length < item.data.length) entry.clipped = true;
     slot.ring.push(entry);
     slot.bytes += entry.data.length;
     while (slot.ring.length - slot.head > 1 && (slot.ring.length - slot.head > 1000 || slot.bytes > 4 * 1024 * 1024)) {
@@ -500,7 +404,6 @@ class ApiStreamStore {
     // Per-slot reactive update only: never bump global `rev`, so background
     // 60fps streams do not trigger reactive repaints in the active tab.
     slot.items = slot.ring.slice(slot.head);
-    slot.lastNumber = slot.sequence;
     if (slot.pendingDrops) {
       slot.dropped += slot.pendingDrops;
       slot.pendingDrops = 0;
@@ -514,34 +417,12 @@ class ApiStreamStore {
         this.push(slot, { kind: 'open', data: msg.detail ?? 'connected' });
         this.touch();
         break;
-      case 'event': {
-        const id = msg.id ?? '';
-        let note: string | undefined;
-        if (msg.id_reset) {
-          slot.cursor = '';
-          note = 'Event ID reset · resume unavailable';
-        } else {
-          if (slot.checkingResume || (slot.cursor && id && /^\d+$/.test(id))) note = continuity(slot.cursor, id);
-          if (id) {
-            slot.cursor = validResumeId(id) ? id : '';
-            if (!slot.cursor) note = 'Invalid event ID · resume unavailable';
-          }
-        }
-        slot.checkingResume = false;
-        this.push(slot, {
-          kind: 'event', event: msg.event?.slice(0, 256), data: msg.data ?? '',
-          id: id.length <= 256 ? id : id.slice(0, 256) + '…', note,
-        });
+      case 'event':
+        this.push(slot, { kind: 'event', event: msg.event, data: msg.data ?? '', id: msg.id });
         break;
-      }
-      case 'message': {
-        const data = msg.data ?? '';
-        const reading = slot.field && msg.dir && !msg.binary
-          ? correlate(slot.pending, slot.field, data, msg.dir, slot.sequence + 1, msg.elapsed_ms ?? Date.now())
-          : {};
-        this.push(slot, { kind: 'message', dir: msg.dir, data, binary: msg.binary, ...reading });
+      case 'message':
+        this.push(slot, { kind: 'message', dir: msg.dir, data: msg.data ?? '', binary: msg.binary });
         break;
-      }
       case 'error':
         slot.error = msg.message ?? 'error';
         slot.status = 'error';

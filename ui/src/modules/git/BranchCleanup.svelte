@@ -30,7 +30,6 @@
     summarizeDelete,
     type ProtectContext,
   } from './gitopsPlan';
-  import { explainBranchRowLanded } from './gitWorktreeBranchInsights';
 
   interface Props {
     repoId: string;
@@ -68,83 +67,6 @@
   let sent = $state.raw<BranchDeleteItem[]>([]);
 
   const ctx = $derived<ProtectContext>({ current: currentBranch, base: refs.base_branch ?? null, inWorktree });
-
-  // OT-13.04: Fetch real patch-ID squash-merge matches for local branches so
-  // squash-landed branches display their base, matching commit, and reason
-  // independently of direct git ancestry.
-  interface DaemonSquashMatch {
-    branch: string;
-    base: string;
-    landed: boolean;
-    mechanism: 'direct_merge' | 'squash_merge' | 'patch_equivalent' | 'not_landed';
-    matching_base_commit_sha?: string | null;
-    matching_base_subject?: string | null;
-    patch_id?: string | null;
-    reason: string;
-    safe_to_delete: boolean;
-  }
-  let squashMatches = $state.raw<Record<string, DaemonSquashMatch>>({});
-  $effect(() => {
-    const id = repoId;
-    const base = refs.base_branch ?? '';
-    const unmergedLocalNames = refs.local
-      .filter((b) => !b.merged_into_base && b.name !== base)
-      .map((b) => b.name);
-    const ctl = new AbortController();
-    squashMatches = {};
-    void (async () => {
-      const BATCH_SIZE = 40;
-      const accumulated: Record<string, DaemonSquashMatch> = {};
-      if (unmergedLocalNames.length === 0) {
-        const q = base ? `?base=${encodeURIComponent(base)}` : '';
-        try {
-          const res = await api.get<Record<string, DaemonSquashMatch>>(
-            `/repos/${encodeURIComponent(id)}/branches/squash-matches${q}`,
-            ctl.signal,
-          );
-          if (!ctl.signal.aborted && id === repoId && res) squashMatches = res;
-        } catch {
-          /* best-effort squash detection */
-        }
-        return;
-      }
-      for (let i = 0; i < unmergedLocalNames.length; i += BATCH_SIZE) {
-        if (ctl.signal.aborted || id !== repoId) return;
-        const chunk = unmergedLocalNames.slice(i, i + BATCH_SIZE);
-        const params = new URLSearchParams();
-        if (base) params.set('base', base);
-        params.set('branches', chunk.join(','));
-        try {
-          const res = await api.get<Record<string, DaemonSquashMatch>>(
-            `/repos/${encodeURIComponent(id)}/branches/squash-matches?${params.toString()}`,
-            ctl.signal,
-          );
-          if (!ctl.signal.aborted && id === repoId && res) {
-            Object.assign(accumulated, res);
-            squashMatches = { ...accumulated };
-          }
-        } catch {
-          /* best-effort squash detection for this batch */
-        }
-      }
-    })();
-    return () => ctl.abort();
-  });
-
-  function squashMatchFor(b: RefBranch): { sha: string; subject: string; patchId?: string | null } | null {
-    if (b.remote) return null;
-    const m = squashMatches[b.name];
-    if (!m || !m.landed || m.mechanism === 'direct_merge') return null;
-    if (m.matching_base_commit_sha) {
-      return {
-        sha: m.matching_base_commit_sha,
-        subject: m.matching_base_subject ?? '',
-        patchId: m.patch_id ?? null,
-      };
-    }
-    return null;
-  }
-
   const remoteNames = $derived(new Set(refs.remote.map((b) => b.name)));
   const isGone = (b: RefBranch): boolean => !b.remote && !!b.upstream_gone;
   const rows = $derived(tab === 'local' ? refs.local : refs.remote);
@@ -167,7 +89,7 @@
   });
   const selectable = $derived(visible.filter((b) => protectionReason(b, ctx) === null));
   const mergedSelectable = $derived(
-    selectable.filter((b) => b.merged_into_base || (b.merged_into?.length ?? 0) > 0 || Boolean(squashMatchFor(b))),
+    selectable.filter((b) => b.merged_into_base || (b.merged_into?.length ?? 0) > 0),
   );
   const goneSelectable = $derived(selectable.filter(isGone));
   const nowSec = Date.now() / 1000;
@@ -323,12 +245,9 @@
     report(rs, targetRepo);
   }
 
-  function badge(b: RefBranch, landedInfo: ReturnType<typeof explainBranchRowLanded>): string {
+  function badge(b: RefBranch): string {
     if (b.merged_into_base || (b.merged_into?.length ?? 0) > 0) {
       return `in ${(b.merged_into?.length ? b.merged_into : [refs.base_branch ?? 'base']).join(', ')}`;
-    }
-    if (landedInfo?.landed) {
-      return landedInfo.badgeLabel;
     }
     return b.remote ? '' : 'unmerged';
   }
@@ -398,20 +317,18 @@
         {#each visible.slice(bcWin.start, bcWin.end) as b (branchKey(b))}
           {@const key = branchKey(b)}
           {@const why = protectionReason(b, ctx)}
-          {@const squash = squashMatchFor(b)}
-          {@const landedInfo = explainBranchRowLanded(b, refs.base_branch ?? null, squash)}
-          {@const mark = badge(b, landedInfo)}
+          {@const mark = badge(b)}
           {@const gone = isGone(b)}
-          <label class="bc-row" class:locked={!!why} role="listitem" title={why ? `${b.name} — ${why}, can’t be deleted here` : landedInfo ? `${b.name} — ${landedInfo.reason}` : b.name}>
+          <label class="bc-row" class:locked={!!why} role="listitem" title={why ? `${b.name} — ${why}, can’t be deleted here` : b.name}>
             <input type="checkbox" checked={!why && picked.has(key)} disabled={!!why || busy} onchange={() => toggle(key)} aria-label={`Select ${b.remote ? 'remote ' : 'local '}${b.name}`} />
             <span class="mono name">{b.name}</span>
             {#if why}
               <span class="tag dim"><Icon name="lock" size={12} />{why}</span>
             {:else if mark}
-              <span class="tag" class:warn={mark === 'unmerged'} class:ok={mark !== 'unmerged'} title={landedInfo?.reason} data-testid={squash ? 'branch-squash-landed' : undefined}>{mark}</span>
+              <span class="tag" class:warn={mark === 'unmerged'} class:ok={mark !== 'unmerged'}>{mark}</span>
             {/if}
             {#if gone}
-              <span class="tag warn" title={landedInfo?.reason ?? `Upstream ${b.upstream} no longer exists on the remote`}>gone</span>
+              <span class="tag warn" title="Upstream {b.upstream} no longer exists on the remote">gone</span>
             {/if}
             {#if isStale(b, nowSec)}
               <span class="tag dim" title="No commit in 90 days">stale</span>

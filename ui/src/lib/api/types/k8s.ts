@@ -137,7 +137,6 @@ export interface K8sNamespace {
 }
 
 export interface K8sNode {
-  pressure?: string[];
   name: string;
   status: string;
   roles: string;
@@ -216,7 +215,6 @@ export interface K8sEvent {
   message: string;
   count: number;
   last_seen: string;
-  first_seen?: string | null;
 }
 
 /** `GET /k8s/clusters/{id}/resource` — manifest has `managedFields` stripped
@@ -224,9 +222,6 @@ export interface K8sEvent {
 export type K8sDetailSection = 'manifest' | 'describe' | 'events';
 
 export interface K8sResourceDetail {
-  renew_at?: number;
-  credential_expires_at?: number;
-  budgets?: { name: string; allowed: number | null; required: number | null }[] | null;
   manifest: unknown;
   describe: string;
   events: K8sEvent[];

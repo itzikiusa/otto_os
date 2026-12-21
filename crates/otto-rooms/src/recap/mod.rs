@@ -250,7 +250,6 @@ impl Capture {
         Self {
             queued,
             view: RecapCapture {
-                speech_only: false,
                 pending_jobs: 0,
                 id: archive.metadata().id,
                 state: RecapState::AwaitingConsent,
@@ -284,12 +283,6 @@ impl Capture {
     }
     fn publish(&mut self, reason: Option<String>) {
         self.view.state = self.consent.state;
-        if !matches!(
-            self.view.state,
-            RecapState::Capturing | RecapState::Finalizing
-        ) {
-            self.view.speech_only = false;
-        }
         self.view.epoch = self.consent.epoch;
         self.view.consented_member_ids = self.consent.consented.iter().cloned().collect();
         self.view.reason = reason;
@@ -409,11 +402,8 @@ impl Room {
         let at = started.elapsed().as_millis() as u64;
         for m in self.members.values() {
             let windows = c.audio_windows.entry(m.view.id.clone()).or_default();
-            let audible = c.consent.consented.contains(&m.view.id)
-                && m.view.connected
-                && m.view.audio_joined
-                && !m.view.muted
-                && !m.view.room_muted;
+            let audible =
+                m.view.connected && m.view.audio_joined && !m.view.muted && !m.view.room_muted;
             let open = windows.last().is_some_and(|(_, end)| end.is_none());
             if audible && !open {
                 windows.push((at, None));
@@ -424,27 +414,6 @@ impl Room {
             }
             windows.retain(|(_, end)| end.is_none_or(|end| at.saturating_sub(end) < 60000));
         }
-    }
-    pub(crate) fn recap_member_changed(&mut self, id: &str, reason: &str) {
-        let required = self.recap_required();
-        if id != self.host && required.contains(&self.host) {
-            if let Some(c) = self
-                .recap
-                .as_mut()
-                .filter(|c| c.view.speech_only && c.view.state == RecapState::Capturing)
-            {
-                c.consent.change_speaker(id, required);
-                c.sequences.clear();
-                c.audio_windows.clear();
-                c.view.pending_jobs = 0;
-                c.publish(Some(format!(
-                    "{reason}. Only continuously approved microphones remain active."
-                )));
-                self.recap_audio_changed();
-                return;
-            }
-        }
-        self.recap_interrupt(reason, false);
     }
     pub fn recap_interrupt(&mut self, reason: &str, stop: bool) {
         let required = self.recap_required();
@@ -467,25 +436,8 @@ impl Room {
             .ok_or_else(|| Error::Conflict("Create a recap through the owner API first".into()))?;
         match action {
             RoomAction::RecapConsent { epoch, allow } => {
-                if !allow
-                    && c.view.speech_only
-                    && c.accepts(epoch)
-                    && c.consent.required.contains(actor)
-                {
-                    self.recap_member_changed(actor, "A participant withdrew consent");
-                    return Ok(());
-                }
                 c.consent.consent(actor, epoch, allow)?;
                 c.publish((!allow).then(|| "A participant withdrew consent".into()));
-            }
-            RoomAction::RecapSpeechStart { epoch } => {
-                c.consent.start_speech(actor, epoch)?;
-                c.view.speech_only = true;
-                c.started = Some(Instant::now());
-                c.view.started_at = Some(chrono::Utc::now().to_rfc3339());
-                c.publish(Some(
-                    "Only individually approved microphones are captured".into(),
-                ));
             }
             RoomAction::RecapStart { epoch } => {
                 c.consent.start(epoch)?;
@@ -515,12 +467,6 @@ impl Room {
             }
             _ => unreachable!(),
         }
-        if matches!(
-            action,
-            RoomAction::RecapSpeechStart { .. } | RoomAction::RecapConsent { .. }
-        ) {
-            self.recap_audio_changed();
-        }
         if matches!(action, RoomAction::RecapStart { .. }) {
             self.recap_audio_changed();
             let members = self
@@ -548,9 +494,6 @@ impl Room {
         }
     }
     pub fn record(&mut self, payload: RecapEventData) {
-        if self.recap.as_ref().is_some_and(|c| c.view.speech_only) {
-            return;
-        }
         if let Some(c) = &mut self.recap {
             if let RecapEventData::Presentation {
                 operation,
@@ -614,13 +557,8 @@ impl Room {
 #[cfg(test)]
 mod finalization_tests {
     use super::*;
-    async fn capture_fixture() -> (
-        tempfile::TempDir,
-        crate::RoomRegistry,
-        RoomCredential,
-        SharedRoom,
-        Arc<Archive>,
-    ) {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn finish_waits_for_actual_archive_write_after_recognition_finishes() {
         let registry = crate::RoomRegistry::new();
         let host = registry
             .create("session", "owner", "Host", "Session", "shell")
@@ -670,95 +608,10 @@ mod finalization_tests {
                 r.recap_required(),
             ));
         }
-        (dir, registry, host, shared, archive)
-    }
-
-    #[tokio::test]
-    async fn speaker_correction_requires_own_consent_and_reconnect_fences_audio() {
-        let (_dir, reg, host, shared, archive) = capture_fixture().await;
-        let id = archive.metadata().id;
-        let consent = |epoch, allow| RoomAction::RecapConsent { epoch, allow };
-        let label = |label: &str| RoomAction::RecapSpeaker {
-            recap_id: id.clone(),
-            label: label.into(),
-        };
-        {
-            let mut room = shared.lock().await;
-            room.apply(&host.member_id, consent(1, true)).unwrap();
-            room.apply(&host.member_id, RoomAction::RecapSpeechStart { epoch: 1 })
-                .unwrap();
-        }
-        let token = reg
-            .invite(&host.room_id, "owner", RoomRole::Viewer)
-            .await
-            .unwrap();
-        let guest = reg.join(&host.room_id, &token, "Jae").await.unwrap();
-        let mut room = shared.lock().await;
-        let actor = &guest.member_id;
-        assert!(room.apply(actor, label("Jay")).is_err());
-        room.admit(&host.member_id, actor, RoomRole::Viewer)
-            .unwrap();
-        let generation = room.connect(actor).unwrap();
-        let epoch = room.recap.as_ref().unwrap().view.epoch;
-        assert!(epoch > 1);
-        assert!(room.apply(actor, label("Jay")).is_err());
-        assert!(media::speaker(&room, &id, actor, generation).is_err());
-        assert_eq!(
-            media::speaker(&room, &id, &host.member_id, 1).unwrap(),
-            "Host"
-        );
-        assert!(room.apply(actor, consent(1, true)).is_err());
-        room.apply(actor, consent(epoch, true)).unwrap();
-        assert_eq!(
-            media::speaker(&room, &id, actor, generation).unwrap(),
-            "Jae"
-        );
-        assert!(room
-            .apply(
-                actor,
-                RoomAction::RecapSpeaker {
-                    recap_id: "other".into(),
-                    label: "Jay".into()
-                }
-            )
-            .is_err());
-        for invalid in [" ".to_string(), "Jay\nSmith".to_string(), "א".repeat(61)] {
-            assert!(room.apply(actor, label(&invalid)).is_err());
-        }
-        room.apply(actor, label(&"א".repeat(60))).unwrap();
-        room.apply(actor, label(" Jay ")).unwrap();
-        assert_eq!(
-            media::speaker(&room, &id, actor, generation).unwrap(),
-            "Jay"
-        );
-        assert_eq!(room.members[actor].view.name, "Jae");
-        assert!(room.members[&host.member_id].view.recap_speaker.is_none());
-        room.apply(actor, consent(epoch, false)).unwrap();
-        assert!(media::speaker(&room, &id, actor, generation).is_err());
-        let next = room.recap.as_ref().unwrap().view.epoch;
-        room.apply(actor, consent(next, true)).unwrap();
-        room.disconnect(actor, generation);
-        let reconnected = room.connect(actor).unwrap();
-        assert!(media::speaker(&room, &id, actor, generation).is_err());
-        assert!(media::speaker(&room, &id, actor, reconnected).is_err());
-        assert_eq!(
-            media::speaker(&room, &id, &host.member_id, 1).unwrap(),
-            "Host"
-        );
-        assert_eq!(
-            room.recap.as_ref().unwrap().view.state,
-            RecapState::Capturing
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn finish_waits_for_actual_archive_write_after_recognition_finishes() {
-        let (_dir, _registry, host, shared, archive) = capture_fixture().await;
         {
             let mut r = shared.lock().await;
             for n in 0..100 {
                 let presentation = RoomPresentation {
-                    frozen_by_host: false,
                     id: format!("source-{n}"),
                     member_id: host.member_id.clone(),
                     generation: 1,

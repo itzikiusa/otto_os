@@ -39,17 +39,6 @@
   import { auth } from '../../../lib/stores/auth.svelte';
   import { ctxMenu } from '../../../lib/contextmenu.svelte';
   import { getJenkinsViewState, setJenkinsViewState, type JenkinsBuildTab } from './jenkinsViewState';
-  import CiFailureTriageCard from '../CiFailureTriageCard.svelte';
-  import CiArtifactProvenanceCard from '../CiArtifactProvenanceCard.svelte';
-  import BuildInsights from './BuildInsights.svelte';
-  import {
-    compareJenkinsFailuresAgainstHistory,
-    isolateJenkinsStageFailures,
-    provenanceFromJenkinsArtifact,
-    type ArtifactProvenance,
-  } from '../ciAnalysisModel';
-  import type { AssertionRevisionTarget } from '../p5InsightsModel';
-  import { provenanceLedger } from '../provenanceLedger.svelte';
 
   interface Props {
     controller: string;
@@ -134,29 +123,6 @@
   const tests = $derived(view.tests);
   const changes = $derived(checkoutGroups(d.changes));
   const locations = $derived(stageLocations(view.stages.stages));
-  const failureIsolation = $derived(isolateJenkinsStageFailures(view.stages.stages, tests));
-  const rerunAdvisory = $derived(
-    compareJenkinsFailuresAgainstHistory(d.number, d.revision, d.branch, failureIsolation, recent),
-  );
-  const p5Binding = $derived({
-    buildId: `${job}#${d.number}`,
-    // Never invent a synthetic `build-N` SHA when Jenkins omits revision (OT-25.07).
-    revision: d.revision?.trim() ?? '',
-    attempt: d.number,
-    provider: 'jenkins' as const,
-  });
-  const artifactProvenance = $derived.by(() => {
-    const map = new Map<string, ArtifactProvenance>();
-    for (const a of d.artifacts) {
-      map.set(a.relative_path, provenanceFromJenkinsArtifact(controller, job, d, a, tests, undefined, buildUrl));
-    }
-    return map;
-  });
-  $effect(() => {
-    const list = [...artifactProvenance.values()];
-    if (list.length > 0) untrack(() => provenanceLedger.record(list));
-  });
-  let openProvPath = $state<string | null>(null);
   const selection = $derived(stage ? locations.get(stage.id)?.path ?? stage.name : 'Whole build');
   let graphOpen = $state(false);
   let expandedFailure = $state('');
@@ -193,7 +159,7 @@
     }]);
     return () => { current = false; remove(); };
   });
-  function inspectRevision(assertion?: AssertionRevisionTarget) {
+  function inspectRevision() {
     // Keep this detail visible if the window narrows while the sheet is open.
     oninspect?.();
     const position = tab === 'log' ? getLogView(logViewKey(controller, job, d.number)).anchor : null;
@@ -202,9 +168,6 @@
       job, number: d.number, revision: d.revision ?? '', branch: d.branch,
       failed: [...locations.values()].filter(x => x.stage.status === 'failed').map(x => x.path),
       stage: selection, anchor: position ?? undefined, origin,
-      assertion: assertion
-        ? { path: assertion.path, line: assertion.line, column: assertion.column, message: assertion.message }
-        : undefined,
     };
   }
   $effect(() => {
@@ -375,7 +338,7 @@
     {/if}
     {/if}
     {#if canInspect}
-      <button bind:this={inspectButton} type="button" class="btn small ghost" onclick={() => inspectRevision()} title="Inspect the exact revision for build #{d.number}">View change</button>
+      <button bind:this={inspectButton} type="button" class="btn small ghost" onclick={inspectRevision} title="Inspect the exact revision for build #{d.number}">View change</button>
       {#if revision && !Revision.component}
         <LoadState what="the change" loading={!Revision.error} error={Revision.error} empty variant="compact" onretry={() => Revision.retry()} />
       {/if}
@@ -418,32 +381,6 @@
     {/if}
   {/if}
 
-  {#if !d.building && failureIsolation.actionable_count > 0}
-    <CiFailureTriageCard
-      isolation={failureIsolation}
-      advisory={rerunAdvisory}
-      onselectjob={graphView
-        ? (stageId) => {
-            const found = locations.get(stageId)?.stage;
-            if (found) pickStage(found);
-          }
-        : undefined}
-      oninvestigate={ondiagnose ? () => ondiagnose() : undefined}
-    />
-  {/if}
-
-  <BuildInsights
-    {p5Binding}
-    {view}
-    {controller}
-    {job}
-    {inputs}
-    {recent}
-    {facts}
-    {canInspect}
-    {inspectRevision}
-  />
-
   <div class="tabs-row">
     <Tabs label="Build details" {tabs} value={tab} onchange={setTab} idBase="jk-build" />
   </div>
@@ -451,20 +388,7 @@
   <div class="panel" role="tabpanel" id="jk-build-panel-{tab}" aria-labelledby="jk-build-tab-{tab}">
     {#if tab === 'log'}
       {#key `${controller}|${job}|${d.number}`}
-        <BuildLog
-          bind:this={log}
-          source={{
-            key: logViewKey(controller, job, d.number),
-            api: logApi(controller, job, d.number),
-            stem: buildStem(job, d.number),
-            open: { label: 'Open in Jenkins', url: `${buildUrl}console` },
-            binding: p5Binding,
-          }}
-          {stage}
-          inputCard={inputs ? inputCard : undefined}
-          {phoneAction}
-          paused={!!inputs?.pending.length}
-        />
+        <BuildLog bind:this={log} source={{ key: logViewKey(controller, job, d.number), api: logApi(controller, job, d.number), stem: buildStem(job, d.number), open: { label: 'Open in Jenkins', url: `${buildUrl}console` } }} {stage} inputCard={inputs ? inputCard : undefined} {phoneAction} paused={!!inputs?.pending.length} />
       {/key}
     {:else if tab === 'tests'}
       <div class="scroll" use:keepScroll={'tests'} data-testid="jk-tests">
@@ -534,39 +458,20 @@
           <ul class="list">
             {#each d.artifacts as a (a.relative_path)}
               {@const dl = activeDownloads.get(a.relative_path)}
-              {@const prov = artifactProvenance.get(a.relative_path)}
-              {@const chain = prov ? provenanceLedger.trace(prov) : null}
-              {@const showProv = openProvPath === a.relative_path || chain?.integrity_status === 'substituted'}
-              <li class="jk-art">
-                <div class="jk-art-row">
-                  <Icon name="file" size={14} />
-                  <span class="mono grow">{a.relative_path}</span>
-                  {#if prov}
-                    <button
-                      type="button"
-                      class="btn small ghost"
-                      aria-expanded={showProv}
-                      onclick={() => (openProvPath = openProvPath === a.relative_path ? null : a.relative_path)}
-                      data-testid="jk-artifact-provenance-btn"
-                    >
-                      {showProv ? 'Hide provenance' : 'Provenance'}
-                    </button>
-                  {/if}
-                  {#if dl}
-                    <span class="meta mono">
-                      {#if dl.total && dl.total > 0}
-                        {Math.min(100, Math.round((dl.loaded / dl.total) * 100))}% · {formatBytes(dl.loaded)} / {formatBytes(dl.total)}
-                      {:else}
-                        {formatBytes(dl.loaded)}…
-                      {/if}
-                    </span>
-                    <button type="button" class="btn small" onclick={() => cancelDownload(a.relative_path)}>Cancel</button>
-                  {:else}
-                    <button type="button" class="btn small" onclick={() => void download(a)}><Icon name="download" size={12} /> Download</button>
-                  {/if}
-                </div>
-                {#if showProv && chain}
-                  <CiArtifactProvenanceCard {chain} />
+              <li>
+                <Icon name="file" size={14} />
+                <span class="mono grow">{a.relative_path}</span>
+                {#if dl}
+                  <span class="meta mono">
+                    {#if dl.total && dl.total > 0}
+                      {Math.min(100, Math.round((dl.loaded / dl.total) * 100))}% · {formatBytes(dl.loaded)} / {formatBytes(dl.total)}
+                    {:else}
+                      {formatBytes(dl.loaded)}…
+                    {/if}
+                  </span>
+                  <button type="button" class="btn small" onclick={() => cancelDownload(a.relative_path)}>Cancel</button>
+                {:else}
+                  <button type="button" class="btn small" onclick={() => void download(a)}><Icon name="download" size={12} /> Download</button>
                 {/if}
               </li>
             {/each}
@@ -750,17 +655,6 @@
     padding: 6px 16px;
     border-bottom: 1px solid var(--separator);
     font-size: var(--fs-s);
-  }
-  .list li.jk-art {
-    display: block;
-    padding: 0;
-  }
-  .jk-art-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding-block: 6px;
-    padding-inline: 16px;
   }
   .grow {
     flex: 1;

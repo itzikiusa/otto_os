@@ -5,13 +5,12 @@ import { deferred } from './sourceHarness.ts';
 
 const path = (name: string) => new URL(`../src/modules/ci/${name}.svelte`, import.meta.url);
 
-test('Argo list replacement retires all action sheets before landing on another application', () => {
+test('Argo list replacement retires both action sheets before landing on another application', () => {
   const s = componentFunctions(path('argocd/ArgoConsole'), ['pick'], {
-    selKey: 'previous', connId: 'one', review: { key: 'previous' }, detail: {}, tree: {}, rollouts: [], detailError: '', syncOpen: true, sheetOpen: true,
+    selKey: 'previous', connId: 'one', detail: {}, tree: {}, rollouts: [], detailError: '', syncOpen: true, sheetOpen: true,
     closed: [], logPod: null, tabScroll: {}, selectArgoApp: () => ({ closed: {}, logPod: null, tabScroll: {} }),
   });
   s.pick('other', false);
-  assert.equal(s.review, undefined);
   assert.equal(s.syncOpen, false);
   assert.equal(s.sheetOpen, false);
 });

@@ -56,7 +56,7 @@
   const ModelPicker = lazyComponent(() => import('../../lib/components/ModelPickerPopover.svelte'));
 
   let {
-    cwd, pickerStart = '', draftKey, workspaceId, compact = false, runtimeOnly = false, allowTerminal = false, allowCouncil = true, defaultProvider, initialAccount, rememberScope,
+    cwd, pickerStart = '', draftKey, workspaceId, compact = false, runtimeOnly = false, allowTerminal = false, allowCouncil = true, defaultProvider, rememberScope,
     accessMode = null, onaccess, placeholder, inputLabel = 'Opening prompt for new thread', error = '', onlaunch, onescape, above, below, prefill = null, onprefilled, onpromptchange,
     flowSlash = [], flowActive = false,
   }: RuntimeStartComposerProps = $props();
@@ -575,7 +575,7 @@
       {/if}
       <span class="ellipsis">{agentLabel}</span>
     </button>
-    <StartAccountChip {defaultProvider} {initialAccount} bind:provider hidden={flowActive} disabled={busy} bind:value={accountId} onchange={resetModel} />
+    <StartAccountChip bind:provider hidden={flowActive} disabled={busy} bind:value={accountId} onchange={resetModel} />
     {#if accessShown}
       <span class="nt-access">
         <RuntimeAccessChip mode={accessMode!} agent={harnessLabel(provider)} cwd={cwd || pickerStart} disabled={busy} onpick={(m) => onaccess?.(m)} />

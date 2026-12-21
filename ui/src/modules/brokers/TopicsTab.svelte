@@ -93,6 +93,15 @@
   // Agent UI control (lib/uiCommands/brokers.ts) opens a topic here.
   $effect(() => brokersTopicsPort.bind({ clusterId: cluster.id, open: (name) => (selected = name) }));
 
+  // Handle cross-tab jump from Consumer Groups -> specific topic/partition/offset.
+  $effect(() => {
+    if (jumpTarget && jumpTarget.seq !== lastJumpSeq) {
+      lastJumpSeq = jumpTarget.seq;
+      selected = jumpTarget.topic;
+      activeJump = jumpTarget;
+    }
+  });
+
   let creating = $state(false);
   let newName = $state('');
   let newParts = $state(1);
@@ -278,16 +287,6 @@
     };
   });
 
-  // Apply jumps after the initial cluster reset. Otherwise it immediately
-  // clears the selection from Schema Registry or Consumer Groups on mount.
-  $effect(() => {
-    if (jumpTarget && jumpTarget.seq !== lastJumpSeq) {
-      lastJumpSeq = jumpTarget.seq;
-      selected = jumpTarget.topic;
-      activeJump = jumpTarget;
-    }
-  });
-
   // Lazily load stats for the visible page (and refetch as you paginate/filter).
   // Untrack `fillStats` so its synchronous `stats` mutation doesn't re-trigger
   // this effect and cause a cancellation livelock.
@@ -373,34 +372,27 @@
   const hasStatErrors = $derived(visible.some((t) => stats[t.name] === 'err'));
 
   async function createTopic() {
-    if (createBusy || cluster.read_only || !newName.trim()) return;
-    const seq = loadSeq;
-    const clusterId = cluster.id;
-    const server = cluster.bootstrap_servers;
+    if (cluster.read_only || !newName.trim()) return;
+    if (guarded) {
+      const ok = await confirmProd({
+        env: cluster.environment,
+        verb: 'Create topic',
+        title: cluster.environment === 'prod' ? 'Create topic on production?' : 'Create topic on guarded cluster?',
+        where: `Cluster ${cluster.name}`,
+        what: `Topic “${newName.trim()}” (${Number(newParts)} partitions, RF ${Number(newRf)})`,
+        danger: true,
+      });
+      if (!ok) return;
+    }
     const req: CreateTopicReq = {
       name: newName.trim(),
       partitions: Number(newParts),
       replication_factor: Number(newRf),
       confirm: guarded,
     };
-    if (guarded) {
-      const ok = await confirmProd({
-        env: cluster.environment,
-        verb: 'Create topic',
-        title: 'Create topic on production?',
-        where: `Cluster ${cluster.name}`,
-        what: `Topic “${req.name}” (${req.partitions} partitions, RF ${req.replication_factor})`,
-        danger: true,
-      });
-      // A profile refresh or target change invalidates the pending approval.
-      if (!ok || createBusy || cluster.read_only || seq !== loadSeq || cluster.id !== clusterId ||
-          cluster.bootstrap_servers !== server || req.confirm !== guarded || req.name !== newName.trim() ||
-          req.partitions !== Number(newParts) || req.replication_factor !== Number(newRf)) return;
-    }
     createBusy = true;
     try {
-      await api.post(`/brokers/clusters/${encodeURIComponent(clusterId)}/topics`, req);
-      if (seq !== loadSeq || cluster.id !== clusterId) return;
+      await api.post(`/brokers/clusters/${encodeURIComponent(cluster.id)}/topics`, req);
       toasts.success(`Created ${req.name}`);
       creating = false;
       newName = '';

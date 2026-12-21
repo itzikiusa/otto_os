@@ -2,17 +2,11 @@
   import { announce, announceShown } from '../../lib/announce.svelte';
   import { loadErrorText } from '../../lib/loadError';
   // First-run wizard: welcome → root password → first workspace → tools → done.
-  import FirstGoal from '../../lib/firstRun/FirstGoal.svelte';
-  import Rehearsal from '../../lib/firstRun/Rehearsal.svelte';
-  import ExitCounts from '../../lib/firstRun/ExitCounts.svelte';
-  import ControlHelp from '../../lib/firstRun/ControlHelp.svelte';
-  import { SETUP_GOAL_KEY, LEARNING_KEY, isGoal, recordExit, type Goal } from '../../lib/firstRun/starter';
-  import { router } from '../../lib/router.svelte';
   import { tick } from 'svelte';
   import { api, setToken, ApiError } from '../../lib/api/client';
   import type { LoginResp, Workspace } from '../../lib/api/types';
   import { auth, ONBOARDING_RESUME_KEY } from '../../lib/stores/auth.svelte';
-  import { lsGet, lsSet, ssGet, ssSet, ssRemove } from '../../lib/storage';
+  import { ssSet, ssRemove } from '../../lib/storage';
   import { toasts } from '../../lib/toast.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import FolderPicker from '../../lib/components/FolderPicker.svelte';
@@ -22,14 +16,6 @@
   // A reload after the root account exists resumes here (auth boot reads the
   // tab's saved step); the account is signed in already, so Finish skips it.
   const resumed = auth.onboardingResumeStep !== null;
-  const previous = resumed ? ssGet(SETUP_GOAL_KEY) : null;
-  let goal = $state<Goal | ''>(isGoal(previous) ? previous : '');
-  let completed = false;
-  function recordIncomplete() {
-    if (completed) return;
-    const counts = recordExit(lsGet(LEARNING_KEY), step);
-    if (counts) lsSet(LEARNING_KEY, counts);
-  }
   let step = $state(auth.onboardingResumeStep ?? 0);
   $effect(() => {
     if (step >= 2 && (rootLogin || resumed)) ssSet(ONBOARDING_RESUME_KEY, String(step));
@@ -128,9 +114,6 @@
     rootTaken = false;
     try {
       await ensureRoot();
-      // Anonymous metadata omits provider details. Refresh after sign-in so
-      // the optional tool check reflects this machine.
-      void auth.refreshMeta();
       step = 2;
     } catch (e) {
       pwError = rootTaken
@@ -150,15 +133,12 @@
     if (checkingPath) return;
     checkingPath = true;
     pathError = '';
-    const pendingPath = wsPath.trim();
     try {
-      const view = await api.get<FsBrowse>(`/fs/browse?path=${encodeURIComponent(pendingPath)}`);
-      if (step !== 2 || pendingPath !== wsPath.trim()) return;
+      const view = await api.get<FsBrowse>(`/fs/browse?path=${encodeURIComponent(wsPath.trim())}`);
       wsPath = view.path;
       skipWorkspace = false;
       step = 3;
     } catch (e) {
-      if (step !== 2 || pendingPath !== wsPath.trim()) return;
       pathError = `Otto can’t open that folder: ${loadErrorText(e)}. Check the path, or choose it with Browse.`;
     } finally {
       checkingPath = false;
@@ -195,9 +175,6 @@
       if (auth.meta) auth.meta.needs_onboarding = false;
       if (login) await auth.acceptLogin(login);
       else await auth.boot();
-      completed = true;
-      if (goal) router.go('walkthroughs/getting-started');
-      else ssRemove(SETUP_GOAL_KEY);
     } catch (e) {
       error = failureText(e);
       busy = false;
@@ -214,8 +191,6 @@
   $effect(() => { if (rootLogin) announce('Root account created.'); });
 </script>
 
-<svelte:window onpagehide={recordIncomplete} />
-
 <div class="ob-wrap">
   <div class="ob-card card" bind:this={card}>
     <div class="ob-progress" role="img" aria-label={`Setup step ${step + 1} of 5`}>
@@ -229,14 +204,11 @@
         <div class="ob-mark">Otto</div>
         <h1 tabindex="-1">Welcome to Otto</h1>
         <p>
-          Choose a first task or explore Otto at your own pace. You can add agents and integrations later.
+          Your agentic development environment: terminal sessions for Claude and Codex,
+          managed connections, and full git + pull-request review — backed by a local daemon
+          that keeps everything running even when the app is closed.
         </p>
-        <FirstGoal {goal} optional onchange={v => (goal = v)} />
-        <div class="ob-actions">
-          <button class="btn primary" onclick={() => { ssSet(SETUP_GOAL_KEY, goal); step = 1; }}>Get started</button>
-        </div>
-        <details class="practice"><summary>Try a sample without an account</summary><Rehearsal /></details>
-        <ExitCounts />
+        <button class="btn primary" onclick={() => (step = 1)}>Get started</button>
       </div>
     {:else if step === 1}
       <div class="ob-body">
@@ -276,9 +248,7 @@
           <span id="ob-mismatch" class="hint err" role="status">{password2.length > 0 && password !== password2 ? "Passwords don’t match" : ''}</span>
         </div>
 
-        {#if pwError}<div class="hint err" use:announceShown={{ text: pwError, assertive: true }}>{pwError}</div>
-          <ControlHelp label="the password" control="ob-pass" text="Use at least 10 characters and enter the same password twice. If the account already exists, go to sign in and use the original password." />
-        {/if}
+        {#if pwError}<div class="hint err" use:announceShown={{ text: pwError, assertive: true }}>{pwError}</div>{/if}
 
         <div class="ob-actions">
           <button type="button" class="btn" disabled={busy} onclick={() => (step = 0)}>Back</button>
@@ -296,7 +266,7 @@
       <div class="ob-body">
         <h1 tabindex="-1">Create your first workspace</h1>
         {#if rootLogin || resumed}<p class="ob-done"><Icon name="check" size={12} /> Root account created.</p>{/if}
-        <p>Choose a project folder on the Mac running Otto. You become its administrator. This creates no invitations. Members you add later may see shared repositories, sessions and workspace context according to their access. Choose a project folder rather than your home directory.</p>
+        <p>A workspace maps to a project directory. Sessions and repos live inside it.</p>
         <form
           class="ob-form"
           onsubmit={(e) => {
@@ -326,9 +296,6 @@
             <button type="button" class="btn" onclick={() => (browsing = true)}>Browse…</button>
           </div>
           <span id="ob-path-err" class="hint err" role="status">{pathError}</span>
-          {#if pathError}
-            <ControlHelp label="the directory" control="ob-wspath" text="Browse on the Mac running Otto. Select a folder that exists and is readable by the account running the background service. Use Skip to add it later." />
-          {/if}
         </div>
 
         <div class="ob-actions">
@@ -349,17 +316,13 @@
     {:else if step === 3}
       <div class="ob-body">
         <h1 tabindex="-1">Usage tracking</h1>
-        {#if error}<div class="hint err" use:announceShown={{ text: error, assertive: true }}>{error}</div>{/if}
         <p>
-          Otto can keep token counts, cost estimates and system metrics in local
-          <strong>ClickHouse</strong>. The root account can see activity across users.
-          Review retention in Usage. Continuing installs nothing.
+          Otto can track token usage, cost, and system metrics in an embedded
+          <strong>ClickHouse</strong> engine — a full <em>Usage</em> dashboard, kept locally for
+          up to 180 days (configurable). No server or port; it runs as
+          <span class="mono">clickhouse local</span>.
         </p>
 
-        <details class="practice">
-          <summary>What optional diagnostics collect</summary>
-          <p>Turning on application telemetry in Usage → Diagnostics downloads a collector from GitHub. Timings stay in local ClickHouse. Traces exclude prompts, file contents, request bodies and credentials. This is separate from usage tracking.</p>
-        </details>
         <div class="tools">
           <div class="tool-row">
             <span class="tool-status" class:ok={clickhouse?.found}>
@@ -374,14 +337,14 @@
           {#if clickhouse?.found}
             Detected — usage tracking will turn on automatically.
           {:else}
-            You can install it later from <strong>Usage → Install ClickHouse</strong>.
+            Install it later with one click from <strong>Usage → Install ClickHouse</strong>
+            (<span class="mono">curl https://clickhouse.com/ | sh</span>).
           {/if}
         </p>
 
         <div class="ob-actions">
-          <button type="button" class="btn" disabled={busy} onclick={() => (step = 2)}>Back</button>
-          <button class="btn primary" disabled={busy} onclick={() => (step = 4)}>Continue</button>
-          <button class="btn ghost" disabled={busy} onclick={finish}>Finish without tool check</button>
+          <button type="button" class="btn" onclick={() => (step = 2)}>Back</button>
+          <button class="btn primary" onclick={() => (step = 4)}>Continue</button>
         </div>
       </div>
     {:else}
@@ -405,10 +368,9 @@
         </div>
 
         <p class="hint-line">
-          {#if goal === 'question'}
-            A local Git check works without signing in to an agent. You can add the repository after setup.
-          {:else if hasAgentCli}
-            Otto found an agent CLI. Check its sign-in before starting work.
+          {#if hasAgentCli}
+            An agent CLI is ready. After setup, the Agents page will walk you through
+            launching your first session.
           {:else}
             No coding-agent CLI yet. Install one
             (<span class="mono">npm i -g @anthropic-ai/claude-code</span>) — Otto will guide the
@@ -444,8 +406,6 @@
 {/if}
 
 <style>
-  .practice { margin-block: 14px; line-height: 1.5; font-size: var(--fs-s); }
-  .practice summary { cursor: pointer; }
   .ob-path-row {
     display: flex;
     gap: 6px;
@@ -509,7 +469,6 @@
     line-height: 1.55;
   }
   .ob-actions {
-    flex-wrap: wrap;
     display: flex;
     justify-content: center;
     gap: 8px;

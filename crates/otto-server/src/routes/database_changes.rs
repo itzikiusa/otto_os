@@ -25,8 +25,6 @@ pub fn api_router() -> Router<ServerCtx> {
         .route("/database-changes/{id}", get(detail).put(revise))
         .route("/database-changes/{id}/executors", get(executors))
         .route("/database-changes/{id}/validate", post(validate))
-        .route("/database-changes/{id}/rehearse", post(rehearse))
-        .route("/database-changes/{id}/review", post(review))
         .route("/database-changes/{id}/submit", post(submit))
         .route("/database-changes/{id}/approve", post(approve))
         .route("/database-changes/{id}/reject", post(reject))
@@ -45,8 +43,6 @@ struct Detail {
     change: DatabaseChange,
     attempts: Vec<ChangeAttempt>,
     history: Vec<ChangeEvent>,
-    target_locked: bool,
-    overlaps: Vec<service::overlaps::Overlap>,
     /// Display names of the people the change names (author, executor,
     /// approver, attempt executors and history actors), by user id.
     people: std::collections::BTreeMap<String, String>,
@@ -146,11 +142,7 @@ async fn detail(
         .await?
         .into_iter()
         .collect();
-    let target_locked = repo.target_locked(&change).await?;
-    let overlaps = service::overlaps::list(&ctx.pool, &auth.effective_user, &change).await?;
     Ok(Json(Detail {
-        overlaps,
-        target_locked,
         change,
         attempts,
         history,
@@ -202,12 +194,7 @@ async fn validate(
     let executor = UsersRepo::new(ctx.pool.clone())
         .get(&req.executor_id)
         .await?;
-    if !matches!(old.status.as_str(), "draft" | "validated" | "rejected") {
-        return Err(Error::Conflict("Only an editable revision can be validated.".into()).into());
-    }
     let snapshots = service::snapshots(&ctx, &old, &executor).await?;
-    let mut old = old;
-    service::drift::capture(&ctx.db_explorer, &mut old).await?;
     Ok(Json(
         DatabaseChangesRepo::new(ctx.pool.clone())
             .validate(
@@ -298,12 +285,6 @@ async fn execute(
     let old = service::load_visible(&ctx, &auth, &id).await?;
     expected(&old, req.revision)?;
     service::authorize(&ctx, &auth.effective_user, &old.targets, "change_execute").await?;
-    if old.status != "approved" || old.executor_id.as_ref() != Some(&auth.effective_user.id) {
-        return Err(Error::Conflict(
-            "Only the assigned executor can run the approved revision.".into(),
-        )
-        .into());
-    }
     let snapshots = service::fresh_approval(&ctx, &old).await?;
     let approver = UsersRepo::new(ctx.pool.clone())
         .get(
@@ -355,18 +336,18 @@ async fn reconcile(
     let old = service::load_visible(&ctx, &auth, &id).await?;
     expected(&old, req.revision)?;
     service::authorize(&ctx, &auth.effective_user, &old.targets, "change_execute").await?;
-    let change = DatabaseChangesRepo::new(ctx.pool.clone())
-        .reconcile(
-            &old,
-            &req.attempt_id,
-            &req.outcome,
-            &req.note,
-            &auth.effective_user.id,
-            &auth.real_user.id,
-        )
-        .await?;
-    service::notify_unlocked(&ctx, &change).await;
-    Ok(Json(change))
+    Ok(Json(
+        DatabaseChangesRepo::new(ctx.pool.clone())
+            .reconcile(
+                &old,
+                &req.attempt_id,
+                &req.outcome,
+                &req.note,
+                &auth.effective_user.id,
+                &auth.real_user.id,
+            )
+            .await?,
+    ))
 }
 
 #[derive(Serialize)]
@@ -400,53 +381,4 @@ async fn executors(
     .await;
     let out: Vec<Executor> = checks.into_iter().flatten().collect();
     Ok(Json(out))
-}
-
-#[derive(Deserialize)]
-struct Fixture {
-    revision: i64,
-    tables: Vec<service::rehearsal::Table>,
-}
-
-async fn rehearse(
-    State(ctx): State<ServerCtx>,
-    CurrentAuthContext(auth): CurrentAuthContext,
-    Path(id): Path<Id>,
-    Json(req): Json<Fixture>,
-) -> ApiResult<Json<Vec<service::rehearsal::Observation>>> {
-    let change = service::load_visible(&ctx, &auth, &id).await?;
-    expected(&change, req.revision)?;
-    let op = if auth.effective_user.id == change.author_id {
-        "change_submit"
-    } else {
-        "change_approve"
-    };
-    service::authorize(&ctx, &auth.effective_user, &change.targets, op).await?;
-    let report = service::rehearsal::rehearse(&change.script, &req.tables).await?;
-    expected(
-        &service::load_visible(&ctx, &auth, &id).await?,
-        req.revision,
-    )?;
-    DatabaseChangesRepo::new(ctx.pool.clone())
-        .review_event(
-            &change,
-            "rehearsed",
-            serde_json::json!({"observations":report}),
-            &auth.effective_user.id,
-            &auth.real_user.id,
-        )
-        .await?;
-    Ok(Json(report))
-}
-
-async fn review(
-    State(ctx): State<ServerCtx>,
-    CurrentAuthContext(auth): CurrentAuthContext,
-    Path(id): Path<Id>,
-    Json(req): Json<service::annotations::Review>,
-) -> ApiResult<Json<DatabaseChange>> {
-    let change = service::load_visible(&ctx, &auth, &id).await?;
-    Ok(Json(
-        service::annotations::record(&ctx.pool, &ctx.db_explorer, &change, &auth, req).await?,
-    ))
 }

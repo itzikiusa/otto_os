@@ -2,7 +2,6 @@
 // Formats JSON with canonical alphabetical key ordering so structural API
 // regressions stand out immediately without noisy key-order churn.
 
-import { parseResponsePath } from './responseSearch.ts';
 import { formatResponseTextSize } from './responseKind.ts';
 import { safeJsonParseResult } from '../../lib/safeJson.ts';
 
@@ -17,7 +16,6 @@ export interface ResponseSnapshot {
   too_large?: boolean;
   label: string;
   capturedAt: number;
-  timings?: { label: string; ms: number }[];
 }
 
 export const DIFF_MAX_CHARS = 256 * 1024;
@@ -215,26 +213,6 @@ export function formatForDiff(
   return { text: body, isJson: false, truncated: false };
 }
 
-/** Redact exact paths in a fresh, lossless tree. Refuse the entire copy when
- *  a requested path cannot be resolved or formatting exceeds its budget. */
-export function redactedExcerpt(body: string, paths: string[]): string | null {
-  if (!paths.length) return null;
-  const root = parseJsonLossless(body);
-  if (!root) return null;
-  const targets: JsonNode[] = [];
-  for (const path of paths) {
-    let target: JsonNode | undefined = root;
-    for (const part of parseResponsePath(path)) {
-      if (typeof part === 'number') target = target.kind === 'array' ? target.items[part] : undefined;
-      else target = target.kind === 'object' ? target.entries.find(([key]) => key === part)?.[1] : undefined;
-      if (!target) return null;
-    }
-    targets.push(target);
-  }
-  for (const target of targets) Object.assign(target, { kind: 'raw', raw: '"[REDACTED]"' });
-  return formatJsonNode(root, false);
-}
-
 export interface FormattedDiffBody {
   text: string;
   isJson: boolean;
@@ -287,7 +265,6 @@ export function snapshotFromResponse(
     body: string;
     truncated?: boolean;
     too_large?: boolean;
-    trace?: { label: string; ms: number | null; level: string }[];
   },
   label: string,
   capturedAt = Date.now(),
@@ -303,59 +280,10 @@ export function snapshotFromResponse(
     too_large: r.too_large,
     label,
     capturedAt,
-    timings: r.trace?.flatMap(t => t.level === 'timing' && t.ms != null ? [{ label: t.label, ms: t.ms }] : []),
   };
 }
 
-export function compareTimings(before: ResponseSnapshot, after: ResponseSnapshot) {
-  const phases = ['DNS', 'Connection', 'Connection + TLS', 'Waiting (TTFB)', 'Downloaded',
-    'DNS (reported)', 'Connection (reported)', 'TLS (reported)', 'Server (reported)'];
-  return phases.map(label => {
-    const previous = before.timings?.find(t => t.label === label)?.ms;
-    const current = after.timings?.find(t => t.label === label)?.ms;
-    return { label, previous, current, delta: previous == null || current == null ? null : current - previous };
-  }).filter(row => row.previous != null || row.current != null || ['DNS','Connection','TLS (reported)','Server (reported)'].includes(row.label));
-}
-
-interface HistoryIdentity {
-  method: string;
-  url: string;
-  requestId?: string | null;
-  recordedAt?: string;
-  workspaceId?: string;
-  before: number;
-}
-interface HistoryCandidate {
-  method: string;
-  url: string;
-  request_id: string | null;
-  executed_at: string;
-  status: number | null;
-  workspace_id: string;
-}
-
-/** Newest-first history summaries. A recorded failure is its own anchor,
- * including its original workspace and resolved URL. Never use a newer send,
- * a different saved request or a similar-looking endpoint. */
-export function previousSuccessfulRequest<T extends HistoryCandidate>(rows: T[], identity: HistoryIdentity): T | undefined {
-  const sameMethod = (r: T) => r.method.toUpperCase() === identity.method.toUpperCase();
-  const anchors = identity.recordedAt ? rows.filter(r => sameMethod(r) && r.executed_at === identity.recordedAt) : [];
-  if (anchors.length > 1) return undefined;
-  const anchor = anchors[0];
-  const requestId = anchor?.request_id ?? identity.requestId;
-  const before = identity.recordedAt ? Date.parse(identity.recordedAt) : identity.before;
-  const url = anchor?.url ?? identity.url;
-  return rows.find(row => {
-    if (identity.workspaceId && row.workspace_id !== identity.workspaceId) return false;
-    if (row.status == null || row.status < 200 || row.status >= 300 || !sameMethod(row)) return false;
-    if (!(Date.parse(row.executed_at) < before) || (anchor && anchor.workspace_id !== row.workspace_id)) return false;
-    if (row.request_id) return row.request_id === requestId;
-    return row.url === url;
-  });
-}
-
 export interface TabDiffState {
-  lastSuccess: ResponseSnapshot | null;
   latest: ResponseSnapshot | null;
   previous: ResponseSnapshot | null;
   pinned: ResponseSnapshot | null;
@@ -373,7 +301,7 @@ export class ResponseDiffHistory {
   private ensure(tabKey: string): TabDiffState {
     let entry = this.map.get(tabKey);
     if (!entry) {
-      entry = { latest: null, previous: null, pinned: null, lastSuccess: null };
+      entry = { latest: null, previous: null, pinned: null };
       this.map.set(tabKey, entry);
       if (this.map.size > this.maxTabs) {
         const oldest = this.map.keys().next().value;
@@ -386,13 +314,10 @@ export class ResponseDiffHistory {
   /** Record a response observation for `tabKey`. If `ref` is a new response
    *  object (distinct from the previous observation), shifts prior `latest`
    *  into `previous`. Returns the updated state. */
-  observe(tabKey: string, snap: ResponseSnapshot, live = true): TabDiffState {
+  observe(tabKey: string, snap: ResponseSnapshot): TabDiffState {
     const st = this.ensure(tabKey);
     if (st.latest && st.latest !== snap) {
       st.previous = { ...st.latest, label: 'Previous' };
-    }
-    if (live && snap.status >= 200 && snap.status < 300) {
-      st.lastSuccess = { ...snap, label: 'Last success in this tab' };
     }
     st.latest = snap;
     return st;
@@ -411,7 +336,7 @@ export class ResponseDiffHistory {
   }
 
   get(tabKey: string): TabDiffState {
-    return this.map.get(tabKey) ?? { latest: null, previous: null, pinned: null, lastSuccess: null };
+    return this.map.get(tabKey) ?? { latest: null, previous: null, pinned: null };
   }
 
   /** Drop tabs that are no longer open so closed tabs do not retain large bodies. */

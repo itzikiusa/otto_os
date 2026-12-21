@@ -49,7 +49,6 @@ mod script_secrets;
 mod send;
 mod settings_guard;
 mod steps;
-mod timing;
 mod tunnel;
 mod vars;
 

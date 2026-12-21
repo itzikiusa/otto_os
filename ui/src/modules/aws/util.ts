@@ -33,7 +33,8 @@ export function fmtDate(iso: string | null | undefined): string {
 
 export function fmtLogTimestamp(ms: number): string {
   const d = new Date(ms);
-  return Number.isNaN(d.getTime()) ? '—' : d.toISOString().replace('T', ' ').replace('Z', '');
+  const p = (n: number, w = 2) => String(n).padStart(w, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`;
 }
 
 export function formatLogMessage(msg: string): { json: boolean; text: string } {

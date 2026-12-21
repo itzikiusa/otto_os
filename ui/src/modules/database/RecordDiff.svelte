@@ -69,9 +69,8 @@
   const shown = $derived(onlyDiff ? rows.filter((r) => r.kind !== 'same') : rows);
 
   function show(v: unknown, present: boolean): string {
-    if (!present) return 'Missing field';
-    if (v === null || v === undefined) return 'NULL';
-    return typeof v === 'string' ? JSON.stringify(v) : cellStr(v);
+    if (!present) return '—';
+    return v === null || v === undefined ? '∅' : cellStr(v);
   }
 
   function copyPatch(): void {

@@ -67,62 +67,6 @@ fn background(settings: &Value, provider: &str) -> Option<String> {
     ))
 }
 
-/// Strip one-turn omitted section names from an ACP `workspace_background`
-/// payload so those sections are actually excluded from the turn's background
-/// context (OT-07.15).
-pub(super) fn strip_omitted_background_sections(
-    bg: Option<String>,
-    omitted: &[String],
-) -> Option<String> {
-    let raw = bg?;
-    if omitted.is_empty() {
-        return Some(raw);
-    }
-    let Some((header, json_part)) = raw.split_once('\n') else {
-        return Some(raw);
-    };
-    let Ok(Value::Object(mut fields)) = serde_json::from_str::<Value>(json_part) else {
-        return Some(raw);
-    };
-    let mut keys_to_drop: std::collections::HashSet<&'static str> =
-        std::collections::HashSet::new();
-    for name in omitted {
-        let lower = name.trim().to_ascii_lowercase();
-        match lower.as_str() {
-            "goal" | "goal_md" | "workspace_goal" => {
-                keys_to_drop.insert("goal");
-            }
-            "shared_text" | "extra_context" | "extra_context_md" => {
-                keys_to_drop.insert("shared_text");
-            }
-            "curated_memory" | "memory" | "memory_md" | "workspace_memory" => {
-                keys_to_drop.insert("curated_memory");
-            }
-            "decisions" | "decisions_md" => {
-                keys_to_drop.insert("decisions");
-            }
-            "references" => {
-                keys_to_drop.insert("references");
-            }
-            "artifacts" => {
-                keys_to_drop.insert("artifacts");
-            }
-            _ => {
-                fields.remove(&lower);
-                fields.remove(name.trim());
-            }
-        }
-    }
-    for key in keys_to_drop {
-        fields.remove(key);
-    }
-    if fields.is_empty() {
-        return None;
-    }
-    let next_json = serde_json::to_string(&fields).ok()?;
-    Some(format!("{header}\n{next_json}"))
-}
-
 impl AgentRuntime {
     /// Recheck consent at send time. The CLI may have been started long
     /// before a message arrived, including while this setting was enabled.

@@ -362,7 +362,6 @@ fn window(
     let reset = resets_at.is_some_and(|r| r <= now);
     let left = (!reset).then_some(left.clamp(0.0, 100.0));
     WindowLimit {
-        pace: None,
         observed_at: None,
         id,
         name,

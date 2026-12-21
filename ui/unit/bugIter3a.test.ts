@@ -29,10 +29,6 @@ test('StateCards failure calculation falls back safely on invalid started_at or 
 test('JiraIssueEditor serializeFieldValue survives invalid datetime and beginEdit aborts on issue switch', async () => {
   const dMeta = deferred<Array<{ key: string; schema_type: string; allowed_values: unknown[] }>>();
   const mod = loadSource(src('modules/product/jira/issueEditorState.svelte.ts'), {
-    '../intelligence/issuePreflight': loadSource(
-      new URL('../src/modules/product/intelligence/issuePreflight.ts', import.meta.url),
-      { '../../../lib/api/client': { api: {} } },
-    ),
     '../../../lib/api/issues': {
       editMeta: () => dMeta.promise,
       transitions: async () => [],

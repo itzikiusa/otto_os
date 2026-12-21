@@ -403,7 +403,6 @@ fn overview_row(request: &ApiRequest) -> ApiOverviewRequest {
             .unwrap_or("none")
             .to_string(),
         has_ssh: request.ssh_connection_id.is_some(),
-        ssh_connection_id: request.ssh_connection_id.clone(),
         agent_authored: is_agent_authored(request),
         updated_at: request.updated_at,
         position: request.position,

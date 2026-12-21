@@ -100,7 +100,6 @@ async fn grant_conn_ops(
             children: None,
             grantable_operations: vec![],
             credential_connection_id: None,
-            metadata: None,
         })
         .collect();
     access_repo
@@ -513,7 +512,6 @@ async fn resolve_ssh_connection_validates_kind_rbac_policy_and_ssh_params() {
         children: None,
         grantable_operations: vec![],
         credential_connection_id: None,
-        metadata: None,
     }];
     let actor = AccessActor {
         real_user_id: root.id.clone(),

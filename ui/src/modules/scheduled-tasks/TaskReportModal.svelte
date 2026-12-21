@@ -1,5 +1,4 @@
 <script lang="ts">
-  import ReportHistory from './ReportHistory.svelte';
   import { onDestroy } from 'svelte';
   import { latestOnly } from '../../lib/latest';
   import { authedText } from '../../lib/api/client';
@@ -12,12 +11,11 @@
   import { loadErrorText } from '../../lib/loadError';
 
   interface Props {
-    taskId: string;
     runId: string;
     taskName: string;
     onclose: () => void;
   }
-  let { taskId, runId, taskName, onclose }: Props = $props();
+  let { runId, taskName, onclose }: Props = $props();
 
   let reportText = $state('');
   let reportLoading = $state(true);
@@ -62,7 +60,6 @@
 </script>
 
 <Modal title={taskName ? `Report — ${taskName}` : 'Report'} width={760} {onclose}>
-  {#if !reportLoading && !reportError}<ReportHistory {taskId} {runId} text={reportText} />{/if}
   {#if reportLoading || reportError}
     <LoadState
       what="the report"

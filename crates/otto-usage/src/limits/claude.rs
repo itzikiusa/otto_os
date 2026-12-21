@@ -426,7 +426,6 @@ pub(crate) fn served(
             let reset = w.resets_at.is_some_and(|r| r <= now);
             let used = (!reset).then_some(w.used_percent);
             WindowLimit {
-                pace: None,
                 observed_at: Some(w.observed_at),
                 id: id.clone(),
                 name: w.name.clone(),

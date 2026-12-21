@@ -7,7 +7,7 @@ import { safeJsonParseResult } from '../../../lib/safeJson.ts';
 export type ConditionOp = 'is' | 'is_not' | 'gt' | 'lt' | 'contains' | 'empty';
 
 export interface ConditionRule {
-  /** An expression path or call: `len(run.repos)`, `run.input.pr`, `score`. */
+  /** An expression path or call: `len(run.repos)`, `run.input.pr`, `output.score`. */
   field: string;
   op: ConditionOp;
   value: string;
@@ -70,6 +70,6 @@ export function ruleFields(inputKeys: readonly string[]): { field: string; label
   return [
     { field: 'len(run.repos)', label: 'Number of repositories' },
     ...inputKeys.map((k) => ({ field: `run.input.${k}`, label: `Run input · ${k}` })),
-    { field: 'result', label: 'Previous step · result' },
+    { field: 'output.result', label: 'Previous step · result' },
   ];
 }

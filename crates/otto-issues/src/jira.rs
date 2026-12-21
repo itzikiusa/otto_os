@@ -219,7 +219,7 @@ pub struct JiraField {
 }
 
 /// One selectable value for an editable Jira field (option, version, component, user, …).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FieldOption {
     /// Identifier to send back in the PUT body — Jira `id`, or `accountId` for users,
     /// or the `value`/`key`/`name` fallback. Labels key on their own string value.
@@ -269,31 +269,12 @@ pub struct JiraLink {
     pub issue_type: String,
 }
 
-/// A field required or exposed by a Jira transition screen
-/// (`GET /rest/api/3/issue/{key}/transitions?expand=transitions.fields`, OT-32.11).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct TransitionField {
-    pub key: String,
-    pub name: String,
-    pub required: bool,
-    pub schema_type: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub items: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub allowed_values: Vec<FieldOption>,
-    #[serde(default)]
-    pub has_default_value: bool,
-}
-
 /// A status transition available for an issue.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct JiraTransition {
     pub id: String,
     pub name: String,
     pub to_status: String,
-    /// Transition screen fields returned by `?expand=transitions.fields` (OT-32.11).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub required_fields: Vec<TransitionField>,
 }
 
 /// A single entry in the issue changelog.
@@ -1373,14 +1354,12 @@ impl JiraClient {
         Ok(out)
     }
 
-    /// List the available status transitions for an issue, expanding any
-    /// transition screen fields so callers can preview required fields before
-    /// submitting an update (OT-32.11).
+    /// List the available status transitions for an issue.
     ///
-    /// Uses `GET /rest/api/3/issue/{key}/transitions?expand=transitions.fields`
+    /// Uses `GET /rest/api/3/issue/{key}/transitions`
     pub async fn list_transitions(&self, key: &str) -> Result<Vec<JiraTransition>> {
         let url = format!(
-            "{}/rest/api/3/issue/{}/transitions?expand=transitions.fields",
+            "{}/rest/api/3/issue/{}/transitions",
             self.t.base,
             path_seg(key)
         );
@@ -1405,27 +1384,12 @@ impl JiraClient {
     ///
     /// Uses `POST /rest/api/3/issue/{key}/transitions` with `{"transition":{"id":"..."}}`
     pub async fn transition_issue(&self, key: &str, transition_id: &str) -> Result<()> {
-        self.transition_issue_with_fields(key, transition_id, None)
-            .await
-    }
-
-    /// Transition an issue to a new status while supplying optional transition
-    /// screen fields (OT-32.11).
-    pub async fn transition_issue_with_fields(
-        &self,
-        key: &str,
-        transition_id: &str,
-        fields: Option<&serde_json::Map<String, serde_json::Value>>,
-    ) -> Result<()> {
         let url = format!(
             "{}/rest/api/3/issue/{}/transitions",
             self.t.base,
             path_seg(key)
         );
-        let mut payload = serde_json::json!({ "transition": { "id": transition_id } });
-        if let Some(map) = fields.filter(|m| !m.is_empty()) {
-            payload["fields"] = serde_json::Value::Object(map.clone());
-        }
+        let payload = serde_json::json!({ "transition": { "id": transition_id } });
 
         let req = self
             .t
@@ -1926,8 +1890,7 @@ pub(crate) fn stringify_value(v: &serde_json::Value) -> String {
     }
 }
 
-/// Parse a `transitions` response body into a list of [`JiraTransition`],
-/// including any expanded `fields` metadata (`?expand=transitions.fields`).
+/// Parse a `transitions` response body into a list of [`JiraTransition`].
 pub(crate) fn parse_transitions(body: &serde_json::Value) -> Vec<JiraTransition> {
     let arr = body
         .get("transitions")
@@ -1949,80 +1912,11 @@ pub(crate) fn parse_transitions(body: &serde_json::Value) -> Vec<JiraTransition>
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let mut required_fields = parse_transition_fields(t.get("fields"));
-            required_fields.sort_by(|a, b| b.required.cmp(&a.required).then(a.name.cmp(&b.name)));
             Some(JiraTransition {
                 id,
                 name,
                 to_status,
-                required_fields,
             })
-        })
-        .collect()
-}
-
-fn parse_transition_fields(fields_val: Option<&serde_json::Value>) -> Vec<TransitionField> {
-    let Some(map) = fields_val.and_then(|v| v.as_object()) else {
-        return Vec::new();
-    };
-    map.iter()
-        .map(|(key, meta)| {
-            let name = meta
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or(key)
-                .to_string();
-            let required = meta
-                .get("required")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let schema_type = meta
-                .get("schema")
-                .and_then(|s| s.get("type"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("string")
-                .to_string();
-            let items = meta
-                .get("schema")
-                .and_then(|s| s.get("items"))
-                .and_then(|v| v.as_str())
-                .map(ToString::to_string);
-            let has_default_value = meta
-                .get("hasDefaultValue")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let allowed_values = meta
-                .get("allowedValues")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|opt| {
-                            let id = opt
-                                .get("id")
-                                .and_then(|v| v.as_str())
-                                .or_else(|| opt.get("name").and_then(|v| v.as_str()))
-                                .or_else(|| opt.get("value").and_then(|v| v.as_str()))?
-                                .to_string();
-                            let label = opt
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .or_else(|| opt.get("value").and_then(|v| v.as_str()))
-                                .unwrap_or(&id)
-                                .to_string();
-                            Some(FieldOption { id, label })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            TransitionField {
-                key: key.clone(),
-                name,
-                required,
-                schema_type,
-                items,
-                allowed_values,
-                has_default_value,
-            }
         })
         .collect()
 }
@@ -3624,42 +3518,6 @@ mod tests {
         assert_eq!(transitions[0].to_status, "To Do");
         assert_eq!(transitions[1].name, "In Progress");
         assert_eq!(transitions[2].to_status, "Done");
-    }
-
-    #[test]
-    fn test_parse_transitions_with_required_fields() {
-        let body = serde_json::json!({
-            "transitions": [{
-                "id": "41",
-                "name": "Ready for Dev",
-                "to": {"name": "Ready for Dev", "id": "4"},
-                "fields": {
-                    "customfield_10016": {
-                        "required": true,
-                        "name": "Story Points",
-                        "schema": {"type": "number"},
-                        "hasDefaultValue": false
-                    },
-                    "resolution": {
-                        "required": true,
-                        "name": "Resolution",
-                        "schema": {"type": "resolution"},
-                        "allowedValues": [{"id": "1", "name": "Done"}]
-                    }
-                }
-            }]
-        });
-        let transitions = parse_transitions(&body);
-        assert_eq!(transitions.len(), 1);
-        assert_eq!(transitions[0].required_fields.len(), 2);
-        assert!(transitions[0]
-            .required_fields
-            .iter()
-            .any(|f| f.key == "customfield_10016" && f.required));
-        assert!(transitions[0]
-            .required_fields
-            .iter()
-            .any(|f| f.key == "resolution" && f.allowed_values.len() == 1));
     }
 
     // ── stringify_value tests ────────────────────────────────────────────────

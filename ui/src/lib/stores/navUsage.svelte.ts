@@ -1,12 +1,13 @@
 // The sidebar's "used lately" list and its More row (lib/sidebarMore.ts).
-// The signed-in user's device history works offline. Admin telemetry can
-// refine it, but never seeds another account's local history.
+// The used list is read ONCE per app load (root only — the telemetry routes
+// are) and cached per device, so the first paint already has it; the More
+// row's open state is remembered per device.
 import { api } from '../api/client';
 import { safeJsonParse } from '../safeJson';
 import type { NavigationCount } from '../api/types';
 import { navBadge } from '../navBadge';
 import { navIdForModule, type SidebarModule, type SidebarSection } from '../sidebar';
-import { DEFAULT_SHOWN, shownModules, splitMore, usedModules } from '../sidebarMore';
+import { shownModules, splitMore, usedModules } from '../sidebarMore';
 import { lsGet, lsSet } from '../storage';
 import { ui } from './ui.svelte';
 
@@ -15,47 +16,27 @@ const MORE_KEY = 'otto_sidebar_more_open';
 /** The only modules that carry a badge today (lib/navBadge.ts). */
 const BADGED = ['agents', 'threads', 'workflows'];
 
+function cachedUsed(): string[] | null {
+  const v: unknown = safeJsonParse<unknown>(lsGet(USED_KEY), null);
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : null;
+}
+
 class NavUsage {
-  used = $state<string[] | null>(null);
+  used = $state<string[] | null>(cachedUsed());
   moreOpen = $state(lsGet(MORE_KEY) === '1');
-  private owner = '';
-  private loaded = '';
-  private remote: string[] = [];
-  private previous = '';
+  #loading = false;
 
-  // Do not move a clicked item out of More under the pointer. Learn the
-  // current visit now and apply it at the next navigation.
-  visit(user: string | undefined, id: string): void {
-    if (this.owner !== user) {
-      this.owner = user ?? '';
-      this.loaded = '';
-      this.remote = [];
-      this.previous = '';
-      this.used = null;
-    }
-    if (!user || !id || id === this.previous) return;
-    this.previous = id;
-    const key = USED_KEY + '.' + user;
-    const now = Date.now();
-    const raw = safeJsonParse<unknown>(lsGet(key), null);
-    const recent = Array.isArray(raw) ? raw.filter((row): row is [string, number] =>
-      Array.isArray(row) && typeof row[0] === 'string' && typeof row[1] === 'number' &&
-      row[1] > now - 30 * 86400000 && row[1] <= now).slice(0, 24) : [];
-    this.used = [...new Set([...recent.map(([item]) => item), ...(this.remote.length ? this.remote : DEFAULT_SHOWN)])];
-    lsSet(key, JSON.stringify([[id, now], ...recent.filter(([item]) => item !== id)].slice(0, 24)));
-  }
-
+  /** Refresh the used list (once per load; a failure keeps the cache). */
   async load(): Promise<void> {
-    const user = this.owner;
-    if (!user || this.loaded === user) return;
-    this.loaded = user;
+    if (this.#loading) return;
+    this.#loading = true;
     try {
       const ids = usedModules(await api.get<NavigationCount[]>('/telemetry/navigation?days=30'), navIdForModule);
-      if (!ids.length || this.owner !== user) return;
-      this.remote = ids;
-      this.used = [...new Set([...ids, ...(this.used ?? [])])];
+      if (ids.length === 0) return;
+      this.used = ids;
+      lsSet(USED_KEY, JSON.stringify(ids));
     } catch {
-      /* Keep the local ranking. */
+      /* no telemetry here: the cache or the defaults stand */
     }
   }
 

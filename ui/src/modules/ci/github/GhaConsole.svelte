@@ -41,7 +41,6 @@
   import ListDetail from '../../../lib/components/side/ListDetail.svelte';
   import type { MenuItem } from '../../../lib/contextmenu.svelte';
   import { auth } from '../../../lib/stores/auth.svelte';
-  import { taskTargets } from '../../../lib/taskTargets.svelte';
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import { loadErrorText } from '../../../lib/loadError';
   import { copyWithToast } from '../../../lib/clipboard';
@@ -54,15 +53,13 @@
   import { ghaApi } from '../../../lib/api/gha';
   import type { GhaActionResult, GhaConnection } from '../../../lib/api/types';
   import { ghaStatus, isLive, landing, landingJob, paneRows, runUrl, wfKey, type PaneRow } from './ghaModel';
-  import { runCancel, runRerun, runScopedJobRerun } from './ghaActions';
-  import type { RunRerunAdvisory } from '../ciAnalysisModel';
+  import { runCancel, runRerun } from './ghaActions';
   import { getGhaViewState, NO_HISTORY_FILTER, selectGha, setGhaViewState, type GhaHistoryFilter, type GhaSel, type GhaTab, type GhaViewState } from './ghaViewState';
   import GhaPane from './GhaPane.svelte';
   import GhaRunPage from './GhaRunPage.svelte';
 
   const Dispatch = lazyComponent(() => import('./GhaDispatchModal.svelte'));
   const Review = lazyComponent(() => import('./GhaReviewDialog.svelte'));
-  const Diagnose = lazyComponent(() => import('./GhaDiagnoseAside.svelte'));
 
   interface Props {
     connections: GhaConnection[];
@@ -104,52 +101,11 @@
   let viewError = $state('');
   let dispatchFor = $state.raw<{ repo: string; workflow: number; ref?: string } | null>(null);
   let reviewOpen = $state(false);
-  let reviewEnvId = $state<number | undefined>(undefined);
-  function openReview(envId?: number): void {
-    reviewEnvId = envId;
-    reviewOpen = true;
-  }
-  let investigateFor = $state.raw<{
-    repo: string;
-    runId: number;
-    runNumber: number;
-    attempt: number;
-    jobId: number;
-    jobName: string;
-  } | null>(null);
-  let runAdvisory = $state.raw<RunRerunAdvisory | null>(null);
   /** Bumped after an action: the run is read again now (and followed while it runs). */
   let runNonce = $state(0);
 
   let statusPoller: Poller | null = null;
   let runPoller: Poller | null = null;
-
-  // The newest run may be implicit in sel. Capture the concrete run and
-  // attempt on screen, including a previously selected historical attempt.
-  $effect(() => {
-    const capture: NonNullable<typeof taskTargets.github> = () => {
-      const run = view?.run;
-      if (!isPageActive() || !run || !sel || run.id !== runId || run.repo !== sel.repo ||
-        run.workflow_id !== sel.workflow || conn.account_missing || !conn.repos.includes(run.repo)) return null;
-      const attempt = sel.attempt ?? view?.jobs[0]?.run_attempt ?? run.run_attempt;
-      return { kind: 'ci', controller: connId, job: run.repo, number: run.id,
-        github: { workflow: run.workflow_id, attempt },
-        label: 'GitHub Actions · ' + run.repo + ' · ' + run.name + ' #' + run.run_number + ' · attempt ' + attempt };
-    };
-    taskTargets.github = capture;
-    // Selecting an already mounted connection does not trigger the mount
-    // effect below. Use the same path as a manual run selection.
-    const onSelect = (event: Event) => {
-      if ((event as CustomEvent<string>).detail !== connId || conn.account_missing) return;
-      const next = getGhaViewState(connId).sel;
-      if (next?.run && conn.repos.includes(next.repo)) pick(next);
-    };
-    window.addEventListener('otto:ci-select', onSelect);
-    return () => {
-      window.removeEventListener('otto:ci-select', onSelect);
-      if (taskTargets.github === capture) delete taskTargets.github;
-    };
-  });
 
   // A connection switch (or the first mount) restores that connection's kept
   // view and paints from page memory, then reads the pane.
@@ -180,8 +136,6 @@
       viewError = '';
       dispatchFor = null;
       reviewOpen = false;
-      investigateFor = null;
-      runAdvisory = null;
       if (!m.pins) void loadPins(id);
     });
     statusPoller = untrack(() => pollWhileVisible((signal) => loadStatus(id, signal), { ms: 15_000 }));
@@ -371,8 +325,6 @@
     // unchanged. Nothing will reload a view cleared on that transition.
     if (!same || runId !== (s.run ?? runs?.runs[0]?.id ?? null) || sel?.attempt !== s.attempt) {
       reviewOpen = false;
-      investigateFor = null;
-      runAdvisory = null;
       view = null;
       viewError = '';
     }
@@ -448,33 +400,9 @@
 
   const waiting = $derived(!!view?.pending.length);
   const startRun = () => sel && (dispatchFor = { repo: sel.repo, workflow: sel.workflow, ref: view?.run.head_branch });
-  function openInvestigation(targetJob: { id: number; name: string; run_attempt: number }): void {
-    const run = view?.run;
-    if (!run) return;
-    investigateFor = {
-      repo: run.repo,
-      runId: run.id,
-      runNumber: run.run_number,
-      attempt: targetJob.run_attempt || run.run_attempt,
-      jobId: targetJob.id,
-      jobName: targetJob.name,
-    };
-  }
   function more(): MenuItem[] {
     const out: MenuItem[] = [];
     const run = view?.run;
-    const failedTarget = view
-      ? (job && ghaStatus(job).key === 'failed'
-          ? job
-          : view.jobs.find((j) => ghaStatus(j).key === 'failed'))
-      : undefined;
-    if (failedTarget) {
-      out.push({
-        label: 'Investigate failure…',
-        icon: 'assistant',
-        action: () => openInvestigation(failedTarget),
-      });
-    }
     if (canEdit && sel && waiting) out.push({ label: 'Run workflow…', icon: 'play', action: startRun });
     if (canEdit && run) {
       const owner = conn, pickedJob = job;
@@ -485,8 +413,7 @@
         out.push({ label: 'Cancel run…', icon: 'stop', danger: true, action: () => current() && void runCancel(owner, run, current).then(acted) });
       } else {
         const sameJob = () => current() && job?.id === pickedJob?.id;
-        const advisory = typeof runAdvisory !== 'undefined' ? runAdvisory : null;
-        out.push({ label: 'Re-run…', icon: 'refresh', action: () => sameJob() && void runRerun(owner, run, failed, pickedJob, sameJob, advisory).then(acted) });
+        out.push({ label: 'Re-run…', icon: 'refresh', action: () => sameJob() && void runRerun(owner, run, failed, pickedJob, sameJob).then(acted) });
       }
     }
     if (sel) {
@@ -518,7 +445,7 @@
 </script>
 
 {#snippet primaryAction()}
-  {#if waiting}<button type="button" class="btn primary" onclick={() => openReview()} data-testid="gha-review-btn">Review approval…</button>
+  {#if waiting}<button type="button" class="btn primary" onclick={() => (reviewOpen = true)} data-testid="gha-review-btn">Review approval…</button>
   {:else if canEdit && sel}<button type="button" class="btn primary" onclick={startRun} data-testid="gha-run-btn">Run workflow…</button>{/if}
 {/snippet}
 
@@ -602,17 +529,8 @@
               history = f;
               setGhaViewState(connId, { history: f });
             }}
-            onreview={(envId) => openReview(envId)}
+            onreview={() => (reviewOpen = true)}
             onretry={() => (runPoller ? runPoller.now() : runNonce++)}
-            oninvestigate={openInvestigation}
-            onscopedrerun={canEdit && !isLive(view.run)
-              ? (targetJob) => {
-                  const owner = conn, run = view!.run;
-                  const still = () => conn.id === owner.id && view?.run.id === run.id && !isLive(view.run);
-                  void runScopedJobRerun(owner, run, targetJob, still).then(acted);
-                }
-              : undefined}
-            onadvisory={(adv) => (runAdvisory = adv)}
           />
         {:else if viewError || (runsError && !runs)}
           <LoadState variant="page" empty what="the run" error={viewError || runsError} onretry={refresh} />
@@ -628,22 +546,6 @@
         {:else}
           <LoadState variant="page" empty what="the run" loading />
         {/if}
-        {#snippet detail()}
-          {#if investigateFor && Diagnose.component}
-            {#key `${investigateFor.repo}#${investigateFor.runId}:${investigateFor.attempt}:${investigateFor.jobId}`}
-              <Diagnose.component
-                {conn}
-                repo={investigateFor.repo}
-                runId={investigateFor.runId}
-                runNumber={investigateFor.runNumber}
-                attempt={investigateFor.attempt}
-                jobId={investigateFor.jobId}
-                jobName={investigateFor.jobName}
-                onclose={() => (investigateFor = null)}
-              />
-            {/key}
-          {/if}
-        {/snippet}
       </ListDetail>
     {/if}
   </PageBody>
@@ -653,7 +555,7 @@
   <Dispatch.component {conn} repo={dispatchFor.repo} workflow={dispatchFor.workflow} initialRef={dispatchFor.ref} onclose={() => (dispatchFor = null)} ondone={acted} />
 {/if}
 {#if reviewOpen && view && Review.component}
-  <Review.component {conn} run={view.run} jobs={view.jobs} pending={view.pending} canAnswer={canEdit} initialEnvironmentId={reviewEnvId} onclose={() => { reviewOpen = false; reviewEnvId = undefined; }} ondone={acted} />
+  <Review.component {conn} run={view.run} jobs={view.jobs} pending={view.pending} canAnswer={canEdit} onclose={() => (reviewOpen = false)} ondone={acted} />
 {/if}
 
 <style>

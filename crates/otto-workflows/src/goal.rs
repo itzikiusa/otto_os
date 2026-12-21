@@ -39,9 +39,6 @@ pub fn validate_spec(spec: &GoalSpec) -> Result<(), String> {
     if !(1..=40).contains(&spec.criteria.len()) {
         return Err("criteria: add 1 to 40 criteria".into());
     }
-    if spec.criteria.iter().all(|c| c.advisory) {
-        return Err("criteria: at least one must be required".into());
-    }
     let mut seen = std::collections::HashSet::new();
     for (i, c) in spec.criteria.iter().enumerate() {
         let id_ok = (1..=64).contains(&c.id.len())
@@ -139,15 +136,9 @@ pub fn work_prompt(spec: &GoalSpec, instructions: Option<&str>) -> String {
     list(&mut out, "Out of scope", &spec.out_of_scope);
     list(&mut out, "Links", &spec.links);
     list(&mut out, "Skills to use", &spec.skills);
-    out.push_str("\n\nDone when every required criterion is met with evidence. Advisory checks only record observations:\n");
+    out.push_str("\n\nDone when every criterion is met with evidence:\n");
     for c in &spec.criteria {
-        let _ = write!(
-            out,
-            "- [{}] {}{} (",
-            c.id,
-            if c.advisory { "Advisory: " } else { "" },
-            c.text.trim()
-        );
+        let _ = write!(out, "- [{}] {} (", c.id, c.text.trim());
         write_how_checked(&mut out, c);
         out.push_str(")\n");
     }
@@ -249,7 +240,6 @@ pub fn goal_workflow(spec: &GoalSpec, repo: Option<&GoalRepo<'_>>) -> BuiltGoal 
     let research = spec.work == GoalWork::Research;
     if research && !criteria.iter().any(|c| c.id == "report") {
         criteria.push(Criterion {
-            advisory: false,
             id: "report".into(),
             text: "findings.md exists and is not empty".into(),
             verify: VerifyKind::Command,
@@ -265,7 +255,7 @@ pub fn goal_workflow(spec: &GoalSpec, repo: Option<&GoalRepo<'_>>) -> BuiltGoal 
         "instructions": spec.checker.instructions.clone().unwrap_or_default(),
         "final_review": spec.final_review}}),
     );
-    let mut body = node(
+    let body = node(
         "goal",
         "loop",
         "Work toward the goal",
@@ -274,21 +264,12 @@ pub fn goal_workflow(spec: &GoalSpec, repo: Option<&GoalRepo<'_>>) -> BuiltGoal 
         "max_iterations": budget.iterations, "max_active_s": budget.active_s,
         "stop_on_repeat_failure": true, "hold_when_unmet": true, "steps": steps}),
     );
-    if research && !spec.links.is_empty() {
-        body.params["goal_sources"] = json!(spec.links);
-    }
     let repo = repo.filter(|_| !research);
     BuiltGoal {
         name: format!("Goal · {}", spec.title.trim()),
         description: spec.goal.trim().lines().next().unwrap_or("").to_string(),
         graph: goal_graph(body),
-        input: {
-            let mut input = goal_input(spec.title.trim(), repo);
-            if research && !spec.links.is_empty() {
-                input["goal"]["sources"] = json!(spec.links);
-            }
-            input
-        },
+        input: goal_input(spec.title.trim(), repo),
     }
 }
 
@@ -326,7 +307,6 @@ pub fn review_fix_loop(opts: ReviewFixOpts) -> Result<WorkflowNode, String> {
         return Err("review_fix_loop: the check is the gate, drop require_pass".into());
     }
     let mut criteria = vec![Criterion {
-        advisory: false,
         id: "review-passes".into(),
         text: "A fresh independent review passes".into(),
         verify: VerifyKind::Expr,
@@ -404,7 +384,6 @@ pub fn fix_review_workflow(
         review.id, review.pr_number, plan.head_sha, plan.base_sha, plan.summary,
         findings.join("\n"));
     let critical = Criterion {
-        advisory: false,
         id: "critical-checks".into(),
         text: "Relevant critical-path checks pass with recorded evidence".into(),
         verify: VerifyKind::Agent,
@@ -514,7 +493,6 @@ pub fn goal_spec_from_loop_args(
                 c.verify.clone()
             };
             Criterion {
-                advisory: false,
                 id: criterion_id(&c.id, i),
                 text: c.text.clone(),
                 verify,

@@ -12,7 +12,7 @@ import { plural } from '../../plural';
 import { ws } from '../workspace.svelte';
 import type { ApiCollection, ApiRequest, Id, UpsertApiRequestReq } from '../../api/types';
 import {
-  detectAndParse, parseImportFile, collectionToPostman, isImportedEnvironment, environmentUpsertFor, type ImportedDoc, type ImportedEnvironment,
+  detectAndParse, collectionToPostman, isImportedEnvironment, environmentUpsertFor, type ImportedDoc, type ImportedEnvironment,
 } from '../../api/importers';
 import type { ApiClientStore } from '../apiClient.svelte';
 
@@ -64,8 +64,7 @@ export class ApiCollectionsSync {
     const targetWid = this.host.wsId();
     try {
       const text = await file.text();
-      const parsed = await parseImportFile(text, file.name);
-      if (current() && targetWid) await this.importParsed(parsed, false, targetWid);
+      if (current() && targetWid) await this.importParsed(detectAndParse(text, file.name), false, targetWid);
     } catch (error) {
       if (current()) toasts.error('Couldn’t import the file', loadErrorText(error));
     }
@@ -156,8 +155,7 @@ export class ApiCollectionsSync {
       toasts.error(`Couldn’t import ${plural(failed, 'item')} of “${parsed.name}”`, firstError);
     }
     if (!quiet && !failed) {
-      const format = { postman: 'Postman', openapi: 'OpenAPI', har: 'HAR' }[parsed.format];
-      toasts.success('Imported', `${parsed.name} · ${plural(parsed.requests.length, 'request')} · ${format}`);
+      toasts.success('Imported', `${parsed.name} · ${parsed.requests.length} request(s) (${parsed.format})`);
     }
     return { created: true, failed };
   }
@@ -174,7 +172,7 @@ export class ApiCollectionsSync {
       const secrets = env.secretKeys?.length ?? 0;
       toasts.success(
         'Environment imported',
-        `${env.name} · ${plural(Object.keys(env.variables).length, 'variable')}${secrets ? `, ${secrets} kept in the Keychain` : ''}`,
+        `${env.name} · ${Object.keys(env.variables).length} variable(s)${secrets ? `, ${secrets} kept in the Keychain` : ''}`,
       );
     }
     return saved != null;
@@ -253,17 +251,11 @@ export class ApiCollectionsSync {
     return (await this.postmanSyncDetailed(apiKey, remember, targetWorkspaceId)).ok;
   }
 
-  /** Fetch once so a reviewed update can apply the same snapshot. */
-  async gitReadCollections(repoId: Id): Promise<{ name: string; content: string }[]> {
-    const res = await api.post<{ files: { name: string; content: string }[] }>(`/repos/${encodeURIComponent(repoId)}/api-collections/pull`, {});
-    return res.files;
-  }
-
   /** Pull Postman collection files from a connected git repo and import them. */
   async gitPullCollections(repoId: Id, targetWorkspaceId?: Id): Promise<void> {
     const targetWid = targetWorkspaceId ?? this.host.wsId();
     if (!targetWid) throw new Error('No workspace selected.');
-    const files = await this.gitReadCollections(repoId);
+    const res = await api.post<{ files: { name: string; content: string }[] }>(`/repos/${encodeURIComponent(repoId)}/api-collections/pull`, {});
     // Three different outcomes, reported separately: a file that isn't a
     // collection (parse error) is SKIPPED; one whose save failed (API error,
     // read-only — importParsed already toasted the cause) FAILED; only a
@@ -271,7 +263,7 @@ export class ApiCollectionsSync {
     let imported = 0;
     let skipped = 0;
     let failed = 0;
-    for (const f of files) {
+    for (const f of res.files) {
       let doc: ImportedDoc;
       try {
         doc = detectAndParse(f.content, f.name);

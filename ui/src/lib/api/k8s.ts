@@ -27,7 +27,6 @@ import type {
   K8sLogsOpts,
   K8sLogTarget,
   K8sMetricsResp,
-  K8sMaintenanceTarget,
   K8sMonitorConfig,
   K8sMonitorEvent,
   K8sMonitorOverviewRow,
@@ -119,18 +118,6 @@ export const k8sApi = {
       `/k8s/clusters/${enc(id)}/resources${qs({ kind, ns: opts.ns ?? '', label: opts.label || undefined, q: opts.q || undefined })}`,
       ifNoneMatch,
       signal,
-    ).catch((error: unknown) => {
-      // A watch here is a conditional list poll. On a rejected validator
-      // re-list once, retaining the exact namespace, label and abort signal.
-      if (!signal?.aborted && ifNoneMatch && error instanceof ApiError &&
-          (error.status === 410 || error.status === 412)) {
-        return k8sApi.resourcesIfChanged(id, kind, opts, null, signal);
-      }
-      throw error;
-    }),
-  availability: (id: string, kind: K8sResourceKind, ns: string, name: string) =>
-    api.get<K8sResourceDetail>(
-      `/k8s/clusters/${enc(id)}/resource${qs({ kind, ns, name, sections: 'manifest', budgets: true })}`,
     ),
   resource: (id: string, kind: K8sResourceKind, ns: string, name: string, signal?: AbortSignal) =>
     api.get<K8sResourceDetail>(
@@ -158,8 +145,6 @@ export const k8sApi = {
     api.get<K8sMonitorOverviewRow[]>(`/k8s/monitor/overview${qs({ window })}`, signal),
   monitorWorkloads: (id: string, window: string, ns?: string, signal?: AbortSignal) =>
     api.get<K8sMonitorWorkloadsResp>(`/k8s/clusters/${enc(id)}/monitor/workloads${qs({ window, ns: ns || undefined })}`, signal),
-  monitorMaintenance: (id: string, target: K8sMaintenanceTarget, mute: boolean) =>
-    api.post<{ target: K8sMaintenanceTarget; maintenance_until: number|null }>(`/k8s/clusters/${enc(id)}/monitor/workloads`, { target, mute }),
   monitorSeries: (id: string, p: { metric: string; workload?: string; pod?: string; ns?: string; window: string; step?: number }, signal?: AbortSignal) =>
     api.get<K8sMonitorSeries>(`/k8s/clusters/${enc(id)}/monitor/series${qs(p)}`, signal),
   monitorEvents: (id: string, p: { window: string; class?: string; workload?: string; ns?: string; limit?: number }, signal?: AbortSignal) =>

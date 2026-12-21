@@ -147,15 +147,6 @@ fn ui_tools_are_classified() {
 
 #[test]
 fn ui_error_envelope_shape() {
-    for code in [
-        "suspended_human_selection",
-        "reclaimed_by_user",
-        "refused_policy",
-    ] {
-        let refusal = ui_error_envelope(code, "blocked");
-        assert_eq!(refusal["executed"], false);
-        assert_eq!(refusal["content"]["code"], code);
-    }
     let v = ui_error_envelope("pending_grant", "ask");
     assert_eq!(v["decision"], "error");
     assert_eq!(v["executed"], false);
@@ -3493,35 +3484,4 @@ fn comment_pr_forwards_side_old_line_and_commit_id() {
         (Some("old"), Some(7))
     );
     assert_eq!(body["commit_id"], "abc");
-}
-
-/// OT-07.27: `otto.request_secret` advertises `purpose`, `delivery` (`["handle", "value"]`),
-/// `ttl_seconds`, and `max_uses`, documents single-use opaque handle delivery for
-/// purpose-scoped requests (never raw secret bytes), and documents `otto.verify_own_api_token`.
-#[test]
-fn ot_07_27_request_secret_advertises_purpose_scoped_handle_and_local_verify() {
-    let specs = otto_tool_specs();
-    let spec = specs
-        .iter()
-        .find(|t| t["name"] == "otto.request_secret")
-        .expect("otto.request_secret must be advertised in otto_tool_specs");
-    let desc = spec["description"].as_str().unwrap_or("");
-    assert!(
-        desc.contains("opaque") && desc.contains("handle") && desc.contains("never the raw secret"),
-        "description must document single-use opaque handle delivery: {desc}"
-    );
-    assert!(
-        desc.contains("otto.verify_own_api_token"),
-        "description must document otto.verify_own_api_token local verification: {desc}"
-    );
-    let props = &spec["inputSchema"]["properties"];
-    assert_eq!(props["purpose"]["type"], "string");
-    assert!(props["purpose"]["description"]
-        .as_str()
-        .unwrap_or("")
-        .contains("otto.verify_own_api_token"));
-    assert_eq!(props["delivery"]["type"], "string");
-    assert_eq!(props["delivery"]["enum"], json!(["handle", "value"]));
-    assert_eq!(props["ttl_seconds"]["type"], "integer");
-    assert_eq!(props["max_uses"]["type"], "integer");
 }

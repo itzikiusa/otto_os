@@ -28,18 +28,11 @@ export type { QueuedExecutionSettings } from './queuedDrafts';
 export { isEngineThread, isRuntimeProvider, RUNTIME_PROVIDERS, asThreadSession, confirmsEffort, keepOutcome, turnOutcomeOf };
 
 const THREAD_COLLATOR = getCollator();
-const EMPTY_CHILDREN: RuntimeSession[] = [];
 const SESSION_STATUS: Record<ProviderSessionStatus, RuntimeSessionStatus> = {
   starting: 'starting', ready: 'idle', running: 'working', waiting: 'awaiting_permission', stopped: 'dormant', error: 'dormant',
 };
 export function isRuntimeThread(s: Session | null | undefined): boolean {
   return s?.meta?.runtime === 'structured';
-}
-
-function effectiveParentId(r: RuntimeSession): string | null {
-  const root = r.meta?.root_session_id;
-  if (r.meta?.source === 'thread_flow' && typeof root === 'string' && root && root !== r.id) return root;
-  return r.parent_id && r.parent_id !== r.id ? r.parent_id : null;
 }
 
 class RuntimeThreads {
@@ -104,24 +97,18 @@ class RuntimeThreads {
     }
   }
   private upsertParentIndex(r: RuntimeSession): void {
-    const pid = effectiveParentId(r);
+    const pid = r.parent_id;
     if (!pid) return;
     const prev = this.childrenByParentId[pid] ?? [];
     const idx = prev.findIndex((c) => c.id === r.id);
     const next = idx >= 0 ? prev.map((c, i) => (i === idx ? r : c)) : [...prev, r].sort((a, b) => THREAD_COLLATOR.compare(a.created_at ?? '', b.created_at ?? ''));
     this.childrenByParentId = { ...this.childrenByParentId, [pid]: next };
   }
-  private rowListeners = new Set<(r: RuntimeSession, parentId: string | null) => void>();
-  onRowChange(fn: (r: RuntimeSession, parentId: string | null) => void): () => void {
-    this.rowListeners.add(fn);
-    return () => { this.rowListeners.delete(fn); };
-  }
   private setRow(r: RuntimeSession): void {
-    const prev = this.allById[r.id], prevPid = prev ? effectiveParentId(prev) : null, nextPid = effectiveParentId(r);
+    const prev = this.allById[r.id];
     this.allById = { ...this.allById, [r.id]: r };
-    if (prevPid && prevPid !== nextPid) this.removeFromParentIndex(prevPid, r.id);
-    if (nextPid) this.upsertParentIndex(r);
-    for (const fn of this.rowListeners) fn(r, nextPid);
+    if (prev?.parent_id && prev.parent_id !== r.parent_id) this.removeFromParentIndex(prev.parent_id, r.id);
+    if (r.parent_id) this.upsertParentIndex(r);
     if (r.status === 'closed') {
       if (r.id in this.liveById) { const { [r.id]: _, ...rest } = this.liveById; this.liveById = rest; }
       this.closedById = { ...this.closedById, [r.id]: r };
@@ -131,8 +118,8 @@ class RuntimeThreads {
     }
   }
   private deleteRow(id: string): void {
-    const prev = this.allById[id], prevPid = prev ? effectiveParentId(prev) : null;
-    if (prevPid) this.removeFromParentIndex(prevPid, id);
+    const prev = this.allById[id];
+    if (prev?.parent_id) this.removeFromParentIndex(prev.parent_id, id);
     if (id in this.allById) { const { [id]: _, ...rest } = this.allById; this.allById = rest; }
     if (id in this.liveById) { const { [id]: _, ...rest } = this.liveById; this.liveById = rest; }
     if (id in this.closedById) { const { [id]: _, ...rest } = this.closedById; this.closedById = rest; }
@@ -140,15 +127,15 @@ class RuntimeThreads {
   private commitPartitioned(all: Record<string, RuntimeSession>): void {
     const nextLive: Record<string, RuntimeSession> = {}, nextClosed: Record<string, RuntimeSession> = {}, nextChildren: Record<string, RuntimeSession[]> = {};
     for (const id of Object.keys(all)) {
-      const row = all[id], pid = effectiveParentId(row);
-      if (pid) { (nextChildren[pid] ??= []).push(row); for (const fn of this.rowListeners) fn(row, pid); }
+      const row = all[id];
+      if (row.parent_id) (nextChildren[row.parent_id] ??= []).push(row);
       if (row.status === 'closed') nextClosed[id] = row; else nextLive[id] = row;
     }
     for (const pid of Object.keys(nextChildren)) nextChildren[pid].sort((a, b) => THREAD_COLLATOR.compare(a.created_at ?? '', b.created_at ?? ''));
     this.allById = all; this.liveById = nextLive; this.closedById = nextClosed; this.childrenByParentId = nextChildren;
   }
-  /** Child threads of `parentId` (oldest first), O(1) indexed lookup with stable empty reference. */
-  allChildrenOf(parentId: string | null | undefined): RuntimeSession[] { return parentId ? (this.childrenByParentId[parentId] ?? EMPTY_CHILDREN) : EMPTY_CHILDREN; }
+  /** Child threads of `parentId` (oldest first), O(1) indexed lookup. */
+  allChildrenOf(parentId: string | null | undefined): RuntimeSession[] { return parentId ? (this.childrenByParentId[parentId] ?? []) : []; }
   childrenOf(parentId: string | null | undefined): RuntimeSession[] { return parentId ? (this.childrenByParentId[parentId] ?? []).filter((s) => s.status !== 'closed') : []; }
   patchUiControl(id: string, grant: RuntimeSession['ui_control']): void { const cur = this.allById[id]; if (cur) this.setRow({ ...cur, ui_control: grant }); }
   patchMeta(id: string, meta: RuntimeSession['meta']): void { const cur = this.allById[id]; if (cur) this.setRow({ ...cur, meta }); }
@@ -689,7 +676,7 @@ class RuntimeThreads {
     return children;
   }
 
-  async prompt(id: string, req: RuntimePromptReq & { depends_on?: readonly string[]; submission_id?: string }, localAttachments?: readonly ComposerFile[]): Promise<RuntimePromptResp> {
+  async prompt(id: string, req: RuntimePromptReq, localAttachments?: readonly ComposerFile[]): Promise<RuntimePromptResp> {
     if (req.plan === undefined && runtimeDrafts.peek(id)?.plan) req = { ...req, plan: true };
     if (!threadPrefs.delegationInstructions && req.skip_delegation_instructions === undefined) {
       req = { ...req, skip_delegation_instructions: true };
@@ -783,9 +770,16 @@ export const runtimeThreads = new RuntimeThreads();
 uiControl.addSource({
   get: (id) => {
     const r = runtimeThreads.get(id);
-    return r ? { id: r.id, provider: sessionProviderSlug(r), title: r.title, meta: r.ui_control ? { ui_control: r.ui_control } : {} } : null;
+    return r
+      ? { id: r.id, provider: sessionProviderSlug(r), title: r.title, meta: r.ui_control ? { ui_control: r.ui_control } : {} }
+      : null;
   },
-  patch: (id, grant) => { runtimeThreads.patchUiControl(id, grant); },
+  patch: (id, grant) => {
+    runtimeThreads.patchUiControl(id, grant);
+  },
   onScreen: (id) => router.module === 'threads' && threads.paneIds.includes(id),
-  reveal: (id) => { if (router.module !== 'threads') router.go(`threads/${id}`); threads.selectThread(id); },
+  reveal: (id) => {
+    if (router.module !== 'threads') router.go(`threads/${id}`);
+    threads.selectThread(id);
+  },
 });

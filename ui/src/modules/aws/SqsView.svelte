@@ -1,6 +1,4 @@
 <script lang="ts">
-  import RedriveMonitor from './RedriveMonitor.svelte';
-  import { targetLabel, redriveThreshold, retention, fifoIssue, validMessageDelay } from './operations';
   import { getDateTimeFormat, getNumberFormat } from '../../lib/intlCache';
   import { safeJsonParse } from '../../lib/safeJson';
   import { rowMenu } from '../../lib/rowMenu';
@@ -86,16 +84,11 @@
     if ((tab === 'messages' && !canReceive) || (tab === 'send' && !canSend) || (tab === 'redrive' && !canRedrive)) tab = 'attributes';
   });
 
-  let queueSort = $state<'name' | 'messages' | 'dlq'>('name');
-  const shown = $derived.by(sortedQueues);
-  function sortedQueues() {
+  let queueSort = $state<'name' | 'messages'>('name');
+  const shown = $derived.by(() => {
     const q = filter.trim().toLowerCase();
     const base = queues ?? [];
     const filtered = q ? base.filter((x) => x.name.toLowerCase().includes(q)) : base;
-    if (queueSort === 'dlq') {
-      const group = (q: SqsQueue) => aws.sqsAttrs[q.url]?.dlq_target_arn || aws.sqsAttrs[q.url]?.attributes.QueueArn || q.name;
-      return [...filtered].sort((a,b) => AWS_COLLATOR.compare(group(a), group(b)) || AWS_COLLATOR.compare(a.name,b.name));
-    }
     if (queueSort === 'messages') {
       return [...filtered].sort((a, b) => {
         const am = aws.sqsAttrs[a.url]?.approx_messages ?? -1;
@@ -104,7 +97,7 @@
       });
     }
     return [...filtered].sort((a, b) => AWS_COLLATOR.compare(a.name, b.name));
-  }
+  });
 
   // A list/detail page opens on an item, never on an empty "pick one" pane:
   // the remembered queue, else the first. (On a phone the list is the first
@@ -222,7 +215,7 @@
     peeking = true;
     const version = ++peekVersion;
     try {
-      const r = await awsApi.sqsPeek(account.id, { url: selectedUrl, max: peekN, visibility_timeout: 0 }, rq || undefined, account.target_revision);
+      const r = await awsApi.sqsPeek(account.id, { url: selectedUrl, max: peekN, visibility_timeout: 0 }, rq || undefined);
       if (version !== peekVersion) return;
       messages = r.messages;
       if (r.messages.length === 0) toasts.info('No messages visible right now');
@@ -235,12 +228,12 @@
   }
 
   /** "SQS queue orders-dlq · prod-account · eu-west-1" — the destination line of every confirm. */
-  const queueWhere = (name: string): string => `SQS queue ${name} · ${targetLabel(account)} · ${rq || account.region}`;
+  const queueWhere = (name: string): string => `SQS queue ${name} · ${account.name} · ${rq || account.region}`;
 
   async function deleteMessage(m: SqsMessage): Promise<void> {
     if (!selected) return;
     const queue = selected;
-    const { id: accountId, target_revision: revision } = account;
+    const accountId = account.id;
     const region = rq;
     const ok = await confirmProd({
       env: account.environment,
@@ -251,7 +244,7 @@
     });
     if (!ok) return;
     try {
-      await awsApi.sqsDeleteMessage(accountId, queue.url, m.receipt_handle, region || undefined, queue.name, ...(revision ? [revision] : []));
+      await awsApi.sqsDeleteMessage(accountId, queue.url, m.receipt_handle, region || undefined, queue.name);
       if (selected?.url === queue.url && account.id === accountId && rq === region) {
         peekVersion++;
         peeking = false;
@@ -287,11 +280,10 @@
   const utf8Encoder = new TextEncoder();
   const sendBytes = $derived(sendBody ? utf8Encoder.encode(sendBody).length : 0);
   const bodyTooBig = $derived(sendBytes > SQS_MAX_BYTES);
-  const validDelay = $derived(validMessageDelay(!!selected?.fifo, sendDelay));
+  const validDelay = $derived(Number.isInteger(sendDelay) && sendDelay >= 0 && sendDelay <= 900);
 
-  const fifoError = $derived(selected?.fifo ? fifoIssue(sendGroup, sendDedup, attrs?.attributes.ContentBasedDeduplication) : '');
   async function send(): Promise<void> {
-    if (!selected || !sendBody.trim() || !validDelay || bodyTooBig || !!fifoError || sending) return;
+    if (!selected || !sendBody.trim() || !validDelay || bodyTooBig || sending) return;
     const queue = selected;
     // The region the confirm names is the region the send goes to.
     const region = rq;
@@ -309,7 +301,7 @@
       what: [
         sendBody.trim(),
         attrNames.length ? `Attributes: ${attrNames.join(', ')}` : '',
-        !queue.fifo && sendDelay ? `Delay: ${sendDelay}s` : '',
+        sendDelay ? `Delay: ${sendDelay}s` : '',
         queue.fifo && sendGroup ? `Group: ${sendGroup}` : '',
       ]
         .filter(Boolean)
@@ -323,11 +315,11 @@
       const r = await awsApi.sqsSend(account.id, {
         url: queue.url,
         body: sendBody,
-        delay_seconds: queue.fifo ? undefined : sendDelay || undefined,
+        delay_seconds: sendDelay || undefined,
         group_id: queue.fifo ? sendGroup || undefined : undefined,
         dedup_id: queue.fifo ? sendDedup || undefined : undefined,
         message_attributes: attrNames.length ? message_attributes : undefined,
-      }, region || undefined, account.target_revision);
+      }, region || undefined);
       toasts.success('Message sent', r.message_id);
       void attrMgr.loadOne(account.id, queue.url, region, { force: true, afterWrite: true });
     } catch (e) {
@@ -347,13 +339,30 @@
     });
     if (!ok) return;
     try {
-      await awsApi.sqsPurge(accountId, q.url, q.name, region || undefined, account.target_revision);
+      await awsApi.sqsPurge(accountId, q.url, q.name, region || undefined);
       toasts.success('Purge started', 'SQS empties the queue over the next ~60 s');
       void attrMgr.loadOne(accountId, q.url, region, { force: true, afterWrite: true });
     } catch (e) { toastError('Couldn’t purge', e); }
   }
 
   let redriveDest = $state('');
+  let redriving = $state(false);
+  async function redrive(): Promise<void> {
+    const src = attrs?.attributes.QueueArn;
+    if (!src || !selected) return;
+    const accountId = account.id, region = rq, queue = selected, dest = redriveDest.trim();
+    const ok = await confirmProd({
+      env: account.environment, verb: 'Start redrive',
+      where: queueWhere(queue.name), what: `Move every message back to ${dest || 'its original source queue(s)'}.`,
+    });
+    if (!ok) return;
+    redriving = true;
+    try {
+      const r = await awsApi.sqsRedrive(accountId, { source_arn: src, destination_arn: dest || undefined, confirm_name: src.split(':').pop() }, region || undefined);
+      toasts.success('Redrive started', r.task_handle);
+    } catch (e) { toastError('Couldn’t redrive', e); } finally { redriving = false; }
+  }
+
   async function copy(text: string, what: string): Promise<void> {
     try {
       await copyTextOrThrow(text);
@@ -380,7 +389,7 @@
     if (!arn) return [];
     const out: string[] = [];
     for (const [url, a] of Object.entries(aws.sqsAttrs)) {
-      if (a.dlq_target_arn === arn && queueNameByUrl.has(url)) out.push(queueNameByUrl.get(url)!);
+      if (a.dlq_target_arn === arn) out.push(queueNameByUrl.get(url) ?? url);
     }
     return out;
   });
@@ -415,7 +424,6 @@
     <select bind:value={queueSort} aria-label="Sort queues">
       <option value="name">Name</option>
       <option value="messages">Messages</option>
-      <option value="dlq">Dead-letter target</option>
     </select>
   </label>
 </ViewToolbar>
@@ -452,7 +460,7 @@
                   </span>
                   <span class="side-row-trailing">
                     {#if q.fifo}<Badge tone="accent" label="FIFO" />{/if}
-                    {#if a?.dlq_target_arn}<Badge label={queueSort === 'dlq' ? `→ ${a.dlq_target_arn.split(':').pop()}` : 'Has DLQ'} title={`Dead-letter queue: ${a.dlq_target_arn}`} />{/if}
+                    {#if a?.dlq_target_arn}<Badge label="Has DLQ" title={`Dead-letter queue: ${a.dlq_target_arn}`} />{/if}
                   </span>
                 </button>
               </div>
@@ -490,7 +498,7 @@
             <div class="bar">
               <label>Peek <select bind:value={peekN}>{#each [1, 2, 5, 10] as n (n)}<option value={n}>{n}</option>{/each}</select></label>
               <button class="btn primary small" onclick={() => void peek()} disabled={!canReceive || peeking} title={canReceive ? undefined : 'Needs Edit on SQS'}>{peeking ? 'Peeking…' : 'Peek'}</button>
-              <span class="dim">Messages stay visible (visibility timeout 0), but each peek raises their receive count — on a queue with a redrive policy, repeated peeks can move them to the dead-letter queue. {redriveThreshold(attrs?.attributes.RedrivePolicy)} {#if attrs?.attributes.VisibilityTimeout}Normal visibility timeout is {attrs.attributes.VisibilityTimeout}s.{/if}</span>
+              <span class="dim">Messages stay visible (visibility timeout 0), but each peek raises their receive count — on a queue with a redrive policy, repeated peeks can move them to the dead-letter queue. Order is not guaranteed.</span>
             </div>
             {#if messages.length === 0}
               <p class="dim pad">No messages loaded — press Peek.</p>
@@ -504,7 +512,7 @@
                         <Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} />
                         <span class="mono mid">{m.message_id}</span>
                       </button>
-                      <span class="dim mono">{fmtSqsTs(m.attributes.SentTimestamp)} · {retention(m.attributes.SentTimestamp, attrs?.attributes.MessageRetentionPeriod)}</span>
+                      <span class="dim mono">{fmtSqsTs(m.attributes.SentTimestamp)}</span>
                       {#if m.attributes.ApproximateReceiveCount}<Badge title="Approximate receive count" label={`Received ${m.attributes.ApproximateReceiveCount}×`} />{/if}
                       {#if ws.current}
                         <button class="icon-btn" onclick={() => selected && (agentPacket = buildSqsMessagePacket({ account: account.name, environment: account.environment, region: rq || account.region, queueName: selected.name, queueUrl: selected.url, message: m }))} title="Send message to a running agent (scrubbed preview)" aria-label="Send message to agent"><Icon name="send" size={12} /></button>
@@ -542,14 +550,13 @@
                 {#if bodyTooBig}<span class="err">SQS messages cannot exceed 256 KiB (262,144 UTF-8 bytes).</span>{/if}
               </label>
               <div class="row3">
-                {#if !selected.fifo}<label class="field"><span>Delay (s)</span><input type="number" min="0" max="900" bind:value={sendDelay} aria-invalid={!validDelay} />{#if !validDelay}<span class="err">Enter a whole number from 0 to 900.</span>{/if}</label>{/if}
+                <label class="field"><span>Delay (s)</span><input type="number" min="0" max="900" bind:value={sendDelay} aria-invalid={!validDelay} />{#if !validDelay}<span class="err">Enter a whole number from 0 to 900.</span>{/if}</label>
                 {#if selected.fifo}
                   <label class="field"><span>Message group ID</span><input dir="auto" bind:value={sendGroup} required /></label>
-                  <label class="field"><span>Dedup ID {#if attrs?.attributes.ContentBasedDeduplication === 'true'}<em>(optional)</em>{/if}</span><input dir="auto" bind:value={sendDedup} /></label>
+                  <label class="field"><span>Dedup ID <em>(optional)</em></span><input dir="auto" bind:value={sendDedup} /></label>
                 {/if}
               </div>
               <div class="field">
-                {#if fifoError}<span class="err">{fifoError}</span>{/if}
                 <span>Message attributes (String)</span>
                 {#each sendAttrs as a, i (i)}
                   <div class="kv">
@@ -562,7 +569,7 @@
               </div>
               <div class="bar">
                 <button class="btn small" onclick={() => (sendBody = prettyJson(sendBody))}>Pretty JSON</button>
-                <button class="btn primary small" onclick={() => void send()} disabled={!canSend || sending || !validDelay || bodyTooBig || !sendBody.trim() || !!fifoError}>{sending ? 'Sending…' : 'Send message'}</button>
+                <button class="btn primary small" onclick={() => void send()} disabled={!canSend || sending || !validDelay || bodyTooBig || !sendBody.trim() || (selected.fifo && !sendGroup.trim())}>{sending ? 'Sending…' : 'Send message'}</button>
               </div>
             </div>
           {:else if tab === 'attributes'}
@@ -607,14 +614,10 @@
               </p>
               <label class="field"><span>Source ARN</span><input dir="ltr" class="mono" value={attrs?.attributes.QueueArn ?? '…'} readonly /></label>
               {#if dlqSource.length}<p class="dim">Known source queues: {dlqSource.join(', ')}</p>{/if}
-              {#if attrs?.attributes.QueueArn}
-                {@const source = attrs.attributes.QueueArn}
-                {@const queue = selected}
-                {#key source}
-                  <RedriveMonitor {source} {account} {region} bind:destination={redriveDest} depth={attrs.approx_messages}
-                    onsettled={() => void attrMgr.loadOne(account.id, queue.url, rq, { force: true, afterWrite: true })} />
-                {/key}
-              {/if}
+              <label class="field"><span>Destination ARN <em>(blank = original source)</em></span><input dir="ltr" class="mono" bind:value={redriveDest} placeholder="arn:aws:sqs:…" /></label>
+              <div class="bar">
+                <button class="btn primary small" onclick={() => void redrive()} disabled={!canRedrive || redriving || !attrs}>{redriving ? 'Starting…' : 'Start redrive'}</button>
+              </div>
             </div>
           {/if}
         </div>

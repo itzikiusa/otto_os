@@ -9,17 +9,14 @@ let closeQueue: Promise<void> = Promise.resolve();
 /** Close a database connection tab after confirming if any of its tabs
  *  (whether active or parked in a background snapshot) hold un-applied grid
  *  edits or unsaved changes to a linked saved query. */
-export function closeDbWithGuard(id: Id, shouldClose?: () => boolean): Promise<void> {
-  // The drain may have waited behind another dialog or a discard prompt.
-  // Reconfirm its session identity and idle state before committing closure.
-  const close = () => runCloseDbWithGuard(id, shouldClose);
-  const run = closeQueue.then(close, close);
+export function closeDbWithGuard(id: Id): Promise<void> {
+  const run = closeQueue.then(() => runCloseDbWithGuard(id), () => runCloseDbWithGuard(id));
   closeQueue = run.catch(() => {});
   return run;
 }
 
-async function runCloseDbWithGuard(id: Id, shouldClose?: () => boolean): Promise<void> {
-  if (!database.openConnIds.includes(id) || shouldClose?.() === false) return;
+async function runCloseDbWithGuard(id: Id): Promise<void> {
+  if (!database.openConnIds.includes(id)) return;
   const isActive = database.selectedConnId === id;
   const tabs = isActive ? database.tabs : database.conn.snapshots.get(id)?.tabs ?? [];
   const savedById = isActive
@@ -46,7 +43,7 @@ async function runCloseDbWithGuard(id: Id, shouldClose?: () => boolean): Promise
     cancelLabel: 'Keep editing',
     danger: true,
   });
-  if (!database.openConnIds.includes(id) || shouldClose?.() === false) return;
+  if (!database.openConnIds.includes(id)) return;
   if (!ok) {
     const firstDirtyIdx = infos.findIndex((x) => x.edits > 0 || x.dirtySaved);
     if (database.selectedConnId !== id) {

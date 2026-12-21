@@ -38,12 +38,11 @@
   import { withSwarm } from './runtime/swarmTasks';
   import { loadSwarmRoster, swarmRoster } from './runtime/swarmRoster.svelte';
   import { mainViewKey, openChildThread } from './runtime/childNav';
-  import { councilOf } from './runtime/council';
-  import { createThreadRelativesMemo, type ThreadRelatives } from './threadRelatives';
+  import { councilOf, linkedChildren } from './runtime/council';
+  import { mapChildThreadSummaries } from './runtime/runtimeComposer';
   import RuntimeTaskStop from './runtime/RuntimeTaskStop.svelte';
   import { asThreadSession, runtimeThreads } from './runtime/runtimeThreads.svelte';
   import { runtimeViews } from './runtime/runtimeView.svelte';
-  import { compactCommand, showThreadContextMenu } from './threadContextMenu';
   import { contextMeter } from './runtime/contextMeter';
   import { toastError } from '../../lib/toastError';
   import { mcpServerRows, mcpSummary } from './runtime/mcpServers';
@@ -61,20 +60,9 @@
   import { compactPath, forgeLabel } from './threadsHelpers';
   import { threadRepos } from './threadRepos.svelte';
   import { threads } from './threadsStore.svelte';
-  import { analyzeChangesOwnership } from './changesOwnership';
-  import { collectAgentEditSources } from './threadAgentEdits';
-  import { summarizeDirectiveCounts } from './descendantDirectives';
-  import { descendantDirectives } from './descendantDirectives.svelte';
-  import ThreadPrScopeModal from './ThreadPrScopeModal.svelte';
-  import {
-    clearPendingPrScopeSelection,
-    validatePrScopeTransition,
-    type PrScopeSelection,
-  } from './prScopePreview';
 
   // The Create-PR sheet (outward confirm lives there) loads on first open, not with the page.
   const CreatePrLazy = lazyComponent(() => import('../git/CreatePr.svelte')); // ui-guards: allow — Threads reuses the one Create-PR sheet
-  const DirectivePanelLazy = lazyComponent(() => import('./DescendantDirectivePanel.svelte'));
 
   interface Props {
     cwd: string;
@@ -100,7 +88,32 @@
     return typeof at === 'string' ? fmtResume(at) : '';
   });
   const ctxMeter = $derived(contextMeter(threadId ? runtimeViews.projections[threadId]?.thread?.context_usage : null));
-  const ctxCompact = $derived(compactCommand(threadId));
+  const ctxCompact = $derived(
+    threadId
+      ? (runtimeViews.projections[threadId]?.commands.find((c) => c.name === 'compact')?.name ?? null)
+      : null,
+  );
+  function openContextMenu(e: MouseEvent): void {
+    if (!ctxMeter || !threadId) return;
+    const id = threadId;
+    const cmd = ctxCompact;
+    ctxMenu.showAt(e.currentTarget as HTMLElement, [
+      { label: `Context · ${ctxMeter.text}`, disabled: true },
+      ...(cmd
+        ? [
+            {
+              label: 'Compact the conversation',
+              icon: 'fold' as const,
+              hint: `/${cmd}`,
+              title: 'Summarize the conversation so far and free context window',
+              action: () => {
+                void runtimeThreads.prompt(id, { text: `/${cmd}`, delivery: 'queue' }).catch((err) => toastError('Couldn’t compact conversation', err));
+              },
+            },
+          ]
+        : []),
+    ]);
+  }
   /** "MCP · N servers" (the thread's MCP server list, from its last start). */
   const mcpServers = $derived(threadId ? (runtimeViews.projections[threadId]?.mcpServers ?? null) : null);
   const mcpLine = $derived(mcpServers && mcpServers.length ? mcpSummary(mcpServerRows(mcpServers, [], 'The agent')) : null);
@@ -109,12 +122,7 @@
   let branchEl = $state<HTMLButtonElement | null>(null);
   let gitMenuEl = $state<HTMLButtonElement | null>(null);
   let prOpen = $state(false);
-  let prScopeOpen = $state(false);
-  let pendingPrScope = $state<PrScopeSelection | null>(null);
-  let directivesOpen = $state(false);
   let totals = $state<{ added: number; deleted: number } | null>(null);
-  const latestDirective = $derived(descendantDirectives.latestFor(threadId));
-  const directiveCounts = $derived(summarizeDirectiveCounts(latestDirective));
 
   const homePath = $derived(ws.scratch?.root_path ?? null);
   const project = $derived(cwd.replace(/\/+$/, ''));
@@ -178,40 +186,33 @@
   // Everything working under this thread (runtime/childThreads.ts): a runtime
   // thread's subagents and the threads opened from it, a terminal thread's
   // delegated threads, and the thread it works under itself.
-  // The thread's relatives use O(1) indexed children + keyed memoization:
-  // unrelated thread updates neither scan `byId` nor recompute child summaries.
+  // The thread's relatives depend on the thread lists, not on its stream:
+  // derived apart, so a streamed delta does not rescan every thread.
   const NO_TASKS = { running: [], finished: [] };
-  const relativesMemo = createThreadRelativesMemo();
-  let lastRelativesRef: ThreadRelatives | null = null;
-  const relatives = $derived.by((): ThreadRelatives | null => {
-    if (!threadId) {
-      lastRelativesRef = null;
-      return relativesMemo.compute({
-        threadId: null,
-        isRuntime: false,
-        indexedChildren: [],
-        parent: null,
-        terminalSessions: ws.sessions,
-        statusMap: ws.statusMap,
-        delegatedParentOf: delegatedParentId,
-      });
-    }
+  // The thread list changes on every session row update (a stream bumps its
+  // own row): the same relatives keep the same object, so nothing below wakes.
+  let lastRelatives: { key: string; value: Relatives } | null = null;
+  type Relatives = { children: ReturnType<typeof mapChildThreadSummaries>; parent: { id: string; title: string } | null; delegated: { id: string; title: string; provider: string; status: string; startedAt: string | null }[] };
+  const relatives = $derived.by((): Relatives | null => {
+    if (!threadId) return null;
     const rt = runtimeThreads.get(threadId);
+    const all = Object.values(runtimeThreads.byId);
     const parent = anyThread(threadParentId(rt ? asThreadSession(rt) : ws.getSession(threadId)));
-    const next = relativesMemo.compute({
-      threadId,
-      isRuntime: !!rt,
-      indexedChildren: runtimeThreads.allChildrenOf(threadId),
+    const value: Relatives = {
+      children: rt ? mapChildThreadSummaries(linkedChildren(all, threadId)) : [],
       parent: parent ? { id: parent.id, title: parent.title } : null,
-      terminalSessions: ws.sessions,
-      statusMap: ws.statusMap,
-      delegatedParentOf: delegatedParentId,
-    });
-    if (next !== lastRelativesRef) {
-      if (next) perfCount('detailsRelatives');
-      lastRelativesRef = next;
-    }
-    return next;
+      // Delegated terminal threads, and a council's other seats (peers that
+      // linkedChildren leaves out of the task list).
+      delegated: [
+        ...ws.sessions.filter((x) => !x.archived && delegatedParentId(x) === threadId),
+        ...all.filter((x) => x.parent_id === threadId && councilOf(x)),
+      ].map((x) => ({ id: x.id, title: x.title, provider: x.provider, status: ws.statusMap[x.id] ?? x.status, startedAt: ((x.meta as Record<string, unknown> | null | undefined)?.last_turn_started_at as string | undefined) ?? null })),
+    };
+    const key = JSON.stringify(value);
+    if (lastRelatives?.key === key) return lastRelatives.value;
+    perfCount('detailsRelatives');
+    lastRelatives = { key, value };
+    return value;
   });
   // The same object the conversation reads (sharedAgentTasks), kept while a
   // streamed chunk changes no task: the section below then does not rerun.
@@ -334,26 +335,11 @@
     commitOpen = true;
   }
 
-  const prOwnership = $derived(
-    repo && status && status.changes.length > 0
-      ? analyzeChangesOwnership({
-          changes: status.changes,
-          repoPath: repo.path,
-          agentSources: collectAgentEditSources(repo, threadId),
-        })
-      : null,
-  );
-
-  function openCreatePr(): void {
-    if (status && status.changes.length > 0) prScopeOpen = true;
-    else prOpen = true;
-  }
-
   function runAction(): void {
     if (!repo) return;
     if (action.kind === 'commit') commit(repo);
     else if (action.kind === 'push' || action.kind === 'publish') void pushBranch(repo);
-    else if (action.kind === 'create-pr') openCreatePr();
+    else if (action.kind === 'create-pr') prOpen = true;
     else if (action.kind === 'pr') threads.setInspectorTab('pr');
   }
 
@@ -376,7 +362,7 @@
       },
       pr
         ? { label: `View PR #${pr.number}`, icon: 'pr', action: () => threads.setInspectorTab('pr') }
-        : { label: 'Create PR…', icon: 'pr', disabled: !forge, title: forge ? undefined : 'This repo has no supported remote', action: () => openCreatePr() },
+        : { label: 'Create PR…', icon: 'pr', disabled: !forge, title: forge ? undefined : 'This repo has no supported remote', action: () => (prOpen = true) },
     ];
     ctxMenu.showAt(gitMenuEl, items, { align: 'end' });
   }
@@ -513,7 +499,7 @@
     {/if}
     {#if ctxMeter}
       <!-- How full the agent's context is (runtime/contextMeter.ts). -->
-      <button type="button" class="dc-row" aria-haspopup="menu" title="Context: {ctxMeter.text}{ctxCompact ? ` — click to compact (/${ctxCompact})` : ''}" data-testid="details-context" onclick={(event) => showThreadContextMenu(event, threadId, ctxMeter, ctxCompact)}>
+      <button type="button" class="dc-row" aria-haspopup="menu" title="Context: {ctxMeter.text}{ctxCompact ? ` — click to compact (/${ctxCompact})` : ''}" data-testid="details-context" onclick={openContextMenu}>
         <Icon name="gauge" size={14} />
         <span class="dc-label">Context</span>
         <span class="dc-stat mono" class:dc-warn={ctxMeter.tone === 'warning'} class:dc-danger={ctxMeter.tone === 'danger'} dir="ltr">{ctxMeter.pct} %</span>
@@ -542,26 +528,7 @@
         </button>
       {/if}
       {#if s.running.length || s.previous.length}
-        <div class="dc-cap-row">
-          <p class="dc-cap" data-testid="details-subagents-cap">{subagentsCap(s)}</p>
-          {#if threadId && !agents}
-            <button
-              type="button"
-              class="dc-dir-btn"
-              class:held={directiveCounts.heldForReview > 0}
-              data-testid="details-directives-btn"
-              title="Apply a corrected requirement to selected descendants and review held results"
-              onpointerenter={() => DirectivePanelLazy.prefetch()}
-              onclick={() => (directivesOpen = true)}
-            >
-              {directiveCounts.heldForReview > 0
-                ? `${directiveCounts.heldForReview} held`
-                : latestDirective
-                  ? `rev ${latestDirective.revision}`
-                  : 'Update…'}
-            </button>
-          {/if}
-        </div>
+        <p class="dc-cap" data-testid="details-subagents-cap">{subagentsCap(s)}</p>
       {/if}
       {#each s.running as r (r.id)}
         {@render subagent(r)}
@@ -617,58 +584,18 @@
   </div>
 {/snippet}
 
-{#if directivesOpen && threadId && DirectivePanelLazy.component}
-  {@const DirectivePanel = DirectivePanelLazy.component}
-  <DirectivePanel parentThreadId={threadId} onclose={() => (directivesOpen = false)} />
-{/if}
-
 {#if commitOpen && repo && CommitSheetLazy.component}
   {@const CommitSheet = CommitSheetLazy.component}
-  <CommitSheet {repo} {threadId} onclose={() => (commitOpen = false)} />
-{/if}
-
-{#if prScopeOpen && repo && status && prOwnership}
-  <ThreadPrScopeModal
-    {repo}
-    {status}
-    analysis={prOwnership}
-    baseBranch={pendingPrScope?.baseBranch ?? null}
-    intent="pr"
-    onclose={() => (prScopeOpen = false)}
-    oncommit={() => { prScopeOpen = false; commitOpen = true; }}
-    onreviewchanges={() => { prScopeOpen = false; threads.setInspectorTab('changes'); }}
-    oncreatepr={(scope) => {
-      const check = validatePrScopeTransition(scope, {
-        sourceBranch: branch,
-        targetBase: scope.baseBranch,
-        liveHeadSha: scope.pinnedHead,
-      });
-      if (!check.valid) {
-        toasts.warn('PR scope changed', check.reason ?? 'Review the updated comparison first.');
-        return;
-      }
-      pendingPrScope = scope;
-      prScopeOpen = false;
-      prOpen = true;
-    }}
-  />
+  <CommitSheet {repo} onclose={() => (commitOpen = false)} />
 {/if}
 
 {#if prOpen && repo && CreatePrLazy.component}
   {@const CreatePr = CreatePrLazy.component}
   <CreatePr
     repoId={repo.id}
-    initialSource={pendingPrScope?.sourceBranch || (branch ?? undefined)}
-    initialTarget={pendingPrScope?.baseBranch}
-    pinnedHead={pendingPrScope?.pinnedHead}
-    onclose={() => {
-      clearPendingPrScopeSelection(repo.id);
-      pendingPrScope = null;
-      prOpen = false;
-    }}
+    initialSource={branch ?? undefined}
+    onclose={() => (prOpen = false)}
     oncreated={(created) => {
-      clearPendingPrScopeSelection(repo.id);
-      pendingPrScope = null;
       prOpen = false;
       threadPrs.forget(repo, branch);
       router.go(`git/${encodeURIComponent(repo.id)}/pr/${created.number}`);
@@ -699,35 +626,6 @@
   .dc-copy {
     flex: none;
     opacity: 0.6;
-  }
-  .dc-cap-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--sp-2);
-    padding-inline-end: var(--sp-4);
-  }
-  .dc-dir-btn {
-    flex: none;
-    padding-block: var(--sp-1);
-    padding-inline: var(--sp-3);
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    background: var(--surface-2);
-    color: var(--text-dim);
-    font: inherit;
-    font-size: var(--fs-xs);
-    cursor: pointer;
-  }
-  .dc-dir-btn:hover {
-    color: var(--text);
-    background: var(--hover);
-  }
-  .dc-dir-btn.held {
-    border-color: var(--warning);
-    background: var(--warning-soft);
-    color: var(--warning);
-    font-weight: 600;
   }
   .dc-copy:hover {
     opacity: 1;

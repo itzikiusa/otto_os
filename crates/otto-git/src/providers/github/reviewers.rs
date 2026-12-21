@@ -40,58 +40,18 @@ fn review_of(pr: &Value, requested: bool) -> Option<PrReviewSummary> {
     )
 }
 
-/// Split normalized reviewer entries into individual GitHub logins (`reviewers`)
-/// and GitHub team slugs (`team_reviewers`) so `@org/team` and `org/team` form
-/// real GitHub team review requests consistently in both PR create and edit
-/// (OT-14.09).
-pub(crate) fn split_github_reviewers(names: &[String]) -> (Vec<String>, Vec<String>) {
-    let mut users: Vec<String> = Vec::new();
-    let mut teams: Vec<String> = Vec::new();
-    let mut seen_users = std::collections::HashSet::new();
-    let mut seen_teams = std::collections::HashSet::new();
-    for raw in names {
-        let trimmed = raw.trim().trim_start_matches('@').trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some((_, slug)) = trimmed.split_once('/') {
-            let slug = slug.trim();
-            if !slug.is_empty() && seen_teams.insert(slug.to_ascii_lowercase()) {
-                teams.push(slug.to_string());
-            }
-        } else if let Some(slug) = trimmed.strip_prefix("team:") {
-            let slug = slug.trim();
-            if !slug.is_empty() && seen_teams.insert(slug.to_ascii_lowercase()) {
-                teams.push(slug.to_string());
-            }
-        } else if seen_users.insert(trimmed.to_ascii_lowercase()) {
-            users.push(trimmed.to_string());
-        }
-    }
-    (users, teams)
-}
-
-/// Build the JSON payload for `POST`/`DELETE /pulls/{n}/requested_reviewers`,
-/// emitting `reviewers` and/or `team_reviewers` as appropriate.
-pub(crate) fn reviewer_request_body(names: &[String]) -> Option<Value> {
-    let (users, teams) = split_github_reviewers(names);
-    if users.is_empty() && teams.is_empty() {
-        return None;
-    }
-    let mut obj = serde_json::Map::new();
-    if !users.is_empty() {
-        obj.insert("reviewers".into(), json!(users));
-    }
-    if !teams.is_empty() {
-        obj.insert("team_reviewers".into(), json!(teams));
-    }
-    Some(Value::Object(obj))
-}
-
 /// The bodies of the two reviewer writes: `POST` (add) and `DELETE` (remove)
 /// `/pulls/{n}/requested_reviewers`. `None` = nothing to send that way.
 pub(crate) fn reviewer_bodies(add: &[String], remove: &[String]) -> (Option<Value>, Option<Value>) {
-    (reviewer_request_body(add), reviewer_request_body(remove))
+    let body = |names: &[String]| {
+        let names: Vec<&str> = names
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        (!names.is_empty()).then(|| json!({ "reviewers": names }))
+    };
+    (body(add), body(remove))
 }
 
 impl Github {
@@ -243,26 +203,5 @@ mod tests {
         let (add, remove) = reviewer_bodies(&[], &["bob".into()]);
         assert_eq!(add, None);
         assert_eq!(remove, Some(json!({ "reviewers": ["bob"] })));
-    }
-
-    #[test]
-    fn ot14_09_team_aliases_split_into_team_reviewers_for_create_and_edit() {
-        let req = vec![
-            "@alice".to_string(),
-            "@org/platform".to_string(),
-            "org/Platform".to_string(),
-            "team:security".to_string(),
-        ];
-        let body = reviewer_request_body(&req).expect("payload");
-        assert_eq!(
-            body,
-            json!({
-                "reviewers": ["alice"],
-                "team_reviewers": ["platform", "security"],
-            })
-        );
-        let (add, remove) = reviewer_bodies(&["@org/platform".into()], &["@org/old-team".into()]);
-        assert_eq!(add, Some(json!({ "team_reviewers": ["platform"] })));
-        assert_eq!(remove, Some(json!({ "team_reviewers": ["old-team"] })));
     }
 }

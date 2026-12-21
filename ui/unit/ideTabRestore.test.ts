@@ -11,18 +11,6 @@ import { deferred, loadSource } from './sourceHarness.ts';
 type Draft = { savedContent: string; draftContent: string };
 
 function modules(api: Record<string, unknown>, drafts: Record<string, Draft> = {}, maxOpenTabs = 20, realDrafts = false) {
-  // The daemon returns the canonical path. These fixtures model regular files
-  // unless the response explicitly supplies a different (symlink) destination.
-  function withFilePaths(lane: Record<string, unknown>) {
-    const get = lane.get;
-    if (typeof get !== 'function') return lane;
-    return { ...lane, get: async (url: string, ...args: unknown[]) => {
-      const response = await get(url, ...args);
-      return url.startsWith('/ide/fs/file?') ? { path: pathOf(url), ...response } : response;
-    } };
-  }
-  api = withFilePaths(api);
-  if (api.bg) api.bg = withFilePaths(api.bg as Record<string, unknown>);
   const draftCalls: string[] = [];
   const prefs = { autoSave: false, localHistoryEnabled: false, localHistoryRetentionDays: 7, maxOpenTabs };
   const imports = {

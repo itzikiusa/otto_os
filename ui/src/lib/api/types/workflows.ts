@@ -25,16 +25,6 @@ export interface RetryPolicy {
   factor: number;
 }
 
-/** API Run may reference a saved request without copying credentials or the
- * body into the graph. Bindings replace whole path segments on a per-run copy. */
-export interface WorkflowSavedRequestParams {
-  request_id: Id;
-  method: string;
-  request_updated_at?: string;
-  environment_id?: Id;
-  path_bindings?: Record<string, string>;
-}
-
 export interface WorkflowNode {
   id: string;
   kind: string;
@@ -176,7 +166,6 @@ export interface ChildThread {
   ended_at?: string;
   /** "12 findings". */
   note?: string;
-  turns?: number;
   /** Absent on `/progress`; on the full node. */
   usage?: TurnTokenUsage;
 }
@@ -383,7 +372,6 @@ export interface RunOverview {
 export type VerifyKind = 'command' | 'agent' | 'human' | 'expr' | 'unknown';
 
 export interface Criterion {
-  advisory?: boolean;
   id: string;
   text: string;
   verify: VerifyKind;
@@ -395,7 +383,6 @@ export interface Criterion {
 }
 
 export interface CriterionResult {
-  advisory?: boolean;
   id: string;
   text: string;
   verify: VerifyKind;
@@ -618,12 +605,6 @@ export interface WorkflowCheckpoint {
   start_ordinal?: number;
 }
 
-/** Human-only, run-scoped transform correction sent with downstream retry. */
-export interface TransformCorrection {
-  expected_rev: number;
-  fields: Record<string, string | boolean | number>;
-}
-
 export interface WorkflowValidationIssue {
   node_id: string | null;
   edge_id: string | null;
@@ -701,24 +682,57 @@ export interface ActiveWorkflowRun {
 // Workflow triggers (schedule / webhook / event / chat)
 // ---------------------------------------------------------------------------
 
-export * from './workflowTriggers';
+export type TriggerKind = 'schedule' | 'webhook' | 'event' | 'chat';
+
+/** A workflow trigger row from the database. */
+export interface WorkflowTrigger {
+  revision?: number; // Settings revision for optimistic updates on supported daemons.
+  id: Id;
+  workflow_id: Id;
+  kind: TriggerKind;
+  /** Kind-specific configuration object. */
+  spec: Record<string, unknown>;
+  enabled: boolean;
+  created_at: string;
+  /** When the schedule was last (re)armed — created, resumed, or re-timed.
+   *  Runs missed before it are never caught up. Null on pre-0151 rows. */
+  armed_at?: string | null;
+  /** When the trigger last fired or was refused. Null = never fired. */
+  last_fired_at?: string | null;
+  /** What that attempt came to. */
+  last_outcome?: TriggerOutcome | null;
+  /** The short reason of a `rejected` attempt. */
+  last_detail?: string | null;
+}
+
+/** Outcome of a trigger's latest attempt: a run started, a run queued behind
+ *  the parallel-run cap, or no run (`last_detail` says why). */
+export type TriggerOutcome = 'started' | 'queued' | 'rejected';
 
 /** `GET /workspaces/{wid}/workflow-runs/queue` — the daemon-wide parallel-run
  *  cap and this workspace's queued runs with their place in the (global, FIFO)
  *  line; 1 = next to start. */
 export interface WorkflowRunQueue {
   max_parallel_runs: number;
-  max_long_runs?: number;
-  busy_parallel_runs?: number;
-  busy_long_runs?: number;
-  queued: { run_id: Id; position: number; lane?: 'long' | null }[];
+  queued: { run_id: Id; position: number }[];
+}
+
+export interface CreateTriggerReq {
+  kind: TriggerKind;
+  spec?: Record<string, unknown>;
+  enabled?: boolean;
+}
+
+export interface UpdateTriggerReq {
+  spec?: Record<string, unknown>;
+  enabled?: boolean;
 }
 
 // NOTE: named `WorkflowApproveRunReq` (not `ApproveRunReq`) to avoid colliding
 // with the Run-with-Otto `ApproveRunReq` below — same per-module-vs-flat-file
 // reason as WorkflowRunStatus.
 export interface WorkflowApproveRunReq {
-  /** Full pending node version shown to the reviewer. Required for Product previews and renewed gates on either decision. */
+  /** Required for Product gates: version of the full pending node body actually displayed. */
   expected_detail_version?: string | null;
   node_id: string;
   approved: boolean;

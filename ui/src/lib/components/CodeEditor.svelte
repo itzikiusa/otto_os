@@ -14,8 +14,7 @@
   import { registerLiveParker, PERSIST_MAX_BYTES } from '../editor-history';
   import { search, searchKeymap, openSearchPanel } from '@codemirror/search';
   import { completionKeymap, type CompletionSource } from '@codemirror/autocomplete';
-  import { lintGutter, lintKeymap } from '@codemirror/lint';
-  import { keptDiagnosticsResetEffects } from './cm-editor-swap';
+  import { lintGutter, lintKeymap, setDiagnostics } from '@codemirror/lint';
   import { indentOnInput, bracketMatching, foldKeymap, defaultHighlightStyle, syntaxHighlighting } from '@codemirror/language';
   import { oneDark, oneDarkTheme } from '@codemirror/theme-one-dark';
   import { cmLangNow, cmLangPending, loadCmLang } from './cm-langs';
@@ -626,19 +625,26 @@
     view.dispatch({ effects: [lspCompartment.reconfigure([]), ideDepsCompartment.reconfigure(nextColdDeps)] });
 
     parkHistory(fromPath, view.state, prevScrollTop, outgoingSaved);
-    stateCache.stashOutgoing(fromPath, {
-      state: view.state, scroll: view.scrollSnapshot(), chars: view.state.doc.length, dialect: appliedDialect, langReady: appliedLangReady, language: appliedLanguage, savedContent: outgoingSaved,
-      meta: { readOnly: appliedReadOnly, placeholder: appliedPlaceholder, wrap: appliedWrap, themeKey: appliedThemeKey, plain: appliedPlain, completionSource: prevCompletion, securityKey: appliedSecurityKey, coverage: appliedCoverage, ideKeymapPreset: appliedKeymapPreset, indentKey: currentIndentKey(fromPath), ideMounted, ideProps: ideSent ? { ...ideSent } : null, ariaLabel: appliedAriaLabel },
-    }, ideMode, (evPath, evState, evSaved) => { parkHistory(evPath, evState, 0, evSaved); lastParkedRev.delete(evState.doc); });
+    stateCache.stashOutgoing(
+      fromPath,
+      {
+        state: view.state, scroll: view.scrollSnapshot(), chars: view.state.doc.length,
+        dialect: appliedDialect, langReady: appliedLangReady, language: appliedLanguage, savedContent: outgoingSaved,
+        meta: {
+          readOnly: appliedReadOnly, placeholder: appliedPlaceholder, wrap: appliedWrap, themeKey: appliedThemeKey,
+          plain: appliedPlain, completionSource: prevCompletion, securityKey: appliedSecurityKey, coverage: appliedCoverage,
+          ideKeymapPreset: appliedKeymapPreset, indentKey: currentIndentKey(fromPath), ideMounted,
+          ideProps: ideSent ? { ...ideSent } : null, ariaLabel: appliedAriaLabel,
+        },
+      },
+      ideMode,
+      (evPath, evState, evSaved) => { parkHistory(evPath, evState, 0, evSaved); lastParkedRev.delete(evState.doc); },
+    );
 
     skipDestroyPark = false; livePath = toPath; liveSavedContent = savedContent;
-    const lspTarget = ideMode && lsp && !completionSource && ideMod && lspLoader ? { filePath: toPath, rootPath: root, connId: connectionId, projectFolders, ideMode, language, onLocationJump: handleLspJump, onDiagnostics } : null;
-    const warmLsp = lspTarget ? lspLoader!.initialCodeEditorLsp(ideMod!, lspTarget) : null;
-    const hasWarmLsp = Boolean(warmLsp || (lspTarget && lspLoader!.hasWarmCodeEditorLsp(ideMod!, lspTarget)));
-    if (warmLsp) { attachedLspRoot = warmLsp.root; attachedLspPath = toPath; }
     const kept = stateCache.takeKept(toPath);
     if (!kept) {
-      const st = createState(toPath, toContent, warmLsp?.extensions);
+      const st = createState(toPath, toContent);
       const savedPos = coreSmartMod?.getIdeViewPosition(root, toPath) ?? stateCache.lightTabMeta.get(toPath) ?? null;
       if (savedPos && pendingScrollTop == null) pendingScrollTop = savedPos.scrollTop;
       view.setState(applySavedSelectionIfDefault(st, savedPos));
@@ -664,7 +670,7 @@
       const km = kept.meta;
       appliedPlain = nextPlain; appliedReadOnly = readOnly; appliedPlaceholder = placeholder; appliedWrap = nextWrap; appliedThemeKey = nextThemeKey; appliedAriaLabel = nextAriaLabel;
 
-      const effects: StateEffect<unknown>[] = [ideDepsCompartment.reconfigure(nextColdDeps), ...(warmLsp ? [lspCompartment.reconfigure(warmLsp.extensions)] : []), ...(!stale ? [kept.scroll] : [])];
+      const effects: StateEffect<unknown>[] = [ideDepsCompartment.reconfigure(nextColdDeps), ...(!stale ? [kept.scroll] : [])];
       if (!km || km.readOnly !== readOnly) effects.push(readOnlyCompartment.reconfigure(readOnlyExt(readOnly, readOnly ? null : (historyKey?.(toPath) ?? null))));
       if (!km || km.ariaLabel !== nextAriaLabel) effects.push(ariaCompartment.reconfigure(ariaExt(nextAriaLabel)));
       if (!km || km.indentKey !== nextIndentKey) effects.push(indentCompartment.reconfigure(indentExt(toPath)));
@@ -672,7 +678,7 @@
       if (!km || km.placeholder !== placeholder) effects.push(placeholderCompartment.reconfigure(placeholderExt(placeholder)));
       if (!km || km.wrap !== nextWrap) effects.push(wrapCompartment.reconfigure(wrapExt(nextWrap)));
       if (!km || km.themeKey !== nextThemeKey || km.plain !== nextPlain) effects.push(themeCompartment.reconfigure(themeExt(ui.resolvedScheme, nextPlain)));
-      effects.push(...keptDiagnosticsResetEffects(kept.state, { lsp, stale, hasWarmLsp }));
+      if (lsp) effects.push(...[setDiagnostics(kept.state, []).effects ?? []].flat()); // the kept marks belong to the detached LSP plugin
       if (ideMod && isIdeActive()) {
         if (!km || !km.ideMounted || km.ideKeymapPreset !== keymapPreset) {
           effects.push(ideBpCompartment.reconfigure(buildIdeBpExtIfLoaded(toPath)), ideCompartment.reconfigure(buildIdeExtIfLoaded(toPath)));
@@ -703,7 +709,7 @@
       mountIdeExtensions(view, toPath);
     }
     scrollToPausedLineIfNeeded(toPath);
-    if (!completionSource && lsp && !warmLsp) void attachLsp(view, toPath, root, connectionId);
+    if (!completionSource && lsp) void attachLsp(view, toPath, root, connectionId);
     prevCompletion = completionSource;
     emitSelection(view.state);
   }
@@ -925,8 +931,8 @@
   }
   .send-to-agent-btn:hover { background: color-mix(in srgb, var(--accent-solid) 88%, var(--text)); }
   .send-to-agent-btn:active { background: color-mix(in srgb, var(--accent-solid) 80%, var(--bg)); }
-  .code-editor-wrap :global(.cm-editor) { block-size: 100%; font-family: var(--font-mono); font-size: calc(var(--fs-xs) * var(--editor-scale, 1)); line-height: 1.55; }
-  .code-editor-outer.is-ide .code-editor-wrap :global(.cm-editor) { font-size: calc(var(--ide-editor-fs, var(--fs-xs)) * var(--editor-scale, 1)); line-height: var(--ide-editor-lh, 1.55); font-variant-ligatures: var(--ide-editor-lig, normal); background: var(--syn-bg); }
+  .code-editor-wrap :global(.cm-editor) { block-size: 100%; font-family: var(--font-mono); font-size: var(--fs-xs); line-height: 1.55; }
+  .code-editor-outer.is-ide .code-editor-wrap :global(.cm-editor) { font-size: var(--ide-editor-fs, var(--fs-xs)); line-height: var(--ide-editor-lh, 1.55); font-variant-ligatures: var(--ide-editor-lig, normal); background: var(--syn-bg); }
   .code-editor-wrap :global(.cm-scroller) { overflow: auto; }
   .code-editor-wrap :global(.cm-editor.cm-focused) { outline: none; }
   .code-editor-wrap:focus-within { box-shadow: inset 0 0 0 1px var(--accent-text); }

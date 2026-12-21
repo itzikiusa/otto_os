@@ -1,7 +1,4 @@
 <script lang="ts">
-  import { duplicatePeers } from './connectionPeers';
-  import SshInspection from './SshInspection.svelte';
-  import { describeRoutes } from './connectionRoutes';
   import { formatDateTime } from '../../lib/intlCache';
   import { onMount } from 'svelte';
   import Badge from '../../lib/components/Badge.svelte';
@@ -12,10 +9,8 @@
   import { badgeTone } from '../../lib/status';
   import { KIND_LABEL, type ListItem, type RowWord } from './connectionRows';
 
-  let { item, items = [], onpeer, label, identity, status, environment, onopen, check, ontest, pin, pinned, folder, onedit, oncopy, onreveal }: {
+  let { item, label, identity, status, environment, onopen, check, ontest, pin, pinned, folder, onedit, oncopy, onreveal }: {
     item: ListItem;
-    items?: ListItem[];
-    onpeer?: (item: ListItem) => void;
     label: string;
     identity?: string;
     pinned: boolean;
@@ -35,7 +30,6 @@
   onMount(() => {
     if (first?.closest('[role=dialog]')?.contains(document.activeElement)) first.focus({ preventScroll: true });
   });
-  const peers = $derived(duplicatePeers(item, items));
   const tone = $derived(badgeTone(status ? status.tone || 'neutral' : 'info'));
 </script>
 
@@ -63,19 +57,9 @@
   </div>
   <dl>
     {#if identity && identity !== label}<div><dt>Profile ID</dt><dd><code>{item.id}</code></dd></div>{/if}
-    {#if status?.reason && !status.historical && check?.message !== status.tip && (!check?.message || !status.tip.startsWith(check.message))}<div><dt>Session</dt><dd>{status.tip}</dd></div>{/if}
+    {#if status?.reason && check?.message !== status.tip && !check?.message?.startsWith(status.reason)}<div><dt>Session</dt><dd>{status.tip}</dd></div>{/if}
     {#if item.destination}<div><dt>Destination</dt><dd><code dir="ltr">{item.destination}</code></dd></div>{/if}
-    {#if item.addresses && item.addresses.length > 1}
-      <div><dt>All brokers</dt><dd><code dir="ltr">{item.addresses.join(', ')}</code></dd></div>
-    {/if}
-    {#if item.conn && item.kind !== 'ssh' && item.kind !== 'custom' && item.via}
-      {@const routes = describeRoutes(item.conn.params)}
-      {#each [{label:'DB Explorer', hops:routes.explorer}, {label:'Terminal', hops:routes.terminal}] as {label, hops}}
-        <div><dt>{label}</dt><dd><code dir="ltr">{hops.length ? [...hops, item.destination].join(' → ') : 'Direct'}</code><br />Destination DNS · {hops.length ? 'Final SSH host' : 'This Mac'}</dd></div>
-      {/each}
-    {:else if item.via}
-      <div><dt>Via SSH</dt><dd><code dir="ltr">{item.via}</code><br />Destination DNS · Final SSH host</dd></div>
-    {/if}
+    {#if item.via}<div><dt>Via SSH</dt><dd><code dir="ltr">{item.via}</code></dd></div>{/if}
     {#if folder}<div><dt>Folder</dt><dd dir="auto">{folder}</dd></div>{/if}
     {#if item.database}<div><dt>Database</dt><dd dir="auto">{item.database}</dd></div>{/if}
     {#if status?.latency}<div><dt>Latency</dt><dd><code>{status.latency}</code></dd></div>{/if}
@@ -85,15 +69,7 @@
       {#if check.latencyMs != null && !status?.latency}<div><dt>Latency</dt><dd>{check.latencyMs} ms</dd></div>{/if}
       {#if !check.ok}<div><dt>Reason</dt><dd>{check.message || 'Test couldn’t complete'}</dd></div>{/if}
     {/if}
-    {#if peers.length}
-      <div><dt>Possible duplicates</dt><dd>
-        {#each peers as peer (peer.id)}
-          <button type="button" class="btn small ghost peer" onclick={() => onpeer?.(peer)}>{peer.name} · #{peer.id.slice(-6)}</button>
-        {/each}
-      </dd></div>
-    {/if}
   </dl>
-  <SshInspection {item} />
   <footer>
     {#if onedit}<button class="btn small" onclick={onedit}><Icon name="edit" size={14} />Edit</button>{/if}
     {#if item.destination}<button class="btn small ghost" onclick={oncopy}>Copy destination</button>{/if}
@@ -156,7 +132,6 @@
     padding-block: 8px;
     border-block-end: 1px solid var(--separator);
   }
-  .peer { white-space: normal; overflow-wrap: anywhere; max-inline-size: 100%; }
   dt { color: var(--text-dim); }
   dd { margin: 0; overflow-wrap: anywhere; }
 </style>

@@ -93,15 +93,6 @@ function hostJson(method, pathname, body, signal) {
 const hostGet = (p, signal) => hostJson('GET', p, null, signal);
 const hostPost = (p, b, signal) => hostJson('POST', p, b, signal);
 
-/** Only Otto knows the Jira account secret. The sidecar authenticates to
- *  the broker with its own short-lived host token. */
-function jiraClient(account, signal) {
-  return makeClient(
-    { hostApi: HOST_API, token: TOKEN, account: V.accountId(account) },
-    { paceMs: loadConfig().pace_ms, signal },
-  );
-}
-
 /** Registered repos, deduped by path (the registry may hold duplicates). */
 async function hostRepos(signal) {
   const repos = (await hostGet('/repos', signal)) || [];
@@ -661,9 +652,7 @@ async function scanProject(client, account, project, full, assignees, config, gi
   if (!full && corpus.last_scan_start) jql += ` AND updated >= "${fmtJqlUtc(corpus.last_scan_start - A.DAY)}"`;
   jql += ' ORDER BY updated DESC';
 
-  // Jira's approximate count is a POST. Keep the broker read-only and set
-  // the actual total once paginated search completes.
-  job.total = null;
+  job.total = await client.approxCount(jql);
   job.step = 'search';
   const fields = [...SEARCH_FIELDS_BASE, pointsField];
   const found = await client.searchAll(jql, ['updated'], {
@@ -700,7 +689,6 @@ async function scanProject(client, account, project, full, assignees, config, gi
       rawIssues.push(await client.issueWithChangelog(stub.key, fields));
     } catch (e) {
       if (signal?.aborted) break;
-      if (e.brokerDenied) throw e;
       job.errors = (job.errors || 0) + 1;
       failedKeys.push(stub.key);
       console.error(`scan: issue ${stub.key} failed:`, e.message);
@@ -931,7 +919,8 @@ async function runScan(account, projects, full, assignees) {
   const signal = controller.signal;
   try {
     const config = loadConfig();
-    const client = jiraClient(account, signal);
+    const creds = await hostGet(`/jira/credentials?account=${encodeURIComponent(account)}`, signal);
+    const client = makeClient(creds, { paceMs: config.pace_ms, signal });
 
     // One git pass for the whole scan — every project shares the same repos.
     job.step = config.git_fetch ? 'git fetch + index' : 'git index';
@@ -2721,13 +2710,17 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (u.pathname === '/projects' && req.method === 'GET') {
-      const live = await jiraClient(q.get('account')).searchProjects(q.get('query') || '');
+      const creds = await hostGet(`/jira/credentials?account=${encodeURIComponent(q.get('account') || '')}`);
+      const config = loadConfig();
+      const live = await makeClient(creds, { paceMs: config.pace_ms }).searchProjects(q.get('query') || '');
       const scanned = new Set(store.listProjects(DATA_DIR, q.get('account') || '').filter((p) => p !== '__features__'));
       return send(res, 200, live.map((p) => ({ ...p, scanned: scanned.has(p.key) })));
     }
 
     if (u.pathname === '/users' && req.method === 'GET') {
-      return send(res, 200, await jiraClient(q.get('account')).assignableUsers(V.projectKey(q.get('project'))));
+      const creds = await hostGet(`/jira/credentials?account=${encodeURIComponent(q.get('account') || '')}`);
+      const config = loadConfig();
+      return send(res, 200, await makeClient(creds, { paceMs: config.pace_ms }).assignableUsers(q.get('project') || ''));
     }
 
     if (u.pathname === '/repos' && req.method === 'GET') {
@@ -2736,8 +2729,9 @@ const server = http.createServer(async (req, res) => {
 
     if (u.pathname === '/statuses' && req.method === 'GET') {
       const project = q.get('project') || '';
+      const creds = await hostGet(`/jira/credentials?account=${encodeURIComponent(q.get('account') || '')}`);
       const config = loadConfig();
-      const statuses = await jiraClient(q.get('account')).projectStatuses(V.projectKey(project));
+      const statuses = await makeClient(creds, { paceMs: config.pace_ms }).projectStatuses(project);
       const map = config.status_map[project] || {};
       return send(
         res,
@@ -2813,7 +2807,9 @@ const server = http.createServer(async (req, res) => {
     }
     if (u.pathname === '/people/seed' && req.method === 'POST') {
       const body = await readBody(req);
-      const users = await jiraClient(body.account).assignableUsers(V.projectKey(body.project));
+      const creds = await hostGet(`/jira/credentials?account=${encodeURIComponent(body.account || '')}`);
+      const config = loadConfig();
+      const users = await makeClient(creds, { paceMs: config.pace_ms }).assignableUsers(body.project || '');
       const reg = loadPeople();
       let added = 0;
       for (const uOne of users) {

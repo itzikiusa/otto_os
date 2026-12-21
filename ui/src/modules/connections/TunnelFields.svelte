@@ -5,7 +5,6 @@
   import PathField from '../../lib/components/PathField.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { connectionList } from '../../lib/stores/connectionList.svelte';
-  import { confirmer } from '../../lib/confirm.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import type { Connection } from '../../lib/api/types';
 
@@ -27,17 +26,7 @@
 
   const sshConnections = $derived(connectionList.rows.filter((c) => c.kind === 'ssh'));
 
-  async function applySsh(c: Connection): Promise<void> {
-    const current = connectionList.captureRevision(c);
-    const signature = () => JSON.stringify([host, port, user, jump, identity]);
-    const original = signature();
-    if ([host, port, user, jump, identity].some(Boolean)) {
-      const ok = await confirmer.ask(
-        'Replace the Database Explorer tunnel with the host, port, user, key and jump chain from ' + c.name + '? The terminal route stays unchanged.',
-        { title: 'Replace tunnel settings?', confirmLabel: 'Copy settings' },
-      );
-      if (!ok || !current() || original !== signature()) return;
-    }
+  function applySsh(c: Connection): void {
     const p = (c.params ?? {}) as Record<string, unknown>;
     host = p.host != null ? String(p.host) : '';
     port = p.port != null && String(p.port) !== '' ? String(p.port) : '';

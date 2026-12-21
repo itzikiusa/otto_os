@@ -3,7 +3,7 @@
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
 use otto_core::api::Problem;
 use otto_core::auth::{AuthUser, RoleChecker};
@@ -14,10 +14,6 @@ use serde::Deserialize;
 use std::sync::Arc;
 
 use crate::assist_ctx::CanvasAssistCtx;
-use crate::canvas_ops::{
-    create_region_discussion_link_with_revision, preserve_manual_node_positions, CanvasNodeGeom,
-    CanvasRegionBounds, CanvasRegionDiscussionLink, D2EditPreviewSession,
-};
 use crate::types::{empty_doc, raw_doc, CreateSceneReq, UpdateSceneReq};
 use axum::body::Bytes;
 use axum::http::{header, HeaderMap};
@@ -94,12 +90,6 @@ struct FilePath {
     sha: String,
 }
 
-#[derive(Deserialize)]
-struct RegionLinkPath {
-    id: Id,
-    link_id: Id,
-}
-
 /// `?files=ref` on any scene-returning route: answer with the stored doc,
 /// whose Excalidraw images are `otto-canvas-file:<sha>` refs (the Canvas
 /// editor resolves them via `GET /canvas/files/{sha}`). Without it the doc is
@@ -162,17 +152,6 @@ pub fn router(ctx: Arc<dyn CanvasAssistCtx>) -> Router {
         // Content-addressed Excalidraw images (R2): the live doc keeps
         // `otto-canvas-file:<sha>` refs; the editor fetches each file once.
         .route("/canvas/files/{sha}", get(get_file))
-        // Canvas QA & review operations (OT-34.23 .. OT-34.25).
-        .route("/canvas/scenes/{id}/d2-preview", post(preview_d2_route))
-        .route("/canvas/scenes/{id}/merge-layout", post(merge_layout_route))
-        .route(
-            "/canvas/scenes/{id}/region-links",
-            get(list_region_links_route).post(create_region_link_route),
-        )
-        .route(
-            "/canvas/scenes/{id}/region-links/{link_id}",
-            delete(delete_region_link_route),
-        )
         .with_state(ctx)
 }
 
@@ -384,26 +363,9 @@ async fn update_scene(
             tracing::warn!(scene = %id, error = %e, "canvas pre-save snapshot failed");
         }
     }
-    let doc_json = match req.doc {
-        Some(raw) => {
-            let incoming = raw_doc(raw);
-            let existing = ctx
-                .canvas_repo()
-                .get(&id)
-                .await
-                .ok()
-                .flatten()
-                .map(|s| s.doc_json);
-            match existing.as_deref() {
-                Some(prev) => preserve_existing_region_links(incoming, prev),
-                None => Some(incoming),
-            }
-        }
-        None => None,
-    };
     let patch = SceneUpdate {
         title: req.title,
-        doc_json,
+        doc_json: req.doc.map(raw_doc),
         thumbnail: req.thumbnail,
         provider: req.provider,
         section: req.section,
@@ -487,17 +449,6 @@ async fn restore_version(
         .version_doc(&id, &vid)
         .await?
         .ok_or_else(|| Error::NotFound(format!("canvas scene version {vid}")))?;
-    let current_doc = ctx
-        .canvas_repo()
-        .get(&id)
-        .await
-        .ok()
-        .flatten()
-        .map(|s| s.doc_json);
-    let restored_doc = match current_doc.as_deref() {
-        Some(prev) => preserve_existing_region_links(doc, prev).unwrap_or_default(),
-        None => doc,
-    };
     ctx.canvas_repo()
         .snapshot(&id, "restore", Some(&user.id), None)
         .await?;
@@ -506,7 +457,7 @@ async fn restore_version(
         .update(
             &id,
             SceneUpdate {
-                doc_json: Some(restored_doc),
+                doc_json: Some(doc),
                 ..Default::default()
             },
         )
@@ -592,233 +543,6 @@ async fn get_file(
         .into_response())
 }
 
-// ---------------------------------------------------------------------------
-// Canvas QA & review operations (OT-34.23 .. OT-34.25)
-// ---------------------------------------------------------------------------
-
-#[derive(Deserialize)]
-struct D2PreviewReq {
-    proposed_source: String,
-    #[serde(default)]
-    version_seq: Option<i64>,
-}
-
-async fn preview_d2_route(
-    State(ctx): State<Arc<dyn CanvasAssistCtx>>,
-    Extension(AuthUser(user)): Extension<AuthUser>,
-    Path(SceneIdPath { id }): Path<SceneIdPath>,
-    Json(req): Json<D2PreviewReq>,
-) -> ApiResult<Response> {
-    let scene = ws_from_scene(ctx.as_ref(), &user, &id, WorkspaceRole::Viewer).await?;
-    let doc: serde_json::Value =
-        serde_json::from_str(&scene.doc_json).unwrap_or(serde_json::Value::Null);
-    let current = doc.get("source").and_then(|v| v.as_str()).unwrap_or("");
-    let seq = req.version_seq.unwrap_or(1);
-    let mut session = D2EditPreviewSession::new(seq, current);
-    let preview = session.stage_preview(&req.proposed_source);
-    Ok(Json(preview).into_response())
-}
-
-#[derive(Deserialize)]
-struct MergeLayoutReq {
-    current: Vec<CanvasNodeGeom>,
-    regenerated: Vec<CanvasNodeGeom>,
-    #[serde(default)]
-    pinned_ids: Vec<String>,
-}
-
-async fn merge_layout_route(
-    State(ctx): State<Arc<dyn CanvasAssistCtx>>,
-    Extension(AuthUser(user)): Extension<AuthUser>,
-    Path(SceneIdPath { id }): Path<SceneIdPath>,
-    Json(req): Json<MergeLayoutReq>,
-) -> ApiResult<Response> {
-    let _scene = ws_from_scene(ctx.as_ref(), &user, &id, WorkspaceRole::Editor).await?;
-    let pinned: Vec<&str> = req.pinned_ids.iter().map(String::as_str).collect();
-    let res = preserve_manual_node_positions(&req.current, &req.regenerated, &pinned);
-    Ok(Json(res).into_response())
-}
-
-#[derive(Deserialize)]
-struct CreateRegionLinkReq {
-    #[serde(default)]
-    version_seq: Option<i64>,
-    discussion_id: String,
-    #[serde(default)]
-    discussion_title: String,
-    region: CanvasRegionBounds,
-    #[serde(default)]
-    node_ids: Vec<String>,
-    #[serde(default)]
-    note: String,
-}
-
-fn read_scene_region_links(doc: &serde_json::Value) -> Vec<CanvasRegionDiscussionLink> {
-    doc.get("region_links")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default()
-}
-
-/// Preserve persisted `region_links` and monotonic `region_link_seq_counter`
-/// when an editor autosaves or restores a scene doc that omits those keys.
-fn preserve_existing_region_links(incoming: String, existing: &str) -> Option<String> {
-    if !existing.contains("\"region_links\"") && !existing.contains("\"region_link_seq_counter\"") {
-        return Some(incoming);
-    }
-    let existing_val: serde_json::Value = match serde_json::from_str(existing) {
-        Ok(v) => v,
-        Err(_) => return Some(incoming),
-    };
-    let links = existing_val
-        .get("region_links")
-        .filter(|l| l.as_array().is_some_and(|a| !a.is_empty()));
-    let seq_counter = existing_val.get("region_link_seq_counter");
-    if links.is_none() && seq_counter.is_none() {
-        return Some(incoming);
-    }
-    let Ok(mut next_val) = serde_json::from_str::<serde_json::Value>(&incoming) else {
-        return Some(incoming);
-    };
-    if let Some(obj) = next_val.as_object_mut() {
-        let mut changed = false;
-        if let Some(l) = links {
-            if !obj.contains_key("region_links") {
-                obj.insert("region_links".into(), l.clone());
-                changed = true;
-            }
-        }
-        if let Some(c) = seq_counter {
-            if !obj.contains_key("region_link_seq_counter") {
-                obj.insert("region_link_seq_counter".into(), c.clone());
-                changed = true;
-            }
-        }
-        if changed {
-            if let Ok(merged) = serde_json::to_string(&next_val) {
-                return Some(merged);
-            }
-        }
-    }
-    Some(incoming)
-}
-
-async fn list_region_links_route(
-    State(ctx): State<Arc<dyn CanvasAssistCtx>>,
-    Extension(AuthUser(user)): Extension<AuthUser>,
-    Path(SceneIdPath { id }): Path<SceneIdPath>,
-) -> ApiResult<Response> {
-    let scene = ws_from_scene(ctx.as_ref(), &user, &id, WorkspaceRole::Viewer).await?;
-    let doc: serde_json::Value =
-        serde_json::from_str(&scene.doc_json).unwrap_or(serde_json::Value::Null);
-    Ok(Json(read_scene_region_links(&doc)).into_response())
-}
-
-async fn create_region_link_route(
-    State(ctx): State<Arc<dyn CanvasAssistCtx>>,
-    Extension(AuthUser(user)): Extension<AuthUser>,
-    Path(SceneIdPath { id }): Path<SceneIdPath>,
-    Json(req): Json<CreateRegionLinkReq>,
-) -> ApiResult<Response> {
-    let scene = ws_from_scene(ctx.as_ref(), &user, &id, WorkspaceRole::Editor).await?;
-    let mut doc: serde_json::Value =
-        serde_json::from_str(&scene.doc_json).unwrap_or_else(|_| serde_json::json!({}));
-
-    // Force-snapshot the current scene unthrottled so this region link binds to
-    // a real, immutable saved revision ID that can be reopened later even after
-    // nodes move on newer revisions.
-    ctx.canvas_repo()
-        .snapshot(&scene.id, "region_link", Some(&user.id), None)
-        .await?;
-    let versions = ctx.canvas_repo().list_versions(&scene.id).await?;
-    let saved_version_id = versions.first().map(|v| v.id.clone());
-
-    let mut links = read_scene_region_links(&doc);
-    let stored_counter = doc
-        .get("region_link_seq_counter")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
-    let max_existing_seq = links.iter().map(|l| l.version_seq).max().unwrap_or(0);
-    let min_next_seq = stored_counter.max(max_existing_seq) + 1;
-    let version_seq = match req.version_seq {
-        Some(v) if v >= min_next_seq => v,
-        _ => min_next_seq.max(1),
-    };
-
-    let link_id = otto_core::new_id();
-    let link = create_region_discussion_link_with_revision(
-        &link_id,
-        &scene.id,
-        version_seq,
-        saved_version_id,
-        &req.discussion_id,
-        &req.discussion_title,
-        req.region,
-        req.node_ids,
-        &req.note,
-    )
-    .map_err(Error::Invalid)?;
-
-    links.push(link.clone());
-    if let Some(obj) = doc.as_object_mut() {
-        obj.insert(
-            "region_links".into(),
-            serde_json::to_value(&links).unwrap_or_else(|_| serde_json::json!([])),
-        );
-        obj.insert(
-            "region_link_seq_counter".into(),
-            serde_json::json!(version_seq),
-        );
-    }
-    ctx.canvas_repo()
-        .update(
-            &scene.id,
-            SceneUpdate {
-                title: None,
-                doc_json: Some(doc.to_string()),
-                expect_updated_at: Some(scene.updated_at),
-                ..Default::default()
-            },
-        )
-        .await?;
-    Ok((StatusCode::CREATED, Json(link)).into_response())
-}
-
-async fn delete_region_link_route(
-    State(ctx): State<Arc<dyn CanvasAssistCtx>>,
-    Extension(AuthUser(user)): Extension<AuthUser>,
-    Path(RegionLinkPath { id, link_id }): Path<RegionLinkPath>,
-) -> ApiResult<Response> {
-    let scene = ws_from_scene(ctx.as_ref(), &user, &id, WorkspaceRole::Editor).await?;
-    let mut doc: serde_json::Value =
-        serde_json::from_str(&scene.doc_json).unwrap_or_else(|_| serde_json::json!({}));
-    let mut links = read_scene_region_links(&doc);
-    let before = links.len();
-    links.retain(|l| l.link_id != link_id);
-    if links.len() == before {
-        return Err(ApiErr(Error::NotFound(format!(
-            "region link {link_id} on scene {id}"
-        ))));
-    }
-    if let Some(obj) = doc.as_object_mut() {
-        obj.insert(
-            "region_links".into(),
-            serde_json::to_value(&links).unwrap_or_else(|_| serde_json::json!([])),
-        );
-    }
-    ctx.canvas_repo()
-        .update(
-            &scene.id,
-            SceneUpdate {
-                title: None,
-                doc_json: Some(doc.to_string()),
-                expect_updated_at: Some(scene.updated_at),
-                ..Default::default()
-            },
-        )
-        .await?;
-    Ok(StatusCode::NO_CONTENT.into_response())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -897,147 +621,5 @@ mod tests {
         assert!(matches!(wrong, Err(ApiErr(Error::UnsupportedMedia(_)))));
         let none = json_body::<UpdateSceneReq>(&HeaderMap::new(), Bytes::from_static(b"{}")).await;
         assert!(none.is_err());
-    }
-
-    #[test]
-    fn preserve_existing_region_links_survives_board_saves_without_region_links_key() {
-        let existing = serde_json::json!({
-            "type": "otto-canvas",
-            "format": "excalidraw",
-            "source": "{\"elements\":[]}",
-            "region_links": [{
-                "link_id": "rl-1",
-                "scene_id": "sc-1",
-                "version_seq": 2,
-                "discussion_id": "disc-104",
-                "discussion_title": "Auth flow review",
-                "region": { "x": 40.0, "y": 60.0, "width": 240.0, "height": 140.0 },
-                "node_ids": ["n-auth"],
-                "note": "Check retry loop",
-                "deep_link_uri": "otto://canvas/sc-1@v2#region=40.0,60.0,240.0,140.0&discussion=disc-104"
-            }]
-        })
-        .to_string();
-        let incoming = serde_json::json!({
-            "type": "otto-canvas",
-            "format": "excalidraw",
-            "source": "{\"elements\":[{\"id\":\"n-auth\"}]}"
-        })
-        .to_string();
-        let merged = preserve_existing_region_links(incoming, &existing).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&merged).unwrap();
-        let links = read_scene_region_links(&parsed);
-        assert_eq!(links.len(), 1);
-        assert_eq!(links[0].version_seq, 2);
-        assert_eq!(links[0].discussion_id, "disc-104");
-        assert_eq!(links[0].region.x, 40.0);
-
-        // Fast path: when existing has no region_links, incoming text is preserved verbatim.
-        let raw_in = r#"{"b": 1,  "a": 2}"#.to_string();
-        let fast =
-            preserve_existing_region_links(raw_in.clone(), r#"{"type":"otto-canvas"}"#).unwrap();
-        assert_eq!(fast, raw_in);
-    }
-
-    #[tokio::test]
-    async fn region_link_binds_stable_saved_revision_and_survives_node_move_and_restore() {
-        let pool = otto_state::db::test_pool().await;
-        let repo = CanvasRepo::new(pool);
-        let v1_doc = serde_json::json!({
-            "type": "otto-canvas",
-            "format": "excalidraw",
-            "source": r#"{"elements":[{"id":"n1","x":40,"y":60,"width":200,"height":100}]}"#
-        });
-        let scene = repo
-            .create(NewScene {
-                workspace_id: "w1".into(),
-                story_id: None,
-                title: "Auth Board".into(),
-                doc_json: v1_doc.to_string(),
-                provider: "claude".into(),
-                section: None,
-                created_by: "u1".into(),
-            })
-            .await
-            .unwrap();
-
-        // Force-snapshot on v1 link creation (unthrottled) and bind version_id.
-        let uid = "u1".to_string();
-        repo.snapshot(&scene.id, "region_link", Some(&uid), None)
-            .await
-            .unwrap();
-        let versions = repo.list_versions(&scene.id).await.unwrap();
-        let v1_rev_id = versions[0].id.clone();
-
-        let link_v1 = create_region_discussion_link_with_revision(
-            "rl-1",
-            &scene.id,
-            1,
-            Some(v1_rev_id.clone()),
-            "disc-104",
-            "Auth review",
-            CanvasRegionBounds {
-                x: 40.0,
-                y: 60.0,
-                width: 200.0,
-                height: 100.0,
-            },
-            vec!["n1".into()],
-            "Original v1 placement",
-        )
-        .unwrap();
-        assert_eq!(link_v1.version_id.as_deref(), Some(v1_rev_id.as_str()));
-        assert!(link_v1.deep_link_uri.contains(&format!("&rev={v1_rev_id}")));
-
-        let mut doc_with_link = v1_doc.clone();
-        doc_with_link["region_links"] = serde_json::json!([link_v1]);
-        doc_with_link["region_link_seq_counter"] = serde_json::json!(1);
-        repo.update(
-            &scene.id,
-            SceneUpdate {
-                doc_json: Some(doc_with_link.to_string()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-
-        // Move node n1 on v2 (saving without region_links preserves them and counter!).
-        let v2_incoming = serde_json::json!({
-            "type": "otto-canvas",
-            "format": "excalidraw",
-            "source": r#"{"elements":[{"id":"n1","x":500,"y":420,"width":200,"height":100}]}"#
-        })
-        .to_string();
-        let existing_after_v1 = repo.get(&scene.id).await.unwrap().unwrap().doc_json;
-        let v2_saved = preserve_existing_region_links(v2_incoming, &existing_after_v1).unwrap();
-        repo.update(
-            &scene.id,
-            SceneUpdate {
-                doc_json: Some(v2_saved),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-
-        // Restore v1 snapshot while preserving existing region_links & monotonic counter.
-        let v1_snap_doc = repo
-            .version_doc(&scene.id, &v1_rev_id)
-            .await
-            .unwrap()
-            .expect("v1 snapshot must exist");
-        let current_v2_doc = repo.get(&scene.id).await.unwrap().unwrap().doc_json;
-        let restored = preserve_existing_region_links(v1_snap_doc, &current_v2_doc).unwrap();
-        let restored_val: serde_json::Value = serde_json::from_str(&restored).unwrap();
-        assert!(
-            restored_val["source"]
-                .as_str()
-                .unwrap()
-                .contains("\"x\":40"),
-            "restoring v1 must bring back v1 node position x=40"
-        );
-        assert_eq!(read_scene_region_links(&restored_val).len(), 1);
-        assert_eq!(restored_val["region_link_seq_counter"], 1);
     }
 }

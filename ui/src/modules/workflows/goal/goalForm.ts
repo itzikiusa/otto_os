@@ -36,7 +36,6 @@ export interface GoalFields {
   /** The title follows the goal's first line until the person edits it. */
   titleEdited: boolean;
   criteria: Criterion[];
-  sources?: string;
   work: 'repo' | 'research';
   repoId: string;
   /** A branch; empty = the checkout's current commit. */
@@ -92,7 +91,6 @@ export function moveCriterion(list: readonly Criterion[], i: number, d: -1 | 1):
 export function firstProblem(f: GoalFields): { field: string; text: string } | null {
   if (!f.goal.trim()) return { field: 'goal', text: 'Say what the goal is.' };
   if (!f.criteria.length) return { field: 'criteria', text: 'Add at least one criterion.' };
-  if (f.criteria.every((c) => c.advisory)) return { field: 'criteria', text: 'Keep at least one required outcome.' };
   const i = f.criteria.findIndex((c) => !c.text.trim());
   if (i >= 0) return { field: 'criteria', text: `Criterion ${i + 1} needs what must be true.` };
   const j = f.criteria.findIndex((c) => c.verify === 'command' && !c.command?.trim());
@@ -111,7 +109,6 @@ function choice(m: ModelChoice): AgentChoice | undefined {
 
 function cleanCriterion(c: Criterion): Criterion {
   const out: Criterion = { id: c.id, text: c.text.trim(), verify: c.verify, how: c.verify === 'command' ? '' : c.how.trim() };
-  if (c.advisory) out.advisory = true;
   if (c.verify === 'command') out.command = c.command?.trim() ?? '';
   return out;
 }
@@ -124,7 +121,6 @@ export function toSpec(f: GoalFields): GoalSpec {
     title: (f.title.trim() || titleFromGoal(f.goal)).slice(0, 120),
     goal: f.goal.trim(),
     criteria: f.criteria.map(cleanCriterion),
-    ...(research && f.sources?.trim() ? {links: f.sources.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)} : {}),
     work: research ? { kind: 'research' } : { kind: 'build', repo_id: f.repoId, ...(f.base && !f.continueLoop ? { base: f.base } : {}) },
     budget: { iterations: clamp(f.iterations, 1, MAX_ITERATIONS), active_s: clamp(f.activeS, MIN_ACTIVE_S, MAX_ACTIVE_S), step_timeout_s: STEP_TIMEOUT_S },
   };

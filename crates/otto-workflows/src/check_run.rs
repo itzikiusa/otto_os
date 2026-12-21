@@ -37,9 +37,6 @@ impl CheckParams {
         if criteria.is_empty() {
             return Err("check: needs at least one criterion".into());
         }
-        if criteria.iter().all(|c| c.advisory) {
-            return Err("check: at least one criterion must be required".into());
-        }
         let text = |v: Option<&Value>| {
             v.and_then(Value::as_str)
                 .map(str::trim)
@@ -75,10 +72,7 @@ pub async fn decide_commands_and_rules(
     for c in criteria {
         let (met, evidence, progress, by) = match c.verify {
             VerifyKind::Command => {
-                let (met, evidence, progress) = match run_command(host, at, c).await {
-                    Err(reason) if c.advisory => (false, reason, None),
-                    other => other?,
-                };
+                let (met, evidence, progress) = run_command(host, at, c).await?;
                 (met, evidence, progress, "command")
             }
             VerifyKind::Expr => {
@@ -480,7 +474,7 @@ pub fn review_prompt(p: &CheckParams, handoff: &str) -> String {
         "{}\n\nThe goal's criteria:\n",
         criteria::COMPLETION_REVIEW_PROMPT
     );
-    for c in p.criteria.iter().filter(|c| !c.advisory) {
+    for c in &p.criteria {
         let _ = writeln!(s, "- {}", c.text);
     }
     if let Some(i) = &p.instructions {

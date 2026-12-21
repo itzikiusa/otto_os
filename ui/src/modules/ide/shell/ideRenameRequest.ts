@@ -1,5 +1,4 @@
 // The `/ide/lsp/rename` request body (kept free of app imports so it unit-tests in node).
-import { LspWorkspaceEditError } from '../../../lib/components/cm-ide-lsp-workspace-edit.ts';
 import type { IdeTextEdit } from '../store/ideTypes';
 
 export interface RenameHost {
@@ -25,12 +24,7 @@ export async function renameBody(
   const lineText = content.split('\n')[line - 1] ?? '';
   const wordAt = /[\w$]*$/.exec(lineText.slice(0, column - 1))![0] + /^[\w$]*/.exec(lineText.slice(column - 1))![0];
   const lspEdits = !symbol || wordAt === symbol
-    ? await host.lspRenameEdits(path, line, column, newName).catch((err) => {
-        if (err instanceof LspWorkspaceEditError || (err instanceof Error && err.name === 'LspWorkspaceEditError')) {
-          throw err;
-        }
-        return null;
-      })
+    ? await host.lspRenameEdits(path, line, column, newName).catch(() => null)
     : null;
   return {
     target: host.targetPayload,

@@ -1,86 +1,6 @@
 //! Bounded payload helpers for workflow nodes (`http_request`, `db_query`).
 
 use otto_core::{Error, Result};
-use serde_json::Value;
-
-pub const INCONCLUSIVE: &str = "Inconclusive · The API response is incomplete. Narrow the request or use a status-only check. Dependent actions are blocked.";
-
-/// Match the workflow API response envelope, including adopted runs. A
-/// truncated DB result has no HTTP status or body.
-pub fn partial(v: &Value) -> bool {
-    v.get("status").is_some_and(Value::is_number)
-        && v.get("body").is_some()
-        && ["truncated", "too_large"]
-            .iter()
-            .any(|key| v.get(*key).and_then(Value::as_bool) == Some(true))
-}
-
-pub fn contains_partial(v: &Value) -> bool {
-    match v {
-        Value::Object(map) => partial(v) || map.values().any(contains_partial),
-        Value::Array(items) => items.iter().any(contains_partial),
-        _ => false,
-    }
-}
-
-/// A path reading a prefix (including a missing field), the entire response
-/// or a computed index into it cannot establish a fact about the full body.
-pub fn inconclusive(expr: &str, root: &Value) -> bool {
-    contains_partial(root) && partial_body_read(expr, root)
-}
-
-/// For several expressions over a root already known to contain a partial response.
-pub fn partial_body_read(expr: &str, root: &Value) -> bool {
-    let Ok(paths) = otto_core::expr::referenced_paths(expr) else {
-        return true;
-    };
-    paths.iter().any(|path| {
-        let mut v = root;
-        for key in path {
-            if key == "[*]" {
-                return contains_partial(v);
-            }
-            if key == "body" && partial(v) {
-                return true;
-            }
-            let next = if v.is_array() {
-                key.parse::<usize>().ok().and_then(|i| v.get(i))
-            } else {
-                v.get(key)
-            };
-            let Some(next) = next else {
-                return false;
-            };
-            v = next;
-        }
-        contains_partial(v)
-    })
-}
-
-pub fn check_consumer(kind: &str, input: &Value) -> Result<()> {
-    // Opaque consumers (including agents and scripts) can read the entire
-    // payload. Only pass a prefix to a transparent, read-only operation.
-    if !matches!(kind, "condition" | "check" | "log" | "delay") && contains_partial(input) {
-        return Err(otto_core::Error::Invalid(INCONCLUSIVE.into()));
-    }
-    Ok(())
-}
-
-pub fn check_criteria(cp: &crate::check_run::CheckParams, ictx: &Value) -> Result<()> {
-    // Rule-only checks can still prove status facts. An evaluator or a
-    // command has unrestricted access to the handoff and must not infer
-    // absence from a partial response.
-    if contains_partial(ictx)
-        && (cp.final_review
-            || cp.criteria.iter().any(|c| {
-                c.verify != otto_core::workflows::VerifyKind::Expr
-                    || partial_body_read(c.expr.as_deref().unwrap_or(""), ictx)
-            }))
-    {
-        return Err(otto_core::Error::Invalid(INCONCLUSIVE.into()));
-    }
-    Ok(())
-}
 
 /// Default response body cap for `http_request` workflow nodes (4 MiB).
 pub const HTTP_RESPONSE_MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -139,27 +59,6 @@ mod tests {
             }
         });
         format!("http://{addr}/")
-    }
-
-    #[test]
-    fn a_partial_200_cannot_prove_absence_even_inside_a_join() {
-        let partial =
-            serde_json::json!({"status":200,"body":"prefix","truncated":true,"too_large":false});
-        let root = serde_json::json!({"output":{"api":partial,"other":{"body":{}}}});
-        assert!(inconclusive("!has(output.api.body.missing)", &root));
-        assert!(inconclusive("output.api['body'].missing == null", &root));
-        assert!(inconclusive("str(output.api) == 'x'", &root));
-        assert!(inconclusive("output.api[output.key]", &root));
-        assert!(!inconclusive("output.api.status == 200", &root));
-        assert!(!inconclusive(
-            "output.api.truncated || output.api.too_large",
-            &root
-        ));
-        assert!(!inconclusive("!has(output.other.body.missing)", &root));
-        assert!(inconclusive("body.missing == null", &partial));
-        assert!(!contains_partial(
-            &serde_json::json!({"rows":[],"truncated":true})
-        ));
     }
 
     #[test]

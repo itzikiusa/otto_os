@@ -94,39 +94,26 @@ class LightMode {
     return viewport.isPhone || (viewport.isTablet && this.onItsSide);
   }
 
-  // A visit grants one hidden module. Terminal handoffs stay scoped to
-  // their session so a second session link always asks again.
-  visit = $state.raw<{
-    module: string;
-    session: string | null;
-    returnToOrigin?: () => Promise<boolean>;
-    finish?: () => void;
-  } | null>(null);
+  /** One route the person opened in the full app from the gate (a "Continue
+   *  on phone" link to a terminal session): light steps aside while that
+   *  route shows and is back once they move on. Never remembered. */
+  private fullVisit = $state<string | null>(null);
 
-  allowsVisit(parts: readonly string[]): boolean {
-    const visit = this.visit;
-    return !!visit && parts[0]?.split('?')[0] === visit.module &&
-      (visit.session === null || (parts[1]?.split('?')[0] ?? '') === visit.session);
-  }
-
+  /** Light is in effect: chosen on this device AND Lite Mode is available on
+   *  this form factor, except on the route of an {@link openFullOnce} visit. */
   get active(): boolean {
-    return this.chosen && this.available && !this.allowsVisit(router.parts);
+    return this.chosen && this.available && (this.fullVisit === null || router.parts.join('/') !== this.fullVisit);
   }
 
-  openFullOnce(route: string, returnToOrigin?: () => Promise<boolean>, finish?: () => void): void {
-    const [module, id] = route.replace(/^#?\/?/, '').split('?')[0].split('/');
-    if (!module || lightRouteAllowed(module)) return;
-    this.visit = { module, session: module === 'agents' || module === 'plugin' ? (id ?? '') : null, returnToOrigin, finish };
-  }
-
-  endVisit(): void {
-    const visit = this.visit;
-    this.visit = null;
-    visit?.finish?.();
+  /** Show `route` (e.g. `agents/<id>`) in the full app for this one visit,
+   *  without changing the person's choice — the gate's way into a session
+   *  the light version leaves out, so a handoff link is never a dead end. */
+  openFullOnce(route: string): void {
+    this.fullVisit = route;
   }
 
   private applyChoice(on: boolean): void {
-    this.visit = null;
+    this.fullVisit = null;
     this.chosen = on;
     lsSet(LS_PHONE_LIGHT, on ? '1' : '0');
   }
@@ -136,8 +123,7 @@ class LightMode {
    *  leave-guard (unsaved edit) is active, awaits confirmation BEFORE flipping
    *  the mode so declining never drops the user's unsaved editor into RouteGate. */
   set(on: boolean): void | Promise<boolean> {
-    if (on && this.visit?.returnToOrigin && this.allowsVisit(router.parts)) return this.visit.returnToOrigin();
-    const needsRedirect = on && this.available && !lightRouteAllowed(router.parts[0]?.split('?')[0] ?? '');
+    const needsRedirect = on && this.available && !lightRouteAllowed(router.parts[0] ?? '');
     if (needsRedirect && router.hasGuards && typeof router.goChecked === 'function') {
       return router.goChecked(LIGHT_HOME).then((ok) => {
         if (!ok) return false;

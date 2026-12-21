@@ -46,10 +46,14 @@ const MAX_FORMAT_RETRIES: u32 = 1;
 const MAX_CLARIFICATIONS: u32 = 5;
 const MAX_TRANSIENT_RETRIES: u32 = 4;
 
-/// Base delay and minimum inter-worker spacing for staggered transient retries
-/// (OT-06.32).
-fn retry_stagger_params() -> (u64, u64) {
-    if cfg!(test) { (10, 5) } else { (5_000, 1_500) }
+/// Wait before retry `attempt` of a transient failure: 5, 10, 20, 40 s.
+fn backoff(attempt: u32) -> Duration {
+    let base = if cfg!(test) {
+        Duration::from_millis(10)
+    } else {
+        Duration::from_secs(5)
+    };
+    (base * 2u32.pow(attempt.min(5))).min(Duration::from_secs(120))
 }
 
 fn format_correction(error: &str) -> String {
@@ -152,7 +156,6 @@ impl Stage<'_> {
         let mut follow_up: Option<FollowUp> = None;
         let mut prior_commands = Vec::new();
         let (mut format_retries, mut clarifications, mut transient) = (0, 0, 0);
-        let mut usage_limit_resumed = false;
         loop {
             let Some(snap) = self.when_runnable().await? else {
                 return Ok(None);
@@ -186,30 +189,9 @@ impl Stage<'_> {
                 if transient < MAX_TRANSIENT_RETRIES
                     && matches!(class, Some("rate_limit" | "provider" | "spawn"))
                 {
-                    let (base_ms, min_gap_ms) = retry_stagger_params();
-                    let worker_key = job
-                        .task
-                        .map(|tid| format!("task-{tid}-{transient}"))
-                        .unwrap_or_else(|| format!("{}-{transient}", job.key));
-                    let (wait, schedule) = self.service.allocate_staggered_retry(
-                        &self.run.id,
-                        &worker_key,
-                        transient,
-                        base_ms,
-                        min_gap_ms,
-                    );
-                    let _ = self
-                        .service
-                        .store
-                        .change(&self.run.id, |s, out| {
-                            if self.live(s) {
-                                checkpoint(out, crate::insights::RETRY_STAGGER_KEY, &schedule);
-                            }
-                            Ok(())
-                        })
-                        .await;
+                    let wait = backoff(transient);
                     transient += 1;
-                    tracing::warn!(run_id = %self.run.id, job = job.key, %worker_key, %error, ?wait, "retrying a transient Thread Flow agent failure (staggered)");
+                    tracing::warn!(run_id = %self.run.id, job = job.key, %error, ?wait, "retrying a transient Thread Flow agent failure");
                     if class == Some("spawn") {
                         thread = None;
                     }
@@ -221,130 +203,16 @@ impl Stage<'_> {
                     }
                     continue;
                 }
-                // OT-06.26: when a usage-limit error has no reset timestamp,
-                // consult only the active flow account once within step budget,
-                // honor cancellation while waiting, and hold if unknown or over budget.
-                let mut usage_hold_detail: Option<String> = None;
-                if class == Some("usage_limit") {
-                    if output.usage_limit_recovered || usage_limit_resumed {
-                        usage_hold_detail = Some(
-                            "Usage limit persisted after reset recovery or had no reset within budget."
-                                .into(),
-                        );
-                    } else {
-                        let role_assignment = job
-                            .assignment
-                            .as_ref()
-                            .unwrap_or_else(|| self.run.config.roles.get(job.role));
-                        let provider_opt = output
-                            .effective_provider
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .or_else(|| {
-                                role_assignment
-                                    .provider
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                            });
-                        let account_id = output
-                            .effective_account_id
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .or_else(|| {
-                                role_assignment
-                                    .account_id
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                            });
-                        if let Some(provider) = provider_opt {
-                            match self
-                                .service
-                                .executor
-                                .usage_resets_at(provider, &self.run.created_by, account_id)
-                                .await
-                            {
-                                Some(reset_at) => {
-                                    let wait = (reset_at - Utc::now()).to_std().unwrap_or_default();
-                                    let latest_step_active = self
-                                        .service
-                                        .store
-                                        .snapshot(&self.run.id)
-                                        .await
-                                        .ok()
-                                        .and_then(|s| {
-                                            s.steps
-                                                .iter()
-                                                .find(|st| st.id == self.step.id)
-                                                .map(|st| st.active_secs)
-                                        })
-                                        .unwrap_or(self.step.active_secs);
-                                    let remaining_secs = (self.step.budget_secs > 0).then(|| {
-                                        self.step.budget_secs.saturating_sub(latest_step_active)
-                                    });
-                                    let budget = remaining_secs.map(Duration::from_secs);
-                                    if budget.is_some_and(|b| wait > b) {
-                                        usage_hold_detail = Some(format!(
-                                            "Reset time ({}) exceeds the step budget ({}s remaining of {}s).",
-                                            reset_at.to_rfc3339(),
-                                            remaining_secs.unwrap_or(0),
-                                            self.step.budget_secs
-                                        ));
-                                    } else {
-                                        usage_limit_resumed = true;
-                                        self.service
-                                            .notify_root(
-                                                self.run,
-                                                &format!(
-                                                    "⏳ Provider usage limit on {provider} (account {}): waiting until {} before resuming once.",
-                                                    account_id.unwrap_or("default"),
-                                                    reset_at.to_rfc3339()
-                                                ),
-                                            )
-                                            .await;
-                                        follow_up.get_or_insert(FollowUp::Retry);
-                                        tokio::select! {
-                                            () = self.cancel.cancelled() => return Ok(None),
-                                            () = tokio::time::sleep(wait) => {}
-                                        }
-                                        continue;
-                                    }
-                                }
-                                None => {
-                                    usage_hold_detail = Some(format!(
-                                        "Reset time is unknown for {provider} (account {}).",
-                                        account_id.unwrap_or("default")
-                                    ));
-                                }
-                            }
-                        } else {
-                            usage_hold_detail = Some(
-                                "Active provider identity is unknown for this flow turn; holding for operator review."
-                                    .into(),
-                            );
-                        }
-                    }
-                }
                 // A provider limit outlasting the retries (or a usage limit
                 // with no known reset) pauses the flow, resumable once it
                 // resets, instead of failing a long run.
-                if let Some(limit @ ("rate_limit" | "usage_limit" | "admission")) = class {
-                    let reason = if limit == "admission" {
-                        format!("{} · {} · {error}", self.spec.title, job.key)
-                    } else {
-                        let extra = usage_hold_detail
-                            .map(|d| format!(" {d}"))
-                            .unwrap_or_default();
-                        format!(
-                            "Provider {} ({} · {}): {error}.{extra} Resume when the limit resets.",
-                            limit.replace('_', " "),
-                            self.spec.title,
-                            job.key
-                        )
-                    };
+                if let Some(limit @ ("rate_limit" | "usage_limit")) = class {
+                    let reason = format!(
+                        "Provider {} ({} · {}): {error}. Resume when the limit resets.",
+                        limit.replace('_', " "),
+                        self.spec.title,
+                        job.key
+                    );
                     self.service
                         .store
                         .change(&self.run.id, |snap, _| {
@@ -910,20 +778,11 @@ impl Stage<'_> {
         let thread = agent.session_id.clone();
 
         let lease = if job.heavy && self.run.config.use_heavy_lock {
-            let repo_key = job
-                .task
-                .and_then(|tid| snap.tasks.iter().find(|t| &t.id == tid))
-                .and_then(|task| self.repo.holding(&task.owned_files))
-                .map(|(_, repo)| repo.root.clone())
-                .or_else(|| self.repo.one().map(|r| r.root.clone()))
-                .unwrap_or_else(|| self.run.cwd.clone());
             let req = AcquireHeavyLockReq {
                 run_id: self.run.id.clone(),
                 agent_id: agent.id.clone(),
                 command_label: label.clone(),
                 timeout_secs: None,
-                repo_key: Some(repo_key),
-                slots: None,
             };
             match self.service.admit_heavy(req, self.cancel, None).await {
                 Ok(lease) => Some(lease),
@@ -956,17 +815,6 @@ impl Stage<'_> {
         } else {
             None
         };
-        let step_active_secs = snap
-            .steps
-            .iter()
-            .find(|s| s.id == self.step.id)
-            .map(|s| s.active_secs)
-            .unwrap_or(self.step.active_secs);
-        let remaining_budget_secs = (agent.budget_secs > 0).then(|| {
-            agent
-                .budget_secs
-                .saturating_sub(step_active_secs.max(agent.active_secs))
-        });
         let turn = FlowTurn {
             run: snap.run,
             role: job.role,
@@ -980,7 +828,6 @@ impl Stage<'_> {
             read_only,
             detached: job.detached,
             collect_commands: job.collect_commands,
-            remaining_budget_secs,
         };
         let initial_wait = lease.as_ref().map_or(0, |l| l.wait_secs);
         let result = self.monitor(turn, &agent, initial_wait).await;
@@ -1202,19 +1049,40 @@ impl Stage<'_> {
     ) -> Result<()> {
         self.service
             .store
-            .update_agent_progress(
-                crate::store::AgentProgressUpdate {
-                    run_id: &self.run.id,
-                    step_id: &self.step.id,
-                    agent_id: id,
-                    session,
-                    activity,
-                    status,
-                    heartbeat,
-                    elapsed,
-                },
-                self.cancel,
-            )
+            .change(&self.run.id, |snap, _| {
+                if !self.live(snap) {
+                    return Ok(());
+                }
+                if let Some(agent) = snap.agents.iter_mut().find(|a| a.id == id) {
+                    let now = Utc::now();
+                    agent.session_id.clone_from(session);
+                    if agent.status != AgentStatus::WaitingLock || status == AgentStatus::Stalled {
+                        agent.status = status;
+                        if let Some(activity) = activity {
+                            agent.activity = clip(&activity, 300).into();
+                        }
+                    }
+                    if heartbeat {
+                        agent.last_heartbeat_at = now;
+                    }
+                    let active = watchdog::active_secs(elapsed, agent.lock_wait_secs);
+                    let delta = active.saturating_sub(agent.active_secs);
+                    agent.active_secs += delta;
+                    if let Some(task) = snap
+                        .tasks
+                        .iter_mut()
+                        .find(|t| Some(&t.id) == agent.task_id.as_ref())
+                        && matches!(agent.role, AgentRole::Implementer | AgentRole::Fixer)
+                        && session.is_some()
+                        && &task.assigned_session_id != session
+                    {
+                        task.assigned_session_id.clone_from(session);
+                        task.updated_at = now;
+                    }
+                    update_time(snap, &self.step.id, delta);
+                }
+                Ok(())
+            })
             .await
     }
 

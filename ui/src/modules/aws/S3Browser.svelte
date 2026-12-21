@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { targetLabel } from './operations';
   import { announce, focusAppContent } from '../../lib/announce.svelte';
   import { rowMenu as rowMenuKeys } from '../../lib/rowMenu';
   import { loadErrorText, providerErrorText } from '../../lib/loadError';
@@ -15,8 +14,8 @@
   // (`#/aws/<id>/s3/<bucket>?prefix=<encoded>`) so it's deep-linkable.
   import { onDestroy, untrack } from 'svelte';
   import { aws } from '../../lib/stores/aws.svelte';
-  import { downloadObject, type Progress } from './s3Download';
-  import { awsApi, awsS3Upload, isLoginRequired } from '../../lib/api/aws';
+  import { auth } from '../../lib/stores/auth.svelte';
+  import { awsApi, awsS3Upload, isLoginRequired, saveBlob } from '../../lib/api/aws';
   import { api, ApiError, isAbortError } from '../../lib/api/client';
   import { presign } from './s3Presign';
   import { confirmProd } from '../../lib/confirmProd';
@@ -26,6 +25,7 @@
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { copyTextOrThrow } from '../../lib/clipboard';
+  import { openExternal } from '../../lib/external';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
@@ -36,7 +36,7 @@
   import ViewToolbar from './ViewToolbar.svelte';
   import { fmtAgo, fmtBytes, fmtDate, parseS3Route, s3Route, awsErrorText, mergeS3Head } from './util';
   import { awsLoadText } from './loadText';
-  import { buildS3BaseIndex, mergeS3SearchRows, s3Leaf } from './s3Model';
+  import { BLOB_DOWNLOAD_CAP, buildS3BaseIndex, downloadS3BlobCapped, mergeS3SearchRows, s3Leaf } from './s3Model';
   import type { AwsAccount, S3Bucket, S3Object, S3PreviewResp } from '../../lib/api/types';
 
   interface Props {
@@ -211,21 +211,6 @@
   // Window the object table (only the visible slice + spacers is in the DOM).
   const tw = new TableWindow();
   let objWrap = $state<HTMLDivElement | null>(null);
-  let checked = $state.raw(new Set<string>());
-  $effect(() => { void scopeKey; checked = new Set<string>(); });
-  const selection = $derived.by(selectionTotals);
-  function selectionTotals() {
-    let bytes = 0, count = 0;
-    for (const row of rowsShown) {
-      if (row.kind === 'file' && checked.has(row.key)) { bytes += row.obj.size; count++; }
-    }
-    return { count, bytes };
-  }
-  function toggleObject(key: string) {
-    const next = new Set(checked);
-    if (!next.delete(key)) next.add(key);
-    checked = next;
-  }
   const win = $derived(tw.range(rowsShown.length));
   const rowsWindow = $derived(rowsShown.slice(win.start, win.end));
   $effect(() => {
@@ -345,7 +330,7 @@
     if (!p) return [];
     return [
       { label: 'Copy S3 URI', icon: 'copy', action: () => void copy(`s3://${p.bucket}/${p.obj.key}`, 'S3 URI') },
-      { label: 'Copy presigned link', icon: 'link', disabled: !canRead, action: () => void presign(account, p.bucket, p.obj.key) },
+      { label: 'Copy presigned link', icon: 'link', disabled: !canRead, action: () => void presign(account.id, p.bucket, p.obj.key) },
     ];
   }
   let preview = $state.raw<{ scope: string; bucket: string; obj: S3Object; data: S3PreviewResp | null; loading: boolean; error: string } | null>(null);
@@ -380,7 +365,7 @@
   // users stream straight through the desktop/browser download manager via a
   // short-lived presigned link. Smaller objects use a capped Blob stream.
   const DL_DIR_KEY = 'otto_s3_download_dir';
-  let dl = $state<Progress | null>(null);
+  let dl = $state<{ key: string; received: number; total: number | null; ctrl: AbortController; daemon?: boolean } | null>(null);
   let pickDirFor = $state.raw<S3Object | null>(null);
   function lastDir(): string {
     try {
@@ -408,7 +393,7 @@
     const acct = account.id;
     dl = { key: o.key, received: 0, total: o.size || null, ctrl, daemon: true };
     try {
-      let job = await awsApi.s3DownloadTo(acct, bucket, o.key, dir, account.target_revision);
+      let job = await awsApi.s3DownloadTo(acct, bucket, o.key, dir);
       while (job.state === 'running') {
         // Explicit Cancel survives navigation. Leaving alone only stops polling.
         if (!ctrl.signal.aborted && !destroyed) await new Promise((r) => setTimeout(r, 700));
@@ -423,7 +408,7 @@
         });
         if (dl) dl = { ...dl, received: job.bytes, total: job.total || dl.total };
       }
-      if (job.state === 'completed') toasts.success(job.resumed_ranges ? 'Resumed and downloaded the same object version' : 'Downloaded', job.local_path);
+      if (job.state === 'completed') toasts.success('Downloaded', job.local_path);
       else if (job.state === 'failed') toasts.error('Couldn’t download', job.error ?? 'The download failed.');
     } catch (e) {
       toastError('Couldn’t download', e);
@@ -438,9 +423,52 @@
       toasts.warn('A download is already running', leaf(dl.key));
       return;
     }
-    const scope = scopeKey;
-    await downloadObject(account, bucket, o, () => destroyed || scope !== scopeKey || !!dl,
-      item => pickDirFor = item, progress => dl = progress);
+    if (o.size > BLOB_DOWNLOAD_CAP) {
+      if (auth.can('aws_s3', 'edit') && auth.isRoot) {
+        pickDirFor = o;
+        return;
+      }
+      // View-only or non-root: never buffer up to 2 GiB in WKWebView RAM.
+      // Hand a short-lived presigned URL (View-authorized + audited) to the
+      // system browser: an <a download> to that cross-origin URL ignores
+      // `download` and navigates the webview away from the app instead.
+      try {
+        const r = await awsApi.s3Presign(account.id, bucket, o.key, 300);
+        await openExternal(r.url);
+        toasts.success('Download opened in your browser', `${leaf(o.key)} (${fmtBytes(o.size)})`);
+      } catch (e) {
+        toastError('Couldn’t start large download', e);
+      }
+      return;
+    }
+    const ctrl = new AbortController();
+    dl = { key: o.key, received: 0, total: o.size || null, ctrl };
+    // Progress lands once per frame, not per 64 KiB chunk.
+    let pending: { received: number; total: number | null } | null = null;
+    let raf = 0;
+    try {
+      const { blob, filename } = await downloadS3BlobCapped(
+        awsApi.s3DownloadPath(account.id, bucket, o.key),
+        BLOB_DOWNLOAD_CAP,
+        (received, total) => {
+          pending = { received, total };
+          if (raf) return;
+          raf = requestAnimationFrame(() => {
+            raf = 0;
+            if (dl && pending) dl = { ...dl, received: pending.received, total: pending.total ?? dl.total };
+          });
+        },
+        ctrl.signal,
+      );
+      if (!(await saveBlob(blob, filename ?? leaf(o.key), ctrl.signal))) return;
+      toasts.success('Downloaded', leaf(o.key));
+    } catch (e) {
+      if (!(e instanceof DOMException && e.name === 'AbortError'))
+        toastError('Couldn’t download', e);
+    } finally {
+      if (raf) cancelAnimationFrame(raf);
+      dl = null;
+    }
   }
 
   async function copy(text: string, what: string): Promise<void> {
@@ -455,7 +483,7 @@
   // ── writes + presign (A-4) ──
   // Capture the destination before awaiting a file transfer or confirmation.
   function writeTarget() {
-    return { revision: account.target_revision, name: targetLabel(account), env: account.environment, bucket, scope: scopeKey };
+    return { name: account.name, env: account.environment, bucket, scope: scopeKey };
   }
 
   function writeError(e: unknown, what: 'upload' | 'delete', target: ReturnType<typeof writeTarget>): string {
@@ -483,7 +511,7 @@
       env: account.environment,
       verb: 'Delete',
       title: isProd ? 'Delete object on production?' : 'Delete object?',
-      where: `${where} · ${target.name}`,
+      where: `${where} · ${account.name}`,
       what: 'This can’t be undone unless the bucket is versioned.',
       typed: isProd ? o.key : undefined,
       danger: true,
@@ -491,7 +519,7 @@
     if (!ok) return;
     const confirm: string | undefined = isProd ? o.key : undefined;
     try {
-      await awsApi.s3Delete(acctId, bkt, o.key, confirm, target.revision);
+      await awsApi.s3Delete(acctId, bkt, o.key, confirm);
       if (scopeKey === sc) {
         // A pending list or search can still contain the deleted key.
         objectRequest++;
@@ -543,7 +571,7 @@
         uploading = { done: i, total: files.length, name: f.name };
         const key = pfx + f.name;
         try {
-          await awsS3Upload(acctId, bkt, key, f, { target_revision: target.revision });
+          await awsS3Upload(acctId, bkt, key, f);
           okCount++;
         } catch (e) {
           if (e instanceof ApiError && e.status === 409) {
@@ -557,7 +585,7 @@
             });
             if (!replace) continue;
             try {
-              await awsS3Upload(acctId, bkt, key, f, { overwrite: true, target_revision: target.revision });
+              await awsS3Upload(acctId, bkt, key, f, { overwrite: true });
               okCount++;
             } catch (e2) {
               toasts.error(`Couldn’t upload ${f.name}`, writeError(e2, 'upload', target));
@@ -614,7 +642,7 @@
       { separator: true },
       { label: 'Copy key', icon: 'copy', action: () => void copy(r.key, 'key') },
       { label: 'Copy S3 URI', icon: 'copy', action: () => void copy(`s3://${bucket}/${r.key}`, 'S3 URI') },
-      { label: 'Copy presigned link…', disabled: !canRead, icon: 'link', action: () => void presign(account, bucket, r.obj.key) },
+      { label: 'Copy presigned link…', disabled: !canRead, icon: 'link', action: () => void presign(account.id, bucket, r.obj.key) },
       { separator: true },
       {
         label: 'Delete…',
@@ -724,12 +752,6 @@
     </nav>
   </ViewToolbar>
 
-  {#if checked.size}
-    <div class="s3-search-row">
-      <span>{selection.count} visible {selection.count === 1 ? 'object' : 'objects'} selected · {fmtBytes(selection.bytes)} · {prefix || 'Bucket root'} · loaded rows only</span>
-      <button class="btn small" onclick={() => checked = new Set()}>Clear selection</button>
-    </div>
-  {/if}
   <!-- The listing doubles as the upload drop zone. -->
   <div
     role="group"
@@ -808,9 +830,6 @@
                 oncontextmenu={(e) => rowMenu(e, r)}
               >
                 <td class="name" title={r.key}>
-                  {#if r.kind === 'file'}
-                    <input type="checkbox" aria-label={`Select ${r.name}`} checked={checked.has(r.key)} onclick={e => e.stopPropagation()} onchange={() => toggleObject(r.key)} />
-                  {/if}
                   <Icon name={r.kind === 'folder' ? 'folder' : 'file'} size={13} />
                   {r.name}{r.kind === 'folder' ? '/' : ''}
                 </td>
@@ -886,7 +905,7 @@
         <code dir="ltr">{preview.obj.key}</code>
       </details>
       <strong class="mono" title={preview.obj.key}>{leaf(preview.obj.key)}</strong>
-      <span class="dim">Cached listing · {fmtBytes(preview.obj.size)} · {fmtDate(preview.obj.last_modified)} · {preview.obj.storage_class ?? 'class unavailable'}</span>
+      <span class="dim">{fmtBytes(preview.obj.size)} · {fmtDate(preview.obj.last_modified)}</span>
     </div>
     <div class="pv-wrap">
     <S3Preview

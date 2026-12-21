@@ -423,7 +423,6 @@ impl super::UsageTailer {
                         session_id: session_id.clone(),
                         provider: provider.clone(),
                         model: call.usage.model,
-                        price_basis: "unknown".into(),
                         kind: "completion".into(),
                         input_tokens: call.usage.input,
                         output_tokens: call.usage.output,
@@ -497,8 +496,7 @@ impl super::UsageTailer {
                             continue;
                         };
                         let usage = row.parsed_usage();
-                        let reported = row.cost_usd();
-                        let cost = reported.unwrap_or_else(|| {
+                        let cost = row.cost_usd().unwrap_or_else(|| {
                             crate::estimate_cost(
                                 &usage.model,
                                 usage.input,
@@ -530,11 +528,6 @@ impl super::UsageTailer {
                             session_id: session
                                 .map(|s| s.otto_session_id)
                                 .unwrap_or(row.session_id),
-                            price_basis: if reported.is_some() {
-                                "recorded".into()
-                            } else {
-                                String::new()
-                            },
                             model: delta.model,
                             kind: "completion".into(),
                             input_tokens: delta.input,
@@ -628,7 +621,7 @@ impl super::UsageTailer {
             }
             self.owner_wait.remove(&path);
             if let Some(ref s) = session {
-                self.maybe_reattribute_external(&snapshot.conversation, s)
+                self.maybe_reattribute_external(&snapshot.conversation, &s.workspace_id)
                     .await;
             }
             for row in snapshot.rows {

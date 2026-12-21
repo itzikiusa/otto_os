@@ -24,7 +24,6 @@
   import { mcpUiState } from './mcpUiState.svelte';
   import McpPill from './McpPill.svelte';
   import RulesDrawer from './RulesDrawer.svelte';
-  import CatalogOpsPanel from './CatalogOpsPanel.svelte';
   import ServerForm from './ServerForm.svelte';
   import ToolsTab from './ToolsTab.svelte';
   import { signIn, signOut } from './mcpOAuth';
@@ -51,7 +50,6 @@
   let { wsId, servers, loading, error = null, selectedServerId, rulesOpen, showRulesButton, onToggleRules, onReload, onPatch, onSelect, onInspect }: Props = $props();
 
   let accessId = $state<string | null>(null);
-  let selfOnly = $state(false);
   const can = (id: string, op: string) => resourceAccess.can('mcp_server',id,op,'mcp','admin');
   // A server shared from another workspace keeps its settings there: only
   // that workspace's members change it (the daemon's `require_reach`).
@@ -257,8 +255,7 @@
         scoping = s;
       },
     });
-    const manage = auth.isRoot || (homeMember(s) && can(s.id, 'manage_access'));
-    items.push({ label: manage ? 'Manage access…' : 'My access…', icon: 'key', action: () => { selfOnly = !manage; accessId = s.id; } });
+    if (auth.isRoot || (homeMember(s) && can(s.id, 'manage_access'))) items.push({ label: 'Manage access…', icon: 'key', action: () => (accessId = s.id) });
     items.push({ separator: true }, { label: 'Delete…', icon: 'trash', danger: true, disabled: !configure, action: () => void remove(s) });
     ctxMenu.show(e, items);
   }
@@ -329,10 +326,6 @@
       <button type="button" class="btn small" data-testid="mcp-rules-btn" aria-pressed={rulesOpen} onclick={onToggleRules}>Rules</button>
     {/if}
   </div>
-
-  {#if servers.length > 0}
-    <CatalogOpsPanel {wsId} {servers} />
-  {/if}
 
   {#if error}
     <!-- Inline error (nothing loaded) or a stale bar over the last good list. -->
@@ -473,7 +466,7 @@
 {/if}
 </div>
 
-{#if accessId}<Modal title="MCP server access" width={820} onclose={() => accessId=null}><ResourceAccess kind="mcp_server" resourceId={accessId} {selfOnly} /></Modal>{/if}
+{#if accessId}<Modal title="MCP server access" width={820} onclose={() => accessId=null}><ResourceAccess kind="mcp_server" resourceId={accessId} /></Modal>{/if}
 
 {#if scoping}
   <Modal title={`Where “${scoping.name}” is available`} width={460} onclose={() => (scoping = null)}>

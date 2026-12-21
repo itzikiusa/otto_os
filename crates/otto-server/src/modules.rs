@@ -12,9 +12,9 @@ use axum::http::StatusCode;
 use axum::{Json, Router};
 use otto_connections::{ConnectionsService, Spawner};
 use otto_core::api::{
-    CreateSessionReq, ExecutePlanReq, HandoffReq, LocalReviewReq, OrchestrateReq, OrchestrateResp,
-    RepoReviewBinding, RepoReviewConfigResp, ReviewConfig, ReviewConfigPreset, StartReviewReq,
-    UpdateProvidersReq,
+    CreateSessionReq, ExecutePlanReq, HandoffReq, LocalReviewReq, NewPrCommentReq, OrchestrateReq,
+    OrchestrateResp, RepoReviewBinding, RepoReviewConfigResp, ReviewConfig, ReviewConfigPreset,
+    StartReviewReq, UpdateProvidersReq,
 };
 use otto_core::auth::{BoxFuture, RoleChecker};
 use otto_core::domain::{
@@ -40,9 +40,10 @@ use otto_core::cancel::{CancelGuard, CancelRegistryExt};
 // engines reach through `crate::modules::…` are re-exported by name; the rest
 // are the review code's own imports (children see them through `use super::*`).
 use otto_review::engine::{
-    append_to_review_file, default_review_config, mode_source, orchestrator_budget,
-    repo_review_binding_key, resolve_blocker, review_agent_cancel_key, review_agent_timeout,
-    reviewer_slots, same_draft_comment, ReviewBranches,
+    append_to_review_file, default_review_config, general_comment_body, inline_anchor_rejected,
+    mode_source, orchestrator_budget, repo_review_binding_key, resolve_blocker,
+    review_agent_cancel_key, review_agent_timeout, reviewer_slots, same_draft_comment,
+    ReviewBranches,
 };
 pub(crate) use otto_review::engine::{resolve_skill_inline, CHECKS_REVIEWER_NAME};
 use otto_review::worktree::{teardown_pr_worktree, PrWorktree};
@@ -54,7 +55,7 @@ mod browser_proxy;
 mod ctx_impls;
 pub use ctx_impls::SecurityReviewHost;
 mod pr_draft;
-pub mod review;
+pub(crate) mod review;
 mod session_input;
 mod skill_staging;
 

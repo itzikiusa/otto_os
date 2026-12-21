@@ -1,4 +1,4 @@
-// Bidirectional URL <-> query-params sync tests (lib/api/urlParams.ts).
+// Bidirectional URL <-> query-params sync tests (modules/api/urlParams.ts).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -6,7 +6,7 @@ import {
   decodeDisplayPart,
   encodeDisplayPart,
   syncUrlToParams,
-} from '../src/lib/api/urlParams.ts';
+} from '../src/modules/api/urlParams.ts';
 
 const row = (key: string, value: string, enabled = true) => ({ key, value, enabled });
 
@@ -47,7 +47,7 @@ test('syncUrlToParams splits pasted URL with query params into baseUrl and query
     row('foo', 'bar', true),
     row('baz', '1', true),
     row('empty', '', true),
-    { ...row('flag', '', true), query_format: { bare: true } },
+    row('flag', '', true),
   ]);
 });
 
@@ -86,11 +86,11 @@ test('syncUrlToParams preserves {{var}} templates, fragments, duplicate keys, an
   );
   assert.equal(res.baseUrl, 'https://api.test/items#results');
   assert.deepEqual(res.query, [
-    { ...row('q', 'hello world', true), query_format: { value: 'hello+world' } },
+    row('q', 'hello world', true),
     row('token', '{{api_token}}', true),
     row('tag', 'a', true),
     row('tag', 'b', true),
-    { ...row('tz', '+02:00', true), query_format: { value: '%2B02:00' } },
+    row('tz', '+02:00', true),
   ]);
 });
 
@@ -107,7 +107,7 @@ test('round-trip composeDisplayUrl -> syncUrlToParams -> composeDisplayUrl is lo
   assert.ok(!shown.includes('disabled_param'));
   const synced = syncUrlToParams(shown, rows);
   assert.equal(synced.baseUrl, base);
-  assert.deepEqual(synced.query.map(({ key, value, enabled }) => ({ key, value, enabled })), rows);
+  assert.deepEqual(synced.query, rows);
   assert.equal(composeDisplayUrl(synced.baseUrl, synced.query), shown);
 });
 
@@ -116,5 +116,5 @@ test('malformed percent sequences in URL do not throw during typing', () => {
   assert.equal(decodeDisplayPart('%ZZ{{var}}'), '%ZZ{{var}}');
   assert.equal(encodeDisplayPart('{{a}}'), '{{a}}');
   const res = syncUrlToParams('https://x.test/p?q=100%&', []);
-  assert.equal(composeDisplayUrl(res.baseUrl, res.query), 'https://x.test/p?q=100%&');
+  assert.deepEqual(res.query, [row('q', '100%', true)]);
 });

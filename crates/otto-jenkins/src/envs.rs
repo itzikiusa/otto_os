@@ -528,10 +528,6 @@ pub struct EnvRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changed: Option<CommitInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub introduced: Option<CommitInfo>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub version_note: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub build: Option<u64>,
@@ -602,8 +598,7 @@ pub async fn read_environments(reader: &Reader, link: &ResolvedLink) -> Result<V
         .map(|e| e.branch.as_str())
         .collect();
     let branches: Vec<&str> = branches.into_iter().collect();
-    let paths =
-        !link.version_key.is_empty() || link.environments.iter().any(|e| !e.path.is_empty());
+    let paths = link.environments.iter().any(|e| !e.path.is_empty());
     let depth = if paths { PATH_DEPTH } else { 1 };
     let dir = match reader.fetch_branches(url, &branches, depth).await {
         Ok(dir) => dir,
@@ -692,80 +687,38 @@ async fn rows_at(
             }
         }
     }
-    join_all(link.environments.iter().zip(read).map(|(e, r)| async move {
-        let mut row = EnvRow {
-            env: e.clone(),
-            commit: None,
-            changed: None,
-            introduced: None,
-            version_note: None,
-            version: None,
-            build: None,
-            source_commit: None,
-            source: None,
-            error: None,
-        };
-        match r {
-            None => row.error = Some("No such branch in the deploy repository.".into()),
-            Some((_, Err(err), ..)) => row.error = Some(err.to_string()),
-            Some((_, Ok(c), changed, file, _)) => {
-                row.changed = changed;
-                let subject = &row.changed.as_ref().unwrap_or(&c).subject;
-                row.version = version_of(file.as_deref(), &link.version_key, subject);
-                if !link.version_key.is_empty() {
-                    row.version_note = version_diagnostic(file.as_deref(), &link.version_key);
-                }
-                if row.version.is_none() {
-                    row.error = Some(missing_version(file.is_some(), link, &e.version_path));
-                } else if row.version_note.is_none() && !link.version_key.is_empty() {
-                    if let Some(value) = &row.version {
-                        row.introduced =
-                            git::introduced(dir, &c.sha, &e.version_path, &link.version_key, value)
-                                .await;
+    link.environments
+        .iter()
+        .zip(read)
+        .map(|(e, r)| {
+            let mut row = EnvRow {
+                env: e.clone(),
+                commit: None,
+                changed: None,
+                version: None,
+                build: None,
+                source_commit: None,
+                source: None,
+                error: None,
+            };
+            match r {
+                None => row.error = Some("No such branch in the deploy repository.".into()),
+                Some((_, Err(err), ..)) => row.error = Some(err.to_string()),
+                Some((_, Ok(c), changed, file, _)) => {
+                    row.changed = changed;
+                    let subject = &row.changed.as_ref().unwrap_or(&c).subject;
+                    row.version = version_of(file.as_deref(), &link.version_key, subject);
+                    if row.version.is_none() {
+                        row.error = Some(missing_version(file.is_some(), link, &e.version_path));
                     }
-                } else {
-                    row.introduced = Some(row.changed.as_ref().unwrap_or(&c).clone());
+                    row.build = row.version.as_deref().and_then(build_of);
+                    row.source_commit = row.version.as_deref().and_then(source_commit_of);
+                    row.commit = Some(c);
                 }
-                row.build = row.version.as_deref().and_then(build_of);
-                row.source_commit = row.version.as_deref().and_then(source_commit_of);
-                row.commit = Some(c);
             }
-        }
-        row
-    }))
-    .await
-}
-
-fn version_diagnostic(text: Option<&str>, key: &str) -> Option<String> {
-    let Some(text) = text else {
-        return Some("Version file missing or unreadable".into());
-    };
-    let root: serde_yaml::Value = match serde_yaml::from_str(text) {
-        Ok(v) => v,
-        Err(e) => {
-            return Some(e.location().map_or_else(
-                || "Invalid YAML".into(),
-                |loc| {
-                    format!(
-                        "Invalid YAML at line {}, column {}",
-                        loc.line(),
-                        loc.column()
-                    )
-                },
-            ))
-        }
-    };
-    let mut v = &root;
-    for part in key.split('.') {
-        let Some(next) = v.get(part) else {
-            return Some(format!("Cannot resolve “{part}” in {key}"));
-        };
-        v = next;
-    }
-    match v {
-        serde_yaml::Value::String(_) | serde_yaml::Value::Number(_) => None,
-        _ => Some(format!("{key} must be a string or number")),
-    }
+            row
+        })
+        .collect()
 }
 
 /// Each row's source commit as the source repository's cache holds it

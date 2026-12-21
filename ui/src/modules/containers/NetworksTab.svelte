@@ -28,7 +28,6 @@
     contextKey?: string;
     contextLabel?: string;
     onrefresh: () => void;
-    onreview: () => Promise<void>;
   }
 
   let {
@@ -38,7 +37,6 @@
     contextKey = '',
     contextLabel = 'the local Docker engine',
     onrefresh,
-    onreview,
   }: Props = $props();
 
   type NetworkSortKey = 'name' | 'driver' | 'subnet' | 'containers' | 'kind';
@@ -101,7 +99,7 @@
     let ok = false;
     try {
       ok = await confirmer.ask(
-        `Remove network “${net.name}” (${net.id}) on ${contextLabel}? Containers relying on this network won’t be able to reconnect to it until recreated.`,
+        `Remove network “${net.name}” on ${contextLabel}? Containers relying on this network won’t be able to reconnect to it until recreated.`,
         {
           title: 'Remove network',
           confirmLabel: 'Remove network',
@@ -114,7 +112,7 @@
     if (!ok || contextKey !== startContext || (typeof destroyed === 'boolean' && destroyed) || busyId || pruning) return;
     busyId = net.id;
     try {
-      await containersApi.removeNetwork(net.id, startContext);
+      await containersApi.removeNetwork(net.id);
       if (contextKey !== startContext || (typeof destroyed === 'boolean' && destroyed)) return;
       toasts.success('Network removed', net.name);
       onrefresh();
@@ -127,13 +125,33 @@
 
   async function pruneNetworks(): Promise<void> {
     if (busyId || pruning || (typeof confirming === 'boolean' && confirming) || (typeof destroyed === 'boolean' && destroyed)) return;
+    const startContext = contextKey;
+    confirming = true;
+    let ok = false;
+    try {
+      ok = await confirmer.ask(
+        `Remove all custom Docker networks not used by at least one container on ${contextLabel}? Built-in networks (bridge, host, none) are kept.`,
+        {
+          title: 'Prune unused networks',
+          confirmLabel: 'Prune networks',
+          danger: true,
+        },
+      );
+    } finally {
+      confirming = false;
+    }
+    if (!ok || contextKey !== startContext || (typeof destroyed === 'boolean' && destroyed) || busyId || pruning) return;
     pruning = true;
     try {
-      if (!/^[a-f0-9]{64}$/.test(contextKey)) {
-        await confirmer.ask('Refresh the Docker context to review ownership safely.', { title: 'Engine identity unavailable', confirmLabel: 'Close', danger: false });
-        return;
-      }
-      await onreview();
+      const res = await containersApi.pruneNetworks();
+      if (contextKey !== startContext || (typeof destroyed === 'boolean' && destroyed)) return;
+      const count = res.deleted.length;
+      toasts.success(
+        count > 0 ? `Pruned ${plural(count, 'network')}` : 'No unused networks to prune',
+      );
+      onrefresh();
+    } catch (e) {
+      if (contextKey === startContext && !(typeof destroyed === 'boolean' && destroyed)) toastError('Couldn’t prune networks', e);
     } finally {
       pruning = false;
     }
@@ -173,7 +191,7 @@
         onclick={() => void pruneNetworks()}
       >
         <Icon name="trash" size={12} />
-        {pruning ? 'Reviewing…' : 'Prune…'}
+        {pruning ? 'Pruning…' : 'Prune…'}
       </button>
     </div>
   </div>

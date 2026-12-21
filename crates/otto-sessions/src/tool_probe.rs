@@ -553,11 +553,6 @@ async fn shell_knows_within(program: &str, budget: Duration) -> bool {
     )
 }
 
-// Login invalidates the tool cache as well as the model cache. Keep those
-// fixtures out of the interval between a stale hit and its background refresh.
-#[cfg(test)]
-pub(crate) static CACHE_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -632,6 +627,11 @@ mod tests {
             "explicit path missing executable still reported false"
         );
     }
+
+    /// S8-04: 50 concurrent `/meta` probes run the tool detection ONCE per
+    /// TTL (single-flight + cache); a changed spec map misses the cache.
+    /// Both cache tests share the process-wide probe cache.
+    static CACHE_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[test]
     fn stale_probes_are_served_only_while_an_agent_cli_was_found() {

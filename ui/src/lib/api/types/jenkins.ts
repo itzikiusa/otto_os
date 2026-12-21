@@ -315,11 +315,6 @@ export interface JenkinsReplayStarted {
 /** `GET /jenkins/controllers/{id}/diagnose?job=&number=` — what the agent
  *  session is given, bounded and redacted by the daemon. */
 export interface JenkinsDiagnoseContext {
-  provider?: 'jenkins';
-  packet_digest?: string;
-  workflow_path?: string;
-  failed_command?: string;
-  annotations?: string[];
   job: string;
   number: number;
   result: string | null;

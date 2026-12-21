@@ -18,7 +18,7 @@ pub(super) struct Update {
     pub raw_json: Value,
     pub body: Option<String>,
     pub download_url: reqwest::Url,
-    pub(super) signature: String,
+    signature: String,
     pubkey: String,
 }
 fn unpack(value: &str) -> Result<String, String> {

@@ -1,6 +1,4 @@
 import { mount } from 'svelte';
-import { onPwaReplacement } from './lib/pwaEdits';
-import { toasts } from './lib/toast.svelte';
 import './lib/tokens.css';
 import './app.css';
 import App from './App.svelte';
@@ -181,8 +179,9 @@ scheduleIdle(() => {
 }, 4000);
 
 // Register the PWA service worker (no-op in dev if sw.js isn't served).
-// Always review local work before replacing the app. Only the small
-// controller listener is eager. Phone and editor features stay lazy.
+// When a NEW service worker takes control (after a deploy), reload once so the
+// fresh app shell is shown immediately — otherwise a cached SW can keep serving
+// a stale build until the user manually clears site data.
 // The side-by-side pane (an iframe of this window, `?embed=1`) leaves the
 // service worker to its host: a new worker taking control reloads the host,
 // and the pane with it — a second reload from inside the pane would drop it
@@ -193,23 +192,21 @@ scheduleIdle(() => {
 // doubling time-to-shell). Only a worker REPLACING one that already
 // controlled this page reloads.
 if ('serviceWorker' in navigator && !isEmbedded) {
-  const loadUpdateNotice = () => import('./modules/phone/PwaUpdate.svelte');
-  onPwaReplacement(navigator.serviceWorker, () => {
-    void loadUpdateNotice()
-      .then(({ default: PwaUpdate }) => mount(PwaUpdate, { target: document.body }))
-      .catch(() => {
-        // A deploy can retire the old chunk URL. Never reload blindly.
-        toasts.warn('Otto update ready', 'Save your work and finish pending actions before reloading manually.');
-      });
+  let hadController = navigator.serviceWorker.controller !== null;
+  let reloadingForSw = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController) {
+      hadController = true; // the first claim; a later update still reloads
+      return;
+    }
+    if (reloadingForSw) return;
+    reloadingForSw = true;
+    window.location.reload();
   });
   window.addEventListener('load', () => {
     navigator.serviceWorker
       .register('/sw.js')
       .then((reg) => {
-        // Keep the old shell's review UI available even if a later deploy
-        // prunes its hashed assets. Do this after registration, off the
-        // startup path, without mounting anything or polling editors.
-        scheduleIdle(() => { void loadUpdateNotice().catch(() => {}); }, 5000);
         // Proactively check for an updated SW on each load.
         void reg.update().catch(() => {});
       })

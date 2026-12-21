@@ -7,12 +7,12 @@
 //!
 //! Auth, three layers:
 //! - feature axis (`Feature::Browser`, `policy.rs`): status/list/get = View,
-//!   open/close/nav/control/screenshot/selection = Edit, settings/install = Admin;
+//!   open/close/nav/control/screenshot = Edit, settings/install = Admin;
 //! - workspace axis: every by-tab route loads the tab and checks the caller's
 //!   role on ITS workspace (viewer to read, editor to act) — the IDOR guard;
 //! - session axis: a live session is private to its owner — only the owner,
 //!   a workspace Admin, or root may see / attach to / drive it (404 otherwise,
-//!   so its existence doesn't leak). Only the owner may capture selected text.
+//!   so its existence doesn't leak).
 //!
 //! The WS route is root-mounted and self-authenticating (like `/ws/events`):
 //! bearer via `Sec-WebSocket-Protocol: otto-bearer, <token>` (never `?token=`),
@@ -34,7 +34,7 @@ use serde_json::json;
 use tokio::sync::{broadcast, mpsc};
 
 use otto_browser::live::protocol::MAX_CLIENT_FRAME_BYTES;
-use otto_browser::live::session::{validate_nav_url, PageSelection};
+use otto_browser::live::session::validate_nav_url;
 use otto_browser::live::{
     ClientMsg, ControlAction, ControllerKind, EmulationConfig, InstallJob, InstallState, LiveAudit,
     LiveError, LiveHooks, LiveRuntime, LiveSession, LiveSessionInfo, LiveSettingsPatch, NavAction,
@@ -60,21 +60,11 @@ pub fn routes() -> Router<ServerCtx> {
         .route("/browser/live/install", post(install))
         .route("/workspaces/{wid}/browser/live", get(list_live))
         .route(
-            "/workspaces/{wid}/browser/live/recovery",
-            get(get_live_recovery).delete(clear_live_recovery),
-        )
-        .route(
-            "/workspaces/{wid}/browser/live/contain",
-            post(contain_live_scope),
-        )
-        .route(
             "/browser/tabs/{id}/live",
             get(get_live).post(open_live).delete(close_live),
         )
-        .route("/browser/tabs/{id}/live/recover", post(recover_live))
         .route("/browser/tabs/{id}/live/nav", post(nav_live))
         .route("/browser/tabs/{id}/live/control", post(control_live))
-        .route("/browser/tabs/{id}/live/selection", get(selection_live))
         .route("/browser/tabs/{id}/live/screenshot", post(screenshot_live))
         .route("/browser/tabs/{id}/live/emulate", post(emulate_live))
         .into_router()
@@ -610,125 +600,6 @@ async fn close_live(
     StatusCode::NO_CONTENT.into_response()
 }
 
-/// `GET /workspaces/{wid}/browser/live/recovery` — crash-recovery plan strictly
-/// scoped to `(wid, user.id)`, enriched with each tab's saved annotation IDs
-/// (OT-23.03). Never auto-resubmits pending POST/mutating forms.
-async fn get_live_recovery(
-    Path(wid): Path<Id>,
-    State(ctx): State<ServerCtx>,
-    CurrentUser(user): CurrentUser,
-) -> Response {
-    if let Err(e) = require_ws_role(&ctx, &user, &wid, WorkspaceRole::Viewer).await {
-        return api(e);
-    }
-    let rt = runtime(&ctx).await;
-    let mut plan = rt.recovery_plan(&wid, &user.id);
-    if !plan.tabs.is_empty() {
-        if let Ok(annotations) = ctx.browser_annotations.list(&wid).await {
-            plan.include_annotations(&annotations);
-        }
-    }
-    Json(plan).into_response()
-}
-
-/// `DELETE /workspaces/{wid}/browser/live/recovery` — dismiss pending crash
-/// recovery snapshots for `(wid, user.id)`.
-async fn clear_live_recovery(
-    Path(wid): Path<Id>,
-    State(ctx): State<ServerCtx>,
-    CurrentUser(user): CurrentUser,
-) -> Response {
-    if let Err(e) = require_ws_role(&ctx, &user, &wid, WorkspaceRole::Editor).await {
-        return api(e);
-    }
-    let rt = runtime(&ctx).await;
-    rt.recovery().clear_scope(&wid, &user.id);
-    StatusCode::NO_CONTENT.into_response()
-}
-
-/// `POST /workspaces/{wid}/browser/live/contain` — tear down all live sessions
-/// and processes scoped strictly to `(wid, user.id)` and drop identity-scoped
-/// reader snapshots so switching workspaces/identities leaves zero residual
-/// authenticated state (OT-23.02).
-async fn contain_live_scope(
-    Path(wid): Path<Id>,
-    State(ctx): State<ServerCtx>,
-    CurrentUser(user): CurrentUser,
-) -> Response {
-    if let Err(e) = require_ws_role(&ctx, &user, &wid, WorkspaceRole::Editor).await {
-        return api(e);
-    }
-    ctx.browser.invalidate_identity(&wid, &user.id);
-    let closed_sessions = match ctx.browser.live_if_started() {
-        Some(rt) => rt.clear_scope(&wid, &user.id).await,
-        None => 0,
-    };
-    Json(json!({ "closed_sessions": closed_sessions })).into_response()
-}
-
-#[derive(Deserialize, Default)]
-struct RecoverLiveReq {
-    #[serde(default)]
-    viewport: Option<Viewport>,
-    #[serde(default)]
-    profile: Option<String>,
-}
-
-/// `POST /browser/tabs/{id}/live/recover` — safely recover a crashed live tab
-/// to its last safe `GET` URL while preserving marks and refusing to resubmit
-/// any pending `POST`/mutating form (OT-23.03).
-async fn recover_live(
-    Path(id): Path<Id>,
-    State(ctx): State<ServerCtx>,
-    CurrentAuthContext(auth): CurrentAuthContext,
-    body: Bytes,
-) -> Response {
-    let local_window =
-        local_browser_peer() && auth.device_id.is_none() && crate::ui_bridge::is_human(&auth);
-    let user = auth.effective_user;
-    let req: RecoverLiveReq = if body.iter().all(u8::is_ascii_whitespace) {
-        RecoverLiveReq::default()
-    } else {
-        match serde_json::from_slice(&body) {
-            Ok(r) => r,
-            Err(e) => return problem(StatusCode::BAD_REQUEST, "invalid", format!("bad body: {e}")),
-        }
-    };
-    let tab = match load_tab(&ctx, &id).await {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    if let Err(e) = require_ws_role(&ctx, &user, &tab.workspace_id, WorkspaceRole::Editor).await {
-        return api(e);
-    }
-    let rt = runtime(&ctx).await;
-    let profile = req.profile.unwrap_or_else(|| EPHEMERAL_PROFILE.to_string());
-    let viewport = req.viewport.unwrap_or_default();
-    match rt
-        .recover_tab(
-            &tab.id,
-            &tab.workspace_id,
-            &user.id,
-            profile,
-            viewport,
-            local_window,
-        )
-        .await
-    {
-        Ok((session, mut recovery)) => {
-            if let Ok(annotations) = ctx.browser_annotations.list(&tab.workspace_id).await {
-                recovery.include_annotations(&tab.id, &annotations);
-            }
-            Json(json!({
-                "session": session.info(),
-                "recovery": recovery,
-            }))
-            .into_response()
-        }
-        Err(e) => live_err(e),
-    }
-}
-
 #[derive(Deserialize)]
 struct NavReq {
     action: NavAction,
@@ -749,7 +620,7 @@ async fn editable_session(
         .await
         .map_err(api)?;
     let s = visible_session(ctx, user, id).await?;
-    if !s.is_live() || s.workspace_id != tab.workspace_id {
+    if !s.is_live() {
         return Err(not_found());
     }
     Ok(s)
@@ -806,37 +677,6 @@ async fn control_live(
     };
     s.control(&user.id, req.action);
     Json(s.info()).into_response()
-}
-
-/// `GET /browser/tabs/{id}/live/selection` — capture the owner's selection
-/// from the same session that passed the workspace and headed-window checks.
-/// Admin visibility alone does not grant access to another person's selection.
-async fn selection_live(
-    Path(id): Path<Id>,
-    State(ctx): State<ServerCtx>,
-    CurrentUser(user): CurrentUser,
-) -> Response {
-    let result = match editable_session(&ctx, &user, &id).await {
-        Ok(s) if s.owner_id == user.id => s.page_selection().await,
-        Ok(_) => Err(LiveError::NotFound),
-        Err(r) => return r,
-    };
-    selection_response(result)
-}
-
-fn selection_response(result: Result<PageSelection, LiveError>) -> Response {
-    let response = match result {
-        Ok(sel) if sel.text.trim().is_empty() => StatusCode::NO_CONTENT.into_response(),
-        Ok(sel) => Json(sel).into_response(),
-        Err(LiveError::NotFound) => not_found(),
-        // CDP diagnostics may contain private page content.
-        Err(_) => problem(
-            StatusCode::BAD_GATEWAY,
-            "engine_unavailable",
-            "could not read the live selection",
-        ),
-    };
-    ([(axum::http::header::CACHE_CONTROL, "no-store")], response).into_response()
 }
 
 /// `POST /browser/tabs/{id}/live/screenshot` — the image bytes.
@@ -1219,42 +1059,6 @@ mod tests {
         assert_eq!(s(LiveError::Engine("x".into())), StatusCode::BAD_GATEWAY);
         assert_eq!(s(LiveError::Unsupported), StatusCode::BAD_REQUEST);
         assert_eq!(s(LiveError::AgentPaused), StatusCode::CONFLICT);
-    }
-
-    #[tokio::test]
-    async fn live_selection_is_uncached_and_empty_or_failed_reads_do_not_expose_the_page() {
-        use http_body_util::BodyExt;
-        let mut sel = PageSelection {
-            url: "https://example.org/guide#step".into(),
-            title: "Guide".into(),
-            text: "selected passage".into(),
-        };
-        let resp = selection_response(Ok(sel.clone()));
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(resp.headers()["cache-control"], "no-store");
-        let body = resp.into_body().collect().await.unwrap().to_bytes();
-        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(
-            value,
-            json!({"text":"selected passage","title":"Guide","url":"https://example.org/guide#step"})
-        );
-
-        sel.text = "  ".into();
-        let resp = selection_response(Ok(sel));
-        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-        assert_eq!(resp.headers()["cache-control"], "no-store");
-        assert!(resp
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .is_empty());
-
-        let resp = selection_response(Err(LiveError::Engine("private document".into())));
-        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
-        let body = resp.into_body().collect().await.unwrap().to_bytes();
-        assert!(!String::from_utf8_lossy(&body).contains("private document"));
     }
 
     #[tokio::test]

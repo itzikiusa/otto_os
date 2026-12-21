@@ -33,7 +33,7 @@ export function councilChipLabel(labels: readonly string[]): string {
 }
 
 /** `meta.council`, when well formed. */
-export function councilOf(s: Pick<RuntimeSession, 'meta'> | null | undefined): CouncilMeta | null {
+export function councilOf(s: RuntimeSession | null | undefined): CouncilMeta | null {
   const c = s?.meta?.council;
   if (!c || typeof c !== 'object' || typeof c.id !== 'string' || typeof c.seat !== 'number') return null;
   return c.role === 'seat' || c.role === 'synthesis' ? c : null;

@@ -327,10 +327,6 @@ pub async fn send_to(
 /// `test_util::RecordingAdapter::factory`.
 #[async_trait::async_trait]
 pub trait OutboundAdapterFactory: Send + Sync {
-    /// Tests can exercise the governed Slack adapter against loopback.
-    fn slack_api_base(&self) -> String {
-        crate::slack_api::SLACK_API.to_string()
-    }
     async fn adapter(&self, integ: &Integration) -> Option<Arc<dyn Adapter>>;
 }
 

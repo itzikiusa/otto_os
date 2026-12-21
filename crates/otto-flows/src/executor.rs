@@ -1,7 +1,6 @@
-use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use otto_agent_protocol::{
     AgentRuntime,
     step_runner::{DaemonStepHost, ThreadStepRunner},
@@ -16,7 +15,6 @@ use otto_core::{
     },
     cancel_signal::CancelSignal,
     event::Event,
-    new_id,
     provider::{global_default, workspace_default},
 };
 use otto_sessions::{
@@ -29,14 +27,6 @@ use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::types::{AgentRole, FlowRoleAssignment, ThreadFlowRun};
-
-/// Callback returning when a provider's usage limit resets for the flow's
-/// active account (`provider`, `meta` carrying `user_id` and optional `account_id`).
-pub type UsageResetsLookup = Arc<
-    dyn Fn(String, Value) -> otto_core::auth::BoxFuture<'static, Option<DateTime<Utc>>>
-        + Send
-        + Sync,
->;
 
 #[derive(Debug, Clone)]
 pub struct FlowTurn {
@@ -52,10 +42,6 @@ pub struct FlowTurn {
     pub read_only: bool,
     pub detached: bool,
     pub collect_commands: bool,
-    /// OT-06.26: Effective remaining step budget in seconds for the executing
-    /// agent (honoring per-step overrides and subtracting elapsed active time).
-    /// `None` means unlimited step budget.
-    pub remaining_budget_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -82,18 +68,6 @@ pub struct AgentOutput {
     /// The step runner's error class (`rate_limit`, `provider`, `spawn`, …).
     #[serde(default)]
     pub error_class: Option<String>,
-    /// True when the underlying step runner already consulted the active
-    /// account's usage-limit reset lookup for this turn.
-    #[serde(default)]
-    pub usage_limit_recovered: bool,
-    /// Effective provider slug that actually ran this turn (inherited from a
-    /// continued thread when reused, else the role's explicit provider).
-    #[serde(default)]
-    pub effective_provider: Option<String>,
-    /// Effective account id resolved for this turn (role, continued thread, or
-    /// same-provider root session).
-    #[serde(default)]
-    pub effective_account_id: Option<String>,
     pub question: Option<String>,
     /// Commands the thread ran in this turn (collected for gate turns).
     pub commands: Vec<ObservedCommand>,
@@ -164,76 +138,14 @@ pub trait FlowAgentExecutor: Send + Sync + 'static {
     ) -> Option<String> {
         None
     }
-
-    /// Look up the provider's usage-limit reset timestamp for the active flow
-    /// account only (`provider`, `user_id`, optional `account_id`). Returns
-    /// `None` when no reset time is known for that exact account.
-    async fn usage_resets_at(
-        &self,
-        _provider: &str,
-        _user_id: &str,
-        _account_id: Option<&str>,
-    ) -> Option<DateTime<Utc>> {
-        None
-    }
-}
-
-/// Wrap a host usage-reset lookup with per-turn single-resume enforcement and
-/// step-budget gating so a missing reset time is recovered at most once within
-/// budget for the selected flow account only.
-pub(crate) fn scoped_usage_resets(lookup: UsageResetsLookup) -> UsageResetsLookup {
-    let seen_turns: Arc<std::sync::Mutex<HashSet<String>>> = Arc::default();
-    Arc::new(move |provider: String, meta: Value| {
-        let lookup = lookup.clone();
-        let seen_turns = seen_turns.clone();
-        Box::pin(async move {
-            let turn_id = meta
-                .get("flow_turn_id")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            if let Some(tid) = &turn_id {
-                let mut seen = seen_turns
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !seen.insert(tid.clone()) {
-                    // Already recovered once for this turn; hold instead of looping.
-                    return None;
-                }
-                if seen.len() > 2048 {
-                    seen.clear();
-                    seen.insert(tid.clone());
-                }
-            }
-            let budget_secs = meta.get("reset_budget_secs").and_then(Value::as_u64);
-            // Forward only the selected account identity and user_id.
-            let mut scoped = json!({
-                "user_id": meta.get("user_id").cloned().unwrap_or(Value::Null),
-            });
-            if let Some(account) = meta
-                .get("account_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                scoped["account_id"] = json!(account);
-            }
-            let reset_at = lookup(provider, scoped).await?;
-            let wait = (reset_at - Utc::now()).to_std().unwrap_or_default();
-            if budget_secs.is_some_and(|b| wait > Duration::from_secs(b)) {
-                return None;
-            }
-            Some(reset_at)
-        })
-    })
 }
 
 #[derive(Clone)]
 pub struct RuntimeFlowExecutor {
     runtime: AgentRuntime,
-    runner: Arc<dyn StepRunner>,
+    runner: Arc<ThreadStepRunner>,
     manager: Arc<SessionManager>,
     pool: DbPool,
-    resets: Option<UsageResetsLookup>,
 }
 
 impl RuntimeFlowExecutor {
@@ -243,129 +155,42 @@ impl RuntimeFlowExecutor {
         pool: DbPool,
         events: broadcast::Sender<Event>,
     ) -> Self {
-        Self::new_with_runner(runtime, manager, pool, events, |runner| runner)
-    }
-
-    pub fn new_with_runner(
-        runtime: AgentRuntime,
-        manager: Arc<SessionManager>,
-        pool: DbPool,
-        events: broadcast::Sender<Event>,
-        decorate: impl FnOnce(Arc<dyn StepRunner>) -> Arc<dyn StepRunner>,
-    ) -> Self {
-        Self::new_with_resets(runtime, manager, pool, events, None, decorate)
-    }
-
-    pub fn new_with_resets(
-        runtime: AgentRuntime,
-        manager: Arc<SessionManager>,
-        pool: DbPool,
-        events: broadcast::Sender<Event>,
-        resets: Option<UsageResetsLookup>,
-        decorate: impl FnOnce(Arc<dyn StepRunner>) -> Arc<dyn StepRunner>,
-    ) -> Self {
         let host = DaemonStepHost {
             manager: manager.clone(),
             approvals: Some((McpApprovalRepo::new(pool.clone()), events)),
-            resets: resets.clone().map(scoped_usage_resets),
+            resets: None,
         };
         let runner = ThreadStepRunner::new(runtime.clone(), Arc::new(host));
         Self {
             runtime,
-            runner: decorate(Arc::new(runner)),
+            runner: Arc::new(runner),
             manager,
             pool,
-            resets,
         }
-    }
-
-    /// Resolve the active account selected for this flow turn, consulting only
-    /// the explicit role assignment, the continued thread, or the flow root
-    /// when it runs on the same provider.
-    async fn active_account_id(&self, t: &FlowTurn, slug: &str) -> Option<String> {
-        if let Some(account) = t
-            .assignment
-            .account_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(account.to_string());
-        }
-        if let Some(id) = &t.thread
-            && let Ok(session) = self.runtime.get(id).await
-            && session.provider_slug() == slug
-            && let Some(account) = session
-                .account_id()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        {
-            return Some(account.to_string());
-        }
-        if let Some(root) = &t.run.root_session_id
-            && let Ok(session) = self.runtime.get(root).await
-            && session.provider_slug() == slug
-            && let Some(account) = session
-                .account_id()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        {
-            return Some(account.to_string());
-        }
-        None
     }
 
     /// Metadata for the flow's main root thread: foreground in the main
     /// Threads list (`flow_root: true`, `surface: "threads"`, no background
     /// `source` so it is never hidden under Helpers).
     fn root_meta(&self, run: &ThreadFlowRun, slug: &str, read_only: bool) -> Value {
-        let mut meta = json!({
+        json!({
             "surface": "threads", "flow_root": true, "run_id": run.id,
-            "user_id": run.created_by,
             "flow_preset": run.preset_name,
             "read_only": read_only, "project_settings": !read_only, PROVIDER_SLUG_META_KEY: slug,
-        });
-        if let Some(account) = run
-            .config
-            .roles
-            .planner
-            .account_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            meta["account_id"] = json!(account);
-        }
-        meta
+        })
     }
 
     /// Metadata for background child worker threads opened by the flow engine.
-    fn meta(
-        &self,
-        run: &ThreadFlowRun,
-        slug: &str,
-        read_only: bool,
-        account_id: Option<&str>,
-    ) -> Value {
-        let mut meta = json!({
+    fn meta(&self, run: &ThreadFlowRun, slug: &str, read_only: bool) -> Value {
+        json!({
             "source": "thread_flow", "surface": "threads", "flow_root": false,
             "run_id": run.id, "root_session_id": run.root_session_id,
-            "user_id": run.created_by,
             "flow_preset": run.preset_name,
             "read_only": read_only, "project_settings": !read_only, PROVIDER_SLUG_META_KEY: slug,
-        });
-        if let Some(account) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
-            meta["account_id"] = json!(account);
-        }
-        meta
+        })
     }
 
-    async fn worker(
-        &self,
-        t: &FlowTurn,
-        slug: &str,
-        account_id: Option<&str>,
-    ) -> Result<Option<Id>> {
+    async fn worker(&self, t: &FlowTurn, slug: &str) -> Result<Option<Id>> {
         if let Some(id) = &t.thread {
             return Ok(Some(id.clone()));
         }
@@ -389,7 +214,7 @@ impl RuntimeFlowExecutor {
                     model: t.assignment.model.clone(),
                     effort: t.assignment.effort.clone(),
                     cwd: Some(t.cwd.to_string_lossy().into_owned()),
-                    meta: Some(self.meta(&t.run, slug, t.read_only, account_id)),
+                    meta: Some(self.meta(&t.run, slug, t.read_only)),
                 },
             )
             .await;
@@ -482,7 +307,6 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
             provider: Some(provider),
             model,
             effort: role.effort.clone(),
-            account_id: role.account_id.clone(),
         })
     }
 
@@ -552,9 +376,15 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
         progress: mpsc::UnboundedSender<AgentProgress>,
         cancel: CancelSignal,
     ) -> Result<AgentOutput> {
+        let slug = t
+            .assignment
+            .provider
+            .as_deref()
+            .unwrap_or("claude")
+            .to_string();
         // Reuse a worker thread only while it still matches this turn; a
         // deleted, moved or differently-confined thread gets a fresh one.
-        let reused_session = match &t.thread {
+        let reuse = match &t.thread {
             Some(id) => self.runtime.get(id).await.ok().filter(|session| {
                 session.workspace_id == t.run.workspace_id
                     && session.created_by == t.run.created_by
@@ -567,22 +397,8 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
                         == Some(t.run.id.as_str())
             }),
             None => None,
-        };
-        let effective_provider = reused_session
-            .as_ref()
-            .map(|session| session.provider.as_str().to_string())
-            .or_else(|| {
-                t.assignment
-                    .provider
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            });
-        let slug = effective_provider
-            .clone()
-            .unwrap_or_else(|| "claude".to_string());
-        let reuse = reused_session.map(|session| session.id);
+        }
+        .map(|session| session.id);
         if t.thread.is_some() && reuse.is_none() {
             tracing::warn!(run_id = %t.run.id, "Thread Flow worker thread changed; starting a fresh one");
         }
@@ -594,25 +410,20 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
             Default::default()
         };
         let t = FlowTurn { thread: reuse, ..t };
-        let account_id = self.active_account_id(&t, &slug).await;
         let mut new_peer = if t.thread.is_some() || t.detached {
             None
         } else {
             let owner = self.clone();
             let next = t.clone();
             let slug = slug.clone();
-            let account = account_id.clone();
             let (tx, rx) = tokio::sync::oneshot::channel();
             tokio::spawn(async move {
-                let result = owner
-                    .worker(&next, &slug, account.as_deref())
-                    .await
-                    .map(|id| {
-                        id.map(|id| PeerCleanup {
-                            runtime: owner.runtime.clone(),
-                            id,
-                        })
-                    });
+                let result = owner.worker(&next, &slug).await.map(|id| {
+                    id.map(|id| PeerCleanup {
+                        runtime: owner.runtime.clone(),
+                        id,
+                    })
+                });
                 let _ = tx.send(result);
             });
             rx.await
@@ -635,11 +446,6 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
         } else {
             (0, 0)
         };
-        let mut step_meta = self.meta(&t.run, &slug, t.read_only, account_id.as_deref());
-        step_meta["flow_turn_id"] = json!(new_id());
-        if let Some(remaining) = t.remaining_budget_secs {
-            step_meta["reset_budget_secs"] = json!(remaining);
-        }
         let step = StepTurn {
             user_id: t.run.created_by.clone(),
             workspace_id: t.run.workspace_id.clone(),
@@ -648,7 +454,7 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
             effort: t.assignment.effort.clone(),
             cwd: t.cwd.clone(),
             title: t.label,
-            meta: step_meta,
+            meta: self.meta(&t.run, &slug, t.read_only),
             prompt: t.prompt,
             images,
             files,
@@ -717,22 +523,8 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
                 peer.id.clear();
             }
         }
-        // A decorated runner may refuse a launch before the provider runs.
-        // Keep this distinct from a failed agent reply or a storage error.
-        if let Err(Error::Invalid(reason)) = &outcome {
-            return Ok(AgentOutput {
-                session_id: settled,
-                error: Some(reason.clone()),
-                error_class: Some("admission".into()),
-                ..Default::default()
-            });
-        }
         let outcome = outcome?;
         let error = outcome.error.filter(|_| native_question.is_none());
-        let usage_limit_recovered = self.resets.is_some()
-            && error
-                .as_ref()
-                .is_some_and(|e| e.class.as_str() == "usage_limit");
         Ok(AgentOutput {
             session_id: settled,
             model: outcome.model,
@@ -740,9 +532,6 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
             reply: outcome.reply,
             person_turn: outcome.person_turn,
             error_class: error.as_ref().map(|e| e.class.as_str().to_string()),
-            usage_limit_recovered,
-            effective_provider,
-            effective_account_id: account_id,
             error: error.map(|e| e.message),
             question: native_question,
             commands: observed,
@@ -857,20 +646,6 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
             })
             .max_by_key(|(ordinal, _)| *ordinal)
             .map(|(_, text)| text)
-    }
-
-    async fn usage_resets_at(
-        &self,
-        provider: &str,
-        user_id: &str,
-        account_id: Option<&str>,
-    ) -> Option<DateTime<Utc>> {
-        let lookup = self.resets.as_ref()?;
-        let mut meta = json!({ "user_id": user_id });
-        if let Some(account) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
-            meta["account_id"] = json!(account);
-        }
-        lookup(provider.to_string(), meta).await
     }
 }
 

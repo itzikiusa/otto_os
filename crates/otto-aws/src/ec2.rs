@@ -45,9 +45,6 @@ pub const TRUNCATED_WHAT: &str = "2,500 instances";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct InstanceDetail {
-    pub termination_protection: Option<bool>,
-    pub instance_check: Option<String>,
-    pub system_check: Option<String>,
     #[serde(flatten)]
     pub instance: Ec2Instance,
     pub raw: Value,
@@ -72,7 +69,6 @@ pub struct RegionQuery {
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct ConfirmReq {
     pub confirm_id: Option<String>,
-    pub target_revision: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -345,40 +341,7 @@ pub async fn describe_instance(
         .ok_or_else(|| Error::NotFound(format!("instance {id}")))?;
     let instance = normalize_instance(&raw)
         .ok_or_else(|| Error::Upstream("describe-instances: malformed instance".into()))?;
-    // Optional detail permissions must not block the core instance view.
-    let protection_args = [
-        "ec2",
-        "describe-instance-attribute",
-        "--instance-id",
-        id,
-        "--attribute",
-        "disableApiTermination",
-    ];
-    let status_args = [
-        "ec2",
-        "describe-instance-status",
-        "--instance-ids",
-        id,
-        "--include-all-instances",
-    ];
-    let (protection, checks) = tokio::join!(
-        svc.run_json(a, region, &protection_args),
-        svc.run_json(a, region, &status_args),
-    );
-    let checks = checks.ok();
-    let status = checks
-        .as_ref()
-        .and_then(|v| v.pointer("/InstanceStatuses/0"));
-    Ok(InstanceDetail {
-        instance,
-        raw,
-        termination_protection: protection.ok().and_then(|v| {
-            v.pointer("/DisableApiTermination/Value")
-                .and_then(Value::as_bool)
-        }),
-        instance_check: status.and_then(|v| s(&v["InstanceStatus"], "Status")),
-        system_check: status.and_then(|v| s(&v["SystemStatus"], "Status")),
-    })
+    Ok(InstanceDetail { instance, raw })
 }
 
 /// Stop / reboot need `confirm_id == id`, given by a person (an agent

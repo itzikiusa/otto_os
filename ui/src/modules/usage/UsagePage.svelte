@@ -12,6 +12,7 @@
   import { usePageActive } from '../../lib/pageActive.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { announceShown, focusAppContent } from '../../lib/announce.svelte';
+  import PathField from '../../lib/components/PathField.svelte';
   import { router } from '../../lib/router.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import Icon from '../../lib/components/Icon.svelte';
@@ -21,18 +22,17 @@
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   import { toasts } from '../../lib/toast.svelte';
+  import { formatUsd } from '../../lib/metric-format';
+  import EmptyState from '../../lib/components/EmptyState.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import { limits } from '../../lib/stores/usageLimits.svelte';
   import { usage } from '../../lib/api/usage.svelte';
-  import { ws } from '../../lib/stores/workspace.svelte';
   import { budgetBus } from '../../lib/events.svelte';
   import UsageHealthBanner from './UsageHealthBanner.svelte';
-  import LazyMount from '../../lib/components/LazyMount.svelte';
-  import { lazyComponent } from '../../lib/lazy-component.svelte';
-  import type UsageOverview from './UsageOverview.svelte';
+  import UsageOverview from './UsageOverview.svelte';
   import { usageUi, type UsageSubView } from './usageUiState.svelte';
 
   /** Root sees everything and owns the engine/budget controls; anyone else
@@ -47,9 +47,6 @@
   $effect(() => {
     if (router.module === 'usage') usageUi.view = view;
   });
-  const Overview = lazyComponent(() => import('./UsageOverview.svelte'));
-  const Setup = lazyComponent(() => import('./UsageSetup.svelte'));
-  const BudgetAlert = lazyComponent(() => import('./UsageBudgetAlert.svelte'));
   let ottoUsageChunk: Promise<typeof import('./OttoUsage.svelte')> | null = null;
   const ottoUsage = () => (ottoUsageChunk ??= import('./OttoUsage.svelte'));
   let ottoLoad = $state(0);
@@ -163,6 +160,7 @@
     { days: 180, label: '180d' },
   ];
 
+  // The not-installed state's "use a binary you already have".
   const customization = {
     pageId: 'usage',
     actions: [{ id: 'export', label: 'Export' }, { id: 'refresh', label: 'Refresh' }],
@@ -172,19 +170,21 @@
   } satisfies ViewCustomization;
   const pinned = $derived(pagePrefs.pinnedActions(customization.pageId, customization.defaultActions));
 
+  let chPath = $state('');
+
   // Live budget-exceeded banner — the BudgetExceeded WS event via budgetBus;
   // dismissible, a "recovered" direction says so. Null: no active alert.
-  const budgetAlert = $derived.by(() => {
-    if (!admin || budgetBus.tick <= budgetBus.dismissed) return null;
-    const id = budgetBus.workspaceId;
-    const row = usage.budgets?.rows.find(r => id
-      ? r.scope === 'workspace' && r.key === id
-      : r.scope === 'provider' && r.key === budgetBus.provider);
-    const name = id ? ws.workspaceById.get(id)?.name ?? row?.label ?? id : row?.label ?? budgetBus.provider;
-    return { name, spendUsd: budgetBus.spendUsd, capUsd: budgetBus.capUsd, direction: budgetBus.direction };
+  type BudgetAlert = { provider: string; spendUsd: number; capUsd: number; direction: string };
+  let budgetAlert: BudgetAlert | null = $state.raw(null);
+  let budgetAlertTick = $state(0);
+  $effect(() => {
+    const tick = budgetBus.tick;
+    if (tick === 0 || tick === budgetAlertTick) return;
+    budgetAlertTick = tick;
+    budgetAlert = { provider: budgetBus.provider, spendUsd: budgetBus.spendUsd, capUsd: budgetBus.capUsd, direction: budgetBus.direction };
   });
   function dismissBudgetAlert(): void {
-    budgetBus.dismissed = budgetBus.tick;
+    budgetAlert = null;
     void focusAppContent();
   }
 
@@ -269,11 +269,6 @@
   });
   // Switching to Report only needs its tables. The summary and budgets
   // stay cached while the report loads and refreshes on its own cadence.
-  // Start provider reads alongside the overview chunk, including when the
-  // database is disabled. A direct Report or Diagnostics visit needs neither.
-  $effect(() => {
-    if (canView && view === 'overview') return untrack(() => limits.mount());
-  });
   const watchDashboard = $derived(canView && view !== 'otto' && isPageActive());
   $effect(() => {
     usage.admin = admin;
@@ -286,6 +281,9 @@
       } else void usage.loadAll({ force: false });
       return release;
     });
+  });
+  $effect(() => {
+    if (usage.status && !chPath) chPath = usage.status.binary ?? '';
   });
 
   const crumbs = $derived(view === 'overview' ? [] : [{ label: 'Usage', onclick: () => void selectView('overview') }]);
@@ -365,11 +363,21 @@
     <UsageHealthBanner status={usage.status} />
 
     {#if budgetAlert}
-      <LazyMount lazy={BudgetAlert} what="the budget alert" variant="compact" props={{ budgetAlert, dismissBudgetAlert }} />
+      <div class="budget-banner" class:recovered={budgetAlert.direction === 'recovered'} use:announceShown={budgetAlert.direction === 'recovered' ? `Back under budget: ${budgetAlert.provider || 'workspace'}` : { text: `Over budget: ${budgetAlert.provider || 'workspace'} spent ${formatUsd(budgetAlert.spendUsd)} of its ${formatUsd(budgetAlert.capUsd)} cap.`, assertive: true }}>
+        <Icon name={budgetAlert.direction === 'recovered' ? 'check' : 'warning'} size={14} />
+        <span>
+          {#if budgetAlert.direction === 'recovered'}
+            Back under budget: <strong>{budgetAlert.provider || 'workspace'}</strong> spend ({formatUsd(budgetAlert.spendUsd)}) is below its {formatUsd(budgetAlert.capUsd)} cap.
+          {:else}
+            Over budget: <strong>{budgetAlert.provider || 'workspace'}</strong> spent {formatUsd(budgetAlert.spendUsd)} of its {formatUsd(budgetAlert.capUsd)} cap.
+          {/if}
+        </span>
+        <button class="icon-btn" onclick={dismissBudgetAlert} title="Dismiss" aria-label="Dismiss budget alert"><Icon name="x" size={14} /></button>
+      </div>
     {/if}
 
     {#if !canView}
-      <LazyMount lazy={Setup} what="usage access" props={{ admin, canView }} />
+      <EmptyState variant="page" icon="chart" title="You don’t have access to usage" body="Token and cost history is visible to people granted Usage. Ask whoever set up this Otto for access." />
     {:else if reportView && !usage.status?.available}
       {@render gate()}
     {:else if reportView}
@@ -385,11 +393,7 @@
     {:else}
       <!-- Remaining shows whatever the engine's state: limits come from the CLIs'
            own files, not from ClickHouse. -->
-      {#if Overview.component}
-        <Overview.component bind:this={overview} {admin} ondiagnostics={() => void selectView('otto')} gate={showScope ? undefined : gate} />
-      {:else}
-        <LoadState what="the usage overview" empty loading={!Overview.error} error={Overview.error} onretry={() => Overview.retry()} />
-      {/if}
+      <UsageOverview bind:this={overview} {admin} ondiagnostics={() => void selectView('otto')} gate={showScope ? undefined : gate} />
     {/if}
     {/if}
   </PageBody>
@@ -402,8 +406,31 @@
         <LoadState what="usage" variant="panel" rows={4} loading={usage.loading || !usage.statusError} error={usage.statusError} empty onretry={() => reportView ? usage.loadStatus() : usage.loadAll()} />
       {:else if recovering}
         <LoadState what="usage" variant="page" loading={usage.loading} error="Usage database unavailable. Otto is retrying." empty onretry={() => reportView ? usage.loadStatus() : usage.loadAll()} />
+      {:else if !usage.status.available && !admin}
+        <EmptyState variant="page" icon="chart" title="Usage tracking isn’t set up" body="Otto records token usage once the root account sets up usage tracking." />
       {:else if !usage.status.available}
-        <LazyMount lazy={Setup} what="usage setup" props={{ admin, canView }} />
+        <!-- Engine not installed: the page's one CTA installs it; pointing at an
+             existing binary is the quiet secondary path. -->
+        <EmptyState
+          variant="page"
+          icon="chart"
+          title="Set up usage tracking"
+          body="Otto keeps usage history in a local ClickHouse server on this Mac. Install it once and Otto manages it from then on."
+          actionLabel={usage.installing ? 'Installing…' : 'Install ClickHouse'}
+          actionIcon="download"
+          onaction={() => { if (!usage.installing) void usage.install(); }}
+        >
+          <div class="install-alt">
+            <label for="ch-path">Or use a ClickHouse binary you already have</label>
+            <div class="path-input">
+              <PathField bind:value={chPath} files><input dir="ltr" id="ch-path" class="input mono" placeholder="/usr/local/bin/clickhouse" bind:value={chPath} spellcheck="false" /></PathField>
+              <button class="btn" disabled={usage.saving || chPath.trim() === ''} title={chPath.trim() === '' ? 'Enter the path to a clickhouse binary first' : 'Use this binary'} onclick={() => usage.saveConfig({ enabled: true, clickhouse_path: chPath.trim() })}>
+                {usage.saving ? 'Saving…' : 'Use binary'}
+              </button>
+            </div>
+            {#if usage.status?.binary}<span class="dim small">Detected: <span class="mono">{usage.status.binary}</span></span>{/if}
+          </div>
+        </EmptyState>
       {/if}
 {/snippet}
 
@@ -466,5 +493,68 @@
   }
   @media (pointer: coarse) {
     .metric button { min-block-size: 44px; }
+  }
+  /* Live WS budget banner — top of the page body. */
+  .budget-banner {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-4);
+    padding-block: var(--sp-3);
+    padding-inline: var(--sp-5) var(--sp-4);
+    margin: 0 auto var(--sp-6);
+    max-inline-size: var(--read-col);
+    border-radius: var(--radius-s);
+    background: var(--danger-soft);
+    border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent);
+    color: var(--text);
+    font-size: var(--fs-m);
+  }
+  .budget-banner > :global(svg:first-child) {
+    color: var(--danger);
+    flex-shrink: 0;
+  }
+  .budget-banner.recovered {
+    background: var(--success-soft);
+    border-color: color-mix(in srgb, var(--success) 40%, transparent);
+  }
+  .budget-banner.recovered > :global(svg:first-child) {
+    color: var(--success);
+  }
+  .budget-banner span {
+    flex: 1;
+    min-width: 0;
+  }
+  /* Not-installed page: the secondary "use an existing binary" path under the
+     EmptyState's one CTA. */
+  .install-alt {
+    width: min(460px, 100%);
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
+    text-align: start;
+    margin-top: var(--sp-5);
+    padding-top: var(--sp-6);
+    border-top: 1px solid var(--separator);
+  }
+  .install-alt label {
+    font-size: var(--fs-s);
+    color: var(--text-dim);
+  }
+  .path-input {
+    display: flex;
+    gap: var(--sp-4);
+  }
+  .path-input > :global(:first-child) {
+    flex: 1;
+    min-width: 0;
+  }
+  .mono {
+    font-family: var(--font-mono);
+  }
+  .dim {
+    color: var(--text-dim);
+  }
+  .small {
+    font-size: var(--fs-s);
   }
 </style>

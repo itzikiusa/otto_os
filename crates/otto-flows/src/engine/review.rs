@@ -465,11 +465,10 @@ impl Stage<'_> {
         let batches: Vec<_> = candidates.chunks(12).map(<[_]>::to_vec).collect();
         let review = |(chunk, findings): (usize, Vec<ThreadFlowFinding>)| async move {
             let base_prompt = format!(
-                "Independently validate each claim against the implementation. Return verifications: [{{id,status,note,reproduced,repro_command}}]. \
+                "Independently validate each claim against the implementation. Return verifications: [{{id,status,note}}]. \
                  For unverified claims use verified for a real issue or refuted for a false claim. \
                  For fixed or previously verified claims use reverified only if the issue is now resolved, or verified if it still stands. \
-                 {}Set reproduced=true ONLY when you executed a concrete test/command/request that reproduced the failure (and include repro_command); set reproduced=false if verified by code inspection only. \
-                 Include specific code evidence in each note. Provide every id exactly once.{}\n{}",
+                 {}Include specific code evidence in each note. Provide every id exactly once.{}\n{}",
                 if baseline {
                     "Count independent causes only. If a second claim in this batch describes the same operation and the same fix, refute its independence and identify the original id in the note. Different costs in the same function may both be real. "
                 } else {
@@ -588,17 +587,6 @@ impl Stage<'_> {
                                     v.note
                                 },
                             );
-                            if let Some(repro) = v.reproduced {
-                                f.meta.insert("reproduced".into(), json!(repro));
-                            }
-                            if let Some(cmd) = v
-                                .repro_command
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                f.meta.insert("repro_command".into(), json!(cmd));
-                            }
                             f.updated_at = Utc::now();
                             if self.run.config.security.is_some()
                                 && original.status == FindingStatus::Unverified
@@ -1009,7 +997,6 @@ impl Stage<'_> {
                             title: fix_title("Fix review findings", &folder),
                             description,
                             owned_files: vec![owner],
-                            ..TaskDraft::default()
                         },
                     );
                     for index in indexes {

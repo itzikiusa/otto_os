@@ -24,8 +24,6 @@ export interface RuntimeStartComposerProps {
   allowCouncil?: boolean;
   /** The agent it starts on (else the person's default). */
   defaultProvider?: string;
-  /** Optional draft-only login for the initial agent. */
-  initialAccount?: string;
   /** Remember the last agent · model · effort under this scope (Threads:
    *  per workspace; an embed: per host kind). Access is never remembered. */
   rememberScope?: string;

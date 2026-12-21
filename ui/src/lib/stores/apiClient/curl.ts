@@ -13,80 +13,28 @@ import type { ApiClientStore } from '../apiClient.svelte';
 import { defaultSettings, liveKv, secretMasked, type ApiDraft, type ApiSettings } from './model';
 import { newId } from '../../id';
 
-// Follow rest.rs's curl parser. Skip values (even ones beginning with "-")
-// before inspecting flags. Nothing from a value goes into a diagnostic.
-const valueFlags = new Set([
-  '-X', '-H', '-d', '-u', '-F', '-A', '-e', '-b', '-m',
-  '--request', '--header', '--data', '--data-raw', '--data-ascii', '--data-binary',
-  '--data-urlencode', '--json', '--form', '--form-string', '--user', '--oauth2-bearer',
-  '--user-agent', '--referer', '--url-query', '--cookie', '--max-time', '--url',
-]);
-const ignoredValues = new Set(`--output --connect-timeout --proxy --write-out --upload-file --cert
-  --key --cookie-jar --cacert --capath --resolve --connect-to --retry --retry-delay --retry-max-time
-  --max-redirs --limit-rate --interface --local-port --range --proto --proto-redir --cert-type
-  --key-type --pass --dns-servers --ciphers --tls-max --config --unix-socket --abstract-unix-socket
-  --noproxy --proxy-user --proxy-header --expect100-timeout --speed-time --speed-limit --keepalive-time
-  --trace --trace-ascii --stderr --dump-header --variable --hsts --alt-svc --etag-save --etag-compare
-  --aws-sigv4 --request-target --quote --time-cond --ftp-port --max-filesize --happy-eyeballs-timeout-ms
-  --create-file-mode --output-dir --sasl-authzid --login-options --mail-from --mail-rcpt --krb --delegation
-  --proxy-cacert --proxy-cert --proxy-key -c -o -x -w -T -E -r -K -U -y -Y -D -Q -z -P`.split(/\s+/));
-
-function curlTokens(text: string): string[] {
-  const tokens: string[] = [];
-  let token = '', quote = '', started = false;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (ch === '\\' && quote !== "'") {
-      const next = text[++i];
-      if (next === '\r' && text[i + 1] === '\n') i++;
-      if (next && next !== '\n' && next !== '\r') { token += next; started = true; }
-    } else if (quote) {
-      if (ch === quote.at(-1)) quote = '';
-      else token += ch;
-    } else if (ch === '$' && text[i + 1] === "'") {
-      quote = "$'"; started = true; i++;
-    } else if (ch === '"' || ch === "'") {
-      quote = ch; started = true;
-    } else if (/\s/.test(ch)) {
-      if (started) tokens.push(token);
-      token = ''; started = false;
-    } else { token += ch; started = true; }
+/** Extract curl transport settings (`-k`/`--insecure`, `-L`/`--location`,
+ *  `-m`/`--max-time`, and bundled short flags like `-kL`) from raw curl text. */
+function parseCurlSettings(raw: string): ApiSettings | undefined {
+  const s = defaultSettings();
+  let touched = false;
+  if (/(?:^|\s)(?:--insecure|-[a-zA-Z]*k[a-zA-Z]*)(?=\s|$)/.test(raw)) {
+    s.verify_ssl = false;
+    touched = true;
   }
-  if (started) tokens.push(token);
-  return tokens;
-}
-
-export function curlPreview(raw: string): { skipped: string[]; settings?: ApiSettings } {
-  const tokens = curlTokens(raw);
-  const skipped = new Set<string>();
-  let settings: ApiSettings | undefined;
-  for (let i = 0; i < tokens.length; i++) {
-    const token = tokens[i];
-    if (!token.startsWith('-')) continue;
-    const long = token.startsWith('--');
-    const eq = token.indexOf('=');
-    for (let j = 1; j < token.length; j++) {
-      const flag = long ? token.slice(0, eq < 0 ? undefined : eq) : '-' + token[j];
-      const hasValue = valueFlags.has(flag) || ignoredValues.has(flag);
-      const attached = long ? (eq < 0 ? undefined : token.slice(eq + 1)) : token.slice(j + 1) || undefined;
-      const value = hasValue ? attached ?? tokens[++i] ?? '' : '';
-      if (flag === '-k' || flag === '--insecure') (settings ??= defaultSettings()).verify_ssl = false;
-      else if (flag === '-L' || flag === '--location') (settings ??= defaultSettings()).follow_redirects = true;
-      else if (flag === '-m' || flag === '--max-time') {
-        const ms = Math.round(Number(value) * 1000);
-        if (ms > 0 && Number.isSafeInteger(ms)) (settings ??= defaultSettings()).timeout_ms = ms;
-        else skipped.add(flag);
-      } else if (flag === '-b' || flag === '--cookie') {
-        if (!value.includes('=')) skipped.add(flag + ' (cookie file)');
-      } else if (/^(-d|--data(-binary|-ascii|-urlencode)?|--json|-H|--header)$/.test(flag) && value.startsWith('@')) {
-        skipped.add(flag + ' (file contents)');
-      } else if (!valueFlags.has(flag) && !['-G', '--get', '-I', '--head'].includes(flag)) {
-        skipped.add(/^--?[a-zA-Z0-9.-]+$/.test(flag) ? flag : 'Unknown option');
-      }
-      if (long || hasValue) break;
+  if (/(?:^|\s)(?:--location|-[a-zA-Z]*L[a-zA-Z]*)(?=\s|$)/.test(raw)) {
+    s.follow_redirects = true;
+    touched = true;
+  }
+  const m = raw.match(/(?:^|\s)(?:--max-time(?:=|\s+)|-[a-zA-Z]*m\s*)(\d+(?:\.\d+)?)(?=\s|$)/);
+  if (m) {
+    const secs = Number(m[1]);
+    if (Number.isFinite(secs) && secs > 0) {
+      s.timeout_ms = Math.round(secs * 1000);
+      touched = true;
     }
   }
-  return { skipped: [...skipped], settings };
+  return touched ? s : undefined;
 }
 
 /** The store members `importCurl` reads and calls. */
@@ -105,7 +53,7 @@ export async function importCurl(host: CurlHost, curl: string): Promise<boolean>
   try {
     const p = await api.post<ParsedCurl>('/api-client/import-curl', req);
     if (!current()) return false;
-    const { settings, skipped } = curlPreview(curl);
+    const settings = parseCurlSettings(curl);
     // Fills the current tab only while it holds nothing unsaved; otherwise
     // the import opens in a new tab (placeDraft).
     host.placeDraft({
@@ -124,8 +72,7 @@ export async function importCurl(host: CurlHost, curl: string): Promise<boolean>
       proto: '',
       grpc_method: '',
     });
-    if (skipped.length) toasts.info('Imported curl with skipped options', skipped.join(', '));
-    else toasts.success('Imported curl', p.method);
+    toasts.success('Imported curl', `${p.method} ${p.url}`);
     return true;
   } catch (e) {
     if (!current()) return false;

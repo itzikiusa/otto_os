@@ -2,15 +2,10 @@
 // collection/request model. All parsing is client-side.
 
 import type { ApiAuth, ApiBodyMode, ApiKeyVal, ApiCollection, ApiRequest, ApiRequestExtras } from './types';
-import { composeDisplayUrl, syncUrlToParams } from './urlParams.ts';
 import { isSecretRef } from './types';
-import { sensitiveKey } from './apiSecretShapes';
-import { safeJsonParseResult } from '../safeJson.ts';
+import { safeJsonParseObject, safeJsonParseResult } from '../safeJson.ts';
 
 export interface ImportedRequest {
-  sourceId?: string;
-  folderIds?: string[];
-  notes?: string[];
   folderPath: string[];
   name: string;
   method: string;
@@ -29,8 +24,6 @@ export interface ImportedCollection {
   name: string;
   format: 'postman' | 'openapi' | 'har';
   requests: ImportedRequest[];
-  sourceId?: string;
-  warnings?: string[];
 }
 
 /** A Postman environment export (`*.postman_environment.json`) — becomes an
@@ -67,13 +60,9 @@ const kv = (key: string, value: string): ApiKeyVal => ({ key, value, enabled: tr
 export function detectAndParse(input: string | Record<string, unknown>, filename: string): ImportedDoc {
   let json: Record<string, unknown>;
   if (typeof input === 'string') {
-    const parsed = safeJsonParseResult(input);
-    if (!parsed.ok) {
-      const message = String(parsed.error);
-      const location = /line \d+ column \d+|position \d+/i.exec(message)?.[0] ?? 'the document root';
-      throw new Error('Invalid JSON at ' + location + '. Check quotes, commas and brackets.');
-    }
-    json = objectAt(parsed.value, 'the document root');
+    const parsed = safeJsonParseObject<Record<string, unknown> | null>(input, null);
+    if (!parsed) throw new Error('File is not valid JSON');
+    json = parsed;
   } else if (input && typeof input === 'object' && !Array.isArray(input)) {
     json = input;
   } else {
@@ -136,78 +125,20 @@ export function environmentUpsertFor(env: ImportedEnvironment): {
 // ── Postman v2.1 ────────────────────────────────────────────────────────────
 
 function parsePostman(doc: Record<string, unknown>): ImportedCollection {
-  const info = objectAt(doc.info, 'info');
+  const info = (doc.info ?? {}) as { name?: string };
   const requests: ImportedRequest[] = [];
-  const warnings = new Set<string>();
-  const scope = (node: Obj, parent: Obj[]): Obj[] => {
-    if (Array.isArray(node.variable) && node.variable.length) {
-      warnings.add('Collection and folder defaults are skipped. Set these variables in the environment before sending.');
-    }
-    if (Array.isArray(node.event)) {
-      for (const event of node.event) {
-        if (event.disabled) warnings.add('Disabled scripts are skipped.');
-        else if (!['test', 'prerequest'].includes(event.listen) || !event.script?.exec) warnings.add('Unsupported events and external scripts are skipped.');
-        else warnings.add('Review imported scripts before sending. Inherited scripts are copied into each request and use Otto’s script runtime.');
+  const walk = (items: unknown[], path: string[]): void => {
+    for (const raw of items) {
+      const item = raw as Record<string, unknown>;
+      if (Array.isArray(item.item)) {
+        walk(item.item, [...path, String(item.name ?? 'Folder')]);
+      } else if (item.request) {
+        requests.push(pmRequest(item, path));
       }
     }
-    return [...parent, node];
   };
-  const walk = (items: unknown[], path: string[], parents: Obj[], folderIds: string[]): void => {
-    for (const raw of items) {
-      const item = objectAt(raw, 'item');
-      if (Array.isArray(item.item)) {
-        if (!item.item.length) warnings.add('Empty folders are skipped.');
-        walk(item.item, [...path, String(item.name ?? 'Folder')], scope(item, parents), [...folderIds, String(item.id ?? '')]);
-      } else if (item.request) {
-        const scopes = scope(item, parents);
-        const req = typeof item.request === 'string' ? { url: item.request } : objectAt(item.request, 'item.request');
-        const inherited = parents.map(p => p.auth as Obj | undefined).filter(a => a?.type && a.type !== 'inherit').at(-1);
-        const own = req.auth as Obj | undefined;
-        const override = own?.type && own.type !== 'inherit';
-        const auth = override ? own : inherited;
-        const events = scopes.flatMap(s => Array.isArray(s.event) ? s.event.filter(e => !e.disabled) : []);
-        const parsed = pmRequest({ ...item, event: events, request: { ...req, auth } }, path);
-        const notes: string[] = [];
-        if (inherited && override) {
-          const auth_override = { collection: String(inherited.type), request: String(own.type) };
-          parsed.extras = { ...(parsed.extras ?? { v: 1 }), auth_override };
-          notes.push(`Request authentication (${own.type}) overrides ${inherited.type}.`);
-        } else if (inherited) notes.push('Inherited authentication copied into request.');
-        if (auth?.type && parsed.auth.type === 'none' && auth.type !== 'noauth') notes.push(`Unsupported authentication (${auth.type}) skipped.`);
-        if (parsed.auth.type !== 'none' && parsed.headers.some(h => h.enabled !== false && /^authorization$/i.test(h.key))) {
-          notes.push('Authorization header and authentication both set. Choose one before sending.');
-        }
-        if (parsed.body_mode === 'multipart' && parsed.body.includes('"missing_content":true')) notes.push('Reattach files before sending.');
-        if (req.body && parsed.body_mode === 'none') notes.push('Unsupported body format skipped.');
-        for (const code of Object.values(parsed.extras?.scripts ?? {})) {
-          for (const match of String(code).matchAll(/\bpm\.(sendRequest|collectionVariables|execution|cookies|vault|visualizer|iterationData)\b/g)) {
-            notes.push('Review the script. Otto does not support pm.' + match[1] + '.');
-          }
-        }
-        if (Array.isArray(item.response) && item.response.length) notes.push('Saved responses skipped.');
-        if (!parsed.url) throw new Error(`Missing request URL at ${[...path, parsed.name].join(' / ')}.`);
-        const variables = new Set<string>();
-        const overrides = new Set<string>();
-        for (const s of scopes) if (Array.isArray(s.variable)) {
-          for (const v of s.variable) if (v.key && !v.disabled) {
-            if (variables.has(v.key)) overrides.add(String(v.key));
-            variables.add(String(v.key));
-          }
-        }
-        for (const key of overrides) {
-          notes.push(`Override for {{${key}}} skipped.`);
-          variables.delete(key);
-        }
-        if (variables.size) notes.push(`Skipped defaults for ${[...variables].map(k => `{{${k}}}`).join(', ')}.`);
-        requests.push({ ...parsed, notes, sourceId: item.id ? String(item.id) : undefined, folderIds });
-      } else warnings.add('Items without requests were skipped.');
-    }
-  };
-  walk(doc.item as unknown[], [], scope(doc, []), []);
-  return {
-    name: String(info.name ?? 'Imported Collection'), format: 'postman', requests, warnings: [...warnings],
-    sourceId: info._postman_id ? String(info._postman_id) : undefined,
-  };
+  walk(doc.item as unknown[], []);
+  return { name: info.name ?? 'Imported Collection', format: 'postman', requests };
 }
 
 function pmRequest(item: Record<string, unknown>, path: string[]): ImportedRequest {
@@ -219,25 +150,11 @@ function pmRequest(item: Record<string, unknown>, path: string[]): ImportedReque
   if (typeof urlRaw === 'string') url = urlRaw;
   else if (urlRaw && typeof urlRaw === 'object') {
     const u = urlRaw as { raw?: string; query?: { key?: string; value?: string; disabled?: boolean }[] };
-    const parts = u as { protocol?: string; host?: string[] | string; path?: string[] | string; port?: string };
-    const host = Array.isArray(parts.host) ? parts.host.join('.') : parts.host;
-    const pathname = Array.isArray(parts.path) ? parts.path.join('/') : parts.path;
-    url = u.raw || (host ? (parts.protocol ? parts.protocol + '://' : '') + host + (parts.port ? ':' + parts.port : '') + (pathname ? '/' + pathname : '') : '');
+    url = u.raw ?? '';
     for (const q of u.query ?? []) query.push({ key: q.key ?? '', value: q.value ?? '', enabled: !q.disabled });
   }
-  // Postman often duplicates the query. Keep its structured values when
-  // they disagree, but recover exact spelling for matching enabled rows.
-  if (url.includes('?')) {
-    const parsed = syncUrlToParams(url, query);
-    url = parsed.baseUrl;
-    if (!query.length) {
-      for (const row of parsed.query) query.push(row);
-    } else if (query.length === parsed.query.length) {
-      for (const [i, row] of parsed.query.entries()) {
-        if (row.key === query[i].key && row.value === query[i].value) query[i] = row;
-      }
-    }
-  }
+  // strip query string off raw url (Postman duplicates it in .query)
+  if (query.length && url.includes('?')) url = url.split('?')[0];
 
   const headers: ApiKeyVal[] = [];
   for (const h of (req.header as { key?: string; value?: string; disabled?: boolean }[]) ?? []) {
@@ -299,8 +216,8 @@ function pmExtras(
     const code = Array.isArray(exec) ? exec.join('\n') : String(exec ?? '');
     if (!code.trim()) continue;
     extras.scripts = extras.scripts ?? {};
-    if (ev.listen === 'prerequest') { extras.scripts.pre = [extras.scripts.pre, code].filter(Boolean).join('\n;\n'); any = true; }
-    else if (ev.listen === 'test') { extras.scripts.post = [extras.scripts.post, code].filter(Boolean).join('\n;\n'); any = true; }
+    if (ev.listen === 'prerequest') { extras.scripts.pre = code; any = true; }
+    else if (ev.listen === 'test') { extras.scripts.post = code; any = true; }
   }
   const desc = req.description;
   const descText = typeof desc === 'string' ? desc : String((desc as { content?: string })?.content ?? '');
@@ -332,7 +249,7 @@ function pmAuth(auth: unknown): ApiAuth {
   const field = (list: { key?: string; value?: string }[] | undefined, k: string) =>
     String((list ?? []).find((x) => x.key === k)?.value ?? '');
   if (a.type === 'bearer') {
-    const token = field(a.bearer, 'token') || a.bearer?.[0]?.value || '';
+    const token = (a.bearer ?? []).find((x) => x.key === 'token' || x.value)?.value ?? '';
     return { type: 'bearer', token: String(token) };
   }
   if (a.type === 'basic') {
@@ -377,172 +294,44 @@ function pmAuth(auth: unknown): ApiAuth {
 
 // ── OpenAPI 3 ───────────────────────────────────────────────────────────────
 
-// Both syntaxes feed one converter. Restrict YAML to data, with no aliases,
-// custom tags, merge keys, or multiple documents. Never echo source snippets.
-export async function parseImportFile(text: string, filename: string): Promise<ImportedDoc> {
-  if (!/\.ya?ml$/i.test(filename)) {
-    try { return detectAndParse(text.replace(/^\uFEFF/, ''), filename); }
-    catch (error) {
-      if (!(error instanceof Error) || !error.message.startsWith('Invalid JSON at the document root')) throw error;
-      // WebKit may omit offsets. Locate the first invalid token without
-      // displaying an excerpt of the user's file in a diagnostic.
-      const { parser } = await import('@lezer/json');
-      const cursor = parser.parse(text).cursor();
-      do { if (cursor.type.isError) break; } while (cursor.next());
-      const lines = text.slice(0, cursor.from).split(/\r\n?|\n/);
-      throw new Error('Invalid JSON at line ' + lines.length + ', column ' + (lines[lines.length - 1].length + 1) + '.');
-    }
-  }
-  const { parseDocument } = await import('yaml');
-  const doc = parseDocument(text, { schema: 'core', resolveKnownTags: false, stringKeys: true, merge: false });
-  const issue = doc.errors[0] ?? doc.warnings[0];
-  if (issue) {
-    const pos = issue.linePos?.[0];
-    throw new Error(`Invalid YAML at line ${pos?.line ?? 1}, column ${pos?.col ?? 1}. Check indentation, keys and tags.`);
-  }
-  let value;
-  try { value = doc.toJS({ maxAliasCount: 0 }); }
-  catch { throw new Error('Use plain YAML values without aliases. Check the first “*” reference.'); }
-  if (!value || typeof value !== 'object' || !(value.openapi || value.swagger)) {
-    throw new Error('Expected an OpenAPI or Swagger version at the document root.');
-  }
-  return detectAndParse(value, filename);
-}
-
-type Obj = Record<string, unknown>;
-function objectAt(value: unknown, at: string): Obj {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`Expected an object at ${at}.`);
-  return value as Obj;
-}
-
-function parseOpenApi(doc: Obj): ImportedCollection {
-  const version = String(doc.openapi ?? doc.swagger);
-  if (doc.openapi ? !/^3\.\d+(?:\.\d+)?$/.test(version) : version !== '2.0' && version !== '2') {
-    throw new Error('Expected OpenAPI 3 or Swagger 2 at the document root.');
-  }
-  const info = objectAt(doc.info ?? {}, 'info');
-  const paths = objectAt(doc.paths, 'paths');
+function parseOpenApi(doc: Record<string, unknown>): ImportedCollection {
+  const info = (doc.info ?? {}) as { title?: string };
+  const servers = (doc.servers as { url?: string }[]) ?? [];
+  const base = servers[0]?.url ?? '';
+  const paths = (doc.paths ?? {}) as Record<string, Record<string, unknown>>;
   const requests: ImportedRequest[] = [];
-  const warnings = new Set<string>();
-  // JSON Pointer only. Bound both the link chain and total sample expansion
-  // (a small graph of local references can describe an enormous tree).
-  let budget = 50_000;
-  let remaining = 16 * 1024 * 1024;
-  function jsonSample(value: unknown, at: string): string {
-    const text = JSON.stringify(value, (_key, child) => {
-      remaining -= typeof child === 'string' ? child.length + 2 : 1;
-      if (remaining < 0) throw new Error('Sample bodies are too large at ' + at + '.');
-      return child;
-    }, 2);
-    return text;
-  }
-  function resolve(raw: unknown, at: string): Obj {
-    let value = objectAt(raw, at);
-    for (let i = 0; value.$ref !== undefined; i++) {
-      const ref = value.$ref;
-      if (typeof ref !== 'string' || !ref.startsWith('#/')) throw new Error(`Only local references are supported at ${at}.$ref.`);
-      if (i >= 32) throw new Error(`Circular or too many references at ${at}.$ref.`);
-      let current: unknown = doc;
-      for (const part of ref.slice(2).split('/')) {
-        let key: string;
-        try { key = decodeURIComponent(part).replace(/~1/g, '/').replace(/~0/g, '~'); }
-        catch { throw new Error(`Invalid reference at ${at}.$ref.`); }
-        if (!current || typeof current !== 'object' || !Object.hasOwn(current, key)) {
-          throw new Error(`Missing reference at ${at}.$ref.`);
-        }
-        current = (current as Obj)[key];
+  const METHODS = ['get', 'post', 'put', 'patch', 'delete', 'head', 'options'];
+  for (const [path, ops] of Object.entries(paths)) {
+    for (const m of METHODS) {
+      const op = ops[m] as Record<string, unknown> | undefined;
+      if (!op) continue;
+      const headers: ApiKeyVal[] = [];
+      const query: ApiKeyVal[] = [];
+      for (const param of (op.parameters as { in?: string; name?: string }[]) ?? []) {
+        if (param.in === 'header') headers.push(kv(param.name ?? '', ''));
+        else if (param.in === 'query') query.push(kv(param.name ?? '', ''));
       }
-      value = objectAt(current, at + '.$ref');
-    }
-    return value;
-  }
-  function sample(raw: unknown, at: string, ancestors: Obj[] = []): unknown {
-    if (--budget < 0 || ancestors.length > 48) throw new Error(`Schema is too large at ${at}.`);
-    const schema = resolve(raw, at);
-    if (ancestors.includes(schema)) return undefined;
-    const parents = [...ancestors, schema];
-    for (const key of ['example', 'default']) if (Object.hasOwn(schema, key)) return schema[key];
-    if (Array.isArray(schema.examples) && schema.examples.length) return schema.examples[0];
-    if (Array.isArray(schema.enum) && schema.enum.length) return schema.enum[0];
-    if (schema.items) return [sample(schema.items, at + '.items', parents)];
-    if (schema.properties || schema.type === 'object' || schema.allOf) {
-      const result: Obj = Object.create(null);
-      if (Array.isArray(schema.allOf)) for (const sub of schema.allOf) Object.assign(result, sample(sub, at + '.allOf', parents));
-      for (const [key, child] of Object.entries(objectAt(schema.properties ?? {}, at + '.properties'))) {
-        const sub = resolve(child, at + '.properties.' + key);
-        if (!sub.readOnly) result[key] = sample(sub, at + '.properties.' + key, parents);
-      }
-      return result;
-    }
-    return schema.type === 'boolean' ? false : ['integer', 'number'].includes(String(schema.type)) ? 0 : '';
-  }
-  function server(scope: Obj, at: string): string | undefined {
-    if (!scope.servers) return;
-    if (!Array.isArray(scope.servers)) throw new Error(`Expected a list at ${at}.servers.`);
-    if (scope.servers.length && typeof scope.servers[0]?.url !== 'string') {
-      throw new Error('Expected a URL at ' + at + '.servers[0].url.');
-    }
-    if (scope.servers.length > 1) warnings.add('Only the first server is imported.');
-    return scope.servers[0]?.url;
-  }
-  const base = server(doc, 'root') ?? (doc.host ? `${Array.isArray(doc.schemes) ? doc.schemes[0] : 'https'}://${doc.host}` : '') + String(doc.basePath ?? '');
-  for (const [path, rawOps] of Object.entries(paths)) {
-    if (path.startsWith('x-')) continue;
-    if (!path.startsWith('/')) throw new Error(`Expected a leading slash at paths.${path}.`);
-    const ops = resolve(rawOps, 'paths.' + path);
-    for (const m of ['get', 'post', 'put', 'patch', 'delete', 'head', 'options']) {
-      if (!Object.hasOwn(ops, m)) continue;
-      const at = `paths.${path}.${m}`;
-      const op = resolve(ops[m], at);
-      const host = server(op, at) ?? server(ops, 'paths.' + path) ?? base;
-      if (typeof host !== 'string') throw new Error(`Expected a URL at ${at}.servers[0].url.`);
-      const headers: ApiKeyVal[] = [], query: ApiKeyVal[] = [];
-      const params = new Map<string, Obj>();
-      for (const scope of [ops, op]) {
-        if (scope.parameters === undefined) continue;
-        if (!Array.isArray(scope.parameters)) throw new Error(`Expected a list at ${at}.parameters.`);
-        for (const [i, raw] of scope.parameters.entries()) {
-          const p = resolve(raw, `${at}.parameters[${i}]`);
-          if (!p.name || !p.in) throw new Error(`Missing name or location at ${at}.parameters[${i}].`);
-          params.set(JSON.stringify([p.in, p.name]), p);
-        }
-      }
+      let body_mode: ApiBodyMode = 'none';
       let body = '';
-      for (const p of params.values()) {
-        if (p.in === 'body') body = jsonSample(sample(p.schema, at + '.parameters.body.schema'), at);
-        else if (p.in === 'query' || p.in === 'header') {
-          const value = p.example ?? p.default ?? (p.schema ? sample(p.schema, at + '.parameters.schema') : '');
-          (p.in === 'header' ? headers : query).push(kv(String(p.name), String(value)));
-        } else if (p.in === 'path') warnings.add('Replace path placeholders before sending.');
-        else warnings.add('Cookie and form parameters are skipped.');
+      const rb = (op.requestBody as { content?: Record<string, { example?: unknown; schema?: unknown }> })?.content;
+      if (rb && rb['application/json']) {
+        body_mode = 'json';
+        const ex = rb['application/json'].example;
+        body = ex !== undefined ? JSON.stringify(ex, null, 2) : '{\n  \n}';
+        headers.push(kv('Content-Type', 'application/json'));
       }
-      if (op.requestBody !== undefined) {
-        const content = objectAt(resolve(op.requestBody, at + '.requestBody').content, at + '.requestBody.content');
-        const mime = Object.keys(content).find(t => /(?:\/|\+)json$/i.test(t));
-        if (mime) {
-          const media = objectAt(content[mime], at + '.requestBody.content.' + mime);
-          const ex = Object.values(objectAt(media.examples ?? {}, at + '.examples'))[0];
-          const value = media.example !== undefined ? media.example : ex ? resolve(ex, at + '.examples').value
-            : sample(media.schema ?? { type: 'object' }, at + '.requestBody.schema');
-          if (value === undefined) throw new Error(`Missing example value at ${at}.requestBody.examples.`);
-          body = jsonSample(value, at);
-          headers.push(kv('Content-Type', mime));
-        } else warnings.add('Only JSON request bodies are imported.');
-      }
-      if (op.security ?? doc.security) warnings.add('Configure OpenAPI authentication after import.');
-      const tag = Array.isArray(op.tags) ? op.tags[0] : null;
+      const tags = (op.tags as string[]) ?? [];
       requests.push({
-        folderPath: tag ? [String(tag)] : [],
+        folderPath: tags.length ? [tags[0]] : [],
         name: String(op.summary ?? op.operationId ?? `${m.toUpperCase()} ${path}`),
-        method: m.toUpperCase(), url: host.replace(/\/$/, '') + path,
-        headers, query, body_mode: body ? 'json' : 'none', body, auth: { type: 'none' },
+        method: m.toUpperCase(),
+        url: base + path,
+        headers, query, body_mode, body, auth: { type: 'none' },
       });
     }
   }
-  if (!requests.length) throw new Error('No supported operations found at paths. Check the method names.');
-  return { name: String(info.title ?? 'OpenAPI Import'), format: 'openapi', requests, warnings: [...warnings] };
+  return { name: info.title ?? 'OpenAPI Import', format: 'openapi', requests };
 }
-
 
 // ── HAR ─────────────────────────────────────────────────────────────────────
 
@@ -597,7 +386,6 @@ export function collectionToPostman(
   }
   const buildItems = (parentId: string): unknown[] => {
     const folders = (childrenByParent.get(parentId) ?? []).map((c) => ({
-      id: c.id,
       name: c.name,
       item: buildItems(c.id),
     }));
@@ -606,7 +394,6 @@ export function collectionToPostman(
   };
   return {
     info: {
-      _postman_id: rootId,
       name: root?.name ?? 'Collection',
       schema: 'https://schema.getpostman.com/json/collection/v2.1.0/collection.json',
     },
@@ -615,16 +402,9 @@ export function collectionToPostman(
 }
 
 function pmItem(r: ApiRequest): Record<string, unknown> {
-  // Do not put literal credentials or their original encoded query spelling
-  // in files that may be committed. Keep standalone variable references.
-  const exportRow = (row: ApiKeyVal): ApiKeyVal =>
-    sensitiveKey(row.key.trim()) && row.value && !/^(?:Bearer\s+)?\{\{[^{}]+\}\}$/i.test(row.value)
-      ? { key: row.key, value: '***', enabled: false } : row;
-  const encode = (row: ApiKeyVal) => ({ key: row.key, value: row.value, disabled: row.enabled === false });
-  const header = r.headers.map(exportRow).map(encode);
-  const rows = r.query.map(exportRow);
-  const query = rows.map(encode);
-  const rawUrl = composeDisplayUrl(r.url, rows);
+  const header = (r.headers as ApiKeyVal[]).map((h) => ({ key: h.key, value: h.value, disabled: h.enabled === false }));
+  const query = (r.query as ApiKeyVal[]).map((q) => ({ key: q.key, value: q.value, disabled: q.enabled === false }));
+  const rawUrl = query.length ? `${r.url}?${query.map((q) => `${q.key}=${q.value}`).join('&')}` : r.url;
   const request: Record<string, unknown> = {
     method: r.method,
     header,
@@ -690,7 +470,7 @@ function pmItem(r: ApiRequest): Record<string, unknown> {
     request.auth = { type: 'oauth2', oauth2: fields };
   }
 
-  const item: Record<string, unknown> = { id: r.id, name: r.name, request };
+  const item: Record<string, unknown> = { name: r.name, request };
 
   // Durable extras → native Postman fields where the format has them.
   const extras = r.extras;

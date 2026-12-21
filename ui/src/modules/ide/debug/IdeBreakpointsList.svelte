@@ -23,11 +23,7 @@
   let editing = $state.raw<{ path: string; line: number; x: number; y: number } | null>(null);
 
   const groups = $derived(
-    groupBreakpoints(
-      ide.allBreakpoints,
-      (p) => ide.tabs.find((t) => t.path === p)?.content ?? null,
-      ide.activeDebug?.adapter || 'Debug adapter',
-    ),
+    groupBreakpoints(ide.allBreakpoints, (p) => ide.tabs.find((t) => t.path === p)?.content ?? null),
   );
 
   function edit(e: MouseEvent, bp: IdeBreakpoint): void {
@@ -79,13 +75,11 @@
               data-side-row
               dir="ltr"
               onclick={() => { ideLayout.pane = 'editor'; void ide.openFile(bp.path, { line: bp.line, preview: false }); }}
-              title={row.unbound
-                ? `${row.skipExplanation?.headline ?? 'Not bound'}: ${row.skipExplanation?.explanation ?? bp.message ?? 'the debugger couldn’t bind it'}${row.skipExplanation?.nextStep ? ` — ${row.skipExplanation.nextStep}` : ''}`
-                : `${ide.relativePath(bp.path)}:${bp.line}`}
+              title={row.unbound ? `Not bound: ${bp.message || 'the debugger could not set it'}` : `${ide.relativePath(bp.path)}:${bp.line}`}
             >
               <span class="bp-line mono">{bp.line}</span>
               {#if row.preview}<span class="bp-code mono">{row.preview}</span>{/if}
-              {#if row.unbound}<span class="bp-msg">{row.skipExplanation ? `${row.skipExplanation.headline}${row.skipExplanation.rawAdapterMessage ? ` — ${row.skipExplanation.rawAdapterMessage}` : ''}` : bp.message || 'Not bound'}</span>{/if}
+              {#if row.unbound}<span class="bp-msg">{bp.message || 'Not bound'}</span>{/if}
               {#if row.chip}<Badge variant="outline" tone={row.chip.kind === 'condition' ? 'warn' : 'info'} label={row.chip.label} />{/if}
             </button>
             <button type="button" class="icon-btn" aria-label={`Edit breakpoint at line ${bp.line}`} title="Edit condition, hit count or log message…" onclick={(e) => edit(e, bp)} data-testid="ide-bp-edit">

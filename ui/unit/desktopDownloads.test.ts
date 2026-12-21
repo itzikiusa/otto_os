@@ -1,7 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { deferred, loadSource } from './sourceHarness.ts';
-import * as reportQualityGovernance from '../src/modules/ide/security/reportQualityGovernance.ts';
 import { componentFunctions } from './componentFunctions.ts';
 
 const modulePath = new URL('../src/lib/downloadBlob.ts', import.meta.url);
@@ -186,7 +185,6 @@ test('a dismissed report save shows neither a success nor a completeness warning
       '../../../lib/downloadBlob': { downloadBlob: async () => saved },
       './savedReviewCounts': { savedReviewCounts: () => ({ total: 0 }) },
       './sarifCompleteness.ts': outcomes,
-      './reportQualityGovernance.ts': reportQualityGovernance,
     }, { Blob });
     const exports = reportExports({
       dismiss() {}, success: (name: string) => messages.push(name), warn: (name: string) => messages.push(name),

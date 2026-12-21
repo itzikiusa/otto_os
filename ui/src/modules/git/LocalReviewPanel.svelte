@@ -34,16 +34,15 @@
   import { routeReviewId } from './deepLink';
   import { summaryFallback, summaryFallbackSentence, summaryFallbackTitle } from './reviewFallback';
   import { buildBranchOptions, pickDefaultBase } from './localReviewRefs';
-  import { dedupeComments, dedupeReviews, resolveRepoOwnership, selectActiveLocalReview, upsertReviewInHistory } from './reviewRepoBinding';
 
   interface Props { repoId: string; }
   let { repoId }: Props = $props();
 
-  let refs = $state.raw<RefsResp | null>(null);
+  let refs: RefsResp | null = $state.raw(null);
   let refsLoading = $state(true);
   let selectedBase = $state('');
-  let review = $state.raw<Review | null>(null);
-  let history = $state.raw<Review[]>([]);
+  let review: Review | null = $state.raw(null);
+  let history: Review[] = $state.raw([]);
   let reviewLoading = $state(true);
   let starting = $state(false);
   let cancelling = $state(false);
@@ -63,12 +62,10 @@
   let historyExpanded: Record<number, boolean> = $state.raw({});
   let checked: Record<string, boolean> = $state.raw({});
   let showConfig = $state(false);
-  let repoCfg = $state.raw<RepoReviewConfigResp | null>(null);
+  let repoCfg: RepoReviewConfigResp | null = $state.raw(null);
   const repoCfgBadge = $derived(repoReviewConfigBadge(repoCfg));
-  const ownership = $derived(resolveRepoOwnership(repoId, git.allRepos, git.repos, review?.repo_id ?? null));
-  const uniqueComments = $derived(dedupeComments(review?.comments ?? []));
-  const checkedIds = $derived(uniqueComments.filter((c) => !!checked[c.id]).map((c) => c.id));
-  const pastRuns = $derived(review ? history.filter((r) => r.id !== review?.id) : history);
+  const checkedIds = $derived(Object.entries(checked).filter(([, v]) => v).map(([k]) => k));
+  const pastRuns = $derived(review ? history.slice(1) : history);
 
   // ---------------------------------------------------------------------------
   // Deep link to ONE review (S20-301): `#/git/<repo>/review/<review_id>`.
@@ -76,8 +73,7 @@
   // where past findings hid in "Past reviews".
   // ---------------------------------------------------------------------------
   const focusId = $derived(routeReviewId(router.parts, repoId));
-  let pinned = $state.raw<Review | null>(null);
-  const pinnedOwnership = $derived(resolveRepoOwnership(repoId, git.allRepos, git.repos, pinned?.repo_id ?? null));
+  let pinned: Review | null = $state.raw(null);
   let pinnedLoading = $state(false);
   let pinnedError = $state<string | null>(null);
   let pinnedTimer: ReturnType<typeof setTimeout> | null = null;
@@ -122,7 +118,8 @@
     alive = true;
     starting = false;
     cancelling = false;
-    refs = null; selectedBase = ''; review = null; history = []; checked = {}; historyExpanded = {};
+    refs = null;
+    selectedBase = '';
     void loadRefs(rid);
     void loadExisting(rid);
     repoCfg = null;
@@ -188,11 +185,19 @@
     try {
       const runs = await api.get<Review[]>(`/repos/${encodeURIComponent(rid)}/local-reviews`);
       if (disposed || !alive || gen !== reviewGen || rid !== repoId) return;
-      const deduped = typeof dedupeReviews === 'function' ? dedupeReviews(runs) : runs;
-      history = deduped;
-      // Only a still-running review is re-adopted so in-flight runs survive switching away and back.
-      const running = typeof selectActiveLocalReview === 'function' ? selectActiveLocalReview(deduped) : (deduped.find((r) => r.status === 'running') ?? null);
-      if (running) { review = running; schedulePoll(); } else { review = null; }
+      history = runs;
+      // Clean slate by default: a finished run (done/error) is kept in history
+      // only — never resurrected as the active panel, because its findings were
+      // computed against an earlier working tree that may no longer exist. Only
+      // a still-running review is re-adopted (and polling resumed) so an
+      // in-flight run survives navigating away from the tab and back.
+      const running = runs.find((r) => r.status === 'running');
+      if (running) {
+        review = running;
+        schedulePoll();
+      } else {
+        review = null;
+      }
     } catch (e) {
       if (disposed || !alive || gen !== reviewGen || rid !== repoId) return;
       if (e instanceof ApiError && e.status === 404) {
@@ -208,8 +213,7 @@
 
   function initChecked(comments: ReviewComment[]): void {
     const next: Record<string, boolean> = {};
-    const list = typeof dedupeComments === 'function' ? dedupeComments(comments) : comments;
-    for (const c of list) {
+    for (const c of comments) {
       // Default: check all non-declined comments.
       next[c.id] = c.state !== 'declined';
     }
@@ -227,10 +231,10 @@
   // A child <ReviewAgents> retried one agent: adopt the refreshed review and
   // resume polling so we keep tracking the re-run.
   function onAgentRetried(r: Review): void {
-    if (disposed || !alive || (r.repo_id && r.repo_id !== repoId)) return;
+    if (disposed || !alive) return;
     reviewGen++;
     review = r;
-    history = upsertReviewInHistory(history, r);
+    history = history.length > 0 ? [r, ...history.slice(1)] : [r];
     pollCount = 0;
     schedulePoll();
   }
@@ -262,7 +266,11 @@
       const r = await api.get<Review>(`/repos/${encodeURIComponent(rid)}/local-review`);
       if (stale()) return;
       review = r;
-      history = typeof upsertReviewInHistory === 'function' ? upsertReviewInHistory(history, r) : [r, ...history.filter((x) => x.id !== r.id)];
+      if (history.length > 0) {
+        history = [r, ...history.slice(1)];
+      } else {
+        history = [r];
+      }
       if (r.status === 'running') {
         schedulePoll();
       } else {
@@ -292,8 +300,9 @@
     try {
       const newRun = await api.post<Review>(`/repos/${encodeURIComponent(rid)}/local-review`, { base: selectedBase });
       if (disposed || !alive || gen !== reviewGen || rid !== repoId) return;
+      // Prepend new run; keep existing runs as history
       review = newRun;
-      history = typeof upsertReviewInHistory === 'function' ? upsertReviewInHistory(history, newRun) : [newRun, ...history.filter((x) => x.id !== newRun.id)];
+      history = [newRun, ...history];
       if (review.status === 'running') schedulePoll();
       if (review.status === 'done') initChecked(review.comments);
     } catch (e) {
@@ -306,16 +315,15 @@
   async function cancelReview(): Promise<void> {
     if (cancelling || !review || review.status !== 'running') return;
     const rid = repoId;
-    const targetReviewId = review.id;
-    const gen = ++reviewGen;
+    reviewGen++;
     if (pollTimer !== null) clearTimeout(pollTimer);
     cancelling = true;
     try {
-      const updated = await api.post<Review>(`/reviews/${encodeURIComponent(targetReviewId)}/cancel`, {});
-      if (disposed || !alive || gen !== reviewGen || rid !== repoId) return;
+      const updated = await api.post<Review>(`/reviews/${encodeURIComponent(review.id)}/cancel`, {});
+      if (disposed || !alive || rid !== repoId) return;
       reviewGen++;
       review = updated;
-      history = upsertReviewInHistory(history, updated);
+      history = history.map((r) => (r.id === updated.id ? updated : r));
       toasts.info('Review stopped');
     } catch (e) {
       if (!disposed && alive && rid === repoId) toastError('Couldn’t stop the review', e);
@@ -340,7 +348,7 @@
   // Select all / none helpers
   // ---------------------------------------------------------------------------
 
-  function allComments(): ReviewComment[] { return uniqueComments; }
+  function allComments(): ReviewComment[] { return review?.comments ?? []; }
   function selectAll(): void {
     const next: Record<string, boolean> = {};
     for (const c of allComments()) next[c.id] = true;
@@ -381,18 +389,20 @@
 
   async function handoff(provider: string): Promise<void> {
     if (!review) return;
-    const ids = [...checkedIds];
-    if (ids.length === 0) { toasts.warn('Select at least one finding to hand off'); return; }
-    const targetRepoId = repoId, targetReviewId = review.id, gen = reviewGen;
+    if (checkedIds.length === 0) {
+      toasts.warn('Select at least one finding to hand off');
+      return;
+    }
     try {
-      const session = await api.post<Session>(`/reviews/${encodeURIComponent(targetReviewId)}/handoff`, { provider, comment_ids: ids });
-      if (disposed || !alive || gen !== reviewGen || repoId !== targetRepoId || review?.id !== targetReviewId) {
-        toasts.info(`Handed ${plural(ids.length, 'finding')} to ${provider}`, 'Started for the previous repository.');
-        return;
-      }
-      ws.addSession(session);
-      toasts.success(`Handed ${plural(ids.length, 'finding')} to ${provider}`);
-    } catch (e) { if (!disposed && alive && repoId === targetRepoId) toastError('Couldn’t hand off the review', e); }
+      const session = await api.post<Session>(`/reviews/${encodeURIComponent(review.id)}/handoff`, {
+        provider,
+        comment_ids: checkedIds,
+      });
+      ws.addSession(session); // navigates to the new session via addSession → navigateToSession
+      toasts.success(`Handed ${plural(checkedIds.length, 'finding')} to ${provider}`);
+    } catch (e) {
+      toastError('Couldn’t hand off the review', e);
+    }
   }
 
   const timeAgo = (iso: string): string => rel(iso);
@@ -428,8 +438,8 @@
         </p>
         {#if pinned.status === 'running'}
           <p class="dim">This review is still running — findings appear here automatically when it finishes.</p>
-        {:else}
-          <FindingsBoard reviewId={pinned.id} {repoId} workspaceId={pinnedOwnership.workspaceId ?? ''} readOnly />
+        {:else if ws.currentId}
+          <FindingsBoard reviewId={pinned.id} workspaceId={ws.currentId} readOnly />
         {/if}
       {/if}
     </section>
@@ -499,7 +509,7 @@
       </button>
     </div>
     {#if review.agents && review.agents.length > 0}
-      <ReviewAgents {review} view="running" workspaceId={ownership.workspaceId ?? ''} onretried={onAgentRetried} />
+      <ReviewAgents {review} view="running" onretried={onAgentRetried} />
     {:else}
       <p class="dim" style="font-size: var(--fs-s);padding:8px 0">Agents starting…</p>
     {/if}
@@ -524,17 +534,21 @@
       <p class="lrp-fallback-note dim" title={summaryFallbackTitle(summaryFallback(review.agents), 'these findings')}>
         <Icon name="warning" size={12} /> {summaryFallbackSentence(summaryFallback(review.agents))}</p>
     {/if}
-    <div class="lrp-findings-section">
-      <h3 class="lrp-findings-title">Findings</h3>
-      <FindingsBoard reviewId={review.id} {repoId} workspaceId={ownership.workspaceId ?? ''} actionsDisabled={!ownership.verified} actionsDisabledReason={ownership.reason} />
-    </div>
+    <!-- Findings workflow board: persisted Finding rows with the 6-state status,
+         the 7 triage actions, and the Proof Pack. -->
+    {#if ws.currentId}
+      <div class="lrp-findings-section">
+        <h3 class="lrp-findings-title">Findings</h3>
+        <FindingsBoard reviewId={review.id} workspaceId={ws.currentId} />
+      </div>
+    {/if}
 
     <!-- Per-agent breakdown: open each agent's session + its own findings,
          shared with the PR review (same Open / Retry). -->
     {#if review.agents.length > 1}
-      <ReviewAgents {review} view="done" workspaceId={ownership.workspaceId ?? ''} onretried={onAgentRetried} />
+      <ReviewAgents {review} view="done" onretried={onAgentRetried} />
     {/if}
-    {#if uniqueComments.length === 0}
+    {#if review.comments.length === 0}
       <p class="dim" style="font-size: var(--fs-s); padding: 16px 0">
         No findings — your changes look clean vs <strong>{selectedBase || 'base'}</strong>.
       </p>
@@ -548,7 +562,7 @@
         </p>
       {/if}
       <div class="lrp-findings-header">
-        <span class="lrp-findings-count">{plural(uniqueComments.length, 'finding')}</span>
+        <span class="lrp-findings-count">{plural(review.comments.length, 'finding')}</span>
         <div class="lrp-sel-btns">
           <button class="btn small ghost" onclick={selectAll} disabled={allSelected}>Select all</button>
           <button class="btn small ghost" onclick={selectNone} disabled={noneSelected}>None</button>
@@ -556,7 +570,7 @@
       </div>
 
       <div class="lrp-list">
-        {#each uniqueComments as c (c.id)}
+        {#each review.comments as c (c.id)}
           <div class="lrp-comment card">
             <input
               id="lrp-chk-{c.id}"
@@ -581,7 +595,7 @@
 
       <!-- Bottom handoff bar -->
       <div class="lrp-handoff-bar">
-        <span class="dim" style="font-size: var(--fs-s)">{checkedIds.length} of {uniqueComments.length} selected</span>
+        <span class="dim" style="font-size: var(--fs-s)">{checkedIds.length} of {review.comments.length} selected</span>
         <button
           class="btn primary"
           disabled={checkedIds.length === 0}

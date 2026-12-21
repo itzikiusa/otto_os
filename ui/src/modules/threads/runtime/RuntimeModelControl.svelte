@@ -128,7 +128,6 @@
     parent={shownParent}
     effectiveProvider={shown}
     {effectiveAccountId}
-    workspaceId={session.workspace_id}
     {disabled}
     onpickAccount={pickAccount}
     onpickCustom={pickCustomAccount}

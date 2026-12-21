@@ -387,7 +387,6 @@ where
                 ..Default::default()
             },
             mode: ScanMode::Full,
-            provenance: None,
         },
         findings,
     ))

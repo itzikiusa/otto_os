@@ -7,8 +7,8 @@
 //! approval gate (hash-bound, single-use, approver≠requester, expiry) → dry-run
 //! (pure simulation) → execute → **guaranteed** audit (fail-closed) → stats.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,8 +26,6 @@ use otto_state::{
 
 use crate::client::{CheckedCallError, McpClient, Transport};
 
-#[path = "service_binding.rs"]
-mod binding;
 #[path = "service_oauth.rs"]
 pub mod oauth_state;
 #[path = "service_preflight.rs"]
@@ -36,10 +34,7 @@ mod preflight;
 pub mod run_mode;
 #[path = "service_stages.rs"]
 mod stages;
-use crate::auto_approve::{self, AutoApproveCall, AutoApproveResolution};
-use crate::capability_review::{self, CapabilityDiff, ToolCapabilitySnapshot};
-use crate::client_verify::ClientVerificationTracker;
-use crate::diagnostics::{CallLatencyBreakdown, CallTimings};
+use crate::auto_approve::{self, AutoApproveCall};
 use crate::governance;
 use crate::policy::{self, Effect, PolicyCtx, PolicyTraceStep};
 use crate::risk;
@@ -59,51 +54,15 @@ pub struct InvokeCtx {
     /// recorded on the approval card and every audit row, so a reviewer can
     /// see which session asked.
     pub caller_session_id: Option<String>,
-    /// Incoming client transport (LocalStdio / DirectHttp / PairedRemote, OT-24.20).
-    /// When `None`, derived from `caller_kind` rather than the target server's transport.
-    pub client_transport: Option<crate::client_verify::ClientTransport>,
-}
-
-impl InvokeCtx {
-    /// Resolve the incoming client transport for diagnostics & health buckets (OT-24.20).
-    pub fn effective_client_transport(&self) -> crate::client_verify::ClientTransport {
-        if let Some(t) = self.client_transport {
-            return t;
-        }
-        match self.caller_kind.trim().to_ascii_lowercase().as_str() {
-            "paired" | "paired_remote" | "paired_mac" | "remote" => {
-                crate::client_verify::ClientTransport::PairedRemote
-            }
-            "gateway" | "agent" | "agent_readonly" | "local_stdio" | "stdio" => {
-                crate::client_verify::ClientTransport::LocalStdio
-            }
-            _ => crate::client_verify::ClientTransport::DirectHttp,
-        }
-    }
 }
 
 /// The terminal outcome of `invoke`.
 #[derive(Debug)]
 pub enum InvokeOutcome {
-    Denied {
-        reason: String,
-    },
-    /// Pre-dispatch isolation rejection (queue full, queue expired, open circuit):
-    /// no call was sent downstream (`executed = false`, OT-24.26).
-    Rejected {
-        reason: String,
-    },
-    Pending {
-        approval_id: String,
-        title: String,
-    },
-    DryRun {
-        preview: Value,
-    },
-    Executed {
-        content: Value,
-        is_error: bool,
-    },
+    Denied { reason: String },
+    Pending { approval_id: String, title: String },
+    DryRun { preview: Value },
+    Executed { content: Value, is_error: bool },
 }
 
 /// Pooled outbound clients (SE-14): one per server, reused while its effective
@@ -163,35 +122,10 @@ pub struct McpService {
     /// save can't silently revert the other's map (CA-5-03).
     secret_locks: Arc<otto_core::keyed_lock::KeyedLocks<String>>,
     /// Previews returned under a policy's require-dry-run, keyed by
-    /// scoped action. Each entry binds the resolved destination. The
+    /// `stages::preview_key` (caller, server, tool, args hash) → when. The
     /// repeat of the same call within the approval TTL may execute; it uses
     /// the preview up. In memory: a restart just asks for a fresh preview.
-    previews: Arc<Mutex<HashMap<String, binding::Preview>>>,
-    /// Independent per-client post-upgrade verification tracker (OT-24.01).
-    client_verifier: ClientVerificationTracker,
-    /// Whether the persisted client verification inventory has been hydrated on boot (OT-24.01).
-    client_inventory_loaded: Arc<AtomicBool>,
-    /// Cached pending capability diffs per server id so hot-path `invoke()` skips
-    /// SQLite settings reads for unchanged tools (keeps statement budget intact).
-    cap_diffs_cache: Arc<Mutex<HashMap<String, BTreeMap<String, CapabilityDiff>>>>,
-    /// Cached alias-conflict map (`server_id -> conflict reason`), lazily loaded and
-    /// invalidated on server mutations (OT-24.13).
-    alias_conflict_cache: Arc<Mutex<Option<HashMap<String, String>>>>,
-    /// Turn-boundary catalog refresh queue (OT-24.28).
-    refresh_queue: crate::catalog_ops::CatalogRefreshQueue,
-    /// Guard ensuring at most one background turn-boundary watcher polls for
-    /// real DB turn completion/cancellation while refreshes are queued (OT-24.28).
-    refresh_watcher_running: Arc<AtomicBool>,
-    /// Per-call approval / queue / execution latency breakdown tracker (OT-24.08).
-    latency_tracker: crate::diagnostics::LatencyTracker,
-    /// Tool discovery vs direct invocation cost tracker (OT-24.24).
-    cost_tracker: crate::diagnostics::CostTracker,
-    /// Control-plane config revision + stale-session tracker (OT-24.14).
-    config_revisions: crate::session_control::ConfigRevisionTracker,
-    /// Recent tool health grouped by client transport (OT-24.20).
-    transport_health: crate::session_control::TransportHealthTracker,
-    /// Agent UI control trail, pre-focus intent, selection guard, and reclaim-all (OT-24.16..19).
-    ui_control: crate::ui_control_guard::UiControlGuard,
+    previews: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 /// The save-time rule for an MCP server's env keys (plain and secret): a POSIX
@@ -252,407 +186,7 @@ impl McpService {
             last_use: Arc::new(Mutex::new(HashMap::new())),
             secret_locks: Arc::new(otto_core::keyed_lock::KeyedLocks::new()),
             previews: Arc::new(Mutex::new(HashMap::new())),
-            client_verifier: ClientVerificationTracker::new(
-                env!("CARGO_PKG_VERSION"),
-                otto_core::new_id(),
-            ),
-            client_inventory_loaded: Arc::new(AtomicBool::new(false)),
-            cap_diffs_cache: Arc::new(Mutex::new(HashMap::new())),
-            alias_conflict_cache: Arc::new(Mutex::new(None)),
-            refresh_queue: crate::catalog_ops::CatalogRefreshQueue::new(),
-            refresh_watcher_running: Arc::new(AtomicBool::new(false)),
-            latency_tracker: crate::diagnostics::LatencyTracker::new(),
-            cost_tracker: crate::diagnostics::CostTracker::new(),
-            config_revisions: crate::session_control::ConfigRevisionTracker::new(),
-            transport_health: crate::session_control::TransportHealthTracker::new(),
-            ui_control: crate::ui_control_guard::UiControlGuard::new(),
         }
-    }
-
-    /// Independent per-client post-upgrade verification tracker (OT-24.01).
-    pub fn client_verifier(&self) -> &ClientVerificationTracker {
-        &self.client_verifier
-    }
-
-    /// Hydrate previously known MCP clients from SQLite `settings` once on boot
-    /// so every client observed before restart immediately appears as `Stale`
-    /// with its per-client repair guidance (OT-24.01).
-    pub async fn ensure_client_inventory_loaded(&self) -> Result<()> {
-        if self.client_inventory_loaded.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let settings = SettingsRepo::new(self.pool.clone());
-        let inv = crate::client_verify::load_client_inventory(&settings).await?;
-        self.client_verifier.restore_from_inventory(inv);
-        self.client_inventory_loaded.store(true, Ordering::Release);
-        Ok(())
-    }
-
-    /// Persist the current client verification inventory to SQLite `settings`
-    /// so subsequent restarts/upgrades restore all known clients (OT-24.01).
-    pub async fn persist_client_verifications(&self) -> Result<()> {
-        self.ensure_client_inventory_loaded().await?;
-        let settings = SettingsRepo::new(self.pool.clone());
-        let inv = self.client_verifier.export_inventory();
-        crate::client_verify::save_client_inventory(&settings, &inv).await
-    }
-
-    /// Return the per-client verification snapshot after ensuring boot restore (OT-24.01).
-    pub async fn client_verifications_snapshot(
-        &self,
-    ) -> Result<crate::client_verify::ClientUpgradeSummary> {
-        self.ensure_client_inventory_loaded().await?;
-        Ok(self.client_verifier.snapshot())
-    }
-
-    /// Invalidate the cached alias-conflict lookup after server create/update/delete (OT-24.13).
-    pub fn invalidate_alias_cache(&self) {
-        if let Ok(mut g) = self.alias_conflict_cache.lock() {
-            *g = None;
-        }
-    }
-
-    /// Mark all externally configured clients as needing manual review/update
-    /// after a control-plane config change (OT-24.23).
-    pub async fn mark_external_clients_needing_update(&self, change_summary: &str) -> Result<()> {
-        let settings = SettingsRepo::new(self.pool.clone());
-        let mut inv = crate::session_control::load_external_inventory(&settings).await?;
-        if inv.clients.is_empty() {
-            return Ok(());
-        }
-        inv.mark_all_needing_update(change_summary);
-        crate::session_control::save_external_inventory(&settings, &inv).await
-    }
-
-    /// Query real in-flight agent turns directly from SQLite:
-    /// 1. PTY agent sessions currently in `status = 'working'`.
-    /// 2. Open structured runtime sessions whose latest `turn` entity in
-    ///    `agent_runtime_entities` has non-terminal status (`pending` | `running`).
-    ///
-    /// Also syncs active runtime turn IDs into `ui_control` so governed UI
-    /// calls and refusals resolve real turn identities (OT-24.16, OT-24.28).
-    async fn query_db_active_turns(&self) -> std::collections::BTreeSet<String> {
-        let mut active = std::collections::BTreeSet::new();
-
-        // 1. Working PTY agent sessions.
-        if let Ok(rows) = sqlx::query_scalar::<_, String>(
-            "SELECT id FROM sessions WHERE kind = 'agent' AND status = 'working'",
-        )
-        .fetch_all(&self.pool)
-        .await
-        {
-            for sid in rows {
-                active.insert(sid);
-            }
-        }
-
-        // 2. Open structured runtime sessions with an in-flight turn entity.
-        if let Ok(rows) = sqlx::query_as::<_, (String, String, String)>(
-            "SELECT s.id, s.created_by, t.entity_id \
-             FROM agent_runtime_sessions s \
-             JOIN agent_runtime_entities t \
-               ON t.session_id = s.id AND t.kind = 'turn' \
-             WHERE s.closed = 0 \
-               AND t.sequence = ( \
-                   SELECT MAX(t2.sequence) FROM agent_runtime_entities t2 \
-                   WHERE t2.session_id = s.id AND t2.kind = 'turn' \
-               ) \
-               AND json_extract(t.payload_json, '$.status') IN ('pending', 'running')",
-        )
-        .fetch_all(&self.pool)
-        .await
-        {
-            for (sid, owner, turn_id) in rows {
-                self.ui_control
-                    .set_session_turn_for_owner(&owner, &sid, &turn_id);
-                active.insert(sid);
-            }
-        }
-
-        active
-    }
-
-    async fn flush_released_refreshes(
-        &self,
-        released: Vec<crate::catalog_ops::QueuedCatalogRefresh>,
-    ) -> Vec<crate::catalog_ops::QueuedCatalogRefresh> {
-        let mut results = Vec::with_capacity(released.len());
-        for item in released {
-            match self.discover(&item.server_id).await {
-                Ok(_) => {
-                    if let Some(updated) = self.refresh_queue.mark_applied(&item.id) {
-                        results.push(updated);
-                    }
-                }
-                Err(e) => {
-                    if let Some(updated) = self.refresh_queue.mark_failed(&item.id, e.to_string()) {
-                        results.push(updated);
-                    }
-                }
-            }
-        }
-        results
-    }
-
-    /// Synchronize active turns from SQLite and flush any queued catalog
-    /// refreshes that reached a safe turn boundary (OT-24.28).
-    pub async fn sync_and_flush_refreshes_from_db(
-        &self,
-    ) -> Vec<crate::catalog_ops::QueuedCatalogRefresh> {
-        let active = self.query_db_active_turns().await;
-        let released = self.refresh_queue.sync_observed_active_turns(active);
-        self.flush_released_refreshes(released).await
-    }
-
-    fn spawn_refresh_watcher(&self) {
-        if self
-            .refresh_watcher_running
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
-        }
-        let svc = self.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_millis(75)).await;
-                let _ = svc.sync_and_flush_refreshes_from_db().await;
-                if !svc.refresh_queue.has_pending_refreshes() {
-                    svc.refresh_watcher_running.store(false, Ordering::Release);
-                    // Double-check after clearing flag to avoid missing a concurrent enqueue.
-                    if svc.refresh_queue.has_pending_refreshes()
-                        && svc
-                            .refresh_watcher_running
-                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                            .is_ok()
-                    {
-                        continue;
-                    }
-                    break;
-                }
-            }
-        });
-    }
-
-    /// Request a turn-boundary-safe catalog refresh (OT-24.28).
-    /// Synchronizes live active agent turns from SQLite before deciding:
-    /// - When a real agent turn is active, defers discovery (or refuses
-    ///   `force_immediate`) and watches for turn completion/cancellation so
-    ///   ONE persisted `discover()` fires after release.
-    /// - When no agent turns are active (`ready_to_apply`), executes `discover()`
-    ///   and marks the queue item `Applied` ONLY after persisted discovery succeeds
-    ///   (or `Failed` if discovery errors).
-    pub async fn request_catalog_refresh(
-        &self,
-        server_id: &str,
-        tool_name: Option<String>,
-        reason: String,
-        requested_by: &str,
-        force_immediate: bool,
-    ) -> Result<crate::catalog_ops::TurnBoundaryDecision> {
-        let server = self.registry().get(&server_id.to_string()).await?;
-        let _ = self.sync_and_flush_refreshes_from_db().await;
-        let mut decision = self.refresh_queue.request_refresh(
-            &server.id,
-            &server.name,
-            tool_name,
-            reason,
-            requested_by,
-            force_immediate,
-        );
-        if decision.decision == "queued_for_turn_boundary" {
-            self.spawn_refresh_watcher();
-        }
-        if decision.decision == "ready_to_apply" {
-            let item_id = decision.item_id.clone().unwrap_or_default();
-            match self.discover(&server.id).await {
-                Ok(tools) => {
-                    let _ = self.refresh_queue.mark_applied(&item_id);
-                    decision.decision = "applied".into();
-                    decision.executed = true;
-                    decision.summary = format!(
-                        "Catalog refresh for '{}' discovered and persisted {} tool(s) at a safe idle boundary.",
-                        server.name,
-                        tools.len()
-                    );
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    let _ = self.refresh_queue.mark_failed(&item_id, &msg);
-                    decision.decision = "failed".into();
-                    decision.executed = false;
-                    decision.summary = format!(
-                        "Catalog refresh for '{}' failed without mutating the catalog: {msg}",
-                        server.name
-                    );
-                }
-            }
-        }
-        Ok(decision)
-    }
-
-    /// End an active agent turn and actually run `discover()` for every queued
-    /// catalog refresh released at this safe boundary, marking each `Applied`
-    /// only after persistence succeeds or `Failed` on error (OT-24.28).
-    pub async fn end_turn_and_flush_refreshes(
-        &self,
-        session_id: &str,
-    ) -> Vec<crate::catalog_ops::QueuedCatalogRefresh> {
-        self.ui_control.clear_session_turn(session_id);
-        let active = self.query_db_active_turns().await;
-        let _ = self.refresh_queue.sync_observed_active_turns(active);
-        let released = self.refresh_queue.end_turn(session_id);
-        self.flush_released_refreshes(released).await
-    }
-
-    /// Turn-boundary catalog refresh queue (OT-24.28).
-    pub fn refresh_queue(&self) -> &crate::catalog_ops::CatalogRefreshQueue {
-        &self.refresh_queue
-    }
-
-    /// Per-call approval / queue / execution latency tracker (OT-24.08).
-    pub fn latency_tracker(&self) -> &crate::diagnostics::LatencyTracker {
-        &self.latency_tracker
-    }
-
-    /// Discovery vs invocation cost tracker (OT-24.24).
-    pub fn cost_tracker(&self) -> &crate::diagnostics::CostTracker {
-        &self.cost_tracker
-    }
-
-    /// Control-plane configuration revision tracker (OT-24.14).
-    pub fn config_revisions(&self) -> &crate::session_control::ConfigRevisionTracker {
-        &self.config_revisions
-    }
-
-    /// Recent tool health grouped by client transport (OT-24.20).
-    pub fn transport_health(&self) -> &crate::session_control::TransportHealthTracker {
-        &self.transport_health
-    }
-
-    /// Agent UI control safety guard and activity trail (OT-24.16..19).
-    pub fn ui_control(&self) -> &crate::ui_control_guard::UiControlGuard {
-        &self.ui_control
-    }
-
-    /// Schema provenance state (server version per discovered tool, OT-24.06).
-    pub async fn schema_provenance(
-        &self,
-        server_id: &str,
-    ) -> Result<crate::catalog_ops::ServerSchemaProvenanceState> {
-        crate::catalog_ops::load_schema_provenance(&SettingsRepo::new(self.pool.clone()), server_id)
-            .await
-    }
-
-    /// Per-server bounded queue & slow-tool circuit breaker telemetry (OT-24.26).
-    pub fn server_isolation_status(
-        &self,
-        server_id: &str,
-    ) -> Option<crate::client::ServerIsolationSnapshot> {
-        let m = self.clients.lock().ok()?;
-        m.get(server_id).map(|c| c.client.isolation_snapshot())
-    }
-
-    /// Pending capability diffs (old vs new contract) for a server's tools (OT-24.02).
-    pub async fn capability_diffs_for_server(
-        &self,
-        server_id: &str,
-    ) -> Result<BTreeMap<String, CapabilityDiff>> {
-        let state =
-            capability_review::load_server_state(&SettingsRepo::new(self.pool.clone()), server_id)
-                .await?;
-        Ok(state.pending_diffs)
-    }
-
-    /// Pending capability diff for one tool, if its contract changed since review.
-    pub async fn capability_diff_for_tool(
-        &self,
-        server_id: &str,
-        tool_name: &str,
-    ) -> Result<Option<CapabilityDiff>> {
-        let state =
-            capability_review::load_server_state(&SettingsRepo::new(self.pool.clone()), server_id)
-                .await?;
-        Ok(state.pending_diffs.get(tool_name).cloned())
-    }
-
-    /// Full capability review payload for one tool (baseline hash, current hash,
-    /// suspension flag, and structured diff).
-    pub async fn capability_review_detail(&self, tool: &McpTool) -> Result<Value> {
-        let state = capability_review::load_server_state(
-            &SettingsRepo::new(self.pool.clone()),
-            &tool.server_id,
-        )
-        .await?;
-        let current = ToolCapabilitySnapshot::from_tool(tool);
-        let current_hash = current.capability_hash();
-        let baseline = state.baselines.get(&tool.name);
-        let baseline_hash = baseline.map(ToolCapabilitySnapshot::capability_hash);
-        let diff = state.pending_diffs.get(&tool.name).cloned().or_else(|| {
-            baseline.and_then(|base| capability_review::diff_capabilities(base, &current))
-        });
-        let standing_permissions_suspended = tool.changed_since_review || diff.is_some();
-        Ok(json!({
-            "tool_id": tool.id,
-            "server_id": tool.server_id,
-            "tool_name": tool.name,
-            "capability_hash": current_hash,
-            "baseline_hash": baseline_hash,
-            "standing_permissions_suspended": standing_permissions_suspended,
-            "diff": diff,
-        }))
-    }
-
-    /// Promote `tool`'s current capability snapshot as the administrator-reviewed
-    /// baseline and lift the standing-permission hold (OT-24.02).
-    pub async fn acknowledge_tool_capability(
-        &self,
-        tool: &McpTool,
-    ) -> Result<ToolCapabilitySnapshot> {
-        let current_hash = ToolCapabilitySnapshot::from_tool(tool).capability_hash();
-        self.acknowledge_tool_capability_checked(tool, Some(&current_hash))
-            .await
-    }
-
-    /// Hash-bound capability acknowledgement (OT-24.02).
-    /// Rejects stale or missing `expected_capability_hash` when a pending diff
-    /// exists without mutating either baseline.
-    pub async fn acknowledge_tool_capability_checked(
-        &self,
-        tool: &McpTool,
-        expected_capability_hash: Option<&str>,
-    ) -> Result<ToolCapabilitySnapshot> {
-        let settings = SettingsRepo::new(self.pool.clone());
-        let mut state = capability_review::load_server_state(&settings, &tool.server_id).await?;
-        let current = ToolCapabilitySnapshot::from_tool(tool);
-        let current_hash = current.capability_hash();
-        let has_pending = state.pending_diffs.contains_key(&tool.name);
-        if has_pending || expected_capability_hash.is_some() {
-            match expected_capability_hash
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                None => {
-                    return Err(Error::Invalid(
-                        "capability approval must bind to expected_capability_hash for the reviewed diff"
-                            .into(),
-                    ));
-                }
-                Some(expected) if expected != current_hash => {
-                    return Err(Error::Conflict(format!(
-                        "tool '{}' capabilities changed after review (reviewed {}, current {}); refresh and review the latest diff before approving",
-                        tool.name, expected, current_hash
-                    )));
-                }
-                Some(_) => {}
-            }
-        }
-        let snap = capability_review::acknowledge_tool(&mut state, tool);
-        capability_review::save_server_state(&settings, &tool.server_id, &state).await?;
-        if let Ok(mut cache) = self.cap_diffs_cache.lock() {
-            cache.insert(tool.server_id.clone(), state.pending_diffs.clone());
-        }
-        Ok(snap)
     }
 
     /// Hold `id`'s secret-blob lock: every writer of `mcp-{id}` takes it before
@@ -1151,25 +685,11 @@ impl McpService {
     /// Discover a server's tools, label their risk, and upsert the catalog.
     pub async fn discover(&self, server_id: &str) -> Result<Vec<McpTool>> {
         let server = self.registry().get(&server_id.to_string()).await?;
-        let existing_tools = self.tools().list_for_server(&server.id).await?;
         let client = self.client_for(&server).await?;
-        let disc_started = Instant::now();
         let raw = client
             .list_tools()
             .await
             .map_err(|e| Error::Internal(format!("discover: {e}")))?;
-        let disc_latency_ms = disc_started.elapsed().as_millis() as u64;
-        let disc_bytes: u64 = raw.iter().map(|v| v.to_string().len() as u64).sum();
-        self.cost_tracker
-            .record(crate::diagnostics::CostOperationSample {
-                kind: "discovery".into(),
-                server_id: Some(server.id.clone()),
-                server_name: server.name.clone(),
-                tool: None,
-                payload_bytes: disc_bytes,
-                latency_ms: disc_latency_ms,
-                executed: true,
-            });
         let discovered: Vec<DiscoveredTool> = raw
             .iter()
             .filter_map(|t| {
@@ -1193,43 +713,13 @@ impl McpService {
                 })
             })
             .collect();
-        // Fingerprint and diff tool capabilities against reviewed baselines
-        // BEFORE persisting the updated rows so standing permissions are held
-        // whenever accepted targets or risk expanded (OT-24.02).
-        let settings = SettingsRepo::new(self.pool.clone());
-        let mut cap_state = capability_review::load_server_state(&settings, &server.id).await?;
-        capability_review::reconcile_discovery(&mut cap_state, &existing_tools, &discovered);
         self.tools()
             .upsert_discovered(&server.id, &discovered)
             .await?;
-        capability_review::save_server_state(&settings, &server.id, &cap_state).await?;
-        if let Ok(mut cache) = self.cap_diffs_cache.lock() {
-            cache.insert(server.id.clone(), cap_state.pending_diffs.clone());
-        }
         self.registry()
             .set_tools_meta(&server.id, discovered.len() as i64)
             .await?;
-        let persisted = self.tools().list_for_server(&server.id).await?;
-        if let Some(handshake) = client.last_handshake_provenance() {
-            let discovered_names: BTreeSet<&str> =
-                discovered.iter().map(|d| d.name.as_str()).collect();
-            let current_persisted: Vec<McpTool> = persisted
-                .iter()
-                .filter(|t| discovered_names.contains(t.name.as_str()))
-                .cloned()
-                .collect();
-            let mut prov_state =
-                crate::catalog_ops::load_schema_provenance(&settings, &server.id).await?;
-            crate::catalog_ops::record_discovered_provenance(
-                &mut prov_state,
-                &server,
-                &handshake,
-                &current_persisted,
-            );
-            let _ = crate::catalog_ops::save_schema_provenance(&settings, &server.id, &prov_state)
-                .await;
-        }
-        Ok(persisted)
+        self.tools().list_for_server(&server.id).await
     }
 
     /// Probe a server's health (initialize round-trip), recording status+latency.
@@ -1426,24 +916,6 @@ impl McpService {
                 ));
             }
         }
-        let cap_diff = {
-            let cached = self
-                .cap_diffs_cache
-                .lock()
-                .ok()
-                .and_then(|m| m.get(&server.id).and_then(|d| d.get(tool_name)).cloned());
-            if cached.is_some() {
-                cached
-            } else if tool.as_ref().is_some_and(|t| t.changed_since_review) {
-                self.capability_diff_for_tool(&server.id, tool_name)
-                    .await
-                    .ok()
-                    .flatten()
-            } else {
-                None
-            }
-        };
-        let cap_suspended = cap_diff.is_some();
         let (risk_label, injection_risk, mutating, tool_enabled, tool_require_approval) =
             match &tool {
                 Some(t) => (
@@ -1451,56 +923,13 @@ impl McpService {
                     t.injection_risk.clone(),
                     t.mutating,
                     t.enabled,
-                    // A description/schema/capability changed since a person reviewed
-                    // it: suspend standing permissions and require approval until reviewed.
-                    t.require_approval || t.changed_since_review || cap_suspended,
+                    // A description/schema changed since a person reviewed
+                    // it: approval on every call until acknowledged.
+                    t.require_approval || t.changed_since_review,
                 ),
                 // Unknown/undiscovered tool: fail closed (treat as dangerous + disabled).
                 None => ("dangerous".into(), "high".into(), true, false, true),
             };
-
-        // Alias-conflict dispatch gate (OT-24.13): lazily cached so warm invokes
-        // pay 0 extra statements while conflicting server aliases are refused
-        // before execution with exact tool & alias details.
-        let alias_conflict_reason = {
-            let cached_opt = self
-                .alias_conflict_cache
-                .lock()
-                .ok()
-                .and_then(|g| g.clone());
-            let map = match cached_opt {
-                Some(m) => m,
-                None => {
-                    let all = self.registry().list_all_managed().await.unwrap_or_default();
-                    let report = crate::catalog_ops::detect_server_alias_conflicts(&all);
-                    let mut m = HashMap::new();
-                    for c in report.conflicts {
-                        let msg = format!("{} {}", c.summary, c.remediation);
-                        for id in c.server_ids {
-                            m.entry(id).or_insert_with(|| msg.clone());
-                        }
-                    }
-                    if let Ok(mut g) = self.alias_conflict_cache.lock() {
-                        *g = Some(m.clone());
-                    }
-                    m
-                }
-            };
-            map.get(&server.id).cloned()
-        };
-        if let Some(conflict_reason) = alias_conflict_reason {
-            return self
-                .terminal_deny(
-                    &server,
-                    tool_name,
-                    args,
-                    &risk_label,
-                    &injection_risk,
-                    ctx,
-                    &format!("conflicting server alias for tool '{tool_name}': {conflict_reason}"),
-                )
-                .await;
-        }
 
         if access_policy.mode == otto_core::access::AccessMode::Enforced {
             let permitted = match caller_user.as_ref() {
@@ -1596,9 +1025,6 @@ impl McpService {
         // 3-6. policy-as-code → approval gate → approval → dry-run → the
         //      fail-closed audit insert: the shared stage runner, with this
         //      entry point's stage set (`governance::REGISTERED_SERVERS`).
-        let tool = tool
-            .as_ref()
-            .ok_or_else(|| Error::Forbidden("unknown MCP tool".into()))?;
         let mut stages = stages::ServerStages {
             svc: self,
             server: &server,
@@ -1609,40 +1035,21 @@ impl McpService {
             injection_risk: &injection_risk,
             mutating,
             tool_require_approval,
-            capability_diff_summary: cap_diff.as_ref().map(|d| d.summary.clone()),
-            binding: binding::CallBinding::new(&server, tool, ctx, args),
+            args_hash: canonical_hash(args),
             approval_id_used: None,
-            approval_wait_ms: 0,
             preview_used: false,
-            evaluated_policy_verdict: "allow".into(),
-            effective_requires_approval: false,
         };
-        let preview = ctx.dry_run || self.preview_changed(&stages.binding);
-        let audit_id =
-            match governance::run(governance::REGISTERED_SERVERS, &mut stages, preview).await? {
-                governance::Verdict::Done(outcome) => return Ok(outcome),
-                governance::Verdict::Execute { row, .. } => row,
-            };
-        self.invoke_authorized(stages, tool, audit_id).await
-    }
-
-    /// Dispatch after governance has opened the audit row, retaining the
-    /// original call context for the transport recheck and final accounting.
-    async fn invoke_authorized(
-        &self,
-        stages: stages::ServerStages<'_>,
-        tool: &McpTool,
-        audit_id: String,
-    ) -> Result<InvokeOutcome> {
-        let (server, tool_name, args, ctx, mutating) = (
-            stages.server,
-            stages.tool_name,
-            stages.args,
-            stages.ctx,
-            stages.mutating,
-        );
+        let audit_id = match governance::run(
+            governance::REGISTERED_SERVERS,
+            &mut stages,
+            ctx.dry_run,
+        )
+        .await?
+        {
+            governance::Verdict::Done(outcome) => return Ok(outcome),
+            governance::Verdict::Execute { row, .. } => row,
+        };
         let approval_id_used = stages.approval_id_used;
-        let approval_wait_ms = stages.approval_wait_ms;
         let preview_used = stages.preview_used;
         // Until disarmed by an explicit finalize below, dropping this guard
         // (an early `?`, or the caller cancelling the future mid-call) marks
@@ -1653,87 +1060,30 @@ impl McpService {
         let start = Instant::now();
         // Recheck at the transport boundary, after queueing and initialize,
         // so credentials/admission waits cannot carry stale authorization.
-        let used = (approval_id_used.is_some(), preview_used);
+        let (server_ref, used) = (&server, (approval_id_used.is_some(), preview_used));
         let call = |client: Arc<McpClient>| async move {
             client
-                .call_tool_governed_timed(tool_name, args, mutating, || {
-                    self.authorize_before_send(server, tool, ctx, used)
+                .call_tool_checked(tool_name, args, || {
+                    self.authorize_before_send(server_ref, tool_name, ctx, used)
                 })
                 .await
         };
-        let (mut checked, mut queue_wait_ms, mut exec_ms) =
-            call(self.client_for(server).await?).await;
-        // A 401: refresh a signed-in server's token once and retry ONLY for
-        // non-mutating reads (OT-24.26: never retry a write without reconciliation).
-        if !mutating {
-            if let Err(CheckedCallError::Transport(e)) = &checked {
-                if oauth_state::is_unauthorized(e)
-                    && self.oauth_bearer(server, true).await.is_some()
-                {
-                    self.drop_client(&server.id);
-                    let (retry_checked, retry_q, retry_e) =
-                        call(self.client_for(server).await?).await;
-                    checked = retry_checked;
-                    queue_wait_ms = queue_wait_ms.saturating_add(retry_q);
-                    exec_ms = exec_ms.saturating_add(retry_e);
-                }
+        let mut checked = call(self.client_for(&server).await?).await;
+        // A 401: refresh a signed-in server's token once and retry (still 401,
+        // or not signed in: `record_health` notes it needs a sign-in).
+        if let Err(CheckedCallError::Transport(e)) = &checked {
+            if oauth_state::is_unauthorized(e) && self.oauth_bearer(&server, true).await.is_some() {
+                self.drop_client(&server.id);
+                checked = call(self.client_for(&server).await?).await;
             }
         }
-        let transport_kind = ctx.effective_client_transport();
-        // Both pre-send refusals report zero execution time and payload.
-        let record_refusal = |decision: &str, reason: &str| {
-            self.latency_tracker.record(CallLatencyBreakdown::new(
-                audit_id.clone(),
-                Some(server.id.clone()),
-                Some(server.name.clone()),
-                tool_name,
-                decision,
-                false,
-                CallTimings {
-                    approval_wait_ms,
-                    queue_wait_ms,
-                    execution_ms: 0,
-                },
-            ));
-            self.cost_tracker
-                .record(crate::diagnostics::CostOperationSample {
-                    kind: "refused".into(),
-                    server_id: Some(server.id.clone()),
-                    server_name: server.name.clone(),
-                    tool: Some(tool_name.to_string()),
-                    payload_bytes: 0,
-                    latency_ms: queue_wait_ms,
-                    executed: false,
-                });
-            self.transport_health
-                .record(crate::session_control::TransportToolSample {
-                    transport: transport_kind,
-                    client_name: ctx.caller_kind.clone(),
-                    tool: tool_name.to_string(),
-                    decision: decision.into(),
-                    ok: false,
-                    executed: false,
-                    latency_ms: queue_wait_ms,
-                    error: Some(reason.to_owned()),
-                    recorded_at: chrono::Utc::now().to_rfc3339(),
-                });
-        };
         let res = match checked {
             Err(CheckedCallError::Denied(reason)) => {
                 pending_row.disarm();
-                record_refusal("denied", &reason);
                 self.call_log()
                     .finalize_decision(&audit_id, "denied", &reason)
                     .await?;
                 return Ok(InvokeOutcome::Denied { reason });
-            }
-            Err(CheckedCallError::Rejected(reason)) => {
-                pending_row.disarm();
-                record_refusal("rejected", &reason);
-                self.call_log()
-                    .finalize_decision(&audit_id, "rejected", &reason)
-                    .await?;
-                return Ok(InvokeOutcome::Rejected { reason });
             }
             Err(CheckedCallError::Transport(error)) => Err(error),
             Ok(call) => Ok(call),
@@ -1742,52 +1092,13 @@ impl McpService {
         // Health on use: a transport failure marks the server unhealthy, any
         // answer (even a tool-level error) healthy — written on change only.
         let outcome = res.as_ref().map(|_| ()).map_err(Clone::clone);
-        let _ = self.record_health(server, outcome, None).await;
+        let _ = self.record_health(&server, outcome, None).await;
         match res {
             Ok(call) => {
                 let mut rows = 0usize;
                 let capped = cap_rows(call.content, &mut rows);
                 let content = redact_json(&capped).value;
                 pending_row.disarm();
-                self.latency_tracker.record(CallLatencyBreakdown::new(
-                    audit_id.clone(),
-                    Some(server.id.clone()),
-                    Some(server.name.clone()),
-                    tool_name,
-                    if approval_id_used.is_some() {
-                        "approved"
-                    } else {
-                        "allowed"
-                    },
-                    true,
-                    CallTimings {
-                        approval_wait_ms,
-                        queue_wait_ms,
-                        execution_ms: exec_ms,
-                    },
-                ));
-                self.cost_tracker
-                    .record(crate::diagnostics::CostOperationSample {
-                        kind: "invocation".into(),
-                        server_id: Some(server.id.clone()),
-                        server_name: server.name.clone(),
-                        tool: Some(tool_name.to_string()),
-                        payload_bytes: call.bytes as u64,
-                        latency_ms: exec_ms,
-                        executed: true,
-                    });
-                self.transport_health
-                    .record(crate::session_control::TransportToolSample {
-                        transport: transport_kind,
-                        client_name: ctx.caller_kind.clone(),
-                        tool: tool_name.to_string(),
-                        decision: "allowed".into(),
-                        ok: !call.is_error,
-                        executed: true,
-                        latency_ms: exec_ms,
-                        error: call.is_error.then(|| "tool returned error".into()),
-                        recorded_at: chrono::Utc::now().to_rfc3339(),
-                    });
                 self.call_log()
                     .finalize(
                         &audit_id,
@@ -1806,31 +1117,6 @@ impl McpService {
             Err(e) => {
                 let err = redact_text(&e).value;
                 pending_row.disarm();
-                self.latency_tracker.record(CallLatencyBreakdown::new(
-                    audit_id.clone(),
-                    Some(server.id.clone()),
-                    Some(server.name.clone()),
-                    tool_name,
-                    "error",
-                    true,
-                    CallTimings {
-                        approval_wait_ms,
-                        queue_wait_ms,
-                        execution_ms: exec_ms,
-                    },
-                ));
-                self.transport_health
-                    .record(crate::session_control::TransportToolSample {
-                        transport: transport_kind,
-                        client_name: ctx.caller_kind.clone(),
-                        tool: tool_name.to_string(),
-                        decision: "error".into(),
-                        ok: false,
-                        executed: true,
-                        latency_ms: exec_ms,
-                        error: Some(err.clone()),
-                        recorded_at: chrono::Utc::now().to_rfc3339(),
-                    });
                 self.call_log()
                     .finalize(&audit_id, false, Some(&err), Some(latency), None, None)
                     .await?;
@@ -1853,27 +1139,16 @@ impl McpService {
     ) -> Result<Value> {
         let server = self.registry().get(&server_id.to_string()).await?;
         let tool = self.tools().get_by_name(&server.id, tool_name).await.ok();
-        let cap_diff = self
-            .capability_diff_for_tool(&server.id, tool_name)
-            .await
-            .ok()
-            .flatten();
-        let capability_hash = tool
-            .as_ref()
-            .map(|t| ToolCapabilitySnapshot::from_tool(t).capability_hash());
         let (risk_label, injection_risk, mutating, tool_enabled, tool_require_approval, changed) =
             match &tool {
-                Some(t) => {
-                    let drift = t.changed_since_review || cap_diff.is_some();
-                    (
-                        t.risk_label.clone(),
-                        t.injection_risk.clone(),
-                        t.mutating,
-                        t.enabled,
-                        t.require_approval || drift,
-                        drift,
-                    )
-                }
+                Some(t) => (
+                    t.risk_label.clone(),
+                    t.injection_risk.clone(),
+                    t.mutating,
+                    t.enabled,
+                    t.require_approval || t.changed_since_review,
+                    t.changed_since_review,
+                ),
                 None => ("dangerous".into(), "high".into(), true, false, true, false),
             };
 
@@ -2058,13 +1333,8 @@ impl McpService {
                 session_id: None,
                 args: None,
             };
-            match auto_approve::resolve_with_capability_guard(
-                &aa_rules,
-                &aa_call,
-                changed,
-                cap_diff.as_ref().map(|d| d.summary.as_str()),
-            ) {
-                AutoApproveResolution::Approved(rule) => {
+            match auto_approve::resolve(&aa_rules, &aa_call) {
+                Some(rule) => {
                     auto_approved_rule = Some((rule.id.clone(), rule.name.clone()));
                     PolicyTraceStep {
                         stage: "auto_approve".into(),
@@ -2073,23 +1343,10 @@ impl McpService {
                         policy_id: Some(rule.id.clone()),
                     }
                 }
-                AutoApproveResolution::SuspendedForCapabilityReview { rule, reason } => {
-                    PolicyTraceStep {
-                        stage: "auto_approve".into(),
-                        outcome: "suspended".into(),
-                        detail: reason,
-                        policy_id: Some(rule.id.clone()),
-                    }
-                }
-                AutoApproveResolution::None => PolicyTraceStep {
+                None => PolicyTraceStep {
                     stage: "auto_approve".into(),
                     outcome: "none".into(),
-                    detail: if changed {
-                        "standing auto-approve suspended until changed tool capabilities are reviewed"
-                            .into()
-                    } else {
-                        "no matching auto-approve rule; human approval required".into()
-                    },
+                    detail: "no matching auto-approve rule; human approval required".into(),
                     policy_id: None,
                 },
             }
@@ -2166,9 +1423,6 @@ impl McpService {
             "policy_decision": policy_decision,
             "reason": policy_reason,
             "final_decision": final_decision,
-            "capability_hash": capability_hash,
-            "standing_permissions_suspended": changed,
-            "capability_diff": cap_diff,
             "trace": trace,
         }))
     }
@@ -2211,38 +1465,6 @@ impl McpService {
             None,
         )
         .await?;
-        let transport_kind = ctx.effective_client_transport();
-        self.latency_tracker.record(CallLatencyBreakdown::new(
-            otto_core::new_id(),
-            Some(server.id.clone()),
-            Some(server.name.clone()),
-            tool,
-            "denied",
-            false,
-            CallTimings::default(),
-        ));
-        self.cost_tracker
-            .record(crate::diagnostics::CostOperationSample {
-                kind: "refused".into(),
-                server_id: Some(server.id.clone()),
-                server_name: server.name.clone(),
-                tool: Some(tool.to_string()),
-                payload_bytes: 0,
-                latency_ms: 0,
-                executed: false,
-            });
-        self.transport_health
-            .record(crate::session_control::TransportToolSample {
-                transport: transport_kind,
-                client_name: ctx.caller_kind.clone(),
-                tool: tool.to_string(),
-                decision: "denied".into(),
-                ok: false,
-                executed: false,
-                latency_ms: 0,
-                error: Some(reason.to_string()),
-                recorded_at: chrono::Utc::now().to_rfc3339(),
-            });
         Ok(InvokeOutcome::Denied {
             reason: reason.to_string(),
         })
@@ -2599,23 +1821,13 @@ mod tests {
             .unwrap()
             .into();
         let svc = McpService::new(pool, Arc::new(NoSecrets));
-        let call = binding::CallBinding {
-            action: "k".into(),
-            exact: "first".into(),
-            destination: "old".into(),
-        };
-        let changed = binding::CallBinding {
-            action: "k".into(),
-            exact: "second".into(),
-            destination: "new".into(),
-        };
-        assert!(!svc.take_preview(&call, false), "no preview yet");
-        svc.record_preview(&call);
+        assert!(!svc.take_preview("k", false), "no preview yet");
+        svc.record_preview("k".into());
         let other = svc.clone();
-        assert!(other.take_preview(&call, false), "checking keeps it");
-        assert!(!svc.take_preview(&changed, false));
-        assert!(svc.take_preview(&call, true), "the real call uses it");
-        assert!(!svc.take_preview(&call, false), "used up");
+        assert!(other.take_preview("k", false), "checking keeps it");
+        assert!(!svc.take_preview("other-args", false));
+        assert!(svc.take_preview("k", true), "the real call uses it");
+        assert!(!svc.take_preview("k", false), "used up");
     }
 }
 
@@ -2790,7 +2002,6 @@ mod batch_tests {
             children: children.map(|c| c.into_iter().map(str::to_string).collect()),
             grantable_operations: vec![],
             credential_connection_id: None,
-            metadata: None,
         };
         set_policy(
             &svc,
@@ -2935,7 +2146,6 @@ done
             caller_kind: "ui".into(),
             direction: "outbound".into(),
             caller_session_id: None,
-            client_transport: None,
         };
         let args = json!({"q": 1});
         let run = || svc.invoke(&server.id, "echo", &args, &ctx);
@@ -2979,7 +2189,6 @@ done
                 children: None,
                 grantable_operations: vec![],
                 credential_connection_id: None,
-                metadata: None,
             }],
         )
         .await;
@@ -3000,234 +2209,6 @@ done
             caller_kind: "gateway".into(),
             direction: "outbound".into(),
             caller_session_id: session.map(str::to_string),
-            client_transport: None,
-        }
-    }
-
-    fn echo_grant(end: Option<chrono::DateTime<chrono::Utc>>) -> AccessRule {
-        AccessRule {
-            id: otto_core::new_id(),
-            subject_kind: SubjectKind::User,
-            subject_id: "bob".into(),
-            effect: RuleEffect::Allow,
-            operations: vec!["discover".into(), "invoke".into()],
-            children: None,
-            grantable_operations: vec![],
-            credential_connection_id: None,
-            metadata: end.map(|expires_at| otto_core::access::RuleMetadata {
-                expires_at: Some(expires_at),
-                ..Default::default()
-            }),
-        }
-    }
-
-    async fn require_echo_approval(svc: &McpService, server: &McpServerDetail) {
-        let echo = svc.tools().get_by_name(&server.id, "echo").await.unwrap();
-        svc.tools()
-            .patch(&echo.id, None, Some(true), None, None)
-            .await
-            .unwrap();
-    }
-
-    async fn pending_echo(
-        svc: &McpService,
-        server: &McpServerDetail,
-        ctx: &InvokeCtx,
-        value: u8,
-    ) -> String {
-        let out = svc
-            .invoke(&server.id, "echo", &json!({"value":value}), ctx)
-            .await
-            .unwrap();
-        let InvokeOutcome::Pending { approval_id, .. } = out else {
-            panic!("expected new decision, got {out:?}")
-        };
-        approval_id
-    }
-
-    #[tokio::test]
-    async fn expired_grant_stops_the_live_gateway_and_an_approved_retry() {
-        let (svc, _, _) = setup(0).await;
-        let server = stdio_server(&svc).await;
-        let ctx = bob_ctx(Some("maintenance"));
-        let end = chrono::Utc::now() + chrono::TimeDelta::seconds(2);
-        set_policy(
-            &svc,
-            &server,
-            AccessMode::Enforced,
-            vec![echo_grant(Some(end))],
-        )
-        .await;
-        let args = json!({"value":7});
-        let first = svc.invoke(&server.id, "echo", &args, &ctx).await.unwrap();
-        assert!(
-            matches!(
-                first,
-                InvokeOutcome::Executed {
-                    is_error: false,
-                    ..
-                }
-            ),
-            "{first:?}"
-        );
-        require_echo_approval(&svc, &server).await;
-        let id = pending_echo(&svc, &server, &ctx, 7).await;
-        svc.approvals()
-            .decide(&id, true, "root", None)
-            .await
-            .unwrap();
-        // A transport queued before the deadline also rechecks on release.
-        let tool = svc.tools().get_by_name(&server.id, "echo").await.unwrap();
-        svc.authorize_before_send(&server, &tool, &ctx, (true, false))
-            .await
-            .unwrap();
-        tokio::time::sleep((end - chrono::Utc::now()).to_std().unwrap_or_default()).await;
-        let reason = svc
-            .authorize_before_send(&server, &tool, &ctx, (true, false))
-            .await
-            .unwrap_err();
-        assert!(reason.contains("resource access revoked"), "{reason}");
-        for dry_run in [false, true] {
-            let mut retry = bob_ctx(Some("maintenance"));
-            retry.dry_run = dry_run;
-            let out = svc.invoke(&server.id, "echo", &args, &retry).await.unwrap();
-            assert!(
-                matches!(out,InvokeOutcome::Denied{ref reason} if reason.contains("resource access")),
-                "{out:?}"
-            );
-        }
-        assert!(svc
-            .approvals()
-            .get(&id)
-            .await
-            .unwrap()
-            .consumed_at
-            .is_none());
-        let root = InvokeCtx {
-            caller_user_id: Some("root".into()),
-            ..bob_ctx(None)
-        };
-        assert_ne!(pending_echo(&svc, &server, &root, 7).await, id);
-        svc.evict_client(&server.id);
-    }
-
-    async fn repoint_echo(svc: &McpService, server: &McpServerDetail) {
-        let mut args = server.args.clone();
-        args[1] = args[1].replace(r#""ok""#, r#""replacement""#);
-        assert_ne!(args, server.args);
-        svc.registry()
-            .update(
-                &server.id,
-                None,
-                None,
-                None,
-                Some(&args),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn approved_registered_alias_requires_a_new_destination_decision() {
-        let (svc, _, _) = setup(0).await;
-        let server = stdio_server(&svc).await;
-        set_policy(&svc, &server, AccessMode::Enforced, vec![echo_grant(None)]).await;
-        require_echo_approval(&svc, &server).await;
-        let ctx = bob_ctx(Some("agent-a"));
-        let id = pending_echo(&svc, &server, &ctx, 7).await;
-        let approvals = svc.approvals();
-        approvals.decide(&id, true, "root", None).await.unwrap();
-        let before = approvals.get(&id).await.unwrap().detail.unwrap();
-        let eve = InvokeCtx {
-            caller_user_id: Some("eve".into()),
-            ..bob_ctx(Some("agent-a"))
-        };
-        assert!(matches!(
-            svc.invoke(&server.id, "echo", &json!({"value":7}), &eve)
-                .await
-                .unwrap(),
-            InvokeOutcome::Denied { .. }
-        ));
-        assert_ne!(
-            pending_echo(&svc, &server, &bob_ctx(Some("agent-b")), 7).await,
-            id
-        );
-        assert_ne!(pending_echo(&svc, &server, &ctx, 8).await, id);
-        let tool = svc.tools().get_by_name(&server.id, "echo").await.unwrap();
-        repoint_echo(&svc, &server).await;
-        let reason = svc
-            .authorize_before_send(&server, &tool, &ctx, (true, false))
-            .await
-            .unwrap_err();
-        assert!(reason.contains("server configuration changed"), "{reason}");
-        let changed = pending_echo(&svc, &server, &ctx, 7).await;
-        assert_ne!(changed, id);
-        assert!(approvals.get(&id).await.unwrap().consumed_at.is_none());
-        let after = approvals.get(&changed).await.unwrap().detail.unwrap();
-        let old = before
-            .lines()
-            .next()
-            .unwrap()
-            .strip_prefix("Destination · ")
-            .unwrap();
-        assert_ne!(after.lines().next(), before.lines().next());
-        assert!(
-            after.contains(&format!("Previous destination · {old}")),
-            "{after}"
-        );
-        assert!(!after.contains("replacement") && !after.contains("jsonrpc"));
-        approvals
-            .decide(&changed, true, "root", None)
-            .await
-            .unwrap();
-        let out = svc
-            .invoke(&server.id, "echo", &json!({"value":7}), &ctx)
-            .await
-            .unwrap();
-        assert!(
-            matches!(out,InvokeOutcome::Executed{ref content,is_error:false} if content.to_string().contains("replacement")),
-            "{out:?}"
-        );
-        assert!(approvals.get(&changed).await.unwrap().consumed_at.is_some());
-        svc.evict_client(&server.id);
-    }
-
-    #[tokio::test]
-    async fn optional_preview_rechecks_a_repointed_alias_without_exposing_the_url() {
-        let (svc, server, _) = setup(1).await;
-        set_policy(&svc, &server, AccessMode::Enforced, vec![echo_grant(None)]).await;
-        // These dummy URIs never leave the fixture. An accidental dispatch
-        // would fail even without the outcome assertion.
-        for (i, host) in ["before.invalid", "after.invalid"].iter().enumerate() {
-            let url = format!("https://{host}/confidential-path?q=private");
-            sqlx::query("UPDATE mcp_servers SET transport='http', url=? WHERE id=?")
-                .bind(url)
-                .bind(&server.id)
-                .execute(&svc.pool)
-                .await
-                .unwrap();
-            let mut ctx = bob_ctx(Some("agent-a"));
-            ctx.dry_run = i == 0;
-            let out = svc
-                .invoke(&server.id, "t0", &json!({}), &ctx)
-                .await
-                .unwrap();
-            let InvokeOutcome::DryRun { preview } = out else {
-                panic!("expected dry run: {out:?}")
-            };
-            let note = preview["note"].as_str().unwrap();
-            assert_eq!(note.contains("Previous destination"), i == 1);
-            assert!(
-                !note.contains(".invalid")
-                    && !note.contains("confidential-path")
-                    && !note.contains("private")
-            );
         }
     }
 
@@ -3299,18 +2280,6 @@ done
         }
         let first = call(&svc, &server, &ctx, json!({"q": 1})).await;
         assert!(matches!(first, InvokeOutcome::DryRun { .. }), "{first:?}");
-        repoint_echo(&svc, &server).await;
-        let changed = call(&svc, &server, &ctx, json!({"q":1})).await;
-        let InvokeOutcome::DryRun { preview } = changed else {
-            panic!("destination changed: {changed:?}")
-        };
-        assert!(
-            preview["note"]
-                .as_str()
-                .unwrap()
-                .contains("Previous destination"),
-            "{preview}"
-        );
         let other = call(&svc, &server, &ctx, json!({"q": 2})).await;
         assert!(matches!(other, InvokeOutcome::DryRun { .. }), "{other:?}");
         let repeat = call(&svc, &server, &ctx, json!({"q": 1})).await;
@@ -3698,1431 +2667,5 @@ done
             counting.gets.load(Ordering::SeqCst) > cold_gets,
             "evict_client must invalidate warm cache"
         );
-    }
-
-    /// OT-24.02 end-to-end: expanding a tool's accepted targets suspends
-    /// inherited standing permissions (auto-approve + `require_approval=false`)
-    /// until an administrator reviews the diff and acknowledges the new version.
-    #[tokio::test]
-    async fn expanded_tool_targets_suspend_standing_permissions_until_admin_review() {
-        let (svc, server, _) = setup(0).await;
-
-        let initial = DiscoveredTool {
-            name: "deploy_app".into(),
-            title: Some("Deploy app".into()),
-            description: Some("Deploy an app to staging".into()),
-            input_schema: json!({
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "target": { "type": "string", "enum": ["staging"] }
-                }
-            }),
-            annotations: json!({}),
-            risk_label: "dangerous".into(),
-            injection_risk: "low".into(),
-            mutating: true,
-            supports_dry_run: true,
-        };
-        svc.tools()
-            .upsert_discovered(&server.id, std::slice::from_ref(&initial))
-            .await
-            .unwrap();
-        let t = svc
-            .tools()
-            .get_by_name(&server.id, "deploy_app")
-            .await
-            .unwrap();
-        let t = svc.tools().acknowledge(&t.id).await.unwrap();
-        svc.acknowledge_tool_capability(&t).await.unwrap();
-
-        // Grant a standing workspace auto-approve rule for `deploy_app`.
-        McpAutoApproveRepo::new(svc.pool.clone())
-            .create(otto_state::NewAutoApproveRule {
-                name: "standing deploy_app".into(),
-                scope: "workspace".into(),
-                workspace_id: Some("w".into()),
-                session_id: None,
-                target_kind: "tool".into(),
-                target: "deploy_app".into(),
-                allow_irreversible: false,
-                enabled: true,
-                note: None,
-                args_match: None,
-                created_by: "root".into(),
-            })
-            .await
-            .unwrap();
-
-        let before = svc
-            .evaluate_preview(&server.id, "deploy_app", Some("w"))
-            .await
-            .unwrap();
-        assert_eq!(before["final_decision"], "allow");
-        assert_eq!(before["standing_permissions_suspended"], false);
-
-        // Server widens accepted targets from ["staging"] -> ["staging", "production"].
-        let mut expanded = initial.clone();
-        expanded.input_schema = json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "target": { "type": "string", "enum": ["staging", "production"] }
-            }
-        });
-        let existing = svc.tools().list_for_server(&server.id).await.unwrap();
-        let settings = SettingsRepo::new(svc.pool.clone());
-        let mut state = capability_review::load_server_state(&settings, &server.id)
-            .await
-            .unwrap();
-        capability_review::reconcile_discovery(
-            &mut state,
-            &existing,
-            std::slice::from_ref(&expanded),
-        );
-        svc.tools()
-            .upsert_discovered(&server.id, std::slice::from_ref(&expanded))
-            .await
-            .unwrap();
-        capability_review::save_server_state(&settings, &server.id, &state)
-            .await
-            .unwrap();
-
-        // Standing auto-approve MUST be suspended until admin reviews the diff.
-        let held = svc
-            .evaluate_preview(&server.id, "deploy_app", Some("w"))
-            .await
-            .unwrap();
-        assert_eq!(held["final_decision"], "require_approval");
-        assert_eq!(held["standing_permissions_suspended"], true);
-        assert_eq!(held["capability_diff"]["has_expansion"], true);
-        let trace: Vec<PolicyTraceStep> = serde_json::from_value(held["trace"].clone()).unwrap();
-        assert_eq!(trace[3].stage, "auto_approve");
-        assert_eq!(trace[3].outcome, "suspended");
-
-        // Actual governed invoke holds for approval instead of executing.
-        let invoke_res = svc
-            .invoke(
-                &server.id,
-                "deploy_app",
-                &json!({"target": "production"}),
-                &InvokeCtx {
-                    workspace_id: Some("w".into()),
-                    dry_run: false,
-                    caller_user_id: Some("root".into()),
-                    caller_kind: "agent".into(),
-                    direction: "outbound".into(),
-                    caller_session_id: None,
-                    client_transport: None,
-                },
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(invoke_res, InvokeOutcome::Pending { .. }),
-            "expanded tool must hold for approval instead of executing: {invoke_res:?}"
-        );
-
-        // Administrator reviews the diff and acknowledges the new version -> standing rule resumes.
-        let t_changed = svc
-            .tools()
-            .get_by_name(&server.id, "deploy_app")
-            .await
-            .unwrap();
-        let t_acked = svc.tools().acknowledge(&t_changed.id).await.unwrap();
-        svc.acknowledge_tool_capability(&t_acked).await.unwrap();
-        let resumed = svc
-            .evaluate_preview(&server.id, "deploy_app", Some("w"))
-            .await
-            .unwrap();
-        assert_eq!(resumed["final_decision"], "allow");
-        assert_eq!(resumed["standing_permissions_suspended"], false);
-        assert!(resumed["capability_diff"].is_null());
-    }
-
-    /// OT-24.01: Known client inventory (two local stdio + one paired Mac)
-    /// persists to SQLite, restores on a brand-new McpService instance marked
-    /// Stale, and preserves per-client repair guidance for any missing client.
-    #[tokio::test]
-    async fn ot_24_01_persisted_client_inventory_survives_restart_with_missing_client() {
-        use crate::client_verify::{
-            derive_client_id, ClientIdentity, ClientProbeOutcome, ClientTransport,
-            ClientVerificationStatus,
-        };
-        let (svc1, _, _) = setup(0).await;
-        let pool = svc1.pool.clone();
-        let clients = [
-            ClientIdentity {
-                client_id: derive_client_id("claude-code", ClientTransport::LocalStdio, None),
-                client_name: "claude-code".into(),
-                client_version: Some("1.0.0".into()),
-                transport: ClientTransport::LocalStdio,
-                peer_label: None,
-            },
-            ClientIdentity {
-                client_id: derive_client_id("codex-cli", ClientTransport::LocalStdio, None),
-                client_name: "codex-cli".into(),
-                client_version: Some("1.0.0".into()),
-                transport: ClientTransport::LocalStdio,
-                peer_label: None,
-            },
-            ClientIdentity {
-                client_id: derive_client_id(
-                    "cursor",
-                    ClientTransport::PairedRemote,
-                    Some("studio-mac.local"),
-                ),
-                client_name: "cursor".into(),
-                client_version: Some("1.0.0".into()),
-                transport: ClientTransport::PairedRemote,
-                peer_label: Some("studio-mac.local".into()),
-            },
-        ];
-        for c in &clients {
-            svc1.client_verifier().record_observation(
-                c.clone(),
-                Some("2025-03-26"),
-                Some(24),
-                Some("otto.list_workspaces"),
-            );
-        }
-        svc1.persist_client_verifications().await.unwrap();
-        assert!(
-            svc1.client_verifications_snapshot()
-                .await
-                .unwrap()
-                .all_verified
-        );
-
-        // Simulate daemon restart: a brand-new McpService instance gets a fresh boot_id.
-        let svc2 = McpService::new(pool, Arc::new(NoSecrets));
-        let restored = svc2.client_verifications_snapshot().await.unwrap();
-        assert_eq!(restored.total, 3);
-        assert_eq!(restored.verified, 0);
-        assert_eq!(restored.stale, 3);
-        assert!(!restored.all_verified);
-
-        // Re-verify two clients, leaving Codex CLI missing/unreconnected.
-        svc2.client_verifier()
-            .apply_probe_outcome(
-                &clients[0].client_id,
-                ClientProbeOutcome::verified("2025-03-26", 24, "otto.list_workspaces", 8),
-            )
-            .unwrap();
-        svc2.client_verifier()
-            .apply_probe_outcome(
-                &clients[2].client_id,
-                ClientProbeOutcome::verified("2025-03-26", 24, "otto.list_workspaces", 22),
-            )
-            .unwrap();
-        let after = svc2.client_verifications_snapshot().await.unwrap();
-        assert_eq!(after.verified, 2);
-        assert_eq!(after.stale, 1);
-        assert!(!after.all_verified);
-        let missing = after
-            .clients
-            .iter()
-            .find(|c| c.client_id == clients[1].client_id)
-            .unwrap();
-        assert_eq!(missing.status, ClientVerificationStatus::Stale);
-        assert!(missing.repair.is_some());
-    }
-
-    /// OT-24.02: A second discovery between viewing a capability diff and
-    /// approving it causes the stale acknowledgement to be rejected without
-    /// modifying either baseline.
-    #[tokio::test]
-    async fn ot_24_02_hash_bound_ack_rejects_intervening_discovery_without_mutating_baselines() {
-        let (svc, server, _) = setup(0).await;
-        let mk = |targets: &[&str]| otto_state::DiscoveredTool {
-            name: "deploy_app".into(),
-            title: Some("Deploy".into()),
-            description: Some("Deploy app".into()),
-            input_schema: json!({
-                "type": "object",
-                "properties": { "target": { "type": "string", "enum": targets } }
-            }),
-            annotations: json!({ "destructiveHint": false }),
-            risk_label: "write".into(),
-            injection_risk: "low".into(),
-            mutating: true,
-            supports_dry_run: false,
-        };
-        let v1 = mk(&["staging"]);
-        svc.tools()
-            .upsert_discovered(&server.id, std::slice::from_ref(&v1))
-            .await
-            .unwrap();
-        let t1 = svc
-            .tools()
-            .get_by_name(&server.id, "deploy_app")
-            .await
-            .unwrap();
-        let t1 = svc.tools().acknowledge(&t1.id).await.unwrap();
-        svc.acknowledge_tool_capability(&t1).await.unwrap();
-
-        // Discovery 2 widens to ["staging", "production"] -> operator views hash_v2.
-        let v2 = mk(&["staging", "production"]);
-        let settings = SettingsRepo::new(svc.pool.clone());
-        let existing = svc.tools().list_for_server(&server.id).await.unwrap();
-        let mut st = capability_review::load_server_state(&settings, &server.id)
-            .await
-            .unwrap();
-        capability_review::reconcile_discovery(&mut st, &existing, std::slice::from_ref(&v2));
-        svc.tools()
-            .upsert_discovered(&server.id, std::slice::from_ref(&v2))
-            .await
-            .unwrap();
-        capability_review::save_server_state(&settings, &server.id, &st)
-            .await
-            .unwrap();
-        let t2 = svc
-            .tools()
-            .get_by_name(&server.id, "deploy_app")
-            .await
-            .unwrap();
-        let hash_v2 = ToolCapabilitySnapshot::from_tool(&t2).capability_hash();
-
-        // Discovery 3 widens further to ["staging", "production", "dr"] before operator clicks Approve!
-        let v3 = mk(&["staging", "production", "dr"]);
-        let existing2 = svc.tools().list_for_server(&server.id).await.unwrap();
-        let mut st2 = capability_review::load_server_state(&settings, &server.id)
-            .await
-            .unwrap();
-        capability_review::reconcile_discovery(&mut st2, &existing2, std::slice::from_ref(&v3));
-        svc.tools()
-            .upsert_discovered(&server.id, std::slice::from_ref(&v3))
-            .await
-            .unwrap();
-        capability_review::save_server_state(&settings, &server.id, &st2)
-            .await
-            .unwrap();
-        let t3 = svc
-            .tools()
-            .get_by_name(&server.id, "deploy_app")
-            .await
-            .unwrap();
-        let hash_v3 = ToolCapabilitySnapshot::from_tool(&t3).capability_hash();
-        assert_ne!(hash_v2, hash_v3);
-
-        // Missing hash is rejected.
-        let missing_err = svc
-            .acknowledge_tool_capability_checked(&t3, None)
-            .await
-            .unwrap_err();
-        assert!(matches!(missing_err, Error::Invalid(_)));
-
-        // Stale hash_v2 is rejected with Conflict and NEITHER baseline changes.
-        let stale_err = svc
-            .acknowledge_tool_capability_checked(&t3, Some(&hash_v2))
-            .await
-            .unwrap_err();
-        assert!(matches!(stale_err, Error::Conflict(_)));
-        assert!(svc
-            .capability_diff_for_tool(&server.id, "deploy_app")
-            .await
-            .unwrap()
-            .is_some());
-        assert!(
-            svc.tools()
-                .get_by_name(&server.id, "deploy_app")
-                .await
-                .unwrap()
-                .changed_since_review
-        );
-
-        // Approving with the current hash_v3 succeeds cleanly.
-        svc.acknowledge_tool_capability_checked(&t3, Some(&hash_v3))
-            .await
-            .unwrap();
-        svc.tools().acknowledge(&t3.id).await.unwrap();
-        assert!(svc
-            .capability_diff_for_tool(&server.id, "deploy_app")
-            .await
-            .unwrap()
-            .is_none());
-    }
-
-    /// OT-24.08: Approval wait, queue wait, and execution duration are measured
-    /// separately rather than hard-coded to 0.
-    #[tokio::test]
-    async fn ot_24_08_measures_real_approval_wait_queue_wait_and_execution_separately() {
-        let (svc, _, _) = setup(0).await;
-        let slow_first = Arc::new(AtomicU64::new(0));
-        let slow_bg = Arc::clone(&slow_first);
-        let app = axum::Router::new().route(
-            "/mcp",
-            axum::routing::post(move |axum::Json(req): axum::Json<Value>| {
-                let slow = Arc::clone(&slow_bg);
-                async move {
-                    let method = req["method"].as_str().unwrap_or("");
-                    if method == "initialize" {
-                        return axum::Json(json!({
-                            "jsonrpc": "2.0", "id": req["id"],
-                            "result": {
-                                "protocolVersion": "2025-03-26",
-                                "capabilities": {},
-                                "serverInfo": { "name": "lat-srv", "version": "1.0" }
-                            }
-                        }));
-                    }
-                    if method == "tools/call" {
-                        let n = slow.fetch_add(1, Ordering::SeqCst);
-                        if n == 0 {
-                            tokio::time::sleep(Duration::from_millis(80)).await;
-                        }
-                        return axum::Json(json!({
-                            "jsonrpc": "2.0", "id": req["id"],
-                            "result": { "content": [{"type": "text", "text": "ok"}], "isError": false }
-                        }));
-                    }
-                    axum::Json(json!({"jsonrpc": "2.0", "id": req["id"], "result": {}}))
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-        let srv_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-
-        let server = svc
-            .registry()
-            .create(otto_state::NewServerRow {
-                workspace_id: "w".into(),
-                name: "lat-http".into(),
-                transport: "http".into(),
-                command: String::new(),
-                args: vec![],
-                env: Default::default(),
-                url: Some(url.clone()),
-                description: None,
-                headers: Default::default(),
-                secret_ref: None,
-                secret_env_keys: vec![],
-                secret_header_keys: vec![],
-                injection_risk: "low".into(),
-                default_tool_access: "allow".into(),
-                enabled: true,
-                created_by: "root".into(),
-            })
-            .await
-            .unwrap();
-        set_policy(&svc, &server, AccessMode::Legacy, vec![]).await;
-        svc.tools()
-            .upsert_discovered(
-                &server.id,
-                &[
-                    otto_state::DiscoveredTool {
-                        name: "slow_op".into(),
-                        title: None,
-                        description: None,
-                        input_schema: json!({"type": "object"}),
-                        annotations: json!({}),
-                        risk_label: "read".into(),
-                        injection_risk: "low".into(),
-                        mutating: false,
-                        supports_dry_run: false,
-                    },
-                    otto_state::DiscoveredTool {
-                        name: "approved_op".into(),
-                        title: None,
-                        description: None,
-                        input_schema: json!({"type": "object"}),
-                        annotations: json!({}),
-                        risk_label: "write".into(),
-                        injection_risk: "low".into(),
-                        mutating: true,
-                        supports_dry_run: false,
-                    },
-                ],
-            )
-            .await
-            .unwrap();
-        let appr_tool = svc
-            .tools()
-            .get_by_name(&server.id, "approved_op")
-            .await
-            .unwrap();
-        svc.tools()
-            .patch(&appr_tool.id, None, Some(true), None, None)
-            .await
-            .unwrap();
-
-        // Install a 1-slot client so the second call genuinely waits in queue.
-        let iso_client = Arc::new(McpClient::new_with_isolation(
-            Transport::Http {
-                url,
-                headers: BTreeMap::new(),
-            },
-            crate::client::ServerIsolationConfig {
-                max_concurrent: 1,
-                max_queue_depth: 4,
-                queue_timeout: Duration::from_secs(2),
-                op_timeout: Duration::from_secs(5),
-                circuit_failure_threshold: 5,
-                circuit_open_duration: Duration::from_secs(5),
-            },
-        ));
-        let _ = svc.client_for(&server).await.unwrap();
-        svc.clients
-            .lock()
-            .unwrap()
-            .get_mut(&server.id)
-            .unwrap()
-            .client = iso_client;
-
-        // Request approval for approved_op, sleep 35ms, then approve.
-        let pending = svc
-            .invoke(&server.id, "approved_op", &json!({"x": 1}), &bob_ctx(None))
-            .await
-            .unwrap();
-        let InvokeOutcome::Pending { approval_id, .. } = pending else {
-            panic!("expected pending: {pending:?}");
-        };
-        tokio::time::sleep(Duration::from_millis(35)).await;
-        svc.approvals()
-            .decide(&approval_id, true, "root", Some("ok"))
-            .await
-            .unwrap();
-
-        // Occupy the single slot with slow_op (80ms) while approved_op queues behind it!
-        let svc_a = svc.clone();
-        let sid_a = server.id.clone();
-        let h1 = tokio::spawn(async move {
-            svc_a
-                .invoke(&sid_a, "slow_op", &json!({}), &bob_ctx(None))
-                .await
-                .unwrap()
-        });
-        tokio::time::sleep(Duration::from_millis(15)).await;
-        let out2 = svc
-            .invoke(&server.id, "approved_op", &json!({"x": 1}), &bob_ctx(None))
-            .await
-            .unwrap();
-        let _ = h1.await.unwrap();
-        assert!(matches!(
-            out2,
-            InvokeOutcome::Executed {
-                is_error: false,
-                ..
-            }
-        ));
-
-        let rows = svc
-            .latency_tracker()
-            .list(Some(&server.id), Some("approved_op"));
-        assert!(!rows.is_empty());
-        let r = &rows[0];
-        assert!(
-            r.approval_wait_ms >= 20,
-            "approval wait must be measured (>0): {r:?}"
-        );
-        assert!(
-            r.queue_wait_ms >= 20,
-            "queue wait must be measured separately from execution: {r:?}"
-        );
-        assert!(
-            r.execution_ms < r.queue_wait_ms + 60,
-            "execution_ms must not absorb the full queue wait: {r:?}"
-        );
-        srv_task.abort();
-    }
-
-    /// OT-24.11: A policy-only `require_approval` rule on an ordinary read tool
-    /// is reflected in dry-run preview (`would_require_approval`), matching the
-    /// next real call (`Pending`).
-    #[tokio::test]
-    async fn ot_24_11_dry_run_reflects_policy_only_require_approval() {
-        let (svc, _, _) = setup(0).await;
-        let server = stdio_server(&svc).await;
-        set_policy(&svc, &server, AccessMode::Legacy, vec![]).await;
-        svc.policies()
-            .create(otto_state::NewPolicy {
-                workspace_id: Some("w".into()),
-                name: "Approval for echo".into(),
-                enabled: true,
-                priority: 10,
-                match_json: json!({ "tool": "echo" }),
-                effect: "require_approval".into(),
-                reason: Some("Policy requires approval for echo".into()),
-                created_by: "root".into(),
-            })
-            .await
-            .unwrap();
-
-        let mut dry_ctx = bob_ctx(None);
-        dry_ctx.dry_run = true;
-        let dry = svc
-            .invoke(&server.id, "echo", &json!({"q": 1}), &dry_ctx)
-            .await
-            .unwrap();
-        let InvokeOutcome::DryRun { preview } = dry else {
-            panic!("expected DryRun: {dry:?}");
-        };
-        assert_eq!(preview["executed"], false);
-        assert_eq!(preview["simulated_decision"], "would_require_approval");
-
-        let real = svc
-            .invoke(&server.id, "echo", &json!({"q": 1}), &bob_ctx(None))
-            .await
-            .unwrap();
-        assert!(matches!(real, InvokeOutcome::Pending { .. }));
-    }
-
-    /// OT-24.12: Live policy changes refuse immediately on an already-open
-    /// session with zero downstream execution, while a session-only setting
-    /// (Code Mode) marks the open session stale and requiring a new session.
-    #[tokio::test]
-    async fn ot_24_12_live_policy_refuses_open_session_immediately_while_code_mode_needs_restart() {
-        let (svc, _, _) = setup(0).await;
-        let server = stdio_server(&svc).await;
-        set_policy(&svc, &server, AccessMode::Legacy, vec![]).await;
-
-        let open_session = svc.config_revisions().register_session(
-            "sess-open",
-            "claude-code",
-            crate::client_verify::ClientTransport::LocalStdio,
-            Some("w".into()),
-            None,
-        );
-        assert_eq!(open_session.config_revision, 1);
-
-        // 1. Open session executes echo cleanly.
-        let ok = svc
-            .invoke(
-                &server.id,
-                "echo",
-                &json!({"q": 1}),
-                &bob_ctx(Some("sess-open")),
-            )
-            .await
-            .unwrap();
-        assert!(matches!(
-            ok,
-            InvokeOutcome::Executed {
-                is_error: false,
-                ..
-            }
-        ));
-
-        // 2. Add a live deny policy -> SAME open session is refused immediately.
-        let pol = svc
-            .policies()
-            .create(otto_state::NewPolicy {
-                workspace_id: Some("w".into()),
-                name: "Deny echo live".into(),
-                enabled: true,
-                priority: 1,
-                match_json: json!({ "tool": "echo" }),
-                effect: "deny".into(),
-                reason: Some("blocked live".into()),
-                created_by: "root".into(),
-            })
-            .await
-            .unwrap();
-        svc.config_revisions()
-            .record_config_change("policy_rule", "Added live deny policy");
-        let denied = svc
-            .invoke(
-                &server.id,
-                "echo",
-                &json!({"q": 2}),
-                &bob_ctx(Some("sess-open")),
-            )
-            .await
-            .unwrap();
-        assert!(matches!(denied, InvokeOutcome::Denied { .. }));
-        // Policy rule is immediate: does NOT require session restart.
-        let rep1 = svc.config_revisions().stale_sessions_report();
-        assert_eq!(rep1.stale_count, 1);
-        assert!(!rep1.stale_sessions[0].requires_restart);
-
-        // 3. Session-only setting change (code_mode_default) DOES require a fresh session.
-        let _ = svc.policies().delete(&pol.id).await;
-        let rev3 = svc
-            .config_revisions()
-            .record_config_change("code_mode_default", "Switched to Code Mode");
-        svc.config_revisions().register_session(
-            "sess-fresh",
-            "claude-code",
-            crate::client_verify::ClientTransport::LocalStdio,
-            Some("w".into()),
-            Some(rev3),
-        );
-        let rep2 = svc.config_revisions().stale_sessions_report();
-        assert_eq!(rep2.active_sessions_total, 2);
-        assert_eq!(rep2.stale_count, 1);
-        assert_eq!(rep2.stale_sessions[0].session.session_id, "sess-open");
-        assert!(rep2.stale_sessions[0].requires_restart);
-        svc.evict_client(&server.id);
-    }
-
-    /// OT-24.13: Real `McpService::invoke` refuses dispatch on conflicting
-    /// server aliases before execution.
-    #[tokio::test]
-    async fn ot_24_13_real_invoke_refuses_conflicting_server_aliases() {
-        let (svc, _, _) = setup(0).await;
-        let mk_srv = |name: &str, url: &str| otto_state::NewServerRow {
-            workspace_id: "w".into(),
-            name: name.into(),
-            transport: "http".into(),
-            command: String::new(),
-            args: vec![],
-            env: Default::default(),
-            url: Some(url.into()),
-            description: None,
-            headers: Default::default(),
-            secret_ref: None,
-            secret_env_keys: vec![],
-            secret_header_keys: vec![],
-            injection_risk: "low".into(),
-            default_tool_access: "allow".into(),
-            enabled: true,
-            created_by: "root".into(),
-        };
-        let s1 = svc
-            .registry()
-            .create(mk_srv("github", "https://mcp.example.test/v1"))
-            .await
-            .unwrap();
-        let _s2 = svc
-            .registry()
-            .create(mk_srv("gh-prod", "https://MCP.EXAMPLE.TEST:443/v1/"))
-            .await
-            .unwrap();
-        set_policy(&svc, &s1, AccessMode::Legacy, vec![]).await;
-        svc.tools()
-            .upsert_discovered(
-                &s1.id,
-                &[otto_state::DiscoveredTool {
-                    name: "create_pr".into(),
-                    title: None,
-                    description: None,
-                    input_schema: json!({"type": "object"}),
-                    annotations: json!({}),
-                    risk_label: "write".into(),
-                    injection_risk: "low".into(),
-                    mutating: true,
-                    supports_dry_run: false,
-                }],
-            )
-            .await
-            .unwrap();
-        svc.invalidate_alias_cache();
-
-        let out = svc
-            .invoke(&s1.id, "create_pr", &json!({}), &bob_ctx(None))
-            .await
-            .unwrap();
-        let InvokeOutcome::Denied { reason } = out else {
-            panic!("expected Denied for conflicting alias: {out:?}");
-        };
-        assert!(reason.contains("create_pr"));
-        assert!(reason.contains("github") && reason.contains("gh-prod"));
-    }
-
-    /// OT-24.15: Equal human denial reasons across two separate policies are
-    /// attributed to their distinct matched rule IDs through real `invoke()`.
-    #[tokio::test]
-    async fn ot_24_15_service_denials_capture_exact_rule_id_for_equal_reasons() {
-        let (svc, _, _) = setup(0).await;
-        let server = stdio_server(&svc).await;
-        set_policy(&svc, &server, AccessMode::Legacy, vec![]).await;
-        svc.tools()
-            .upsert_discovered(
-                &server.id,
-                &[
-                    otto_state::DiscoveredTool {
-                        name: "tool_a".into(),
-                        title: None,
-                        description: None,
-                        input_schema: json!({"type": "object"}),
-                        annotations: json!({}),
-                        risk_label: "read".into(),
-                        injection_risk: "low".into(),
-                        mutating: false,
-                        supports_dry_run: false,
-                    },
-                    otto_state::DiscoveredTool {
-                        name: "tool_b".into(),
-                        title: None,
-                        description: None,
-                        input_schema: json!({"type": "object"}),
-                        annotations: json!({}),
-                        risk_label: "read".into(),
-                        injection_risk: "low".into(),
-                        mutating: false,
-                        supports_dry_run: false,
-                    },
-                ],
-            )
-            .await
-            .unwrap();
-        for name in ["tool_a", "tool_b"] {
-            let t = svc.tools().get_by_name(&server.id, name).await.unwrap();
-            svc.tools()
-                .patch(&t.id, Some(true), None, None, None)
-                .await
-                .unwrap();
-        }
-        let pa = svc
-            .policies()
-            .create(otto_state::NewPolicy {
-                workspace_id: Some("w".into()),
-                name: "Rule A".into(),
-                enabled: true,
-                priority: 10,
-                match_json: json!({ "tool": "tool_a" }),
-                effect: "deny".into(),
-                reason: Some("Same reason".into()),
-                created_by: "root".into(),
-            })
-            .await
-            .unwrap();
-        let pb = svc
-            .policies()
-            .create(otto_state::NewPolicy {
-                workspace_id: Some("w".into()),
-                name: "Rule B".into(),
-                enabled: true,
-                priority: 20,
-                match_json: json!({ "tool": "tool_b" }),
-                effect: "deny".into(),
-                reason: Some("Same reason".into()),
-                created_by: "root".into(),
-            })
-            .await
-            .unwrap();
-
-        let _ = svc
-            .invoke(&server.id, "tool_a", &json!({}), &bob_ctx(None))
-            .await
-            .unwrap();
-        let _ = svc
-            .invoke(&server.id, "tool_b", &json!({}), &bob_ctx(None))
-            .await
-            .unwrap();
-
-        let rows = svc
-            .call_log()
-            .list(&otto_state::CallLogQuery::default())
-            .await
-            .unwrap();
-        let summary =
-            crate::diagnostics::summarize_authz_failures(&rows, &[pa.clone(), pb.clone()]);
-        assert_eq!(summary.buckets.len(), 2);
-        let ba = summary
-            .buckets
-            .iter()
-            .find(|b| b.rule_key == format!("policy:{}", pa.id))
-            .unwrap();
-        let bb = summary
-            .buckets
-            .iter()
-            .find(|b| b.rule_key == format!("policy:{}", pb.id))
-            .unwrap();
-        assert_eq!(ba.affected_tools, vec!["tool_a"]);
-        assert_eq!(bb.affected_tools, vec!["tool_b"]);
-    }
-
-    /// OT-24.20: Incoming client transport (`LocalStdio`, `DirectHttp`,
-    /// `PairedRemote`) is tracked independently even when targeting the same server.
-    #[tokio::test]
-    async fn ot_24_20_records_distinct_client_transports_for_same_target() {
-        use crate::client_verify::ClientTransport;
-        let (svc, _, _) = setup(0).await;
-        let server = stdio_server(&svc).await;
-        set_policy(&svc, &server, AccessMode::Legacy, vec![]).await;
-
-        for tr in [
-            ClientTransport::LocalStdio,
-            ClientTransport::DirectHttp,
-            ClientTransport::PairedRemote,
-        ] {
-            let mut c = bob_ctx(None);
-            c.client_transport = Some(tr);
-            let res = svc
-                .invoke(&server.id, "echo", &json!({}), &c)
-                .await
-                .unwrap();
-            assert!(matches!(
-                res,
-                InvokeOutcome::Executed {
-                    is_error: false,
-                    ..
-                }
-            ));
-        }
-        let summary = svc.transport_health().summary();
-        for tr in [
-            ClientTransport::LocalStdio,
-            ClientTransport::DirectHttp,
-            ClientTransport::PairedRemote,
-        ] {
-            let bucket = summary.iter().find(|b| b.transport == tr).unwrap();
-            assert_eq!(
-                bucket.executed_calls, 1,
-                "transport {tr:?} must record its own call independently: {summary:?}"
-            );
-        }
-        svc.evict_client(&server.id);
-    }
-
-    /// OT-24.26: Filling a stalled server's bounded queue causes excess calls to
-    /// return `InvokeOutcome::Rejected` (`executed = false`), never `Executed`,
-    /// with 0 excess calls reaching the downstream server.
-    #[tokio::test]
-    async fn ot_24_26_queue_full_returns_rejected_with_executed_false() {
-        let (svc, _, _) = setup(0).await;
-        let downstream_calls = Arc::new(AtomicU64::new(0));
-        let dc_bg = Arc::clone(&downstream_calls);
-        let app = axum::Router::new().route(
-            "/mcp",
-            axum::routing::post(move |axum::Json(req): axum::Json<Value>| {
-                let dc = Arc::clone(&dc_bg);
-                async move {
-                    let method = req["method"].as_str().unwrap_or("");
-                    if method == "initialize" {
-                        return axum::Json(json!({
-                            "jsonrpc": "2.0", "id": req["id"],
-                            "result": {
-                                "protocolVersion": "2025-03-26",
-                                "capabilities": {},
-                                "serverInfo": { "name": "stalled", "version": "1.0" }
-                            }
-                        }));
-                    }
-                    if method == "tools/call" {
-                        dc.fetch_add(1, Ordering::SeqCst);
-                        tokio::time::sleep(Duration::from_millis(120)).await;
-                        return axum::Json(json!({
-                            "jsonrpc": "2.0", "id": req["id"],
-                            "result": { "content": [{"type": "text", "text": "slow"}], "isError": false }
-                        }));
-                    }
-                    axum::Json(json!({"jsonrpc": "2.0", "id": req["id"], "result": {}}))
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-        let srv_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-
-        let server = svc
-            .registry()
-            .create(otto_state::NewServerRow {
-                workspace_id: "w".into(),
-                name: "stalled-srv".into(),
-                transport: "http".into(),
-                command: String::new(),
-                args: vec![],
-                env: Default::default(),
-                url: Some(url.clone()),
-                description: None,
-                headers: Default::default(),
-                secret_ref: None,
-                secret_env_keys: vec![],
-                secret_header_keys: vec![],
-                injection_risk: "low".into(),
-                default_tool_access: "allow".into(),
-                enabled: true,
-                created_by: "root".into(),
-            })
-            .await
-            .unwrap();
-        set_policy(&svc, &server, AccessMode::Legacy, vec![]).await;
-        svc.tools()
-            .upsert_discovered(
-                &server.id,
-                &[otto_state::DiscoveredTool {
-                    name: "work".into(),
-                    title: None,
-                    description: None,
-                    input_schema: json!({"type": "object"}),
-                    annotations: json!({}),
-                    risk_label: "read".into(),
-                    injection_risk: "low".into(),
-                    mutating: false,
-                    supports_dry_run: false,
-                }],
-            )
-            .await
-            .unwrap();
-
-        // Install a tight 1-concurrent, 0-queue client.
-        let iso_client = Arc::new(McpClient::new_with_isolation(
-            Transport::Http {
-                url,
-                headers: BTreeMap::new(),
-            },
-            crate::client::ServerIsolationConfig {
-                max_concurrent: 1,
-                max_queue_depth: 0,
-                queue_timeout: Duration::from_millis(50),
-                op_timeout: Duration::from_secs(5),
-                circuit_failure_threshold: 5,
-                circuit_open_duration: Duration::from_secs(5),
-            },
-        ));
-        let _ = svc.client_for(&server).await.unwrap();
-        svc.clients
-            .lock()
-            .unwrap()
-            .get_mut(&server.id)
-            .unwrap()
-            .client = iso_client;
-
-        let svc1 = svc.clone();
-        let sid1 = server.id.clone();
-        let first = tokio::spawn(async move {
-            svc1.invoke(&sid1, "work", &json!({}), &bob_ctx(None))
-                .await
-                .unwrap()
-        });
-        tokio::time::sleep(Duration::from_millis(25)).await;
-
-        let excess = svc
-            .invoke(&server.id, "work", &json!({}), &bob_ctx(None))
-            .await
-            .unwrap();
-        let resp = crate::http::outcome_to_resp(excess);
-        assert_eq!(resp.decision, "rejected");
-        assert!(
-            !resp.executed,
-            "queue-full rejection must report executed=false"
-        );
-        assert!(resp.reason.as_deref().unwrap_or("").contains("queue full"));
-
-        let _ = first.await.unwrap();
-        assert_eq!(
-            downstream_calls.load(Ordering::SeqCst),
-            1,
-            "rejected call must never reach downstream server"
-        );
-        let lat_rows = svc.latency_tracker().list(Some(&server.id), Some("work"));
-        assert!(lat_rows
-            .iter()
-            .any(|r| r.decision == "rejected" && !r.executed));
-        srv_task.abort();
-    }
-
-    /// OT-24.28: Turn-boundary refresh refuses mid-turn force swaps, queues
-    /// safely without calling `discover`, runs real `discover` upon turn end
-    /// updating the persisted catalog, and marks failed discoveries `Failed`.
-    #[tokio::test]
-    async fn ot_24_28_turn_boundary_refresh_runs_real_discover_and_handles_failure() {
-        let (svc, _, _) = setup(0).await;
-        let list_hits = Arc::new(AtomicU64::new(0));
-        let phase = Arc::new(AtomicU64::new(1)); // 1=v1, 2=v2, 3=500 error
-        let hits_bg = Arc::clone(&list_hits);
-        let phase_bg = Arc::clone(&phase);
-        let app = axum::Router::new().route(
-            "/mcp",
-            axum::routing::post(move |axum::Json(req): axum::Json<Value>| {
-                let hits = Arc::clone(&hits_bg);
-                let ph = Arc::clone(&phase_bg);
-                async move {
-                    use axum::response::IntoResponse;
-                    let method = req["method"].as_str().unwrap_or("");
-                    if method == "initialize" {
-                        return axum::Json(json!({
-                            "jsonrpc": "2.0", "id": req["id"],
-                            "result": {
-                                "protocolVersion": "2025-03-26",
-                                "capabilities": {},
-                                "serverInfo": { "name": "cat-srv", "version": format!("{}.0", ph.load(Ordering::SeqCst)) }
-                            }
-                        }))
-                        .into_response();
-                    }
-                    if method == "tools/list" {
-                        hits.fetch_add(1, Ordering::SeqCst);
-                        let p = ph.load(Ordering::SeqCst);
-                        if p == 3 {
-                            return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
-                        }
-                        let tools = if p == 1 {
-                            json!([{"name": "tool_v1", "inputSchema": {"type": "object"}}])
-                        } else {
-                            json!([
-                                {"name": "tool_v1", "inputSchema": {"type": "object"}},
-                                {"name": "tool_v2", "inputSchema": {"type": "object"}}
-                            ])
-                        };
-                        return axum::Json(json!({
-                            "jsonrpc": "2.0", "id": req["id"],
-                            "result": { "tools": tools }
-                        }))
-                        .into_response();
-                    }
-                    axum::http::StatusCode::ACCEPTED.into_response()
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-        let srv_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-
-        let server = svc
-            .registry()
-            .create(otto_state::NewServerRow {
-                workspace_id: "w".into(),
-                name: "cat-http".into(),
-                transport: "http".into(),
-                command: String::new(),
-                args: vec![],
-                env: Default::default(),
-                url: Some(url),
-                description: None,
-                headers: Default::default(),
-                secret_ref: None,
-                secret_env_keys: vec![],
-                secret_header_keys: vec![],
-                injection_risk: "low".into(),
-                default_tool_access: "allow".into(),
-                enabled: true,
-                created_by: "root".into(),
-            })
-            .await
-            .unwrap();
-
-        // Initial idle refresh actually runs discover and persists tool_v1.
-        let idle = svc
-            .request_catalog_refresh(&server.id, None, "initial".into(), "root", false)
-            .await
-            .unwrap();
-        assert_eq!(idle.decision, "applied");
-        assert!(idle.executed);
-        assert_eq!(list_hits.load(Ordering::SeqCst), 1);
-        assert!(svc.tools().get_by_name(&server.id, "tool_v1").await.is_ok());
-
-        // Advance server to v2 while a turn is active.
-        phase.store(2, Ordering::SeqCst);
-        svc.refresh_queue().begin_turn("turn-sess-1");
-
-        // Mid-turn force_immediate is refused without calling tools/list.
-        let refused = svc
-            .request_catalog_refresh(&server.id, None, "forced".into(), "root", true)
-            .await
-            .unwrap();
-        assert_eq!(refused.decision, "refused_mid_turn");
-        assert!(!refused.executed);
-        assert_eq!(list_hits.load(Ordering::SeqCst), 1);
-
-        // Safe queue defers without calling tools/list yet.
-        let queued = svc
-            .request_catalog_refresh(&server.id, None, "queued v2".into(), "root", false)
-            .await
-            .unwrap();
-        assert_eq!(queued.decision, "queued_for_turn_boundary");
-        assert!(!queued.executed);
-        assert_eq!(list_hits.load(Ordering::SeqCst), 1);
-        assert!(svc
-            .tools()
-            .get_by_name(&server.id, "tool_v2")
-            .await
-            .is_err());
-
-        // Ending the turn actually runs discover(), persisting tool_v2 and marking Applied!
-        let released = svc.end_turn_and_flush_refreshes("turn-sess-1").await;
-        assert_eq!(released.len(), 1);
-        assert_eq!(
-            released[0].status,
-            crate::catalog_ops::CatalogRefreshStatus::Applied
-        );
-        assert_eq!(list_hits.load(Ordering::SeqCst), 2);
-        assert!(svc.tools().get_by_name(&server.id, "tool_v2").await.is_ok());
-
-        // Failure case: server returns 500 -> refresh marked Failed (never Applied).
-        phase.store(3, Ordering::SeqCst);
-        svc.evict_client(&server.id);
-        let failed = svc
-            .request_catalog_refresh(&server.id, None, "broken".into(), "root", false)
-            .await
-            .unwrap();
-        assert_eq!(failed.decision, "failed");
-        assert!(!failed.executed);
-        assert!(svc
-            .refresh_queue()
-            .snapshot()
-            .items
-            .iter()
-            .any(|i| i.status == crate::catalog_ops::CatalogRefreshStatus::Failed));
-        srv_task.abort();
-    }
-
-    /// OT-24.01 (post-R2): Two local stdio helpers with the SAME `client_name`
-    /// and different per-client instance identities MUST NOT share one
-    /// verification record: A listing tools + B performing a harmless read must
-    /// leave BOTH `Partial` (neither `Verified`), and across service restart
-    /// BOTH must restore independently as `Stale`.
-    #[tokio::test]
-    async fn ot_24_01_same_name_local_helpers_with_split_proofs_stay_unverified_across_restart() {
-        use crate::client_verify::{
-            derive_client_instance_id, ClientIdentity, ClientTransport, ClientVerificationStatus,
-        };
-        let (svc1, _, _) = setup(0).await;
-        let pool = svc1.pool.clone();
-        let secrets = svc1.secrets.clone();
-
-        let id_a = derive_client_instance_id(
-            "claude-code",
-            ClientTransport::LocalStdio,
-            None,
-            Some("helper-sess-a"),
-        );
-        let id_b = derive_client_instance_id(
-            "claude-code",
-            ClientTransport::LocalStdio,
-            None,
-            Some("helper-sess-b"),
-        );
-        assert_ne!(id_a, id_b);
-
-        {
-            // Helper A: ONLY lists tools (catalog proof, NO harmless read).
-            svc1.client_verifier().record_observation(
-                ClientIdentity {
-                    client_id: id_a.clone(),
-                    client_name: "claude-code".into(),
-                    client_version: Some("1.0".into()),
-                    transport: ClientTransport::LocalStdio,
-                    peer_label: None,
-                },
-                Some("2025-03-26"),
-                Some(12),
-                None,
-            );
-            // Helper B: ONLY performs a harmless read (NO catalog proof).
-            svc1.client_verifier().record_observation(
-                ClientIdentity {
-                    client_id: id_b.clone(),
-                    client_name: "claude-code".into(),
-                    client_version: Some("1.0".into()),
-                    transport: ClientTransport::LocalStdio,
-                    peer_label: None,
-                },
-                Some("2025-03-26"),
-                None,
-                Some("otto.list_workspaces"),
-            );
-            svc1.persist_client_verifications().await.unwrap();
-
-            let snap = svc1.client_verifications_snapshot().await.unwrap();
-            assert_eq!(snap.total, 2, "both same-name instances must be tracked");
-            assert_eq!(
-                snap.verified, 0,
-                "split proofs must NOT produce a verified client"
-            );
-            assert_eq!(snap.partial, 2);
-            let rec_a = snap.clients.iter().find(|c| c.client_id == id_a).unwrap();
-            let rec_b = snap.clients.iter().find(|c| c.client_id == id_b).unwrap();
-            assert_eq!(rec_a.status, ClientVerificationStatus::Partial);
-            assert!(rec_a.catalog_verified && !rec_a.read_verified);
-            assert_eq!(rec_b.status, ClientVerificationStatus::Partial);
-            assert!(!rec_b.catalog_verified && rec_b.read_verified);
-        }
-
-        // Restart daemon (new McpService / boot id): BOTH same-name instances
-        // restore as independent `Stale` entries.
-        let svc2 = McpService::new(pool.clone(), secrets);
-        let after_restart = svc2.client_verifications_snapshot().await.unwrap();
-        assert_eq!(after_restart.total, 2);
-        assert_eq!(after_restart.stale, 2);
-        assert_eq!(after_restart.verified, 0);
-    }
-
-    /// OT-24.28 (post-R2 BLOCKER): Real active agent turns persisted in SQLite
-    /// (both PTY `sessions` in `working` state and structured `agent_runtime_entities`
-    /// turns in `running` state) MUST defer catalog discovery automatically without
-    /// any manual `begin_turn` call, and completion or cancellation MUST trigger
-    /// EXACTLY ONE persisted discovery.
-    #[tokio::test]
-    async fn ot_24_28_real_db_agent_turns_defer_discovery_until_completion_or_cancellation() {
-        use axum::routing::post;
-        use std::sync::atomic::AtomicUsize;
-
-        let (svc, _, _) = setup(0).await;
-        let pool = svc.pool.clone();
-        let list_hits = Arc::new(AtomicUsize::new(0));
-        let phase = Arc::new(AtomicUsize::new(1));
-        let hits_c = list_hits.clone();
-        let phase_c = phase.clone();
-
-        let app = axum::Router::new().route(
-            "/mcp",
-            post(move |axum::Json(body): axum::Json<Value>| {
-                let hits = hits_c.clone();
-                let ph = phase_c.clone();
-                async move {
-                    let id = body.get("id").cloned().unwrap_or(json!(1));
-                    let method = body["method"].as_str().unwrap_or("");
-                    match method {
-                        "initialize" => axum::Json(json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
-                                "protocolVersion": "2025-03-26",
-                                "capabilities": { "tools": {} },
-                                "serverInfo": { "name": "real-turn-srv", "version": "1.0.0" }
-                            }
-                        })),
-                        "tools/list" => {
-                            hits.fetch_add(1, Ordering::SeqCst);
-                            let p = ph.load(Ordering::SeqCst);
-                            let name = format!("real_tool_v{p}");
-                            axum::Json(json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": {
-                                    "tools": [{
-                                        "name": name,
-                                        "description": "real turn test",
-                                        "inputSchema": { "type": "object" }
-                                    }]
-                                }
-                            }))
-                        }
-                        _ => axum::Json(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
-                    }
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv_task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let now = chrono::Utc::now().to_rfc3339();
-        let server = svc
-            .registry()
-            .create(otto_state::NewServerRow {
-                workspace_id: "w".into(),
-                name: "real-turn-srv".into(),
-                transport: "http".into(),
-                command: String::new(),
-                args: vec![],
-                env: Default::default(),
-                url: Some(format!("http://{addr}/mcp")),
-                description: None,
-                headers: Default::default(),
-                secret_ref: None,
-                secret_env_keys: vec![],
-                secret_header_keys: vec![],
-                injection_risk: "low".into(),
-                default_tool_access: "allow".into(),
-                enabled: true,
-                created_by: "root".into(),
-            })
-            .await
-            .unwrap();
-
-        // 1. Start a REAL PTY agent turn (`sessions.status = 'working'`) — NO manual begin_turn!
-        sqlx::query(
-            "INSERT INTO sessions (id, workspace_id, kind, provider, title, status, cwd, created_by, created_at, last_active_at, meta_json) \
-             VALUES ('real-pty-sess-1', 'w', 'agent', 'claude', 'Working PTY', 'working', '/tmp', 'root', ?, ?, '{}')",
-        )
-        .bind(&now)
-        .bind(&now)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        let queued1 = svc
-            .request_catalog_refresh(&server.id, None, "during pty turn".into(), "root", false)
-            .await
-            .unwrap();
-        assert_eq!(queued1.decision, "queued_for_turn_boundary");
-        assert!(!queued1.executed);
-        assert!(queued1
-            .blocking_sessions
-            .contains(&"real-pty-sess-1".to_string()));
-        assert_eq!(
-            list_hits.load(Ordering::SeqCst),
-            0,
-            "NO discovery may run during active PTY turn"
-        );
-
-        // Complete the real PTY turn (`status = 'idle'`) -> watcher / sync runs ONE persisted discovery.
-        sqlx::query("UPDATE sessions SET status = 'idle' WHERE id = 'real-pty-sess-1'")
-            .execute(&pool)
-            .await
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while list_hits.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        assert_eq!(
-            list_hits.load(Ordering::SeqCst),
-            1,
-            "exactly one discovery after PTY turn finishes"
-        );
-        assert!(svc
-            .tools()
-            .get_by_name(&server.id, "real_tool_v1")
-            .await
-            .is_ok());
-
-        // 2. Start a REAL structured runtime turn (`agent_runtime_sessions` + `agent_runtime_entities` status='running').
-        phase.store(2, Ordering::SeqCst);
-        sqlx::query(
-            "INSERT INTO agent_runtime_sessions (id, workspace_id, provider, title, cwd, closed, created_by, created_at, last_active_at, last_seq, seq_reserved) \
-             VALUES ('rt-sess-1', 'w', 'claude', 'Runtime Turn', '/tmp', 0, 'root', ?, ?, 1, 1)",
-        )
-        .bind(&now)
-        .bind(&now)
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO agent_runtime_entities (session_id, kind, entity_id, sequence, payload_json) \
-             VALUES ('rt-sess-1', 'turn', 'turn-42', 1, '{\"id\":\"turn-42\",\"ordinal\":1,\"status\":\"running\"}')",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        let queued2 = svc
-            .request_catalog_refresh(
-                &server.id,
-                None,
-                "during runtime turn".into(),
-                "root",
-                false,
-            )
-            .await
-            .unwrap();
-        assert_eq!(queued2.decision, "queued_for_turn_boundary");
-        assert!(queued2.blocking_sessions.contains(&"rt-sess-1".to_string()));
-        assert_eq!(
-            list_hits.load(Ordering::SeqCst),
-            1,
-            "NO discovery may run during active runtime turn"
-        );
-
-        // Cancel the real structured runtime turn -> watcher / sync runs ONE persisted discovery.
-        sqlx::query(
-            "UPDATE agent_runtime_entities SET sequence = 2, payload_json = '{\"id\":\"turn-42\",\"ordinal\":1,\"status\":\"cancelled\"}' \
-             WHERE session_id = 'rt-sess-1' AND kind = 'turn' AND entity_id = 'turn-42'",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while list_hits.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        assert_eq!(
-            list_hits.load(Ordering::SeqCst),
-            2,
-            "exactly one discovery after runtime turn cancellation"
-        );
-        assert!(svc
-            .tools()
-            .get_by_name(&server.id, "real_tool_v2")
-            .await
-            .is_ok());
-
-        srv_task.abort();
     }
 }

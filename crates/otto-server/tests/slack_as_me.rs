@@ -114,23 +114,6 @@ impl Daemon {
     }
 }
 
-/// The same loopback Slack surface for the governance read and the
-/// executor. No post method is registered here.
-struct SlackFixture(String);
-#[async_trait::async_trait]
-impl otto_channels::improve_notify::OutboundAdapterFactory for SlackFixture {
-    fn slack_api_base(&self) -> String {
-        self.0.clone()
-    }
-
-    async fn adapter(
-        &self,
-        _: &otto_core::domain::Integration,
-    ) -> Option<std::sync::Arc<dyn otto_channels::adapter::Adapter>> {
-        None
-    }
-}
-
 async fn boot() -> Daemon {
     let tmp = tempfile::tempdir().unwrap();
     let pool = file_pool(tmp.path()).await;
@@ -165,30 +148,6 @@ async fn boot() -> Daemon {
     let base = format!("http://{}", listener.local_addr().unwrap());
     let mut ctx = ServerCtx::for_tests(&pool, tmp.path()).await;
     ctx.base_url = base.clone();
-    let mock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    ctx.outbound = std::sync::Arc::new(SlackFixture(format!(
-        "http://{}",
-        mock.local_addr().unwrap()
-    )));
-    let listing = || async {
-        axum::Json(
-            json!({"ok":true,"channels":[{"id":"C00000001","name":"daily","is_channel":true}]}),
-        )
-    };
-    let slack = axum::Router::new()
-        .route("/users.conversations", axum::routing::post(listing))
-        .route("/conversations.list", axum::routing::post(listing))
-        .route(
-            "/conversations.members",
-            axum::routing::post(|| async {
-                axum::Json(
-                    json!({"ok":true,"members":["U1","U7"],"response_metadata":{"next_cursor":""}}),
-                )
-            }),
-        );
-    tokio::spawn(async move {
-        axum::serve(mock, slack).await.unwrap();
-    });
     let (api_extras, root_extras) = otto_server::modules::module_routers(&ctx);
     let app = otto_server::build_router(ctx.clone(), api_extras, root_extras);
     tokio::spawn(async move {
@@ -365,10 +324,7 @@ async fn posting_as_the_person_waits_for_an_approval() {
         .await;
     let card = pending.to_string();
     assert!(
-        card.contains("AS YOU")
-            && card.contains("Today: 3 PRs")
-            && card.contains("Posts as your connected Slack account.")
-            && card.contains("Channel membership at review: 2."),
+        card.contains("AS YOU") && card.contains("Today: 3 PRs"),
         "{card}"
     );
 }
@@ -562,7 +518,6 @@ async fn a_thread_rule_covers_its_bot_posts_but_never_personal_posts() {
     assert_eq!(tool("otto.slack_mark_unread")["person_only"], true);
     assert_eq!(tool("otto.vault_write")["workspace_eligible"], false);
     assert_eq!(tool("otto.create_pr")["workspace_eligible"], true);
-    d.ctx.secrets.put("chan-bot-ws1-slack", "fixture").unwrap();
     for (credential, identity, expected) in [
         (&token, "bot", "error"),
         (&other, "bot", "pending_approval"),
@@ -607,10 +562,6 @@ async fn a_thread_rule_covers_its_bot_posts_but_never_personal_posts() {
             assert!(card["detail"].as_str().unwrap().contains("as you in Slack"));
         } else {
             assert_eq!(card["risk_label"], "dangerous", "{card}");
-            assert!(card["detail"]
-                .as_str()
-                .unwrap()
-                .contains("Posts as the workspace bot."));
         }
     }
     sessions.delete(&thread).await.unwrap();
@@ -739,8 +690,7 @@ async fn slack_preview_uses_the_rule_gate_without_writing_approvals_or_messages(
     assert_eq!(pending, json!([]));
     let (_, audit) = d.send("GET", &d.human, "/mcp/audit", None).await;
     assert_eq!(audit, json!([]));
-    // Invalid timestamp stops execution before posting.
-    d.ctx.secrets.put("chan-bot-ws1-slack", "fixture").unwrap();
+    // No Slack credentials here. Invalid timestamp stops execution before transport.
     let args =
         json!({"workspace_id":"ws1","channel":"C00000001","text":"fixture","thread_ts":"invalid"});
     let env = d.invoke(&agent, "slack_post_message", args).await;

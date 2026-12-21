@@ -7,7 +7,6 @@
 
 pub mod approval;
 pub mod attachments;
-pub mod bindings;
 pub mod catalog;
 pub mod chat;
 pub mod chat_rejected;
@@ -19,7 +18,6 @@ pub mod checkout;
 pub mod checkout_run;
 pub mod checkpoint;
 pub mod context;
-pub mod correction;
 pub mod criteria;
 pub mod deliverables;
 pub mod goal;
@@ -29,7 +27,6 @@ pub mod http;
 pub mod location;
 pub mod optimize;
 pub mod post_comments;
-pub mod pr_operation;
 pub mod prepare;
 pub mod prompt_edit;
 pub mod rereview;

@@ -20,7 +20,6 @@
 //! a folder of the data dir needs only `sources: &[Source::Paths(&["<dir>"])]`
 //! and `clean: Clean::OldEntries` to be measured and cleaned by age.
 
-pub mod archive;
 mod ch;
 mod files;
 mod ops;
@@ -108,8 +107,8 @@ pub const CATEGORIES: &[Category] = &[
         label: "Code reviews",
         group: "database",
         hint: "Reviews, their findings, and the prompts and diffs kept for retries. Cleaning removes finished \
-               reviews older than the window. Reviews with linked findings or observations keep \
-               all their evidence.",
+               reviews older than the window; a review a finding still points at keeps its row and loses only \
+               its retry data.",
         sources: &[Source::Tables(&["pr_review", "review_", "finding_events", "repo_rules"])],
         clean: Clean::Reviews,
     },
@@ -371,8 +370,6 @@ pub struct CategoryUsage {
     /// The largest pieces (tables, folders), largest first; at most `MAX_PARTS`.
     pub parts: Vec<Part>,
     pub cleanable: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub measurement_note: Option<&'static str>,
     /// Automatic retention in days (0 = off).
     pub retention_days: u32,
 }
@@ -393,7 +390,6 @@ pub struct CleanReport {
     pub applied: bool,
     pub items: Vec<Gone>,
     pub total_bytes: u64,
-    pub survivors: otto_state::storage::Survivors,
     /// After rows were deleted: `reclaimed` (free pages given back now) or
     /// `next_restart` (an offline compaction runs at the next daemon start).
     pub compaction: Option<&'static str>,
@@ -432,14 +428,7 @@ pub(crate) async fn measure_with_wake(
     let fs_fut = tokio::task::spawn_blocking(move || files::measure(&dir, &claimed_paths()));
 
     let (db_res, (ch_tables, usage_store_note), fs_res) = tokio::join!(db_fut, ch_fut, fs_fut);
-    let table_failure = db_res.is_err();
-    let (tables, free_bytes) = match db_res {
-        Ok((tables, stats)) => (tables, stats.free_bytes().max(0) as u64),
-        Err(error) => {
-            tracing::warn!("storage: incomplete SQLite breakdown: {error}");
-            (vec![], 0)
-        }
-    };
+    let (tables, stats) = db_res?;
     let fs = fs_res.map_err(|e| Error::Internal(format!("storage measure task: {e}")))?;
     let tables: Vec<(String, u64)> = tables
         .into_iter()
@@ -451,22 +440,14 @@ pub(crate) async fn measure_with_wake(
             .find(|(n, _)| n == name)
             .map_or(0, |(_, b)| *b)
     };
-    let mut categories = assemble(&tables, &ch_tables, &fs);
-    if table_failure {
-        for cat in categories.iter_mut().filter(|c| c.group == "database") {
-            cat.measurement_note = Some(
-                "SQLite couldn’t report its table sizes. Wait for database work to finish, then refresh.",
-            );
-        }
-    }
     Ok(StorageReport {
         computed_at: otto_state::convert::fmt(Utc::now()),
         data_dir_bytes: fs.top.iter().map(|(_, b)| b).sum(),
         db_file_bytes: DB_FILES.iter().map(|f| top(f)).sum(),
-        db_free_bytes: free_bytes,
+        db_free_bytes: stats.free_bytes().max(0) as u64,
         usage_store_bytes: top(CH_DIR),
         usage_store_note,
-        categories,
+        categories: assemble(&tables, &ch_tables, &fs),
     })
 }
 
@@ -569,14 +550,6 @@ fn assemble(
             parts.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.label.cmp(&b.label)));
             let bytes = parts.iter().map(|p| p.bytes).sum();
             parts.truncate(MAX_PARTS);
-            let incomplete = c.sources.iter().any(|source| match source {
-                Source::Paths(paths) => fs.incomplete.contains("") || paths.iter().any(|path| {
-                    fs.incomplete.contains(path.split('/').next().unwrap_or_default())
-                }),
-                Source::Rest(Store::Files) => !fs.incomplete.is_empty(),
-                Source::Rest(Store::ClickHouse) => fs.incomplete.contains(CH_DIR),
-                _ => false,
-            });
             CategoryUsage {
                 id: c.id,
                 label: c.label,
@@ -585,9 +558,6 @@ fn assemble(
                 bytes,
                 parts,
                 cleanable: c.clean != Clean::No,
-                measurement_note: incomplete.then_some(
-                    "Some files changed or were unreadable during measurement. Check folder access and refresh.",
-                ),
                 retention_days: 0,
             }
         })
@@ -636,25 +606,14 @@ pub async fn clean(
             })
             .collect()
     };
-    let mut survivors = otto_state::storage::Survivors::default();
     let items = match cat.clean {
         Clean::No => {
             return Err(Error::Invalid(format!("{} is shown size-only", cat.label)));
         }
-        Clean::Reviews => {
-            if !apply {
-                survivors = otto_state::storage::survivors(pool, &cut, None).await?;
-            }
-            rows(
-                otto_state::storage::run_steps(
-                    pool,
-                    &otto_state::storage::review_steps(),
-                    &cut,
-                    apply,
-                )
+        Clean::Reviews => rows(
+            otto_state::storage::run_steps(pool, &otto_state::storage::review_steps(), &cut, apply)
                 .await?,
-            )
-        }
+        ),
         Clean::Flows => {
             let ids = otto_state::storage::finished_flow_runs(pool, &cut).await?;
             let dir = ctx.data_dir().to_path_buf();
@@ -662,9 +621,6 @@ pub async fn clean(
             // clean-up (it removes worktrees through git).
             let (ids, folders) = blocking(move || files::flow_folders(&dir, ids)).await?;
             let bind = serde_json::to_string(&ids).map_err(|e| Error::Internal(e.to_string()))?;
-            if !apply {
-                survivors = otto_state::storage::survivors(pool, &cut, Some(&bind)).await?;
-            }
             let mut items = rows(
                 otto_state::storage::run_steps(
                     pool,
@@ -683,11 +639,7 @@ pub async fn clean(
             items.extend(removed);
             items
         }
-        Clean::ChPartitions => {
-            let (items, oldest) = ch::partitions(ctx, ch_prefixes(cat), days, apply).await?;
-            survivors.oldest = oldest;
-            items
-        }
+        Clean::ChPartitions => ch::partitions(ctx, ch_prefixes(cat), days, apply).await?,
         Clean::OldEntries => {
             // The CI caches' owners: no deploy repository is fetched while
             // the clean-up runs, and no build stays in memory over removed files.
@@ -699,21 +651,17 @@ pub async fn clean(
             let dir = ctx.data_dir().to_path_buf();
             let paths = paths_of(cat);
             let since = std::time::SystemTime::from(cutoff);
-            let (items, oldest) = blocking(move || {
-                let mut oldest = None;
-                let mut found =
-                    files::inspect_entries(&dir, &paths, since, (!apply).then_some(&mut oldest));
+            blocking(move || {
+                let mut found = files::old_entries(&dir, &paths, since);
                 if apply {
                     found = files::remove(&dir, found, Some(since));
                     if logs {
                         otto_jenkins::joblog::cache::forget_removed();
                     }
                 }
-                (found, oldest)
+                found
             })
-            .await?;
-            survivors.oldest = oldest.map(|t| otto_state::convert::fmt(t.into()));
-            items
+            .await?
         }
     };
     let compaction = if apply && items.iter().any(|g| g.kind == "rows") {
@@ -725,7 +673,6 @@ pub async fn clean(
         category: cat.id,
         older_than_days: days,
         applied: apply,
-        survivors,
         total_bytes: items.iter().map(|g| g.bytes).sum(),
         items,
         compaction,

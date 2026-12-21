@@ -39,7 +39,7 @@ export function findMatchingK8sCluster<T extends K8sClusterLike>(
   if (exact) return exact;
   return (
     k8sClusters.find(
-      (k) => !k.aws_account_id && k.params?.eks_cluster === cluster.name && (!rg || k.params?.eks_region === rg),
+      (k) => k.params?.eks_cluster === cluster.name && (!rg || k.params?.eks_region === rg),
     ) ?? null
   );
 }

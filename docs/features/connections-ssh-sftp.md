@@ -21,14 +21,6 @@ workspace, AWS accounts the region and Kubernetes clusters the context.
 When those labels also match, Otto adds part of the saved identifier.
 Renaming the entry keeps its identity.
 
-Paste a Kafka bootstrap address including its exact port to see the matching
-broker on the cluster row. Use brackets around an IPv6 address with a port.
-When several environments share an SSH gateway, searching for that gateway
-shows each final destination and its access mode. Press Enter to review a
-match before choosing **Open**. The row menu offers **Copy details with
-environment**. Details can suggest matching profiles in the same scope.
-Selecting one opens its details without connecting.
-
 If your last CI connection or Kafka cluster disappears, choose a replacement
 in the switcher or cluster list. When the active database profile is missing
 after a restart, the other saved tabs stay disconnected until you pick one.
@@ -73,7 +65,7 @@ the shared bridge those features use to reach private databases and brokers.
 
 For **SSH** connections only, Otto also exposes an **SFTP file browser** — list,
 open, download, upload, mkdir, rename, and delete remote files over the exact same
-SSH auth through the system `sftp` and `ssh` clients.
+SSH auth, by driving the system `sftp` binary.
 
 Secrets (passwords, key passphrases) **never** live in the SQLite state DB or in
 the repo — only in the **macOS Keychain**, referenced by an opaque key. The daemon
@@ -292,52 +284,6 @@ panel at the end of the form with the full message, the hint and any key
 permission warning. Editing any field clears
 a stale result.
 
-### Interpreting and repeating checks
-
-After 30 minutes an old failure becomes a dated note. Open **Details** for the
-complete last diagnostic and choose **Test again** to run a new check. Opening
-the library does not test connections. An active session takes precedence over
-an older result.
-
-In the database form, **Test** checks Database Explorer. **Test terminal route**
-uses the local database driver and, for a jump host, a temporary forward with
-the terminal's SSH settings. It reads the jump port from OpenSSH settings and
-does not launch a remote client. The two routes are independent. When replacing
-a saved database password, test the new value successfully before saving.
-Changing the tested settings requires another test.
-
-The owner can expand **Check SSH identity and access** in Details. Select
-**DNS**, **Transport**, **Host identity** or the complete authentication check.
-Direct DNS checks resolve locally. For an SSH proxy, Otto indicates where
-resolution happens and leaves private names to that proxy. Transport and
-identity checks use an SSH handshake without offering destination credentials.
-Jump hosts can still require authentication. The full check signs in and runs
-`exit`. Effective hop names come from OpenSSH configuration. Custom proxy
-commands stay hidden. Compare the observed fingerprint with the default
-`known_hosts` file and verify a mismatch independently before rotating a key.
-
-### Reviewing and recovering routes
-
-Before saving a changed route, review active terminals, open SQL tabs, copied
-profiles and linked requests across visible workspaces. Close a directly affected
-database first and reopen it after saving. **Close when idle** in its row menu
-waits for queries in this workbench, including background tabs. Existing
-terminals stay on their original endpoint until reconnected. Database and
-Kafka settings copied from an SSH profile stay independent. Linked API
-requests can use the changed route on their next send after you approve it.
-
-To recover from a disconnect, open an SSH profile's **⋯ → Recheck routes…**.
-Review the matching routes before choosing **Test routes**. Otto opens or
-reuses the API tunnel for linked requests, then checks compatible database and
-Kafka routes in order. Each route shows its own result. No saved requests,
-queries or messages are replayed. Closing the dialog stops subsequent checks.
-
-For session network profiles, leave the local port blank for a temporary
-loopback port. Owners may request a fixed port from 1024 through 65535.
-**Check local port** can show the listening process and PID. The check does
-not reserve the port. A conflict at launch stops the forward. The session's
-network details show when the group of forwards opened and when it stopped.
-
 ### Pinning & recency
 
 Use **Pin** in the details pane or **⋯ → Pin connection** on a row.
@@ -438,10 +384,10 @@ bastion: `AllowTcpForwarding yes` (or `local`/`all`), then reload `sshd`.
 ## 5. SFTP file browser (`crates/otto-ssh/src/sftp.rs`)
 
 Browse, read, and transfer files over an **SSH** connection's existing auth.
-Otto uses the system **`sftp`** client for directory listings and the
-**`ssh`** client's SFTP subsystem for verified transfers and link targets.
-Both use the saved host, keys, SSH agent, config and jump hosts. The local
-side of every transfer is the **daemon host's real disk**.
+Otto drives the system **`sftp`** binary (`sftp -b -`, batch commands on stdin),
+reusing the connection's keys/ssh-agent/`~/.ssh/config`/`ProxyJump` — there is
+**no separate password**. Because the daemon runs on your Mac, `get`/`put`
+read/write the **daemon host's real local disk**.
 
 - **SSH only.** Every SFTP route requires `kind == ssh`; anything else → `400`
   (*"SFTP is only available for SSH connections"*). The browser button only shows
@@ -476,33 +422,15 @@ opens the remote home folder.
   if the file is larger.
 - **Download** → pick a local destination directory (on the daemon host) via the
   folder picker; toasts the saved path + byte count.
-- **Upload** opens a review before copying one local file into the current folder.
-  Check the proposed permissions and SSH account against the existing owner
-  and group. To keep the modification time, check **Preserve modification time**.
-  Replacing an existing file requires the server's atomic rename extension.
-- Choose **⋯ → Bookmark this folder** to save one location for the profile.
-  Select **Go to** in that menu to return. Choose **Compare and upload folder**
-  to review up to 256 regular files directly inside a local folder. Subfolders
-  and links are excluded. Hidden files start unchecked.
-- **Skip unchanged** compares size and modification time. Enable **Compare
-  SHA-256** to read matching remote files and compare contents. Review the
-  selected size against available space when the server reports it.
-- Each new transfer defaults to 1 MiB/s when an SSH tab is live. Use **⋯**
-  to choose a fixed limit or unlimited speed for subsequent jobs.
-- If a transfer disconnects, choose **Resume** within 30 minutes. Otto checks
-  the selected profile, source content and partial bytes before continuing.
-  Verification requires extra reads. In particular, Otto reads a download's
-  source once for SHA-256 before copying it.
-- Closing Files leaves active transfers running and discards unsent queue
-  entries. A failed transfer stops the queue. Use **Browse files** to inspect
-  the result before starting more work.
-- Read-only profiles block uploads, folder creation, renames and removals.
+- **Upload** → pick a local file (on the daemon host); lands it in the current
+  remote dir.
+- mkdir / rename / remove operate on the current directory.
 
 ### Path handling & guards
 
 - A leading `~` in a **local** path expands to the daemon user's `$HOME`.
-- Choose an existing folder for **Download**. Otto uses the remote filename
-  and refuses to overwrite an existing destination.
+- For **download**, the parent dir is created automatically; if the local path is
+  an existing directory, the remote file's basename is used.
 - **Control-character guard (local-RCE defence).** `sftp -b` is line-oriented and
   supports a `!cmd` local-shell escape, so a remote filename containing a newline
   could split the batch and smuggle a `!command` onto its own line. Every path is
@@ -511,9 +439,8 @@ opens the remote home folder.
   for safety)"*. No legitimate path needs one. Ordinary names (spaces, quotes,
   backslashes) are double-quoted/escaped and pass fine.
 - Listings are parsed from `ls -la` longname output, tolerating command echoes,
-  the `sftp>` prompt, and `total N` headers. Otto resolves symlink targets
-  separately with READLINK, keeping literal arrows in names. The lookup
-  stops after 128 links or three seconds. Unresolved targets show as unavailable.
+  the `sftp>` prompt, and `total N` headers; symlinks are split into
+  `name -> target`.
 - `sftp` client errors (permission denied, no such file) surface as a
   `502 upstream` carrying the first stderr line.
 
@@ -572,10 +499,6 @@ and may mutate only connections they created.
 | `GET …/sftp/read?path=` | ws viewer | — → `SftpReadResp{text, truncated, binary?}` (≤ 1 MiB UTF-8; a non-UTF-8 file → `binary: true`, empty `text`) |
 | `POST …/sftp/download` | ws editor + root (writes a daemon-host path; non-root → 403 `HOST_PATH_ROOT_ONLY`) | `{remote_path, local_path}` → `SftpDownloadResp{local_path, bytes}` |
 | `POST …/sftp/upload` | ws editor + root (reads a daemon-host path; non-root → 403 `HOST_PATH_ROOT_ONLY`) | `{local_path, remote_path}` → 200 |
-| `POST …/sftp/preview` | ws editor + root, SFTP read | Preview file metadata, space, optional SHA-256 and atomic replacement capability |
-| `POST …/sftp/transfers` | ws editor + root, SFTP read and upload write permission | Start or resume a verified transfer → `SftpTransfer` |
-| `GET …/sftp/transfers` | ws editor, relevant SFTP permissions | Current actor's transfers |
-| `POST …/sftp/transfers/{transfer_id}/cancel` | initiating actor | Stop a running copy |
 | `POST …/sftp/mkdir` | ws editor | `{path}` → 200 |
 | `POST …/sftp/remove` | ws editor | `{path, dir?}` → 200 (`dir:true` ⇒ `rmdir`, else `rm`) |
 | `POST …/sftp/rename` | ws editor | `{from, to}` → 200 |
@@ -777,11 +700,6 @@ certificate contents. The agent is told never to read private keys, run anything
 on the remote host, edit `~/.ssh/*` or remove a known-hosts entry. If a host key
 has *changed*, it says that this can mean an attack and stops. It ends with the
 cause, the evidence and the exact fix, and you apply the fix yourself.
-
-If the profile changes while a diagnosis is open, earlier evidence is marked
-outdated. Choose **Test again** to check the current saved profile. When you
-approve another diagnosis, the thread gets a dated divider identifying changed
-settings by category without repeating the previous values.
 
 The thread opens beside the workbench (a full-height sheet on phones and
 tablets) with **Test again** and **Edit connection** once the agent finishes.

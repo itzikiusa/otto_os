@@ -60,29 +60,6 @@ impl PtySpawner {
 }
 
 impl otto_phone::PhoneCtx for ServerCtx {
-    fn active_sessions_for_device(
-        &self,
-        user_id: &Id,
-        device_id: &Id,
-    ) -> BoxFuture<'_, Vec<otto_phone::mobile_ops::AffectedSessionPreview>> {
-        let ids = self.manager.device_session_ids(user_id, device_id);
-        Box::pin(async move {
-            ids.into_iter()
-                .enumerate()
-                .map(|(index, id)| {
-                    // Keep potentially sensitive session titles and paths out of
-                    // this preview, even if a workspace grant just changed.
-                    otto_phone::mobile_ops::AffectedSessionPreview {
-                        id,
-                        kind: "session".into(),
-                        title: format!("Terminal {}", index + 1),
-                        workspace_id: None,
-                    }
-                })
-                .collect()
-        })
-    }
-
     fn pool(&self) -> otto_state::DbPool {
         self.pool.clone()
     }
@@ -622,23 +599,6 @@ impl otto_connections::ConnectionsCtx for ServerCtx {
     fn grant_cache(&self) -> Option<otto_state::GrantCache> {
         self.auth_cache.grant_cache()
     }
-    fn warm_api_tunnel<'a>(
-        &'a self,
-        id: &'a Id,
-        actor: &'a Id,
-        expected: &'a serde_json::Value,
-    ) -> otto_core::auth::BoxFuture<'a, otto_core::Result<()>> {
-        Box::pin(async move {
-            otto_apiclient::engine::warm_saved_tunnel(self, id, actor, expected)
-                .await
-                .map_err(|_| {
-                    otto_core::Error::Upstream(
-                        "API tunnel unavailable. Check the saved SSH route and shell access."
-                            .into(),
-                    )
-                })
-        })
-    }
     fn db_tester(&self) -> Option<Arc<dyn otto_connections::DbTester>> {
         Some(Arc::new(DbViewerTester {
             db: Arc::clone(&self.db_explorer),
@@ -874,9 +834,6 @@ impl otto_issues::IssuesCtx for ServerCtx {
 }
 
 impl otto_channels::ChannelsCtx for ServerCtx {
-    fn slack_api_base(&self) -> String {
-        self.outbound.slack_api_base()
-    }
     fn integrations(&self) -> &IntegrationsRepo {
         &self.integrations_store
     }
@@ -904,45 +861,6 @@ impl otto_improve::ImproveCtx for ServerCtx {
 }
 
 impl otto_context::ContextCtx for ServerCtx {
-    fn context_session<'a>(
-        &'a self,
-        user: &'a User,
-        sid: &'a Id,
-    ) -> BoxFuture<'a, Result<Session>> {
-        Box::pin(async move {
-            // PTYs and structured threads use separate stores. Only a missing
-            // PTY is grounds to try the runtime, never a failed lookup or ACL.
-            let session = match self.manager.get(sid).await {
-                Ok(session) => session,
-                Err(Error::NotFound(_)) => self.agent_runtime.get(sid).await?.into_session(),
-                Err(err) => return Err(err),
-            };
-            crate::resource_sessions::check(self, user, &session).await?;
-            Ok(session)
-        })
-    }
-
-    fn workspace_vault_roots<'a>(
-        &'a self,
-        ws_id: &'a Id,
-    ) -> BoxFuture<'a, Vec<std::path::PathBuf>> {
-        Box::pin(async move {
-            // VaultEngine::list is global. Never attach another workspace's
-            // registered roots to the current context.
-            self.vault
-                .list(ws_id)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|v| &v.ws_id == ws_id)
-                .map(|v| std::path::PathBuf::from(v.root_path))
-                .collect()
-        })
-    }
-
-    fn memories(&self) -> Option<otto_state::MemoriesRepo> {
-        Self::context_memories(&self.pool)
-    }
     fn library(&self) -> &otto_context::Library {
         &self.context_library
     }
@@ -1291,174 +1209,3 @@ impl Spawner for PtySpawner {
 // ---------------------------------------------------------------------------
 // Orchestrator routes (contract #23, #24)
 // ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod context_session_tests {
-    use super::*;
-    use axum::{body::Body, http::Request};
-    use otto_core::agent_runtime::{RuntimeAccessMode, RuntimeProvider};
-    use otto_core::auth::{AuthContext, AuthUser};
-    use serde_json::json;
-    use tower::ServiceExt;
-
-    async fn request(
-        app: &Router,
-        auth: &AuthContext,
-        path: &str,
-        body: Option<&Value>,
-    ) -> StatusCode {
-        let req = Request::builder()
-            .method(if body.is_some() { "POST" } else { "GET" })
-            .uri(path)
-            .extension(AuthUser(auth.effective_user.clone()))
-            .extension(auth.clone())
-            .header("content-type", "application/json")
-            .body(Body::from(body.map(Value::to_string).unwrap_or_default()))
-            .unwrap();
-        app.clone().oneshot(req).await.unwrap().status()
-    }
-
-    #[tokio::test]
-    async fn session_context_requires_owner_workspace_role_and_agent_binding() {
-        let tmp = tempfile::tempdir().unwrap();
-        let pool = crate::test_support::mem_pool().await;
-        let ctx = Arc::new(ServerCtx::for_tests(&pool, tmp.path()).await);
-        let users = otto_state::UsersRepo::new(pool.clone());
-        let alice = users.create("alice", "x", "Alice", false).await.unwrap();
-        let bob = users.create("bob", "x", "Bob", false).await.unwrap();
-        let cwd = tmp.path().to_string_lossy().into_owned();
-        let a = ctx.workspaces.create("a", &cwd, &alice.id).await.unwrap();
-        let b = ctx
-            .workspaces
-            .create("b", &format!("{cwd}/b"), &alice.id)
-            .await
-            .unwrap();
-        for ws in [&a, &b] {
-            ctx.workspaces
-                .set_member(&ws.id, &bob.id, WorkspaceRole::Admin)
-                .await
-                .unwrap();
-        }
-        let pty = otto_state::SessionsRepo::new(pool)
-            .create(otto_state::NewSession {
-                workspace_id: a.id.clone(),
-                created_by: alice.id.clone(),
-                kind: SessionKind::Agent,
-                provider: "claude".into(),
-                title: "pty".into(),
-                cwd,
-                provider_session_id: None,
-                connection_id: None,
-                meta: json!({}),
-            })
-            .await
-            .unwrap();
-        let thread = ctx
-            .agent_runtime
-            .repo()
-            .create(otto_state::NewRuntimeSession {
-                id: otto_core::new_id(),
-                workspace_id: b.id.clone(),
-                created_by: alice.id.clone(),
-                provider: RuntimeProvider::Claude,
-                title: "thread".into(),
-                cwd: b.root_path.clone(),
-                model: None,
-                access_mode: RuntimeAccessMode::FullAccess,
-                parent_id: None,
-                meta: None,
-            })
-            .await
-            .unwrap()
-            .session;
-        let app = otto_context::router(ctx.clone());
-        let owner = AuthContext::automation(&alice, "test");
-        let other = AuthContext::automation(&bob, "test");
-        let mut impersonating = owner.clone();
-        impersonating.real_user = bob;
-        let tracker = otto_context::global_decision_tracker();
-        for (ws, wrong_ws, sid, other_sid) in
-            [(&a, &b, &pty.id, &thread.id), (&b, &a, &thread.id, &pty.id)]
-        {
-            let base = format!("/workspaces/{}/context", ws.id);
-            let path = format!("{base}/sessions/{sid}");
-            let wrong = format!("/workspaces/{}/context/sessions/{sid}", wrong_ws.id);
-            // Both users hold Admin, which still grants ordinary context reads.
-            assert_eq!(request(&app, &other, &base, None).await, StatusCode::OK);
-            let mut agent = owner.clone();
-            agent.managed_session_id = Some(other_sid.clone());
-            let mut old = otto_context::config::from_settings(&ws.settings);
-            old.decisions_md = "previous rule".into();
-            tracker.record_launch_config(sid, &ws.id, &old);
-            let pending = tracker.check_for_update(sid, ws).unwrap();
-            let action = json!({"packet_id": pending.packet_id});
-            let omit = json!({"sections": ["references"]});
-            for (route, body) in [
-                ("decision-delta/check", Some(json!({}))),
-                ("decision-delta/approve", Some(action.clone())),
-                ("decision-delta/defer", Some(action.clone())),
-                (
-                    "decision-delta/deliver-turn",
-                    Some(json!({"turn_number":1})),
-                ),
-                ("decision-delta/history", None),
-                ("omit-next-turn", Some(omit.clone())),
-                ("omit-next-turn", None),
-                ("render-turn", Some(json!({}))),
-            ] {
-                for (caller, prefix) in [(&other, &path), (&owner, &wrong), (&agent, &path)] {
-                    let uri = format!("{prefix}/{route}");
-                    assert_eq!(
-                        request(&app, caller, &uri, body.as_ref()).await,
-                        StatusCode::FORBIDDEN,
-                        "{uri}"
-                    );
-                }
-            }
-            agent.managed_session_id = Some(sid.clone());
-            let history = format!("{path}/decision-delta/history");
-            assert_eq!(request(&app, &agent, &history, None).await, StatusCode::OK);
-            let mut conflicting = agent.clone();
-            conflicting.mcp_session_id = Some(other_sid.clone());
-            assert_eq!(
-                request(&app, &conflicting, &history, None).await,
-                StatusCode::FORBIDDEN
-            );
-            for decision in ["approve", "defer"] {
-                let uri = format!("{path}/decision-delta/{decision}");
-                for caller in [&agent, &impersonating] {
-                    assert_eq!(
-                        request(&app, caller, &uri, Some(&action)).await,
-                        StatusCode::FORBIDDEN
-                    );
-                }
-            }
-            assert_eq!(tracker.pending_update(sid), Some(pending));
-            let approve = format!("{path}/decision-delta/approve");
-            assert_eq!(
-                request(&app, &owner, &approve, Some(&action)).await,
-                StatusCode::OK
-            );
-            tracker.forget_session(sid);
-
-            ctx.workspaces
-                .set_member(&ws.id, &alice.id, WorkspaceRole::Viewer)
-                .await
-                .unwrap();
-            assert_eq!(request(&app, &owner, &history, None).await, StatusCode::OK);
-            assert_eq!(
-                request(&app, &owner, &format!("{path}/omit-next-turn"), Some(&omit)).await,
-                StatusCode::FORBIDDEN
-            );
-            let missing = format!("{base}/sessions/missing/decision-delta/history");
-            assert_eq!(
-                request(&app, &owner, &missing, None).await,
-                StatusCode::NOT_FOUND
-            );
-            ctx.workspaces
-                .set_member(&ws.id, &alice.id, WorkspaceRole::Admin)
-                .await
-                .unwrap();
-        }
-    }
-}

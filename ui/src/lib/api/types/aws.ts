@@ -92,8 +92,6 @@ export interface AwsPermissions {
 }
 
 export interface AwsAccount {
-  target_revision?: string;
-  principal_revision?: string | null;
   id: Id;
   name: string;
   auth_mode: AwsAuthMode;
@@ -176,9 +174,6 @@ export interface S3ListObjectsResp {
 }
 
 export interface S3ObjectHead {
-  restore?: string | null;
-  archive_status?: string | null;
-  version_id?: string | null;
   key: string;
   size: number;
   content_type?: string | null;
@@ -283,8 +278,6 @@ export interface AwsLogsInsightsResults {
 /** `POST …/s3/buckets/{bucket}/download-to` / `GET …/s3/download-jobs/{job}` —
  *  a daemon-side download of a large object into a local directory. */
 export interface S3DownloadJob {
-  resumed_ranges?: number;
-  version_pinned?: boolean;
   id: string;
   bucket: string;
   key: string;
@@ -337,18 +330,7 @@ export interface SqsSendReq {
   message_attributes?: Record<string, { DataType: string; StringValue: string }>;
 }
 
-export interface SqsMove {
-  status: string;
-  task_handle: string | null;
-  moved: number | null;
-  total: number | null;
-  started_ms: number | null;
-  destination: string | null;
-  failure: string | null;
-}
-
 export interface SqsRedriveReq {
-  rate?: number;
   source_arn: string;
   destination_arn?: string;
   /** The source queue's name — required on a prod account. */
@@ -384,9 +366,6 @@ export interface Ec2Instance {
 }
 
 export interface Ec2InstanceDetail extends Ec2Instance {
-  termination_protection?: boolean | null;
-  instance_check?: string | null;
-  system_check?: string | null;
   raw: unknown;
 }
 
@@ -400,8 +379,6 @@ export interface Ec2ActionResp {
 // --- Athena ---
 
 export interface AthenaWorkgroup {
-  cutoff_bytes?: number | null;
-  enforce_configuration?: boolean | null;
   name: string;
   state: string;
   output_location?: string | null;
@@ -431,7 +408,6 @@ export interface AthenaExecution {
 }
 
 export interface AthenaQueryReq {
-  max_scan_bytes?: number;
   sql: string;
   database?: string;
   workgroup?: string;

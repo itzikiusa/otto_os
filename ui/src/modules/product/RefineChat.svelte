@@ -10,7 +10,6 @@
   // parent (ChatTab) controls which conversation is active.
   import Icon from '../../lib/components/Icon.svelte';
   import { toastError } from '../../lib/toastError';
-  import { api } from '../../lib/api/client';
   import { product } from '../../lib/stores/product.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
@@ -21,17 +20,8 @@
   import ActionCard from './ActionCard.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { chatMessageCards, chatMessageSuggestion } from './chatActions';
-  import {
-    availableRepoBranches,
-    buildGroundedTurnPayload,
-    chatMessageGrounding,
-    defaultApprovedAttachmentIds,
-    repoSnapshotCitation,
-    type RepoSnapshot,
-  } from './chatGrounding';
-  import type { ProductAttachment, RefineTurnResp, RefinementMessage } from './types';
-  import { defaultAgentProvider } from '../../lib/providers';
-  import RefineComposer from './RefineComposer.svelte';
+  import type { RefinementMessage } from './types';
+  import { agentProviders, defaultAgentProvider } from '../../lib/providers';
 
   let { tid }: { tid: string } = $props();
 
@@ -54,46 +44,6 @@
   let activeTurnId = $state<string | null>(null);
   let stopNotice = $state<string | null>(null);
   let backgroundTurn = $state(false);
-
-  // OT-32.26 grounding controls: explicit branch/ref selection and approved
-  // attachment allowlist carried on each turn without mutating repo files.
-  let repoSnapshot = $state<RepoSnapshot | null>(null);
-  let selectedBranch = $state('');
-  let storyAttachments = $state.raw<ProductAttachment[]>([]);
-  let approvedAttachmentIds = $state.raw<string[]>([]);
-  const branchChoices = $derived(availableRepoBranches(repoSnapshot));
-  const approvedAttachmentSet = $derived(new Set(approvedAttachmentIds));
-
-  function toggleApprovedAttachment(attId: string): void {
-    if (approvedAttachmentSet.has(attId)) {
-      approvedAttachmentIds = approvedAttachmentIds.filter((id) => id !== attId);
-    } else {
-      approvedAttachmentIds = [...approvedAttachmentIds, attId];
-    }
-  }
-
-  async function sendGroundedTurn(
-    threadId: string,
-    body: string,
-    turnId: string,
-  ): Promise<RefineTurnResp> {
-    const branch = typeof selectedBranch === 'string' ? selectedBranch.trim() || undefined : undefined;
-    // OT-32.26: ALWAYS send an explicit attachment allowlist (empty `[]` until
-    // the user explicitly approves attachments, including while listAttachments
-    // is delayed or failed) so unmarked files are never accepted without approval.
-    const allowlist = Array.isArray(approvedAttachmentIds) ? [...approvedAttachmentIds] : [];
-    const payload = buildGroundedTurnPayload({
-      body,
-      provider,
-      turnId,
-      branch,
-      approvedAttachmentIds: allowlist,
-    });
-    return api.post<RefineTurnResp>(
-      `/product/refinement-threads/${encodeURIComponent(threadId)}/messages`,
-      payload,
-    );
-  }
   /** "Reload …" in the after-stop bubble: where focus goes once a stop control removes itself. */
   let reloadBtn = $state<HTMLButtonElement | null>(null);
   let composerEl = $state<HTMLTextAreaElement | null>(null);
@@ -151,8 +101,6 @@
       inFlightTurnId = null;
       stopNotice = null;
       backgroundTurn = false;
-      if (typeof storyAttachments !== 'undefined') storyAttachments = [];
-      if (typeof approvedAttachmentIds !== 'undefined') approvedAttachmentIds = [];
     }
     loading = true;
     loadError = null;
@@ -163,23 +111,6 @@
         ? opts.preserveMessages
         : detail.messages;
       threadModel = detail.thread.model;
-      const snap = (detail as { repo_snapshot?: RepoSnapshot | null }).repo_snapshot ?? null;
-      if (snap) {
-        repoSnapshot = snap;
-        if (!selectedBranch && snap.checked_out_branch) {
-          selectedBranch = snap.checked_out_branch;
-        }
-      }
-      if (typeof product.listAttachments === 'function') {
-        void product
-          .listAttachments()
-          .then((atts) => {
-            if (!current()) return;
-            storyAttachments = atts;
-            approvedAttachmentIds = defaultApprovedAttachmentIds(atts);
-          })
-          .catch(() => {});
-      }
     } catch (e) {
       if (current()) loadError = loadErrorText(e);
     } finally {
@@ -299,13 +230,7 @@
     backgroundTurn = false;
 
     try {
-      // OT-32.26: always send turns through `sendGroundedTurn` so an explicit
-      // `approved_attachment_ids` allowlist (defaulting to `[]`) is sent even
-      // when no branch is chosen or `listAttachments` is still pending/failed.
-      const resp =
-        typeof sendGroundedTurn === 'function'
-          ? await sendGroundedTurn(tid, body, turnId)
-          : await product.sendRefinementMessage(tid, body, provider, undefined, turnId);
+      const resp = await product.sendRefinementMessage(tid, body, provider, undefined, turnId);
       if (inFlightTurnId === turnId) inFlightTurnId = null;
 
       if (!current()) return;
@@ -398,8 +323,6 @@
       {#each messages as m (m.id)}
         {@const versionNo = m.role === 'agent' ? chatMessageSuggestion(m) : null}
         {@const cards = m.role === 'agent' ? chatMessageCards(m) : []}
-        {@const grounding = m.role === 'agent' ? chatMessageGrounding(m) : null}
-        {@const repoCite = grounding ? repoSnapshotCitation(grounding.repo) : null}
         <div class="bubble-row" class:row-user={m.role === 'user'} class:row-agent={m.role === 'agent'}>
           <div class="bubble" class:bubble-user={m.role === 'user'} class:bubble-agent={m.role === 'agent'}>
             <div class="bubble-header">
@@ -415,25 +338,6 @@
               <div class="bubble-body md-body">{@html renderMarkdown(m.body)}</div>
             {:else}
               <div class="bubble-body plain">{m.body}</div>
-            {/if}
-            {#if grounding && (repoCite || (grounding.approved_attachments?.length ?? 0) > 0 || (grounding.inaccessible_materials?.length ?? 0) > 0)}
-              <div class="grounding-strip" aria-label="Grounded snapshot sources">
-                {#if repoCite}
-                  <span class="grounding-pill" title="Read-only pinned repository snapshot">
-                    {repoCite}
-                  </span>
-                {/if}
-                {#each grounding.approved_attachments ?? [] as att (att.id)}
-                  <span class="grounding-pill" title="Approved attachment version">
-                    {att.filename} · {att.version}
-                  </span>
-                {/each}
-                {#each grounding.inaccessible_materials ?? [] as gap, gi (gi)}
-                  <span class="grounding-pill grounding-warn" title={gap.reason}>
-                    Inaccessible ({gap.kind}): {gap.identifier}
-                  </span>
-                {/each}
-              </div>
             {/if}
             {#if versionNo !== null}
               <button
@@ -507,23 +411,31 @@
     {/if}
   </div>
 
-  <RefineComposer
-    {branchChoices}
-    {storyAttachments}
-    bind:selectedBranch
-    {approvedAttachmentSet}
-    approvedAttachmentCount={approvedAttachmentIds.length}
-    {toggleApprovedAttachment}
-    bind:inputText
-    bind:composerEl
-    bind:provider
-    {sending}
-    {stopping}
-    {loading}
-    {loadError}
-    {handleKeydown}
-    {send}
-  />
+  <!-- ── Input ─────────────────────────────────────────────────────────────── -->
+  <div class="input-area">
+    <textarea dir="auto" aria-label="Message"
+      bind:this={composerEl}
+      class="msg-input"
+      placeholder="Describe the idea or ask for a change… (Enter to send, Shift+Enter for newline)"
+      bind:value={inputText}
+      onkeydown={handleKeydown}
+      disabled={sending || stopping || loading || Boolean(loadError)}
+      rows={3}
+    ></textarea>
+    <label class="rc-provider" title="The agent that answers the next message">
+      <span class="dim">Agent</span>
+      <select bind:value={provider} aria-label="Chat agent" disabled={sending || stopping || loading || Boolean(loadError)}>
+        {#each agentProviders() as p (p)}<option value={p}>{p}</option>{/each}
+      </select>
+    </label>
+    <button
+      class="send-btn"
+      onclick={() => void send()}
+      disabled={sending || stopping || loading || Boolean(loadError) || !inputText.trim()}
+    >
+      {stopping ? 'Stopping…' : sending ? 'Sending…' : 'Send'}
+    </button>
+  </div>
 </div>
 
 <style>
@@ -603,28 +515,6 @@
   }
   .bubble-body.plain {
     white-space: pre-wrap;
-  }
-
-  .grounding-strip {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 4px;
-    margin-block-start: 4px;
-    padding-block-start: 4px;
-    border-block-start: 1px solid var(--border);
-  }
-  .grounding-pill {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    padding-block: 1px;
-    padding-inline: 6px;
-  }
-  .grounding-pill.grounding-warn {
-    color: var(--warning);
-    background: var(--warning-soft);
   }
 
   /* Markdown inside bubbles */
@@ -740,5 +630,74 @@
   }
   .story-updated-chip:hover {
     background: var(--accent-soft-strong);
+  }
+
+  /* ── Input area ─────────────────────────────────────────────────────────── */
+  .input-area {
+    flex-shrink: 0;
+    display: flex;
+    gap: 8px;
+    padding: 8px 8px 0;
+    border-top: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .rc-provider {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--fs-s);
+    margin-inline-end: auto;
+    min-width: 0;
+  }
+  .rc-provider .dim {
+    color: var(--text-dim);
+  }
+  .rc-provider select {
+    padding: 2px 6px;
+  }
+
+  .msg-input {
+    flex: 1 1 100%;
+    min-width: 0;
+    resize: none;
+    padding: 6px 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    background: var(--surface);
+    color: var(--text);
+    font-size: var(--fs-m);
+    font-family: inherit;
+    line-height: 1.5;
+    transition: border-color var(--dur-fast);
+    outline: none;
+  }
+  .msg-input:focus {
+    border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong)
+  }
+  .msg-input:disabled {
+    opacity: var(--disabled-opacity);
+    cursor: not-allowed;
+  }
+
+  .send-btn {
+    flex-shrink: 0;
+    align-self: flex-end;
+    padding: 6px 14px;
+    border: 1px solid var(--accent);
+    border-radius: var(--radius-s);
+    background: var(--accent-solid);
+    color: var(--accent-contrast);
+    font-size: var(--fs-s);
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: opacity var(--dur-fast);
+  }
+  .send-btn:hover:not(:disabled) {
+    opacity: 0.88;
+  }
+  .send-btn:disabled {
+    opacity: var(--disabled-opacity);
+    cursor: not-allowed;
   }
 </style>

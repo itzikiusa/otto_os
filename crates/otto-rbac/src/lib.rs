@@ -3,7 +3,6 @@
 //! Implements `otto_core::auth::{TokenAuthenticator, RoleChecker}` so the
 //! server (and router-builder crates) only depend on the otto-core traits.
 
-pub mod access_review;
 pub mod cache;
 pub mod devices;
 pub mod passwords;

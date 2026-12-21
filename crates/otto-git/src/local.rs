@@ -1068,25 +1068,11 @@ impl LocalGit {
         args: &[&str],
         stdin: &[u8],
     ) -> Result<(bool, String, String, Option<i32>)> {
-        self.run_raw_stdin_env(args, &[], stdin, SpawnClass::LocalWrite)
-            .await
-    }
-
-    pub(crate) async fn run_raw_stdin_env(
-        &self,
-        args: &[&str],
-        envs: &[(String, String)],
-        stdin: &[u8],
-        class: SpawnClass,
-    ) -> Result<(bool, String, String, Option<i32>)> {
         self.check_repo().await?;
         let mut cmd = self.base_cmd();
         cmd.args(implicit_config_args(args)).args(args);
-        for (k, v) in envs {
-            cmd.env(k, v);
-        }
         let out = self
-            .spawn_output(cmd, class, verb_of(args), Some(stdin))
+            .spawn_output(cmd, SpawnClass::LocalWrite, verb_of(args), Some(stdin))
             .await?;
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -2696,32 +2682,14 @@ impl LocalGit {
     /// patch of a huge worktree being buffered only to be clipped by the
     /// caller (proof packs store at most `STORE_CAP`). `bool` = cut short.
     pub async fn diff_text_capped(&self, base: Option<&str>, max: usize) -> Result<(String, bool)> {
-        self.diff_text_capped_paths(base, max, None).await
-    }
-
-    /// Like [`Self::diff_text_capped`], optionally restricting git's diff output
-    /// to `paths` BEFORE the `max`-byte cap is applied so huge omitted files
-    /// never exhaust the byte budget ahead of smaller included files (OT-14.27).
-    pub async fn diff_text_capped_paths(
-        &self,
-        base: Option<&str>,
-        max: usize,
-        paths: Option<&[String]>,
-    ) -> Result<(String, bool)> {
-        let mut cmd = match base {
+        let cmd = match base {
             Some(b) => {
                 Self::guard_ref(b)?;
                 let from = self.fork_point(b).await;
-                GitCmd::diff("diff").args(["-M", "--end-of-options", from.as_str()])
+                GitCmd::diff("diff").args(["-M", "--end-of-options", from.as_str(), "--"])
             }
             None => GitCmd::diff("diff").args(["-M"]),
         };
-        if let Some(ps) = paths.filter(|p| !p.is_empty()) {
-            Self::guard_paths(ps)?;
-            cmd = cmd.paths(ps.iter().map(String::as_str));
-        } else if base.is_some() {
-            cmd = cmd.args(["--"]);
-        }
         let (out, cut) = self.exec_truncated(&cmd.truncate_stdout(max), None).await?;
         Ok((String::from_utf8_lossy(&out).into_owned(), cut))
     }
@@ -2871,35 +2839,14 @@ impl LocalGit {
             .await?
             .trim()
             .is_empty();
-        // Record the pre-switch staging/branch journal before stashing so an
-        // interrupted or conflicted switch can reconstruct exact staged vs
-        // unstaged separation on resume (OT-13.03).
-        let journal_recorded = if dirty {
-            crate::branch_recovery::capture_branch_operation_journal(
-                self.path(),
-                crate::branch_recovery::InterruptedOperationKind::BranchSwitch,
-                Some(branch),
-            )
-            .await
-            .is_ok()
-        } else {
-            false
-        };
         // A unique message identifies OUR object even if another worktree
         // pushes a stash before we read the shared reflog.
-        let stash_msg = "otto: branch-switch recovery backup";
         let ours = if dirty {
-            self.stash_save_unique(stash_msg).await?
+            self.stash_save_unique("otto: branch-switch recovery backup")
+                .await?
         } else {
             None
         };
-        if journal_recorded {
-            if let Some(ref sha) = ours {
-                let _ =
-                    crate::branch_recovery::record_journal_stash(self.path(), sha, Some(stash_msg))
-                        .await;
-            }
-        }
         if let Err(e) = self.checkout(branch, create).await {
             if let Some(sha) = &ours {
                 // The pop rides the same `index.lock` retry as everything else
@@ -2914,17 +2861,10 @@ impl LocalGit {
                         other => other,
                     });
                 }
-                let _ = crate::branch_recovery::mark_backup_stash_completed(self.path(), sha).await;
-            }
-            if journal_recorded {
-                let _ = crate::branch_recovery::clear_branch_operation_journal(self.path()).await;
             }
             return Err(e);
         }
         let Some(sha) = ours else {
-            if journal_recorded {
-                let _ = crate::branch_recovery::clear_branch_operation_journal(self.path()).await;
-            }
             return Ok(CheckoutOutcome::default());
         };
         self.resolve_stash_selector(&sha).await?;
@@ -2932,25 +2872,20 @@ impl LocalGit {
             .run_raw_retry_lock(&["stash", "apply", "--index", &sha])
             .await?;
         if ok {
-            let _ = crate::branch_recovery::mark_backup_stash_completed(self.path(), &sha).await;
-            if journal_recorded {
-                let _ = crate::branch_recovery::clear_branch_operation_journal(self.path()).await;
-            }
             return Ok(CheckoutOutcome {
                 stashed: true,
                 pop_conflicted: false,
             });
         }
         if out.contains("CONFLICT") || err.contains("CONFLICT") {
-            // Keep the recovery journal on disk so resume surfaces the full
-            // staged/unstaged/unresolved inventory and dry-run plan.
             return Ok(CheckoutOutcome {
                 stashed: true,
                 pop_conflicted: true,
             });
         }
         // Not a conflict: git restores untracked files BEFORE applying tracked
-        // changes, so the stash entry and recovery journal stay intact on disk.
+        // changes, so the stash entry is still intact and the tree is clean on
+        // `branch`. Say exactly that instead of a bare 502.
         let line = match upstream_err(&err, &out, code) {
             Error::Conflict(m) | Error::Upstream(m) => m,
             e => e.to_string(),

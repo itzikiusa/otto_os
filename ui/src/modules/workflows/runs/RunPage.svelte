@@ -31,12 +31,6 @@
   import { goalWorkPrompt, graphCriteria } from '../goal/goalCheck';
   import ListDetail from '../../../lib/components/side/ListDetail.svelte';
   import ListPane from '../../../lib/components/side/ListPane.svelte';
-  import BranchInspector from './BranchInspector.svelte';
-  import { workflowCheckpointDetail, workflowCheckpointPage } from '../../../lib/api/workflows';
-  import { checkoutRevisions, retryScope } from './runEvidence';
-  import { graphSideEffects } from '../sideEffects';
-  import { auth } from '../../../lib/stores/auth.svelte';
-  import { waitingForOwner } from '../approvalPolicy';
   import RunOverview from './RunOverview.svelte';
   import StepList from './StepList.svelte';
   import StepPane from './StepPane.svelte';
@@ -74,7 +68,6 @@
   let defUnavailable = $state(false);
   let defError = $state<string | null>(null);
   let defRetrying = $state(false);
-  let inspecting = $state<string | null>(null);
   let loading = $state(true);
   let error = $state<string | null>(null);
   let missing = $state(false);
@@ -344,10 +337,7 @@
   const title = $derived(run ? runTitle({ overview: run.overview ?? null, message: null, branch: null, repo: null, pr: null, workflowName: workflowTitle }) : 'Run');
   const runLabel = $derived(run ? `Run #${run.id.slice(-8)}` : 'Run');
   const metrics = $derived(run ? runMetrics(run, now, !inbox) : undefined);
-  const waitingOwner = $derived(run?.waiting_approval && runState === 'needs_you' &&
-    (!run.overview?.attention?.[0] || run.overview.attention[0].node_id === run.approval_node_id)
-    ? waitingForOwner(sync.approvalRequest, auth.me?.id) : '');
-  const badgeWord = $derived(waitingOwner && !stale ? { word: 'Awaiting approval', tone: 'warning' as const } : run && !stale ? runWord(run.overview ?? { state: runState, attention: [] }, { raw: run.status }) : word);
+  const badgeWord = $derived(run && !stale ? runWord(run.overview ?? { state: runState, attention: [] }, { raw: run.status }) : word);
   const crumbs = $derived(viewport.isPhone ? [] : [
     { label: 'Workflows', onclick: onback },
     ...(onopenworkflow ? [{ label: workflowTitle, onclick: onopenworkflow }] : []),
@@ -368,46 +358,20 @@
   type Primary = { action: 'retry' | 'run-again' | 'resume'; label: string; icon: 'refresh' | 'play'; go: () => void } | null;
   const primary = $derived.by((): Primary => {
     if (!run) return null;
-    if (runState === 'failed' && failedNode) return { action: 'retry', label: 'Retry from this step…', icon: 'refresh', go: () => void retryStep(run.id, failedNode, true, { preview: retryPreview(failedNode), stepName: nodeName(failedNode), canRetryOnly: true }) };
+    if (runState === 'failed' && failedNode) return { action: 'retry', label: 'Retry from this step…', icon: 'refresh', go: () => void retryStep(run.id, failedNode, true, { stepName: nodeName(failedNode), canRetryOnly: true }) };
     if (runState === 'paused') return { action: 'resume', label: 'Resume', icon: 'play', go: () => void resumeRun(run.id) };
     if ((runState === 'succeeded' || runState === 'canceled') && onrunagain) return { action: 'run-again', label: 'Run again…', icon: 'play', go: () => onrunagain(run) };
     return null;
   });
   const showStop = $derived(runState === 'running' || runState === 'waiting');
 
-  const pinned = $derived(run?.workflow_version && !fellBackToCurrentDef && !defUnavailable ? graph : null);
-  function retryPreview(id: string): string {
-    if (!pinned) return '';
-    const scope = retryScope(pinned, id);
-    const retry = new Set(scope.retry);
-    const effects = graphSideEffects(pinned).filter(e => retry.has(e.nodeId));
-    return [
-      `Recompute · ${scope.retry.map(nodeName).join(', ')}`,
-      scope.keep.length ? `Keep previous results · ${scope.keep.map(nodeName).join(', ')}` : '',
-      ...effects.map(e => `${e.nodeName} · ${e.summary}`),
-    ].filter(Boolean).join('\n');
-  }
-
-  async function exportMarkdownReport(r: WorkflowRun): Promise<void> {
-    const version = pinned;
-    const reportTitle = title;
-    const workflow = workflowName;
-    const ordered = steps;
-    let revisions: Awaited<ReturnType<typeof checkoutRevisions>>;
-    const final = sync.hasFinalOutput(r) ? sync.finalOutputRaw : null;
-    try {
-      r = await api.get<WorkflowRun>(`/workflow-runs/${encodeURIComponent(r.id)}`);
-      revisions = version ? await checkoutRevisions(version, r, workflowCheckpointPage, workflowCheckpointDetail) : [];
-    } catch (e) {
-      toastError('Couldn’t export the report', e);
-      return;
-    }
+  function exportMarkdownReport(r: WorkflowRun): void {
     const durMs = (r.finished_at ? Date.parse(r.finished_at) : Date.now()) - Date.parse(r.started_at);
     const safeDurMs = Number.isFinite(durMs) ? Math.max(0, durMs) : 0;
     const lines: string[] = [
-      `# ${reportTitle}`,
+      `# ${title}`,
       '',
-      `- **Workflow**: ${workflow || r.workflow_id}`,
+      `- **Workflow**: ${workflowName || r.workflow_id}`,
       `- **Run ID**: \`${r.id}\``,
       `- **Status**: ${word.word || r.status}`,
       `- **Started**: ${r.started_at}`,
@@ -415,27 +379,23 @@
       `- **Duration**: ${elapsed(safeDurMs)}`,
       ...(r.error ? ['', '## Error', '', '```', r.error, '```'] : []),
       '',
-      ...(revisions.length ? ['## Checkout revisions', '', ...revisions.map(c =>
-        `- ${c.repo.replace(/[\r\n]/g, ' ')} · HEAD ${c.head} · Merge base ${c.merge_base ?? 'unavailable'}`), ''] : []),
       '## Steps',
       '',
       '| # | Step | Status | Duration |',
       '|---|------|--------|----------|',
-      ...ordered.map((s, idx) => `| ${idx + 1} | ${s.name.replace(/\|/g, '\\|')} | ${s.node.status} | ${s.node.duration_ms != null ? stepDuration(s.node.duration_ms) : '—'} |`),
+      ...steps.map((s, idx) => `| ${idx + 1} | ${s.name.replace(/\|/g, '\\|')} | ${s.node.status} | ${s.node.duration_ms != null ? stepDuration(s.node.duration_ms) : '—'} |`),
     ];
-    if (final) {
-      lines.push('', '## Final Output', '', final);
+    if (sync.hasFinalOutput(r) && sync.finalOutputRaw) {
+      lines.push('', '## Final Output', '', sync.finalOutputRaw);
     }
     downloadBlob(new Blob([lines.join('\n') + '\n'], { type: 'text/markdown;charset=utf-8' }), `run-${r.id}-report.md`);
   }
 
   // A fresh full read, not the live view (its nodes are summaries after merges).
   async function exportTraceJson(r: WorkflowRun): Promise<void> {
-    const version = pinned;
     try {
       const full = await api.get<WorkflowRun>(`/workflow-runs/${encodeURIComponent(r.id)}`);
-      const revisions = version ? await checkoutRevisions(version, full, workflowCheckpointPage, workflowCheckpointDetail) : null;
-      downloadBlob(new Blob([JSON.stringify({ ...full, checkout_revisions: revisions }, null, 2)], { type: 'application/json;charset=utf-8' }), `run-${r.id}-trace.json`);
+      downloadBlob(new Blob([JSON.stringify(full, null, 2)], { type: 'application/json;charset=utf-8' }), `run-${r.id}-trace.json`);
     } catch (e) {
       toastError('Couldn’t export the trace', e);
     }
@@ -469,9 +429,6 @@
     const items: MenuItem[] = [
       { label: 'Copy link', icon: 'link', action: () => void copyWithToast(runDeepLink(window.location, r.workflow_id, r.id), 'Run link') },
     ];
-    if (!fellBackToCurrentDef && !defUnavailable && r.workflow_version) {
-      items.push({ label: 'Inspect branches and nulls…', icon: 'search', action: () => { inspecting = r.id; } });
-    }
     // A phone has no leading Back to runs (its header row holds ☰ or ‹ Run).
     if (viewport.navDrawer) items.unshift({ label: 'All runs', icon: 'chevronLeft', action: onback });
     if (onopenworkflow) items.push({ label: 'Open workflow', icon: 'workbench', action: onopenworkflow });
@@ -479,7 +436,7 @@
     if (runState === 'failed' && failedNode) items.push({ label: 'Retry this step only', icon: 'refresh', action: () => void retryStep(r.id, failedNode, false) });
     if (runState === 'canceled' && steps.some((s) => s.start !== null)) {
       const last = [...steps].reverse().find((s) => s.start !== null)!;
-      items.push({ label: 'Retry from this step…', icon: 'refresh', action: () => void retryStep(r.id, last.id, true, { preview: retryPreview(last.id), stepName: last.name, canRetryOnly: last.node.status === 'error' }) });
+      items.push({ label: 'Retry from this step…', icon: 'refresh', action: () => void retryStep(r.id, last.id, true, { stepName: last.name, canRetryOnly: last.node.status === 'error' }) });
     }
     if (runState === 'succeeded' && graph.nodes.some((n) => n.kind === 'review_run')) items.push({ label: 'Re-review', icon: 'refresh', action: () => void rereview(r.id) });
     if (runState === 'running' || runState === 'waiting') {
@@ -502,7 +459,7 @@
     {#if sync.checkpointsError}
       <LoadState what="the loop history" variant="compact" error={sync.checkpointsError} empty onretry={() => sync.retryCheckpoints()} />
     {/if}
-    <RunOverview {waitingOwner} {graph} {run} {runState} word={word.word} {entries} {sync} {now} {nodeName} {criteria} onopenstep={openStepTab} staleSince={stale ? heardAt : null} {fellBackToCurrentDef} {defUnavailable} {defError} {defRetrying} onretrydef={() => void retryDefinition()} />
+    <RunOverview {run} {runState} word={word.word} {entries} {sync} {now} {nodeName} {criteria} onopenstep={openStepTab} staleSince={stale ? heardAt : null} {fellBackToCurrentDef} {defUnavailable} {defError} {defRetrying} onretrydef={() => void retryDefinition()} />
     <StepList
       {entries}
       {runState}
@@ -599,16 +556,12 @@
               detail={[`Iteration ${goal.iteration} of ${goal.max_iterations} · ${goal.criteria_met} of ${goal.criteria_total} criteria met`, assignment].filter(Boolean).join('\n\n')}
               waiting={goal.awaiting?.length ? 'Needs you' : null} action="Criteria" onaction={() => openStepTab(RESULT, 'criteria')} />
           {/if}
-          <StepPane onsource={(id) => openStepTab(id ?? RESULT, id === null ? 'input' : 'output')} {pinned} {retryPreview} {run} {sync} {workspaceId} {runState} cardNode={pushed || runState !== 'failed' ? null : failedNode} step={openStep} childId={selected.child} stepNo={openStep ? stepNumber(steps, openStep) : null} stepCount={steps.length} {now} tab={askedTab} {criteria} onselectchild={openStep ? selectChild : undefined} onprev={goPrevStep} onnext={goNextStep} hasPrev={hasPrevStep} hasNext={hasNextStep} />
+          <StepPane {run} {sync} {workspaceId} {runState} cardNode={pushed || runState !== 'failed' ? null : failedNode} step={openStep} childId={selected.child} stepNo={openStep ? stepNumber(steps, openStep) : null} stepCount={steps.length} {now} tab={askedTab} {criteria} onselectchild={openStep ? selectChild : undefined} onprev={goPrevStep} onnext={goNextStep} hasPrev={hasPrevStep} hasNext={hasNextStep} />
         </div>
       </ListDetail>
     {/if}
   </div>
 </PageBody>
-{#if inspecting === runId && run && !fellBackToCurrentDef && !defUnavailable}
-  <BranchInspector {runId} {graph} onclose={() => inspecting = null}
-    onopen={(id) => { inspecting = null; openStepTab(id ?? RESULT, id === null ? 'input' : 'output'); }} />
-{/if}
 {/if}
 
 <style>

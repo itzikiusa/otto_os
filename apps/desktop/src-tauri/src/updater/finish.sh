@@ -18,7 +18,7 @@
 set -u
 APP="$OTTO_APP"; SLOT="$OTTO_SLOT"; PREV="$OTTO_PREVIOUS"; FROM="$OTTO_FROM"; TO="$OTTO_TO"
 STATE="$OTTO_UPDATES/finish.state"; RESULT="$OTTO_UPDATES/last-result.json"
-OPEN="$OTTO_OPEN"; EXE="$OTTO_APP_EXE"; LOGF="${OTTO_LOG:-}"; QUIT_SECS="${OTTO_QUIT_SECS:-30}"; VERIFY_SECS="${OTTO_VERIFY_SECS:-120}"; EXPECTED_API="${OTTO_EXPECTED_API_VERSION:-}"; HEALTH_URL="${OTTO_HEALTH_URL:-}"; CHECKPOINT_FILE="$OTTO_UPDATES/pre-update-checkpoint.json"; DATA_DIR="${OTTO_DATA_DIR:-$(dirname "$OTTO_UPDATES")}"; WINDOWS_FILE="${OTTO_WINDOWS_FILE:-$DATA_DIR/windows.json}"; DB_FILE="${OTTO_DB_FILE:-$DATA_DIR/otto.db}"
+OPEN="$OTTO_OPEN"; EXE="$OTTO_APP_EXE"; LOGF="${OTTO_LOG:-}"; QUIT_SECS="${OTTO_QUIT_SECS:-30}"; VERIFY_SECS="${OTTO_VERIFY_SECS:-120}"
 
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*"; }
 die_at() { [ "${OTTO_FINISH_DIE_AT:-}" = "$1" ] && kill -9 $$; }
@@ -67,30 +67,7 @@ stop_app() {
 }
 meta_version() {
     body="$(curl -fsS --max-time 3 "$OTTO_META_URL" 2>/dev/null)" || return 0
-    jxa 'function run(a){try{var o=JSON.parse(a[0]);var v=typeof o.version==="string"?o.version:"";var api=(typeof o.api_version==="number"&&isFinite(o.api_version))?String(o.api_version):"";return api+":"+v}catch(e){return ""}}' "$body"
-}
-health_ok() {
-    [ -z "$HEALTH_URL" ] && return 0
-    curl -fsS --max-time 3 "$HEALTH_URL" >/dev/null 2>&1
-}
-checkpoint_intact() {
-    [ ! -f "$CHECKPOINT_FILE" ] && return 0
-    raw="$(cat "$CHECKPOINT_FILE" 2>/dev/null)" || return 1
-    [ "$(jxa 'function run(a){try{var o=JSON.parse(a[0]);return (o&&typeof o==="object"&&Array.isArray(o.items))?"ok":"bad"}catch(e){return "bad"}}' "$raw")" = ok ]
-}
-windows_registry_intact() {
-    [ ! -f "$WINDOWS_FILE" ] && return 0
-    raw="$(cat "$WINDOWS_FILE" 2>/dev/null)" || return 1
-    [ "$(jxa 'function run(a){try{var o=JSON.parse(a[0]);return (o&&typeof o==="object"&&Array.isArray(o.windows))?"ok":"bad"}catch(e){return "bad"}}' "$raw")" = ok ]
-}
-db_intact() {
-    [ ! -f "$DB_FILE" ] && return 0
-    if [ -x /usr/bin/sqlite3 ]; then
-        chk="$(/usr/bin/sqlite3 "$DB_FILE" 'PRAGMA quick_check;' 2>/dev/null | head -n 1)"
-        [ "$chk" = ok ] && return 0
-        return 1
-    fi
-    return 0
+    jxa 'function run(a){try{var v=JSON.parse(a[0]).version;return typeof v==="string"?v:""}catch(e){return ""}}' "$body"
 }
 
 journal waiting
@@ -118,38 +95,15 @@ why="the new version did not start"
 end=$(( $(date +%s) + VERIFY_SECS ))
 while [ "$(date +%s)" -lt "$end" ]; do
     if app_pid > /dev/null; then
-        meta="$(meta_version)"
-        case "$meta" in
-            *:*)
-                api="${meta%%:*}"
-                v="${meta#*:}"
-                ;;
-            *)
-                api=""
-                v=""
-                ;;
-        esac
+        v="$(meta_version)"
         if [ "$v" = "$TO" ]; then
-            if [ -n "$EXPECTED_API" ] && [ "$api" != "$EXPECTED_API" ]; then
-                why="missing or incompatible UI API version (expected $EXPECTED_API, daemon reported ${api:-none})"
-            elif ! health_ok; then
-                why="daemon health check did not pass before commit"
-            elif ! checkpoint_intact; then
-                why="saved pre-update checkpoint state failed integrity verification"
-            elif ! windows_registry_intact; then
-                why="restored window registry (windows.json) failed integrity verification"
-            elif ! db_intact; then
-                why="SQLite database (otto.db) failed integrity verification"
-            else
-                rm -rf "$PREV"; mkdir -p "$(dirname "$PREV")"
-                mv "$SLOT" "$PREV" || rm -rf "$SLOT"
-                die_at after_keep
-                result true false "Updated to $TO."
-                exit 0
-            fi
-        else
-            why="the daemon did not report version $TO (last answer: ${v:-none})"
+            rm -rf "$PREV"; mkdir -p "$(dirname "$PREV")"
+            mv "$SLOT" "$PREV" || rm -rf "$SLOT"
+            die_at after_keep
+            result true false "Updated to $TO."
+            exit 0
         fi
+        why="the daemon did not report version $TO (last answer: ${v:-none})"
     fi
     sleep 2
 done

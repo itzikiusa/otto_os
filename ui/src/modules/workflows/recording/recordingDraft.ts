@@ -12,7 +12,6 @@ import { OUTWARD, describeAction, type RecordedAction } from './recordingModel.t
 export type DraftParam = { key: string; label: string; recorded: number; controller: string; job: string };
 export type DraftStep =
   | { id: string; kind: 'investigate'; param: string; controller: string; job: string; label: string }
-  | { id: string; kind: 'read'; request: string; label: string }
   | { id: string; kind: 'manual'; action: RecordedAction; label: string };
 export type Draft = {
   params: DraftParam[];
@@ -41,7 +40,6 @@ const verbOf = (a: RecordedAction): string => {
 };
 const permissionOf = (a: RecordedAction): string | null => {
   switch (a.kind) {
-    case 'api.read': return 'Run the current saved GET request ' + a.request;
     case 'build.open': return 'Read Jenkins builds on controller ' + a.controller;
     case 'build.queue': return 'Queue Jenkins builds on controller ' + a.controller + ' — you approve each one';
     case 'workflow.start': return 'Start workflow ' + a.workflow + ' — you approve each one';
@@ -50,15 +48,6 @@ const permissionOf = (a: RecordedAction): string | null => {
     default: return null;
   }
 };
-
-function manualInput(a: RecordedAction): string {
-  switch (a.kind) {
-    case 'jira.comment': return 'Comment text was omitted. Write it in Jira after approval.';
-    case 'pr.review': return 'Review the current changes and submit your decision manually after approval.';
-    case 'build.queue': return 'Supply build parameters in Jenkins after approval.';
-    default: return 'Supply the run inputs manually after approval.';
-  }
-}
 
 export function draftFrom(actions: readonly RecordedAction[]): Draft {
   const params: DraftParam[] = [];
@@ -82,15 +71,10 @@ export function draftFrom(actions: readonly RecordedAction[]): Draft {
       if (perm) permissions.add(perm);
       continue;
     }
-    if (a.kind === 'api.read') {
-      steps.push({ id: 's' + ++n, kind: 'read', request: a.request, label: 'Read saved request ' + a.request });
-      if (perm) permissions.add(perm);
-      continue;
-    }
     if (OUTWARD.has(a.kind)) {
       const verb = verbOf(a);
       steps.push({ id: 's' + ++n, kind: 'manual', action: a, label: verb });
-      unsupported.push(verb + ' — ' + manualInput(a));
+      unsupported.push(verb + ' — Otto can’t repeat this by itself; the run stops for your approval and you do it');
       if (perm) permissions.add(perm);
     }
   }
@@ -139,21 +123,19 @@ export function preview(draft: Draft, edits?: DraftEdits): PreviewLine[] {
     const condition = (edits?.conditions?.[s.id] ?? '').trim();
     if (s.kind === 'investigate') {
       const v = values[s.param];
-      out.push({ id: s.id, text: 'Investigate build ' + (buildNumberProblem(v) ? '(no build number)' : '#' + v) + ' of ' + s.job + ' — supervised agent, read-only instructions', stop: false, manual: false, condition });
-    } else if (s.kind === 'read') {
-      out.push({ id: s.id, text: s.label + ' · Uses the saved GET definition. Check its current destination and bindings. Unsaved edits and responses were omitted.', stop: false, manual: false, condition });
+      out.push({ id: s.id, text: 'Investigate build ' + (buildNumberProblem(v) ? '(no build number)' : '#' + v) + ' of ' + s.job + ' — read-only', stop: false, manual: false, condition });
     } else {
       out.push({ id: s.id + '-approve', text: 'Stops for your approval: ' + s.label, stop: true, manual: false, condition });
-      out.push({ id: s.id + '-manual', text: 'You do it: ' + s.label + '. ' + manualInput(s.action), stop: false, manual: true, condition: '' });
+      out.push({ id: s.id + '-manual', text: 'You do it: ' + s.label, stop: false, manual: true, condition: '' });
     }
   }
   return out;
 }
 
-function investigatePrompt(s: Extract<DraftStep, { kind: 'investigate' }>): string {
+function investigatePrompt(s: Extract<DraftStep, { kind: 'investigate' }>, p: DraftParam | undefined): string {
   return [
     'Investigate the Jenkins build whose number is the run input field "' + s.param + '"' +
-      ' (#{input.' + s.param + '}), job "' + s.job + '" on the Otto Jenkins controller "' + s.controller + '".',
+      (p ? ' (recorded: #' + p.recorded + ')' : '') + ', job "' + s.job + '" on the Otto Jenkins controller "' + s.controller + '".',
     'Read its result, failed stages, tests and log, then summarize why it failed and the change most likely responsible.',
     'Read-only: never rebuild, replay, abort, comment or post anywhere.',
   ].join('\n');
@@ -183,17 +165,12 @@ export function graphFrom(draft: Draft, edits?: DraftEdits): WorkflowGraph {
     const condition = edits?.conditions?.[s.id];
     if (s.kind === 'investigate') {
       y += 120;
-      nodes.push({ id: s.id, kind: 'agent_prompt', name: s.label, x: 60, y, params: { access_mode: 'approval-required', prompt: investigatePrompt(s) } });
-      link(s.id, condition);
-    } else if (s.kind === 'read') {
-      y += 120;
-      nodes.push({ id: s.id, kind: 'api_run', name: s.label, x: 60, y,
-        params: { method: 'GET', request_id: s.request } });
+      nodes.push({ id: s.id, kind: 'agent_prompt', name: s.label, x: 60, y, params: { prompt: investigatePrompt(s, draft.params.find((p) => p.key === s.param)) } });
       link(s.id, condition);
     } else {
       y += 120;
       nodes.push({ id: s.id + '-approve', kind: 'human_approval', name: 'Approve: ' + s.label, x: 60, y,
-        params: { prompt: 'The recording included an outward action: ' + s.label + '. ' + manualInput(s.action) } });
+        params: { prompt: 'The recording included an outward action: ' + s.label + '. Approve to continue, then do it yourself.' } });
       link(s.id + '-approve', condition);
       y += 120;
       nodes.push({ id: s.id + '-manual', kind: 'log', name: 'You do it: ' + s.label, x: 60, y, params: null });

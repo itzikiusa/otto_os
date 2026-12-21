@@ -171,22 +171,16 @@ export type Row =
   | (RowBase & { kind: 'pending' })
   | (RowBase & { kind: 'error'; message: string })
   | (RowBase & { kind: 'fcomments'; comments: PrComment[]; notShown?: ReadonlySet<PrComment> })
-  | (RowBase & { kind: 'fai'; items: readonly unknown[] })
   | (RowBase & { kind: 'hunk'; hi: number; hunk: Hunk; eff: FileDiff })
   | (RowBase & { kind: 'line'; hi: number; li: number; line: DiffLine })
   | (RowBase & { kind: 'split'; hi: number; sr: SplitRow })
   | (RowBase & { kind: 'comment'; hi: number; comments: PrComment[] })
-  | (RowBase & { kind: 'ai'; hi: number; items: readonly unknown[]; line: number | null; side: 'old' | 'new' | null })
   | (RowBase & { kind: 'composer'; hi: number; at: ComposerAt })
   | (RowBase & { kind: 'more'; hi: number; remaining: number })
   | (RowBase & { kind: 'end' });
 
-export function isOverlayRow(r: Row): boolean {
-  return r.kind === 'comment' || r.kind === 'composer' || r.kind === 'fcomments' || r.kind === 'ai' || r.kind === 'fai';
-}
-
 export function inHunk(r: Row): r is Extract<Row, { hi: number }> & Row {
-  return r.kind === 'line' || r.kind === 'split' || r.kind === 'comment' || r.kind === 'ai' || r.kind === 'composer' || r.kind === 'more';
+  return r.kind === 'line' || r.kind === 'split' || r.kind === 'comment' || r.kind === 'composer' || r.kind === 'more';
 }
 
 export interface FileRowsInput {
@@ -201,10 +195,6 @@ export interface FileRowsInput {
   loadError: string | undefined;
   forceFull: boolean;
   canLoad: boolean;
-  /** Optional file-level AI review overlay cards (promoted to overlay rows). */
-  aiForFile?: readonly unknown[];
-  /** Optional line-level AI review overlay lookup (promoted to overlay rows). */
-  aiForLine?: (newLine: number | null, oldLine: number | null) => readonly unknown[];
 }
 
 function composerOn(at: ComposerAt | null, l: DiffLine | null): boolean {
@@ -263,9 +253,6 @@ export function buildFileRows(i: FileRowsInput): Row[] {
     const comments = orphans.length > 0 ? [...i.fc.unanchored, ...orphans] : i.fc.unanchored;
     rows.push({ kind: 'fcomments', key: `${k}c`, file, comments, notShown: orphans.length > 0 ? new Set(orphans) : undefined });
   }
-  if (i.aiForFile && i.aiForFile.length > 0) {
-    rows.push({ kind: 'fai', key: `${k}fa`, file, items: i.aiForFile });
-  }
   for (let hi = 0; hi < eff.hunks.length; hi++) {
     const hunk = eff.hunks[hi];
     rows.push({ kind: 'hunk', key: `${k}h${hi}`, file, hi, hunk, eff });
@@ -273,22 +260,11 @@ export function buildFileRows(i: FileRowsInput): Row[] {
     let cap = src.length;
     if (src.length > HUNK_LINE_CAP && !i.uncapped?.has(hi)) {
       cap = HUNK_LINE_CAP;
-      if (i.fc || i.composer || i.aiForLine) {
+      if (i.fc || i.composer) {
         for (let j = HUNK_LINE_CAP; j < src.length; j++) {
           const s = src[j];
           const ls = i.split ? [(s as SplitRow).left, (s as SplitRow).right] : [s as DiffLine];
-          const hasAi = i.aiForLine
-            ? i.split
-              ? i.aiForLine(
-                  (s as SplitRow).right?.new_line ?? null,
-                  (s as SplitRow).left?.origin === 'del' ? (s as SplitRow).left!.old_line : null,
-                ).length > 0
-              : i.aiForLine(
-                  (s as DiffLine).origin === 'del' ? null : (s as DiffLine).new_line,
-                  (s as DiffLine).origin === 'del' ? (s as DiffLine).old_line : null,
-                ).length > 0
-            : false;
-          if (hasAi || ls.some((l) => l && (commentsForLine(i.fc, l) || composerOn(i.composer, l)))) {
+          if (ls.some((l) => l && (commentsForLine(i.fc, l) || composerOn(i.composer, l)))) {
             cap = src.length;
             break;
           }
@@ -298,7 +274,6 @@ export function buildFileRows(i: FileRowsInput): Row[] {
     for (let j = 0; j < cap; j++) {
       let cs: PrComment[] | null;
       let comp: boolean;
-      const aiRows: { key: string; items: readonly unknown[]; line: number | null; side: 'old' | 'new' | null }[] = [];
       if (i.split) {
         const sr = src[j] as SplitRow;
         rows.push({ kind: 'split', key: `${k}s${hi}:${j}`, file, hi, sr });
@@ -306,49 +281,13 @@ export function buildFileRows(i: FileRowsInput): Row[] {
         const rc = sr.right && sr.right !== sr.left ? commentsForLine(i.fc, sr.right) : null;
         cs = lc && rc && lc !== rc ? [...lc, ...rc] : (lc ?? rc);
         comp = composerOn(i.composer, sr.left) || composerOn(i.composer, sr.right);
-        if (i.aiForLine) {
-          const newN = sr.right?.new_line ?? null;
-          const oldN = sr.left?.origin === 'del' ? sr.left.old_line : null;
-          const newItems = newN !== null ? i.aiForLine(newN, null) : [];
-          const oldItemsRaw = oldN !== null ? i.aiForLine(null, oldN) : [];
-          // Deduplicate items already attached to the new side (e.g. same-number
-          // replacements), while keeping distinct old-side and new-side findings
-          // as separately keyed overlay rows with their own anchors (OT-14.30).
-          const newKeys = new Set(
-            newItems.map((item) => (item && typeof item === 'object' && 'key' in item ? String((item as { key: unknown }).key) : item)),
-          );
-          const oldItems = oldItemsRaw.filter((item) => {
-            const key = item && typeof item === 'object' && 'key' in item ? String((item as { key: unknown }).key) : item;
-            return !newKeys.has(key);
-          });
-          if (oldItems.length > 0 && newItems.length > 0) {
-            aiRows.push({ key: `${k}ao${hi}:${j}`, items: oldItems, line: oldN, side: 'old' });
-            aiRows.push({ key: `${k}an${hi}:${j}`, items: newItems, line: newN, side: 'new' });
-          } else if (newItems.length > 0) {
-            aiRows.push({ key: `${k}a${hi}:${j}`, items: newItems, line: newN, side: 'new' });
-          } else if (oldItems.length > 0) {
-            aiRows.push({ key: `${k}a${hi}:${j}`, items: oldItems, line: oldN, side: 'old' });
-          }
-        }
       } else {
         const line = src[j] as DiffLine;
         rows.push({ kind: 'line', key: `${k}l${hi}:${j}`, file, hi, li: j, line });
         cs = commentsForLine(i.fc, line);
         comp = composerOn(i.composer, line);
-        if (i.aiForLine) {
-          const newN = line.origin === 'del' ? null : line.new_line;
-          const oldN = line.origin === 'del' ? line.old_line : null;
-          const ai = i.aiForLine(newN, oldN);
-          if (ai.length > 0) {
-            const a = lineAnchor(line);
-            aiRows.push({ key: `${k}a${hi}:${j}`, items: ai, line: a?.line ?? null, side: a?.side ?? null });
-          }
-        }
       }
       if (cs) rows.push({ kind: 'comment', key: `${k}c${hi}:${j}`, file, hi, comments: cs });
-      for (const ar of aiRows) {
-        rows.push({ kind: 'ai', key: ar.key, file, hi, items: ar.items, line: ar.line, side: ar.side });
-      }
       if (comp && i.composer) rows.push({ kind: 'composer', key: `${k}m${hi}:${j}`, file, hi, at: i.composer });
     }
     if (cap < src.length) {
@@ -369,14 +308,10 @@ export function estimateRow(r: Row, mobile: boolean): number {
       return mobile ? 20 : 18;
     case 'comment':
       return 96;
-    case 'ai':
-      return Math.max(96, r.items.length * 116);
     case 'composer':
       return 104;
     case 'fcomments':
       return 120;
-    case 'fai':
-      return Math.max(108, r.items.length * 116);
     case 'more':
       return mobile ? 44 : 32;
     case 'large':

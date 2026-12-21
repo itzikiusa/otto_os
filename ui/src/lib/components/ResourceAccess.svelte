@@ -1,11 +1,5 @@
 <script lang="ts">
-  import AccessHistory from './AccessHistory.svelte';
-  import AccessDecision from './AccessDecision.svelte';
-  import AccessRuleReview from './AccessRuleReview.svelte';
-  import SelfAccess from './SelfAccess.svelte';
-  import { presetStatus, subjectName, unreviewableGrants } from '../accessReview';
   import { newId } from '../id';
-  import { loadErrorText } from '../loadError';
   import { confirmer } from '../confirm.svelte';
   import { announce, announceShown } from '../announce.svelte';
   import Skeleton from './Skeleton.svelte';
@@ -27,7 +21,7 @@
     EffectiveAccess,
     Connection,
   } from '../api/types';
-  let { kind, resourceId, selfOnly = false }: { kind: ResourceKind; resourceId: string; selfOnly?: boolean } = $props();
+  let { kind, resourceId }: { kind: ResourceKind; resourceId: string } = $props();
   let policy = $state<AccessPolicy | null>(null);
   let original = $state('');
   let originalMode = $state<AccessPolicy['mode'] | ''>('');
@@ -45,20 +39,6 @@
   let tab = $state<'rules' | 'effective'>('rules');
   let userId = $state('');
   let child = $state('');
-  let compareId = $state('');
-  let compared = $state.raw<EffectiveAccess | null>(null);
-  let checking = $state(false);
-  let lastDestination = $state('');
-  const savedPolicy = $derived(safeJsonParse<AccessPolicy | null>(original, null));
-  const future = $derived((policy?.rules ?? []).flatMap((rule, i) => rule.children === null
-    ? [`Rule ${i + 1} · ${subjectName(rule, subjects)} · ${rule.effect === 'allow' ? 'Allow' : 'Deny'} · ${rule.operations.map(operationLabel).join(', ')}`]
-    : []));
-  function clearResults() {
-    effectiveGeneration++;
-    effective = null;
-    compared = null;
-    checking = false;
-  }
   let effective = $state.raw<EffectiveAccess | null>(null);
   let generation = 0;
   let effectiveGeneration = 0;
@@ -90,19 +70,15 @@
         }
       }
     } catch (e) {
-      if (g === generation) error = loadErrorText(e);
+      if (g === generation) error = String(e);
     } finally {
       if (g === generation) loading = false;
     }
   }
   $effect(() => {
-    if (selfOnly) return;
     const k = kind,
       id = resourceId;
     untrack(() => {
-      clearResults();
-      compareId = '';
-      lastDestination = '';
       void load(k, id);
     });
     return () => {
@@ -123,20 +99,12 @@
     )
       return;
     if (g !== generation || busy) return;
-    clearResults();
-    compareId = '';
     await load(kind, resourceId);
   }
   $effect(() => {
-    if (selfOnly) return;
     const k = kind, id = resourceId;
     return resourceAccess.subscribe((change) => {
-      if (change.type === 'reset' && change.identity) {
-        clearResults();
-        compareId = '';
-        lastDestination = '';
-        void load(k, id);
-      }
+      if (change.type === 'reset' && change.identity) void load(k, id);
     });
   });
 
@@ -159,13 +127,11 @@
     op: string,
     checked: boolean,
   ) {
-    if (field === 'operations' && op === 'change_execute' && !checked && rule.metadata) rule.metadata.change_freeze = false;
     rule[field] = checked ? [...rule[field], op] : rule[field].filter((x) => x !== op);
   }
   function applyRole(rule: AccessRule, roleId: string) {
     const role = subjects.roles.find((r) => r.id === roleId);
     if (!role) return;
-    rule.metadata = { ...rule.metadata, preset_id: role.id, change_freeze: !!rule.metadata?.change_freeze && role.operations.includes('change_execute') };
     rule.operations = [...role.operations];
     rule.grantable_operations = rule.effect === 'allow' ? [...role.grantable_operations] : [];
   }
@@ -185,21 +151,20 @@
         previewSnapshot = snapshot;
       }
     } catch (e) {
-      if (g === generation) error = loadErrorText(e);
+      if (g === generation) error = String(e);
     } finally {
       if (g === generation) busy = false;
     }
   }
   async function save() {
-    if (!policy || busy || !previewCurrent || !preview?.token || preview.issues.length) return;
+    if (!policy || busy || !previewCurrent || preview?.issues.length) return;
     const g = generation;
     busy = true;
     error = '';
     try {
-      const saved = await accessApi.save(safeJsonClone(policy), preview.token);
+      const saved = await accessApi.save(safeJsonClone(policy), preview?.token);
       if (g !== generation) return;
       policy = saved;
-      lastDestination = '';
       original = JSON.stringify(saved);
       if (typeof originalMode === 'string') originalMode = saved.mode;
       preview = null;
@@ -209,7 +174,6 @@
       resourceAccess.invalidate();
     } catch (e) {
       if (g === generation) {
-        lastDestination = preview?.destination ?? '';
         error = String(e);
         preview = null;
       }
@@ -218,25 +182,15 @@
     }
   }
   async function inspect() {
-    clearResults();
-    const g = effectiveGeneration;
-    const resourceGeneration = generation;
+    const g = ++effectiveGeneration;
+    effective = null;
     error = '';
     if (!userId) return;
-    checking = true;
     try {
-      const scope = child.trim() || undefined;
-      const [first, second] = await Promise.all([
-        accessApi.effective(kind, resourceId, userId, scope),
-        compareId && compareId !== userId ? accessApi.effective(kind, resourceId, compareId, scope) : null,
-      ]);
-      if (g !== effectiveGeneration || resourceGeneration !== generation) return;
-      effective = first;
-      compared = second;
+      const result = await accessApi.effective(kind, resourceId, userId, child.trim() || undefined);
+      if (g === effectiveGeneration) effective = result;
     } catch (e) {
-      if (g === effectiveGeneration && resourceGeneration === generation) error = String(e);
-    } finally {
-      if (g === effectiveGeneration) checking = false;
+      if (g === effectiveGeneration) error = String(e);
     }
   }
   function changedOperations(
@@ -249,9 +203,6 @@
   }
 </script>
 
-{#if selfOnly}
-  {#key resourceId}<SelfAccess {kind} {resourceId} />{/key}
-{:else}
 <section class="access-editor" aria-label="Resource access">
   <header>
     <div>
@@ -285,7 +236,7 @@
         >Access mode<select
           aria-label="Access mode"
           bind:value={policy.mode}
-          disabled={!auth.isRoot || auth.isImpersonating || busy}
+          disabled={!auth.isRoot || busy}
           ><option value="legacy">Legacy feature permissions</option><option value="enforced"
             >Enforced resource permissions</option
           ></select
@@ -296,14 +247,7 @@
           ? 'Legacy mode uses existing feature permissions. Configure rules and review the comparison before activation.'
           : 'Only matching grants allow access. Root is the owner exception. Feature, workspace, token and native permissions still apply.'}
       </p>
-      {#if future.length}
-        <details>
-          <summary>Includes future children · {future.length} {future.length === 1 ? 'rule' : 'rules'}</summary>
-          {#each future as item}<p class="hint">{item}</p>{/each}
-        </details>
-      {/if}
-      {#if auth.isImpersonating}<p class="hint">Impersonation uses the selected person’s permissions. It cannot authorize an independent review or change access here. Exit impersonation to edit.</p>{/if}
-      <fieldset disabled={busy || auth.isImpersonating}>
+      <fieldset disabled={busy}>
         {#each policy.rules as rule, i (rule.id)}
           <article class="rule" aria-label={`Rule ${i + 1}`}>
             <div class="rule-head">
@@ -338,11 +282,9 @@
                   aria-label="Effect"
                   bind:value={rule.effect}
                   onchange={() => {
-                    if (rule.effect === 'allow' && rule.metadata) rule.metadata.change_freeze = false;
                     if (rule.effect === 'deny') {
                       rule.grantable_operations = [];
                       rule.credential_connection_id = null;
-                      if (rule.metadata) rule.metadata.expires_at = null;
                     }
                   }}><option value="allow">Allow</option><option value="deny">Deny</option></select
                 ></label
@@ -392,18 +334,6 @@
               Unchecked operations inherit other rules. Use a Deny rule to restrict access. Presets
               copy operations; later preset edits do not change this rule.
             </p>
-            {#if rule.metadata?.preset_id}<p class="hint">{presetStatus(rule, rolesForKind)}</p>{/if}
-            {#if auth.isRoot && !auth.isImpersonating}
-              <AccessRuleReview {rule} onupdate={(changes) => { rule.metadata = { ...rule.metadata, ...changes }; }} />
-            {:else if rule.metadata?.note || rule.metadata?.review_on || rule.metadata?.expires_at}
-              <details>
-                <summary>Exception details · Read only</summary>
-                <p>Only the owner can edit a rule with an exception note, review date or expiry.</p>
-                {#if rule.metadata.expires_at}<p>Expires {rule.metadata.expires_at}</p>{/if}
-                {#if rule.metadata.review_on}<p>Review on {rule.metadata.review_on}</p>{/if}
-                {#if rule.metadata.note}<p dir="auto">{rule.metadata.note}</p>{/if}
-              </details>
-            {/if}
             <div class="operations">
               {#each accessOperations[kind] as op}<label
                   ><input
@@ -445,9 +375,6 @@
                   ></label
                 >
                 <p class="hint">
-                  {#if rule.credential_connection_id && subjects.missing_profiles?.includes(rule.credential_connection_id)}
-                    <strong class="error">The assigned profile was removed. Choose a replacement before saving.</strong>
-                  {/if}
                   Use a saved connection with restricted database credentials for this scope. Native
                   privileges are verified before execution.
                 </p>{/if}
@@ -460,10 +387,10 @@
         <button class="btn" onclick={addRule}>Add rule</button>
       </fieldset>
       <div class="actions">
-        <button class="btn" disabled={busy || auth.isImpersonating || (!dirty && kind !== 'mcp_server' && kind !== 'connection')} onclick={review}>{dirty ? 'Review changes' : kind === 'connection' ? 'Review credentials' : 'Review recent access'}</button
+        <button class="btn" disabled={busy || !dirty} onclick={review}>Review changes</button
         ><button
           class="btn primary"
-          disabled={busy || auth.isImpersonating || !dirty || !previewCurrent || !preview?.token || !!preview.issues.length}
+          disabled={busy || !dirty || !previewCurrent || !!preview?.issues.length}
           onclick={save}
           >{policy.mode === 'enforced' && originalMode === 'legacy'
             ? 'Activate enforced access'
@@ -472,44 +399,6 @@
       </div>
       {#if previewCurrent && preview}<section class="preview" aria-label="Access comparison">
           <h4>Review access changes</h4>
-          {#if preview.destination}
-            {#if lastDestination && lastDestination !== preview.destination}
-              <p class="error">Destination changed. Previous target · {lastDestination}</p>
-            {/if}
-            <p class="hint">Current target and configuration · {preview.destination}</p>
-          {/if}
-          {#if kind === 'connection' && policy.mode === 'enforced' && policy.rules.some(rule => rule.effect === 'allow' && rule.operations.includes('change_submit'))}
-            {#each unreviewableGrants(preview.changes) as gap}
-              <p class="error">{gap.name} has no independent approver for database changes · {gap.child ?? 'Whole resource'}</p>
-            {/each}
-          {/if}
-          {#if preview.credential_scope?.length}
-            <details>
-              <summary>Verified native permissions</summary>
-              <p class="hint">Observed database grants by operation. Named grants cannot prove coverage for future databases. Execution checks these permissions again.</p>
-              {#each preview.credential_scope as proof}
-                <p>Rule {policy.rules.findIndex(rule => rule.id === proof.rule_id) + 1} · {operationLabel(proof.operation)}
-                  · {proof.covered} of {proof.requested ?? 'all'} databases verified</p>
-              {/each}
-            </details>
-          {/if}
-          {#if kind === 'connection' && policy.rules.some(rule => rule.effect === 'allow' && rule.operations.some(op => op.startsWith('db_') && !preview?.credential_scope?.some(p => p.rule_id === rule.id && p.operation === op)))}
-            <p class="hint">Some database operations have no verified native scope. Skipped checks and failed checks do not prove coverage.</p>
-          {/if}
-          {#if preview.history?.length}
-            <AccessHistory events={preview.history} {subjects} rules={policy.rules} />
-          {:else if kind === 'mcp_server' && auth.isRoot}
-            <p class="hint">No recorded outbound calls to replay from the last 30 days.</p>
-          {/if}
-          {#if kind === 'mcp_server' && originalMode === 'legacy' && policy.mode === 'enforced'}
-            <p>Stop active clients before activation. Restart direct MCP clients through the governed gateway after saving.</p>
-          {/if}
-          {#each preview.changes as change}
-            {#if change.reduced?.length}<p>{change.display_name} loses delegation · {change.reduced.map(operationLabel).join(', ')}</p>{/if}
-            {#each change.children ?? [] as scope}
-              {#if scope.reduced?.length}<p>{change.display_name} · {scope.child} loses delegation · {scope.reduced.map(operationLabel).join(', ')}</p>{/if}
-            {/each}
-          {/each}
           {#each preview.issues as issue}<p class="error">{issue}</p>{/each}
           <p class="hint">
             Comparison includes existing users and every named child scope in the policy.
@@ -547,40 +436,52 @@
         </section>{/if}
     {:else}
       <div class="fields">
-        <label>User
-          <select aria-label="User" bind:value={userId} onchange={(e) => { if (e.currentTarget.value === compareId) compareId = ''; clearResults(); }}>
-            <option value="">Choose user</option>
-            {#each subjects.users as u}<option value={u.id}>{u.display_name} (@{u.username})</option>{/each}
-          </select>
-        </label>
-        <label>Compare with
-          <select bind:value={compareId} onchange={clearResults}>
-            <option value="">No comparison</option>
-            {#each subjects.users as u}<option value={u.id} disabled={u.id === userId}>{u.display_name} (@{u.username})</option>{/each}
-          </select>
-        </label>
-        <label>Child scope
-          <input dir="auto" bind:value={child} oninput={clearResults} placeholder={scopeHint[kind]} />
-        </label>
-        <button class="btn" disabled={!userId || checking} onclick={inspect}>{checking ? 'Checking…' : 'Check access'}</button>
+        <label
+          >User<select
+            aria-label="User"
+            bind:value={userId}
+            onchange={() => {
+              effective = null;
+            }}
+            ><option value="">Choose user</option>{#each subjects.users as u}<option value={u.id}
+                >{u.display_name} (@{u.username})</option
+              >{/each}</select
+          ></label
+        ><label
+          >Child scope<input dir="auto"
+            bind:value={child}
+            oninput={() => {
+              effective = null;
+            }}
+            placeholder={scopeHint[kind]}
+          /></label
+        ><button class="btn" disabled={!userId} onclick={inspect}>Check access</button>
       </div>
-      <p class="hint">Saved permissions for this scope. Credentials and approvals are checked again at execution.</p>
-      {#if effective && savedPolicy}
-        {#each [effective, compared] as entry}
-          {#if entry?.membership}<p>{subjects.users.find(u => u.id === entry.user_id)?.display_name} · {entry.membership}</p>{/if}
-        {/each}
-        {#each Object.keys(effective.operations) as op}
-          <div class="decision">
-            <strong>{operationLabel(op)}</strong>
-            <AccessDecision result={effective} {op} {subjects} policy={savedPolicy} />
-            {#if compared}<AccessDecision result={compared} {op} {subjects} policy={savedPolicy} />{/if}
-          </div>
-        {/each}
-      {/if}
+      <p class="hint">
+        Saved permissions for this user and scope. Native credential and operation approval checks
+        also run when executing.
+      </p>
+      {#if effective}
+        {@const ruleIdxById = new Map((policy?.rules ?? []).map((r, idx) => [r.id, idx]))}
+        <div class="decisions">
+          {#each Object.entries(effective.operations) as [op, decision]}<div class="decision">
+              <strong>{operationLabel(op)}</strong><span class:allowed={decision.allowed}
+                >{decision.allowed ? 'Allowed' : 'Denied'}</span
+              >
+              <p>{decision.reason}</p>
+              {#if decision.matched_rule_ids.length}<small
+                  >Matching rules: {decision.matched_rule_ids
+                    .map((id) => {
+                      const index = ruleIdxById.get(id) ?? -1;
+                      return index < 0 ? id : `Rule ${index + 1}`;
+                    })
+                    .join(', ')}</small
+                >{/if}
+            </div>{/each}
+        </div>{/if}
     {/if}
   {/if}
 </section>
-{/if}
 
 <style>
   .access-editor {
@@ -693,15 +594,22 @@
     gap: 12px;
   }
   .decision {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 10px;
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 6px;
     border-block-end: 1px solid var(--border);
     padding: 12px 0;
     font-size: var(--fs-s);
   }
-  .decision > strong { flex-basis: 100%; }
-  .hint, .preview { overflow-wrap: anywhere; }
+  .decision p,
+  .decision small {
+    grid-column: 1/-1;
+    color: var(--text-dim);
+    overflow-wrap: anywhere;
+  }
+  .allowed {
+    color: var(--success);
+  }
   details summary {
     cursor: pointer;
     font-size: var(--fs-s);

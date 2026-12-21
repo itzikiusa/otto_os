@@ -22,8 +22,6 @@
   import { toasts } from '../../lib/toast.svelte';
   import { ws, SCRATCH_WORKSPACE_ID } from '../../lib/stores/workspace.svelte';
   import { ide, type IdeFsEntry, type IdeFsTreeResp, type IdeNetworkBridgeConfig } from './ideStore.svelte';
-  import { ideRemoteRecovery } from './store/ideRemoteRecoveryState.svelte';
-  import { connectAndReconcileSshTarget } from './store/ideSshReconnect';
   import { ideProjectRecents } from './shell/ideProjectRecents.svelte';
   import IdeNetworkBridgeCard from './shell/IdeNetworkBridgeCard.svelte';
   import {
@@ -295,7 +293,6 @@
       }
       switching = true;
       try {
-        ideRemoteRecovery.invalidateTargetSession({ kind: 'local', root });
         if (!(await ide.setLocalTarget(root, localWsId))) return;
         if (pendingBridge) {
           await ide.saveEnvironment({
@@ -327,14 +324,7 @@
 
     switching = true;
     try {
-      const outcome = await connectAndReconcileSshTarget({
-        ide,
-        recovery: ideRemoteRecovery,
-        conn,
-        root,
-        endpoint: connEndpointText(conn),
-      });
-      if (!outcome.connected) return;
+      if (!(await ide.setSshTarget(conn.id, root, conn.name))) return;
       toasts.success(`Connected to ${conn.name}`, root);
       close();
     } finally {

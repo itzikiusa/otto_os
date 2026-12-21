@@ -25,20 +25,48 @@ pub(super) struct ServerStages<'a> {
     pub injection_risk: &'a str,
     pub mutating: bool,
     pub tool_require_approval: bool,
-    /// When set, the tool's capability contract drifted since review and
-    /// standing permissions are suspended until reviewed (OT-24.02).
-    pub capability_diff_summary: Option<String>,
-    pub binding: super::binding::CallBinding,
+    pub args_hash: String,
     /// Set once a single-use approval was consumed for this call.
     pub approval_id_used: Option<String>,
-    /// Measured time spent waiting on human approval before this call resumed (OT-24.08).
-    pub approval_wait_ms: u64,
     /// Set once a policy-required preview of these args licensed this call.
     pub preview_used: bool,
-    /// Policy verdict decided by `stages.policy()` (OT-24.11).
-    pub evaluated_policy_verdict: String,
-    /// Effective approval gate decided by `stages.approval_gate()` (OT-24.11).
-    pub effective_requires_approval: bool,
+}
+
+/// The identity of a previewed call: the same caller, server, tool and
+/// exact arguments (canonical hash) — what a later real call must match.
+fn preview_key(s: &ServerStages<'_>) -> String {
+    format!(
+        "{}|{}|{}|{}|{}",
+        s.ctx.workspace_id.as_deref().unwrap_or(""),
+        s.ctx.caller_user_id.as_deref().unwrap_or(""),
+        s.server.id,
+        s.tool_name,
+        s.args_hash
+    )
+}
+
+impl McpService {
+    /// Remember a preview returned for `key` (dropping expired ones).
+    pub(super) fn record_preview(&self, key: String) {
+        let ttl = std::time::Duration::from_secs(APPROVAL_TTL_MINS as u64 * 60);
+        if let Ok(mut m) = self.previews.lock() {
+            m.retain(|_, at| at.elapsed() < ttl);
+            m.insert(key, std::time::Instant::now());
+        }
+    }
+
+    /// Whether an unexpired preview exists for `key`; `consume` uses it up.
+    pub(super) fn take_preview(&self, key: &str, consume: bool) -> bool {
+        let ttl = std::time::Duration::from_secs(APPROVAL_TTL_MINS as u64 * 60);
+        let Ok(mut m) = self.previews.lock() else {
+            return false;
+        };
+        let live = m.get(key).is_some_and(|at| at.elapsed() < ttl);
+        if consume || !live {
+            m.remove(key);
+        }
+        live
+    }
 }
 
 #[async_trait]
@@ -65,28 +93,11 @@ impl Stages for ServerStages<'_> {
             caller_kind: &self.ctx.caller_kind,
             workspace_id: self.ctx.workspace_id.as_deref(),
         };
-        let (effect, matched_rule_id) = policy::evaluate_with_match(&rules, &pctx);
-        Ok(match effect {
-            Effect::Allow => {
-                self.evaluated_policy_verdict = "allow".into();
-                PolicyVerdict::Allow
-            }
-            Effect::Deny(reason) => {
-                self.evaluated_policy_verdict = "deny".into();
-                let tagged = match matched_rule_id {
-                    Some(id) => crate::diagnostics::format_policy_denial_reason(&id, &reason),
-                    None => reason,
-                };
-                PolicyVerdict::Deny(tagged)
-            }
-            Effect::RequireApproval(_) => {
-                self.evaluated_policy_verdict = "require_approval".into();
-                PolicyVerdict::RequireApproval
-            }
-            Effect::RequireDryRun(_) => {
-                self.evaluated_policy_verdict = "require_dry_run".into();
-                PolicyVerdict::RequireDryRun
-            }
+        Ok(match policy::evaluate(&rules, &pctx) {
+            Effect::Allow => PolicyVerdict::Allow,
+            Effect::Deny(reason) => PolicyVerdict::Deny(reason),
+            Effect::RequireApproval(_) => PolicyVerdict::RequireApproval,
+            Effect::RequireDryRun(_) => PolicyVerdict::RequireDryRun,
         })
     }
 
@@ -109,10 +120,8 @@ impl Stages for ServerStages<'_> {
     async fn approval_gate(&mut self, policy_requires: bool) -> ApprovalGate {
         let dangerous_default =
             self.risk_label == "dangerous" && self.svc.require_approval_dangerous().await;
-        let needed = policy_requires || self.tool_require_approval || dangerous_default;
-        self.effective_requires_approval = needed;
         ApprovalGate {
-            needed,
+            needed: policy_requires || self.tool_require_approval || dangerous_default,
             auto_approvable: false,
         }
     }
@@ -127,13 +136,12 @@ impl Stages for ServerStages<'_> {
         match self
             .svc
             .approvals()
-            .find_usable_in(
+            .find_usable(
                 ctx.workspace_id.as_deref(),
                 Some(&server.id),
                 tool_name,
-                &self.binding.exact,
+                &self.args_hash,
                 ctx.caller_user_id.as_deref(),
-                Some(ctx.caller_session_id.as_deref()),
             )
             .await?
         {
@@ -150,17 +158,6 @@ impl Stages for ServerStages<'_> {
                         self.deny("approval was already used").await?,
                     ));
                 }
-                // Measure real approval wait from request creation to decision (OT-24.08).
-                if let Ok(created) = chrono::DateTime::parse_from_rfc3339(&approval.created_at) {
-                    let ended = approval
-                        .decided_at
-                        .as_deref()
-                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                        .map(|dt| dt.with_timezone(&Utc))
-                        .unwrap_or_else(Utc::now);
-                    let wait = ended.signed_duration_since(created.with_timezone(&Utc));
-                    self.approval_wait_ms = wait.num_milliseconds().max(0) as u64;
-                }
                 self.approval_id_used = Some(appr_id);
                 Ok(Approval::Granted)
             }
@@ -172,7 +169,6 @@ impl Stages for ServerStages<'_> {
                 let redacted = redact_json(self.args).value.to_string();
                 let expires =
                     (Utc::now() + ChronoDuration::minutes(APPROVAL_TTL_MINS)).to_rfc3339();
-                let destination = self.binding.approval_label(self.svc, ctx).await?;
                 let (appr, created_new) = self
                     .svc
                     .approvals()
@@ -183,18 +179,12 @@ impl Stages for ServerStages<'_> {
                         server_name: Some(server.name.clone()),
                         tool: Some(tool_name.to_string()),
                         title: format!("{} → {}", server.name, tool_name),
-                        detail: Some(match self.capability_diff_summary.as_deref() {
-                            Some(summary) => format!(
-                                "{destination}\nStanding permissions held for '{tool_name}' on '{}': {summary}",
-                                server.name
-                            ),
-                            None => format!(
-                                "{destination}\nApprove {risk_label} MCP tool '{tool_name}' on server '{}'.",
-                                server.name
-                            ),
-                        }),
+                        detail: Some(format!(
+                            "Approve {risk_label} MCP tool '{tool_name}' on server '{}'.",
+                            server.name
+                        )),
                         args_redacted_json: redacted,
-                        args_hash: Some(self.binding.exact.clone()),
+                        args_hash: Some(self.args_hash.clone()),
                         risk_label: Some(risk_label.to_string()),
                         requested_by: ctx.caller_user_id.clone(),
                         requested_by_kind: Some(ctx.caller_kind.clone()),
@@ -228,26 +218,14 @@ impl Stages for ServerStages<'_> {
         }
     }
 
-    // 5. dry-run = pure simulation (never calls the tool). design §14 F4 + OT-24.11.
+    // 5. dry-run = pure simulation (never calls the tool). design §14 F4.
     async fn dry_run(&mut self) -> Result<InvokeOutcome> {
-        let policy_verdict = if self.evaluated_policy_verdict.is_empty() {
-            "allow"
-        } else {
-            self.evaluated_policy_verdict.as_str()
-        };
-        let needs_approval = self.effective_requires_approval
-            || self.tool_require_approval
-            || policy_verdict == "require_approval"
-            || (self.risk_label == "dangerous" && self.svc.require_approval_dangerous().await);
-        let boundary = crate::diagnostics::build_dry_run_preview(
-            &self.server.name,
-            self.tool_name,
-            self.args,
-            self.risk_label,
-            policy_verdict,
-            needs_approval,
-            self.capability_diff_summary.is_some(),
-        );
+        let preview = json!({
+            "executed": false,
+            "mode": "preview",
+            "would_call": { "server": self.server.name, "tool": self.tool_name, "arguments": redact_json(self.args).value },
+            "note": "dry-run: arguments validated and target resolved; the tool was NOT executed",
+        });
         self.svc
             .audit_terminal(
                 self.server,
@@ -261,25 +239,16 @@ impl Stages for ServerStages<'_> {
                 self.approval_id_used.as_deref(),
             )
             .await?;
-        let destination = self.svc.record_preview(&self.binding);
-        let preview = json!({
-            "executed": false,
-            "mode": "preview",
-            "would_call": { "server": self.server.name, "tool": self.tool_name, "arguments": redact_json(self.args).value },
-            "simulated_decision": boundary.simulated_decision,
-            "verified_by_simulation": boundary.verified_by_simulation,
-            "unverified_downstream": boundary.unverified_downstream,
-            "note": format!("{destination}\n{}", boundary.note),
-        });
+        self.svc.record_preview(preview_key(self));
         Ok(InvokeOutcome::DryRun { preview })
     }
 
     async fn has_prior_dry_run(&mut self) -> bool {
-        self.svc.take_preview(&self.binding, false)
+        self.svc.take_preview(&preview_key(self), false)
     }
 
     async fn consume_prior_dry_run(&mut self) {
-        self.preview_used = self.svc.take_preview(&self.binding, true);
+        self.preview_used = self.svc.take_preview(&preview_key(self), true);
     }
 
     // 6. Fail-closed audit: insert the row BEFORE running so an audit failure

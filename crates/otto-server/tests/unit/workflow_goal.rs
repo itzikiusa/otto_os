@@ -106,15 +106,12 @@ async fn fixture(ws_id: &str, graph: WorkflowGraph, on_disk: bool) -> Fx {
 
 impl Fx {
     fn drive(&self) -> tokio::task::JoinHandle<()> {
-        self.drive_with_input(json!({}))
-    }
-    fn drive_with_input(&self, input: Value) -> tokio::task::JoinHandle<()> {
         tokio::spawn(run_workflow(
             self.ctx.clone(),
             self.ws.clone(),
             self.wf.clone(),
             self.run_id.clone(),
-            input,
+            json!({}),
             RunScope::default(),
             None,
         ))
@@ -1707,13 +1704,32 @@ async fn a_reentered_run_that_no_longer_validates_keeps_its_steps() {
 /// gate exposes (the approval is checked against it).
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_siblings_publish_keeps_the_gates_preview() {
-    let fx = setup("approval-preview", gate_graph(Some(300))).await;
-    let preview = workflow_approval::reviewed_preview(&fx).await;
-    let _driver = fx.drive_with_input(json!({"publication_preview":preview}));
+    let body = "Reviewed body";
+    let preview = json!({
+        "story_id": "s1", "kind": "jira", "body_md": body,
+        "account_label": "Jira", "account_url": "https://jira.invalid",
+        "request": {"account_id": "acc", "project_key": "PRJ", "issue_type": "Story",
+            "reviewed_account_url": "https://jira.invalid",
+            "reviewed_content": {"version_id": null, "body_sha256": otto_core::text::content_sha256(body),
+                "title": "T", "source_kind": "draft", "url": ""}},
+    });
+    let graph = WorkflowGraph {
+        nodes: vec![
+            node(
+                "start",
+                "transform",
+                json!({"json": {"publication_preview": preview}}),
+            ),
+            node("gate", "human_approval", json!({})),
+            node("d", "delay", json!({"ms": 300})),
+        ],
+        edges: vec![edge("start", "gate"), edge("start", "d")],
+    };
+    let fx = setup("approval-preview", graph).await;
+    let _driver = fx.drive();
     let run = until(&fx, "d", |n| n.status == NodeStatus::Success).await;
-    assert!(run.waiting_approval, "{:?}", run.nodes);
+    assert!(run.waiting_approval);
     let out = state(&run, "gate").output.clone();
-    assert!(out.as_ref().unwrap()["approval_request"]["id"].is_string());
     assert_eq!(
         out.and_then(|o| o.get("publication_preview").cloned()),
         Some(preview)
@@ -1989,23 +2005,19 @@ async fn a_step_that_starts_again_drops_its_old_error_class() {
     assert_eq!(state(&run, "a").error_class, None);
 }
 
-/// Exercise the same task-local permit as `spawn_run`, on a gate owned by
-/// just this test. Other drivers can take a daemon-wide slot between release
-/// and observation even when the fixtures that fill that gate serialize.
+/// A run on `spawn_run` whose agent step asked its question, with every run
+/// slot then taken by the test (the parked run gave its own back).
 async fn asked_with_the_run_gate_full(
     ws: &str,
     f: &Fake,
-    gate: &'static tokio::sync::Semaphore,
-) -> (Fx, tokio::sync::SemaphorePermit<'static>) {
+) -> (Fx, Vec<tokio::sync::SemaphorePermit<'static>>) {
     f.ask.store(true, std::sync::atomic::Ordering::SeqCst);
     let graph = WorkflowGraph {
         nodes: vec![node("start", "log", json!({})), agent("a")],
         edges: vec![edge("start", "a")],
     };
     let fx = setup(ws, graph).await;
-    let permit = gate.try_acquire().unwrap();
-    let driver = DriverGuard::register(&fx.run_id);
-    let run = run_workflow(
+    spawn_run(
         fx.ctx.clone(),
         fx.ws.clone(),
         fx.wf.clone(),
@@ -2014,17 +2026,19 @@ async fn asked_with_the_run_gate_full(
         RunScope::default(),
         None,
     );
-    tokio::spawn(async move {
-        let _driver = driver;
-        RUN_PERMIT
-            .scope(std::cell::RefCell::new((gate, Some(permit))), run)
-            .await;
-    });
     until(&fx, "a", |n| n.attention.is_some()).await;
-    let held = tokio::time::timeout(Duration::from_secs(5), gate.acquire())
-        .await
-        .expect("the parked run gives its slot back")
-        .unwrap();
+    let gate =
+        otto_workflows::run_queue::gate_for(otto_workflows::run_queue::lane_of(&fx.wf.graph));
+    let t0 = Instant::now();
+    let mut held = vec![];
+    while held.len() < otto_workflows::run_queue::max_parallel_runs() {
+        held.extend(gate.try_acquire().ok());
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "the parked run gives its slot back"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     (fx, held)
 }
 
@@ -2033,18 +2047,18 @@ async fn asked_with_the_run_gate_full(
 /// a run that waits on a person (it held it, and burnt its time budget).
 #[tokio::test]
 async fn a_step_asking_again_before_it_retook_its_slot_stays_parked() {
-    static GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let _fixture = RUN_GATE_FIXTURE.lock().await;
     let (f, _fake) = fake();
     f.ask_again.store(true, std::sync::atomic::Ordering::SeqCst);
-    let (fx, held) = asked_with_the_run_gate_full("retake-again", &f, &GATE).await;
+    let (fx, mut held) = asked_with_the_run_gate_full("retake-again", &f).await;
     f.answer.store(true, std::sync::atomic::Ordering::SeqCst);
     let again = |n: &NodeRunState| n.attention.as_ref().is_some_and(|a| a.text == "And then?");
     until(&fx, "a", again).await;
-    drop(held);
+    held.pop();
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(GATE.available_permits(), 1, "the parked run took no slot");
-    let run = fx.repo.get_run(&fx.run_id).await.unwrap();
-    assert!(running(&run, "a") && again(state(&run, "a")));
+    let gate =
+        otto_workflows::run_queue::gate_for(otto_workflows::run_queue::lane_of(&fx.wf.graph));
+    assert_eq!(gate.available_permits(), 1, "the parked run took no slot");
     fx.repo.request_cancel(&fx.run_id).await.unwrap();
     assert_eq!(fx.settled().await.status, RunStatus::Canceled);
 }
@@ -2054,203 +2068,15 @@ async fn a_step_asking_again_before_it_retook_its_slot_stays_parked() {
 /// watch, so a Cancel still stops the run at once.
 #[tokio::test]
 async fn a_cancel_stops_a_retry_waiting_to_retake_its_slot() {
-    static GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let _fixture = RUN_GATE_FIXTURE.lock().await;
     let (f, _fake) = fake();
     f.fail_asked
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let (fx, _held) = asked_with_the_run_gate_full("retake-retry", &f, &GATE).await;
+    let (fx, _held) = asked_with_the_run_gate_full("retake-retry", &f).await;
     f.answer.store(true, std::sync::atomic::Ordering::SeqCst);
     tokio::time::sleep(Duration::from_millis(300)).await;
     fx.repo.request_cancel(&fx.run_id).await.unwrap();
     let t0 = Instant::now();
     assert_eq!(fx.settled().await.status, RunStatus::Canceled);
     assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
-}
-
-#[path = "workflow_trigger_age.rs"]
-mod workflow_trigger_age;
-
-#[path = "workflow_approval.rs"]
-mod workflow_approval;
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn alternating_goal_failures_hold_on_the_first_return() {
-    let steps = json!([check(json!([
-        {"id":"build","text":"build passes","verify":"command",
-         "command":r#"cd "$OTTO_CONTEXT_DIR" || exit 2; if test -f odd && ! test -f even; then touch even; echo patch-B; else touch odd; echo patch-A; fi; exit 1"#}
-    ]))]);
-    let params = json!({"max_iterations":6,"hold_when_unmet":true,"stop_on_repeat_failure":true});
-    let fx = setup("goal-cycle", goal_graph(steps, params)).await;
-    let run = fx.run().await;
-    let hold = run.hold.expect("cycle stops the goal");
-    assert_eq!(hold.iteration, Some(3));
-    assert_eq!(hold.reason, otto_workflows::criteria::REPEATED_FAILURE);
-    assert!(fx.checkpoint("goal#4.0").await.is_none());
-}
-
-/// A worker that returns a valid handoff but no cost data may already have
-/// spent its reservation. The following step must stop before provider launch.
-#[tokio::test]
-async fn task_budget_holds_the_next_goal_worker_after_missing_usage() {
-    let (f, _fake) = fake();
-    let steps = json!([
-        {"kind":"agent_prompt","name":"Work","params":{"prompt":"work","provider":"claude","model":"sonnet"}},
-        {"kind":"agent_prompt","name":"Verify","params":{"prompt":"verify","provider":"claude","model":"sonnet"}},
-        check(json!([{"id":"judged","text":"it works","verify":"agent","how":"run it"}])),
-    ]);
-    let fx = setup(
-        "goal-task-budget",
-        goal_graph(steps, json!({"max_iterations":1})),
-    )
-    .await;
-    crate::budget::BudgetGate::new(&fx.ctx)
-        .save_config(&otto_core::api::UsageBudgetConfig {
-            enforce: true,
-            block_on_exceed: true,
-            task: Some(otto_core::api::TaskBudget {
-                cap_usd: 10.,
-                reserve_usd: 1.,
-            }),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    let run = fx.run().await;
-    let hold = run.hold.expect("an unpriced step leaves the run resumable");
-    assert!(hold.is_effective(run.status));
-    assert!(hold.reason.contains("incomplete"));
-    assert_eq!(f.turns.lock().unwrap().len(), 1);
-    let row: (String, i64, bool) = sqlx::query_as(
-        "SELECT thread_id, held_micros, missing_price FROM task_budget_reservations
-         WHERE workspace_id = ? AND task_id = ? AND paid_micros IS NULL",
-    )
-    .bind(&fx.ws.id)
-    .bind(&fx.run_id)
-    .fetch_one(&fx.ctx.pool)
-    .await
-    .unwrap();
-    assert_eq!(row, ("th-1".to_string(), 1_000_000, true));
-}
-
-/// A real scheduled workflow handoff with isolated SQLite and a local checker.
-/// Recreate the host after the child settles but before the scheduler sees it.
-/// The original occurrence, version, references and all check rounds survive.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn scheduled_goal_restarts_with_one_outcome_and_criterion_history() {
-    let steps = json!([check(json!([
-        {"id":"gate","text":"third round","verify":"expr","expr":"iteration >= 3"},
-        {"id":"regression","text":"regression check","verify":"expr","expr":"iteration != 2"},
-        {"id":"observation","text":"advisory finding","verify":"command","command":"exit 1","advisory":true},
-        {"id":"cases","text":"matched 3 of 3 cases","verify":"command","command":"echo 'matched 3 of 3 cases'"}
-    ]))]);
-    let fx = fixture(
-        "scheduled-goal",
-        goal_graph(
-            steps,
-            json!({"max_iterations":4,"hold_when_unmet":true,"goal_sources":["research/cases.md"]}),
-        ),
-        true,
-    )
-    .await;
-    // Retire the blank workflow run that the normal goal fixture creates.
-    fx.repo
-        .update_run(&fx.run_id, RunStatus::Canceled, &[], None, true)
-        .await
-        .unwrap();
-    let mut new = otto_state::NewScheduledTask::defaults(fx.ws.id.clone(), "Checks".into());
-    new.kind = "workflow".into();
-    new.workflow_id = Some(fx.wf.id.clone());
-    new.schedule = json!({"cadence":"interval","every_min":15,"missed":"latest"});
-    new.destination = json!({"type":"none"});
-    let id = fx.ctx.scheduled_tasks.create(new).await.unwrap().id;
-    let armed = (chrono::Utc::now() - chrono::Duration::minutes(16)).to_rfc3339();
-    sqlx::query("UPDATE scheduled_tasks SET created_at=?,armed_at=? WHERE id=?")
-        .bind(&armed)
-        .bind(&armed)
-        .bind(&id)
-        .execute(&fx.ctx.pool)
-        .await
-        .unwrap();
-    let captured = fx.ctx.scheduled_tasks.get(&id).await.unwrap();
-    let parent = fx
-        .ctx
-        .scheduled_tasks
-        .admit_run(&captured, "schedule")
-        .await
-        .unwrap();
-    let input = otto_automation::scheduled_tasks_engine::workflow_input(&captured, &fx.wf);
-    let child = fx
-        .ctx
-        .scheduled_tasks
-        .admit_workflow_handoff(&parent.id, &fx.wf.id, &fx.ws.id, &input)
-        .await
-        .unwrap()
-        .unwrap();
-    run_workflow(
-        fx.ctx.clone(),
-        fx.ws.clone(),
-        fx.wf.clone(),
-        child.id.clone(),
-        input,
-        RunScope::default(),
-        None,
-    )
-    .await;
-    let before = fx.repo.get_run(&child.id).await.unwrap();
-    assert_eq!(before.status, RunStatus::Success, "{:?}", before.error);
-    let tmp = fx._tmp;
-    drop(fx.ctx);
-    drop(fx.repo);
-    let reopened = otto_state::open(&tmp.path().join("goal.db")).await.unwrap();
-    let fresh = test_ctx(&reopened, tmp.path().to_path_buf()).await;
-    crate::scheduled_tasks_scheduler::reap_interrupted(&fresh).await;
-    let done = tokio::time::timeout(std::time::Duration::from_secs(15), async {
-        loop {
-            let row = fresh.scheduled_tasks.get_run(&parent.id).await.unwrap();
-            if row.status != "running" {
-                break row;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("restart reattaches the existing child");
-    assert_eq!(done.status, "ok");
-    assert!(parent.occurrence_at.is_some());
-    assert_eq!(done.occurrence_at, parent.occurrence_at);
-    assert_eq!(done.workflow_run_id.as_ref(), Some(&child.id));
-    assert!(fresh
-        .scheduled_tasks
-        .admit_run(&captured, "schedule")
-        .await
-        .is_err());
-    assert_eq!(
-        fresh
-            .scheduled_tasks
-            .list_runs(&id, 10)
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-    let repo = WorkflowsRepo::new(reopened);
-    let saved = repo.get_run(&child.id).await.unwrap();
-    assert_eq!(saved.workflow_version, before.workflow_version);
-    assert_eq!(saved.input["goal"]["sources"][0], "research/cases.md");
-    for round in 1..=3 {
-        let output = repo
-            .checkpoint(&child.id, &format!("goal#{round}.0"))
-            .await
-            .unwrap()
-            .unwrap()
-            .output
-            .unwrap();
-        assert_eq!(output["criteria"][1]["met"], round != 2);
-        assert_eq!(output["criteria"][2]["advisory"], true);
-        assert_eq!(output["criteria"][2]["met"], false);
-        assert!(output["criteria"][3]["evidence"]
-            .as_str()
-            .unwrap()
-            .contains("matched 3 of 3 cases"));
-    }
 }

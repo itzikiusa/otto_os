@@ -14,4 +14,3 @@ pub mod postman;
 pub mod rest;
 pub mod scripts;
 pub mod secrets;
-pub mod workflow;

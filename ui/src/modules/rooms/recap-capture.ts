@@ -1,6 +1,6 @@
 import type {RoomSnapshot, RoomPresentation} from '../../lib/api/room-types';
 import type {RoomRecapAudioSource} from './room-media';
-import {approvedAudioSources, CaptureUploadQueue, changedFrame, encodeMonoWav} from './recap-capture-policy.ts';
+import {CaptureUploadQueue, changedFrame, encodeMonoWav} from './recap-capture-policy.ts';
 import {recapRequest} from './recap-client';
 interface AudioSlot {source: RoomRecapAudioSource; input: MediaStreamAudioSourceNode; processor: AudioWorkletNode; offset: number; flushed?: () => void; closing?: Promise<void>}
 interface ScreenSlot {generation: number; video: HTMLVideoElement; fingerprint: Uint8Array | null; sampled: number; busy: boolean; created: number}
@@ -32,9 +32,8 @@ export class RoomRecapCapture {
   private sources: () => ReadonlyMap<string, RoomRecapAudioSource>;
   private streams: () => ReadonlyMap<string, MediaStream>;
   private onStatus: (status: RecapCaptureStatus) => void;
-  private pause?: () => void;
-  constructor(sources: () => ReadonlyMap<string, RoomRecapAudioSource>, streams: () => ReadonlyMap<string, MediaStream>, onStatus: (status: RecapCaptureStatus) => void, pause?: () => void) {
-    this.sources = sources; this.streams = streams; this.onStatus = onStatus; this.pause = pause;
+  constructor(sources: () => ReadonlyMap<string, RoomRecapAudioSource>, streams: () => ReadonlyMap<string, MediaStream>, onStatus: (status: RecapCaptureStatus) => void) {
+    this.sources = sources; this.streams = streams; this.onStatus = onStatus;
     this.queue = new CaptureUploadQueue(4, reason => this.gap('capture', reason));
   }
   update(room: RoomSnapshot, connected: boolean, speechEnabled = true): void {
@@ -73,28 +72,16 @@ export class RoomRecapCapture {
       // A repeated failure is logged as a gap once, but always re-arms the Retry.
       this.status.speechIssue = reason; this.emit(); this.gap('audio', reason);
     }
-    finally {
-      this.preparing = false;
-      if (this.epoch >= 0 && this.epoch !== epoch) void this.resumeAudio();
-    }
+    finally { this.preparing = false; }
   }
   private startTime(): number { return Date.parse(this.room?.recap?.started_at ?? '') || Date.now(); }
   private next(key: string): number { const seq = (this.sequences.get(key) ?? 0) + 1; this.sequences.set(key, seq); return seq; }
   private sync(): void {
     if (this.epoch < 0 || this.epoch === this.finishingEpoch || !this.room) return;
-    let mixed = false;
-    const available = this.speechEnabled ? approvedAudioSources(this.room, this.sources(), () => mixed = true) : new Map<string, RoomRecapAudioSource>();
-    if (mixed) {
-      // Never flush a possibly mixed interval. Fence this epoch locally even
-      // while the pause is still in flight on the room connection.
-      this.gap('audio', 'Capture paused because individual microphones could not be separated.');
-      this.cancelCapture();
-      this.pause?.();
-      return;
-    }
+    const available = this.speechEnabled ? this.sources() : new Map<string, RoomRecapAudioSource>();
     for (const [id, slot] of this.audio) if (available.get(id)?.stream !== slot.source.stream || available.get(id)?.generation !== slot.source.generation) {
       const member = this.room.members?.find(member => member.id === id);
-      if (this.room.recap?.consented_member_ids.includes(id) && member?.connected && member.admission === 'admitted' && member.generation === slot.source.generation) void this.flushAudio(id, slot);
+      if (member?.connected && member.admission === 'admitted' && member.generation === slot.source.generation) void this.flushAudio(id, slot);
       else this.stopAudio(id);
     }
     if (this.context?.state === 'running' && this.workletReady) for (const [id, source] of available) if (!this.audio.has(id)) {
@@ -113,7 +100,7 @@ export class RoomRecapCapture {
       input.connect(processor); processor.connect(this.context.destination);
     }
     const streams = this.streams();
-    const sources = this.room.recap?.speech_only ? [] : this.room.presentations ?? [];
+    const sources = this.room.presentations ?? [];
     for (const [id, slot] of this.screens) if (!sources.some(s => s.id === id && s.generation === slot.generation) || !streams.has(id)) { slot.video.pause(); slot.video.srcObject = null; this.screens.delete(id); }
     for (const source of sources) {
       const stream = streams.get(source.id);

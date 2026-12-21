@@ -277,10 +277,6 @@ pub struct FlowRoleAssignment {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
-    /// Selected provider account for this role (consulted exclusively for
-    /// usage-limit reset recovery when an error omits the reset timestamp).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -389,10 +385,6 @@ pub struct PresetCheck {
     /// Defaults from `kind`.
     #[serde(default)]
     pub method: Option<CheckMethod>,
-    /// Independent behavioral check withheld from builders and executed on the
-    /// final integrated revision.
-    #[serde(default)]
-    pub held_out: bool,
 }
 
 impl PresetCheck {
@@ -413,7 +405,6 @@ impl PresetCheck {
             metric: self.metric.clone(),
             requests: self.requests.clone(),
             method: self.method.unwrap_or(CheckMethod::for_kind(self.kind)),
-            held_out: self.held_out,
             source: "preset".into(),
             task_ids: Vec::new(),
             status: CheckStatus::Pending,
@@ -694,9 +685,6 @@ pub struct FlowPullRequest {
     pub branch: String,
     pub title: String,
     pub created_at: DateTime<Utc>,
-    /// Selected task IDs when this pull request was cut from a coherent task subset.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub task_ids: Vec<Id>,
 }
 
 /// `POST /thread-flows/{run_id}/pull-request`: preview with `dry_run`,
@@ -713,24 +701,6 @@ pub struct FlowPullRequestReq {
     pub draft: Option<bool>,
     /// The HEAD the preview showed: creation is refused when it moved.
     pub head: Option<String>,
-    /// Optional subset of completed task IDs to include in this pull request.
-    /// When `None`, the full run's changes are included.
-    #[serde(default)]
-    pub task_ids: Option<Vec<Id>>,
-    /// Optional shell command executed inside the isolated subset checkout
-    /// before committing and opening a subset pull request.
-    #[serde(default)]
-    pub recheck_command: Option<String>,
-}
-
-/// A missing prerequisite task that makes a pull-request task subset incoherent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MissingTaskDependency {
-    pub task_id: Id,
-    pub task_title: String,
-    pub missing_dep_id: Id,
-    pub missing_dep_title: String,
-    pub reason: String,
 }
 
 /// What a run's pull request would hold. `repo_id` is unset when the
@@ -760,104 +730,6 @@ pub struct FlowPullRequestPreview {
     /// The target is neither on origin nor local, so what rides along is
     /// unknown: creation is refused.
     pub target_missing: bool,
-    /// Selected completed task IDs when previewing a subset pull request.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub selected_task_ids: Vec<Id>,
-    /// Completed task IDs intentionally excluded from the subset (preserved in checkout).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub excluded_task_ids: Vec<Id>,
-    /// Prerequisites required by dependency closure that were omitted.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub missing_dependencies: Vec<MissingTaskDependency>,
-    /// Coherence explanation when the requested task subset cannot be opened as-is.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subset_error: Option<String>,
-    /// OT-06.01: verification claims invalidated by post-completion drift at PR time.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub stale_claims: Vec<String>,
-    /// OT-06.01: independent verification claims whose evidence bindings remain valid at PR time.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub proven_claims: Vec<String>,
-    /// OT-06.30: commands that will be executed in the isolated subset checkout before publication.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub derived_recheck_commands: Vec<String>,
-}
-
-/// Lifecycle state of one per-task integration boundary in the integration journal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskIntegrationState {
-    /// Pre-apply WAL entry written before touching the live checkout.
-    InFlight,
-    /// Patch applied to the checkout and boundary trees recorded.
-    Landed,
-    /// Rolled back cleanly to `pre_tree` for this task's paths.
-    RolledBack,
-    /// Held back (semantic conflict or checkout conflict); checkout untouched.
-    Held,
-}
-
-/// Durable boundary record for a single task's integration into a repository.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskIntegrationRecord {
-    pub seq: usize,
-    pub task_id: Id,
-    pub task_title: String,
-    pub step_key: String,
-    pub attempt_key: String,
-    #[serde(default)]
-    pub repo_rel: String,
-    pub worker_base_tree: String,
-    pub worker_end_tree: String,
-    pub pre_tree: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub post_tree: Option<String>,
-    pub paths: Vec<String>,
-    pub before_blobs: std::collections::BTreeMap<String, String>,
-    pub after_blobs: std::collections::BTreeMap<String, String>,
-    pub state: TaskIntegrationState,
-    pub updated_at: DateTime<Utc>,
-}
-
-/// Outcome of reconstructing interrupted per-task integrations against the live checkout.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IntegrationRecoveryReport {
-    pub landed_task_ids: Vec<Id>,
-    pub recovered_already_applied: Vec<Id>,
-    pub rolled_back_partial: Vec<Id>,
-    pub pending_task_ids: Vec<Id>,
-    pub local_edits_preserved: bool,
-    /// Paths touched by an interrupted integration whose disk blob matches
-    /// neither pre_tree nor post_tree (external/user edit preserved untouched).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub diverged_paths: Vec<String>,
-    /// True when unknown divergent edits require reconciliation before resuming.
-    #[serde(default)]
-    pub needs_reconciliation: bool,
-}
-
-/// Semantic contract overlap detected between two workers editing disjoint files.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SemanticOverlap {
-    pub task_a: Id,
-    pub task_a_title: String,
-    pub task_b: Id,
-    pub task_b_title: String,
-    pub files_a: Vec<String>,
-    pub files_b: Vec<String>,
-    pub symbols: Vec<String>,
-}
-
-/// Recorded cross-task semantic verification outcome attributing regressions to
-/// the colliding disjoint-file tasks.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SemanticConflictReport {
-    pub incoming_task_id: Id,
-    pub incoming_task_title: String,
-    pub overlaps: Vec<SemanticOverlap>,
-    pub passed: bool,
-    pub summary: String,
-    pub at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -904,9 +776,6 @@ pub struct ThreadFlowTask {
     /// The service the task belongs to, or its feature slice (a label).
     #[serde(default, deserialize_with = "null_or_default")]
     pub group: String,
-    /// Prerequisite task IDs that must integrate before this task starts.
-    #[serde(default, deserialize_with = "null_or_default")]
-    pub depends_on: Vec<Id>,
 }
 
 /// A Moonshot bet: a task with a hypothesis and its measured outcome.
@@ -951,39 +820,6 @@ pub struct CheckEvidence {
     /// The daemon's own API client run of an `api` check with requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api: Option<ApiCheckRun>,
-    /// Cryptographic binding to the integrated revision, check inputs, and replay baseline.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub binding: Option<EvidenceBinding>,
-}
-
-/// Cryptographic binding of a verification evidence entry to the exact
-/// integrated revision, check inputs, and replay baseline it was produced against.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct EvidenceBinding {
-    /// Exact integrated git tree/revision stamp that was verified (`None` outside Git).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision: Option<String>,
-    /// SHA-256 digest of the check's canonical verification inputs (kind, command,
-    /// how, expect, metric specification, API requests, method, and source).
-    pub inputs_digest: String,
-    /// Fingerprint of the Record-step replay baseline, when this check replays a recording.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub replay_baseline: Option<ReplayBaselineFingerprint>,
-}
-
-/// Fingerprint of a Record-step replay baseline, binding the immutable recording
-/// manifest digest, starting baseline tree revision, and recorded cases file.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ReplayBaselineFingerprint {
-    /// SHA-256 digest of `recording/manifest.json` locked at Record time.
-    pub manifest_digest: String,
-    /// Starting baseline git tree revision stamp captured when the recording was made.
-    pub baseline_revision: String,
-    /// SHA-256 digest of `cases.jsonl` in the kept recording, when present.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cases_digest: Option<String>,
 }
 
 /// A planned request of an `api` check, in the API client's step shape.
@@ -1053,10 +889,6 @@ pub struct ThreadFlowCheck {
     /// The verification ladder's rung.
     #[serde(default = "judgment")]
     pub method: CheckMethod,
-    /// Independent behavioral suite kept outside builder prompts/sandboxes and
-    /// executed only on the final integrated revision.
-    #[serde(default)]
-    pub held_out: bool,
     /// `plan`, `skill:<name>`, `review`, `user`, `preset` or `record` (the
     /// Record step's replay checks).
     pub source: String,
@@ -1265,13 +1097,6 @@ pub struct AddFlowCheckReq {
     pub method: Option<CheckMethod>,
     #[serde(default)]
     pub task_ids: Vec<Id>,
-    /// Keep this check outside builder prompts/sandboxes and run it only on the
-    /// final integrated revision.
-    #[serde(default)]
-    pub held_out: bool,
-    /// Optional clarification question ID that prompted adding this check (OT-06.08).
-    #[serde(default)]
-    pub question_id: Option<Id>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1289,17 +1114,10 @@ pub struct UpdateFlowCheckReq {
     pub requests: Option<Vec<CheckRequest>>,
     pub method: Option<CheckMethod>,
     pub task_ids: Option<Vec<Id>>,
-    pub held_out: Option<bool>,
     /// Only `not_relevant`, or `pending` to reopen.
     pub status: Option<CheckStatus>,
     pub decision: Option<CheckDecisionKind>,
     pub note: Option<String>,
-    /// Optional clarification question ID tracing why this check changed (OT-06.08).
-    #[serde(default)]
-    pub question_id: Option<Id>,
-    /// Optional explanation recorded when editing a replay command (OT-06.31).
-    #[serde(default)]
-    pub command_edit_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

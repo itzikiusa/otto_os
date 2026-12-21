@@ -312,7 +312,6 @@ mod tests {
         fresh.status = LimitStatus::Ok;
         fresh.taken_at = Some(now);
         fresh.windows = vec![WindowLimit {
-            pace: None,
             observed_at: None,
             id: "primary".into(),
             name: "5-hour".into(),

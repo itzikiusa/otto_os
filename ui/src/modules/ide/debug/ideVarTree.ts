@@ -128,24 +128,6 @@ export class VarChangeTracker {
   isChanged(path: string, value: string): boolean {
     return Object.prototype.hasOwnProperty.call(this.previous, path) && this.previous[path] !== value;
   }
-
-  /** Return all variables whose value changed between the prior stop and the current stop (OT-17.11). */
-  diffFromPrevious(
-    current: Readonly<Record<string, string>> = this.#seen,
-  ): Array<{ path: string; label: string; previousValue: string; currentValue: string }> {
-    const out: Array<{ path: string; label: string; previousValue: string; currentValue: string }> = [];
-    for (const path of Object.keys(current).sort()) {
-      if (Object.prototype.hasOwnProperty.call(this.previous, path) && this.previous[path] !== current[path]) {
-        out.push({
-          path,
-          label: pathLabel(path),
-          previousValue: this.previous[path],
-          currentValue: current[path],
-        });
-      }
-    }
-    return out;
-  }
 }
 
 const IDENT = /^[A-Za-z_$][\w$]*$/;

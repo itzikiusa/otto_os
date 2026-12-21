@@ -149,7 +149,7 @@ pub struct UsageTailer {
     agy_parents: HashMap<String, Vec<String>>,
     /// Raw provider session IDs already checked for late external->workspace
     /// re-attribution in ClickHouse during this daemon lifetime.
-    reattributed_ids: HashSet<(String, String, String)>,
+    reattributed_ids: HashSet<String>,
     /// Response-level dedup for claude lines (see module docs).
     seen: SeenKeys,
     /// Folds a streamed response's lines into its FINAL usage.
@@ -165,7 +165,6 @@ pub struct UsageTailer {
     held_grew: HashMap<PathBuf, Instant>,
     /// Session-wide cumulative-token baselines for Codex rollout snapshots.
     codex_counters: CodexCounterStore,
-    import_gaps: crate::ingestion::import_gaps::ImportGaps,
     codex_counters_dirty: bool,
     /// Attribution index, built on the first tail that actually has bytes
     /// (an idle pass never queries `sessions`) and REUSED across passes for
@@ -275,7 +274,6 @@ impl UsageTailer {
             held_dirty: false,
             held_grew: HashMap::new(),
             codex_counters,
-            import_gaps: Default::default(),
             codex_counters_dirty: false,
             attr: None,
             attr_built: None,
@@ -460,12 +458,6 @@ impl UsageTailer {
                 } else {
                     self.scan_paths(paths).await
                 };
-                self.usage.note_transcript_scan(
-                    full,
-                    res.is_ok(),
-                    self.held.len(),
-                    self.owner_wait.len(),
-                );
                 if let Err(e) = res {
                     tracing::warn!("usage tailer: scan failed: {e}");
                 }
@@ -775,7 +767,6 @@ impl UsageTailer {
         state["cursors"] = self.cursors.checkpoint();
         state["seen"] = self.seen.checkpoint();
         state["codex"] = self.codex_counters.checkpoint();
-        state["import_gaps"] = serde_json::json!(&self.import_gaps);
         state
     }
 
@@ -784,9 +775,6 @@ impl UsageTailer {
             return (self.checkpoint(), self.native.checkpoint_edits());
         }
         let mut cp = serde_json::Map::new();
-        if self.import_gaps.dirty {
-            cp.insert("import_gaps".into(), serde_json::json!(&self.import_gaps));
-        }
         if self.held_dirty {
             cp.insert("held".into(), serde_json::json!(&self.held));
             cp.insert("held_attr".into(), serde_json::json!(&self.held_attr));
@@ -960,10 +948,6 @@ impl UsageTailer {
         self.codex_counters
             .restore_checkpoint(state["codex"].take())
             .map_err(|e| e.to_string())?;
-        self.import_gaps = match state.get_mut("import_gaps") {
-            Some(value) => serde_json::from_value(value.take()).map_err(|e| e.to_string())?,
-            None => Default::default(),
-        };
         self.folder = serde_json::from_value(state["folder"].take()).map_err(|e| e.to_string())?;
         self.held = serde_json::from_value(state["held"].take()).map_err(|e| e.to_string())?;
         self.held_attr =
@@ -1001,7 +985,6 @@ impl UsageTailer {
             && !self.held_dirty
             && !self.codex_counters.is_dirty()
             && !self.codex_counters_dirty
-            && !self.import_gaps.dirty
             && self.codex_meta_dirty.is_empty()
             && self.codex_meta_removed.is_empty()
             && !self.native.dirty
@@ -1009,17 +992,9 @@ impl UsageTailer {
         {
             return Ok(());
         }
-        // Snapshot work once, before durable delivery. A failed metadata read
-        // keeps counters, outbox and offsets together for the next retry.
-        self.commit_failed = true;
-        UsageEvent::attach_work(&self.pool, &mut self.pending_events)
-            .await
-            .map_err(|e| e.to_string())?;
-        if self.import_gaps.dirty {
-            self.import_gaps.attach(&self.pending_events);
-        }
         // Serialization of the dirty state runs off the runtime worker too.
         let (checkpoint, edits) = blocking_io(|| self.build_commit_payload());
+        self.commit_failed = true;
         self.usage
             .commit_ingestion_with_edits(checkpoint, edits, &self.pending_events)
             .await
@@ -1029,7 +1004,6 @@ impl UsageTailer {
         self.seen.checkpoint_committed();
         self.folder.checkpoint_committed();
         self.codex_counters.checkpoint_committed();
-        self.import_gaps.dirty = false;
         self.codex_counters_dirty = false;
         self.held_dirty = false;
         self.codex_meta_dirty.clear();
@@ -1286,43 +1260,29 @@ impl UsageTailer {
         self.codex_owner(session_id)
     }
 
-    async fn maybe_reattribute_external(&mut self, raw_session_id: &str, owner: &SessionRef) {
-        let workspace_id = owner.workspace_id.as_str();
+    pub(super) async fn maybe_reattribute_external(
+        &mut self,
+        raw_session_id: &str,
+        workspace_id: &str,
+    ) {
         if raw_session_id.is_empty()
             || workspace_id.is_empty()
             || workspace_id == EXTERNAL_WORKSPACE
         {
             return;
         }
-        let index = (
-            owner.provider.clone(),
-            raw_session_id.to_owned(),
-            owner.otto_session_id.clone(),
-        );
-        if self.reattributed_ids.contains(&index) {
+        if self.reattributed_ids.contains(raw_session_id) {
             return;
         }
-        let mut target = UsageEvent {
-            session_id: owner.otto_session_id.clone(),
-            workspace_id: owner.workspace_id.clone(),
-            provider: owner.provider.clone(),
-            ..Default::default()
-        };
-        if let Err(e) = UsageEvent::attach_work(&self.pool, std::slice::from_mut(&mut target)).await
-        {
-            tracing::warn!("usage relink deferred: {e}");
-            return;
-        }
-        self.import_gaps.relink(raw_session_id, &target);
         if let Some(n) = self
             .usage
-            .reattribute_external_workspace(raw_session_id, &target)
+            .reattribute_external_workspace(raw_session_id, workspace_id)
             .await
         {
             if self.reattributed_ids.len() >= 10_000 {
                 self.reattributed_ids.clear();
             }
-            self.reattributed_ids.insert(index);
+            self.reattributed_ids.insert(raw_session_id.to_string());
             if n > 0 {
                 tracing::info!(
                     session_id = raw_session_id,
@@ -1405,10 +1365,7 @@ impl UsageTailer {
             // a subagent transcript bills to its parent session.
             let stem = claude_session_stem(file);
             let (ids, provider) = match self.lookup_claude(&stem).await {
-                Some(s) => {
-                    self.maybe_reattribute_external(&stem, &s).await;
-                    ((s.workspace_id, s.otto_session_id), s.provider)
-                }
+                Some(s) => ((s.workspace_id, s.otto_session_id), s.provider),
                 None => (
                     (EXTERNAL_WORKSPACE.to_string(), stem.clone()),
                     self.claude_provider(file),
@@ -1439,7 +1396,7 @@ impl UsageTailer {
                 self.held_providers.remove(file);
             }
             for line in out {
-                self.record_claude(line, &ids, &provider, file);
+                self.record_claude(line, &ids, &provider);
             }
             self.set_cursor(file, new_offset);
             if !more {
@@ -1468,31 +1425,12 @@ impl UsageTailer {
             // The persisted cursor floor moves on with the next save.
             self.cursors.mark_dirty(&f);
             for line in out {
-                self.record_claude(line, &ids, &provider, &f);
+                self.record_claude(line, &ids, &provider);
             }
         }
     }
 
-    /// Only account roots carry a login. A custom provider label or
-    /// workspace path is never evidence of a particular subscription.
-    fn account_for_file(&self, file: &Path) -> String {
-        self.roots
-            .claude
-            .iter()
-            .chain(&self.roots.codex)
-            .find(|r| r.kind == RootKind::Account && file.starts_with(&r.dir))
-            .and_then(|r| r.dir.parent()?.file_name()?.to_str())
-            .unwrap_or_default()
-            .to_owned()
-    }
-
-    fn record_claude(
-        &mut self,
-        line: ClaudeLine,
-        ids: &(String, String),
-        provider: &str,
-        file: &Path,
-    ) {
+    fn record_claude(&mut self, line: ClaudeLine, ids: &(String, String), provider: &str) {
         let usage = line.usage;
         let cost = crate::estimate_cost_with_1h(
             &usage.model,
@@ -1504,8 +1442,6 @@ impl UsageTailer {
         );
         self.pending_events.push(UsageEvent {
             ts: line.timestamp,
-            account_id: self.account_for_file(file),
-            cache_write_1h_tokens: line.cache_write_1h,
             workspace_id: ids.0.clone(),
             session_id: ids.1.clone(),
             provider: provider.to_string(),
@@ -1588,9 +1524,11 @@ impl UsageTailer {
             }
             self.owner_wait.remove(file);
             if let Some(ref s) = sref {
-                self.maybe_reattribute_external(&thread_uuid, s).await;
+                self.maybe_reattribute_external(&thread_uuid, &s.workspace_id)
+                    .await;
                 if codex_session_id != thread_uuid {
-                    self.maybe_reattribute_external(&codex_session_id, s).await;
+                    self.maybe_reattribute_external(&codex_session_id, &s.workspace_id)
+                        .await;
                 }
             }
             let provider = sref
@@ -1613,15 +1551,7 @@ impl UsageTailer {
                 };
                 total.model = model.clone();
                 self.codex_counters_dirty = true;
-                let snapshot = total
-                    .input
-                    .saturating_add(total.cache_read)
-                    .saturating_add(total.output);
                 let Some(parsed) = self.codex_counters.apply(&codex_session_id, &total) else {
-                    if let Some(last) = record.last_tokens {
-                        self.import_gaps
-                            .observe(&codex_session_id, snapshot, last, None);
-                    }
                     continue;
                 };
                 let (workspace_id, session_id) = match &sref {
@@ -1635,9 +1565,8 @@ impl UsageTailer {
                     parsed.cache_read,
                     parsed.cache_write,
                 );
-                let event = UsageEvent {
+                self.pending_events.push(UsageEvent {
                     ts: record.timestamp,
-                    account_id: self.account_for_file(file),
                     workspace_id,
                     session_id,
                     provider: provider.to_string(),
@@ -1650,18 +1579,7 @@ impl UsageTailer {
                     cost_usd: cost,
                     duration_ms: 0,
                     ..Default::default()
-                };
-                if let Some(last) = record.last_tokens {
-                    if self.usage.recording_enabled() {
-                        self.import_gaps.observe(
-                            &codex_session_id,
-                            snapshot,
-                            last,
-                            Some((self.pending_events.len(), &event)),
-                        );
-                    }
-                }
-                self.pending_events.push(event);
+                });
             }
             let entry = self.codex_meta.entry(file.to_path_buf()).or_default();
             if entry.model.as_deref() != Some(model.as_str()) {
@@ -2257,7 +2175,6 @@ fn rebuild_events(
             let u = &line.usage;
             batch.push(UsageEvent {
                 ts: line.timestamp.clone(),
-                cache_write_1h_tokens: line.cache_write_1h,
                 workspace_id: workspace_id.clone(),
                 session_id: session_id.clone(),
                 provider: "claude".to_string(),
@@ -3626,196 +3543,6 @@ mod accounting_tests {
         rows.iter()
             .map(|r| serde_json::from_str(r).unwrap())
             .collect()
-    }
-
-    #[tokio::test]
-    async fn overlapping_profiles_bound_one_gap_and_backfill_without_rebilling() {
-        let (root, pool, usage, mut tailer) = owner_fixture("profile-imports").await;
-        tailer.owner_grace = Duration::ZERO;
-        let raw = "019ed94a-994a-7010-b01f-9b840c5b7068";
-        let meta = serde_json::json!({"type":"session_meta","payload":{"id":raw}});
-        let snapshot = |total: u64, last: u64| {
-            serde_json::json!({
-                "type":"event_msg","timestamp":"2026-11-13T10:10:00Z",
-                "payload":{"type":"token_count","info":{
-                    "total_token_usage":{"input_tokens":total,"output_tokens":0},
-                    "last_token_usage":{"input_tokens":last,"output_tokens":0}
-                }}
-            })
-        };
-        // The second profile repeats the first 50 and reports a final 30.
-        // The remaining 20 are measured, with no individual turn yet.
-        for (account, history) in [
-            ("A", format!("{meta}\n{}\n", snapshot(50, 50))),
-            (
-                "B",
-                format!("{meta}\n{}\n{}\n", snapshot(50, 50), snapshot(100, 30)),
-            ),
-        ] {
-            let dir = root.join(format!("data/provider-accounts/{account}/sessions"));
-            std::fs::create_dir_all(&dir).unwrap();
-            let path = dir.join(format!("rollout-{raw}.jsonl"));
-            std::fs::write(&path, history).unwrap();
-            tailer.roots.codex.push(otto_transcript::roots::Root {
-                dir,
-                kind: RootKind::Account,
-                label: "codex".into(),
-            });
-            tailer
-                .tail_codex_file(&path, std::fs::metadata(&path).unwrap().len())
-                .await
-                .unwrap();
-            tailer.persist().await.unwrap();
-        }
-        let start = chrono::NaiveDate::from_ymd_opt(2026, 11, 12).unwrap();
-        let gaps = usage.import_gaps(start, false).await.unwrap();
-        assert_eq!(gaps["ranges"].as_array().unwrap().len(), 1);
-        assert_eq!(gaps["ranges"][0]["start"], 50);
-        assert_eq!(gaps["ranges"][0]["end"], 70);
-        assert_eq!(gaps["ranges"][0]["account_id"], "B");
-        assert_eq!(
-            usage.import_gaps(start, true).await.unwrap()["ranges"],
-            serde_json::json!([])
-        );
-        let later = chrono::NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
-        assert_eq!(
-            usage.import_gaps(later, false).await.unwrap()["ranges"],
-            serde_json::json!([])
-        );
-        tailer
-            .restore_checkpoint(usage.ingestion_checkpoint().await.unwrap().unwrap())
-            .unwrap();
-        // A late owner may relink only its own profile. The displayed ID
-        // changes across a restart while cumulative offsets still use raw.
-        let mut owner = UsageEvent {
-            session_id: "otto-owner".into(),
-            workspace_id: "owned".into(),
-            provider: outbox(&root).await[1].provider.clone(),
-            account_id: "A".into(),
-            ..Default::default()
-        };
-        tailer.import_gaps.relink(raw, &owner);
-        tailer.persist().await.unwrap();
-        assert_eq!(
-            usage.import_gaps(start, true).await.unwrap()["ranges"],
-            serde_json::json!([])
-        );
-        owner.account_id = "B".into();
-        tailer.import_gaps.relink(raw, &owner);
-        tailer.persist().await.unwrap();
-        tailer
-            .restore_checkpoint(usage.ingestion_checkpoint().await.unwrap().unwrap())
-            .unwrap();
-        let linked = usage.import_gaps(start, true).await.unwrap();
-        assert_eq!(linked["ranges"][0]["session_id"], "otto-owner");
-        assert_eq!(linked["ranges"][0]["account_id"], "B");
-        for (name, total) in [("partial", 60), ("duplicate", 60), ("filled", 70)] {
-            let path = root.join(format!("rollout-{name}.jsonl"));
-            std::fs::write(&path, format!("{meta}\n{}\n", snapshot(total, 10))).unwrap();
-            tailer
-                .tail_codex_file(&path, std::fs::metadata(&path).unwrap().len())
-                .await
-                .unwrap();
-            tailer.persist().await.unwrap();
-            let gaps = usage.import_gaps(start, false).await.unwrap();
-            if total == 60 {
-                assert_eq!(gaps["ranges"][0]["session_id"], "otto-owner");
-                assert_eq!(gaps["ranges"][0]["start"], 60);
-                assert_eq!(gaps["ranges"][0]["end"], 70);
-            } else {
-                assert_eq!(gaps["ranges"], serde_json::json!([]));
-            }
-        }
-        let rows = outbox(&root).await;
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].account_id, "A");
-        assert_eq!(rows[1].account_id, "B");
-        assert_eq!(rows.iter().map(|e| e.input_tokens).sum::<u64>(), 100);
-        usage.shutdown().await;
-        pool.close().await;
-        let _ = tokio::fs::remove_dir_all(root).await;
-    }
-
-    #[tokio::test]
-    async fn mixed_replay_and_late_owner_keep_exact_pr_and_unknown_totals() {
-        let (root, pool, usage, mut tailer) = owner_fixture("work-replay").await;
-        let raw = "019ed94a-994a-7010-b01f-9b840c5b7068";
-        let file = write_rollout(&root, raw);
-        let token = serde_json::json!({"type":"event_msg","timestamp":"2026-11-13T10:00:05Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":40,"cached_input_tokens":10,"output_tokens":10}}}});
-        let meta = serde_json::json!({"type":"session_meta","payload":{"id":raw,"cwd":"/repo"}});
-        std::fs::write(&file, format!("{meta}\n{token}\n")).unwrap();
-        tailer.owner_grace = Duration::ZERO;
-        tailer
-            .scan_paths(HashSet::from([file.clone()]))
-            .await
-            .unwrap();
-        let before = usage.ingestion().await.unwrap().pending(10).await.unwrap();
-        assert_eq!(before.len(), 1);
-        assert_eq!(before[0].event.workspace_id, EXTERNAL_WORKSPACE);
-
-        let identity = serde_json::json!({"work":{"pr_number":42,"repo_id":"repo"}, "account_id":"one","prompt":"private"});
-        sqlx::query("UPDATE sessions SET provider_session_id=?,meta_json=? WHERE id='reviewer'")
-            .bind(raw)
-            .bind(identity.to_string())
-            .execute(&pool)
-            .await
-            .unwrap();
-        tailer.rebuild_attribution().await;
-        let owner = tailer.lookup_codex(raw).await.unwrap();
-        for _ in 0..2 {
-            tailer.maybe_reattribute_external(raw, &owner).await;
-        }
-        // A copied profile with overlapping history must not bill again.
-        let copy = file.with_file_name("rollout-copy.jsonl");
-        std::fs::copy(&file, &copy).unwrap();
-        tailer
-            .tail_codex_file(&copy, std::fs::metadata(&copy).unwrap().len())
-            .await
-            .unwrap();
-        tailer.persist().await.unwrap();
-
-        for (tid, tokens) in [("retry", 20), ("unknown", 30)] {
-            let turn = crate::RuntimeTurnUsage {
-                session_id: tid.into(),
-                turn_id: "1".into(),
-                provider: "pi".into(),
-                workspace_id: "w".into(),
-                settled_at: "2026-11-13T10:01:05Z".into(),
-                usage: otto_core::agent_runtime::TurnTokenUsage {
-                    input_tokens: tokens,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let (id, mut event) = crate::runtime_turn_event(&turn).unwrap();
-            if tid == "retry" {
-                event.apply_identity(&identity);
-            }
-            assert!(usage
-                .enqueue_runtime_turn(id.clone(), event.clone())
-                .await
-                .unwrap());
-            assert!(!usage.enqueue_runtime_turn(id, event).await.unwrap());
-        }
-        let rows = usage.ingestion().await.unwrap().pending(10).await.unwrap();
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0].event_id, before[0].event_id);
-        assert_eq!(rows[0].event.workspace_id, "w");
-        assert_eq!(rows[0].event.account_id, "one");
-        assert!(!serde_json::to_string(&rows).unwrap().contains("private"));
-        let mut sums = HashMap::new();
-        for row in rows {
-            let e = row.event;
-            *sums.entry(e.pr_number).or_insert(0_u64) +=
-                e.input_tokens + e.output_tokens + e.cache_read_tokens + e.cache_write_tokens;
-        }
-        assert_eq!(
-            sums,
-            HashMap::from([("42".to_owned(), 70), (String::new(), 30)])
-        );
-        usage.shutdown().await;
-        pool.close().await;
-        let _ = tokio::fs::remove_dir_all(root).await;
     }
 
     /// Codex learns its provider id from the rollout after the CLI wrote it

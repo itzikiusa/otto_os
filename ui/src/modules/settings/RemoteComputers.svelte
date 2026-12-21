@@ -20,14 +20,7 @@
   import { phoneDevice } from '../../lib/stores/phoneDevice.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { sectionLabel } from './sections';
-  import {
-    createPerComputerDiagnosticsStore, detectTailscaleHostnameChange, findDuplicateComputerLabels,
-    getSharedRemoteTransport, isTailscaleServe, parseRemote, remoteComputerKey, remoteDisplayName,
-    remoteFingerprint, remoteLabels, remoteSuggestion, sameMachineIdentity, savedComputers,
-    serializeComputers, shortFingerprint, tailnetDirect, tailnetMacs,
-    type ComputerDiagnosticEntry, type MachineIdentity, type PerComputerDiagnosticsStore, type SavedComputer,
-  } from '../../lib/remoteComputer';
-  import RemoteAudienceRouter from './RemoteAudienceRouter.svelte';
+  import { isTailscaleServe, parseRemote, remoteComputerKey, remoteDisplayName, remoteFingerprint, remoteLabels, remoteSuggestion, savedComputers, serializeComputers, tailnetDirect, tailnetMacs, type SavedComputer } from '../../lib/remoteComputer';
   import RemoteMcpConfig from './RemoteMcpConfig.svelte';
   import SectionIntro from './SectionIntro.svelte';
   import SettingsGroup from './SettingsGroup.svelte';
@@ -40,19 +33,12 @@
   let address = $state('');
   const target = $derived(parseRemote(address, current));
   const suggestion = $derived(remoteSuggestion(address, current));
-  let saved = $state.raw<SavedComputer[]>([]);
   let labels = $state<Record<string, string>>({});
-  const duplicateLabels = $derived(findDuplicateComputerLabels(saved, labels));
   let error = $state('');
   let errorOrigin = $state('');
   const addressError = $derived(errorOrigin ? '' : error);
   let field: HTMLInputElement;
-  let diagStore = $state<PerComputerDiagnosticsStore | null>(null);
-  let diagnostics = $state.raw<Record<string, ComputerDiagnosticEntry>>({});
-  let openDiagOrigin = $state('');
-  const remoteTransport = getSharedRemoteTransport();
-  let mismatchWarning = $state<string | null>(null);
-  let mismatchCandidate = $state.raw<MachineIdentity | null>(null);
+  let saved = $state.raw<SavedComputer[]>([]);
   const canPair = $derived(!!key && isDesktopApp && !phoneDevice.isPairedPhone);
   const paired = $derived(saved.some(item => item.origin === target.origin && item.fingerprint));
   const serve = $derived(!paired && isTailscaleServe(target.origin));
@@ -78,51 +64,6 @@
     const entries = savedComputers(owner && lsGet(owner), current);
     saved = entries;
     labels = remoteLabels(owner && lsGet(owner + '.labels'), entries.map(item => item.origin));
-    if (owner) {
-      diagStore = createPerComputerDiagnosticsStore(owner + '.diagnostics');
-      diagnostics = diagStore.all(entries.map(item => item.origin));
-    } else {
-      diagStore = null;
-      diagnostics = {};
-    }
-  }
-  function recordDiag(origin: string, update: Partial<Omit<ComputerDiagnosticEntry, 'origin'>>): void {
-    if (!diagStore) return;
-    diagStore.record(origin, { ...update, lastCheckedAt: new Date().toISOString() });
-    diagnostics = diagStore.all(saved.map(item => item.origin));
-  }
-  function clearDiag(origin: string): void {
-    if (!diagStore) return;
-    diagStore.clear(origin);
-    diagnostics = diagStore.all(saved.map(item => item.origin));
-  }
-  function hostnameNoticeFor(origin: string) {
-    if (!isTailscaleServe(origin) || peers.length !== 1) return null;
-    const guide = detectTailscaleHostnameChange(origin, peers[0]);
-    return guide.changed && !saved.some(s => s.origin === peers[0]) ? guide : null;
-  }
-
-  function identityFor(origin: string, fingerprint: string | null): MachineIdentity {
-    return { machineId: origin, origin, fingerprint, label: labels[origin] || undefined };
-  }
-  function onMachineReconnect(verified: MachineIdentity): boolean {
-    if (typeof remoteTransport === 'undefined' || !remoteTransport) return true;
-    const res = remoteTransport.onReconnect(verified);
-    if (res.switched || remoteTransport.guard.requiresReselection) {
-      mismatchWarning = res.warning ?? remoteTransport.guard.mismatchWarning;
-      mismatchCandidate = verified;
-      return false;
-    }
-    mismatchWarning = null;
-    mismatchCandidate = null;
-    return true;
-  }
-  function confirmReselectMachine(target?: MachineIdentity | null): void {
-    const chosen = target ?? mismatchCandidate;
-    if (!chosen || typeof remoteTransport === 'undefined' || !remoteTransport) return;
-    remoteTransport.reselect(chosen);
-    mismatchWarning = null;
-    mismatchCandidate = null;
   }
 
   $effect(() => {
@@ -137,37 +78,10 @@
     loadError = emptyText = '';
     if (!owner) return;
     function changed(e: StorageEvent): void {
-      if (e.key === owner || e.key === owner + '.labels' || e.key === null) {
-        refreshSaved(owner);
-      } else if (e.key === owner + '.diagnostics' && diagStore) {
-        diagnostics = diagStore.all(saved.map(item => item.origin));
-      }
+      if (e.key === owner || e.key === owner + '.labels' || e.key === null) refreshSaved(owner);
     }
-    // OT-36.02: Enforce verified machine identity across reconnects so a
-    // switched or unverified daemon pauses outgoing commands until reselected.
-    const verifyActiveReconnect = (): void => {
-      const active = remoteTransport.guard.activeIdentity;
-      if (!active) return;
-      void phoneApi.identity(active.origin)
-        .then((verified) => {
-          onMachineReconnect(verified);
-        })
-        .catch(() => {
-          const paused = remoteTransport.markUnverifiedReconnect(
-            `Couldn’t verify identity of ${active.label || active.origin} after reconnect.`,
-          );
-          mismatchWarning = paused.warning;
-          mismatchCandidate = active;
-        });
-    };
     window.addEventListener('storage', changed);
-    window.addEventListener('online', verifyActiveReconnect);
-    window.addEventListener('otto:daemon-ready', verifyActiveReconnect);
-    return () => {
-      window.removeEventListener('storage', changed);
-      window.removeEventListener('online', verifyActiveReconnect);
-      window.removeEventListener('otto:daemon-ready', verifyActiveReconnect);
-    };
+    return () => window.removeEventListener('storage', changed);
   });
 
   async function loadPeers(): Promise<void> {
@@ -296,38 +210,8 @@
         }
       }
       const profile = mode === 'private' ? null : created ?? previous?.profile ?? null;
-      const runOpen = async () => {
-        if (fingerprint) await invoke('open_remote_otto', { origin, fingerprint, profile });
-        else await invoke('open_tailscale_otto', profile ? { origin, profile } : { origin });
-      };
-      if (typeof remoteTransport !== 'undefined' && remoteTransport && typeof identityFor === 'function') {
-        const machine = identityFor(origin, fingerprint);
-        // Run reconnect identity verification when switching or re-opening a computer
-        // so mismatched pins/origins trigger explicit reselection instead of silent dispatch.
-        if (remoteTransport.guard.activeIdentity && !sameMachineIdentity(remoteTransport.guard.activeIdentity, machine)) {
-          const allowed = onMachineReconnect(machine);
-          if (!allowed) {
-            error = mismatchWarning ?? 'Target computer changed. Reselect the intended computer first.';
-            return;
-          }
-        } else if (remoteTransport.guard.requiresReselection) {
-          mismatchWarning = remoteTransport.guard.mismatchWarning ?? 'Target computer changed after reconnect. Reselect the intended computer first.';
-          mismatchCandidate = machine;
-          error = mismatchWarning;
-          return;
-        } else if (!remoteTransport.guard.activeIdentity) {
-          onMachineReconnect(machine);
-        }
-        await remoteTransport.dispatchMutation(
-          { id: `open:${origin}:${Date.now()}`, target: machine, payload: { origin, profile } },
-          async () => { await runOpen(); },
-        );
-      } else {
-        await runOpen();
-      }
-      if (typeof recordDiag === 'function') {
-        recordDiag(origin, { status: 'ok', lastError: null, note: fingerprint ? 'Verified SHA-256 TLS pin' : 'Verified Tailscale HTTPS' });
-      }
+      if (fingerprint) await invoke('open_remote_otto', { origin, fingerprint, profile });
+      else await invoke('open_tailscale_otto', profile ? { origin, profile } : { origin });
       if (!created && (!fingerprint || previous?.fingerprint)) return;
       // Save only after verified navigation succeeds. Clean up an unlinked
       // new profile if the owner changed or the preference could not be saved.
@@ -338,14 +222,7 @@
         : [next, ...entries.filter(item => item.origin !== origin)]);
       if (created && !stored) await invoke('forget_remote_profile', { origin, fingerprint, profile: created });
     } catch (e) {
-      if (key === owner) {
-        const msg = loadErrorText(e);
-        error = `${origin} — ${msg}`;
-        if (typeof recordDiag === 'function') {
-          const prevDiag = typeof diagStore !== 'undefined' ? diagStore?.get(origin) : undefined;
-          recordDiag(origin, { status: 'error', lastError: msg, reconnectCount: (prevDiag?.reconnectCount ?? 0) + 1, note: 'Connection failed on this computer only.' });
-        }
-      }
+      if (key === owner) error = `${origin} — ${loadErrorText(e)}`;
     } finally {
       opening = '';
     }
@@ -558,11 +435,6 @@
         Open another computer’s Otto in a separate browser tab.
       {/if}
     </SectionIntro>
-    <RemoteAudienceRouter
-      initial="mac"
-      currentSection="remote-computers"
-      env={{ status: setup, isPairedPhone: phoneDevice.isPairedPhone }}
-    />
     <SettingsGroup>
       {@render addressForm()}
       {#if key && !phoneDevice.isPairedPhone}
@@ -602,34 +474,13 @@
     </SettingsGroup>
     {#if saved.length}
       <SettingsGroup title="Saved computers" role="list" aria-label="Saved computers">
-        {#if mismatchWarning}
-          <div class="dup-warn" use:announceShown={{ text: mismatchWarning, assertive: true }}>
-            <Icon name="warning" size={12} />
-            <span>{mismatchWarning}</span>
-            {#if mismatchCandidate}
-              <button type="button" class="btn small" onclick={() => confirmReselectMachine(mismatchCandidate)}>
-                Confirm {remoteDisplayName(mismatchCandidate.origin, mismatchCandidate.label)}
-              </button>
-            {/if}
-          </div>
-        {/if}
-        {#if duplicateLabels.size > 0}
-          <p class="dup-warn" role="note">
-            <Icon name="warning" size={12} />
-            <span>Multiple saved computers share the same name. Otto binds pending remote actions to each computer’s verified origin and SHA-256 fingerprint — never its display name — and requires reselection if a reconnect switches hosts.</span>
-          </p>
-        {/if}
         {#each saved as item (item.origin)}
           {@const { origin, fingerprint, profile } = item}
           {@const failed = !opening && error && origin === errorOrigin}
-          {@const shortFp = shortFingerprint(fingerprint)}
-          {@const dupLabel = duplicateLabels.has(origin)}
-          {@const diag = diagnostics[origin.toLowerCase()] ?? diagStore?.get(origin)}
-          {@const hostNotice = hostnameNoticeFor(origin)}
           <div class="computer" role="listitem" aria-describedby={failed ? 'remote-error' : undefined}>
             <button class="open" disabled={!!opening || (!!(fingerprint || profile) && !canPair)} onclick={() => savedAction(origin, () => connect(origin, !!profile))}>
               <Icon name="external" size={14} />
-              <span>{#if labels[origin]}<strong>{labels[origin]}</strong>{/if}<bdi dir="ltr">{origin}</bdi>{#if dupLabel && shortFp}<span class="mono fp-tag" dir="ltr"> · SHA-256 {shortFp}</span>{/if}</span>
+              <span>{#if labels[origin]}<strong>{labels[origin]}</strong>{/if}<bdi dir="ltr">{origin}</bdi></span>
               {#if fingerprint}<span class="chip ok pairing-status" title="SHA-256 {fingerprint}">Paired</span>{/if}
             </button>
             {#if canPair && (fingerprint || profile)}
@@ -641,21 +492,10 @@
             {:else if canPair}
               <button class="btn" disabled={!!opening} onclick={() => savedAction(origin, () => connect(origin, true))}>{isTailscaleServe(origin) ? 'Open in Otto…' : 'Pair…'}</button>
             {/if}
-            <button class="btn" disabled={!!opening} aria-label="Diagnostics for {origin}" aria-expanded={openDiagOrigin === origin} onclick={() => { openDiagOrigin = openDiagOrigin === origin ? '' : origin; }}>Diagnostics</button>
             <button class="btn" disabled={!!opening} aria-label="Rename {origin}" onclick={() => void rename(item)}>Name</button>
             <button class="icon-btn" disabled={!!opening || (!!profile && !canPair)} title="Forget {origin}" aria-label="Forget {origin}" onclick={() => savedAction(origin, () => forget(item))}>
               <Icon name="x" size={14} />
             </button>
-            {#if openDiagOrigin === origin && diag}
-              <div class="diag-box">
-                <p><strong>Diagnostics for <bdi dir="ltr">{origin}</bdi></strong> · Status: {diag.status}{diag.reconnectCount > 0 ? ` · retries: ${diag.reconnectCount}` : ''}</p>
-                {#if diag.lastError}<p class="problem">{diag.lastError}</p>{:else}<p>{diag.note}</p>{/if}
-                {#if hostNotice}
-                  <p>Hostname may have changed from <bdi dir="ltr">{hostNotice.previousHost}</bdi> to <bdi dir="ltr">{hostNotice.currentHost}</bdi>. Re-pair to verify the new host.</p>
-                {/if}
-                <button type="button" class="btn small" onclick={() => clearDiag(origin)}>Clear diagnostics</button>
-              </div>
-            {/if}
             {#if failed}
               <p class="problem" id="remote-error" use:announceShown={{ text: error, assertive: true }} use:revealProblem>{error}</p>
             {/if}
@@ -714,34 +554,6 @@
   }
   .problem {
     color: var(--danger);
-  }
-  .dup-warn {
-    display: flex;
-    align-items: flex-start;
-    gap: var(--sp-3);
-    padding: var(--sp-4);
-    border-radius: var(--radius-s);
-    background: var(--warning-soft);
-    color: var(--warning);
-  }
-  .dup-warn :global(svg) {
-    flex: none;
-    margin-block-start: var(--sp-1);
-  }
-  .fp-tag {
-    color: var(--text-dim);
-    font-size: var(--fs-xs);
-  }
-  .diag-box {
-    flex-basis: 100%;
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: var(--sp-2);
-    padding: var(--sp-3);
-    border-radius: var(--radius-s);
-    border: 1px solid var(--separator);
-    background: var(--surface-2);
   }
   .computer p {
     flex-basis: 100%;

@@ -241,48 +241,9 @@ const SLOT_SOURCES: Record<SlotName, string[]> = {
   radius: ['radius.card', 'radius.m', 'radius.md', 'radius.default', 'radius.base'],
 };
 
-/** Build the theme from a brand document (null → defaults), applying any
- *  `_brand_propagation` snapshot recorded on the site document while honoring
- *  `preserved_overrides`. */
-export function buildTheme(
-  brandDoc: unknown,
-  kitName: string | null = null,
-  siteDoc?: unknown,
-): Theme {
+/** Build the theme from a brand document (null → defaults). */
+export function buildTheme(brandDoc: unknown, kitName: string | null = null): Theme {
   const tokens = flattenBrand(brandDoc);
-  const prop =
-    siteDoc && typeof siteDoc === 'object' && '_brand_propagation' in siteDoc
-      ? (siteDoc as { _brand_propagation?: Record<string, unknown> })._brand_propagation
-      : null;
-  if (prop && typeof prop === 'object') {
-    const preserved =
-      prop.preserved_overrides && typeof prop.preserved_overrides === 'object'
-        ? (prop.preserved_overrides as Record<string, unknown>)
-        : {};
-    const upsert = (path: string, rawVal: string) => {
-      const dot = path.indexOf('.');
-      if (dot <= 0) return;
-      const group = path.slice(0, dot);
-      const name = path.slice(dot + 1);
-      const cv = `--brand-${group}-${tokenSlug(name)}`;
-      const val = cssValue(rawVal);
-      if (!val) return;
-      const existing = tokens.find((t) => t.path === path || t.cssVar === cv);
-      if (existing) existing.value = val;
-      else tokens.push({ path, cssVar: cv, value: val });
-    };
-    const resolved =
-      prop.resolved_tokens && typeof prop.resolved_tokens === 'object'
-        ? (prop.resolved_tokens as Record<string, unknown>)
-        : {};
-    for (const [path, v] of Object.entries(resolved)) {
-      if (path in preserved) continue;
-      if (typeof v === 'string') upsert(path, v);
-    }
-    for (const [path, v] of Object.entries(preserved)) {
-      if (typeof v === 'string' && v !== 'preserved') upsert(path, v);
-    }
-  }
   const byPath: Record<string, string> = {};
   for (const t of tokens) byPath[t.path] = t.value;
   const slotPath = {} as Record<SlotName, string | null>;

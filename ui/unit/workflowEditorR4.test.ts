@@ -53,11 +53,11 @@ test('⌘S saves from the prompt zoom; other dialogs still swallow it', () => {
 });
 
 test('Check branches on its verdict, a condition on result', () => {
-  assert.equal(branchSide('check', 'output.verdict == "achieved"'), 'yes');
-  assert.equal(branchSide('check', 'output.verdict == "continue" || output.verdict == "blocked"'), 'no');
+  assert.equal(branchSide('check', 'verdict == "achieved"'), 'yes');
+  assert.equal(branchSide('check', 'output.verdict != "achieved"'), 'no');
   assert.equal(branchSide('check', 'result == true'), null, 'a check never returns result');
   assert.equal(branchSide('condition', 'output.result == false'), 'no');
-  assert.equal(edgeConditionPill(node('c', 'check'), 'verdict  ==  "achieved"'), 'Review');
+  assert.equal(edgeConditionPill(node('c', 'check'), 'verdict  ==  "achieved"'), 'yes');
 });
 
 test('version compare shows a restart-policy change', () => {

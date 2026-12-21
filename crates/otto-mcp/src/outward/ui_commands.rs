@@ -201,78 +201,6 @@ pub fn pane_key(route: &str) -> String {
     }
 }
 
-/// Resolve the actual `(target_route, target_pane, placement)` for a governed
-/// `ui_*` tool call from both its catalog spec AND its live arguments
-/// (OT-24.17, OT-24.19).
-///
-/// In particular, `ui_open` and `ui_focus` carry an empty static `route` in
-/// `ui-commands.json` (`module: "shell", route: ""`), so their destination must
-/// be derived from `arguments.route` / `arguments.module` / `arguments.placement`
-/// or `arguments.pane` rather than falling back to `"agents"`.
-pub fn resolve_command_target(short: &str, arguments: &Value) -> (String, String, Option<String>) {
-    let bare = short.strip_prefix("otto.").unwrap_or(short);
-    let Some(spec) = by_tool(bare) else {
-        return ("/".into(), pane_key("/"), None);
-    };
-
-    if spec.name == "open" {
-        let placement = arguments
-            .get("placement")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| Some("side".to_string()));
-        let dest = arguments
-            .get("route")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                arguments
-                    .get("module")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            });
-        if let Some(raw) = dest {
-            let trimmed = raw.trim_start_matches('#').trim_start_matches('/');
-            let route = format!("/{trimmed}");
-            let pane = pane_key(&route);
-            return (route, pane, placement);
-        }
-        return ("/shell".into(), "shell".into(), placement);
-    }
-
-    if spec.name == "focus" {
-        let pane = arguments
-            .get("pane")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("side");
-        return (format!("/{pane}"), pane.to_string(), Some(pane.to_string()));
-    }
-
-    let placement = spec.open_placement.clone();
-    let static_route = spec.route.trim();
-    if !static_route.is_empty() {
-        let route = if static_route.starts_with('/') {
-            static_route.to_string()
-        } else {
-            format!("/{static_route}")
-        };
-        let pane = pane_key(&route);
-        return (route, pane, placement);
-    }
-
-    let module = spec.module.trim();
-    if !module.is_empty() {
-        return (format!("/{module}"), module.to_string(), placement);
-    }
-    ("/".into(), pane_key("/"), placement)
-}
-
 // ===========================================================================
 // Argument validation — the subset of JSON Schema the catalog uses.
 // ===========================================================================
@@ -1398,17 +1326,6 @@ mod tests {
         "GO_DEBUGGING_PRODAMS",
         "MULTILINE_CERT",
         "TRAILING",
-        // Fixture names inside environments/ci_repro.rs tests (not read by the
-        // IDE engine in production).
-        "APP_ENV",
-        "BILLING_TOKEN",
-        "DATABASE_URL",
-        "GITHUB_SHA",
-        "JWT_SIGNING_SECRET",
-        "REGION",
-        "RUST_LOG",
-        "STRIPE_API_KEY",
-        "STRIPE_SECRET_KEY",
     ];
 
     /// Every env name the IDE engine (launch, builders, adapters, toolchains)

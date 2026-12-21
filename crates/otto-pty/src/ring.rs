@@ -15,14 +15,6 @@ pub const DEFAULT_MAX_LINES: usize = 10_000;
 /// Default maximum number of retained bytes (2 MiB).
 pub const DEFAULT_MAX_BYTES: usize = 2 * 1024 * 1024;
 
-/// Structured summary of scrollback bytes dropped by ring overflow (OT-05.04).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RingOverflowGap {
-    pub dropped_bytes: u64,
-    pub retained_bytes: usize,
-    pub overflow_count: u64,
-}
-
 /// Bounded zero-copy byte chunk ring buffer.
 pub struct RingBuffer {
     chunks: VecDeque<Bytes>,
@@ -31,10 +23,6 @@ pub struct RingBuffer {
     front_offset: usize,
     max_lines: usize,
     max_bytes: usize,
-    /// Cumulative bytes evicted because the ring exceeded `max_bytes`.
-    dropped_bytes: u64,
-    /// Number of write operations that caused eviction.
-    overflow_count: u64,
 }
 
 impl RingBuffer {
@@ -45,8 +33,6 @@ impl RingBuffer {
             front_offset: 0,
             max_lines,
             max_bytes,
-            dropped_bytes: 0,
-            overflow_count: 0,
         }
     }
 
@@ -64,12 +50,6 @@ impl RingBuffer {
             return;
         }
         if data.len() >= self.max_bytes {
-            let dropped = (self.bytes as u64)
-                .saturating_add((data.len().saturating_sub(self.max_bytes)) as u64);
-            if dropped > 0 {
-                self.dropped_bytes = self.dropped_bytes.saturating_add(dropped);
-                self.overflow_count = self.overflow_count.saturating_add(1);
-            }
             let tail = data.slice(data.len() - self.max_bytes..);
             self.chunks.clear();
             self.bytes = tail.len();
@@ -79,7 +59,6 @@ impl RingBuffer {
         }
         self.bytes += data.len();
         self.chunks.push_back(data);
-        let mut evicted_this_push = 0u64;
         while self.bytes > self.max_bytes {
             let excess = self.bytes - self.max_bytes;
             let Some(front) = self.chunks.front() else {
@@ -92,39 +71,11 @@ impl RingBuffer {
                 self.chunks.pop_front();
                 self.bytes = self.bytes.saturating_sub(avail);
                 self.front_offset = 0;
-                evicted_this_push = evicted_this_push.saturating_add(avail as u64);
             } else {
                 self.front_offset += excess;
                 self.bytes = self.max_bytes;
-                evicted_this_push = evicted_this_push.saturating_add(excess as u64);
             }
         }
-        if evicted_this_push > 0 {
-            self.dropped_bytes = self.dropped_bytes.saturating_add(evicted_this_push);
-            self.overflow_count = self.overflow_count.saturating_add(1);
-        }
-    }
-
-    /// Cumulative bytes evicted due to replay buffer overflow.
-    pub fn dropped_bytes(&self) -> u64 {
-        self.dropped_bytes
-    }
-
-    /// Number of overflow events that evicted older scrollback bytes.
-    pub fn overflow_count(&self) -> u64 {
-        self.overflow_count
-    }
-
-    /// Structured overflow gap marker when replay bytes were evicted.
-    pub fn overflow_gap(&self) -> Option<RingOverflowGap> {
-        if self.dropped_bytes == 0 {
-            return None;
-        }
-        Some(RingOverflowGap {
-            dropped_bytes: self.dropped_bytes,
-            retained_bytes: self.bytes,
-            overflow_count: self.overflow_count,
-        })
     }
 
     /// Append raw PTY output slice (copies into a `Bytes` chunk; hot paths use
@@ -133,21 +84,12 @@ impl RingBuffer {
         if self.max_lines == 0 || self.max_bytes == 0 || data.is_empty() {
             return;
         }
-        if data.len() > self.max_bytes {
-            let extra = (data.len() - self.max_bytes) as u64;
-            let existing = self.bytes as u64;
-            self.dropped_bytes = self
-                .dropped_bytes
-                .saturating_add(existing.saturating_add(extra));
-            self.overflow_count = self.overflow_count.saturating_add(1);
-            let tail = Bytes::copy_from_slice(&data[data.len() - self.max_bytes..]);
-            self.chunks.clear();
-            self.bytes = tail.len();
-            self.front_offset = 0;
-            self.chunks.push_back(tail);
-            return;
-        }
-        self.push_bytes(Bytes::copy_from_slice(data));
+        let slice = if data.len() > self.max_bytes {
+            &data[data.len() - self.max_bytes..]
+        } else {
+            data
+        };
+        self.push_bytes(Bytes::copy_from_slice(slice));
     }
 
     #[inline]
@@ -280,8 +222,6 @@ impl RingBuffer {
                 chunks: Vec::new(),
                 bytes: 0,
                 max_lines: self.max_lines,
-                dropped_bytes: self.dropped_bytes,
-                overflow_count: self.overflow_count,
             };
         }
         let mut chunks = Vec::with_capacity(self.chunks.len());
@@ -296,8 +236,6 @@ impl RingBuffer {
             chunks,
             bytes: self.bytes,
             max_lines: self.max_lines,
-            dropped_bytes: self.dropped_bytes,
-            overflow_count: self.overflow_count,
         }
     }
 
@@ -322,8 +260,6 @@ pub struct RingSnapshot {
     chunks: Vec<Bytes>,
     bytes: usize,
     max_lines: usize,
-    dropped_bytes: u64,
-    overflow_count: u64,
 }
 
 /// Options for daemon scrollback search (`search` WebSocket frame).
@@ -344,25 +280,6 @@ impl RingSnapshot {
 
     pub fn is_empty(&self) -> bool {
         self.bytes == 0
-    }
-
-    pub fn dropped_bytes(&self) -> u64 {
-        self.dropped_bytes
-    }
-
-    pub fn overflow_count(&self) -> u64 {
-        self.overflow_count
-    }
-
-    pub fn overflow_gap(&self) -> Option<RingOverflowGap> {
-        if self.dropped_bytes == 0 {
-            return None;
-        }
-        Some(RingOverflowGap {
-            dropped_bytes: self.dropped_bytes,
-            retained_bytes: self.bytes,
-            overflow_count: self.overflow_count,
-        })
     }
 
     /// Search the snapshotted chunks without coalescing the whole ring into a
@@ -446,12 +363,6 @@ impl crate::PtyHandle {
     /// for off-lock search via [`RingSnapshot::search`].
     pub fn search_snapshot(&self) -> RingSnapshot {
         crate::lock_unpoisoned(&self.mirror.ring).snapshot_chunks()
-    }
-
-    /// Return the current replay-ring overflow gap for this PTY, if any older
-    /// bytes were evicted from the scrollback ring (OT-05.04).
-    pub fn overflow_gap(&self) -> Option<RingOverflowGap> {
-        crate::lock_unpoisoned(&self.mirror.ring).overflow_gap()
     }
 }
 
@@ -1213,30 +1124,5 @@ mod tests {
             ansi_buf.capacity() <= 512,
             "reused ANSI scratch grew unexpectedly"
         );
-    }
-
-    #[test]
-    fn overflow_gap_records_exact_dropped_bytes_and_snapshot_preserves_it() {
-        let mut ring = RingBuffer::new(100, 32);
-        ring.push(b"line-001\n");
-        assert_eq!(ring.dropped_bytes(), 0);
-        assert!(ring.overflow_gap().is_none());
-
-        ring.push(b"line-002\nline-003\nline-004\n");
-        // Total pushed = 9 + 27 = 36 bytes, capacity = 32 -> 4 bytes dropped.
-        assert_eq!(ring.dropped_bytes(), 4);
-        assert_eq!(ring.overflow_count(), 1);
-        let gap = ring.overflow_gap().expect("overflow gap must be present");
-        assert_eq!(gap.dropped_bytes, 4);
-        assert_eq!(gap.retained_bytes, 32);
-        assert_eq!(gap.overflow_count, 1);
-
-        let snap = ring.snapshot_chunks();
-        assert_eq!(snap.overflow_gap(), Some(gap));
-
-        // Pushing a single chunk larger than capacity also accounts for evicted bytes.
-        ring.push(b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ");
-        assert_eq!(ring.dropped_bytes(), 4 + 32 + (62 - 32));
-        assert_eq!(ring.overflow_count(), 2);
     }
 }

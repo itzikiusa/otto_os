@@ -23,7 +23,6 @@
   import { auth } from '../../../lib/stores/auth.svelte';
   import type { RuntimeAccessMode } from '../../../lib/api/types';
   import { runtimeDrafts } from '../../../lib/stores/runtimeDrafts.svelte';
-  import { peekTurnFocus, subscribeTurnFocus } from '../../../lib/turnFocus';
   import { childOf } from './childThreads';
   import EmbeddedRuntimeDraft from './EmbeddedRuntimeDraft.svelte';
   import { embedStatus } from './embedStatus';
@@ -74,12 +73,6 @@
   // on: an Agents pane read its thread at network speed).
   const sid = $derived(sessionId);
   let picked = $state<string | null>(null);
-  $effect(() => {
-    const id = sessionId;
-    if (!id) return;
-    if (peekTurnFocus(id)) picked = null;
-    return subscribeTurnFocus((req) => { if (req.sessionId === id) picked = null; });
-  });
   const shown = $derived(!onselectthread && picked && runtimeThreads.group(sessionId).some((t) => t.id === picked) ? picked : sessionId);
   const current = $derived(runtimeThreads.get(shown));
   const currentSession = $derived(current ? asThreadSession(current) : null);

@@ -16,8 +16,8 @@
 //!    checks budgets on each tick. Emits `Event::BudgetExceeded` with
 //!    `direction = "exceeded"` the first time a budget crosses its cap (and
 //!    `"recovered"` once when it drops back below), so each window fires at most
-//!    two events per `(scope, key)`. Persisted crossings survive a restart.
-//!    Historical corrections stay visible in Usage without a live alert.
+//!    two events per `(scope, key)`. De-duplication is in-memory; keys that
+//!    recover are removed from the alerted set so a future re-crossing fires again.
 //!
 //! Everything here is best-effort: read/probe errors are logged and skipped;
 //! the loop never panics and never exits on a transient failure.
@@ -922,28 +922,27 @@ impl OutputScanner for AuthScanner {
 // Budget sampler (rides the metrics tick)
 // ---------------------------------------------------------------------------
 
-/// Subscribe to metrics ticks. Retry failed checkpoint reads before sampling:
-/// a transient settings outage must never look like a first crossing.
+/// Subscribe to `UsageMetricsTick` and check configured budgets on each tick.
+///
+/// When a budget with `enforce = true` has `spent >= cap` and it was not
+/// already in the alerted set, emit `Event::BudgetExceeded` with
+/// `direction = "exceeded"` and add the key to the set. When a key that was
+/// alerted drops back below the cap, emit `direction = "recovered"` and remove
+/// it from the set so a future re-crossing fires again.
+///
+/// De-dupe is purely in-memory; a daemon restart resets the set, which is
+/// acceptable — the UI dismisses banners on its own and re-alerting after a
+/// restart is harmless.
 pub fn spawn_budget_sampler(ctx: ServerCtx) {
     let mut rx = ctx.events.subscribe();
     otto_core::supervise::spawn_boxed(async move {
         // De-duplicator: emits Exceeded once per crossing, Recovered once on
         // drop-back. Implemented in otto-usage::BudgetDedup (unit-tested there).
-        let mut dedup = None;
+        let mut dedup = otto_usage::BudgetDedup::new();
         loop {
             match rx.recv().await {
                 Ok(Event::UsageMetricsTick { .. }) => {
-                    if dedup.is_none() {
-                        match otto_usage::BudgetDedup::load(&ctx.pool).await {
-                            Ok(state) => dedup = Some(state),
-                            Err(error) => tracing::warn!(%error, "budget checkpoint unavailable"),
-                        }
-                    }
-                    if let Some(state) = dedup.as_mut() {
-                        if let Err(error) = check_budgets(&ctx, state).await {
-                            tracing::warn!(%error, "budget sampler will retry");
-                        }
-                    }
+                    check_budgets(&ctx, &mut dedup).await;
                 }
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -955,14 +954,14 @@ pub fn spawn_budget_sampler(ctx: ServerCtx) {
 
 /// One budget-check pass: load config + current spend, then compare each row
 /// against the de-duplication state and emit `BudgetExceeded` as needed.
-pub(crate) async fn check_budgets(
-    ctx: &ServerCtx,
-    dedup: &mut otto_usage::BudgetDedup,
-) -> otto_core::Result<()> {
+async fn check_budgets(ctx: &ServerCtx, dedup: &mut otto_usage::BudgetDedup) {
     let gate = crate::budget::BudgetGate::new(ctx);
-    let cfg = gate.try_config().await?;
+    let cfg = gate.config().await;
     if !cfg.enforce {
-        return dedup.disable(&ctx.pool).await;
+        // Enforcement is off — clear any stale crossing state so that the next
+        // time enforcement is turned back on we start fresh.
+        dedup.clear();
+        return;
     }
     // Spend only moves when usage is written (or the window rolls / config
     // changes): skip the scan otherwise, so a metrics tick never wakes an
@@ -972,18 +971,18 @@ pub(crate) async fn check_budgets(
         serde_json::to_string(&cfg).unwrap_or_default(),
     );
     if dedup.unchanged_since_last_check(&stamp) {
-        return Ok(());
+        return;
     }
     // Background read (S9-303): never resets ClickHouse's idle clock (each
     // flush bumps the generation, so a stamping scan here kept an always-on
     // agent's server up forever) and never wakes a parked one — no spend to
     // judge yet means "check again next tick", so the stamp is not marked.
     let Some(status) = gate.status_background(cfg).await else {
-        return Ok(());
+        return;
     };
-    let signals = dedup.checkpoint(&ctx.pool, &status).await?;
     dedup.mark_checked(stamp);
-    for (row, signal) in status.rows.iter().zip(signals) {
+    for row in &status.rows {
+        let signal = dedup.apply(&row.scope, &row.key, row.exceeded);
         let direction = match signal {
             otto_usage::BudgetSignal::Exceeded => "exceeded",
             otto_usage::BudgetSignal::Recovered => "recovered",
@@ -1013,7 +1012,6 @@ pub(crate) async fn check_budgets(
             "budget crossing — BudgetExceeded emitted"
         );
     }
-    Ok(())
 }
 
 #[cfg(test)]

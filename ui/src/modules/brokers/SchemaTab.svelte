@@ -15,16 +15,12 @@
   import { TableWindow } from '../../lib/tableWindow.svelte';
   import type { BrokerCluster, SchemaSubject } from '../../lib/api/types';
   import type { SchemaSubjectsPage, SchemaVersionDetail } from './types';
-  import { accessFailure } from './inspection';
-  import { topicSubject } from './schemaInspection';
-  import type { TopicJumpTarget } from './types';
   import SchemaVersionsPanel from './SchemaVersionsPanel.svelte';
 
   interface Props {
     cluster: BrokerCluster;
-    onjumptopic?: (target: Omit<TopicJumpTarget, 'seq'>) => void;
   }
-  let { cluster, onjumptopic }: Props = $props();
+  let { cluster }: Props = $props();
 
   const PAGE_SIZE = 50;
   const BODY_CACHE_MAX = 32;
@@ -80,7 +76,7 @@
     bodyError = null;
     api
       .get<SchemaVersionDetail>(
-        `/brokers/clusters/${encodeURIComponent(clusterId)}/schema-registry/subjects/${encodeURIComponent(subject)}/versions/latest`,
+        `/brokers/clusters/${clusterId}/schema-registry/subjects/${encodeURIComponent(subject)}/versions/latest`,
         ctl.signal,
       )
       .then((detail) => {
@@ -90,7 +86,7 @@
       })
       .catch((e) => {
         if (!ctl.signal.aborted && req === bodyReq && cluster.id === clusterId) {
-          bodyError = accessFailure(loadErrorText(e));
+          bodyError = loadErrorText(e);
         }
       })
       .finally(() => {
@@ -153,7 +149,7 @@
     });
     if (q) qs.set('q', q);
     api
-      .get<SchemaSubjectsPage>(`/brokers/clusters/${encodeURIComponent(clusterId)}/schema-registry/subjects?${qs.toString()}`, ctl.signal)
+      .get<SchemaSubjectsPage>(`/brokers/clusters/${clusterId}/schema-registry/subjects?${qs.toString()}`, ctl.signal)
       .then((res) => {
         if (!current()) return;
         subjects = res.items;
@@ -176,7 +172,7 @@
         }
       })
       .catch((e) => {
-        if (current()) error = accessFailure(loadErrorText(e));
+        if (current()) error = loadErrorText(e);
       })
       .finally(() => {
         if (current()) loading = false;
@@ -300,14 +296,8 @@
       <div class="view">
         {#if selected}
           {@const activeSubject = selected}
-          {@const match = topicSubject(activeSubject.subject)}
           <div class="view-head">
             <span class="sn-big">{activeSubject.subject}</span>
-            {#if match && onjumptopic}
-              <button class="btn small" type="button" title="TopicNameStrategy · open matching topic" onclick={() => onjumptopic?.({ topic: match.topic, partition: 0, offset: 0, latest: true })}>
-                {match.topic} · {match.field}
-              </button>
-            {/if}
             <div class="view-actions">
               <button
                 type="button"

@@ -105,7 +105,7 @@ export function composeBriefing(input: BriefingInput): BriefingResult {
       id: `approval:${a.id}`, revision: `approval:${a.id}:${a.created_at}`, group: 'actionable', category: 'approval', source: 'approvals',
       title: a.title, detail: a.server_name ? `Pending approval · ${a.server_name}` : 'Pending approval', evidence: a.server_name ? `MCP · ${a.server_name}` : 'MCP approval',
       badge: 'Approval', tone: 'warn', priority: 0, at: a.created_at, sinceLastVisit: isSince(a.created_at, sinceAt), stale: input.approvals.status === 'stale',
-      snoozeKey: `approval:${a.id}`, sharedSnooze: true, openTarget: { kind: 'route', route: `mcp/home/${encodeURIComponent(a.id)}` },
+      snoozeKey: `approval:${a.id}`, sharedSnooze: true, openTarget: { kind: 'route', route: 'home/needs' },
     });
   }
   for (const s of input.waitingSessions) {
@@ -490,11 +490,4 @@ export function composeBriefing(input: BriefingInput): BriefingResult {
   const sinceLastVisitCount = actionable.filter((i) => i.sinceLastVisit).length + completed.filter((i) => i.sinceLastVisit).length;
 
   return { actionable, completed, usage: usageItems, snoozed, dismissed, sources, hasDegradedSource, cleanSlate, inQuietHours: isInQuietHours(nowMs, input.prefs), sinceLastVisitCount };
-}
-
-export function compactBriefing(briefing: BriefingResult, completed = briefing.completed) {
-  return {
-    changes: [...briefing.actionable, ...completed].filter(item => item.sinceLastVisit),
-    hideSources: briefing.sources.every(source => source.status === 'ok' || source.status === 'disabled'),
-  };
 }

@@ -82,7 +82,6 @@
     void routinesAttempt;
     // Only the newest read lands: an older one arriving late can't restore stale state.
     const gen = ++routinesGen;
-    routines = [];
     personalAgentsApi
       .routines(id)
       .then((r) => { if (gen === routinesGen) { routines = r.routines; routinesError = null; } })
@@ -254,20 +253,6 @@
     const { [agent.id]: _gone, ...rest } = personalAgents.routineDrafts;
     personalAgents.routineDrafts = rest;
   }
-  const checkIn = $derived(nextCheckIn());
-  function nextCheckIn() {
-    if (!agent.enabled || routinesError) return null;
-    return schedules.flatMap(s => {
-      const at = nextOf(s);
-      return s.enabled && at && Date.parse(at) > now() ? [{ at, name: routineLabel(s.directive) }] : [];
-    }).sort((a,b) => Date.parse(a.at) - Date.parse(b.at))[0];
-  }
-
-  function routineSender(routine: PersonalAgentRoutine | undefined): string {
-    if (routine?.deliver.type !== 'slack') return '';
-    return routine.deliver.as === 'me' ? ' · to Slack as you' : ' · to Slack as the bot';
-  }
-
   /** "Sun–Thu at 09:00 · next Tomorrow, 09:00" — one line when all is well. */
   function whenLine(s: PersonalAgentSchedule): string {
     const next = warnLine(s) ? null : nextOf(s);
@@ -318,8 +303,6 @@
   }
 
   function runName(r: PersonalAgentRun): string {
-    const goal = personalAgents.autonomyById[agent.id]?.goals.find(g => g.id === r.goal_id);
-    if (goal) return `Goal · ${goal.text}`;
     const s = r.schedule_id ? schedules.find((x) => x.id === r.schedule_id) : undefined;
     return runBadge(r, s ? routineLabel(s.directive) : null).label;
   }
@@ -384,9 +367,6 @@
         {#if routinesError && schedules.length > 0}
           <LoadState what="the routines’ next runs" variant="compact" error={routinesError} empty={false} onretry={() => (routinesAttempt += 1)} />
         {/if}
-        {#if checkIn}
-          <p class="sp-dim">Next check-in · <RelTime iso={checkIn.at} /> · {checkIn.name}</p>
-        {/if}
         {#if schedules.length > 0}
         <ul class="sp-list">
           {#each showAll ? sortedSchedules : sortedSchedules.slice(0, ROUTINE_CAP) as s (s.id)}
@@ -396,14 +376,14 @@
               {#if canEdit}
                 <button type="button" class="sp-routine-main" title="Edit this routine" onclick={() => (form = s)}>
                   <span class="sp-routine-t"><strong class="ellipsis" dir="auto" title={s.directive}>{routineLabel(s.directive)}</strong>{#if s.permission === 'read_only'}<span class="sp-tag" title="This routine only reads — it can’t send, post, write or change anything">read-only</span>{/if}</span>
-                  <span class="sp-dim ellipsis">{whenLine(s)}{routineSender(r)}</span>
+                  <span class="sp-dim ellipsis">{whenLine(s)}{r?.deliver.type === 'slack' ? ` · to Slack${r.deliver.as === 'me' ? ' as you' : ''}` : ''}</span>
                   {#if warn}<span class="sp-next" class:warn={s.enabled && !agent.enabled}>{warn}</span>{/if}
                 </button>
                 <button type="button" class="icon-btn" aria-label="Actions for {routineLabel(s.directive)}" title="Run now, pause, edit or delete" onclick={(e) => routineMenu(e, s)}><Icon name="more" size={14} /></button>
               {:else}
                 <div class="sp-routine-main static">
                   <span class="sp-routine-t"><strong class="ellipsis" dir="auto" title={s.directive}>{routineLabel(s.directive)}</strong>{#if s.permission === 'read_only'}<span class="sp-tag" title="This routine only reads — it can’t send, post, write or change anything">read-only</span>{/if}</span>
-                  <span class="sp-dim ellipsis">{whenLine(s)}{routineSender(r)}</span>
+                  <span class="sp-dim ellipsis">{whenLine(s)}{r?.deliver.type === 'slack' ? ` · to Slack${r.deliver.as === 'me' ? ' as you' : ''}` : ''}</span>
                   {#if warn}<span class="sp-next" class:warn={s.enabled && !agent.enabled}>{warn}</span>{/if}
                 </div>
               {/if}

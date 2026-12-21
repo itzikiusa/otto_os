@@ -9,38 +9,10 @@ export type EditorSnapshot = {
   open: (file: EditorLink, line?: number) => void;
 };
 
-export type EditorExclusionReason =
-  | 'remote-ssh'
-  | 'collab-room'
-  | 'workspace-mismatch'
-  | 'outside-root'
-  | 'unsaved'
-  | 'unavailable'
-  | 'virtual';
-
-export type EditorExcludedTab = {
-  file: string;
-  label: string;
-  reason: EditorExclusionReason;
-  explanation: string;
-  targetKind: 'local' | 'ssh';
-  connectionId?: string | null;
-  connectionName?: string | null;
-};
-
-export type EditorCaptureReport = {
-  included: EditorLink[];
-  excluded: EditorExcludedTab[];
-  owningConnection: { id: string; name: string; root: string } | null;
-};
-
 type TaskTargetReaders = {
   editorSearch?: (workspace: string) => EditorSnapshot | undefined;
   ide?: (workspace: string) => EditorLink[];
-  ideCaptureReport?: (workspace: string) => EditorCaptureReport;
   ci?: (workspace: string) => BuildLink | null;
-  // The workflow recorder and report backlinks interpret ci as Jenkins.
-  github?: (workspace: string) => BuildLink | null;
 };
 
 // A console can mount after a recording starts. Subscribers must see the

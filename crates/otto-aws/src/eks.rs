@@ -586,12 +586,6 @@ pub async fn refresh_kubeconfig(
     let a = svc.get_row(account).await?;
     let (name, region, alias) = refresh_target(&cluster.params, &cluster.context_name)?;
     let region = crate::accounts::resolve_region(&a, Some(region))?;
-    if let Some(saved) = cluster.params["eks_principal"].as_str() {
-        if Some(saved) != crate::accounts::principal_revision(&a).as_deref() {
-            return Err(Error::Conflict("AWS identity changed since this EKS import. Review the account and re-import under a new context.".into()));
-        }
-    }
-    let svc = svc.verified_for(&a, Some(region), None, user).await?;
     let path = generate_config(&svc, &a, name, region, alias, &new_id()).await?;
     let repo = otto_state::K8sClustersRepo::new(pool);
     match repo
@@ -681,20 +675,10 @@ pub async fn import_kubeconfig(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    if otto_state::K8sClustersRepo::new(pool.clone())
-        .list()
-        .await?
-        .iter()
-        .any(|c| c.name == alias || c.context_name == alias)
-    {
-        return Err(Error::Conflict(
-            "A Kubernetes cluster already uses this context. Choose another name.".into(),
-        ));
-    }
     let id = new_id();
     let path = generate_config(svc, a, name, &region_str, &alias, &id).await?;
     let path_s = path.to_string_lossy().into_owned();
-    let params = serde_json::json!({ "eks_region": region_str, "eks_cluster": name, "eks_principal": crate::accounts::principal_revision(a) });
+    let params = serde_json::json!({ "eks_region": region_str, "eks_cluster": name });
     let row = match otto_state::K8sClustersRepo::new(pool.clone())
         .create(otto_state::NewK8sCluster {
             id: id.clone(),

@@ -23,14 +23,6 @@
   import { ide } from '../ideStore.svelte';
   import { isJenkinsProjectFile } from '../jenkins/jenkinsFile';
   import { openGoToLine } from '../search/ideQuickOpen.svelte';
-  import { lazyComponent } from '../../../lib/lazy-component.svelte';
-  import LazyMount from '../../../lib/components/LazyMount.svelte';
-  import IdeIndexStatusPill from './IdeIndexStatusPill.svelte';
-  import { ideEditingInsights, type LiveRootMismatchNotice } from './ideEditingInsightsState.svelte';
-  import { ideRemoteRecovery } from '../store/ideRemoteRecoveryState.svelte';
-
-  const EditingInsightsModal = lazyComponent(() => import('./IdeEditingInsightsModal.svelte'));
-  const ScratchPromoteModal = lazyComponent(() => import('../shell/IdeScratchPromoteModal.svelte'));
   import {
     applyIdeLspLink, ideEolLabel, ideLanguageLabel, ideLanguageSettingsSection, ideLspItem, ideLspLangFor,
     ideLspRecordFor, ideLspTrustedAt, ideProblemCounts, type IdeLspRecord,
@@ -41,53 +33,13 @@
   $effect(() => {
     const onLink = (e: Event): void => {
       const d = (e as CustomEvent<IdeLspLinkDetail>).detail;
-      if (d?.rootPath) {
-        lspRecords = applyIdeLspLink(lspRecords, d);
-        const knownLang = d.lang ?? lspRecords.find((r) => r.rootPath === d.rootPath)?.lang ?? 'lsp';
-        const serverName = knownLang === 'lsp' ? 'Language server' : knownLang;
-        if (d.state === 'waiting') {
-          ideEditingInsights.recordLspRestart({
-            lang: knownLang,
-            serverName,
-            rootPath: d.rootPath,
-            explicitCause: 'daemon_shutdown',
-            phase: 'reconnecting',
-          });
-        } else if (d.state === 'reconnecting' || d.state === 'lost' || d.state === 'ready' || d.state === 'connected') {
-          ideEditingInsights.recordLspTransportStatus({
-            lang: knownLang,
-            serverName,
-            rootPath: d.rootPath,
-            state: d.state === 'connected' ? 'ready' : d.state,
-            reason: d.reason ?? null,
-          });
-        }
-      }
-    };
-    const onRootMismatch = (e: Event): void => {
-      const detail = (e as CustomEvent<{ lang?: string; report?: { is_mismatched?: boolean; file_path?: string; active_lsp_root?: string; expected_project_root?: string; mismatch_kind?: string; reason?: string } }>).detail;
-      const rep = detail?.report;
-      if (rep?.is_mismatched && rep.file_path && rep.active_lsp_root && rep.expected_project_root) {
-        const notice: LiveRootMismatchNotice = {
-          lang: detail.lang ?? 'lsp',
-          filePath: rep.file_path,
-          activeLspRoot: rep.active_lsp_root,
-          expectedProjectRoot: rep.expected_project_root,
-          mismatchKind: rep.mismatch_kind ?? 'nested_subproject',
-          reason: rep.reason ?? 'File belongs to a different project root.',
-        };
-        ideEditingInsights.setRootMismatch(notice);
-      } else {
-        ideEditingInsights.setRootMismatch(null);
-      }
+      if (d?.rootPath) lspRecords = applyIdeLspLink(lspRecords, d);
     };
     const onPrefs = (): void => { editorPrefs = readIdePreferences(); };
     window.addEventListener(IDE_LSP_LINK_EVENT, onLink);
-    window.addEventListener('otto:ide-lsp-root-mismatch', onRootMismatch);
     window.addEventListener(IDE_PREFS_EVENT, onPrefs);
     return () => {
       window.removeEventListener(IDE_LSP_LINK_EVENT, onLink);
-      window.removeEventListener('otto:ide-lsp-root-mismatch', onRootMismatch);
       window.removeEventListener(IDE_PREFS_EVENT, onPrefs);
     };
   });
@@ -147,12 +99,6 @@
     return 'No problems';
   });
   const reconnect = $derived(!counts.errors && !counts.warnings && diagnostics === 'Diagnostics unavailable');
-  const sshConnId = $derived(ide.target.kind === 'ssh' ? (ide.target.connection_id ?? null) : null);
-  const sshBlocked = $derived(ideRemoteRecovery.blockedVerificationFor(sshConnId));
-  const sshDisconnected = $derived(ideRemoteRecovery.isConnectionDisconnected(sshConnId));
-  const sshPendingPlans = $derived(
-    sshConnId ? ideRemoteRecovery.plans.filter((p) => p.draft.connectionId === sshConnId).length : 0,
-  );
 
   // "Jenkins: <controller> ▾" for a Jenkinsfile or shared-library Groovy file (ide/jenkins; the
   // editor area loads it, lints on save and syncs the step catalogue in every layout).
@@ -175,43 +121,21 @@
   function openEolMenu(e: MouseEvent): void {
     if (!tab) return;
     const disabled = tab.readOnly || !ide.canEditCollab;
-    const savedEol = tab.savedEol ?? tab.eol ?? '\n';
     const setEol = (next: '\n' | '\r\n'): void => {
       if (!tab || disabled) return;
-      if (!tab.savedEol) {
-        tab.savedEol = tab.eol ?? '\n';
-        tab.savedDiskEols = tab.diskEols ? [...tab.diskEols] : undefined;
-      }
       tab.eol = next;
       tab.diskEols = undefined;
-      const eolChanged = next !== tab.savedEol || Boolean(tab.savedDiskEols?.length);
-      const contentChanged = tab.content !== tab.savedContent;
-      tab.dirty = eolChanged || contentChanged;
+      tab.dirty = true;
       toasts.info(`Line endings set to ${next === '\r\n' ? 'CRLF' : 'LF'} (save to write)`);
     };
-    const revertEol = (): void => {
-      if (!tab || disabled) return;
-      tab.eol = tab.savedEol ?? '\n';
-      tab.diskEols = tab.savedDiskEols ? [...tab.savedDiskEols] : undefined;
-      tab.dirty = tab.content !== tab.savedContent;
-      toasts.info(`Reverted pending line ending change to ${tab.eol === '\r\n' ? 'CRLF' : 'LF'}`);
-    };
-    const eolPending = (tab.eol ?? '\n') !== savedEol || Boolean(tab.savedDiskEols?.length && !tab.diskEols?.length);
-    const items: MenuItem[] = [
-      { label: 'LF (\\n)', checked: tab.eol === '\n' && !tab.diskEols?.length, disabled, action: () => setEol('\n') },
-      { label: 'CRLF (\\r\\n)', checked: tab.eol === '\r\n' && !tab.diskEols?.length, disabled, action: () => setEol('\r\n') },
-    ];
-    if (eolPending) {
-      items.push(
-        { separator: true },
-        { label: `Revert EOL to disk (${savedEol === '\r\n' ? 'CRLF' : 'LF'})`, icon: 'undo', disabled, action: revertEol },
-      );
-    }
-    items.push(
-      { separator: true },
-      { label: 'Compare EOL vs content…', icon: 'info', action: () => ideEditingInsights.open('overview') },
+    ctxMenu.showAt(
+      e.currentTarget as HTMLElement,
+      [
+        { label: 'LF (\\n)', checked: tab.eol === '\n' && !tab.diskEols?.length, disabled, action: () => setEol('\n') },
+        { label: 'CRLF (\\r\\n)', checked: tab.eol === '\r\n' && !tab.diskEols?.length, disabled, action: () => setEol('\r\n') },
+      ],
+      { align: 'end' },
     );
-    ctxMenu.showAt(e.currentTarget as HTMLElement, items, { align: 'end' });
   }
 
   function openIndentMenu(e: MouseEvent): void {
@@ -257,11 +181,6 @@
       });
     }
     if (items.length > 0) items.push({ separator: true });
-    items.push({
-      label: 'Restart history & latency…',
-      icon: 'info',
-      action: () => ideEditingInsights.open('runtime'),
-    });
     items.push({
       label: 'Plugins & Language Servers…',
       icon: 'plug',
@@ -311,47 +230,6 @@
         {:else}<Icon name={reconnect ? 'warning' : 'info'} size={12} />{/if}<span class="st-text">{diagnostics}</span>
       {/if}
     </button>
-    <IdeIndexStatusPill />
-    {#if ideEditingInsights.rootMismatch}
-      <button
-        type="button"
-        class="st-item st-warn"
-        title={ideEditingInsights.rootMismatch.reason}
-        onclick={() => ideEditingInsights.open('toolchain')}
-        data-testid="ide-status-root-mismatch"
-      >
-        <Icon name="warning" size={12} />
-        <span class="st-text">LSP root mismatch</span>
-      </button>
-    {/if}
-    {#if sshBlocked}
-      <button
-        type="button"
-        class="st-item st-err"
-        title={sshBlocked.reason}
-        onclick={() => ideRemoteRecovery.openModalForPlan(tab?.path)}
-        data-testid="ide-status-ssh-blocked"
-      >
-        <Icon name="shieldOff" size={12} />
-        <span class="st-text">SSH host mismatch</span>
-      </button>
-    {:else if sshPendingPlans > 0}
-      <button
-        type="button"
-        class="st-item st-warn"
-        title="Review and merge recovered remote SSH edits"
-        onclick={() => ideRemoteRecovery.openModalForPlan(tab?.path)}
-        data-testid="ide-status-ssh-recovery"
-      >
-        <Icon name="merge" size={12} />
-        <span class="st-text">Recover {plural(sshPendingPlans, 'remote file')}</span>
-      </button>
-    {:else if sshDisconnected}
-      <span class="st-item st-warn" title="SSH disconnected — unsaved local edits preserved safely" data-testid="ide-status-ssh-offline">
-        <Icon name="warning" size={12} />
-        <span class="st-text">SSH offline (drafts safe)</span>
-      </span>
-    {/if}
   </div>
 
   {#if tab}
@@ -392,12 +270,6 @@
     </div>
   {/if}
 </footer>
-{#if ideEditingInsights.modalOpen}
-  <LazyMount lazy={EditingInsightsModal} what="editor insights" quiet />
-{/if}
-{#if ideEditingInsights.scratchPromotePath}
-  <LazyMount lazy={ScratchPromoteModal} what="scratch promotion" quiet />
-{/if}
 
 <style>
   .ide-status {

@@ -26,22 +26,6 @@
   import { loadErrorText } from '../../lib/loadError';
   import { database } from '../../lib/stores/database.svelte';
   import type { DbSchemaGraph, DbGraphTable } from '../../lib/api/types';
-  import { diagramLayout, readLayout } from './metadata-inspection';
-  import { toasts } from '../../lib/toast.svelte';
-  import { auth } from '../../lib/stores/auth.svelte';
-  import { ws } from '../../lib/stores/workspace.svelte';
-  let removed = $state.raw<string[]>([]);
-  function layoutKey() {
-    return 'otto.db.diagram.' + JSON.stringify([auth.me?.id,ws.currentId,database.selectedConnId,selectedDb]);
-  }
-  function saveLayout() {
-    if (!graph) return;
-    try {
-      localStorage.setItem(layoutKey(), JSON.stringify(diagramLayout(graph,positions)));
-      removed = [];
-      toasts.info('Diagram layout saved on this device');
-    } catch { toasts.error('Couldn’t save layout', 'Check local storage space.'); }
-  }
   import { buildDiagramSvg } from './diagram-export';
 
   // ── Card geometry (shared with QueryBuilder so the look matches) ───────────
@@ -89,16 +73,19 @@
   let panStart = { x: 0, y: 0, px: 0, py: 0 };
   let dragId = $state<string | null>(null);
   let dragOff = { x: 0, y: 0 };
+
   // ── Load databases for the active connection ───────────────────────────────
   $effect(() => {
     void database.selectedConnId;
     void database.schemaRoot;
     void loadDatabases();
   });
+
   // Monotonic sequence guarding the two async loaders: a connection/schema
   // switch mid-flight must not let the SLOWER (stale) response land on top of
   // the newer one.
   let loadSeq = 0;
+
   async function loadDatabases(): Promise<void> {
     const mySeq = ++loadSeq;
     const dbs = await database.listBuilderDatabases();
@@ -110,23 +97,26 @@
     // same db path on a different connection is a different schema.
     await loadGraph();
   }
+
   function dbName(path: string): string {
     return databases.find((d) => d.path === path)?.name ?? '';
   }
+
   const schemaLabel = $derived(databases.find((d) => d.path === selectedDb)?.name || '(default)');
   /** The schema: the pane's menu-button picker (redesign.md "HeaderChrome"), not a native select. */
   function pickSchema(e: MouseEvent): void {
     ctxMenu.show(e, databases.map((d) => ({ label: d.name || '(default)', checked: d.path === selectedDb, action: () => { if (d.path === selectedDb) return; selectedDb = d.path; void onDbChange(); } })), { filter: databases.length > 8, filterPlaceholder: 'Find a schema' });
   }
+
   async function onDbChange(): Promise<void> {
     await loadGraph();
   }
+
   async function loadGraph(): Promise<void> {
     if (!selectedDb && databases.length && databases[0].path) selectedDb = databases[0].path;
     const mySeq = ++loadSeq;
     loading = true;
     graph = null;
-    removed = [];
     graphError = null;
     try {
       let g: DbSchemaGraph | null;
@@ -160,24 +150,17 @@
         shown.clear();
         for (const id of pick) shown.add(id);
         relayout();
-        try {
-          const saved = readLayout(g,localStorage.getItem(layoutKey()));
-          removed = saved.removed;
-          if (saved.positions.size) {
-            shown.clear();
-            for (const id of saved.positions.keys()) shown.add(id);
-            positions = saved.positions;
-          }
-        } catch { /* Private browsing can deny storage. */ }
         resetView();
       }
     } finally {
       if (mySeq === loadSeq) loading = false;
     }
   }
+
   function tableKey(schema: string, name: string): string {
     return `${schema}\u0000${name}`.toLowerCase();
   }
+
   // ── Table picker ──────────────────────────────────────────────────────────
   const filteredTables = $derived.by(() => {
     const list = graph?.tables ?? [];
@@ -185,11 +168,13 @@
     if (!q) return list;
     return list.filter((t) => t.name.toLowerCase().includes(q));
   });
+
   function toggleTable(id: string): void {
     if (shown.has(id)) shown.delete(id);
     else shown.add(id);
     relayout();
   }
+
   function showAll(): void {
     shown.clear();
     for (const t of graph?.tables ?? []) shown.add(t.id);
@@ -210,10 +195,12 @@
     }
     relayout();
   }
+
   // ── Auto layout — a simple column-packed grid of the shown cards ───────────
   function cardHeight(t: DbGraphTable): number {
     return HEADER_H + BODY_PAD * 2 + t.columns.length * ROW_H;
   }
+
   function relayout(): void {
     if (!graph) return;
     const cards = graph.tables.filter((t) => shown.has(t.id));
@@ -234,8 +221,10 @@
     });
     positions = next;
   }
+
   // ── Content size (grows to fit the farthest card) ──────────────────────────
   const shownTables = $derived.by(() => (graph?.tables ?? []).filter((t) => shown.has(t.id)));
+
   const contentSize = $derived.by(() => {
     let w = 600;
     let h = 400;
@@ -247,6 +236,7 @@
     }
     return { w, h };
   });
+
   // ── Edge geometry (only edges between two shown cards) ─────────────────────
   // Pre-built O(1) column-index lookup per table (replaces linear findIndex per edge).
   const colIndexMap = $derived.by(() => {
@@ -276,6 +266,7 @@
     const c2x = s2 === 'r' ? x2 + k : x2 - k;
     return `M ${x1} ${y1} C ${c1x} ${y1}, ${c2x} ${y2}, ${x2} ${y2}`;
   }
+
   // Edges resolved to their two cards ONCE per graph (the table lookup used to
   // be rebuilt, and every edge re-resolved, on every drag frame).
   type ResolvedEdge = { id: string; from: DbGraphTable; to: DbGraphTable; fromCol: string; toCol: string; label: string };
@@ -299,6 +290,7 @@
     });
     return out;
   });
+
   // Path cache keyed by edge id: a drag replaces only the dragged card's
   // position object, so every edge whose two endpoint objects are unchanged
   // reuses its path — only the edges incident to the moving card recompute.
@@ -325,6 +317,7 @@
     pathMemo = next;
     return out;
   });
+
   // ── Pan / zoom / fit / center / export SVG ────────────────────────────────
   function resetView(): void {
     zoom = 1;
@@ -418,6 +411,7 @@
     ev.preventDefault();
     zoomBy(ev.deltaY < 0 ? 1.1 : 0.9);
   }
+
   function onPointerDown(ev: PointerEvent): void {
     // Background drag = pan (cards stop propagation in their own handler).
     if (ev.button !== 0) return;
@@ -461,6 +455,7 @@
   $effect(() => () => {
     if (dragFrame) cancelAnimationFrame(dragFrame);
   });
+
   // Convert client coords → content (pre-transform) coordinates.
   function clientToContent(ev: { clientX: number; clientY: number }): { x: number; y: number } {
     const rect = viewportEl?.getBoundingClientRect();
@@ -470,6 +465,7 @@
       y: (ev.clientY - rect.top - panY) / zoom,
     };
   }
+
   function startCardDrag(ev: PointerEvent, id: string): void {
     if (ev.button !== 0) return;
     const p = positions.get(id);
@@ -480,14 +476,17 @@
     viewportEl?.setPointerCapture?.(ev.pointerId);
     ev.stopPropagation();
   }
+
   // Open a table in the Structure tab (read-only deep dive).
   function openStructure(t: DbGraphTable): void {
     void database.openObject({ id: t.id, label: t.name, kind: t.kind, has_children: true });
   }
 </script>
+
 {#snippet pickerFoot()}
   {#if graph}<span>{shown.size} / {graph.tables.length} shown{#if graph.truncated} · capped{/if}</span>{/if}
 {/snippet}
+
 <div class="diagram">
   <div class="stage">
     <div class="toolbar">
@@ -498,7 +497,6 @@
         <button class="zb" onclick={fitToScreen} title="Fit diagram to screen" aria-label="Fit to screen"><Icon name="maximize" size={12} /></button>
         <button class="zb" onclick={resetView} title="Reset 100% zoom" aria-label="Reset zoom"><Icon name="refresh" size={12} /></button>
         <button class="zb" onclick={relayout} title="Re-layout cards" aria-label="Re-layout"><Icon name="grid" size={12} /></button>
-        <button class="zb" onclick={saveLayout} disabled={!shownTables.length || loading} title="Save layout on this device" aria-label="Save layout"><Icon name="file" size={12} /></button>
         <button class="zb" onclick={exportSvg} disabled={shownTables.length === 0} title="Export SVG" aria-label="Export SVG"><Icon name="download" size={12} /></button>
       </div>
       <span class="grow"></span>
@@ -511,11 +509,7 @@
         <span class="rel-hint mono" title="Foreign-key edges drawn">{plural(edgePaths.length, 'relationship')}</span>
       {/if}
     </div>
-    {#if removed.length}
-      <details class="trunc-banner"><summary>{removed.length} saved relationships no longer reported</summary>
-        {#each removed as relation,i (i)}<p>{relation}</p>{/each}
-      </details>
-    {/if}
+
     {#if graph?.truncated}
       <div class="trunc-banner" use:announceShown={`Schema capped — showing the first ${graph.tables.length} tables.`}>
         <Icon name="info" size={12} />
@@ -525,6 +519,7 @@
         </span>
       </div>
     {/if}
+
     {#if loading}
       <div class="center"><Skeleton rows={4} height={64} label="the diagram" /></div>
     {:else if graphError}
@@ -562,6 +557,7 @@
               <path class="edge" class:connected class:dimmed d={p.d} marker-end="url(#erd-arrow)"><title>{p.label}</title></path>
             {/each}
           </svg>
+
           {#each shownTables as t (t.id)}
             {@const p = positions.get(t.id)}
             {#if p}
@@ -618,6 +614,7 @@
       <div class="picker-top">
         <button type="button" class="btn small ghost db-select" aria-haspopup="menu" aria-label="Schema: {schemaLabel}" title="Pick the schema" onclick={pickSchema}>{schemaLabel}<Icon name="chevronDown" size={12} /></button>
       </div>
+
       {#if graph}
         <div class="picker-tools">
           <div class="side-search"><Icon name="search" size={14} /><input dir="auto" aria-label="Filter tables" placeholder="Filter tables…" bind:value={tableSearch} /></div>
@@ -664,12 +661,14 @@
     </div>
   </DetailPane>
 </div>
+
 <style>
   .diagram {
     display: flex;
     height: 100%;
     min-height: 0;
   }
+
   /* ── The table picker (the diagram's Detail pane) ── */
   .picker {
     flex: 1;
@@ -739,6 +738,7 @@
     color: var(--text-dim);
     font-variant-numeric: tabular-nums;
   }
+
   /* ── Stage ── */
   .stage {
     flex: 1;
@@ -796,7 +796,7 @@
   }
   /* Loud, persistent cap warning — the tiny "· capped" footnote was invisible
      and users read a truncated diagram as the whole schema. */
-  .trunc-banner { max-height: 25dvh; overflow-y: auto;
+  .trunc-banner {
     display: flex;
     align-items: flex-start;
     gap: 6px;
@@ -811,12 +811,14 @@
     flex-shrink: 0;
     margin-top: 2px;
   }
+
   .center {
     flex: 1;
     display: flex;
     align-items: center;
     justify-content: center;
   }
+
   /* ── Canvas ── */
   .viewport {
     flex: 1;
@@ -894,6 +896,7 @@
     text-align: start;
     cursor: pointer;
   }
+
   .node { position: absolute; z-index: 2; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); box-shadow: var(--glass-shadow); overflow: hidden; }
   .node-head { display: flex; align-items: center; gap: 6px; height: 30px; padding: 0 8px; background: var(--surface-2); border-bottom: 1px solid var(--border); cursor: grab; color: var(--accent-text); }
   .node-head:active { cursor: grabbing; }

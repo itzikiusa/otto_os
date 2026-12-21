@@ -159,13 +159,6 @@ pub struct SftpTransfer {
     pub bytes: u64,
     pub total_bytes: Option<u64>,
     pub elapsed_secs: u64,
-    /// An interrupted verified transfer may be resumed until its checkpoint expires.
-    #[serde(default)]
-    pub resumable: bool,
-    #[serde(default)]
-    pub verified: bool,
-    #[serde(default)]
-    pub phase: Option<String>,
     pub error: Option<String>,
 }
 

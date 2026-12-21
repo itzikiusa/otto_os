@@ -6,7 +6,6 @@
 #import <objc/runtime.h>
 
 extern void otto_window_event(const char *label, int event);
-extern void otto_screens_changed(void);
 extern void otto_notification_result(uint64_t id, int result);
 typedef struct { double x, y, width, height; } Frame;
 typedef struct { Frame frame, visible; double scale; } Screen;
@@ -59,21 +58,8 @@ static void observeDragStart(void) {
             }];
     });
 }
-static void observeScreenChanges(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        [NSNotificationCenter.defaultCenter
-            addObserverForName:NSApplicationDidChangeScreenParametersNotification
-                        object:NSApp
-                         queue:NSOperationQueue.mainQueue
-                    usingBlock:^(__unused NSNotification *note) {
-                        otto_screens_changed();
-                    }];
-    });
-}
 static void observe(NSWindow *w, const char *label, BOOL primary) {
     observeDragStart();
-    observeScreenChanges();
     OttoObserver *o = [OttoObserver new];
     o.label = @(label);
     objc_setAssociatedObject(w, &observerKey, o, OBJC_ASSOCIATION_RETAIN_NONATOMIC);

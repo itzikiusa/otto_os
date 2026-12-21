@@ -29,8 +29,8 @@ test('plugin frames: messages and otto:init go through pluginFrame.ts; the URL e
   const s = src('plugins/PluginFrame.svelte');
   assert.match(s, /const slugOk = \$derived\(pluginSlugOk\(slug\)\)/);
   assert.match(s, /pluginFrameAction\(ev, frame\?\.contentWindow\)/);
-  assert.match(s, /fetchScopedPluginToken\(slug,/);
-  assert.match(s, /postScopedPluginInit\(\s*slug,\s*origin,\s*\(extra\) => postTheme\('otto:init', extra\)/);
-  assert.equal(s.split("postTheme('otto:init'").length - 1, 1, 'otto:init is posted only through postScopedPluginInit');
+  assert.match(s, /postPluginInit\(slug,/);
+  assert.match(s, /postPluginInit\(slug, \(extra\) => postTheme\('otto:init', extra\)/);
+  assert.equal(s.split("postTheme('otto:init'").length - 1, 1, 'otto:init is posted only through postPluginInit');
   assert.match(s, /encodeURIComponent\(slug\)/);
 });

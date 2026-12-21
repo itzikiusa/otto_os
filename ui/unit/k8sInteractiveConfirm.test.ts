@@ -50,7 +50,7 @@ test('a declined write confirm opens nothing', async () => {
 test('a prod shell sends the pod name the daemon requires', async () => {
   const posted: any[] = [];
   const c = componentFunctions(new URL('../src/modules/kubernetes/ExecView.svelte', import.meta.url), ['open'], {
-    execKey: 'w1/c', attachedScope: null, canExec: true, opening: false, isProd: true, error: '', sessionId: null, status: null,
+    canExec: true, opening: false, isProd: true, error: '', sessionId: null, status: null,
     container: '', clusterId: 'c', ns: 'shop', pod: 'web-1', alive: true, cluster: { name: 'prod' },
     ws: { currentId: 'w1' }, NO_WORKSPACE: 'x', clusterLabel: (x: any) => x.name,
     confirmProd: async () => true,

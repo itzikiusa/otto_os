@@ -10,7 +10,6 @@ pub mod design;
 pub mod digest;
 pub mod engine;
 mod evidence;
-pub mod governance;
 pub mod http;
 mod library_write;
 pub mod live;
@@ -22,14 +21,7 @@ pub mod scheduler;
 
 pub use design::{DesignLearnOutcome, DesignRuleProposal};
 pub use engine::ImprovementEngine;
-pub use evidence::SourceCoverage;
-pub use governance::{
-    HunkReviewPlan, ImprovementPrivacyConfig, InstructionHunk, MemoryRewriteProvenance,
-    MotivatingSession, PartialApprovalResult, RejectedSuggestionEntry,
-};
 pub use http::{router, ImproveCtx};
 pub use live::{LiveEvolver, LiveEvolverHandle};
 pub use producer::{ProposalProducer, RealProposalProducer};
 pub use scheduler::{Scheduler, SchedulerHandle};
-
-pub mod evaluation;

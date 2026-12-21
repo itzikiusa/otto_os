@@ -434,7 +434,6 @@ fn normalize_code(code: &str) -> &'static str {
     match code {
         "cancelled_by_user" => "cancelled_by_user",
         "invalid_args" => "invalid_args",
-        "suspended_human_selection" => "suspended_human_selection",
         "not_found" => "not_found",
         "forbidden" => "forbidden",
         _ => "failed",
@@ -1827,7 +1826,6 @@ mod tests {
     fn reply_codes_normalize_to_the_contract() {
         for c in [
             "cancelled_by_user",
-            "suspended_human_selection",
             "invalid_args",
             "not_found",
             "forbidden",

@@ -12,8 +12,7 @@
 //! provider with no owner fails loudly rather than silently running claude.
 //!
 //! Concurrency contract (see the design's review fixes): the scheduler claims its
-//! in-flight guard *before* calling [`run_task`]. Explicit recovery policies reserve
-//! the occurrence at admission, including skipped slots. Legacy schedules advance the task
+//! in-flight guard *before* calling [`run_task`]; this engine advances the task
 //! cursor only **on completion** and only for `trigger == "schedule"` — so an
 //! overlapping or crash-interrupted occurrence is re-tried (at-least-once), never
 //! silently dropped. The cursor written is the occurrence the run served, not
@@ -47,7 +46,7 @@ use crate::cancel_signal::CancelSignal;
 // Report + delivery mechanics are shared with the personal-agents engine; the
 // old `scheduled_tasks_engine::*` paths remain valid via these re-exports.
 use crate::agent::{FailReason, RunOutcome};
-use crate::report_delivery::{augment_report_prompt, write_report};
+use crate::report_delivery::{augment_report_prompt, deliver_destination, write_report};
 pub use crate::report_delivery::{
     deliver_webhook, delivery_message, destination_kind, extract_summary, report_hash,
     report_hash_matches,
@@ -289,7 +288,7 @@ pub fn in_flight() -> &'static InFlightSet {
     SET.get_or_init(InFlightSet::default)
 }
 
-pub(crate) fn emit(ctx: &dyn AutomationCtx, task: &ScheduledTask, run_id: &str, status: &str) {
+fn emit(ctx: &dyn AutomationCtx, task: &ScheduledTask, run_id: &str, status: &str) {
     let _ = ctx.events().send(Event::ScheduledTaskRunUpdated {
         workspace_id: task.workspace_id.clone(),
         task_id: task.id.clone(),
@@ -307,9 +306,6 @@ pub async fn run_task(
     trigger: &str,
 ) -> Result<String> {
     let run = open_run(ctx, task, trigger).await?;
-    if run.status == "skipped" {
-        return Ok(run.id);
-    }
     let cancel = run_cancels().register(&run.id);
     complete_run(ctx, task, &run, cancel).await
 }
@@ -328,11 +324,6 @@ pub async fn run_task_after_supervisor(
     supervisor: &otto_core::cancel_signal::CancelSignal,
 ) -> Result<String> {
     let run = ctx.scheduled_tasks().admit_run(task, "schedule").await?;
-    if run.status == "skipped" {
-        emit(ctx, task, &run.id, "skipped");
-        prune(ctx, &task.id).await;
-        return Ok(run.id);
-    }
     if !otto_core::cancel_signal::supervisor_may_launch(supervisor) {
         warn!(
             task = %task.id,
@@ -437,9 +428,6 @@ pub async fn spawn_run(
         ));
     };
     let run = open_run(ctx, task, trigger).await?;
-    if run.status == "skipped" {
-        return Ok(run);
-    }
     // Stoppable from the moment the `running` row is returned — registering
     // inside the spawned task left a window where Stop got "not running"
     // for a row that said running (S3-12).
@@ -463,7 +451,7 @@ pub async fn open_run(
     trigger: &str,
 ) -> Result<ScheduledTaskRun> {
     let run = ctx.scheduled_tasks().admit_run(task, trigger).await?;
-    emit(ctx, task, &run.id, &run.status);
+    emit(ctx, task, &run.id, "running");
     Ok(run)
 }
 
@@ -479,7 +467,7 @@ async fn complete_run(
     cancel: RunCancelGuard,
 ) -> Result<String> {
     let signal = cancel.signal.clone();
-    complete_run_with(ctx, task, run, cancel, execute(ctx, task, run, signal)).await
+    complete_run_with(ctx, task, run, cancel, execute(ctx, task, &run.id, signal)).await
 }
 
 /// Stop may already be set by the time a background run gets polled, or
@@ -514,11 +502,7 @@ async fn complete_run_with(
     // swallowed by the completion clock.
     let started = parse_task_ts(&run.started_at)
         .ok_or_else(|| Error::Internal("the run has an invalid admission timestamp".into()))?;
-    let served = run
-        .occurrence_at
-        .as_deref()
-        .and_then(parse_task_ts)
-        .unwrap_or_else(|| served_for(task, started));
+    let served = served_for(task, started);
     // A user's Stop drops the execution future (its permit, its shell's
     // process group, its wait) and stops what it started — see `stop_run`.
     let result = match execute_until_stopped(&cancel.signal, exec).await {
@@ -528,20 +512,7 @@ async fn complete_run_with(
     drop(cancel);
 
     match result {
-        Ok(mut out) => {
-            let mut heartbeat_count = 0;
-            let heartbeat =
-                heartbeat_period(task, trigger).filter(|_| out.report.trim() == "NO_FINDINGS");
-            if let Some(period) = heartbeat {
-                let count = repo.previous_heartbeat(task).await.unwrap_or_default() + 1;
-                heartbeat_count = count % period;
-                out.summary = if heartbeat_count == 0 {
-                    format!("Heartbeat · {period} consecutive runs found nothing to report.")
-                } else {
-                    format!("No findings · {count} of {period} runs until the next heartbeat.")
-                };
-                out.report = out.summary.clone();
-            }
+        Ok(out) => {
             let now = Utc::now();
             let rel = report_rel(&task.id, &run_id, now);
             let abs = ctx.data_dir().join("scheduled").join(&rel);
@@ -556,8 +527,7 @@ async fn complete_run_with(
 
             // --- only notify on meaningful change ---
             let hash = report_hash(&out.report);
-            let unchanged = heartbeat.is_none()
-                && task.notify_on_change
+            let unchanged = task.notify_on_change
                 && repo
                     .last_ok_report_hash(&task.id, &run_id, &task.destination)
                     .await
@@ -565,30 +535,26 @@ async fn complete_run_with(
                     .flatten()
                     .is_some_and(|prev| report_hash_matches(&prev, &out.report));
 
-            let skipped = unchanged && saved.error.is_none();
-            let count = crate::scheduled_delivery::recipients(&task.destination).len();
-            let digest = crate::scheduled_delivery::digest(&out.report);
-            let should_send =
-                count > 0 && !skipped && heartbeat_count == 0 && saved.error.is_none();
-            let kind = crate::report_delivery::destination_kind(&task.destination);
-            let delivery_error = (should_send
-                && !matches!(kind, "slack" | "telegram" | "email" | "webhook"))
-            .then(|| format!("unknown destination type '{kind}'"));
-            let queue =
-                (should_send && delivery_error.is_none()).then_some((digest.as_str(), count, task));
-            let mut outcome = record_result(
+            let (delivered, derr, skipped) = if saved.error.is_some() {
+                (false, None, false)
+            } else if unchanged {
+                (false, None, true)
+            } else {
+                let (d, e) = deliver(ctx, task, &out.summary, &out.report).await;
+                (d, e, false)
+            };
+
+            let outcome = record_finish(
                 repo,
                 &run_id,
-                queue,
-                if status == "ok" { heartbeat_count } else { 0 },
                 FinishRun {
                     status: status.into(),
                     summary: out.summary.clone(),
                     report_path: saved.path,
                     report_rel: saved.rel,
                     error: saved.error,
-                    delivered: false,
-                    delivery_error,
+                    delivered,
+                    delivery_error: derr,
                     session_id: out.session_id.clone(),
                     report_hash: Some(hash),
                     attempts: out.attempts,
@@ -604,20 +570,6 @@ async fn complete_run_with(
                 // failed "Run now" used to leave the row saying "Succeeded".
                 set_status_logged(repo, task, &outcome.status).await;
             }
-            if queue.is_some() && outcome.status == "ok" {
-                for i in 0..count {
-                    if let Err(e) =
-                        crate::scheduled_delivery::send(ctx, &run_id, i as i64, false).await
-                    {
-                        warn!(run=%run_id,"delivery pending: {e}");
-                    }
-                }
-                if let Ok(saved) = repo.get_run(&run_id).await {
-                    outcome.delivery_error = saved.delivery_error;
-                    outcome.delivered = saved.delivered;
-                }
-            }
-            let delivered = outcome.delivered;
             prune(ctx, &task.id).await;
             emit(ctx, task, &run_id, &outcome.status);
             // The body already went out. An attachment error stays on the row
@@ -699,22 +651,9 @@ async fn record_finish(
     run_id: &str,
     f: FinishRun,
 ) -> FinishRun {
-    record_result(repo, run_id, None, 0, f).await
-}
-
-async fn record_result(
-    repo: &otto_state::ScheduledTasksRepo,
-    run_id: &str,
-    queue: Option<(&str, usize, &ScheduledTask)>,
-    heartbeat_count: i64,
-    f: FinishRun,
-) -> FinishRun {
     let mut last_err = None;
     for attempt in 0..3u64 {
-        match repo
-            .finish_with_deliveries(run_id, f.clone(), queue, heartbeat_count)
-            .await
-        {
+        match repo.finish_run(run_id, f.clone()).await {
             Ok(()) => return f,
             Err(e) => {
                 warn!(run = %run_id, "scheduled task: finish_run attempt {} failed: {e}", attempt + 1);
@@ -995,24 +934,16 @@ pub fn conversion_params(task: &ScheduledTask, provider: &str) -> Result<Value> 
 async fn execute(
     ctx: &dyn AutomationCtx,
     task: &ScheduledTask,
-    run: &ScheduledTaskRun,
+    run_id: &str,
     cancel: otto_core::cancel_signal::CancelSignal,
 ) -> ExecResult {
     if task.kind == "workflow" {
-        return execute_workflow(ctx, task, &run.id).await;
+        return execute_workflow(ctx, task, run_id).await;
     }
     if task.provider.trim() == "shell" {
-        return execute_shell(ctx, task, &run.trigger).await;
+        return execute_shell(ctx, task).await;
     }
-    execute_agent(ctx, task, &run.id, cancel).await
-}
-
-/// Only scheduled runs participate in a heartbeat. Manual runs must keep
-/// their full shell report even when the command succeeded silently.
-fn heartbeat_period(task: &ScheduledTask, trigger: &str) -> Option<i64> {
-    task.destination["heartbeat"]
-        .as_i64()
-        .filter(|n| trigger == "schedule" && (2..=100).contains(n))
+    execute_agent(ctx, task, run_id, cancel).await
 }
 
 /// Build the wrapped + skill-composed prompt for an agent run.
@@ -1043,11 +974,7 @@ async fn execute_agent(
     cancel: otto_core::cancel_signal::CancelSignal,
 ) -> ExecResult {
     let _permit = acquire_run_permit().await?;
-    let provider = match task.provider.trim() {
-        "" => "claude",
-        selected => selected,
-    };
-    ctx.admit_scheduled(&task.workspace_id, provider).await?;
+    ctx.admit_unattended().await?;
     let cwd = resolve_cwd(ctx, task, &_permit).await?;
     let prompt = build_prompt(ctx, task);
     let model = (!task.model.trim().is_empty()).then_some(task.model.as_str());
@@ -1102,28 +1029,6 @@ async fn execute_agent(
     };
     let ws = ctx.workspaces().get(&task.workspace_id).await?;
 
-    // OT-04.10 & OT-04.17: Resolve the task's bound (or migrated) account and
-    // verify its scheduled model against THAT SPECIFIC ACCOUNT's live catalog
-    // before spawning any session.
-    let account_binding = resolve_task_account_binding(ctx.data_dir(), task);
-    if let (Some(ref binding), Some(m)) = (&account_binding, model) {
-        let provider_available = ctx
-            .resolve_provider(Some(&ws), Some(&task.provider))
-            .await
-            .is_ok();
-        let check = verify_scheduled_model_for_account(
-            ctx.data_dir(),
-            &task.id,
-            &task.provider,
-            &binding.account_id,
-            m,
-            provider_available,
-        );
-        if !check.can_launch {
-            return Err(Error::Conflict(check.message).into());
-        }
-    }
-
     // The agent writes its report here; the watcher returns its contents.
     // run_id is daemon-generated too, but it lands in a file name — same
     // fail-closed re-validation as the task id.
@@ -1160,11 +1065,9 @@ async fn execute_agent(
                 let cwd = cwd.clone();
                 let augmented = augmented.clone();
                 let out_path = out_path.clone();
-                let account_binding = account_binding.clone();
                 crate::box_fut(async move {
                     if attempt > 0 {
-                        if let Err(reason) = ctx.admit_scheduled(&task.workspace_id, provider).await
-                        {
+                        if let Err(reason) = ctx.admit_unattended().await {
                             *denied.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
                             // No session on this attempt. Leave recovery now and
                             // preserve the actual reason on the scheduled run.
@@ -1177,16 +1080,7 @@ async fn execute_agent(
                     }
                     attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     run_one_agent_session(
-                        ctx,
-                        &ws,
-                        &owner,
-                        task,
-                        run_id,
-                        &cwd,
-                        &augmented,
-                        &out_path,
-                        &captured,
-                        account_binding.as_ref(),
+                        ctx, &ws, &owner, task, run_id, &cwd, &augmented, &out_path, &captured,
                     )
                     .await
                 })
@@ -1251,317 +1145,6 @@ async fn execute_agent(
     })
 }
 
-/// Bound provider account resolved for a scheduled task (including any durable
-/// retirement migration recorded in `<data_dir>/account-governance.json`;
-/// OT-04.10, OT-04.17).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ScheduledAccountBinding {
-    pub account_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub migrated_from_account_id: Option<String>,
-}
-
-/// Distinct pre-launch status when verifying a scheduled task's model against
-/// its bound account's catalog (OT-04.10).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ScheduledModelCheckStatus {
-    Available,
-    ModelRemoved,
-    CatalogUnavailable,
-    ProviderUnavailable,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ScheduledModelCheckReport {
-    pub task_id: String,
-    pub provider: String,
-    pub account_id: String,
-    pub scheduled_model: String,
-    pub status: ScheduledModelCheckStatus,
-    pub can_launch: bool,
-    pub available_models: Vec<String>,
-    pub message: String,
-}
-
-/// Durably persist a scheduled task's account binding into
-/// `<data_dir>/account-governance.json` so both pre-launch model verification
-/// (OT-04.10) and retirement impact/migration (OT-04.16, OT-04.17) observe real
-/// scheduled jobs without relying on test-only registration.
-pub fn persist_task_account_binding(
-    data_dir: &std::path::Path,
-    task: &ScheduledTask,
-    account_id: &str,
-) -> std::io::Result<()> {
-    let clean_acct = account_id.trim();
-    if clean_acct.is_empty() {
-        return Ok(());
-    }
-    let gov_path = data_dir.join("account-governance.json");
-    let mut root: Value = std::fs::read_to_string(&gov_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .filter(|v: &Value| v.is_object())
-        .unwrap_or_else(|| json!({}));
-    let obj = root.as_object_mut().expect("object");
-    let jobs = obj
-        .entry("jobs")
-        .or_insert_with(|| Value::Array(Vec::new()));
-    if !jobs.is_array() {
-        *jobs = Value::Array(Vec::new());
-    }
-    let arr = jobs.as_array_mut().expect("array");
-    let entry = json!({
-        "job_id": task.id,
-        "title": task.name,
-        "kind": "scheduled_task",
-        "provider": task.provider,
-        "account_id": clean_acct,
-        "workspace_id": task.workspace_id,
-    });
-    if let Some(existing) = arr
-        .iter_mut()
-        .find(|j| j.get("job_id").and_then(Value::as_str) == Some(task.id.as_str()))
-    {
-        // Preserve any prior retirement migration provenance if already migrated.
-        let prev_migrated = existing
-            .get("migrated_from_account_id")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        *existing = entry;
-        if let Some(from) = prev_migrated {
-            existing["migrated_from_account_id"] = json!(from);
-        }
-    } else {
-        arr.push(entry);
-    }
-    if let Some(parent) = gov_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = gov_path.with_extension(format!("json.tmp.{}", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&root).unwrap_or_default())?;
-    std::fs::rename(&tmp, &gov_path)?;
-    Ok(())
-}
-
-/// Resolve the active (or migrated) account binding for `task` from:
-/// 1. `<data_dir>/account-governance.json` (`jobs`, which records retirement migrations),
-/// 2. persisted `task.schedule["account_id"]` / `task.destination["account_id"]`
-///    (auto-persisting into `account-governance.json` on first observation),
-/// 3. strict single-account workspace pin policy in `account-governance.json`
-///    when `allow_default_cli` is false (OT-04.10, OT-04.17).
-pub fn resolve_task_account_binding(
-    data_dir: &std::path::Path,
-    task: &ScheduledTask,
-) -> Option<ScheduledAccountBinding> {
-    let gov_path = data_dir.join("account-governance.json");
-    let gov_val: Option<Value> = std::fs::read_to_string(&gov_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok());
-
-    if let Some(found) = gov_val
-        .as_ref()
-        .and_then(|v| v.get("jobs"))
-        .and_then(Value::as_array)
-        .and_then(|jobs| {
-            jobs.iter().find(|j| {
-                j.get("job_id").and_then(Value::as_str) == Some(task.id.as_str())
-                    && j.get("provider").and_then(Value::as_str) == Some(task.provider.as_str())
-            })
-        })
-    {
-        if let Some(account_id) = found
-            .get("account_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let migrated_from_account_id = found
-                .get("migrated_from_account_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            return Some(ScheduledAccountBinding {
-                account_id: account_id.to_string(),
-                migrated_from_account_id,
-            });
-        }
-    }
-
-    // Check persisted JSON columns on the ScheduledTask itself (schedule / destination).
-    let task_acct = task
-        .schedule
-        .get("account_id")
-        .and_then(Value::as_str)
-        .or_else(|| task.destination.get("account_id").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if let Some(account_id) = task_acct {
-        let _ = persist_task_account_binding(data_dir, task, account_id);
-        let migrated_from_account_id = task
-            .schedule
-            .get("migrated_from_account_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        return Some(ScheduledAccountBinding {
-            account_id: account_id.to_string(),
-            migrated_from_account_id,
-        });
-    }
-
-    // Fallback: strict single-account workspace pin policy.
-    if let Some(pin) = gov_val
-        .as_ref()
-        .and_then(|v| v.get("workspace_pins"))
-        .and_then(|m| m.get(&task.workspace_id))
-    {
-        let strict = pin
-            .get("enforce_strict")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let allow_default = pin
-            .get("allow_default_cli")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        if strict && !allow_default {
-            if let Some(approved) = pin.get("approved_account_ids").and_then(Value::as_array) {
-                if approved.len() == 1 {
-                    if let Some(only) = approved[0]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        return Some(ScheduledAccountBinding {
-                            account_id: only.to_string(),
-                            migrated_from_account_id: None,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    None
-}
-
-/// Verify that `scheduled_model` still exists in `account_id`'s isolated
-/// catalog under `data_dir` BEFORE launching a scheduled agent session
-/// (never crossing over to a sibling account's catalog; OT-04.10).
-pub fn verify_scheduled_model_for_account(
-    data_dir: &std::path::Path,
-    task_id: &str,
-    provider: &str,
-    account_id: &str,
-    scheduled_model: &str,
-    provider_available: bool,
-) -> ScheduledModelCheckReport {
-    let model = scheduled_model.trim();
-    if !provider_available {
-        return ScheduledModelCheckReport {
-            task_id: task_id.to_string(),
-            provider: provider.to_string(),
-            account_id: account_id.to_string(),
-            scheduled_model: model.to_string(),
-            status: ScheduledModelCheckStatus::ProviderUnavailable,
-            can_launch: false,
-            available_models: Vec::new(),
-            message: format!(
-                "Cannot launch scheduled task '{task_id}': provider '{provider}' is unavailable; model '{model}' on account '{account_id}' was not verified."
-            ),
-        };
-    }
-
-    // Read ONLY this specific account's isolated catalog (never sibling accounts).
-    let accounts_root = data_dir.join("provider-accounts");
-    let home_res = otto_sessions::accounts::account_home(&accounts_root, &account_id.to_string());
-    let cache_path = home_res.ok().map(|h| h.join("models_cache.json"));
-    let Some(raw) = cache_path.and_then(|p| std::fs::read_to_string(p).ok()) else {
-        return ScheduledModelCheckReport {
-            task_id: task_id.to_string(),
-            provider: provider.to_string(),
-            account_id: account_id.to_string(),
-            scheduled_model: model.to_string(),
-            status: ScheduledModelCheckStatus::CatalogUnavailable,
-            can_launch: false,
-            available_models: Vec::new(),
-            message: format!(
-                "Cannot verify scheduled model '{model}' for task '{task_id}': model catalog for account '{account_id}' on '{provider}' is unavailable."
-            ),
-        };
-    };
-
-    let parsed = otto_sessions::provider_models::parse_codex_models_cache_json(&raw);
-    if parsed.is_empty() {
-        return ScheduledModelCheckReport {
-            task_id: task_id.to_string(),
-            provider: provider.to_string(),
-            account_id: account_id.to_string(),
-            scheduled_model: model.to_string(),
-            status: ScheduledModelCheckStatus::CatalogUnavailable,
-            can_launch: false,
-            available_models: Vec::new(),
-            message: format!(
-                "Cannot verify scheduled model '{model}' for task '{task_id}': model catalog for account '{account_id}' on '{provider}' could not be parsed or is empty."
-            ),
-        };
-    }
-
-    let available_models: Vec<String> = parsed.iter().map(|m| m.id.clone()).collect();
-    if available_models
-        .iter()
-        .any(|id| id.eq_ignore_ascii_case(model))
-    {
-        return ScheduledModelCheckReport {
-            task_id: task_id.to_string(),
-            provider: provider.to_string(),
-            account_id: account_id.to_string(),
-            scheduled_model: model.to_string(),
-            status: ScheduledModelCheckStatus::Available,
-            can_launch: true,
-            available_models,
-            message: format!(
-                "Scheduled model '{model}' is available on account '{account_id}' ({provider})."
-            ),
-        };
-    }
-
-    ScheduledModelCheckReport {
-        task_id: task_id.to_string(),
-        provider: provider.to_string(),
-        account_id: account_id.to_string(),
-        scheduled_model: model.to_string(),
-        status: ScheduledModelCheckStatus::ModelRemoved,
-        can_launch: false,
-        available_models,
-        message: format!(
-            "Scheduled model '{model}' was removed from account '{account_id}' ({provider}) between scheduling and launch; select a replacement model before retrying task '{task_id}'."
-        ),
-    }
-}
-
-/// Build the session `meta` JSON for a scheduled agent launch, carrying model
-/// and bound/migrated `account_id` cleanly (OT-04.10, OT-04.17).
-fn build_scheduled_session_meta(
-    task: &ScheduledTask,
-    run_id: &str,
-    binding: Option<&ScheduledAccountBinding>,
-) -> Value {
-    let mut meta = json!({ "source": "scheduled_task", "task_id": task.id, "run_id": run_id });
-    if !task.model.trim().is_empty() {
-        meta["model"] = json!(task.model.trim());
-    }
-    if let Some(b) = binding {
-        meta["account_id"] = json!(b.account_id);
-        if let Some(ref from) = b.migrated_from_account_id {
-            meta["migrated_from_account_id"] = json!(from);
-        }
-    }
-    meta
-}
-
 /// One attempt: create a visible session of the task's provider, inject the
 /// prompt, and watch for the report file. Mirrors the PR-review agent path.
 #[allow(clippy::too_many_arguments)]
@@ -1575,10 +1158,15 @@ async fn run_one_agent_session(
     prompt: &str,
     out_path: &std::path::Path,
     captured_sid: &Arc<Mutex<Option<String>>>,
-    account_binding: Option<&ScheduledAccountBinding>,
 ) -> RunOutcome {
     let _ = tokio::fs::remove_file(out_path).await;
-    let meta = build_scheduled_session_meta(task, run_id, account_binding);
+    let mut meta = json!({ "source": "scheduled_task", "task_id": task.id, "run_id": run_id });
+    // Carry the task's model into meta so SessionManager can inject `--model
+    // <name>` for providers that support it — the headless path (execute_agent)
+    // already honours task.model; keep this visible-session path consistent.
+    if !task.model.trim().is_empty() {
+        meta["model"] = json!(task.model.trim());
+    }
     let req = CreateSessionReq {
         kind: SessionKind::Agent,
         provider: Some(task.provider.clone()),
@@ -1630,7 +1218,7 @@ async fn run_one_agent_session(
 
 /// Run a `provider == "shell"` task: execute the prompt as a shell command in the
 /// resolved cwd, capturing stdout/stderr + exit code as the Markdown report.
-async fn execute_shell(ctx: &dyn AutomationCtx, task: &ScheduledTask, trigger: &str) -> ExecResult {
+async fn execute_shell(ctx: &dyn AutomationCtx, task: &ScheduledTask) -> ExecResult {
     let _permit = acquire_run_permit().await?;
     let cwd = resolve_cwd(ctx, task, &_permit).await?;
     // The `process_sandbox` setting covers `shell` by default: a scheduled
@@ -1672,16 +1260,7 @@ async fn execute_shell(ctx: &dyn AutomationCtx, task: &ScheduledTask, trigger: &
         attempts,
         ..ExecFailure::from(error)
     })?;
-    let mut report = if heartbeat_period(task, trigger).is_some()
-        && run.status.success()
-        && run.stdout.is_empty()
-        && run.stderr.is_empty()
-        && !task.keep_background_jobs
-    {
-        "NO_FINDINGS".to_string()
-    } else {
-        shell_report(&task.name, &cmd, &run)
-    };
+    let mut report = shell_report(&task.name, &cmd, &run);
     if task.keep_background_jobs && run.status.success() {
         report.push_str("\n\nThis result covers the foreground command. Background jobs may still be running.\n");
     }
@@ -1904,25 +1483,6 @@ fn kill_process_group(pid: Option<u32>) {
 #[cfg(not(unix))]
 fn kill_process_group(_pid: Option<u32>) {}
 
-/// Scheduled invocations are separate runs of the saved graph. Carry the
-/// versioned research references forward with the same trigger identity.
-pub fn workflow_input(
-    task: &ScheduledTask,
-    workflow: &otto_core::workflows::Workflow,
-) -> serde_json::Value {
-    let mut input = json!({"trigger":"scheduled_task","task_id":task.id,"task_name":task.name});
-    if let Some(sources) = workflow
-        .graph
-        .nodes
-        .iter()
-        .find(|n| n.kind == "loop" && n.id == "goal")
-        .and_then(|n| n.params["goal_sources"].as_array())
-    {
-        input["goal"] = json!({"sources":sources});
-    }
-    input
-}
-
 /// Hand off to a workflow: launch a [`WorkflowRun`], wait (bounded) for it to
 /// reach a terminal state, and summarise the node statuses as the report.
 async fn execute_workflow(
@@ -1959,7 +1519,7 @@ async fn execute_workflow(
     // Admission, overlap checking and the durable parent link share one write
     // transaction; Stop either fences admission or cancels its linked child.
     let ws = ctx.workspaces().get(&task.workspace_id).await?;
-    let input = workflow_input(task, &workflow);
+    let input = json!({ "trigger": "scheduled_task", "task_id": task.id, "task_name": task.name });
     let Some(run) = ctx
         .scheduled_tasks()
         .admit_workflow_handoff(sched_run_id, &workflow.id, &workflow.workspace_id, &input)
@@ -2435,23 +1995,35 @@ async fn prune(ctx: &dyn AutomationCtx, task_id: &str) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Delivery (best-effort; the report is stored regardless)
+// ---------------------------------------------------------------------------
+
+/// Deliver the report to the task's destination via the shared helper.
+/// Returns `(delivered, error?)`.
+async fn deliver(
+    ctx: &dyn AutomationCtx,
+    task: &ScheduledTask,
+    summary: &str,
+    report: &str,
+) -> (bool, Option<String>) {
+    deliver_destination(
+        ctx,
+        &task.workspace_id,
+        task.created_by.as_deref(),
+        &task.name,
+        &task.destination,
+        summary,
+        report,
+    )
+    .await
+}
+
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // tests: plain sync fs / process / secret store is fine
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[tokio::test]
-    async fn heartbeat_period_excludes_manual_and_invalid_settings() {
-        let (_, _, mut task) = failing_settle_fixture("heartbeat-ws").await;
-        task.destination = json!({"type":"email","heartbeat":3});
-        assert_eq!(heartbeat_period(&task, "schedule"), Some(3));
-        assert_eq!(heartbeat_period(&task, "manual"), None);
-        for invalid in [json!(null), json!(1), json!(101), json!("3")] {
-            task.destination["heartbeat"] = invalid;
-            assert_eq!(heartbeat_period(&task, "schedule"), None);
-        }
-    }
 
     /// G-308: a task worktree starts at the default branch even while the
     /// person has a feature branch checked out.
@@ -3248,7 +2820,6 @@ mod tests {
         let flight = InFlightSet::default();
 
         let make_run = |id: &str, task_id: &str, wf_run_id: Option<&str>| ScheduledTaskRun {
-            occurrence_at: None,
             id: id.into(),
             task_id: task_id.into(),
             workspace_id: "ws-1".into(),
@@ -3554,230 +3125,5 @@ mod tests {
         assert_eq!(ok.error, None);
         assert_eq!(ok.rel.as_deref(), Some("ok/r1.md"));
         assert!(ok_abs.exists());
-    }
-
-    /// OT-04.10 & OT-04.17: verify account-scoped pre-launch model checks
-    /// isolate sibling accounts, distinguish removed vs unavailable catalog vs
-    /// unavailable provider, and carry migrated account bindings into launch meta.
-    #[test]
-    fn ot_04_10_and_17_scheduled_model_check_isolates_accounts_and_carries_migrated_binding() {
-        let dir = tempfile::tempdir().unwrap();
-        let accounts_root = dir.path().join("provider-accounts");
-        let work_home =
-            otto_sessions::accounts::account_home(&accounts_root, &"acct-work".to_string())
-                .unwrap();
-        let personal_home =
-            otto_sessions::accounts::account_home(&accounts_root, &"acct-personal".to_string())
-                .unwrap();
-        std::fs::create_dir_all(&work_home).unwrap();
-        std::fs::create_dir_all(&personal_home).unwrap();
-
-        // Work catalog removed `gpt-5-preview`; Personal sibling STILL has it!
-        std::fs::write(
-            work_home.join("models_cache.json"),
-            json!({
-                "models": [
-                    {"slug": "gpt-5.4", "display_name": "GPT-5.4"}
-                ]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            personal_home.join("models_cache.json"),
-            json!({
-                "models": [
-                    {"slug": "gpt-5-preview", "display_name": "GPT-5 Preview"},
-                    {"slug": "gpt-5.4", "display_name": "GPT-5.4"}
-                ]
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        // 1. Model removed on Work must report ModelRemoved even though Personal has it.
-        let removed = verify_scheduled_model_for_account(
-            dir.path(),
-            "task-1",
-            "codex",
-            "acct-work",
-            "gpt-5-preview",
-            true,
-        );
-        assert_eq!(removed.status, ScheduledModelCheckStatus::ModelRemoved);
-        assert!(!removed.can_launch);
-
-        // 2. Same model on Personal sibling is Available.
-        let ok = verify_scheduled_model_for_account(
-            dir.path(),
-            "task-1",
-            "codex",
-            "acct-personal",
-            "gpt-5-preview",
-            true,
-        );
-        assert_eq!(ok.status, ScheduledModelCheckStatus::Available);
-        assert!(ok.can_launch);
-
-        // 3. Missing catalog reports CatalogUnavailable (distinct from ModelRemoved).
-        let no_cat = verify_scheduled_model_for_account(
-            dir.path(),
-            "task-1",
-            "codex",
-            "acct-missing-cat",
-            "gpt-5-preview",
-            true,
-        );
-        assert_eq!(no_cat.status, ScheduledModelCheckStatus::CatalogUnavailable);
-        assert!(!no_cat.can_launch);
-
-        // 4. Unavailable provider reports ProviderUnavailable.
-        let no_prov = verify_scheduled_model_for_account(
-            dir.path(),
-            "task-1",
-            "codex",
-            "acct-work",
-            "gpt-5-preview",
-            false,
-        );
-        assert_eq!(
-            no_prov.status,
-            ScheduledModelCheckStatus::ProviderUnavailable
-        );
-        assert!(!no_prov.can_launch);
-
-        // 5. Migrated job binding in account-governance.json carries migrated target into meta.
-        std::fs::write(
-            dir.path().join("account-governance.json"),
-            json!({
-                "jobs": [{
-                    "job_id": "task-1",
-                    "title": "Nightly audit",
-                    "kind": "scheduled_task",
-                    "provider": "codex",
-                    "account_id": "acct-personal",
-                    "workspace_id": "ws-1",
-                    "migrated_from_account_id": "acct-work"
-                }]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let task = ScheduledTask {
-            id: "task-1".into(),
-            workspace_id: "ws-1".into(),
-            name: "Nightly audit".into(),
-            prompt: "Run checks".into(),
-            kind: "agent".into(),
-            provider: "codex".into(),
-            model: "gpt-5.4".into(),
-            skill: None,
-            workflow_id: None,
-            pending_owner_id: None,
-            cwd: dir.path().to_string_lossy().into_owned(),
-            schedule: serde_json::json!({"cadence":"interval", "every_min":60}),
-            timezone: "UTC".into(),
-            enabled: true,
-            max_retries: 0,
-            sandbox: "none".into(),
-            destination: serde_json::json!({"type":"none"}),
-            armed_at: None,
-            notify_on_change: false,
-            keep_background_jobs: false,
-            schedule_generation: 0,
-            admission_generation: 0,
-            next_run_at: None,
-            last_run_at: None,
-            last_status: None,
-            created_by: Some("user-1".into()),
-            created_at: Utc::now().to_rfc3339(),
-            updated_at: Utc::now().to_rfc3339(),
-        };
-        let binding = resolve_task_account_binding(dir.path(), &task).expect("migrated binding");
-        assert_eq!(binding.account_id, "acct-personal");
-        assert_eq!(
-            binding.migrated_from_account_id.as_deref(),
-            Some("acct-work")
-        );
-        let meta = build_scheduled_session_meta(&task, "run-99", Some(&binding));
-        assert_eq!(meta["account_id"], "acct-personal");
-        assert_eq!(meta["migrated_from_account_id"], "acct-work");
-        assert_eq!(meta["model"], "gpt-5.4");
-    }
-
-    #[test]
-    fn ot_04_10_persisted_schedule_account_binding_is_resolved_and_blocks_removed_model() {
-        let dir = tempfile::tempdir().unwrap();
-        let task = ScheduledTask {
-            id: "task-real-schedule".into(),
-            pending_owner_id: None,
-            workspace_id: "ws-1".into(),
-            name: "Daily Codex Review".into(),
-            prompt: "Review PRs".into(),
-            kind: "agent".into(),
-            provider: "codex".into(),
-            model: "gpt-5-removed".into(),
-            skill: None,
-            workflow_id: None,
-            cwd: dir.path().to_string_lossy().into_owned(),
-            schedule: serde_json::json!({
-                "cadence": "daily",
-                "at": "09:00",
-                "account_id": "acct-work"
-            }),
-            timezone: "UTC".into(),
-            enabled: true,
-            max_retries: 0,
-            sandbox: "none".into(),
-            destination: serde_json::json!({"type":"none"}),
-            armed_at: None,
-            notify_on_change: false,
-            keep_background_jobs: false,
-            schedule_generation: 0,
-            admission_generation: 0,
-            next_run_at: None,
-            last_run_at: None,
-            last_status: None,
-            created_by: Some("user-1".into()),
-            created_at: Utc::now().to_rfc3339(),
-            updated_at: Utc::now().to_rfc3339(),
-        };
-
-        // No pre-written account-governance.json — resolve_task_account_binding reads
-        // task.schedule["account_id"] AND persists it into account-governance.json!
-        let binding = resolve_task_account_binding(dir.path(), &task)
-            .expect("must resolve real schedule account_id without test-only registration");
-        assert_eq!(binding.account_id, "acct-work");
-        assert!(dir.path().join("account-governance.json").exists());
-
-        // Seed acct-work catalog WITHOUT gpt-5-removed, and sibling acct-personal WITH it.
-        let accounts_root = dir.path().join("provider-accounts");
-        let work_home =
-            otto_sessions::accounts::account_home(&accounts_root, &"acct-work".into()).unwrap();
-        let personal_home =
-            otto_sessions::accounts::account_home(&accounts_root, &"acct-personal".into()).unwrap();
-        std::fs::create_dir_all(&work_home).unwrap();
-        std::fs::create_dir_all(&personal_home).unwrap();
-        std::fs::write(
-            work_home.join("models_cache.json"),
-            r#"{"models":[{"slug":"gpt-5.1-codex"}]}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            personal_home.join("models_cache.json"),
-            r#"{"models":[{"slug":"gpt-5-removed"}]}"#,
-        )
-        .unwrap();
-
-        let check = verify_scheduled_model_for_account(
-            dir.path(),
-            &task.id,
-            &task.provider,
-            &binding.account_id,
-            &task.model,
-            true,
-        );
-        assert!(!check.can_launch);
-        assert_eq!(check.status, ScheduledModelCheckStatus::ModelRemoved);
     }
 }

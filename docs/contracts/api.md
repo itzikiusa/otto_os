@@ -99,9 +99,6 @@ connection library unusable for every non-root account.)
 | 29 | POST /api/v1/connections/{id}/open | ws editor | `{"title"?, "workspace_id"?, "cwd"?}` optional — `workspace_id` is required for a global connection (400 otherwise); `cwd` (SSH only) is `cd`-ed into before the profile's first command | Session. An **agent session's credential** cannot open a terminal on a Read-only or `prod` database/custom connection (403 — the native client would skip the DB Explorer's guards); SSH connections are unaffected |
 | 30 | POST /api/v1/connections/{id}/test | ws editor | — | TestConnectionResp (`warn_key_perms?: string` — set when the connection's SSH private key file is group/other-readable; carries the `chmod 600 <path>` fix, independent of `ok`; `hint?: string` — on a recognised failure (auth rejected, host key changed, DNS, refused, timed out; for DB kinds also access denied, unknown database, TLS required / not supported / untrusted certificate) what to change; `detail?: string` — CLI-probe path only (SSH, Custom, DB kinds without the driver tester): the failed client's full stderr, last 8 KB, with PEM blocks, the profile's own secret and URI/`--password` credentials redacted — absent on success and on the driver path, whose `message` is already the driver's whole error. The UI calls this endpoint when an interactive SSH terminal exits non-zero to explain why. `warn_argv` is also true for MongoDB when the terminal's `conn_string` carries a password (mongosh takes it as a positional argument). `message` is the stderr line that explains the failure, not ssh's known_hosts / post-quantum notices. A profile without a host / conn string / template reports `ok:false` "nothing to test" instead of probing its local-shell fallback) |
 | 30d | POST /api/v1/connections/unsaved/test | ws editor (on `workspace_id`) + active root | TestUnsavedConnectionReq `{workspace_id, kind:"ssh", params}` | TestConnectionResp + `detail?` (as #30) — SSH test-before-save (form "Test"): `ssh -o BatchMode=yes … exit` against the form's values; nothing persisted, no Keychain read. Params are validated like a save (option-like host/user/jump → 400). Non-SSH kinds → 400 (DB kinds use `/connections/unsaved/db/test`) |
-| 30e | POST /api/v1/connections/unsaved/test?inspect=ssh | ws editor + active root authority | same SSH body as 30d | TestConnectionResp with `inspection: {endpoint, hops: string[], port: number, dns, transport, identity, authentication, observed: string or null, saved: string[]}`. Explicit OpenSSH check, strict destination host verification, command `exit`. Reports evidence by stage (Passed, Failed, Unknown, Via SSH) and SHA256 fingerprints only, never raw debug logs. With `?inspect=ssh_config`, only evaluate OpenSSH configuration using `ssh -G`. Return the effective endpoint and port. No remote command. Other variants include `ssh_dns` (local lookup only when direct, otherwise Via SSH), `ssh_transport` and `ssh_identity` (handshake without offering destination credentials). `hops` describes effective SSH configuration for up to eight explicit jumps. Opaque proxy commands stay hidden. |
-| 30f | POST /api/v1/connections/unsaved/test?inspect=local_port | ws editor + active root authority | `{workspace_id,kind:"ssh",params:{local_port:1024..65535}}` | TestConnectionResp. Bind-check on 127.0.0.1 only, no SSH. A conflict message includes listener name and PID when visible. This check does not reserve the port. |
-| 30g | POST /api/v1/connections/unsaved/test?inspect=api_tunnel | ws editor + active root authority + shell grant on saved SSH profile | `{workspace_id,kind:"ssh",params:{ssh_connection_id,expected:{host,port?,user?,identity_file?,jump?}}}` | TestConnectionResp. Match the saved route, then open or reuse its API SOCKS tunnel. No request body is read from storage or sent upstream. |
 | 30a | GET /api/v1/workspaces/{id}/connections/import/sources | ws editor | — | `SourceStatus[]` — detects MySQL Workbench / DBeaver / DataGrip / NoSQLBooster at their default macOS config paths (the daemon runs locally and reads the files itself) |
 | 30b | POST /api/v1/workspaces/{id}/connections/import/scan | ws editor | `{source?: ImportSource, content?: string}` | ImportScanResult — with `source`: locates + reads + parses that tool's default config; with `content` (a picked file, ≤ 8 MiB, format detected): parses it. Either way into `ParsedConnection[]` (ready-to-create Otto params; unsupported engines listed with `supported:false`) |
 | 30c | POST /api/v1/workspaces/{id}/connections/import/create | ws editor | ImportCreateReq | ImportCreateResult `{created: Connection[], updated: Connection[], skipped: string[], failed: {name,error}[]}` — best-effort batch create through the normal create path; a created row's secret comes only from its `saved_password` (otherwise `null`; the user adds it later via edit) |
@@ -161,36 +158,20 @@ unavailable, journal delivery fails or the writer misses its flush deadline. Ret
   checkpoint), the optional `outage_since` (RFC 3339; set while an enabled engine is down
   and being retried in the background — never for an idle-stopped server) and the optional
   `journal_fill` (0.0–1.0 share of the durable ingestion journal's 100k-row cap; at 1.0
-  the tailer stops reading transcripts). Root also gets optional `scan` with
-  `last_pass` and `last_full` (successful check timestamps in Unix seconds, null until observed),
-  `failed`, `held`, `awaiting_owner` and nullable `pending_seconds` (journal delivery age).
-  These values cover all accounts on this machine. For non-root callers
+  the tailer stops reading transcripts). For non-root callers
   `binary`/`version` are null, `data_dir` is `""` and `disk_bytes`/row counts are 0.
   `disk_bytes` comes from `system.parts` (cached 5 min; the directory walk is the fallback
   and runs off the async runtime).
-- Summary and report model rows retain historical USD in `cost_usd`. Each
-  `pricing[]` entry groups the same day, opaque `account_id`, `billing_mode`
-  (`api`, `subscription`, or empty for unknown), `price_basis` (`recorded`,
-  `estimated`, `fallback`, `unknown`), `priced_as_of` (empty unless estimated
-  or fallback), and `long_prompt` (over 100,000 input and cache tokens in
-  a single turn). Each entry includes events, input/output, cache read/write,
-  `cache_write_1h_tokens` (subset of writes) and cost. Legacy prices retain
-  unknown provenance. `rate_cards[]` entries carry date, fallback flag,
-  `rates` and optional `long_rates`, each an ordered USD per million tuple
-  of input, output, read, five-minute write and one-hour write. These cards
-  support local comparisons only. Provider, daily, daily model, session, work item and feature rows
-  include `price_bases[]` listing the contributing sources.
 - GET /usage/summary?days=N&otto_only=B → UsageSummary. `days` 1–3650 (default 30),
   `otto_only` (default true) excludes externally-recorded sessions. Carries provider,
   daily, session (the biggest 50, plus **`session_count`**: every session with tokens or cost in
   the window and scope), `unmetered_session_count` (Otto agents and threads
   active in this calendar window without reported tokens or cost), **`by_kind`** (per-feature), **`models: ModelUsage[]`**
   (`{provider, model, events, input_tokens, output_tokens, cache_read_tokens,
-  cache_write_tokens, total_tokens, cost_usd, pricing, rate_cards}`, biggest first) and **`daily_models:
+  cache_write_tokens, total_tokens, cost_usd}`, biggest first) and **`daily_models:
   DailyModelUsage[]`** (`{day, provider, model, …tokens, cost_usd}`) rollups, plus
-  `scope` (`"all"`|`"own"`). Providers and models list only rows with
-  tokens or cost. Daily model rows additionally retain explicitly recorded zeros
-  for coverage. The totals are the providers' sums and `daily[].events` counts every
+  `scope` (`"all"`|`"own"`). Providers, models and `daily_models` list only rows with
+  tokens or cost (the totals are the providers' sums); `daily[].events` counts every
   event of the day, $0 ones included. Session rows in the summary and report
   can include `provider_slug?: string` (owner's configured alias) and `account_label?: string`. The current named profile must match
   the provider and the caller must own both the profile and the session.
@@ -211,7 +192,7 @@ unavailable, journal delivery fails or the writer misses its flush deadline. Ret
   `{days, generated_at, priced_as_of,
   scope, otto_only, totals: TokenTotals, daily: DailyUsage[], monthly: MonthlyUsage[]
   {month:"YYYY-MM", events, …tokens, cost_usd}, models: ModelUsage[], daily_models:
-  DailyModelUsage[], sessions: SessionUsage[], breakdown?: ReportBreakdown}` — the ccusage-style report (enriched like
+  DailyModelUsage[], sessions: SessionUsage[]}` — the ccusage-style report (enriched like
   the summary's). `sessions_limit` caps the session table (default **100**, max 1000);
   the comma-separated `include=unmetered_sessions` adds `unmetered_session_count`
   and `unmetered_sessions: SessionUsage[]` while recording is enabled. This
@@ -223,45 +204,17 @@ unavailable, journal delivery fails or the writer misses its flush deadline. Ret
   unmetered rows by last activity descending. Ties use session ID ascending.
   Totals cover the full window. Re-fetch from offset 0 when live usage changes.
   `daily_models` is **empty unless** `include=daily_models` (only the HTML export renders
-  it — the page loads the slim shape initially). The daily, monthly, model and
-  day×model tables share a grouped scan. The UI renders them as a page and as a downloadable
+  it — the page loads the slim shape, the export/"Show more" the full one). Two ClickHouse
+  scans: daily/monthly/model/day×model are re-aggregations of one grouped scan. The UI renders it as a page and as a downloadable
   self-contained HTML file. `TokenTotals{input_tokens, output_tokens, cache_read_tokens,
   cache_write_tokens, total_tokens, cost_usd}`.
-  Add `breakdown` to the comma-separated include list for task activity.
-  `ReportBreakdown{today, truncated, rows, resources, runtime_available}` uses daemon-local
-  dates and the same window, owner and Otto-only filters. Omission means the extra
-  scan was unavailable. The newest 20,000 retained groups appear independently of session
-  pagination. `truncated` signals more groups. Raw retention can be shorter than the
-  daily rollup, so compare event, token and cost totals before calculating changes.
-  Each row contains `{day, provider, account_id, session_id, model, task, run_id?, attempt?, category, surface,
-  price_basis, priced_as_of, billing_mode, events, tokens, usd, turns?}`. Empty strings
-  indicate missing attribution. Task groups prefer swarm task, review, story, workflow,
-  then repository and PR, falling back to a linked scheduled task. Finished scheduled
-  runs supply a run ID and a 1-based attempt only if every attempt has a visible session,
-  distinct ordered start times and the last session matches the recorded run.
-  Runtime turn IDs separate durable groups and remain server-side.
-  Only the caller's own structured turns can supply `turns[]` with `{ordinal, context_used_tokens, input,
-  exact, failed_repeats, workers, timed_workers, elapsed_ms, worker_ms, prompts, prompt_bytes,
-  repeated_bytes, attachments, file_reads}`. Input includes cache and can be null. Only `exact`
-  durable matches support per-turn spend. Context occupancy is the last measurement
-  during the turn, null for legacy or unmeasured turns. Sibling copies count repeated whole prompt
-  bytes after the first. Attachment counts measure submissions. Each file entry
-  in `file_reads` counts successful read tools targeting its stored path in this turn.
-  Zero means only failed attempts, null means no matching settled tool evidence.
-  Inline access and shell commands remain unmeasured. The projection excludes
-  message text, tool arguments and attachment metadata. `runtime_available=false`
-  signals an unavailable lookup or more than 20,000 matched turn candidates.
-  Root-only `resources` contains machine-wide daily `{day, samples, cpu_pct, peak_rss_mb}`
-  for the Otto process (mean CPU and peak RSS), null for other callers or unavailable data.
 - POST /usage/ccusage-check `{days?}` (root) → CcusageCheck `{ran, command, duration_ms,
   error?, since, until, totals_ours, totals_theirs, rows: {provider, model, ours, theirs}[],
-  daily: {day, ours, theirs}[]}`. Opt-in. `command` shows the required local
-  ccusage version (20.0.26) and arguments. The macOS sandbox grants read-only
-  access to default Claude and Codex transcripts after version verification.
-  No network or package download. The window filters totals (1–90 days, default
-  7), with external sessions included. A missing tool, version mismatch,
-  failed sandbox, invalid output or 120 s timeout returns `ran:false` and
-  `error` independently of normal reports.
+  daily: {day, ours, theirs}[]}`. Opt-in: runs `npx --yes ccusage@20.0.26 daily --json
+  --breakdown --since … --until …` (no Otto dependency; 120 s timeout, `days` 1–90,
+  default 7) and compares it with Otto's rows over the same dates **with external
+  sessions included** (ccusage reads every local transcript). `ran:false` + `error` when
+  npx is missing, ccusage fails/times out, or its JSON doesn't parse.
 - GET /usage/by-kind?days=N&otto_only=B → `FeatureUsage[]` — the same per-feature rollup
   on its own. `FeatureUsage{feature, events, input_tokens, output_tokens,
   cache_read_tokens, cache_write_tokens, total_tokens, cost_usd, sessions}`. `feature` is
@@ -275,21 +228,14 @@ unavailable, journal delivery fails or the writer misses its flush deadline. Ret
 - PUT /usage/config → UsageStatus (update + persist engine config). The optional
   `retain_session_titles` boolean defaults to true and appears in UsageStatus.
   When false, existing historical titles are hidden and new ones are omitted.
-- POST /usage/install → UsageStatus (root). Downloads the matching macOS
-  binary from ClickHouse/ClickHouse on GitHub and checks the published size
-  and SHA-256 before enabling execution. Cancelling the download or a failed
-  verification leaves the existing installation intact. Activation and
-  persistence finish together after verification. Concurrent installs return 409.
+- POST /usage/install → UsageStatus (install/update ClickHouse via the official installer).
 - GET /usage/budgets/unattended → UnattendedStatus (root). The independent, daemon-wide
   guard defaults off. Returns `{ config: UnattendedBudget|null, windows: UnattendedWindow[],
   checked_at, paused_reason: string|null, valid_until: timestamp|null }`. Each window has
-  `{ login, window, label, left_percent?, observed_at?, resets_at?, current, pace? }`. These are
+  `{ login, window, label, left_percent?, observed_at?, resets_at?, current }`. These are
   local subscription readings for a Codex primary/secondary or active Claude window.
   This endpoint never starts provider checks. Credits, tokens and dollar spend have no say
-  in the reserve. Historical readings cannot grant admission. When the same login and
-  window have a measured pace (see below), a start also pauses if the faster rate
-  would reach the reserve during the next interval, up to the reported reset.
-  A single fresh reading supports the measured reserve check alone.
+  in the reserve. Historical readings cannot grant admission.
 - PUT /usage/budgets/unattended → UnattendedStatus (signed-in root only). Send
   `{ action: "disable" }` or `{ action: "enable", config: { login, window, stop_at,
   timezone, reserve_percent, interval_minutes, renew_until: string|null } }`. The owner
@@ -302,7 +248,7 @@ unavailable, journal delivery fails or the writer misses its flush deadline. Ret
   its own interval, including after restarts or sleep. Never admit at or beyond the
   final stop. No scheduled wakeups, provider calls, worker termination or retry queue.
   Applies at existing budget gates (goals, reviews, product runs and workflow budget
-  nodes), workflow agent steps and scheduled agent starts including retries. A blocked
+  nodes), workflow agent prompts and scheduled agent starts including retries. A blocked
   start follows the caller's normal refusal or run-failure path. Other actions including
   manual sessions and scheduled shell commands are unaffected. Concurrent starts based
   on the same reading can consume more than the reserve before new evidence arrives.
@@ -312,13 +258,7 @@ unavailable, journal delivery fails or the writer misses its flush deadline. Ret
   an **error** (500), never an empty "no budgets" config — and the admission check then refuses
   gated work ("Budget settings unavailable…"), like unavailable spend. `spend_unavailable: true`
   means the usage engine couldn't report spend: every row's `spent_usd` is a 0 default, not a
-  reading (shown as "Spend unavailable"). Both reads and saves include `as_of`, the last
-  daemon-local calendar date in the window. Each row can include `today_usd` for observed
-  events on that date. Workspace rows can also include `daily: {workspace_id, day, cost_usd, price_bases}[]`,
-  scoped to the exact workspace and Otto sessions within the cap window. Missing dates and
-  unavailable history carry no reading. A recorded zero counts as an observation. Unknown prices and empty price bases leave the date incomplete for forecasting.
-  `historical_crossing` identifies a standing cap reached through late historical spend.
-  This changes notifications only. Admission still uses the full measured rolling total.
+  reading (shown as "Spend unavailable").
 - PUT /usage/budgets → UsageBudgetStatus — replace + persist the budget config (returns refreshed
   status). Body is `UsageBudgetConfig{enforce, block_on_exceed, window_days, workspaces[], providers[]}`.
   **Enforcement is opt-in:** `enforce` defaults `false`, so budgets are purely informational
@@ -326,33 +266,12 @@ unavailable, journal delivery fails or the writer misses its flush deadline. Ret
   whether an exceeded cap is a hard block or warn-only. `WorkspaceBudget{workspace_id, monthly_usd}`
   and `ProviderBudget{provider, monthly_usd}` cap USD spend over `window_days` (default 30,
   clamped 1..3650); a `0` cap = no cap. `BudgetStatusRow{scope, key, label?, limit_usd, spent_usd,
-  used_fraction, warning(≥80%), exceeded(≥100%), today_usd?, daily?, historical_crossing}`. The daemon exposes a consultable
+  used_fraction, warning(≥80%), exceeded(≥100%)}`. The daemon exposes a consultable
   `crate::budget::check_budget(ctx, workspace_id, provider)` that is a no-op while `enforce` is off.
   Admission includes accepted pending spend. If a relevant positive cap cannot be read,
   admission blocks only when both `enforce` and `block_on_exceed` are enabled; the verdict
   reports unavailable accounting rather than claiming the cap was exceeded.
-  The optional `task: {cap_usd, reserve_usd}` in UsageBudgetConfig applies only
-  with enforcement and hard blocking. Both must be positive with reserve ≤ cap.
-  Each structured workflow, goal or Thread Flow run shares a cap across workers
-  and retries. Spend limits for the selected provider and workspace also apply
-  to manual agent launches, structured prompts, scheduled agents and each review
-  worker, including retries. Interactive sessions skip unattended stop rules.
-  Shell and connection sessions are outside agent spend checks.
-  Before each attempt, reserve the configured step amount in durable SQLite
-  accounting. A resumed thread and starting ordinal reuse the reservation. At
-  settlement replace it with reported or priced usage, including delegated usage.
-  A missing price or insufficient balance pauses the run before the next
-  launch, preserving completed checkpoints. Outstanding reservations survive
-  restarts. Resuming rechecks the current policy and balance.
-  Running steps can exceed the amount reserved. PTY steps lack the structured
-  measurements this opt-in cap requires and are refused when it is active.
 - GET /usage/limits → LimitsResp `{accounts: AccountLimits[], generated_at, stale_after_secs, save_pending}`
-  Window `pace?: {since, samples, points_per_hour, slow, fast}` is a recent
-  estimate in percentage points per hour. At least two fresh observations a
-  minute apart must share the same login, plan, active window and reset.
-  Compare the whole observed period with the latest interval of at least a
-  minute to derive the low and high rates. Cached duplicates add no observations.
-  Staleness, a reset or replenishment clears the process-local estimate.
   A true `save_pending` means the last passive reading could not be saved locally.
   The next read retries for the same eligible user, login and home. Responses
   with pending writes bypass the response cache.
@@ -367,7 +286,7 @@ unavailable, journal delivery fails or the writer misses its flush deadline. Ret
   label, source: "default"|"config_dir"|"account", status: "ok"|"stale"|"unknown", reason?,
   plan?, taken_at?, windows: WindowLimit[], credits?: {has_credits, unlimited, balance?},
   limit_reached?, check?: ClaudeCheck}`; `WindowLimit{id, name, observed_at? (RFC 3339 for each Claude window), window_minutes?, used_percent?,
-  left_percent?, resets_at?, reset_since_snapshot, active, severity?, pace?}` (`active: false` = listed
+  left_percent?, resets_at?, reset_since_snapshot, active, severity?}` (`active: false` = listed
   but not enforced now, e.g. Claude `limits[].is_active`; shown dimmed); `ClaudeCheck{enabled, checking,
   checked_at?, error?}` (Claude rows only, else null). Codex: the live `codex app-server`
   `account/rateLimits/read` answer per `CODEX_HOME` (cached 5 min; `?refresh=1` waits for a
@@ -415,11 +334,6 @@ unavailable, journal delivery fails or the writer misses its flush deadline. Ret
   login and one check per login runs at a time. 400 while the switch is off (the CLI is never
   started). A failure is recorded in `check.error` and, with no readings, the row is `unknown`
   with reason "Couldn’t check with Anthropic: …" — never 0 %.
-- Optional usage ingest fields include `account_id` (opaque identifier,
-  up to 128 characters), `billing_mode` (`api` or `subscription`),
-  `cache_write_1h_tokens`, and `cost_usd`. A nonnegative supplied cost,
-  including zero, takes precedence. Missing cost uses token estimates when
-  available. Unmatched models use the flagged fallback on this endpoint.
 - POST /ingest/usage → 204 — per-session token-usage ingest, gated by the per-session
   ingest token (`X-Otto-Session` + `X-Otto-Token`), not a bearer token. Rows recorded here
   get `origin: "ingest"` when the session's work ref supplies none, so they are never
@@ -874,8 +788,8 @@ and records `last_seen_at` / `last_ip`. The feature guard narrows it
 `/auth/shares*` (not even GET), no `Secret`-class route, no `Admin`-class route
 except human approval gates (`/runtime-sessions/{id}/requests/{request_id}`,
 `/mcp/approvals/{id}/decide`, `/workflow-runs/{id}/approve`,
-`/database-changes/{id}/approve`, `…/approve|reject|decide`), and only the
-[permitted device routes](phone-operations.md) under `/phone/*`. `POST /auth/logout` with a device token unpairs
+`/database-changes/{id}/approve`, `…/approve|reject|decide`), and no `/phone/*`
+route but `/phone/device/me`. `POST /auth/logout` with a device token unpairs
 it; `revoke_all_for_user` (password reset, disable) drops devices too.
 Every revoke bumps the revocation generation: `/ws/events` closes with 4401
 within a beat, `/ws/term` re-checks within 5 s.
@@ -941,20 +855,6 @@ above) at 4 KiB of serialized JSON: a string field over 1 KiB keeps its first 1 
 what `trail_appended` carries over `/ws/events`.
 
 ## Sessions (extras beyond #17–#22)
-
-For a channel session, the mirror records the latest successful automated reply
-in optional `meta.channel_receipt` with `chat`, nullable `thread`, nullable
-`source_id` (Slack message timestamp), ISO `at`, and integer `response_ms`
-(observed turn to final), `relay_ms` (queued final through delivery including
-cooldowns), and `retries`. The latest 32 `meta.channel_sources` entries
-contain nullable `source_id`, ISO `at`, `response_ms`, `relay_ms` and `retries`.
-For a mapped Slack thread or one of the 32 newest workspace channel sessions,
-an admitted edit or deletion sets `meta.channel_outdated` with `source_id`,
-boolean `deleted`, ISO `at` and `reply_times` (ISO timestamps of affected
-deliveries). Detaching a thread records ISO `channel_detached_at` and
-`channel_detached_reason` (`new_conversation` or `session_replaced`).
-These diagnostic snapshots contain no message body and grant no permissions.
-Deletions do not start turns.
 
 Sessions in the scratch workspace behave exactly like any other session
 (archive / unarchive / restart / handover / shares / transcript); handover stays
@@ -1697,13 +1597,12 @@ only the controlled field. `rediss` and `clickhouse+https` enable required TLS.
 
 | Method & path | Authorization | Request | Response |
 |---|---|---|---|
-| POST /connections/{id}/sftp/preview | Connections Edit, active root and sftp_read | `{target,local_path,remote_dir,folder,checksum,kib_per_second?}` | `{atomic:boolean,available:number|null,files:ReviewFile[],excluded:number}` |
-| POST /connections/{id}/sftp/transfers | Connections Edit, sftp_read for download or sftp_write for upload; daemon-local paths require current root on every connection (Legacy included; non-root → 403) | `SftpTransferReq {direction:"download"|"upload",local_path,remote_path,timeout_secs?:1..600,verify?:{target,reviewed?:ReviewFile,preserve_time?:boolean,kib_per_second?:number},resume_id?:string}` | 202 JSON `SftpTransfer` |
+| POST /connections/{id}/sftp/transfers | Connections Edit, sftp_read for download or sftp_write for upload; daemon-local paths require current root on every connection (Legacy included; non-root → 403) | `SftpTransferReq {direction:"download"|"upload",local_path,remote_path,timeout_secs?:1..600}` | 202 JSON `SftpTransfer` |
 | GET /connections/{id}/sftp/transfers | Connections Edit plus each transfer's operation | Current actor's jobs for this connection only | `SftpTransfer[]` |
 | POST /connections/{id}/sftp/transfers/{transfer_id}/cancel | Initiating actor only; remains allowed to stop own work after resource revocation | `{}` | 204; idempotent when terminal/finalizing; 404 for another actor/connection |
 
 `SftpTransfer {id,direction,local_path,remote_path,status,bytes,total_bytes:number|null,
-elapsed_secs,error:string|null,phase?:string|null,resumable?:boolean,verified?:boolean}`. Status is `running`, `finalizing`, `completed`,
+elapsed_secs,error:string|null}`. Status is `running`, `finalizing`, `completed`,
 `cancelled`, `failed`, `timed_out`, or `outcome_unknown`. Copy timeout defaults to
 600 seconds and bounds the copy phase including progress/authorization checks;
 each SFTP subprocess also has a 600-second operation bound. Bytes reflect the
@@ -1720,38 +1619,6 @@ are checked during copying and immediately before publication. `finalizing` is a
 commit phase: cancellation no longer claims to undo publication. A remote rename
 whose outcome cannot be confirmed is `outcome_unknown`; inspect the destination
 before retrying. Legacy synchronous upload/download routes remain available.
-
-Read-only SSH profiles reject all SFTP writes, including confirmed replacements.
-The browser requests verified transfers using the SFTP v3 subsystem of the
-same system SSH client. `target` contains the selected connection's
-`{id,params,environment}`. A mismatch fails closed. Remote directory listings
-resolve symlink targets with READLINK (up to 128 links and 3 seconds per listing).
-A missing target remains null. Names containing literal arrows remain intact.
-
-Preview examines one regular local file or up to 256 regular files directly
-in a chosen folder. It excludes subdirectories and links. A `ReviewFile`
-contains `{local_path,remote_path,local,remote,local_hash,remote_hash}`.
-File metadata is `{size,mode,uid,gid,modified}`, with numeric POSIX mode
-and epoch seconds. Absent destinations and unchecked SHA-256 hashes are null.
-Checksum comparison reads matching remote files. Available bytes come from
-statvfs and may be unavailable. `atomic` reports posix-rename capability.
-
-Verified uploads also require sftp_read for integrity checks. Submit the
-reviewed file and add `?overwrite=true` only for a reviewed replacement.
-The destination must still match its reviewed metadata. Unsupported atomic
-replacements and non-regular files fail closed. New files inherit the SSH
-account's ownership and server-assigned group. Only ordinary local permission
-bits are applied. Upload modification time is preserved on explicit request.
-A per-job limit of 1–1048576 KiB/s applies to file data including verification.
-Downloads stage in a private temporary directory beside the destination.
-
-The source and staged file must match SHA-256 before publication. A transport
-interruption or timeout after staging retains the checkpoint up to 30 minutes.
-To resume, post the same direction and paths with `resume_id` set to the
-interrupted job ID. Actor, connection, original target, source and the retained
-prefix are checked before copying from the verified offset. Resume reuses the
-same job ID and options. The browser never automatically replays a write.
-Expiry cleanup of a remote partial is best effort and requires continued access.
 
 SFTP transport reuse is scoped by actor, connection ID and exact SSH parameters,
 with at most 32 cached sessions. Idle, unleased transports expire after 60 seconds
@@ -1771,8 +1638,6 @@ returned. Delegated users cannot forward stored credentials to a proposed host.
 Native data-access for a connection profile (reuses its keychain secret). Reads use the
 profile's `ws viewer`; queries that hit the live DB use `ws editor`.
 
-If an authorized operation cannot read a locked Keychain or needs interaction, it returns **502** with `Problem.code = "credential_store_locked"` and a safe unlock instruction. The credential reference and provider diagnostics stay private. A caller missing access still receives 403 or 404 before credential lookup. A root access preview reports the same safe instruction in `issues`. Applying that policy while verification is blocked returns 400 and leaves the policy unchanged.
-
 | Method & path | Auth | Request | Response |
 |---|---|---|---|
 | POST /connections/unsaved/db/test | ws editor (on `workspace_id`) | `{workspace_id, kind, params, secret?}` | connectivity probe of an UNSAVED config (form "Test" button) — nothing is persisted; DB kinds only; SSH tunnels open ephemerally |
@@ -1785,7 +1650,6 @@ If an authorized operation cannot read a locked Keychain or needs interaction, i
 | POST /connections/{id}/db/schema-graph | ws viewer | `{schema, max_tables?}` | DbSchemaGraph — read-only ERD: tables (+PK/FK-flagged columns) and FK edges, walked from the schema tree; `max_tables` default 60, clamped 1..200; engines without FK metadata (Redis/Mongo) return `relationships:false` |
 | GET /connections/{id}/db/schema-context | ws viewer | query `node?` | `{markdown}` — the whole schema as markdown for agents: every table's columns (type, PK/FK/NOT NULL flags) and the foreign keys, ≤300 tables (C-612; MCP `otto.db_schema_summary`) |
 | POST /connections/{id}/db/query | ws editor | RunQueryReq (optional `continue_on_error`: a script runs past a failed statement, each failure an `errored` entry; default stops at the first) | query result rows / affected count (`rows_affected` per statement — each `more_results` entry of a batch carries its own; MySQL counts MATCHED rows; Mongo `update*` / `replaceOne` report `matched_count`, deletes `deleted_count`). `columns[]` = `{ name, type_hint?, binary? }`: `binary: true` (omitted when false) marks cells that are raw bytes sent as base64 text — MySQL BINARY/VARBINARY/*BLOB and GEOMETRY (internal format: SRID + WKB), Postgres BYTEA; a client writing them back must decode (`FROM_BASE64('…')` / `decode('…','base64')`), never quote the base64. An engine failure is a `502 upstream` whose message is the cleaned engine text plus optional tagged trailer lines (`DETAIL:`, `HINT:`, `SQLSTATE:`, `POSITION:`, `ERRNO:`, `CODE:`, `STREAMED_ROWS:`, `SUGGEST:`) — see database-explorer.md §11 "Engine error text". The Processes panel lists and kills through this route too (MySQL, PostgreSQL, ClickHouse, MongoDB; listing `read_only: true` and not recorded in history; kill — MySQL/ClickHouse `KILL QUERY`, PostgreSQL `SELECT pg_cancel_backend(<pid>)` / `pg_terminate_backend(<pid>)`, MongoDB `{"killOp":1,"op":<opid>}` — a write under the usual guards): database-explorer.md §4 "Processes". |
-| POST /connections/{id}/db/postgres-workspace | ws editor, own person credential | `{action, node?, transaction?, statement?}` | Writable nonproduction PostgreSQL profiles with legacy access only. `measure` runs one proven read as EXPLAIN and EXPLAIN ANALYZE under a common read-only snapshot and returns `{estimated: DbQueryPlan, observed: DbQueryPlan}`. `begin` returns `{transaction, ttl_seconds: 120}` for a repeatable-read lease bound to caller, connection and schema. `run` takes that transaction and one SELECT/INSERT/UPDATE/DELETE, returns `{result: QueryResult}`. Execution errors or results over 500 rows or 4 MiB close the lease. A statement has 15 seconds. `commit` and `rollback` take the transaction and return `{closed: true}`. Expiry closes the physical session and rolls back pending work. |
 | POST /connections/{id}/db/query-plan | ws **viewer** | `{statement, node?}` | `DbQueryPlan` — a normalized query plan from the engine's native EXPLAIN (MySQL `EXPLAIN FORMAT=JSON`, Postgres `EXPLAIN (FORMAT JSON)`, ClickHouse `EXPLAIN json=1` w/ plain-text fallback, Mongo `explain` queryPlanner). The statement is **EXPLAIN-wrapped, never executed raw** — read-only by construction, hence `viewer`. Redis → 400 (no plan surface). |
 | POST /connections/{id}/db/cancel | ws editor | `{query_id}` | `DbCancelOutcome` `{status}` — what the Stop achieved: `cancelled` (engine-native cancel issued and the run ended), `aborted` (Otto dropped the run: a mongosh child is killed and no further statement is sent, but a statement already on the server may still complete), `not_running` (unknown / already finished), `not_stoppable` (no native cancel and nothing Otto can drop — it runs until it ends or times out) |
 | POST /connections/{id}/db/close | ws viewer | — | `{"closed": true}` — tear down all server-side state for the connection: cancels its in-flight queries (engine-native, best-effort), evicts and closes the driver's cached connection pool, and drops the cached SSH tunnel (killing the ssh child). Idempotent — closing an already-closed/never-opened connection succeeds. Answers once ownership is detached; the teardown (cancels, pool close, tunnel drop — each phase capped at 5 s) finishes in the background, and an open of the same connection meanwhile waits for it and then connects fresh. Fired by the UI when a connection tab is closed. |
@@ -1800,8 +1664,8 @@ If an authorized operation cannot read a locked Keychain or needs interaction, i
 | GET /db/mongosh | member (Database:View) | — | `MongoshInfo {available, version?}` — whether the `mongosh` CLI (used to run pasted mongosh **scripts** and by Mongo terminal sessions) is on the daemon's PATH; probed via `mongosh --version`, cached ~60s. The query editor calls this when it detects a script so a missing binary is an inline install hint before the run |
 | POST /connections/{id}/db/explain-with-agent | ws editor | `{sql}` | AI explanation of a query (spawns an agent) |
 | POST /connections/{id}/db/export | ws editor | `{statement, format?, node?, max_rows?}` | **Uncapped (or `max_rows`), streamed** browser download (`Content-Disposition: attachment; filename="export.<ext>"`, per-format `Content-Type`). `format`: any `DbExportFormat` — `csv` (header + rows), `csv_with_names`, `tsv`, `tsv_with_names`, `json` (array of objects), `ndjson`; and for **ClickHouse over HTTP** the server-rendered binary `parquet`, `arrow`, `orc` (another engine → 400 before the download starts; a native-protocol ClickHouse connection → 400; with `max_rows` a binary export becomes `SELECT * FROM (…) LIMIT n`). Bytes are produced by the driver's streaming exporter and piped straight to the response body — no row cap and no full-result buffering (fixes the prior silent truncation at the driver default). `format`: `csv` (header + rows) or `json` (array of objects). An export RE-RUNS its statement, so only a read may be exported on ANY connection (guarded or not): a write/DDL (incl. `UPDATE/INSERT … RETURNING`, a data-changing CTE, a side-effect built-in) is refused up front with 403 `read_only: an export re-runs the statement…`; ClickHouse exports also run `readonly=2`, MySQL/PostgreSQL inside a READ ONLY transaction. If the driver errors mid-stream the response body terminates early (truncated download + connection reset) rather than reporting success. |
-| POST /connections/{id}/db/export-to-path | ws editor **and root** (writes a daemon-host file — every connection, Legacy included; non-root → 403 before any dir is created; use the browser export) | ExportToPathReq | PostgreSQL uses one repeatable-read snapshot per export for downloads and local files. Other engines provide native consistency only. Stream an uncapped result to a **local file** on the daemon host, selectable format. Same read-only rule as `/db/export` (403 `read_only: …` for a write on any connection). The local writer checks free space before opening a file and at least every 4 MiB. If the 512 MiB reserve for drafts and local state is reached, the stream ends with an error and any existing destination stays unchanged. Response is a **streamed `application/x-ndjson`** progress feed (see below). |
-| POST /connections/{id}/db/import | ws editor **and root** (reads a daemon-host file — every connection; non-root → 403 before streaming) | ImportReq | Import a **local file** (CSV/TSV/NDJSON/JSON; ClickHouse over HTTP also Parquet/Arrow/ORC, streamed into `INSERT … FORMAT` with no size cap) into an existing table/collection, **guarded** (Read-only always refuses imports, and writable production connections require human confirmation). SQL engines (MySQL/ClickHouse/**PostgreSQL**) → batched `INSERT`s via the `run` path (identifier quoting is engine-aware — Postgres double-quotes, MySQL/CH backtick); **MongoDB** → `insertMany` batches (`table` = collection; CSV/TSV cells coerced to numbers/bools/null; NDJSON/JSON keep their types). Response is a **streamed `application/x-ndjson`**: a `{ rows, batches }` progress line after each committed batch (dropped, never waited for, when the reader is slow), then `{ done, rows, batches, skipped_columns? }` or `{ error }` (text starting `write_blocked:` ⇒ typed confirmation needed). `skipped_columns`: file columns left out because the table generates them (MySQL/PostgreSQL generated, ClickHouse MATERIALIZED/ALIAS); a Postgres GENERATED ALWAYS identity column in the list gets `OVERRIDING SYSTEM VALUE`. On MySQL the literal style follows the server's `sql_mode` (`NO_BACKSLASH_ESCAPES` ⇒ `\` is not doubled). Redis is unsupported (no bulk-load). |
+| POST /connections/{id}/db/export-to-path | ws editor **and root** (writes a daemon-host file — every connection, Legacy included; non-root → 403 before any dir is created; use the browser export) | ExportToPathReq | Stream an uncapped result to a **local file** on the daemon host, selectable format. Same read-only rule as `/db/export` (403 `read_only: …` for a write on any connection). Response is a **streamed `application/x-ndjson`** progress feed (see below). |
+| POST /connections/{id}/db/import | ws editor **and root** (reads a daemon-host file — every connection; non-root → 403 before streaming) | ImportReq | Import a **local file** (CSV/TSV/NDJSON/JSON; ClickHouse over HTTP also Parquet/Arrow/ORC, streamed into `INSERT … FORMAT` with no size cap) into an existing table/collection, **guarded** (a Prod/read-only connection refuses it without `confirm_write`). SQL engines (MySQL/ClickHouse/**PostgreSQL**) → batched `INSERT`s via the `run` path (identifier quoting is engine-aware — Postgres double-quotes, MySQL/CH backtick); **MongoDB** → `insertMany` batches (`table` = collection; CSV/TSV cells coerced to numbers/bools/null; NDJSON/JSON keep their types). Response is a **streamed `application/x-ndjson`**: a `{ rows, batches }` progress line after each committed batch (dropped, never waited for, when the reader is slow), then `{ done, rows, batches, skipped_columns? }` or `{ error }` (text starting `write_blocked:` ⇒ typed confirmation needed). `skipped_columns`: file columns left out because the table generates them (MySQL/PostgreSQL generated, ClickHouse MATERIALIZED/ALIAS); a Postgres GENERATED ALWAYS identity column in the list gets `OVERRIDING SYSTEM VALUE`. On MySQL the literal style follows the server's `sql_mode` (`NO_BACKSLASH_ESCAPES` ⇒ `\` is not doubled). Redis is unsupported (no bulk-load). |
 | POST /connections/{id}/db/import-upload?format=&table=&batch_size?=&confirm_write?&columns?=&on_conflict?=&stream? | ws editor (the file is the caller's upload — no daemon-host access, so **not** root-only) | raw file body (no body-size limit on this route) | Import an **uploaded** file. **ClickHouse over HTTP** streams the body into `INSERT INTO <table> FORMAT <fmt>` — the server parses it (`csv`→CSVWithNames, `tsv`→TabSeparatedWithNames, `ndjson`/`json`→JSONEachRow, `parquet`, `arrow`, `orc`), so there is no size cap and column types come from the table; `rows` is ClickHouse's `written_rows`. Every other engine (and native-protocol ClickHouse, text formats only) buffers the body under the 100 MiB import cap and takes the `/db/import` parse + batched-insert path. Same gates as a query write: access, write guard (`confirm_write`, a person's only), native verification; restricted (enforced) connections allow MySQL/PostgreSQL only. Response `200 { done, rows, batches, skipped_columns? }`; with `stream=true` an `application/x-ndjson` stream like `/db/import` (progress lines, then the final line, errors as `{error}`). `columns` is the JSON-encoded `ImportReq.columns`; `on_conflict` as in `ImportReq`. A guarded connection without confirmation → error `write_blocked: …`. |
 | POST /connections/{id}/db/import-preview?format=&table=&node? | ws editor | the file's first bytes (at most 64 KiB are read) | `ImportPreview` `{ columns, rows, target_columns: {name, generated}[] }` — the first 20 rows as the import reads them (a 64 KiB body drops its last, partial line for CSV/TSV/NDJSON) and the target table's columns (empty when unreadable, and for MongoDB). Same access gate as the import; writes nothing. |
 | POST /connections/{id}/db/nl-to-sql | ws editor | NlToSqlReq | Draft a **read** query from natural language, **validated with `EXPLAIN`** against the live schema before returning. Plain JSON → `NlToSqlOutcome`. Never emits a write/DDL. 400 starting "NL-to-SQL is not configured" ⇒ no drafter wired; 400 starting "could not produce a valid read query" ⇒ retry loop exhausted (message carries the last engine error). Unavailable for Redis. |
@@ -1842,16 +1706,15 @@ the daemon host (leading `~` expands to the daemon home). `table` is the target 
 (MySQL/ClickHouse/PostgreSQL) build batched `INSERT … VALUES (…),(…)` with
 engine-aware identifier quoting (backticks for MySQL/ClickHouse, double quotes
 for PostgreSQL) and single-quote-escaped literals, and run each batch **through
-the guarded `run` path**. Masking and history apply. Read-only connections
-refuse imports even with `confirm_write: true`. Writable production connections
-require a person to confirm the import. MongoDB imports via
+the guarded `run` path** — so masking/history apply and a Prod/read-only
+connection refuses it unless `confirm_write` is set. MongoDB imports via
 `insertMany` batches (CSV/TSV cells type-coerced: numbers/bools/null;
 NDJSON/JSON keep their types), guarded the same way. Redis is not supported. The
 **response is a streamed `application/x-ndjson` body** with a single terminal
 line: `{ done: true, rows, batches }` (rows inserted, batches run) or `{ error }`
-— a writable production connection without `confirm_write` yields `{ error }` whose text
+— a guarded connection without `confirm_write` yields `{ error }` whose text
 starts `write_blocked:` (the client re-sends with `confirm_write: true` after a
-typed confirmation). A `read_only_connection:` refusal is final. Gated `ws editor` (global connections: `Database:Edit`).
+typed confirmation). Gated `ws editor` (global connections: `Database:Edit`).
 
 `NlToSqlReq` = `{ question, node?, max_attempts? }`. `max_attempts` is the
 draft→validate retry budget (default 3, clamped 1..=4). The server asks the
@@ -2257,7 +2120,7 @@ their credential. No response fields or request shapes change.
 | DELETE /repos/{id}/prs/{number}/request-changes | ws editor | — | 204 — withdraws the caller's change request: Bitbucket `DELETE …/request-changes`; GitHub dismisses the caller's own current `CHANGES_REQUESTED` review (409 when none / refused, as #54b); GitLab → 400 (its "request changes" is a plain note, nothing to withdraw) |
 | POST /repos/{id}/api-collections/pull | ws editor | — | pull API-client collections committed in the repo |
 | POST /repos/{id}/api-collections/push | ws editor | `{files:[{name,content}], message, branch?}` (`files` and `message` required) | `{commit, files}` — commit API-client collections into the repo |
-| POST /repos/{id}/pr/draft | ws editor | DraftPrReq `{base, head?, provider?, expected_head_sha?, included_paths?, omitted_paths?}` | DraftPrResp includes `title`, `description`, `source_branch` and `target_branch`. A nonempty `included_paths` filters the diff before the prompt budget applies. The optional response lists `included_paths` and `omitted_paths` report the prompt scope. `expected_head_sha` pins the draft to the resolved commit (at least seven characters, 409 on mismatch). The response then includes `pinned_head_sha`. An explicit `head` drafts commits from the merge base to that branch. The current branch is the default. An unknown branch or a branch with only uncommitted changes returns 400. The bundled `pull-request` skill is prepended when available and the branch Jira key prefixes the title. Select `claude` (default, headless `claude -p` with `pr_draft_model`) or `codex` (headless `codex exec -`). Both use the draft timeout and omit `session_id`. |
+| POST /repos/{id}/pr/draft | ws editor | DraftPrReq `{base, head?}` | DraftPrResp (AI-drafted title+body; `session_id` is always null since 0.5.1). `head` (the PR's Source branch) drafts from `git diff <base>...<head>` — that branch's committed work vs its merge-base, never the checked-out branch or the working tree — and `source_branch` echoes it (400 for an unknown branch); absent ⇒ the checked-out branch, drafted the same commits-only way (G-433: the working tree is never described; uncommitted-only work answers 400 "commit your changes first"). When the bundled `pull-request` skill is installed it is prepended to the draft prompt; the branch Jira key (if any) is injected as the title prefix (never in the body). No AI attribution is added. Runs HEADLESS (`claude -p` with stream-json, in the temp dir, `--strict-mcp-config --tools= --setting-sources=`: no TUI, MCP servers, tools, hooks or project files) on the `pr_draft_model` setting (default `haiku`), with a 30 s limit that fails with a clear 502. |
 | POST /repos/{id}/draft-commit-message | ws editor | DraftCommitMessageReq `{stream?}` (`{}` or no body is fine) | DraftCommitMessageResp (AI-drafted Conventional-Commits message from the STAGED diff; falls back to the working diff when nothing is staged; `session_id` is always null since 0.5.1). With `stream: true` the answer is `application/x-ndjson`: one `{"delta": text}` line per piece of the message as the model writes it (subject first, then body), then `{"done": DraftCommitMessageResp}` or `{"error": why}`; closing the request stops the draft. When the bundled `commit-message` skill is installed it is prepended to the draft prompt; the branch Jira key (if any) is injected into the subject. No AI attribution is added. Runs headless exactly like `pr/draft` (30 s limit). |
 
 > Removed in this version: `POST /repos/{id}/checkout-update` (stash · pull · pop). A switch never pulls; use `POST /repos/{id}/checkout {auto_stash:true}` for the stash-around-switch, and `POST /repos/{id}/pull` to update.
@@ -2272,9 +2135,9 @@ their credential. No response fields or request shapes change.
 | POST /repos/{id}/local-review | ws editor | LocalReviewReq | Review (review the working diff). Budget-gated like a PR review (`400` when the workspace budget blocks). `409` while a local review of the repo is still running — one at a time per repo. Reviewer sessions run `read_only` (forced Seatbelt, no shell) without the checkout's project settings (`--setting-sources user`). |
 | GET /repos/{id}/local-review | ws viewer | — | latest local Review |
 | GET /repos/{id}/local-reviews | ws viewer | — | `Review[]` (local review history) |
-| POST /pr-review-comments/{cid}/approve | ws editor | [Optional anchor, preview and delivery options](review-editing.md) | `ReviewComment` — approve a draft and post it to the PR **at most once** (the `.otto/pr-N-review.md` notes file is appended only by the request that actually posted it — never on a refused post or a re-approve) (`posted` is claimed atomically before the forge call and released if it fails; an already-posted comment is never re-posted). A rejected inline anchor requires explicit confirmation before a general comment. See [approval and re-anchoring](review-editing.md). Local reviews (`pr_number = 0`) are approved without any forge call. **409** when the comment is `declined` (also re-checked under the post claim, so a decline racing a "Post all" wins) — restore it to draft via `PATCH … {restore_draft:true}` first. |
+| POST /pr-review-comments/{cid}/approve | ws editor | — | `ReviewComment` — approve a draft and post it to the PR **at most once** (the `.otto/pr-N-review.md` notes file is appended only by the request that actually posted it — never on a refused post or a re-approve) (`posted` is claimed atomically before the forge call and released if it fails; an already-posted comment is never re-posted). A rejected inline anchor (line not in the PR diff) falls back to a general comment citing `path:line`. Local reviews (`pr_number = 0`) are approved without any forge call. **409** when the comment is `declined` (also re-checked under the post claim, so a decline racing a "Post all" wins) — restore it to draft via `PATCH … {restore_draft:true}` first. |
 | POST /pr-review-comments/{cid}/decline | ws editor | `{ dismiss?: "false_positive" \| "waived", reason?: string }` (optional body) | `ReviewComment` — decline a draft (`posted` is kept: declining never un-posts). A summarizer re-run does not re-draft approved/declined/posted comments. The comment's tracked finding is dismissed with it — `false_positive` ("Not a problem", the default) or `waived` ("Won't fix") — when it is still `open`/`accepted`/`fixed` (audit event names the comment; `finding_updated` broadcast). `400` for an unknown `dismiss`. |
-| PATCH /pr-review-comments/{cid} | ws editor | `{ body?: string, line?: number, restore_draft?: bool, mark_posted?: bool }` | `ReviewComment` — a person's edit before approval: `body` replaces a **draft**'s text (non-empty); `restore_draft: true` moves a **declined** comment back to draft (both may be sent together) and reopens the tracked finding its decline dismissed. Never touches a posted comment; nothing is sent to the forge. 409 when the comment is not in the required state, 400 for an empty body / empty request. A summarizer re-run replaces drafts (edited ones included). `mark_posted: true` (alone) records an **approved, unposted** comment as posted without sending it — the client found the copy an earlier failed (5xx) attempt created on the PR; claimed atomically (409 otherwise). |
+| PATCH /pr-review-comments/{cid} | ws editor | `{ body?: string, restore_draft?: bool, mark_posted?: bool }` | `ReviewComment` — a person's edit before approval: `body` replaces a **draft**'s text (non-empty); `restore_draft: true` moves a **declined** comment back to draft (both may be sent together) and reopens the tracked finding its decline dismissed. Never touches a posted comment; nothing is sent to the forge. 409 when the comment is not in the required state, 400 for an empty body / empty request. A summarizer re-run replaces drafts (edited ones included). `mark_posted: true` (alone) records an **approved, unposted** comment as posted without sending it — the client found the copy an earlier failed (5xx) attempt created on the PR; claimed atomically (409 otherwise). |
 | GET /reviews/{review_id} | ws viewer | — | Exact persisted `Review`, including current agents/session IDs and fallback, with `verdict`/`blocker_count`/`summary_md` computed at read time (see the `Review` DTO note); `404` when missing. Authorizes against the review repository workspace. |
 | GET /reviews/{review_id}/triage | ws viewer | — | `ReviewTriage {review_id, comments: CommentTriage[], prior: PriorFinding[]}` — read-time joins for the review panel. `CommentTriage {comment_id, finding_id?, finding_status?, unverified, on_pr?: {review_id, comment_id}}`: the tracked finding the comment posts (audit-trail link, else same review + path + line, closest text), whether it is `[unverified] `, and — for a PR review — the comment of ANOTHER review of the PR that already posted it (same finding, else same path + line + normalised body; the forge's own comment id is not stored). `PriorFinding {finding: Finding, disposition, evidence}`: the scope plan's prior findings this run did not raise again (`fixed` \| `still_open` \| `not_relevant`). |
 | POST /reviews/{review_id}/handoff | ws editor | `HandoffReq {provider, comment_ids?}` (`provider` required) | `Session` — hand the review findings to an agent session |
@@ -2740,11 +2603,11 @@ ts, `30m` / `6h` / `2d` / `1w`, RFC 3339 or `YYYY-MM-DD`. Tokens are never retur
 | GET /workspaces/{id}/integrations/slack/conversations?as=&team=&types=&q=&limit= | ws viewer | — | `{conversations: [{id, name, kind: channel\|private\|im\|mpim, user?, is_member?, topic?, num_members?}], truncated}` — bot: `conversations.list`; you: `users.conversations` (your channels, DMs named by person, group DMs). MCP: `otto.slack_list_conversations` |
 | GET /workspaces/{id}/integrations/slack/users?as=&team=&q= | ws viewer | — | `{users: [{id, name, handle, is_bot}]}` (≤ 50 matches of the cached member list). MCP: `otto.slack_find_user` |
 | GET /workspaces/{id}/integrations/slack/messages?channel=&as=&team=&thread_ts=&oldest=&latest=&limit=&cursor= | ws viewer | — | `{channel, thread_ts?, messages: [{ts, time, thread_ts?, user?, user_name?, text, subtype?, reply_count?, reactions?, files?}], next_cursor?, has_more}` oldest → newest; text decoded, mentions named, ≤ 4,000 chars each; `limit` ≤ 200 (default 50). MCP: `otto.slack_read_messages` |
-| POST /workspaces/{id}/integrations/slack/messages | ws editor (Outward) | `{as?, team?, channel, text, thread_ts?, slack_member_id?, slack_audience?}` (`text` ≤ 40,000 chars) | `{channel, ts, thread_ts?, permalink?}` — `chat.postMessage`; `thread_ts` replies in a thread. MCP: `otto.slack_post_message` (approval-gated). `403` for `as` user/me from an agent's own credential (an agent session's token or MCP credential): the governed tool asks the person, checks the agent's own team grant first, and replays the approved call as the person |
+| POST /workspaces/{id}/integrations/slack/messages | ws editor (Outward) | `{as?, team?, channel, text, thread_ts?, slack_member_id?}` (`text` ≤ 40,000 chars) | `{channel, ts, thread_ts?, permalink?}` — `chat.postMessage`; `thread_ts` replies in a thread. MCP: `otto.slack_post_message` (approval-gated). `403` for `as` user/me from an agent's own credential (an agent session's token or MCP credential): the governed tool asks the person, checks the agent's own team grant first, and replays the approved call as the person |
 | GET /workspaces/{id}/integrations/slack/search?query=&team=&count=&page=&sort= | ws viewer | — | as you only: `{query, total, page, pages, matches: [{channel_id, channel_name, kind, ts, time, user?, user_name?, text, permalink?}]}` (`search.messages`, `sort` timestamp\|score, `count` ≤ 100). MCP: `otto.slack_search` |
 | GET /workspaces/{id}/integrations/slack/activity?team=&since=&limit= | ws viewer | — | as you only: `{since, since_time, mentions: Hit[], direct: Hit[], complete, note}` — messages mentioning you + your DM / group-DM traffic since `since` (default `24h`), newest first, `from_me` on your own; search-backed. MCP: `otto.slack_my_activity` |
 | POST /workspaces/{id}/integrations/slack/reactions | ws editor (Outward) | `{as?, team?, channel, ts, name, slack_member_id?}` | `{ok, channel, ts}` (`reactions.add`). MCP: `otto.slack_react` (approval-gated). `403` for `as` user/me from an agent's own credential (use the tool) |
-| POST /workspaces/{id}/integrations/slack/files | ws editor, human credential (Outward) | `{team?,channel,path,thread_ts?,initial_comment?,slack_member_id?,sha256?,slack_audience?}` | `{as:"user",team_id,team,user_id,channel,file_id,filename,size_bytes}`. Upload one nonempty workspace file up to 20 MiB with a personal token (`files:write`). Agent tokens receive **403**. MCP `otto.slack_upload_file` resolves the recipient and binds the sender, canonical path, size and SHA-256 before approval. Only the daemon supplies the member and digest to the route. A changed file returns **409** during execution. |
+| POST /workspaces/{id}/integrations/slack/files | ws editor, human credential (Outward) | `{team?,channel,path,thread_ts?,initial_comment?,slack_member_id?,sha256?}` | `{as:"user",team_id,team,user_id,channel,file_id,filename,size_bytes}`. Upload one nonempty workspace file up to 20 MiB with a personal token (`files:write`). Agent tokens receive **403**. MCP `otto.slack_upload_file` resolves the recipient and binds the sender, canonical path, size and SHA-256 before approval. Only the daemon supplies the member and digest to the route. A changed file returns **409** during execution. |
 | POST /workspaces/{id}/integrations/slack/mark | ws editor (Outward) | `{team?, channel, ts, unread?}` | as you only: `{ok, channel, ts, cursor, unread}` — `conversations.mark` with the read cursor 1 µs before `ts` (`unread`, default) or at `ts` (`unread: false`). MCP: `otto.slack_mark_unread` (approval-gated). `403` from an agent's own credential (use the tool) |
 
 PUT with `enabled: true` returns **409 `conflict`** (Problem message names the other
@@ -3175,13 +3038,13 @@ workspace from the workflow/run row.
 | DELETE /workflows/{id} | ws editor | — | 204; **409** while the workflow has a `pending`/`running` run (cancel it first — the cascade would orphan the live driver). In the same transaction it pauses (`enabled=false`, `last_status='error'`) every scheduled task whose `workflow_id` is this workflow and records a "workflow deleted – task paused" error run on each |
 | POST /workflows/{id}/run | ws editor | `RunWorkflowReq? {input?, start_node?, only_node?, review_mode?, expected_version?}` | WorkflowRun — created immediately with its definition version and partial scope in one transaction. Pass the previewed version as `expected_version`; a definition change before admission returns **409**. A caller that omits it uses the version read and validated by the server. The run may start **queued** (see Run queue) — `review_mode` ("fan_out"\|"orchestrator") seeds `input.review_mode` (400 on an unknown value or a non-object `input`); the engine reads it from the run input and it takes precedence over every `review_run` node's `params.mode`, regardless of graph position (order: run input → node `mode` → stored `ReviewConfig.mode` → `fan_out`). **Run location (S3-302):** `input.working_directory` (comma-separated paths, `~` ok), `input.repos[]` (each `repo` a registered id/name/path, a `worktree`-type `name` path, `worktree`, `repo_id`) and `input.repo_id` must name a repo registered in Otto — in **any** workspace, so one workflow can work on a repo another workspace registered — or a linked git worktree of one, or the workflow's workspace root, and paths inside them; an unregistered folder, a relative path, a `..` escape or anything else is **400** naming the value, and no run row is created. A **manual** run on a person's credential, when that person is the root user, may instead name an existing absolute directory (`~` expanded, no `..` component, not `/`, not a file, not a path that does not exist yet). A path that still fails for that caller says it must already exist, be a directory, contain no `..`, and not be the filesystem root. An agent credential of that same root user keeps the registered-repo refusal and does not get that explanation. Workspace Admin and a Workflows capability do not grant that. The same registered-repo rule refuses a chat `Working Directory:` / repos, including when the workflow owner is root: nothing starts and the reply in the thread says why (`⚠️ Can't start **<workflow>**: <reason>.`) |
 | POST /workflows/{id}/validate | ws viewer | `{graph?: WorkflowGraph}` (omitted uses saved graph) | `{valid: boolean, issues: WorkflowValidationIssue[]}`; each issue has `field`, `message`, `class` (`save` — the definition is invalid; `run` — a draft's missing piece, it saves but Run and triggers refuse it; `warning` — never blocks, DR-028), optional `node_id`/`edge_id`; `valid` is false only for `save` / `run` issues (warnings never block); no execution. The maximum graph is 512 nodes and 2,048 edges. Oversized graphs produce a save issue. |
-| POST /workflows/{id}/optimize | ws viewer | `{change_ids?: string[]}` (absent = the pre-selected changes) | `OptimizeDraft {base_version, changes: OptimizeChange[], not_offered: [{rule, nodes, reason}], draft_graph, estimate: {runs, since?, typical_before_ms?, typical_after_ms?, slow_before_ms?, slow_after_ms?, note?} (the four times are absent, and `note` says why, under 3 runs or when the draft saves under 5 % of the typical run or under a second — a slower "after" is never sent), checks: {numbering, renumbered, files: [{node_id, reads, writes, reads_added, reads_lost, listing_removed}], warnings}}` — rule-based only (no agent turn), from the workflow's newest 50 runs (its successful ones); `OptimizeChange {id: "<rule>:<node>", rule, nodes, title, why, effect: same_contract\|may_change_output\|changes_findings, preselected, saving_ms? (absent under a second), excess_ms?, comparable_runs? (step working time above the median, summed over groups of at least three successful runs with the same version, executed steps and repository count)}`, `rule` ∈ `parallel · git_checkout · go_gates_script · step_timeout · single_repo_skip · post_review_comments · review_declared_lenses` (addendum §2). Nothing is saved |
+| POST /workflows/{id}/optimize | ws viewer | `{change_ids?: string[]}` (absent = the pre-selected changes) | `OptimizeDraft {base_version, changes: OptimizeChange[], not_offered: [{rule, nodes, reason}], draft_graph, estimate: {runs, since?, typical_before_ms?, typical_after_ms?, slow_before_ms?, slow_after_ms?, note?} (the four times are absent, and `note` says why, under 3 runs or when the draft saves under 5 % of the typical run or under a second — a slower "after" is never sent), checks: {numbering, renumbered, files: [{node_id, reads, writes, reads_added, reads_lost, listing_removed}], warnings}}` — rule-based only (no agent turn), from the workflow's newest 50 runs (its successful ones); `OptimizeChange {id: "<rule>:<node>", rule, nodes, title, why, effect: same_contract\|may_change_output\|changes_findings, preselected, saving_ms? (absent under a second)}`, `rule` ∈ `parallel · git_checkout · go_gates_script · step_timeout · single_repo_skip · post_review_comments · review_declared_lenses` (addendum §2). Nothing is saved |
 | POST /workflows/{id}/optimize/apply | ws editor, a person's credential (an agent credential is **403**, as a graph edit) | `{base_version, change_ids}` | Workflow — the graph is re-derived from the stored workflow with exactly those changes and every check re-run (a client graph is never read), then published with `expected_version = base_version` in the same UPDATE; the previous version stays in Versions and the new one's note is `Optimized by <user>: <change titles>`. **409** when the workflow is no longer at `base_version`; **422** `{code, message}` when a chosen change is unknown or now fails a check |
 | POST /workflows/{id}/triggers/preview | ws viewer | `{kind, spec}` | `{kind, next_fire_times: string[]}`; validates trigger and returns next five schedule times (UTC timestamps), empty list for other kinds; does not save or advance cursor |
 | GET /workflows/{id}/runs | ws viewer | `?summary=true` (rows without node/input bodies); `?q=&status=&limit=&cursor=` | `WorkflowRun[]` (newest 50). With any of `q` / `status` / `cursor` it answers the workspace history search below, scoped to this workflow: a `RunListPage` |
 | GET /workspaces/{wid}/workflow-runs | ws viewer | `?q=` open text (≤ 200 chars, ≤ 8 whitespace-separated terms, every term must match), `status=` comma list of run statuses, `workflow_id=`, `limit=` (1–100, default 30; larger values clamp), `cursor=` (opaque, from the previous page), `attention=1` (only runs waiting on a person: `running` with a step on a person or an approval pause, or held `blocked` / `exhausted` — the Runs inbox "Needs you") | `RunListPage {items: RunListItem[], next_cursor?}` — the workspace's run history, newest first; each row carries `overview?` (see Run view). Each term matches (ASCII case-insensitive substring) the workflow name, the run input (trigger message / prompt / goals / repo / branch / PR…), the run error, the pinned workflow version's step names and the run's step summaries (phases, step errors). Scans the newest 5000 runs in the workspace or, when scoped by workflow, the newest 5000 runs for that workflow. `400` for a too-long `q`, too many terms, an unknown status or a bad cursor |
 | GET /workspaces/{wid}/workflow-runs/active | ws viewer | — | `ActiveWorkflowRun[]` — in-flight runs (pending\|running) plus effectively held runs (paused `canceled`, blocked/exhausted `error`, see Run view) across the workspace, newest first, each with `overview?`; backs the "Running" sidebar list |
-| GET /workspaces/{wid}/workflow-runs/queue | ws viewer | — | `WorkflowRunQueue {max_parallel_runs, max_long_runs, busy_parallel_runs, busy_long_runs, queued: [{run_id, position, lane}]}` — the daemon-wide parallel-run cap (`OTTO_WF_MAX_PARALLEL_RUNS`, default 2) and THIS workspace's queued runs (fresh `pending`, no step progress) with their 1-based place in that lane's global FIFO line. `lane: "long"` uses `max_long_runs` (`OTTO_WF_MAX_LONG_RUNS`, default 2), while a null lane uses `max_parallel_runs`; runs of other workspaces are never listed, only counted in the positions. The two busy counts sample permits in use across all workspaces in each lane. Backs the Running list's "2nd in line, behind …" |
+| GET /workspaces/{wid}/workflow-runs/queue | ws viewer | — | `WorkflowRunQueue {max_parallel_runs, max_long_runs, queued: [{run_id, position, lane}]}` — the daemon-wide parallel-run cap (`OTTO_WF_MAX_PARALLEL_RUNS`, default 2) and THIS workspace's queued runs (fresh `pending`, no step progress) with their 1-based place in that lane's global FIFO line. `lane: "long"` uses `max_long_runs` (`OTTO_WF_MAX_LONG_RUNS`, default 2), while a null lane uses `max_parallel_runs`; runs of other workspaces are never listed, only counted in the positions. Backs the Running list's "2nd in line, behind …" |
 | GET /workflow-runs/{id} | ws viewer | — | WorkflowRun — includes up to 200 checkpoint summaries. Use `/checkpoints` to page every summary and `/checkpoints/{node_id}` for the full body. Also returns `context_dir?` and `attachments` (read from `<context>/attachments.json`) when the context dir exists, and `overview` recomputed when the stored one is stale or missing (also on `/progress`) |
 | GET /workflow-runs/{id}/context/browse | ws viewer on the run's workspace (root passes; share / MCP-only / agent-session tokens 403, as `get_run`) | `?path=<rel>` — relative to the run's context dir `<data_dir>/workflow-context/<run_id>`; empty/absent = its root | `FsBrowse` (the `/fs/browse?files=true` shape) with `path`, `parent` and every entry `path` RELATIVE to the context dir (`parent: null` at its root). This listing has no entry cap and returns `truncated: false`. Symlinks are followed only to targets inside the dir; escaping or broken links are not listed. `400` absolute path, `..`, or a path whose canonical target escapes the dir (symlink); `403` not a member; `404` unknown run, no context dir, or missing path. Exists because `/fs/*` refuses Otto's data dir to non-root callers |
 | GET /workflow-runs/{id}/context/read | ws viewer on the run's workspace (as `context/browse`) | `?path=<rel>` (required) | `FsRead` (the `/fs/read` shape and ~400 KiB bound; binary → empty `content`, `truncated: true`) with a relative `path`. The run's deliverable is `?path=final-output.md`. Same `400`/`403`/`404` rules as `context/browse`; a key-like file name (the `/fs/read` deny list) is `403` for non-root. With `&download=1` the response is the file's bytes (`application/octet-stream`, `Content-Disposition: attachment; filename="<name>"`, `X-Content-Type-Options: nosniff`) under the same rules; over 50 MiB is `400` (DR-114: binary attachments on the run page) |
@@ -3189,45 +3052,20 @@ workspace from the workflow/run row.
 | GET /sessions/{id}/files/read | as `files/browse` | `?path=<rel>` (required) | `FsRead` (the `/fs/read` shape and ~400 KiB bound; binary → empty `content`, `truncated: true`) with a relative `path`. Same `400`/`403`/`404` rules, busy **409** and timeout **502** as `files/browse` |
 | POST /workflow-runs/{id}/nodes/{node_id}/skip | ws editor | — | `{ok: true}` — skips that one running step (the chat `skip` marker): the step stops and is settled skipped, its running siblings continue, the effect arrives as `workflow_run_updated`. **409** when the step is not running or is the approval gate the run waits on |
 | POST /workflow-runs/{id}/cancel | ws editor | — | WorkflowRun — cancel a `pending`/`running` run (status-only, conditional: a no-op once the run settled; never rewrites `nodes` — the engine stops the in-flight step, marks the rest skipped and re-emits). A cancel that lands while the run is still starting up is honored: nothing executes |
-| POST /workflow-runs/{id}/retry-node | ws editor | `{node_id, include_downstream?, correction?: {expected_rev, fields}}` | A person may correct an already successful transform in a pinned run with downstream replay. Fields must be existing same-type non-sensitive scalar patch values (up to 32, 4 KiB). Stale revisions and a preceding approval return 409. The run retains these edits and their actors across retries and recovery. The workflow definition is unchanged. WorkflowRun — re-enter a **finished** run in place: the run reopens (back to running), out-of-scope nodes keep their prior state/output, in-scope nodes re-execute (same run id ⇒ same context dir + `otto-wf/<run_id>` worktree/branch — unlike the canvas "run from here", which mints a fresh run/worktree), then the run's final status is recomputed. Scope: the target step only (default; target must be `error`), or target + descendants with `include_downstream: true` (any settled target). If the failure blocked downstream steps, a single-step retry returns **409**. Use the explicit **Re-run from here** action to include those steps. `409` while the run is still active — including a just-canceled run whose engine driver has not stopped yet ("still stopping"; retry in a few seconds); `400` on a bad target. A retry starts a fresh restart-resume budget |
+| POST /workflow-runs/{id}/retry-node | ws editor | `{node_id, include_downstream?}` | WorkflowRun — re-enter a **finished** run in place: the run reopens (back to running), out-of-scope nodes keep their prior state/output, in-scope nodes re-execute (same run id ⇒ same context dir + `otto-wf/<run_id>` worktree/branch — unlike the canvas "run from here", which mints a fresh run/worktree), then the run's final status is recomputed. Scope: the target step only (default; target must be `error`), or target + descendants with `include_downstream: true` (any settled target). If the failure blocked downstream steps, a single-step retry returns **409**. Use the explicit **Re-run from here** action to include those steps. `409` while the run is still active — including a just-canceled run whose engine driver has not stopped yet ("still stopping"; retry in a few seconds); `400` on a bad target. A retry starts a fresh restart-resume budget |
 | GET /workflows/{id}/versions | ws viewer | `?summary=true&limit=50&before_version=N` | Array, newest first. Default `limit=50`, clamped to 1–100; `before_version` is exclusive. `summary=true` returns `WorkflowVersionSummary[]` without definition bodies; otherwise returns full `WorkflowVersion[]` with the same page bound. Continue from the last version of a full page; an empty page ends history. |
 | GET /workflows/{id}/versions/{v} | ws viewer | — | `WorkflowVersion` — one snapshot (404 if `v` unknown) |
 | POST /workflows/{id}/versions/{v}/restore | ws editor | `RestoreVersionReq {note?, expected_version?}` | Workflow — copies `v`'s graph back in as a **new** version (append-only history). A change since `expected_version` returns **409**. When omitted, the server uses the current version read at the start of the request. |
 
-**Workflow variables.** Agent prompts accept `{input.id}` from the seeded run
-input and `{steps.fetch.output.reply}` from a successful ancestor by ID. Nested
-fields and numeric array indices work. The engine expands references once,
-leaves unrelated and doubled braces intact, and sends `\{input.id}` as the literal
-`{input.id}`. Missing, null or blank references stop the step before agent launch
-or cache reuse. Expanded prompts accept up to 512 substitutions and 1 MiB.
-The inspector supports local samples. Start previews mark future
-outputs as pending and name their sources.
-
 **API Run node.** `api_run` uses the API-client execution path with the run user's identity,
 selected/active environment, authentication, SSH transport and history. Legacy object
-headers and JSON values remain accepted. Explicit `body_mode` sends string bodies
-as authored, so a JSON string includes its own quotes. Supported modes are
-`none`, `raw`, `json`, `form`, `multipart` and `graphql`.
-
-A saved request reference uses `params.request_id` instead of inline settings.
-The engine requires Editor access, checks workspace and method (default GET),
-and checks `request_updated_at` when supplied. The editor pins this timestamp.
-The saved body, query, auth, headers, tunnel and HTTP settings apply. GraphQL
-variables are packed with the query. Agent-authored requests, non-HTTP transports
-and scripts require review or changes in API Client before use. Stored-secret
-host bindings still apply. The optional `path_bindings` object maps whole
-`{{id}}` or `:id` URL path segments to workflow paths, for example
-`{"id":"steps.lookup.output.body.id"}` or `{"id":"input.id"}`. Mapped text or
-numbers are percent-encoded as one segment per run. Missing or invalid values
-stop dispatch. Bindings never rewrite the saved request or its environment.
-
-The free-form `NodeRunState.output` is `{status, body, truncated, too_large}`.
-Complete bodies are parsed as JSON when possible. Non-2xx responses remain
-outputs. Transport/configuration failures fail the step. A size flag preserves
-only a text preview and logs that body evidence is inconclusive. Conditions
-and rule checks may still read status and flags. Body-dependent checks fail,
-body-dependent edges remain inactive with an explanation, and opaque consumers
-including writes are blocked when their input contains an incomplete response.
+headers and JSON bodies are accepted alongside API-client row headers and explicit body
+modes/settings. Its free-form `NodeRunState.output` is `{status, body, truncated, too_large}`:
+`body` is parsed JSON when possible, otherwise text. Non-2xx HTTP responses remain outputs;
+transport/configuration failures fail the step. The boolean size flags use the API client's
+existing response bounds; a bounded body also adds a warning to the step log. Downstream
+steps must check these flags before treating the body as complete. Existing API-client
+stored-secret host bindings apply to this automated execution.
 
 **Instructions (0096).** `Workflow`, `WorkflowVersion`, and `WorkflowTemplate` all
 carry `instructions: string` — standing free-text guidance every run/step follows,
@@ -3322,12 +3160,6 @@ trigger, chat, scheduled task) shares the gate. A run beyond the cap stays
 `workflow_runs` row **is** the queue entry, so the queue is persistent: on
 daemon restart, queued runs re-enqueue in creation order. `POST
 /workflow-runs/{id}/cancel` on a queued run is honored — it never starts.
-#### Approval request lifecycle
-
-A pending `human_approval` node exposes `output.approval_request` with `id`, `generation`, `deadline_ms`, nullable `owner_id` and `owner_name`, and `route_rejection`. A Product gate also carries `publication_preview`. Read the full node at `GET /workflow-runs/{id}/nodes/{node_id}` before deciding. If `params.approval_owner_id` is set, only that eligible person can decide. A disabled or ineligible owner cannot authorize an action.
-
-Expiry leaves a durable hold. Resume issues a fresh request and preserves completed steps. Rejection stops execution by default. Routing a denial requires both `params.route_rejection: true` and a dedicated `output.approved == false` edge. This path emits `{approved:false,approved_by:null,decision:"denied",prompt,note}` and excludes unconditional edges. An expired approval or a transport error never takes the denial branch.
-
 A run parked at a `human_approval` step gives its slot back while it waits
 and re-queues (FIFO) for one after the decision. The run's 10-hour budget is
 per execution (a retry or restart resume starts a fresh one) and excludes
@@ -3408,7 +3240,7 @@ as before, so the previous build reads every row. New enums end in a catch-all
   start_ordinal?, turns, usage: TurnTokenUsage, digest?: TranscriptDigest, closed_at?,
   available?}` — `available` is computed on read, never stored), `children?: ChildThread[]`
   (`{id, thread_id?, label, provider, model?, effort?, status: queued|pending|running|success|error|skipped|needs_you,
-  started_at?, ended_at?, note?, turns?, usage}` — settled retry and loop children retain their measured turn count when known), `deliverables?: Deliverable[]` (`{label, state:
+  started_at?, ended_at?, note?, usage}`), `deliverables?: Deliverable[]` (`{label, state:
   done|partial|failed|pending_approval, detail?, url?}`), `human_log?: HumanEntry[]` (`{kind:
   answer|verify|steer, ask?, text ≤ 2 KiB, met?, revision?, iteration?, by, at}`, ≤ 20) and
   `brief?` (≤ 200 chars). Thread ids never go in `sessions`, which stays PTY-only.
@@ -3417,8 +3249,7 @@ as before, so the previous build reads every row. New enums end in a catch-all
 - `WorkflowRun`, `RunListItem` and `ActiveWorkflowRun` gain `overview?: RunOverview` =
   `{rev, state, headline, steps_done, steps_total, now?, attention: AttentionRef[], queue?,
   failed_step?, deliverables, usage, time, origin?, subject?, elapsed_ms, typical_ms?, goal?,
-  hold?}` — aggregate output includes reasoning when reported separately by Gemini, OpenCode or Antigravity.
-  `state`: `queued · running · waiting · needs_you · succeeded · failed · canceled ·
+  hold?}` — `state`: `queued · running · waiting · needs_you · succeeded · failed · canceled ·
   paused · blocked · exhausted` (+ `unknown`); `now = {node_ids, node_names, phase, wait_text?,
   fan?: {done, total, running}}` (`fan` counts a review's reviewers only — not its scope
   assessment or summarizer; a settled run has no `now` and no `attention`, whatever
@@ -3559,14 +3390,9 @@ Loop output includes `history[].error` for failed iterations: these cannot satis
 `until` using an earlier child's output, and an exhausted failing loop is retryable
 as an errored node. The active run budget also covers inner steps and backoff;
 time waiting at a human approval is excluded. Retry attempt/reason/delay is published
-before another attempt starts. A top-level queued retry phase records the planned
-delay and the active time left at scheduling in milliseconds. `git_pr` accepts
+before another attempt starts. `git_pr` accepts
 `open` (bool, default `false`) — `true` opens the PR on the remote (gate it on the
-incoming edge passing). Each create has a durable `operation_id` scoped to the run,
-step (including loop iteration) and repository. Otto appends a hidden operation
-marker to the PR body. A retry reuses the receipt or checks open PRs for one
-matching marker, branch pair and head. An uncertain match fails for manual
-review without another create. A run started from a chat (`Action: Workflow`) **streams
+incoming edge passing). A run started from a chat (`Action: Workflow`) **streams
 live per-step progress** back into the trigger thread (origin `channel`/`chat`/
 `thread`, or a `result_chat`/`result_channel`/`result_thread` override) before the
 final result delivery (`final-output.md` when the run produced one, else
@@ -3706,7 +3532,7 @@ above answers there exactly as under that workspace. No such workspace: 409.
 | DELETE /workspaces/{wid}/api-client/collections/{id} | ws editor | — | 204 |
 | GET /workspaces/{wid}/api-client/collections/{id}/openapi | ws viewer | — | export the collection as OpenAPI |
 | GET /workspaces/{wid}/api-client/requests | ws viewer | — | `Request[]` |
-| GET /workspaces/{wid}/api-client/requests/summaries?collection_id= | ws viewer | — | `ApiOverviewRequest[]` (`{id, name, method, url, collection_id, auth_type, has_ssh, ssh_connection_id?, agent_authored, updated_at, position}`), same order as `/requests`; `position` is the row's sort position in its collection, so the UI tree builds from this projection alone and fetches `GET …/requests/{id}` only when a request is opened — a scalar projection: never the body, headers, query, auth values, scripts, docs or multipart files. `/overview` reads it too |
+| GET /workspaces/{wid}/api-client/requests/summaries?collection_id= | ws viewer | — | `ApiOverviewRequest[]` (`{id, name, method, url, collection_id, auth_type, has_ssh, agent_authored, updated_at, position}`), same order as `/requests`; `position` is the row's sort position in its collection, so the UI tree builds from this projection alone and fetches `GET …/requests/{id}` only when a request is opened — a scalar projection: never the body, headers, query, auth values, scripts, docs or multipart files. `/overview` reads it too |
 | POST /workspaces/{wid}/api-client/requests | ws editor | `UpsertApiRequestReq` | `ApiRequest`. 400 when `collection_id` does not exist; 403 without `ws editor` in that collection's workspace (the request is filed there) |
 | GET /workspaces/{wid}/api-client/requests/{id}?shape=full\|agent | ws viewer | — | Request. `full` is the unchanged default; `agent` masks auth/header/query secrets and caps the body at 64 KiB |
 | PATCH /workspaces/{wid}/api-client/requests/{id} | ws editor | `UpsertApiRequestReq` | `ApiRequest`. A changed `collection_id` that does not exist is 400 (403 without `ws editor` in its workspace; the request moves to that workspace). Create/Update carry the persisted extras: `pre_request_script?`, `post_response_script?`, `settings?` (`{timeout_ms?, follow_redirects?, tls_verify?}`), `docs?`, `graphql_variables?` |
@@ -3727,7 +3553,7 @@ above answers there exactly as under that workspace. No such workspace: 409.
 | POST /workspaces/{wid}/api-client/grpc/invoke | ws editor | GrpcInvokeReq | gRPC call result. The whole call is bounded at 60 s (unary: `DEADLINE_EXCEEDED` result); a server stream stops at 60 s, 1000 messages or 5 MiB of JSON and returns what arrived with `truncated: true` |
 | POST /workspaces/{wid}/api-client/grpc/reflect | ws editor | GrpcReflectReq | server reflection listing. Reflection has a 20 s total deadline (including connect and both RPCs), an aggregate 8 MiB / 2,048-message response budget, at most 1,024 services and 4,096 descriptor files; exceeding a limit or an upstream stream failure returns an error, never a partial schema. The same limits apply to invoke-time reflection |
 | POST /workspaces/{wid}/api-client/oauth2/token | ws editor | OAuth2TokenReq | fetched OAuth2 token. Same 409 `needs_confirm=new_host` when a `$secret` marker's saved `token_url` host differs from the requested one; `confirm_new_host:true` (person only). 30 s budget, redirects are NOT followed (a 307/308 would resend the client secret), the body read is capped at 256 KiB, and an error without `error`/`error_description` quotes at most 300 chars of the body. Honours the workspace `allow_local` opt-in like `execute`; either way the token endpoint is resolved and vetted once and dialled pinned, and cloud-metadata addresses and Otto's own daemon port are refused (400, `SSRF guard`) |
-| GET /workspaces/{wid}/api-client/cookies | ws editor | — | the CALLER's unexpired cookies in this workspace, each with name, value, effective domain and path (jars are per (workspace, user) — never shared across workspaces or users; automation runs use their actor's jar; values are live credentials — editor-gated) |
+| GET /workspaces/{wid}/api-client/cookies | ws editor | — | the CALLER's cookie jar in this workspace (jars are per (workspace, user) — never shared across workspaces or users; automation runs use their actor's jar; values are live credentials — editor-gated) |
 | DELETE /workspaces/{wid}/api-client/cookies | ws editor | — | clear the caller's jar in this workspace |
 | GET /workspaces/{wid}/api-client/automations | ws viewer | — | `ApiAutomation[]` |
 | POST /workspaces/{wid}/api-client/automations | ws editor | `UpsertApiAutomationReq` | `ApiAutomation` |
@@ -3744,21 +3570,6 @@ above answers there exactly as under that workspace. No such workspace: 409.
 | GET /ws/api-client/stream?workspace_id= *(root path, outside /api/v1)* | ws editor + API Client Edit | WS upgrade; bearer via `Sec-WebSocket-Protocol: otto-bearer, <token>` (echoed) only — `?token=` → 401 | relay; scoped/share and MCP-only tokens rejected |
 | POST /workspaces/{wid}/api-client/postman/sync | ws editor | `{api_key?, remember?}` | fetch EVERY collection + environment from the user's Postman account (api.getpostman.com) → `{collections: PostmanV21[], environments: PostmanEnv[], failed: [{name,error}], remembered}`. `api_key` optional when a prior sync stored one (`remember: true` → Keychain, ref `apiclient-postman`; only persisted after the key proved valid). Caps at 200 items per kind (Postman rate limits). The UI imports the returned docs through its normal import pipeline. |
 | POST /api-client/import-curl | member | `{curl}` | parsed Request from a curl command. Understands attached short flags (`-XPOST`, `-HName:v`, `-uuser:pw`), `-F`/`--form`/`--form-string` (→ `body_mode:"multipart"`, a `[{key,type,value,filename}]` row array; `name=@path` becomes a `file` row with only the file name), `--json` (body + JSON Content-Type/Accept), `--data-urlencode` (encoded like curl), `-A`/`-e`/`-b name=v` (User-Agent/Referer/Cookie headers), `-I` (HEAD), `--oauth2-bearer` (bearer auth); value-taking flags it doesn't model (`--cacert`, `--resolve`, `-c`, …) consume their value |
-
-Saved request, import and execution query rows accept optional
-`query_format: { bare?: boolean, key?: string, value?: string }`. An explicit
-format includes an empty key. A bare flag with an empty value omits the equals
-sign. Original encoded spellings apply only when they decode to the matching
-literal component and contain no unsafe delimiters. Variables use ordinary
-form encoding after expansion. Masked rows omit spelling hints.
-`extras.auth_override?: {collection: string, request: string}` records the two
-auth scheme names when an imported request overrides inherited credentials.
-
-For gRPC, `describe` accepts `{proto: string, validation?: {method: string, body: string}}`.
-The result includes `revision` (the SHA-256 cache key of the length-prefixed
-source) and, if checked, `validated: true`. It uses the same JSON-to-protobuf
-decoder as invoke and returns 400 on mismatch without contacting the gRPC
-server. No environment substitution takes place in this local check.
 
 Saved execution and automation steps treat script variables as a complete snapshot: `pm.environment.unset` removes a chained variable, and a failed script does not publish its variable changes. GraphQL automation steps reject malformed/non-object variables before scripts or sending (blank/absent means `{}`).
 
@@ -3865,11 +3676,7 @@ resolution or tunnel failure is reported as a `502` and recorded in history. A t
 client can't be built for (a proxy URL reqwest rejects) fails the send the same
 way — it never falls back to a direct, unguarded egress.
 
-**Automation execution.** `StartApiAutomationRunReq = {environment_id?:Id, stop_on_failure?:bool=false, dataset?:object[], resume_result_id?:Id}`. Omit `dataset` for one run without overrides. Explicit `[]` returns 400 before creating a run or sending requests. The chosen environment (or active at start), automation steps and saved request definitions are pinned. Each row starts from that environment with its own variables overlaid. Extractions are scoped to one row. Empty automations, datasets over 1 MiB and plans over 1,000 total step executions return 400. Missing or foreign requests or environments reject start. Non-HTTP steps fail explicitly.
-
-A step may override the saved timeout with `timeout_ms` (integer from 1 through 3,600,000). The snapshot records the configured timeout. A step using a placeholder produced later in the automation needs a source in the selected environment, each relevant dataset row or an earlier extraction. Missing sources reject the plan before dispatch. An extraction can set `protected:true`. From that step through the end of the row the daemon requires a single resolved HTTP(S) origin, suppresses response values, disables redirects and rejects scripts. Failures in that part of the plan halt the run. A blocked destination reports only the producing step, protected variable names and receiving step.
-
-A person can submit a failed step’s `result_ids` entry as `resume_result_id` with the original dataset and environment. Eligible steps carry `recover_ids` (variable names) in the snapshot. Recovery requires a successful 2xx prefix, explicit plain identifier extractions and no later attempted steps in that row. Scripts and protected runs are ineligible. Checkpoints are single-use, kept only in daemon memory for up to 15 minutes (256 entries), and bound to the same actor, automation, request revisions, environment and dataset. Missing, expired, changed or reused checkpoints return 400 without dispatch. A resumed run retries the failed step and the remaining steps for that row only. A failed request may already have had side effects. The snapshot starts with that step and its `resumed_from_row` and `resume_result_id`. The report retains the original zero-based row index.
+**Automation execution.** `StartApiAutomationRunReq = {environment_id?:Id, stop_on_failure?:bool=false, dataset?:object[]=[]}`. The chosen environment (or active at start), automation steps and saved request definitions are pinned. Each dataset row starts from the same environment and overlays its own variables; extraction chains only within a row. Empty automations, datasets over 1 MiB, and runs over 1000 total step executions return 400. Missing/foreign requests or environments reject start. Non-HTTP steps fail explicitly.
 
 `ApiAutomationRun = {id,workspace_id,automation_id,environment_id,created_by,status,created_at,finished_at,stop_on_failure,dataset_rows,snapshot,report:{automation_id,steps,passed},result_rows,result_ids,error}`. Status is `running|passed|failed|cancelled|interrupted`; `result_rows` parallels `report.steps` with zero-based dataset row indices; `result_ids` supplies stable step execution IDs in the same order. Snapshot contains ordered redacted request ids/names/method/URL/updated_at/assertions/extract metadata. Dataset values and credentials are not persisted. Each result is saved before the next request starts, with a correlated history row (`request.source="automation_run"`, `automation_run_id`, `automation_id`, `request_id`, `dataset_row`). Cancel drops the in-flight wait and skips remaining steps; already-sent requests may have reached the upstream. Startup marks unfinished runs interrupted without replaying them.
 
@@ -3877,7 +3684,7 @@ Automation retains up to 512 KiB of response text for assertions and scripts,
 including chunked responses, and flags larger bodies as truncated. A
 `duration_ms` assertion measures through end-of-body within the request timeout.
 
-**Automation checks and extracts.** Step `assertions[]` are `{kind, op, value, path?}` with `kind = status|json_path|header|body_text|duration_ms` (`path` = JSON path for `json_path`, header name for `header`) and `op = eq|ne|contains|lt|gt|lte|gte|exists|not_exists|matches` (`matches` = regex ≤1000 chars, compiled-size capped; `value` ignored for `exists`/`not_exists`). A missing target (absent field/header, no response) fails every op except `not_exists`. When the retained response is truncated, the runner skips declarative `body_text` and `json_path` checks before evaluation, even for `not_exists`. Each skipped check reports `skipped:true`, `passed:false`, `actual:null` and the available text byte count in `desc`. This fails the step. Status, header and timing checks still run. Post-response scripts still receive the retained text. Report lines are `{desc, passed, actual, skipped?}` — `desc` is worded with the actual value ("Status code is less than 400: got 500", "$.id equals 7: field missing"), `actual` is that value (`null` when missing). Step `extract[]` paths are a JSON path, `header:<name>` or `status`; a miss appends a failed line ("Save {{token}} from $.data.token: not found") and fails the step. A step whose URL, enabled query/headers, body or auth still contains an undefined `{{var}}` is not sent: it fails with `error = "Not sent: no value for {{var}} …"`.
+**Automation checks and extracts.** Step `assertions[]` are `{kind, op, value, path?}` with `kind = status|json_path|header|body_text|duration_ms` (`path` = JSON path for `json_path`, header name for `header`) and `op = eq|ne|contains|lt|gt|lte|gte|exists|not_exists|matches` (`matches` = regex ≤1000 chars, compiled-size capped; `value` ignored for `exists`/`not_exists`). A missing target (absent field/header, no response) fails every op except `not_exists`. Report lines are `{desc, passed, actual}` — `desc` is worded with the actual value ("Status code is less than 400: got 500", "$.id equals 7: field missing"), `actual` is that value (`null` when missing). Step `extract[]` paths are a JSON path, `header:<name>` or `status`; a miss appends a failed line ("Save {{token}} from $.data.token: not found") and fails the step. A step whose URL, enabled query/headers, body or auth still contains an undefined `{{var}}` is not sent: it fails with `error = "Not sent: no value for {{var}} …"`.
 
 **Browser OAuth.** Saved auth accepts `grant:"authorization_code"`, `authorization_url`, `token_url`, `client_id`, optional `client_secret`/`scope`, and existing token members. Start returns a generated authorization URL with single-use random state and S256 PKCE; reserved provider query keys are replaced. Register `redirect_uri` exactly (daemon loopback `/api/v1/api-client/oauth2/callback`). Callback rechecks the current user, workspace and feature access before exchange and persistence. Both provider endpoints require HTTPS except loopback HTTP development endpoints; token DNS is pinned to checked addresses and redirects are disabled. A changed request revision/auth/secret fingerprint rejects completion. The callback task continues if the browser disconnects. Access/refresh tokens use the saved request's Keychain reference; status never returns token values. Invalid/expired/replayed callbacks do not exchange tokens. Pending flows are memory-only and expire after 600s or daemon restart.
 
@@ -3887,13 +3694,7 @@ including chunked responses, and flags larger bodies as truncated. A
 
 **Streaming open frame.** Send `{action:"open",kind:"sse"|"websocket",request:ExecuteApiReq}`; follow with `{action:"send",data}` for WebSocket or `{action:"close"}`. SSE uses shared HTTP environment/runtime variables, query, Keychain auth, body, timeout, redirect, TLS and SSH settings; its `timeout_ms` bounds only the wait for the response head — the event stream itself stays open until either side closes it. Events are framed on raw bytes, so a UTF-8 character split across network chunks arrives intact. SSH requires governed connection `shell` authorization for the initiating actor. WebSocket supports GET/query/headers/auth/connection timeout; bodies, SSH, and disabling TLS verification produce explicit errors; no redirects. Scripts are HTTP-only. Daemon messages remain `open|event|message|error|closed`; SSE buffered events and WS frames/messages are capped at 1 MiB. UI keeps at most 1000 messages / 4 MiB, clips each message at 64 KiB, and reports dropped messages.
 
-For SSE, a non-2xx response emits `error`. An SSH lease stays with the body until EOF or cancellation. A complete event frame has `id:string`. An empty string leaves the cursor unchanged unless `id_reset:true` marks an explicit empty ID field. To resume, include `resume_from:string` at the top level of the SSE open frame. It replaces Last-Event-ID after template expansion and disables redirects for that attempt. IDs must be nonempty, at most 4096 UTF-8 bytes, with no control characters or edge whitespace. The UI requires the original request and environment and marks discontinuities in consecutive numeric IDs. Continuity for opaque IDs is unverified.
-
-WebSocket `message` frames carry `elapsed_ms:number`, milliseconds on a monotonic clock since the upstream connection opened, sampled at send start (out) or receipt (in). The console can match an incoming JSON field to an outgoing string or integer on that connection. Data messages have local sequential numbers independent of SSE IDs and connection status lines. A single in-memory excerpt per tab holds up to 100 sanitized entries with explicit gaps for missing numbers.
-
 **Execution details.** `timeout_ms` covers connect → last body byte (`0`/absent = the 60 s default; a timeout error names the limit that applied). Enabled header rows with the same name are ALL sent, in order. Response header values are decoded as lossy UTF-8 (a non-ASCII value is never blanked).
-
-**Response timings.** The `trace` array uses `level:"timing"` and duration `ms`. On a fresh direct connection the client records the guarded DNS lookup, when used, and connection setup (`Connection` for HTTP, `Connection + TLS` for HTTPS). Reused sockets and tunneled requests omit unavailable local setup timings. The response can supply named `Server-Timing` durations (`dns`, `connection` / `connect` / `tcp`, `tls`, `server`). These entries have a ` (reported)` label suffix and are never substituted for local measurements. Waiting time to first byte includes setup, request transmission and server wait. Missing measurements are not zero.
 
 **Output limits and redaction.** HTTP download stops at 25 MiB plus one byte; `too_large:true` means `size_bytes` is a lower bound and body/base64 are empty. `body` is the UTF-8 (lossy) text capped at 512 KiB (`truncated:true` when cut). The full bytes are NOT inlined by default: `body_base64` is set only for `image/*` bodies ≤ 5 MiB (the preview); `execute` sets `body_id` (see `…/responses/{body_id}/raw`) when `body` isn't the exact payload (truncated or non-UTF-8); an exact UTF-8 body has neither — `body` is the payload. Saved-request runs (`…/requests/{id}/run`), automation steps and gRPC responses never set `body_id`. Saved execution scrubs known secret values from script labels, warnings and nested response metadata as well as bodies/headers. An explicit `{v:1}` extras object clears previously saved extensions; null/omitted PATCH extras still preserve them. Saved gRPC proto/method use `extras.grpc` within the existing 256 KiB extras limit.
 
@@ -3957,11 +3758,8 @@ Plugins are external sidecar processes installed at runtime under `~/otto-plugin
 | GET `/plugins/{slug}/logs` | root (`Settings:Admin`) | Query: `limit?` (default 200, clamped `1..=200`). Returns `{slug, running, health_status, pid, uptime_secs, restart_count, lines: [{ts, stream: "stdout"\|"stderr", line}]}` from the sidecar's bounded 200-line stdout/stderr ring buffer. |
 | DELETE `/plugin-admin/{slug}` | root | Stop + unregister (plugin files are kept). |
 
-**Host API**. Sidecars send `Authorization: Bearer $OTTO_PLUGIN_TOKEN`.
-Each handler also checks the manifest's `capabilities` list and live denials.
-An empty or missing list grants no host access. See
-[plugin operations](plugin-operations.md) for required capabilities, scoped
-iframe sessions, live revocation and the Jira proxy.
+**Host API** (sidecar-token auth: `Authorization: Bearer $OTTO_PLUGIN_TOKEN`; in
+`public_routes`, validated per handler — not user auth):
 
 | Method & path | Returns |
 |---|---|
@@ -3971,7 +3769,7 @@ iframe sessions, live revocation and the Jira proxy.
 | GET `/plugin-host/repos/{id}/prs/{number}/commits` | PR commits, as `GET /repos/{id}/prs/{number}/commits` (root user). |
 | GET `/plugin-host/repos/{id}/prs/{number}/diff` | PR diff, as `GET /repos/{id}/prs/{number}/diff` (root user). No PR write routes are exposed. |
 | GET `/plugin-host/jira/accounts` | `[{id,label,base_url,email}]` |
-| GET `/plugin-host/jira/credentials?account=<id>` | Exports `{base_url,email,token}` only with explicit `jira:credentials`. Prefer the Jira proxy to keep the credential in Otto. |
+| GET `/plugin-host/jira/credentials?account=<id>` | `{base_url,email,token}` |
 | POST `/plugin-host/agents/run` | `{prompt,provider?,model?,cwd?}` → `{text}`. Default: a tool-less, no-MCP, Seatbelt-confined claude turn (codex: read-only sandbox) in a throwaway scratch dir; `cwd` ignored. Full tools only when the manifest sets `agent_tools: true`, and then `cwd` (default the plugin data dir) must be inside the data dir or a registered repo and never the daemon's own cwd (else 400). Unknown provider → 400. Every run writes a `plugin.agent_run` audit row. |
 
 A sidecar is spawned with env: `OTTO_PLUGIN_SLUG`, `OTTO_PLUGIN_PORT` (it must bind
@@ -4060,7 +3858,7 @@ the UI restores the admin's own token.
 | GET /audit-log | root | query: `from?` `to?` (RFC3339, inclusive `ts` bounds) · `action?` · `user_id?` · `limit?` (≤500, default 100) · `offset?` | AuditLogResp `{entries: AuditEntry[], total}` (newest first; `total` ignores paging) |
 | GET /security-posture | root | — | SecurityPostureResp `{network_listener, network_listener_port?, network_certificate_sha256? (active leaf fingerprint), network_certificate_pem? (public leaf only, PEM encoded from the bound TLS listener, absent or null when unavailable), network_origins?: string[] (LAN HTTPS addresses), loopback_only, network_listener_restart_required, active_api_tokens, overall: "healthy"\|"warn"\|"critical", checked_at, checks: [{id, category, title, status: "ok"\|"warn"\|"critical", detail, remediation?}]}` — live self-audit of secrets encryption/orphans, DB & TLS file permissions (`0600`/`0700`), listener & `OTTO_ALLOWED_HOSTS`, active remote/phone shares & devices, enabled plugin capabilities, and SQLite WAL/freelist health |
 
-The audit log is an **append-only** ledger written best-effort by the daemon at security-relevant sites — it is never updated or deleted, and an audit-insert failure never fails the audited request. `AuditEntry` = `{id, ts, user_id?, action, target?, detail?, ip?}` where `action` is a stable snake_case verb. Wired actions today: `login.success`, `login.failure`, `login.lockout` (`user_id` null — the actor is unauthenticated; `target` = attempted username; `ip` = real socket peer), `token.mint` / `token.revoke` (`target` = token id), `settings.change` (`target` = changed key list; `detail.keys`; secret values are NOT captured), `network_listener.toggle` (`target` = `on`/`off`; `detail` = the new listener config), `db.write_confirmed` (a confirmed write on a writable production connection; `target` = connection name; `detail.environment` + truncated `detail.statement`), `grant.changed` (`target` = the user whose grants changed; `detail.old`/`detail.new` grant lists), `session.terminated` (an admin force-terminated a session via `POST /admin/sessions/{id}/terminate`; `target` = session id; `detail.owner_id` + `detail.workspace_id`), and `impersonate.start` / `impersonate.stop` (an admin began / ended acting-as another user; `user_id` = the real admin, `target` = the effective/impersonated user, `detail.real_user_id` + `detail.effective_user_id`). The posture summary reports the actually bound network listener through `network_listener` / `network_listener_port` / `loopback_only`. `network_listener_restart_required` is true when saved listener settings differ from runtime (including a failed bind); restart to apply them, and check daemon logs if the difference persists. `active_api_tokens` counts unexpired API tokens instance-wide.
+The audit log is an **append-only** ledger written best-effort by the daemon at security-relevant sites — it is never updated or deleted, and an audit-insert failure never fails the audited request. `AuditEntry` = `{id, ts, user_id?, action, target?, detail?, ip?}` where `action` is a stable snake_case verb. Wired actions today: `login.success`, `login.failure`, `login.lockout` (`user_id` null — the actor is unauthenticated; `target` = attempted username; `ip` = real socket peer), `token.mint` / `token.revoke` (`target` = token id), `settings.change` (`target` = changed key list; `detail.keys`; secret values are NOT captured), `network_listener.toggle` (`target` = `on`/`off`; `detail` = the new listener config), `db.write_confirmed` (a confirmed write on a guarded production/read-only connection; `target` = connection name; `detail.environment` + truncated `detail.statement`), `grant.changed` (`target` = the user whose grants changed; `detail.old`/`detail.new` grant lists), `session.terminated` (an admin force-terminated a session via `POST /admin/sessions/{id}/terminate`; `target` = session id; `detail.owner_id` + `detail.workspace_id`), and `impersonate.start` / `impersonate.stop` (an admin began / ended acting-as another user; `user_id` = the real admin, `target` = the effective/impersonated user, `detail.real_user_id` + `detail.effective_user_id`). The posture summary reports the actually bound network listener through `network_listener` / `network_listener_port` / `loopback_only`. `network_listener_restart_required` is true when saved listener settings differ from runtime (including a failed bind); restart to apply them, and check daemon logs if the difference persists. `active_api_tokens` counts unexpired API tokens instance-wide.
 
 ## Machine status (load, background-agent queue, free disk)
 
@@ -4119,8 +3917,6 @@ Asked by the update dialog before "Restart to update" (and usable by any restart
   sets `journal_size_limit = 64 MiB`.
 
 ## Storage (Settings → Storage)
-
-See [storage recovery](storage-recovery.md) for archive inventory, rehearsal and recovery behavior.
 
 | Method & path | Auth | Request | Response |
 |---|---|---|---|
@@ -4199,8 +3995,8 @@ See [storage recovery](storage-recovery.md) for archive inventory, rehearsal and
 |---|---|---|---|
 | GET /usage/status | Usage:View (paths redacted for non-root) | — | engine status (installed/available); optional `tailer?: {state: "running"\|"retrying"\|"stopped", cause?: string\|null}` — the transcript tailer's state (absent when unknown). `stopped` only for a corrupt checkpoint (the tailer could not restore its position and halted; `cause` says why) |
 | GET /usage/summary | Usage:View (non-root: own sessions) | `?days=N&otto_only=B` | token-first breakdown (input/output + cache read/write, per provider/day/session/model; canonicalizes `claude-work`/`claude:<dir>` onto its matching custom provider slug; hides nothing, so `otto_only=false` ⊇ `otto_only=true`; a provider, model or session with no tokens and no cost in the window is not listed or counted; `session_count` = every session with usage, `sessions` the biggest 50) |
-| GET /usage/report | Usage:View (non-root: own sessions) | `sessions_limit` (1–1000, default 100), `sessions_offset`, comma-separated `include=daily_models,unmetered_sessions,breakdown` | UsageReport with optional task, coverage and pricing details |
-| POST /usage/ccusage-check | root | `{days?}` | CcusageCheck (opt-in, offline sandboxed ccusage) |
+| GET /usage/report | Usage:View (non-root: own sessions) | `sessions_limit` (1–1000, default 100), `include=daily_models` | UsageReport (daily/monthly/model/session tables; `daily_models` only when included) |
+| POST /usage/ccusage-check | root | `{days?}` | CcusageCheck (opt-in `npx ccusage` cross-check) |
 | GET /usage/metrics | root | — | system CPU/RAM metrics |
 | GET /usage/limits | Usage:View (non-root: own subscription profiles only) | — | LimitsResp — remaining allowance per active provider login filtered by `ActiveLimitProviders` (Codex from its live `codex app-server` answer, else local rollouts; Claude from session events or the opt-in check; Antigravity, Grok and Muse (`muse usage --json`) asked of their CLIs when installed & enabled, cached 5 min); see the Usage bullets above |
 | PUT /usage/limits/claude-check | Usage:View + person + the caller sees that active login | `{key, enabled}` | LimitsResp (opt-in switch, off by default; **404** when Claude or the target login is disabled/unseen) |
@@ -4605,7 +4401,7 @@ overview, topics (browse / peek / produce / configs), consumer groups + lag, bro
 CPU/RAM + throughput metrics, and a Schema Registry browser. DTOs live in
 `crates/otto-brokers/src/types.rs`, mirrored in `ui/src/lib/api/types.ts`. Reads
 require `ws viewer`; cluster management + mutations require `ws editor` (global
-clusters: root). A `read_only` profile rejects all broker writes with 403, even with confirmation. Writes to production clusters
+clusters: root). Mutations on a guarded cluster (`environment=prod` or `read_only`)
 require `confirm=true` (403 otherwise); an **agent session's credential** cannot give that confirm (403 "a person signed in to Otto must run it" — only a person's request, or an MCP call a person approved, which replays as that person). Cluster secrets (SASL / schema-registry
 passwords) are stored in the Keychain — only `has_*_password` flags are ever
 returned. `BrokerCluster.workspace_id=null` = global profile.
@@ -4640,42 +4436,18 @@ responses. The Schema Registry + metrics endpoints ride the same SOCKS tunnel. O
 | GET /brokers/clusters/{id}/topics/{topic}/stats | ws viewer | — | `TopicStats` (lazy `message_count` + `cleanup_policy`; the topic list is metadata-only for speed) |
 | POST /brokers/clusters/{id}/topics/stats | ws viewer | `BatchStatsReq {names: string[]}` (≤500) | `Record<string, TopicStats>` (bulk load via `WATERMARK_WORKERS` thread pool; replaces N×1 GET calls from topics table) |
 | DELETE /brokers/clusters/{id}/topics/{topic}?confirm=B | ws editor | — | 204 |
-| GET /brokers/clusters/{id}/topics/{topic}/configs | ws viewer | `?defaults_for=<broker id>` optional | `TopicConfigEntry[]` or `Record<string, string>` for broker defaults |
+| GET /brokers/clusters/{id}/topics/{topic}/configs | ws viewer | — | `TopicConfigEntry[]` |
 | PUT /brokers/clusters/{id}/topics/{topic}/configs | ws editor | `AlterConfigsReq` | `TopicConfigEntry[]` (only the edited keys change: sent with every current dynamic override; refused, nothing changed, when those can't be read in full) |
-| POST /brokers/clusters/{id}/topics/{topic}/consume | ws viewer | `ConsumeReq` + optional `preview?: bool`, `headers_only?: bool`, `start_offsets?: {partition, offset}[]`, `exact_offsets?: {partition, offset}[]` | `ConsumeResp` (peek; key/value decoded per `decode`). Every peek stops at 16 MiB of raw key+value bytes (`truncated: true`). `preview: true` cuts each value over 2 KiB to a 2 KiB preview, drops its `raw_base64` and sets `value.truncated` — fetch that one message (`partition` + `start: {type: offset}` + `limit: 1`) for the full value. `start_offsets` reads ONLY those partitions, each from its own offset, in one request (live tail). `mask: true` also drops `raw_base64`. "Latest N" across partitions splits N over the partitions (≤ N assigned in total). `key_filter` (raw key bytes) and `value_filter` (the value decoded per `decode`, Avro schemas resolved as met) are both applied IN the scan: non-matches are skipped and only matches count toward `limit`, up to 50,000 raw messages within `max_wait_ms`; `find_from_beginning: true` with either filter scans from the earliest offset. A filtered response adds `scanned` (raw messages read) and `scan_capped: true` when the 50,000 cap stopped the scan before the range ended (omitted when false). Multi-partition results are merged by timestamp (ties: partition, offset), each partition kept in offset order. A registry-framed JSON Schema / Protobuf payload is shown undecoded with `schema_id` and `notice`. `exact_offsets` requests individual messages. When a partial scan returns `next_offsets`, pass them as `start_offsets` to continue. |
-| POST /brokers/clusters/{id}/topics/{topic}/validate | ws editor | `ProduceReq` (only `value`, `value_base64`, optional `schema_pin` used) | `BrokerRecordCheck {pin: {id, version}, issue: string or null}`. Checks the latest `{topic}-value` without publishing. |
-| POST /brokers/clusters/{id}/topics/{topic}/produce | ws editor | `ProduceReq` with optional `schema_pin: {id, version}` | `ProduceResp`. Pinned writes revalidate on the daemon and reject invalid data or drift with 400 before dispatch. |
+| POST /brokers/clusters/{id}/topics/{topic}/consume | ws viewer | `ConsumeReq` + optional `preview?: bool`, `start_offsets?: {partition, offset}[]`, `exact_offsets?: {partition, offset}[]` | `ConsumeResp` (peek; key/value decoded per `decode`). Every peek stops at 16 MiB of raw key+value bytes (`truncated: true`). `preview: true` cuts each value over 2 KiB to a 2 KiB preview, drops its `raw_base64` and sets `value.truncated` — fetch that one message (`partition` + `start: {type: offset}` + `limit: 1`) for the full value. `start_offsets` reads ONLY those partitions, each from its own offset, in one request (live tail). `mask: true` also drops `raw_base64`. "Latest N" across partitions splits N over the partitions (≤ N assigned in total). `key_filter` (raw key bytes) and `value_filter` (the value decoded per `decode`, Avro schemas resolved as met) are both applied IN the scan: non-matches are skipped and only matches count toward `limit`, up to 50,000 raw messages within `max_wait_ms`; `find_from_beginning: true` with either filter scans from the earliest offset. A filtered response adds `scanned` (raw messages read) and `scan_capped: true` when the 50,000 cap stopped the scan before the range ended (omitted when false). Multi-partition results are merged by timestamp (ties: partition, offset), each partition kept in offset order. A registry-framed JSON Schema / Protobuf payload is shown undecoded with `schema_id` and `notice`. `exact_offsets` requests individual messages. When a partial scan returns `next_offsets`, pass them as `start_offsets` to continue. |
+| POST /brokers/clusters/{id}/topics/{topic}/produce | ws editor | `ProduceReq` | `ProduceResp` |
 | GET /brokers/clusters/{id}/groups | ws viewer | `?view=catalog&since=&generation=` | `GroupSummary[]` incl. `total_lag: number\|null` (null = unknown, never 0) and `lag_pending: bool` (still computing; re-fetch). `view=catalog` returns `{generation, seq, lag_pending, groups}`. Poll with `since=seq` and `generation` for `{generation, seq, lag_pending, resync, deltas}`; deltas carry `group_id`, `total_lag`, and `lag_pending`. Reload the catalog when `resync` is true. |
-| GET /brokers/clusters/{id}/groups/{group} | ws viewer | — | `GroupDetail` (members + per-partition lag and `low_watermark`, the earliest retained offset from the same watermark pass) |
-| POST /brokers/clusters/{id}/groups/{group}/reset | ws editor | `GroupResetReq` | `GroupDetail` (updated detail after reset). A reset returns 403 on read-only clusters even with confirmation. Writable production clusters require human confirmation. **409** `"consumer group <g> is <state>; stop its consumers first"` when the group's state is not `Empty` or `Dead` (PC-5); a `?dry_run=true` preview returns the plan plus `warning?: string` with the same text instead of failing. Every committed reset, success or failure, writes an audit entry with the per-partition errors |
+| GET /brokers/clusters/{id}/groups/{group} | ws viewer | — | `GroupDetail` (members + per-partition lag) |
+| POST /brokers/clusters/{id}/groups/{group}/reset | ws editor | `GroupResetReq` | `GroupDetail` (updated detail after reset; 403 if guarded + `confirm≠true`). **409** `"consumer group <g> is <state>; stop its consumers first"` when the group's state is not `Empty` or `Dead` (PC-5); a `?dry_run=true` preview returns the plan plus `warning?: string` with the same text instead of failing. Every committed reset, success or failure, writes an audit entry with the per-partition errors |
 | GET /brokers/clusters/{id}/schema-registry/subjects | ws viewer | `?offset=&limit=&q=&summary=true` | `SchemaSubject[]` (400 if no registry configured). Paging or summary mode returns `{items, total, offset, limit}`. The query matches subject names and schema types. Summary rows carry an empty schema body. |
 
 Clusters carry an optional `section_id` (sidebar folder; `null`=ungrouped, global clusters always ungrouped); on `UpsertClusterReq` it follows the same PATCH rule as `ssh` (absent=keep, `null`=ungroup, id=set). Since the unified Connections hub, `section_id` points into the SHARED `connection_sections` tree (`/workspaces/{id}/connection-sections`) — the old `/brokers/cluster-sections*` endpoints are gone (migration 0095 merged those rows in, ids preserved).
 
 Notes:
-- `GET /brokers/clusters/{id}/topics/{topic}/configs?defaults_for=<broker id>`
-  compares against a replica of that topic. This variant returns a map of
-  supported topic keys to non-sensitive broker defaults in equivalent units.
-  Missing keys are unknown, including defaults inherited from other units.
-- Each tunneled overview broker may carry `tunnel_dial`, the latest observed
-  establishment outcome for that endpoint in the current tunnel
-  (`connected`, `socks_failed`, `socks_timeout`, `tls_failed`, `tls_timeout`,
-  or `unobserved`). An exporter may provide producer batch compression gauges
-  via the existing broker metrics `extra` list.
-- A checked send uses the unchanged record bytes. JSON checks cover nested required
-  fields, types, enums, constants, numeric limits, string and array lengths,
-  items and additional properties. Unsupported constraints fail closed.
-  Protobuf accepts Base64 wire bytes and checks nested required fields.
-  A Confluent frame must match the schema ID. An unframed Protobuf record
-  needs a single top-level message. Only built-in Google imports resolve.
-  An issue requires review even if the new version would accept the record.
-  Registry lookup and Kafka publication are separate operations.
-- `ConsumeReq.headers_only: true` returns metadata and headers with null key and value.
-  This mode skips copying and decoding record bodies, and rejects `exact_offsets` or
-  `value_filter`. The raw scan budget still includes record bodies. Each message's
-  `timestamp_type` is `CreateTime`, `LogAppendTime` or `NotAvailable`.
-  A failed Avro decode preserves the schema ID and reports a notice with a Base64 view.
-  In masked mode, hex and Base64 payloads are replaced by `[masked binary]`.
 - `ConsumeReq.start` is a tagged union: `{type:beginning}`, `{type:latest}` (last
   `limit`), `{type:offset,offset}`, `{type:timestamp,timestamp_ms}`. `decode` ∈
   `{auto,json,utf8,hex,base64,protobuf,avro}`; `auto` tries JSON → UTF-8 → schemaless
@@ -4686,7 +4458,8 @@ Notes:
 - `ClusterOverview` now includes optional `under_replicated_partitions` (ISR < replicas)
   and `leadership_imbalance` (coefficient of variation of leader counts per broker, 0=balanced).
 - `GroupResetReq` body: `{mode: 'earliest'|'latest'|'offset'|'timestamp', offset?: number,
-  timestamp_ms?: number, topic?: string, confirm?: boolean}`. Production writes require `confirm: true`. Read-only profiles reject writes. Writes an audit row to `broker_write_audit`.
+  timestamp_ms?: number, topic?: string, confirm?: boolean}`. Mutations on guarded clusters
+  (production / read-only) require `confirm: true`. Writes an audit row to `broker_write_audit`.
 - `ProduceReq` now honors `headers: MessageHeader[]`, `key_base64: bool`, `value_base64: bool`
   (already in the DTO). A tombstone is produced by sending an empty string `value` with
   `value_base64: false`.
@@ -4700,53 +4473,19 @@ policy prefixes (`/usage/`→Usage, `/brokers/cluster`→Database, `/product/`�
 
 **Work-graph attribution (Usage):**
 
-The root-only attribution route also accepts `by=swarm_task`. Both detail views inherit
-`days` and `otto_only`. Select `detail=events&key=...&offset=0` for `{events, more}`
-with 100 raw records per page. Each record has `recorded` (daemon local), `session_id`,
-`workspace_id`, `account_id` (empty if unknown), `provider`, `model`, `kind`, `tokens`,
-`cost_usd`, `price_basis`, `priced_as_of`, `record_id` (empty for legacy rows) and, when verified, `retry?: {run_id, node, attempt}`.
-An empty key selects unassigned records. The list includes no message text.
-Select `detail=coverage` for `{observations, truncated, imports}` over the newest 2,000 closed
-Otto sessions in the window. Each observation contains `session_id`, nullable
-`account_id`, `provider`, `surface` (thread or terminal), `started` and `ended` (final turn timestamps or session creation and last activity),
-nullable `turn_id` and `known_tokens`, and `state` (measured, zero, missing_final,
-no_counts or pending). Zero refers to a final turn that explicitly reported zero
-input and output. Missing or incomplete counters carry no upper token bound.
-Counts include retained provider session IDs and native thread IDs when they
-resolve to one owner in the same workspace, provider and login. If the session
-record lacks a login, a unique measured login supplies `account_id`. Several
-measured logins leave `account_id` null and supply `account_totals`, a map of
-login to tokens (empty key for unknown). `known_tokens` already includes each
-of these subtotals once.
-
-`imports` contains `{ranges, truncated}`. Each range has `session_id`, `provider`,
-`account_id`, `observed` (RFC 3339), `start` and `end` (half-open cumulative
-token offsets). The interval covers usage already measured but lacking
-individual turn evidence in overlapping Codex histories. The login identifies
-the reporting snapshot. A later import can fill a gap without increasing
-the total. The daemon retains at most 256 such ranges across all accounts.
-Dates and Otto-only scope apply before display.
-
 | Method & path | Auth | Request | Response |
 |---|---|---|---|
-| GET /usage/attribution | root (Usage:View passes the guard; non-root → 403) | `?by=repo\|branch\|pr\|story\|workflow\|channel\|review\|origin&days=N&otto_only=B` (`days` default 30, clamped 1–3650, `otto_only` defaults to false and excludes external sessions when true) | grouped `{key, cost_usd, price_bases, tokens, sessions}[]`, including `key: ""` for unassigned work. See detail options above. |
-| POST /usage/forecast | root (Usage:View passes the guard; non-root → 403) | `{feature, provider, est_tokens?}` | `{projected_cost_usd, basis}` over up to 100 matching measured sessions in 30 days. The basis explains token mix, rate date and observed range. A supplied positive token count scales that mix. Without history, explicit tokens use half input and half output without cache, otherwise zero means unavailable. |
+| GET /usage/attribution | root (Usage:View passes the guard; non-root → 403) | `?by=repo\|branch\|pr\|story\|workflow\|channel\|review\|origin&days=N&otto_only=B` (`days` default 30, clamped 1–3650, `otto_only` defaults to false and excludes external sessions when true) | grouped `{key, cost_usd, tokens, sessions}[]` |
+| POST /usage/forecast | root (Usage:View passes the guard; non-root → 403) | `{feature, provider, est_tokens?}` | `{projected_cost_usd, basis}` |
 
 **Broker operator workflows (Database tier; `/brokers/cluster` prefix):**
-
-`CompatCheckReq.version` optionally selects a numeric registered version.
-Omitting it checks against latest. Registry checks request detailed violation messages.
-With `avro_writer_id`, the immutable writer ID takes precedence. The daemon checks
-the candidate reader locally against that Avro schema and reports `reader`
-(`full`, `partial`, or `incompatible`). Only full means `compatible: true`.
-Without `reader`, the result describes registry policy only.
 
 | Method & path | Auth | Request | Response |
 |---|---|---|---|
 | POST /brokers/clusters/{id}/replay | ws editor | `ReplayReq {source_topic, target_topic, selector, transform?}` | `ReplayResp {replay_id, source_topic, target_topic, count, evidence, error?, evidence_saved}` |
 | GET /brokers/clusters/{id}/schema-registry/subjects/{subject}/versions | ws viewer | — | `SchemaVersion[]` (`{version:number}` only; oldest first) |
 | GET /brokers/clusters/{id}/schema-registry/subjects/{subject}/versions/{version} | ws viewer | — | `SchemaVersionDetail` |
-| POST /brokers/clusters/{id}/schema-registry/subjects/{subject}/compatibility | ws viewer (Database:Edit feature gate) | `CompatCheckReq {schema, schema_type?, version?, avro_writer_id?}` | `CompatCheckResp {compatible, messages, reader?}` |
+| POST /brokers/clusters/{id}/schema-registry/subjects/{subject}/compatibility | ws viewer (Database:Edit feature gate) | `CompatCheckReq {schema, schema_type?}` | `CompatCheckResp {compatible, messages}` |
 | GET /brokers/clusters/{id}/lag-alerts | ws viewer | — | `LagAlert[]` — `{id, cluster_id, topic, group_name, threshold, enabled, created_at, breach_lag?, current_lag?}`. Evaluated ON READ: each distinct group with an enabled alert (≤ 20) is described (committed offsets vs high watermarks) within 15 s total; `current_lag` = the group's summed lag on the topic, `breach_lag` = that lag when ≥ `threshold`. Both absent for a disabled alert or a group that failed / ran out of time. No background evaluator or notifier exists. |
 | POST /brokers/clusters/{id}/lag-alerts | ws editor | `NewLagAlertReq {topic, group_name, threshold}` | `LagAlert` |
 | DELETE /brokers/clusters/{id}/lag-alerts/{alert_id} | ws editor | — | 204 |
@@ -4785,7 +4524,7 @@ are root; workflow trigger routes ride the Workflows prefix; the webhook is publ
 | POST /workflows/{id}/triggers | ws editor (Workflows:Edit) | `CreateTriggerReq {kind, spec?, enabled?}` (`enabled` defaults to true) | `WorkflowTrigger` — records the caller as the trigger's `updated_by`; runs it fires act as the later of that and the workflow's latest version author (PC-3, see the `WorkflowRun.created_by` note) |
 | PATCH /workflow-triggers/{id} | ws editor (Workflows:Edit) | `UpdateTriggerReq {spec?, enabled?, expected_revision?}` | `WorkflowTrigger` — resuming it (`enabled` false→true) or a really different schedule key (`cadence`/`every_min`/`at`/`weekday`/`expr`/`timezone`/`run_at`) re-arms it: `armed_at` = now, and the scheduler never looks before `max(last_run, armed_at)`, so a run missed while paused is not caught up. Created triggers are armed at creation. `armed_at` is null on rows predating migration 0151. A `spec` change sets `updated_by` to the caller (an `enabled`-only toggle does not), so later fires act as that caller when they are the latest changer (PC-3). The server returns **409** when `expected_revision` differs from the current settings revision. |
 | DELETE /workflow-triggers/{id} | ws editor (Workflows:Edit) | — | 204 |
-| POST /workflow-runs/{id}/approve | ws editor (Workflows:Edit), assigned human if configured | `{node_id,approved,note?,expected_detail_version?}` | The displayed full node’s `detail_version` is required on approval and denial for Product previews and renewed gates after retry, restart or resume. A first ordinary gate retains the optional field. Missing required version, stale state or concurrent decision returns 409. Wrong node returns 400 and a non-owner decision returns 403. See [approval request lifecycle](#approval-request-lifecycle). |
+| POST /workflow-runs/{id}/approve | ws editor (Workflows:Edit) | `{node_id,approved,note?,expected_detail_version?}` | decision result. Product preview gates require the `detail_version` of the full node body actually displayed, on approve **and deny**. `409` for missing/stale Product identity, a changed pending snapshot, non-running run or concurrent decision; `400` when not waiting at `node_id`. Ordinary non-Product gates retain the request without identity. |
 
 New workflow node kinds (node-types catalog): product_analyze, product_rewrite, product_plan,
 product_publish, review_run, canvas, git_pr, condition, loop, api_run, db_query, db_execute,
@@ -4800,47 +4539,6 @@ run's input as `input.prompt` (in addition to `input.trigger:"schedule"`) — sa
 both `create_run` and the spawned `run_workflow` call — so a fixed instruction reaches the
 engine's prompt normalization exactly like a chat-started run.
 
-**Event triggers.** Set `spec.event_kind` to `review_changed`, `product_changed`,
-`budget_exceeded`, `improvement_run_finished` or `insight_ready`. All fields of the
-optional flat `filter_json` must match the serialized event exactly. A missing
-field fails even when the filter expects null. Workspace events only match
-their own workspace. The filter tester uses a local sample without starting a run.
-
-Runs carry `input.trigger="event"` and `input.event_kind`. For `review_changed`,
-`input.event` contains `{workspace_id, review_id, repo_id, pr?, head_sha?}`.
-Otto resolves the exact review through its current registered repository at
-admission. Missing or out-of-workspace records are refused. Events from the same workflow’s own review launch checkpoint are skipped to prevent recursion. A local review
-omits `pr`. The identity grants no authority and supplies no implicit git target.
-No session, message body, review text or checkout path is copied from the event.
-Before execution, the acting user must still be enabled with workspace Editor,
-Workflows Edit and Git View access. Otto rechecks the review target and any
-recorded revision after the execution queue wait.
-
-When busy, the default is to skip. Event triggers can opt into
-`spec.queue_if_busy: true` to keep up to 16 waiting deliveries per trigger
-in SQLite. Identical events for this trigger merge while waiting or active.
-For reviews, identity includes review ID, status and known head revision.
-The newest delivery is skipped on overflow. The listener checks waiting events
-every five seconds and on startup. It discards waiting events if the trigger
-is paused or edited, the graph version changes, or the review target changes.
-The inbox consumes a receipt atomically with the run insert.
-
-Event and schedule triggers accept `spec.max_queue_minutes` (1–1440, integer).
-The default is 60 minutes for an enabled inbox and unlimited otherwise.
-The absolute `input.trigger_deadline` (Unix seconds) spans both the inbox and
-the execution slot queue. Expired inbox items are discarded. A pending run
-that expires before its first slot ends with an error. This limit does not
-interrupt active work or time out approval resumes.
-
-Trigger list responses include `event_stats` on event rows. `waiting` is the
-current depth. `duplicates`, `expired` and `overflow` count lifetime inbox
-outcomes. `overlap_sha` is the latest known revision also matched by another
-enabled trigger on the same repository and workflow, or null. It requires two
-current matches and a receipt for the current workflow version. Editing,
-pausing or deleting a trigger removes its match from both sides. `no_op_runs`
-counts successes that skipped all action steps among the last 20 admitted
-events, restricted to the current graph and trigger revision.
-
 **Reserved run-input keys.** Some run-input keys steer who reports a run, where its
 result goes and where agents run; which trigger may set them:
 
@@ -4851,7 +4549,7 @@ result goes and where agents run; which trigger may set them:
 | `working_directory`, `repos`, `worktree`, `worktree_path`, `cwd` | `working_directory` | webhook spec: `working_directory`, `repos` | yes | dropped |
 | `repo_id`, `base`, `pr`, `pr_branch` | — | webhook spec | yes (`repo_id` must be in the workflow's workspace, else **400**) | dropped |
 | `chat_updates` (`live` \| `per_step`; also a Start node param) | chat binding spec | — | yes | dropped |
-| `attachments`, a non-boolean `research_dir`, `trigger_deadline`, `event` carrying a `review_id` | engine only | dropped (Start node params too) | dropped | dropped |
+| `attachments`, a non-boolean `research_dir` | engine only | dropped (Start node params too) | dropped | dropped |
 
 **Chat thread style (`chat_updates`).** `live` (the default) posts one status message
 and edits it in place, captions top-level step files, and posts new messages only for
@@ -5580,7 +5278,7 @@ enforce the entity's workspace role.
 | CP6c | DELETE /api/v1/mcp/servers/{id}/oauth | as CP6a | — | 204; the tokens and client registration leave the Keychain and the pooled client is dropped |
 | CP7 | POST /api/v1/mcp/servers/{id}/discover | mcp:edit + ws editor | — | `McpTool[]` (tool catalog refreshed). A server's first catalog is the reviewed baseline (tools start enabled); a tool that appears later starts **disabled** with `unreviewed: true`; a rediscovered tool whose description / input schema / annotations changed gets `changed_since_review: true` and every call needs approval until CP10 `acknowledge`. A server's `readOnlyHint` can no longer label a tool `read` when its name/description says it writes |
 | CP8 | GET /api/v1/mcp/servers/{id}/tools | mcp:view + ws viewer | — | `McpTool[]` |
-| CP9 | POST /api/v1/mcp/servers/{id}/tools/{name}/invoke | mcp:edit + ws editor | `{arguments, dry_run?, workspace_id?}` | InvokeResp (governed). Under a `require_dry_run` policy the first call returns the preview (`decision: "dry_run"`, no approval requested or used); the identical repeat (same caller, session, resolved registration, tool contract and canonical arguments, within 120 min) executes — requesting/consuming an approval only then, if one is required — and uses the preview up |
+| CP9 | POST /api/v1/mcp/servers/{id}/tools/{name}/invoke | mcp:edit + ws editor | `{arguments, dry_run?, workspace_id?}` | InvokeResp (governed). Under a `require_dry_run` policy the first call returns the preview (`decision: "dry_run"`, no approval requested or used); the identical repeat (same caller, tool and canonical args hash, within 120 min) executes — requesting/consuming an approval only then, if one is required — and uses the preview up |
 | CP10 | PATCH /api/v1/mcp/tools/{tool_id} | mcp:edit + ws editor | `{enabled?,require_approval?,risk_label?,injection_risk?,acknowledge?}` | McpTool — additive `unreviewed`, `changed_since_review`. `acknowledge: true` makes the current description/schema the reviewed baseline; `enabled: true` on an `unreviewed` tool also reviews it |
 | CP11 | GET /api/v1/workspaces/{wid}/mcp/allowlist | mcp:view + ws viewer | — | `McpAllowlistEntry[]` |
 | CP12 | PUT /api/v1/workspaces/{wid}/mcp/allowlist | mcp:edit + ws editor | `{entries:[{server_id,tool_name?,mode}]}` | 204 |
@@ -5637,8 +5335,6 @@ maps allows recovery from a missing or corrupt saved blob.
 | CP42 | PATCH /api/v1/mcp/auto-approve/{id} | mcp:admin + human credential | `{name?, enabled?, allow_irreversible?, note?}` | McpAutoApproveRule |
 | CP43 | DELETE /api/v1/mcp/auto-approve/{id} | mcp:admin + human credential | — | `204` (`404` unknown id) |
 
-CP9 and CP28 registered-tool previews and single-use approvals bind the workspace, caller, session, direction, server alias and ID, routing configuration revision, advertised tool contract and exact arguments. A changed destination prompts a fresh preview or approval before dispatch. The existing preview `note` and approval `detail` include the previous and current routing labels when replacing an unexpired decision for the same action. Labels omit hosts, command lines and credentials. Older argument-only approvals require another decision. The service checks live resource access again at send time, including timed grants.
-
 Governed personal Slack writes bind the resolved team ID before approval. A handle must identify exactly one active member across a complete directory. A collision requires an explicit member ID. Approval and execution use the same member ID without opening a DM during resolution. A new workspace-only Slack post or reaction rule can constrain `args_match.slack_bot_channel_id` to a resolved C or G conversation ID. Only Otto supplies that match field. Existing `as` and `channel` filters still require exact spelling. Agent actions as a person require fresh consent by default.
 
 A personal post or reaction preview may return a `personal_target`. A human MCP admin
@@ -5646,8 +5342,6 @@ can pass that object as CP41 `args_match` for the same tool in one Otto workspac
 It must contain exactly the connected Slack team ID, the author's member ID and a
 `C…` channel ID. Only the creator's calls qualify. Agent policies, team grants,
 read-only restrictions and audit still apply. DMs and read cursor changes always ask.
-For governed Slack posts and uploads to C/G conversations, the daemon resolves the channel and reads the current `conversations.members` roster. The approval hash binds `slack_audience: {channel, count, digest}` to the draft. Callers cannot supply this MCP argument. A retry with a changed roster needs a new approval when gated. During execution a second read checks the sending account’s view. A changed membership returns 409 with the old and new counts or a same-size replacement warning. Missing access or an incomplete read blocks sending. Public channels can have additional readers beyond the roster.
-
 The daemon derives `slack_member_id` for governed posts and reactions, rejects a
 caller-supplied value, includes it in the approval hash and forwards it to the
 messages or reactions route as an optional identity assertion. That route checks the
@@ -5826,9 +5520,7 @@ audit — then through the UI bridge (`crates/otto-server/src/ui_bridge.rs`):
 A failure is the governed envelope `{decision:"error", executed, is_error:true,
 code, reason, content:{error, code}}` with `code` one of `pending_grant`,
 `no_ui_client`, `invalid_args`, `not_found`, `forbidden`, `cancelled_by_user`,
-`suspended_human_selection`, `reclaimed_by_user`, `refused_policy`, `timeout` or
-`failed`. Selection and reclaim refusals return `executed:false` even when
-the receiving window detects the selection just before dispatch. The audit
+`timeout`, `failed` (`executed:false` when nothing reached a window). The audit
 row (`mcp_call_log`) records the call and its outcome like any `otto.*` tool.
 
 | # | Method + Path | Auth | Body | Response |
@@ -5848,7 +5540,7 @@ from the agent. UI2/UI3 additionally require the caller to be the command's
 target user **and** `X-Otto-Ui-Conn` to equal the `conn_id` (from `hello_ack`)
 the command was sent to; an agent can neither forge a result nor grant itself
 control. Only a human credential's `/ws/events` socket may register as a window
-(`hello`). A window may report `suspended_human_selection`, `cancelled_by_user`,
+(`hello`). Error `code`s a window may report: `cancelled_by_user`,
 `invalid_args`, `not_found`, `forbidden`, `failed` (anything else → `failed`).
 
 `UiCommandSpec` = `{name, module, route, risk:"read"|"navigate"|"local_write"|"outward"|"execute",
@@ -6125,7 +5817,7 @@ server-derived; a client never sets it.
 | PUT /api/v1/personal-agents/{id}/slack-as-me | the agent **owner** only, from a person's credential (Admin class: an agent token → 403) + ws editor | `{teams: string[]}` — each must be one of the owner's connected teams (else 400); `[]` turns it off | `PersonalAgentSlackGrant` |
 | POST /api/v1/personal-agents/{id}/goals/{goal_id}/run | scheduled_tasks edit + ws editor (the run acts as the agent's owner) | — | `PersonalAgentRun` (`mode: "proactive"`, read-only) — work the goal now; 409 while a run is in progress; counts against the daily budget |
 | GET /api/v1/personal-agents/{id}/activity | scheduled_tasks view + ws viewer | query `after_seq?` (only ring items with `seq > after_seq`), `epoch?` (the boot id the cursor came with), `runs?` (default `true`; `false` → `runs: null`) | `PersonalAgentActivity` — plus `seq` (cursor: newest ring seq covered), `epoch` (daemon boot id; the in-memory ring and its `seq` restart with the daemon) and `reset` (`true` when the sent `epoch` is not this process's, or `after_seq` is ahead of anything it handed out: the answer is then a full one — replace items and cursor). Approvals read in one statement; run `summary` clipped to 280 chars |
-| GET /api/v1/personal-agents/{id}/memories | scheduled_tasks view + ws viewer | `?from_line=&version=` or `?room_id=` | Optional `room_id` returns only human-maintained context bullets prefixed `- [room:ROOM_ID] ` for a current member, with source and context line. Agent callers must also belong to this room. No notes file, path, or private headings are included. The default unscoped read requires a human credential and returns `PersonalAgentMemories` with nullable `next_line`; use it as `from_line` and pass the returned `version` for the next page. A changed document returns 409. A page contains up to 256 items. Section labels are clipped to 256 bytes and raw edit lines are preserved. |
+| GET /api/v1/personal-agents/{id}/memories | scheduled_tasks view + ws viewer | `?from_line=&version=` | `PersonalAgentMemories` with nullable `next_line`; use it as `from_line` and pass the returned `version` for the next page. A changed document returns 409. A page contains up to 256 items. Section labels are clipped to 256 bytes and raw edit lines are preserved. |
 | POST /api/v1/personal-agents/{id}/memories/edit | scheduled_tasks edit + ws editor + **agent owner, ws admin or root** (403 otherwise; the same `memory/notes.md` as `PUT …/memory`) | `{version, line, raw, text: string \| null}` — `text: null` forgets the item; `raw` must equal the line as listed | `PersonalAgentMemories`; 409 when the file or that line changed since it was listed |
 | POST /api/v1/personal-agents/{id}/reset | scheduled_tasks edit + ws editor + agent owner, workspace admin or root | `{confirm}` — must equal the agent's name | `{ok:true}` — re-seeds `memory/notes.md`, stops + unpins the chat session, deletes schedules and run history (+ report files), clears goal cursors and live activity; keeps persona, rules, goals, model, delivery. 409 while a run is in progress |
 
@@ -6160,9 +5852,9 @@ specialist work to them through a shared room.
 
 | Method & path | Role | Body | Response |
 |---|---|---|---|
-| GET /api/v1/personal-agents/{id}/memory | human + scheduled_tasks view + ws viewer | — | `PersonalAgentDocument` |
+| GET /api/v1/personal-agents/{id}/memory | scheduled_tasks view + ws viewer | — | `PersonalAgentDocument` |
 | PUT /api/v1/personal-agents/{id}/memory | scheduled_tasks edit + ws editor; the agent's owner, a ws admin or root (else 403; an ownerless preset is adopted by the caller) | `{content, version}` | `PersonalAgentDocument` |
-| GET /api/v1/personal-agents/{id}/context | human + scheduled_tasks view + ws viewer | — | `PersonalAgentDocument` |
+| GET /api/v1/personal-agents/{id}/context | scheduled_tasks view + ws viewer | — | `PersonalAgentDocument` |
 | PUT /api/v1/personal-agents/{id}/context | scheduled_tasks edit + ws editor; the agent's owner, a ws admin or root (else 403; an ownerless preset is adopted by the caller) | `{content, version}` | `PersonalAgentDocument` |
 
 `PersonalAgentDocument = {content: string, version: string, exists: boolean, path: string | null}`.
@@ -6219,7 +5911,7 @@ cursor they read the room's **tail** (`tail=true`), not its first messages.
 | POST /api/v1/agent-rooms/{id}/members | scheduled_tasks edit + ws editor | `{agent_id}` | `{ok:true}` |
 | DELETE /api/v1/agent-rooms/{id}/members/{agent_id} | scheduled_tasks edit + ws editor | — | `{ok:true}` |
 | GET /api/v1/agent-rooms/{id}/messages | scheduled_tasks view + ws viewer | query `after?`, `before?`, `tail?`, `limit?` (≤ 500), `session_id?` | `AgentRoomMessage[]` oldest first (agent reads via `session_id` are membership-checked). `after`: messages after that id (a cursor is looked up in THIS room; an unknown one reads from the start). Additive backwards paging (ignored when `after` is set): `before=<id>` → the `limit` messages before it; `tail=true` with no cursor → the room's newest `limit` |
-| POST /api/v1/agent-rooms/{id}/messages | scheduled_tasks edit + ws editor | `{text, session_id?, expected_members?: string[]}` | AgentRoomMessage. The optional roster must still match at commit. Six consecutive agent posts pause the channel until a person posts. Both conflicts return 409. Message conventions are `[request:AGENT_ID] text` and `[result:MESSAGE_ID] done/partial/blocked text`. Only the addressed agent can resolve a request. An agent-session credential (managed or per-session MCP token) is bound to its own session on both room routes: `session_id` defaults to it (never a user post / unchecked read), and naming another session is `403` |
+| POST /api/v1/agent-rooms/{id}/messages | scheduled_tasks edit + ws editor | `{text, session_id?}` | AgentRoomMessage. An agent-session credential (managed or per-session MCP token) is bound to its own session on both room routes: `session_id` defaults to it (never a user post / unchecked read), and naming another session is `403` |
 
 ## Model catalog
 
@@ -6328,8 +6020,7 @@ budget is wall-clock for the whole fetch (head + body). Broadcasts `browser_tab_
 | PATCH /api/v1/browser/tabs/{id} | ws editor · Browser Edit | `{url?, title?, mode?}` (`mode` ∈ `reader`\|`live`) | `BrowserTab` |
 | DELETE /api/v1/browser/tabs/{id} | ws editor · Browser Edit | — | 204 |
 | GET /api/v1/workspaces/{wid}/browser/page?url=…[&include_html=0][&fresh=1] | ws editor · Browser Edit | — | `{url, title, markdown, html, engine, degraded}` — netguard-checked; `degraded:true` means the plain-fetch fallback ran (no JS). `include_html=0` (or `false`) returns `html: ""` — the reader UI and the `browser_page` MCP tool pass it (raw markup is up to 2 MB); default includes it. Renders are cached per workspace + URL including the fragment for 60 s, concurrent requests share one in-flight render (≤32 pages / 32 MB); `fresh=1` (or `true`) forces a new render. A `/browser/login` drops that host's cached pages |
-| GET /api/v1/workspaces/{wid}/browser/auth-preflight?url=…[&requested_url=…] | ws viewer · Browser View | — | Returns `{source_url, domain, expired, severity, redirected_to_login, reason, action_hint}`. The check reads the caller’s existing streamed tab in this workspace. If no stream matches, only URL signals are available. It never opens a tab. |
-| GET /api/v1/workspaces/{wid}/browser/query?url=…&selector=…[&fresh=1] | ws editor · Browser Edit | — | `{resolved_url, matches: [{selector, outer_html, text}]}` — netguard-checked, same as `/page`; CSS-selector matches against the settled page at `resolved_url` after redirects (served from the same 60 s page cache as `/page`; `fresh=1` re-renders). Bounded: ≤500 matches, `outer_html` ≤16 KB each (`…[truncated]`), ≤1 MB total |
+| GET /api/v1/workspaces/{wid}/browser/query?url=…&selector=…[&fresh=1] | ws editor · Browser Edit | — | `{matches: [{selector, outer_html, text}]}` — netguard-checked, same as `/page`; CSS-selector matches against the settled page (served from the same 60 s page cache as `/page`; `fresh=1` re-renders). Bounded: ≤500 matches, `outer_html` ≤16 KB each (`…[truncated]`), ≤1 MB total |
 | GET /api/v1/workspaces/{wid}/browser/annotations | ws viewer · Browser View | query `url?` (filters to one page) | `BrowserAnnotation[]` |
 | POST /api/v1/workspaces/{wid}/browser/annotations | ws editor · Browser Edit | `{url, selector, excerpt?, text?, comment?, color?, tab_id?}` (`excerpt`/`text` default `""`, `color` defaults `"yellow"`) | `BrowserAnnotation`; supplied `tab_id` must exist in `{wid}` (404 otherwise) |
 | PATCH /api/v1/browser/annotations/{id} | ws editor · Browser Edit | `{comment}` | `BrowserAnnotation` |
@@ -6606,7 +6297,6 @@ a workspace Admin, or root may see, attach to or drive it; everyone else gets
 | DELETE /api/v1/browser/tabs/{id}/live | ws editor · Browser Edit | — | 204 — closes the session; an ephemeral context (and its cookies) is disposed |
 | POST /api/v1/browser/tabs/{id}/live/nav | ws editor · Browser Edit | `BrowserLiveNavReq` `{action:"goto"\|"back"\|"forward"\|"reload"\|"stop", url?}` | `BrowserLiveSession` — `goto` requires `url` (netguard-checked → 400) |
 | POST /api/v1/browser/tabs/{id}/live/control | ws editor · Browser Edit | `{action:"take_over"\|"hand_back"}` | `BrowserLiveSession` |
-| GET /api/v1/browser/tabs/{id}/live/selection | human session owner · ws editor · Browser Edit | — | 200 `BrowserLiveSelection` { `text`, `url`, `title` } from one evaluation of the active HTTP(S) document. The renderer trims selected text and caps it at 30,000 UTF-16 code units and the title at 1,024. Empty selections and focused password inputs return 204 without page metadata. Responses use `Cache-Control: no-store`. Returns 404 for an absent or inaccessible session, a different owner (including admin or root), a remote request for a headed tab or an unsupported URL. Renderer failure returns 502. |
 | POST /api/v1/browser/tabs/{id}/live/screenshot | ws editor · Browser Edit | `BrowserScreenshotReq` `{mode?:"viewport"\|"full_page"\|"element", selector?, format?:"png"\|"jpeg", quality?}` | the image bytes (`image/png` / `image/jpeg`); `X-Otto-Page-Url` header carries the page URL. `element` requires `selector` (404 when it matches nothing). Clips are capped at 16 384 CSS px per side and captures above 12 megapixels are rejected before rasterization |
 | POST /api/v1/browser/tabs/{id}/live/emulate | ws editor · Browser Edit | `BrowserLiveEmulateReq` `{viewport?, emulation:{preset_id?, mobile, has_touch, user_agent?, color_scheme?:"light"\|"dark", orientation?:"portrait"\|"landscape"}}` | `BrowserLiveSession` — applies CDP device metrics, touch emulation, User-Agent override, and `prefers-color-scheme` emulation |
 | WS /ws/browser/{tab_id}/live | bearer via `Sec-WebSocket-Protocol: otto-bearer, <token>` only (`?token=` → 401) · Browser View + owner/ws-Admin/root to watch; ws editor · Browser Edit to drive | — | screencast + input channel (ws.md §1b) |
@@ -6656,11 +6346,6 @@ missing credentials are `400 invalid` whose message starts with
 
 ### Plumbing & accounts
 
-`AwsAccount.target_revision` is an opaque string for the saved account configuration and observed identity. The UI captures it with the confirmation and sends it as `?target_revision=` for S3 upload, delete, presign, non-inline download and download-to, SQS receive and mutations, Athena execute and cancel, EKS import, and Logs Insights start and stop. EC2 power requests carry `target_revision` in the JSON body. These fields are optional for older clients. A stale revision, missing reference identity or changed STS caller blocks dispatch with 400. The daemon checks the saved account, principal and stable role ID even for legacy requests, using the same resolved credential environment as the operation. Session suffix changes alone may renew a role. The actual account and ARN on mismatch are shown only to callers with configuration access. Profile-only fallback on a CLI without credential export still depends on that CLI resolving the profile consistently between commands. Custom endpoints must support STS for these operations.
-
-`AwsAccount.principal_revision` is a nullable opaque principal identifier. An imported EKS cluster stores the value as `params.eks_principal` so a changed account or role can be flagged. EKS refresh refuses a mismatched import with 409. Existing imports without that field have no historical identity to compare. When available, the earlier of the explicit role expiration and the profile session expiration appears in `session`.
-
-
 | Method & path | Auth | Request | Response |
 |---|---|---|---|
 | GET /aws/status | Aws:View | — | `AwsStatus { installed, version?, path?, install: InstallJob, cli: AwsCliStats }` — `AwsCliStats { running, queued, spawned_total, max_concurrent, background_max, wait_ms_p50, wait_ms_p95, call_ms_p50, call_ms_p95, samples, native_total }`: live counters of the daemon-wide `aws` child cap (at most `max_concurrent` = 10 CLI children at once, of which background work — permission probes, all-regions fan-outs — may hold `background_max` = 6; interactive calls own the rest and borrow free background slots; a call's timeout covers its queue wait; S3 download/upload streams and the `sso login` PTY are not counted). `wait_ms_*` / `call_ms_*` are nearest-rank percentiles of permit-queue wait and child wall time over the last `samples` (≤ 256) calls, 0 before the first. `native_total` counts calls signed in-process instead of spawning a child (F2d: `logs/events`, `logs/insights/{qid}`, `athena/query/{qid}`, `ec2/instances` when the account has static creds and no custom endpoint; `OTTO_AWS_NATIVE=off` disables) |
@@ -6673,7 +6358,7 @@ missing credentials are `400 invalid` whose message starts with
 | PATCH /aws/accounts/{id} | Aws:Admin | partial `UpsertAwsAccountReq` — omitted secret fields keep the stored secret; `session_token: ""` clears it; `endpoint_url: ""` clears the custom endpoint | `AwsAccount` |
 | DELETE /aws/accounts/{id} | Aws:Admin | — | 204 — deletes the Keychain secret; linked `k8s_clusters.aws_account_id` is set NULL by the FK |
 | POST /aws/accounts/{id}/test | Aws:View | — | `AwsTestResp { ok, latency_ms, message, identity?, login_required }` (`sts get-caller-identity`) |
-| GET /aws/accounts/{id}/permissions?refresh=&region= | Account configure | — | `AwsPermissions { checked_at, identity?, services: { s3, sqs, ec2, athena, eks, rds }: "allowed"\|"denied"\|"unknown", login_required }` — specifying a region performs a separate live probe without changing the saved default or its cached results. Otherwise seven parallel 8 s probes (`rds` defaults to `unknown` on snapshots cached before it existed), cached 10 min in `permissions_json` (`refresh=true` bypasses; a `login_required` snapshot is never cached) |
+| GET /aws/accounts/{id}/permissions?refresh= | Aws:View | — | `AwsPermissions { checked_at, identity?, services: { s3, sqs, ec2, athena, eks, rds }: "allowed"\|"denied"\|"unknown", login_required }` — seven parallel 8 s probes (`rds` defaults to `unknown` on snapshots cached before it existed), cached 10 min in `permissions_json` (`refresh=true` bypasses; a `login_required` snapshot is never cached) |
 | POST /aws/accounts/{id}/login | Aws:Edit | `{ workspace_id }` | `Session` — spawns `aws sso login --profile <p>` in a PTY (`Spawner::spawn_command`, provider `aws`); 400 for `access_keys` accounts |
 
 `AwsAccount { id, name, auth_mode: "profile"|"access_keys", profile?, region,
@@ -6716,13 +6401,13 @@ the cache.
 |---|---|---|
 | GET /aws/accounts/{id}/s3/buckets | `?region=` | `{ buckets: { name, creation_date, region? }[] }` (`s3api list-buckets`) |
 | GET /aws/accounts/{id}/s3/buckets/{bucket}/objects | `?prefix=&token=&max=&region=` (`max` 1..1000, default 500) | `{ prefixes: string[], objects: { key, size, last_modified, storage_class, etag }[], next_token?, is_truncated }` — `list-objects-v2 --delimiter /`; the prefix marker object is dropped; `token` is the CLI paginator's `NextToken` |
-| GET /aws/accounts/{id}/s3/buckets/{bucket}/object | `?key=&region=` | `{ key, size, content_type, last_modified, etag, metadata, storage_class, version_id?, restore?, archive_status? }` (`head-object`) |
+| GET /aws/accounts/{id}/s3/buckets/{bucket}/object | `?key=&region=` | `{ key, size, content_type, last_modified, etag, metadata, storage_class }` (`head-object`) |
 | GET /aws/accounts/{id}/s3/buckets/{bucket}/preview | `?key=&max_bytes=&region=` (default 64 KiB, cap 1 MiB) | `{ text?, truncated, content_type, binary?, kind, size? }` — ranged `get-object`; non-text types (anything but `text/*`, JSON/NDJSON/XML/YAML/CSV/JS/SQL, or an `octet-stream` with a text-looking extension) and NUL-bearing bodies return `{ binary: true }` without text. `kind`: `text` (in `text`) · `image` (`image/*`, or an octet-stream key ending png/jpg/jpeg/gif/webp/svg/bmp/ico/avif) · `pdf` · `binary`; image/pdf bodies are fetched through `download?inline=true` |
 | PUT /aws/accounts/{id}/s3/buckets/{bucket}/object | **AwsS3:Edit** + `s3_write` on the bucket. `?key=&overwrite=&region=`, raw request body (≤ 5 GiB), `Content-Type` header becomes the object's type | 201 `{ key, size }`. With a `Content-Length` the body streams into `aws s3 cp - s3://bucket/key --expected-size <len>` (no temp copy, not counted against the CLI cap, 1 h budget); a body that errors, ends short of / runs past its `Content-Length`, or whose client disconnects → the child is killed before EOF (no object is written) and a detached `s3api list-multipart-uploads` + `abort-multipart-upload` removes the multipart upload it opened for that key (only uploads initiated by this attempt). Without a `Content-Length` the body is spooled to `<data_dir>/tmp/<ulid>` (removed afterwards) and sent with `aws s3 cp <spool> s3://bucket/key`. An existing key → **409** "already exists — confirm to replace it" unless `overwrite=true`; on a **prod** account `overwrite=true` over an existing key from an **agent session's credential** → 403 (replacing an object there takes a person, like a prod delete); a key ending in `/` → 400; over 5 GiB → 413. Audited `aws.s3.upload` (target `s3://bucket/key`, bytes, overwrite) |
 | DELETE /aws/accounts/{id}/s3/buckets/{bucket}/object | **AwsS3:Edit** + `s3_delete` on the bucket. `?key=&confirm=&region=` | 204 — `s3api delete-object`. On a **prod** account `confirm` must equal `key` → else 400 naming the fix. An **agent session's credential** cannot give this confirm (403 — only a person's request, or an MCP call a person approved, which replays as that person). Audited `aws.s3.delete` |
 | POST /aws/accounts/{id}/s3/buckets/{bucket}/presign | AwsS3:View + `s3_read` on the bucket. `{ key, expires_in? }` (seconds, default 3600, clamped 1..604800) (`?region=`) | `{ url, expires_at, warning? }` — `aws s3 presign`. `warning` is set when the account signs with temporary credentials (SSO / exported) that end before `expires_at` (the link dies with them). Audited `aws.s3.presign` |
 | GET /aws/accounts/{id}/s3/buckets/{bucket}/download | `?key=&region=&inline=` | streamed body (`aws s3 cp s3://… -` stdout), `Content-Disposition: attachment; filename="<basename>"`, `Content-Length` from the head; objects over **2 GiB** are refused with 413. The child is killed when the client disconnects. `inline=true` (in-app image/PDF preview): `Content-Disposition: inline`, a specific MIME type derived from the extension when the stored one is generic, `Content-Security-Policy: sandbox; default-src 'none'…` (an SVG/PDF never runs script), and objects over **25 MB** → 413 "use Download instead". |
-| POST /aws/accounts/{id}/s3/buckets/{bucket}/download-to | `{key, local_dir, region?}` | `S3DownloadJob {id, bucket, key, local_path, state (running\|completed\|failed\|cancelled), bytes, total, version_pinned, resumed_ranges, error?}`. For native transfers with an immutable S3 version, each 8 MiB range names that version and must return the exact version, byte count and Content-Range. Up to two transport retries per range resume at the last fully written offset. Other jobs cannot resume. For those jobs the daemon pipes `aws s3 cp s3://… -` into `<local_dir>/<basename>.otto-part` and renames it on success — never overwriting (` (n)` suffix). `local_dir` must be an existing absolute directory on the daemon host (`~/` expanded) → else 400; after canonicalizing, it must be inside the daemon user's home (not `~/Library`, not any dot-directory) or on an external volume (`/Volumes/<name>/…`) → else 403. The file name is the key's basename with leading dots replaced by `_` (a `.zshenv` key lands as `_zshenv`); the part file is created exclusively and moved into place with a no-overwrite link, so an existing file is never replaced. No 2 GiB cap (disk-bound). The UI uses it for objects over 100 MB instead of buffering them in the webview. **AwsS3:Edit** (it writes to the daemon host) plus `s3_read` on the bucket. |
+| POST /aws/accounts/{id}/s3/buckets/{bucket}/download-to | `{key, local_dir, region?}` | `S3DownloadJob {id, bucket, key, local_path, state (running\|completed\|failed\|cancelled), bytes, total, error?}`. The daemon pipes `aws s3 cp s3://… -` into `<local_dir>/<basename>.otto-part` and renames it on success — never overwriting (` (n)` suffix). `local_dir` must be an existing absolute directory on the daemon host (`~/` expanded) → else 400; after canonicalizing, it must be inside the daemon user's home (not `~/Library`, not any dot-directory) or on an external volume (`/Volumes/<name>/…`) → else 403. The file name is the key's basename with leading dots replaced by `_` (a `.zshenv` key lands as `_zshenv`); the part file is created exclusively and moved into place with a no-overwrite link, so an existing file is never replaced. No 2 GiB cap (disk-bound). The UI uses it for objects over 100 MB instead of buffering them in the webview. **AwsS3:Edit** (it writes to the daemon host) plus `s3_read` on the bucket. |
 | GET /aws/accounts/{id}/s3/download-jobs/{job} | — | `S3DownloadJob` (live `bytes`). Jobs are in memory; finished ones are kept 15 min. 404 for another account's job. |
 | POST /aws/accounts/{id}/s3/download-jobs/{job}/cancel | — | `S3DownloadJob` (`cancelled`; the part file is removed). A finished job is returned unchanged. AwsS3:Edit. |
 
@@ -6733,19 +6418,17 @@ the cache.
 | GET /aws/accounts/{id}/sqs/queues | AwsSqs:View | `?prefix=&region=` | `{ queues: { url, name, fifo }[] }` |
 | GET /aws/accounts/{id}/sqs/queues/attributes | AwsSqs:View | `?url=&region=` | `{ attributes: Record<string,string>, approx_messages, approx_not_visible, approx_delayed, dlq_target_arn? }` (`get-queue-attributes --attribute-names All`; `dlq_target_arn` parsed from `RedrivePolicy`) |
 | POST /aws/accounts/{id}/sqs/queues/peek | AwsSqs:Edit (`sqs_receive`; an Enforced account lowers the tier to View and the grant decides) | `{ url, max?: 1..10, visibility_timeout?: ignored }` (`?region=`) | `{ messages: { message_id, receipt_handle, body, attributes, message_attributes, md5 }[] }` — `receive-message --visibility-timeout 0 --wait-time-seconds 1` (the timeout is always 0), so peeking does not hide messages; it DOES increment each message's receive count (a queue with a redrive policy can dead-letter after enough peeks), hence Edit |
-| POST /aws/accounts/{id}/sqs/queues/send | AwsSqs:Edit | `{ url, body, delay_seconds?, group_id?, dedup_id?, message_attributes? }` | `{ message_id }` — FIFO sends require a group ID and either a dedup ID or verified content-based deduplication, with no per-message delay. IDs must be 1–128 visible ASCII characters. The body reaches the CLI on stdin (`--message-body file:///dev/stdin`), never argv; audited `aws.sqs.send` with `ok` / `error` (failures too) |
+| POST /aws/accounts/{id}/sqs/queues/send | AwsSqs:Edit | `{ url, body, delay_seconds?, group_id?, dedup_id?, message_attributes? }` | `{ message_id }` — the body reaches the CLI on stdin (`--message-body file:///dev/stdin`), never argv; audited `aws.sqs.send` with `ok` / `error` (failures too) |
 | POST /aws/accounts/{id}/sqs/queues/delete-message | AwsSqs:Edit | `{ url, receipt_handle, confirm_name? }` (`confirm_name` = the queue name, required on a **prod** account; an agent credential's ⇒ 403) | 204 — audited `aws.sqs.delete_message` with `ok` / `error` |
 | POST /aws/accounts/{id}/sqs/queues/purge | AwsSqs:Edit | `{ url, confirm_name }` (must equal the queue name; an agent credential's confirm ⇒ 403) | 204 — audited `aws.sqs.purge` |
-| POST /aws/accounts/{id}/sqs/queues/redrive | AwsSqs:Edit | `{ source_arn, destination_arn?, confirm_name?, rate? }` (rate 1–500 messages/s) (`confirm_name` = the source queue name, required on a **prod** account; an agent credential's ⇒ 403) | `{ task_handle }` (`start-message-move-task`) — audited `aws.sqs.redrive` with `ok` / `error` |
-| GET /aws/accounts/{id}/sqs/queues/redrive | Account `sqs_redrive` | `?source_arn=&region=` | Up to ten `{ status, task_handle?, moved?, total?, started_ms?, destination?, failure? }` rows. Counts are approximate and may be unavailable. |
-| POST /aws/accounts/{id}/sqs/queues/redrive/cancel | Account `sqs_redrive` | `{ source_arn, task_handle, confirm_name? }` and `?region=` | Approximate moved count or null. The source must currently report this running task, otherwise 409. Same prod confirmation as start. Audited as `aws.sqs.redrive.cancel`. Already moved messages remain delivered. |
+| POST /aws/accounts/{id}/sqs/queues/redrive | AwsSqs:Edit | `{ source_arn, destination_arn?, confirm_name? }` (`confirm_name` = the source queue name, required on a **prod** account; an agent credential's ⇒ 403) | `{ task_handle }` (`start-message-move-task`) — audited `aws.sqs.redrive` with `ok` / `error` |
 
 ### EC2
 
 | Method & path | Auth | Request | Response |
 |---|---|---|---|
 | GET /aws/accounts/{id}/ec2/instances | AwsEc2:View | `?region=&state=&q=&max=&token=` (`state` ∈ pending/running/shutting-down/terminated/stopping/stopped; `q` filters id/name/ips/type client-side; `region=all` ⇒ every enabled region) | `{ instances: Ec2Instance[], truncated?, region_errors? }` (rows carry `region` on `region=all`). The in-process lister stops after 20 pages (20,000 instances): then `truncated: true` and a `region_errors` row `{ region, message, truncated: true }` says the list is partial (per region on `region=all`). For one region, use `max` and `token`; continue with the returned `next_token`. |
-| GET /aws/accounts/{id}/ec2/instances/{instance_id} | AwsEc2:View | `?region=` | `Ec2Instance & { raw, termination_protection?, instance_check?, system_check? }` with null for unavailable optional checks |
+| GET /aws/accounts/{id}/ec2/instances/{instance_id} | AwsEc2:View | `?region=` | `Ec2Instance & { raw }` |
 | POST /aws/accounts/{id}/ec2/instances/{instance_id}/start | AwsEc2:Edit | `{ confirm_id? }` (`?region=`) | `{ previous_state, current_state }` — audited `aws.ec2.start` |
 | POST /aws/accounts/{id}/ec2/instances/{instance_id}/stop | AwsEc2:Edit | `{ confirm_id }` (must equal the instance id; an agent credential's confirm ⇒ 403) | `{ previous_state, current_state }` — audited `aws.ec2.stop` |
 | POST /aws/accounts/{id}/ec2/instances/{instance_id}/reboot | AwsEc2:Edit | `{ confirm_id }` (must equal the instance id; an agent credential's confirm ⇒ 403) | `{ previous_state, current_state }` (reboot returns no state change; both are the observed state) — audited `aws.ec2.reboot` |
@@ -6757,12 +6440,12 @@ public_ip, launch_time, platform, vpc_id, subnet_id, tags: Record<string,string>
 
 | Method & path | Auth | Request | Response |
 |---|---|---|---|
-| GET /aws/accounts/{id}/athena/workgroups | AwsAthena:View | `?region=` | `{ workgroups: { name, state, output_location?, details_loaded, cutoff_bytes?, enforce_configuration? }[] }` (list rows use cached detail when available) |
-| GET /aws/accounts/{id}/athena/workgroups/{name} | AwsAthena:View | `?region=` | One workgroup with loaded detail and optional `output_location`, `cutoff_bytes` and `enforce_configuration`. |
+| GET /aws/accounts/{id}/athena/workgroups | AwsAthena:View | `?region=` | `{ workgroups: { name, state, output_location?, details_loaded }[] }` (list rows use cached detail when available) |
+| GET /aws/accounts/{id}/athena/workgroups/{name} | AwsAthena:View | `?region=` | One workgroup with loaded detail and `output_location` when configured. |
 | GET /aws/accounts/{id}/athena/databases | AwsAthena:View | `?catalog=AwsDataCatalog&region=` | `{ databases: string[] }` |
 | GET /aws/accounts/{id}/athena/tables | AwsAthena:View | `?database=&catalog=&region=` | `{ tables: { name, type, columns: { name, type }[] }[] }` (`list-table-metadata`; partition keys appended to `columns`) |
 | GET /aws/accounts/{id}/athena/history | AwsAthena:View | `?workgroup=&max=&region=` (`max` ≤ 50) | `{ executions: { id, query, state, submitted_at, completed_at?, data_scanned_bytes?, execution_ms? }[] }` |
-| POST /aws/accounts/{id}/athena/query | AwsAthena:Edit | `{ sql, database?, workgroup?, output_location?, confirm?, max_scan_bytes? }` (`?region=`) | `{ query_execution_id }` — supplying `max_scan_bytes` requires a fresh GetWorkGroup with a positive per-query cutoff at or below that many bytes. Missing or larger cutoffs return 400 before submission. This is an Athena cancellation threshold, and billed bytes may exceed it. 400 with a hint when neither the workgroup nor the request carries an output location; the SQL reaches the CLI on stdin (`--query-string file:///dev/stdin`); on a `prod` account a statement that is not a plain read (leading keyword other than `SELECT`/`WITH`/`SHOW`/`DESCRIBE`/`DESC`/`VALUES`/`TABLE`/non-`ANALYZE` `EXPLAIN` — i.e. DDL, DML, CTAS, `MSCK`, `UNLOAD`) is refused with 400 `confirm_required: …` unless `confirm: true` (the UI sets it only after the person confirms; the MCP tool never forwards it); audited `aws.athena.execute` (SQL clipped to 2000 chars) |
+| POST /aws/accounts/{id}/athena/query | AwsAthena:Edit | `{ sql, database?, workgroup?, output_location?, confirm? }` (`?region=`) | `{ query_execution_id }` — 400 with a hint when neither the workgroup nor the request carries an output location; the SQL reaches the CLI on stdin (`--query-string file:///dev/stdin`); on a `prod` account a statement that is not a plain read (leading keyword other than `SELECT`/`WITH`/`SHOW`/`DESCRIBE`/`DESC`/`VALUES`/`TABLE`/non-`ANALYZE` `EXPLAIN` — i.e. DDL, DML, CTAS, `MSCK`, `UNLOAD`) is refused with 400 `confirm_required: …` unless `confirm: true` (the UI sets it only after the person confirms; the MCP tool never forwards it); audited `aws.athena.execute` (SQL clipped to 2000 chars) |
 | GET /aws/accounts/{id}/athena/query/{qid} | AwsAthena:View | `?token=&max=&region=` (`max` ≤ 1000) | `AthenaQueryStatus { state: QUEUED\|RUNNING\|SUCCEEDED\|FAILED\|CANCELLED, reason?, stats: { data_scanned_bytes, execution_ms }, result?: QueryResult, next_token? }` — `result` only when `SUCCEEDED`, in the DB Explorer `QueryResult` shape (`columns: { name, type_hint }[]`, `rows: unknown[][]`, `stats: { duration_ms, row_count, bytes_read }`, `truncated`); the header row is dropped on the first page. Continuation pages retain execution stats after cache expiry. |
 | POST /aws/accounts/{id}/athena/query/{qid}/cancel | AwsAthena:View | `?region=` | 204 (`stop-query-execution`) |
 
@@ -6772,7 +6455,7 @@ public_ip, launch_time, platform, vpc_id, subnet_id, tags: Record<string,string>
 |---|---|---|---|
 | GET /aws/accounts/{id}/eks/clusters | AwsEks:View | `?region=` (`all` ⇒ every enabled region, rows carry `region`, plus `region_errors?`) | `{ clusters: { name, status, version, endpoint, arn, created_at }[] }` (paged list with optional detail). For one region, `max` and `token` page the list, which can return `next_token` and `truncated`. A cluster can carry `details_pending`. |
 | GET /aws/accounts/{id}/eks/clusters/{name} | AwsEks:View | `?region=` | `{ cluster: Value, nodegroups: { name, status, desired, min, max, instance_types, ami_type }[] }`. Partial nodegroup reads can return `nodegroup_errors: [{name, message}]` and `nodegroups_truncated`. |
-| POST /aws/accounts/{id}/eks/clusters/{name}/import-kubeconfig | AwsEks:Edit **and** `kubernetes:Admin` (checked in the handler) | `{ cluster_name_override?, default_namespace? }` (`?region=`) | 409 for a name or context collision. 201 `K8sCluster` — `aws eks update-kubeconfig --kubeconfig <data_dir>/kube/<new_id>.yaml --alias <name>` (file 0600), then a `k8s_clusters` row `source: "eks"`, `aws_account_id: id`; emits `k8s_cluster_updated`; audited `aws.eks.import_kubeconfig`. The generated file must pass the **exec-plugin allow-list** (S11-303) or it is removed and nothing is registered |
+| POST /aws/accounts/{id}/eks/clusters/{name}/import-kubeconfig | AwsEks:Edit **and** `kubernetes:Admin` (checked in the handler) | `{ cluster_name_override?, default_namespace? }` (`?region=`) | 201 `K8sCluster` — `aws eks update-kubeconfig --kubeconfig <data_dir>/kube/<new_id>.yaml --alias <name>` (file 0600), then a `k8s_clusters` row `source: "eks"`, `aws_account_id: id`; emits `k8s_cluster_updated`; audited `aws.eks.import_kubeconfig`. The generated file must pass the **exec-plugin allow-list** (S11-303) or it is removed and nothing is registered |
 
 ### RDS (read-only — every route is `AwsRds:View`)
 
@@ -6870,9 +6553,9 @@ Admin = cluster registry + installs (see `crates/otto-server/src/policy.rs`).
 | POST /k8s/clusters/{id}/test | kubernetes:View | — | `{ ok, latency_ms, message, server_version? }` (`kubectl version -o json --request-timeout=8s`; success bumps `last_used_at`) |
 | GET /k8s/clusters/{id}/capabilities?refresh= | kubernetes:View | — | `K8sCapabilities { server_version?, metrics_server, argo_rollouts, argocd, checked_at }` — cached in the row (`capabilities`), `refresh=true` re-probes (`version`, `get --raw /apis/metrics.k8s.io/v1beta1`, `api-resources --api-group=argoproj.io -o name`) |
 | GET /k8s/clusters/{id}/namespaces | kubernetes:View | — | `{ namespaces: { name, status, age_seconds }[], partial }` — `partial: true` when the cluster-wide list was refused (RBAC) and only the known namespaces are returned |
-| GET /k8s/clusters/{id}/nodes | kubernetes:View | — | `{ nodes: NodeRow[] }` including `pressure: string[]` of active pressure conditions — `get nodes` merged with metrics-server node usage when available |
-| GET /k8s/clusters/{id}/resources?kind=&ns=&label=&q= | kubernetes:View | — | `{ kind, items: K8sRow[], has_metrics }` — `kind ∈ pods, deployments, statefulsets, daemonsets, replicasets, jobs, cronjobs, services, ingresses, configmaps, secrets, pvcs, hpas, rollouts, applications, events` (short names like `po`/`deploy`/`svc` accepted); `ns` empty/absent ⇒ all namespaces (`-A`); `label` ⇒ `-l`; `q` ⇒ case-insensitive substring over name/namespace/status/node/ip/images/labels/extra; pods include `extra.uid` and `extra.pod_ready` when reported and get `cpu`/`mem` merged from metrics-server when the cluster has it (`has_metrics`). For `kind=deployments` on clusters with Argo Rollouts where any Deployment on the page has `desired=0`, matching `workloadRef` Rollouts enrich those rows with live readiness/counts (`status: "Rollout (<phase>)"`, `extra.managed_by_rollout`, and fallback `extra.selector`); Rollout rows also carry `extra.workload_ref` and `status: "ScaledDown"` when scaled to 0. **Cached + conditional** (perf K2): identical requests (same cluster/kind/ns/label/q and metrics visibility; the caller's access is still checked per request) share one kubectl list for 10 s — the UI's poll floor (single-flight; a k8s action drops the cluster's cached lists); the body also carries `version` and the response an `ETag: "<version>"` header; a request with `If-None-Match: "<version>"` for an unchanged list gets `304 Not Modified` with no body. Lists are paged off the API server through a per-cluster GET-only list `kubectl proxy` while a console polls (stopped after 2 min idle; kubectl fallback, perf R3). `version` hashes each object's `metadata.uid` + `resourceVersion` in list order (+ pod `cpu`/`mem` quantised to 10 m / 1 MiB) — never the rendered rows, whose `age_seconds` moves every second (perf R1); so it survives cache misses and the UI renders Age from `created_at`. `last_used_at` is written at most once a minute per cluster. `limit` and `continue_token` page the same inventory query. The response carries `truncated` and a `continue_token` when the listing can resume. |
-| GET /k8s/clusters/{id}/resource?kind=&ns=&name= | kubernetes:View | — | `{ manifest, describe, events: { type, reason, message, count, first_seen?, last_seen }[], renew_at?, credential_expires_at?, budgets? }` — `manifest` has `managedFields` stripped and, for Secrets, every `data`/`stringData` value (and the last-applied annotation) replaced by `"<redacted>"`; `kind` additionally accepts `nodes`/`namespaces` (then `ns` is ignored); events are selected by the object's UID, newest first. Use `sections=manifest,describe,events` to select sections. Events derive the UID from the authorized manifest. The legacy `uid` hint is shape-validated. Events failures can appear as `events_error`. `renew_at` is the optional cached credential renewal deadline in Unix seconds. Only a fresh, matching credential with a provider-reported expiration returns `credential_expires_at` (Unix seconds). With `budgets=true&sections=manifest` for a Deployment, StatefulSet, DaemonSet or Rollout, namespace `resources_view` permits a same-namespace disruption budget read. `budgets` lists template matches as `{name, allowed, required}`. Null counts mean stale budget status. Missing or null budgets mean unknown coverage. |
+| GET /k8s/clusters/{id}/nodes | kubernetes:View | — | `{ nodes: NodeRow[] }` — `get nodes` merged with metrics-server node usage when available |
+| GET /k8s/clusters/{id}/resources?kind=&ns=&label=&q= | kubernetes:View | — | `{ kind, items: K8sRow[], has_metrics }` — `kind ∈ pods, deployments, statefulsets, daemonsets, replicasets, jobs, cronjobs, services, ingresses, configmaps, secrets, pvcs, hpas, rollouts, applications, events` (short names like `po`/`deploy`/`svc` accepted); `ns` empty/absent ⇒ all namespaces (`-A`); `label` ⇒ `-l`; `q` ⇒ case-insensitive substring over name/namespace/status/node/ip/images/labels/extra; pods get `cpu`/`mem` merged from metrics-server when the cluster has it (`has_metrics`). For `kind=deployments` on clusters with Argo Rollouts where any Deployment on the page has `desired=0`, matching `workloadRef` Rollouts enrich those rows with live readiness/counts (`status: "Rollout (<phase>)"`, `extra.managed_by_rollout`, and fallback `extra.selector`); Rollout rows also carry `extra.workload_ref` and `status: "ScaledDown"` when scaled to 0. **Cached + conditional** (perf K2): identical requests (same cluster/kind/ns/label/q and metrics visibility; the caller's access is still checked per request) share one kubectl list for 10 s — the UI's poll floor (single-flight; a k8s action drops the cluster's cached lists); the body also carries `version` and the response an `ETag: "<version>"` header; a request with `If-None-Match: "<version>"` for an unchanged list gets `304 Not Modified` with no body. Lists are paged off the API server through a per-cluster GET-only list `kubectl proxy` while a console polls (stopped after 2 min idle; kubectl fallback, perf R3). `version` hashes each object's `metadata.uid` + `resourceVersion` in list order (+ pod `cpu`/`mem` quantised to 10 m / 1 MiB) — never the rendered rows, whose `age_seconds` moves every second (perf R1); so it survives cache misses and the UI renders Age from `created_at`. `last_used_at` is written at most once a minute per cluster. `limit` and `continue_token` page the same inventory query. The response carries `truncated` and a `continue_token` when the listing can resume. |
+| GET /k8s/clusters/{id}/resource?kind=&ns=&name= | kubernetes:View | — | `{ manifest, describe, events: { type, reason, message, count, last_seen }[] }` — `manifest` has `managedFields` stripped and, for Secrets, every `data`/`stringData` value (and the last-applied annotation) replaced by `"<redacted>"`; `kind` additionally accepts `nodes`/`namespaces` (then `ns` is ignored); events are selected by the object's UID, newest first. Use `sections=manifest,describe,events` to select sections. Events derive the UID from the authorized manifest. The legacy `uid` hint is shape-validated. Events failures can appear as `events_error`. |
 | GET /k8s/clusters/{id}/pods/{ns}/{name}/containers | kubernetes:View | — | `{ containers: { name, image, ready, state, restarts, init }[] }` (init containers first; `state` is `running` / `waiting:<Reason>` / `terminated:<Reason>`) |
 | GET /k8s/clusters/{id}/pods/{ns}/{name}/logs?container=&tail=500&since=&previous=&follow=&timestamps= | kubernetes:View | — | `text/plain`. Non-follow: 60 s budget, tail-capped at 5 MiB (a `[otto: output truncated …]` first line marks it). `follow=true` ⇒ chunked stream that stays open on `kubectl logs -f`; the child is killed when the client disconnects. `since` accepts a duration (`10m`) or an RFC3339 instant; `tail=-1` ⇒ no `--tail` |
 | GET /k8s/clusters/{id}/logs?ns=&selector=&container=&tail=500&since=&previous=&follow=&timestamps= | kubernetes:View | — | `text/plain` — workload-level logs: `kubectl logs -n <ns> -l <selector> --prefix --max-log-requests=100 [--all-containers]` so every line starts with `[pod/<pod>/<container>] `; same one-shot / follow / cap semantics as the per-pod route. `selector` is the workload row's `extra.selector` (`spec.selector.matchLabels` as `k=v,k=v`, present on deployments / statefulsets / daemonsets / replicasets / jobs / rollouts). 400 when `ns` or `selector` is empty |
@@ -7002,14 +6685,13 @@ includes that scope).
 |---|---|---|---|
 | GET /k8s/clusters/{id}/monitor | View | — | `{ config: MonitorConfig, status: MonitorStatus \| null, presets: [{ id, title, probes: Probe[] }] }` |
 | PUT /k8s/clusters/{id}/monitor | Edit | `MonitorConfig` (full replace) | same as GET; `400 invalid` names the offending field; `409` when `enabled` and ClickHouse is off; audited `k8s.monitor.update` |
-| POST /k8s/clusters/{id}/monitor/test | Edit | `{ ns?, pod? }` (defaults: first configured namespace, first Running non-excluded pod) | `{ namespace, pod, workload, transport, metrics_server, probes: [{ name, ok, status?, ms?, bytes?, failed_fields?: string[], port?, samples: [{metric, labels, value}] (≤50), sample_count, labels, parse_errors, capped, body_preview, error? }] }` |
+| POST /k8s/clusters/{id}/monitor/test | Edit | `{ ns?, pod? }` (defaults: first configured namespace, first Running non-excluded pod) | `{ namespace, pod, workload, transport, metrics_server, probes: [{ name, ok, status?, ms?, port?, samples: [{metric, labels, value}] (≤50), sample_count, labels, parse_errors, capped, body_preview, error? }] }` |
 | POST /k8s/clusters/{id}/monitor/run | Edit | — | `MonitorStatus` — runs one cycle inline (schema ensured first) |
 | GET /k8s/monitor/overview?window=24h | View | — | `OverviewRow[]`, one per registered cluster (disabled clusters carry `enabled:false`, `health:"off"`) |
-| POST /k8s/clusters/{id}/monitor/workloads | Edit + namespace `metrics`, signed-in person only | `{ target: { namespace, workload, kind }, mute: boolean }` | `{ target, maintenance_until: number or null }` — 30 minutes for this caller, no extension on retries. Resume or daemon restart clears it. Mute requires an unambiguous current owner and is audited. Scoped workload reads add `maintenance_until` in Unix seconds after shared cache lookup. |
 | GET /k8s/clusters/{id}/monitor/workloads?window=1h&ns= | View | — | `{ window, step_secs, enabled, status, namespaces: string[] /* all, unfiltered */, workloads: WorkloadRow[] }` — for a namespace-scoped caller (no cluster-wide `metrics`) `namespaces`/`workloads` are limited to the grant and `status` is redacted (pod counts and `cycle_ms` 0, `last_error` "", `metrics_server` reduced to its status word, `restricted: true`; `last_cycle_at`/`last_ok_at` kept) |
 | GET /k8s/clusters/{id}/monitor/series?metric=&workload=&pod=&ns=&window=1h&step= | View | — | `{ metric, kind: "gauge"\|"rate", step_secs, points: [{ t, v }] }` — counters (`*_total`, `*_count`, `*_sum`, `*_bucket`) are returned as per-second rates; `step_secs` is rounded up to whole minutes / 5 minutes / hours (≥ 60 s for windows ≥ 24 min, whole hours for windows ≥ 24 h) so the chart reads a rollup |
 | GET /k8s/clusters/{id}/monitor/events?window=24h&class=&workload=&ns=&limit=200 | View | — | `MonitorEvent[]` newest first; `class` ∈ `oom\|crash\|probe\|planned\|completed\|unknown` filters classified rows, `k8s_event` returns raw cluster events |
-| GET /k8s/clusters/{id}/monitor/health?window=1h | View + cluster-wide `metrics` grant | — | `Health` — the compact digest the `k8s_health` MCP tool returns (≤20 entries per list). Personal `maintenance: [{namespace, workload, kind, until}]` excludes verified muted workloads from alert calculations and pod totals. Raw coverage, collector health and deployments remain visible. Personalized digests bypass shared caching |
+| GET /k8s/clusters/{id}/monitor/health?window=1h | View + cluster-wide `metrics` grant | — | `Health` — the compact digest the `k8s_health` MCP tool returns (≤20 entries per list) |
 
 `window` accepts `<n>m|h|d` (max `90d`). `metric`, `workload`, `pod`, `ns`
 and `class` must match `^[A-Za-z0-9_.:/-]{1,128}$` (400 otherwise).
@@ -7079,13 +6761,11 @@ OverviewRow { cluster: { id, name, environment, color }; enabled; interval_secs;
               health: 'healthy'|'degraded'|'incident'|'off'|'unknown'; window;
               pods: { running, pending, failed, crashloop, total };
               restarts: { oom, crash, probe, unknown } /* in-place, unplanned */; churn /* planned pod replacements */;
-              coverage?: { pods, memory, metrics_server, probes, failed_probes }
-              mem: { used, limit, pct } /* sampled pods with limits */; rps; err_pct; drift: [{ workload, versions[] }]; workloads }
+              mem: { used, limit, pct }; rps; err_pct; drift: [{ workload, versions[] }]; workloads }
 WorkloadRow { namespace; workload; kind; pods; ready;
               mem_bytes /* sum over pods (capacity) */; mem_limit; mem_pct /* WORST pod vs its own limit */;
               mem_avg; mem_max; mem_max_pod; mem_sampled /* pods with a memory sample */;
-              probe_sampled; probe_failures; metrics_sampled;
-              pods_detail: [{ pod, node, phase, ready, version, mem_bytes, mem_limit, mem_pct, memory_observed, metrics_observed: boolean|null, probe_failures: number|null,
+              pods_detail: [{ pod, node, phase, ready, version, mem_bytes, mem_limit, mem_pct,
                               restarts_lifetime, restarts: { oom, crash, probe, unknown } /* in window */,
                               crashloop, age_seconds }];
               mem_trend_pct?;
@@ -7101,14 +6781,11 @@ MonitorEvent { ts; namespace; workload; pod; container; kind: 'restart'|'churn'|
                // kind 'version' = the workload's dominant build version changed; reason "<from> → <to>",
                // detail.next_restarts = pods already on the new version (class 'planned', planned_by 'rollout')
 Health { cluster; cluster_id; environment; window; collected_at;
-         coverage: { pods, memory, metrics_server, probes, failed_probes };
          collector: { enabled, ok, last_ok_at, error, transport, metrics_server, pods_seen, pods_scraped, pods_failed, cycle_ms };
          pods; unplanned_restarts; restarts: { oom: [...], crash: [...], probe: [...], unknown: [...] };
          churn: [{ workload, class, pods, by }]; deployments: [{ namespace, workload, from, to, at }];
          memory_outliers; error_rate; latency; drift; thresholds }
 ```
-
-Coverage counts pods with metrics-server and probe results in the last snapshot. Memory uses the latest sample within 15 minutes, excluding superseded pods and prior metrics-server readings when the latest cycle has none. `failed_probes` totals failing checks in the latest per-pod observations. Probe series include `otto_probe_failures`, `otto_probe_response_bytes` (sum of decoded response body sizes) and `otto_probe_slowest_ms` (maximum response latency in a cycle). A cycle without responses omits size and latency. The probe test reports body bytes and field paths that failed JSON mapping.
 
 Restart classes (spec `docs/superpowers/specs/2026-09-05-k8s-monitoring-dashboard-design.md`):
 `oom` (lastState `OOMKilled` / `OOMKilling` event), `probe` (`Unhealthy` liveness
@@ -7244,7 +6921,7 @@ Templates use only `{name}` (the job's deploy name) and `{project}`; any other `
 | DELETE /jenkins/controllers/{id}/env-presets | ci:Edit, person | — | 204 |
 | PUT /jenkins/controllers/{id}/env-link?job= | ci:Edit, person | `JenkinsJobLink { deploy_name, project?, source_repo?, source_path?, releases_filter?, deploy_repo?, version_file?, version_key?, environments? }` — every optional field overrides the preset set; `environments` replaces the preset list as a whole | `JenkinsEnvResolvedLink` (templates filled). 400 when it does not resolve against the saved presets |
 | DELETE /jenkins/controllers/{id}/env-link?job= | ci:Edit, person | — | 204 |
-| GET /jenkins/controllers/{id}/environments?job=&kept=&fresh= | ci:View | — | `JenkinsEnvironments { job, link: JenkinsEnvResolvedLink, rows: JenkinsEnvRow[], read_at, refreshing }`; 404 when the job has no link. **Saved answer:** the daemon keeps its last answer per resolved link on disk (`<data_dir>/jenkins/env-git/answers/`, survives a restart) and answers from it to a **`kept=1`** read (the tab's paint and warm-up reads) at once — no network git on the request path — with `read_at` = when that read landed and `refreshing: true`, while one read refreshes it behind (one at a time per link: a request during it joins it). A plain read (`otto.ci_environments`, a script) and `fresh=1` (wins over `kept=1`) wait for that read (joining the one in flight, else starting it) and answer its rows with `refreshing: false` — `fresh=1` is the Refresh button and the UI's follow-up after `refreshing: true`. A link never read before waits for the read. A row: `{ name, branch, path, version_path, web_url?, argocd_app?, commit?: { sha, subject, author, date }, changed?: { sha, subject, author, date }, introduced?: { sha, subject, author, date }, version_note?, version?, build?, source_commit?, source?: { sha, subject, author, date }, error? }` — `commit` = the branch head (what Argo CD syncs); `changed` = with a `path`, the newest commit that touched it (a link with paths or a version key fetches 100 commits of history instead of the heads only; absent past that); `introduced` identifies the commit that set the current version scalar across up to 20 first-parent edits, or the commit whose subject supplied the version. Missing history or unavailable prior blobs leave the origin unknown. `version_note` reports YAML or dotted-key issues even when the subject supplies a fallback. `version` from `version_key` in the file, else the word after `ver:`/`version:` in the subject of `changed`, else of the head commit; `build` = the last all-digit dash part after the first (`6.0.1-334-abc1234` → 334); `source_commit` = a 7–40 hex tail; `source` = that commit (its author: whose change the row deploys) read locally from the source repository's cache, which the source card's fetch fills — absent while the cache lacks it (never fetched for the table; the sources read's `commits` names it then, and without either the UI names the deploy commit's author and says so); `web_url` = the branch + path on GitHub / GitLab / Bitbucket Cloud / Bitbucket Server, absent for other hosts; `error` = "No such branch…" or the git error for that row. Network: one `git fetch` of the linked branches (learns the heads; it brings their files up to 32 KB — `blob:limit=32k`, depth 1 or the 100-commit history of a link with paths or a version key — the version files among them) — 1 network git, first read or not, whatever the number of rows; a version file over 32 KB adds one fetch of those files; a linked branch missing on the remote adds `ls-remote` + a fetch of the others. Behind `otto.ci_environments` |
+| GET /jenkins/controllers/{id}/environments?job=&kept=&fresh= | ci:View | — | `JenkinsEnvironments { job, link: JenkinsEnvResolvedLink, rows: JenkinsEnvRow[], read_at, refreshing }`; 404 when the job has no link. **Saved answer:** the daemon keeps its last answer per resolved link on disk (`<data_dir>/jenkins/env-git/answers/`, survives a restart) and answers from it to a **`kept=1`** read (the tab's paint and warm-up reads) at once — no network git on the request path — with `read_at` = when that read landed and `refreshing: true`, while one read refreshes it behind (one at a time per link: a request during it joins it). A plain read (`otto.ci_environments`, a script) and `fresh=1` (wins over `kept=1`) wait for that read (joining the one in flight, else starting it) and answer its rows with `refreshing: false` — `fresh=1` is the Refresh button and the UI's follow-up after `refreshing: true`. A link never read before waits for the read. A row: `{ name, branch, path, version_path, web_url?, argocd_app?, commit?: { sha, subject, author, date }, changed?: { sha, subject, author, date }, version?, build?, source_commit?, source?: { sha, subject, author, date }, error? }` — `commit` = the branch head (what Argo CD syncs); `changed` = with a `path`, the newest commit that touched it (a link with paths fetches 100 commits of history instead of the heads only; absent past that); `version` from `version_key` in the file, else the word after `ver:`/`version:` in the subject of `changed`, else of the head commit; `build` = the last all-digit dash part after the first (`6.0.1-334-abc1234` → 334); `source_commit` = a 7–40 hex tail; `source` = that commit (its author: whose change the row deploys) read locally from the source repository's cache, which the source card's fetch fills — absent while the cache lacks it (never fetched for the table; the sources read's `commits` names it then, and without either the UI names the deploy commit's author and says so); `web_url` = the branch + path on GitHub / GitLab / Bitbucket Cloud / Bitbucket Server, absent for other hosts; `error` = "No such branch…" or the git error for that row. Network: one `git fetch` of the linked branches (learns the heads; it brings their files up to 32 KB — `blob:limit=32k`, depth 1 or the 100-commit history of a link with paths — the version files among them) — 1 network git, first read or not, whatever the number of rows; a version file over 32 KB adds one fetch of those files; a linked branch missing on the remote adds `ls-remote` + a fetch of the others. Behind `otto.ci_environments` |
 | GET /jenkins/controllers/{id}/environments/compare?job=&from=&to= | ci:View | — | `JenkinsEnvCompare { from: JenkinsEnvRow, to: JenkinsEnvRow, diff, source? }` — what moving `from`'s version into `to` would change; both rows are read from the cache the last `…/environments` read left (the deploy repository is read over the network only when the cache lacks a branch): `diff` = unified diff of the version file, `to`'s branch+path → `from`'s; with a source repository, `source = { repo, ahead: Commit[], behind: Commit[], note? }` (commits in `from`'s source commit and not `to`'s, and back; ≤ 100 each; only those touching `source_path` when set) from the cache when it holds both source commits (no network), else from a commits-only fetch of the release branches/tags the releases filter matches (when it is empty: the last 30 branches by name, and `limited` says so when there are more) plus, for a source commit the cache lacks, the branches and tags whose tip is it, else the first 10 branches whose name contains its version's release; `note` says why none could be listed (a commit on none of them: it may be on a branch that no longer exists). Names match case-insensitively; 404 unknown environment, 400 when either has no branch head |
 | GET /jenkins/controllers/{id}/environments/sources?job=&filter=&commits=&kept=&fresh= | ci:View | — | `JenkinsEnvSources { repo, filter, refs: [{ name, kind: "branch" \| "tag", commit, date? }], truncated, commits?, read_at, refreshing }` — the read: `git ls-remote`, the first 500 by name descending, then one fetch of the listed refs' history the cache lacks (the compare's: commits, plus trees with a `source_path`) and their dates in one local read; `date` (RFC 3339) = an annotated tag's own date, else the commit's committer date; ordered newest first, undated last by name. When that fetch fails or times out: only the dates the cache already had (not an error). Saved per repository + filter + source path and answered like `…/environments` (only `kept=1` gets the saved answer, `refreshing`, no network git; a plain read and `fresh=1` wait); a `kept=1` first read ever answers once `ls-remote` lists the refs (one network git), dated where the cache already holds a ref, with `refreshing: true` while the history fetch runs behind; `filter` (default: the link's `releases_filter`) is "name contains": comma-separated words, any of them, case-insensitive, not a pattern. `commits` (comma-separated, ≤ 500: the rows' `version`s, or bare 7–40 hex source commits): the history of the refs holding each source commit the cache lacks rides in that one fetch, whatever the filter — the branches and tags whose tip is that commit, else the first 10 branches whose name contains the version's release (its first dash part); the listed `refs` stay the filter's. Those the cache holds come back in `commits` (local reads, also on a saved answer) (`{ <commit>: { sha, subject, author, date } }`, absent when none). 400 without a source repository |
 
@@ -7288,15 +6965,15 @@ addressed with `?app_namespace=` on every per-app route.
 | PATCH /argocd/connections/{id} | ci:Admin | partial `{ name?, url?, token?, workspace_id?, environment?, color?, allow_private? }` (`token` absent or empty keeps the stored one; `""` clears `color`) | `ArgoCdConnection` — a `url` on another origin needs `token` again (400 otherwise, nothing changes) |
 | DELETE /argocd/connections/{id} | ci:Admin | — | 204 — also deletes the Keychain item |
 | POST /argocd/connections/{id}/test | ci:View | — | `ArgoCdTestResp { ok, latency_ms, message, problem?, version?, username?, can_sync: "yes"\|"no"\|"unknown" }` — always 200; `GET /api/version`, `GET /api/v1/session/userinfo` (`loggedIn: false` = the token was not accepted, `problem: "auth"`) and `GET /api/v1/account/can-i/applications/sync/*`; `problem ∈ refused\|unreachable\|auth\|permission\|not_found\|redirected\|too_large\|upstream` |
-| GET /argocd/connections/{id}/apps?project=&q= | ci:View | — | `ArgoCdApp[]` (name-sorted) — `GET /api/v1/applications` (`projects=` when `project` is given; `q` = case-insensitive substring of the name, applied here), each mapped to only what a list shows: `{ name, app_namespace?, previous_names?, project, sync, health, health_message?, revision?, repo?, path?, chart?, target_revision?, images, destination: { server?, name?, namespace? }, auto_sync, operation?: { phase, message?, started_at?, finished_at? }, reconciled_at? }` — `previous_names` lists up to 12 former names from the comma-separated `otto.dev/previous-names` annotation. `sync` = `status.sync.status` (Synced, OutOfSync, Unknown), `health` = `status.health.status` (Healthy, Progressing, Degraded, Suspended, Missing, Unknown), `revision` = `status.sync.revision` (the first of `revisions` for a multi-source app), `repo`/`path`/`chart`/`target_revision` from `spec.source` (else the first of `spec.sources`), `images` = `status.summary.images`, `auto_sync` = `spec.syncPolicy.automated` present and not `enabled: false`, `operation` = `status.operationState` |
-| GET /argocd/connections/{id}/apps/{app} | ci:View | `?app_namespace=&windows=true` | `ArgoCdAppDetail` = `ArgoCdApp` + `{ history: [{ id, revision, deployed_at?, deploy_started_at?, initiated_by?: { username?, automated }, source?: { repo?, path?, chart?, target_revision? } }] (newest first), conditions: [{ type, message, last_transition? }], resources: [{ group?, version, kind, namespace?, name, status?, health?, health_message?, hook, requires_pruning, wave? }], last_operation?: { phase, message?, started_at?, finished_at?, revision?, dry_run, prune, initiated_by?, results: [{ group?, kind, namespace?, name, status?, message?, hook_phase?, sync_phase? }] }, external_urls, selective_sync: true, windows?: { can_sync: boolean or null, assigned: [{kind, schedule, duration, timezone: string or null}] }, sync_policy: { automated, prune, self_heal } }` — `selective_sync` advertises daemon support for resource selection. Only request `windows=true` for a sync preview, which reads the application’s `syncwindows` policy |
-| GET /argocd/connections/{id}/apps/{app}/tree | ci:View | `?app_namespace=&inspect=true` | `ArgoCdTree { nodes: [{ uid, group?, version, kind, namespace?, name, parents: string[] (uids), health?: { status, message? }, images, info: [{ name, value }], created_at? }], observations?: [{uid, available, containers: [{name,image,digest: string or null,ready}], metrics: [{name,phase,value: number or null,measured_at: timestamp or null}]}] }` — `resource-tree` without orphaned nodes. A Rollout's AnalysisRuns, Experiments and ReplicaSets are nodes like any other. Only `inspect=true` fetches live observations for up to 40 Pod or AnalysisRun nodes in groups of four. Unreadable or replaced UIDs are unavailable. Only repository-qualified SHA-256 image IDs are joined to builds |
+| GET /argocd/connections/{id}/apps?project=&q= | ci:View | — | `ArgoCdApp[]` (name-sorted) — `GET /api/v1/applications` (`projects=` when `project` is given; `q` = case-insensitive substring of the name, applied here), each mapped to only what a list shows: `{ name, app_namespace?, project, sync, health, health_message?, revision?, repo?, path?, chart?, target_revision?, images, destination: { server?, name?, namespace? }, auto_sync, operation?: { phase, message?, started_at?, finished_at? }, reconciled_at? }` — `sync` = `status.sync.status` (Synced, OutOfSync, Unknown), `health` = `status.health.status` (Healthy, Progressing, Degraded, Suspended, Missing, Unknown), `revision` = `status.sync.revision` (the first of `revisions` for a multi-source app), `repo`/`path`/`chart`/`target_revision` from `spec.source` (else the first of `spec.sources`), `images` = `status.summary.images`, `auto_sync` = `spec.syncPolicy.automated` present and not `enabled: false`, `operation` = `status.operationState` |
+| GET /argocd/connections/{id}/apps/{app} | ci:View | `?app_namespace=` | `ArgoCdAppDetail` = `ArgoCdApp` + `{ history: [{ id, revision, deployed_at?, deploy_started_at?, initiated_by?: { username?, automated }, source?: { repo?, path?, chart?, target_revision? } }] (newest first), conditions: [{ type, message, last_transition? }], resources: [{ group?, version, kind, namespace?, name, status?, health?, health_message?, hook, requires_pruning }], last_operation?: { phase, message?, started_at?, finished_at?, revision?, dry_run, prune, initiated_by?, results: [{ group?, kind, namespace?, name, status?, message?, hook_phase?, sync_phase? }] }, external_urls, sync_policy: { automated, prune, self_heal } }` |
+| GET /argocd/connections/{id}/apps/{app}/tree | ci:View | `?app_namespace=` | `ArgoCdTree { nodes: [{ uid, group?, version, kind, namespace?, name, parents: string[] (uids), health?: { status, message? }, images, info: [{ name, value }], created_at? }] }` — `resource-tree` without orphaned nodes. A Rollout's AnalysisRuns, Experiments and ReplicaSets are nodes like any other |
 | GET /argocd/connections/{id}/apps/{app}/events | ci:View | `?app_namespace=&resource_namespace=&resource_name=&resource_uid=` | `ArgoCdEvent[]` (newest first, ≤ 200) — `{ type, reason, message, count, first_seen?, last_seen?, object: { kind, name, namespace? }, source? }`; the application's own events, or one resource's with the `resource_*` filters |
 | GET /argocd/connections/{id}/apps/{app}/diff | ci:View | `?app_namespace=&modified_only=` | `ArgoCdDiffItem[]` (modified first, then by kind / name) — `managed-resources`: `{ group?, kind, namespace?, name, modified, hook, live?, desired? }` — `live` = `normalizedLiveState`, `desired` = `predictedLiveState` (else `targetState`), each the JSON text Argo CD returns (Secret data comes masked by Argo CD); absent = the object does not exist on that side |
 | GET /argocd/connections/{id}/apps/{app}/manifests | ci:View | `?app_namespace=&revision=` | `ArgoCdManifests { revision?, source_type?, manifests: string[] }` — the rendered desired manifests (JSON text each) at `revision` (default: the target revision) |
 | GET /argocd/connections/{id}/apps/{app}/logs | ci:View | `?app_namespace=&pod=&namespace=&container=&tail=&since_seconds=&previous=` | `ArgoCdLogs { lines: [{ pod?, time?, text }], truncated }` — one pod's log (`pods/{pod}/logs`, `follow=false`): the last `tail` lines (default 500, 1–5,000), each line redacted (`otto_core::redact::redact_data_text`). 400 without `pod` |
-| GET /argocd/connections/{id}/apps/{app}/rollouts | ci:View | `?app_namespace=` | `ArgoCdRollout[]` — every `argoproj.io/Rollout` node of the tree (≤ 20), read live (`GET …/resource`) with its actions (`GET …/resource/actions`): `{ namespace, name, health?, health_message?, strategy: "canary"\|"blue_green"\|"other", phase?, message?, paused, aborted, step?, steps?, weight?, next_weight?, analysis?, stable_rs?, current_rs?, replicas?, ready?, updated?, available?, actions: [{ name, disabled }] }` — `paused` = `status.pauseConditions` non-empty or `spec.paused`, `aborted` = `status.abort`, `step` = `status.currentStepIndex`, `steps` = `spec.strategy.canary.steps` length. A Rollout whose read fails is listed with `message` saying why |
-| POST /argocd/connections/{id}/apps/{app}/sync | ci:Edit | `{ confirm_name, revision?, prune?, dry_run?, resources?: [{group?, kind, name, namespace?}] }` (`?app_namespace=`) | `ArgoCdActionResult { message, app?: ArgoCdApp }` — `POST /api/v1/applications/{app}/sync { revision?, prune, dryRun, resources? }`. When provided, `resources` selects 1–200 named targets. 400 unless `confirm_name` is the application's name (the UI sends it after its confirmation; on a prod connection the person types it); 403 for an agent session's credential, always; 409 when Argo CD says another operation is running |
+| GET /argocd/connections/{id}/apps/{app}/rollouts | ci:View | `?app_namespace=` | `ArgoCdRollout[]` — every `argoproj.io/Rollout` node of the tree (≤ 20), read live (`GET …/resource`) with its actions (`GET …/resource/actions`): `{ namespace, name, health?, health_message?, strategy: "canary"\|"blue_green"\|"other", phase?, message?, paused, aborted, step?, steps?, stable_rs?, current_rs?, replicas?, ready?, updated?, available?, actions: [{ name, disabled }] }` — `paused` = `status.pauseConditions` non-empty or `spec.paused`, `aborted` = `status.abort`, `step` = `status.currentStepIndex`, `steps` = `spec.strategy.canary.steps` length. A Rollout whose read fails is listed with `message` saying why |
+| POST /argocd/connections/{id}/apps/{app}/sync | ci:Edit | `{ confirm_name, revision?, prune?, dry_run? }` (`?app_namespace=`) | `ArgoCdActionResult { message, app?: ArgoCdApp }` — `POST /api/v1/applications/{app}/sync { revision?, prune, dryRun }`. 400 unless `confirm_name` is the application's name (the UI sends it after its confirmation; on a prod connection the person types it); 403 for an agent session's credential, always; 409 when Argo CD says another operation is running |
 | POST /argocd/connections/{id}/apps/{app}/refresh | ci:Edit | `{ hard? }` (`?app_namespace=`) | `ArgoCdActionResult` — `GET /api/v1/applications/{app}?refresh=normal\|hard`; no `confirm_name` (it changes nothing in the cluster); 403 for an agent credential |
 | POST /argocd/connections/{id}/apps/{app}/rollback | ci:Edit | `{ confirm_name, id, prune?, dry_run? }` | `ArgoCdActionResult` — `POST …/rollback` to the history entry `id` (Argo CD refuses it while auto-sync is on: 409 with its reason); confirm and agent rules as sync |
 | POST /argocd/connections/{id}/apps/{app}/stop | ci:Edit | `{ confirm_name }` | `ArgoCdActionResult` — `DELETE …/operation` (terminate the running sync); 409 when none runs; confirm and agent rules as sync |
@@ -7477,22 +7154,16 @@ Feature grants decide page availability. Enforced resource policies separately d
 
 `ResourceKind`: `connection | mcp_server | aws_account | k8s_cluster`.
 `AccessPolicy`: `{kind, resource_id, mode: "legacy" | "enforced", revision: number, rules: AccessRule[]}`.
-`AccessRule`: `{id, subject_kind: "user" | "group", subject_id, effect: "allow" | "deny", operations: string[], children: string[] | null, grantable_operations: string[], credential_connection_id?: string, metadata?: RuleMetadata}`.
-
-Each field of `RuleMetadata` is optional. `expires_at` takes an RFC 3339 instant. The daemon excludes the Allow at that instant and on subsequent authorization checks, including checks on a cached policy. Deny, delegation and `manage_access` rules cannot expire. Only root can set or edit a timed or annotated rule. `review_on` (YYYY-MM-DD) and `note` (up to 500 characters, visible to resource managers) annotate exceptions. `change_freeze:true` labels an explicit connection denial of `change_execute` for the approval queue. The deny remains active until explicitly changed. `preset_id` records copy provenance and never grants access.
+`AccessRule`: `{id, subject_kind: "user" | "group", subject_id, effect: "allow" | "deny", operations: string[], children: string[] | null, grantable_operations: string[], credential_connection_id?: string}`.
 
 An absent rule is inherited/no grant. Matching group and user allows combine; any matching deny wins. `children:null` covers all current and future children. A nonempty list matches exact identities: database names, MCP tool names, `bucket:<name>` or `namespace:<name>`. Actions require discovery permission for the same scope. Scoped discovery can expose a parent for navigation only when at least one child remains accessible; it does not grant broad actions.
 
 | Method | Route | Result / authorization |
 | --- | --- | --- |
 | GET / POST | `/access/groups` | List / create group; root only |
-| GET | `/access/groups/review?cursor=` | Human root. Pending database review and direct MCP inventory. Omit the cursor on the first page |
-| GET | `/access/groups/{id}` | Human root. Group rule review with member count, no member names |
-| GET | `/access/groups/{id}?deletion=true` | Human root. Group deletion preview with each member’s impact |
-| PUT / DELETE | `/access/groups/{id}` | Human root. Update or delete group. DELETE requires a `preview_token` query parameter and returns 409 on missing or stale impact |
+| PUT / DELETE | `/access/groups/{id}` | Update / delete group; root only |
 | GET | `/access/groups/{id}/members` | User IDs; root only |
-| GET | `/access/groups/{id}/members/{uid}?add=true\|false` | Human root. Preview this membership change |
-| PUT / DELETE | `/access/groups/{id}/members/{uid}?preview_token=` | Human root. Add / remove membership. The preview token must be present and match the recalculated report or the server returns 409 |
+| PUT / DELETE | `/access/groups/{id}/members/{uid}` | Add / remove membership; root only |
 | GET / POST | `/access/roles` | List / create named operation preset; root only |
 | PUT / DELETE | `/access/roles/{id}` | Update / delete preset; root only |
 | GET / PUT | `/access/{kind}/{id}` | Read / replace policy; `manage_access` |
@@ -7503,17 +7174,11 @@ An absent rule is inherited/no grant. Matching group and user allows combine; an
 | GET | `/access/{kind}/{id}/effective?user_id=&child=` | Target user's effective decisions; `manage_access` |
 | POST | `/access/{kind}/{id}/preview` | Candidate access impact; `manage_access` |
 
-Group deletion preview returns `{token, group, members: MembershipImpact[]}` with the removal preview for each current user. Deleted resources do not participate in current decisions. The historical report labels missing targets as “Removed resource”. Group review returns `{as_of, members: number, same_members: string | null, rules: [{name, kind, mode, revision, effect, operations, delegation, children: number | null, expired}]}`. For unreferenced groups only, `same_members` suggests one group with identical membership to retain. This suggestion is omitted from the export. Here `children` is the named child count, with null for all children. The UI's redacted export omits names, IDs and revision numbers. The membership preview returns `{token, group, username, targets: [{kind, resource_id, name, revision, scopes: [{child, other_children, gained, lost, denied}]}]}`. Operation lists compare effective grants after page and workspace checks, including other group memberships. Null child with `other_children:false` denotes the parent, true denotes remaining current and future children.
-
-The approval inventory returns `{pending: [{id, eligible, resources: [{name, owner, environment, read_only, freeze}]}], more, next, direct: [{workspace, name, enabled}], reconnect: [{workspace, name, revision, at}]}`. This checks pending database changes in pages of 100, oldest first, for at least one authorized person other than either author identity. Pass the URL-encoded opaque `next` value as the next cursor until null. Invalid cursors return 400. The direct list includes disabled native stdio registrations and excludes enforced policies. The reconnect list identifies the last transition to enforcement for each still-enforced MCP registration. Its timestamp and revision come from stored policy history. It cannot confirm a third-party process restarted. No scripts, launch parameters or credentials are returned.
-
 Group create/update body: `{name, description?: string}`. Role create/update body: `{name, description?: string, kind, operations: string[], grantable_operations: string[]}`. Role definitions are copied into policy rules by the editor; changing a preset never changes previously assigned access.
 
-Preview accepts `{policy: AccessPolicy}`. Policy PUT requires `{policy: AccessPolicy, preview_token: string}`, including same-mode edits. PUT uses `policy.revision` as compare-and-swap, stores an immutable version and audit record, and returns the new policy. Only a human acting as themselves can save. Only root can switch enforcement mode. The token must match the actor, destination configuration, old and new policies and current decision changes. A stale or missing preview returns 409. Preview returns `{token, revision, issues: string[], changes: [{user_id, display_name, before, after, children: [{child, before, after}]}]}`; each before/after is an operation-to-decision map. Native credential readiness is checked for root connection-policy activation/updates; it is checked again at execution and is not a permanent trust assertion.
+Policy PUT and preview accept `{policy: AccessPolicy, preview_token?: string}`. PUT uses `policy.revision` as compare-and-swap, stores an immutable version and audit record, and returns the new policy. Root must provide a current preview token to switch enforcement mode. Preview returns `{token, revision, issues: string[], changes: [{user_id, display_name, before, after, children: [{child, before, after}]}]}`; each before/after is an operation-to-decision map. Native credential readiness is checked for root connection-policy activation/updates; it is checked again at execution and is not a permanent trust assertion.
 
-Preview also includes `destination` (display name, ID and routing fingerprint, plus a root-only host, AWS account and region, local transport or cluster context when safely available), `reduced: string[]` on parent and child changes (lost delegation), and `credential_scope: [{rule_id, operation, covered, requested}]` for grants observed during root validation. Counts refer to databases. A null requested count means all children. Unchecked credentials provide no evidence. For root MCP reviews, `history: [{user_id, session_id, tool, at, decision, succeeded, would_allow}]` replays at most 200 recent outbound calls from 30 days against candidate resource rules with current memberships. It omits arguments, results and errors. Other previews return empty history. The subjects endpoint adds `missing_profiles: string[]` populated only for root on connection resources.
-
-Effective access returns `{kind, resource_id, user_id, child, mode, membership?: string, operations: Record<string, {allowed, reason, matched_rule_ids, mode}>}`. Scratch grants every nonroot user the implicit Editor role regardless of explicit membership. Only root sees the names of other workspaces through which the inspected user reaches a shared MCP server. Self-capabilities clear rule IDs. A higher-level denial such as a read-only restriction also clears matched rule IDs to avoid attributing it to a policy Allow. Nonroot managers can change other subjects only within their explicit grantable operation/scope ceiling; they cannot alter their own direct/group authority, remove existing denies, change mode, or assign execution credentials.
+Effective access returns `{kind, resource_id, user_id, child, mode, operations: Record<string, {allowed, reason, matched_rule_ids, mode}>}`. Self-capabilities clear rule IDs. Nonroot managers can change other subjects only within their explicit grantable operation/scope ceiling; they cannot alter their own direct/group authority, remove existing denies, change mode, or assign execution credentials.
 
 New resources start enforced and private; creation initializes bounded creator access. Native connection, AWS account, Kubernetes context/import (including EKS), and MCP command/endpoint attachment is root-only. Delegated configure cannot repoint existing credentials or native identity; unchanged identity fields may accompany cosmetic edits. Existing resources remain legacy until explicitly activated. Policies reload membership on every backend decision. Unknown/deleted resources never become legacy-authorized. `403` indicates denied operation/management, `404` indicates absent or concealed resource, `409` indicates stale revision/preview, `400` indicates malformed or unsupported policy. These use the standard Problem body.
 
@@ -7541,7 +7206,7 @@ recorded in history. Root must also obtain an independent artifact approval.
   `{title,description,script,targets:[{connection_id,node:"db:shop"}]}`. Targets
   are canonicalized, deduplicated, sorted, and limited to 20 MySQL/PostgreSQL
   databases. Script limit is 256 KiB. SQL remains review content until execution.
-- `GET /database-changes/{id}` returns `{change,attempts,history,people,target_locked}`; `people` maps
+- `GET /database-changes/{id}` returns `{change,attempts,history,people}`; `people` maps
   every user id the change names (author, executor, approver, attempts, history) to
   its display name. Change fields
   include the input, `id`, `author_id`, `real_author_id`, `revision`, `status`,
@@ -7560,54 +7225,6 @@ recorded in history. Root must also obtain an independent artifact approval.
   the script. The hash binds revision, script, target configuration/environment,
   resource-policy revision, selected executor credentials and independent-review
   policy. Validation does not guarantee eventual execution success.
-  For a simple single-table unqualified UPDATE or DELETE with a literal
-  assignment and optional literal comparisons joined by AND, validation uses the
-  author's read-only query access to bind matching count and available column
-  metadata in target order. `validation.observed` contains
-  `{matched:string,columns:string,column_count:number}[]` (decimal count and
-  column metadata digest). Checks repeat at submission, approval, claim and
-  before the corresponding dispatch. A mismatch before claim returns 409,
-  increments revision and clears validation and approval. An unreadable
-  probe also blocks dispatch. Probes run separately from the writes and
-  reflect the author's visibility. Other scripts have no automatic row check.
-- `POST /database-changes/{id}/rehearse` accepts `{revision,tables}` for an
-  author with submit access or a reviewer with approval access. Each synthetic
-  table contains `{name,columns:string[],rows:(string|integer|boolean|null)[][]}`.
-  Optional constraints are a single column name in `primary_key` and lists
-  of individually constrained columns in `unique` and `not_null`.
-  No target connection is opened. A fresh in-memory SQLite database accepts
-  1–16 tables, at most 64 columns per table, 10,000 rows total and up to 64
-  simple UPDATE, DELETE, ADD COLUMN or CREATE INDEX statements. Results are
-  `{statement,affected,lock_us,verified,failure,row_bytes}[]` through the first failure.
-  Statement numbers are one-based, lock time is observed in microseconds,
-  affected count, failure and synthetic payload estimate may be null.
-  `verified` is the result of a post-commit check or null if the effect is
-  unknown. A revision-bound `rehearsed` history event stores the observations
-  without the fixture rows. A stale revision returns 409.
-- `POST /database-changes/{id}/review` accepts `{revision,action,...}` and
-  returns the current change. An approver can post `question` with
-  `{start,end,note}` on an awaiting revision (UTF-16, zero-based, end
-  exclusive, at most 2,048 units). Only its originating reviewer may
-  `resolve` with `{event_id}`. The actual approver of an approved revision
-  may set or replace a `window` with `{start,end}` in epoch milliseconds.
-  Claims outside that interval are rejected. No start is scheduled.
-  On a finished or uncertain change, execution permission permits `aftercare`
-  with `{due,note}` (epoch milliseconds) and `complete` with `{event_id,note}`.
-  An executor can `inspect` with `{attempt_id}` to perform native read-only
-  column checks under their own query permissions on the original target.
-  The `inspected` event stores `checks` in statement order (column present,
-  absent or unknown). This covers simple unqualified ADD COLUMN statements
-  and never attributes an observed effect to a particular transaction.
-  Independent operators with execution permission can `attest` a dispatched
-  attempt after its outcome is known. Supply `{attempt_id,note}` describing read-only checks. This neither
-  dispatches SQL nor reconciles a lock. Notes require 3–2,048 bytes, at least
-  10 for attestation. Events retain the original target scope. Detail returns
-  up to 500 recent events and `target_locked` indicates whether a different
-  change holds any target without disclosing that change. Detail includes
-  `overlaps:{title,objects:string[]}[]` for active changes sharing a target
-  and relation name, filtered by the caller's access to every peer target.
-  Finishing or reconciling a rollout sends private availability notices to
-  authorized authors of waiting changes once their full target set is free.
 - `POST /database-changes/{id}/submit` accepts `{revision,note?}` and moves a validated change to
   `awaiting_review`, after checking current author eligibility and bindings.
 - `POST /database-changes/{id}/approve` or `POST /database-changes/{id}/reject` accepts `{revision,note?}`; rejection requires
@@ -8124,8 +7741,6 @@ Workspace-scoped profiles expose explicit localhost TCP forwards through an exis
 
 `NetworkProfile` flattens that input and adds `id`, `workspace_id`, `version`, `created_by`, `created_at`, `updated_at`. Name is 1–200 bytes. A profile has 1–8 endpoints; endpoint names are 1–32 ASCII identifier characters beginning with a letter and unique ignoring case. Remote host is DNS/IPv4 or bracketed IPv6 and port is nonzero u16. Optional host/port environment keys must be uppercase identifiers ending `_HOST`/`_PORT`, or `PGHOST`/`PGPORT`; reserved `OTTO_`, `LD_`, `DYLD_` prefixes and duplicate mappings are invalid. Version conflicts return409; invalid inputs return400; workspace/feature/resource failures use normal403/404 rules.
 
-Endpoints accept optional `local_port`. Omitted or null selects a temporary loopback port at each launch. Explicit local ports are root-only, unique per profile, 1024–65535. A conflict aborts launch without substitution. Session status includes nullable RFC3339 `forwards_started_at` and `forwards_ended_at` timestamps for the current group of forwards. Endpoint addresses are live only while the group is connected.
-
 Session creation or metadata patch can set `network_profile_id` to an active same-workspace profile ID, or null to remove selection. Malformed IDs, cross-workspace selection and archived profiles are rejected. Launch/restart rechecks current permissions and opens every required forward before spawning. Failure blocks launch; already opened handles are dropped. Replacement preparation failure preserves the old live session. Selected-profile edits apply next restart.
 
 `SessionNetworkStatus` fields: nullable `profile_id`, `profile_name`, `profile_version` (active snapshot), `status` (`connected|error|stopped|disabled`), nullable `error`, and `endpoints[]`. Each live endpoint has `name`, local `host`/`port`, `remote_host`/`remote_port`, nullable `host_env`/`port_env`. The endpoint also returns nullable `selected_profile_id` and boolean `restart_required` when the active ID/version differs. Stopped selected profiles may have a display name but no active ID/endpoints. The endpoint checks session owner/workspace-admin, workspace Viewer, Connections feature access and effective permission for both selected and active bastions; knowing a session ID does not bypass those checks.
@@ -8588,7 +8203,6 @@ Full multi-language IDE over Local (`kind: "local"`) and Remote SSH (`kind: "ssh
 | Method & path | Auth | Request | Response |
 |---|---|---|---|
 | GET /ide/fs/tree?kind=&root=&workspace_id=&connection_id=&path=&paths=&show_hidden= | Agents: Edit | query `IdeFsTreeQuery` | `IdeFsTreeResp` (directory entries across primary `root` or attached `additional_roots`, git status, target OS/arch; local listings set `ignored: true` on git-ignored entries from one batched `git check-ignore --stdin -z` per listing — omitted when false, never set over SSH or outside a repo; optional `paths` = a JSON array of more folders (relative to `root` or absolute; duplicates listed once; more than 200 → 400) to list in the same call — the tree's open folders on a root load — answered in `listings: [{path, entries}]` in request order with `path` as sent; once the root listing succeeded, a folder that fails to list (any error — over SSH a deleted folder comes back as an SFTP Upstream error) is left out and the UI reads it on its own; only the root listing's own failure fails the call; `listings` omitted when empty). The primary directory takes `offset` and `limit`, returning `total_entries` and `entries_truncated`. Batch-level `truncated` covers partial listings. Each `listings[]` carries its own `truncated` flag. Request `deferred_paths` separately. |
-| GET /ide/fs/file-range | Agents: Edit | `IdeFileRangeQuery` with the same target fields as file reads plus `path`, `start_line`, `end_line` | `IdeFileRangeResp` with path, one-based inclusive line bounds, total lines and bytes, and the selected lines. The start is at least 1. The end is clamped to the start through start + 199. Uses the caller’s resolved local or SSH target. |
 | GET /ide/fs/file?kind=&root=&workspace_id=&connection_id=&path= | Agents: Edit | query `IdeFileQuery` | `IdeFileReadResp` (`content`, `sha256`, `language`, `line_count`, `read_only` for external SDK/module files) |
 | GET /ide/fs/git-base?kind=&root=&workspace_id=&connection_id=&path= | Agents: Edit | query `IdeGitBaseQuery` | `IdeGitBaseResp` (`in_repo`, `repo_root?`, `rel_path?`, `head_exists`, `content?`, `binary`, `truncated` — `HEAD:<rel_path>` baseline following staged `R` renames for editor Git diff gutter markers across reopen/reload; returns `in_repo: false` for broad system/`$HOME` git roots) |
 | PUT /ide/fs/file | Agents: Edit | `IdeFileWriteReq` (`expected_sha256?` → 409 on mismatch; records Local History snapshot when `local_history_enabled`; body ≤ 16 MiB; non-root → 403 on git/agent control paths; SSH → 403 when the real remote parent leaves the root, the file is a remote symlink, or (non-root) the real path is a control path; 502 when the host can't run the real-path probe — nothing is written) | `IdeFileWriteResp` |
@@ -8834,11 +8448,9 @@ Unified device IDs: `ios:<udid>`, `android:avd:<avd_name>`, `android:serial:<ser
 
 Local container console backed by any Docker Engine API v1.47 Unix socket (Docker Desktop, Colima, OrbStack, Rancher Desktop, `/var/run/docker.sock`, `DOCKER_HOST`, or an embedded headless `kiri` runtime managed by `ottod`). Background read/poll calls attach `X-Otto-Background: 1` and `X-Kiri-Background: 1` so idle-sleeping engines stay asleep.
 
-The console binds engine reads and actions to the opaque `target` returned by status. Send it as a query parameter. The server checks the active context, socket and engine ID (when available), refreshes discovery and engine info for writes, and uses the verified endpoint throughout the handler. A mismatch or offline target returns 409 and requires a new review. Unscoped calls remain compatible on older routes. The console uses preview/apply for cleanup and keeps all volumes for explicit individual deletion.
-
 | Method & path | Auth | Request | Response |
 |---|---|---|---|
-| GET /containers/status | containers:View | — | `ContainersStatusResp` (daemon reachability, active context/socket, `engine_kind`, version, container/image counts, CLI availability, optional `vm` metrics, `target`, `host_cpus`, `host_memory_bytes`) |
+| GET /containers/status | containers:View | — | `ContainersStatusResp` (daemon reachability, active context/socket, `engine_kind`, version, container/image counts, CLI availability, optional `vm` metrics) |
 | GET /containers/runtime | containers:View | — | `RuntimeStatusResp` (embedded headless `kiri` binary discovery, running/VM state, socket/guest/log paths, install hint, macOS virtualization entitlement note) |
 | POST /containers/runtime/start | containers:Admin | — | `RuntimeStatusResp` (starts embedded `kiri daemon` or wakes VM, waits for socket readiness, selects `kiri` context) |
 | POST /containers/runtime/stop | containers:Admin | — | `RuntimeStatusResp` (stops Otto-managed `kiri daemon` via `SIGTERM`, or sends `POST /kiri/stop` to an external Kiri daemon) |
@@ -8846,9 +8458,9 @@ The console binds engine reads and actions to the opaque `target` returned by st
 | POST /containers/runtime/install | containers:Admin (`RouteClass::Admin`) | `InstallRuntimeReq?` (`source_dir?`, `download_url?`, `sha256?`, `start_after_install?`) | `RuntimeStatusResp` (downloads/verifies embedded headless `kiri` binary with SHA-256 check, installs to data dir, and returns updated runtime status) |
 | GET /containers/contexts | containers:View | — | `ContainersContextsResp` (`active_context`, `active_socket`, discovered `contexts[]`) |
 | POST /containers/contexts/select | containers:Admin | `SelectContextReq` (`name?`, `socket_path?`) | `ContainersContextsResp` (persisted in `<data_dir>/containers-context.json`; never mutates `~/.docker/config.json`) |
-| GET /containers | containers:View | query `all?` (default `true`) | `ContainersListResp` (`containers[]` running-first with named `volume_names[]`, Compose `stacks[]`). A capped list sets `truncated`. |
+| GET /containers | containers:View | query `all?` (default `true`) | `ContainersListResp` (`containers[]` running-first, Compose `stacks[]`). A capped list sets `truncated`. |
 | POST /containers/run | human + containers:Edit (Admin class) | `RunContainerReq` (`image`, `name?`, `cmd?`, `env?`, `ports?`, `volumes?`, `working_dir?`, `restart_policy?`, `auto_remove?`, `pull_if_missing?`) | `RunContainerResp` (`id`, `short_id`, `warnings[]`); agent credentials and paired phones rejected with 403 |
-| GET /containers/{id} | containers:View | — (secret env vars are always masked as `••••••••`; `reveal_secrets=true` is rejected with 403) | `ContainerDetail` including `restart_count`, `health_checks[]` (end and exit code only), `cpu_limit` in cores, `process_user` and network `aliases[]` |
+| GET /containers/{id} | containers:View | — (secret env vars are always masked as `••••••••`; `reveal_secrets=true` is rejected with 403) | `ContainerDetail` |
 | POST /containers/{id}/secrets/reveal | human + containers:Edit (Secret class) | Optional `{key?: string}` | `ContainerDetail` (returns unmasked secret env vars; agent credentials, paired phones, and View-only callers rejected with 403). A supplied key reveals only that variable. A blank key is 400. |
 | DELETE /containers/{id} | containers:Edit | query `force?`, `v?` | `ContainerActionResp` |
 | POST /containers/{id}/start | containers:Edit | — | `ContainerActionResp` |
@@ -8867,20 +8479,14 @@ The console binds engine reads and actions to the opaque `target` returned by st
 | POST /containers/images/pull | containers:Edit | `PullImageReq` (`reference`, `platform?`) | `PullImageResp` (`reference`, `status`, `digest?`, `events[]`) |
 | POST /containers/images/pull/stream | containers:Edit | `PullImageReq` | NDJSON with `phase`, `reference`, `status`, and optional `id`, `progress`, `current`, `total`, `digest`, `error`. Disconnect cancels the upstream pull request. |
 | POST /containers/images/prune | containers:Edit | query `dangling_only?` (default `true`) | `PruneResp` |
-| GET /containers/images/{id} | containers:View | — (`id` is an image ID or URL-encoded reference such as `mongo%3A8`) | `ImageInspectResp` (`id`, `exposed_ports[]` — the image's `Config.ExposedPorts` keys such as `27017/tcp`, sorted by port, `architecture`, `layers[]` and `env_keys[]` with values omitted); 404 when the image is not local |
-| DELETE /containers/images/{id} | containers:Edit | query `force?` | `ContainerActionResp`. Keeps unselected parent images via Docker `noprune=true`. |
+| GET /containers/images/{id} | containers:View | — (`id` is an image ID or URL-encoded reference such as `mongo%3A8`) | `ImageInspectResp` (`id`, `exposed_ports[]` — the image's `Config.ExposedPorts` keys such as `27017/tcp`, sorted by port; never its `Env`); 404 when the image is not local |
+| DELETE /containers/images/{id} | containers:Edit | query `force?` | `ContainerActionResp` |
 | GET /containers/volumes | containers:View | — | `VolumesListResp` (`volumes[]`); each volume can carry `usage_unknown`. |
 | POST /containers/volumes/prune | containers:Edit | — | `PruneResp` |
 | DELETE /containers/volumes/{name} | containers:Edit | query `force?` | `ContainerActionResp` |
 | GET /containers/networks | containers:View | — | `NetworksListResp` (`networks[]`) |
 | POST /containers/networks/prune | containers:Edit | — | `PruneResp` |
 | DELETE /containers/networks/{id} | containers:Edit | — | `ContainerActionResp` |
-| GET /containers/events | containers:View | `since` (Unix seconds) | `EngineEvents` with `until`, `changed[]` container IDs and `missed` when replay is incomplete. At most 60 seconds and 255 events. |
-| GET /containers/disk | containers:View | — | `DiskUsage` with writable `layers` by ID and `volumes` by name, bytes where known. |
-| GET /containers/{id}/insights | containers:View | full container ID | `ContainerInsights` includes `id`, current local tag image ID (`current_image`), `overrides` keys only, and visible host `listeners` (port, protocol, binding, process and PID). Unavailable checks are null. |
-| GET /containers/images/{id}/sharing | containers:View | full image ID | `LayerSharing` with `id`, `total`, `shared` layer IDs mapped to other image names and `unknown` count. Checks up to 64 other images. |
-| GET /containers/system/preview | containers:View | `target`, `scope` (system, images, networks or volumes) | `PrunePlan` containing a `fingerprint` and `rows[]` (kind, ID, name, owner, nullable `keep` reason). Incomplete container inventory returns 409. |
-| POST /containers/system/apply | containers:Edit | query `target`, JSON `{scope, fingerprint}` | `SystemPruneResp`. Recomputes preview and rejects changes with 409. Removes reviewed IDs individually without force. Reclaimed bytes are unreported (0). |
 | POST /containers/system/prune | containers:Edit | `SystemPruneReq?` (`include_volumes?`, `all_unused_images?`) | `SystemPruneResp`. `errors: [{phase, error}]` describes failed phases alongside successful results. |
 
 ## Thread Flows
@@ -9231,5 +8837,3 @@ it. `otto.report_flow_finding` uses the finding status route when
 `finding_id` is supplied. Run-ID tools accept `workspace_id` as a constraint.
 Workspace-pinned tokens supply it, and the REST handler compares it with the
 stored run's workspace. See [live Thread Flow events](./ws.md#thread-flow-updates).
-
-See [scoped secret requests, local verification and sanitized owner history](secret-leases.md).

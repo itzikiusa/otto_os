@@ -30,8 +30,10 @@
   import TtsBatchFeedback from './TtsBatchFeedback.svelte';
   import TtsVoicesSidebar from './TtsVoicesSidebar.svelte';
   import TtsVoicePreview from './TtsVoicePreview.svelte';
-  import TtsTakeComparison from './TtsTakeComparison.svelte';
+  import WaveformPlayer from './WaveformPlayer.svelte';
   import {
+    formatAudioBytes,
+    formatDurationMs,
     loadCharacterPresets,
     parseDialogueScript,
     saveCharacterPresets,
@@ -50,6 +52,7 @@
     type DialogueLine,
     type FailedBatchLine,
   } from './ttsStudioHelpers';
+
   const canEdit = $derived(canEditAudio());
   const canAdmin = $derived(auth.can('product', 'admin'));
   const wsId = $derived(ws.currentId);
@@ -90,11 +93,6 @@
   let selectedClipId = $state<string | null>(null);
   let loadedClipId = $state<string | null>(null);
   let activeAudioUrl = $state<string | null>(null);
-  // OT-34.21 & OT-34.22: live A/B loudness-matched take comparison & viseme coverage QA.
-  let compareClipId = $state<string | null>(null);
-  const compareClip = $derived(
-    compareClipId && compareClipId !== selectedClipId ? (clips.find((c) => c.id === compareClipId) ?? null) : null,
-  );
   let activeAudioBlob = $state<Blob | null>(null);
   let loadingAudio = $state(false);
   let audioError = $state<string | null>(null);
@@ -114,7 +112,6 @@
   const selectedClip = $derived(clips.find((c) => c.id === selectedClipId) ?? null);
   const resolvedAudioUrl = $derived(selectedClip && loadedClipId === selectedClip.id ? activeAudioUrl : null);
   const resolvedAudioBlob = $derived(selectedClip && loadedClipId === selectedClip.id ? activeAudioBlob : null);
-
   const parsedLines = $derived(batchMode ? parseDialogueScript(scriptText) : []);
 
   const { providerById, activeProviderIssue, missing, selectedPreset, missingSpeaker, voiceIssue, blockingProviderIssue } =
@@ -276,7 +273,7 @@
     try {
       const blob = await mapi.fetchTtsClipAudioBlob(clip.id, ac.signal);
       if (my !== audioSeq || selectedClipId !== clip.id || ac.signal.aborted) return;
-      const entry = audioCache.put(clip.id, blob, compareClip?.id ?? null);
+      const entry = audioCache.put(clip.id, blob, selectedClipId);
       loadedClipId = clip.id;
       activeAudioBlob = entry.blob;
       activeAudioUrl = entry.url;
@@ -632,13 +629,23 @@
           </div>
 
           {#if selectedClip}
-            <TtsTakeComparison
-              {clips} {selectedClip} {compareClip} bind:compareClipId {audioCache}
-              {resolvedAudioUrl} {loadingAudio} {audioError}
-              onretry={() => selectedClip && void selectClip(selectedClip)}
-              ondownload={resolvedAudioBlob ? downloadSelected : undefined}
-              onexport={canEdit ? () => (exportClip = selectedClip) : undefined}
-            />
+            {#if audioError}
+              <LoadState
+                what="clip audio"
+                variant="compact"
+                error={audioError}
+                empty
+                onretry={() => selectedClip && void selectClip(selectedClip)}
+              />
+            {:else}
+              <WaveformPlayer
+                src={resolvedAudioUrl}
+                title={selectedClip.title}
+                subtitle={`${selectedClip.character_name ? `${selectedClip.character_name} · ` : ''}${selectedClip.voice_id} · ${selectedClip.format.toUpperCase()} · ${formatAudioBytes(selectedClip.size_bytes)}${selectedClip.visemes?.cues?.length ? ` · ${plural(selectedClip.visemes.cues.length, 'viseme cue')}` : ''}${loadingAudio && !resolvedAudioUrl ? ' · Loading audio…' : ''}`}
+                ondownload={resolvedAudioBlob ? downloadSelected : undefined}
+                onexport={canEdit ? () => (exportClip = selectedClip) : undefined}
+              />
+            {/if}
           {/if}
         </section>
       </ListDetail>

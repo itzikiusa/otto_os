@@ -1,5 +1,5 @@
 <script module lang="ts">
-  import type { AttentionRef, Criterion, WorkflowGraph, WorkflowRun, RunState } from '../../../lib/api/types';
+  import type { AttentionRef, Criterion, WorkflowRun, RunState } from '../../../lib/api/types';
 
   /** Which card the run shows (ux.md §4.3): exactly one or none. */
   export type CardKind = 'error' | 'approval' | 'question' | 'limit' | 'verify' | 'hold' | 'delivered' | 'goal' | null;
@@ -34,10 +34,6 @@
   // limit / verify card with its buttons (so the header has no primary for
   // the same action), the hold card, what the run delivered, or a goal run's
   // criteria. Engine approval gates keep RunSync's preview-then-approve flow.
-  import { auth } from '../../../lib/stores/auth.svelte';
-  import { now as clockNow } from '../../../lib/stores/now.svelte';
-  import { formatDateTime } from '../../../lib/intlCache';
-  import { approvalBlock } from '../approvalPolicy';
   import ApprovalActions from '../../../lib/components/ApprovalActions.svelte';
   import Badge from '../../../lib/components/Badge.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
@@ -49,18 +45,14 @@
   import { announceShown } from '../../../lib/announce.svelte';
   import { confirmer } from '../../../lib/confirm.svelte';
   import { toasts } from '../../../lib/toast.svelte';
-  import { extensionChange } from '../goal/goalEvidence';
   import { extendProblem, extendProposal } from '../goal/goalExtend';
-  import { criterionRows, checksByStep, type ScopedCriterion } from '../goal/goalCheck';
+  import type { ScopedCriterion } from '../goal/goalCheck';
   import { answerRequest, resumeRun, steerRun, verifyCriterion } from './runActions';
   import { isHttpUrl } from '../../../lib/browserDeepLink';
   import { clockTime, deliverablesInOrder, deliverableWord, errorParts } from './runWords';
-  import ExtensionCost from '../goal/ExtensionCost.svelte';
-  import GoalEvidence from '../goal/GoalEvidence.svelte';
   import GoalCard from './GoalCard.svelte';
 
   interface Props {
-    graph?: WorkflowGraph;
     run: WorkflowRun;
     runState: RunState;
     sync: RunSync;
@@ -69,9 +61,8 @@
     onopenstep: (nodeId: string, tab?: string) => void;
     criteria?: readonly (Criterion | ScopedCriterion)[];
   }
-  let { graph, run, runState, sync, nodeName, onopenstep, criteria = [] }: Props = $props();
+  let { run, runState, sync, nodeName, onopenstep, criteria = [] }: Props = $props();
 
-  const rows = $derived(criterionRows(criteria, checksByStep(run.nodes, sync.checkpoints, criteria), run.overview?.goal?.awaiting, run.overview?.goal, sync.checkpoints));
   const kind = $derived(cardKind(run, runState));
   const wait = $derived(oldestWait(run));
   const extraWaits = $derived(Math.max(0, (run.overview?.attention?.length ?? 0) - 1));
@@ -105,15 +96,9 @@
     return parts.filter(Boolean).join(' · ');
   });
 
-  // Provider prompts use their own thread identity. A new engine request
-  // must also dismiss any still-open denial sheet from the previous gate.
-  const request = $derived(!wait?.request_id && run.waiting_approval ? sync.approvalRequest : null);
-  const blocked = $derived(approvalBlock(request, auth.me?.id, clockNow()));
-
   async function decide(approve: boolean, note?: string | null): Promise<void> {
     if (!wait?.thread_id || !wait.request_id) {
       // An engine approval gate (human_approval / a publish gate).
-      if (approvalBlock(request, auth.me?.id, Date.now())) return;
       await sync.approveRun(approve, note);
       return;
     }
@@ -128,7 +113,7 @@
     const p = sync.approvalNeedsPreview ? sync.approvalPreview : null;
     if (p?.kind === 'rfc') return { where: `Confluence space ${p.request.space_key}`, who: `people with access to space ${p.request.space_key}` };
     if (p?.kind === 'jira') return { where: `Jira project ${p.request.project_key} (${p.request.issue_type})`, who: `people with access to project ${p.request.project_key}` };
-    if (sync.approvalNeedsPreview && !sync.approvalPreviewReady) return null;
+    if (sync.approvalNeedsPreview) return null;
     const s = run.overview?.subject;
     const where = s?.pr ? `${s.pr.repo} · PR #${s.pr.number}` : (s?.ticket?.key ?? s?.repo ?? null);
     return where ? { where, who: 'people with access to it' } : null;
@@ -209,33 +194,24 @@
       </h3>
       {#if dest}<p class="meta">Where: <strong dir="auto">{dest.where}</strong> · Who sees it: {dest.who}</p>{/if}
       {#if wait?.text}<p class="body" dir="auto">{wait.text}</p>{/if}
-      {#if request}
-        <p class="meta" data-testid="wf-approval-owner">
-          Owner <strong dir="auto">{request.owner_id === auth.me?.id ? 'You' : request.owner_name || request.owner_id || 'Any workspace editor'}</strong>
-          · Expires {formatDateTime(request.deadline_ms)}
-        </p>
-        {#if blocked}<p class="meta warn" use:announceShown={{ text: blocked }}>{blocked}</p>{/if}
-      {/if}
-      {#if !wait?.request_id && sync.approvalNeedsPreview}
+      {#if sync.approvalNeedsPreview}
         {#if sync.approvalPreviewLoading || sync.approvalPreviewError}
-          <LoadState what="the approval request" variant="compact" loading={sync.approvalPreviewLoading} error={sync.approvalPreviewError} empty onretry={() => sync.retryApprovalPreview()} />
+          <LoadState what="the publication preview" variant="compact" loading={sync.approvalPreviewLoading} error={sync.approvalPreviewError} empty onretry={() => sync.retryApprovalPreview()} />
         {:else if sync.approvalPreview}
           <p class="body" dir="auto"><strong>{sync.approvalPreview.request.reviewed_content.title}</strong> — publish via {sync.approvalPreview.account_label}.</p>
         {/if}
       {/if}
       {#if wait}<button type="button" class="link" onclick={() => onopenstep(wait.node_id, 'preview')}>Inspect full preview</button>{/if}
       <div class="actions">
-        {#key request?.id ?? wait?.request_id ?? run.approval_node_id}
-          <ApprovalActions
-            busy={busy ?? (sync.approving ? sync.approvingKind : null)}
-            disabled={!!blocked || (!wait?.request_id && sync.approvalBlocked)}
-            disabledReason={blocked || 'Load and review the request before approving.'}
-            denyTarget="the run at {waitName || 'this step'}"
-            denyHint={request?.route_rejection ? 'Denying follows only the configured denial connections.' : 'Denying stops this action.'}
-            onapprove={() => decide(true)}
-            ondeny={(reason) => decide(false, reason)}
-          />
-        {/key}
+        <ApprovalActions
+          busy={busy ?? (sync.approving ? sync.approvingKind : null)}
+          disabled={!wait?.request_id && sync.approvalBlocked}
+          disabledReason="Load and review the publication preview before approving."
+          denyTarget="the run at {waitName || 'this step'}"
+          denyHint="Denying stops the run; nothing is posted."
+          onapprove={() => decide(true)}
+          ondeny={(reason) => decide(false, reason)}
+        />
       </div>
     {:else if kind === 'question' && wait}
       <h3 class="title">
@@ -258,7 +234,6 @@
         <span dir="auto">Check that {wait.text} — record what you verified</span>
         {#if extraWaits > 0}<Badge label="+{extraWaits} more waiting" tone="warn" />{/if}
       </h3>
-      <GoalEvidence {run} {rows} checkpoints={sync.checkpoints} />
       <textarea class="input" rows="3" dir="auto" aria-label="What you verified" placeholder="What you checked and what you saw" disabled={actionBusy === 'verify'} bind:value={evidence}></textarea>
       <div class="actions">
         <button type="button" class="btn" data-testid="wf-verify-not-met" disabled={actionBusy !== null} onclick={() => void record(false)}>Not met…</button>
@@ -267,15 +242,11 @@
     {:else if kind === 'hold'}
       <h3 class="title"><Icon name="pause" size={13} /><span dir="auto">{run.overview?.hold?.reason ?? run.hold?.reason ?? 'The run is held.'}</span></h3>
       {#if holdSummary}<p class="meta">{holdSummary}</p>{/if}
-      {#if rows.length}<GoalEvidence {run} {rows} checkpoints={sync.checkpoints} />{/if}
       <div class="actions">
-        {#if runState !== 'exhausted' && run.overview?.goal}
-          <button type="button" class="btn small" disabled={actionBusy !== null} onclick={openExtend}>Change budget…</button>
-        {/if}
         {#if runState === 'exhausted'}
           <button type="button" class="btn primary" data-testid="wf-hold-extend" disabled={actionBusy !== null} onclick={openExtend}>Extend and resume…</button>
         {:else}
-          <button type="button" class="link" data-testid="wf-hold-note" disabled={actionBusy !== null} onclick={() => steerRun(run.id, rows.filter((r) => !r.advisory && r.state !== 'met').map((r) => r.text))}>Add a note first</button>
+          <button type="button" class="link" data-testid="wf-hold-note" disabled={actionBusy !== null} onclick={() => steerRun(run.id)}>Add a note first</button>
           <button type="button" class="btn primary" data-testid="wf-hold-resume" disabled={actionBusy !== null} onclick={() => void resumeHeld()}>{actionBusy === 'resume' ? 'Resuming…' : 'Resume'}</button>
         {/if}
       </div>
@@ -302,10 +273,6 @@
     <label class="field">Iterations<input class="input" type="number" min={(run.overview?.goal?.iteration ?? 0) + 1} max="50" bind:value={iterations} /></label>
     <label class="field">Active time (minutes)<input class="input" type="number" min="15" max="480" bind:value={minutes} /></label>
     <p class="meta">New totals for the loop that ran out{run.overview?.goal ? `: it used ${run.overview.goal.iteration} iterations and ${elapsed(run.overview.goal.active_ms)}` : ''}.</p>
-    {#if run.overview?.goal && !extendBlocked}
-      <p class="meta">Budget change · {extensionChange(run.overview.goal, iterations, minutes)}.</p>
-      <ExtensionCost {graph} extra={iterations - run.overview.goal.max_iterations} />
-    {/if}
     {#if extendBlocked}<p class="meta warn" use:announceShown={{ text: extendBlocked, assertive: true }}>{extendBlocked}</p>{/if}
     {#snippet footer()}
       <button type="button" class="btn" disabled={actionBusy === 'extend'} onclick={() => (extending = false)}>Cancel</button>

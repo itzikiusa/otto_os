@@ -95,33 +95,6 @@ impl TryFrom<Row> for ScanSummary {
             "cancelled" => ScanStatus::Cancelled,
             _ => return Err(Error::Internal("unknown security scan status".into())),
         };
-        let engines: Vec<EngineRun> = decode(&row.engines)?;
-        let vcs_provenance = engines
-            .iter()
-            .filter_map(|e| e.provenance.as_ref())
-            .find(|p| !p.vcs_provenance.is_empty())
-            .map(|p| p.vcs_provenance.clone())
-            .unwrap_or_default();
-        let workspace_graph_digest = engines
-            .iter()
-            .filter_map(|e| e.provenance.as_ref())
-            .find_map(|p| p.workspace_graph_digest.clone());
-        let manifest_health = engines
-            .iter()
-            .filter_map(|e| e.provenance.as_ref())
-            .find(|p| !p.manifest_health.is_empty())
-            .map(|p| p.manifest_health.clone())
-            .unwrap_or_default();
-        let workspaces = engines
-            .iter()
-            .filter_map(|e| e.provenance.as_ref())
-            .find(|p| !p.workspaces.is_empty())
-            .map(|p| p.workspaces.clone())
-            .unwrap_or_default();
-        let installed_packages = engines
-            .iter()
-            .filter_map(|e| e.provenance.as_ref())
-            .find_map(|p| p.installed_packages.clone());
         Ok(Self {
             id: row.id,
             status,
@@ -132,7 +105,7 @@ impl TryFrom<Row> for ScanSummary {
             metrics: row.metrics.as_deref().map(decode).transpose()?,
             error: row.error,
             count: row.count,
-            engines,
+            engines: decode(&row.engines)?,
             trigger: if row.trigger == "scheduled" {
                 ScanTrigger::Scheduled
             } else {
@@ -147,11 +120,6 @@ impl TryFrom<Row> for ScanSummary {
             scanned_roots: decode(&row.scanned_roots).unwrap_or_default(),
             truncated: row.truncated != 0,
             progress: None,
-            vcs_provenance,
-            workspace_graph_digest,
-            manifest_health,
-            workspaces,
-            installed_packages,
         })
     }
 }
@@ -300,103 +268,7 @@ pub(crate) async fn detail(pool: &DbPool, project: &str, id: &str) -> Result<Sca
         truncated,
         by_severity: Some(by_severity),
         finding_count: Some(finding_count),
-        remediation_proofs: Vec::new(),
     })
-}
-
-/// Return the project's explicit baseline scan ID (if distinct from `scan.id`)
-/// or the immediately preceding completed scan ID for remediation proof
-/// verification (OT-18.02).
-pub(crate) async fn baseline_or_previous_completed_scan_id(
-    pool: &DbPool,
-    project: &str,
-    scan: &ScanSummary,
-) -> Result<Option<String>> {
-    if scan.status != ScanStatus::Completed {
-        return Ok(None);
-    }
-    let explicit: Option<String> = sqlx::query_scalar(
-        "SELECT s.id FROM ide_security_baselines b
-         JOIN ide_security_scans s ON s.id = b.scan_id AND s.project_id = b.project_id
-         WHERE b.project_id = ? AND s.status = 'completed' AND s.id != ?",
-    )
-    .bind(project)
-    .bind(&scan.id)
-    .fetch_optional(pool)
-    .await
-    .map_err(db_error)?;
-    if explicit.is_some() {
-        return Ok(explicit);
-    }
-    let previous: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM ide_security_scans
-         WHERE project_id = ? AND status = 'completed' AND (created_at, id) < (?, ?)
-         ORDER BY created_at DESC, id DESC LIMIT 1",
-    )
-    .bind(project)
-    .bind(&scan.created_at)
-    .bind(&scan.id)
-    .fetch_optional(pool)
-    .await
-    .map_err(db_error)?;
-    Ok(previous)
-}
-
-/// Read current candidate local roots configured on `ide_named_projects` (and
-/// optional `ide_project_environments.additional_roots_json`) for verified
-/// repository relocation resolution (OT-18.21). Authorization is still enforced
-/// by the HTTP caller's `retain_visible_rows(&mut scan, &authorized_roots)`.
-pub(crate) async fn project_candidate_roots(
-    pool: &DbPool,
-    project: &str,
-) -> Vec<std::path::PathBuf> {
-    let row: Option<(String, String)> =
-        sqlx::query_as("SELECT primary_root, folders_json FROM ide_named_projects WHERE id = ?")
-            .bind(project)
-            .fetch_optional(pool)
-            .await
-            .ok()
-            .flatten();
-    let Some((primary_root, folders_json)) = row else {
-        return Vec::new();
-    };
-    let mut raw_roots = Vec::new();
-    if !primary_root.trim().is_empty() {
-        raw_roots.push(primary_root.clone());
-    }
-    if let Ok(folders) = decode::<Vec<String>>(&folders_json) {
-        raw_roots.extend(folders);
-    }
-    if !primary_root.trim().is_empty() {
-        if let Ok(Some(extra_json)) = sqlx::query_scalar::<_, String>(
-            "SELECT additional_roots_json FROM ide_project_environments
-             WHERE target_kind = 'local' AND root_path = ?",
-        )
-        .bind(&primary_root)
-        .fetch_optional(pool)
-        .await
-        {
-            if let Ok(extra) = decode::<Vec<String>>(&extra_json) {
-                raw_roots.extend(extra);
-            }
-        }
-    }
-    let mut out = Vec::new();
-    for raw in raw_roots {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let p = std::path::PathBuf::from(trimmed);
-        if !p.is_dir() {
-            continue;
-        }
-        let canon = std::fs::canonicalize(&p).unwrap_or(p);
-        if !out.contains(&canon) {
-            out.push(canon);
-        }
-    }
-    out
 }
 
 pub(crate) async fn insert(

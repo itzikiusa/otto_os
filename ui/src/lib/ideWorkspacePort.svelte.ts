@@ -3,7 +3,6 @@ import { safeJsonParseArray } from './safeJson.ts';
 // without cross-module imports or window global acoplings.
 
 import { untrack } from 'svelte';
-import { trackLocalEdits } from './pwaEdits';
 import { normalizeProjectPath } from './ideProjectsModel';
 import { lsGet, lsRemove, lsSet } from './storage';
 
@@ -76,7 +75,6 @@ class IdeWorkspacePort {
 
   constructor() {
     if (typeof window !== 'undefined') {
-      trackLocalEdits('IDE files', () => ({ dirty: this.current.tabs.some(tab => tab.dirty) }));
       window.addEventListener('storage', (e) => {
         if (!e.key || e.key === LAST_ROOT_KEY) {
           this.lastRoot = cleanRootOrNull(lsGet(LAST_ROOT_KEY));

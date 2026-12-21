@@ -18,17 +18,15 @@
   import { createLink, deleteLink, search } from '../../lib/api/design';
   import { openExternal } from '../../lib/external';
   import { ws } from '../../lib/stores/workspace.svelte';
-  import type { DesignArtifact, DesignLinkDstKind, DesignLinkPolicy, DesignLinkRel, DesignSearchHit, DesignVersion } from '../../lib/api/types';
+  import type { DesignArtifact, DesignLinkDstKind, DesignLinkPolicy, DesignLinkRel, DesignSearchHit } from '../../lib/api/types';
   import StudioBadge from './StudioBadge.svelte';
   import { EXPLICIT_RELS, policyLabel, relLabel, type LinkRow } from './model';
   import { library } from './library.svelte';
   import { canOpenProduct, openArtifact, openStoryInProduct } from './nav';
   import { isMirroredError } from './versionRows';
-  import { collectKnownStoryVersions, resolveStoryAttachmentRefs } from './review/reviewTools';
 
   interface Props {
     artifact: DesignArtifact;
-    versions?: readonly DesignVersion[];
     uses: LinkRow[];
     usedIn: LinkRow[];
     loading: boolean;
@@ -41,7 +39,7 @@
     /** A write was refused as `mirrored` (409): the artifact view shows its "Edit here" banner. */
     onmirrored?: () => void;
   }
-  let { artifact, versions = [], uses, usedIn, loading, error, readonly, seqOf, onreload, oncompare, onmirrored }: Props = $props();
+  let { artifact, uses, usedIn, loading, error, readonly, seqOf, onreload, oncompare, onmirrored }: Props = $props();
 
   function iconFor(kind: DesignLinkDstKind | string): IconName {
     switch (kind) {
@@ -73,13 +71,6 @@
     if (r.other && r.link.pinned_version_id === r.other.head_version_id) return r.other.head_seq;
     return seqOf(r.link.pinned_version_id);
   }
-
-  const storyRefByLinkId = $derived.by(() => {
-    const rawLinks = uses.map((r) => r.link);
-    const knownVersions = collectKnownStoryVersions(artifact, versions, rawLinks, seqOf);
-    const refs = resolveStoryAttachmentRefs(artifact, knownVersions, rawLinks);
-    return new Map(refs.map((ref) => [ref.linkId, ref]));
-  });
 
   function open(r: LinkRow, incoming: boolean): void {
     if (incoming || r.link.dst_kind === 'artifact') {
@@ -210,7 +201,6 @@
 <div class="links" data-testid="design-links-panel">
   {#snippet row(r: LinkRow, incoming: boolean)}
       {@const newer = incoming ? null : newerThanPinned(r)}
-      {@const storyRef = incoming ? undefined : storyRefByLinkId.get(r.link.id)}
       <li class="row" data-testid={incoming ? 'design-link-in' : 'design-link-out'}>
         <span class="lead">
           {#if r.other}<StudioBadge studio={r.other.studio} size={20} />{:else}<span class="kind"><Icon name={iconFor(incoming ? 'artifact' : r.link.dst_kind)} size={12} /></span>{/if}
@@ -227,13 +217,6 @@
           <span class="pills">
             {#if r.link.broken}
               <span class="chip bad" title="The target artifact, version or node is missing">Broken</span>
-            {:else if storyRef}
-              <span
-                class="chip"
-                class:warnc={storyRef.isBehindHead}
-                title={storyRef.summary}
-                data-testid="design-story-version-ref"
-              >{storyRef.badgeText}</span>
             {:else if newer != null}
               <span class="chip warnc">pinned v{pinnedSeq(r)} · v{newer} available</span>
             {:else if !incoming && r.link.dst_kind === 'artifact'}

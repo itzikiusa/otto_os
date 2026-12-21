@@ -6,7 +6,7 @@ import { DEFAULT_GUIDE, type GuideSection } from './guide';
 import { buildGuides } from './guideList';
 
 /** Every guide in rail order, without its text (`body` holds only the
- *  Keyboard shortcuts first column). */
+ *  Keyboard shortcuts table). */
 export const GUIDE_INDEX: GuideSection[] = buildGuides(index);
 
 export function guideIndexById(id: string | undefined): GuideSection | undefined {

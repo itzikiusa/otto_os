@@ -432,7 +432,6 @@ pub fn child_rows(
             started_at: r.started_at,
             ended_at: r.finished_at,
             note: some(&r.note),
-            turns: None,
             usage: Default::default(),
         })
         .collect()

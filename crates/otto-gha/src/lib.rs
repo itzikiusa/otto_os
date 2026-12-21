@@ -12,13 +12,10 @@
 //! detectors, reads and routes) with a GitHub front end; `http.rs` is the
 //! `/gha/*` router, backed by [`GhaCtx`], which otto-server implements in
 //! `modules/ctx_impls.rs`.
-pub mod analysis;
 pub mod client;
 pub mod conns;
-pub mod diagnose;
 pub mod http;
 pub mod log;
-pub mod p5_workflow;
 pub mod runs;
 
 use std::path::{Path, PathBuf};

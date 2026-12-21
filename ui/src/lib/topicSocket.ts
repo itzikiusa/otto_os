@@ -12,46 +12,17 @@ import { safeJsonParse } from './safeJson.ts';
 import { api, resumeAltLoopback, setAltLoopbackBase, suspendAltLoopback, wsConnect } from './api/client';
 import type { MetaResp } from './api/types';
 import { LiveRegistry, type LiveEvent } from './live';
-import {
-  resolveEmbeddedClientVersion,
-  wsReliability,
-  WsReliabilityTracker,
-  type ObservedWsFrame,
-} from './wsReliability';
-import { startViewMemorySamples } from './viewMemorySamples';
-import { getBoundRemoteTransport } from './remoteTransportBinding';
 
 export class TopicSocket {
   readonly registry = new LiveRegistry();
-  readonly reliability = new WsReliabilityTracker({ clientVersion: resolveEmbeddedClientVersion() });
   private sock: WebSocket | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
-  private stopViewSamples?: () => void;
   private backoff = 1000;
   private stopped = true;
   private everConnected = false;
   private bootId: string | null = null;
 
   constructor(private readonly topics: readonly string[]) {}
-
-  /** Request a fresh live diagnostics snapshot (CPU split, view memory, upgrade
-   *  latency, storage split, reconnect timings) from the daemon (OT-38.21..28). */
-  requestDiagnosticsSnapshot(): void {
-    this.sendControl({ type: 'diagnostics_snapshot' });
-  }
-
-  private sendControl(frame: Record<string, unknown>): void {
-    if (this.sock?.readyState !== WebSocket.OPEN) return;
-    try {
-      const transport = getBoundRemoteTransport();
-      const outgoing = transport && (transport.guard.activeIdentity || transport.guard.requiresReselection)
-        ? transport.prepareWsSend(frame)
-        : frame;
-      this.sock.send(JSON.stringify(outgoing));
-    } catch {
-      /* blocked by machine mismatch or closing */
-    }
-  }
 
   start(): void {
     if (!this.stopped) return;
@@ -63,12 +34,10 @@ export class TopicSocket {
     this.stopped = true;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
-    this.stopViewSamples?.();
-    this.stopViewSamples = undefined;
     const s = this.sock;
     this.sock = null;
     if (s) {
-      s.onopen = s.onclose = s.onmessage = s.onerror = null;
+      s.onclose = null;
       s.close();
     }
     this.registry.setConnected(false);
@@ -78,8 +47,7 @@ export class TopicSocket {
     if (this.stopped) return;
     let s: WebSocket;
     try {
-      const qs = this.reliability.buildHandshakeQuery();
-      s = wsConnect(qs ? `/ws/events?${qs}` : '/ws/events');
+      s = wsConnect('/ws/events');
     } catch {
       this.scheduleReconnect();
       return;
@@ -87,9 +55,11 @@ export class TopicSocket {
     this.sock = s;
     s.onopen = () => {
       this.backoff = 1000;
-      this.sendControl(this.reliability.buildSubscribePayload(this.topics) as unknown as Record<string, unknown>);
-      this.stopViewSamples?.();
-      this.stopViewSamples = startViewMemorySamples('otto-tray', (frame) => this.sendControl({ ...frame }));
+      try {
+        s.send(JSON.stringify({ type: 'subscribe', topics: [...this.topics] }));
+      } catch {
+        /* closing */
+      }
       const reconnected = this.everConnected;
       this.everConnected = true;
       this.registry.setConnected(true);
@@ -103,38 +73,27 @@ export class TopicSocket {
       if (typeof ev.data !== 'string') return;
       const data = safeJsonParse<LiveEvent | null>(typeof ev.data === 'string' ? ev.data : null, null);
       if (!data) return;
-      const action = this.reliability.observeFrame(data as ObservedWsFrame);
-      if (action.kind === 'duplicate') return;
-      if (action.kind === 'version_mismatch' || action.kind === 'diagnostics_snapshot') {
-        wsReliability.observeFrame(data as ObservedWsFrame);
-        return;
-      }
-      if (action.kind === 'reconnect_timing') return;
-      if (action.kind === 'resync' || data?.type === 'resync') {
+      if (data?.type === 'resync') {
         this.registry.resync();
       } else if (data?.type === 'subscribe_ack') {
         const boot = typeof data.boot_id === 'string' ? data.boot_id : null;
-        // OT-38.25: boot_id change already reset reliability cursor in observeFrame;
-        // also keep local bootId synchronized and trigger full snapshot resync.
-        const changed = Boolean(action.kind === 'subscribe_ack' && action.bootChanged)
-          || Boolean(boot && this.bootId && boot !== this.bootId);
-        if (boot) this.bootId = boot;
-        if (changed) {
+        // Same socket generation, different daemon: everything cached is stale.
+        if (boot && this.bootId && boot !== this.bootId) {
           this.registry.resync();
+          // A restarted daemon may not hold the alias any more: re-arm from
+          // its /meta (the main window's EventsClient does the same).
           void api
             .get<MetaResp>('/meta')
             .then((m) => setAltLoopbackBase(m.alt_loopback_base))
             .catch(() => {});
         }
+        if (boot) this.bootId = boot;
       } else if (typeof data?.type === 'string') {
         this.registry.dispatch(data);
       }
     };
     s.onclose = () => {
-      if (this.sock !== s) return;
-      this.sock = null;
-      this.stopViewSamples?.();
-      this.stopViewSamples = undefined;
+      if (this.sock === s) this.sock = null;
       this.registry.setConnected(false);
       suspendAltLoopback();
       this.scheduleReconnect();

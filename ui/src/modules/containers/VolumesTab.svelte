@@ -36,7 +36,6 @@
     contextKey?: string;
     contextLabel?: string;
     onrefresh: () => void;
-    onreview: () => Promise<void>;
   }
 
   let {
@@ -46,7 +45,6 @@
     contextKey = '',
     contextLabel = 'the local Docker engine',
     onrefresh,
-    onreview,
   }: Props = $props();
 
   type VolumeSortKey = 'name' | 'driver' | 'status' | 'created' | 'size';
@@ -58,10 +56,6 @@
   let page = $state(1);
   let busyName = $state<string | null>(null);
   let pruning = $state(false);
-  let references = $state<string[]>([]);
-  let referenceError = $state('');
-  let reading = $state(false);
-  let retry = $state(0);
   let inspected = $state.raw<VolumeSummary | null>(null);
 
   $effect(() => {
@@ -74,24 +68,6 @@
     void query;
     void onlyUnused;
     page = 1;
-  });
-
-  $effect(() => {
-    void retry;
-    const volume = inspected;
-    if (!volume) return;
-    const ac = new AbortController();
-    references = [];
-    referenceError = '';
-    reading = true;
-    containersApi.list({ all: true }, ac.signal, contextKey).then((res) => {
-      if (ac.signal.aborted) return;
-      references = res.containers.filter((c) => c.volume_names?.includes(volume.name))
-        .map((c) => `${c.compose_project || 'Standalone'} · ${c.name} (${c.state})`);
-      if (res.truncated) referenceError = 'Incomplete container inventory.';
-    }, () => { if (!ac.signal.aborted) referenceError = 'Couldn’t read volume references.'; })
-      .finally(() => { if (!ac.signal.aborted) reading = false; });
-    return () => ac.abort();
   });
 
   function toggleSort(key: VolumeSortKey): void {
@@ -161,7 +137,7 @@
     if (!ok || contextKey !== startContext || (typeof destroyed === 'boolean' && destroyed) || busyName || pruning) return;
     busyName = vol.name;
     try {
-      await containersApi.removeVolume(vol.name, {}, startContext);
+      await containersApi.removeVolume(vol.name);
       if (contextKey !== startContext || (typeof destroyed === 'boolean' && destroyed)) return;
       toasts.success('Volume deleted', vol.name);
       onrefresh();
@@ -174,13 +150,34 @@
 
   async function pruneVolumes(): Promise<void> {
     if (busyName || pruning || (typeof confirming === 'boolean' && confirming) || (typeof destroyed === 'boolean' && destroyed)) return;
+    const startContext = contextKey;
+    confirming = true;
+    let ok = false;
+    try {
+      ok = await confirmer.ask(
+        `Remove all local volumes not currently referenced by any container on ${contextLabel}? Stored data in unused volumes cannot be recovered.`,
+        {
+          title: 'Prune unused volumes',
+          confirmLabel: 'Prune volumes',
+          danger: true,
+        },
+      );
+    } finally {
+      confirming = false;
+    }
+    if (!ok || contextKey !== startContext || (typeof destroyed === 'boolean' && destroyed) || busyName || pruning) return;
     pruning = true;
     try {
-      if (!/^[a-f0-9]{64}$/.test(contextKey)) {
-        await confirmer.ask('Refresh the Docker context to review ownership safely.', { title: 'Engine identity unavailable', confirmLabel: 'Close', danger: false });
-        return;
-      }
-      await onreview();
+      const res = await containersApi.pruneVolumes();
+      if (contextKey !== startContext || (typeof destroyed === 'boolean' && destroyed)) return;
+      const count = res.deleted.length;
+      toasts.success(
+        count > 0 ? `Pruned ${plural(count, 'volume')}` : 'No unused volumes to prune',
+        res.space_reclaimed_bytes > 0 ? `Reclaimed ${formatBytes(res.space_reclaimed_bytes)}` : undefined,
+      );
+      onrefresh();
+    } catch (e) {
+      if (contextKey === startContext && !(typeof destroyed === 'boolean' && destroyed)) toastError('Couldn’t prune volumes', e);
     } finally {
       pruning = false;
     }
@@ -234,12 +231,12 @@
     <div class="ct-res-actions">
       <button
         type="button"
-        class="btn small"
+        class="btn small danger"
         disabled={pruning || volumes.length === 0}
         onclick={() => void pruneVolumes()}
       >
-        <Icon name="info" size={12} />
-        {pruning ? 'Reviewing…' : 'Review usage…'}
+        <Icon name="trash" size={12} />
+        {pruning ? 'Pruning…' : 'Prune…'}
       </button>
     </div>
   </div>
@@ -390,13 +387,6 @@
     <dl class="ct-inspect-dl">
       <dt>Name</dt>
       <dd class="ct-mono" dir="ltr">{vol.name}</dd>
-      <dt>Projects</dt>
-      <dd>
-        {#if vol.labels['com.docker.compose.project']}Owner · {vol.labels['com.docker.compose.project']}{/if}
-        <LoadState variant="compact" what="volume references" empty={reading || (!!referenceError && !references.length)} loading={reading} error={referenceError} onretry={() => retry++}>
-          {#each references as ref}<div>{ref}</div>{:else}No attached containers found.{/each}
-        </LoadState>
-      </dd>
       <dt>Driver</dt>
       <dd>{vol.driver} ({vol.scope})</dd>
       <dt>Mountpoint</dt>

@@ -158,12 +158,6 @@ pub struct VmResources {
 /// `GET /containers/status` response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContainersStatusResp {
-    #[serde(default)]
-    pub target: String,
-    #[serde(default)]
-    pub host_cpus: Option<usize>,
-    #[serde(default)]
-    pub host_memory_bytes: Option<u64>,
     pub available: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -231,8 +225,6 @@ pub struct ContainerSummary {
     pub labels: BTreeMap<String, String>,
     pub networks: Vec<String>,
     pub mounts_count: usize,
-    #[serde(default)]
-    pub volume_names: Vec<String>,
 }
 
 /// Compose project rollup derived from container labels.
@@ -296,8 +288,6 @@ pub struct MountInfo {
 /// Network attachment on a container detail view.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkAttachment {
-    #[serde(default)]
-    pub aliases: Vec<String>,
     pub name: String,
     pub network_id: String,
     pub ip_address: String,
@@ -308,14 +298,6 @@ pub struct NetworkAttachment {
 /// `GET /containers/{id}` response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContainerDetail {
-    #[serde(default)]
-    pub restart_count: u64,
-    #[serde(default)]
-    pub health_checks: Vec<HealthCheck>,
-    #[serde(default)]
-    pub process_user: String,
-    #[serde(default)]
-    pub cpu_limit: Option<f64>,
     pub id: String,
     pub short_id: String,
     pub name: String,
@@ -508,12 +490,6 @@ pub struct ImagesListResp {
 /// `GET /containers/images/{id}` response: what a local image declares.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImageInspectResp {
-    #[serde(default)]
-    pub architecture: Option<String>,
-    #[serde(default)]
-    pub layers: Vec<String>,
-    #[serde(default)]
-    pub env_keys: Vec<String>,
     pub id: String,
     /// `Config.ExposedPorts` keys (`5432/tcp`, `53/udp`), sorted by port.
     pub exposed_ports: Vec<String>,
@@ -655,69 +631,4 @@ pub struct SystemPruneResp {
     pub space_reclaimed_bytes: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<PrunePhaseError>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HealthCheck {
-    pub end: String,
-    pub exit_code: Option<i64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PruneRow {
-    pub kind: String,
-    pub id: String,
-    pub name: String,
-    pub owner: String,
-    pub keep: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct PrunePlan {
-    pub fingerprint: String,
-    pub rows: Vec<PruneRow>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ApplyPlan {
-    pub scope: String,
-    pub fingerprint: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct EngineEvents {
-    pub until: u64,
-    pub changed: Vec<String>,
-    pub missed: bool,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct DiskUsage {
-    pub layers: BTreeMap<String, u64>,
-    pub volumes: BTreeMap<String, u64>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct PortOwner {
-    pub port: u16,
-    pub protocol: String,
-    pub pid: u32,
-    pub process: String,
-    pub binding: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ContainerInsights {
-    pub id: String,
-    pub overrides: Option<Vec<String>>,
-    pub listeners: Option<Vec<PortOwner>>,
-    pub current_image: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct LayerSharing {
-    pub id: String,
-    pub shared: BTreeMap<String, Vec<String>>,
-    pub total: usize,
-    pub unknown: usize,
 }

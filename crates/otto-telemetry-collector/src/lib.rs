@@ -9,8 +9,6 @@
 //! `SpanRecord` keep resolving here.
 mod analysis;
 mod collector;
-pub mod diagnostics;
-pub mod headroom;
 mod otlp;
 mod resource;
 mod schema;
@@ -65,12 +63,6 @@ const SEND_ATTEMPTS: u32 = 3;
 /// `drain()` as soon as all exporter counters settle.
 const DRAIN_WAIT: Duration = Duration::from_secs(2);
 const DRAIN_DEADLINE: Duration = Duration::from_secs(25);
-/// Hard upper bound on awaiting telemetry background workers during daemon
-/// shutdown so a slow or wedged collector / ClickHouse never stalls exit (OT-38.26).
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
-/// Fail-open timeout for analytics UI reads (`overview` / `trace`) so slow or
-/// unavailable ClickHouse never blocks UI startup or interaction (OT-38.26).
-const QUERY_FAIL_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Canceled futures still account for drained records. An unacknowledged
 /// request may have reached the collector, so this is not a claim of
 /// end-to-end loss.
@@ -325,106 +317,10 @@ pub struct TelemetryService {
     /// Pause after a failed export ([`FLUSH_BACKOFF`]); tests shorten it so a
     /// recovery path is not a fixed minute of waiting.
     flush_backoff: Mutex<Duration>,
-    /// Most recent disk headroom snapshot recorded before disposable telemetry writes (OT-38.03).
-    last_headroom: RwLock<Option<headroom::DiskHeadroomReport>>,
-    /// Registered child coding-agent PIDs for live CPU attribution (OT-38.22).
-    child_agents: Mutex<BTreeMap<u32, String>>,
-    /// Latest live daemon vs child-agent CPU workload split (OT-38.22).
-    latest_cpu_split: RwLock<Option<diagnostics::CpuWorkloadSplit>>,
-    /// Bounded per-view memory observations for long-lived view growth analysis (OT-38.23).
-    view_memory_samples: Mutex<VecDeque<diagnostics::ViewMemorySample>>,
-    /// Bounded storage write-wait vs query-execution timing samples (OT-38.28).
-    storage_timings: Mutex<VecDeque<diagnostics::StorageTimingSample>>,
-    /// Per-version interaction latency store persisted across upgrades (OT-38.24).
-    version_latencies: Mutex<VersionLatencyStore>,
-    /// Current app/daemon build version used for upgrade latency baselines (OT-38.24).
-    build_version: RwLock<String>,
-    /// Last successful contact timestamps preserved across subsequent failures (OT-38.27).
-    last_collector_contact_at: Mutex<Option<i64>>,
-    last_clickhouse_contact_at: Mutex<Option<i64>>,
-    #[cfg(test)]
-    disk_headroom_override: Mutex<Option<u64>>,
     // Skip system certificate setup at boot, especially when telemetry is off.
     http: std::sync::LazyLock<reqwest::Client>,
 }
-
-const DIAGNOSTIC_RING_CAP: usize = 2048;
-const VERSION_LATENCIES_FILE: &str = "version-latencies.json";
-
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-struct VersionLatencyStore {
-    /// Ordered build versions observed, oldest -> newest.
-    versions: Vec<String>,
-    /// `version -> operation -> sorted/bounded sample durations (ms)`
-    samples: BTreeMap<String, BTreeMap<String, Vec<f64>>>,
-}
-
-impl VersionLatencyStore {
-    fn load(path: &std::path::Path) -> Self {
-        read_bounded_sync(path, 2 * 1024 * 1024)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
-    }
-
-    fn record(&mut self, version: &str, operation: &str, duration_ms: f64) {
-        if !duration_ms.is_finite() || duration_ms < 0.0 || version.is_empty() {
-            return;
-        }
-        if !self.versions.iter().any(|v| v == version) {
-            self.versions.push(version.to_string());
-            if self.versions.len() > 8 {
-                let evicted = self.versions.remove(0);
-                self.samples.remove(&evicted);
-            }
-        }
-        let ops = self.samples.entry(version.to_string()).or_default();
-        let list = ops.entry(operation.to_string()).or_default();
-        if list.len() >= 256 {
-            list.remove(0);
-        }
-        list.push(duration_ms);
-    }
-
-    fn ops_for(&self, version: &str) -> Vec<diagnostics::VersionOperationLatency> {
-        let Some(ops) = self.samples.get(version) else {
-            return Vec::new();
-        };
-        ops.iter()
-            .filter_map(|(op, vals)| {
-                if vals.is_empty() {
-                    return None;
-                }
-                let mut sorted = vals.clone();
-                sorted.sort_by(f64::total_cmp);
-                let pct = |p: f64| {
-                    let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
-                    sorted[idx.min(sorted.len() - 1)]
-                };
-                Some(diagnostics::VersionOperationLatency {
-                    operation: op.clone(),
-                    p50_ms: pct(0.50),
-                    p95_ms: pct(0.95),
-                    samples: sorted.len() as u64,
-                })
-            })
-            .collect()
-    }
-
-    fn previous_version_for(&self, current: &str) -> Option<String> {
-        self.versions
-            .iter()
-            .rev()
-            .find(|v| {
-                v.as_str() != current && self.samples.get(v.as_str()).is_some_and(|m| !m.is_empty())
-            })
-            .cloned()
-    }
-}
 impl TelemetryService {
-    /// Non-blocking boot constructor (OT-38.26): never awaits disk I/O,
-    /// ClickHouse startup, process-table scans, or collector spawns on the
-    /// daemon boot critical path.
     pub async fn start(
         usage: Arc<UsageEngine>,
         dir: PathBuf,
@@ -435,6 +331,23 @@ impl TelemetryService {
             config
         } else {
             TelemetryConfig::default()
+        };
+        let (persisted, persisted_loaded, schedule_changed) = if config.enabled {
+            let mut persisted: Persisted =
+                match read_bounded(&dir.join("analysis.json"), 2 * 1024 * 1024).await {
+                    Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+                    Err(_) => Persisted::default(),
+                };
+            let mut changed = false;
+            if persisted.schedule_started_at.is_none() {
+                persisted.schedule_started_at = Some(now_seconds());
+                changed = true;
+            }
+            (persisted, true, changed)
+        } else {
+            // Disabled by default: defer reading up to 2 MiB of `analysis.json`
+            // until a telemetry reader or opt-in actually accesses it.
+            (Persisted::default(), false, false)
         };
         let service = Arc::new(Self {
             usage,
@@ -460,8 +373,8 @@ impl TelemetryService {
             nav_cache: RwLock::new(NavCacheState::default()),
             op_table_ready: AtomicBool::new(false),
             error: RwLock::new(None),
-            persisted: RwLock::new(Persisted::default()),
-            persisted_loaded: AtomicBool::new(false),
+            persisted: RwLock::new(persisted),
+            persisted_loaded: AtomicBool::new(persisted_loaded),
             persisted_load_lock: Mutex::new(()),
             runtime: tokio::sync::Mutex::new(Runtime::default()),
             analysis_lock: tokio::sync::Mutex::new(()),
@@ -483,17 +396,6 @@ impl TelemetryService {
             #[cfg(test)]
             sample_publish_hook: Mutex::new(None),
             flush_backoff: Mutex::new(FLUSH_BACKOFF),
-            last_headroom: RwLock::new(None),
-            child_agents: Mutex::new(BTreeMap::new()),
-            latest_cpu_split: RwLock::new(None),
-            view_memory_samples: Mutex::new(VecDeque::new()),
-            storage_timings: Mutex::new(VecDeque::new()),
-            version_latencies: Mutex::new(VersionLatencyStore::default()),
-            build_version: RwLock::new(env!("CARGO_PKG_VERSION").to_string()),
-            last_collector_contact_at: Mutex::new(None),
-            last_clickhouse_contact_at: Mutex::new(None),
-            #[cfg(test)]
-            disk_headroom_override: Mutex::new(None),
             http: std::sync::LazyLock::new(|| {
                 reqwest::Client::builder()
                     .no_proxy()
@@ -502,6 +404,13 @@ impl TelemetryService {
                     .expect("local telemetry HTTP client")
             }),
         });
+        if schedule_changed {
+            let _lock = service.analysis_lock.lock().await;
+            if service.save().await.is_err() {
+                *service.error.write().unwrap_or_else(|e| e.into_inner()) =
+                    Some("Could not persist telemetry analysis schedule".into());
+            }
+        }
         let worker = service.clone();
         *service.worker.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(tokio::spawn(async move {
@@ -516,61 +425,6 @@ impl TelemetryService {
         }));
         service
     }
-    /// Latest disk headroom measurement recorded before a disposable telemetry
-    /// write (OT-38.03).
-    pub fn disk_headroom(&self) -> Option<headroom::DiskHeadroomReport> {
-        self.last_headroom
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-    /// Pre-check disk headroom off the async runtime before starting disposable
-    /// telemetry writes (flushes, profile dumps, collector downloads).
-    async fn check_disk_headroom(
-        &self,
-        write_bytes: u64,
-    ) -> std::result::Result<
-        Option<headroom::DiskHeadroomReport>,
-        (headroom::DiskHeadroomReport, String),
-    > {
-        #[cfg(test)]
-        let override_avail = *self
-            .disk_headroom_override
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        #[cfg(not(test))]
-        let override_avail: Option<u64> = None;
-
-        let guard = match override_avail {
-            Some(avail) => headroom::DiskHeadroomGuard::with_available_override(
-                &self.dir,
-                headroom::DEFAULT_CRITICAL_RESERVE_BYTES,
-                avail,
-            ),
-            None => headroom::DiskHeadroomGuard::for_critical_state(&self.dir),
-        };
-        let available = if override_avail.is_some() {
-            override_avail
-        } else {
-            let g = guard.clone();
-            tokio::task::spawn_blocking(move || g.available_bytes())
-                .await
-                .ok()
-                .flatten()
-        };
-        let Some(avail) = available else {
-            return Ok(None);
-        };
-        let report = guard.evaluate(avail, write_bytes);
-        *self
-            .last_headroom
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(report.clone());
-        match guard.check_with_available(avail, write_bytes) {
-            Ok(ok) => Ok(Some(ok)),
-            Err(err) => Err((report, err.to_string())),
-        }
-    }
     pub fn enabled(&self) -> bool {
         self.enabled.load(Ordering::Relaxed)
     }
@@ -584,17 +438,13 @@ impl TelemetryService {
         if self.persisted_loaded.load(Ordering::Acquire) {
             return;
         }
-        // OT-38.28: measure real lock-wait separately from disk read/parse execution.
-        let wait_start = Instant::now();
         let _guard = self
             .persisted_load_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let lock_wait = wait_start.elapsed();
         if self.persisted_loaded.load(Ordering::Acquire) {
             return;
         }
-        let exec_start = Instant::now();
         if let Ok(bytes) = read_bounded_sync(&self.dir.join("analysis.json"), 2 * 1024 * 1024) {
             if let Ok(loaded) = serde_json::from_slice::<Persisted>(&bytes) {
                 let mut state = self.persisted.write().unwrap_or_else(|e| e.into_inner());
@@ -607,19 +457,6 @@ impl TelemetryService {
                     *state = loaded;
                 }
             }
-        }
-        let exec_dur = exec_start.elapsed();
-        if self.enabled() {
-            self.record_storage_timing(
-                "telemetry.analysis_load.write_wait",
-                diagnostics::StorageTimingKind::StateWriteWait,
-                lock_wait.as_secs_f64() * 1000.0,
-            );
-            self.record_storage_timing(
-                "telemetry.analysis_load.query_exec",
-                diagnostics::StorageTimingKind::QueryExecution,
-                exec_dur.as_secs_f64() * 1000.0,
-            );
         }
         self.persisted_loaded.store(true, Ordering::Release);
     }
@@ -703,11 +540,7 @@ impl TelemetryService {
             self.profile_cancel.notify_waiters();
         }
         if !config.enabled {
-            if let Ok(mut rt) =
-                tokio::time::timeout(Duration::from_secs(2), self.runtime.lock()).await
-            {
-                rt.stop().await;
-            }
+            self.runtime.lock().await.stop().await;
             self.ready.store(false, Ordering::Relaxed);
             *self.last_sample.lock().unwrap_or_else(|e| e.into_inner()) = None;
             *self.sampler.lock().unwrap_or_else(|e| e.into_inner()) = resource::Sampler::new();
@@ -813,7 +646,6 @@ impl TelemetryService {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        self.observe_span_diagnostics(&span);
         let notify = {
             let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             if !self.enabled() {
@@ -837,9 +669,6 @@ impl TelemetryService {
         if !self.enabled() || spans.is_empty() {
             return 0;
         }
-        for span in &spans {
-            self.observe_span_diagnostics(span);
-        }
         let (accepted, notify) = {
             let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             if !self.enabled() {
@@ -861,441 +690,6 @@ impl TelemetryService {
         }
         accepted
     }
-    /// Extract live local diagnostics from every accepted span:
-    /// - Storage write-wait vs query-execution split (OT-38.28)
-    /// - Per-view memory samples (OT-38.23)
-    /// - Per-version interaction latency baselines (OT-38.24)
-    fn observe_span_diagnostics(&self, span: &SpanRecord) {
-        let mut recorded_explicit_storage = false;
-        let mut wait_ms: Option<f64> = None;
-        let mut exec_ms: Option<f64> = None;
-        let mut view_id: Option<&str> = None;
-        let mut route: Option<&str> = None;
-        let mut rss_mb: Option<f64> = None;
-
-        let attr_f64 = |v: &Value| {
-            v.as_f64()
-                .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
-                .filter(|n| n.is_finite() && *n >= 0.0)
-        };
-        for (k, v) in &span.attributes {
-            match k.as_str() {
-                "storage.write_wait_ms" => wait_ms = attr_f64(v),
-                "storage.query_exec_ms" => exec_ms = attr_f64(v),
-                "view_id" | "otto.view_id" => view_id = v.as_str(),
-                "route" | "otto.route" => route = v.as_str(),
-                "rss_mb" | "memory.rss_mb" => rss_mb = attr_f64(v),
-                _ => {}
-            }
-        }
-        if let Some(w) = wait_ms {
-            self.record_storage_timing(
-                format!("{}.write_wait", span.name),
-                diagnostics::StorageTimingKind::StateWriteWait,
-                w,
-            );
-            recorded_explicit_storage = true;
-        }
-        if let Some(e) = exec_ms {
-            self.record_storage_timing(
-                format!("{}.query_exec", span.name),
-                diagnostics::StorageTimingKind::QueryExecution,
-                e,
-            );
-            recorded_explicit_storage = true;
-        }
-        if !recorded_explicit_storage {
-            if let Some(kind) = diagnostics::classify_storage_operation(&span.name) {
-                self.record_storage_timing(span.name.clone(), kind, span.duration_ms);
-            }
-        }
-        if let (Some(vid), Some(mb)) = (view_id, rss_mb) {
-            self.record_view_memory(vid, route.unwrap_or("/"), mb);
-        }
-        if span.component == "ui"
-            || span.name.starts_with("ui.")
-            || span.name.starts_with("nav.")
-            || span.name.starts_with("interaction.")
-        {
-            let ver = self
-                .build_version
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            let count = {
-                let mut store = self
-                    .version_latencies
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                store.record(&ver, &span.name, span.duration_ms);
-                store
-                    .samples
-                    .get(&ver)
-                    .map(|m| m.values().map(Vec::len).sum::<usize>())
-                    .unwrap_or(0)
-            };
-            // OT-38.24: persist measured version baselines automatically on
-            // production interaction paths (first sample & every 8 samples).
-            if count == 1 || count % 8 == 0 {
-                let _ = self.sync_version_latencies();
-            }
-        }
-    }
-
-    /// Register an owned child coding-agent PID for separate CPU attribution (OT-38.22).
-    pub fn register_child_agent_process(&self, agent_name: impl Into<String>, pid: u32) {
-        self.child_agents
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(pid, agent_name.into());
-    }
-
-    /// Remove an exited child coding-agent PID from CPU attribution (OT-38.22).
-    pub fn unregister_child_agent_process(&self, pid: u32) {
-        self.child_agents
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&pid);
-    }
-
-    /// Latest live daemon vs child-agent CPU workload split (OT-38.22).
-    pub fn latest_cpu_workload_split(&self) -> Option<diagnostics::CpuWorkloadSplit> {
-        if let Some(split) = self
-            .latest_cpu_split
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
-            return Some(split);
-        }
-        let buffered: Vec<ResourcePoint> = self
-            .points
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .cloned()
-            .collect();
-        if buffered.is_empty() {
-            None
-        } else {
-            Some(diagnostics::compute_cpu_workload_split(&buffered))
-        }
-    }
-
-    /// Record a per-view memory sample (OT-38.23).
-    pub fn record_view_memory(&self, view_id: &str, route: &str, rss_mb: f64) {
-        self.record_view_memory_at(view_id, route, rss_mb, now_seconds());
-    }
-
-    /// Record a per-view memory sample with an explicit timestamp (OT-38.23).
-    pub fn record_view_memory_at(
-        &self,
-        view_id: &str,
-        route: &str,
-        rss_mb: f64,
-        timestamp_secs: i64,
-    ) {
-        if !rss_mb.is_finite() || rss_mb < 0.0 || view_id.is_empty() {
-            return;
-        }
-        let mut ring = self
-            .view_memory_samples
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if ring.len() >= DIAGNOSTIC_RING_CAP {
-            ring.pop_front();
-        }
-        ring.push_back(diagnostics::ViewMemorySample {
-            view_id: view_id.to_string(),
-            route: route.to_string(),
-            timestamp_secs,
-            rss_mb,
-        });
-    }
-
-    /// Analyze live memory growth per long-lived view (OT-38.23).
-    pub fn view_memory_growth(&self) -> Vec<diagnostics::ViewMemoryGrowth> {
-        let samples: Vec<diagnostics::ViewMemorySample> = self
-            .view_memory_samples
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .cloned()
-            .collect();
-        diagnostics::analyze_view_memory_growth(&samples)
-    }
-
-    /// Record a measured storage wait or query execution timing (OT-38.28).
-    pub fn record_storage_timing(
-        &self,
-        operation: impl Into<String>,
-        kind: diagnostics::StorageTimingKind,
-        duration_ms: f64,
-    ) {
-        if !duration_ms.is_finite() || duration_ms < 0.0 {
-            return;
-        }
-        let mut ring = self
-            .storage_timings
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if ring.len() >= DIAGNOSTIC_RING_CAP {
-            ring.pop_front();
-        }
-        ring.push_back(diagnostics::StorageTimingSample {
-            operation: operation.into(),
-            kind,
-            duration_ms,
-        });
-    }
-
-    /// Measure a storage operation's lock-wait interval separately from its
-    /// query execution interval and publish both into the live split (OT-38.28).
-    pub fn measure_storage_boundary<T>(
-        &self,
-        operation: &str,
-        acquire_wait: impl FnOnce() -> Duration,
-        execute_query: impl FnOnce() -> T,
-    ) -> T {
-        let wait = acquire_wait();
-        let exec_start = Instant::now();
-        let out = execute_query();
-        let exec = exec_start.elapsed();
-        self.record_storage_timing(
-            format!("{operation}.write_wait"),
-            diagnostics::StorageTimingKind::StateWriteWait,
-            wait.as_secs_f64() * 1000.0,
-        );
-        self.record_storage_timing(
-            format!("{operation}.query_exec"),
-            diagnostics::StorageTimingKind::QueryExecution,
-            exec.as_secs_f64() * 1000.0,
-        );
-        out
-    }
-
-    /// Live split between local state write wait and query execution (OT-38.28).
-    pub fn storage_timing_split(&self) -> diagnostics::StorageTimingSplit {
-        let samples: Vec<diagnostics::StorageTimingSample> = self
-            .storage_timings
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .cloned()
-            .collect();
-        diagnostics::split_storage_timings(&samples)
-    }
-
-    /// Override the active build version label (for versioned upgrade tests).
-    pub fn set_build_version(&self, version: impl Into<String>) {
-        *self
-            .build_version
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = version.into();
-    }
-
-    /// Hydrate any previously saved per-version latency baselines from disk
-    /// and persist the current version's observed latencies atomically (OT-38.24).
-    pub fn sync_version_latencies(&self) -> Result<()> {
-        let path = self.dir.join(VERSION_LATENCIES_FILE);
-        let on_disk = VersionLatencyStore::load(&path);
-        // OT-38.28: measure lock wait on version_latencies separately from serialization/disk write.
-        let wait_start = Instant::now();
-        let bytes = {
-            let mut store = self
-                .version_latencies
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let lock_wait = wait_start.elapsed();
-            for ver in &on_disk.versions {
-                if !store.versions.iter().any(|v| v == ver) {
-                    store.versions.insert(0, ver.clone());
-                }
-                if let Some(ops) = on_disk.samples.get(ver) {
-                    let entry = store.samples.entry(ver.clone()).or_default();
-                    for (op, vals) in ops {
-                        entry.entry(op.clone()).or_insert_with(|| vals.clone());
-                    }
-                }
-            }
-            let exec_start = Instant::now();
-            let encoded = serde_json::to_vec(&*store)?;
-            let exec_dur = exec_start.elapsed();
-            if self.enabled() {
-                self.record_storage_timing(
-                    "telemetry.version_latencies.write_wait",
-                    diagnostics::StorageTimingKind::StateWriteWait,
-                    lock_wait.as_secs_f64() * 1000.0,
-                );
-                self.record_storage_timing(
-                    "telemetry.version_latencies.query_exec",
-                    diagnostics::StorageTimingKind::QueryExecution,
-                    exec_dur.as_secs_f64() * 1000.0,
-                );
-            }
-            encoded
-        };
-        std::fs::create_dir_all(&self.dir)?;
-        let tmp = self.dir.join(format!("{VERSION_LATENCIES_FILE}.tmp"));
-        std::fs::write(&tmp, bytes)?;
-        std::fs::rename(&tmp, &path)?;
-        Ok(())
-    }
-
-    /// Compare interaction latencies for the current build version against the
-    /// most recent prior persisted build version (OT-38.24). Returns `None`
-    /// cleanly when no prior build baseline exists.
-    pub fn upgrade_latency_comparison(&self) -> Option<diagnostics::UpgradeLatencyComparison> {
-        let path = self.dir.join(VERSION_LATENCIES_FILE);
-        let on_disk = VersionLatencyStore::load(&path);
-        let mut store = self
-            .version_latencies
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        for ver in &on_disk.versions {
-            if !store.versions.iter().any(|v| v == ver) {
-                store.versions.insert(0, ver.clone());
-            }
-            if let Some(ops) = on_disk.samples.get(ver) {
-                let entry = store.samples.entry(ver.clone()).or_default();
-                for (op, vals) in ops {
-                    entry.entry(op.clone()).or_insert_with(|| vals.clone());
-                }
-            }
-        }
-        let current = self
-            .build_version
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let before = store.previous_version_for(&current)?;
-        let before_ops = store.ops_for(&before);
-        let after_ops = store.ops_for(&current);
-        if before_ops.is_empty() || after_ops.is_empty() {
-            return None;
-        }
-        Some(diagnostics::compare_upgrade_latency(
-            &before,
-            &before_ops,
-            &current,
-            &after_ops,
-        ))
-    }
-
-    /// Record a successful contact timestamp for collector or ClickHouse so
-    /// subsequent failures preserve the last-known-good timestamp (OT-38.27).
-    pub fn mark_component_contact(&self, component: &str, at_secs: i64) {
-        match component {
-            "collector" => {
-                *self
-                    .last_collector_contact_at
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(at_secs);
-            }
-            "clickhouse" => {
-                *self
-                    .last_clickhouse_contact_at
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(at_secs);
-            }
-            _ => {}
-        }
-    }
-
-    /// Build a live, redacted local diagnostic summary covering component
-    /// health, preserved last-successful-contact timestamps, and redaction
-    /// preview (OT-38.27).
-    pub fn local_diagnostic_summary(
-        &self,
-        app_version: &str,
-        daemon_version: Option<String>,
-    ) -> diagnostics::LocalDiagnosticSummary {
-        let status = self.status();
-        let last_collector = (*self
-            .last_collector_contact_at
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()))
-        .or(status.last_flush_at);
-        let last_ch = *self
-            .last_clickhouse_contact_at
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let ch_running = self.usage.clickhouse().is_some();
-
-        let collector_status = if !status.enabled {
-            diagnostics::ComponentStatus::Disabled
-        } else if status.last_error.is_some() {
-            diagnostics::ComponentStatus::Degraded
-        } else if status.collector_ready {
-            diagnostics::ComponentStatus::Healthy
-        } else {
-            diagnostics::ComponentStatus::Offline
-        };
-        let collector_detail = status.last_error.clone().unwrap_or_else(|| {
-            if !status.enabled {
-                "Local analytics disabled by user preference".into()
-            } else if status.collector_ready {
-                format!(
-                    "otelcol {} ready (exported {})",
-                    status.collector_version, status.exported
-                )
-            } else {
-                "Collector parked until next flush".into()
-            }
-        });
-
-        let ch_status = if !status.enabled && !ch_running {
-            diagnostics::ComponentStatus::Disabled
-        } else if ch_running {
-            diagnostics::ComponentStatus::Healthy
-        } else {
-            diagnostics::ComponentStatus::Offline
-        };
-
-        let mut entries = vec![
-            diagnostics::ComponentHealthEntry {
-                component: "collector".into(),
-                status: collector_status,
-                last_successful_contact_at: last_collector,
-                detail: collector_detail,
-            },
-            diagnostics::ComponentHealthEntry {
-                component: "clickhouse".into(),
-                status: ch_status,
-                last_successful_contact_at: last_ch,
-                detail: if ch_running {
-                    "Embedded ClickHouse running".into()
-                } else {
-                    "Embedded ClickHouse parked/stopped".into()
-                },
-            },
-        ];
-
-        if let Some(hr) = self.disk_headroom() {
-            entries.push(diagnostics::ComponentHealthEntry {
-                component: "disk_headroom".into(),
-                status: if hr.sufficient {
-                    diagnostics::ComponentStatus::Healthy
-                } else {
-                    diagnostics::ComponentStatus::Degraded
-                },
-                last_successful_contact_at: Some(now_seconds()),
-                detail: format!(
-                    "{:.0} MiB free (reserve {:.0} MiB)",
-                    hr.available_bytes as f64 / (1024.0 * 1024.0),
-                    hr.reserved_bytes as f64 / (1024.0 * 1024.0),
-                ),
-            });
-        }
-
-        diagnostics::build_local_diagnostic_summary(
-            now_seconds(),
-            app_version,
-            daemon_version,
-            &entries,
-        )
-    }
-
     /// Open the ingestion gate without starting a collector (tests in
     /// dependent crates; never downloads or spawns anything).
     #[doc(hidden)]
@@ -1324,12 +718,6 @@ impl TelemetryService {
     }
     async fn save(&self) -> Result<()> {
         self.persisted_loaded.store(true, Ordering::Release);
-        if let Err((_, msg)) = self
-            .check_disk_headroom(headroom::PROFILE_WRITE_BYTES)
-            .await
-        {
-            bail!("{msg}");
-        }
         self.ensure_private_dir().await?;
         let bytes = serde_json::to_vec(&*self.persisted.read().unwrap_or_else(|e| e.into_inner()))?;
         collector::write_atomic_async(&self.dir.join("analysis.json"), &bytes).await?;
@@ -1371,71 +759,9 @@ impl TelemetryService {
     pub async fn overview(&self, hours: u32) -> Result<TelemetryOverview> {
         let hours = hours.clamp(1, self.config().metrics_days * 24);
         self.refresh_on_read();
-        if !self.enabled() {
-            // Local analytics is disabled: never wake a deferred or idle-parked
-            // ClickHouse engine on overview reads (OT-38.26).
-            if !self.op_table_ready.load(Ordering::Relaxed) {
-                let exists = self
-                    .usage
-                    .query_rows_if_running("SELECT count() n FROM system.tables WHERE database='otto_telemetry' AND name='operation_minutes'")
-                    .await;
-                match exists {
-                    Ok(Some(rows)) if rows.first().is_some_and(|row| number(row, "n") > 0.0) => {
-                        self.op_table_ready.store(true, Ordering::Relaxed);
-                    }
-                    _ => {
-                        return Ok(TelemetryOverview {
-                            hours,
-                            operations: Vec::new(),
-                            resources: Vec::new(),
-                            status: self.status(),
-                        });
-                    }
-                }
-            }
-            let op_hours = hours.min(self.config().traces_days * 24);
-            let resources_sql = schema::resources(hours);
-            let op_sql = schema::operations(op_hours);
-            let fetched = tokio::time::timeout(QUERY_FAIL_OPEN_TIMEOUT, async {
-                tokio::join!(
-                    self.usage.query_rows_if_running(&op_sql),
-                    self.usage.query_rows_if_running(&resources_sql),
-                )
-            })
-            .await;
-            let (op_rows, res_rows) = match fetched {
-                Ok((Ok(Some(op_rows)), Ok(Some(res_rows)))) => (op_rows, res_rows),
-                _ => {
-                    return Ok(TelemetryOverview {
-                        hours,
-                        operations: Vec::new(),
-                        resources: Vec::new(),
-                        status: self.status(),
-                    });
-                }
-            };
-            return Ok(TelemetryOverview {
-                hours,
-                operations: decode_operation_rows(op_rows),
-                resources: decode_resource_rows(res_rows),
-                status: self.status(),
-            });
-        }
-        let op_hours = hours.min(self.config().traces_days * 24);
-        let resources_sql = schema::resources(hours);
-        let fetched = tokio::time::timeout(QUERY_FAIL_OPEN_TIMEOUT, async {
-            tokio::try_join!(self.operation_rows(op_hours), async {
-                self.usage
-                    .query_rows(&resources_sql)
-                    .await
-                    .map_err(anyhow::Error::from)
-            })
-        })
-        .await;
-        let (operations, rows) = match fetched {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(_)) | Err(_) => {
-                // Fast fail-open degrade when ClickHouse is unavailable or slow (OT-38.26).
+        if !self.enabled() && !self.op_table_ready.load(Ordering::Relaxed) {
+            let exists=self.usage.query_rows("SELECT count() n FROM system.tables WHERE database='otto_telemetry' AND name='operation_minutes'").await;
+            if !exists.is_ok_and(|rows| rows.first().is_some_and(|row| number(row, "n") > 0.0)) {
                 return Ok(TelemetryOverview {
                     hours,
                     operations: Vec::new(),
@@ -1443,11 +769,40 @@ impl TelemetryService {
                     status: self.status(),
                 });
             }
-        };
+            self.op_table_ready.store(true, Ordering::Relaxed);
+        }
+        let op_hours = hours.min(self.config().traces_days * 24);
+        let resources_sql = schema::resources(hours);
+        let (operations, rows) = tokio::try_join!(self.operation_rows(op_hours), async {
+            self.usage
+                .query_rows(&resources_sql)
+                .await
+                .map_err(anyhow::Error::from)
+        })?;
+        let mut points: BTreeMap<(i64, String), ResourcePoint> = BTreeMap::new();
+        for row in rows {
+            let time = number(&row, "timestamp") as i64;
+            let process = string(&row, "process");
+            let point = points
+                .entry((time, process.clone()))
+                .or_insert(ResourcePoint {
+                    timestamp: time,
+                    process,
+                    cpu_percent: None,
+                    rss_mb: None,
+                    host_load: None,
+                });
+            match string(&row, "metric").as_str() {
+                "otto.process.cpu" => point.cpu_percent = Some(number(&row, "value")),
+                "otto.process.rss" => point.rss_mb = Some(number(&row, "value")),
+                "otto.host.load" => point.host_load = Some(number(&row, "value")),
+                _ => {}
+            }
+        }
         Ok(TelemetryOverview {
             hours,
             operations,
-            resources: decode_resource_rows(rows),
+            resources: points.into_values().collect(),
             status: self.status(),
         })
     }
@@ -1588,7 +943,24 @@ impl TelemetryService {
         self.operation_query(&schema::operations(hours)).await
     }
     async fn operation_query(&self, sql: &str) -> Result<Vec<OperationSummary>> {
-        Ok(decode_operation_rows(self.usage.query_rows(sql).await?))
+        Ok(self
+            .usage
+            .query_rows(sql)
+            .await?
+            .into_iter()
+            .map(|r| OperationSummary {
+                component: string(&r, "component"),
+                name: string(&r, "name"),
+                count: number(&r, "count") as u64,
+                errors: number(&r, "errors") as u64,
+                p50_ms: number(&r, "p50_ms"),
+                p95_ms: number(&r, "p95_ms"),
+                p99_ms: None,
+                max_ms: number(&r, "max_ms"),
+                total_ms: number(&r, "total_ms"),
+                trace_id: string(&r, "trace_id"),
+            })
+            .collect())
     }
     pub async fn analyze(&self) -> Result<Vec<Suggestion>> {
         if !self.enabled() {
@@ -1661,16 +1033,10 @@ impl TelemetryService {
             bail!("invalid trace ID");
         }
         self.refresh_on_read();
-        let rows = match tokio::time::timeout(
-            QUERY_FAIL_OPEN_TIMEOUT,
-            self.usage
-                .query_rows(&schema::trace(id, self.config().traces_days)),
-        )
-        .await
-        {
-            Ok(Ok(rows)) => rows,
-            Ok(Err(_)) | Err(_) => return Ok(Vec::new()),
-        };
+        let rows = self
+            .usage
+            .query_rows(&schema::trace(id, self.config().traces_days))
+            .await?;
         Ok(rows
             .into_iter()
             .map(|mut r| {
@@ -1765,12 +1131,6 @@ impl TelemetryService {
                 resume.notified().await;
             }
         }
-        if let Err((_, msg)) = self
-            .check_disk_headroom(headroom::PROFILE_WRITE_BYTES)
-            .await
-        {
-            bail!("{msg}");
-        }
         self.ensure_private_dir().await?;
         // NamedTempFile creates mode 0600 and unlinks on every error/cancellation path.
         let raw = tempfile::NamedTempFile::new_in(&self.dir)?;
@@ -1846,24 +1206,6 @@ impl TelemetryService {
         Ok(profile)
     }
     pub async fn shutdown(&self) {
-        self.shutdown_within(SHUTDOWN_TIMEOUT).await;
-    }
-
-    /// Bounded non-blocking shutdown (OT-38.26): cancels workers, waits up to
-    /// `budget`, and aborts any stalled collector/export task immediately so
-    /// slow ClickHouse or `otelcol` never hangs daemon shutdown.
-    pub async fn shutdown_within(&self, budget: Duration) {
-        // OT-38.24: persist any observed interaction latencies automatically
-        // on clean shutdown so the next build has a real prior baseline.
-        let has_version_samples = !self
-            .version_latencies
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .samples
-            .is_empty();
-        if has_version_samples {
-            let _ = self.sync_version_latencies();
-        }
         {
             let _launch = self
                 .profile_launch
@@ -1876,33 +1218,19 @@ impl TelemetryService {
         self.profile_cancel.notify_waiters();
         self.changed.notify_one();
         self.sampling_changed.notify_one();
-        let deadline = Instant::now() + budget;
         let worker = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(mut worker) = worker {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if tokio::time::timeout(rem, &mut worker).await.is_err() {
-                worker.abort();
-                let _ = tokio::time::timeout(Duration::from_millis(100), worker).await;
-            }
+        if let Some(worker) = worker {
+            let _ = worker.await;
         }
         let sampling = self
             .sampling_worker
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        if let Some(mut sampling) = sampling {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if tokio::time::timeout(rem, &mut sampling).await.is_err() {
-                sampling.abort();
-                let _ = tokio::time::timeout(Duration::from_millis(100), sampling).await;
-            }
+        if let Some(sampling) = sampling {
+            let _ = sampling.await;
         }
-        let lock_wait = deadline
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(500));
-        if let Ok(mut rt) = tokio::time::timeout(lock_wait, self.runtime.lock()).await {
-            rt.stop().await;
-        }
+        self.runtime.lock().await.stop().await;
         self.clear_buffers();
         self.ready.store(false, Ordering::Relaxed);
     }
@@ -1929,32 +1257,6 @@ impl TelemetryService {
             if !self.enabled() {
                 self.changed.notified().await;
                 continue;
-            }
-            // Lazily hydrate `analysis.json` off the boot critical path when enabled.
-            if !self.persisted_loaded.load(Ordering::Acquire) {
-                let svc = self.clone();
-                let _ = tokio::task::spawn_blocking(move || svc.ensure_persisted_loaded()).await;
-                let needs_schedule = self
-                    .persisted
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .schedule_started_at
-                    .is_none();
-                if needs_schedule && self.enabled() {
-                    let _lock = self.analysis_lock.lock().await;
-                    let mut should_save = false;
-                    {
-                        let mut st = self.persisted.write().unwrap_or_else(|e| e.into_inner());
-                        if st.schedule_started_at.is_none() {
-                            st.schedule_started_at = Some(now_seconds());
-                            should_save = true;
-                        }
-                    }
-                    if should_save && self.save().await.is_err() {
-                        *self.error.write().unwrap_or_else(|e| e.into_inner()) =
-                            Some("Could not persist telemetry analysis schedule".into());
-                    }
-                }
             }
             // A config change cancels an in-flight flush: its collector is
             // killed on drop and the lease released with it.
@@ -2124,15 +1426,7 @@ impl TelemetryService {
         let mut processes = vec![("daemon".into(), std::process::id())];
         if let Some(pid) = self.usage.clickhouse().and_then(|ch| ch.server_pid()) {
             processes.push(("clickhouse".into(), pid));
-            self.mark_component_contact("clickhouse", now_seconds());
         }
-        let child_agents: Vec<(String, u32)> = self
-            .child_agents
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .map(|(pid, name)| (name.clone(), *pid))
-            .collect();
         let collector = *self
             .collector_process
             .lock()
@@ -2142,35 +1436,9 @@ impl TelemetryService {
             sampler
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .sample_with_children(&processes, &child_agents, collector)
+                .sample(&processes, collector)
         })
         .await?;
-        let cpu_split = diagnostics::compute_cpu_workload_split(&points);
-        *self
-            .latest_cpu_split
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(cpu_split);
-        // OT-38.23: only fall back to process-level views when no real
-        // view-specific WebView samples have been reported yet.
-        let has_real_view_samples = self
-            .view_memory_samples
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .any(|s| s.route != "/desktop");
-        if !has_real_view_samples {
-            for pt in &points {
-                if matches!(
-                    pt.process.as_str(),
-                    "desktop" | "ui-webcontent" | "ui-gpu" | "ui-network"
-                ) {
-                    if let Some(rss) = pt.rss_mb {
-                        let route = format!("/{}", pt.process);
-                        self.record_view_memory_at(&pt.process, &route, rss, pt.timestamp);
-                    }
-                }
-            }
-        }
         #[cfg(test)]
         {
             let hook = self
@@ -2238,15 +1506,6 @@ impl TelemetryService {
         flush_decision(has_data, requested, since, queued)
     }
     async fn flush(&self, c: &TelemetryConfig, must_wake: bool) -> Result<()> {
-        // Reserve disk headroom for otto.db WAL and drafts BEFORE waking
-        // ClickHouse or spawning otelcol-contrib (OT-38.03).
-        if let Err((_report, msg)) = self.check_disk_headroom(headroom::FLUSH_WRITE_BYTES).await {
-            *self.error.write().unwrap_or_else(|e| e.into_inner()) = Some(msg);
-            self.ready.store(false, Ordering::Relaxed);
-            let backoff = *self.flush_backoff.lock().unwrap_or_else(|e| e.into_inner());
-            self.runtime.lock().await.next_start = Some(Instant::now() + backoff);
-            return Ok(());
-        }
         let ch = self.usage.telemetry_clickhouse()?;
         let lease = match ch.try_keep_awake_background() {
             Some(lease) => lease,
@@ -2256,12 +1515,6 @@ impl TelemetryService {
         };
         self.flush_requested.store(false, Ordering::SeqCst);
         let revision = self.revision.load(Ordering::SeqCst);
-        if let Err((_, msg)) = self
-            .check_disk_headroom(headroom::PROFILE_WRITE_BYTES)
-            .await
-        {
-            bail!("{msg}");
-        }
         self.ensure_private_dir().await?;
         let fresh = self
             .runtime
@@ -2560,45 +1813,15 @@ fn string(row: &Value, key: &str) -> String {
     row[key].as_str().unwrap_or_default().to_owned()
 }
 
-fn decode_operation_rows(rows: Vec<Value>) -> Vec<OperationSummary> {
-    rows.into_iter()
-        .map(|r| OperationSummary {
-            component: string(&r, "component"),
-            name: string(&r, "name"),
-            count: number(&r, "count") as u64,
-            errors: number(&r, "errors") as u64,
-            p50_ms: number(&r, "p50_ms"),
-            p95_ms: number(&r, "p95_ms"),
-            p99_ms: None,
-            max_ms: number(&r, "max_ms"),
-            total_ms: number(&r, "total_ms"),
-            trace_id: string(&r, "trace_id"),
-        })
-        .collect()
-}
-
-fn decode_resource_rows(rows: Vec<Value>) -> Vec<ResourcePoint> {
-    let mut points: BTreeMap<(i64, String), ResourcePoint> = BTreeMap::new();
-    for row in rows {
-        let time = number(&row, "timestamp") as i64;
-        let process = string(&row, "process");
-        let point = points
-            .entry((time, process.clone()))
-            .or_insert(ResourcePoint {
-                timestamp: time,
-                process,
-                cpu_percent: None,
-                rss_mb: None,
-                host_load: None,
-            });
-        match string(&row, "metric").as_str() {
-            "otto.process.cpu" => point.cpu_percent = Some(number(&row, "value")),
-            "otto.process.rss" => point.rss_mb = Some(number(&row, "value")),
-            "otto.host.load" => point.host_load = Some(number(&row, "value")),
-            _ => {}
-        }
+async fn read_bounded(path: &std::path::Path, limit: usize) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let file = tokio::fs::File::open(path).await?;
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes).await?;
+    if bytes.len() > limit {
+        bail!("local telemetry file exceeds size limit");
     }
-    points.into_values().collect()
+    Ok(bytes)
 }
 
 fn read_bounded_sync(path: &std::path::Path, limit: usize) -> Result<Vec<u8>> {
@@ -2810,473 +2033,5 @@ mod s17_tests {
         assert_eq!(st.queued, 0);
         svc.shutdown().await;
         usage.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn disabled_analytics_boots_without_waking_usage_db_or_process_table() {
-        let dir = tempfile::tempdir().unwrap();
-        // Exercise the REAL disabled configuration (both usage and telemetry disabled)
-        // and keep an active workload running past deferred startup ticks (OT-38.26).
-        let t_disabled = Instant::now();
-        let usage = UsageEngine::start_for_boot(
-            otto_usage::UsageConfig {
-                enabled: false,
-                ..Default::default()
-            },
-            dir.path().join("usage-disabled"),
-        )
-        .await;
-        let svc = TelemetryService::start(
-            usage.clone(),
-            dir.path().join("tel-disabled"),
-            TelemetryConfig {
-                enabled: false,
-                ..Default::default()
-            },
-        )
-        .await;
-        let disabled_boot = t_disabled.elapsed();
-        assert!(
-            disabled_boot < Duration::from_millis(250),
-            "disabled telemetry+usage boot must be fast, took {disabled_boot:?}"
-        );
-        assert!(!svc.enabled());
-        assert!(
-            !svc.sampler.lock().unwrap().is_system_initialized(),
-            "disabled boot must not open the OS process table"
-        );
-        assert!(
-            usage.clickhouse().is_none(),
-            "disabled boot must not start ClickHouse"
-        );
-        assert!(
-            svc.collector_process.lock().unwrap().is_none(),
-            "disabled boot must not spawn collector"
-        );
-
-        // Keep an active background thread working across multiple intervals
-        // while disabled and verify both collector and database stay absent.
-        for tick in 0..5 {
-            for i in 0..50 {
-                assert!(!svc.record(SpanRecord::new(
-                    format!("thread.{tick}.op.{i}"),
-                    "daemon",
-                    1.5
-                )));
-            }
-            tokio::time::sleep(Duration::from_millis(60)).await;
-        }
-        let ov = svc.overview(24).await.unwrap();
-        assert!(ov.operations.is_empty() && ov.resources.is_empty());
-        assert!(
-            usage.clickhouse().is_none(),
-            "disabled overview & active thread must never wake ClickHouse"
-        );
-        assert!(
-            svc.collector_process.lock().unwrap().is_none(),
-            "disabled mode must never spawn otelcol-contrib"
-        );
-        assert!(
-            !svc.sampler.lock().unwrap().is_system_initialized(),
-            "disabled mode must never allocate sysinfo process table"
-        );
-        svc.shutdown().await;
-        usage.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn live_diagnostics_track_child_cpu_view_memory_upgrade_latency_contact_and_storage_split(
-    ) {
-        let dir = tempfile::tempdir().unwrap();
-        let usage = UsageEngine::start(
-            otto_usage::UsageConfig {
-                enabled: false,
-                ..Default::default()
-            },
-            dir.path().join("usage"),
-        )
-        .await;
-        let svc = TelemetryService::start(
-            usage.clone(),
-            dir.path().to_path_buf(),
-            TelemetryConfig::default(),
-        )
-        .await;
-        svc.enable_ingestion_for_tests();
-
-        // OT-38.22: child agent registration + live CPU split publication via sampler.
-        let mut child = std::process::Command::new("sleep")
-            .arg("5")
-            .spawn()
-            .unwrap();
-        svc.register_child_agent_process("claude-code", child.id());
-        // Force config.enabled = true for direct sample() call without starting collector.
-        svc.config.write().unwrap().enabled = true;
-        svc.sample().await.unwrap();
-        *svc.last_sample.lock().unwrap() = None;
-        svc.sample().await.unwrap();
-        let _ = child.kill();
-        let _ = child.wait();
-        let split = svc
-            .latest_cpu_workload_split()
-            .expect("live CPU workload split published on sample()");
-        assert!(split
-            .per_agent_cpu_percent
-            .contains_key("child-agent:claude"));
-        svc.unregister_child_agent_process(child.id());
-
-        // OT-38.23: two views open across multiple samples report baseline + growth.
-        svc.record_view_memory_at("main", "/threads", 110.0, 1000);
-        svc.record_view_memory_at("main", "/threads", 168.0, 4600);
-        svc.record_view_memory_at("otto-tray", "/tray", 42.0, 1000);
-        svc.record_view_memory_at("otto-tray", "/tray", 45.0, 4600);
-        let growth = svc.view_memory_growth();
-        assert_eq!(growth.len(), 2);
-        assert_eq!(growth[0].view_id, "main");
-        assert!(growth[0].flagged_growth);
-        assert!(!growth[1].flagged_growth);
-
-        // OT-38.24: persist baseline under 0.8.5, restart service under 0.8.6, compare.
-        svc.set_build_version("0.8.5");
-        for ms in [18.0, 20.0, 22.0, 24.0] {
-            svc.record(SpanRecord::new("ui.command_palette", "ui", ms));
-        }
-        svc.sync_version_latencies().unwrap();
-        svc.shutdown().await;
-
-        let svc2 = TelemetryService::start(
-            usage.clone(),
-            dir.path().to_path_buf(),
-            TelemetryConfig::default(),
-        )
-        .await;
-        svc2.enable_ingestion_for_tests();
-        svc2.set_build_version("0.8.6");
-        for ms in [65.0, 72.0, 80.0, 95.0] {
-            svc2.record(SpanRecord::new("ui.command_palette", "ui", ms));
-        }
-        let cmp = svc2
-            .upgrade_latency_comparison()
-            .expect("upgrade comparison should load 0.8.5 baseline");
-        assert_eq!(cmp.before_version, "0.8.5");
-        assert_eq!(cmp.after_version, "0.8.6");
-        assert_eq!(cmp.verdict, "regressed");
-        assert_eq!(cmp.regressed_count, 1);
-
-        // OT-38.27: prior successful contact preserved when a later error occurs + redaction preview.
-        svc2.mark_component_contact("collector", 1_700_000_500);
-        *svc2.error.write().unwrap() = Some(
-            "POST https://127.0.0.1/v1/traces failed token=sk-abc12345 for /Users/alice/doc.md"
-                .into(),
-        );
-        let summary = svc2.local_diagnostic_summary("0.8.6", Some("0.8.6".into()));
-        let col = summary
-            .components
-            .iter()
-            .find(|c| c.component == "collector")
-            .unwrap();
-        assert_eq!(col.status, diagnostics::ComponentStatus::Degraded);
-        assert_eq!(col.last_successful_contact_at, Some(1_700_000_500));
-        assert!(!col.detail.contains("sk-abc12345"));
-        assert!(!col.detail.contains("/Users/alice"));
-        assert!(summary.redaction_preview.total_redactions >= 3);
-
-        // OT-38.28: real write lock contention increases write_wait independently of query_exec.
-        let write_lock = Arc::new(Mutex::new(()));
-        let holder_lock = Arc::clone(&write_lock);
-        let holder = std::thread::spawn(move || {
-            let _g = holder_lock.lock().unwrap();
-            std::thread::sleep(Duration::from_millis(35));
-        });
-        std::thread::sleep(Duration::from_millis(5));
-        let before_split = svc2.storage_timing_split();
-        let rows = svc2.measure_storage_boundary(
-            "sqlite.sessions_list",
-            || {
-                let start = Instant::now();
-                let _g = write_lock.lock().unwrap();
-                start.elapsed()
-            },
-            || {
-                std::thread::sleep(Duration::from_millis(2));
-                42usize
-            },
-        );
-        holder.join().unwrap();
-        assert_eq!(rows, 42);
-        let storage_split = svc2.storage_timing_split();
-        assert_eq!(
-            storage_split.write_wait_count - before_split.write_wait_count,
-            1
-        );
-        assert_eq!(
-            storage_split.query_exec_count - before_split.query_exec_count,
-            1
-        );
-        assert!(
-            storage_split.write_wait_total_ms >= 20.0,
-            "write lock contention should increase wait metric: {storage_split:?}"
-        );
-        assert_eq!(storage_split.bottleneck, "local_state_write_wait");
-
-        svc2.shutdown().await;
-        usage.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn shutdown_within_aborts_stalled_worker_within_budget() {
-        let dir = tempfile::tempdir().unwrap();
-        let usage = UsageEngine::start(
-            otto_usage::UsageConfig {
-                enabled: false,
-                ..Default::default()
-            },
-            dir.path().join("usage"),
-        )
-        .await;
-        let svc = TelemetryService::start(
-            usage.clone(),
-            dir.path().to_path_buf(),
-            TelemetryConfig::default(),
-        )
-        .await;
-        // Replace the background worker with a permanently stalled future to
-        // prove shutdown never hangs on slow ClickHouse / otelcol.
-        let worker = svc.worker.lock().unwrap().take();
-        if let Some(old) = worker {
-            old.abort();
-            let _ = old.await;
-        }
-        *svc.worker.lock().unwrap() = Some(tokio::spawn(std::future::pending::<()>()));
-        let t0 = Instant::now();
-        svc.shutdown_within(Duration::from_millis(80)).await;
-        assert!(
-            t0.elapsed() < Duration::from_secs(1),
-            "shutdown must abort stalled worker promptly, took {:?}",
-            t0.elapsed()
-        );
-        usage.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn low_disk_headroom_pauses_flush_and_exposes_remaining_headroom() {
-        let dir = tempfile::tempdir().unwrap();
-        let usage = UsageEngine::start_for_boot(
-            otto_usage::UsageConfig {
-                enabled: true,
-                ..Default::default()
-            },
-            dir.path().join("usage"),
-        )
-        .await;
-        let svc = TelemetryService::start(
-            usage.clone(),
-            dir.path().to_path_buf(),
-            TelemetryConfig::default(),
-        )
-        .await;
-        // Simulate only 200 MiB free (< 512 MiB critical reserve).
-        *svc.disk_headroom_override.lock().unwrap() = Some(200 * 1024 * 1024);
-        let cfg = TelemetryConfig {
-            enabled: true,
-            ..Default::default()
-        };
-        svc.flush(&cfg, true).await.unwrap();
-        // ClickHouse was never woken because headroom guard paused disposable flush first.
-        assert!(usage.clickhouse().is_none());
-        let report = svc
-            .disk_headroom()
-            .expect("headroom snapshot must be exposed");
-        assert!(!report.sufficient);
-        assert_eq!(report.available_bytes, 200 * 1024 * 1024);
-        assert_eq!(
-            report.reserved_bytes,
-            headroom::DEFAULT_CRITICAL_RESERVE_BYTES
-        );
-        let err = svc.status().last_error.expect("headroom pause surfaced");
-        assert!(err.contains("Disk headroom low"), "{err}");
-        svc.shutdown().await;
-        usage.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn production_paths_auto_persist_version_baseline_and_measure_storage_contention_ot38_24_28(
-    ) {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("analysis.json"), b"{}").unwrap();
-        let usage = UsageEngine::start(
-            otto_usage::UsageConfig {
-                enabled: false,
-                ..Default::default()
-            },
-            dir.path().join("usage"),
-        )
-        .await;
-        let svc1 = TelemetryService::start(
-            usage.clone(),
-            dir.path().to_path_buf(),
-            TelemetryConfig::default(),
-        )
-        .await;
-        svc1.enable_ingestion_for_tests();
-        svc1.set_build_version("0.9.0");
-        // Induce real lock contention on `persisted_load_lock` during production `status()`.
-        let svc_ref = Arc::clone(&svc1);
-        let holder = std::thread::spawn(move || {
-            let _g = svc_ref.persisted_load_lock.lock().unwrap();
-            std::thread::sleep(Duration::from_millis(30));
-        });
-        std::thread::sleep(Duration::from_millis(5));
-        let _ = svc1.status();
-        holder.join().unwrap();
-        let split = svc1.storage_timing_split();
-        assert!(
-            split.write_wait_count >= 1 && split.query_exec_count >= 1,
-            "production storage boundary must record both write_wait and query_exec: {split:?}"
-        );
-        assert!(
-            split.write_wait_total_ms >= 15.0,
-            "real lock contention must surface in write_wait_total_ms: {split:?}"
-        );
-
-        // Record production UI interaction spans and shut down WITHOUT manually calling sync_version_latencies().
-        for ms in [12.0, 14.0, 16.0, 18.0] {
-            svc1.record(SpanRecord::new("ui.thread_open", "ui", ms));
-        }
-        svc1.shutdown().await;
-
-        // Reopen under newer version 0.9.1 and observe slower interactions.
-        let svc2 = TelemetryService::start(
-            usage.clone(),
-            dir.path().to_path_buf(),
-            TelemetryConfig::default(),
-        )
-        .await;
-        svc2.enable_ingestion_for_tests();
-        svc2.set_build_version("0.9.1");
-        for ms in [55.0, 62.0, 68.0, 74.0] {
-            svc2.record(SpanRecord::new("ui.thread_open", "ui", ms));
-        }
-        let cmp = svc2
-            .upgrade_latency_comparison()
-            .expect("auto-persisted 0.9.0 baseline must load automatically");
-        assert_eq!(cmp.before_version, "0.9.0");
-        assert_eq!(cmp.after_version, "0.9.1");
-        assert_eq!(cmp.verdict, "regressed");
-        svc2.shutdown().await;
-        usage.shutdown().await;
-    }
-
-    fn current_process_rss_kb() -> u64 {
-        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-        let pid = Pid::from_u32(std::process::id());
-        let mut system = System::new().expect("open process table for test RSS");
-        system.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&[pid]),
-            true,
-            ProcessRefreshKind::nothing().with_memory().without_tasks(),
-        );
-        system.process(pid).expect("test process RSS").memory() / 1024
-    }
-
-    #[tokio::test]
-    async fn completed_thread_comparison_disabled_vs_enabled_records_launch_and_idle_memory_ot38_26(
-    ) {
-        // Run an isolated completed Otto thread simulation (prompt -> tool -> response -> persist)
-        // in BOTH disabled mode and enabled mode, recording launch time, idle memory (RSS),
-        // and verifying complete absence of ClickHouse, collector, and OS process table
-        // beyond deferred startup when disabled.
-        let dir_disabled = tempfile::tempdir().unwrap();
-        let t_dis_start = Instant::now();
-        let usage_dis = UsageEngine::start_for_boot(
-            otto_usage::UsageConfig {
-                enabled: false,
-                ..Default::default()
-            },
-            dir_disabled.path().join("usage"),
-        )
-        .await;
-        let tel_dis = TelemetryService::start(
-            usage_dis.clone(),
-            dir_disabled.path().join("telemetry"),
-            TelemetryConfig {
-                enabled: false,
-                ..Default::default()
-            },
-        )
-        .await;
-        let disabled_launch = t_dis_start.elapsed();
-
-        // Execute a full simulated Otto thread lifecycle (turn start -> tool exec -> persist -> turn end)
-        // past deferred startup intervals while disabled.
-        let transcript_path = dir_disabled.path().join("thread-1.jsonl");
-        let mut lines = Vec::new();
-        for step in 0..4 {
-            lines.push(format!(
-                r#"{{"thread_id":"thr-1","step":{step},"role":"assistant","status":"ok"}}"#
-            ));
-            std::fs::write(&transcript_path, lines.join("\n")).unwrap();
-            assert!(!tel_dis.record(SpanRecord::new(
-                format!("thread.turn.step_{step}"),
-                "daemon",
-                4.2
-            )));
-            tokio::time::sleep(Duration::from_millis(80)).await;
-        }
-        // Wait past deferred startup window and verify idle memory + process absence.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let disabled_rss_kb = current_process_rss_kb();
-        assert!(disabled_rss_kb > 0);
-        assert!(usage_dis.clickhouse().is_none());
-        assert!(tel_dis.collector_process.lock().unwrap().is_none());
-        assert!(!tel_dis.sampler.lock().unwrap().is_system_initialized());
-        assert!(tel_dis.overview(24).await.unwrap().operations.is_empty());
-
-        // Compare against enabled mode running the identical completed thread lifecycle.
-        let dir_enabled = tempfile::tempdir().unwrap();
-        let t_en_start = Instant::now();
-        let usage_en = UsageEngine::start_for_boot(
-            otto_usage::UsageConfig {
-                enabled: false,
-                ..Default::default()
-            },
-            dir_enabled.path().join("usage"),
-        )
-        .await;
-        let tel_en = TelemetryService::start(
-            usage_en.clone(),
-            dir_enabled.path().join("telemetry"),
-            TelemetryConfig {
-                enabled: false,
-                ..Default::default()
-            },
-        )
-        .await;
-        tel_en.enable_ingestion_for_tests();
-        let enabled_launch = t_en_start.elapsed();
-        for step in 0..4 {
-            assert!(tel_en.record(SpanRecord::new(
-                format!("thread.turn.step_{step}"),
-                "daemon",
-                4.2
-            )));
-        }
-        let enabled_rss_kb = current_process_rss_kb();
-        assert!(enabled_rss_kb > 0);
-        assert_eq!(tel_en.queued_spans_for_tests().len(), 4);
-        assert!(
-            disabled_launch < Duration::from_millis(500)
-                && enabled_launch < Duration::from_millis(500),
-            "launch times: disabled={disabled_launch:?} enabled={enabled_launch:?}"
-        );
-        // Re-verify disabled service stayed completely inert throughout.
-        assert!(usage_dis.clickhouse().is_none());
-        assert!(tel_dis.collector_process.lock().unwrap().is_none());
-        assert!(!tel_dis.sampler.lock().unwrap().is_system_initialized());
-
-        tel_dis.shutdown().await;
-        usage_dis.shutdown().await;
-        tel_en.shutdown().await;
-        usage_en.shutdown().await;
     }
 }

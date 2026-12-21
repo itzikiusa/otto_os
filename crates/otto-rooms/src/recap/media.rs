@@ -93,34 +93,6 @@ fn wav(bytes: &[u8], duration: u64) -> Result<()> {
 fn jpeg(bytes: &[u8]) -> Result<()> {
     recap_engines::jpeg_dimensions(bytes).map(|_| ())
 }
-/// Resolve the attribution under the same room lock as interval validation.
-/// An earlier label must never stand in for consent on a new connection.
-pub(super) fn speaker(
-    room: &crate::registry::Room,
-    recap: &str,
-    id: &str,
-    generation: u64,
-) -> Result<String> {
-    let m = room.admitted(id)?;
-    if !m.view.connected || m.view.generation != generation {
-        return Err(Error::Forbidden("Participant audio is not shared".into()));
-    }
-    let c = room.recap.as_ref().ok_or_else(|| invalid("Recap ended"))?;
-    if c.view.id != recap {
-        return Err(Error::Forbidden("Recap was replaced".into()));
-    }
-    if !c.consent.consented.contains(id) {
-        return Err(Error::Forbidden(
-            "This microphone is outside the current consent set".into(),
-        ));
-    }
-    Ok(m.view
-        .recap_speaker
-        .as_ref()
-        .unwrap_or(&m.view.name)
-        .clone())
-}
-
 pub async fn audio(
     ctx: &dyn RoomsCtx,
     owner: &str,
@@ -148,8 +120,15 @@ pub async fn audio(
     let cfg = config(settings(ctx).await?);
     let (name, control, job) = {
         let mut r = shared.lock().await;
-        let name = speaker(&r, &id, &req.member_id, req.member_generation)?;
+        let m = r.admitted(&req.member_id)?;
+        if !m.view.connected || m.view.generation != req.member_generation {
+            return Err(Error::Forbidden("Participant audio is not shared".into()));
+        }
+        let name = m.view.name.clone();
         let c = r.recap.as_mut().ok_or_else(|| invalid("Recap ended"))?;
+        if c.view.id != id {
+            return Err(Error::Forbidden("Recap was replaced".into()));
+        }
         active(
             c,
             req.capture_epoch,
@@ -287,11 +266,6 @@ pub async fn screen(
         let c = r.recap.as_mut().ok_or_else(|| invalid("Recap ended"))?;
         if c.view.id != id {
             return Err(Error::Forbidden("Recap was replaced".into()));
-        }
-        if c.view.speech_only {
-            return Err(Error::Forbidden(
-                "Screen capture is disabled for this recap interval".into(),
-            ));
         }
         active(c, req.capture_epoch, req.offset_ms)?;
         sequence(
@@ -448,7 +422,6 @@ mod tests {
     #[tokio::test]
     async fn explicit_finalization_keeps_already_accepted_recognition() {
         let view = RecapCapture {
-            speech_only: false,
             pending_jobs: 1,
             id: "archive".into(),
             state: RecapState::Capturing,
@@ -471,7 +444,6 @@ mod tests {
     async fn withdrawal_cancels_pending_recognition_and_releases_processor() {
         let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let view = RecapCapture {
-            speech_only: false,
             pending_jobs: 0,
             id: "archive".into(),
             state: RecapState::Finalizing,

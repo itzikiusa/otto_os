@@ -27,7 +27,7 @@ dirs.workspace = true
 reqwest.workspace = true
 sysinfo = "0.40.5"
 
-sha2.workspace = true
+[dev-dependencies]
 tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]

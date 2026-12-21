@@ -81,12 +81,10 @@ test('edits at one position apply in their given order, and the preview shows th
 
   const before = 'func main() {\n\ta := 1\n\tfmt.Println(a)\n}\n';
   const after = 'func main() {\n\ta := newFunction()\n\tfmt.Println(a)\n}\n\nfunc newFunction() int {\n\treturn 1\n}\n';
-  assert.deepEqual(changedLines(before, after).slice(0, 3), [
+  assert.deepEqual(changedLines(before, after).slice(0, 2), [
     { line: 2, before: '\ta := 1', after: '\ta := newFunction()' },
-    { line: 5, before: '', after: '' },
-    { line: 6, before: '', after: 'func newFunction() int {' },
+    { line: 3, before: '\tfmt.Println(a)', after: '\tfmt.Println(a)' },
   ]);
-  assert.equal(changedLines(before, after).some((l) => l.before === '\tfmt.Println(a)' || l.after === '\tfmt.Println(a)'), false, 'unchanged context lines are not emitted as removals/insertions');
   assert.deepEqual(changedLines('', 'package main\n'), [{ line: 1, before: '', after: 'package main' }]);
 });
 

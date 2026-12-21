@@ -6,7 +6,6 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
 import * as termGrid from '../src/lib/components/termGrid.ts';
-import * as termRuntimeGuards from '../src/lib/components/termRuntimeGuards.ts';
 
 function setup(opts: { primary?: boolean; readOnly?: boolean; visible?: boolean } = {}) {
   const sent: any[] = [];
@@ -15,7 +14,7 @@ function setup(opts: { primary?: boolean; readOnly?: boolean; visible?: boolean 
   let rebuilds = 0;
   const term = { cols: 120, rows: 40 };
   const doc = { visibilityState: opts.visible === false ? 'hidden' : 'visible' };
-  const { TermGridSync } = loadSource(new URL('../src/lib/components/termGridSync.ts', import.meta.url), { './termGrid': termGrid, './termRuntimeGuards': termRuntimeGuards }, { document: doc });
+  const { TermGridSync } = loadSource(new URL('../src/lib/components/termGridSync.ts', import.meta.url), { './termGrid': termGrid }, { document: doc });
   const g = new TermGridSync({
     term: () => term,
     readOnly: () => !!opts.readOnly,

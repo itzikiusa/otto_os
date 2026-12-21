@@ -105,35 +105,3 @@ export function allocateVideoBudget(demands: readonly VideoDemand[]): VideoBudge
   }
   return result;
 }
-
-/** Crop in source pixels, rounding inwards so no edge exposes extra pixels. */
-export function approvedRegion(width: number, height: number, trim: readonly number[]) {
-  if (![width, height].every(n => Number.isSafeInteger(n) && n > 0)
-    || trim.length !== 4 || trim.some(n => !Number.isInteger(n) || n < 0 || n > 90)) return null;
-  const [left, right, top, bottom] = trim;
-  const x = Math.ceil(width * left / 100), y = Math.ceil(height * top / 100);
-  const w = width - x - Math.ceil(width * right / 100);
-  const h = height - y - Math.ceil(height * bottom / 100);
-  if (w < 16 || h < 16) return null;
-  const scale = Math.min(1, 1920 / w, 1080 / h);
-  return {x, y, w, h, width: Math.floor(w * scale), height: Math.floor(h * scale)};
-}
-
-/** Reserve room for Opus, retransmits and transport overhead before video. */
-export function protectVoice(budget: VideoBudget, capacity: number | undefined, videos: number): VideoBudget {
-  if (capacity === undefined || !Number.isFinite(capacity) || capacity < 0 || !budget.active) return budget;
-  const maxBitrate = Math.min(budget.maxBitrate, Math.floor((capacity * .85 - 128000) / Math.max(1, videos)));
-  if (maxBitrate < 64000) return {...budget, active: false, maxBitrate: 0, maxFramerate: 0};
-  return {...budget, maxBitrate, maxFramerate: Math.min(budget.maxFramerate, maxBitrate < 300000 ? 2 : maxBitrate < 900000 ? 5 : 15)};
-}
-
-/** A video-only peer must never make working audio appear disconnected. The
- * host sends a mix to each listener. Guests receive only the host's mix. */
-export function voiceProgress(members: readonly RoomMember[], selfId: string, hostId: string | undefined,
-  hasMix: (member: RoomMember) => boolean): string {
-  const expected = members.filter(m => m.id !== selfId && (hostId === selfId || m.id === hostId)
-    && m.connected && m.admission === 'admitted' && m.audio_joined);
-  if (!expected.length) return 'waiting for others';
-  const ready = expected.filter(hasMix).length;
-  return ready === expected.length ? 'connected' : `${ready} of ${expected.length} connected`;
-}

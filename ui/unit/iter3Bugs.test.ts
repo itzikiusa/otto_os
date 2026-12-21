@@ -2,7 +2,6 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { componentFunctions } from './componentFunctions.ts';
 import { deferred, loadSource } from './sourceHarness.ts';
-import { effectiveReadyVersionForReminder } from '../src/lib/updateReminder.ts';
 import { triggerSkillDownload } from '../src/modules/skills-eval/runDetailHelpers.ts';
 
 test('B3-UI-01: Providers.saveSkipPermissions fails closed on missing key, reverts !target, and guards re-entrancy', async () => {
@@ -485,10 +484,6 @@ test('B3-UI-07: IssueEditorState deduplicates loads, checks isCurrent/isConnecte
   const mod = loadSource(
     new URL('../src/modules/product/jira/issueEditorState.svelte.ts', import.meta.url),
     {
-      '../intelligence/issuePreflight': loadSource(
-        new URL('../src/modules/product/intelligence/issuePreflight.ts', import.meta.url),
-        { '../../../lib/api/client': { api: {} } },
-      ),
       '../../../lib/api/issues': {
         transitions: () => {
           transFetchCount++;
@@ -679,7 +674,6 @@ test('B3-UI-11: UpdatesStore guards restart() across confirmer.ask and sequences
   const mod = loadSource(
     new URL('../src/lib/stores/updates.svelte.ts', import.meta.url),
     {
-      '../updateReminder': { effectiveReadyVersionForReminder },
       '../api/client': {
         api: {
           get: () => (++impactCalls === 1 ? impact1.promise : impact2.promise),

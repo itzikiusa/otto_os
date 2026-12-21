@@ -44,6 +44,7 @@
   import type { LibraryPosition } from './list/workflowRows';
   import type { RunQueuePosition, RunStatusFilter } from './runs/inboxFilter';
   import RunsInbox from './runs/RunsInbox.svelte';
+  import { stopRun } from './runs/runActions';
   import { clockTime, fromActive, inboxFold, runTitle, type InboxRun } from './runs/runWords';
   import { parseWorkflowsRoute, runDeepLink, runRoutePath } from './runRoute';
   import { workflowsUi } from './workflowsUiState.svelte';
@@ -235,18 +236,7 @@
       { label: 'Open workflow', icon: 'workbench', action: () => router.go(`workflows/${r.workflowId}`) },
       { label: 'Run again with these inputs…', icon: 'play', action: () => void api.get<WorkflowRun>(`/workflow-runs/${encodeURIComponent(r.id)}`).then(runAgain, (e) => toastError('Couldn’t read the run', e)) },
     ];
-    if (inboxFold(r.state) !== 'recent') {
-      const wsId = ws.currentId;
-      items.push({ separator: true }, { label: 'Stop run…', icon: 'stop', danger: true, action: async () => {
-        if (!wsId || ws.currentId !== wsId) return;
-        try {
-          const { stopRun } = await import('./runs/runActions');
-          if (ws.currentId === wsId && isPageActive()) await stopRun(r.id);
-        } catch (e) {
-          if (ws.currentId === wsId && isPageActive()) toastError('Couldn’t stop the run', e);
-        }
-      } });
-    }
+    if (inboxFold(r.state) !== 'recent') items.push({ separator: true }, { label: 'Stop run…', icon: 'stop', danger: true, action: () => void stopRun(r.id) });
     return items;
   }
   function workflowMenu(wf: Workflow): MenuItem[] {

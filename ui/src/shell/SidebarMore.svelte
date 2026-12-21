@@ -101,7 +101,7 @@
       class:active={rail && hasActive}
       aria-expanded={rail ? undefined : open}
       aria-haspopup={rail ? 'menu' : undefined}
-      aria-label={rail ? label : undefined}
+      aria-label={label}
       title={label}
       data-testid="sidebar-more-toggle"
       onclick={onToggle}
@@ -116,7 +116,7 @@
       {:else}
         <Icon name="more" size={16} />
         <span class="sm-label ssh-title">More</span>
-        <span class="ssh-count">({modules.length})</span>
+        <span class="ssh-count">{modules.length}</span>
         <Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} />
       {/if}
     </button>

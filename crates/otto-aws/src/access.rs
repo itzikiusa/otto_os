@@ -436,7 +436,6 @@ mod agent_confirm_tests {
             grantable_operations: Vec::new(),
             children: Some(vec!["bucket:allowed-bucket".into()]),
             credential_connection_id: None,
-            metadata: None,
         });
         repo.put_policy(&policy, expected_revision, &actor)
             .await

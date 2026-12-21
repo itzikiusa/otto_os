@@ -36,6 +36,9 @@ const OPAQUE_ID = /^(?:[0-9A-HJKMNP-TV-Z]{26}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4
 const US_INT_FMT = getNumberFormat('en-US');
 const n = (count: number, one: string, many = `${one}s`) => `${US_INT_FMT.format(count)} ${count === 1 ? one : many}`;
 
+/** Pending requests first — newest first, as the list arrives. */
+export const pendingOf = <T extends ApprovalLike>(list: readonly T[]): T[] => list.filter((a) => a.status === 'pending');
+
 /** Denied in the last `days` days. */
 export function recentDenials(list: readonly ApprovalLike[], now: number, days = 7): number {
   const cutoff = days * DAY;

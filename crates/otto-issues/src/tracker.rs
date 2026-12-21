@@ -196,21 +196,6 @@ impl Tracker {
         }
     }
 
-    pub async fn transition_issue_with_fields(
-        &self,
-        key: &str,
-        transition_id: &str,
-        fields: Option<&serde_json::Map<String, serde_json::Value>>,
-    ) -> Result<()> {
-        match self {
-            Self::Jira(c) => {
-                c.transition_issue_with_fields(key, transition_id, fields)
-                    .await
-            }
-            Self::Linear(c) => c.transition_issue(key, transition_id).await,
-        }
-    }
-
     pub async fn list_assignable(&self, key: &str) -> Result<Vec<JiraUser>> {
         match self {
             Self::Jira(c) => c.list_assignable(key).await,

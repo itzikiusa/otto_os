@@ -14,7 +14,6 @@
 
 import type { WsTermClaimFrame, WsTermGridFrame } from '../api/types';
 import { gridStep, type GridOwner } from './termGrid';
-import { describePtySizeAuthority, type PtyDimensionAuthorityView } from './termRuntimeGuards';
 
 export interface Grid {
   cols: number;
@@ -37,10 +36,6 @@ export interface GridSyncHost {
   /** Show / clear "sized for another window" (the component's `$state`). */
   setForeign(g: Grid | null): void;
   foreign(): Grid | null;
-  /** Optional check for whether 2+ viewers share this session (OT-05.08). */
-  isMirrored?(): boolean;
-  /** Optional observer notified whenever PTY dimension ownership changes (OT-05.08). */
-  onAuthorityChange?(view: PtyDimensionAuthorityView): void;
 }
 
 /** Trailing debounce before sending PTY `{type:'resize'}` on desktop.
@@ -91,8 +86,6 @@ export class TermGridSync {
   /** The PTY's real grid from the latest `grid` frame (null: none yet). */
   pty: Grid | null = null;
   owner: GridOwner = 'none';
-  /** Optional external controller label reported by frame/host (OT-05.08). */
-  controllerLabel: string | null = null;
   /** Output arrived laid out for another viewer's grid: rebuild from ONE
    *  snapshot as soon as the PTY is at our grid and ours again. */
   owed = false;
@@ -109,25 +102,9 @@ export class TermGridSync {
   reset(): void {
     this.pty = null;
     this.owner = 'none';
-    this.controllerLabel = null;
     this.owed = false;
     this.host.setForeign(null);
     this.snapshotAsked = false;
-  }
-
-  /** Structured authority view showing which terminal controls shared PTY dimensions (OT-05.08). */
-  authorityView(opts?: { isMirroredLocally?: boolean; otherControllerLabel?: string | null }): PtyDimensionAuthorityView {
-    const t = this.host.term();
-    return describePtySizeAuthority({
-      owner: this.owner,
-      ptyCols: this.pty?.cols ?? t?.cols ?? 0,
-      ptyRows: this.pty?.rows ?? t?.rows ?? 0,
-      localCols: t?.cols ?? 0,
-      localRows: t?.rows ?? 0,
-      readOnly: this.host.readOnly(),
-      otherControllerLabel: opts?.otherControllerLabel ?? this.controllerLabel,
-      isMirroredLocally: opts?.isMirroredLocally ?? this.host.isMirrored?.(),
-    });
   }
 
   /** The PTY grid is known (a live process) and differs from this xterm's. */
@@ -187,10 +164,7 @@ export class TermGridSync {
   onFrame(f: WsTermGridFrame): void {
     this.pty = { cols: f.cols, rows: f.rows };
     this.owner = f.owner;
-    const rawLabel = (f as WsTermGridFrame & { owner_label?: unknown }).owner_label;
-    this.controllerLabel = typeof rawLabel === 'string' && rawLabel.trim() ? rawLabel.trim() : null;
     this.settle(true);
-    this.host.onAuthorityChange?.(this.authorityView());
   }
 
   /** Focus and visibility also fire when a phone wakes, a parked tab

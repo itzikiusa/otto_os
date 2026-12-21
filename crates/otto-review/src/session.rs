@@ -262,51 +262,6 @@ struct RawFinding {
     /// file and kept through the parent's merge. Absent for fan-out reviewers.
     #[serde(default)]
     lens: Option<String>,
-    /// Structured diff side (`"old"`/`"left"` | `"new"`/`"right"`) carried from
-    /// raw reviewer claims without requiring text tags (OT-15.21).
-    #[serde(default)]
-    side: Option<String>,
-    #[serde(default)]
-    diff_side: Option<String>,
-    /// Structured reviewed commit SHA for this claim (OT-15.21 / OT-15.24).
-    #[serde(default)]
-    revision: Option<String>,
-    #[serde(default)]
-    reviewed_revision: Option<String>,
-    /// Structured ingestion / report timestamp (OT-15.06).
-    #[serde(default)]
-    reported_at: Option<String>,
-    /// Optional explicit report sequence (OT-15.06).
-    #[serde(default)]
-    report_order: Option<u32>,
-    /// Structured triggering condition separate from title (OT-15.05).
-    #[serde(default)]
-    trigger_condition: Option<String>,
-}
-
-/// Structured per-claim metadata preserved alongside [`ReviewFinding`] without
-/// altering `otto-core` domain structs (OT-15.05, OT-15.06, OT-15.21).
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct RawClaimMeta {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diff_side: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reviewed_revision: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reported_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub report_order: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trigger_condition: Option<String>,
-}
-
-fn normalize_raw_side(raw: Option<&str>) -> Option<String> {
-    let s = raw?.trim().to_ascii_lowercase();
-    match s.as_str() {
-        "old" | "left" | "base" | "del" | "deleted" | "deletion" => Some("old".to_string()),
-        "new" | "right" | "head" | "add" | "added" | "addition" => Some("new".to_string()),
-        _ => None,
-    }
 }
 
 fn default_severity() -> String {
@@ -344,24 +299,7 @@ fn normalize_severity(raw: &str) -> String {
 }
 
 impl RawFinding {
-    fn into_finding_and_meta(self) -> (ReviewFinding, RawClaimMeta) {
-        let meta = RawClaimMeta {
-            diff_side: normalize_raw_side(self.diff_side.as_deref().or(self.side.as_deref())),
-            reviewed_revision: self
-                .reviewed_revision
-                .or(self.revision)
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
-            reported_at: self
-                .reported_at
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
-            report_order: self.report_order,
-            trigger_condition: self
-                .trigger_condition
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
-        };
+    fn into_finding(self) -> ReviewFinding {
         // Read before `self` is partially moved below; a slug that sanitizes to
         // nothing carries no information, so it reads as absent.
         let lens = self
@@ -400,15 +338,14 @@ impl RawFinding {
         {
             body = format!("{body}\n\nSuggested fix: {fx}");
         }
-        let finding = ReviewFinding {
+        ReviewFinding {
             path: self.path.or(self.file).filter(|s| !s.trim().is_empty()),
             line: self.line,
             line_end: self.line_end.or(self.end_line),
             severity: normalize_severity(&self.severity),
             body,
             lens,
-        };
-        (finding, meta)
+        }
     }
 }
 
@@ -432,16 +369,6 @@ pub fn parse_findings_array(text: &str) -> Option<Vec<ReviewFinding>> {
 /// finding at all (not an object, or unreadable after coercion) — the row's
 /// note reports them instead of the findings silently shrinking.
 pub fn read_findings(text: &str) -> Option<(Vec<ReviewFinding>, usize)> {
-    read_findings_with_metadata(text).map(|(findings, _, unreadable)| (findings, unreadable))
-}
-
-/// Parse raw reviewer findings AND their structured side/revision/report-time
-/// metadata (`RawClaimMeta`, 1:1 aligned with the returned findings) so
-/// opposite-side or distinct-revision claims never rely on magic text tags
-/// (OT-15.05, OT-15.06, OT-15.21).
-pub fn read_findings_with_metadata(
-    text: &str,
-) -> Option<(Vec<ReviewFinding>, Vec<RawClaimMeta>, usize)> {
     let stripped = text
         .trim()
         .trim_start_matches("```json")
@@ -460,7 +387,7 @@ pub fn read_findings_with_metadata(
             body: plan,
             lens: None,
         };
-        return Some((vec![body], vec![RawClaimMeta::default()], 0));
+        return Some((vec![body], 0));
     }
     let start = stripped.find('[')?;
     let end = stripped.rfind(']').map(|i| i + 1)?;
@@ -473,25 +400,21 @@ pub fn read_findings_with_metadata(
     // finding object at all is skipped.
     let items = serde_json::from_str::<Vec<serde_json::Value>>(&stripped[start..end]).ok()?;
     let mut unreadable = 0;
-    let mut findings = Vec::with_capacity(items.len());
-    let mut metas = Vec::with_capacity(items.len());
-    for v in items {
-        // The lens's own score rides in the same array; it is not a finding.
-        if v.get(LENS_SCORE_KEY).is_some() {
-            continue;
-        }
-        match coerce_finding_value(v)
-            .and_then(|v| serde_json::from_value::<RawFinding>(v).ok())
-            .map(RawFinding::into_finding_and_meta)
-        {
-            Some((f, m)) => {
-                findings.push(f);
-                metas.push(m);
+    let findings = items
+        .into_iter()
+        .filter_map(|v| {
+            // The lens's own score rides in the same array; it is not a finding.
+            if v.get(LENS_SCORE_KEY).is_some() {
+                return None;
             }
-            None => unreadable += 1,
-        }
-    }
-    Some((findings, metas, unreadable))
+            let read = coerce_finding_value(v)
+                .and_then(|v| serde_json::from_value::<RawFinding>(v).ok())
+                .map(RawFinding::into_finding);
+            unreadable += usize::from(read.is_none());
+            read
+        })
+        .collect();
+    Some((findings, unreadable))
 }
 
 /// Key only a scope plan carries (see [`crate::contract::SCOPE_PLAN_EXAMPLE`]).

@@ -24,21 +24,17 @@
   import { isIdeManifestPath } from '../../lib/components/cm-ide-manifest';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { RESIZE_TITLE, RESIZE_TITLE_VERTICAL, splitter } from '../../lib/paneResizer';
-  import { lsSet } from '../../lib/storage';
+  import { lsGet, lsSet } from '../../lib/storage';
   import { toasts } from '../../lib/toast.svelte';
   import { ide, type IdeCodeAction, type IdeOpenTab, type IdeSymbolNode } from './ideStore.svelte';
   import { ideLayout } from './shell/ideLayout.svelte';
   import { ideEditPreview } from './shell/ideEditPreview.svelte';
-  import { ideEditingInsights } from './editor/ideEditingInsightsState.svelte';
   import { ideAgent } from './store/ideAgentController.svelte';
   import { ideCoverage } from './store/ideCoverage.svelte';
   import { isPythonFile, openPythonConsole } from './console/ideConsoleOpen';
   import { ideEditorDebugProps } from './editor/ideEditorDebugBridge';
   import { computeSplitRatioFromKey, fastIdeDocKind } from './editor/ideEditorHelpers';
-  import {
-    createFocusRetryController, filterItemsByPath, findAdjacentSymbolTarget, isSplitVertical,
-    readSavedSplitRatio, startSplitPaneDrag, toIdeEditorHandle, type ExtendedEditorRef,
-  } from './editor/ideEditorAreaHelpers';
+  import { isSplitVertical, startSplitPaneDrag, toIdeEditorHandle, type ExtendedEditorRef } from './editor/ideEditorAreaHelpers';
   import { resolvePaneJump } from './store/ideTabOrder';
   import { needsGitBaseRead, settledGitBaseDigest } from './editor/ideGitBaseDigest';
   import { ideHistoryKey } from '../../lib/components/cm-ide-drafts';
@@ -53,6 +49,7 @@
   } from './editor/ideEditorStoreBridge.svelte';
   import type { ideGit as IdeGitSingleton } from './git/ideGitController.svelte';
   import type { IdeGutterHunk } from './git/ideGutterHunks';
+  import type { IdeOutlineNode } from './editor/ideLangAnalyzer';
   let langAnalyzerMod = $state.raw<typeof import('./editor/ideLangAnalyzer') | null>(null);
   let gutterHunksMod = $state.raw<typeof import('./git/ideGutterHunks') | null>(null);
   let liveGit = $state.raw<typeof IdeGitSingleton | null>(null);
@@ -80,10 +77,10 @@
   const IdePreviewPaneLazy = lazyComponent(() => import('./editor/IdePreviewPane.svelte'));
   const IdeDiskChangedBannerLazy = lazyComponent(() => import('./editor/IdeDiskChangedBanner.svelte'));
   const IdeLspTrustNoticeLazy = lazyComponent(() => import('./editor/IdeLspTrustNotice.svelte'));
-  const IdeSafetyBannersLazy = lazyComponent(() => import('./editor/IdeSafetyBanners.svelte'));
   const IdeTouchDebugBarLazy = lazyComponent(() => import('./editor/IdeTouchDebugBar.svelte'));
 
   const SPLIT_RATIO_KEY = 'otto.ide.splitRatio.v1';
+  const readSavedSplitRatio = (): number => { const v = Number(lsGet(SPLIT_RATIO_KEY) ?? ''); return Number.isFinite(v) && v >= 0.2 && v <= 0.8 ? v : 0.5; };
   const persistSplitRatio = (next: number): void => { splitRatio = next; lsSet(SPLIT_RATIO_KEY, next.toFixed(3)); };
 
   let primaryEditorRef = $state<ExtendedEditorRef | undefined>(undefined);
@@ -105,7 +102,7 @@
   let blameByPath = $state.raw<Record<string, Record<number, string> | null>>({});
   let gitBaseByPath = $state.raw<Record<string, string | null | undefined>>(getPersistedIdeGitBaseSnapshot());
   const gitBaseCtlByPath = new Map<string, AbortController>();
-  let splitRatio = $state(readSavedSplitRatio(SPLIT_RATIO_KEY));
+  let splitRatio = $state(readSavedSplitRatio());
   let cancelSplitDrag: (() => void) | null = null;
   let prefs = $state(readIdePreferences());
   let stagedPrimaryTab = $state<IdeOpenTab | null>(null);
@@ -282,8 +279,13 @@
   const focusedEditorRef = $derived(ide.focusedPane === 'split' && stagedSplitTab && stagedSplitTab.path === ide.splitTab?.path ? splitEditorRef : primaryEditorRef);
   const focusedSymbols = $derived(ide.focusedPane === 'split' && stagedSplitTab && stagedSplitTab.path === ide.splitTab?.path ? symbolsForTab(stagedSplitTab) : effectiveSymbols);
   const EMPTY_PEER_CURSORS: typeof ide.peerCursors = [], EMPTY_SECURITY_FINDINGS: typeof projectSecurity.problems = [];
-  const primaryPeerCursors = $derived(filterItemsByPath(ide.peerCursors, stagedPrimaryTab?.path, EMPTY_PEER_CURSORS));
-  const splitPeerCursors = $derived(filterItemsByPath(ide.peerCursors, stagedSplitTab?.path, EMPTY_PEER_CURSORS));
+  const filterByPath = <T extends { path: string }>(items: readonly T[], p: string | undefined, empty: T[]): T[] => {
+    if (!p || items.length === 0) return empty;
+    const hit = items.filter((x) => x.path === p);
+    return hit.length ? hit : empty;
+  };
+  const primaryPeerCursors = $derived(filterByPath(ide.peerCursors, stagedPrimaryTab?.path, EMPTY_PEER_CURSORS));
+  const splitPeerCursors = $derived(filterByPath(ide.peerCursors, stagedSplitTab?.path, EMPTY_PEER_CURSORS));
   // The findings gutter also marks heap escapes when Go Optimization's "mark in the editor" is on.
   $effect(() => {
     const root = ide.target.root;
@@ -291,8 +293,8 @@
   });
   // The compiler prints canonical paths (`/private/tmp/…`); tabs use the project folder's spelling.
   const gutterFindings = $derived(ideGoOpt.annotations.length ? [...projectSecurity.problems, ...ideGoOpt.annotations.map((a) => ({ ...a, path: ide.resolvePath(a.path) }))] : projectSecurity.problems);
-  const primarySecurityFindings = $derived(filterItemsByPath(gutterFindings, stagedPrimaryTab?.path, EMPTY_SECURITY_FINDINGS));
-  const splitSecurityFindings = $derived(filterItemsByPath(gutterFindings, stagedSplitTab?.path, EMPTY_SECURITY_FINDINGS));
+  const primarySecurityFindings = $derived(filterByPath(gutterFindings, stagedPrimaryTab?.path, EMPTY_SECURITY_FINDINGS));
+  const splitSecurityFindings = $derived(filterByPath(gutterFindings, stagedSplitTab?.path, EMPTY_SECURITY_FINDINGS));
 
   let activeJsonPath = $state<string | null>(null);
   $effect(() => {
@@ -353,9 +355,18 @@
   $effect(() => { ide.registerEditorHandle('primary', primaryEditorRef ? toIdeEditorHandle(primaryEditorRef) : null); return () => ide.registerEditorHandle('primary', null); });
   $effect(() => { ide.registerEditorHandle('split', splitEditorRef ? toIdeEditorHandle(splitEditorRef) : null); return () => ide.registerEditorHandle('split', null); });
 
-  const agentComposerFocus = createFocusRetryController('[data-testid="ide-agent-composer"]');
-  $effect(() => () => agentComposerFocus.cancel());
-  const focusAgentComposer = (): void => agentComposerFocus.focus();
+  let focusAgentRaf = 0;
+  $effect(() => () => { if (focusAgentRaf) { cancelAnimationFrame(focusAgentRaf); focusAgentRaf = 0; } });
+  function focusAgentComposer(): void {
+    if (focusAgentRaf) cancelAnimationFrame(focusAgentRaf);
+    let tries = 0;
+    const step = (): void => {
+      focusAgentRaf = 0;
+      const el = document.querySelector<HTMLElement>('[data-testid="ide-agent-composer"]');
+      if (el) el.focus(); else if (++tries < 12) focusAgentRaf = requestAnimationFrame(step);
+    };
+    focusAgentRaf = requestAnimationFrame(step);
+  }
 
   async function saveWithOptionalFormat(targetPath: string): Promise<void> {
     const storeHandlesFormat = (ide as { formatOnSave?: boolean }).formatOnSave !== undefined;
@@ -378,11 +389,20 @@
 
   function jumpAdjacentSymbol(delta: -1 | 1, pane: 'primary' | 'split' = ide.focusedPane): void {
     const isSplit = pane === 'split' && Boolean(stagedSplitTab);
+    const syms = isSplit ? symbolsForTab(stagedSplitTab) : effectiveSymbols;
+    const ref = isSplit ? splitEditorRef : primaryEditorRef;
     const path = isSplit ? stagedSplitTab?.path : ide.activePath;
-    const target = path ? findAdjacentSymbolTarget(isSplit ? symbolsForTab(stagedSplitTab) : effectiveSymbols, ide.cursorInfo.line, delta) : null;
-    if (!target || !path) return;
-    pushIdeNavLocation(path, ide.cursorInfo.line, ide.cursorInfo.col);
-    (isSplit ? splitEditorRef : primaryEditorRef)?.goToLine(target.line, target.col);
+    const flat: IdeSymbolNode[] = [];
+    const walk = (nodes: IdeSymbolNode[]) => { for (const n of nodes) { flat.push(n); if (n.children?.length) walk(n.children); } };
+    walk(syms);
+    if (!flat.length || !path) return;
+    flat.sort((a, b) => a.line - b.line);
+    const cur = ide.cursorInfo.line;
+    const target = delta > 0 ? (flat.find((s) => s.line > cur) ?? flat[0]) : ([...flat].reverse().find((s) => s.line < cur) ?? flat[flat.length - 1]);
+    if (target) {
+      pushIdeNavLocation(path, cur, ide.cursorInfo.col);
+      ref?.goToLine(target.line, (target as IdeOutlineNode).column || 1);
+    }
   }
 
   function openBreakpointPopover(filePath: string, line: number, ev?: MouseEvent): void {
@@ -479,13 +499,10 @@
     {#if ideAgent.inlinePrompt?.open}<LazyMount lazy={IdeInlinePromptBarLazy} what="inline prompt" variant="compact" />{/if}
     <LazyMount lazy={IdeDiskChangedBannerLazy} what="disk change notice" quiet props={{ tab: activeTab }} />
     <LazyMount lazy={IdeLspTrustNoticeLazy} what="language server trust notice" quiet props={{ tab: activeTab }} />
-    {#if activeTab.symlinkDisclosure?.escapesProject || ideEditingInsights.pastedMixedIndent?.path === activeTab.path}
-      <LazyMount lazy={IdeSafetyBannersLazy} what="editor safety notice" quiet props={{ tab: activeTab }} />
-    {/if}
     {#if idePreviewMode.kindOf(activeTab.path) === 'markdown' && idePreviewMode.layoutFor(activeTab.path) !== 'only' && !activeTab.readOnly}<LazyMount lazy={IdeMarkdownBarLazy} what="the Markdown toolbar" variant="compact" />{/if}
 
     <div class="ide-panes" class:split-down={effectiveSplitDown} bind:this={panesEl}>
-      <div class="ide-pane {idePreviewMode.paneClass(stagedPrimaryTab?.path === activeTab.path ? stagedPrimaryTab : null)}" data-editor-path={activeTab.path} style:flex={ide.splitTab ? `0 0 calc(${(splitRatio * 100).toFixed(1)}% - 3px)` : '1 1 0%'} onfocusin={() => ide.setFocusedPane('primary')}>
+      <div class="ide-pane {idePreviewMode.paneClass(stagedPrimaryTab?.path === activeTab.path ? stagedPrimaryTab : null)}" style:flex={ide.splitTab ? `0 0 calc(${(splitRatio * 100).toFixed(1)}% - 3px)` : '1 1 0%'} onfocusin={() => ide.setFocusedPane('primary')}>
         {#if /\.zip$/i.test(activeTab.path) && scratchMockupPath(activeTab.path)}
           <LazyMount lazy={MockupTab} what="ZIP preview" props={{ path: scratchMockupPath(activeTab.path) }} />
         {:else if activeTab.loading || activeTab.error || !stagedPrimaryTab || stagedPrimaryTab.path !== activeTab.path}
@@ -615,15 +632,12 @@
           data-testid="ide-editor-split-resizer"
         ></div>
 
-        <div class="ide-pane split-secondary" class:pane-focused={ide.focusedPane === 'split'} data-testid="ide-split-pane" data-editor-path={splitTab.path} onfocusin={() => ide.setFocusedPane('split')}>
+        <div class="ide-pane split-secondary" class:pane-focused={ide.focusedPane === 'split'} data-testid="ide-split-pane" onfocusin={() => ide.setFocusedPane('split')}>
           <div class="split-head" dir="ltr">
             <span class="split-title">{ide.relativePath(splitTab.path)}</span>
             <button type="button" class="icon-btn" aria-label="Close split pane" title="Close split pane" onclick={() => ide.closeSplit()}><Icon name="x" size={12} /></button>
           </div>
-          {#if splitTab.path !== activeTab.path}
-            <LazyMount lazy={IdeDiskChangedBannerLazy} what="disk change notice" quiet props={{ tab: splitTab, watch: false }} />
-            <LazyMount lazy={IdeSafetyBannersLazy} what="editor safety notice" quiet props={{ tab: splitTab }} />
-          {/if}
+          {#if splitTab.path !== activeTab.path}<LazyMount lazy={IdeDiskChangedBannerLazy} what="disk change notice" quiet props={{ tab: splitTab, watch: false }} />{/if}
           <div class="split-body">
             {#if splitTab.loading || splitTab.error || !stagedSplitTab || stagedSplitTab.path !== splitTab.path}
               <LoadState what={splitTab.name} variant="panel" loading={splitTab.loading} error={splitTab.error} empty={!stagedSplitTab || stagedSplitTab.path !== splitTab.path} onretry={() => void ide.openFile(splitTab.path, { inSplit: true })} />

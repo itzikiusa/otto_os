@@ -105,16 +105,11 @@ async fn review_cleaner_removes_only_old_finished_reviews_and_spares_what_findin
         .await
         .unwrap();
     let count = |t: &str| preview.iter().find(|g| g.table == t).map_or(0, |g| g.rows);
-    // All linked evidence, including retry inputs, is protected.
-    let held = survivors(&pool, &cutoff, None).await.unwrap();
-    assert_eq!(held.exceptions_total, 4);
-    assert!(held
-        .exceptions
-        .iter()
-        .any(|h| h.id == "old-running" && h.reason == "running"));
-    assert_eq!(count("review_agent_prompts"), 2);
-    assert_eq!(count("review_diffs"), 2);
-    assert_eq!(count("review_run_context"), 2);
+    // Artifacts of the five old finished reviews; the two unreferenced
+    // reviews whole.
+    assert_eq!(count("review_agent_prompts"), 5);
+    assert_eq!(count("review_diffs"), 5);
+    assert_eq!(count("review_run_context"), 5);
     assert_eq!(count("pr_reviews"), 2);
     assert_eq!(count("pr_review_comments"), 2);
     assert_eq!(count("review_proof_packs"), 2);
@@ -155,13 +150,7 @@ async fn review_cleaner_removes_only_old_finished_reviews_and_spares_what_findin
             "SELECT review_id FROM review_diffs ORDER BY review_id"
         )
         .await,
-        [
-            "new-done",
-            "old-done-current",
-            "old-done-last-seen",
-            "old-error-first-seen",
-            "old-running"
-        ]
+        ["new-done", "old-running"]
     );
     assert_eq!(
         ids(
@@ -235,13 +224,6 @@ async fn flow_cleaner_takes_finished_runs_past_the_window_with_every_child_row()
     let runs = finished_flow_runs(&pool, &ago(30)).await.unwrap();
     assert_eq!(runs, ["old-completed", "old-failed-no-finish"]);
     let bind = serde_json::to_string(&runs).unwrap();
-    let held = survivors(&pool, &ago(30), Some(&bind)).await.unwrap();
-    assert_eq!(held.oldest.as_deref(), Some(old.as_str()));
-    assert_eq!(held.exceptions_total, 2);
-    assert!(held
-        .exceptions
-        .iter()
-        .any(|h| h.id == "old-paused" && h.reason == "paused"));
     let preview = run_steps(&pool, &flow_steps(), &bind, false).await.unwrap();
     assert_eq!(
         preview.len(),
@@ -300,43 +282,5 @@ async fn table_bytes_counts_every_table_with_its_indexes() {
     assert!(
         bytes.windows(2).all(|w| w[0].bytes >= w[1].bytes),
         "largest first"
-    );
-}
-
-#[tokio::test]
-async fn hourly_and_manual_retention_keep_observations_and_paused_children() {
-    let db = pool().await;
-    let old = ago(120);
-    review(&db, "observed", "done", &old).await;
-    review(&db, "current", "done", &old).await;
-    review(&db, "unlinked", "done", &old).await;
-    finding(&db, "open", "review_id", "current").await;
-    exec(&db,"INSERT INTO review_occurrences (review_id,finding_id,observation) VALUES ('observed','open','linked')").await;
-    flow_run(&db, "pending", "paused", &old, None).await;
-    let hourly = RetentionRepo::new(db.clone())
-        .prune(&crate::retention::RetentionPolicy::default())
-        .await
-        .unwrap();
-    assert_eq!((hourly.review_agent_prompts, hourly.review_diffs), (1, 1));
-    let held = survivors(&db, &ago(30), None).await.unwrap();
-    assert_eq!(held.oldest.as_deref(), Some(old.as_str()));
-    assert_eq!(held.exceptions_total, 2);
-    let held = survivors(&db, &ago(30), Some("[]")).await.unwrap();
-    assert_eq!(held.exceptions[0].id, "pending");
-    assert_eq!(held.exceptions[0].reason, "paused");
-    run_steps(&db, &review_steps(), &ago(30), true)
-        .await
-        .unwrap();
-    assert_eq!(
-        ids(&db, "SELECT review_id FROM review_diffs ORDER BY review_id").await,
-        ["current", "observed"]
-    );
-    assert_eq!(
-        ids(&db, "SELECT review_id FROM review_occurrences").await,
-        ["observed"]
-    );
-    assert_eq!(
-        ids(&db, "SELECT run_id FROM thread_flow_events").await,
-        ["pending"]
     );
 }

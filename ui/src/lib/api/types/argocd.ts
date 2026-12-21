@@ -70,7 +70,6 @@ export interface ArgoCdApp {
   name: string;
   /** Set for an app outside Argo CD's own namespace: pass it back as `?app_namespace=`. */
   app_namespace?: string;
-  previous_names?: string[];
   project: string;
   /** Synced, OutOfSync, Unknown. */
   sync: string;
@@ -122,7 +121,6 @@ export interface ArgoCdResourceStatus {
   health_message?: string;
   hook: boolean;
   requires_pruning: boolean;
-  wave?: number;
 }
 
 export interface ArgoCdSyncResult {
@@ -149,8 +147,6 @@ export interface ArgoCdAppDetail extends ArgoCdApp {
     initiated_by?: ArgoCdInitiator;
     results: ArgoCdSyncResult[];
   };
-  selective_sync?: boolean;
-  windows?: { can_sync: boolean | null; assigned: {kind:string; schedule:string; duration:string; timezone:string|null}[] };
   external_urls: string[];
   sync_policy: { automated: boolean; prune: boolean; self_heal: boolean };
 }
@@ -173,12 +169,6 @@ export interface ArgoCdNode {
 /** `GET …/apps/{app}/tree`. */
 export interface ArgoCdTree {
   nodes: ArgoCdNode[];
-  observations?: {
-    uid: string;
-    available: boolean;
-    containers: { name: string; image: string; digest: string | null; ready: boolean }[];
-    metrics: { name: string; phase: string; value: number | null; measured_at: string | null }[];
-  }[];
 }
 
 /** `GET …/apps/{app}/events` row (newest first). */
@@ -233,9 +223,6 @@ export interface ArgoCdRollout {
   aborted: boolean;
   step?: number;
   steps?: number;
-  weight?: number;
-  next_weight?: number;
-  analysis?: string;
   stable_rs?: string;
   current_rs?: string;
   replicas?: number;
@@ -254,7 +241,6 @@ export interface ArgoCdActionResult {
 
 /** `POST …/apps/{app}/sync` (`?app_namespace=` on every per-app route). */
 export interface ArgoCdSyncReq {
-  resources?: { group?: string; kind: string; name: string; namespace?: string }[];
   confirm_name: string;
   revision?: string;
   prune?: boolean;

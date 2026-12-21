@@ -17,7 +17,6 @@ use tokio::sync::{watch, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 
 use crate::cdp::CdpError;
-use crate::recovery::{plan_tab_recovery, RecoveryStore, SessionRecoveryPlan, TabRecoveryDecision};
 
 use super::chrome::LaunchSpec;
 use super::hooks::{LiveAudit, LiveHooks};
@@ -105,7 +104,6 @@ pub struct LiveRuntime {
     network_policy: watch::Sender<bool>,
     procs: AsyncMutex<HashMap<ProcessKey, Arc<ChromeProcess>>>,
     sessions: StdMutex<HashMap<String, Arc<LiveSession>>>,
-    recovery: Arc<RecoveryStore>,
     open_lock: Arc<AsyncMutex<()>>,
     proxy: AsyncMutex<Option<Arc<GuardProxy>>>,
     install: StdMutex<Option<InstallJob>>,
@@ -157,7 +155,6 @@ impl LiveRuntime {
         fetcher: Arc<dyn Fetcher>,
         extractor: Arc<dyn Extractor>,
     ) -> Arc<Self> {
-        let recovery = Arc::new(RecoveryStore::new(&data_dir));
         Arc::new(Self {
             data_dir,
             hooks,
@@ -167,7 +164,6 @@ impl LiveRuntime {
             discovery: EngineDiscovery::from_host(),
             procs: AsyncMutex::new(HashMap::new()),
             sessions: StdMutex::new(HashMap::new()),
-            recovery,
             open_lock: Arc::new(AsyncMutex::new(())),
             proxy: AsyncMutex::new(None),
             install: StdMutex::new(None),
@@ -276,49 +272,6 @@ impl LiveRuntime {
             .filter(|page| page.url == url)
     }
 
-    /// Read the active text selection from a specific live tab owned by `(workspace_id, owner_id)` (OT-03.31).
-    pub async fn page_selection_for_tab(
-        &self,
-        tab_id: &str,
-        workspace_id: &str,
-        owner_id: &str,
-    ) -> Option<super::session::PageSelection> {
-        let session = self.session(tab_id)?;
-        if session.workspace_id != workspace_id
-            || session.owner_id != owner_id
-            || !session.is_live()
-        {
-            return None;
-        }
-        session
-            .page_selection()
-            .await
-            .ok()
-            .filter(|sel| !sel.text.trim().is_empty())
-    }
-
-    /// Read the active text selection for an unambiguous live tab matching `(workspace_id, owner_id, url)` (OT-03.31).
-    pub async fn page_selection_for(
-        &self,
-        workspace_id: &str,
-        owner_id: &str,
-        url: &str,
-    ) -> Option<super::session::PageSelection> {
-        let tabs = self.sessions_in(workspace_id);
-        let mut matches = tabs
-            .into_iter()
-            .filter(|s| s.owner_id == owner_id && s.is_live() && s.info().url == url);
-        let session = matches.next()?;
-        if matches.next().is_some() {
-            return None;
-        }
-        session
-            .page_selection()
-            .await
-            .ok()
-            .filter(|sel| sel.url == url && !sel.text.trim().is_empty())
-    }
-
     // --------------------------------------------------------------- install
 
     /// Start the one-time download of `build` (explicit user action only).
@@ -407,108 +360,6 @@ impl LiveRuntime {
             .unwrap_or_default()
     }
 
-    /// Live sessions strictly belonging to `(workspace_id, owner_id)` (OT-23.02).
-    pub fn sessions_for_identity(
-        &self,
-        workspace_id: &str,
-        owner_id: &str,
-    ) -> Vec<Arc<LiveSession>> {
-        self.sessions
-            .lock()
-            .map(|s| {
-                s.values()
-                    .filter(|x| x.workspace_id == workspace_id && x.owner_id == owner_id)
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    /// Recovery snapshot store for crashed live tabs (OT-23.03).
-    pub fn recovery(&self) -> &Arc<RecoveryStore> {
-        &self.recovery
-    }
-
-    /// Build the crash-recovery plan for `(workspace_id, owner_id)`.
-    pub fn recovery_plan(&self, workspace_id: &str, owner_id: &str) -> SessionRecoveryPlan {
-        self.recovery.crashed_plan(workspace_id, owner_id)
-    }
-
-    /// Close all live sessions and shut down any Chromium processes scoped to
-    /// `(workspace_id, owner_id)`, leaving every other workspace and user
-    /// untouched (OT-23.02).
-    pub async fn clear_scope(&self, workspace_id: &str, owner_id: &str) -> usize {
-        let targets: Vec<String> = self
-            .sessions
-            .lock()
-            .map(|s| {
-                s.values()
-                    .filter(|x| x.workspace_id == workspace_id && x.owner_id == owner_id)
-                    .map(|x| x.tab_id.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let closed = targets.len();
-        for tab_id in targets {
-            self.close(&tab_id, "closed").await;
-        }
-        let procs_to_stop: Vec<Arc<ChromeProcess>> = {
-            let _opening = self.open_lock.lock().await;
-            let mut procs = self.procs.lock().await;
-            let keys: Vec<ProcessKey> = procs
-                .keys()
-                .filter(|k| k.matches_scope(workspace_id, owner_id))
-                .cloned()
-                .collect();
-            keys.iter().filter_map(|k| procs.remove(k)).collect()
-        };
-        for p in procs_to_stop {
-            p.shutdown().await;
-        }
-        closed
-    }
-
-    /// Recover a crashed tab safely: restores ONLY its safe read-only (`GET`)
-    /// location without ever resubmitting a pending `POST`/mutating form
-    /// (OT-23.03). Clears the crashed recovery record once the replacement
-    /// session is open.
-    pub async fn recover_tab(
-        self: &Arc<Self>,
-        tab_id: &str,
-        workspace_id: &str,
-        owner_id: &str,
-        profile: String,
-        viewport: Viewport,
-        local_window_allowed: bool,
-    ) -> Result<(Arc<LiveSession>, TabRecoveryDecision), LiveError> {
-        let snap = self
-            .recovery
-            .get(workspace_id, owner_id, tab_id)
-            .ok_or(LiveError::NotFound)?;
-        let decision = plan_tab_recovery(&snap);
-        let safe_url = match &decision.restore_url {
-            Some(url) => {
-                Some(super::session::validate_nav_url(url, self.settings().allow_local).await?)
-            }
-            None => None,
-        };
-        let (session, _) = self
-            .open_with_local_window(
-                OpenParams {
-                    tab_id: tab_id.to_string(),
-                    workspace_id: workspace_id.to_string(),
-                    owner_id: owner_id.to_string(),
-                    profile,
-                    viewport,
-                    url: safe_url,
-                },
-                local_window_allowed,
-            )
-            .await?;
-        self.recovery.remove(workspace_id, owner_id, tab_id);
-        Ok((session, decision))
-    }
-
     /// Live sessions a daemon restart closes (the restart dialog).
     pub fn restart_impact(&self) -> Vec<otto_core::restart::ImpactItem> {
         let labels = ("live browser session", "live browser sessions");
@@ -568,35 +419,27 @@ impl LiveRuntime {
         }
         if let Some(existing) = self.session(&p.tab_id) {
             if existing.is_live() {
-                if existing.owner_id != p.owner_id || existing.workspace_id != p.workspace_id {
+                if existing.owner_id != p.owner_id {
                     return Err(LiveError::Conflict(
-                        "another user or workspace owns this tab's live session".into(),
+                        "another user owns this tab's live session".into(),
                     ));
                 }
-                if existing.profile != p.profile {
-                    // Switching profiles replaces the session rather than mixing
-                    // cookies across profile boundaries.
-                    self.remove(&p.tab_id);
-                    existing.close("replaced").await;
-                } else {
-                    if existing.headed() && !local_window_allowed {
-                        return Err(LiveError::Conflict(
-                            "this live tab has a window on the Otto host".into(),
-                        ));
-                    }
-                    drop(serial);
-                    if let Some(url) = p.url {
-                        existing
-                            .navigate(super::protocol::NavAction::Goto, Some(url))
-                            .await?;
-                    }
-                    return Ok((existing, false));
+                if existing.headed() && !local_window_allowed {
+                    return Err(LiveError::Conflict(
+                        "this live tab has a window on the Otto host".into(),
+                    ));
                 }
-            } else {
-                // Crashed / closed leftovers are replaced.
-                self.remove(&p.tab_id);
-                existing.close("replaced").await;
+                drop(serial);
+                if let Some(url) = p.url {
+                    existing
+                        .navigate(super::protocol::NavAction::Goto, Some(url))
+                        .await?;
+                }
+                return Ok((existing, false));
             }
+            // Crashed / closed leftovers are replaced.
+            self.remove(&p.tab_id);
+            existing.close("replaced").await;
         }
 
         let settings = self.settings();
@@ -615,25 +458,24 @@ impl LiveRuntime {
             None => return Err(LiveError::NotInstalled),
         };
         let headed = local_window_allowed && settings.headed && binary.build.supports_headed();
-        let key = ProcessKey::for_profile_mode(&p.workspace_id, &p.owner_id, &p.profile, headed);
+        let mut key = ProcessKey::for_profile(&p.workspace_id, &p.owner_id, &p.profile);
+        if headed && key.is_ephemeral() {
+            key = ProcessKey::EphemeralHeaded;
+        }
         let proc = self.process_for(key, binary, headed, &settings).await?;
         // Re-arm after every insert: the janitor exits once nothing is left
         // to sweep, and may have done so between the call above and here.
         self.ensure_janitor();
         let initial_url = p.url.take();
-        let session = LiveSession::create_with_recovery(
-            proc,
-            p,
-            self.data_dir.clone(),
-            self.hooks.clone(),
-            Some(self.recovery.clone()),
-        )
-        .await?;
+        let session =
+            LiveSession::create(proc, p, self.data_dir.clone(), self.hooks.clone()).await?;
         if !self.hooks.tab_exists(&session.tab_id).await {
             session.close("closed").await;
             return Err(LiveError::NotFound);
         }
-        session.init_guard_spa_mutations(settings.guard_spa_mutations);
+        if settings.guard_spa_mutations {
+            session.set_guard_spa_mutations(true);
+        }
         if let Ok(mut s) = self.sessions.lock() {
             s.insert(session.tab_id.clone(), session.clone());
         }
@@ -931,10 +773,7 @@ mod tests {
         let proc =
             super::super::process::burst_tests::process_fixture(conn, VerdictCache::default());
         proc.conn.shutdown();
-        rt.procs
-            .lock()
-            .await
-            .insert(ProcessKey::ephemeral("w1", "u1", false), proc);
+        rt.procs.lock().await.insert(ProcessKey::Ephemeral, proc);
         let opening = rt.open_lock.lock().await;
         let sweep = rt.sweep();
         tokio::pin!(sweep);
@@ -1286,159 +1125,5 @@ while chunk := os.read(3, 4096):
             cdp_live(CdpError::Blocked("h".into())),
             LiveError::Blocked(_)
         ));
-    }
-
-    #[tokio::test]
-    async fn clear_scope_isolates_workspace_and_identity_sessions() {
-        use super::super::conn::CdpConn;
-        use super::super::guard::VerdictCache;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        async fn spawn_proc(
-            ws: &str,
-            owner: &str,
-        ) -> (Arc<ChromeProcess>, tokio::task::JoinHandle<()>) {
-            let (ours, mut browser) = tokio::io::duplex(65536);
-            let (read, write) = tokio::io::split(ours);
-            let (conn, _events) = CdpConn::start(read, write);
-            let proc = super::super::process::burst_tests::process_fixture_scoped(
-                conn,
-                ProcessKey::ephemeral(ws, owner, false),
-                VerdictCache::default(),
-            );
-            let responder = tokio::spawn(async move {
-                let mut target = 0u32;
-                loop {
-                    let mut bytes = Vec::new();
-                    loop {
-                        let Ok(byte) = browser.read_u8().await else {
-                            return;
-                        };
-                        if byte == 0 {
-                            break;
-                        }
-                        bytes.push(byte);
-                    }
-                    let command: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                    let result = match command["method"].as_str().unwrap() {
-                        "Target.createBrowserContext" => {
-                            json!({"browserContextId": format!("ctx-{target}")})
-                        }
-                        "Target.createTarget" => {
-                            target += 1;
-                            json!({"targetId": format!("target-{target}")})
-                        }
-                        "Target.attachToTarget" => {
-                            json!({"sessionId": format!("session-{target}")})
-                        }
-                        _ => json!({}),
-                    };
-                    let mut response =
-                        serde_json::to_vec(&json!({"id": command["id"], "result": result}))
-                            .unwrap();
-                    response.push(0);
-                    if browser.write_all(&response).await.is_err() {
-                        return;
-                    }
-                }
-            });
-            (proc, responder)
-        }
-
-        let data = tempfile::tempdir().unwrap();
-        let runtime = rt(data.path());
-        let (proc_a1, r1) = spawn_proc("ws-1", "alice").await;
-        let (proc_b1, r2) = spawn_proc("ws-1", "bob").await;
-        let (proc_a2, r3) = spawn_proc("ws-2", "alice").await;
-
-        let s_a1 = LiveSession::create(
-            proc_a1.clone(),
-            OpenParams {
-                tab_id: "tab-a1".into(),
-                workspace_id: "ws-1".into(),
-                owner_id: "alice".into(),
-                profile: "ephemeral".into(),
-                viewport: Viewport::default(),
-                url: None,
-            },
-            data.path().into(),
-            Arc::new(NoopHooks),
-        )
-        .await
-        .unwrap();
-        let s_b1 = LiveSession::create(
-            proc_b1.clone(),
-            OpenParams {
-                tab_id: "tab-b1".into(),
-                workspace_id: "ws-1".into(),
-                owner_id: "bob".into(),
-                profile: "ephemeral".into(),
-                viewport: Viewport::default(),
-                url: None,
-            },
-            data.path().into(),
-            Arc::new(NoopHooks),
-        )
-        .await
-        .unwrap();
-        let s_a2 = LiveSession::create(
-            proc_a2.clone(),
-            OpenParams {
-                tab_id: "tab-a2".into(),
-                workspace_id: "ws-2".into(),
-                owner_id: "alice".into(),
-                profile: "ephemeral".into(),
-                viewport: Viewport::default(),
-                url: None,
-            },
-            data.path().into(),
-            Arc::new(NoopHooks),
-        )
-        .await
-        .unwrap();
-
-        {
-            let mut s = runtime.sessions.lock().unwrap();
-            s.insert("tab-a1".into(), s_a1.clone());
-            s.insert("tab-b1".into(), s_b1.clone());
-            s.insert("tab-a2".into(), s_a2.clone());
-        }
-        {
-            let mut p = runtime.procs.lock().await;
-            p.insert(proc_a1.key.clone(), proc_a1.clone());
-            p.insert(proc_b1.key.clone(), proc_b1.clone());
-            p.insert(proc_a2.key.clone(), proc_a2.clone());
-        }
-
-        assert_eq!(runtime.sessions_for_identity("ws-1", "alice").len(), 1);
-        assert_eq!(runtime.sessions_for_identity("ws-1", "bob").len(), 1);
-        assert_eq!(runtime.sessions_for_identity("ws-2", "alice").len(), 1);
-
-        // Clearing (ws-1, alice) must close only alice's ws-1 session/process.
-        let closed = runtime.clear_scope("ws-1", "alice").await;
-        assert_eq!(closed, 1);
-        assert!(!s_a1.is_live());
-        assert!(s_b1.is_live(), "bob in ws-1 must stay untouched");
-        assert!(s_a2.is_live(), "alice in ws-2 must stay untouched");
-        assert_eq!(runtime.procs.lock().await.len(), 2);
-
-        runtime.shutdown().await;
-        r1.abort();
-        r2.abort();
-        r3.abort();
-    }
-
-    #[tokio::test]
-    async fn page_selection_for_tab_enforces_owner_and_workspace_scope() {
-        let tmp = tempfile::tempdir().unwrap();
-        let runtime = rt(tmp.path());
-        assert!(runtime
-            .page_selection_for_tab("missing-tab", "ws-1", "alice")
-            .await
-            .is_none());
-        assert!(runtime
-            .page_selection_for("ws-1", "alice", "https://docs.example.com/auth")
-            .await
-            .is_none());
     }
 }

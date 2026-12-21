@@ -46,10 +46,8 @@ test('owners keep the fast ladder forever; localhost uses 100 ms initial / 1 s c
 
 test('the share page re-arms the terminal when its access re-check succeeds', async () => {
   let reconnects = 0;
-  class ApiError extends Error { status = 403; }
   const share = componentFunctions(new URL('../src/modules/share/SharePage.svelte', import.meta.url),
-    ['recheckAccess', 'isCurrent', 'withDeadline', 'isDeadLink', 'isOtpPending'], {
-      ApiError,
+    ['recheckAccess', 'isCurrent', 'withDeadline'], {
       token: 'guest', sessionId: 'a', viewState: 'ok', generation: 1, RECHECK_TIMEOUT_MS: 500,
       getSharedSession: async (id: string, token: string) => {
         assert.equal(id, 'a');
@@ -59,12 +57,6 @@ test('the share page re-arms the terminal when its access re-check succeeds', as
     });
   await share.recheckAccess();
   assert.equal(reconnects, 1);
-  const available = share.getSharedSession;
-  share.getSharedSession = async () => { throw new TypeError('offline'); };
-  await share.recheckAccess();
-  assert.equal(share.viewState, 'ok', 'a transient outage keeps the active terminal');
-  assert.equal(reconnects, 1, 'never reconnect before access is verified again');
-  share.getSharedSession = available;
   const old = share.recheckAccess();
   share.generation++;
   await old;

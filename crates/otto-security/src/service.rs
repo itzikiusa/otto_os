@@ -504,7 +504,7 @@ impl SecurityScans {
             .await
     }
 
-    async fn detail_core(
+    pub async fn detail_with_hints(
         &self,
         pool: &DbPool,
         project: &str,
@@ -532,7 +532,6 @@ impl SecurityScans {
                     truncated: state.truncated,
                     by_severity: Some(by_severity),
                     finding_count: Some(count),
-                    remediation_proofs: Vec::new(),
                 });
             }
         }
@@ -559,82 +558,10 @@ impl SecurityScans {
                 truncated,
                 by_severity: Some(by_severity),
                 finding_count: Some(finding_count),
-                remediation_proofs: Vec::new(),
             })
         })
         .await
         .map_err(|_| Error::Internal("security scan detail worker stopped".into()))?
-    }
-
-    pub async fn detail_with_hints(
-        &self,
-        pool: &DbPool,
-        project: &str,
-        id: &str,
-        hints: &RuntimeHints,
-    ) -> Result<ScanDetail> {
-        let mut detail = self.detail_core(pool, project, id, hints).await?;
-        if detail.scan.status != ScanStatus::Completed {
-            return Ok(detail);
-        }
-
-        // OT-18.21: Resolve verified repository relocations before caller
-        // visibility filtering and trace-root mapping while retaining caller
-        // project authorization.
-        if !detail.scan.scanned_roots.is_empty() && !detail.scan.vcs_provenance.is_empty() {
-            let candidate_roots = store::project_candidate_roots(pool, project).await;
-            if !candidate_roots.is_empty() {
-                detail = tokio::task::spawn_blocking(move || {
-                    crate::release_compare::reconcile_relocated_roots(
-                        &mut detail,
-                        &candidate_roots,
-                    );
-                    detail
-                })
-                .await
-                .map_err(|_| Error::Internal("relocation resolution worker stopped".into()))?;
-            }
-        }
-
-        // OT-18.02: Evaluate baseline-linked remediation proofs using the
-        // baseline scan's findings and this scan's independently recorded
-        // workspace dependency-graph digest so partial fixes where one finding
-        // disappeared from the rescan still keep remaining vulnerable copies open.
-        if let Some(baseline_id) =
-            store::baseline_or_previous_completed_scan_id(pool, project, &detail.scan).await?
-        {
-            let root_paths: Vec<PathBuf> = detail
-                .scan
-                .scanned_roots
-                .iter()
-                .map(PathBuf::from)
-                .filter(|p| p.is_dir())
-                .collect();
-            if !root_paths.is_empty() {
-                let clean_checkout = !detail.scan.vcs_provenance.is_empty()
-                    && detail.scan.vcs_provenance.len() >= detail.scan.scanned_roots.len()
-                    && detail.scan.vcs_provenance.iter().all(|v| {
-                        v.effective_working_tree_status() == crate::WorkingTreeStatus::Clean
-                    });
-                let intended = detail.scan.workspace_graph_digest.clone();
-                if let Ok(proofs) = self
-                    .verify_saved_remediations(
-                        pool,
-                        project,
-                        &root_paths,
-                        &baseline_id,
-                        id,
-                        intended.as_deref(),
-                        clean_checkout,
-                    )
-                    .await
-                {
-                    detail.remediation_proofs = proofs;
-                }
-            }
-        }
-
-        Ok(detail)
     }
 
     pub async fn enqueue<F, Fut, R, Roots>(
@@ -1014,111 +941,7 @@ impl SecurityScans {
                 "workspace policy-as-code ignore evaluation complete"
             );
         }
-        if !roots.is_empty() && !runs.is_empty() {
-            let roots_owned = roots.to_vec();
-            let (vcs, graph_digest, installed_packages, manifest_health, workspaces) =
-                tokio::task::spawn_blocking(move || {
-                    let vcs = crate::release_compare::collect_git_provenance(&roots_owned);
-                    let graph =
-                        crate::remediation_proof::compute_workspace_graph_digest(&roots_owned);
-                    let graph_digest = (!graph.lockfiles.is_empty())
-                        .then_some(graph.combined_graph_digest.clone());
-                    let installed =
-                        (!graph.lockfiles.is_empty()).then(|| graph.installed_package_names());
-                    let manifest_health =
-                        crate::report_quality::collect_manifest_health(&roots_owned);
-                    let workspaces =
-                        crate::report_quality::collect_workspace_definitions(&roots_owned);
-                    (vcs, graph_digest, installed, manifest_health, workspaces)
-                })
-                .await
-                .map_err(|_| Error::Internal("scan provenance worker stopped".into()))?;
-            let prov = runs[0].provenance.get_or_insert_with(Default::default);
-            if !vcs.is_empty() {
-                prov.vcs_provenance = vcs;
-            }
-            prov.workspace_graph_digest = graph_digest;
-            prov.installed_packages = installed_packages;
-            prov.manifest_health = manifest_health;
-            prov.workspaces = workspaces;
-        }
         Ok((runs, findings, skipped, truncated))
-    }
-
-    /// Compare two saved scans with provenance-aware release attribution
-    /// (OT-18.01), distinguishing code changes from dropped rules, scanner
-    /// upgrades, and advisory DB updates.
-    pub async fn compare_saved_releases(
-        &self,
-        pool: &DbPool,
-        project: &str,
-        baseline_scan_id: &str,
-        target_scan_id: &str,
-    ) -> Result<crate::release_compare::ReleaseComparison> {
-        let baseline = self
-            .detail_core(pool, project, baseline_scan_id, &RuntimeHints::default())
-            .await?;
-        let target = self
-            .detail_core(pool, project, target_scan_id, &RuntimeHints::default())
-            .await?;
-        Ok(crate::release_compare::compare_releases(&baseline, &target))
-    }
-
-    /// Verify dependency vulnerability remediation proofs between two saved
-    /// scans bound to the workspace `roots` and `intended_graph_digest`
-    /// (OT-18.02).
-    #[allow(clippy::too_many_arguments)]
-    pub async fn verify_saved_remediations(
-        &self,
-        pool: &DbPool,
-        project: &str,
-        roots: &[PathBuf],
-        baseline_scan_id: &str,
-        target_scan_id: &str,
-        intended_graph_digest: Option<&str>,
-        clean_checkout: bool,
-    ) -> Result<Vec<crate::remediation_proof::RemediationProof>> {
-        let baseline = self
-            .detail_core(pool, project, baseline_scan_id, &RuntimeHints::default())
-            .await?;
-        let target = self
-            .detail_core(pool, project, target_scan_id, &RuntimeHints::default())
-            .await?;
-        let roots_owned = roots.to_vec();
-        let intended_owned = intended_graph_digest.map(str::to_owned);
-        tokio::task::spawn_blocking(move || {
-            crate::remediation_proof::verify_scan_remediations(
-                &roots_owned,
-                &baseline,
-                None,
-                &target,
-                intended_owned.as_deref(),
-                clean_checkout,
-            )
-        })
-        .await
-        .map_err(|_| Error::Internal("remediation verification worker stopped".into()))
-    }
-
-    /// Evaluate Otto's maintained labeled fixture collection and return the
-    /// structured accuracy report with Markdown and JSON renderings (OT-18.03).
-    pub fn evaluate_accuracy_report() -> (
-        crate::accuracy_eval::AccuracyReport,
-        String,
-        serde_json::Value,
-    ) {
-        let report = crate::accuracy_eval::evaluate_builtin_collection();
-        let md = crate::accuracy_eval::render_accuracy_markdown(&report);
-        let json = crate::accuracy_eval::render_accuracy_json(&report);
-        (report, md, json)
-    }
-
-    /// Publish repeatable Markdown + JSON accuracy artifacts to `output_dir`
-    /// (OT-18.03).
-    pub fn publish_accuracy_artifacts(
-        output_dir: &Path,
-    ) -> std::io::Result<crate::accuracy_eval::AccuracyArtifactPaths> {
-        crate::accuracy_eval::write_accuracy_artifacts(output_dir)
     }
 
     pub async fn enqueue_job<F, Fut, J, JobFuture, Out>(

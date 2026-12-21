@@ -19,10 +19,7 @@
   // `docked`: the live form in the attention dock — its fields scroll inside
   // a bounded body and Send answer stays in view at the bottom (never below
   // the fold). Otherwise the settled record ("Previous questions").
-  let { request, sessionId, agent, onanswered, docked = false, guardSubmit }: {
-    request: RuntimeRequest; sessionId: string; agent: string; onanswered: () => void; docked?: boolean;
-    guardSubmit?: (request: RuntimeRequest, value: QuestionAnswer[] | 'decline' | 'cancel', submit: () => Promise<void>) => Promise<boolean>;
-  } = $props();
+  let { request, sessionId, agent, onanswered, docked = false }: { request: RuntimeRequest; sessionId: string; agent: string; onanswered: () => void; docked?: boolean } = $props();
   const answers = new SvelteMap<string, QuestionAnswer>();
   const other = new SvelteMap<string, boolean>();
   const mac = isMacPlatform();
@@ -69,10 +66,7 @@
     if (busy || !live) return;
     busy = true; error = null;
     try {
-      const submit = () => runtimeThreads.dismissQuestion(sessionId, request.id, action);
-      if (guardSubmit) {
-        if (!await guardSubmit(request, action, submit)) return;
-      } else await submit();
+      await runtimeThreads.dismissQuestion(sessionId, request.id, action);
       draftStore.delete(request.id);
       announce('Question dismissed'); onanswered();
     } catch (e) { error = `Couldn’t dismiss the question. ${loadErrorText(e)} Try again.`; }
@@ -89,14 +83,9 @@
     // driver marked (`open_url`), only when the person chose its open option,
     // and exactly the URL the card shows.
     const link = urlToOpen(questions, values);
+    if (link) void openExternal(link);
     try {
-      const submit = async () => {
-        if (link) void openExternal(link);
-        await runtimeThreads.respondQuestion(sessionId, request.id, values);
-      };
-      if (guardSubmit) {
-        if (!await guardSubmit(request, values, submit)) return;
-      } else await submit();
+      await runtimeThreads.respondQuestion(sessionId, request.id, values);
       draftStore.delete(request.id);
       announce('Answer sent');
       onanswered();

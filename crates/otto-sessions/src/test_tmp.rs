@@ -39,37 +39,15 @@ pub fn keep_until_exit(dir: tempfile::TempDir) {
 
 #[cfg(test)]
 mod tests {
-    #[tokio::test]
-    async fn a_kept_dir_stays_for_the_process_and_is_registered_for_removal() {
-        // Run the actual exit hook in its own process. Calling sweep here
-        // removes live SQLite databases registered by other test threads.
-        const CHILD: &str = "OTTO_TEST_EXIT_SWEEP_MARKER";
-        if let Some(marker) = std::env::var_os(CHILD) {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().to_path_buf();
-            super::keep_until_exit(dir);
-            assert!(path.is_dir(), "still there while the process runs");
-            assert!(super::KEPT.lock().unwrap().contains(&path));
-            std::fs::write(marker, path.to_str().unwrap()).unwrap();
-            return;
-        }
-
-        let parent = tempfile::tempdir().unwrap();
-        let marker = parent.path().join("kept-path");
-        let status = tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "test_tmp::tests::a_kept_dir_stays_for_the_process_and_is_registered_for_removal",
-            ])
-            .env(CHILD, &marker)
-            .status()
-            .await
-            .unwrap();
-        assert!(status.success());
-        let path = std::fs::read_to_string(marker).unwrap();
-        assert!(
-            !std::path::Path::new(&path).exists(),
-            "removed by the exit sweep"
-        );
+    #[test]
+    fn a_kept_dir_stays_for_the_process_and_is_registered_for_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        super::keep_until_exit(dir);
+        assert!(path.is_dir(), "still there while the process runs");
+        assert!(super::KEPT.lock().unwrap().contains(&path));
+        // What the exit hook does.
+        super::sweep();
+        assert!(!path.exists(), "removed by the exit sweep");
     }
 }

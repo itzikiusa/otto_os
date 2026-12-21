@@ -11,8 +11,8 @@ use crate::lsp_host::pool::LspPool;
 use crate::types::{IdeFsMutateOp, IdeFsMutateResp};
 
 use super::fs_ops::{
-    is_remote_sftp_not_found, read_and_verify_local_expected_sha, resolve_local_entry_in_roots,
-    resolve_local_existing_in_roots, verify_remote_expected_sha, write_local_atomic,
+    is_remote_sftp_not_found, resolve_local_entry_in_roots, resolve_local_existing_in_roots,
+    write_local_atomic,
 };
 use super::{
     map_io_err, remote_parent, resolve_local_prospective_in_roots, resolve_remote_in_roots,
@@ -47,7 +47,6 @@ pub(super) async fn mutate_local_fs_in_roots(
     op: IdeFsMutateOp,
     path: &str,
     dest_path: Option<&str>,
-    expected_sha256: Option<&str>,
     history: Option<&LocalHistoryStore>,
     history_opts: HistoryWriteOpts,
     lsp_pool: Option<&LspPool>,
@@ -190,15 +189,6 @@ pub(super) async fn mutate_local_fs_in_roots(
                 .map_err(|e| map_io_err("stat path for delete", &target_path, e))?;
             let is_symlink = meta.file_type().is_symlink();
             let is_real_dir = !is_symlink && meta.is_dir();
-
-            if let Some(exp) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
-                if is_real_dir {
-                    return Err(Error::Invalid(
-                        "expected_sha256 is only supported when deleting a file".into(),
-                    ));
-                }
-                read_and_verify_local_expected_sha(&target_path, Some(exp), None).await?;
-            }
 
             if let Some(hist) = active_history {
                 let target_buf = target_path.clone();
@@ -366,7 +356,6 @@ async fn ensure_remote_path_absent(sftp: &SftpSession, remote_path: &str) -> Res
 trait RemoteMutateOps {
     async fn confine_write(&self, matched_root: &str, remote_path: &str) -> Result<String>;
     async fn ensure_absent(&self, remote_path: &str) -> Result<()>;
-    async fn verify_expected_sha(&self, remote_path: &str, expected: &str) -> Result<()>;
     async fn mkdir(&self, remote_path: &str) -> Result<()>;
     async fn create_empty_file(&self, remote_path: &str) -> Result<()>;
     async fn rename(&self, src: &str, dst: &str) -> Result<()>;
@@ -389,10 +378,6 @@ impl RemoteMutateOps for SshRemoteMutateOps<'_> {
 
     async fn ensure_absent(&self, remote_path: &str) -> Result<()> {
         ensure_remote_path_absent(self.sftp, remote_path).await
-    }
-
-    async fn verify_expected_sha(&self, remote_path: &str, expected: &str) -> Result<()> {
-        verify_remote_expected_sha(self.sftp, remote_path, expected).await
     }
 
     async fn mkdir(&self, remote_path: &str) -> Result<()> {
@@ -436,19 +421,9 @@ pub(super) async fn mutate_remote_fs(
     op: IdeFsMutateOp,
     path: &str,
     dest_path: Option<&str>,
-    expected_sha256: Option<&str>,
 ) -> Result<IdeFsMutateResp> {
     let ops = SshRemoteMutateOps { mgr, target, sftp };
-    mutate_remote_fs_with(
-        &ops,
-        root,
-        additional_roots,
-        op,
-        path,
-        dest_path,
-        expected_sha256,
-    )
-    .await
+    mutate_remote_fs_with(&ops, root, additional_roots, op, path, dest_path).await
 }
 
 async fn mutate_remote_fs_with<O: RemoteMutateOps>(
@@ -458,7 +433,6 @@ async fn mutate_remote_fs_with<O: RemoteMutateOps>(
     op: IdeFsMutateOp,
     path: &str,
     dest_path: Option<&str>,
-    expected_sha256: Option<&str>,
 ) -> Result<IdeFsMutateResp> {
     let (remote, matched_root) = resolve_remote_in_roots(root, additional_roots, path)?;
     match op {
@@ -503,9 +477,6 @@ async fn mutate_remote_fs_with<O: RemoteMutateOps>(
                 return Err(Error::Forbidden("cannot delete workspace root".into()));
             }
             ops.confine_write(&matched_root, &remote).await?;
-            if let Some(exp) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
-                ops.verify_expected_sha(&remote, exp).await?;
-            }
             ops.delete(&remote).await?;
             Ok(IdeFsMutateResp {
                 ok: true,
@@ -537,7 +508,6 @@ mod tests {
 
     struct FakeRemoteOps {
         deny_paths: Vec<String>,
-        remote_hashes: std::collections::HashMap<String, String>,
         calls: Mutex<Vec<String>>,
     }
 
@@ -545,15 +515,8 @@ mod tests {
         fn new(deny_paths: &[&str]) -> Self {
             Self {
                 deny_paths: deny_paths.iter().map(|s| (*s).to_string()).collect(),
-                remote_hashes: std::collections::HashMap::new(),
                 calls: Mutex::new(Vec::new()),
             }
-        }
-
-        fn with_hash(mut self, path: &str, sha256: &str) -> Self {
-            self.remote_hashes
-                .insert(path.to_string(), sha256.to_string());
-            self
         }
 
         fn calls(&self) -> Vec<String> {
@@ -580,21 +543,6 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("absent:{remote_path}"));
-            Ok(())
-        }
-
-        async fn verify_expected_sha(&self, remote_path: &str, expected: &str) -> Result<()> {
-            self.calls
-                .lock()
-                .unwrap()
-                .push(format!("verify_sha:{remote_path}:{expected}"));
-            if let Some(actual) = self.remote_hashes.get(remote_path) {
-                if !actual.eq_ignore_ascii_case(expected) {
-                    return Err(Error::Conflict(format!(
-                        "remote file '{remote_path}' changed (expected {expected}, actual {actual})"
-                    )));
-                }
-            }
             Ok(())
         }
 
@@ -646,17 +594,10 @@ mod tests {
 
         // 1. Mkdir denied when symlink escapes root
         let ops = FakeRemoteOps::new(&["/srv/repo/escape/dir"]);
-        let err = mutate_remote_fs_with(
-            &ops,
-            root,
-            &extra,
-            IdeFsMutateOp::Mkdir,
-            "escape/dir",
-            None,
-            None,
-        )
-        .await
-        .unwrap_err();
+        let err =
+            mutate_remote_fs_with(&ops, root, &extra, IdeFsMutateOp::Mkdir, "escape/dir", None)
+                .await
+                .unwrap_err();
         assert!(matches!(err, Error::Forbidden(_)));
         assert_eq!(ops.calls(), vec!["confine:/srv/repo:/srv/repo/escape/dir"]);
 
@@ -668,7 +609,6 @@ mod tests {
             &extra,
             IdeFsMutateOp::CreateFile,
             "escape/file.txt",
-            None,
             None,
         )
         .await
@@ -688,7 +628,6 @@ mod tests {
             IdeFsMutateOp::Rename,
             "escape/src.txt",
             Some("ok.txt"),
-            None,
         )
         .await
         .unwrap_err();
@@ -706,7 +645,6 @@ mod tests {
             IdeFsMutateOp::Rename,
             "ok.txt",
             Some("/srv/extra/escape/dst.txt"),
-            None,
         )
         .await
         .unwrap_err();
@@ -728,7 +666,6 @@ mod tests {
             IdeFsMutateOp::Delete,
             "escape/victim",
             None,
-            None,
         )
         .await
         .unwrap_err();
@@ -747,7 +684,6 @@ mod tests {
             IdeFsMutateOp::Duplicate,
             "escape/secret",
             Some("copy.txt"),
-            None,
         )
         .await
         .unwrap_err();
@@ -765,7 +701,6 @@ mod tests {
             IdeFsMutateOp::Duplicate,
             "good.txt",
             Some("escape/copy.txt"),
-            None,
         )
         .await
         .unwrap_err();
@@ -787,7 +722,6 @@ mod tests {
             IdeFsMutateOp::Rename,
             "a.txt",
             Some("/srv/extra/b.txt"),
-            None,
         )
         .await
         .unwrap();
@@ -799,88 +733,6 @@ mod tests {
                 "confine:/srv/extra:/srv/extra/b.txt",
                 "absent:/srv/extra/b.txt",
                 "rename:/srv/repo/a.txt->/srv/extra/b.txt",
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn delete_with_expected_sha256_returns_conflict_on_mismatch_and_unlinks_on_match() {
-        use sha2::{Digest, Sha256};
-
-        let tmp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap();
-        let file = root.join("notes.ts");
-        let original = b"export const v = 1;\n";
-        std::fs::write(&file, original).unwrap();
-        let orig_sha = hex::encode(Sha256::digest(original));
-
-        // Simulate external modification after caller observed `orig_sha`
-        std::fs::write(&file, b"export const v = 2;\n").unwrap();
-
-        let err = mutate_local_fs_in_roots(
-            &root,
-            &[],
-            true,
-            IdeFsMutateOp::Delete,
-            "notes.ts",
-            None,
-            Some(&orig_sha),
-            None,
-            HistoryWriteOpts::default(),
-            None,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(err, Error::Conflict(_)),
-            "expected Conflict on stale sha256 delete, got {err:?}"
-        );
-        assert!(
-            file.exists(),
-            "file must remain intact on disk after 409 Conflict"
-        );
-
-        // Now delete with the current disk sha256 succeeds and unlinks
-        let fresh_sha = hex::encode(Sha256::digest(b"export const v = 2;\n"));
-        let resp = mutate_local_fs_in_roots(
-            &root,
-            &[],
-            true,
-            IdeFsMutateOp::Delete,
-            "notes.ts",
-            None,
-            Some(&fresh_sha),
-            None,
-            HistoryWriteOpts::default(),
-            None,
-        )
-        .await
-        .unwrap();
-        assert!(resp.ok);
-        assert!(
-            !file.exists(),
-            "file should be unlinked when sha256 matches"
-        );
-
-        // Remote delete with stale sha256 must return Conflict before invoking delete()
-        let ops = FakeRemoteOps::new(&[]).with_hash("/srv/repo/notes.ts", &fresh_sha);
-        let remote_err = mutate_remote_fs_with(
-            &ops,
-            "/srv/repo",
-            &[],
-            IdeFsMutateOp::Delete,
-            "notes.ts",
-            None,
-            Some(&orig_sha),
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(remote_err, Error::Conflict(_)));
-        assert_eq!(
-            ops.calls(),
-            vec![
-                "confine:/srv/repo:/srv/repo/notes.ts",
-                &format!("verify_sha:/srv/repo/notes.ts:{orig_sha}"),
             ]
         );
     }

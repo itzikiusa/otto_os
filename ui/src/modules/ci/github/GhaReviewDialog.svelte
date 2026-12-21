@@ -20,25 +20,13 @@
     jobs: GhaJob[];
     pending: GhaPendingDeployment[];
     canAnswer: boolean;
-    /** When opened from a specific waiting job's blocker link, pre-select only that environment (OT-25.15). */
-    initialEnvironmentId?: number;
     onclose: () => void;
     ondone: (res: GhaActionResult) => void;
   }
-  let { conn, run, jobs, pending, canAnswer, initialEnvironmentId, onclose, ondone }: Props = $props();
+  let { conn, run, jobs, pending, canAnswer, onclose, ondone }: Props = $props();
   const uid = $props.id();
 
-  let picked = $state.raw<number[]>(
-    untrack(() => {
-      if (initialEnvironmentId !== undefined) {
-        const hit = pending.find(
-          (p) => p.environment.id === initialEnvironmentId && p.current_user_can_approve,
-        );
-        if (hit) return [hit.environment.id];
-      }
-      return pending.filter((p) => p.current_user_can_approve).map((p) => p.environment.id);
-    }),
-  );
+  let picked = $state.raw<number[]>(untrack(() => pending.filter((p) => p.current_user_can_approve).map((p) => p.environment.id)));
   const pickedSet = $derived(new Set(picked));
   let comment = $state('');
   let typed = $state('');

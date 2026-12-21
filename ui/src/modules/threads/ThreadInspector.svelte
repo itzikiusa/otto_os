@@ -20,8 +20,7 @@
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { git } from '../../lib/stores/git.svelte';
   import { isRuntimeThread } from './runtime/runtimeThreads.svelte';
-  import { loadBrowserView, type BrowserAskDraftPayload, type BrowserDraftTarget } from '../../lib/browserPort';
-  import { attachBrowserAskToDraft } from './runtime/browserAskDraft';
+  import { loadBrowserView } from '../../lib/browserPort';
   import { ws } from '../../lib/stores/workspace.svelte';
   import ThreadDetailsCard from './ThreadDetailsCard.svelte';
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
@@ -69,35 +68,6 @@
   const canSide = $derived(!!focusedSession && !isPlainShellSession(focusedSession));
 
   const contextThreadId = $derived(focusedSession && isRuntimeThread(focusedSession) ? focusedSession.id : null);
-  const browserDraftTarget = $derived<BrowserDraftTarget | null>(
-    focusedSession && isRuntimeThread(focusedSession)
-      ? { threadId: focusedSession.id, title: focusedSession.title, workspaceId: focusedSession.workspace_id ?? ws.currentId ?? null }
-      : null,
-  );
-
-  function attachBrowserAskDraft(payload: BrowserAskDraftPayload): boolean {
-    const res = attachBrowserAskToDraft(payload, {
-      activeWorkspaceId: ws.currentId ?? null,
-      isStructuredThread: (id) => Boolean(runtimeThreads.get(id)),
-      threadWorkspaceId: (id) => runtimeThreads.get(id)?.workspace_id ?? null,
-      getDraft: (id) => runtimeDrafts.for(id),
-    });
-    if (!res.attached) {
-      if (res.reason) toasts.info('Couldn’t attach browser context', res.reason);
-      return false;
-    }
-    // Only close compact sheet or focus composer when the intended target thread
-    // is still the active focused thread; switching focus leaves the original
-    // thread's draft intact without touching siblings or terminals.
-    if (threads.focusedSessionId === res.threadId) {
-      if (threads.inspectorCompact) threads.setInspectorOpen(false);
-      void tick().then(() => {
-        if (threads.focusedSessionId !== res.threadId) return;
-        document.querySelector<HTMLTextAreaElement>(`[data-testid="runtime-thread-${CSS.escape(res.threadId)}"] [data-testid="runtime-composer"]`)?.focus();
-      });
-    }
-    return true;
-  }
 
   $effect(() => {
     const task = threadsChrome.subagentTask;
@@ -447,20 +417,9 @@
       {/if}
       {#if visited.includes('browser')}
         <div class="ti-surface" hidden={active !== 'browser'} role="tabpanel" id="threads-insp-panel-browser" aria-labelledby="threads-insp-tab-browser">
-          <!-- Legacy terminal agent threads submit via targetSessionId; structured
-               runtime threads attach source URL + excerpt into the intended thread's
-               draft via draftTarget/onattachdraft without auto-sending. -->
-          <LazyMount
-            lazy={BrowserTab}
-            what="the browser"
-            variant="panel"
-            props={{
-              embedded: true,
-              targetSessionId: focusedSession && !isRuntimeThread(focusedSession) && focusedSession.kind === 'agent' ? focusedSession.id : null,
-              draftTarget: browserDraftTarget,
-              onattachdraft: attachBrowserAskDraft,
-            }}
-          />
+          <!-- The ask bar submits to the focused terminal thread; a structured
+               thread has no PTY to type into, so it gets the unbound hint. -->
+          <LazyMount lazy={BrowserTab} what="the browser" variant="panel" props={{ embedded: true, targetSessionId: focusedSession && !isRuntimeThread(focusedSession) && focusedSession.kind === 'agent' ? focusedSession.id : null }} />
         </div>
       {/if}
     {:else}

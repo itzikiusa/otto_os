@@ -11,47 +11,16 @@
 //! guarded [`LightpandaEngine`] intercepts and vets every request the page
 //! makes (redirect hops, subresources, XHR).
 
-pub mod annotations;
 pub mod cdp;
-pub mod diagnostics;
 pub mod engine;
 pub mod extract;
-pub mod handoff;
 pub mod lightpanda;
 pub mod live;
-pub mod provenance;
-pub mod recovery;
 
-pub use annotations::{
-    compare_reader_against_live_dom, detect_frame_context, inspect_selector_matches,
-    reanchor_annotation_in_html, FrameContext, ReaderLiveComparison, ReanchorResult,
-    SelectorMatchReport,
-};
-pub use cdp::{BrowserIdentityScope, LightpandaEngine};
-pub use diagnostics::{
-    analyze_omitted_sections, analyze_redirect, build_page_diagnostics, build_partial_load_report,
-    compare_js_render_diff, detect_dynamic_js_signals, detect_embedded_documents,
-    extract_canonical_url, normalize_canonical_url, EmbeddedDocumentInfo, FailedResource,
-    JsRenderDiff, OmittedSection, PageDiagnostics, PartialLoadReport, RedirectSummary,
-};
-pub use engine::{
-    BrowserEngine, EngineError, MatchedNode, Page, PageRenderMeta, PAGE_BYTE_CAP, PAGE_TIMEOUT_SECS,
-};
+pub use cdp::LightpandaEngine;
+pub use engine::{BrowserEngine, EngineError, MatchedNode, Page, PAGE_BYTE_CAP, PAGE_TIMEOUT_SECS};
 pub use extract::{html_to_markdown, page_markdown, readability};
-pub use handoff::{
-    build_separated_handoff, check_auth_expiry, detect_page_directives, AuthExpiryStatus,
-    DirectiveFinding, SeparatedHandoff,
-};
 pub use lightpanda::Lightpanda;
-pub use provenance::{
-    compare_excerpt_against_page, sha256_hex, DriftStatus, HandoffPacket, ProvenanceComparison,
-    ProvenanceStore, QuoteAnchor, SourceProvenance,
-};
-pub use recovery::{
-    is_safe_restore_url, plan_recovery, plan_tab_recovery, redact_action_target, NavigationSafety,
-    PendingFormState, RecoveryStore, ScrollPosition, SessionRecoveryPlan, TabRecoveryDecision,
-    TabRecoverySnapshot, TabRestoreAction,
-};
 
 /// Escape text for an HTML attribute value / text node in a single pass.
 pub fn proxy_html_escape(s: &str) -> String {
@@ -182,18 +151,15 @@ impl FallbackEngine {
     /// Streams the response body and aborts as soon as the running byte
     /// count passes [`PAGE_BYTE_CAP`], so peak memory is actually bounded —
     /// a hostile/huge response never gets fully buffered before we notice.
-    async fn raw_html_with_status(
-        &self,
-        url: &str,
-    ) -> Result<(String, String, Option<u16>), EngineError> {
+    async fn raw_html(&self, url: &str) -> Result<(String, String), EngineError> {
         if let Some(body) = &self.static_body {
-            return Ok((url.to_string(), body.clone(), None));
+            return Ok((url.to_string(), body.clone()));
         }
         self.raw_html_within(url, Duration::from_secs(PAGE_TIMEOUT_SECS))
             .await
     }
 
-    /// [`Self::raw_html_with_status`] against an explicit WALL-CLOCK budget: one deadline
+    /// [`Self::raw_html`] against an explicit WALL-CLOCK budget: one deadline
     /// covers the response head and every body chunk, so a server trickling a
     /// byte just under a per-read timeout can't hold the fetch (and a daemon
     /// task) open far past [`PAGE_TIMEOUT_SECS`].
@@ -201,7 +167,7 @@ impl FallbackEngine {
         &self,
         url: &str,
         budget: Duration,
-    ) -> Result<(String, String, Option<u16>), EngineError> {
+    ) -> Result<(String, String), EngineError> {
         let secs = budget.as_secs().max(1);
         let deadline = tokio::time::Instant::now() + budget;
         let send = self.client.get(url).send();
@@ -209,7 +175,6 @@ impl FallbackEngine {
             .await
             .map_err(|_| EngineError::Timeout(secs))?
             .map_err(|e| EngineError::Nav(e.to_string()))?;
-        let status = resp.status().as_u16();
         if !resp.status().is_success() {
             return Err(EngineError::Nav(format!("HTTP {}", resp.status())));
         }
@@ -240,11 +205,7 @@ impl FallbackEngine {
             }
             buf.extend_from_slice(&chunk);
         }
-        Ok((
-            final_url,
-            String::from_utf8_lossy(&buf).into_owned(),
-            Some(status),
-        ))
+        Ok((final_url, String::from_utf8_lossy(&buf).into_owned()))
     }
 }
 
@@ -291,36 +252,15 @@ impl Default for FallbackEngine {
 impl BrowserEngine for FallbackEngine {
     /// Caller must netguard-check `url` first — see crate docs.
     async fn fetch_page(&self, url: &str) -> Result<Page, EngineError> {
-        let (url, html, _) = self.raw_html_with_status(url).await?;
+        let (url, html) = self.raw_html(url).await?;
         if html.len() > PAGE_BYTE_CAP {
             return Err(EngineError::TooLarge(PAGE_BYTE_CAP));
         }
         build_page(&url, html, true, self.name()).await
     }
 
-    async fn fetch_page_scoped_with_meta(
-        &self,
-        _scope: &BrowserIdentityScope,
-        url: &str,
-    ) -> Result<(Page, PageRenderMeta), EngineError> {
-        let (url, html, http_status) = self.raw_html_with_status(url).await?;
-        if html.len() > PAGE_BYTE_CAP {
-            return Err(EngineError::TooLarge(PAGE_BYTE_CAP));
-        }
-        let page = build_page(&url, html, true, self.name()).await?;
-        Ok((
-            page,
-            PageRenderMeta {
-                pre_render_markdown: None,
-                failed_resources: Vec::new(),
-                http_status,
-                cookie_expires_at_epoch_secs: None,
-            },
-        ))
-    }
-
     async fn query(&self, url: &str, selector: &str) -> Result<Vec<MatchedNode>, EngineError> {
-        let (_, html, _) = self.raw_html_with_status(url).await?;
+        let (_, html) = self.raw_html(url).await?;
         select_capped_blocking(html, selector).await
     }
 
@@ -420,39 +360,6 @@ impl SharedPageCache {
     pub fn get(&self, scope: &str, url: &str) -> Option<Arc<Page>> {
         self.0.get(&cache_key(scope, url), None)
     }
-
-    /// Retrieve a cached page together with its immutable retrieval provenance
-    /// (`fetched_at` + `content_sha256`) captured when that page was rendered.
-    pub fn get_with_provenance(
-        &self,
-        scope: &str,
-        url: &str,
-    ) -> Option<(Arc<Page>, SourceProvenance)> {
-        self.0.get_with_provenance(&cache_key(scope, url), None)
-    }
-
-    /// Retrieve a cached page together with its provenance and same-navigation
-    /// render telemetry (`PageRenderMeta`).
-    pub fn get_with_provenance_and_meta(
-        &self,
-        scope: &str,
-        url: &str,
-    ) -> Option<(Arc<Page>, SourceProvenance, PageRenderMeta)> {
-        self.0
-            .get_with_provenance_and_meta(&cache_key(scope, url), None)
-    }
-
-    /// Drop every cached snapshot belonging to `(workspace_id, user_id)`.
-    pub fn invalidate_identity(&self, workspace_id: &str, user_id: &str) {
-        let scope = cache_scope_for(workspace_id, user_id);
-        self.0.invalidate_scope(&scope);
-    }
-}
-
-/// Canonical page-cache scope key partitioned by `(workspace_id, user_id)` so
-/// two identities or two workspaces never share rendered snapshots (OT-23.02).
-pub fn cache_scope_for(workspace_id: &str, user_id: &str) -> String {
-    BrowserIdentityScope::new(workspace_id, user_id).scope_key()
 }
 
 // Bound CPU and browser contexts across independent Reader cache keys.
@@ -514,25 +421,11 @@ impl BrowserService {
         url: &str,
         fresh: bool,
     ) -> Result<Arc<Page>, EngineError> {
-        let (page, _) = self.page_shared_with_provenance(scope, url, fresh).await?;
-        Ok(page)
-    }
-
-    /// [`Self::page_shared`] returning both the rendered [`Page`] and its
-    /// immutable [`SourceProvenance`] (`url`, `title`, `fetched_at`,
-    /// `content_sha256`). Cache hits return the original `fetched_at` so
-    /// saved excerpts keep their true retrieval timestamp.
-    pub async fn page_shared_with_provenance(
-        &self,
-        scope: &str,
-        url: &str,
-        fresh: bool,
-    ) -> Result<(Arc<Page>, SourceProvenance), EngineError> {
         let key = cache_key(scope, url);
         let asked_at = Instant::now();
         if !fresh {
-            if let Some(hit) = self.cache.get_with_provenance(&key, None) {
-                return Ok(hit);
+            if let Some(page) = self.cache.get(&key, None) {
+                return Ok(page);
             }
         }
         let gate = self.cache.gate(&key);
@@ -541,159 +434,16 @@ impl BrowserService {
             // Someone else rendered while we waited: a plain read takes any
             // live entry, a `fresh` one only a render newer than the request.
             let newer_than = fresh.then_some(asked_at);
-            match self.cache.get_with_provenance(&key, newer_than) {
-                Some(hit) => Ok(hit),
+            match self.cache.get(&key, newer_than) {
+                Some(page) => Ok(page),
                 None => {
                     let started = Instant::now();
                     let page = Arc::new(self.page(url).await?);
-                    let fetched_at = chrono::Utc::now().to_rfc3339();
-                    let prov = provenance_for_page(&page, fetched_at);
-                    self.cache
-                        .put_with_provenance(key, page.clone(), prov.clone(), started);
-                    Ok((page, prov))
+                    self.cache.put(key, page.clone(), started);
+                    Ok(page)
                 }
             }
         }
-    }
-
-    /// Identity-scoped variant of [`Self::page_shared_with_provenance`] keyed
-    /// strictly by `(workspace_id, user_id)` so switching workspaces or users
-    /// never shares cached page snapshots (OT-23.02).
-    pub async fn page_for_identity(
-        &self,
-        workspace_id: &str,
-        user_id: &str,
-        url: &str,
-        fresh: bool,
-    ) -> Result<(Arc<Page>, SourceProvenance), EngineError> {
-        let (page, prov, _) = self
-            .page_for_identity_detailed(workspace_id, user_id, url, fresh, false)
-            .await?;
-        Ok((page, prov))
-    }
-
-    /// Detailed identity-scoped fetch returning `(page, provenance, from_cache)`
-    /// (OT-23.12 / OT-23.13). When `preserve_cache` is `true`, performs a
-    /// one-off live refresh without replacing the cached research snapshot or
-    /// mutating any saved evidence.
-    pub async fn page_for_identity_detailed(
-        &self,
-        workspace_id: &str,
-        user_id: &str,
-        url: &str,
-        fresh: bool,
-        preserve_cache: bool,
-    ) -> Result<(Arc<Page>, SourceProvenance, bool), EngineError> {
-        let (page, prov, from_cache, _) = self
-            .page_for_identity_with_meta(workspace_id, user_id, url, fresh, preserve_cache)
-            .await?;
-        Ok((page, prov, from_cache))
-    }
-
-    /// Detailed identity-scoped fetch returning
-    /// `(page, provenance, from_cache, meta)` (OT-23.02 / OT-23.05 / OT-23.11 /
-    /// OT-23.12 / OT-23.13 / OT-23.17). Always routes through
-    /// [`Self::page_scoped_with_meta`] so every identity-bound read (including
-    /// cache misses, refreshes, and queries) uses an isolated browser context
-    /// or degrades to the stateless plain-fetch reader.
-    pub async fn page_for_identity_with_meta(
-        &self,
-        workspace_id: &str,
-        user_id: &str,
-        url: &str,
-        fresh: bool,
-        preserve_cache: bool,
-    ) -> Result<(Arc<Page>, SourceProvenance, bool, PageRenderMeta), EngineError> {
-        let scope = cache_scope_for(workspace_id, user_id);
-        if preserve_cache {
-            let (page, meta) = self
-                .page_scoped_with_meta(workspace_id, user_id, url)
-                .await?;
-            let page = Arc::new(page);
-            let fetched_at = chrono::Utc::now().to_rfc3339();
-            let prov = provenance_for_page(&page, fetched_at);
-            return Ok((page, prov, false, meta));
-        }
-        let key = cache_key(&scope, url);
-        let asked_at = Instant::now();
-        if !fresh {
-            if let Some((page, prov, meta)) = self.cache.get_with_provenance_and_meta(&key, None) {
-                return Ok((page, prov, true, meta));
-            }
-        }
-        let gate = self.cache.gate(&key);
-        let _turn = gate.lock.lock().await;
-        let newer_than = fresh.then_some(asked_at);
-        match self.cache.get_with_provenance_and_meta(&key, newer_than) {
-            Some((page, prov, meta)) => Ok((page, prov, true, meta)),
-            None => {
-                let started = Instant::now();
-                let (page, meta) = self
-                    .page_scoped_with_meta(workspace_id, user_id, url)
-                    .await?;
-                let page = Arc::new(page);
-                let fetched_at = chrono::Utc::now().to_rfc3339();
-                let prov = provenance_for_page(&page, fetched_at);
-                self.cache.put_with_provenance_and_meta(
-                    key,
-                    page.clone(),
-                    prov.clone(),
-                    meta.clone(),
-                    started,
-                );
-                Ok((page, prov, false, meta))
-            }
-        }
-    }
-
-    /// Identity-scoped selector query routed through [`Self::page_for_identity`]
-    /// so selector queries enforce the same isolated browser context and
-    /// identity-partitioned cache (OT-23.02).
-    pub async fn query_for_identity(
-        &self,
-        workspace_id: &str,
-        user_id: &str,
-        url: &str,
-        selector: &str,
-        fresh: bool,
-    ) -> Result<Vec<MatchedNode>, EngineError> {
-        let (_, matches) = self
-            .query_for_identity_with_url(workspace_id, user_id, url, selector, fresh)
-            .await?;
-        Ok(matches)
-    }
-
-    /// Identity-scoped selector query returning BOTH the resolved final page
-    /// URL (after any redirect) and matching nodes so callers detect redirects
-    /// before comparing Reader vs Live DOM (OT-23.06).
-    pub async fn query_for_identity_with_url(
-        &self,
-        workspace_id: &str,
-        user_id: &str,
-        url: &str,
-        selector: &str,
-        fresh: bool,
-    ) -> Result<(String, Vec<MatchedNode>), EngineError> {
-        parse_selector(selector)?;
-        let (page, _) = self
-            .page_for_identity(workspace_id, user_id, url, fresh)
-            .await?;
-        let resolved_url = page.url.clone();
-        let selector = selector.to_string();
-        let permit = reader_slot(&READER_PARSES).await?;
-        let matches = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            select_capped(&page.html, &selector)
-        })
-        .await
-        .map_err(|e| EngineError::Nav(format!("selector query failed: {e}")))??;
-        Ok((resolved_url, matches))
-    }
-
-    /// Drop every cached snapshot belonging to `(workspace_id, user_id)`.
-    pub fn invalidate_identity(&self, workspace_id: &str, user_id: &str) {
-        let scope = cache_scope_for(workspace_id, user_id);
-        self.cache.invalidate_scope(&scope);
     }
 
     /// Drop every cached page whose URL is on `host` (a `login()` changes
@@ -731,50 +481,6 @@ impl BrowserService {
             tracing::info!("browser: no lightpanda binary found, using plain fetch");
         }
         Self::with_engines(Arc::new(FallbackEngine::new()), FallbackEngine::new())
-    }
-
-    /// Navigate inside an isolated browser context bound to
-    /// `(workspace_id, user_id)` and return `(Page, PageRenderMeta)` (OT-23.02).
-    /// When the primary engine refuses context isolation or is unavailable,
-    /// degrades to the stateless plain-fetch fallback instead of ever sharing
-    /// the default browser context across identities.
-    pub async fn page_scoped_with_meta(
-        &self,
-        workspace_id: &str,
-        user_id: &str,
-        url: &str,
-    ) -> Result<(Page, PageRenderMeta), EngineError> {
-        let _permit = reader_slot(&READER_RENDERS).await?;
-        let scope = BrowserIdentityScope::new(workspace_id, user_id);
-        let host = host_of(url);
-        if self.is_denylisted(&host) || !self.engine.is_usable() {
-            return self.fallback.fetch_page_scoped_with_meta(&scope, url).await;
-        }
-        let mut attempt = self.engine.fetch_page_scoped_with_meta(&scope, url).await;
-        if let Err(EngineError::Unavailable(ref why)) = attempt {
-            // Do not waste a retry when the engine explicitly refused to
-            // create an isolated browser context; degrade straight to the
-            // stateless reader.
-            if !why.contains("isolated context") {
-                tokio::time::sleep(UNAVAILABLE_RETRY_DELAY).await;
-                attempt = self.engine.fetch_page_scoped_with_meta(&scope, url).await;
-            }
-        }
-        match attempt {
-            Ok(res) => {
-                self.clear_failures(&host);
-                Ok(res)
-            }
-            Err(EngineError::Unavailable(why)) => {
-                tracing::warn!(
-                    "browser: {} unavailable for scoped fetch on {host} ({why}); degrading to stateless plain fetch",
-                    self.engine.name()
-                );
-                self.record_failure(&host);
-                self.fallback.fetch_page_scoped_with_meta(&scope, url).await
-            }
-            Err(e) => Err(e),
-        }
     }
 
     /// Navigate and return the settled page, falling back to plain-fetch
@@ -933,22 +639,6 @@ struct SidecarBackedEngine {
 impl BrowserEngine for SidecarBackedEngine {
     async fn fetch_page(&self, url: &str) -> Result<Page, EngineError> {
         self.engine.fetch_page(url).await
-    }
-
-    async fn fetch_page_scoped(
-        &self,
-        scope: &BrowserIdentityScope,
-        url: &str,
-    ) -> Result<Page, EngineError> {
-        self.engine.fetch_page_scoped(scope, url).await
-    }
-
-    async fn fetch_page_scoped_with_meta(
-        &self,
-        scope: &BrowserIdentityScope,
-        url: &str,
-    ) -> Result<(Page, PageRenderMeta), EngineError> {
-        self.engine.fetch_page_scoped_with_meta(scope, url).await
     }
 
     async fn query(&self, url: &str, selector: &str) -> Result<Vec<MatchedNode>, EngineError> {
@@ -1144,24 +834,8 @@ fn cache_key(scope: &str, url: &str) -> String {
     format!("{scope}\n{normalized}")
 }
 
-fn provenance_for_page(page: &Page, fetched_at: String) -> SourceProvenance {
-    let digest_source = if !page.markdown.is_empty() {
-        page.markdown.as_str()
-    } else {
-        page.html.as_str()
-    };
-    SourceProvenance::for_page(
-        page.url.clone(),
-        page.title.clone(),
-        fetched_at,
-        digest_source,
-    )
-}
-
 struct CachedPage {
     page: Arc<Page>,
-    provenance: SourceProvenance,
-    meta: PageRenderMeta,
     started: Instant,
     at: Instant,
     bytes: usize,
@@ -1211,29 +885,12 @@ impl PageCache {
     /// A live entry for `key` — and, with `newer_than`, only one rendered
     /// after that instant.
     fn get(&self, key: &str, newer_than: Option<Instant>) -> Option<Arc<Page>> {
-        self.get_with_provenance(key, newer_than).map(|(p, _)| p)
-    }
-
-    fn get_with_provenance(
-        &self,
-        key: &str,
-        newer_than: Option<Instant>,
-    ) -> Option<(Arc<Page>, SourceProvenance)> {
-        self.get_with_provenance_and_meta(key, newer_than)
-            .map(|(p, prov, _)| (p, prov))
-    }
-
-    fn get_with_provenance_and_meta(
-        &self,
-        key: &str,
-        newer_than: Option<Instant>,
-    ) -> Option<(Arc<Page>, SourceProvenance, PageRenderMeta)> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let ttl = self.ttl();
         let hit = inner.entries.get(key).and_then(|e| {
             let live = e.at.elapsed() < ttl;
             let new_enough = newer_than.is_none_or(|t| e.started >= t);
-            (live && new_enough).then(|| (e.page.clone(), e.provenance.clone(), e.meta.clone()))
+            (live && new_enough).then(|| e.page.clone())
         });
         if hit.is_none() {
             if let Some(e) = inner.entries.get(key) {
@@ -1247,36 +904,7 @@ impl PageCache {
         hit
     }
 
-    #[cfg(test)]
     fn put(&self, key: String, page: Arc<Page>, started: Instant) {
-        let prov = provenance_for_page(&page, chrono::Utc::now().to_rfc3339());
-        self.put_with_provenance(key, page, prov, started);
-    }
-
-    fn put_with_provenance(
-        &self,
-        key: String,
-        page: Arc<Page>,
-        provenance: SourceProvenance,
-        started: Instant,
-    ) {
-        self.put_with_provenance_and_meta(
-            key,
-            page,
-            provenance,
-            PageRenderMeta::default(),
-            started,
-        );
-    }
-
-    fn put_with_provenance_and_meta(
-        &self,
-        key: String,
-        page: Arc<Page>,
-        provenance: SourceProvenance,
-        meta: PageRenderMeta,
-        started: Instant,
-    ) {
         let bytes = page.html.len() + page.markdown.len();
         if bytes > PAGE_CACHE_MAX_BYTES {
             return;
@@ -1313,20 +941,11 @@ impl PageCache {
             key,
             CachedPage {
                 page,
-                provenance,
-                meta,
                 started,
                 at: Instant::now(),
                 bytes,
             },
         );
-    }
-
-    fn invalidate_scope(&self, scope: &str) {
-        let prefix = format!("{scope}\n");
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.entries.retain(|key, _| !key.starts_with(&prefix));
-        inner.bytes = inner.entries.values().map(|e| e.bytes).sum();
     }
 
     fn invalidate_host(&self, host: &str) {
@@ -2304,79 +1923,4 @@ mod tests {
         );
         assert!(!next.has_sidecar());
     }
-
-    #[tokio::test]
-    async fn page_cache_isolates_identities_and_preserves_immutable_provenance() {
-        let (n, svc) = counting_svc(Duration::ZERO);
-        let (p1, prov1) = svc
-            .page_for_identity("ws-1", "alice", "https://e.com/docs", false)
-            .await
-            .unwrap();
-        let (_p1_cached, prov1_cached) = svc
-            .page_for_identity("ws-1", "alice", "https://e.com/docs", false)
-            .await
-            .unwrap();
-        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(prov1.fetched_at, prov1_cached.fetched_at);
-        assert_eq!(prov1.content_sha256, prov1_cached.content_sha256);
-        assert_eq!(prov1.content_sha256, sha256_hex(&p1.markdown));
-
-        // Same URL under another user OR another workspace must NOT reuse alice's ws-1 snapshot.
-        svc.page_for_identity("ws-1", "bob", "https://e.com/docs", false)
-            .await
-            .unwrap();
-        svc.page_for_identity("ws-2", "alice", "https://e.com/docs", false)
-            .await
-            .unwrap();
-        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 3);
-
-        // Invalidating (ws-1, alice) leaves (ws-1, bob) and (ws-2, alice) intact.
-        svc.invalidate_identity("ws-1", "alice");
-        assert_eq!(svc.cache.len(), 2);
-        svc.page_for_identity("ws-1", "bob", "https://e.com/docs", false)
-            .await
-            .unwrap();
-        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 3);
-    }
-
-    #[tokio::test]
-    async fn ot23_06_query_for_identity_with_url_exposes_redirected_final_url() {
-        struct RedirectEngine;
-        #[async_trait::async_trait]
-        impl BrowserEngine for RedirectEngine {
-            fn name(&self) -> &'static str {
-                "redirect-mock"
-            }
-            async fn fetch_page(&self, _url: &str) -> Result<Page, EngineError> {
-                Ok(Page {
-                    url: "https://e.com/b".into(),
-                    title: "Page B".into(),
-                    markdown: "Paragraph on B".into(),
-                    html: "<html><body><p id=\"target\">Paragraph on B</p></body></html>".into(),
-                    engine: "redirect-mock".into(),
-                    degraded: false,
-                })
-            }
-            async fn query(
-                &self,
-                _url: &str,
-                selector: &str,
-            ) -> Result<Vec<MatchedNode>, EngineError> {
-                let page = self.fetch_page(_url).await?;
-                select_capped(&page.html, selector)
-            }
-        }
-        let svc =
-            BrowserService::with_engines(Arc::new(RedirectEngine), FallbackEngine::from_static(""));
-        let (resolved_url, matches) = svc
-            .query_for_identity_with_url("ws-1", "alice", "https://e.com/a", "#target", true)
-            .await
-            .unwrap();
-        assert_eq!(resolved_url, "https://e.com/b");
-        assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0].text, "Paragraph on B");
-    }
 }
-
-pub mod evidence;
-pub mod reader;

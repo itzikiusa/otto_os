@@ -1,32 +1,25 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { componentFunctions } from './componentFunctions.ts';
-import { transferTarget, closeSummary } from '../src/modules/connections/sftpReview.ts';
 import { deferred } from './sourceHarness.ts';
-import { buildCrumbs, getRememberedSftpCwd, joinRemotePath, rememberSftpCwd } from '../src/modules/connections/sftpBrowserHelpers.ts';
+import { buildCrumbs, getRememberedSftpCwd, isConflictError, joinRemotePath, rememberSftpCwd } from '../src/modules/connections/sftpBrowserHelpers.ts';
 
 function browser(cwd: string) {
   const writes: string[] = [], navigation: string[] = [], messages: string[] = [];
   const prompt = deferred<boolean>();
   const state = componentFunctions(new URL('../src/modules/connections/SftpBrowser.svelte', import.meta.url),
-    ['submitPathEdit', 'doUpload', 'submitQueue', 'beforeClose', 'newFolder', 'writeReady'], {
+    ['submitPathEdit', 'doUpload', 'newFolder', 'writeReady'], {
       view: { cwd, entries: [{ name: ' report ' }] }, conn: { id: 'ssh', name: 'Host' },
       pathDraft: cwd, pathEditOpen: true, navigateTo: (p: string) => navigation.push(p),
       uploadOpen: true, isProd: false, canWrite: true, auth: { isRoot: true },
-      limit: undefined, closing: undefined, closeSummary, pending: [], transferTarget, queue: [], sending: false, folder: false, review: null,
-      confirmProd: () => prompt.promise,
       uploadAbort: new AbortController(), targetCurrent: () => true,
       confirmer: { ask: () => prompt.promise, promptText: async () => 'sub' },
       api: { post: async (_: string, b: { path: string }) => writes.push(b.path) },
-      joinRemotePath,
-      sftp: { state: () => ({ cwd }), transfer: async (_: string, req: { remote_path: string }) => writes.push(req.remote_path) },
+      joinRemotePath, isConflictError, runOverwriteUpload: async (_: string, path: string) => writes.push(path),
+      sftp: { state: () => ({ cwd }), upload: async () => writes.push('implicit'), uploadTo: async (_: string, _p: string, path: string) => writes.push(path) },
       refreshDir: async () => {}, toastError: assert.fail, toasts: { success: (s: string) => messages.push(s), info() {} },
     });
-  async function approve(local: string) {
-    state.doUpload(local);
-    return state.submitQueue([{ local_path: local, remote_path: joinRemotePath(state.review.remote, local.split('/').pop()!), remote: {} }], false);
-  }
-  return { state, writes, navigation, prompt, messages, approve };
+  return { state, writes, navigation, prompt, messages };
 }
 
 test('SFTP path bar, breadcrumb and reopened directory address the exact same folder', () => {
@@ -40,7 +33,7 @@ test('SFTP path bar, breadcrumb and reopened directory address the exact same fo
 test('SFTP confirmed replacement preserves spaces in both directory and file name', async () => {
   const h = browser('/files ');
   h.prompt.resolve(true);
-  await h.approve('/local/ report ');
+  await h.state.doUpload('/local/ report ');
   assert.deepEqual(h.writes, ['/files / report ']);
 });
 
@@ -53,9 +46,7 @@ test('SFTP folder creation waits for an actual directory and cannot default to r
 test('SFTP overwrite approval expires on a changed profile or browser close', async () => {
   for (const end of ['switch', 'close']) {
     const h = browser('/files');
-    h.state.isProd = true;
-    h.state.conn.params = { host: 'fixture' };
-    const run = h.approve('/local/ report ');
+    const run = h.state.doUpload('/local/ report ');
     if (end === 'switch') h.state.targetCurrent = () => false;
     else h.state.uploadAbort.abort();
     h.prompt.resolve(true);
@@ -66,24 +57,24 @@ test('SFTP overwrite approval expires on a changed profile or browser close', as
 
 test('SFTP closing an overwrite monitor cannot announce a still-running upload as complete', async () => {
   const h = browser('/files');
-  h.state.sftp.transfer = async () => { h.state.uploadAbort.abort(); };
+  h.state.runOverwriteUpload = async () => { h.state.uploadAbort.abort(); };
   h.prompt.resolve(true);
-  await h.approve('/local/ report ');
+  await h.state.doUpload('/local/ report ');
   assert.deepEqual(h.messages, []);
 });
 
-test('SFTP reviewed upload retains its destination on navigation and never auto-retries a conflict', async () => {
+test('SFTP explicit upload and a later conflict retry use the same path', async () => {
   const h = browser('/folder ');
-  h.state.doUpload('/local/new ');
-  assert.deepEqual(h.writes, []);
-  h.state.view.cwd = '/another';
-  h.state.sftp.transfer = async (_id: string, req: { remote_path: string }) => {
-    h.writes.push(req.remote_path);
+  // The legacy upload branch computes this first target with sftp.childPath.
+  h.state.sftp.upload = async (id: string, local: string) =>
+    h.state.sftp.uploadTo(id, local, h.state.view.cwd + '/' + local.split('/').at(-1));
+  h.state.sftp.uploadTo = async (_id: string, _local: string, path: string) => {
+    h.writes.push(path);
     throw { status: 409 };
   };
-  h.state.toastError = () => {};
-  await h.state.submitQueue([{local_path: '/local/new ', remote_path: h.state.review.remote + '/new '}], false);
-  assert.deepEqual(h.writes, ['/folder /new ']);
+  h.prompt.resolve(true);
+  await h.state.doUpload('/local/new ');
+  assert.deepEqual(h.writes, ['/folder /new ', '/folder /new ']);
 });
 
 test('SFTP Retry after a failed refresh follows the refreshed cwd', async () => {
@@ -108,27 +99,4 @@ test('SFTP a download picker cannot transfer from a changed SSH profile', async 
     });
   await h.doDownload('/local');
   assert.deepEqual(calls, []);
-});
-
-test('closing during a transfer holds queued writes until the person decides', async () => {
-  for (const confirmClose of [true, false]) {
-    const h = browser('/releases');
-    const copy = deferred<void>();
-    h.state.sftp.transfer = async (_: string, req: {remote_path: string}) => {
-      h.writes.push(req.remote_path);
-      await copy.promise;
-    };
-    h.state.doUpload('/local');
-    const run = h.state.submitQueue(['first', 'second'].map(name => ({
-      local_path: '/local/' + name, remote_path: '/releases/' + name,
-    })), false);
-    const close = h.state.beforeClose();
-    copy.resolve();
-    await new Promise(resolve => setImmediate(resolve));
-    assert.deepEqual(h.writes, ['/releases/first']);
-    h.prompt.resolve(confirmClose);
-    assert.equal(await close, confirmClose);
-    await run;
-    assert.equal(h.writes.length, confirmClose ? 1 : 2);
-  }
 });

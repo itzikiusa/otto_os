@@ -64,7 +64,7 @@ export function saveStorageView(view: StorageView, store?: KeyValueStore): void 
 export const daysFor = (view: StorageView, id: string): number => view.days[id] ?? DEFAULT_DAYS;
 
 /** The last measurement, kept for this app session (the daemon caches too). */
-export const storageCache: { report: StorageReport | null; previous?: StorageReport | null } = { report: null };
+export const storageCache: { report: StorageReport | null } = { report: null };
 
 export const GROUPS = [
   { id: 'database', label: 'State database' },
@@ -80,12 +80,12 @@ export function groupCategories(report: StorageReport, group: string): StorageCa
 /** With ClickHouse asleep, the daemon puts its whole measured folder in
  * usage-other. Only the per-table categories lack complete sizes. */
 export function incompleteCategory(category: StorageCategory, usageNote: string | null): boolean {
-  return !!category.measurement_note || (!!usageNote && category.group === 'usage' && category.id !== 'usage-other');
+  return !!usageNote && category.group === 'usage' && category.id !== 'usage-other';
 }
 
 export function groupSummary(report: StorageReport, group: string): string {
   if (group === 'database') {
-    const free = report.db_free_bytes > 0 ? ` · ${formatBytes(report.db_free_bytes)} reusable pages` : '';
+    const free = report.db_free_bytes > 0 ? ` · ${formatBytes(report.db_free_bytes)} reclaimable` : '';
     return `${formatBytes(report.db_file_bytes)}${free}`;
   }
   const categories = groupCategories(report, group);
@@ -117,42 +117,4 @@ export function cleanSummary(items: StorageGone[]): string {
   if (files) parts.push(count(files, 'file'));
   if (folders) parts.push(`${count(folders, 'folder')} (${count(inside, 'file')} inside)`);
   return parts.join(', ') || count(items.length, 'item');
-}
-
-/** Compare only usable measurements from this session. */
-export function growth(report: StorageReport, previous: StorageReport | null | undefined, c: StorageCategory) {
-  if (!previous || report.computed_at === previous.computed_at) return null;
-  const prior = previous.categories.find(row => row.id === c.id);
-  if (!prior || prior.measurement_note || c.measurement_note || (prior.group === 'usage' && (previous.usage_store_note || report.usage_store_note))) return null;
-  return c.bytes - prior.bytes;
-}
-
-/** File and partition deletion can release disk. SQLite keeps freed pages
- * until maintenance. The byte counts are estimates, never additive savings. */
-export function cleanupSpace(items: StorageGone[]) {
-  const result = { disk: 0, pages: 0 };
-  for (const item of items) result[item.kind === 'rows' ? 'pages' : 'disk'] += item.bytes;
-  return result;
-}
-
-export function sanitizedAudit(entries: { action:string; ts:string; target:string|null; detail:unknown }[], categories: string[]) {
-  const count = (n: unknown) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : null;
-  return entries.flatMap(entry => {
-    if (entry.action !== 'storage.clean' || !entry.target || !categories.includes(entry.target)
-        || !Number.isFinite(Date.parse(entry.ts))) return [];
-    const detail = (entry.detail ?? {}) as Record<string,unknown>;
-    return [{ date: new Date(entry.ts).toISOString(), category: entry.target, automatic: detail.automatic === true,
-      retention_days: count(detail.older_than_days), groups: count(detail.items),
-      count: count(detail.count), bytes: count(detail.total_bytes) }];
-  });
-}
-
-export function compactionBudget(size: number, free: number) {
-  const live = Math.max(0, size - free);
-  return { restart: Math.ceil(live * 1.2), now: 2 * size };
-}
-
-/** Include both generations of vault FTS tables and their SQLite shadow tables. */
-export function isSearchIndex(label: string): boolean {
-  return /^(?:vault_fts2?|code_(?:symbols|nodes|edges))(?:_|$)/.test(label);
 }

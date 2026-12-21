@@ -80,11 +80,11 @@ test('frecency persistence survives garbage and blocked storage', () => {
     getItem: (k: string) => store.get(k) ?? null,
     setItem: (k: string, v: string) => void store.set(k, v),
   };
-  store.set(FRECENCY_KEY + '.reader', '[not json');
-  assert.deepEqual(loadFrecency('reader'), {});
-  recordUsage('core.go-git', NOW, 'reader');
-  recordUsage('core.go-git', NOW + 1, 'reader');
-  assert.deepEqual(loadFrecency('reader')['core.go-git'], { count: 2, lastUsed: NOW + 1 });
+  store.set(FRECENCY_KEY, '[not json');
+  assert.deepEqual(loadFrecency(), {});
+  recordUsage('core.go-git', NOW);
+  recordUsage('core.go-git', NOW + 1);
+  assert.deepEqual(loadFrecency()['core.go-git'], { count: 2, lastUsed: NOW + 1 });
   g.localStorage = {
     getItem: () => {
       throw new Error('blocked');
@@ -93,8 +93,8 @@ test('frecency persistence survives garbage and blocked storage', () => {
       throw new Error('blocked');
     },
   };
-  assert.deepEqual(loadFrecency('reader'), {});
-  assert.doesNotThrow(() => recordUsage('x', NOW, 'reader'));
+  assert.deepEqual(loadFrecency(), {});
+  assert.doesNotThrow(() => recordUsage('x'));
   delete g.localStorage;
 });
 

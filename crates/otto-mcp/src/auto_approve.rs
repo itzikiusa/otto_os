@@ -260,46 +260,6 @@ fn rank(rule: &McpAutoApproveRule) -> u8 {
     scope * 2 + u8::from(rule.target_kind == TARGET_TOOL)
 }
 
-/// Outcome of resolving standing auto-approve rules when capability drift is
-/// checked (OT-24.02).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AutoApproveResolution<'a> {
-    /// No standing rule matched this call.
-    None,
-    /// A standing rule matched and the tool's reviewed capability baseline is intact.
-    Approved(&'a McpAutoApproveRule),
-    /// A standing rule WOULD have matched, but is held/suspended because the
-    /// tool's capabilities changed since last administrator review.
-    SuspendedForCapabilityReview {
-        rule: &'a McpAutoApproveRule,
-        reason: String,
-    },
-}
-
-/// Resolve standing auto-approve rules while suspending inheritance whenever
-/// the tool's capability fingerprint drifted from its reviewed baseline.
-pub fn resolve_with_capability_guard<'a>(
-    rules: &'a [McpAutoApproveRule],
-    call: &AutoApproveCall,
-    capability_changed: bool,
-    diff_summary: Option<&str>,
-) -> AutoApproveResolution<'a> {
-    match resolve(rules, call) {
-        None => AutoApproveResolution::None,
-        Some(rule) if capability_changed => AutoApproveResolution::SuspendedForCapabilityReview {
-            rule,
-            reason: format!(
-                "standing auto-approve rule '{}' suspended until changed tool capabilities are reviewed{}",
-                rule.name,
-                diff_summary
-                    .map(|s| format!(": {s}"))
-                    .unwrap_or_default()
-            ),
-        },
-        Some(rule) => AutoApproveResolution::Approved(rule),
-    }
-}
-
 /// The rule that auto-approves `call`, if any — the most specific covering
 /// one (ties: the earliest in `rules`, i.e. the oldest).
 pub fn resolve<'a>(
@@ -751,28 +711,5 @@ mod tests {
             "500 cached validate_args_match calls took {:?}",
             start.elapsed()
         );
-    }
-
-    #[test]
-    fn standing_auto_approve_is_suspended_when_tool_capabilities_changed() {
-        let rules = vec![rule("deploy-allow", SCOPE_GLOBAL, TARGET_TOOL, "create_pr")];
-        let c = call("create_pr", "Git");
-        assert!(matches!(
-            resolve_with_capability_guard(&rules, &c, false, None),
-            AutoApproveResolution::Approved(r) if r.id == "deploy-allow"
-        ));
-        match resolve_with_capability_guard(
-            &rules,
-            &c,
-            true,
-            Some("Parameter 'target' expanded accepted targets"),
-        ) {
-            AutoApproveResolution::SuspendedForCapabilityReview { rule, reason } => {
-                assert_eq!(rule.id, "deploy-allow");
-                assert!(reason.contains("suspended"));
-                assert!(reason.contains("expanded accepted targets"));
-            }
-            other => panic!("expected SuspendedForCapabilityReview, got {other:?}"),
-        }
     }
 }

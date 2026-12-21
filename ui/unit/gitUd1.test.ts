@@ -23,7 +23,7 @@ test('G-114: the WIP diff URL asks for -w only while "Hide whitespace changes" i
 
 test('G-114: w and i work outside PR mode too', () => {
   const { dispatchDiffKeydown } = loadSource(src('modules/git/diff-dom.ts'), {
-    '../../lib/motion': {}, '../../lib/loadError': {}, '../../lib/api/client': {}, '../../lib/toast.svelte': {}, './gitUiHelpers': {}, './prNoteAnchors': { composerDraftKey: (p: string, s: string, l: number) => `${p}:${s}:${l}` },
+    '../../lib/motion': {}, '../../lib/loadError': {}, '../../lib/api/client': {}, '../../lib/toast.svelte': {}, './gitUiHelpers': {},
   });
   const hits: string[] = [];
   const h = {

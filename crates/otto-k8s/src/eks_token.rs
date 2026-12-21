@@ -55,8 +55,6 @@ struct Entry {
     /// `fresh_until` or a fingerprint change.
     path: Option<PathBuf>,
     fresh_until: SystemTime,
-    /// Provider-reported expiration only. A local cache TTL is not a credential lifetime.
-    expires_at: Option<SystemTime>,
     /// The cluster fields the overlay was derived from; an edit invalidates it.
     fingerprint: String,
     /// S11-303: the context's credential plugin is not allow-listed — every
@@ -170,21 +168,6 @@ fn overlay_path(data_dir: &Path, cluster_id: &str) -> PathBuf {
     token_dir(data_dir).join(format!("eks-{safe}.json"))
 }
 
-/// Only timestamps leave this module. Never mint a new credential for a warning.
-pub(crate) fn deadlines(cluster: &K8sCluster) -> Option<(u64, Option<u64>)> {
-    let entry = fresh_entry(cluster)?;
-    entry.path?;
-    let seconds = |t: SystemTime| {
-        t.duration_since(SystemTime::UNIX_EPOCH)
-            .ok()
-            .map(|d| d.as_secs())
-    };
-    Some((
-        seconds(entry.fresh_until)?,
-        entry.expires_at.and_then(seconds),
-    ))
-}
-
 /// A still-fresh cached overlay for `cluster` (no process, no Keychain read).
 pub fn cached(cluster: &K8sCluster) -> Option<PathBuf> {
     fresh_entry(cluster)?.path
@@ -237,7 +220,6 @@ pub async fn overlay_for(
             }
             Entry {
                 path: None,
-                expires_at: None,
                 fresh_until: SystemTime::now() + hold,
                 fingerprint: fingerprint(cluster),
                 refused,
@@ -384,7 +366,6 @@ async fn mint(
         .map_err(|e| format!("write token file: {e}"))?;
 
     let now = SystemTime::now();
-    let expires_at = expires;
     let expires = expires.unwrap_or(now + DEFAULT_LIFETIME);
     let fresh_until = expires.checked_sub(REFRESH_MARGIN).unwrap_or(now);
     if fresh_until <= now {
@@ -392,7 +373,6 @@ async fn mint(
     }
     Ok(Entry {
         path: Some(path),
-        expires_at,
         fresh_until,
         fingerprint: fp,
         refused: None,
@@ -500,35 +480,6 @@ mod tests {
     }
 
     #[test]
-    fn watch_deadline_distinguishes_real_plugin_expiry_from_cache_ttl() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("fixture");
-        std::fs::write(&path, "fixture").unwrap();
-        let c = kubeconfig_cluster("watch-expiry", &path);
-        let now = SystemTime::now();
-        let renewal = now + Duration::from_secs(80);
-        let expiry = renewal + REFRESH_MARGIN;
-        for expires_at in [None, Some(expiry)] {
-            CACHE.lock().unwrap().insert(
-                c.id.to_string(),
-                Entry {
-                    path: Some(path.clone()),
-                    fresh_until: renewal,
-                    expires_at,
-                    fingerprint: fingerprint(&c),
-                    refused: None,
-                },
-            );
-            let (renew, actual) = deadlines(&c).unwrap();
-            assert_eq!(actual, expires_at.map(|_| renew + 60));
-            let mut edited = c.clone();
-            edited.context_name = "other".into();
-            assert!(deadlines(&edited).is_none());
-        }
-        CACHE.lock().unwrap().remove(c.id.as_str());
-    }
-
-    #[test]
     fn exec_invocation_reads_command_args_env() {
         let (cmd, args, env) = exec_invocation(&json!({
             "command": "aws",
@@ -575,7 +526,6 @@ mod tests {
             "neg-1".into(),
             Entry {
                 path: None,
-                expires_at: None,
                 fresh_until: SystemTime::now() + NOT_APPLICABLE_FOR,
                 fingerprint: fingerprint(&c),
                 refused: None,

@@ -4,9 +4,13 @@
 // is never kept in a store, a draft or the timeline.
 import { api } from '../api/client';
 import type { Id, OttoEvent } from '../api/types';
-import type { PrivateSecretRequest } from '../api/types/secret-leases';
 
-export type SecretRequest = PrivateSecretRequest;
+export interface SecretRequest {
+  request_id: Id;
+  session_id: Id;
+  prompt: string;
+  name?: string | null;
+}
 
 class SecretRequests {
   /** Pending requests by thread (one at a time per thread: the newest). */
@@ -38,25 +42,10 @@ class SecretRequests {
     }
   }
 
-  // The event prompt may include free-form agent text. Only rely on delivery
-  // from the matching host card, never on markers embedded in that prompt.
-  async #refreshDelivery(session: Id, id: Id): Promise<void> {
-    try {
-      const r = await api.bg.get<{ items: SecretRequest[] }>('/secret-requests');
-      const card = r.items.find((item) => item.session_id === session && item.request_id === id);
-      if (card && this.bySession[session]?.request_id === id && !this.#settled.has(id)) {
-        this.bySession[session] = card;
-      }
-    } catch {
-      // Leave the conservative warning in place when the read fails.
-    }
-  }
-
   applyEvent(ev: Extract<OttoEvent, { type: 'secret_request_updated' }>): void {
     if (ev.pending) {
       this.#settled.delete(ev.request_id);
       this.bySession[ev.session_id] = { request_id: ev.request_id, session_id: ev.session_id, prompt: ev.prompt ?? '', name: ev.name };
-      void this.#refreshDelivery(ev.session_id, ev.request_id);
     } else {
       this.#markSettled(ev.request_id);
       if (this.bySession[ev.session_id]?.request_id === ev.request_id) {

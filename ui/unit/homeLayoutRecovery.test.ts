@@ -56,7 +56,7 @@ test('restored sizes are integer CSS grid spans just like drag resizes', () => {
 test('the shared-space effect preserves a new zoom chosen in the same turn by home_zoom_box', () => {
   const { load, spaces } = layout();
   const home = load();
-  const { syncSpace } = componentFunctions(new URL('../src/modules/home/PinnedDashboard.svelte', import.meta.url),
+  const { syncSpace } = componentFunctions(new URL('../src/modules/home/HomePage.svelte', import.meta.url),
     ['syncSpace'], { home, spaces, lastSpace: 0 });
   home.goTo(1);
   home.toggleZoom('b');

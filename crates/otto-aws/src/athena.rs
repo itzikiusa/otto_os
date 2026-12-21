@@ -150,8 +150,6 @@ pub struct Workgroup {
     /// definitively means the workgroup has no configured output location.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub details_loaded: bool,
-    pub cutoff_bytes: Option<u64>,
-    pub enforce_configuration: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -205,7 +203,6 @@ pub struct HistoryResp {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct QueryReq {
-    pub max_scan_bytes: Option<u64>,
     pub sql: String,
     pub database: Option<String>,
     pub workgroup: Option<String>,
@@ -316,8 +313,6 @@ pub fn normalize_workgroups(v: &Value) -> Vec<Workgroup> {
                         state: s(w, "State").unwrap_or_else(|| "ENABLED".into()),
                         output_location: None,
                         details_loaded: false,
-                        cutoff_bytes: None,
-                        enforce_configuration: None,
                     })
                 })
                 .collect()
@@ -576,8 +571,6 @@ pub async fn workgroups(
     for wg in &mut wgs {
         if let Some(cached) = cached_workgroup(a, region, &wg.name) {
             wg.output_location = cached.output_location;
-            wg.cutoff_bytes = cached.cutoff_bytes;
-            wg.enforce_configuration = cached.enforce_configuration;
             wg.details_loaded = true;
         }
     }
@@ -596,15 +589,6 @@ pub async fn workgroup_detail(
     if let Some(cached) = cached_workgroup(a, region, name) {
         return Ok(cached);
     }
-    fresh_workgroup(svc, a, name, region).await
-}
-
-async fn fresh_workgroup(
-    svc: &AwsService,
-    a: &AwsAccountRow,
-    name: &str,
-    region: Option<&str>,
-) -> Result<Workgroup> {
     let d = athena_read_call(
         svc,
         a,
@@ -623,12 +607,6 @@ async fn fresh_workgroup(
         state,
         output_location: workgroup_output_location(&d),
         details_loaded: true,
-        cutoff_bytes: d
-            .pointer("/WorkGroup/Configuration/BytesScannedCutoffPerQuery")
-            .and_then(Value::as_u64),
-        enforce_configuration: d
-            .pointer("/WorkGroup/Configuration/EnforceWorkGroupConfiguration")
-            .and_then(Value::as_bool),
     };
     if wg.output_location.is_some() {
         remember_workgroup(a, region, &wg);
@@ -773,13 +751,6 @@ fn ensure_prod_confirmed(
     Ok(())
 }
 
-fn require_cutoff(limit: u64, actual: Option<u64>) -> Result<()> {
-    if actual.is_some_and(|n| n > 0 && n <= limit) {
-        return Ok(());
-    }
-    Err(Error::Invalid(format!("Query blocked. Configure an Athena workgroup cutoff of {limit} bytes or less before running this query.")))
-}
-
 pub async fn start_query(
     svc: &AwsService,
     a: &AwsAccountRow,
@@ -803,11 +774,6 @@ pub async fn start_query(
         .filter(|s| !s.is_empty());
     if let Some(w) = workgroup {
         validate_ident("workgroup", w)?;
-    }
-    // Never rely on the cached workgroup for a spending decision.
-    if let Some(limit) = req.max_scan_bytes {
-        let wg = fresh_workgroup(svc, a, workgroup.unwrap_or("primary"), region).await?;
-        require_cutoff(limit, wg.cutoff_bytes)?;
     }
     let output_location = req
         .output_location
@@ -1062,14 +1028,6 @@ mod tests {
             assert!(ensure_prod_confirmed(Environment::Prod, sql, false, false).is_ok());
             assert!(ensure_prod_confirmed(Environment::Prod, sql, true, true).is_ok());
         }
-    }
-
-    #[test]
-    fn refuse_missing_or_looser_service_cutoffs() {
-        for n in [None, Some(0), Some(101)] {
-            assert!(require_cutoff(100, n).is_err());
-        }
-        assert!(require_cutoff(100, Some(99)).is_ok());
     }
 
     #[test]

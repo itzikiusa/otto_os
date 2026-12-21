@@ -390,7 +390,6 @@ mod tests {
                     children: None,
                     grantable_operations: vec![],
                     credential_connection_id: None,
-                    metadata: None,
                 }]
             } else {
                 vec![AccessRule {
@@ -402,7 +401,6 @@ mod tests {
                     children: None,
                     grantable_operations: vec![],
                     credential_connection_id: None,
-                    metadata: None,
                 }]
             };
             let cur_rev = ra
@@ -558,7 +556,6 @@ mod tests {
                     children: None,
                     grantable_operations: vec![],
                     credential_connection_id: None,
-                    metadata: None,
                 }]
             } else {
                 if denied_conn_id.is_none() {

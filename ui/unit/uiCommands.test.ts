@@ -21,7 +21,6 @@ import {
   commandLabel,
   encodeResult,
   nearestDelta,
-  focusDestination,
   normalizeCommand,
   providerName,
   readServerFrame,
@@ -241,22 +240,4 @@ test('reveal: scroll by the nearest edge, and leave a tall, partly visible targe
   assert.equal(nearestDelta(60, 400, 0, 100), 0); // taller than the box, partly shown → stay
   assert.equal(nearestDelta(300, 700, 0, 100), 292); // taller and hidden below → show its start
   assert.equal(nearestDelta(-700, -300, 0, 100), -708); // taller and hidden above → its start
-});
-
-test('only catalog reads bypass the active selection check', () => {
-  const safety = readFileSync(join(SRC, 'shell/uiCommandSafety.ts'), 'utf8');
-  const names = Array.from(safety.matchAll(/^  '([a-z0-9_]+)',$/gm), (m) => m[1]);
-  assert.deepEqual(names.sort(), catalog.commands.filter((c) => c.risk === 'read').map((c) => c.name).sort());
-});
-
-test('pre-focus announcements describe the pane without exposing the deep link or command payload', () => {
-  const allowed = (m: string) => m === 'git';
-  const args = { module: 'git', route: '#/git/private-project?token=example', text: 'private' };
-  assert.deepEqual(focusDestination('open', args, allowed, false), { module: 'git', placement: 'side' });
-  assert.deepEqual(focusDestination('open', { ...args, placement: 'main' }, allowed, true), { module: 'git', placement: 'main' });
-  assert.deepEqual(focusDestination('focus', {}, allowed, false), { pane: 'main' });
-  assert.deepEqual(focusDestination('focus', { pane: 'main' }, allowed, true), { pane: 'main' });
-  assert.deepEqual(focusDestination('focus', { pane: 'unexpected' }, allowed, true), { pane: 'side' });
-  assert.equal(focusDestination('open', { module: 'private' }, allowed, true), undefined);
-  assert.equal(focusDestination('state', args, allowed, true), undefined);
 });

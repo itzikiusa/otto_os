@@ -29,20 +29,8 @@ pub enum UnattendedUpdate {
     Disable,
 }
 
-/// Percentage points per hour over two observed intervals of a single quota window.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct QuotaPace {
-    pub since: chrono::DateTime<chrono::Utc>,
-    pub samples: u32,
-    pub points_per_hour: f64,
-    pub slow: f64,
-    pub fast: f64,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnattendedWindow {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pace: Option<QuotaPace>,
     pub login: String,
     pub window: String,
     pub label: String,
@@ -76,20 +64,11 @@ pub struct ProviderBudget {
     pub monthly_usd: f64,
 }
 
-/// Optional cap for a single run, including parallel workers and retries.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub struct TaskBudget {
-    pub cap_usd: f64,
-    pub reserve_usd: f64,
-}
-
 /// The full usage-budget configuration, persisted under the `usage_budgets`
 /// settings key. Enforcement is **opt-in**: `enforce` defaults to `false`, so a
 /// budget never blocks or even warns until a root user turns it on.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UsageBudgetConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task: Option<TaskBudget>,
     /// Master opt-in flag. When `false`, budgets are purely informational and
     /// the daemon's budget check is a no-op.
     #[serde(default)]
@@ -108,18 +87,6 @@ pub struct UsageBudgetConfig {
     pub providers: Vec<ProviderBudget>,
 }
 
-/// An observed Otto day for one configured workspace. Missing dates have
-/// unknown coverage. A recorded zero is a valid observation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BudgetSpendDay {
-    /// Activity-only rows carry no price basis and cannot establish zero spend.
-    #[serde(default)]
-    pub price_bases: Vec<String>,
-    pub workspace_id: String,
-    pub day: String,
-    pub cost_usd: f64,
-}
-
 /// One budget vs. its current spend, as surfaced in the Usage UI.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BudgetStatusRow {
@@ -132,15 +99,6 @@ pub struct BudgetStatusRow {
     pub label: Option<String>,
     pub limit_usd: f64,
     pub spent_usd: f64,
-    /// Spend whose event date is today (daemon local time), if measured.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub today_usd: Option<f64>,
-    /// Foreground budget reads only. Never sourced from the session leaderboard.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub daily: Vec<BudgetSpendDay>,
-    /// The standing crossing was caused by newly observed historical spend.
-    #[serde(default)]
-    pub historical_crossing: bool,
     /// `spent / limit` (0 when no limit).
     pub used_fraction: f64,
     /// True once spend crosses the warn threshold (80% of the cap).
@@ -156,9 +114,6 @@ pub struct UsageBudgetStatus {
     /// Window actually used to compute spend (after clamping/defaults).
     pub window_days: u32,
     pub rows: Vec<BudgetStatusRow>,
-    /// Last day of the rolling window on the daemon.
-    #[serde(default)]
-    pub as_of: String,
     /// True when the usage engine couldn't report spend for the window: every
     /// row's `spent_usd` is then 0 by default, not a measurement — clients show
     /// "Spend unavailable" instead of "$0.00" (error-handling-5-07).

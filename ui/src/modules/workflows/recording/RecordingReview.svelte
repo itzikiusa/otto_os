@@ -121,7 +121,7 @@
               <input type="checkbox" checked={on} onchange={(e) => toggle(s.id, e.currentTarget.checked)} />
               <span>{s.label}</span>
             </label>
-            <span class="rr-tag" class:outward={s.kind === 'manual'}>{s.kind === 'manual' ? 'Outward · stops for approval' : s.kind === 'read' ? 'Saved GET · review destination' : 'Supervised investigation'}</span>
+            <span class="rr-tag" class:outward={s.kind === 'manual'}>{s.kind === 'manual' ? 'Outward · stops for approval' : 'Read-only agent step'}</span>
             {#if on}
               <label class="rr-field rr-cond">
                 <span>Only run when (optional)</span>
@@ -138,7 +138,7 @@
       <section aria-labelledby="rr-unsupported">
         <h3 id="rr-unsupported">Not automated</h3>
         <ul class="rr-list" data-testid="wf-rec-unsupported">
-          {#each draft.unsupported as u, i (i)}<li><Icon name="hand" size={12} /> {u}</li>{/each}
+          {#each draft.unsupported as u (u)}<li><Icon name="hand" size={12} /> {u}</li>{/each}
         </ul>
       </section>
     {/if}
@@ -152,7 +152,7 @@
 
     {#if draft.removed.length}
       <details class="rr-removed">
-        <summary>Removed {draft.removed.length} incidental {draft.removed.length === 1 ? 'step' : 'steps'} · navigation and repeated visits</summary>
+        <summary>Removed {draft.removed.length} incidental {draft.removed.length === 1 ? 'step' : 'steps'}</summary>
         <ul class="rr-list">
           {#each draft.removed as r, i (i)}<li>{describeAction(r)}</li>{/each}
         </ul>

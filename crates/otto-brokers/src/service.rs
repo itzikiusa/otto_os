@@ -670,7 +670,10 @@ impl BrokersService {
         // real broker addresses by reverse-mapping through the proxy.
         if let Some(t) = tunnel {
             for b in &mut ov.brokers {
-                t.restore_broker(b);
+                if let Some((host, port)) = t.real_endpoint(b.port as u16) {
+                    b.host = host;
+                    b.port = port as i32;
+                }
             }
         }
         Ok(ov)
@@ -866,24 +869,6 @@ impl BrokersService {
             .clone()
     }
 
-    pub async fn topic_defaults(
-        &self,
-        id: &Id,
-        topic: &str,
-        broker: i32,
-    ) -> Result<std::collections::HashMap<String, String>> {
-        let (client, _) = self.client_for(id).await?;
-        let probe = client.clone();
-        let t = topic.to_owned();
-        let (partitions, _) = tokio::task::spawn_blocking(move || probe.topic_partitions(&t))
-            .await
-            .map_err(join)??;
-        if broker < 0 || !partitions.iter().any(|p| p.replicas.contains(&broker)) {
-            return Err(Error::Invalid("Choose a replica of this topic".into()));
-        }
-        client.broker_defaults(broker).await
-    }
-
     pub async fn topic_configs(&self, id: &Id, topic: &str) -> Result<Vec<TopicConfigEntry>> {
         let (client, _) = self.client_for(id).await?;
         client.topic_configs(topic).await
@@ -918,30 +903,8 @@ impl BrokersService {
         client.delete_topic(topic).await
     }
 
-    pub async fn validate_record(
-        &self,
-        id: &Id,
-        topic: &str,
-        req: &ProduceReq,
-    ) -> Result<RecordCheck> {
-        let (_lease, registry) = self.client_for(id).await?;
-        crate::validation::check(registry.as_deref(), topic, req).await
-    }
-
     pub async fn produce(&self, id: &Id, topic: &str, req: &ProduceReq) -> Result<ProduceResp> {
-        let (client, registry) = self.client_for(id).await?;
-        if req.schema_pin.is_some() {
-            // Fetch latest on the same lease. A schema/registry failure here
-            // happens before Kafka dispatch and cannot mean a lost ack.
-            let check = crate::validation::check(registry.as_deref(), topic, req)
-                .await
-                .map_err(|e| {
-                    Error::Invalid(format!("Schema check failed. {}", e.public_message()))
-                })?;
-            if let Some(issue) = check.issue {
-                return Err(Error::Invalid(issue));
-            }
-        }
+        let (client, _) = self.client_for(id).await?;
         client.produce(topic, req).await
     }
 
@@ -1506,12 +1469,6 @@ impl BrokersService {
         let req2 = bounded_consume_req(req);
         let scan_deadline =
             Instant::now() + Duration::from_millis(req2.max_wait_ms.unwrap_or(5000));
-        let headers_only = opts.headers_only;
-        if headers_only && (opts.exact_offsets.is_some() || req.value_filter.is_some()) {
-            return Err(Error::Invalid(
-                "Header reads do not accept exact offsets or value filters".into(),
-            ));
-        }
         let exact_targets = opts.exact_offsets.clone();
         let raw = {
             let client = client.clone();
@@ -1543,7 +1500,6 @@ impl BrokersService {
                     Some(MAX_CONSUME_BYTES),
                     pred.as_ref()
                         .map(|p| p as crate::kafka::BatchValueFilter<'_>),
-                    headers_only,
                 )
             })
             .await
@@ -1773,10 +1729,6 @@ fn decode_kv(
                 if let Ok(v) = avro_to_json_with(schema, body) {
                     return Some(avro_payload(&v, schema_id, bytes));
                 }
-                let mut failed = decode_payload(Some(bytes), ValueFormat::Base64);
-                failed.schema_id = Some(schema_id);
-                failed.notice = Some(format!("Avro decoding failed for schema {schema_id}. Showing original bytes in Base64."));
-                return Some(failed);
             }
             if let Some(kind) = schemas.non_avro.get(&schema_id) {
                 return Some(undecoded_schema_payload(kind, schema_id, body, bytes));
@@ -1835,11 +1787,6 @@ fn decode_kv_preview(
                     to_preview(&mut p);
                     return Some(p);
                 }
-                let mut failed =
-                    crate::decode::decode_payload_preview(Some(bytes), ValueFormat::Base64);
-                failed.schema_id = Some(schema_id);
-                failed.notice = Some(format!("Avro decoding failed for schema {schema_id}. Showing original bytes in Base64."));
-                return Some(failed);
             }
             if let Some(kind) = schemas.non_avro.get(&schema_id) {
                 let mut p = undecoded_schema_payload(kind, schema_id, body, bytes);
@@ -1899,25 +1846,6 @@ fn value_filter_batch(
     }
 }
 
-fn mask_field(field: &mut DecodedPayload) {
-    field.raw_base64 = None;
-    if matches!(field.format.as_str(), "hex" | "base64") {
-        // Binary or undecodable data may still contain secrets. A text
-        // redactor cannot inspect arbitrary Base64/hex safely.
-        field.text = "[masked binary]".into();
-        if let Some(notice) = &mut field.notice {
-            *notice = format!(
-                "{} Original bytes hidden by masking.",
-                notice
-                    .split_once('.')
-                    .map_or(notice.as_str(), |(head, _)| head)
-            );
-        }
-    } else {
-        field.text = redact::redact_text(&field.text).value;
-    }
-}
-
 /// The synchronous decode → value-filter → mask → preview pass over a raw
 /// peek (runs on a blocking thread: pretty-printing 50 × 1.6 MB JSON is
 /// ~0.7 s of CPU).
@@ -1966,7 +1894,6 @@ fn decode_batch(
             partition: m.partition,
             offset: m.offset,
             timestamp_ms: m.timestamp_ms,
-            timestamp_type: m.timestamp_type,
             key,
             value,
             headers: m
@@ -1982,10 +1909,12 @@ fn decode_batch(
         if masked {
             // `raw_base64` is the unmasked bytes — never ship it masked.
             if let Some(ref mut kp) = msg.key {
-                mask_field(kp);
+                kp.text = redact::redact_text(&kp.text).value;
+                kp.raw_base64 = None;
             }
             if let Some(ref mut vp) = msg.value {
-                mask_field(vp);
+                vp.text = redact::redact_text(&vp.text).value;
+                vp.raw_base64 = None;
             }
             for hdr in &mut msg.headers {
                 hdr.value = redact::redact_text(&hdr.value).value;
@@ -2257,21 +2186,6 @@ pub(crate) fn reset_blocked_reason(group: &str, state: &str) -> Option<String> {
 mod consume_bounds_tests {
     use super::*;
 
-    #[test]
-    fn failed_avro_retains_bytes_only_in_an_unmasked_view() {
-        let mut schemas = BatchSchemas::default();
-        schemas.avro.insert(9, Arc::new(apache_avro::Schema::Long));
-        let raw = [0, 0, 0, 0, 9, 128]; // truncated long
-        let mut decoded = decode_kv(Some(&raw), ValueFormat::Auto, &schemas).unwrap();
-        assert_eq!(decoded.schema_id, Some(9));
-        assert_eq!(decoded.format, "base64");
-        assert!(decoded.notice.as_ref().unwrap().contains("decoding failed"));
-        assert_eq!(decoded.text, "AAAAAAmA");
-        mask_field(&mut decoded);
-        assert!(decoded.raw_base64.is_none());
-        assert_eq!(decoded.text, "[masked binary]");
-    }
-
     /// concurrency-async-3-05: a direct API caller cannot pin a blocking
     /// thread and a pooled consumer for longer than the cap.
     #[test]
@@ -2469,7 +2383,6 @@ mod replay_integrity_tests {
                 partition,
                 offset,
                 timestamp_ms: None,
-                timestamp_type: "NotAvailable",
                 key: None,
                 value: None,
                 headers: vec![],
@@ -2856,7 +2769,6 @@ mod replay_integrity_tests {
                         key_base64: false,
                         value_base64,
                         confirm: true,
-                        schema_pin: None,
                     },
                 )
                 .await
@@ -2929,7 +2841,6 @@ mod lag_alert_eval_tests {
             topic: topic.into(),
             partition,
             current_offset: 0,
-            low_watermark: 0,
             high_watermark: lag,
             lag,
         }

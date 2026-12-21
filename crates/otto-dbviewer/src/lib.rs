@@ -25,7 +25,6 @@ pub mod nl;
 pub mod plan;
 pub mod registry;
 mod resource_cache;
-pub mod review;
 pub mod service;
 pub mod split;
 mod sql_class;

@@ -819,29 +819,20 @@ fn rollup_delete_sql(in_list: &str) -> String {
 }
 
 fn rollup_insert_sql(in_list: &str) -> String {
-    // INSERT maps these values by position. Reusing input column names
-    // as aggregate aliases makes ClickHouse resolve the per-turn tier in
-    // GROUP BY to aggregates, rejecting the entire rollup (error 184).
     format!(
-        "INSERT INTO usage_rollup_daily (event_date, workspace_id, session_id, provider, model, \
-           events, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, \
-           cost_usd, duration_ms, last_ts, price_basis, priced_as_of, cache_write_1h_tokens, \
-           account_id, billing_mode, long_prompt) \
+        "INSERT INTO usage_rollup_daily \
          SELECT event_date, workspace_id, session_id, provider, model, \
                 count() AS events, \
-                sum(input_tokens), \
-                sum(output_tokens), \
-                sum(cache_read_tokens), \
-                sum(cache_write_tokens), \
-                sum(cost_usd), \
-                sum(duration_ms), \
-                max(ts) AS last_ts, price_basis, priced_as_of, sum(cache_write_1h_tokens), \
-                account_id, billing_mode, \
-                (input_tokens + cache_read_tokens + cache_write_tokens > 100000) AS long_prompt \
+                sum(input_tokens) AS input_tokens, \
+                sum(output_tokens) AS output_tokens, \
+                sum(cache_read_tokens) AS cache_read_tokens, \
+                sum(cache_write_tokens) AS cache_write_tokens, \
+                sum(cost_usd) AS cost_usd, \
+                sum(duration_ms) AS duration_ms, \
+                max(ts) AS last_ts \
          FROM usage_accounted \
          WHERE event_date IN ({in_list}) \
-         GROUP BY event_date, workspace_id, session_id, provider, model, price_basis, \
-                  priced_as_of, account_id, billing_mode, long_prompt"
+         GROUP BY event_date, workspace_id, session_id, provider, model"
     )
 }
 

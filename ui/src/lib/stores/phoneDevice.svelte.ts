@@ -2,7 +2,7 @@
 // per signed-in identity (GET /phone/device/me). A paired phone hides the
 // owner-only Phone-access controls (it can't pair, approve, or change
 // serving — the daemon refuses those too) and the "Continue on phone" action.
-import { currentPhoneDevice } from '../api/phoneDevice';
+import { phoneApi } from '../api/phone';
 import type { PhoneDevice } from '../api/types';
 
 class PhoneDeviceStore {
@@ -18,7 +18,8 @@ class PhoneDeviceStore {
 
   ensure(): Promise<void> {
     if (this.known) return Promise.resolve();
-    this.inflight ??= currentPhoneDevice()
+    this.inflight ??= phoneApi
+      .me()
       .then((r) => {
         this.device = r.device ?? null;
       })

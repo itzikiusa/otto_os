@@ -11,15 +11,6 @@ use sqlx::Row;
 
 use crate::convert::{dberr, fmt, ts};
 
-#[path = "workflow_approval.rs"]
-mod approval;
-
-#[path = "workflow_corrections.rs"]
-mod corrections;
-
-#[path = "workflow_pr_operation.rs"]
-pub mod pr_operation;
-
 /// Narrow view of a run for projections ([`WorkflowsRepo::run_head`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunHead {
@@ -454,21 +445,8 @@ impl WorkflowsRepo {
         &self,
         review_id: &str,
     ) -> Result<Option<serde_json::Value>> {
-        Ok(self
-            .review_checkpoint_launch(review_id)
-            .await?
-            .map(|(_, cp)| cp.input))
-    }
-
-    /// A workflow review retry must retain the original run's budget even
-    /// when the previous worker threads are gone. Use the checkpoint's own
-    /// run key rather than any identity in a serialized config or prompt.
-    pub async fn review_checkpoint_launch(
-        &self,
-        review_id: &str,
-    ) -> Result<Option<(Id, WorkflowCheckpoint)>> {
-        let json: Option<(Id, String)> = sqlx::query_as(
-            "SELECT run_id, checkpoint_json FROM workflow_checkpoints \
+        let json: Option<String> = sqlx::query_scalar(
+            "SELECT checkpoint_json FROM workflow_checkpoints \
              WHERE json_valid(checkpoint_json) \
                AND json_extract(checkpoint_json, '$.output.review_id') IS NOT NULL \
                AND (CASE WHEN json_valid(checkpoint_json) THEN json_extract(checkpoint_json, '$.output.review_id') END) = ? \
@@ -479,9 +457,9 @@ impl WorkflowsRepo {
         .fetch_optional(&self.pool)
         .await
         .map_err(dberr("read review checkpoint"))?;
-        json.map(|(run_id, raw)| {
+        json.map(|raw| {
             serde_json::from_str::<WorkflowCheckpoint>(&raw)
-                .map(|cp| (run_id, cp))
+                .map(|cp| cp.input)
                 .map_err(|e| Error::Internal(format!("invalid review checkpoint: {e}")))
         })
         .transpose()
@@ -549,7 +527,7 @@ impl WorkflowsRepo {
         replay: bool,
         scope: &otto_core::workflows::RunScope,
     ) -> Result<()> {
-        self.prepare_reentry(run_id, node_ids, replay, scope, None, None)
+        self.prepare_reentry(run_id, node_ids, replay, scope, None)
             .await
     }
 
@@ -568,7 +546,6 @@ impl WorkflowsRepo {
             false,
             scope,
             Some((hold_snapshot, &limits)),
-            None,
         )
         .await
     }
@@ -580,7 +557,6 @@ impl WorkflowsRepo {
         replay: bool,
         scope: &otto_core::workflows::RunScope,
         held: Option<(&str, &str)>,
-        correction: Option<(&str, &otto_core::workflows::TransformCorrection)>,
     ) -> Result<()> {
         let (hold_snapshot, limits) = held.unzip();
         let scope_json =
@@ -601,9 +577,6 @@ impl WorkflowsRepo {
                 }
                 .into(),
             ));
-        }
-        if let Some((actor, edit)) = correction {
-            corrections::record(&mut tx, run_id, scope, actor, edit).await?;
         }
         if !node_ids.is_empty() {
             let selected: std::collections::HashSet<&str> =
@@ -2070,6 +2043,90 @@ impl WorkflowsRepo {
         Ok(())
     }
 
+    /// Record a decision only for the pending run/gate snapshot read here.
+    /// Product gates require the full node-body version actually displayed by
+    /// the client. A revision CAS binds the subsequent write to that exact
+    /// read, so a reject/retry or gate replacement cannot reuse an old click.
+    pub async fn record_approval(
+        &self,
+        id: &Id,
+        node_id: &str,
+        approved_by: Option<&Id>,
+        note: &str,
+        expected_detail_version: Option<&str>,
+    ) -> Result<i64> {
+        let row = sqlx::query(
+            "SELECT rev, status, waiting_approval, approval_node_id,
+                (SELECT value FROM json_each(nodes_json)
+                 WHERE json_extract(value, '$.node_id') = ? LIMIT 1) AS node_json
+             FROM workflow_runs WHERE id = ?",
+        )
+        .bind(node_id)
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(dberr("read pending approval"))?;
+        if row.get::<String, _>("status") != "running" {
+            return Err(Error::Conflict(
+                "only a running run can be approved or rejected".into(),
+            ));
+        }
+        if row.get::<i64, _>("waiting_approval") == 0 {
+            return Err(Error::Invalid(
+                "run is not currently waiting for approval".into(),
+            ));
+        }
+        if row.get::<Option<String>, _>("approval_node_id").as_deref() != Some(node_id) {
+            return Err(Error::Invalid(
+                "approval node_id does not match the pending gate".into(),
+            ));
+        }
+        let node = row
+            .get::<Option<String>, _>("node_json")
+            .map(|raw| serde_json::from_str::<serde_json::Value>(&raw))
+            .transpose()
+            .map_err(|e| Error::Internal(format!("approval node JSON: {e}")))?;
+        let product_preview = node
+            .as_ref()
+            .and_then(|node| node.pointer("/output/publication_preview"))
+            .is_some_and(|preview| !preview.is_null());
+        if product_preview || expected_detail_version.is_some() {
+            // Same Value serialization and SHA-256 as workflow_progress::detail.
+            let version = node
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|e| Error::Internal(format!("approval node version: {e}")))?
+                .map(|json| otto_core::text::content_sha256(&json));
+            if expected_detail_version.is_none() || expected_detail_version != version.as_deref() {
+                return Err(Error::Conflict("The publication preview changed or was not reviewed. Reload and review it before deciding.".into()));
+            }
+        }
+        let revision: i64 = row.get("rev");
+        sqlx::query_scalar(
+            "UPDATE workflow_runs SET waiting_approval = 0, approved_by = ?,
+                approval_note = ?, approved_at = ?, overview_json = NULL, rev = rev + 1
+             WHERE id = ? AND rev = ? AND status = 'running'
+                AND waiting_approval = 1 AND approval_node_id = ?
+                AND (approval_deadline_ms IS NULL OR approval_deadline_ms > unixepoch('subsec') * 1000)
+             RETURNING rev",
+        )
+        .bind(approved_by)
+        .bind(note)
+        .bind(fmt(Utc::now()))
+        .bind(id)
+        .bind(revision)
+        .bind(node_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(dberr("record approval"))?
+        .ok_or_else(|| {
+            Error::Conflict(
+                "The pending approval changed. Reload and review it before deciding.".into(),
+            )
+        })
+    }
+
     /// Mark a handoff complete only after the executor accepted the turn.
     pub async fn record_handoff(&self, run_id: &Id, node_id: &str, step_file: &str) -> Result<()> {
         sqlx::query(
@@ -2300,36 +2357,6 @@ impl WorkflowsRepo {
         id: &Id,
         hold: &otto_core::workflows::RunHold,
     ) -> Result<Option<i64>> {
-        self.pause_if_current(id, hold, None).await
-    }
-
-    /// Pause only if this exact gate still waits. A decision already written,
-    /// a later gate or a cancellation always wins over the timeout.
-    pub async fn expire_approval(
-        &self,
-        id: &Id,
-        node_id: &str,
-        deadline_ms: i64,
-    ) -> Result<Option<i64>> {
-        let hold = otto_core::workflows::RunHold {
-            kind: otto_core::workflows::HoldKind::Paused,
-            reason: "Approval expired. Resume to review the target and make a fresh decision."
-                .into(),
-            since: Utc::now(),
-            by: None,
-            iteration: None,
-            node_ids: vec![node_id.to_owned()],
-        };
-        self.pause_if_current(id, &hold, Some((node_id, deadline_ms)))
-            .await
-    }
-
-    async fn pause_if_current(
-        &self,
-        id: &Id,
-        hold: &otto_core::workflows::RunHold,
-        gate: Option<(&str, i64)>,
-    ) -> Result<Option<i64>> {
         let json = serde_json::to_string(hold).map_err(|e| Error::Internal(e.to_string()))?;
         let rev: Option<i64> = sqlx::query_scalar(
             "UPDATE workflow_runs
@@ -2337,17 +2364,12 @@ impl WorkflowsRepo {
                  waiting_approval = 0, approval_node_id = NULL,
                  attention = 0, overview_json = NULL, rev = rev + 1
              WHERE id = ? AND status IN ('pending','running')
-               AND (?5 IS NULL OR (status='running' AND waiting_approval=1
-                    AND approval_node_id=?5 AND approval_deadline_ms=?6
-                    AND approval_deadline_ms <= CAST(strftime('%s','now') || substr(strftime('%f','now'),4,3) AS INTEGER)))
              RETURNING rev",
         )
         .bind(&hold.reason)
         .bind(json)
         .bind(fmt(Utc::now()))
         .bind(id)
-        .bind(gate.map(|(node, _)| node))
-        .bind(gate.map(|(_, deadline)| deadline))
         .fetch_optional(&self.pool)
         .await
         .map_err(dberr("pause run"))?;
@@ -3109,64 +3131,6 @@ mod tests {
         assert_eq!(live.version, 1);
         assert_eq!(live.name, "WF");
         assert_eq!(live.instructions, "original");
-    }
-
-    #[tokio::test]
-    async fn corrected_transform_persists_only_with_the_expected_run_revision() {
-        let pool = mem_pool().await;
-        let repo = WorkflowsRepo::new(pool.clone());
-        let wf = repo
-            .create(
-                &"ws1".into(),
-                "WF",
-                "",
-                "",
-                &WorkflowGraph::default(),
-                &"u1".into(),
-            )
-            .await
-            .unwrap();
-        let run = repo
-            .create_run(&wf.id, &wf.workspace_id, &serde_json::Value::Null, None)
-            .await
-            .unwrap();
-        let rev = repo
-            .update_run(&run.id, RunStatus::Error, &[], Some("failed"), true)
-            .await
-            .unwrap();
-        let scope = otto_core::workflows::RunScope {
-            start_node: Some("data".into()),
-            ..Default::default()
-        };
-        let mut patch = otto_core::workflows::TransformCorrection {
-            expected_rev: rev - 1,
-            fields: serde_json::from_value(serde_json::json!({"count":2})).unwrap(),
-        };
-        assert!(repo
-            .prepare_operator_retry(&run.id, &[], true, &scope, "u1", Some(&patch))
-            .await
-            .is_err());
-        assert_eq!(
-            repo.get_run(&run.id).await.unwrap().status,
-            RunStatus::Error
-        );
-        patch.expected_rev = rev;
-        repo.prepare_operator_retry(&run.id, &[], true, &scope, "u1", Some(&patch))
-            .await
-            .unwrap();
-        let reopened = WorkflowsRepo::new(pool);
-        let mut data = serde_json::Map::new();
-        let logs = reopened
-            .apply_transform_corrections(&run.id, "data", &mut data)
-            .await
-            .unwrap();
-        assert_eq!(data["count"], 2);
-        assert!(logs[0].contains("u1"));
-        assert!(reopened
-            .apply_transform_corrections(&run.id, "other", &mut data)
-            .await
-            .unwrap()
-            .is_empty());
     }
 
     #[tokio::test]
@@ -3972,133 +3936,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workflow_approval_expiry_holds_and_requires_a_new_owner_decision() {
-        let pool = mem_pool().await;
-        let repo = WorkflowsRepo::new(pool.clone());
-        let wf = repo
-            .create(
-                &"ws1".into(),
-                "Gate",
-                "",
-                "",
-                &WorkflowGraph::default(),
-                &"u1".into(),
-            )
-            .await
-            .unwrap();
-        let run = repo
-            .create_run(&wf.id, &"ws1".into(), &serde_json::json!({}), None)
-            .await
-            .unwrap();
-        let owner = "u1".to_string();
-        let other = "u2".to_string();
-        let mut earlier = node("post", "success");
-        earlier.output = Some(serde_json::json!({"receipt":"one"}));
-        let open = |request: &'static str, deadline: i64| {
-            let pool = pool.clone();
-            let repo = repo.clone();
-            let id = run.id.clone();
-            let nodes = [earlier.clone(), node("gate", "running")];
-            async move {
-                repo.update_run(&id, RunStatus::Running, &nodes, None, false)
-                    .await
-                    .unwrap();
-                let (generation, _) = repo.approval_generation(&id, "gate").await.unwrap();
-                let output = serde_json::json!({"approval_request":{
-                    "owner_id":"u1","deadline_ms":deadline,"id":request,"generation":generation}});
-                repo.open_approval(&id, "gate", deadline, &output)
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    repo.approval_generation(&id, "gate").await.unwrap().1,
-                    Some(deadline)
-                );
-                assert_eq!(repo.approval_decision(&id, "gate").await.unwrap(), None);
-                crate::workflow_progress::detail(&pool, &id, "gate", false)
-                    .await
-                    .unwrap()["detail_version"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
-            }
-        };
-        let stale = open("first", 1).await;
-        assert!(repo
-            .record_approval(&run.id, "gate", Some(&owner), "", Some(&stale))
-            .await
-            .is_err());
-        assert!(repo
-            .expire_approval(&run.id, "gate", 1)
-            .await
-            .unwrap()
-            .is_some());
-        let paused = repo.get_run(&run.id).await.unwrap();
-        assert!(paused.hold.as_ref().unwrap().is_effective(paused.status));
-        assert_eq!(paused.nodes[0].output, earlier.output);
-        assert!(!paused.waiting_approval);
-        let (_, snapshot) = repo.run_with_hold_snapshot(&run.id).await.unwrap();
-        repo.prepare_held_resume(
-            &run.id,
-            &["gate".into()],
-            &Default::default(),
-            &snapshot.unwrap(),
-            &Default::default(),
-        )
-        .await
-        .unwrap();
-        let future = Utc::now().timestamp_millis() + 60_000;
-        let fresh = open("second", future).await;
-        assert_ne!(stale, fresh);
-        assert!(repo
-            .expire_approval(&run.id, "gate", 1)
-            .await
-            .unwrap()
-            .is_none());
-        for old in [None, Some(stale.as_str())] {
-            assert!(repo
-                .record_approval(&run.id, "gate", Some(&owner), "", old)
-                .await
-                .is_err());
-        }
-        for approved in [false, true] {
-            assert!(matches!(
-                repo.record_approval_decision(
-                    &run.id,
-                    "gate",
-                    Some(&other),
-                    approved,
-                    "",
-                    Some(&fresh)
-                )
-                .await,
-                Err(Error::Forbidden(_))
-            ));
-        }
-        repo.record_approval_decision(
-            &run.id,
-            "gate",
-            Some(&owner),
-            false,
-            "declined",
-            Some(&fresh),
-        )
-        .await
-        .unwrap();
-        assert!(repo
-            .record_approval(&run.id, "gate", Some(&owner), "", Some(&fresh))
-            .await
-            .is_err());
-        let decided = repo.get_run(&run.id).await.unwrap();
-        assert!(decided.approved_by.is_none());
-        assert!(decided.approved_at.is_some());
-        assert_eq!(decided.approval_note.as_deref(), Some("declined"));
-        assert_eq!(
-            repo.approval_decision(&run.id, "gate").await.unwrap(),
-            Some((None, Some("declined".into())))
-        );
-    }
-
-    #[tokio::test]
     async fn terminal_update_clears_a_stale_approval_pause() {
         let pool = mem_pool().await;
         let repo = WorkflowsRepo::new(pool.clone());
@@ -4547,13 +4384,6 @@ mod tests {
             ..ordinary
         };
         repo.save_checkpoint(&run.id, &launch).await.unwrap();
-        let (owner, resumed) = repo
-            .review_checkpoint_launch(rev_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(owner, run.id);
-        assert_eq!(resumed.node_id, launch.node_id);
         let got = repo
             .review_checkpoint_input(rev_id)
             .await

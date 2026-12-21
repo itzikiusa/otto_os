@@ -106,11 +106,6 @@ pub struct AwsPermissions {
 /// `AwsAccount` — never includes secrets.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AwsAccount {
-    /// Opaque precondition even for callers without configuration visibility.
-    #[serde(default)]
-    pub target_revision: String,
-    #[serde(default)]
-    pub principal_revision: Option<String>,
     pub id: Id,
     pub name: String,
     pub auth_mode: AuthMode,
@@ -142,46 +137,6 @@ pub struct AwsAccount {
     pub last_used_at: Option<DateTime<Utc>>,
 }
 
-pub(crate) fn target_revision(row: &AwsAccountRow) -> String {
-    use ring::digest::{digest, SHA256};
-    let input = serde_json::json!([
-        row.id,
-        row.updated_at,
-        row.environment,
-        row.region,
-        row.identity
-    ]);
-    let hash = digest(&SHA256, input.to_string().as_bytes());
-    u128::from_be_bytes(hash.as_ref()[..16].try_into().expect("SHA256 prefix")).to_string()
-}
-
-fn principal(i: &AwsIdentity) -> (&str, &str) {
-    if i.arn.contains(":assumed-role/") {
-        (
-            i.arn.rsplit_once('/').map_or(i.arn.as_str(), |v| v.0),
-            i.user_id.split(':').next().unwrap_or_default(),
-        )
-    } else {
-        (&i.arn, &i.user_id)
-    }
-}
-
-pub(crate) fn principal_revision(row: &AwsAccountRow) -> Option<String> {
-    let id: AwsIdentity = serde_json::from_value(row.identity.clone()?).ok()?;
-    let input = serde_json::json!([row.id, id.account, principal(&id)]);
-    let hash = ring::digest::digest(&ring::digest::SHA256, input.to_string().as_bytes());
-    Some(u128::from_be_bytes(hash.as_ref()[..16].try_into().expect("SHA256 prefix")).to_string())
-}
-
-// STS varies the session suffix on renewal. The role path AND stable user id
-// prefix must match so deleting and recreating the same role also trips this.
-fn same_principal(saved: &AwsIdentity, now: &AwsIdentity) -> bool {
-    !saved.account.is_empty()
-        && !saved.arn.is_empty()
-        && saved.account == now.account
-        && principal(saved) == principal(now)
-}
-
 impl AwsAccount {
     pub fn redact_configuration(&mut self) {
         self.profile = None;
@@ -202,8 +157,6 @@ impl AwsAccount {
                 .map(str::to_string)
         };
         Self {
-            target_revision: target_revision(r),
-            principal_revision: principal_revision(r),
             id: r.id.clone(),
             name: r.name.clone(),
             auth_mode: AuthMode::parse(&r.auth_mode).unwrap_or(AuthMode::Profile),
@@ -432,7 +385,6 @@ pub fn resolve_region<'a>(account: &'a AwsAccountRow, over: Option<&'a str>) -> 
 struct AssumedCreds {
     creds: StaticCreds,
     fetched: Instant,
-    expiry: Option<DateTime<Utc>>,
 }
 
 fn assume_cache() -> &'static Mutex<HashMap<Id, AssumedCreds>> {
@@ -443,29 +395,17 @@ fn assume_cache() -> &'static Mutex<HashMap<Id, AssumedCreds>> {
 fn assume_cache_get(id: &Id) -> Option<StaticCreds> {
     let map = assume_cache().lock().unwrap_or_else(|p| p.into_inner());
     map.get(id)
-        .filter(|a| {
-            a.fetched.elapsed() < ASSUME_ROLE_TTL && a.expiry.is_none_or(|exp| exp > Utc::now())
-        })
+        .filter(|a| a.fetched.elapsed() < ASSUME_ROLE_TTL)
         .map(|a| a.creds.clone())
 }
 
-pub(crate) fn assumed_expiry(id: &Id) -> Option<DateTime<Utc>> {
-    assume_cache()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(id)
-        .filter(|a| a.fetched.elapsed() < ASSUME_ROLE_TTL)?
-        .expiry
-}
-
-fn assume_cache_put(id: &Id, creds: StaticCreds, expiry: Option<DateTime<Utc>>) {
+fn assume_cache_put(id: &Id, creds: StaticCreds) {
     let mut map = assume_cache().lock().unwrap_or_else(|p| p.into_inner());
     map.insert(
         id.clone(),
         AssumedCreds {
             creds,
             fetched: Instant::now(),
-            expiry,
         },
     );
 }
@@ -538,59 +478,9 @@ pub struct AwsService {
     pub data_dir: PathBuf,
     spawner: Arc<dyn Spawner>,
     native: crate::native::Mode,
-    verified: Option<VerifiedEnv>,
-}
-
-#[derive(Clone)]
-struct VerifiedEnv {
-    id: Id,
-    region: String,
-    values: Vec<(String, String)>,
 }
 
 impl AwsService {
-    /// Resolve the actual principal at dispatch, without updating the expected
-    /// identity on failure. Reuse the exact resolved credential environment.
-    pub(crate) async fn verified_for(
-        mut self,
-        a: &AwsAccountRow,
-        region: Option<&str>,
-        revision: Option<&str>,
-        user: &otto_core::domain::User,
-    ) -> Result<Self> {
-        if revision.is_some_and(|r| r != target_revision(a)) {
-            return Err(Error::Invalid(
-                "AWS target changed. Reload the account and confirm again.".into(),
-            ));
-        }
-        let saved = AwsAccount::from_row(a).identity.ok_or_else(|| {
-            Error::Invalid("AWS identity unavailable. Test this account before continuing.".into())
-        })?;
-        // A profile can be repointed independently of the Otto account.
-        crate::creds::evict(&a.id);
-        assume_cache_evict(&a.id);
-        let values = self.env_for(a, region).await?;
-        self.verified = Some(VerifiedEnv {
-            id: a.id.clone(),
-            region: resolve_region(a, region)?.into(),
-            values,
-        });
-        let raw = self
-            .run_json(a, region, &["sts", "get-caller-identity"])
-            .await?;
-        let actual = parse_identity(&raw)
-            .ok_or_else(|| Error::Upstream("Could not verify the AWS caller with STS.".into()))?;
-        if !same_principal(&saved, &actual) {
-            let detail = if crate::access::can_configure(&self.pool, user, &a.id).await? {
-                format!("Resolved to {} · {}. ", actual.account, actual.arn)
-            } else {
-                String::new()
-            };
-            return Err(Error::Invalid(format!("AWS account or role changed. Action blocked. {detail}Review the account settings and reload.")));
-        }
-        Ok(self)
-    }
-
     pub fn from_ctx(ctx: &dyn AwsCtx) -> Self {
         Self {
             pool: ctx.pool(),
@@ -600,7 +490,6 @@ impl AwsService {
             data_dir: ctx.data_dir().to_path_buf(),
             spawner: ctx.spawner().clone(),
             native: ctx.aws_native(),
-            verified: None,
         }
     }
 
@@ -1049,12 +938,6 @@ impl AwsService {
         region: Option<&str>,
     ) -> Result<Vec<(String, String)>> {
         let region = resolve_region(account, region)?;
-        if let Some(v) = &self.verified {
-            if v.id != account.id || v.region != region {
-                return Err(Error::Invalid("Verified AWS target changed".into()));
-            }
-            return Ok(v.values.clone());
-        }
         let mode = AuthMode::parse(&account.auth_mode).unwrap_or(AuthMode::Profile);
         let base_creds = match mode {
             AuthMode::Profile => None,
@@ -1110,19 +993,11 @@ impl AwsService {
                 .iter()
                 .map(|s| s.to_string())
                 .collect();
-                let v = cli::run_json(&bin, &args, &base, DEFAULT_TIMEOUT).await.map_err(|e| match e {
-                    Error::Forbidden(msg) => Error::Forbidden(format!("Final AssumeRole failed. Check the source identity and the target role trust policy. {msg}")),
-                    Error::Invalid(msg) if msg.starts_with("login required") => Error::Invalid(format!("{msg} (source credentials for AssumeRole)")),
-                    other => other,
-                })?;
+                let v = cli::run_json(&bin, &args, &base, DEFAULT_TIMEOUT).await?;
                 let c = parse_assumed(&v).ok_or_else(|| {
                     Error::Upstream("sts assume-role returned no Credentials".into())
                 })?;
-                let expiry = v
-                    .pointer("/Credentials/Expiration")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| s.parse().ok());
-                assume_cache_put(&account.id, c.clone(), expiry);
+                assume_cache_put(&account.id, c.clone());
                 c
             }
         };
@@ -1190,17 +1065,6 @@ impl AwsService {
                 return Err(Error::Invalid(format!(
                     "login required: the sign-in for AWS profile '{profile}' has expired — press Sign in (runs `aws sso login --profile {profile}`) and retry"
                 )));
-            }
-            // A nested role denial during profile resolution precedes any
-            // explicit role configured on this Otto account. Do not mislabel
-            // it as a failure of that final hop or echo arbitrary stderr.
-            if cli::classify_stderr(&out.stderr) == StderrClass::AccessDenied
-                && out.stderr.contains("AssumeRole")
-            {
-                crate::creds::evict(&account.id);
-                return Err(Error::Forbidden(
-                    "Source profile failed at AssumeRole. Check the profile’s source credentials and role trust policy. Otto did not request the final role.".into()
-                ));
             }
             tracing::debug!(
                 account = %account.id,
@@ -1362,17 +1226,8 @@ impl AwsService {
 
     /// Per-service permission probe, cached 10 min in `permissions_json`.
     pub async fn permissions(&self, id: &Id, refresh: bool) -> Result<AwsPermissions> {
-        self.permissions_in(id, refresh, None).await
-    }
-
-    pub async fn permissions_in(
-        &self,
-        id: &Id,
-        refresh: bool,
-        region: Option<&str>,
-    ) -> Result<AwsPermissions> {
         let account = self.repo.get(id).await?;
-        if !refresh && region.is_none() {
+        if !refresh {
             if let (Some(v), Some(at)) = (&account.permissions, account.permissions_checked_at) {
                 if Utc::now()
                     .signed_duration_since(at)
@@ -1386,7 +1241,7 @@ impl AwsService {
                 }
             }
         }
-        let env = self.env_for(&account, region).await?;
+        let env = self.env_for(&account, None).await?;
         let native_target = crate::native::target_from_env(&self.native, &env);
         if native_target.is_none() {
             // Preserve the "not installed" error when native calls aren't available.
@@ -1495,11 +1350,9 @@ impl AwsService {
             rds: rds.0,
         };
         let identity = sts.2.as_ref().and_then(parse_identity);
-        if region.is_none() {
-            if let Some(i) = &identity {
-                if let Err(e) = self.repo.set_identity(id, &serde_json::to_value(i)?).await {
-                    tracing::warn!(account_id = %id, error = %e, "failed to persist AWS caller identity");
-                }
+        if let Some(i) = &identity {
+            if let Err(e) = self.repo.set_identity(id, &serde_json::to_value(i)?).await {
+                tracing::warn!(account_id = %id, error = %e, "failed to persist AWS caller identity");
             }
         }
         let perms = AwsPermissions {
@@ -1510,14 +1363,12 @@ impl AwsService {
         };
         // Don't cache a login-required snapshot: the next call after
         // `sso login` should re-probe immediately.
-        if !login_required && region.is_none() {
+        if !login_required {
             self.repo
                 .set_permissions(id, &serde_json::to_value(&perms)?)
                 .await?;
         }
-        if region.is_none() {
-            self.emit(id, false);
-        }
+        self.emit(id, false);
         Ok(perms)
     }
 
@@ -1764,45 +1615,6 @@ mod tests {
         row.params = serde_json::json!({"access_key_id": "test", "endpoint_url": ""});
         assert_eq!(endpoint_url_of(&row), None);
         assert!(AwsAccount::from_row(&row).endpoint_url.is_none());
-    }
-
-    #[test]
-    fn assumed_expiry_excludes_stale_cache_entries() {
-        let id = otto_core::new_id();
-        let expires = Utc::now() + chrono::Duration::minutes(15);
-        let creds = StaticCreds {
-            access_key_id: "example".into(),
-            secret_access_key: "fixture".into(),
-            session_token: None,
-        };
-        assume_cache_put(&id, creds.clone(), Some(expires));
-        assert_eq!(assumed_expiry(&id), Some(expires));
-        assert!(assume_cache_get(&id).is_some());
-        assume_cache().lock().unwrap().get_mut(&id).unwrap().fetched =
-            Instant::now() - ASSUME_ROLE_TTL;
-        assert_eq!(assumed_expiry(&id), None);
-        assert!(assume_cache_get(&id).is_none());
-        assume_cache_put(&id, creds, Some(Utc::now() - chrono::Duration::seconds(1)));
-        assert!(assume_cache_get(&id).is_none());
-        assume_cache_evict(&id);
-    }
-
-    #[test]
-    fn changing_account_or_role_invalidates_a_confirmation() {
-        let mut i = AwsIdentity {
-            account: "123".into(),
-            arn: "arn:aws:sts::123:assumed-role/dev/a".into(),
-            user_id: "id:a".into(),
-        };
-        let saved = i.clone();
-        i.arn = "arn:aws:sts::123:assumed-role/dev/b".into();
-        i.user_id = "id:b".into();
-        assert!(same_principal(&saved, &i));
-        i.arn = "arn:aws:sts::123:assumed-role/prod/b".into();
-        assert!(!same_principal(&saved, &i));
-        i = saved.clone();
-        i.account = "456".into();
-        assert!(!same_principal(&saved, &i));
     }
 
     #[test]

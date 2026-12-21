@@ -2,7 +2,7 @@
   import { rowMenu } from '../../lib/rowMenu';
   // Virtualized results table: sticky two-line header (name over type),
   // monospace cells, numbers right-aligned in tabular figures, NULL as a dim
-  // italic `NULL`, objects/arrays as compact JSON with a separate expand-to-view cell
+  // italic `NULL`, objects/arrays as compact JSON with a click-to-expand cell
   // viewer. Columns auto-size to their content, are drag-resizable and
   // drag-reorderable, and an optional filter row sits under the header. Sort /
   // search / quick-filter state is owned by ResultsGrid and arrives as props;
@@ -26,8 +26,6 @@
   import { buildCell, editorCell, hpadCell, sameSig, widthStyle } from './grid-cells';
   import { cellRange, describeActiveCell, navTarget, nextCell, paintFocus, paintRange, rangeStats, rangeTsv, type GridPos } from './grid-range';
   import { layoutOf, layoutState, readLayout, writeLayout } from './grid-layout';
-  import { precisionRisk } from './grid-inspection';
-  import { copyNumericText } from './spreadsheet-copy';
   import { catchPaste, clipboardBlock, forgetCopy, pasteNote, planPaste, rememberCopy, type PastePlan } from './grid-paste';
   import { registerSelectAll } from '../../lib/selectall';
   import { toasts } from '../../lib/toast.svelte';
@@ -554,12 +552,13 @@
   function onBodyClick(e: MouseEvent): void {
     const h = cellHit(e);
     if (!h) return;
-    anchor = !h.expand && e.shiftKey ? (anchor ?? focusCell) : null;
+    if (h.expand) {
+      flow.openCell(cellValue(h), h.idx, h.ci);
+      return;
+    }
+    anchor = e.shiftKey ? (anchor ?? focusCell) : null;
     focusCell = { r: h.vpos, c: h.pos };
-    // Modal restores its opener. The grid owns the roving cursor even if
-    // WebKit didn't focus a clicked cell or the expand button disappears.
-    if (!mini) scrollEl?.focus({ preventScroll: true });
-    if (h.expand) flow.openCell(cellValue(h), h.idx, h.ci);
+    if (h.kind === 'j' && !anchor) flow.openCell(cellValue(h), h.idx, h.ci);
   }
   function onBodyMouseDown(e: MouseEvent): void {
     const h = e.button === 0 ? cellHit(e) : null;
@@ -792,10 +791,11 @@
     });
     oncellmenu(ev, ci, entry.row[ci], entry.idx);
   }
+
   function onGridKeydown(e: KeyboardEvent): void {
     // Inline editors consume Enter/Escape before the event reaches the grid.
     // Committing clears flow.editing synchronously; don't reopen that cell.
-    if (e.defaultPrevented || (e.target as HTMLElement | null)?.closest('.cell-expand')) return;
+    if (e.defaultPrevented) return;
     if (mini || !result || flow.filterStale || flow.editing || flow.reviewSql || flow.viewer || flow.docEditor) return;
     // Typing in the filter row must not move the cell cursor.
     if ((e.target as HTMLElement | null)?.closest('.filter-row')) return;
@@ -842,9 +842,7 @@
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'c' && range) {
       e.preventDefault(); forgetCopy();
       const n = (range.r1 - range.r0 + 1) * (range.c1 - range.c0 + 1);
-      const block = rangeTsv(range, (r) => viewRows[r]?.row, cols, cellStr);
-      if (/\d{8}/.test(block) || /\d+\.\d+/.test(block)) void copyNumericText(block, `${n} cells copied as TSV`, true);
-      else void copyWithToast(block, ['Copied', `${n} cells copied as TSV`]);
+      void copyWithToast(rangeTsv(range, (r) => viewRows[r]?.row, cols, cellStr), ['Copied', `${n} cells copied as TSV`]);
       return;
     }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'c') {
@@ -852,7 +850,6 @@
       if (window.getSelection()?.toString()) return;
       e.preventDefault();
       const text = v === null || v === undefined ? '' : cellStr(gridValue(result, ci, v));
-      if (precisionRisk(text)) return void copyNumericText(text, 'Cell value copied', false);
       rememberCopy(text, v === null || v === undefined ? null : text); // NULL pastes back as NULL (C-288)
       void copyWithToast(text, ['Copied', 'Cell value copied']);
       return;
@@ -1003,6 +1000,7 @@
     <div class="grid-nomatch">No rows match the current filters.</div>
   {/if}
 </div>
+
 {#snippet headCell(ci: number, pos: number)}
   {@const c = result.columns[ci]}
   {@const isPk = flow.editable && flow.editPkCols.includes(c.name)}
@@ -1047,6 +1045,7 @@
       oninput={(e) => oncolfilter?.(ci, e.currentTarget.value)} onfocus={() => oncolfocus?.(ci)} onblur={() => oncolfocus?.(null)} />
   </td>
 {/snippet}
+
 <style>
   .grid-scroll {
     flex: 1;
@@ -1476,7 +1475,10 @@
   }
   .grid :global(.cell.json) {
     color: var(--accent-text);
-    cursor: cell;
+    cursor: pointer;
+  }
+  .grid :global(.cell.json:hover) {
+    text-decoration: underline;
   }
   /* Expand-to-viewer affordance, revealed on cell hover (top-right corner). */
   .grid :global(td.cell) {
@@ -1572,6 +1574,7 @@
     color: var(--text-dim);
     font-size: var(--fs-s);
   }
+
   /* ───────────────── Phone (≤640px) ─────────────────
      Make sure the grid fills its bounded block and scrolls in BOTH directions
      on touch (the toolbar wrapping lives with ResultsGrid). */

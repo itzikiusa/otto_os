@@ -312,10 +312,6 @@ pub fn router(ctx: Arc<dyn DesignCtx>) -> Router {
         .merge(crate::brand::http::routes())
         .merge(crate::comments::http::routes())
         .merge(crate::site::http::routes())
-        .merge(crate::trace::routes())
-        .merge(crate::evidence::routes())
-        .merge(crate::review_tools::routes())
-        .merge(crate::design_checks::routes())
         .with_state(ctx)
 }
 

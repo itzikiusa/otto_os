@@ -1,6 +1,5 @@
 <script lang="ts">
   import { announceShown } from '../../lib/announce.svelte';
-  import { personalAgents } from '../../lib/stores/personalAgents.svelte';
   import { personalAgentsApi } from '../../lib/api/personalAgents';
   import { listVaults } from '../../lib/api/vault';
   import type { PersonalAgentDocument, Vault } from '../../lib/api/types';
@@ -72,14 +71,6 @@
       if (seq === generation) error = `Couldn’t save the ${kind}. ${loadErrorText(e)}`;
     } finally { if (seq === generation) saving = false; }
   }
-  let targetRoom = $state('');
-  let fact = $state('');
-  const rooms = $derived(personalAgents.rooms.filter(r => r.room.workspace_id === workspaceId && r.members.includes(agentId)));
-  function addSharedFact() {
-    if (!fact.trim() || !rooms.some(r => r.room.id === targetRoom)) return;
-    draft += `${draft && !draft.endsWith('\n') ? '\n' : ''}- [room:${targetRoom}] ${fact.trim()}\n`;
-    fact = '';
-  }
   async function chooseVault() {
     try { vaults = await listVaults(workspaceId); vaultId = String(vaults[0]?.id ?? ''); }
     catch (e) { error = `Couldn’t list Vaults. ${loadErrorText(e)}`; }
@@ -106,21 +97,6 @@
             <button type="button" class="btn" disabled={saving} onclick={() => (picker = '')}>Add file reference…</button>
             <button type="button" class="btn" disabled={saving} onclick={chooseVault}>Add Vault reference…</button>
           </div>
-          <details ontoggle={(e) => { if (e.currentTarget.open) void personalAgents.loadRooms(workspaceId); }}>
-            <summary>Share a fact with an agent channel</summary>
-            <p class="hint">After saving, members of this channel can retrieve the marked line. Remove the line to stop sharing. Learned notes stay out of channel recall.</p>
-            <LoadState variant="compact" what="agent channels" error={personalAgents.roomsError} empty={!rooms.length} onretry={() => void personalAgents.loadRooms(workspaceId)}>
-              {#snippet emptyView()}<p class="hint">Add this agent to a channel to share facts.</p>{/snippet}
-              <div class="actions">
-                <select class="input" aria-label="Channel for shared fact" bind:value={targetRoom}>
-                  <option value="">Choose channel…</option>
-                  {#each rooms as r (r.room.id)}<option value={r.room.id}>{r.room.name}</option>{/each}
-                </select>
-                <input class="input" dir="auto" aria-label="Shared fact" placeholder="One fact to share" bind:value={fact} />
-                <button type="button" class="btn" disabled={saving || !targetRoom || !fact.trim()} onclick={addSharedFact}>Add to draft</button>
-              </div>
-            </LoadState>
-          </details>
           {#if vaults}
             <div class="actions">
               <select class="input" aria-label="Vault" bind:value={vaultId}>{#each vaults as vault (vault.id)}<option value={String(vault.id)}>{vault.name}</option>{/each}</select>
@@ -149,9 +125,6 @@
   h2 { margin: 0 0 8px; font-size: var(--fs-l); font-weight: 600; }
   .hint { color: var(--text-dim); font-size: var(--fs-s); line-height: 1.5; }
   textarea { width: 100%; box-sizing: border-box; min-height: 280px; resize: vertical; padding: 10px; font-family: var(--font-mono); font-size: var(--fs-s); color: var(--text); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-s); }
-  details { margin-block-start: 10px; font-size: var(--fs-s); }
-  summary { cursor: pointer; }
-  .actions input { min-inline-size: 0; max-inline-size: 100%; }
   .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
   select { min-width: 0; max-width: 100%; }
   .error { color: var(--danger); margin: 10px 0; }

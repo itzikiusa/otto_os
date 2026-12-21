@@ -14,8 +14,6 @@ use tokio::sync::watch;
 
 use super::*;
 
-mod guard;
-
 struct LiveRun {
     cancel: watch::Sender<bool>,
     progress: watch::Sender<usize>,
@@ -106,10 +104,7 @@ pub fn validate_run(options: &StartApiAutomationRunReq, step_count: usize) -> Re
     if step_count == 0 {
         return Err("Add at least one saved request before running.".into());
     }
-    if options.dataset.is_empty() {
-        return Err("The dataset is empty. Omit dataset to run once without overrides.".into());
-    }
-    if step_count.saturating_mul(options.dataset.len()) > 1000 {
+    if step_count.saturating_mul(options.dataset.len().max(1)) > 1000 {
         return Err("A run supports at most 1000 request executions across dataset rows.".into());
     }
     let mut counter = BoundedCounter {
@@ -208,61 +203,8 @@ pub async fn start_run(
             secret_rids.push(rid.to_string());
         }
         snapshot.push(json!({"request_id":rid,"name":request.name,"method":request.method,"url":request.url,"updated_at":request.updated_at,
-            "assertions":step.get("assertions"),"extract":step.get("extract"),
-            "timeout_ms":step.get("timeout_ms").or_else(||request.extras.as_ref()?.pointer("/settings/timeout_ms"))}));
+            "assertions":step.get("assertions"),"extract":step.get("extract")}));
         requests.push(request);
-    }
-    guard::check_plan(&steps, &requests, &initial_vars, &options.dataset)?;
-    let protected_from = guard::protection_start(&steps);
-    let resuming = options.resume_result_id.is_some();
-    // Only a human can resume. Never reissue a request after a later step
-    // already ran in the same row (including a later mutation).
-    let recoverable = !agent
-        && flow_run.is_none()
-        && !resuming
-        && protected_from.is_none()
-        && steps.iter().any(|s| guard::extracts(s).next().is_some());
-    let revision = if recoverable || resuming {
-        Some(guard::fingerprint(
-            actor,
-            &automation,
-            &requests,
-            environment.as_ref(),
-            &initial_vars,
-            &options.dataset,
-        )?)
-    } else {
-        None
-    };
-    let resume = match &options.resume_result_id {
-        Some(_) if agent || flow_run.is_some() => {
-            return Err(EngineError::Invalid(
-                "Only a person can resume a failed row.".into(),
-            ))
-        }
-        Some(id) => Some(guard::take(
-            id,
-            revision.expect("resume requires a revision"),
-        )?),
-        None => None,
-    };
-    let first_step = resume.as_ref().map_or(0, |c| c.index);
-    let resume_row = resume.as_ref().map(|c| c.row);
-    let mut identifier_names = HashMap::new();
-    if recoverable {
-        for (i, entry) in snapshot.iter_mut().enumerate() {
-            if options.stop_on_failure || i + 1 == steps.len() {
-                if let Some(names) = guard::identifier_names(&steps, &requests, i) {
-                    entry["recover_ids"] = json!(names);
-                    identifier_names.insert(i, names);
-                }
-            }
-        }
-    }
-    if let Some(row) = resume_row {
-        snapshot.drain(..first_step);
-        snapshot[0]["resumed_from_row"] = json!(row);
-        snapshot[0]["resume_result_id"] = json!(options.resume_result_id);
     }
     if !secret_rids.is_empty() {
         let secrets = ctx.secrets();
@@ -289,7 +231,7 @@ pub async fn start_run(
         created_at: chrono::Utc::now().to_rfc3339(),
         finished_at: None,
         stop_on_failure: options.stop_on_failure,
-        dataset_rows: if resuming { 1 } else { options.dataset.len() },
+        dataset_rows: options.dataset.len().max(1),
         snapshot,
         report: ApiRunResult {
             automation_id: automation.id,
@@ -315,78 +257,24 @@ pub async fn start_run(
     let task = async move {
         let _live_guard_anchor = &live_guard;
         let ctx = ctx.as_ref();
+        let rows = if options.dataset.is_empty() {
+            vec![serde_json::Map::new()]
+        } else {
+            options.dataset
+        };
         let (mut steps_done, mut steps_passed) = (0usize, 0usize);
-        'rows: for (row_idx, row) in options.dataset.into_iter().enumerate() {
-            if resume_row.is_some_and(|selected| selected != row_idx) {
-                continue;
-            }
+        'rows: for (row_idx, row) in rows.into_iter().enumerate() {
             let mut vars = initial_vars.clone();
             vars.extend(row);
-            if let Some(checkpoint) = &resume {
-                vars.extend(checkpoint.ids.clone());
-            }
-            let mut verified = true;
-            let mut protected_origin = None;
-            for (index, (step, request)) in steps.iter().zip(&requests).enumerate().skip(first_step)
-            {
+            for (step, request) in steps.iter().zip(&requests) {
                 if *cancelled.borrow() {
                     run.status = "cancelled".into();
                     break 'rows;
                 }
-                // Capture only verified identifiers BEFORE a failing step can
-                // replace them with unverified data in its response.
-                let checkpoint =
-                    identifier_names
-                        .get(&index)
-                        .filter(|_| verified)
-                        .and_then(|names| {
-                            guard::Checkpoint::verified(row_idx, index, names, &vars, revision?)
-                        });
-                let protected = protected_from.is_some_and(|start| index >= start);
-                let mut pinned = request.clone();
-                let mut blocked = false;
-                if protected {
-                    let origin = guard::origin(request, &vars);
-                    if protected_from == Some(index) {
-                        protected_origin = origin.clone();
-                    }
-                    blocked = origin.is_none() || origin != protected_origin;
-                    let extras = pinned.extras.get_or_insert_with(|| json!({}));
-                    if !extras.is_object() {
-                        *extras = json!({});
-                    }
-                    if !extras["settings"].is_object() {
-                        extras["settings"] = json!({});
-                    }
-                    extras["settings"]["follow_redirects"] = json!(false);
-                }
-                let mut result = if blocked {
-                    let source = protected_from.expect("protected suffix");
-                    let names = guard::extracts(&steps[source])
-                        .filter(|e| e["protected"] == true)
-                        .filter_map(|e| e["var"].as_str())
-                        .map(|name| format!("{{{{{name}}}}}"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    not_sent(
-                        request.id.clone(),
-                        request.name.clone(),
-                        format!(
-                            "Not sent. Step {} protects {names}. Step {} must use the same origin.",
-                            source + 1,
-                            index + 1
-                        ),
-                    )
-                } else {
-                    tokio::select! {
-                        result = run_step(ctx, &api, &wid, step, &mut vars, Some(pinned), &run.created_by, binding.as_ref()) => result,
-                        _ = cancelled.changed() => { run.status = "cancelled".into(); break 'rows; }
-                    }
+                let mut result = tokio::select! {
+                    result = run_step(ctx, &api, &wid, step, &mut vars, Some(request.clone()), &run.created_by, binding.as_ref()) => result,
+                    _ = cancelled.changed() => { run.status = "cancelled".into(); break 'rows; }
                 };
-                if protected && !blocked {
-                    guard::hide_evidence(&mut result);
-                }
-                verified &= result.ok && matches!(result.status, Some(200..=299));
                 let step_id = new_id();
                 let failed = !result.ok;
                 result.name = api_secrets::scrub_str(&result.name, &secret_values);
@@ -424,11 +312,6 @@ pub async fn start_run(
                     run.error = Some(format!("Could not persist step result: {e}"));
                     break 'rows;
                 }
-                if failed {
-                    if let Some(checkpoint) = checkpoint {
-                        guard::remember(step_id, checkpoint);
-                    }
-                }
                 steps_done += 1;
                 if !failed {
                     steps_passed += 1;
@@ -441,14 +324,14 @@ pub async fn start_run(
                     live.progress.send_replace(steps_done);
                 }
                 publish_progress(ctx, &run, steps_done);
-                if failed && (options.stop_on_failure || protected) {
+                if failed && options.stop_on_failure {
                     run.status = "failed".into();
                     break 'rows;
                 }
             }
         }
-        run.report.passed = steps_done == (steps.len() - first_step) * run.dataset_rows
-            && steps_passed == steps_done;
+        run.report.passed =
+            steps_done == steps.len() * run.dataset_rows && steps_passed == steps_done;
         if run.status == "running" {
             run.status = if run.report.passed {
                 "passed"
@@ -653,9 +536,6 @@ pub async fn run_planned(
 }
 
 #[cfg(test)]
-mod batch_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use otto_core::api::{ApiStepAssertion, ApiStepExtract};
@@ -705,7 +585,7 @@ mod tests {
         }
     }
 
-    pub(super) async fn ctx() -> Arc<dyn ApiClientCtx> {
+    async fn ctx() -> Arc<dyn ApiClientCtx> {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(

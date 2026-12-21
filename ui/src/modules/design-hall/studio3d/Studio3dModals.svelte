@@ -9,7 +9,6 @@
   import OptimizeModal, { type OptimizeState } from './OptimizeModal.svelte';
   import Provider3DManagerModal from './Provider3DManagerModal.svelte';
   import WorkspaceExportModal from './WorkspaceExportModal.svelte';
-  import type { ModelTransformSpec } from './mediaQa';
   import type { Gen3dContext, Gen3dKind } from './providers';
 
   interface Props {
@@ -22,8 +21,6 @@
     canAdmin3d: boolean;
     readonly: boolean;
     effectiveVersionId: string | null;
-    effectiveVersionSeq?: number;
-    modelTransform?: ModelTransformSpec | null;
     providersOpen: boolean;
     exportWsOpen: boolean;
     opt: OptimizeState | null;
@@ -47,8 +44,6 @@
     canAdmin3d,
     readonly,
     effectiveVersionId,
-    effectiveVersionSeq = 1,
-    modelTransform = null,
     providersOpen,
     exportWsOpen,
     opt,
@@ -89,8 +84,6 @@
     title="Export 3D model to workspace"
     defaultPath={`assets/models/${glbFileName(artifact.title, artifact.format === 'obj' ? 'obj' : (artifact.format === 'gltf' || artifact.mime === 'model/gltf+json' ? 'gltf' : 'glb'))}`}
     hint="Writes the 3D asset safely inside the active workspace root."
-    {modelTransform}
-    versionSeq={effectiveVersionSeq}
     onexport={(rel, overwrite) => mapi.export3dArtifactToWorkspace(artifact.id, { relative_path: rel, version_id: effectiveVersionId, overwrite })}
     onclose={oncloseexportws}
   />

@@ -236,7 +236,7 @@
         onclick={() => inboxDensity.set(option.id)}>{option.label}</button>
     {/each}
   </div>
-  <p class="hint-line">Adjust spacing in desktop lists, the sidebar and command results. Touch targets and lists with their own view settings stay the same.</p>
+  <p class="hint-line">Adjust spacing in desktop inboxes, including Agents, Threads and Workflows. Touch targets and lists with their own view settings stay the same.</p>
 {/snippet}
 
 {#snippet colorScheme()}

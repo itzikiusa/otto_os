@@ -10,7 +10,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { startMockJira, brokerJira } = require('./fixtures/mock-jira.js');
+const { startMockJira } = require('./fixtures/mock-jira.js');
 
 let mockJira;
 let hostServer;
@@ -106,7 +106,7 @@ before(async () => {
   gitRepo();
   dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-e2e-data-'));
 
-  // Mock Otto host API: /repos, /jira/accounts, /jira/proxy, /agents/run.
+  // Mock Otto host API: /repos, /jira/accounts, /jira/credentials, /agents/run.
   hostServer = http.createServer((req, res) => {
     const u = new URL(req.url, 'http://localhost');
     const send = (code, obj) => {
@@ -115,7 +115,9 @@ before(async () => {
     };
     if (u.pathname === '/repos') return send(200, [{ id: 'r1', name: 'fixture', path: repoDir, remote_url: null }]);
     if (u.pathname === '/jira/accounts') return send(200, [{ id: 'acc1', label: 'Fixture Jira', base_url: `http://127.0.0.1:${mockJira.port}`, email: 'e@e' }]);
-    if (u.pathname === '/jira/proxy') return brokerJira(req, send, mockJira.port);
+    if (u.pathname === '/jira/credentials') {
+      return send(200, { base_url: `http://127.0.0.1:${mockJira.port}`, email: 'e@e', token: 'tok' });
+    }
     if (u.pathname === '/agents/run') {
       let b = '';
       req.on('data', (c) => (b += c));
@@ -863,7 +865,7 @@ test('PR sync via daemon + deploy/hotfix tags → phases, DORA, canonical guardr
         return send(r.status, await r.json());
       }
       if (p === '/jira/accounts') return send(200, [{ id: 'acc1', label: 'Fixture Jira', base_url: `http://127.0.0.1:${mockJira.port}`, email: 'e@e' }]);
-      if (p === '/jira/proxy') return brokerJira(req, send, mockJira.port);
+      if (p === '/jira/credentials') return send(200, { base_url: `http://127.0.0.1:${mockJira.port}`, email: 'e@e', token: 'tok' });
       if (p === '/agents/run') {
         let b = ''; req.on('data', (c) => (b += c));
         req.on('end', () => {

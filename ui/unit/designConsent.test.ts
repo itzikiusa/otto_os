@@ -1,25 +1,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { componentFunctions } from './componentFunctions.ts';
-import { resolveApprovalConfirmWithReadiness } from '../src/modules/design-hall/review/reviewTools.ts';
 import { deferred } from './sourceHarness.ts';
 
 for (const file of ['ArtifactView', 'brand/BrandEditor']) {
   test(`${file} approves the version shown in the confirmation despite live updates`, async () => {
     const confirm = deferred<boolean>();
-    const checks: string[] = [];
-    const prompts: string[] = [];
     const calls: unknown[][] = [];
     const state = componentFunctions(new URL(`../src/modules/design-hall/${file}.svelte`, import.meta.url), ['approve'], {
       id: 'A', artifact: { id: 'A', title: 'Design A' }, head: { id: 'v1', seq: 1 }, dirty: false,
       detail: {}, split: { usedIn: [] }, usage: { consumers: [] }, approved: null,
-      resolveApprovalConfirmWithReadiness, comments: { items: [], loaded: true, error: null },
-      httpApi: { get: async (path: string) => {
-        checks.push(path);
-        return { open_thread_count: 1, carried_over_count: 0, resolved_thread_count: 0,
-          can_approve_cleanly: false, summary: '1 open thread' };
-      } },
-      confirmer: { ask: (text: string) => { prompts.push(text); return confirm.promise; } },
+      confirmer: { ask: () => confirm.promise },
       api: { approveArtifact: async (...args: unknown[]) => { calls.push(args); return { id: 'A' }; } },
       toasts: { success() {}, error() {} }, toastError: (what: string, err: unknown) => { throw err; },
       loadUsage() {}, plural: (n: number) => String(n), errText: String,
@@ -27,10 +18,6 @@ for (const file of ['ArtifactView', 'brand/BrandEditor']) {
     const pending = state.approve();
     state.head = { id: 'v2', seq: 2 };
     confirm.resolve(true); await pending;
-    if (file === 'ArtifactView') {
-      assert.deepEqual(checks, ['/design/artifacts/A/review/approval-readiness?version_id=v1']);
-      assert.deepEqual(prompts, ['Approve v1 of “Design A”? Warning: 1 open thread']);
-    }
     assert.deepEqual(calls, [['A', 'v1']]);
     assert.equal((file === 'ArtifactView' ? state.detail.approved : state.approved).id, 'v1');
   });

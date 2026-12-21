@@ -12,22 +12,10 @@
   import { loadErrorText } from '../../lib/loadError';
   import Modal from '../../lib/components/Modal.svelte';
   import Icon from '../../lib/components/Icon.svelte';
-  import Badge from '../../lib/components/Badge.svelte';
   import { gitBridge, type RecoveryMode } from '../../lib/diff/gitBridge.svelte';
   import { ListWindow } from '../../lib/listWindow.svelte';
   import { rebasePublishedNote } from './operationState';
   import { planRowKey } from './gitopsPlan';
-  import {
-    annotateReflogReachability,
-    classifyBisectEnvironmentChanges,
-    computeMultiRepoBatchFingerprint,
-    countSkippedInBisectLog,
-    estimateBisectRoundsAfterSkips,
-    interpretMultiRepoApplyReport,
-    validateMultiRepoBatchItems,
-    type BisectEnvironmentAlert,
-    type MultiRepoApplyReportResp,
-  } from './gitWorktreeRecoveryInsights';
 
   let { repoId, initialMode = 'history', initialOnto, onclose, onresolve }: {
     repoId: string; initialMode?: RecoveryMode; initialOnto?: string;
@@ -40,7 +28,7 @@
   let alive = true;
   onDestroy(() => { alive = false; });
   // svelte-ignore state_referenced_locally
-  let mode = $state<RecoveryMode | 'batch'>(initialMode);
+  let mode = $state<RecoveryMode>(initialMode);
   let busy = $state(false);
   // Spoken through the shell's always-mounted region: a status element
   // inserted together with its text is silent in VoiceOver.
@@ -50,100 +38,7 @@
   let error = $state('');
   let entries = $state.raw<GitRecoveryEntry[]>([]);
   let reflogFilter = $state('');
-  let unreachableOnly = $state(false);
   let refSuggestions = $state.raw<string[]>([]);
-  let reachableRefShas = $state.raw<string[]>([]);
-  let unknownRefShas = $state.raw<string[]>([]);
-  let reachabilityComplete = $state(true);
-  let lastBisectSha = $state<string | null>(null);
-  let bisectEnvAlert = $state.raw<BisectEnvironmentAlert | null>(null);
-
-  // OT-13.22: Live candidate range intersected with unique skipped SHAs.
-  interface DaemonBisectInsights {
-    active: boolean;
-    live_candidates: number;
-    active_skipped_shas: string[];
-    total_skipped_refs: number;
-    estimate: {
-      total_candidates: number;
-      skipped_commits: number;
-      testable_candidates: number;
-      min_rounds: number;
-      worst_case_rounds: number;
-      ambiguous_culprit_range: boolean;
-      summary: string;
-    };
-  }
-  let bisectInsights = $state.raw<DaemonBisectInsights | null>(null);
-
-  // OT-13.03: Interrupted branch operation recovery inventory & dry-run plan.
-  interface DaemonInterruptedInventory {
-    interrupted: boolean;
-    operation_kind: string;
-    current_branch?: string | null;
-    original_branch?: string | null;
-    original_head_sha?: string | null;
-    staged_paths: string[];
-    unstaged_paths: string[];
-    untracked_paths: string[];
-    unresolved_paths: { path: string; xy: string; description: string }[];
-    stash?: { stash_oid: string; is_partial_stash: boolean } | null;
-    summary: string;
-  }
-  interface DaemonRecoveryPlan {
-    can_restore_immediately: boolean;
-    blocked_by_unresolved: boolean;
-    steps: string[];
-    warnings: string[];
-  }
-  let interruptedInv = $state.raw<DaemonInterruptedInventory | null>(null);
-  let recoveryPlan = $state.raw<DaemonRecoveryPlan | null>(null);
-
-  // OT-13.02: Multi-repo batch update rehearsal & separately confirmed apply.
-  type BatchStrategy = 'fast_forward' | 'merge' | 'rebase';
-  interface BatchItemDraft {
-    repo_id: string;
-    label: string;
-    selected: boolean;
-    branch: string;
-    expected_base_sha: string;
-    target_ref_or_sha: string;
-    strategy: BatchStrategy;
-  }
-  interface DaemonMultiRepoEntry {
-    label: string;
-    repo_path: string;
-    branch: string;
-    strategy: BatchStrategy;
-    expected_base_sha: string;
-    target_ref_or_sha: string;
-    observed_base_sha?: string | null;
-    resolved_target_sha?: string | null;
-    branch_unchanged_verified: boolean;
-    outcome: { kind: string; detail?: string; message?: string; conflicting_paths?: string[]; dirty_paths?: string[] };
-  }
-  interface DaemonMultiRepoReport {
-    entries: DaemonMultiRepoEntry[];
-    all_clean: boolean;
-    can_apply_atomically: boolean;
-    summary: string;
-  }
-  let batchItems = $state<BatchItemDraft[]>([]);
-  let batchReport = $state.raw<DaemonMultiRepoReport | null>(null);
-  let batchReportRepoIds = $state.raw<string[]>([]);
-  let batchReportFingerprint = $state<string | null>(null);
-  let batchApplyReport = $state.raw<MultiRepoApplyReportResp | null>(null);
-  let batchAppliedSummary = $state<string | null>(null);
-  const currentBatchFingerprint = $derived(computeMultiRepoBatchFingerprint(batchItems));
-  const batchReportCurrent = $derived(
-    Boolean(batchReport && batchReportFingerprint !== null && batchReportFingerprint === currentBatchFingerprint),
-  );
-  function onBatchInputEdited(): void {
-    batchReport = null;
-    batchReportFingerprint = null;
-    batchApplyReport = null;
-    batchAppliedSummary = null;
-  }
   let more = $state(true);
   // svelte-ignore state_referenced_locally
   let onto = $state(initialOnto ?? '');
@@ -164,36 +59,10 @@
     if (h === undefined) { h = `${e.selector}\0${e.sha}\0${e.subject}`.toLowerCase(); entryHayCache.set(e, h); }
     return h;
   }
-  const reflogAnnotated = $derived.by(() => {
-    const reachable = new Set<string>(reachableRefShas);
-    if (reachable.size === 0) {
-      const headEntry = entries.find((e) => e.selector === 'HEAD@{0}');
-      if (headEntry) reachable.add(headEntry.sha);
-    }
-    return annotateReflogReachability(entries, reachable, {
-      unknownShas: new Set(unknownRefShas),
-      complete: reachabilityComplete,
-    });
-  });
   const filteredEntries = $derived.by(() => {
     const q = reflogFilter.trim().toLowerCase();
-    const base = unreachableOnly
-      ? reflogAnnotated.items.filter((e) => e.reachabilityState === 'unreachable')
-      : reflogAnnotated.items;
-    if (!q) return base;
-    return base.filter((e) => entryHay(e).includes(q));
-  });
-  const bisectSkipEstimate = $derived.by(() => {
-    if (!bisect?.active || bisect.finished) return null;
-    if (bisectInsights?.active) {
-      return estimateBisectRoundsAfterSkips(
-        bisectInsights.live_candidates,
-        bisectInsights.active_skipped_shas.length,
-      );
-    }
-    if (bisect.remaining === null) return null;
-    const skipped = countSkippedInBisectLog(bisect.log);
-    return estimateBisectRoundsAfterSkips(bisect.remaining, skipped);
+    if (!q) return entries;
+    return entries.filter((e) => entryHay(e).includes(q));
   });
   let scrollEl = $state<HTMLDivElement | null>(null);
   const histLw = new ListWindow('.entry', { min: 60, overscan: 15, rowH: 52, selfScroll: true });
@@ -235,175 +104,22 @@
   async function loadRefs(): Promise<void> {
     const targetId = id;
     try {
-      const [r, reach] = await Promise.all([
-        api.get<RefsResp>(`/repos/${encodeURIComponent(targetId)}/refs`),
-        api
-          .get<{ reachable_shas: string[]; unknown_shas?: string[]; complete?: boolean }>(
-            `/repos/${encodeURIComponent(targetId)}/reflog/reachability?limit=200`,
-          )
-          .catch(() => null),
-      ]);
+      const r = await api.get<RefsResp>(`/repos/${encodeURIComponent(targetId)}/refs`);
       if (!alive || id !== targetId) return;
       refSuggestions = [
         ...r.local.map((b) => b.name),
         ...r.remote.map((b) => b.name),
         ...r.tags.slice(0, 20).map((t) => t.name),
       ];
-      if (reach && Array.isArray(reach.reachable_shas)) {
-        reachableRefShas = reach.reachable_shas;
-        unknownRefShas = Array.isArray(reach.unknown_shas) ? reach.unknown_shas : [];
-        reachabilityComplete = reach.complete !== false;
-      } else {
-        reachableRefShas = [
-          ...r.local.map((b) => b.sha),
-          ...r.remote.map((b) => b.sha),
-          ...r.tags.map((t) => t.sha),
-        ].filter((s): s is string => typeof s === 'string' && s.length > 0);
-        unknownRefShas = [];
-        reachabilityComplete = false;
-      }
     } catch {
       /* best-effort suggestions */
     }
-  }
-  async function loadInterruptedAndBisect(targetId: string): Promise<void> {
-    const [inv, bi] = await Promise.all([
-      api
-        .get<DaemonInterruptedInventory>(`/repos/${encodeURIComponent(targetId)}/recovery/interrupted`)
-        .catch(() => null),
-      api
-        .get<DaemonBisectInsights>(`/repos/${encodeURIComponent(targetId)}/bisect/insights`)
-        .catch(() => null),
-    ]);
-    if (!alive || id !== targetId) return;
-    interruptedInv = inv;
-    bisectInsights = bi;
-  }
-  async function previewInterruptedPlan(handling: 'refuse_if_unresolved' | 'preserve_unresolved' | 'reset_and_replay_from_backup'): Promise<void> {
-    const targetId = id;
-    await run(async () => {
-      const planRes = await api.post<DaemonRecoveryPlan>(`/repos/${encodeURIComponent(targetId)}/recovery/plan`, {
-        handling,
-        drop_stash_after_restore: false,
-        restore_untracked: true,
-      });
-      if (alive && id === targetId) recoveryPlan = planRes;
-    });
-  }
-  async function executeInterruptedRestore(handling: 'preserve_unresolved' | 'reset_and_replay_from_backup'): Promise<void> {
-    const targetId = id;
-    const label = handling === 'preserve_unresolved' ? 'Preserve unresolved & restore' : 'Reset & replay from backup';
-    const ok = await confirmer.ask(
-      `${label} for interrupted ${interruptedInv?.operation_kind ?? 'operation'}? Original staged vs unstaged state will be reconstructed.`,
-      { title: 'Restore interrupted operation', confirmLabel: label, danger: handling === 'reset_and_replay_from_backup' },
-    );
-    if (!ok || !alive || busy || id !== targetId) return;
-    await run(async () => {
-      await api.post(`/repos/${encodeURIComponent(targetId)}/recovery/restore`, {
-        handling,
-        drop_stash_after_restore: handling === 'reset_and_replay_from_backup',
-        restore_untracked: true,
-      });
-      recoveryPlan = null;
-      toasts.success('Interrupted operation restored');
-      await refresh();
-    });
-  }
-  async function initBatchDrafts(): Promise<void> {
-    if (batchItems.length > 0) return;
-    const repos = git.allRepos.length > 0 ? git.allRepos : git.repos;
-    const seeded: BatchItemDraft[] = [];
-    for (const repo of repos.slice(0, 12)) {
-      const st = git.statusById[repo.id];
-      const branch = st?.branch || 'main';
-      let baseSha = '';
-      try {
-        const r = await api.get<RefsResp>(`/repos/${encodeURIComponent(repo.id)}/refs`);
-        baseSha = r.local.find((b) => b.name === branch || b.is_current)?.sha ?? '';
-      } catch {
-        /* leave editable */
-      }
-      seeded.push({
-        repo_id: repo.id,
-        label: repo.name,
-        selected: repo.id === id,
-        branch,
-        expected_base_sha: baseSha,
-        target_ref_or_sha: st?.upstream || `origin/${branch}`,
-        strategy: 'fast_forward',
-      });
-    }
-    if (alive) batchItems = seeded;
-  }
-  async function rehearseBatch(): Promise<void> {
-    const validation = validateMultiRepoBatchItems(batchItems);
-    if (!validation.ok) {
-      batchReport = null;
-      batchReportFingerprint = null;
-      error = validation.error ?? 'Select at least one complete repository to rehearse.';
-      return;
-    }
-    const picked = validation.selectedItems;
-    const fp = computeMultiRepoBatchFingerprint(batchItems);
-    await run(async () => {
-      batchAppliedSummary = null;
-      batchApplyReport = null;
-      const report = await api.post<DaemonMultiRepoReport>('/git/multi-repo/rehearse', {
-        items: picked.map((p) => ({
-          repo_id: p.repo_id,
-          branch: p.branch.trim(),
-          expected_base_sha: p.expected_base_sha.trim(),
-          target_ref_or_sha: p.target_ref_or_sha.trim(),
-          strategy: p.strategy,
-          label: p.label,
-        })),
-      });
-      if (alive) {
-        batchReport = report;
-        batchReportRepoIds = picked.map((p) => p.repo_id);
-        batchReportFingerprint = fp;
-      }
-    });
-  }
-  async function applyRehearsedBatch(): Promise<void> {
-    if (!batchReport || !batchReportCurrent || !batchReport.all_clean || !batchReport.can_apply_atomically) return;
-    const ok = await confirmer.ask(
-      `Apply rehearsed updates across ${plural(batchReport.entries.length, 'repository', 'repositories')}? Every pinned base SHA and target will be re-verified before moving refs.`,
-      { title: 'Apply rehearsed multi-repo updates', confirmLabel: 'Apply updates', danger: true },
-    );
-    if (!ok || !alive || busy) return;
-    await run(async () => {
-      const res = await api.post<MultiRepoApplyReportResp>('/git/multi-repo/apply', {
-        repo_ids: batchReportRepoIds,
-        report: batchReport,
-        confirmed: true,
-        allow_partial: false,
-      });
-      if (!alive) return;
-      const outcome = interpretMultiRepoApplyReport(res);
-      batchApplyReport = res;
-      batchAppliedSummary = outcome.summary;
-      if (outcome.shouldClearRehearsal) {
-        batchReport = null;
-        batchReportFingerprint = null;
-      }
-      if (outcome.toastTone === 'success') {
-        toasts.success(outcome.headline, outcome.summary);
-      } else if (outcome.toastTone === 'warn') {
-        error = outcome.summary;
-        toasts.warn(outcome.headline, outcome.summary);
-      } else {
-        error = outcome.summary;
-        toasts.error(outcome.headline, outcome.summary);
-      }
-    });
   }
   async function refresh(): Promise<void> {
     const targetId = id;
     await git.refreshStatus(targetId);
     const state = await api.get<GitBisectState>(`/repos/${encodeURIComponent(targetId)}/bisect`);
     if (alive && id === targetId) bisect = state;
-    await loadInterruptedAndBisect(targetId);
     if (alive && id === targetId && mode === 'history') await loadHistory(true);
   }
   onMount(() => {
@@ -494,25 +210,9 @@
     if (action === 'start' && !await confirmer.ask('Start bisect? Git will check out candidate commits for you to test, and End bisect returns to your current branch.', { title: 'Start bisect', confirmLabel: 'Start', danger: false })) return;
     if (!alive || busy || id !== targetId) return;
     await run(async () => {
-      const prevSha = bisect?.current_sha ?? lastBisectSha;
       gitBridge.bisectTargets[targetId] = { good, bad };
       const state = await api.post<GitBisectState>(`/repos/${encodeURIComponent(targetId)}/bisect`, { op: action, good, bad, expected_head: bisect?.current_sha });
-      if (alive && id === targetId) {
-        bisect = state;
-        if (state.active && prevSha && state.current_sha && prevSha !== state.current_sha) {
-          const changed = await api
-            .get<{ files?: { path: string; old_path?: string | null }[] }>(
-              `/repos/${encodeURIComponent(targetId)}/diff?target=${encodeURIComponent(`range:${prevSha}..${state.current_sha}`)}&summary=true`,
-            )
-            .then((d) => (d.files ?? []).map((f) => ({ path: f.path, old_path: f.old_path ?? null })))
-            .catch(() => null);
-          bisectEnvAlert = classifyBisectEnvironmentChanges(prevSha, state.current_sha, changed);
-        } else if (!state.active) {
-          bisectEnvAlert = null;
-        }
-        lastBisectSha = state.active ? state.current_sha : null;
-      }
-      await loadInterruptedAndBisect(targetId);
+      if (alive && id === targetId) bisect = state;
       await git.refreshStatus(targetId);
     });
   }
@@ -524,31 +224,12 @@
       <!-- Mode switch is a segmented control, not three buttons with the active
            one painted as the primary action (which read as "click me"). -->
       <div class="segmented" role="group" aria-label="Recovery tool">
-        {#each [{ id: 'history', label: 'Recovery history' }, { id: 'rebase', label: 'Interactive rebase' }, { id: 'bisect', label: 'Bisect' }, { id: 'batch', label: 'Multi-repo update' }] as tab}
-          <button class:active={mode === tab.id} aria-pressed={mode === tab.id} onclick={() => { mode = tab.id as RecoveryMode | 'batch'; if (tab.id === 'batch') void initBatchDrafts(); }}>{tab.label}</button>
+        {#each [{ id: 'history', label: 'Recovery history' }, { id: 'rebase', label: 'Interactive rebase' }, { id: 'bisect', label: 'Bisect' }] as tab}
+          <button class:active={mode === tab.id} aria-pressed={mode === tab.id} onclick={() => { mode = tab.id as RecoveryMode; }}>{tab.label}</button>
         {/each}
       </div>
       <button class="btn" disabled={busy} onclick={() => run(refresh)}>Refresh</button>
     </nav>
-    {#if interruptedInv?.interrupted}
-      <div class="interrupted-box" role="region" aria-label="Interrupted operation recovery" data-testid="interrupted-recovery-panel">
-        <p><strong>Interrupted operation detected:</strong> {interruptedInv.summary}</p>
-        {#if interruptedInv.unresolved_paths.length > 0}
-          <p class="dim">Unresolved paths: {interruptedInv.unresolved_paths.map((u) => `${u.path} (${u.xy})`).join(', ')}</p>
-        {/if}
-        <div class="actions">
-          <button type="button" class="btn small" disabled={busy} onclick={() => void previewInterruptedPlan('preserve_unresolved')}>Preview recovery plan</button>
-          <button type="button" class="btn small" disabled={busy} onclick={() => void executeInterruptedRestore('preserve_unresolved')}>Preserve unresolved &amp; restore…</button>
-          <button type="button" class="btn small danger" disabled={busy} onclick={() => void executeInterruptedRestore('reset_and_replay_from_backup')}>Reset &amp; replay from backup…</button>
-        </div>
-        {#if recoveryPlan}
-          <ul class="plan-steps">
-            {#each recoveryPlan.steps as step (step)}<li>{step}</li>{/each}
-            {#each recoveryPlan.warnings as w (w)}<li class="error">{w}</li>{/each}
-          </ul>
-        {/if}
-      </div>
-    {/if}
     {#if error}<p class="error" use:announceShown={{ text: error, assertive: true }}>{error}</p>{/if}
     {#if busy}<p>Working…</p>{/if}
     <datalist id="git-recovery-refs-{id}">
@@ -559,37 +240,19 @@
     {#if mode === 'history'}
       <p>Browse previous HEAD positions and the tips Otto kept before a delete, reset, amend, rebase or discard (30 days). Recover creates a new branch without moving your current branch.</p>
       {#if entries.length > 0}
-        <div class="reflog-bar">
-          <input
-            type="search"
-            dir="auto"
-            placeholder="Filter reflog by selector, SHA, or message…"
-            aria-label="Filter recovery history"
-            bind:value={reflogFilter}
-          />
-          <button
-            type="button"
-            class="btn small ghost"
-            aria-pressed={unreachableOnly}
-            data-testid="reflog-unreachable-toggle"
-            title="Show commits not currently on HEAD or kept by Otto (read-only)"
-            onclick={() => (unreachableOnly = !unreachableOnly)}
-          >Unreachable ({reflogAnnotated.unreachableCount})</button>
-        </div>
+        <input
+          type="search"
+          dir="auto"
+          placeholder="Filter reflog by selector, SHA, or message…"
+          aria-label="Filter recovery history"
+          bind:value={reflogFilter}
+        />
       {/if}
       <div class="scroll" bind:this={scrollEl} bind:clientHeight={histLw.viewH} onscroll={histLw.onscroll}>
         {#if histWin.top}<div style:height="{histWin.top}px" aria-hidden="true"></div>{/if}
         {#each filteredEntries.slice(histWin.start, histWin.end) as entry (entry.selector)}
           <div class="entry">
-            <div>
-              <code>{entry.selector} · {entry.sha.slice(0, 10)}</code>
-              {#if entry.reachabilityState === 'unreachable'}
-                <Badge tone="warn" variant="outline" label="Unreachable" title={entry.recoveryCommand} />
-              {:else if entry.reachabilityState === 'unknown'}
-                <Badge tone="neutral" variant="outline" label="Unverified" title="Reachability could not be fully verified" />
-              {/if}
-              <p>{entry.subject}</p>
-            </div>
+            <div><code>{entry.selector} · {entry.sha.slice(0, 10)}</code><p>{entry.subject}</p></div>
             <button
               type="button"
               class="icon-btn"
@@ -645,7 +308,7 @@
           <button class="btn primary" disabled={busy || firstKept < 0 || invalidFold} onclick={startRebase}>Start rebase…</button>
         {/if}
       {/if}
-    {:else if mode === 'bisect'}
+    {:else}
       {#if bisect?.active}
         <p>{bisect.finished ? 'First bad commit found' : 'Test the current candidate, then mark the result.'}</p>
         <div class="entry"><div><code>{bisect.first_bad ?? bisect.current_sha}</code><p>{bisect.current_subject}</p></div>
@@ -657,16 +320,7 @@
             aria-label="Copy bisect commit SHA"
           ><Icon name="copy" size={12} /></button>
           <button class="btn" onclick={() => inspect(bisect!.first_bad ?? bisect!.current_sha)}>Inspect in graph</button></div>
-        {#if bisectSkipEstimate}
-          <p class="bisect-est" class:warn={bisectSkipEstimate.ambiguousCulpritRange} data-testid="bisect-skip-estimate">
-            {bisectSkipEstimate.summary}
-          </p>
-        {:else if bisect.remaining !== null && !bisect.finished}
-          <p>{plural(bisect.remaining, 'commit')} {bisect.remaining === 1 ? 'remains' : 'remain'} in the range.</p>
-        {/if}
-        {#if bisectEnvAlert?.requiresAttention}
-          <p class="bisect-env-warn" role="note" data-testid="bisect-env-alert">{bisectEnvAlert.summary}</p>
-        {/if}
+        {#if bisect.remaining !== null && !bisect.finished}<p>{plural(bisect.remaining, 'commit')} {bisect.remaining === 1 ? 'remains' : 'remain'} in the range.</p>{/if}
         <div class="actions">
           {#if !bisect.finished}
             <button class="btn primary" disabled={busy} onclick={() => bisectAction('good')}>Works (good)</button>
@@ -684,82 +338,6 @@
         <button class="btn primary" disabled={busy || !good.trim() || !bad.trim()} onclick={() => bisectAction('start')}>Start bisect…</button>
       {/if}
     {/if}
-    {#if mode === 'batch'}
-      <div class="batch-box" data-testid="multi-repo-rehearsal-panel">
-        <p>Rehearse branch updates across multiple repositories against pinned base SHAs before moving any branch tip.</p>
-        {#if batchAppliedSummary}<p class="dim">{batchAppliedSummary}</p>{/if}
-        <div class="scroll">
-          {#each batchItems as item, idx (item.repo_id)}
-            <div class="entry">
-              <input type="checkbox" bind:checked={item.selected} onchange={onBatchInputEdited} aria-label="Include {item.label}" disabled={busy} />
-              <div>
-                <strong>{item.label}</strong>
-                <div class="batch-fields">
-                  <input dir="ltr" bind:value={item.branch} oninput={onBatchInputEdited} placeholder="Branch" aria-label="Branch for {item.label}" disabled={busy} />
-                  <input dir="ltr" bind:value={item.expected_base_sha} oninput={onBatchInputEdited} placeholder="Pinned base SHA" aria-label="Pinned base SHA for {item.label}" disabled={busy} />
-                  <input dir="ltr" bind:value={item.target_ref_or_sha} oninput={onBatchInputEdited} placeholder="Target ref or SHA" aria-label="Target ref for {item.label}" disabled={busy} />
-                  <select bind:value={item.strategy} onchange={onBatchInputEdited} aria-label="Strategy for {item.label}" disabled={busy}>
-                    <option value="fast_forward">Fast-forward</option>
-                    <option value="merge">Merge</option>
-                    <option value="rebase">Rebase</option>
-                  </select>
-                </div>
-              </div>
-            </div>
-          {/each}
-        </div>
-        <div class="actions">
-          <button type="button" class="btn" disabled={busy} onclick={() => void rehearseBatch()}>Rehearse batch (dry run)</button>
-          <button
-            type="button"
-            class="btn primary"
-            data-testid="multi-repo-apply-btn"
-            disabled={busy || !batchReport || !batchReportCurrent || !batchReport.all_clean || !batchReport.can_apply_atomically}
-            onclick={() => void applyRehearsedBatch()}
-          >Apply rehearsed updates…</button>
-        </div>
-        {#if batchApplyReport}
-          <div class="scroll" data-testid="multi-repo-apply-report">
-            {#each batchApplyReport.entries as a (`${a.repo_path}:${a.branch}`)}
-              <div class="entry">
-                <div>
-                  <strong>{a.label}</strong> · <code>{a.branch}</code>
-                  <p class="dim">
-                    {#if a.outcome.kind === 'updated'}
-                      Updated {a.outcome.before_sha?.slice(0, 8)} → {a.outcome.after_sha?.slice(0, 8)}
-                    {:else if a.outcome.kind === 'already_up_to_date'}
-                      Already up to date ({a.outcome.sha?.slice(0, 8)})
-                    {:else if a.outcome.kind === 'skipped'}
-                      Skipped — {a.outcome.reason ?? 'not applied'}
-                    {:else}
-                      Failed — {a.outcome.error ?? 'apply error'}
-                    {/if}
-                  </p>
-                </div>
-                <Badge
-                  tone={a.outcome.kind === 'updated' || a.outcome.kind === 'already_up_to_date' ? 'ok' : a.outcome.kind === 'failed' ? 'bad' : 'warn'}
-                  label={a.outcome.kind}
-                />
-              </div>
-            {/each}
-          </div>
-        {/if}
-        {#if batchReport}
-          <p class="dim">{batchReport.summary}</p>
-          <div class="scroll" data-testid="multi-repo-rehearsal-report">
-            {#each batchReport.entries as e (`${e.repo_path}:${e.branch}`)}
-              <div class="entry">
-                <div>
-                  <strong>{e.label}</strong> · <code>{e.branch}</code> → <code>{e.target_ref_or_sha}</code>
-                  <p class="dim">Outcome: {e.outcome.kind}{e.outcome.conflicting_paths?.length ? ` (${e.outcome.conflicting_paths.join(', ')})` : ''}{e.outcome.detail ? ` — ${e.outcome.detail}` : ''}{e.outcome.message ? ` — ${e.outcome.message}` : ''}</p>
-                </div>
-                <Badge tone={e.outcome.kind === 'clean_fast_forward' || e.outcome.kind === 'clean_merge' ? 'ok' : 'warn'} label={e.outcome.kind} />
-              </div>
-            {/each}
-          </div>
-        {/if}
-      </div>
-    {/if}
   </div>
 </Modal>
 <style>
@@ -775,13 +353,5 @@
   code { font-size: var(--fs-xs); overflow-wrap: anywhere; }
   pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 25vh; overflow: auto; }
   .error { color: var(--danger); }
-  .reflog-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-  .reflog-bar input { flex: 1; min-inline-size: 180px; }
-  .bisect-est { font-size: var(--fs-s); color: var(--text-dim); }
-  .bisect-est.warn, .bisect-env-warn { padding: 6px 8px; border-radius: var(--radius-s); background: var(--warning-soft); color: var(--text); font-size: var(--fs-s); }
-  .interrupted-box { padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--warning-soft); display: flex; flex-direction: column; gap: 6px; font-size: var(--fs-s); }
-  .plan-steps { margin: 4px 0 0; padding-inline-start: 18px; font-size: var(--fs-xs); display: grid; gap: 2px; }
-  .batch-box { display: flex; flex-direction: column; gap: 8px; }
-  .batch-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 6px; margin-block-start: 4px; }
   @media (max-width: 640px) { .entry { flex-wrap: wrap; } .entry > div { flex-basis: 55%; } }
 </style>

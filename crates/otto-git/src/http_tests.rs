@@ -2501,7 +2501,6 @@ async fn pr_diff_reads_the_memo_lifetime_beside_the_diff() {
                 old_path: None,
                 full: None,
                 rev: Some("abc1234def01".into()),
-                base_rev: None,
                 ignore_whitespace: false,
             }),
         )

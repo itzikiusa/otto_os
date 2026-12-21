@@ -233,14 +233,6 @@ async fn reflect_pool_cached(
 pub struct GrpcDescribeReq {
     #[serde(default)]
     pub proto: String,
-    #[serde(default)]
-    pub validation: Option<GrpcValidation>,
-}
-
-#[derive(Deserialize, Clone)]
-pub struct GrpcValidation {
-    method: String,
-    body: String,
 }
 
 #[derive(Serialize)]
@@ -265,10 +257,6 @@ pub struct GrpcServiceInfo {
 #[derive(Serialize)]
 pub struct GrpcDescribeResp {
     services: Vec<GrpcServiceInfo>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    revision: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    validated: Option<bool>,
 }
 
 /// Compile `.proto` source into a `prost-reflect` descriptor pool.
@@ -343,25 +331,10 @@ fn services_from_pool(pool: &DescriptorPool) -> Vec<GrpcServiceInfo> {
 /// Compile the uploaded `.proto` (cached) and list its services/methods.
 pub async fn describe(req: &GrpcDescribeReq) -> Result<GrpcDescribeResp, Error> {
     let pool = pool_from_proto_cached(&req.proto).await?;
-    let validation = req.validation.clone();
-    let services = tokio::task::spawn_blocking(move || {
-        if let Some(input) = validation {
-            let method = find_method(&pool, &input.method)
-                .ok_or_else(|| invalid("The method is missing from this descriptor"))?;
-            if method.is_client_streaming() {
-                return Err(invalid("Client-streaming methods are unsupported"));
-            }
-            decode_payload(method.input(), &input.body)?;
-        }
-        Ok(services_from_pool(&pool))
-    })
-    .await
-    .map_err(|e| upstream(format!("proto describe failed: {e}")))??;
-    Ok(GrpcDescribeResp {
-        services,
-        revision: Some(sha_key(&[&req.proto])),
-        validated: req.validation.as_ref().map(|_| true),
-    })
+    let services = tokio::task::spawn_blocking(move || services_from_pool(&pool))
+        .await
+        .map_err(|e| upstream(format!("proto describe failed: {e}")))?;
+    Ok(GrpcDescribeResp { services })
 }
 
 /// Build a JSON skeleton for a message under depth, cycle, node, and byte caps.
@@ -601,24 +574,6 @@ fn find_method(pool: &DescriptorPool, path: &str) -> Option<MethodDescriptor> {
     methods.into_iter().find(|m| m.name() == method)
 }
 
-/// The local descriptor check and the outbound call must accept identical
-/// messages. Avoid reflecting field values into diagnostic text.
-fn decode_payload(input: MessageDescriptor, body: &str) -> Result<DynamicMessage, Error> {
-    let mut de =
-        serde_json::Deserializer::from_str(if body.trim().is_empty() { "{}" } else { body });
-    let mismatch = |e: serde_json::Error| {
-        invalid(format!(
-            "request JSON does not match message {} at line {}, column {}. Check field names and types.",
-            input.full_name(),
-            e.line(),
-            e.column()
-        ))
-    };
-    let message = DynamicMessage::deserialize(input.clone(), &mut de).map_err(mismatch)?;
-    de.end().map_err(mismatch)?;
-    Ok(message)
-}
-
 /// Invoke `req.method` (unary or server-streaming). `allow_local` is the
 /// workspace's explicit opt-in for local/private targets (grpc against a dev
 /// server on localhost is a first-class API-client use case) — honoured by
@@ -645,7 +600,15 @@ pub async fn invoke(req: GrpcInvokeReq, allow_local: bool) -> Result<ApiResponse
     let server_streaming = method.is_server_streaming();
 
     // Parse the JSON request body into a dynamic message.
-    let request_msg = decode_payload(method.input(), &req.body)?;
+    let input_desc = method.input();
+    let body_text = if req.body.trim().is_empty() {
+        "{}".to_string()
+    } else {
+        req.body.clone()
+    };
+    let mut de = serde_json::Deserializer::from_str(&body_text);
+    let request_msg = DynamicMessage::deserialize(input_desc, &mut de)
+        .map_err(|e| invalid(format!("request JSON does not match message: {e}")))?;
 
     let started = Instant::now();
     let mut trace = vec![TraceStep {
@@ -1490,11 +1453,7 @@ pub async fn reflect(req: &GrpcReflectReq, allow_local: bool) -> Result<GrpcDesc
     let services = tokio::task::spawn_blocking(move || services_from_pool(&pool))
         .await
         .map_err(|e| upstream(format!("proto reflect describe failed: {e}")))?;
-    Ok(GrpcDescribeResp {
-        services,
-        revision: None,
-        validated: None,
-    })
+    Ok(GrpcDescribeResp { services })
 }
 
 fn dynamic_to_json(msg: &DynamicMessage) -> String {
@@ -1543,27 +1502,6 @@ mod tests {
           rpc SayHello (HelloRequest) returns (HelloReply);
         }
     "#;
-
-    #[tokio::test]
-    async fn describe_validates_exact_revision_without_invoking_server() {
-        let mut req = GrpcDescribeReq {
-            proto: SAMPLE.to_string(),
-            validation: Some(GrpcValidation {
-                method: "/demo.Greeter/SayHello".to_string(),
-                body: r#"{"count":4}"#.to_string(),
-            }),
-        };
-        let result = describe(&req).await.unwrap();
-        assert_eq!(result.validated, Some(true));
-        assert_eq!(
-            result.revision.as_deref(),
-            Some(sha_key(&[SAMPLE]).as_str())
-        );
-        req.proto = SAMPLE.replace("int32 count", "bool count");
-        assert!(describe(&req).await.is_err());
-        req.validation.as_mut().unwrap().body = "{} {}".to_owned();
-        assert!(describe(&req).await.is_err());
-    }
 
     /// Perf guard (F6/F11): a .proto is compiled once per content (on the
     /// blocking pool) and the TTL cache is bounded and expires.

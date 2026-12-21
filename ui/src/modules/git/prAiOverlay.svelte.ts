@@ -11,19 +11,15 @@ import {
   listFindings,
   waiveFinding,
 } from '../../lib/api/client';
-import type { CommentTriage, Finding, Review, ReviewComment, ReviewStatus, ReviewTriage } from '../../lib/api/types';
+import type { Finding, Review, ReviewComment } from '../../lib/api/types';
 import { confirmer } from '../../lib/confirm.svelte';
 import { confirmOutward } from '../../lib/confirmOutward';
-import { findingBus, reviewBus } from '../../lib/events.svelte';
+import { reviewBus } from '../../lib/events.svelte';
 import { toasts } from '../../lib/toast.svelte';
 import { toastError } from '../../lib/toastError';
 import { prAgentBridge } from './pr-agent-bridge.svelte';
 import { askDismissal } from './reviewTriageApi';
-import {
-  classifyOverlayEventAction,
-  type AiOverlayItem,
-  type DiffAiOverlayData,
-} from './diffAiOverlay';
+import type { AiOverlayItem, DiffAiOverlayData } from './diffAiOverlay';
 
 export interface PrAiOverlayHost {
   repoId: () => string;
@@ -34,100 +30,50 @@ export interface PrAiOverlayHost {
 
 const PR_WHO = 'The PR author and reviewers see it, posted under your git account.';
 
-export function createPrAiOverlay(host: PrAiOverlayHost): {
-  readonly data: DiffAiOverlayData;
-  readonly status: ReviewStatus | null;
-  readonly reviewId: string | null;
-  refresh: () => void;
-} {
+export function createPrAiOverlay(host: PrAiOverlayHost): { readonly data: DiffAiOverlayData; refresh: () => void } {
   let reviewId = $state<string | null>(null);
-  let status = $state<ReviewStatus | null>(null);
   let comments = $state.raw<ReviewComment[]>([]);
   let findings = $state.raw<Finding[]>([]);
-  let triage = $state.raw<CommentTriage[]>([]);
   let seq = 0;
-  let findingsSeq = 0;
 
   async function load(rid: string, num: number): Promise<void> {
     const mySeq = ++seq;
-    const myFindingsSeq = ++findingsSeq;
     try {
       const r = await api.get<Review>(`/repos/${encodeURIComponent(rid)}/prs/${num}/review`);
       if (mySeq !== seq) return;
       reviewId = r.id;
-      status = r.status ?? null;
       comments = r.comments ?? [];
-      const [fs, tr] = await Promise.all([
-        listFindings(r.id).catch(() => [] as Finding[]),
-        api.get<ReviewTriage>(`/reviews/${encodeURIComponent(r.id)}/triage`).catch(() => null),
-      ]);
-      if (mySeq !== seq || myFindingsSeq !== findingsSeq) return;
+      const fs = await listFindings(r.id).catch(() => [] as Finding[]);
+      if (mySeq !== seq) return;
       findings = fs;
-      triage = tr?.comments ?? [];
     } catch (e) {
       if (mySeq !== seq) return;
       if (e instanceof ApiError && e.status === 404) {
         reviewId = null;
-        status = null;
         comments = [];
         findings = [];
-        triage = [];
       }
     }
-  }
-
-  async function loadFindingsOnly(rid: string, num: number, revId: string): Promise<void> {
-    const myFindingsSeq = ++findingsSeq;
-    const [fs, tr] = await Promise.all([
-      listFindings(revId).catch(() => null),
-      api.get<ReviewTriage>(`/reviews/${encodeURIComponent(revId)}/triage`).catch(() => null),
-    ]);
-    if (!fs || myFindingsSeq !== findingsSeq) return;
-    if (host.repoId() !== rid || host.prNumber() !== num || reviewId !== revId) return;
-    findings = fs;
-    if (tr?.comments) triage = tr.comments;
   }
 
   $effect(() => {
     const rid = host.repoId();
     const num = host.prNumber();
     untrack(() => {
-      findingsSeq += 1;
       reviewId = null;
-      status = null;
       comments = [];
       findings = [];
-      triage = [];
       void load(rid, num);
     });
   });
 
-  // OT-14.29: Always re-query this PR's latest review on reviewBus events so a
-  // newly created re-run (review B replacing completed review A) is adopted
-  // immediately without remounting PrDetail.
   $effect(() => {
-    const tick = reviewBus.tick;
+    const _tick = reviewBus.tick;
     const evId = reviewBus.reviewId;
+    if (!evId) return;
     const cur = untrack(() => reviewId);
-    const action = classifyOverlayEventAction(cur, evId, tick, 'review');
-    if (action === 'ignore') return;
+    if (cur && cur !== evId) return;
     void load(untrack(host.repoId), untrack(host.prNumber));
-  });
-
-  // OT-14.29: Keep the persistent AI review tab indicator and inline overlay
-  // in sync with finding triage updates (fixed/waived/false_positive/reopened)
-  // that arrive on findingBus without a review_changed event — and reload the
-  // latest PR review if a different review ID emits findings (e.g. after re-run).
-  $effect(() => {
-    const tick = findingBus.tick;
-    const evId = findingBus.reviewId;
-    const cur = untrack(() => reviewId);
-    const action = classifyOverlayEventAction(cur, evId, tick, 'finding');
-    if (action === 'ignore') return;
-    const rid = untrack(host.repoId);
-    const num = untrack(host.prNumber);
-    if (action === 'findings' && cur) void loadFindingsOnly(rid, num, cur);
-    else void load(rid, num);
   });
 
   async function onEditComment(c: ReviewComment, body: string): Promise<boolean> {
@@ -247,7 +193,6 @@ export function createPrAiOverlay(host: PrAiOverlayHost): {
   const data: DiffAiOverlayData = $derived({
     comments,
     findings,
-    triage,
     onEditComment,
     onPostComment,
     onDismissItem,
@@ -257,12 +202,6 @@ export function createPrAiOverlay(host: PrAiOverlayHost): {
   return {
     get data() {
       return data;
-    },
-    get status() {
-      return status;
-    },
-    get reviewId() {
-      return reviewId;
     },
     refresh() {
       void load(host.repoId(), host.prNumber());

@@ -21,11 +21,9 @@ use otto_core::paths::safe_component;
 
 pub mod blender;
 pub mod forma;
-pub mod governance;
 pub mod http;
 pub mod product;
 pub mod review_static;
-pub mod rollback;
 pub mod source;
 
 pub use blender::{
@@ -74,7 +72,7 @@ pub enum InstallState {
 
 /// Read a single scalar `key:` from the first frontmatter block of a SKILL.md body.
 /// Returns the trimmed, unquoted value, or `None` if absent.
-pub(crate) fn frontmatter_value(body: &str, key: &str) -> Option<String> {
+fn frontmatter_value(body: &str, key: &str) -> Option<String> {
     let mut lines = body.lines();
     // The body must open with a `---` fence to have frontmatter.
     if lines.next().map(str::trim) != Some("---") {

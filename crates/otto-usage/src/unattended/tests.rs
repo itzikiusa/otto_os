@@ -18,7 +18,6 @@ fn at(minutes: i64) -> DateTime<Utc> {
 
 fn reading(minutes: i64, left: f64) -> Reading {
     Reading {
-        pace: None,
         login: plan().login,
         window: plan().window,
         label: "Fixture".into(),
@@ -145,25 +144,4 @@ async fn disabled_or_disabling_never_resolves_provider_evidence() {
         .unwrap();
     assert!(status.config.is_none() && status.windows.is_empty());
     guard().admit().await.unwrap();
-}
-
-#[test]
-fn reserve_uses_only_the_chosen_window_and_never_projects_across_a_reset() {
-    let mut row = reading(-2, 50.);
-    row.resets_at = Some(at(60));
-    row.pace = Some(otto_core::api::QuotaPace {
-        since: at(-12),
-        samples: 3,
-        points_per_hour: 15.,
-        slow: 10.,
-        fast: 20.,
-    });
-    let mut other = reading(-1, 90.);
-    other.login = "codex:account:other".into();
-    assert!(permits(&plan(), &[other.clone(), row.clone()], at(-1))
-        .unwrap_err()
-        .contains("next interval"));
-    row.resets_at = Some(at(5));
-    assert_eq!(permits(&plan(), &[other.clone(), row], at(-1)), Ok(at(0)));
-    assert_eq!(permits(&plan(), &[other], at(-1)), Err(MISSING));
 }

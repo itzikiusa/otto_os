@@ -84,7 +84,7 @@ pub async fn list(ctx: &dyn RoomsCtx, owner: &str) -> Result<Vec<RoomSnapshot>> 
             return Err(Error::Unauthorized);
         }
         if auth.epoch >= room.grant_epoch {
-            room.driver = auth.driver.unwrap_or_else(|| room.owner_member.clone());
+            room.driver = auth.driver.unwrap_or_else(|| room.host.clone());
             room.grant_epoch = auth.epoch;
         }
         result.push(room.summary_snapshot(&room.host)?);
@@ -113,14 +113,13 @@ pub async fn invite(
     role: RoomRole,
 ) -> Result<RoomInvite> {
     let (origin, pin) = ice::invite_origin(ctx).await?;
-    let (invite_id, invite) = ctx.rooms().issue_invite(id, owner, role).await?;
+    let invite = ctx.rooms().invite(id, owner, role).await?;
     let url = match pin {
         Some(sha256) => format!("{origin}/#/room/{id}/{invite}/{sha256}"),
         None => format!("{origin}/#/room/{id}/{invite}"),
     };
     authority::audit(ctx, id, Some(actor.into()), None, "invite").await;
     Ok(RoomInvite {
-        id: invite_id,
         invite,
         url,
         expires_at: (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339(),

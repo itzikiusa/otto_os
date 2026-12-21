@@ -23,10 +23,19 @@ const PAGE_CACHE_FRESH_MS = 60_000;
 const PAGE_CACHE_MAX = 16;
 
 function lsGet(key: string): string | null {
-  try { return localStorage.getItem(key); } catch { return null; }
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
 }
 function lsSet(key: string, val: string | null): void {
-  try { if (val === null) localStorage.removeItem(key); else localStorage.setItem(key, val); } catch { /* private mode / quota */ }
+  try {
+    if (val === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, val);
+  } catch {
+    /* private mode / quota — the binding just won't persist */
+  }
 }
 
 /** A `mode:"live"` tab only skips the reader fetch where something actually
@@ -56,13 +65,6 @@ function reconcileRead<T extends { id: string }>(before: T[], now: T[], rows: T[
   ];
 }
 
-interface ActiveSummarizeJob {
-  url: string;
-  scopeKey: string;
-  ctl: AbortController;
-  promise: Promise<{ summary: string; engine: string; degraded: boolean }>;
-}
-
 class BrowserStore {
   tabs: BrowserTab[] = $state.raw([]);
   loadingTabs = $state(false);
@@ -71,15 +73,8 @@ class BrowserStore {
   activeId: string | null = $state(null);
   /** The active tab's fetched page (reader mode), or null while loading/empty. */
   page: BrowserPage | null = $state.raw(null);
-  /** Canonical `(workspaceId, userId)` scope that owns `page` — published
-   *  atomically with `page` so views render reactively without a WeakSet race (OT-23.02). */
-  pageOwnerScope = $state('');
-  /** True when `page` was served from this identity's local tab cache without a
-   *  fresh network fetch (OT-23.12). */
-  pageFromCache = $state(false);
   loadingPage = $state(false);
   pageError = $state('');
-  private failedPageUrl = '';
   /** Annotations for the active tab's URL. */
   annotations: BrowserAnnotation[] = $state.raw([]);
   /** Inline error when fetching annotations fails without wiping matching marks (#105). */
@@ -95,46 +90,6 @@ class BrowserStore {
    *  react (focus + hint) without the dock having to diff the list. */
   markTick = $state(0);
   private wsId = '';
-  private userId = '';
-
-  /** Canonical `(workspaceId, userId)` scope key matching `identityScopeKey`. */
-  private currentScopeKey(): string {
-    const ws = this.wsId.trim();
-    const uid = this.userId.trim();
-    if (!ws && !uid) return '';
-    return `ws:${ws}\u001fuser:${uid}`;
-  }
-
-  /** Reset the visible reader page fields without touching tab selection. */
-  private clearPageFields(): void {
-    this.page = null;
-    this.pageOwnerScope = '';
-    this.pageFromCache = false;
-  }
-
-  /** Reset annotations and owner metadata (optionally clearing the inline error). */
-  private clearAnnotationFields(clearError = true): void {
-    this.annotations = [];
-    this.annotationsOwner = null;
-    if (clearError) this.annotationsError = '';
-  }
-
-  /** Bind store requests and per-tab Reader cache entries to the active signed-in
-   *  user (OT-23.02). Switching users cancels in-flight fetches and evicts old cache. */
-  setUserScope(userId: string | null | undefined): void {
-    const next = (userId ?? '').trim();
-    if (next === this.userId) return;
-    // A sign-in change invalidates cached pages across every workspace.
-    this.pageCache.clear();
-    this.userId = next;
-    this.pageSeq++;
-    this.annotationSeq++;
-    this.clearPageFields();
-    this.pageError = '';
-    this.loadingPage = false;
-    this.clearAnnotationFields();
-    this.clearSummary();
-  }
   /** Request token for page loads: a slow fetch (up to 30 s) for tab A must
    *  not land over tab B's page — or another workspace's — after a switch. */
   private pageSeq = 0;
@@ -183,9 +138,11 @@ class BrowserStore {
       this.pageSeq++;
       this.tabs = [];
       this.activeId = null;
-      this.clearPageFields();
+      this.page = null;
       this.pageError = '';
-      this.clearAnnotationFields();
+      this.annotations = [];
+      this.annotationsOwner = null;
+      this.annotationsError = '';
       this.loadingPage = false;
       this.selectionSeq++;
       this.clearSummary();
@@ -223,11 +180,15 @@ class BrowserStore {
     if (!tab || (previous?.url === tab.url && previous.mode === tab.mode)) return;
     if (previous?.url !== tab.url) {
       this.clearSummary();
-      if (!this.annotationsMatch(this.wsId, tab.url)) this.clearAnnotationFields();
+      if (!this.annotationsMatch(this.wsId, tab.url)) {
+        this.annotations = [];
+        this.annotationsOwner = null;
+        this.annotationsError = '';
+      }
     }
     if (isNativeLive(tab)) {
       this.pageSeq++;
-      this.clearPageFields();
+      this.page = null;
       this.loadingPage = false;
       this.pageError = '';
     } else if (this.page?.url !== tab.url || !previous || isNativeLive(previous)) {
@@ -251,21 +212,26 @@ class BrowserStore {
     if (selSeq === this.selectionSeq) {
       this.selectionSeq++;
       this.activeId = tab.id;
-      this.clearPageFields();
-      this.clearAnnotationFields();
+      this.page = null;
+      this.annotations = [];
+      this.annotationsOwner = null;
+      this.annotationsError = '';
       this.clearSummary();
       await this.loadPage(url);
     }
     return tab;
   }
 
-  /** Deselect the active tab (fresh "new tab" state; nothing closed/navigated). */
+  /** Deselect the active tab (the URL bar clears for a fresh "new tab" entry;
+   *  nothing is closed or navigated until the user submits a URL). */
   deselect(): void {
     this.selectionSeq++;
-    this.pageSeq++;
+    this.pageSeq++; // an in-flight reader load must not repopulate the blank tab
     this.activeId = null;
-    this.clearPageFields();
-    this.clearAnnotationFields();
+    this.page = null;
+    this.annotations = [];
+    this.annotationsOwner = null;
+    this.annotationsError = '';
     this.pageError = '';
     this.loadingPage = false;
     this.clearSummary();
@@ -273,22 +239,26 @@ class BrowserStore {
 
   select(id: string): void {
     this.selectionSeq++;
+    // The summary panel belongs to the page it summarized.
     if (id !== this.activeId) {
-      this.clearPageFields();
+      this.page = null;
       this.clearSummary();
-      this.clearAnnotationFields(false);
+      this.annotations = [];
+      this.annotationsOwner = null;
     }
     this.activeId = id;
     this.annotationsError = '';
     const tab = this.activeTab;
+    // A live tab that's actually rendered natively skips the reader fetch —
+    // off Rune it still falls back to reader (isNativeLive is false there).
     if (tab && !isNativeLive(tab)) {
-      // Per-tab cache is keyed by workspace AND user; stale entries revalidate in background.
+      // Switching back to a tab is instant from the per-tab page cache; only
+      // an entry older than PAGE_CACHE_FRESH_MS revalidates (in the
+      // background — the cached page stays on screen meanwhile).
       const hit = this.cachedPage(tab.url);
       if (hit) {
         this.pageSeq++;
         this.page = hit.page;
-        this.pageOwnerScope = this.currentScopeKey();
-        this.pageFromCache = true;
         this.pageError = '';
         this.loadingPage = false;
         void this.loadAnnotations(tab.url);
@@ -298,7 +268,7 @@ class BrowserStore {
       }
     } else {
       this.pageSeq++;
-      this.clearPageFields();
+      this.page = null;
       this.pageError = '';
       this.loadingPage = false;
     }
@@ -359,8 +329,6 @@ class BrowserStore {
     const wasActive = this.activeId === id;
     const previous = {
       page: this.page,
-      pageOwnerScope: this.pageOwnerScope,
-      pageFromCache: this.pageFromCache,
       annotations: this.annotations,
       annotationsOwner: this.annotationsOwner,
       error: this.pageError,
@@ -368,10 +336,13 @@ class BrowserStore {
     const workspace = this.workspaceGeneration;
     if (wasActive) {
       this.clearSummary();
+      // Invalidate before either await: the old reader can finish while the
+      // close request (or its preceding PATCH) is still pending.
       this.pageSeq++;
       this.annotationSeq++;
-      this.clearPageFields();
-      this.clearAnnotationFields(false);
+      this.page = null;
+      this.annotations = [];
+      this.annotationsOwner = null;
       this.pageError = '';
       this.loadingPage = false;
     }
@@ -382,8 +353,6 @@ class BrowserStore {
     } catch (e) {
       if (wasActive && this.activeId === id && this.workspaceGeneration === workspace && this.pageSeq === sequence) {
         this.page = previous.page;
-        this.pageOwnerScope = previous.pageOwnerScope;
-        this.pageFromCache = previous.pageFromCache;
         this.annotations = previous.annotations;
         this.annotationsOwner = previous.annotationsOwner;
         this.pageError = previous.error;
@@ -407,17 +376,21 @@ class BrowserStore {
       if (this.activeId) {
         const tab = this.activeTab;
         if (tab && !isNativeLive(tab)) await this.loadPage(tab.url);
-        else { this.page = null; this.pageError = ''; }
+        else {
+          this.page = null;
+          this.pageError = '';
+        }
       } else {
         this.page = null;
-        this.clearAnnotationFields(false);
+        this.annotations = [];
+        this.annotationsOwner = null;
       }
     }
   }
 
   /** Navigate the active tab to a new URL: fetches the page, then patches the
    *  tab (adopts the fetched title) so the tab strip + history stay in sync. */
-  async navigate(url: string, opts: { fresh?: boolean } = {}): Promise<void> {
+  async navigate(url: string): Promise<void> {
     this.clearSummary();
     const tab = this.activeTab;
     if (!tab) {
@@ -440,7 +413,7 @@ class BrowserStore {
       return;
     }
     const selection = this.selectionSeq;
-    const page = await this.loadPage(url, opts);
+    const page = await this.loadPage(url);
     if (!current()) return;
     try {
       const patched = await this.patchTab(tab.id, { url, title: page?.title || url });
@@ -450,27 +423,28 @@ class BrowserStore {
       // A re-selection may have restored the old URL from cache mid-fetch.
       if (this.activeId === patched.id && this.selectionSeq !== selection) this.syncActivePage(previous);
     } catch (error) {
-      // Restore the saved address after a successful fetch. If both requests
-      // failed, reselecting the cached page would erase the inline Retry.
-      if (current() && this.activeId === tab.id && this.activeTab?.url === tab.url && !this.pageError) {
+      // A failed PATCH leaves the old address in the strip. Restore the
+      // matching page instead of presenting the new content under that URL.
+      if (current() && this.activeId === tab.id && this.activeTab?.url === tab.url) {
         this.page = null;
-        this.clearAnnotationFields(false);
+        this.annotations = [];
+        this.annotationsOwner = null;
         this.select(tab.id);
       }
       throw error;
     }
   }
 
-  /** Per-tab reader page cache, keyed `ws\nuser\nurl`, newest last (Map order) and
-   *  capped at PAGE_CACHE_MAX entries — strictly partitioned by workspace AND user (OT-23.02). */
+  /** Per-tab reader page cache, keyed `ws\nurl`, newest last (Map order) and
+   *  capped at PAGE_CACHE_MAX entries — re-selecting a tab doesn't re-render. */
   private pageCache = new Map<string, { page: BrowserPage; at: number }>();
 
   private cachedPage(url: string): { page: BrowserPage; at: number } | undefined {
-    return this.pageCache.get(`${this.wsId}\n${this.userId}\n${url}`);
+    return this.pageCache.get(`${this.wsId}\n${url}`);
   }
 
-  private rememberPage(ws: string, uid: string, url: string, page: BrowserPage): void {
-    const key = `${ws}\n${uid}\n${url}`;
+  private rememberPage(ws: string, url: string, page: BrowserPage): void {
+    const key = `${ws}\n${url}`;
     this.pageCache.delete(key);
     this.pageCache.set(key, { page, at: Date.now() });
     while (this.pageCache.size > PAGE_CACHE_MAX) {
@@ -484,32 +458,24 @@ class BrowserStore {
     return this.annotationsOwner !== null && this.annotationsOwner.wsId === wsId && this.annotationsOwner.url === url;
   }
 
-  /** Retry an unpersisted address through navigation, never from the edited input. */
-  async reloadPage(): Promise<void> {
-    const tab = this.activeTab;
-    if (!tab) return;
-    const retryUrl = this.pageError && this.failedPageUrl;
-    if (retryUrl && retryUrl !== tab.url) await this.navigate(retryUrl, { fresh: true });
-    else await this.loadPage(tab.url, { fresh: true });
-  }
-
-  private applyAnnotationRead(ws: string, url: string, before: BrowserAnnotation[], next: BrowserAnnotation[]): void {
-    this.annotations = this.annotationsMatch(ws, url) ? reconcileRead(before, this.annotations, next) : next;
-    this.annotationsOwner = { wsId: ws, url };
-    this.annotationsError = '';
-  }
-
-  private applyAnnotationError(ws: string, url: string, err: unknown): void {
-    if (!this.annotationsMatch(ws, url)) this.clearAnnotationFields(false);
-    this.annotationsError = loadErrorText(err);
-  }
-
+  /** Fetch `url` into the reader. `fresh` bypasses both the per-tab cache and
+   *  the daemon's one-minute page cache (Retry); `background` keeps the page
+   *  that's on screen (no spinner, no error swap) while revalidating. */
   async loadPage(url: string, opts: { fresh?: boolean; background?: boolean } = {}): Promise<BrowserPage | undefined> {
-    const mine = ++this.pageSeq, marks = ++this.annotationSeq, before = this.annotations;
-    const ws = this.wsId, uid = this.userId, scope = this.currentScopeKey();
-    const current = () => mine === this.pageSeq && ws === this.wsId && uid === this.userId;
-    if (!opts.background) { this.loadingPage = true; this.pageError = ''; }
+    const mine = ++this.pageSeq;
+    const marks = ++this.annotationSeq;
+    const before = this.annotations;
+    const ws = this.wsId;
+    const current = () => mine === this.pageSeq && ws === this.wsId;
+    if (!opts.background) {
+      this.loadingPage = true;
+      this.pageError = '';
+    }
     try {
+      // Page + annotations in parallel — they're independent reads.
+      // Keep cached marks on listAnnotations failure ONLY when they belong to
+      // the same (workspaceId, url); otherwise clear stale marks from the
+      // previous page and surface the error for Retry.
       const [page, marksRes] = await Promise.all([
         browserApi.getPage(ws, url, { fresh: opts.fresh }),
         browserApi.listAnnotations(ws, url).then(
@@ -518,19 +484,29 @@ class BrowserStore {
         ),
       ]);
       if (!current()) return page;
-      this.rememberPage(ws, uid, url, page);
+      this.rememberPage(ws, url, page);
       this.page = page;
-      this.pageOwnerScope = scope;
-      this.pageFromCache = false;
       if (marks !== this.annotationSeq && this.activeTab?.url === url) return page;
-      if (marksRes.ok) this.applyAnnotationRead(ws, url, before, marksRes.items);
-      else this.applyAnnotationError(ws, url, marksRes.err);
+      if (marksRes.ok) {
+        this.annotations = this.annotationsMatch(ws, url)
+          ? reconcileRead(before, this.annotations, marksRes.items) : marksRes.items;
+        this.annotationsOwner = { wsId: ws, url };
+        this.annotationsError = '';
+      } else {
+        if (!this.annotationsMatch(ws, url)) {
+          this.annotations = [];
+          this.annotationsOwner = null;
+        }
+        this.annotationsError = loadErrorText(marksRes.err);
+      }
       return page;
     } catch (e) {
       if (!current() || opts.background) return;
-      this.clearPageFields();
-      if (!this.annotationsMatch(ws, url)) this.clearAnnotationFields(false);
-      this.failedPageUrl = url;
+      this.page = null;
+      if (!this.annotationsMatch(ws, url)) {
+        this.annotations = [];
+        this.annotationsOwner = null;
+      }
       this.pageError = loadErrorText(e);
     } finally {
       if (current() && !opts.background) this.loadingPage = false;
@@ -538,14 +514,24 @@ class BrowserStore {
   }
 
   async loadAnnotations(url: string): Promise<void> {
-    const ws = this.wsId, tab = this.activeId, page = this.pageSeq, request = ++this.annotationSeq;
+    const ws = this.wsId, tab = this.activeId, page = this.pageSeq;
+    const request = ++this.annotationSeq;
     const before = this.annotations;
-    const stillCurrent = () => ws === this.wsId && tab === this.activeId && page === this.pageSeq && request === this.annotationSeq && this.activeTab?.url === url;
     try {
       const next = await browserApi.listAnnotations(ws, url);
-      if (stillCurrent()) this.applyAnnotationRead(ws, url, before, next);
+      if (ws === this.wsId && tab === this.activeId && page === this.pageSeq && request === this.annotationSeq && this.activeTab?.url === url) {
+        this.annotations = this.annotationsMatch(ws, url) ? reconcileRead(before, this.annotations, next) : next;
+        this.annotationsOwner = { wsId: ws, url };
+        this.annotationsError = '';
+      }
     } catch (e) {
-      if (stillCurrent()) this.applyAnnotationError(ws, url, e);
+      if (ws === this.wsId && tab === this.activeId && page === this.pageSeq && request === this.annotationSeq && this.activeTab?.url === url) {
+        if (!this.annotationsMatch(ws, url)) {
+          this.annotations = [];
+          this.annotationsOwner = null;
+        }
+        this.annotationsError = loadErrorText(e);
+      }
     }
   }
 
@@ -553,28 +539,28 @@ class BrowserStore {
     return browserApi.summarize(this.wsId, url, signal);
   }
 
+  /** The summary panel's text (drafted by Otto) and whether one is running.
+   *  Store state — not BrowserView's — so an agent-driven summarize (agent UI
+   *  control, lib/uiCommands/browser.ts) shows in the same panel as a click. */
   summary = $state('');
   summaryAt = $state<string | null>(null);
   summaryEngine = $state('');
   summaryDegraded = $state(false);
   summarizing = $state(false);
-  private activeSummarize: ActiveSummarizeJob | null = null;
-  private summarizeCtl: AbortController | null = null;
 
-  /** Summarize `url` into the summary panel. A result after leaving the page is not shown. */
+  /** Summarize `url` into the summary panel. Returns the text; throws on
+   *  failure (the caller reports it). A result for a page the user has since
+   *  left is still returned but not shown. */
   async runSummarize(url: string): Promise<string> {
     this.stopSummarize();
     this.summarizing = true;
     const ctl = new AbortController();
     this.summarizeCtl = ctl;
     const workspace = this.workspaceGeneration, tab = this.activeId, page = this.pageSeq;
-    const promise = this.summarize(url, ctl.signal);
-    this.activeSummarize = { url, scopeKey: this.currentScopeKey(), ctl, promise };
     try {
-      const resp = await promise;
-      if (this.summarizeCtl === ctl && this.activeSummarize?.ctl === ctl && !ctl.signal.aborted
-        && workspace === this.workspaceGeneration && tab === this.activeId && page === this.pageSeq
-        && this.activeTab?.url === url) {
+      const resp = await this.summarize(url, ctl.signal);
+      if (this.summarizeCtl === ctl && !ctl.signal.aborted && workspace === this.workspaceGeneration
+        && tab === this.activeId && page === this.pageSeq && this.activeTab?.url === url) {
         this.summary = resp.summary;
         this.summaryAt = new Date().toISOString();
         this.summaryEngine = resp.engine;
@@ -582,26 +568,19 @@ class BrowserStore {
       }
       return resp.summary;
     } finally {
-      if (this.summarizeCtl === ctl) { this.summarizeCtl = null; this.summarizing = false; }
-      if (this.activeSummarize?.ctl === ctl) this.activeSummarize = null;
+      if (this.summarizeCtl === ctl) {
+        this.summarizeCtl = null;
+        this.summarizing = false;
+      }
     }
   }
 
-  /** Transfer ownership of the running summarize request to a detached job without aborting (OT-23.25). */
-  detachActiveSummarize(): ActiveSummarizeJob | null {
-    const active = this.activeSummarize;
-    if (!active || active.ctl.signal.aborted) return null;
-    this.activeSummarize = null;
-    this.summarizeCtl = null;
-    this.summarizing = false;
-    return active;
-  }
-
-  /** Abort the running summarize request. */
+  private summarizeCtl: AbortController | null = null;
+  /** Stop the running summarize: abort its request — the daemon kills the
+   *  backing agent session when the request goes away mid-turn. */
   stopSummarize(): void {
     this.summarizeCtl?.abort();
     this.summarizeCtl = null;
-    this.activeSummarize = null;
     this.summarizing = false;
   }
 
@@ -704,24 +683,76 @@ export const browser = new BrowserStore();
 announceModule('browser', browser);
 
 // ── Mark selectors ──────────────────────────────────────────────────────────
-// Shared stable CSS selector builder (re-exported by modules/browser/selector.ts
-// and mirrored by overlay.js for injected live webviews). Priority: #id > data-*
-// test attr > nth-of-type tag path from root (exclusive) down to el. Candidates
-// exceeding MAX_SELECTOR_LEN are skipped (defense-in-depth alongside server caps).
+// (Moved here from modules/browser/selector.ts, which re-exports it: the
+// agent UI-control handlers in lib/uiCommands/browser.ts build marks too, and
+// lib/ must not import modules/.)
+//
+// Shared "build a stable CSS selector for a clicked element" algorithm, used
+// by both the reader-mode click-to-annotate overlay (ReaderView.svelte) and
+// the live-tab picker overlay (overlay.js, injected into a native webview via
+// `browser_eval` — see BrowserView.svelte). Priority: `#id` > a stable
+// `data-*` test attribute on the element itself > an nth-of-type tag-path
+// from `root` (exclusive) down to `el` — the fallback every element gets,
+// and the ONLY option for reader mode's own sanitized render, which rarely
+// carries an id or test attribute from the original page.
+//
+// `overlay.js` duplicates this in plain JS by hand rather than importing it —
+// it's shipped as raw source text and `eval`'d straight into a live tab's own
+// JS context (a live-tab webview is denied Rune IPC, so it can't reach back
+// into this app's bundle to `import` it either). Keep the two in sync if this
+// algorithm changes.
+//
+// TRUST: for a live tab, `id`/`data-*` VALUES come straight off a page Otto
+// doesn't control — unlike reader mode's own sanitized render, which almost
+// never carries one from the original page (so it falls through to the
+// always-structural nth-of-type path in practice). A hostile page can set
+// `data-testid` to an arbitrarily long, arbitrary string (including literal
+// newlines — `data-*` values aren't whitespace-restricted the way `id` is).
+// The server enforces the real limit at annotation-creation time
+// (`SELECTOR_MAX_CHARS` in `routes/browser.rs`, which also FENCES the
+// selector as untrusted content before ever splicing it into agent-facing
+// text) — this cap is defense-in-depth, not the trust boundary: a candidate
+// that would exceed it is skipped in favor of the next priority tier rather
+// than truncated (truncating an attribute-selector string risks leaving it
+// syntactically broken), and the nth-of-type fallback (never attacker text,
+// only tag names/counts) is capped as an absolute last resort.
 
 const DATA_ATTR_CANDIDATES = ['data-testid', 'data-test', 'data-id', 'data-qa'];
+
+/** Selectors longer than this are rejected — see the TRUST note above. */
 export const MAX_SELECTOR_LEN = 300;
 
+/** Escape a value for embedding inside a `[attr="…"]` selector STRING (not an
+ *  identifier — `CSS.escape` is for identifier position, e.g. `#id`/`.class`,
+ *  and over-escapes a quoted-string value, so it's deliberately NOT used
+ *  here). Backslash-escaping the two characters that matter inside a
+ *  double-quoted CSS string (`"`, `\`) is both correct and all that's needed. */
 function escapeAttrValue(v: string): string {
   return v.replace(/(["\\])/g, '\\$1');
 }
 
+/** Build a `#id`-shorthand selector for `id`. Prefers the platform's own
+ *  `CSS.escape` (identifier-position escaping — correctly handles a leading
+ *  digit, a colon from a framework, unicode, etc., so it always produces a
+ *  valid bare selector); falls back to using `id` as-is when it's already a
+ *  simple identifier, else the `[id="…"]` attribute-selector form, for the
+ *  injected-overlay context where `CSS.escape` may not exist on an
+ *  older/embedded WebKit. */
 function idSelector(id: string): string {
-  if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') return `#${CSS.escape(id)}`;
+  if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+    return `#${CSS.escape(id)}`;
+  }
   return /^[A-Za-z_][A-Za-z0-9_-]*$/.test(id) ? `#${id}` : `[id="${escapeAttrValue(id)}"]`;
 }
 
-/** Build a selector for `el`, scoped to `root`, capped at `MAX_SELECTOR_LEN`. */
+/** Build a selector for `el`, scoped to `root`. Prefers `el`'s own `id` or a
+ *  `data-*` test attribute (checked on `el` only, not climbed, so the result
+ *  stays short and single-element); falls back to a chain of
+ *  `tag:nth-of-type(n)` steps from `root` (exclusive) down to `el` for
+ *  elements with neither. Stops climbing once it reaches `root` or runs out
+ *  of parents. A candidate longer than `MAX_SELECTOR_LEN` is skipped in favor
+ *  of the next priority tier (see the TRUST note above); the final
+ *  nth-of-type fallback is hard-truncated at the cap as a last resort. */
 export function buildSelector(el: Element, root: Element): string {
   const id = el.getAttribute('id');
   if (id) {
@@ -735,12 +766,16 @@ export function buildSelector(el: Element, root: Element): string {
       if (s.length <= MAX_SELECTOR_LEN) return s;
     }
   }
+
   const steps: string[] = [];
   let cur: Element | null = el;
   while (cur && cur !== root) {
     const tag = cur.tagName.toLowerCase();
     const parent: Element | null = cur.parentElement;
-    if (!parent) { steps.unshift(tag); break; }
+    if (!parent) {
+      steps.unshift(tag);
+      break;
+    }
     const currentTag = cur.tagName;
     const siblings = Array.from(parent.children).filter((c) => c.tagName === currentTag);
     const idx = siblings.indexOf(cur) + 1;

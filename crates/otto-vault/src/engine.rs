@@ -23,8 +23,6 @@ use crate::scan::{self, WalkResult, MAX_FTS_BYTES};
 use crate::store::Store;
 use crate::types::*;
 
-mod search;
-
 trait MutexExt<T> {
     fn lock_ok(&self) -> std::sync::MutexGuard<'_, T>;
 }
@@ -59,8 +57,6 @@ const SCAN_BATCH_BYTES: usize = 16 * 1024 * 1024;
 /// hold and per transaction during a scan.
 const SCAN_BATCH_FILES: usize = 500;
 
-/// Note paths and resolved edges before the latest graph update.
-type PreviousGraphSnapshot = (Vec<String>, Vec<(String, String)>);
 type VaultWriteKey = String;
 type VaultWriteLock = Arc<tokio::sync::Mutex<()>>;
 /// (vault, source, target) → (source content hash, context line).
@@ -85,6 +81,10 @@ fn estimate_graph_bytes(p: &GraphPayload) -> usize {
     text.saturating_add(p.edges.len().saturating_mul(8))
         .saturating_add(p.paths.len().saturating_mul(32))
 }
+/// Backlinks per page when the caller names no limit, and the most one
+/// request may ask for (each row may read its source note for context).
+const BACKLINKS_DEFAULT_LIMIT: usize = 100;
+const BACKLINKS_MAX_LIMIT: usize = 200;
 
 /// What a guarded replace finds at its target just before the rename.
 enum Recheck {
@@ -103,13 +103,13 @@ pub(crate) static SAVE_RACE_HOOKS: Mutex<Vec<(String, SaveRaceHook)>> = Mutex::n
 
 /// Created only while publication is held, and dropped before that lock. Errors
 /// or cancellation after a durable write invalidate derived caches, never source.
-pub(crate) struct IndexRepair<'a> {
-    pub(crate) state: &'a crate::index::IndexState,
-    pub(crate) last_scan: Arc<AtomicI64>,
+struct IndexRepair<'a> {
+    state: &'a crate::index::IndexState,
+    last_scan: Arc<AtomicI64>,
     /// The vault's graph generation: an aborted publication may have left
     /// the DB ahead of the caches, so cached graphs are retired too.
-    pub(crate) graph: Arc<AtomicI64>,
-    pub(crate) complete: bool,
+    graph: Arc<AtomicI64>,
+    complete: bool,
 }
 impl Drop for IndexRepair<'_> {
     fn drop(&mut self) {
@@ -124,7 +124,7 @@ impl Drop for IndexRepair<'_> {
 
 pub struct VaultEngine {
     store: Store,
-    pub(crate) preparation: crate::prepare::Preparation,
+    preparation: crate::prepare::Preparation,
     indexes: Mutex<HashMap<i64, Arc<crate::index::IndexState>>>,
     #[cfg(test)]
     walks: std::sync::atomic::AtomicUsize,
@@ -201,9 +201,6 @@ pub struct VaultEngine {
     /// `(generation, graph generation)` → the status COUNTs (F2): the page's
     /// 5 s status poll runs no aggregate SQL while nothing changed.
     status_counts: Mutex<HashMap<i64, StatusCountsEntry>>,
-    /// Pre-move graph snapshot `(nodes, resolved_edges)` captured before a scan
-    /// removes notes or a rename mutates links (OT-31.16).
-    pub(crate) prev_graph_snapshots: Mutex<HashMap<i64, PreviousGraphSnapshot>>,
 }
 
 impl VaultEngine {
@@ -247,7 +244,6 @@ impl VaultEngine {
             #[cfg(test)]
             watch_kicks: Default::default(),
             status_counts: Mutex::new(HashMap::new()),
-            prev_graph_snapshots: Mutex::new(HashMap::new()),
         }
     }
 
@@ -541,10 +537,7 @@ impl VaultEngine {
             for note in &mut notes {
                 let old = index.records.get(&note.row.path);
                 for link in &mut note.links {
-                    link.dst_path =
-                        index
-                            .resolver
-                            .resolve_for_vault(id, &note.row.path, &link.raw_target);
+                    link.dst_path = index.resolver.resolve(&note.row.path, &link.raw_target);
                 }
                 let sig = graph_sig(note);
                 if old.is_none() {
@@ -606,7 +599,7 @@ impl VaultEngine {
         Ok(false)
     }
 
-    pub(crate) async fn index_prepared(
+    async fn index_prepared(
         &self,
         id: i64,
         state: &crate::index::IndexState,
@@ -625,8 +618,7 @@ impl VaultEngine {
             let old_tl_sig = old.and_then(|r| r.tags_links_sig);
             if added && reconcile_added {
                 for link in &mut note.links {
-                    link.dst_path = index.resolver.resolve_for_vault_with_overlay(
-                        id,
+                    link.dst_path = index.resolver.resolve_with_overlay(
                         &note.row.path,
                         &note.row.path,
                         &link.raw_target,
@@ -634,10 +626,7 @@ impl VaultEngine {
                 }
             } else {
                 for link in &mut note.links {
-                    link.dst_path =
-                        index
-                            .resolver
-                            .resolve_for_vault(id, &note.row.path, &link.raw_target);
+                    link.dst_path = index.resolver.resolve(&note.row.path, &link.raw_target);
                 }
             }
             (added, old_sig, old_tl_sig)
@@ -770,7 +759,7 @@ impl VaultEngine {
         self.scans.lock_ok().entry(id).or_default().clone()
     }
 
-    pub(crate) fn last_scan_cell(&self, id: i64) -> Arc<AtomicI64> {
+    fn last_scan_cell(&self, id: i64) -> Arc<AtomicI64> {
         self.last_scan.lock_ok().entry(id).or_default().clone()
     }
 
@@ -971,26 +960,6 @@ impl VaultEngine {
         let file_sigs = self.store.file_sigs(id).await?;
         let (mut changed_notes, removed_notes) = scan::diff(&walk.notes, &note_sigs);
         let (changed_files, removed_files) = scan::diff(&walk.files, &file_sigs);
-        if !removed_notes.is_empty() {
-            // Capture pre-move graph snapshot before scan removes moved/deleted notes (OT-31.16).
-            if let (Ok(prev_notes), Ok(prev_links)) = (
-                self.store.all_note_frontmatters(id).await,
-                self.store.all_links_with_kind(id).await,
-            ) {
-                let nodes: Vec<String> = prev_notes
-                    .into_iter()
-                    .filter(|(_, _, _, reserved)| !*reserved)
-                    .map(|(p, _, _, _)| p)
-                    .collect();
-                let edges: Vec<(String, String)> = prev_links
-                    .into_iter()
-                    .filter_map(|(src, _, dst, _)| dst.map(|d| (src, d)))
-                    .collect();
-                self.prev_graph_snapshots
-                    .lock_ok()
-                    .insert(id, (nodes, edges));
-            }
-        }
         if note_sigs
             .iter()
             .any(|(_, size, _)| *size > MAX_FTS_BYTES as i64)
@@ -1933,16 +1902,14 @@ impl VaultEngine {
                 .ok_or_else(|| Error::Conflict("Vault index is refreshing; retry".into()))?;
             if index.records.contains_key(&rel) {
                 for link in &mut prepared.links {
-                    link.dst_path = index.resolver.resolve_for_vault(id, &rel, &link.raw_target);
+                    link.dst_path = index.resolver.resolve(&rel, &link.raw_target);
                 }
             } else {
                 for link in &mut prepared.links {
-                    link.dst_path = index.resolver.resolve_for_vault_with_overlay(
-                        id,
-                        &rel,
-                        &rel,
-                        &link.raw_target,
-                    );
+                    link.dst_path =
+                        index
+                            .resolver
+                            .resolve_with_overlay(&rel, &rel, &link.raw_target);
                 }
             }
         }
@@ -2431,33 +2398,6 @@ impl VaultEngine {
             .await?
             .into_iter()
             .collect();
-        // Also include notes whose frontmatter `superseded_by_uri` /
-        // `superseded_by` / `runbook_step` points to a moved target even if the
-        // body has no wikilink (OT-31.26).
-        if let Ok(all_fm) = self.store.all_note_frontmatters(id).await {
-            for (note_path, _, fm_json, _) in all_fm {
-                let Ok(fm) = serde_json::from_str::<serde_json::Value>(&fm_json) else {
-                    continue;
-                };
-                let uri_match = fm
-                    .get("superseded_by_uri")
-                    .and_then(|v| v.as_str())
-                    .and_then(parse::parse_otto_uri)
-                    .filter(|u| {
-                        u.kind == OttoUriKind::Vault && u.vault_id.is_none_or(|vid| vid == id)
-                    })
-                    .and_then(|u| u.path)
-                    .is_some_and(|p| {
-                        moved.contains_key(&p)
-                            || ix_before
-                                .resolve(&note_path, &p)
-                                .is_some_and(|r| moved.contains_key(&r))
-                    });
-                if uri_match {
-                    affected.insert(note_path);
-                }
-            }
-        }
         for (old, new) in &moved {
             if ends_with_md_ci(old) {
                 affected.remove(old); // it moved — rewrite at its NEW path
@@ -2594,7 +2534,7 @@ impl VaultEngine {
             .map(|o| (*o).clone())
             .unwrap_or_else(|| src_now.clone());
         let mut count_here = 0i64;
-        let mut new_content = parse::rewrite_links(&content, |kind, raw| {
+        let new_content = parse::rewrite_links(&content, |kind, raw| {
             let dst_old = ix_before.resolve(&src_before, raw)?;
             let moved_to = moved.get(&dst_old);
             let src_moved = src_before != src_now;
@@ -2619,19 +2559,6 @@ impl VaultEngine {
             count_here += 1;
             Some(fixed)
         });
-        // Also update frontmatter `runbook_step` / `superseded_by` wikilinks
-        // when their target note was renamed so metadata doesn't go stale (OT-31.24).
-        if let Some((fm_rewritten, fm_hits)) = rewrite_frontmatter_wikilinks(
-            &new_content,
-            &src_before,
-            &src_now,
-            ix_before,
-            ix_after,
-            moved,
-        ) {
-            new_content = fm_rewritten;
-            count_here += fm_hits;
-        }
         if new_content != content && count_here > 0 {
             // An external editor that saved since the read above wins: the
             // source is reported in `links_failed`, never overwritten.
@@ -2663,6 +2590,303 @@ impl VaultEngine {
             return Ok(count_here);
         }
         Ok(0)
+    }
+    // -- search / switcher / tags / backlinks ---------------------------------------
+
+    pub async fn search(
+        self: &Arc<Self>,
+        ws: &str,
+        id: i64,
+        req: &SearchReq,
+    ) -> Result<Vec<SearchHit>> {
+        self.search_with_opts(ws, id, req, SearchOpts::default())
+            .await
+    }
+
+    /// Like [`Self::search`], with caller-controlled options (e.g.
+    /// `include_snippets: false` to skip `.md` disk reads when the caller
+    /// discards snippets). Also skips the `search_index_status` query since
+    /// only hits are returned.
+    pub async fn search_with_opts(
+        self: &Arc<Self>,
+        ws: &str,
+        id: i64,
+        req: &SearchReq,
+        opts: SearchOpts,
+    ) -> Result<Vec<SearchHit>> {
+        let (hits, _) = self.search_hits_inner(ws, id, req, opts).await?;
+        Ok(hits)
+    }
+
+    /// [`Self::search`] plus the index completeness the hits were drawn from.
+    pub async fn search_page(
+        self: &Arc<Self>,
+        ws: &str,
+        id: i64,
+        req: &SearchReq,
+    ) -> Result<SearchPage> {
+        self.search_page_with_opts(ws, id, req, SearchOpts::default())
+            .await
+    }
+
+    /// [`Self::search_page`] with caller-controlled [`SearchOpts`].
+    pub async fn search_page_with_opts(
+        self: &Arc<Self>,
+        ws: &str,
+        id: i64,
+        req: &SearchReq,
+        opts: SearchOpts,
+    ) -> Result<SearchPage> {
+        let (hits, has_text) = self.search_hits_inner(ws, id, req, opts).await?;
+        let index = if !has_text {
+            None
+        } else {
+            self.search_index_status(id).await
+        };
+        Ok(SearchPage { hits, index })
+    }
+
+    async fn search_hits_inner(
+        self: &Arc<Self>,
+        ws: &str,
+        id: i64,
+        req: &SearchReq,
+        opts: SearchOpts,
+    ) -> Result<(Vec<SearchHit>, bool)> {
+        let v = self.get_scoped(ws, id).await?;
+        self.ensure_fresh(id);
+        let limit = if req.limit == 0 || req.limit > 200 {
+            50
+        } else {
+            req.limit
+        } as i64;
+        // Operator syntax inside the query string:
+        // tag:x path:y type:z status:s stale:true|false orphan:true|false links-to:note
+        let parsed = parse_search_query(
+            &req.query,
+            req.tag.clone(),
+            req.path_prefix.clone(),
+            req.okf_type.clone(),
+        );
+        let text = parsed.text;
+        // Filters run in SQL before the LIMIT (a tagged match ranked below
+        // the first page is still found) — no whole-table reads per search.
+        let tag = parsed.tag.map(|t| t.trim_start_matches('#').to_string());
+        let path_prefix = parsed
+            .path_prefix
+            .map(|p| p.trim_start_matches('/').to_string());
+        let okf_type = parsed.okf_type;
+        let okf_status = parsed.okf_status;
+        let links_to = parsed.links_to;
+        let filters = crate::store::SearchFilters {
+            tag: tag.as_deref().filter(|t| !t.is_empty()),
+            path_prefix: path_prefix.as_deref().filter(|p| !p.is_empty()),
+            okf_type: okf_type.as_deref().filter(|t| !t.is_empty()),
+            okf_status: okf_status.as_deref().filter(|s| !s.is_empty()),
+            stale: parsed.stale,
+            orphan: parsed.orphan,
+            links_to: links_to.as_deref().filter(|l| !l.is_empty()),
+        };
+        use crate::store::SearchMode;
+        let has_text = !text.trim().is_empty();
+        let mut fts_page = None;
+        let hits = if has_text && self.fts_ready().await {
+            let expr = fts_expr(&text);
+            let got = if expr.is_empty() {
+                Vec::new()
+            } else {
+                self.store
+                    .search_filtered(id, SearchMode::Fts(&expr), &filters, limit)
+                    .await
+                    .unwrap_or_default()
+            };
+            if !got.is_empty() {
+                fts_page = Some(expr);
+            }
+            if got.is_empty() {
+                self.store
+                    .search_filtered(id, SearchMode::Like(&text), &filters, limit)
+                    .await?
+            } else {
+                got
+            }
+        } else if has_text {
+            self.store
+                .search_filtered(id, SearchMode::Like(&text), &filters, limit)
+                .await?
+        } else {
+            self.store
+                .search_filtered(id, SearchMode::FilterOnly, &filters, limit)
+                .await?
+        };
+        let mut hits: Vec<SearchHit> = hits
+            .into_iter()
+            .map(|(path, title, snippet, score, reserved)| SearchHit {
+                path,
+                title,
+                snippet,
+                score,
+                reserved,
+            })
+            .collect();
+        if opts.include_snippets {
+            if let Some(expr) = fts_page {
+                self.fill_snippets(&v.root_path, &expr, &mut hits).await;
+            }
+        }
+        Ok((hits, has_text))
+    }
+
+    pub async fn switcher(self: &Arc<Self>, ws: &str, id: i64, q: &str) -> Result<Vec<SwitchHit>> {
+        self.get_scoped(ws, id).await?;
+        self.ensure_fresh(id);
+        let state = self.index_state(id);
+        state.ensure(&self.store, id).await?;
+        let gen = self.generation(id).load(Ordering::Relaxed);
+        let graph_gen = self.graph_generation(id).load(Ordering::Relaxed);
+        // Acquire the index read lock ONLY long enough to grab/build the
+        // generation-keyed Arc snapshot, then score off-lock on a blocking worker.
+        let cands = {
+            let cached = state.cache.read_ok();
+            let ix = cached
+                .as_ref()
+                .ok_or_else(|| Error::Conflict("Vault index is refreshing; retry".into()))?;
+            self.search_index.switcher_snapshot(id, gen, graph_gen, ix)
+        };
+        let q_owned = q.to_string();
+        tokio::task::spawn_blocking(move || {
+            crate::search_index::SearchIndexes::score_switcher(&cands, &q_owned)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("Vault switcher: {e}")))
+    }
+
+    pub async fn tags(self: &Arc<Self>, ws: &str, id: i64) -> Result<Vec<TagCount>> {
+        self.get_scoped(ws, id).await?;
+        self.ensure_fresh(id);
+        self.store.tag_counts(id).await
+    }
+
+    pub async fn backlinks(
+        self: &Arc<Self>,
+        ws: &str,
+        id: i64,
+        path: &str,
+    ) -> Result<Vec<Backlink>> {
+        Ok(self
+            .backlinks_page(ws, id, path, 0, BACKLINKS_DEFAULT_LIMIT)
+            .await?
+            .backlinks)
+    }
+
+    /// One page of backlinks with their context snippets, plus the total.
+    /// `limit` 0 means the default; anything above [`BACKLINKS_MAX_LIMIT`] is
+    /// clamped, so neither a hub note's fan-in nor a caller (the UI, an MCP
+    /// agent) can make one request read and ship thousands of rows.
+    pub async fn backlinks_page(
+        self: &Arc<Self>,
+        ws: &str,
+        id: i64,
+        path: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<BacklinkPage> {
+        let v = self.get_scoped(ws, id).await?;
+        self.ensure_fresh(id);
+        let rel = Self::check_rel(path)?;
+        let limit = match limit {
+            0 => BACKLINKS_DEFAULT_LIMIT,
+            n => n.min(BACKLINKS_MAX_LIMIT),
+        };
+        let stem = rel.rsplit('/').next().unwrap_or(&rel);
+        let stem_noext = stem.strip_suffix(".md").unwrap_or(stem).to_lowercase();
+        let rel_lower = rel.to_lowercase();
+        let (rows, total) = self
+            .store
+            .backlinks_hashed_page(id, &rel, offset, limit)
+            .await?;
+        let mut contexts: Vec<Option<String>> = vec![None; rows.len()];
+        let mut misses: Vec<(usize, String, String)> = Vec::new();
+        {
+            let now = std::time::Instant::now();
+            let mut cache = self.backlink_ctx.lock_ok();
+            for (idx, (src, _, _, hash)) in rows.iter().enumerate() {
+                let key = (id, src.clone(), rel.clone());
+                if let Some((_, c, touched)) = cache
+                    .get_mut(&key)
+                    .filter(|(h, _, _)| !hash.is_empty() && h == hash)
+                {
+                    *touched = now;
+                    contexts[idx] = Some(c.clone());
+                } else {
+                    misses.push((idx, src.clone(), hash.clone()));
+                }
+            }
+        }
+        if !misses.is_empty() {
+            let root_path = v.root_path.clone();
+            let stem_owned = stem_noext;
+            let rel_owned = rel_lower;
+            let computed = tokio::task::spawn_blocking(move || {
+                let rootc = Path::new(&root_path).canonicalize().ok();
+                let mut line_buf = String::new();
+                misses
+                    .into_iter()
+                    .map(|(idx, src, hash)| {
+                        let ctx = rootc
+                            .as_deref()
+                            .and_then(|rc| Self::abs_confined_root(rc, &src).ok())
+                            .and_then(|abs| {
+                                scan::backlink_context_from_file(
+                                    &abs,
+                                    &stem_owned,
+                                    &rel_owned,
+                                    &mut line_buf,
+                                )
+                            })
+                            .unwrap_or_default();
+                        (idx, src, hash, ctx)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .map_err(|e| Error::Internal(format!("backlink context join: {e}")))?;
+            let now = std::time::Instant::now();
+            let mut cache = self.backlink_ctx.lock_ok();
+            if cache.len() + computed.len() >= 20_000 {
+                let mut oldest: Vec<_> = cache
+                    .iter()
+                    .map(|(key, (_, _, touched))| (key.clone(), *touched))
+                    .collect();
+                if oldest.len() > 1_000 {
+                    oldest.select_nth_unstable_by_key(1_000, |(_, touched)| *touched);
+                    oldest.truncate(1_000);
+                }
+                for (key, _) in oldest {
+                    cache.remove(&key);
+                }
+            }
+            for (idx, src, hash, c) in computed {
+                cache.insert((id, src, rel.clone()), (hash, c.clone(), now));
+                contexts[idx] = Some(c);
+            }
+        }
+        let out = rows
+            .into_iter()
+            .zip(contexts)
+            .map(|((src, title, kind, _), ctx)| Backlink {
+                path: src,
+                title,
+                context: ctx.unwrap_or_default(),
+                kind,
+            })
+            .collect();
+        Ok(BacklinkPage {
+            backlinks: out,
+            total,
+            offset,
+            limit,
+        })
     }
 
     /// Maximum asset size streamed by `/asset` (50 MiB).
@@ -3317,124 +3541,10 @@ fn direct_child_dirs(dirs: &HashSet<String>, parent: &str) -> Vec<String> {
     }
 }
 
-/// Rewrite wikilinks and canonical vault URIs inside frontmatter
-/// `runbook_step` / `superseded_by` / `superseded_by_uri` / `supersedes` lines
-/// when their target note moved during a rename (OT-31.24 + OT-31.26).
-fn rewrite_frontmatter_wikilinks(
-    content: &str,
-    src_before: &str,
-    src_now: &str,
-    ix_before: &ResolveIndex,
-    ix_after: &ResolveIndex,
-    moved: &HashMap<String, String>,
-) -> Option<(String, i64)> {
-    let (yaml, body) = parse::split_frontmatter(content);
-    let _yaml = yaml?;
-    let prefix_len = content.len() - body.len();
-    let fm_block = &content[..prefix_len];
-    let mut hits = 0i64;
-    let src_dir_now = src_now.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-    let mut out = String::with_capacity(fm_block.len());
-    for line in fm_block.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("superseded_by_uri:") {
-            let (line_no_nl, nl) = if let Some(s) = line.strip_suffix("\r\n") {
-                (s, "\r\n")
-            } else if let Some(s) = line.strip_suffix('\n') {
-                (s, "\n")
-            } else {
-                (line, "")
-            };
-            if let Some(colon_idx) = line_no_nl.find(':') {
-                let key_part = &line_no_nl[..=colon_idx];
-                let rest = &line_no_nl[colon_idx + 1..];
-                let ws_len = rest.len() - rest.trim_start().len();
-                let ws_prefix = &rest[..ws_len];
-                let raw_val = rest[ws_len..].trim_end();
-                let (quote, inner) = if raw_val.len() >= 2
-                    && ((raw_val.starts_with('"') && raw_val.ends_with('"'))
-                        || (raw_val.starts_with('\'') && raw_val.ends_with('\'')))
-                {
-                    (&raw_val[..1], &raw_val[1..raw_val.len() - 1])
-                } else {
-                    ("", raw_val)
-                };
-                if let Some(uri) = parse::parse_otto_uri(inner) {
-                    if uri.kind == OttoUriKind::Vault {
-                        if let Some(old_path) = uri.path.as_deref() {
-                            let resolved_old = moved
-                                .get(old_path)
-                                .map(|_| old_path.to_string())
-                                .or_else(|| ix_before.resolve(src_before, old_path));
-                            if let Some(desired) = resolved_old.and_then(|o| moved.get(&o)) {
-                                let updated_uri = match uri.vault_id {
-                                    Some(vid) => format!("otto://vault/{vid}/{desired}"),
-                                    None => format!("otto://vault/{desired}"),
-                                };
-                                if updated_uri != inner {
-                                    out.push_str(key_part);
-                                    out.push_str(ws_prefix);
-                                    out.push_str(quote);
-                                    out.push_str(&updated_uri);
-                                    out.push_str(quote);
-                                    out.push_str(nl);
-                                    hits += 1;
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            out.push_str(line);
-            continue;
-        }
-        let is_target_field = trimmed.starts_with("runbook_step:")
-            || trimmed.starts_with("superseded_by:")
-            || trimmed.starts_with("supersedes:")
-            || trimmed.starts_with("- \"[[")
-            || trimmed.starts_with("- '[[")
-            || trimmed.starts_with("- [[");
-        if is_target_field && line.contains("[[") && line.contains("]]") {
-            let rewritten = parse::rewrite_links(line, |kind, raw| {
-                let dst_old = ix_before.resolve(src_before, raw)?;
-                let desired = moved.get(&dst_old)?;
-                if ix_after.resolve(src_now, raw).as_deref() == Some(desired.as_str()) {
-                    return None;
-                }
-                let styled = new_raw_for(raw, kind, src_dir_now, desired);
-                let fixed = resolving_raw(ix_after, src_now, kind, styled, desired);
-                if fixed == raw {
-                    return None;
-                }
-                hits += 1;
-                Some(fixed)
-            });
-            out.push_str(&rewritten);
-        } else {
-            out.push_str(line);
-        }
-    }
-    if hits > 0 {
-        out.push_str(body);
-        Some((out, hits))
-    } else {
-        None
-    }
-}
-
 /// New raw target for a link whose destination moved. Preserves the author's
 /// style: wiki path/basename form + extension presence; md links become a
 /// fresh relative path.
-pub(crate) fn new_raw_for(old_raw: &str, kind: &str, src_dir_now: &str, new_dst: &str) -> String {
-    if let Some(uri) = crate::parse::parse_otto_uri(old_raw) {
-        if uri.kind == OttoUriKind::Vault {
-            return match uri.vault_id {
-                Some(vid) => format!("otto://vault/{vid}/{new_dst}"),
-                None => format!("otto://vault/{new_dst}"),
-            };
-        }
-    }
+fn new_raw_for(old_raw: &str, kind: &str, src_dir_now: &str, new_dst: &str) -> String {
     match kind {
         "md" => {
             if old_raw.starts_with('/') {
@@ -3466,13 +3576,7 @@ pub(crate) fn new_raw_for(old_raw: &str, kind: &str, src_dir_now: &str, new_dst:
 /// `styled` if it resolves (from `src`) to `dst`; otherwise the full vault
 /// path, then the `/`-absolute form — so a rewrite never retargets a link to a
 /// different note that happens to share the shortened name.
-pub(crate) fn resolving_raw(
-    ix: &ResolveIndex,
-    src: &str,
-    kind: &str,
-    styled: String,
-    dst: &str,
-) -> String {
+fn resolving_raw(ix: &ResolveIndex, src: &str, kind: &str, styled: String, dst: &str) -> String {
     let lands = |cand: &str| ix.resolve(src, cand).as_deref() == Some(dst);
     if lands(&styled) {
         return styled;
@@ -4149,8 +4253,6 @@ struct ParsedSearchQuery {
     stale: Option<bool>,
     orphan: Option<bool>,
     links_to: Option<String>,
-    verification: Option<String>,
-    scope: Option<crate::types::SearchScope>,
     text: String,
 }
 
@@ -4202,8 +4304,6 @@ fn parse_search_query(
     let mut stale = None;
     let mut orphan = None;
     let mut links_to = None;
-    let mut verification = None;
-    let mut scope = None;
     let mut terms: Vec<String> = Vec::new();
     for tok in tokenize_search_query(query) {
         if let Some((key, raw_val)) = tok.split_once(':') {
@@ -4241,16 +4341,6 @@ fn parse_search_query(
                     links_to = Some(val.to_string());
                     continue;
                 }
-                "verified" | "verification" if !val.is_empty() => {
-                    verification = Some(val.to_string());
-                    continue;
-                }
-                "in" | "scope" if !val.is_empty() => {
-                    if let Some(sc) = crate::search_ops::parse_search_scope(val) {
-                        scope = Some(sc);
-                        continue;
-                    }
-                }
                 _ => {}
             }
         }
@@ -4264,8 +4354,6 @@ fn parse_search_query(
         stale,
         orphan,
         links_to,
-        verification,
-        scope,
         text: terms.join(" "),
     }
 }

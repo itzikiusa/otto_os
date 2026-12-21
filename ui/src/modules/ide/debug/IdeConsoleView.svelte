@@ -19,7 +19,6 @@
   import { ideDockPrefs } from './ideDockPrefs.svelte';
   import IdeVarRows from './IdeVarRows.svelte';
   import { interleaveRepl } from './ideConsoleModel';
-  import { linkLogLineToStop, type DebuggerStopMarker, type LogStopLink } from './ideDebugRuntimeChecks';
   import {
     isPlainErrorLine,
     parsePlainTextSegments,
@@ -49,10 +48,6 @@
     title?: string;
     clearLabel?: string;
     cwd?: string | null;
-    /** Recorded debugger stops so console lines can link directly to the matching stop (OT-17.13). */
-    stopMarkers?: readonly DebuggerStopMarker[];
-    configId?: string | null;
-    onjumptostop?: (stopSeq: number, file: string | null, line: number | null) => void;
     onclear?: () => void;
     footer?: Snippet;
   }
@@ -65,18 +60,9 @@
     title,
     clearLabel = 'Clear console output',
     cwd = null,
-    stopMarkers = [],
-    configId = null,
-    onjumptostop,
     onclear,
     footer,
   }: Props = $props();
-
-  function stopLinkForRow(row: PreparedRow): LogStopLink | null {
-    if (stopMarkers.length === 0) return null;
-    const link = linkLogLineToStop({ seq: row.seq, text: row.clean, configId }, stopMarkers);
-    return link && link.matchBasis === 'file_line_and_sequence' ? link : null;
-  }
 
   const LOG_CAP = 500;
   const PARSE_CACHE_MAX = 2_500;
@@ -571,18 +557,6 @@
                     {seg.text}
                   {/if}
                 {/each}
-                {#if stopMarkers.length > 0 && onjumptostop}
-                  {@const sLink = stopLinkForRow(row)}
-                  {#if sLink}
-                    <button
-                      type="button"
-                      class="con-stop-pill mono"
-                      title={`Jump to debugger stop #${sLink.stopSeq}${sLink.file ? ` (${sLink.file}:${sLink.line ?? 1})` : ''}`}
-                      onclick={() => onjumptostop(sLink.stopSeq, sLink.file, sLink.line)}
-                      data-testid="ide-console-stop-link"
-                    >stop #{sLink.stopSeq}</button>
-                  {/if}
-                {/if}
               {/if}
             </div>
           {/if}
@@ -633,12 +607,6 @@
   .con-lvl.is-debug { background: var(--surface-2); color: var(--text-dim); }
   .con-file-link { display: inline; padding: 0; border: 0; background: transparent; color: var(--accent-text); font-size: var(--fs-xs); text-decoration: underline; text-underline-offset: 2px; cursor: pointer; flex-shrink: 0; }
   .con-file-link:hover { color: var(--info); }
-  .con-stop-pill {
-    display: inline-flex; align-items: center; margin-inline-start: 6px; padding-inline: 6px; block-size: 16px;
-    border: 1px solid var(--accent-line); border-radius: var(--radius-s);
-    background: var(--accent-soft); color: var(--accent-text); font-size: var(--fs-xs); cursor: pointer;
-  }
-  .con-stop-pill:hover { background: var(--hover); }
   .con-msg { color: var(--text); font-size: var(--fs-xs); min-inline-size: 0; }
   .con-scroll.is-wrap .con-msg { white-space: pre-wrap; overflow-wrap: break-word; }
   .con-msg.is-err, .con-plain-line.is-err, .dbg-repl-res.is-err { color: var(--danger); }

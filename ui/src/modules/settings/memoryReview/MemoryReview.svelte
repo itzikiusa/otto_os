@@ -11,117 +11,18 @@
   import { announceShown } from '../../../lib/announce.svelte';
   import { loadErrorText } from '../../../lib/loadError';
   import { ws } from '../../../lib/stores/workspace.svelte';
-  import type { Memory, MemoryHit } from '../../../lib/api/types/memory';
-  import { memoryReviewApi as mapi, type ApiRecallRehearsalResult } from './memoryReviewApi';
+  import type { Memory } from '../../../lib/api/types/memory';
+  import { memoryReviewApi as mapi } from './memoryReviewApi';
   import {
     CATEGORIES, STORABLE, appliedOf, categoryOfMemory, conflictOf, expiryOf, newMemoryOf, previewOf, provenanceOf,
     suggestionProblems, unavailableRefs, type Suggestion,
   } from './memoryReviewModel.ts';
-  import {
-    explainRecallSearchTerms,
-    type WorkspaceMemoryRecord,
-  } from '../../../lib/contextMemory';
 
   interface Props { workspaceId: string; workspaceName: string; onclose: () => void }
   let { workspaceId, workspaceName, onclose }: Props = $props();
 
-  const TABS = [
-    { id: 'remembered', label: 'Remembered' },
-    { id: 'suggest', label: 'Suggest a memory', testid: 'mr-tab-suggest' },
-    { id: 'rehearse', label: 'Rehearse recall', testid: 'mr-tab-rehearse' },
-  ] as const;
-  let tab = $state<'remembered' | 'suggest' | 'rehearse'>('remembered');
-  let rehearsalPrompt = $state('');
-  let rehearsalBudget = $state(1500);
-
-  function toMemoryRecord(m: Memory): WorkspaceMemoryRecord {
-    return {
-      id: m.id,
-      workspaceId: m.workspace_id,
-      recordType: m.record_type === 'scratch' ? 'scratch' : m.record_type === 'chunk' ? 'chunk' : 'item',
-      kind: m.kind,
-      title: m.title,
-      body: m.body,
-      tags: m.tags,
-      entities: m.entities,
-      sourceKind: m.source_kind,
-      sourceRef: m.source_ref ?? undefined,
-      visibility: m.visibility === 'private' ? 'private' : 'shared',
-      state: m.state,
-      active: m.active,
-      version: m.version,
-      confidence: m.confidence,
-      salience: m.salience,
-      createdBy: m.created_by,
-      createdAt: m.created_at,
-      updatedAt: m.updated_at,
-      accessCount: m.access_count,
-    };
-  }
-
-  let rehearsalResult = $state.raw<ApiRecallRehearsalResult | null>(null);
-  let rehearsalLoading = $state(false);
-  let rehearsalErr = $state('');
-  let rehearsalReqId = 0;
-
-  // OT-07.19: Rehearse recall via the workspace-scoped server endpoint
-  // independently of the Remembered-list search filter (`rows` / `q`).
-  async function runRehearsal(): Promise<void> {
-    const reqId = ++rehearsalReqId;
-    const prompt = rehearsalPrompt.trim();
-    rehearsalErr = '';
-    if (!prompt) {
-      rehearsalResult = null;
-      rehearsalLoading = false;
-      return;
-    }
-    rehearsalLoading = true;
-    try {
-      const res = await mapi.rehearse(workspaceId, {
-        prompt,
-        token_budget: Math.max(100, Number(rehearsalBudget) || 1500),
-        k: 10,
-      });
-      if (reqId !== rehearsalReqId) return;
-      rehearsalResult = res;
-    } catch (e) {
-      if (reqId === rehearsalReqId) {
-        rehearsalErr = loadErrorText(e);
-        rehearsalResult = null;
-      }
-    } finally {
-      if (reqId === rehearsalReqId) rehearsalLoading = false;
-    }
-  }
-
-  $effect(() => {
-    if (tab !== 'rehearse') return;
-    void rehearsalPrompt;
-    void rehearsalBudget;
-    void workspaceId;
-    const timer = setTimeout(() => { void runRehearsal(); }, 120);
-    return () => clearTimeout(timer);
-  });
-
-  // OT-07.20: Preserve server-returned match reasons (`term_match` / `keyword`)
-  // from `/memory/search` so Settings displays the exact matched terms returned
-  // by retrieval rather than recomputing with a mismatched filter.
-  let searchHitsById = $state.raw<Record<string, MemoryHit>>({});
-
-  function formatMatchExplanation(m: Memory): string {
-    const hit = searchHitsById[m.id];
-    if (hit) {
-      const termMatches = (hit.reasons ?? [])
-        .filter((r) => r.kind === 'term_match')
-        .map((r) => r.detail);
-      if (termMatches.length > 0) return termMatches.join(' · ');
-      const keyword = (hit.reasons ?? []).find((r) => r.kind === 'keyword')?.detail;
-      if (keyword) return keyword;
-      if (hit.why && hit.why.length > 0) return hit.why.join(' · ');
-    }
-    return explainRecallSearchTerms(searched, toMemoryRecord(m)).summary;
-  }
-
+  const TABS = [{ id: 'remembered', label: 'Remembered' }, { id: 'suggest', label: 'Suggest a memory', testid: 'mr-tab-suggest' }] as const;
+  let tab = $state<'remembered' | 'suggest'>('remembered');
   let rows = $state.raw<Memory[] | null>(null);
   let loadErr = $state('');
   let q = $state('');
@@ -140,21 +41,12 @@
     const query = q.trim();
     loadErr = '';
     try {
-      if (query) {
-        const hits = await mapi.search(workspaceId, query);
-        if (reqId !== loadReqId) return;
-        const byId: Record<string, MemoryHit> = {};
-        for (const h of hits) byId[h.memory.id] = h;
-        searchHitsById = byId;
-        rows = hits.map((h) => h.memory);
-        searched = query;
-      } else {
-        const next = await mapi.list(workspaceId);
-        if (reqId !== loadReqId) return;
-        searchHitsById = {};
-        rows = next;
-        searched = '';
-      }
+      const next = query
+        ? (await mapi.search(workspaceId, query)).map((h) => h.memory)
+        : await mapi.list(workspaceId);
+      if (reqId !== loadReqId) return;
+      rows = next;
+      searched = query;
     } catch (e) { if (reqId === loadReqId) loadErr = loadErrorText(e); }
   }
   $effect.pre(() => { if (rows === null && !loadErr) void load(); });
@@ -259,9 +151,6 @@
         <dt>From</dt><dd>{provenanceOf(m) || 'unknown'}</dd>
         <dt>Applied</dt><dd data-testid="mr-applied">{appliedOf(m)}</dd>
         <dt>Expiry</dt><dd>{expiryOf(m)}</dd>
-        {#if searched}
-          <dt>Why matched</dt><dd data-testid="mr-why-matched">{formatMatchExplanation(m)}</dd>
-        {/if}
         {#if conflict}<dt>Conflict</dt><dd data-testid="mr-conflict">{conflict}</dd>{/if}
         {#if m.refs.length}<dt>References</dt><dd>{#each m.refs as r, i (i)}<span class="mr-ref" class:gone={missingSet.has(r)}>{r.label || r.ref || 'reference'}{missingSet.has(r) ? ' — unavailable; correct or forget this memory' : ''}</span>{/each}</dd>{/if}
       </dl>
@@ -296,7 +185,7 @@
         <table><thead><tr><th>Kind</th><th>Readable by</th><th>Where</th></tr></thead>
           <tbody>{#each CATEGORIES as c (c.id)}<tr><td>{c.label}</td><td>{c.readers}</td><td>{c.where}</td></tr>{/each}</tbody></table>
       </details>
-    {:else if tab === 'suggest'}
+    {:else}
       <div class="mr-sug" data-testid="mr-suggest">
         <label class="mr-f"><span>Kind</span>
           <select bind:value={s.category} data-testid="mr-s-kind">{#each STORABLE as c (c.id)}<option value={c.id}>{c.label}</option>{/each}</select></label>
@@ -310,58 +199,6 @@
         </section>
         {#if showProblems && problems.length}<p class="mr-err" data-testid="mr-s-problems" use:announceShown={{ text: problems.join('. ') }}>{problems.join(' · ')}</p>{/if}
       </div>
-    {:else}
-      <form class="mr-rehearse" data-testid="mr-rehearse" onsubmit={(e) => { e.preventDefault(); void runRehearsal(); }}>
-        <p class="mr-dim">Dry-run a sample prompt against this workspace’s full scoped memory to see what would be recalled and why. No access counts or state are modified.</p>
-        <label class="mr-f">
-          <span>Sample prompt</span>
-          <textarea dir="auto" rows="2" bind:value={rehearsalPrompt} placeholder="e.g. How should we handle checkout-timeout retries?" data-testid="mr-rehearse-prompt"></textarea>
-        </label>
-        <div class="mr-row">
-          <label class="mr-f mr-budget">
-            <span>Token budget</span>
-            <input type="number" min="100" max="8000" step="100" bind:value={rehearsalBudget} data-testid="mr-rehearse-budget" />
-          </label>
-          <button type="submit" class="btn small" disabled={rehearsalLoading || !rehearsalPrompt.trim()} data-testid="mr-rehearse-run">
-            {rehearsalLoading ? 'Rehearsing…' : 'Rehearse'}
-          </button>
-        </div>
-        {#if rehearsalErr}
-          <p class="mr-err" data-testid="mr-rehearse-err">{rehearsalErr}</p>
-        {/if}
-        {#if rehearsalResult}
-          {#if rehearsalResult.extracted_terms.length > 0}
-            <p class="mr-dim">Search terms: <span class="mono">{rehearsalResult.extracted_terms.join(', ')}</span></p>
-          {/if}
-          <h3>Would recall ({rehearsalResult.selected.length} · {rehearsalResult.total_tokens_used}/{rehearsalResult.token_budget} tokens)</h3>
-          <ul class="mr-list" data-testid="mr-rehearse-selected">
-            {#each rehearsalResult.selected as hit (hit.memory_id)}
-              <li class="mr-item">
-                <div class="mr-row">
-                  <strong class="mr-title">{hit.title || 'Untitled'}</strong>
-                  {#if hit.canonical}<span class="mr-tag">Canonical</span>{/if}
-                  <span class="mr-dim">~{hit.estimated_tokens} tok</span>
-                </div>
-                <p class="mr-dim">{hit.explanation.summary}</p>
-              </li>
-            {:else}
-              <li class="mr-dim">No workspace memories matched in title or body.</li>
-            {/each}
-          </ul>
-          {#if rehearsalResult.skipped.length > 0}
-            <details class="mr-kinds">
-              <summary>Not selected ({rehearsalResult.skipped.length})</summary>
-              <ul class="mr-list">
-                {#each rehearsalResult.skipped as skip (skip.memory_id)}
-                  <li class="mr-dim"><strong>{skip.title || 'Untitled'}</strong> — {skip.excluded_reason ?? 'not selected'}</li>
-                {/each}
-              </ul>
-            </details>
-          {/if}
-        {:else if !rehearsalLoading}
-          <p class="mr-dim">{rehearsalPrompt.trim() ? 'Run rehearsal to preview recall.' : 'Enter a sample prompt above to rehearse recall.'}</p>
-        {/if}
-      </form>
     {/if}
     </div>
   </div>
@@ -407,8 +244,7 @@
   .mr-ref.gone { color: var(--warning); }
   .mr-status { display: flex; flex: 1 1 100%; flex-wrap: wrap; align-items: center; gap: var(--sp-2); min-inline-size: 0; font-size: var(--fs-s); color: var(--text-dim); }
   .mr-status:empty, .mr-status:has(> [data-testid="mr-notice"]:empty):not(:has(button)) { display: none; }
-  .mr-sug, .mr-rehearse { display: flex; flex-direction: column; gap: var(--sp-3); }
-  .mr-budget { max-inline-size: 160px; }
+  .mr-sug { display: flex; flex-direction: column; gap: var(--sp-3); }
   .mr-kinds summary { cursor: pointer; font-size: var(--fs-s); }
   .mr-kinds table { inline-size: 100%; border-collapse: collapse; font-size: var(--fs-s); }
   .mr-kinds th, .mr-kinds td { padding: 4px 6px; border-block-end: 1px solid var(--border); text-align: start; vertical-align: top; }

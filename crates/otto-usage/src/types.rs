@@ -36,17 +36,6 @@ pub struct UsageEvent {
     pub cache_write_tokens: u64,
     #[serde(default)]
     pub cost_usd: f64,
-    /// Empty on legacy rows. Keep the original evidence when rates change.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub price_basis: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub priced_as_of: String,
-    #[serde(default)]
-    pub cache_write_1h_tokens: u64,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub account_id: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub billing_mode: String,
     #[serde(default)]
     pub duration_ms: u64,
     // ── Work-graph attribution (B1) ──────────────────────────────────────────
@@ -122,8 +111,6 @@ impl UsageConfig {
 /// Per-provider rollup over the window.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProviderUsage {
-    #[serde(default)]
-    pub price_bases: Vec<String>,
     pub provider: String,
     pub events: u64,
     pub input_tokens: u64,
@@ -141,8 +128,6 @@ pub struct ProviderUsage {
 /// Per-day rollup over the window (one point per calendar day).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DailyUsage {
-    #[serde(default)]
-    pub price_bases: Vec<String>,
     pub day: String,
     pub events: u64,
     pub input_tokens: u64,
@@ -163,8 +148,6 @@ pub struct DailyUsage {
 /// `#[serde(default)]` — ClickHouse never supplies them.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionUsage {
-    #[serde(default)]
-    pub price_bases: Vec<String>,
     /// Configured provider alias, visible only to the owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_slug: Option<String>,
@@ -222,8 +205,6 @@ pub struct SessionUsage {
 /// these directly; it only supplies the per-session sums the server folds in.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FeatureUsage {
-    #[serde(default)]
-    pub price_bases: Vec<String>,
     /// Short feature label: "review" | "product" | "channel" | "agent" |
     /// "connection" | "external" | … (matches the session-row `kind`).
     pub feature: String,
@@ -246,8 +227,6 @@ pub struct FeatureUsage {
 /// [`SessionUsage`] but without the SQLite enrichment or top-N cap.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionTotals {
-    #[serde(default)]
-    pub price_bases: Vec<String>,
     pub session_id: String,
     pub workspace_id: String,
     pub provider: String,
@@ -262,9 +241,6 @@ pub struct SessionTotals {
     pub cache_write_tokens: u64,
     pub total_tokens: u64,
     pub cost_usd: f64,
-    /// Measured local-day spend in the rolling budget query.
-    #[serde(default, skip_serializing)]
-    pub today_cost_usd: Option<f64>,
     /// Most-used model and last activity — internal: they let the summary take
     /// its top sessions from this rollup (R4). Not part of the API shape.
     #[serde(default, skip_serializing)]
@@ -288,8 +264,6 @@ pub struct SessionTotals {
 /// round-tripped HTTP JSON.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AttributionRow {
-    #[serde(default)]
-    pub price_bases: Vec<String>,
     /// Dimension value (e.g. "feature/my-branch", "review", "01J…" story id).
     pub key: String,
     /// Deserialized from the `cost` ClickHouse alias; serialized as `cost_usd`
@@ -427,41 +401,9 @@ fn scope_all() -> String {
     "all".to_string()
 }
 
-/// Published USD per million tokens. The five slots are input, output,
-/// cache reads, five-minute writes and one-hour writes.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct RateCard {
-    pub date: String,
-    pub fallback: bool,
-    pub rates: [f64; 5],
-    pub long_rates: Option<[f64; 5]>,
-}
-
-/// Account, historical evidence and prompt tier must survive model aggregation.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct PriceSlice {
-    pub day: String,
-    pub account_id: String,
-    pub billing_mode: String,
-    pub price_basis: String,
-    pub priced_as_of: String,
-    pub events: u64,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub cache_read_tokens: u64,
-    pub cache_write_tokens: u64,
-    pub cache_write_1h_tokens: u64,
-    pub long_prompt: bool,
-    pub cost_usd: f64,
-}
-
 /// Token rollup for one (provider, model) pair.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ModelUsage {
-    #[serde(default)]
-    pub pricing: Vec<PriceSlice>,
-    #[serde(default)]
-    pub rate_cards: Vec<RateCard>,
     pub provider: String,
     pub model: String,
     pub events: u64,
@@ -478,8 +420,6 @@ pub struct ModelUsage {
 /// Token rollup for one (day, provider, model) triple.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct DailyModelUsage {
-    #[serde(default)]
-    pub price_bases: Vec<String>,
     pub day: String,
     pub provider: String,
     pub model: String,
@@ -512,8 +452,6 @@ pub struct MonthlyUsage {
 /// and per-session tables over the window (tokens first; cost secondary).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UsageReport {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub breakdown: Option<crate::engine::report_breakdown::Breakdown>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unmetered_session_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -582,12 +520,12 @@ pub struct CcusageDayRow {
     pub theirs: TokenTotals,
 }
 
-/// `POST /usage/ccusage-check` response. `ran=false` + `error` if the
-/// pinned local version or sandbox is unavailable or the comparison fails.
+/// `POST /usage/ccusage-check` response. `ran=false` + `error` when `npx`
+/// is missing, ccusage failed/timed out, or its output didn't parse.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CcusageCheck {
     pub ran: bool,
-    /// Pinned package version and requested arguments, even on failure.
+    /// The exact command line that was run (for the user to reproduce).
     pub command: String,
     pub duration_ms: u64,
     #[serde(default)]
@@ -629,9 +567,6 @@ pub struct UsageStatus {
     /// starts a tailer. The Usage page warns on `retrying` / `stopped`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailer: Option<TailerStatus>,
-    /// Global watcher progress, omitted from non-root responses.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scan: Option<ScanProgress>,
     /// When the engine went down while enabled (RFC 3339), absent while it is
     /// up, starting, or disabled. An idle-stopped server is not down.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -661,16 +596,4 @@ pub struct TailerStatus {
     pub state: TailerState,
     #[serde(default)]
     pub cause: Option<String>,
-}
-
-/// All timestamps are UTC Unix seconds. Empty scans count as successful
-/// checks, but establish no usage, price, or token amount.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct ScanProgress {
-    pub last_pass: Option<u64>,
-    pub last_full: Option<u64>,
-    pub failed: bool,
-    pub held: usize,
-    pub awaiting_owner: usize,
-    pub pending_seconds: Option<u64>,
 }

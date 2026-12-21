@@ -125,12 +125,7 @@ export function pageKeyOf(parts: readonly string[]): string | null {
   // The phone's light version (lib/lightMode.svelte.ts) lands on Threads and
   // gates every module it hides — so a hidden page's chunk never loads, not
   // even from a deep link, a hover or a prefetch plan.
-  // Check the destination during prepare and prefetch, while router.parts
-  // still names the old page. Never warm a second hidden module on a visit.
-  const light = lightMode.active || (!!lightMode.visit && !lightMode.allowsVisit(parts));
-  // A full-mode link must select its workspace before the target mounts,
-  // even when opened from an already full window.
-  if (knownRoute(m) && !lightRouteAllowed(m) && /[?&]mode=full(?:&|$)/.test(parts.join('/'))) return ROUTE_GATE;
+  const light = lightMode.active;
   if (m === '' || (m === 'plugin' && !parts[1])) return light ? LIGHT_HOME : 'agents';
   if (light && knownRoute(m) && !lightRouteAllowed(m)) return ROUTE_GATE;
   const key = m;

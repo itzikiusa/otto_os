@@ -10,7 +10,6 @@ export interface AttributionQuery {
 
 /** One row in an attribution GROUP BY response from `GET /usage/attribution`. */
 export interface AttributionRow {
-  price_bases?: import('../../lib/api/types/usage').PriceBasis[];
   /** The grouped dimension value (repo id, branch name, origin tag, …). */
   key: string;
   cost_usd: number;
@@ -24,7 +23,6 @@ export type AttributionDim =
   | 'branch'
   | 'pr'
   | 'story'
-  | 'swarm_task'
   | 'workflow'
   | 'channel'
   | 'review'
@@ -36,7 +34,6 @@ export const DIM_LABELS: Record<AttributionDim, string> = {
   branch: 'Branch',
   pr: 'Pull Request',
   story: 'Story',
-  swarm_task: 'Task',
   workflow: 'Workflow',
   channel: 'Channel',
   review: 'Code Review',

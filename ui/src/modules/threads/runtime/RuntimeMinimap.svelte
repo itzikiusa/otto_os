@@ -17,15 +17,7 @@
   import VirtualList from '../../../lib/components/VirtualList.svelte';
   import { ui } from '../../../lib/stores/ui.svelte';
   import { viewport } from '../../../lib/stores/viewport.svelte';
-  import {
-    currentTick,
-    extractDecisionAnchors,
-    MINIMAP_MIN,
-    minimapTicks,
-    stepDecisionAnchor,
-    type DecisionAnchor,
-    type MinimapTick,
-  } from './minimap';
+  import { currentTick, MINIMAP_MIN, minimapTicks, type MinimapTick } from './minimap';
 
   interface Props {
     sessionId: string;
@@ -48,13 +40,6 @@
     void turnsKey;
     return untrack(() => minimapTicks(items, turns));
   });
-  const decisionAnchors = $derived.by((): DecisionAnchor[] => {
-    void messageIds;
-    void turnsKey;
-    return untrack(() => extractDecisionAnchors(sessionId, items, turns));
-  });
-  let currentDecisionId = $state<string | null>(null);
-  let sheetMode = $state<'messages' | 'decisions'>('messages');
   const shown = $derived(ticks.length >= MINIMAP_MIN && !viewport.isPhone && !viewport.isShort);
   let cur = $state(0);
   let hover = $state<number | null>(null);
@@ -64,10 +49,6 @@
     const q = sheetQuery.trim().toLowerCase();
     const list = ticks.map((t, i) => ({ t, i }));
     return q ? list.filter(({ t }) => t.text.toLowerCase().includes(q)) : list;
-  });
-  const filteredDecisions = $derived.by(() => {
-    const q = sheetQuery.trim().toLowerCase();
-    return q ? decisionAnchors.filter((d) => d.label.toLowerCase().includes(q)) : decisionAnchors;
   });
 
   const MAX_RAIL_MARKERS = 64;
@@ -243,49 +224,17 @@
     cur = i;
   }
 
-  /** Jump straight to a decision anchor in the originating thread, skipping
-   *  intervening command/tool output rows (OT-03.13). */
-  async function jumpToDecision(anchor: DecisionAnchor): Promise<void> {
-    if (anchor.threadId !== sessionId) return;
-    currentDecisionId = anchor.id;
-    onexpand(anchor.id);
-    await flush();
-    const escaped = CSS.escape(anchor.id);
-    const target =
-      el(anchor.id) ??
-      scroller?.querySelector<HTMLElement>(`[data-rt-approval="${escaped}"], [data-rt-item="${escaped}"]`) ??
-      null;
-    if (!target || !scroller) return;
-    const details = target.closest<HTMLDetailsElement>('details.rf, details.rt-earlier');
-    if (details && !details.open) details.open = true;
-    target.scrollIntoView({ block: 'start', behavior: 'instant' });
-    jumped = { id: anchor.id, top: scroller.scrollTop };
-    mountedOffsets = [];
-    cacheDirty = true;
-  }
-
-  function stepDecision(direction: 'prev' | 'next'): void {
-    const next = stepDecisionAnchor(decisionAnchors, currentDecisionId, direction);
-    if (next) void jumpToDecision(next);
-  }
-
   // ⌥↑ / ⌥↓ in this pane (not while typing) and the phone's ⋯ › Jump to….
   $effect(() => {
     const onKey = (e: KeyboardEvent): void => {
       if (e.isComposing || e.keyCode === 229 || e.defaultPrevented || ui.overlayOpen) return;
-      if (!e.altKey || e.metaKey || e.ctrlKey || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
+      if (!e.altKey || e.metaKey || e.ctrlKey || e.shiftKey || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
       const pane = paneEl;
       const t = e.target as Element | null;
       // Inside this pane (not while typing), or outside every thread pane —
       // the page after clicking the conversation text — while it is the focused one.
       const here = !!t && (pane?.contains(t) || (untrack(() => focused) && !t.closest('section.rt')));
       if (!pane || !here || t instanceof HTMLTextAreaElement || t instanceof HTMLInputElement) return;
-      if (e.shiftKey) {
-        if (!untrack(() => decisionAnchors.length)) return;
-        e.preventDefault();
-        stepDecision(e.key === 'ArrowUp' ? 'prev' : 'next');
-        return;
-      }
       if (!untrack(() => ticks.length)) return;
       e.preventDefault();
       untrack(measure);
@@ -334,12 +283,6 @@
 
 {#if shown}
   <nav class="mm" style:--n={railMarkers.length} aria-label="Your messages in this thread" data-testid="runtime-minimap" onmouseleave={() => (hover = null)}>
-    {#if decisionAnchors.length > 0}
-      <div class="mm-dec-controls" aria-label="Step between decisions">
-        <button type="button" class="mm-dec-btn" title="Previous decision (⌥⇧↑)" aria-label="Previous decision" data-testid="runtime-decision-prev" onclick={() => stepDecision('prev')}>↑</button>
-        <button type="button" class="mm-dec-btn" title="Next decision (⌥⇧↓)" aria-label="Next decision" data-testid="runtime-decision-next" onclick={() => stepDecision('next')}>↓</button>
-      </div>
-    {/if}
     {#each railMarkers as m, mi (m.tick.id)}
       {@const isCur = mi === curMarkerIdx}
       <button
@@ -368,55 +311,26 @@
 
 {#if sheet}
   <Modal title="Jump to…" onclose={() => (sheet = false)}>
-    {#if decisionAnchors.length > 0}
-      <div class="mm-tabs" role="group" aria-label="Jump mode">
-        <button type="button" class="mm-tab" aria-pressed={sheetMode === 'messages'} onclick={() => (sheetMode = 'messages')}>Messages ({ticks.length})</button>
-        <button type="button" class="mm-tab" aria-pressed={sheetMode === 'decisions'} data-testid="runtime-jump-decisions-tab" onclick={() => (sheetMode = 'decisions')}>Decisions ({decisionAnchors.length})</button>
-      </div>
-    {/if}
-    {#if (sheetMode === 'messages' ? ticks.length : decisionAnchors.length) > 8}
+    {#if ticks.length > 8}
       <div class="mm-filter">
         <input
           type="search"
           class="input mm-search"
           dir="auto"
-          aria-label={sheetMode === 'decisions' ? 'Filter decisions' : 'Filter messages'}
-          placeholder={sheetMode === 'decisions' ? 'Filter decisions…' : 'Filter messages…'}
+          aria-label="Filter messages"
+          placeholder="Filter messages…"
           bind:value={sheetQuery}
           onkeydown={(e) => {
-            if (e.key === 'Enter' && !isImeComposing(e)) {
+            if (e.key === 'Enter' && !isImeComposing(e) && filteredTicks[0]) {
               e.preventDefault();
-              if (sheetMode === 'decisions' && filteredDecisions[0]) {
-                sheet = false;
-                void jumpToDecision(filteredDecisions[0]);
-              } else if (sheetMode === 'messages' && filteredTicks[0]) {
-                sheet = false;
-                void jump(filteredTicks[0].i);
-              }
+              sheet = false;
+              void jump(filteredTicks[0].i);
             }
           }}
         />
       </div>
     {/if}
-    {#if sheetMode === 'decisions'}
-      <ol class="mm-list" data-testid="runtime-decision-list">
-        {#if filteredDecisions.length === 0}
-          <li class="mm-empty">{sheetQuery.trim() ? 'No matching decisions.' : 'No decisions yet.'}</li>
-        {:else}
-          {#each filteredDecisions as d, di (d.id)}
-            <li>
-              <button type="button" class="mm-row" class:on={d.id === currentDecisionId} onclick={() => { sheet = false; void jumpToDecision(d); }}>
-                <span class="mm-n">{di + 1}</span>
-                <span class="ellipsis" dir="auto">{d.label}</span>
-                {#if d.skippedCommandOutputs > 0}
-                  <span class="mm-mark">{d.skippedCommandOutputs} skipped</span>
-                {/if}
-              </button>
-            </li>
-          {/each}
-        {/if}
-      </ol>
-    {:else if filteredTicks.length === 0}
+    {#if filteredTicks.length === 0}
       <ol class="mm-list" data-testid="runtime-jump-list">
         <li class="mm-empty">{sheetQuery.trim() ? 'No matching messages.' : 'No messages yet.'}</li>
       </ol>
@@ -582,48 +496,5 @@
   }
   .mm-empty {
     color: var(--text-dim);
-  }
-  .mm-dec-controls {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    margin-block-end: 4px;
-  }
-  .mm-dec-btn {
-    inline-size: 18px;
-    block-size: 18px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--surface);
-    color: var(--text-dim);
-    font-size: var(--fs-xs);
-    line-height: 1;
-    cursor: pointer;
-    display: grid;
-    place-items: center;
-  }
-  .mm-dec-btn:hover {
-    color: var(--text);
-    background: var(--hover);
-  }
-  .mm-tabs {
-    display: flex;
-    gap: 4px;
-    margin-block-end: 8px;
-  }
-  .mm-tab {
-    padding: 4px 10px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: transparent;
-    color: var(--text-dim);
-    font: inherit;
-    font-size: var(--fs-s);
-    cursor: pointer;
-  }
-  .mm-tab[aria-pressed='true'] {
-    border-color: var(--accent-line-strong);
-    background: var(--accent-soft);
-    color: var(--accent-text);
   }
 </style>

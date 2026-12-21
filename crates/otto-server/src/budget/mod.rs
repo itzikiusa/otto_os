@@ -7,12 +7,10 @@
 //! reach it. The HTTP faces (`GET`/`PUT /usage/budgets`) stay in
 //! `routes/usage.rs`; every gate caller imports `crate::budget` directly.
 
-pub(crate) mod runner;
 pub(crate) mod unattended;
 
-use otto_core::api::{UsageBudgetConfig, UsageBudgetStatus};
+use otto_core::api::{BudgetStatusRow, UsageBudgetConfig, UsageBudgetStatus};
 use otto_state::SettingsRepo;
-use otto_usage::budget_rows;
 
 use crate::state::ServerCtx;
 
@@ -34,7 +32,12 @@ impl<'a> BudgetGate<'a> {
     /// budgets" (error-handling-5-07): the page would show an empty editable
     /// form whose save overwrites the real caps, and admission would fail open.
     pub async fn read_config(&self) -> otto_core::Result<Option<UsageBudgetConfig>> {
-        read_config(&self.ctx.pool).await
+        let raw = SettingsRepo::new(self.ctx.pool.clone())
+            .get(BUDGETS_KEY)
+            .await?;
+        raw.map(serde_json::from_value).transpose().map_err(|e| {
+            otto_core::Error::Internal(format!("stored usage budgets don't parse: {e}"))
+        })
     }
 
     /// Best-effort [`Self::read_config`] for read-only summaries (Mission
@@ -51,21 +54,18 @@ impl<'a> BudgetGate<'a> {
         Ok(self.read_config().await?.unwrap_or_default())
     }
 
-    /// Best-effort [`Self::try_config`] for read-only callers. The sampler,
-    /// budgets route and admission use `try_config` so a read error never
-    /// looks like enforcement was disabled.
+    /// Best-effort [`Self::try_config`] for the BACKGROUND budget sampler
+    /// (`monitor.rs`): an unreadable config samples nothing (logged). The
+    /// budgets route and admission use `try_config` and surface the error.
     pub async fn config(&self) -> UsageBudgetConfig {
         self.try_config().await.unwrap_or_else(|error| {
-            tracing::warn!(%error, "usage budgets unreadable, returning defaults");
+            tracing::warn!(%error, "usage budgets unreadable; sampler skips this tick");
             UsageBudgetConfig::default()
         })
     }
 
     /// Replace the persisted config.
     pub async fn save_config(&self, cfg: &UsageBudgetConfig) -> otto_core::Result<()> {
-        if let Some(task) = cfg.task {
-            otto_usage::task_budget::validate(task)?;
-        }
         let value = serde_json::to_value(cfg)
             .map_err(|e| otto_core::Error::Internal(format!("serialize budgets: {e}")))?;
         SettingsRepo::new(self.ctx.pool.clone())
@@ -102,10 +102,6 @@ async fn budget_status_background(
 ) -> Option<UsageBudgetStatus> {
     let window_days = budget_window(&cfg);
     cfg.window_days = window_days;
-    #[cfg(test)]
-    if let Ok(rows) = budget_launch::TOTALS.try_with(Clone::clone) {
-        return Some(fold_budget_status(ctx, cfg, &rows).await);
-    }
     let totals = ctx
         .usage
         .session_totals_background(window_days, true)
@@ -122,25 +118,21 @@ pub(crate) fn budget_window(cfg: &UsageBudgetConfig) -> u32 {
     }
 }
 
+/// 80% of a cap is the "warning" line.
+const BUDGET_WARN_FRACTION: f64 = 0.8;
+
 /// Compute spend vs. cap for every configured budget over the window. On an
 /// engine error the caps still render, with `spend_unavailable` set so the UI
 /// says "Spend unavailable" rather than a measured $0 (error-handling-5-07).
 async fn budget_status(ctx: &ServerCtx, mut cfg: UsageBudgetConfig) -> UsageBudgetStatus {
     let window_days = budget_window(&cfg);
     cfg.window_days = window_days;
-    #[cfg(test)]
-    if let Ok(rows) = budget_launch::TOTALS.try_with(Clone::clone) {
-        return fold_budget_status(ctx, cfg, &rows).await;
-    }
     match ctx.usage.session_totals(window_days, true).await {
         Ok(totals) => fold_budget_status(ctx, cfg, &totals).await,
         Err(error) => {
             tracing::warn!(%error, "budget status: spend unavailable");
             let mut status = fold_budget_status(ctx, cfg, &[]).await;
             status.spend_unavailable = true;
-            for row in &mut status.rows {
-                row.today_usd = None;
-            }
             status
         }
     }
@@ -169,7 +161,71 @@ async fn fold_budget_status(
         window_days,
         rows,
         spend_unavailable: false,
-        as_of: chrono::Local::now().date_naive().to_string(),
+    }
+}
+
+/// Spend vs cap for every configured (non-zero) cap: workspace rows first,
+/// then provider rows, in config order. Pure — workspace rows carry no label
+/// yet ([`fold_budget_status`] adds it).
+fn budget_rows(
+    cfg: &UsageBudgetConfig,
+    totals: &[otto_usage::SessionTotals],
+) -> Vec<BudgetStatusRow> {
+    // One pass over per-session totals folds spend into both buckets.
+    let mut by_ws: std::collections::HashMap<&str, f64> = std::collections::HashMap::new();
+    let mut by_provider: std::collections::HashMap<&str, f64> = std::collections::HashMap::new();
+    for t in totals {
+        *by_ws.entry(t.workspace_id.as_str()).or_default() += t.cost_usd;
+        *by_provider.entry(t.provider.as_str()).or_default() += t.cost_usd;
+    }
+
+    let mut rows = Vec::with_capacity(cfg.workspaces.len() + cfg.providers.len());
+    for b in &cfg.workspaces {
+        if b.monthly_usd <= 0.0 {
+            continue;
+        }
+        let spent = by_ws.get(b.workspace_id.as_str()).copied().unwrap_or(0.0);
+        rows.push(make_row(
+            "workspace",
+            &b.workspace_id,
+            None,
+            b.monthly_usd,
+            spent,
+        ));
+    }
+    for b in &cfg.providers {
+        if b.monthly_usd <= 0.0 {
+            continue;
+        }
+        let spent = by_provider.get(b.provider.as_str()).copied().unwrap_or(0.0);
+        rows.push(make_row(
+            "provider",
+            &b.provider,
+            Some(b.provider.clone()),
+            b.monthly_usd,
+            spent,
+        ));
+    }
+    rows
+}
+
+fn make_row(
+    scope: &str,
+    key: &str,
+    label: Option<String>,
+    limit: f64,
+    spent: f64,
+) -> BudgetStatusRow {
+    let used = if limit > 0.0 { spent / limit } else { 0.0 };
+    BudgetStatusRow {
+        scope: scope.to_string(),
+        key: key.to_string(),
+        label,
+        limit_usd: limit,
+        spent_usd: spent,
+        used_fraction: used,
+        warning: used >= BUDGET_WARN_FRACTION,
+        exceeded: used >= 1.0,
     }
 }
 
@@ -195,21 +251,10 @@ pub async fn check_budget(ctx: &ServerCtx, workspace_id: &str, provider: &str) -
     BudgetGate::new(ctx).check(workspace_id, provider).await
 }
 
-async fn read_config(pool: &otto_state::DbPool) -> otto_core::Result<Option<UsageBudgetConfig>> {
-    let raw = SettingsRepo::new(pool.clone()).get(BUDGETS_KEY).await?;
-    raw.map(serde_json::from_value)
-        .transpose()
-        .map_err(|e| otto_core::Error::Internal(format!("stored usage budgets don't parse: {e}")))
-}
-
 async fn check_with(ctx: &ServerCtx, workspace_id: &str, provider: &str) -> BudgetVerdict {
-    if let Err(error) = unattended::admit(ctx).await {
-        return BudgetVerdict {
-            blocked: true,
-            exceeded: false,
-            reason: Some(error.to_string()),
-        };
-    }
+    // An unreadable config is NOT "no budgets" (error-handling-5-07): the
+    // enforce / block flags are unknown, so admission fails closed exactly
+    // like unavailable spend, with a reason the caller shows.
     let cfg = match BudgetGate::new(ctx).try_config().await {
         Ok(cfg) => cfg,
         Err(error) => {
@@ -217,52 +262,13 @@ async fn check_with(ctx: &ServerCtx, workspace_id: &str, provider: &str) -> Budg
             return config_unavailable_verdict();
         }
     };
-    spend_verdict(&ctx.usage, cfg, workspace_id, provider.trim()).await
-}
-
-/// Reuse one gate for terminal agents and structured sessions without
-/// retaining the server context (it owns both session managers).
-pub(crate) fn spend_check(
-    pool: otto_state::DbPool,
-    usage: std::sync::Arc<otto_usage::UsageEngine>,
-) -> std::sync::Arc<otto_sessions::manager::SpendCheck> {
-    std::sync::Arc::new(move |ws, provider| {
-        let (pool, usage) = (pool.clone(), usage.clone());
-        let (ws, provider) = (ws.to_owned(), provider.to_owned());
-        Box::pin(async move { admit_spend(&pool, &usage, &ws, &provider).await.map(drop) })
-    })
-}
-
-/// Spend-only check. Interactive sessions must not inherit an unattended
-/// stop time. Return the same policy snapshot for atomic task reservations.
-pub(crate) async fn admit_spend(
-    pool: &otto_state::DbPool,
-    usage: &otto_usage::UsageEngine,
-    workspace: &str,
-    provider: &str,
-) -> otto_core::Result<Option<otto_core::api::TaskBudget>> {
-    let cfg = read_config(pool).await?.unwrap_or_default();
-    let task = if cfg.enforce && cfg.block_on_exceed {
-        cfg.task
-    } else {
-        None
-    };
-    let verdict = spend_verdict(usage, cfg, workspace, provider.trim()).await;
-    if let Some(reason) = verdict.reason {
-        if verdict.blocked {
-            return Err(otto_core::Error::Invalid(reason));
-        }
-        tracing::warn!(workspace, provider, %reason, "budget warning");
+    if let Err(error) = unattended::admit(ctx).await {
+        return BudgetVerdict {
+            blocked: true,
+            exceeded: false,
+            reason: Some(error.to_string()),
+        };
     }
-    Ok(task)
-}
-
-async fn spend_verdict(
-    usage: &otto_usage::UsageEngine,
-    cfg: UsageBudgetConfig,
-    workspace_id: &str,
-    provider: &str,
-) -> BudgetVerdict {
     if !cfg.enforce {
         return BudgetVerdict::default();
     }
@@ -282,20 +288,20 @@ async fn spend_verdict(
     // Admission must include accepted pending spend and retain read/flush errors.
     // The strict accessor preserves background idle semantics without treating a
     // failed flush or an unavailable engine as a successful zero-spend reading.
-    #[cfg(test)]
-    if let Ok(verdict) =
-        budget_launch::TOTALS.try_with(|rows| verdict_from(&cfg, rows, workspace_id, provider))
+    let totals = match ctx
+        .usage
+        .session_totals_for_budget(cfg.window_days, true)
+        .await
     {
-        return verdict;
-    }
-    let totals = match usage.session_totals_for_budget(cfg.window_days, true).await {
         Ok(totals) => totals,
         Err(error) => {
             tracing::warn!(%error, workspace_id, provider, "budget spend unavailable");
             return BudgetVerdict {
                 blocked: cfg.block_on_exceed,
                 exceeded: false,
-                reason: Some(format!("Budget spend unavailable for {workspace_id} · {provider}. Retry after usage accounting recovers.")),
+                reason: Some(
+                    "Budget spend unavailable; retry after usage accounting recovers".into(),
+                ),
             };
         }
     };
@@ -322,7 +328,7 @@ pub(crate) fn verdict_from(
             || (row.scope == "provider" && row.key == provider);
         if relevant && row.exceeded {
             let reason = format!(
-                "{} budget exceeded: ${:.2} spent of ${:.2} cap over {}d ({workspace_id} · {provider})",
+                "{} budget exceeded: ${:.2} spent of ${:.2} cap over {}d",
                 row.scope, row.spent_usd, row.limit_usd, window_days
             );
             return BudgetVerdict {
@@ -451,7 +457,7 @@ mod budget_admission_tests {
         assert!(v.exceeded && v.blocked);
         assert_eq!(
             v.reason.as_deref(),
-            Some("workspace budget exceeded: $10.00 spent of $10.00 cap over 30d (a · codex)")
+            Some("workspace budget exceeded: $10.00 spent of $10.00 cap over 30d")
         );
         let warn_only = verdict_from(&ws_cap("a", 10.0, false), &totals, "a", "codex");
         assert!(warn_only.exceeded && !warn_only.blocked);
@@ -482,13 +488,9 @@ mod budget_admission_tests {
 
     #[test]
     fn a_provider_cap_blocks_that_provider_only() {
-        let mut cfg = UsageBudgetConfig {
+        let cfg = UsageBudgetConfig {
             enforce: true,
             block_on_exceed: true,
-            workspaces: vec![WorkspaceBudget {
-                workspace_id: "a".into(),
-                monthly_usd: 10.,
-            }],
             providers: vec![ProviderBudget {
                 provider: "codex".into(),
                 monthly_usd: 5.0,
@@ -504,10 +506,6 @@ mod budget_admission_tests {
             .unwrap()
             .starts_with("provider budget exceeded"));
         assert!(!verdict_from(&cfg, &totals, "a", "grok").blocked);
-        cfg.block_on_exceed = false;
-        let warn = verdict_from(&cfg, &totals, "a", "codex");
-        assert!(warn.exceeded && !warn.blocked);
-        assert!(warn.reason.unwrap().contains("a · codex"));
     }
 
     #[test]
@@ -575,11 +573,3 @@ mod budget_admission_tests {
         assert!(status.rows.iter().all(|r| r.label.is_some()));
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/budget_launch.rs"]
-mod budget_launch;
-
-#[cfg(test)]
-#[path = "../../tests/unit/budget_sampler.rs"]
-mod budget_sampler;

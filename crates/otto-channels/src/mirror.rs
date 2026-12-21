@@ -135,18 +135,6 @@ impl TurnWatchdog {
         }
     }
 
-    /// Keep the original liveness probe cadence, but avoid repeatedly
-    /// editing an unchanged tool feed when nothing new has arrived.
-    fn status_due(&self, now: Instant, last_edit: Option<Instant>) -> bool {
-        let interval =
-            if now.saturating_duration_since(self.last_activity) >= Duration::from_secs(15) {
-                Duration::from_secs(60)
-            } else {
-                EDIT_THROTTLE
-            };
-        last_edit.is_none_or(|t| now.saturating_duration_since(t) >= interval)
-    }
-
     /// A status wake during a live turn: has it gone quiet for `timeout`? If
     /// so, park it (drop to the idle cadence) and return `true`.
     fn check_stall(&mut self, now: Instant, turn: &tokio::sync::watch::Sender<bool>) -> bool {
@@ -489,8 +477,7 @@ impl Mirror {
         let mut status_ticker = tokio::time::interval(STATUS_TICK);
         status_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut turn_rx = typing_active.subscribe();
-        let mut turn_started = Instant::now();
-        let mut watchdog = TurnWatchdog::new(TURN_STALL_TIMEOUT, turn_started);
+        let mut watchdog = TurnWatchdog::new(TURN_STALL_TIMEOUT, Instant::now());
 
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -507,8 +494,7 @@ impl Mirror {
                 last_edit = None; // post the new turn's first update at once
                 feed = FeedHealth::new();
                 typing_active.send_replace(true);
-                turn_started = Instant::now();
-                watchdog.begin_turn(turn_started);
+                watchdog.begin_turn(Instant::now());
                 let d = current_dest(&dest);
                 adapter = d.adapter;
                 chat = d.chat;
@@ -533,7 +519,7 @@ impl Mirror {
                         continue;
                     };
                     match pending.delivery.attempt(&pending.adapter, &pending.chat, pending.thread.as_deref()).await {
-                        Ok(()) => pending.record_delivery(&self.manager, &session_id).await,
+                        Ok(()) => {}
                         Err(error) if classify_send_error(&error) == FeedSend::RateLimited => {
                             if cancel.load(Ordering::Relaxed) {
                                 break;
@@ -594,7 +580,6 @@ impl Mirror {
                             }
                         }
                         TranscriptEvent::Final { text } => {
-                            let received_at = Instant::now();
                             info!(
                                 session = %session_id,
                                 chars = text.chars().count(),
@@ -651,8 +636,6 @@ impl Mirror {
                                         if pending_replies.len() < 64 {
                                             pending_replies.push_back(PendingReply {
                                                 adapter: Arc::clone(&adapter),
-                                                received_at,
-                                                response_time: received_at.saturating_duration_since(turn_started),
                                                 chat: chat.clone(),
                                                 thread: thread.clone(),
                                                 delivery: ReplyDelivery::new(cleaned.to_owned()),
@@ -747,7 +730,7 @@ impl Mirror {
                     // the increment makes "Analyzing…" (idx 0) the opening phrase.
                     if !idle {
                         if feed.can_send()
-                            && watchdog.status_due(Instant::now(), last_edit)
+                            && last_edit.is_none_or(|t| t.elapsed() >= EDIT_THROTTLE)
                         {
                             last_edit = Some(Instant::now());
                             let body = render_feed_lines(
@@ -1291,8 +1274,6 @@ async fn sleep_until_or_cancel(deadline: tokio::time::Instant, cancel: &AtomicBo
 
 /// A reply waiting for transport acceptance, with its original destination.
 struct PendingReply {
-    received_at: Instant,
-    response_time: Duration,
     adapter: Arc<dyn Adapter>,
     chat: String,
     thread: Option<String>,
@@ -1302,45 +1283,6 @@ struct PendingReply {
 }
 
 impl PendingReply {
-    /// Snapshot this queued turn's own sender and timing, even when a
-    /// later inbound has already replaced the tailer's destination.
-    async fn record_delivery(&self, manager: &SessionManager, session_id: &Id) {
-        let response_ms = self.response_time.as_millis() as u64;
-        let relay_ms = self.received_at.elapsed().as_millis() as u64;
-        let retries = self.rate_limit_retries;
-        info!(session = %session_id, response_ms, relay_ms, retries, "mirror: reply delivered");
-        let at = chrono::Utc::now();
-        let mut receipt = serde_json::json!({"channel_receipt": {
-            "response_ms": response_ms, "relay_ms": relay_ms, "retries": retries,
-            "source_id": self.adapter.source_message_id(),
-            "chat": self.chat, "thread": self.thread, "at": at,
-        }});
-        let Ok(session) = manager.get(session_id).await else {
-            return;
-        };
-        // A late delivery cannot replace another chat's timing or history.
-        if session.meta["source"] != "channel"
-            || session.meta["channel"] != self.adapter.channel().as_str()
-            || session.meta["chat"].as_str() != Some(self.chat.as_str())
-            || session.meta["thread"].as_str() != self.thread.as_deref()
-        {
-            return;
-        }
-        receipt["channel_sources"] = crate::relay_history::remember(
-            &session.meta,
-            crate::relay_history::Source {
-                source_id: self.adapter.source_message_id().map(str::to_owned),
-                at,
-                response_ms,
-                relay_ms,
-                retries,
-            },
-        );
-        if let Err(error) = manager.update_meta(session_id, receipt).await {
-            warn!(%session_id, %error, "mirror: could not record delivery timing");
-        }
-    }
-
     /// Record a `FeedSend::RateLimited` attempt. Returns `true` and schedules
     /// the next `retry_at` while under [`MAX_PENDING_REPLY_RETRIES`], or
     /// `false` once the retry cap is reached (caller warns, notifies & drops).
@@ -1502,71 +1444,10 @@ mod tests {
         mirror.cancel(&sid).await;
     }
 
-    #[tokio::test]
-    async fn channel_receipt_persists_separate_timings_only_for_its_chat_and_thread() {
-        let directory =
-            std::env::temp_dir().join(format!("otto-mirror-receipt-{}", otto_core::new_id()));
-        let pool = otto_state::db::open(&directory.join("state.sqlite"))
-            .await
-            .unwrap();
-        let user = otto_state::UsersRepo::new(pool.clone())
-            .create("owner", "", "Owner", true)
-            .await
-            .unwrap();
-        let ws = otto_state::WorkspacesRepo::new(pool.clone())
-            .create("Studio", directory.to_str().unwrap(), &user.id)
-            .await
-            .unwrap();
-        let repo = otto_state::SessionsRepo::new(pool);
-        let session = repo.create(otto_state::sessions::NewSession {
-            workspace_id:ws.id, kind:otto_core::domain::SessionKind::Agent,
-            provider:"claude".into(),title:"Ticket 94".into(),cwd:directory.to_string_lossy().into_owned(),
-            provider_session_id:None,connection_id:None,created_by:user.id,
-            meta:serde_json::json!({"source":"channel","channel":"telegram","chat":"7","thread":"42","keep":"value"}),
-        }).await.unwrap();
-        let (events, _) = tokio::sync::broadcast::channel(16);
-        let manager = SessionManager::new(
-            repo.clone(),
-            events,
-            otto_sessions::providers::ProviderRegistry::new(None),
-        );
-        let mut pending = PendingReply {
-            received_at: Instant::now() - Duration::from_millis(250),
-            response_time: Duration::from_millis(17),
-            adapter: Arc::new(CountingAdapter::default()),
-            chat: "7".into(),
-            thread: Some("42".into()),
-            delivery: ReplyDelivery::new("no transport".into()),
-            retry_at: tokio::time::Instant::now(),
-            rate_limit_retries: 2,
-        };
-        pending.record_delivery(&manager, &session.id).await;
-        let saved = repo.get(&session.id).await.unwrap().meta;
-        assert_eq!(saved["keep"], "value");
-        let receipt = &saved["channel_receipt"];
-        assert_eq!(receipt["response_ms"], 17);
-        assert!(receipt["relay_ms"].as_u64().unwrap() >= 250);
-        assert_eq!(receipt["retries"], 2);
-        assert_eq!(receipt["chat"], "7");
-        assert_eq!(receipt["thread"], "42");
-        for field in ["at", "response_ms", "relay_ms", "retries"] {
-            assert_eq!(saved["channel_sources"][0][field], receipt[field]);
-        }
-        pending.response_time = Duration::from_millis(999);
-        for (chat, thread) in [("8", Some("42")), ("7", Some("43")), ("7", None)] {
-            pending.chat = chat.into();
-            pending.thread = thread.map(str::to_owned);
-            pending.record_delivery(&manager, &session.id).await;
-            assert_eq!(repo.get(&session.id).await.unwrap().meta, saved);
-        }
-    }
-
     #[test]
     fn unrepresentable_retry_after_drops_only_the_pending_reply() {
         let now = tokio::time::Instant::now();
         let mut pending = PendingReply {
-            received_at: Instant::now(),
-            response_time: Duration::ZERO,
             adapter: Arc::new(CountingAdapter::default()),
             chat: "C1".into(),
             thread: None,
@@ -1960,17 +1841,6 @@ mod tests {
         assert!(live >= 8, "{live} header ticks in 10 intervals");
     }
 
-    #[test]
-    fn long_tools_quiet_the_mirror_until_activity_resumes() {
-        let start = Instant::now();
-        let mut watch = TurnWatchdog::new(TURN_STALL_TIMEOUT, start);
-        let edit = start + Duration::from_secs(10);
-        assert!(!watch.status_due(start + Duration::from_secs(25), Some(edit)));
-        assert!(watch.status_due(start + Duration::from_secs(70), Some(edit)));
-        watch.begin_turn(start + Duration::from_secs(30));
-        assert!(watch.status_due(start + Duration::from_secs(33), Some(edit)));
-    }
-
     /// perf §15 N6: a turn that never writes its Final drops to idle after
     /// the stall timeout without transcript activity.
     #[test]
@@ -2352,8 +2222,6 @@ mod tests {
 
         let now = tokio::time::Instant::now();
         let mut pending = PendingReply {
-            received_at: Instant::now(),
-            response_time: Duration::ZERO,
             adapter: Arc::new(DummyAdapter),
             chat: "C1".into(),
             thread: None,

@@ -534,9 +534,6 @@ function loadIdeStore(overrides: Record<string, unknown> = {}) {
     new URL('../src/modules/ide/ideStore.svelte.ts', import.meta.url),
     {
       './editor/ideSavePrep': {},
-      './store/ideConflictMerge': { resolveConflictOriginForFile: () => null, recordAgentFileWrite: () => {}, lookupAgentFileWrite: () => null },
-      './store/ideAgentWriteProvenance': { attachIdeAgentWriteProvenance: () => () => {}, reconcileAgentWriteWithDisk: () => null },
-      '../../lib/live': { appLive: { on: () => () => {} } },
       './store/ideLaunchGuard': loadSource(new URL('../src/modules/ide/store/ideLaunchGuard.ts', import.meta.url), {
         './ideLazyModules': overrides['./store/ideLazyModules'] ?? {},
         '../../../lib/idePreferences.svelte': overrides['../../lib/idePreferences.svelte'] ?? {},
@@ -551,7 +548,6 @@ function loadIdeStore(overrides: Record<string, unknown> = {}) {
       '../../lib/stores/workspace.svelte': { SCRATCH_WORKSPACE_ID: 'scratch', ws: { current: null, workspaces: [], listSettled: true } },
       '../../lib/toastError': { toastError: () => {} },
       './shell/pickerDraft': { newPickerDraft },
-      './ideTargetRequest': loadSource(new URL('../src/modules/ide/ideTargetRequest.ts', import.meta.url), {}),
       './shell/ideProjectHelpers': {
         attachProjectFolder: async () => false, canonicalizeLocalProjectPath: (p: string) => p, canonicalRootKey: (p: string) => p,
         createTemplatedFile: async () => false, detachProjectFolder: async () => false, detectBuildToolFromState: () => null,

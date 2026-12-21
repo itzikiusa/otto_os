@@ -85,11 +85,6 @@ daemon_status()
 daemon_start()
 daemon_restart()
 daemon_install()
-daemon_lock_diagnosis()
-daemon_sidecar_status()
-quit_blockers()
-quit_register_blocker(blocker)
-quit_clear_blocker(id)
 set_badge_count(count)
 ```
 
@@ -111,20 +106,10 @@ browser_devtools(id)
 browser_clear_data()
 ```
 
-### Window registry, startup, snips and shortcuts
+### Window registry, snips and shortcuts
 
 ```text
 windows_registry()
-windows_recover_offscreen()
-startup_summary()
-startup_mark_interactive(elapsedMs)
-startup_record_active_pane(windowLabel, paneId, route)
-startup_last_active_pane()
-startup_enqueue_indexing(taskId)
-startup_poll_indexing()
-startup_get_diagnostics_opt_in()
-startup_set_diagnostics_opt_in(enabled)
-startup_diagnostics_bundle()
 snip_get_shortcut()
 snip_set_shortcut(accel)
 open_snip_window(snipId)
@@ -152,7 +137,7 @@ keep_awake_stop()
 
 ```text
 clipboard_status()
-clipboard_set(enabled, paused, excludedBundleIds)
+clipboard_set(enabled, paused)
 clipboard_clear()
 clipboard_open_settings(pane)
 clipboard_hide()
@@ -164,14 +149,6 @@ clipboard_paste(id, paste)
 clipboard_pin(id, pinned)
 clipboard_delete(id)
 ```
-
-All three `clipboard_set` fields are optional. An omitted or null
-`excludedBundleIds` keeps the local policy. An array replaces it and an empty
-array clears it. Supply up to 256 dot-separated bundle identifiers of up
-to 255 ASCII characters each (letters, digits, hyphens and dots). Matching
-ignores case. Status includes `excluded_bundle_ids`. When exclusions are
-configured, the capture watcher skips copies if the frontmost app matches
-or its identifier is unavailable. Existing history remains intact.
 
 ### Pop-outs, remote computers and rooms
 
@@ -204,22 +181,10 @@ update_check(quick)
 update_download()
 update_download_newer()
 update_restart(expectedVersion)
-update_restart_forced(expectedVersion, force)
-update_readiness()
-update_report_work(item)
-update_mark_checkpointed(id)
-update_clear_work(id)
-update_checkpoint_ack(requestId, ok, error, checkpointedIds)
-update_disk_headroom()
 update_set_auto(on)
 update_set_prereleases(on)
 update_skip(version)
 update_result_seen()
-update_plugin_compatibility(targetVersion)
-update_set_bandwidth_cap(manualKbps, activeCallKbps, activeCall)
-update_space_requirements()
-update_defer_restart(version, hours, reason)
-update_filtered_notes(enabledModules, notes)
 ```
 
 ## Saving a file

@@ -1,17 +1,12 @@
 <script lang="ts">
-  import { trackLocalEdits } from '../../lib/pwaEdits';
   import LoadState from '../../lib/components/LoadState.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   // SFTP file browser for an SSH connection — a "MobaXterm-lite" pane that
   // browses, transfers, and edits files over the connection's existing SSH
-  // auth (system sftp and the SSH SFTP subsystem). Opened from the
+  // auth (the daemon drives the system `sftp` binary). Opened from the
   // Connections page; no terminal session required.
-  import type { Connection, SftpEntry, SftpTransfer, SftpReviewFile } from '../../lib/api/types';
-  import SftpTransferReview from './SftpTransferReview.svelte';
-  import { closeSummary, transferTarget } from './sftpReview';
-  import { workbenchOpenState as tabs } from '../../lib/stores/workbenchOpenState.svelte';
-  import SftpTransferMenu from './SftpTransferMenu.svelte';
+  import type { Connection, SftpEntry, SftpTransfer } from '../../lib/api/types';
   import { sftpEntryActions } from './sftpEntryActions';
   import { toastError } from '../../lib/toastError';
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
@@ -29,7 +24,7 @@
   import FolderPicker from '../../lib/components/FolderPicker.svelte';
   import { TableWindow } from '../../lib/tableWindow.svelte';
   import { onDestroy, tick, untrack } from 'svelte';
-  import SftpTransfers from './SftpTransfers.svelte';
+  import { SvelteSet } from 'svelte/reactivity';
   import { api } from '../../lib/api/client';
   import {
     buildCrumbs,
@@ -38,10 +33,13 @@
     getRememberedSftpCwd,
     HOST_PATH_DENIED,
     humanSize,
+    isConflictError,
     isTextLike,
     joinRemotePath, modifiedLabel,
     rememberSftpCwd,
     scpSnippet,
+    TRANSFER_STATUS,
+    uploadWithOverwrite,
     WRITE_DENIED,
     type SortCol,
   } from './sftpBrowserHelpers';
@@ -52,7 +50,7 @@
   }
   let { conn, onclose }: Props = $props();
 
-  const canWrite = $derived(!conn.read_only && resourceAccess.can('connection',conn.id,'sftp_write','connections','edit'));
+  const canWrite = $derived(resourceAccess.can('connection',conn.id,'sftp_write','connections','edit'));
   $effect(()=>{void resourceAccess.load('connection',conn.id);});
   const view = $derived(sftp.state(conn.id));
   // A production host: every write confirms against PRODUCTION (confirmProd).
@@ -60,14 +58,6 @@
   // Picker overlays: download-dir picker (per remote file with frozen path) and upload-file picker.
   let downloadFor: { entry: SftpEntry; path: string } | null = $state.raw(null);
   let uploadOpen = $state(false);
-  let folder = $state(false);
-  let review = $state.raw<{local: string; remote: string; folder: boolean} | null>(null);
-  let queue = $state.raw<SftpReviewFile[]>([]);
-  let sending = $state(false);
-  let closing: Promise<boolean> | undefined;
-  let bandwidth = $state<'auto' | 'always' | 'off'>('auto');
-  const live = $derived(tabs.sshTabs.some(t => tabs.sshStatus(t.sessionId) === 'live'));
-  const limit = $derived(bandwidth === 'always' || (bandwidth === 'auto' && live) ? 1024 : undefined);
   let busy: Record<string, boolean> = $state.raw({});
 
   // Text-viewer modal state (stores full remote path so Download never rebuilds from current cwd).
@@ -87,6 +77,18 @@
   let sortCol = $state<SortCol>('name');
   let sortDir = $state<'asc' | 'desc'>('asc');
   let selectedName = $state<string | null>(null);
+  const dismissedTransfers = new SvelteSet<string>();
+
+  const visibleTransfers = $derived(view.transfers.filter((t) => !dismissedTransfers.has(t.id)));
+  const hasFinishedTransfers = $derived(
+    visibleTransfers.some((t) => t.status !== 'running' && t.status !== 'finalizing'),
+  );
+  function clearFinishedTransfers(): void {
+    for (const t of view.transfers) {
+      if (t.status !== 'running' && t.status !== 'finalizing') dismissedTransfers.add(t.id);
+    }
+  }
+
   function toggleSort(col: SortCol): void {
     if (sortCol === col) sortDir = sortDir === 'asc' ? 'desc' : 'asc';
     else { sortCol = col; sortDir = 'asc'; }
@@ -173,7 +175,7 @@
     }
     const target = e.target as HTMLElement | null;
     if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return;
-    if (review || viewing || downloadFor || uploadOpen) return;
+    if (viewing || downloadFor || uploadOpen) return;
     if (e.key === 'Backspace' && view.cwd && view.cwd !== '/') {
       if (target?.closest('button, a, select')) return;
       e.preventDefault();
@@ -192,7 +194,7 @@
     }
   }
   function onListKeydown(e: KeyboardEvent): void {
-    if (review || viewing || downloadFor || uploadOpen || pathEditOpen) return;
+    if (viewing || downloadFor || uploadOpen || pathEditOpen) return;
     const target = e.target as HTMLElement | null;
     if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return;
     if (e.key === 'ArrowDown' && shownEntries.length > 0) {
@@ -229,7 +231,7 @@
       { label: 'Copy scp command', icon: 'terminal', action: () => void copyWithToast(scpSnippet(conn, remotePath), 'scp command') },
       { separator: true },
       ...(isTextLike(e) ? [{ label: 'View', icon: 'eye' as const, disabled: !!busy[e.name], action: () => void openViewer(e) }] : []),
-      ...(e.kind === 'file' ? [{ label: 'Download', icon: 'fetch' as const, disabled: !!busy[e.name] || !auth.isRoot, title: auth.isRoot ? undefined : HOST_PATH_DENIED, action: () => (downloadFor = { entry: e, path: remotePath }) }] : []),
+      ...(e.kind !== 'dir' ? [{ label: 'Download', icon: 'fetch' as const, disabled: !!busy[e.name] || !auth.isRoot, title: auth.isRoot ? undefined : HOST_PATH_DENIED, action: () => (downloadFor = { entry: e, path: remotePath }) }] : []),
       { label: 'Rename', icon: 'edit', disabled: !canWrite, title: canWrite ? undefined : WRITE_DENIED, action: () => void renameEntry(e) },
       { separator: true },
       { label: 'Delete…', icon: 'trash', danger: true, disabled: !canWrite, title: canWrite ? undefined : WRITE_DENIED, action: () => void deleteEntry(e) },
@@ -279,7 +281,7 @@
   // per-view + per-transfer polling loops.
   $effect(() => {
     const id = conn.id;
-    if (!auth.isRoot) return;
+    if (!canWrite) return;
     return untrack(() =>
       sftp.retainTransferPoller(id, (error) => {
         toastError('Couldn’t refresh transfers', error);
@@ -337,18 +339,28 @@
     const { entry: e, path } = target;
     busy = { ...busy, [e.name]: true };
     try {
-      sftp.localDir = localDir;
-      const r = await sftp.transfer(conn.id, {
-        direction: 'download', remote_path: path, local_path: localDir,
-        verify: { target: transferTarget(conn), kib_per_second: limit },
-      });
-      if (uploadAbort.signal.aborted || !targetCurrent()) return;
+      const r = await sftp.download(conn.id, path, localDir);
       toasts.success('Downloaded', `${e.name} → ${r.local_path} (${humanSize(r.bytes)})`);
     } catch (err) {
       toastError('Couldn’t download the file', err);
     } finally {
       busy = { ...busy, [e.name]: false };
     }
+  }
+
+  async function runOverwriteUpload(localPath: string, remotePath: string): Promise<void> {
+    await uploadWithOverwrite(conn.id, localPath, remotePath, {
+      signal: uploadAbort.signal,
+      postTransfer: async (id, lp, rp) => {
+        const started = await api.post<SftpTransfer>(`/connections/${encodeURIComponent(id)}/sftp/transfers?overwrite=true`, {
+          direction: 'upload', local_path: lp, remote_path: rp,
+        });
+        void sftp.loadTransfers(id);
+        return started;
+      },
+      loadTransfers: (id) => sftp.loadTransfers(id),
+      getTransfers: (id) => sftp.state(id).transfers,
+    });
   }
 
   const targetCurrent = untrack(() => {
@@ -361,72 +373,47 @@
     toasts.info('Connection settings changed. Reopen the file browser.');
     return false;
   }
-  function doUpload(localPath: string): void {
+  async function doUpload(localPath: string): Promise<void> {
     uploadOpen = false;
-    if (!auth.isRoot || !writeReady() || sending) return;
-    review = { local: localPath, remote: view.cwd, folder };
-  }
-
-  async function submitQueue(rows: SftpReviewFile[], preserve: boolean): Promise<void> {
-    if (!review || !rows.length || sending || !auth.isRoot || !writeReady()) return;
-    const dir = review.remote;
-    const id = conn.id;
-    if (isProd && !(await confirmProd({
-      env: conn.environment, verb: 'Upload', where: `${conn.name} · ${String(conn.params.host)} · ${dir}`,
-      what: `${rows.length} files, ${rows.filter(r => r.remote).length} replacements. ${rows.map(r => r.remote_path).join(', ')}`,
-    }))) return;
-    if (!auth.isRoot || !writeReady() || !review || sending) return;
-    review = null;
-    sending = true;
-    queue = rows;
-    try {
-      while (queue.length && writeReady() && auth.isRoot) {
-        if (closing && ((await closing) || !writeReady() || !auth.isRoot)) return;
-        const row = queue[0];
-        queue = queue.slice(1);
-        await sftp.transfer(id, {
-          direction: 'upload', local_path: row.local_path, remote_path: row.remote_path,
-          verify: { target: transferTarget(conn), reviewed: row, preserve_time: preserve, kib_per_second: limit },
-        });
-      }
-      if (!uploadAbort.signal.aborted && !queue.length && targetCurrent()) {
-        toasts.success('Uploaded and verified', `${rows.length} ${rows.length === 1 ? 'file' : 'files'} → ${dir}`);
-      }
-    } catch (error) {
-      if (!uploadAbort.signal.aborted) toastError(queue.length ? `Upload stopped · ${queue.length} ${queue.length === 1 ? 'file' : 'files'} not sent` : 'Couldn’t upload', error);
-    } finally {
-      sending = false;
-      queue = [];
-      if (!uploadAbort.signal.aborted && targetCurrent() && view.cwd === dir) await refreshDir();
-    }
-  }
-
-  async function resume(t: SftpTransfer): Promise<void> {
-    if (!t.resumable || !auth.isRoot || !targetCurrent()) return;
-    if (t.direction === 'upload' && (!writeReady() || !(await confirmProd({
-      env: conn.environment, verb: 'Resume upload', where: `${conn.name} · ${String(conn.params.host)}`,
-      what: `${t.local_path} → ${t.remote_path}. The original replacement and timestamp settings apply.`,
-    })))) return;
-    if (!auth.isRoot || !targetCurrent() || uploadAbort.signal.aborted || (t.direction === 'upload' && !writeReady())) return;
-    try {
-      await sftp.transfer(conn.id, {
-        direction: t.direction, local_path: t.local_path, remote_path: t.remote_path, resume_id: t.id,
-      });
-      if (!uploadAbort.signal.aborted && targetCurrent()) await refreshDir();
-    } catch (error) { toastError('Couldn’t resume transfer', error); }
-  }
-
-  const pending = $derived(view.transfers.filter(t => t.status === 'running' || t.status === 'finalizing'));
-  $effect(() => trackLocalEdits('File transfer', () => ({ pending: sending || !!pending.length || !!queue.length })));
-  function beforeClose(): boolean | Promise<boolean> {
-    if (!pending.length && !queue.length && !sending) return true;
-    closing = confirmer.ask(closeSummary(pending, queue) || 'An upload is starting. Check its status when you reopen Files.', {
-      title: `Close Files on ${conn.name}?`, confirmLabel: 'Close Files', danger: queue.length > 0,
+    if (!auth.isRoot || !writeReady()) return;
+    const frozenDir = view.cwd;
+    const base = localPath.split(/[\\/]/).pop() ?? '';
+    const frozenRemotePath = joinRemotePath(frozenDir, base);
+    const targetHostLabel = `${conn.name} · ${frozenDir}`;
+    const askOverwrite = () => confirmer.ask(`“${base}” already exists in ${frozenDir} on ${targetHostLabel}. Uploading replaces it.`, {
+      title: 'Replace the existing file?', confirmLabel: 'Replace', danger: true,
     });
-    return closing.finally(() => { closing = undefined; });
-  }
-  function warnBeforeUnload(event: BeforeUnloadEvent) {
-    if (pending.length || sending || queue.length) { event.preventDefault(); event.returnValue = true; }
+    const existing = view.entries.some((e) => e.name === base);
+    if (!isProd && existing && !(await askOverwrite())) return;
+    if (isProd) {
+      const ok = await confirmProd({
+        env: conn.environment,
+        verb: 'Upload',
+        where: `SFTP ${targetHostLabel}`,
+        what: `${localPath} → ${frozenRemotePath} (an existing file with the same name is overwritten)`,
+      });
+      if (!ok) return;
+    }
+    try {
+      if (!auth.isRoot || !writeReady()) return;
+      if (isProd || existing) {
+        await runOverwriteUpload(localPath, frozenRemotePath);
+      } else {
+        try {
+          await sftp.uploadTo(conn.id, localPath, frozenRemotePath);
+        } catch (err) {
+          if (!isConflictError(err)) throw err;
+          if (!auth.isRoot || !writeReady()) return;
+          if (!(await askOverwrite()) || !auth.isRoot || !writeReady()) return;
+          await runOverwriteUpload(localPath, frozenRemotePath);
+        }
+      }
+      if (uploadAbort.signal.aborted) return;
+      toasts.success('Uploaded', `${localPath} → ${frozenRemotePath}`);
+      if (targetCurrent() && sftp.state(conn.id).cwd === frozenDir) await refreshDir();
+    } catch (err) {
+      toastError('Couldn’t upload the file', err);
+    }
   }
 
   async function newFolder(): Promise<void> {
@@ -475,13 +462,11 @@
     onclose();
   }
 </script>
-<svelte:window onkeydown={onSftpKeydown} onbeforeunload={warnBeforeUnload} />
+<svelte:window onkeydown={onSftpKeydown} />
 
-<Modal title={`Files — ${conn.name}`} width={860} onclose={close} onbeforeclose={beforeClose}>
+<Modal title={`Files — ${conn.name}`} width={860} onclose={close}>
   <div class="sftp" role="region" aria-label="SFTP file browser">
-    {#if conn.read_only}
-      <div class="readonly">Read-only profile · remote changes are blocked.</div>
-    {:else if isProd}
+    {#if isProd}
       <div class="prod-banner" role="note">
         <EnvBadge env={conn.environment} />
         <span>Production host — uploads, new folders, renames and deletes ask you to confirm first.</span>
@@ -527,7 +512,7 @@
       <button class="btn small" disabled={!canWrite || !view.cwd} title={canWrite ? undefined : WRITE_DENIED} onclick={newFolder}>
         <Icon name="plus" size={12} /> New folder
       </button>
-      <button class="btn small" class:primary={!pathEditOpen} disabled={sending || !canWrite || !view.cwd || !auth.isRoot} title={!auth.isRoot ? HOST_PATH_DENIED : canWrite ? undefined : WRITE_DENIED} onclick={() => { folder = false; uploadOpen = true; }}>
+      <button class="btn small" class:primary={!pathEditOpen} disabled={!canWrite || !view.cwd || !auth.isRoot} title={!auth.isRoot ? HOST_PATH_DENIED : canWrite ? undefined : WRITE_DENIED} onclick={() => (uploadOpen = true)}>
         <Icon name="arrowUp" size={12} /> Upload
       </button>
       <button
@@ -539,8 +524,6 @@
       >
         <Icon name={showDotfiles ? 'eye' : 'eyeOff'} size={12} /> Dotfiles
       </button>
-      <SftpTransferMenu {conn} cwd={view.cwd} {canWrite} {sending} {navigateTo} {targetCurrent}
-        bind:bandwidth oncompare={() => { folder = true; uploadOpen = true; }} />
       <input dir="ltr"
         class="input folder-filter"
         type="text"
@@ -550,8 +533,27 @@
       />
     </div>
 
-    <SftpTransfers connectionId={conn.id} items={view.transfers} waiting={queue.length}
-      {resume} {canWrite} {targetCurrent} />
+    {#if visibleTransfers.length > 0}
+      <div class="transfers" aria-label="File transfers">
+        <div class="transfers-head">
+          <span class="num">Transfers ({visibleTransfers.length})</span>
+          {#if hasFinishedTransfers}
+            <button type="button" class="btn small ghost" onclick={clearFinishedTransfers}>Clear finished</button>
+          {/if}
+        </div>
+        {#each visibleTransfers as transfer (transfer.id)}
+          <div class="transfer num">
+            <span class="ellipsis" dir="ltr" title={transfer.remote_path}>{transfer.direction === 'upload' ? 'Upload' : 'Download'} {transfer.remote_path}</span>
+            <span>{TRANSFER_STATUS[transfer.status] ?? transfer.status} · {humanSize(transfer.bytes)}{transfer.total_bytes !== null ? ` / ${humanSize(transfer.total_bytes)}` : ''} · {transfer.elapsed_secs}s</span>
+            {#if transfer.status === 'running'}
+              <progress max={transfer.total_bytes ?? undefined} value={transfer.total_bytes ? transfer.bytes : undefined} aria-label="Transferred bytes"></progress>
+              <button class="btn small" onclick={() => void sftp.cancelTransfer(conn.id, transfer.id).catch(e => toastError('Couldn’t cancel', e))}>Cancel</button>
+            {/if}
+            {#if transfer.error}<span class="err">{transfer.error}</span>{/if}
+          </div>
+        {/each}
+      </div>
+    {/if}
 
     {#if view.truncated && !view.loading}
       <p class="list-trunc">Showing the first 20,000 entries — this directory has more. The filter searches the loaded entries only.</p>
@@ -606,7 +608,7 @@
             <button class="cell name nav" tabindex={-1} onclick={() => onRowActivate(e)}>
               <Icon name={iconFor(e)} size={13} />
               <span class="ellipsis" dir="ltr" title={e.name}>{e.name}</span>
-              {#if e.kind === 'symlink'}<span class="link-to dim ellipsis" dir="ltr" title={e.symlink_target ?? 'Target unavailable'}>→ {e.symlink_target ?? 'Target unavailable'}</span>{/if}
+              {#if e.symlink_target}<span class="link-to dim ellipsis" dir="ltr" title={e.symlink_target}>→ {e.symlink_target}</span>{/if}
             </button>
             <span class="cell size mono" dir="ltr">{e.kind === 'dir' ? '' : humanSize(e.size)}</span>
             <span class="cell mtime dim" dir="ltr">{modifiedLabel(e)}</span>
@@ -615,7 +617,7 @@
               {#if isTextLike(e)}
                 <button class="icon-btn" title="View" aria-label="View" tabindex={rowTab} disabled={busy[e.name]} onclick={() => openViewer(e)}><Icon name="eye" size={13} /></button>
               {/if}
-              {#if e.kind === 'file'}
+              {#if e.kind !== 'dir'}
                 <button class="icon-btn" title={auth.isRoot ? 'Download' : HOST_PATH_DENIED} aria-label="Download" tabindex={rowTab} disabled={busy[e.name] || !auth.isRoot} onclick={() => (downloadFor = { entry: e, path: sftp.childPath(conn.id, e.name) })}><Icon name="fetch" size={13} /></button>
               {/if}
               <button class="icon-btn" title={canWrite ? 'Rename' : WRITE_DENIED} aria-label="Rename" tabindex={rowTab} disabled={!canWrite} onclick={() => renameEntry(e)}><Icon name="edit" size={13} /></button>
@@ -644,17 +646,12 @@
 <!-- Upload source picker (a local file on the daemon host). -->
 {#if uploadOpen}
   <FolderPicker
-    title={folder ? 'Choose a local folder to compare' : 'Choose a local file to upload'}
+    title="Choose a local file to upload"
     start={sftp.localDir}
-    files={!folder}
+    files={true}
     onpick={(p) => void doUpload(p)}
     onclose={() => (uploadOpen = false)}
   />
-{/if}
-
-{#if review}
-  <SftpTransferReview {conn} local={review.local} folder={review.folder} remote={review.remote}
-    {limit} current={targetCurrent} onclose={() => review = null} onupload={submitQueue} />
 {/if}
 
 <!-- Read-only text viewer. -->
@@ -679,7 +676,7 @@
       <button
         type="button"
         class="btn small"
-        disabled={!auth.isRoot || currentView.entry.kind !== 'file'}
+        disabled={!auth.isRoot}
         title={auth.isRoot ? 'Download file' : HOST_PATH_DENIED}
         onclick={() => { downloadFor = { entry: currentView.entry, path: currentView.path }; viewing = null; }}
       >
@@ -698,7 +695,9 @@
 {/if}
 
 <style>
-  .readonly { color: var(--text-dim); font-size: var(--fs-s); }
+  .transfers { max-height: 180px; overflow: auto; padding: 8px 12px; border-bottom: 1px solid var(--border); }
+  .transfers-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); margin-block-end: var(--sp-1); font-size: var(--fs-xs); font-weight: 600; color: var(--text-dim); }
+  .transfer { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 4px 0; font-size: var(--fs-s); }
   .crumbs-bar { display: flex; flex: 1 1 200px; align-items: center; gap: var(--sp-1); min-inline-size: 0; }
   .crumbs-bar .crumbs { flex: 1; min-width: 0; }
   .path-form { display: flex; align-items: center; gap: var(--sp-2); flex: 1; min-width: 0; }
@@ -709,6 +708,8 @@
   .sftp :global(.pill-toggle.on), .viewer-bar :global(.pill-toggle.on) { color: var(--text); background: var(--sel-fill); border-color: var(--separator); }
   .viewer-bar { display: flex; align-items: center; gap: var(--sp-2); margin-block-end: var(--sp-2); }
   .viewer.wrapped { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .transfer > .ellipsis { max-width: 45%; }
+  .transfer progress { width: 100px; }
   .sftp {
     display: flex;
     flex-direction: column;
@@ -814,10 +815,12 @@
   .ellipsis { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .cell.actions { display: flex; align-items: center; gap: 2px; justify-content: flex-end; }
   .pad { padding: 16px; font-size: var(--fs-m); }
+  .err { color: var(--danger); }
   .viewer { max-height: 60vh; overflow: auto; margin: 0; padding: 10px 12px; font-size: var(--fs-s); line-height: 1.5; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-m); white-space: pre; }
   .list-trunc { margin: 0; padding: 4px 12px; font-size: var(--fs-s); color: var(--warning); border-bottom: 1px solid var(--border); }
   .trunc { font-size: var(--fs-s); color: var(--text-dim); padding: 0 2px 8px; }
   @media (max-width: 640px) {
+    .transfer > .ellipsis { flex-basis: 100%; max-width: none; white-space: normal; overflow-wrap: anywhere; }
     .crumbs-bar { flex-basis: 100%; }
     .folder-filter { flex: 1 0 100%; }
     .sftp-row { grid-template-columns: minmax(0, 1fr) auto; }

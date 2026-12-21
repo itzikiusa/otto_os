@@ -69,8 +69,6 @@ export function askAsPending(a: McpApproval, opts: { canDecide: boolean; always:
   if (opts.always) options.push({ decision: 'accept_always', label: 'Always allow in this workspace' });
   return {
     requestId: MCP_ASK + a.id,
-    createdAt: a.created_at,
-    sentence: askSentence(a),
     kind: 'permission',
     // The dock's headline says what it wants (`askSentence`); the arguments sit behind Details.
     folded: true,

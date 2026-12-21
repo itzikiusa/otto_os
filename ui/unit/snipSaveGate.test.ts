@@ -125,20 +125,3 @@ test('wrapTextLines wraps long lines within maxW to match textarea editing', asy
   assert.deepEqual(wrapTextLines(fakeCtx, 'hello world from otto', 110), ['hello world', 'from otto']);
   assert.deepEqual(wrapTextLines(fakeCtx, 'a\nb', 110), ['a', 'b']);
 });
-
-test('committed text fits the wrapped lines inside the image and restores the canvas', async () => {
-  const { fitTextInImage } = await import('../src/modules/snip/annotations.ts');
-  const calls: string[] = [];
-  const ctx = {
-    save: () => calls.push('save'),
-    setTransform: (...values: number[]) => calls.push(values.join(',')),
-    measureText: (s: string) => ({ width: s.length * 10 }),
-    restore: () => calls.push('restore'),
-  } as unknown as CanvasRenderingContext2D;
-  const result = fitTextInImage(ctx, { width: 118, height: 80 }, {
-    id: 4, tool: 'text', text: 'hello world from otto', maxW: 300,
-    x1: 113, x2: 113, y1: 72, y2: 72, font: 16, stroke: 3, color: 'red',
-  });
-  assert.deepEqual([result.maxW, result.x1, result.x2, result.y1, result.y2], [110, 4, 4, 36, 36]);
-  assert.deepEqual(calls, ['save', '1,0,0,1,0,0', 'restore']);
-});

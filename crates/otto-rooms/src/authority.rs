@@ -34,9 +34,7 @@ pub fn audit_action(action: &RoomAction) -> Option<(&'static str, Option<String>
         Reject { member_id } => ("reject", Some(member_id.clone())),
         Remove { member_id } => ("remove", Some(member_id.clone())),
         Role { member_id, .. } => ("role", Some(member_id.clone())),
-        TransferHost { member_id, .. } => ("transfer_host", Some(member_id.clone())),
-        RevokeInvite { .. } => ("revoke_invite", None),
-        GrantControl { member_id, .. } => ("grant_control", Some(member_id.clone())),
+        GrantControl { member_id } => ("grant_control", Some(member_id.clone())),
         ReleaseControl => ("release_control", None),
         Mute { member_id, .. } => ("mute", Some(member_id.clone())),
         GrantPresent { member_id, .. } => ("grant_present", Some(member_id.clone())),
@@ -59,9 +57,7 @@ pub async fn sync_authority(ctx: &dyn RoomsCtx, room: &mut Room) -> Result<()> {
     if authority.room_id != room.id {
         return Err(Error::Unauthorized);
     }
-    room.driver = authority
-        .driver
-        .unwrap_or_else(|| room.owner_member.clone());
+    room.driver = authority.driver.unwrap_or_else(|| room.host.clone());
     room.grant_epoch = authority.epoch;
     Ok(())
 }
@@ -194,7 +190,7 @@ impl Room {
     /// expired or long-disconnected guests leave, presenter windows close and
     /// expired marks drop. Returns `(changed, reclaim the driver)`.
     pub fn sweep(&mut self, now: Instant) -> (bool, bool) {
-        let mut changed = self.expire_invites();
+        let mut changed = false;
         let mut reclaim = false;
         let disconnected: Vec<_> = self
             .members
@@ -221,7 +217,7 @@ impl Room {
             self.withdraw_media(&id);
             self.members.remove(&id);
             if self.driver == id {
-                self.driver = self.owner_member.clone();
+                self.driver = self.host.clone();
                 reclaim = true;
             }
             changed = true;
@@ -284,7 +280,6 @@ impl Room {
         }
         for member in self.members.values_mut() {
             member.view.audio_joined = false;
-            member.view.microphone_error = false;
             member.view.muted = true;
         }
         self.audio_epoch += 1;

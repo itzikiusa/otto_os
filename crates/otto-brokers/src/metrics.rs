@@ -94,8 +94,6 @@ const EXTRA_GAUGES: &[&str] = &[
     "redpanda_storage_disk_free_bytes",
     "redpanda_storage_disk_total_bytes",
     "kafka_server_replicamanager_partitioncount",
-    "kafka_producer_compression_rate_avg",
-    "kafka_producer_producer_metrics_compression_rate_avg",
 ];
 
 fn is_curated_metric(name: &str) -> bool {
@@ -717,20 +715,6 @@ mod tests {
             .map(|s| s.value)
             .sum();
         assert_eq!(mem, 3_145_728.0);
-    }
-
-    #[test]
-    fn exporter_batch_compression_survives_the_gauge_filter() {
-        for name in [
-            "kafka_producer_compression_rate_avg",
-            "kafka_producer_producer_metrics_compression_rate_avg",
-        ] {
-            let text = format!("{name} 0.4\n");
-            let metrics = ClusterMetricState::default().build(10, Some(&text));
-            let gauge = &metrics.brokers[0].extra[0];
-            assert_eq!(gauge.name, name);
-            assert_eq!(gauge.value, 0.4);
-        }
     }
 
     #[test]

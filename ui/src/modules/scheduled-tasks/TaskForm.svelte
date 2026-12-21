@@ -1,6 +1,4 @@
 <script lang="ts">
-  import { auth } from '../../lib/stores/auth.svelte';
-  import { takeStarter } from '../../lib/firstRun/starter';
   import { latestOnly } from '../../lib/latest';
   import { safeJsonParse } from '../../lib/safeJson';
   import { onDestroy, tick, untrack } from 'svelte';
@@ -10,7 +8,7 @@
   import BackgroundJobs from './BackgroundJobs.svelte';
   import Switch from '../../lib/components/Switch.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
-  import { confirmOutward, destWho, savedDestWhere } from '../../lib/confirmOutward';
+  import { confirmOutward, destWho } from '../../lib/confirmOutward';
   import { runAtLocal } from '../../lib/cadence';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { scheduledTasks } from '../../lib/stores/scheduledTasks.svelte';
@@ -19,7 +17,7 @@
   import { router } from '../../lib/router.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { announce, announceShown } from '../../lib/announce.svelte';
-  import type { ScheduledTask, Workflow } from '../../lib/api/types';
+  import type { EmailSenderResp, Integration, ScheduledTask, Workflow } from '../../lib/api/types';
   import { allProviders, defaultAgentProvider } from '../../lib/providers';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { loadErrorText } from '../../lib/loadError';
@@ -27,9 +25,6 @@
   import { intervalProblem, pickerTime } from '../../lib/cadenceFields';
   import { taskDefinition, taskPatch, tzValid } from './taskEdits';
   import { previewSpeech } from './firePreview';
-  import DestinationFields from './DestinationFields.svelte';
-  import DeliveryOptions from './DeliveryOptions.svelte';
-  import { competitors, extraTargets, recoveryOptions, deliveryOptions, type Target } from './recovery';
   import TaskCadenceFields from './TaskCadenceFields.svelte';
   import { takeStagedTaskDraft } from './actionDraft';
 
@@ -68,6 +63,29 @@
   let wfLoaded = $state(false);
   let showAdvanced = $state(false);
 
+  /** Offer every destination while integration and sender readiness are unknown. */
+  let destReady = $state<{ slack: boolean; telegram: boolean; email: boolean } | null>(null);
+  async function loadDestReady(): Promise<void> {
+    const wsId = ws.currentId;
+    if (!wsId) return;
+    const [intg, sender] = await Promise.all([
+      api.get<Integration[]>(`/workspaces/${encodeURIComponent(wsId)}/integrations`).catch(() => null),
+      api.get<EmailSenderResp>('/email-sender').catch(() => null),
+    ]);
+    if (ws.currentId !== wsId) return;
+    const chan = (c: string) =>
+      intg ? intg.some((i) => i.channel === c && i.enabled && i.has_bot_token) : true;
+    destReady = { slack: chan('slack'), telegram: chan('telegram'), email: sender ? sender.verified === true : true };
+  }
+  /** A destination that is known NOT to be set up (the current pick of an
+   *  edited task stays selectable so its form still reads true). */
+  function destBlocked(d: 'slack' | 'telegram' | 'email'): boolean {
+    return destReady !== null && !destReady[d] && fDestType !== d;
+  }
+  $effect(() => {
+    if (creating || editId) untrack(() => void loadDestReady());
+  });
+
   /** The browser's IANA timezone, e.g. "Europe/London" (default for new tasks). */
   const browserTz = (() => {
     try {
@@ -100,18 +118,8 @@
   let fChatId = $state('');
   let fEmailTo = $state('');
   let fUrl = $state('');
-  let policy = $state('latest');
-  let limit = $state(3);
-  let holidays = $state('');
-  let output = $state('');
-  let targets = $state<Target[]>([]);
-  let start = $state('');
-  let end = $state('');
-  let heartbeat = $state<number | undefined>();
-  let age = $state<number | undefined>();
-  let fCwd = $state('');
   let fEnabled = $state(true);
-  const conflicts = $derived(competitors(scheduledTasks.list, output, fCwd, editId));
+  let fCwd = $state('');
 
   let originalTask: { fields: ScheduledTaskInput; raw: ScheduledTask } | null = null;
   const tzOk = $derived(tzValid(fTimezone));
@@ -139,27 +147,6 @@
         fName = draft.title;
         fPrompt = draft.prompt;
       }
-    });
-  });
-
-  // The page stays mounted between visits. Consume a Help handoff when
-  // returning to this route, without overwriting an existing task form.
-  $effect(() => {
-    if (router.module !== 'scheduled-tasks') return;
-    untrack(() => {
-      const draft = takeStarter('scheduled-tasks', auth.me?.id, ws.currentId);
-      if (!draft || !auth.can('scheduled_tasks', 'edit') || ws.myRole === 'viewer') return;
-      if (creating || editId) {
-        toasts.info('A task draft is already open', 'Finish that draft and return to Getting started.');
-        return;
-      }
-      startCreate();
-      fPrompt = draft.prompt;
-      fName = draft.prompt.split('\n')[0].slice(0, 80);
-      fEnabled = false;
-      fCwd = draft.cwd;
-      if (draft.provider && draft.provider !== 'shell') fProvider = draft.provider;
-      showAdvanced = true;
     });
   });
 
@@ -192,11 +179,6 @@
     fChatId = '';
     fEmailTo = '';
     fUrl = '';
-    policy = 'latest';
-    limit = 3;
-    holidays = output = start = end = '';
-    targets = [];
-    age = heartbeat = undefined;
     fEnabled = true;
     fCwd = '';
     error = '';
@@ -210,7 +192,7 @@
 
   function formState(): string {
     return JSON.stringify([fName, fPrompt, fSkill, fKind, fProvider, fModel, fWorkflowId, fCadence, fEveryMin, fAt, fWeekday,
-      fCronExpr, fRunAt, fTimezone, fSandbox, fMaxRetries, fNotifyOnChange, fKeepJobs, fDestType, fChatId, fEmailTo, fUrl, fEnabled, fCwd, policy, limit, holidays, output, targets, start, end, age, heartbeat]);
+      fCronExpr, fRunAt, fTimezone, fSandbox, fMaxRetries, fNotifyOnChange, fKeepJobs, fDestType, fChatId, fEmailTo, fUrl, fEnabled, fCwd]);
   }
 
   export function startCreate(): void {
@@ -324,15 +306,7 @@
     fMaxRetries = t.max_retries ?? 0;
     fNotifyOnChange = !!t.notify_on_change;
     fKeepJobs = !!t.keep_background_jobs;
-    policy = String(t.schedule.missed ?? '');
-    limit = Number(t.schedule.catch_up ?? 3);
-    holidays = Array.isArray(t.schedule.holidays) ? t.schedule.holidays.join(', ') : '';
-    output = String(t.schedule.output_path ?? '');
     const d = t.destination ?? {};
-    targets = extraTargets(d);
-    [start, end] = Array.isArray(d.quiet) ? d.quiet : ['', ''];
-    heartbeat = typeof d.heartbeat === 'number' ? d.heartbeat : undefined;
-    age = typeof d.max_age_min === 'number' ? d.max_age_min : undefined;
     const dt = (d.type as string) ?? 'none';
     fDestType = ['slack', 'telegram', 'email', 'webhook'].includes(dt) ? (dt as typeof fDestType) : 'none';
     fChatId = (d.chat_id as string) ?? '';
@@ -347,11 +321,6 @@
   }
 
   function buildSchedule(): Record<string, unknown> {
-    const base = baseSchedule();
-    return fCadence === 'once' ? base : { ...base, ...recoveryOptions(policy, limit, holidays, output) };
-  }
-
-  function baseSchedule(): Record<string, unknown> {
     if (fCadence === 'interval') return { cadence: 'interval', every_min: Number(fEveryMin) };
     if (fCadence === 'daily') return { cadence: 'daily', at: fAt };
     if (fCadence === 'cron') return { cadence: 'cron', expr: fCronExpr.trim() };
@@ -374,7 +343,7 @@
   const previewSeq = latestOnly();
   let previewRetry = $state(0);
   const missingTime = $derived((fCadence === 'daily' || fCadence === 'weekly') && !/^([01]\d|2[0-3]):[0-5]\d$/.test(fAt));
-  let firePreview = $state<{ key: string; times: string[]; transition?: string[]; tz: string; error: string } | null>(null);
+  let firePreview = $state<{ key: string; times: string[]; tz: string; error: string } | null>(null);
   const previewKey = $derived.by(() => {
     if (!(creating || editId) || missingTime) return '';
     if (fCadence === 'interval') {
@@ -399,7 +368,7 @@
       scheduledTasksApi
         .preview(schedule, timezone)
         .then((r) => {
-          if (t.current && alive && previewKey === key) firePreview = { key, times: r.next_fire_times, transition: r.offset_change, tz: timezone, error: '' };
+          if (t.current && alive && previewKey === key) firePreview = { key, times: r.next_fire_times, tz: timezone, error: '' };
         })
         .catch((e: unknown) => {
           if (t.current && alive && previewKey === key) {
@@ -416,10 +385,6 @@
   $effect(() => { if (shownPreview && !shownPreview.error) announce(previewSpeech(shownPreview, fEnabled)); }); // the inserted line is silent
 
   function buildDestination(): Record<string, unknown> {
-    return fDestType === 'none' ? { type: 'none' } : { ...primaryDestination(), ...deliveryOptions(targets, start, end, age, heartbeat) };
-  }
-
-  function primaryDestination(): Record<string, unknown> {
     switch (fDestType) {
       case 'slack':
       case 'telegram':
@@ -439,6 +404,21 @@
       if (PROVIDERS.includes(fProvider)) fProvider = '';
     } else {
       fProvider = v;
+    }
+  }
+
+  function destWhere(): string {
+    switch (fDestType) {
+      case 'slack':
+        return fChatId.trim() ? `the Slack channel ${fChatId.trim()}` : 'the Slack integration’s default channel';
+      case 'telegram':
+        return fChatId.trim() ? `the Telegram chat ${fChatId.trim()}` : 'the Telegram integration’s default chat';
+      case 'email':
+        return fEmailTo.trim() || 'an email address';
+      case 'webhook':
+        return fUrl.trim() || 'a webhook';
+      default:
+        return '';
     }
   }
 
@@ -536,9 +516,9 @@
     const outward = fDestType !== 'none' && fEnabled && delivery !== originalDelivery ? {
       verb: submittedId ? 'Save and deliver' : 'Create and deliver',
       title: 'Deliver reports outside Otto?',
-      where: savedDestWhere(body.destination),
+      where: destWhere(),
       what: `The report of every run of “${body.name}” on its schedule, starting with the next run.`,
-      who: destWho(body.destination),
+      who: destWho(fDestType),
     } : null;
     const ownsForm = () => alive && generation === formGeneration && ws.currentId === wsId;
     busy = true;
@@ -673,40 +653,61 @@
       </label>
     {/if}
 
-    {#if fCadence !== 'once'}
-      <details>
-        <summary>Missed runs and exclusions</summary>
-        <div class="frow">
-          <label class="field">After sleep or restart
-            <select class="input" bind:value={policy}>
-              {#if !policy}<option value="">Current behavior · latest only</option>{/if}
-              <option value="latest">Run only the latest</option>
-              <option value="skip">Skip runs over 90 seconds late</option>
-              <option value="catch_up">Catch up in order</option>
-            </select>
-          </label>
-          {#if policy === 'catch_up'}
-            <label class="field">Most recent runs<input class="input" type="number" min="1" max="10" bind:value={limit}/></label>
-          {/if}
-          <label class="field">Skip local dates<input class="input" dir="ltr" placeholder="2027-01-01, 2027-12-25" bind:value={holidays}/></label>
-        </div>
-        <label class="field">Output file to check for conflicts
-          <input class="input" dir="ltr" placeholder="/path/to/output.csv" bind:value={output}/>
-          <small class="field-hint">This identifies shared files. Otto keeps its own reports separately.</small>
-        </label>
-        {#if conflicts.length}<p class="hint">Also written by {conflicts.map((t) => t.name).join(', ')}</p>{/if}
-      </details>
-    {/if}
     <TaskCadenceFields
       bind:fCadence bind:fEveryMin bind:fRunAt bind:fCronExpr bind:fAt bind:fWeekday bind:fTimezone
       {intervalError} {fieldError} {cronFieldCount} {tzOk} {onIntervalInput} {shownPreview} {missingTime} enabled={fEnabled}
       onretry={() => { firePreview = null; previewRetry++; }}
     />
 
-    <DestinationFields bind:fDestType bind:fChatId bind:fEmailTo bind:fUrl {fieldError} />
-    {#if fDestType !== 'none'}
-      <DeliveryOptions bind:targets bind:start bind:end bind:age bind:heartbeat tz={tzSent} destination={buildDestination()} />
-    {/if}
+    <div class="frow">
+      <!-- A div, not a <label>: the hints and their buttons sat inside the
+           label and became part of the select's accessible name. -->
+      <div class="field">
+        <label for="sched-dest-type">Destination</label>
+        <select id="sched-dest-type" class="input" bind:value={fDestType} aria-describedby="sched-dest-hint-ch sched-dest-hint-email">
+          <option value="none">None (store only)</option>
+          <option value="slack" disabled={destBlocked('slack')}>Slack{destBlocked('slack') ? ' — not set up' : ''}</option>
+          <option value="telegram" disabled={destBlocked('telegram')}>Telegram{destBlocked('telegram') ? ' — not set up' : ''}</option>
+          <option value="email" disabled={destBlocked('email')}>Email{destBlocked('email') ? ' — not set up' : ''}</option>
+          <option value="webhook">HTTP webhook</option>
+        </select>
+        {#if destReady && (!destReady.slack || !destReady.telegram)}
+          <span id="sched-dest-hint-ch" class="field-hint" class:bad={(fDestType === 'slack' && !destReady.slack) || (fDestType === 'telegram' && !destReady.telegram)}>
+            {fDestType === 'slack' && !destReady.slack ? 'Slack isn’t set up for this workspace.' : fDestType === 'telegram' && !destReady.telegram ? 'Telegram isn’t set up for this workspace.' : 'Slack / Telegram need a workspace integration.'}
+            <button type="button" class="btn small ghost" onclick={() => router.go('settings/channels')}>Set up in Settings → Slack, Telegram & webhooks</button>
+          </span>
+        {/if}
+        {#if destReady && !destReady.email}
+          <span id="sched-dest-hint-email" class="field-hint" class:bad={fDestType === 'email'}>
+            Email needs a verified sender.
+            <button type="button" class="btn small ghost" onclick={() => router.go('settings/sharing')}>Set up in Settings → Sharing</button>
+          </span>
+        {/if}
+      </div>
+      {#if fDestType === 'slack' || fDestType === 'telegram'}
+        <label class="field">
+          <span>Chat / channel id (optional)</span>
+          <input dir="ltr" class="input" bind:value={fChatId} placeholder="defaults to the integration channel" />
+        </label>
+      {:else if fDestType === 'email'}
+        <label class="field">
+          <span>Send to (email)</span>
+          <input id="sched-email" dir="ltr" class="input" type="email" bind:value={fEmailTo} placeholder="you@example.com"
+            aria-invalid={fieldError?.id === 'sched-email'}
+            aria-describedby={fieldError?.id === 'sched-email' ? 'sched-email-err' : undefined} />
+          {#if fieldError?.id === 'sched-email'}<small id="sched-email-err" class="field-hint bad" use:announceShown={{ text: fieldError.message, assertive: true }}>{fieldError.message}</small>{/if}
+        </label>
+      {:else if fDestType === 'webhook'}
+        <label class="field">
+          <span>Webhook URL</span>
+          <input id="sched-webhook" dir="ltr" class="input" type="url" bind:value={fUrl} placeholder="https://…"
+            aria-invalid={fieldError?.id === 'sched-webhook'}
+            aria-describedby={fieldError?.id === 'sched-webhook' ? 'sched-webhook-err' : undefined} />
+          {#if fieldError?.id === 'sched-webhook'}<small id="sched-webhook-err" class="field-hint bad" use:announceShown={{ text: fieldError.message, assertive: true }}>{fieldError.message}</small>{/if}
+        </label>
+      {/if}
+    </div>
+
     {#if fProvider === 'shell' && fKind === 'agent_prompt'}
       {@render workingDir()}
       <BackgroundJobs bind:checked={fKeepJobs} />

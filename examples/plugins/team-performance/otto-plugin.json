@@ -8,7 +8,6 @@
     "node",
     "server.js"
   ],
-  "capabilities": ["repos:read", "repos:prs:read", "jira:accounts:read", "jira:proxy:read", "agents:run"],
   "ui": "ui",
   "health": "/health"
 }
