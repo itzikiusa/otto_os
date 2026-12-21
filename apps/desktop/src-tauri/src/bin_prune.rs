@@ -10,7 +10,8 @@
 //!   the app died between clone and rename.
 //!
 //! Both are age-gated ([`MIN_AGE`]), must be plain files (a symlink is never
-//! followed or removed), and must sit directly in the given directory. The
+//! followed or removed), and must sit directly in the given directory,
+//! itself a real directory (a symlinked `bin/` is not followed). The
 //! live `ottod`, `ottod.prev`, `ottod.stamp` and `ottod.origin` never match.
 
 use std::path::{Path, PathBuf};
@@ -37,6 +38,11 @@ fn is_leftover(name: &str) -> bool {
 /// `now`). Returns the removed paths with their sizes; each removal is logged.
 pub fn prune(bin_dir: &Path, min_age: Duration, now: SystemTime) -> Vec<(PathBuf, u64)> {
     let mut removed = Vec::new();
+    // The directory itself must be a real directory: a symlinked `bin/` is
+    // not followed into wherever it points.
+    if !std::fs::symlink_metadata(bin_dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return removed;
+    }
     let Ok(entries) = std::fs::read_dir(bin_dir) else {
         return removed;
     };
@@ -167,6 +173,19 @@ mod tests {
         assert!(std::fs::symlink_metadata(d.join("ottod.bak.5")).is_ok());
         let _ = std::fs::remove_dir_all(&d);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn a_symlinked_bin_dir_is_not_followed() {
+        let real = tmp("dir-real");
+        std::fs::write(real.join("ottod.bak.7"), "x").unwrap();
+        let parent = tmp("dir-link");
+        let link = parent.join("bin");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(prune(&link, Duration::ZERO, SystemTime::now() + LATER).is_empty());
+        assert!(real.join("ottod.bak.7").exists());
+        let _ = std::fs::remove_dir_all(&real);
+        let _ = std::fs::remove_dir_all(&parent);
     }
 
     #[test]
