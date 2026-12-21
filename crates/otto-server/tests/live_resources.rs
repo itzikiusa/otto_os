@@ -74,6 +74,8 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/workspaces/{}/transcript", OWN),
     ("/admin/sessions", OWN),
     ("/app/kill-sessions", OWN),
+    ("/factory", OWN), // factory_item_updated (+ the pull request it opens)
+    ("/workspaces/{}/factory", OWN),
     ("/thread-flows", OWN), // thread_flow_updated (+ heavy-lock, checks)
     ("/workspaces/{}/thread-flows", OWN),
     ("/workflow-runs", OWN), // workflow_run_updated
