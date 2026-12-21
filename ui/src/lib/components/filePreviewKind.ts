@@ -1,4 +1,4 @@
-import { safeJsonParseResult } from '../safeJson.ts';
+import { safeJsonParse, safeJsonParseResult } from '../safeJson.ts';
 // Shared file preview (FilePreview.svelte): which renderer a file gets, how its
 // relative links/images resolve against the file's folder, and the rules the
 // IDE's Editor | Split | Preview control follows. Pure and import-free, so
@@ -234,15 +234,10 @@ export const HTML_SCRIPTS_ON_MAX = 500;
 /** The remembered "scripts on" paths; junk or corrupt storage reads as none
  *  (default OFF). */
 export function parseHtmlScriptsOn(raw: string | null | undefined): string[] {
-  if (!raw) return [];
-  try {
-    const v: unknown = JSON.parse(raw);
-    if (!Array.isArray(v)) return [];
-    const paths = v.filter((p): p is string => typeof p === 'string' && p.length > 0 && p.length < 4096);
-    return [...new Set(paths)].slice(-HTML_SCRIPTS_ON_MAX);
-  } catch {
-    return [];
-  }
+  const v = safeJsonParse<unknown>(raw, null);
+  if (!Array.isArray(v)) return [];
+  const paths = v.filter((p): p is string => typeof p === 'string' && p.length > 0 && p.length < 4096);
+  return [...new Set(paths)].slice(-HTML_SCRIPTS_ON_MAX);
 }
 
 /** What to store after turning `path`'s scripts on/off: newest last, capped. */
