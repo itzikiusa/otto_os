@@ -8,7 +8,7 @@
   import InboxFold from '../../lib/components/InboxFold.svelte';
   import StatusGlyph from '../../lib/components/StatusGlyph.svelte';
   import type { FactoryItemSummary } from '../../lib/api/types';
-  import { costLabel, costTitle, formatDuration, KIND_LABEL, stateWord, type QueueGroup } from './factoryModel';
+  import { costLabel, costTitle, formatDuration, KIND_LABEL, nowLine, stateWord, type QueueGroup } from './factoryModel';
   import StageTrack from './StageTrack.svelte';
 
   interface Props {
@@ -44,7 +44,7 @@
             {#snippet line3()}
               <span class="q-l3">
                 <StageTrack stages={it.stages} />
-                <span class="q-now ellipsis" dir="auto">{it.now}{it.waiting_on ? ` · Waiting on ${it.waiting_on}` : ''}</span>
+                <span class="q-now ellipsis" dir="auto">{nowLine(it)}</span>
                 <span class="q-meta">
                   <span title="Wall time">{formatDuration(it.elapsed_secs)}</span>
                   {#if costLabel(it.cost)}<span title={costTitle(it.cost)}>{costLabel(it.cost)}</span>{/if}

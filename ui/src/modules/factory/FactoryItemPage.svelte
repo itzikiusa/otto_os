@@ -29,6 +29,7 @@
   import VerifyView from './VerifyView.svelte';
   import ReviewView from './ReviewView.svelte';
   import ShipView from './ShipView.svelte';
+  import PrSheet from './PrSheet.svelte';
 
   let { id, onback }: { id: string; onback: () => void } = $props();
 
@@ -73,8 +74,15 @@
 
   const gate = $derived(d ? openGate(d) : null);
   let gateBusy = $state(false);
+  let prSheet = $state(false);
   async function act(a: FactoryGateAction, answer?: string): Promise<void> {
     if (!d || !gate) return;
+    // Opening a pull request always goes through its preview sheet (the
+    // daemon refuses it as a gate action): show what is sent, then confirm.
+    if (gate.kind === 'open_pr' && a.id === 'open_pr') {
+      prSheet = true;
+      return;
+    }
     gateBusy = true;
     try {
       await resolveGate(d.id, gate.id, a, answer);
@@ -187,6 +195,8 @@
     </LoadState>
   {/if}
 </div>
+
+{#if prSheet && d}<PrSheet item={d} onclose={() => (prSheet = false)} />{/if}
 
 <style>
   .item-body {

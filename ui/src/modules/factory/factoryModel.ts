@@ -180,6 +180,16 @@ export function trackText(stages: readonly { stage: FactoryStage; status: StageS
     .join(', ');
 }
 
+/** A queue row's "now" line, saying the wait once: the daemon's `now`, plus
+ *  what it waits on — unless `now` already names it, or `now` is itself a
+ *  "Waiting…" line, which the more specific `waiting_on` replaces. */
+export function nowLine(it: Pick<FactoryItemSummary, 'now' | 'waiting_on'>): string {
+  const w = it.waiting_on?.trim();
+  if (!w || it.now.toLowerCase().includes(w.toLowerCase())) return it.now;
+  if (!it.now.trim() || /^waiting\b/i.test(it.now.trim())) return `Waiting on ${w}`;
+  return `${it.now} · Waiting on ${w}`;
+}
+
 // ── Numbers ──────────────────────────────────────────────────────────────
 
 export { formatDuration, agentTime, quietLabel, agentIsLive, checkRunBy } from '../../lib/components/run/runFormat.ts';

@@ -7,12 +7,13 @@
   import type { FactoryItemDetail, FactoryTask } from '../../lib/api/types';
 
   let { item }: { item: FactoryItemDetail } = $props();
-  const TASK: Record<FactoryTask['status'], { word: string; glyph: 'success' | 'failed' | 'running' | 'queued' | 'needs'; tone: string }> = {
+  const TASK: Record<FactoryTask['status'], { word: string; glyph: 'success' | 'failed' | 'running' | 'queued' | 'needs' | 'idle'; tone: string }> = {
     pending: { word: 'Not started', glyph: 'queued', tone: '' },
     running: { word: 'Working', glyph: 'running', tone: '' },
     done: { word: 'Done', glyph: 'success', tone: 'success' },
     failed: { word: 'Failed', glyph: 'failed', tone: 'danger' },
     blocked: { word: 'Blocked', glyph: 'needs', tone: 'warning' },
+    skipped: { word: 'Skipped', glyph: 'idle', tone: '' },
   };
   const planned = $derived(!!item.plan.approach || item.plan.tasks.length > 0);
 </script>

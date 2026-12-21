@@ -4,7 +4,8 @@ import { expectAccessible, expectNoHorizontalOverflow } from './helpers';
 
 // Factory (slice 1) against mocked routes: the queue, one item needing a
 // decision, the new-item modal; light + dark screenshots.
-const SHOTS = '/private/tmp/claude-501/s/147698679756/scratchpad/factory-shots';
+// Screenshots for review only when asked (OTTO_E2E_SHOTS=<dir>).
+const SHOTS = process.env.OTTO_E2E_SHOTS;
 const TS = new Date(Date.now() - 3_600_000).toISOString();
 const STAGES = ['spec', 'plan', 'build', 'verify', 'review', 'ship'];
 function row(id: string, key: string, title: string, state: string, stage: string, now: string) {
@@ -102,7 +103,10 @@ async function setup(page: Page, opts: { fail?: boolean; empty?: boolean } = {})
   return m;
 }
 
-const shot = (page: Page, name: string) => page.screenshot({ path: `${SHOTS}/${name}.png` });
+// Animations off: a switch caught mid-transition reads as the wrong state.
+const shot = async (page: Page, name: string): Promise<void> => {
+  if (SHOTS) await page.screenshot({ path: `${SHOTS}/${name}.png`, animations: 'disabled' });
+};
 const openRow = (page: Page, key: string) => page.getByTestId(`queue-row-${key}`).locator('button.tr-main').click();
 
 for (const scheme of ['light', 'dark'] as const) {
@@ -174,7 +178,13 @@ test('the pull request sheet says where, what and who, then opens with the head 
   await expect(sheet).toContainText('main ← factory/F-131');
   await expect(sheet).toContainText('Everyone with access to itzik/otto_os');
   await expect(page.getByTestId('pr-blocked')).toContainText('.env.local');
-  await page.getByRole('switch', { name: 'Open as a draft' }).click();
+  const draft = page.getByRole('switch', { name: 'Open as a draft' });
+  await expect(draft).toHaveAttribute('aria-checked', 'false');
+  await expect(page.getByTestId('pr-open')).toHaveText('Open pull request');
+  await draft.click();
+  // The switch and the button agree.
+  await expect(draft).toHaveAttribute('aria-checked', 'true');
+  await expect(page.getByTestId('pr-open')).toHaveText('Open draft pull request');
   await shot(page, 'pr-sheet-light');
   await page.getByTestId('pr-open').click();
   await expect(page.getByTestId('view-ship')).toContainText('#412');

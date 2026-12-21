@@ -1,13 +1,14 @@
 <script lang="ts">
   // A project's two-letter tile (projectBadge.ts): decoration beside the
-  // project's name, so it is hidden from assistive tech.
+  // project's name, so it is hidden from assistive tech; the hover title
+  // names it. Set in the UI face, not mono: "OO" (otto_os) read as "00".
   import { projectBadge } from '../projectBadge';
 
   let { name }: { name: string } = $props();
   const b = $derived(projectBadge(name));
 </script>
 
-<span class="pb t{b.tone}" aria-hidden="true" data-testid="project-badge">{b.initials}</span>
+<span class="pb t{b.tone}" aria-hidden="true" title={name} data-testid="project-badge">{b.initials}</span>
 
 <style>
   .t1 { --pb-tone: var(--cat-1); }
@@ -25,7 +26,7 @@
     border-radius: var(--radius-s);
     background: color-mix(in srgb, var(--pb-tone) 18%, transparent);
     color: color-mix(in srgb, var(--pb-tone) 65%, var(--text));
-    font-family: var(--font-mono);
+    font-family: var(--font-ui);
     font-size: var(--fs-xs);
     font-weight: 600;
     line-height: 1;

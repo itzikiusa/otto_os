@@ -35,6 +35,7 @@ export interface FactorySource {
 export interface FactoryPrRef {
   number: number;
   url: string;
+  /** The daemon reports only what it opened: `draft` or `open`. */
   state: 'open' | 'draft' | 'merged' | 'closed';
   title: string;
 }
@@ -59,6 +60,7 @@ export interface FactoryItemSummary {
   open_gates: number;
   /** The track; 6 entries in slice 1 (no deploy). */
   stages: { stage: FactoryStage; status: StageStatus }[];
+  /** User id of the creator. */
   created_by: string;
   created_at: string;
   updated_at: string;
@@ -160,6 +162,7 @@ export interface FactoryGate {
   status: 'open' | 'resolved' | 'expired';
   created_at: string;
   resolved_at: string | null;
+  /** Display name of the person who resolved it (not a user id). */
   resolved_by: string | null;
   resolution: string | null;
 }
@@ -187,7 +190,8 @@ export interface FactoryTask {
   files: string[];
   owner: string;
   provider: string | null;
-  status: 'pending' | 'running' | 'done' | 'failed' | 'blocked';
+  /** `skipped`: the run left it out (a follow-up made it moot, or a stop). */
+  status: 'pending' | 'running' | 'done' | 'failed' | 'blocked' | 'skipped';
 }
 export interface FactoryFileChange {
   path: string;
