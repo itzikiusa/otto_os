@@ -86,13 +86,25 @@ fn answer(mut a: GateAction) -> GateAction {
     a
 }
 
-fn stop() -> GateAction {
+fn stop(run: &ThreadFlowRun) -> GateAction {
     action(
         "stop",
         "Stop",
         "danger",
-        Some("Stops the run; what it already changed stays in your checkout".into()),
+        Some(format!(
+            "Stops the run; what it already changed stays {}",
+            changes_at(run)
+        )),
     )
+}
+
+/// Where the run's changes are: its own branch (every item's run asks for
+/// `factory/<key>`) or, for a run without one, the person's checkout.
+pub fn changes_at(run: &ThreadFlowRun) -> String {
+    match run.branch.as_deref() {
+        Some(branch) => format!("on branch {branch}; your checkout is untouched"),
+        None => "in your checkout".into(),
+    }
 }
 
 /// The kind of the step (its position in the run's config).
@@ -230,7 +242,7 @@ pub fn wanted_gates(
                         "default",
                         Some("Sends your notes to the lead as a direction, then continues".into()),
                     )),
-                    stop(),
+                    stop(run),
                 ],
             });
             continue;
@@ -384,11 +396,14 @@ pub fn wanted_gates(
                         "Retries the step; if the limit has not reset it pauses here again".into(),
                     ),
                 ),
-                stop(),
+                stop(run),
             ],
         }),
         RunStatus::Paused => {
-            let title = if reason.starts_with("Daemon restarted") {
+            let budget = reason.starts_with("Budget reached");
+            let title = if budget {
+                "Budget reached"
+            } else if reason.starts_with("Daemon restarted") {
                 "Otto restarted: resume when ready"
             } else if reason.contains("rethink") {
                 "Paused to rethink the remaining work"
@@ -408,9 +423,13 @@ pub fn wanted_gates(
                         "resume",
                         "Resume",
                         "primary",
-                        Some(format!("Continues from the {step} step")),
+                        Some(if budget {
+                            format!("Grants one more budget and continues from the {step} step")
+                        } else {
+                            format!("Continues from the {step} step")
+                        }),
                     ),
-                    stop(),
+                    stop(run),
                 ],
             });
         }
@@ -418,7 +437,11 @@ pub fn wanted_gates(
             key: "conflict".into(),
             stage,
             kind: GateKind::Conflict,
-            title: "A change conflicts with your checkout".into(),
+            title: if run.branch.is_some() {
+                "A change conflicts with the run's branch".into()
+            } else {
+                "A change conflicts with your checkout".into()
+            },
             body: reason,
             reference: None,
             actions: vec![
@@ -428,7 +451,7 @@ pub fn wanted_gates(
                     "primary",
                     Some("Runs the failed step again; resolve the conflict first".into()),
                 ),
-                stop(),
+                stop(run),
             ],
         }),
         _ => {}
@@ -462,9 +485,16 @@ pub fn wanted_gates(
                     "finish",
                     "Finish without a pull request",
                     "default",
-                    Some(
-                        "Marks the item done; the changes stay uncommitted in your checkout".into(),
-                    ),
+                    Some(match snap.run.branch.as_deref() {
+                        Some(branch) => format!(
+                            "Marks the item done; the changes stay on branch {branch} \
+                             (your checkout is untouched): apply them to your checkout or \
+                             open a pull request later"
+                        ),
+                        None => "Marks the item done; the changes stay uncommitted in your \
+                                 checkout"
+                            .into(),
+                    }),
                 ),
             ],
         });
@@ -628,7 +658,10 @@ pub fn derive(facts: &ItemFacts, snap: &FlowRunSnapshot, open: &[StoredGate]) ->
         FactoryState::Queued => "Starting".into(),
         FactoryState::Done => match pr {
             Some(pr) => format!("Pull request #{} opened", pr.number),
-            None if facts.done_without_pr => "Done: the changes are in your checkout".into(),
+            None if facts.done_without_pr => match run.branch.as_deref() {
+                Some(branch) => format!("Done: the changes are on branch {branch}"),
+                None => "Done: the changes are in your checkout".into(),
+            },
             None => "Done".into(),
         },
         FactoryState::Stopped => "Stopped".into(),

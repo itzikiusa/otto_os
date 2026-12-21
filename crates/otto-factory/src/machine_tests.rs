@@ -410,3 +410,67 @@ fn an_item_without_a_run_is_queued_stopped_or_failed() {
     };
     assert_eq!(derive_without_run(&failed).state, FactoryState::Failed);
 }
+
+/// Review F-B1: an item's run works on its own branch, so the copy names the
+/// branch; "your checkout" is said only for a run without one.
+#[test]
+fn the_copy_names_the_runs_branch_and_says_checkout_only_without_one() {
+    let (mut facts, marks, settled) = none();
+    let mut s = snap(RunStatus::Completed);
+    for step in &mut s.steps {
+        step.status = StepStatus::Completed;
+    }
+    let effect = |s: &FlowRunSnapshot, facts: &ItemFacts| {
+        let gates = wanted_gates(facts, s, &marks, &settled);
+        let finish = gates[0].actions.iter().find(|a| a.id == "finish").unwrap();
+        finish.effect.clone().unwrap()
+    };
+    assert!(effect(&s, &facts).contains("uncommitted in your checkout"));
+    s.run.branch = Some("factory/F-12".into());
+    let finish = effect(&s, &facts);
+    assert!(finish.contains("on branch factory/F-12"), "{finish}");
+    assert!(finish.contains("your checkout is untouched"), "{finish}");
+    facts.done_without_pr = true;
+    assert_eq!(
+        derive(&facts, &s, &[]).now,
+        "Done: the changes are on branch factory/F-12"
+    );
+
+    let mut p = snap(RunStatus::Paused);
+    at_step(&mut p, "implement");
+    p.run.branch = Some("factory/F-12".into());
+    p.run.error_message = Some("x".into());
+    let gates = wanted_gates(&ItemFacts::default(), &p, &marks, &settled);
+    let stop = gates[0].actions.iter().find(|a| a.id == "stop").unwrap();
+    assert!(
+        stop.effect
+            .as_deref()
+            .unwrap()
+            .contains("on branch factory/F-12"),
+        "{stop:?}"
+    );
+    p.run.status = RunStatus::Failed;
+    p.run.error_message = Some("merge conflict in src/a.rs".into());
+    let gates = wanted_gates(&ItemFacts::default(), &p, &marks, &settled);
+    assert_eq!(gates[0].title, "A change conflicts with the run's branch");
+}
+
+/// Review F-S3: a budget pause says so, and Resume says it grants a budget.
+#[test]
+fn a_budget_pause_is_titled_and_its_resume_grants_one_more_budget() {
+    let (facts, marks, settled) = none();
+    let mut s = snap(RunStatus::Paused);
+    at_step(&mut s, "implement");
+    s.run.error_message = Some("Budget reached: 60 min. Resume grants one more budget.".into());
+    let gates = wanted_gates(&facts, &s, &marks, &settled);
+    assert_eq!(gates[0].title, "Budget reached");
+    let resume = &gates[0].actions[0];
+    assert!(
+        resume
+            .effect
+            .as_deref()
+            .unwrap()
+            .starts_with("Grants one more budget"),
+        "{resume:?}"
+    );
+}
