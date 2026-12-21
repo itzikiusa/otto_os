@@ -33,6 +33,23 @@ pub(crate) struct Stop {
 /// branch moved, a provider limit, a missing tool, a timed-out, stalled or
 /// unstoppable agent, a heavy-lock wait, a budget. Every other error fails
 /// the run (Resume or "Use reply" still revive it from the failed step).
+/// Whether an error says a program could not be found, as opposed to a file
+/// or folder it was given: the shell's "command not found", or a spawn that
+/// failed with "no such file or directory".
+fn missing_tool(lower: &str) -> bool {
+    lower.contains("command not found")
+        || (lower.contains("no such file or directory")
+            && [
+                "spawn",
+                "failed to run",
+                "failed to start",
+                "executable",
+                "program not found",
+            ]
+            .iter()
+            .any(|w| lower.contains(w)))
+}
+
 pub(crate) fn classify(error: &Error) -> Stop {
     let message = error.public_message();
     let lower = message.to_ascii_lowercase();
@@ -48,10 +65,14 @@ pub(crate) fn classify(error: &Error) -> Stop {
                 )
             } else if lower.contains("token budget") {
                 Some("Resume grants one more budget and continues from the last finished turn.")
-            } else if lower.contains("command not found")
-                || lower.contains("no such file or directory")
-            {
+            } else if missing_tool(&lower) {
                 Some("Install or put the missing tool on PATH, then Resume: the step retries.")
+            } else if lower.contains("no such file or directory") {
+                // A path the step uses is gone (a deleted folder or file),
+                // not a tool: PATH would not help.
+                Some(
+                    "A file or folder the step uses is missing: restore it, then Resume (the run's own worktree is checked out again if it was removed).",
+                )
             } else if lower.contains("stalled")
                 || lower.contains("timed out")
                 || lower.contains("did not stop")

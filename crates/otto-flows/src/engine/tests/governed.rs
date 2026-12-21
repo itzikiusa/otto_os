@@ -238,6 +238,20 @@ fn stops_are_classified_park_or_fail() {
         assert_eq!(stop.status, RunStatus::Failed);
         assert!(stop.resume.is_empty());
     }
+    // A missing program is a PATH problem; a missing file or folder is not.
+    for tool in [
+        "sh: cargo: command not found",
+        "failed to spawn `cargo`: No such file or directory (os error 2)",
+    ] {
+        let stop = classify(&Error::Upstream(tool.into()));
+        assert!(stop.resume.contains("PATH"), "{tool}: {}", stop.resume);
+    }
+    let gone = classify(&Error::Upstream(
+        "cd /data/flows/r1/work: No such file or directory".into(),
+    ));
+    assert_eq!(gone.status, RunStatus::Paused);
+    assert!(!gone.resume.contains("PATH"), "{}", gone.resume);
+    assert!(gone.resume.contains("missing"), "{}", gone.resume);
 }
 
 #[tokio::test]
