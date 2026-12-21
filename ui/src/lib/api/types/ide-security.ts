@@ -181,7 +181,9 @@ export interface SecurityScanDetail {
 }
 
 export interface SecurityVerifierLanguageCoverage {
+  /** Unique: the row key. */
   language: string;
+  /** Source module; may repeat (C and C++ share `frameworks/c_cpp`). Never a key. */
   module: string;
   count: number;
 }

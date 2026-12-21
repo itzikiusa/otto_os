@@ -14,6 +14,7 @@ import type {
 import { expectFullyInViewport, expectNoHorizontalOverflow } from './helpers';
 import { checkSavedReportAccess } from './saved-report-access';
 import { apiCtx } from './seed';
+import { checkOverviewFixture, OVERVIEW_QUERY, recordedOverview } from './security-overview-fixture';
 
 test.use({ serviceWorkers: 'block', viewport: { width: 1280, height: 800 } });
 
@@ -274,7 +275,10 @@ async function installSecurityMocks(
     scanned_roots: [...roots],
   };
 
+  // The daemon's recorded overview (verifier_catalog and every other field it
+  // sends), with this report's scans and settings on top.
   const overview: ProjectScans = {
+    ...recordedOverview(),
     settings: {
       checks: ['vulnerability', 'secret', 'misconfiguration', 'license', 'sast'],
       excludes: [],
@@ -445,6 +449,9 @@ test.describe('Desktop IDE Security & UX persistence', () => {
       },
     });
     expect(resp.ok(), `POST /api/v1/ide/projects failed: ${resp.status()}`).toBe(true);
+    const live = await ctx.get(`${base}/api/v1/ide/projects/${PROJECT_ID}/security${OVERVIEW_QUERY}`);
+    expect(live.ok()).toBe(true);
+    checkOverviewFixture(await live.json() as ProjectScans, baseDir);
     await ctx.dispose();
   });
 
@@ -515,6 +522,85 @@ test.describe('Desktop IDE Security & UX persistence', () => {
     await toBottom();
     await header.getByRole('button', { name: 'API Routes', exact: true }).click();
     await expectAtTop('security-routes-panel');
+  });
+
+  // The daemon's overview carries `verifier_catalog`, where C and C++ share one
+  // module. Keyed by module, the catalog threw while rendering, so Settings
+  // mounted nothing and stayed pressed. Use the daemon's recorded catalog,
+  // not a hand-written one, at the reporter's window size.
+  test('Settings opens with the daemon’s real overview and never fails silently', async ({ page }, info) => {
+    await page.setViewportSize({ width: 1560, height: 900 });
+    const errors: string[] = [];
+    page.on('pageerror', e => errors.push(e.message));
+    // The daemon's catalog: beforeAll checks the recording against it.
+    const catalog = recordedOverview().verifier_catalog!;
+    expect(catalog.languages.length).toBeGreaterThan(1);
+    let current = catalog;
+    await installSecurityMocks(page, PROJECT_ID, repoRoots, overview => {
+      Object.defineProperty(overview, 'verifier_catalog', { enumerable: true, get: () => current });
+    });
+    await openNamedProjectInIde(page);
+    const ideSecurity = page.getByRole('button', { name: 'Security', exact: true });
+    await ideSecurity.click();
+    const panel = page.getByTestId('ide-security-page');
+    await expect(panel.getByTestId('security-finding-group').first()).toBeVisible({ timeout: 15_000 });
+    const header = page.getByTestId('page-header');
+    const settingsButton = header.getByRole('button', { name: 'Settings', exact: true });
+    const scroller = page.locator('.page-body').filter({ has: panel });
+    const settingsPanel = panel.getByTestId('security-settings-panel');
+    const atTop = (target: Locator) => expect.poll(() => target.evaluate(el => {
+      const top = el.getBoundingClientRect().top;
+      return top >= 0 && top < innerHeight / 2;
+    })).toBe(true);
+
+    // Unscrolled, then from the bottom of the report.
+    for (const scrolled of [false, true]) {
+      if (scrolled) await scroller.evaluate(el => { el.scrollTop = el.scrollHeight; });
+      await expect(settingsButton).toHaveAttribute('aria-expanded', 'false');
+      await settingsButton.click();
+      await expect(settingsPanel).toBeVisible();
+      await atTop(settingsPanel);
+      // Only the report scrolls: the header and its Settings button stay on screen.
+      await expect(settingsButton).toBeInViewport({ ratio: 1 });
+      await expect(settingsButton).toHaveAttribute('aria-expanded', 'true');
+      const coverage = settingsPanel.getByTestId('security-verifier-catalog');
+      await coverage.locator('summary').click();
+      for (const lang of catalog.languages) await expect(coverage).toContainText(lang.language);
+      if (scrolled) await captureReport(page, info, 'settings-open', settingsPanel);
+      await settingsButton.click();
+      await expect(settingsPanel).toHaveCount(0);
+    }
+
+    // Left open, then the page is left and reopened: it starts closed, so the
+    // first click opens it rather than closing a panel above the fold.
+    await settingsButton.click();
+    await expect(settingsPanel).toBeVisible();
+    await header.getByRole('button', { name: /Back to IDE/ }).click();
+    await ideSecurity.click();
+    await expect(panel.getByTestId('security-finding-group').first()).toBeVisible({ timeout: 15_000 });
+    await expect(settingsPanel).toHaveCount(0);
+    await expect(settingsButton).toHaveAttribute('aria-expanded', 'false');
+    await settingsButton.click();
+    await expect(settingsPanel).toBeVisible();
+    expect(errors).toEqual([]);
+
+    // Any panel that still throws says so in its place, with Retry, in view.
+    await settingsButton.click();
+    current = { ...catalog, languages: [catalog.languages[0], catalog.languages[0]] };
+    await page.reload();
+    await expect(panel.getByTestId('security-finding-group').first()).toBeVisible({ timeout: 15_000 });
+    await scroller.evaluate(el => { el.scrollTop = el.scrollHeight; });
+    await settingsButton.click();
+    const failed = panel.getByTestId('security-panel-failed');
+    await expect(failed).toBeVisible();
+    await expect(failed).toContainText('Couldn’t show security settings');
+    await atTop(failed);
+    await expect(settingsButton).toBeInViewport({ ratio: 1 });
+    await captureReport(page, info, 'settings-render-failure', failed);
+    current = catalog;
+    await failed.getByRole('button', { name: 'Retry' }).click();
+    await expect(settingsPanel).toBeVisible();
+    await expect(failed).toHaveCount(0);
   });
 
   test('an empty custom scope cannot silently start a project scan', async ({ page }) => {
@@ -804,7 +890,9 @@ test.describe('Desktop IDE Security & UX persistence', () => {
     });
     let attempts = 0;
     await page.route('**/thread-flows?limit=100', route => {
-      if (++attempts === 1) return route.fulfill({ status: 503, json: { message: 'Unavailable' } });
+      // Not a 5xx: the client silently retries those while the daemon is warming
+      // up (daemonReads), so the failure would never reach the page.
+      if (++attempts === 1) return route.fulfill({ status: 400, json: { message: 'Unavailable' } });
       return route.fulfill({ json: { runs: [{
         id: 'history-1', root_session_id: null, status: 'completed', title: 'Prior review',
         created_at: '2026-11-02T10:00:00Z', config: { security: { targets: [], repos: [repoRoots[0]] } },
@@ -2055,7 +2143,7 @@ test.describe('Desktop IDE Security & UX persistence', () => {
     });
     let reads = 0;
     await page.route('**/security/scans/' + SCAN_ID + '/sarif', route => {
-      if (++reads === 1) return route.fulfill({ status: 503 });
+      if (++reads === 1) return route.fulfill({ status: 400, json: { message: 'Unavailable' } }); // 5xx is retried while warming
       return route.fulfill({ json: fixture(1, 'labels.ts', 302) });
     });
     await openNamedProjectInIde(page);

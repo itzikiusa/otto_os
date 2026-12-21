@@ -423,7 +423,8 @@
           Deterministic Stage-2 AST &amp; dataflow verification runs locally with zero network egress.
         </p>
         <div class="sec-catalog-grid">
-          {#each verifierCatalog.languages as entry (entry.module)}
+          <!-- Not by `module`: C and C++ share frameworks/c_cpp, and a duplicate key throws. -->
+          {#each verifierCatalog.languages as entry (entry.language)}
             <div class="sec-catalog-item">
               <span class="sec-catalog-lang">{entry.language}</span>
               <strong class="sec-catalog-count">{entry.count}</strong>
