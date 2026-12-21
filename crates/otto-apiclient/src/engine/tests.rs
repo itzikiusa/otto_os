@@ -792,3 +792,27 @@ async fn compressed_and_latin1_bodies_read_as_text() {
     let (resp, _) = send(one_shot_server(Some(reply)).await).await;
     assert_eq!(resp.body, "café");
 }
+
+#[test]
+fn adhoc_history_snapshot_scrubs_url_and_body_like_saved_path() {
+    let req: ExecuteApiReq = serde_json::from_value(json!({
+        "method": "POST",
+        "url": "https://api.example.com/v1?api_key=s3cr3t-value",
+        "body": "{\"password\":\"s3cr3t-value\"}",
+        "body_mode": "raw",
+    }))
+    .unwrap();
+    let snap = super::execute::adhoc_request_snapshot(&req, &["s3cr3t-value".to_string()]);
+    let text = snap.to_string();
+    assert!(
+        !text.contains("s3cr3t-value"),
+        "secret leaked into history: {text}"
+    );
+    assert_eq!(
+        snap["url"],
+        json!(api_secrets::scrub_str(
+            &req.url,
+            &["s3cr3t-value".to_string()]
+        ))
+    );
+}
