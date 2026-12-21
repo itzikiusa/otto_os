@@ -74,6 +74,7 @@
   <FlowPrSheet
     runId={run.id}
     repo={repo || undefined}
+    branch={run.branches?.find((b) => b.repo === repo)?.branch ?? run.branch ?? null}
     onclose={() => (sheet = null)}
     oncreated={(row) => {
       created = { ...created, [repo]: row };

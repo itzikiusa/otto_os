@@ -257,6 +257,51 @@ export interface ThreadFlowRun {
   attachments?: FlowAttachment[];
   /** A stopped run's deterministic result (failed, cancelled, paused); absent on older daemons. */
   outcome?: FlowOutcome | null;
+  /** The run's own local branch (`otto/flow-<short id>` unless the start request named one). Null for read-only runs and runs from before own branches (they worked in the checkout). */
+  branch?: string | null;
+  /** The branch the run's branch was cut from; null for a detached HEAD or an explicit commit. */
+  base_branch?: string | null;
+  /** The commit the run's branch was cut from. */
+  base_sha?: string | null;
+  /** The flow folder inside the run's own worktree; null once removed (the branch stays). */
+  worktree_path?: string | null;
+  /** One entry per repository the run has a branch in. */
+  branches?: FlowBranch[];
+  /** E.g. the checkout's uncommitted changes were not included. */
+  branch_notice?: string | null;
+}
+
+/** A repository's branch of an own-branch run. */
+export interface FlowBranch {
+  /** The repository's folder in the flow folder; '' when the flow folder is inside it. */
+  repo: string;
+  branch: string;
+  base_branch: string | null;
+  base_sha: string;
+  /** The person's checkout (the repository's root). */
+  checkout: string;
+  worktree_path: string | null;
+}
+
+/** `POST /thread-flows/{run_id}/apply`. */
+export interface FlowApplyReq {
+  dry_run?: boolean;
+  repo?: string;
+}
+
+export type FlowApplyMode = 'up_to_date' | 'fast_forward' | 'merge';
+
+export interface FlowApplyResult {
+  repo: string;
+  branch: string;
+  checkout: string;
+  checkout_branch: string | null;
+  mode: FlowApplyMode;
+  files: string[];
+  /** Why applying is refused (dry runs; a real apply answers 409). */
+  blocked: string | null;
+  applied: boolean;
+  head: string;
 }
 
 export type FlowDepth = 'quick' | 'standard' | 'deep';
@@ -623,6 +668,10 @@ export interface StartThreadFlowReq {
   config_override?: Partial<FlowPresetConfig>;
   /** Images (PNG, JPEG, GIF, WebP) and PDFs: at most 6, 20 MiB in all. Every fresh agent thread gets them. */
   attachments?: PromptImage[];
+  /** The run's branch name (suffixed when taken); defaults to `otto/flow-<short run id>`. Ignored for read-only flows. */
+  branch?: string | null;
+  /** The commit-ish the run's branch starts from; defaults to the checkout's HEAD. */
+  base?: string | null;
 }
 
 export type FlowControlAction = 'pause' | 'resume' | 'cancel' | 'skip_step';

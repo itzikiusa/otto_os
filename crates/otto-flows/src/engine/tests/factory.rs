@@ -856,7 +856,7 @@ async fn six_independent_writers_can_run_while_a_different_flow_owns_the_heavy_s
         assert!(end.tasks.iter().all(|t| t.status == TaskStatus::Done));
         for i in 0..6 {
             assert_eq!(
-                std::fs::read_to_string(repo.join(format!("part-{i}.txt"))).unwrap(),
+                landed(repo.join(format!("part-{i}.txt"))).unwrap(),
                 "tested\n"
             );
         }

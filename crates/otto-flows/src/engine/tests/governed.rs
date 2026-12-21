@@ -593,9 +593,9 @@ async fn an_out_of_budget_builder_is_cut_keeps_its_work_and_gets_a_follow_up() {
         done.run.error_message
     );
     assert_eq!(
-        tokio::fs::read_to_string(repo.join("a.txt")).await.unwrap(),
+        landed(repo.join("a.txt")).unwrap(),
         "partial change\n",
-        "the cut turn's work was kept and integrated"
+        "the cut turn's work was kept and integrated on the run's branch"
     );
     assert_eq!(done.tasks.len(), 2, "one follow-up task");
     assert!(done.tasks[1].title.starts_with("Follow-up: "));

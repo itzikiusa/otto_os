@@ -1181,6 +1181,37 @@ pub(crate) fn prompt_title(prompt: &str) -> String {
     format!("{}…", prefix.trim_end())
 }
 
+/// A hardened `git` in `cwd` whose exit status the caller reads (for
+/// commands that answer with it), given `secs` (checkouts touch every file).
+pub(crate) async fn git_output(
+    cwd: &Path,
+    args: &[&str],
+    secs: u64,
+) -> Result<std::process::Output> {
+    output_within(command(cwd).args(args), secs).await
+}
+
+/// [`git`] with a checkout's time budget.
+pub(crate) async fn git_slow(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    checked(git_output(cwd, args, CHECKOUT_SECS).await?)
+}
+
+/// Stage everything in worktree `cwd` but private artifacts (`.env`, keys,
+/// launcher files, evidence), as [`tree`] snapshots it.
+pub(crate) async fn stage_all(cwd: &Path) -> Result<()> {
+    checked(
+        output_within(
+            command(cwd)
+                .env_remove("GIT_LITERAL_PATHSPECS")
+                .args(["add", "-A", "--", "."])
+                .args(private_excludes()),
+            CHECKOUT_SECS,
+        )
+        .await?,
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -299,13 +299,50 @@ can be set on the preset (`turn_budgets`, `run_budget_secs`,
   that delegates questions answers at once. Questions that waive a failing
   check or approve something outward-facing always wait for you. You can
   still override an answer with a direction.
-- **Stopped runs.** A stop Resume can fix (your branch moved, a provider
-  limit, a missing tool, a stalled or timed-out agent, a budget) parks the
-  run and says what Resume will do; everything is kept. Other errors fail
-  it. Either way the run shows a **result**: what was asked, the tasks
-  integrated and the files changed, checks passed / failed / pending, what
-  was not done with each task's state and fix rounds, where the work is,
-  heavy-lock waits, why it stopped and the next action.
+- **Stopped runs.** A stop Resume can fix (the checkout of a run from
+  before own branches moved, a provider limit, a missing tool, a stalled or
+  timed-out agent, a budget) parks the run and says what Resume will do;
+  everything is kept. Other errors fail it. Either way the run shows a
+  **result**: what was asked, the tasks integrated and the files changed,
+  checks passed / failed / pending, what was not done with each task's state
+  and fix rounds, where the work is (the run's branch and worktree, or your
+  checkout for read-only and older runs), heavy-lock waits, why it stopped
+  and the next action.
+
+## The run's own branch
+
+A flow that writes never works in your checkout. When it starts it cuts its
+own local branch, `otto/flow-<short run id>` (or the name the caller gave;
+`-2`, `-3`… when taken), from your checkout's current commit and checks it
+out in its own worktree under Otto's data folder, beside the per-task
+worktrees. Tasks integrate into that worktree and each integration is a
+commit on the branch (`Flow task N: <title>`, no hooks). Checks, review and
+the summary run there.
+
+- **Keep working.** Switch branches, commit or pull in your checkout while the
+  flow runs: the run does not read it again and cannot fail because of it.
+- **Uncommitted changes are not included.** The branch starts from your last
+  commit; the run says so (`branch_notice`) and posts it to the thread.
+  Commit them first if the flow needs them.
+- **Getting the work.** The branch is a normal local branch: check it out in
+  the Git page, open a pull request from it, or press **Apply to my
+  checkout** in the pull-request sheet. Applying fast-forwards your branch,
+  or merges when both moved and nothing conflicts; it refuses — never forces,
+  stashes or resets — when your checkout has uncommitted changes or the
+  branch conflicts with it, naming the files.
+- **Conflicts between tasks.** A task whose files changed on the branch since
+  it started is merged three-way; when that conflicts the run pauses with the
+  files named, and Resume rebuilds the task from the branch.
+- **When the run ends** (completed or cancelled) anything left in its worktree
+  is committed as `wip: Otto flow leftovers` and the worktree is removed. The
+  branch is never deleted. Resume re-attaches the worktree, or checks the
+  branch out again if it was removed.
+- **Several repositories** get one branch and worktree each.
+- Read-only flows (reviews) keep reading your checkout as it is, uncommitted
+  edits included. Runs started before own branches worked in the checkout and
+  keep its old guard ("This run started before flows worked on their own
+  branch…"): return to the branch it started on to continue one, or start a
+  new run.
 
 ## Summary and pull request
 
@@ -319,9 +356,10 @@ When the run changed files in a Git repository registered in Otto, the
 Summary's main action is **Create pull request**. Before anything is sent it
 shows the repository and target branch, the new `flow/…` branch, the commit
 message, the title and description (drafted from the report, editable), and
-the files. Otto builds the commit in a separate worktree from your current
-commit: your checkout is never committed in or switched, and the flow's
-changes stay uncommitted in it. Two cases are shown first:
+the files. For a run on its own branch the pull request is that branch as it
+is: Otto pushes it and opens the pull request; your checkout is not touched.
+For a run from before own branches Otto builds the commit in a separate
+worktree from your current commit and two cases are shown first:
 
 - A changed file already had uncommitted edits of yours when the run started.
   The pull request is refused with those files listed; commit your own work

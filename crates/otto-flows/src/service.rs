@@ -374,6 +374,8 @@ impl FlowsService {
                 )));
             }
         }
+        let (branch, base_sha, base_branch) =
+            own_branch_request(&cwd, config.read_only, req.branch.take(), req.base.take()).await?;
         let mut resolved = HashMap::new();
         // An empty verifier inherits the skeptic. An explicit selection
         // goes through the same provider and catalog checks as every role.
@@ -448,6 +450,13 @@ impl FlowsService {
             review_scores: Vec::new(),
             attachments,
             outcome: None,
+            // The requested name and base until the run cuts its branch.
+            branch,
+            base_branch,
+            base_sha,
+            worktree_path: None,
+            branches: Vec::new(),
+            branch_notice: None,
         };
         // Once session creation begins, the run and its thread must settle
         // together even if the HTTP caller disconnects.
@@ -614,14 +623,15 @@ impl FlowsService {
     /// Remove checkout `path` of a run in `repo`: its worktree, or each
     /// repository's worktree in it and then the folder with its loose files.
     pub(crate) async fn remove_workspace(&self, repo: &RepoCheckpoint, path: &Path) {
-        if let Some(one) = repo.one() {
-            return self.remove_checkout(Path::new(&one.root), path).await;
+        if repo.one().is_some() {
+            let git = repo.git_cwd("").unwrap_or_default();
+            return self.remove_checkout(&git, path).await;
         }
-        for (rel, state) in &repo.repos {
+        for rel in repo.repos.keys() {
             let worktree = path.join(rel);
             if worktree.is_dir() {
-                self.remove_checkout(Path::new(&state.root), &worktree)
-                    .await;
+                let git = repo.git_cwd(rel).unwrap_or_default();
+                self.remove_checkout(&git, &worktree).await;
             }
         }
         // A failed Git cleanup stays registered and visible for diagnosis.
@@ -655,9 +665,16 @@ impl FlowsService {
             .await
             .map_err(|e| Error::Internal(e.to_string()))?
         {
+            // The run's own worktrees go last, and differently (below).
+            if repo.own_branch() && entry.file_name() == crate::engine::INTEGRATION_DIR {
+                continue;
+            }
             if entry.file_type().await.is_ok_and(|kind| kind.is_dir()) {
                 self.remove_workspace(&repo, &entry.path()).await;
             }
+        }
+        if repo.own_branch() {
+            self.retire_branches(id, &repo).await;
         }
         // Remove the run's empty container. A failed Git cleanup leaves the
         // checkout registered and visible for diagnosis.
@@ -1788,6 +1805,129 @@ impl FlowsService {
             })
             .await
     }
+
+    /// A settled own-branch run's worktrees: commit what is left as "wip"
+    /// on each branch, then remove each worktree once clean (the branches
+    /// stay), and the run's copy of the flow folder once they are gone.
+    async fn retire_branches(&self, id: &str, repo: &crate::engine::RepoCheckpoint) {
+        let mut gone = true;
+        for state in repo.repos.values() {
+            let (Some(branch), Some(checkout)) = (&state.branch, &state.checkout) else {
+                continue;
+            };
+            let retired = crate::branch::retire(
+                Path::new(checkout),
+                Path::new(&state.root),
+                branch,
+                &self.worktrees,
+            )
+            .await;
+            match retired {
+                Ok(true) => {}
+                Ok(false) => gone = false,
+                Err(error) => {
+                    gone = false;
+                    tracing::warn!(%id, %error, "retiring a Thread Flow branch worktree");
+                }
+            }
+        }
+        let folder = self.worktrees.join(id).join(crate::engine::INTEGRATION_DIR);
+        if gone {
+            let _ = tokio::fs::remove_dir_all(&folder).await;
+        }
+        let (branches, removed) = (repo.branches(), !folder.exists());
+        let _ = self
+            .store
+            .change(id, |snap, _| {
+                if !snap.run.branches.is_empty() {
+                    snap.run.branches = branches;
+                    if removed {
+                        snap.run.worktree_path = None;
+                    }
+                }
+                Ok(())
+            })
+            .await;
+    }
+
+    /// `POST /thread-flows/{id}/apply`: bring the run's branch of repository
+    /// `req.repo` into the person's checkout, only when that needs neither
+    /// force nor reset (see [`crate::branch::apply`]). A real apply that is
+    /// refused answers `409` with why; a dry run reports it in `blocked`.
+    pub async fn apply_branch(&self, id: &str, req: &FlowApplyReq) -> Result<FlowApplyResult> {
+        self.initialize().await?;
+        let repo: crate::engine::RepoCheckpoint = match self.store.checkpoint(id, "repo").await? {
+            Some(repo) => serde_json::from_value(repo)?,
+            None => Default::default(),
+        };
+        if !repo.own_branch() {
+            return Err(Error::Conflict(
+                "this flow has no branch of its own: it worked in your checkout".into(),
+            ));
+        }
+        let rel = req.repo.clone().unwrap_or_default();
+        let Some(state) = repo.repos.get(&rel) else {
+            let names: Vec<&str> = repo.repos.keys().map(String::as_str).collect();
+            return Err(Error::Invalid(format!(
+                "name the repository to apply, one of: {}",
+                names.join(", ")
+            )));
+        };
+        let (Some(branch), Some(checkout)) = (&state.branch, &state.checkout) else {
+            return Err(Error::Conflict("this repository has no flow branch".into()));
+        };
+        // The run's worktree may hold an integration not yet committed.
+        let _integrating = self.integrate(&state.root).await;
+        let applied = crate::branch::apply(Path::new(checkout), branch, req.dry_run).await?;
+        if !req.dry_run
+            && let Some(why) = &applied.blocked
+        {
+            return Err(Error::Conflict(why.clone()));
+        }
+        Ok(FlowApplyResult {
+            repo: rel,
+            branch: branch.clone(),
+            checkout: checkout.clone(),
+            checkout_branch: applied.checkout_branch,
+            mode: applied.mode,
+            files: applied.files,
+            blocked: applied.blocked,
+            applied: applied.applied,
+            head: applied.head,
+        })
+    }
+}
+
+/// A start request's own-branch name and base for flow folder `cwd`: the
+/// name checked as Git would, the base resolved to a commit now (with the
+/// branch it names, if any). Ignored for read-only flows, which have no
+/// branch. A base needs the flow folder inside one repository.
+async fn own_branch_request(
+    cwd: &Path,
+    read_only: bool,
+    branch: Option<String>,
+    base: Option<String>,
+) -> Result<(Option<String>, Option<String>, Option<String>)> {
+    let branch = branch
+        .map(|b| b.trim().to_string())
+        .filter(|b| !b.is_empty());
+    let base = base.map(|b| b.trim().to_string()).filter(|b| !b.is_empty());
+    if read_only || (branch.is_none() && base.is_none()) {
+        return Ok((None, None, None));
+    }
+    if let Some(name) = &branch {
+        crate::branch::valid_name(cwd, name).await?;
+    }
+    let Some(base) = base else {
+        return Ok((branch, None, None));
+    };
+    let Some(root) = crate::token_opt::git_root(cwd).await? else {
+        return Err(Error::Invalid(
+            "a base commit needs the flow folder inside one Git repository".into(),
+        ));
+    };
+    let (sha, base_branch) = crate::branch::resolve_base(Path::new(&root), Some(&base)).await?;
+    Ok((branch, Some(sha), base_branch))
 }
 
 struct LockAdmission<'a> {

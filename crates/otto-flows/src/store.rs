@@ -87,7 +87,8 @@ row!(ThreadFlowRun, "thread_flow_runs", "created_at DESC, id DESC";
     summary_markdown, comparison_json: Json => comparison, error_message, created_by,
     created_at, updated_at, finished_at, goal, pull_requests_json: Json => pull_requests,
     review_scores_json: Json => review_scores, attachments_json: Json => attachments,
-    directions_json: Json => directions, outcome_json: Json => outcome,
+    directions_json: Json => directions, outcome_json: Json => outcome, branch, base_branch,
+    base_sha, worktree_path, branches_json: Json => branches, branch_notice,
 );
 
 row!(ThreadFlowStep, "thread_flow_steps", "step_order, id";

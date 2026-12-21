@@ -1034,6 +1034,18 @@ impl Stage<'_> {
                 .await
                 {
                     Ok(integrated) => integrated,
+                    // The run's branch moved on in this task's files since it
+                    // started (a sibling or a fix wrote them): merge three-way,
+                    // and park with the conflicting files when that fails.
+                    Err(err)
+                        if repo.branch.is_some()
+                            && err.public_message().contains("since dispatch") =>
+                    {
+                        match self.merge_moved(&task, &key, root, worker, base).await? {
+                            Some(integrated) => integrated,
+                            None => return Ok(false),
+                        }
+                    }
                     Err(err) => {
                         // Only discard the worker's receipt & worktree when the worker
                         // itself violated ownership; preserve finished work for user-side
@@ -1098,7 +1110,9 @@ impl Stage<'_> {
         let path = self.service.worktrees.join(&self.run.id).join(key);
         let worker = at(&path, rel);
         let checkpoint_key = format!("{key}-base");
-        let baseline = if let Some(value) = self.prior(&checkpoint_key).await? {
+        // Cleared (null) when a conflict sent the attempt back to the branch.
+        let prior = self.prior(&checkpoint_key).await?.filter(|v| !v.is_null());
+        let baseline = if let Some(value) = prior {
             serde_json::from_value(value)?
         } else {
             let _integrate = self.service.integrate(root).await;
@@ -1127,6 +1141,93 @@ impl Stage<'_> {
         .await?;
         let cwd = self.task_cwd(&path, rel);
         Ok((Some(path), Some(cwd), Some(baseline)))
+    }
+
+    /// Integrate a finished task whose files moved on the run's branch since
+    /// it started: a clean three-way merge lands it (its tree and the files
+    /// it changed come back); a conflict parks the run with the files and
+    /// sends the attempt back to the branch as it is now (`None`).
+    async fn merge_moved(
+        &self,
+        task: &ThreadFlowTask,
+        key: &str,
+        root: &str,
+        worker: &Path,
+        base: &str,
+    ) -> Result<Option<(String, Vec<String>)>> {
+        let end = tree(worker).await?;
+        let changed = crate::token_opt::git(
+            worker,
+            &[
+                "diff",
+                "--name-only",
+                "-z",
+                "--no-renames",
+                base,
+                &end,
+                "--",
+            ],
+        )
+        .await?;
+        let changed: Vec<String> = String::from_utf8_lossy(&changed)
+            .split_terminator('\0')
+            .map(str::to_string)
+            .collect();
+        let files = match crate::branch::merge_task(Path::new(root), base, &end).await? {
+            Ok(()) => return Ok(Some((end, changed))),
+            Err(files) => files,
+        };
+        // Rebuild on Resume from the branch as it is now: a new base, a new
+        // checkout, a new worker turn and fresh checks.
+        let generation = self.prior(&format!("{key}-generation")).await?;
+        let generation = generation.and_then(|v| v.as_u64()).unwrap_or(0);
+        self.mark(&format!("{key}-generation"), json!(generation + 1))
+            .await?;
+        for job in [
+            key.to_string(),
+            format!("{key}-skills"),
+            format!("{key}-base"),
+            format!("{key}-checkout-ready"),
+        ] {
+            self.mark(&job, Value::Null).await?;
+        }
+        let branch = self
+            .repo
+            .repos
+            .values()
+            .find(|r| r.root == root)
+            .and_then(|r| r.branch.clone())
+            .unwrap_or_default();
+        let reason = format!(
+            "Task {} ({}) conflicts with work already on branch {branch} in: {}. The run is paused; Resume rebuilds this task from the branch as it is now.",
+            task.seq,
+            clip(&task.title, 120),
+            clip(&files.join(", "), 1000)
+        );
+        let note = format!(
+            "An earlier attempt conflicted with other work on the branch in {}; build on what the branch holds now.",
+            clip(&files.join(", "), 1000)
+        );
+        let parked = self
+            .service
+            .store
+            .change(&self.run.id, |snap, _| {
+                if !self.live(snap) {
+                    return Ok(false);
+                }
+                if let Some(row) = snap.tasks.iter_mut().find(|t| t.id == task.id) {
+                    row.review_notes = Some(note.clone());
+                }
+                crate::service::park(snap, RunStatus::Paused, Some(reason.clone()));
+                Ok(true)
+            })
+            .await?;
+        if parked {
+            self.service
+                .notify_root(self.run, &format!("⏸ {reason}"))
+                .await;
+        }
+        Ok(None)
     }
 
     pub(super) async fn review_task(&self, id: &Id) -> Result<bool> {

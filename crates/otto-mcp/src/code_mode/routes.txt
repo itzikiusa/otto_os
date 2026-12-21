@@ -1492,6 +1492,7 @@ POST /thread-flows/heavy-lock/acquire
 POST /thread-flows/heavy-lock/release
 POST /thread-flows/presets
 POST /thread-flows/runs/{run_id}/security/cases
+POST /thread-flows/{run_id}/apply
 POST /thread-flows/{run_id}/checks
 POST /thread-flows/{run_id}/control
 POST /thread-flows/{run_id}/directions

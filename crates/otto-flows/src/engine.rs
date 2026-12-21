@@ -284,12 +284,30 @@ pub(crate) struct Repo {
     pub(crate) clean_head: Option<String>,
     #[serde(default)]
     pub(crate) head_ref: Option<String>,
+    /// An own-branch run's repository: the person's checkout (the Git
+    /// root). `root` is then the run's own worktree of `branch`, which the
+    /// run integrates into and commits on; the checkout is never read again
+    /// unless the person asks (apply, pull request). `None` for a run that
+    /// worked in the checkout itself (before own branches, or read-only).
+    #[serde(default)]
+    pub(crate) checkout: Option<String>,
+    #[serde(default)]
+    pub(crate) branch: Option<String>,
+    #[serde(default)]
+    pub(crate) base_branch: Option<String>,
+    #[serde(default)]
+    pub(crate) base_sha: Option<String>,
 }
 
 impl Repo {
     /// Fail before paying for new work, and check again under the integration
     /// lock. Never switch branches or discard the worker's private result.
+    /// An own-branch run only checks that its own worktree is still on its
+    /// branch: the person's checkout may change freely.
     async fn check_branch(&self) -> Result<()> {
+        if let Some(branch) = &self.branch {
+            return crate::branch::on_branch(Path::new(&self.root), branch).await;
+        }
         let Some(expected) = self.head_ref.as_deref() else {
             return Ok(());
         };
@@ -302,7 +320,7 @@ impl Repo {
             None => r.to_owned(),
         };
         Err(Error::Conflict(format!(
-            "The caller's Git branch or HEAD changed in {}. Expected {}, found {}. Return to the original branch and commit before continuing. Worker results are kept.",
+            "This run started before flows worked on their own branch: it integrates into your checkout {}, whose branch or HEAD changed. Expected {}, found {}. Its finished work is uncommitted there, so it cannot move to a branch of its own safely: return to that branch to continue it, or start a new run (new runs never touch your checkout). Worker results are kept.",
             self.root,
             describe(expected),
             describe(&current)
@@ -351,6 +369,10 @@ impl From<RepoWire> for RepoCheckpoint {
                         baseline,
                         clean_head: clean_head.clone(),
                         head_ref: head_ref.clone(),
+                        checkout: None,
+                        branch: None,
+                        base_branch: None,
+                        base_sha: None,
                     };
                     (String::new(), repo)
                 })
@@ -362,7 +384,8 @@ impl From<RepoWire> for RepoCheckpoint {
 
 impl From<RepoCheckpoint> for RepoWire {
     fn from(checkpoint: RepoCheckpoint) -> Self {
-        if checkpoint.multi() {
+        // The single-repository shape predates own branches: they keep theirs.
+        if checkpoint.multi() || checkpoint.own_branch() {
             return Self::Many {
                 repos: checkpoint.repos,
             };
@@ -410,7 +433,87 @@ impl RepoCheckpoint {
             })
             .map(|(rel, repo)| (rel.as_str(), repo))
     }
+
+    /// The run works on its own branch in its own worktree(s).
+    pub(crate) fn own_branch(&self) -> bool {
+        self.repos.values().any(|r| r.branch.is_some())
+    }
+
+    /// Where checks of repository `rel` run and what they see: the root of
+    /// the run's own worktree (the person's checkout for runs from before
+    /// own branches).
+    #[allow(dead_code)] // for the daemon-run checks
+    pub(crate) fn run_root(&self, rel: &str) -> Option<&Path> {
+        self.repos.get(rel).map(|r| Path::new(&r.root))
+    }
+
+    /// An own-branch run's flow folder `cwd` (the person's) inside its own
+    /// worktree: the folder its agents work in and its checks run from.
+    pub(crate) fn work_dir(&self, cwd: &str) -> Option<PathBuf> {
+        if !self.own_branch() {
+            return None;
+        }
+        if let Some(one) = self.one() {
+            let rel = Path::new(cwd)
+                .strip_prefix(one.checkout.as_deref().unwrap_or(&one.root))
+                .unwrap_or(Path::new(""));
+            return Some(Path::new(&one.root).join(rel));
+        }
+        // Several repositories: each one's worktree sits at its folder in
+        // the run's own copy of the flow folder.
+        let (rel, repo) = self.repos.iter().next()?;
+        let mut folder = Path::new(&repo.root);
+        for _ in Path::new(rel).components() {
+            folder = folder.parent()?;
+        }
+        Some(folder.to_path_buf())
+    }
+
+    /// Re-attach an own-branch run to its worktrees, checking each branch
+    /// out again where its folder went away (`own`: Otto's worktree folder).
+    pub(crate) async fn attach(&self, own: &Path) -> Result<()> {
+        for repo in self.repos.values() {
+            if let (Some(branch), Some(checkout)) = (&repo.branch, &repo.checkout) {
+                crate::branch::attach(Path::new(checkout), Path::new(&repo.root), branch, own)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Where Git commands about repository `rel`'s objects and refs can run:
+    /// the run's worktree while it exists, else the person's checkout.
+    pub(crate) fn git_cwd(&self, rel: &str) -> Option<PathBuf> {
+        let repo = self.repos.get(rel)?;
+        let root = Path::new(&repo.root);
+        Some(match &repo.checkout {
+            Some(checkout) if !root.join(".git").exists() => PathBuf::from(checkout),
+            _ => root.to_path_buf(),
+        })
+    }
+
+    /// The run's branch per repository, for the run row.
+    pub(crate) fn branches(&self) -> Vec<FlowBranch> {
+        (self.repos.iter())
+            .filter_map(|(rel, r)| {
+                Some(FlowBranch {
+                    repo: rel.clone(),
+                    branch: r.branch.clone()?,
+                    base_branch: r.base_branch.clone(),
+                    base_sha: r.base_sha.clone().unwrap_or_default(),
+                    checkout: r.checkout.clone().unwrap_or_default(),
+                    worktree_path: Path::new(&r.root)
+                        .join(".git")
+                        .exists()
+                        .then(|| r.root.clone()),
+                })
+            })
+            .collect()
+    }
 }
+
+/// The folder of a run's own worktree(s), beside its per-task worktrees.
+pub(crate) const INTEGRATION_DIR: &str = "integration";
 
 /// Trees by repository folder as one stamp: a lone repository's bare tree
 /// id, else one `folder=tree` line per repository.
@@ -514,8 +617,15 @@ async fn drive_steps(
     repo: &RepoCheckpoint,
 ) -> Result<()> {
     let repo = repo.clone();
+    // An own-branch run's agents work, and its checks run, in the flow
+    // folder inside the run's own worktree: every stage sees that folder as
+    // the run's. The stored run keeps the person's folder.
+    let work = repo.work_dir(&initial.run.cwd);
     for index in 0..initial.steps.len() {
-        let snap = service.store.snapshot(id).await?;
+        let mut snap = service.store.snapshot(id).await?;
+        if let Some(work) = &work {
+            snap.run.cwd = work.to_string_lossy().into_owned();
+        }
         if snap.run.status != RunStatus::Running || cancel.is_cancelled() {
             return Ok(());
         }
@@ -648,9 +758,19 @@ async fn prepare(
             "the flow directory changed after admission".into(),
         ));
     }
-    let root = git_root(&cwd).await?;
     if let Some(check) = service.store.checkpoint(&run.id, "repo").await? {
         let saved: RepoCheckpoint = serde_json::from_value(check)?;
+        if saved.own_branch() {
+            // The run's own worktrees, never the person's checkout.
+            saved.attach(&service.worktrees).await?;
+            if let Some(work) = saved.work_dir(&run.cwd) {
+                tokio::fs::create_dir_all(&work)
+                    .await
+                    .map_err(|e| Error::Internal(format!("the flow's folder: {e}")))?;
+            }
+            return Ok(saved);
+        }
+        let root = git_root(&cwd).await?;
         if saved.one().map(|r| &r.root) != root.as_ref() {
             return Err(Error::Conflict(
                 "the Git checkout root changed after admission".into(),
@@ -663,6 +783,7 @@ async fn prepare(
         }
         return Ok(saved);
     }
+    let root = git_root(&cwd).await?;
     // Outside a repository, the repositories side by side under the folder.
     let roots: Vec<(String, String)> = match root {
         Some(root) => vec![(String::new(), root)],
@@ -675,6 +796,11 @@ async fn prepare(
         })
         .collect(),
     };
+    // A run that writes works on its own branch; a read-only one reads the
+    // checkout as it is, uncommitted edits included.
+    if !run.config.read_only && !roots.is_empty() {
+        return Box::pin(own_branches(service, run, &cwd, roots, cancel)).await;
+    }
     let mut repo = RepoCheckpoint::default();
     for (rel, root) in roots {
         let path = Path::new(&root);
@@ -688,19 +814,14 @@ async fn prepare(
             baseline,
             clean_head: Some(head),
             head_ref: Some(head_ref),
+            checkout: None,
+            branch: None,
+            base_branch: None,
+            base_sha: None,
         };
         repo.repos.insert(rel, state);
     }
-    let digest = if !run.config.shared_context_digest {
-        None
-    } else if repo.multi() {
-        let repos: Vec<_> = (repo.repos.iter())
-            .map(|(rel, r)| (rel.as_str(), r.root.as_str()))
-            .collect();
-        Some(crate::token_opt::build_multi_digest(&run.cwd, &repos).await?)
-    } else {
-        Some(build_context_digest(&run.cwd, repo.one().map(|r| r.root.as_str())).await?)
-    };
+    let digest = digest(run, &run.cwd, &repo).await?;
     service
         .store
         .change(&run.id, |snap, out| {
@@ -711,6 +832,128 @@ async fn prepare(
             Ok(())
         })
         .await?;
+    Ok(repo)
+}
+
+/// The shared context digest of the flow folder `cwd` (when the run asks).
+async fn digest(run: &ThreadFlowRun, cwd: &str, repo: &RepoCheckpoint) -> Result<Option<Value>> {
+    if !run.config.shared_context_digest {
+        return Ok(None);
+    }
+    if repo.multi() {
+        let repos: Vec<_> = (repo.repos.iter())
+            .map(|(rel, r)| (rel.as_str(), r.root.as_str()))
+            .collect();
+        return Ok(Some(
+            crate::token_opt::build_multi_digest(cwd, &repos).await?,
+        ));
+    }
+    Ok(Some(
+        build_context_digest(cwd, repo.one().map(|r| r.root.as_str())).await?,
+    ))
+}
+
+/// Start an own-branch run: in every repository (`roots`, folder relative
+/// to the flow folder `cwd` → Git root) cut the run's branch from the base
+/// and check it out in the run's own worktree. Fails here, before any agent
+/// works, when a branch or worktree cannot be made. The person's checkout
+/// is only read (its HEAD and whether it has uncommitted changes).
+async fn own_branches(
+    service: &FlowsService,
+    run: &ThreadFlowRun,
+    cwd: &Path,
+    roots: Vec<(String, String)>,
+    cancel: &CancelSignal,
+) -> Result<RepoCheckpoint> {
+    let work = service.worktrees.join(&run.id).join(INTEGRATION_DIR);
+    let name = (run.branch.clone()).unwrap_or_else(|| crate::branch::default_name(&run.id));
+    let mut repo = RepoCheckpoint::default();
+    let mut dirty = Vec::new();
+    for (rel, root) in roots {
+        let checkout = Path::new(&root);
+        let path = at(&work, &rel);
+        // What an attempt that failed half-way left: never the person's.
+        if path.exists() {
+            let _ = crate::token_opt::remove_worktree(checkout, &path).await;
+            let _ = tokio::fs::remove_dir_all(&path).await;
+            crate::branch::prune_own(checkout, &service.worktrees).await;
+        }
+        let (base_sha, base_branch) = match (&run.base_sha, repo.repos.is_empty() && rel.is_empty())
+        {
+            (Some(sha), true) => (sha.clone(), run.base_branch.clone()),
+            _ => crate::branch::resolve_base(checkout, None).await?,
+        };
+        let changes = crate::branch::dirty_count(checkout).await.unwrap_or(0);
+        if changes > 0 {
+            dirty.push(match rel.as_str() {
+                "" => format!("{changes} uncommitted change(s)"),
+                rel => format!("{changes} uncommitted change(s) in {rel}"),
+            });
+        }
+        let branch = crate::branch::create(checkout, &path, &name, &base_sha).await?;
+        let (head, baseline) = tokio::try_join!(crate::token_opt::head_tree(&path), tree(&path),)?;
+        let state = Repo {
+            root: path.to_string_lossy().into_owned(),
+            baseline,
+            clean_head: Some(head),
+            head_ref: None,
+            checkout: Some(root),
+            branch: Some(branch),
+            base_branch,
+            base_sha: Some(base_sha),
+        };
+        repo.repos.insert(rel, state);
+    }
+    if repo.multi() {
+        let rels: Vec<&str> = repo.repos.keys().map(String::as_str).collect();
+        crate::token_opt::copy_loose(cwd, &work, &rels).await?;
+    }
+    let folder = repo
+        .work_dir(&run.cwd)
+        .ok_or_else(|| Error::Internal("own-branch run without a folder".into()))?;
+    // A flow folder Git does not track yet exists only in the checkout.
+    tokio::fs::create_dir_all(&folder)
+        .await
+        .map_err(|e| Error::Internal(format!("the flow's folder: {e}")))?;
+    let branches = repo.branches();
+    let first = branches.first().cloned();
+    let notice = (!dirty.is_empty()).then(|| {
+        format!(
+            "Your checkout had {} when this run started. They are not on the run's branch, which starts from the last commit; commit them and apply the branch afterwards, or redo them there.",
+            dirty.join(", ")
+        )
+    });
+    let digest = digest(run, &folder.to_string_lossy(), &repo).await?;
+    // Recorded even for a run cancelled meanwhile: its worktrees must be
+    // found to be removed.
+    service
+        .store
+        .change(&run.id, |snap, out| {
+            if snap.run.status == RunStatus::Running && !cancel.is_cancelled() {
+                snap.run.context_digest = digest;
+            }
+            snap.run.branch = first.as_ref().map(|b| b.branch.clone());
+            snap.run.base_branch = first.as_ref().and_then(|b| b.base_branch.clone());
+            snap.run.base_sha = first.as_ref().map(|b| b.base_sha.clone());
+            snap.run.worktree_path = Some(folder.to_string_lossy().into_owned());
+            snap.run.branches = branches;
+            snap.run.branch_notice = notice.clone();
+            checkpoint(out, "repo", &repo);
+            Ok(())
+        })
+        .await?;
+    if let Some(first) = repo.branches().first() {
+        let base = first.base_branch.as_deref().unwrap_or("HEAD");
+        let mut note = format!(
+            "⎇ Working on branch {} (from {base} at {}) in its own worktree; your checkout is left alone.",
+            first.branch,
+            clip(&first.base_sha, 12)
+        );
+        if let Some(notice) = notice {
+            note = format!("{note}\n{notice}");
+        }
+        service.notify_root(run, &note).await;
+    }
     Ok(repo)
 }
 
@@ -1453,6 +1696,14 @@ impl Stage<'_> {
                 written.insert(path, left);
             }
         }
+        // An own-branch run commits each integration on its branch before
+        // recording it, so a recorded integration is always a commit.
+        if let Some(repo) = self.repo.repos.get(rel)
+            && repo.branch.is_some()
+        {
+            let message = self.integration_message(key).await?;
+            crate::branch::commit_all(Path::new(&repo.root), &message).await?;
+        }
         let key = self.key(&format!("{key}-integrated"));
         self.service
             .store
@@ -1464,6 +1715,39 @@ impl Stage<'_> {
                 Ok(())
             })
             .await
+    }
+
+    /// The commit message of integration `key` on the run's branch.
+    async fn integration_message(&self, key: &str) -> Result<String> {
+        let task = key
+            .strip_prefix("task-")
+            .and_then(|rest| rest.rsplit_once('-'));
+        let snap = self.service.store.snapshot(&self.run.id).await?;
+        let subject = match task.and_then(|(id, attempt)| {
+            let row = snap.tasks.iter().find(|t| t.id == id)?;
+            Some((row, attempt))
+        }) {
+            Some((row, "0")) => format!("Flow task {}: {}", row.seq, row.title),
+            Some((row, attempt)) => {
+                format!("Flow task {}: {} (fix {attempt})", row.seq, row.title)
+            }
+            None => format!("Flow: integrate {key}"),
+        };
+        Ok(format!(
+            "{}\n\nThread Flow \"{}\" ({}), step {}.",
+            clip(subject.lines().next().unwrap_or_default(), 200),
+            clip(&self.run.title, 200),
+            self.run.id,
+            self.step.title
+        ))
+    }
+
+    /// Where checks of repository `rel` (`""` when the flow folder is inside
+    /// it) run and what they see: the repository's root in the run's own
+    /// worktree, or the person's checkout for runs from before own branches.
+    #[allow(dead_code)] // for the daemon-run checks
+    pub(crate) fn run_root(&self, rel: &str) -> Option<&Path> {
+        self.repo.run_root(rel)
     }
 
     async fn prior(&self, job: &str) -> Result<Option<Value>> {

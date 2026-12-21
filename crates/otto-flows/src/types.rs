@@ -687,6 +687,47 @@ pub struct ThreadFlowRun {
     /// paused): what was done, what was not, why it stopped and what next.
     #[serde(default)]
     pub outcome: Option<FlowOutcome>,
+    /// The run's own local branch (`otto/flow-<short id>` unless the start
+    /// request named one), checked out in its own worktree under the
+    /// daemon's data folder. `None` for a read-only run and for a run from
+    /// before own branches, which worked in the person's checkout. With
+    /// several repositories this is the name every repository's branch has.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// The branch the run's branch was cut from; `None` when the base was
+    /// a detached HEAD or an explicit commit.
+    #[serde(default)]
+    pub base_branch: Option<String>,
+    /// The commit the run's branch was cut from.
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    /// The run's own worktree (the flow folder inside it): where tasks are
+    /// integrated and checks run. Removed when the run ends; the branch stays.
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    /// One entry per repository the run has a branch in.
+    #[serde(default, deserialize_with = "null_or_default")]
+    pub branches: Vec<FlowBranch>,
+    /// What the person should know about the branch: e.g. uncommitted
+    /// changes in their checkout were not included.
+    #[serde(default)]
+    pub branch_notice: Option<String>,
+}
+
+/// A repository's branch of an own-branch run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowBranch {
+    /// The repository's folder in the flow folder; empty when the flow
+    /// folder is inside the repository.
+    #[serde(default)]
+    pub repo: String,
+    pub branch: String,
+    pub base_branch: Option<String>,
+    pub base_sha: String,
+    /// The person's checkout (the repository's root) the branch lives in.
+    pub checkout: String,
+    /// The run's worktree of this repository; `None` once removed.
+    pub worktree_path: Option<String>,
 }
 
 /// A file the person attached to the flow's request, stored with the run's
@@ -1106,7 +1147,7 @@ where
     Option::deserialize(d).map(Some)
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 pub struct StartThreadFlowReq {
     pub preset_id: Id,
     pub root_session_id: Option<Id>,
@@ -1123,6 +1164,14 @@ pub struct StartThreadFlowReq {
     /// Images (PNG, JPEG, GIF, WebP) and PDFs: at most 6, 20 MiB in all.
     #[serde(default)]
     pub attachments: Vec<otto_core::agent_runtime::PromptImage>,
+    /// The run's branch name (a suffix is added when it exists); defaults
+    /// to `otto/flow-<short run id>`.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// The commit-ish the run's branch starts from; defaults to the
+    /// checkout's HEAD. Not with several repositories.
+    #[serde(default)]
+    pub base: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1330,4 +1379,49 @@ pub struct FlowTaskOutcome {
 pub struct FlowLockWait {
     pub label: String,
     pub secs: u64,
+}
+
+/// `POST /thread-flows/{run_id}/apply`: bring an own-branch run's branch
+/// into the person's checkout. Nothing is forced or reset: a checkout with
+/// uncommitted changes, or a branch that conflicts with it, is refused.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct FlowApplyReq {
+    /// Say what would happen and change nothing.
+    pub dry_run: bool,
+    /// The repository's folder in a run over several repositories.
+    pub repo: Option<String>,
+}
+
+/// How a run's branch comes into the checkout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowApplyMode {
+    /// The checkout already holds every commit of the branch.
+    UpToDate,
+    /// The checkout's HEAD is behind the branch: it moves forward.
+    FastForward,
+    /// Both moved: a merge commit without conflicts.
+    Merge,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowApplyResult {
+    #[serde(default)]
+    pub repo: String,
+    pub branch: String,
+    /// The person's checkout (the repository's root).
+    pub checkout: String,
+    /// The branch checked out there; `None` on a detached HEAD.
+    pub checkout_branch: Option<String>,
+    pub mode: FlowApplyMode,
+    /// Files the branch changes relative to the checkout's HEAD.
+    pub files: Vec<String>,
+    /// Set when applying is refused, with why (dry runs only: a real
+    /// apply answers `409` instead).
+    pub blocked: Option<String>,
+    /// The checkout was changed (false for dry runs and `up_to_date`).
+    pub applied: bool,
+    /// The checkout's HEAD after the call.
+    pub head: String,
 }
