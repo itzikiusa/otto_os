@@ -107,5 +107,5 @@
     />
   {/if}
 {:else}
-  <p class="insp-note">Connect a preview Product Publish node to Human Approval, then this node. It publishes the approved content and destination from that run. Existing destination overrides must match the preview; clear them or create a new live node.</p>
+  <p class="insp-note">Connect a Product Publish preview step to a Human Approval step, then to this step. It publishes the approved content to the approved destination. A destination set here must match the preview; clear it or add a new publish step.</p>
 {/if}

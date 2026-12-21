@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
-import { agentStep, chain, createWorkflow, wfApi, type WfApi, node } from './workflowsFixture';
+import { agentStep, cancelStarted, chain, createWorkflow, needsYou, startRun, waitRun, wfApi, type WfApi, node } from './workflowsFixture';
 import { canvasNode, selectStep } from './workflowsUi';
+import { expectFullyInViewport } from './helpers';
 
 // The editor (ux.md §9, §16): opened fitted with every card visible; model
 // and effort saved from the Threads picker; a condition has no model; continue
@@ -11,6 +12,7 @@ test.beforeAll(async ({}, info) => {
   if (!(info.project.name === 'desktop-browser')) return;
   api = await wfApi();
 });
+test.afterEach(async () => { await cancelStarted(api); });
 test.afterAll(async () => {
   await api?.ctx.dispose();
 });
@@ -94,4 +96,75 @@ test('a skill that is not installed shows the problem and Save sends nothing', a
   await page.getByTestId('page-header').first().getByRole('button', { name: 'Save', exact: true }).click();
   await expect(page.getByText(/1 problem/)).toBeVisible();
   expect(patched).toBe(false);
+});
+
+const SHOTS = process.env.OTTO_E2E_SHOTS ?? 'test-results/wf-editor-shots';
+/** Dark scheme, once the app has switched and the transition has settled. */
+async function darkShot(page: import('@playwright/test').Page, name: string): Promise<void> {
+  await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
+  await expect(page.locator('html')).toHaveAttribute('data-scheme', 'dark');
+  await page.screenshot({ path: `${SHOTS}/${name}.png`, animations: 'disabled' });
+  await page.emulateMedia({ colorScheme: 'light' });
+}
+
+test('cards say what a step does, not “Default · Default”; Enter on a focused card opens its settings', async ({ page }) => {
+  const wf = await createWorkflow(api, 'E2E Labels', chain(agentStep('a', 'Write tests'), node('ok', 'human_approval', 'Ship it?', { prompt: 'Ship?' })));
+  await page.goto(`/#/workflows/${wf}`);
+  await expect(canvasNode(page, 'a')).toContainText('Do the');
+  await expect(canvasNode(page, 'a')).not.toContainText('Default');
+  await expect(canvasNode(page, 'ok').getByTestId('wf-node-tags')).toContainText('Approval');
+  await expect(page.getByTestId('wf-editor-defaults')).toContainText('Agent steps use');
+  await page.screenshot({ path: `${SHOTS}/editor-idle-light.png` });
+  await darkShot(page, 'editor-idle-dark');
+  await canvasNode(page, 'a').getByRole('button').first().focus();
+  await page.keyboard.press('ArrowDown');
+  await expect(canvasNode(page, 'ok').getByRole('button').first()).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.getByTestId('wf-inspector')).toContainText('Approval prompt');
+});
+
+test('a live run lays its step states over the canvas; a card opens its step in the run', async ({ page }) => {
+  const wf = await createWorkflow(api, 'E2E Overlay', chain(agentStep('a', 'Ask first', ['ask Which branch?'])));
+  const run = await startRun(api, wf);
+  await waitRun(api, run, needsYou);
+  await page.goto(`/#/workflows/${wf}`);
+  await expect(page.getByTestId('wf-editor-runbar')).toBeVisible({ timeout: 20_000 });
+  await expect(canvasNode(page, 'a').getByTestId('wf-node-run-state')).toContainText('Needs you');
+  await expect(page.getByTestId('wf-editor-run-mode')).toBeVisible();
+  await page.screenshot({ path: `${SHOTS}/editor-overlay-light.png` });
+  await darkShot(page, 'editor-overlay-dark');
+  await canvasNode(page, 'a').getByRole('button').first().click();
+  await expect(page).toHaveURL(new RegExp(`#/workflows/${wf}/runs/${run}/a`));
+  await page.goBack();
+  await page.getByTestId('wf-editor-hide-run').click();
+  await expect(canvasNode(page, 'a').getByTestId('wf-node-run-state')).toHaveCount(0);
+});
+
+test('opened from a run, the editor shows that run’s states; the list and templates in light and dark', async ({ page }) => {
+  const wf = await createWorkflow(api, 'E2E From run', chain(agentStep('a', 'Quick step')));
+  const run = await startRun(api, wf);
+  await waitRun(api, run, (r) => r.status !== 'pending' && r.status !== 'running');
+  await page.goto(`/#/workflows/${wf}/runs/${run}`);
+  await expect(page.locator(`[data-testid="wf-run-page"][data-run-id="${run}"]`)).toBeVisible({ timeout: 20_000 });
+  // The run page's crumb back to its workflow.
+  await page.getByTestId('page-header').first().getByRole('button', { name: 'E2E From run' }).click();
+  await expect(page.getByTestId('wf-editor-runbar')).toHaveAttribute('data-run-id', run, { timeout: 20_000 });
+  await expect(canvasNode(page, 'a')).toHaveAttribute('data-run-status', /success|error/);
+  await page.getByTestId('wf-editor-open-run').click();
+  await expect(page).toHaveURL(new RegExp(`/runs/${run}`));
+  await page.goto('/#/workflows/all');
+  await expect(page.getByTestId('wf-workflow-row').first()).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByTestId('wf-header-run')).toHaveClass(/primary/);
+  await expect(page.getByTestId('page-header').first().locator('.btn.primary')).toHaveCount(1);
+  await page.screenshot({ path: `${SHOTS}/list-light.png` });
+  await darkShot(page, 'list-dark');
+  await page.getByTestId('wf-library-filter').click();
+  await expectFullyInViewport(page, page.locator('.ctx-menu'), 'activity menu');
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'New workflow', exact: true }).first().click();
+  await expect(page.getByTestId('wf-new-workflow').locator('.tpl').first()).toBeVisible();
+  // A daemon built from this tree describes templates in plain words.
+  if (process.env.OTTO_E2E_PLAIN_TEMPLATES) await expect(page.getByTestId('wf-new-workflow')).not.toContainText('repo_id');
+  await page.screenshot({ path: `${SHOTS}/new-from-template-light.png` });
+  await darkShot(page, 'new-from-template-dark');
 });

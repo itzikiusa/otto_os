@@ -192,10 +192,8 @@ pub fn flow_templates() -> Vec<WorkflowTemplate> {
         WorkflowTemplate {
             id: "write-tests".into(),
             name: "Write tests for a story".into(),
-            description: "Read the story & search references → write tests → multi-agent \
-                          review-iterate until the score passes the threshold → open the PR \
-                          automatically on pass (the review IS the approval). Provide repo_id \
-                          (and base) in the run input."
+            description: "You get tests for a story, reviewed by several agents and fixed until the review passes; the pull request opens only after it passes. \
+                          When you start it, give the branch to work on and the Jira ticket (or a short note on what to test)."
                 .into(),
             instructions: String::new(),
             icon: "check-square".into(),
@@ -236,9 +234,8 @@ pub fn flow_templates() -> Vec<WorkflowTemplate> {
         WorkflowTemplate {
             id: "implement-feature".into(),
             name: "Implement a feature from a story".into(),
-            description: "Analyze the story → search references → implement → tests → multi-agent \
-                          review-iterate until passing → open the PR automatically on pass (the \
-                          review IS the approval). Provide repo_id and story_id in the run input."
+            description: "You get a feature built from a product story, with tests, reviewed and fixed until the review passes; the pull request opens only after it passes. \
+                          When you start it, give the branch to work on and the story."
                 .into(),
             instructions: String::new(),
             icon: "command".into(),
@@ -282,9 +279,8 @@ pub fn flow_templates() -> Vec<WorkflowTemplate> {
         WorkflowTemplate {
             id: "po-lifecycle".into(),
             name: "PO discovery → RFC/Jira".into(),
-            description: "Discovery → diagram → review → refine → publication preview → human approval → publish. \
-                          Before running, configure story_id on Refine and Preview, and account plus Confluence space \
-                          (or Jira project) on Preview. Publication only follows approval of that exact preview."
+            description: "Turns an idea into a reviewed RFC or Jira story: a draft, a diagram, your review, a publication preview and your approval before anything is published. \
+                          Before the first run, pick the story, the Atlassian account and where to publish (Confluence space or Jira project) on the Refine and Preview steps."
                 .into(),
             instructions: String::new(),
             icon: "compass".into(),
@@ -328,9 +324,8 @@ pub fn flow_templates() -> Vec<WorkflowTemplate> {
         WorkflowTemplate {
             id: "ui-test-authoring".into(),
             name: "UI test authoring".into(),
-            description: "Story → app-fetched Jira context → write UI tests → review-fix loop \
-                          until green → PR on pass → final report. Bind a Slack channel or run \
-                          with a prompt."
+            description: "You get Playwright UI tests for a story, reviewed and fixed until they pass, a pull request once the review passes, and a final report. \
+                          When you start it, give the Jira ticket or a message describing what to test."
                 .into(),
             instructions: "# Standing instructions — UI test authoring\n\
                 - Tests are Playwright specs; follow the repo's existing spec layout and naming.\n\
@@ -408,9 +403,8 @@ pub fn flow_templates() -> Vec<WorkflowTemplate> {
         WorkflowTemplate {
             id: "api-acceptance-test-authoring".into(),
             name: "API acceptance test authoring".into(),
-            description: "Story → app-fetched Jira context → write API acceptance tests → \
-                          review-fix loop until green → PR on pass → final report. Bind a Slack \
-                          channel or run with a prompt."
+            description: "You get API acceptance tests for a story, reviewed and fixed until they pass, a pull request once the review passes, and a final report. \
+                          When you start it, give the Jira ticket or a message describing what to test."
                 .into(),
             instructions: "# Standing instructions — API acceptance test authoring\n\
                 - Follow the acceptance-test framework's two layers strictly: Gateway APIs for \

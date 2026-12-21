@@ -80,7 +80,7 @@
     value={paramStr(node, 'prompt')}
     oninput={(e) => set('prompt', e.currentTarget.value)}
   />
-  <p class="node-hint">Pauses the run until an operator calls the resume endpoint or clicks Approve above.</p>
+  <p class="node-hint">The run waits here until a person approves it on the run page.</p>
 {:else if node.kind === 'condition'}
   <label for="np-expr">Expression</label>
   <input dir="ltr"
@@ -90,5 +90,5 @@
     value={paramStr(node, 'expr')}
     oninput={(e) => set('expr', e.currentTarget.value)}
   />
-  <p class="node-hint">Truthy → downstream nodes run; falsy → they’re skipped.</p>
+  <p class="node-hint">When it’s true the next steps run; when it’s false they’re skipped.</p>
 {/if}

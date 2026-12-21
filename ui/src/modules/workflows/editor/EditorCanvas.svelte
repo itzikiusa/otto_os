@@ -1,8 +1,8 @@
 <script lang="ts">
   // The editor's canvas (ux.md §9.1–9.2): the graph drawn top to bottom by
   // autoLayout on every render — no dragging steps around, no "Tidy" — fitted
-  // on open, calm 208 × 56 cards (icon tile, name, one-line summary, an
-  // outward mark), vertical edges with yes / no pills & directional arrowheads,
+  // on open, calm 208 × 64 cards (CanvasNodeCard: icon tile, name, what it
+  // does, its tags or — with a run shown — its state), vertical edges with yes / no pills & directional arrowheads,
   // hover "+" midpoint insertion, a bottom "Not connected" row, a zoom/undo HUD,
   // and a toggleable minimap for larger graphs.
   import { onDestroy, onMount, tick } from 'svelte';
@@ -12,10 +12,12 @@
   import type { Connection, NodeTypeSpec, WorkflowGraph, WorkflowNode, WorkflowTrigger } from '../../../lib/api/types';
   import { nodeSideEffect } from '../sideEffects';
   import { autoLayout, openZoom, CARD_H, CARD_W } from './autoLayout';
-  import { computeForbiddenTargets as calcForbiddenTargets, edgeConditionPill, edgeWorldBounds, isBoxInBounds, isNodeInBounds, panToRevealBox, worldViewportBounds, type WorldBounds } from './canvasViewport';
+  import { computeForbiddenTargets as calcForbiddenTargets, edgeConditionPill, edgeWorldBounds, isBoxInBounds, isNodeInBounds, neighbourNode, panToRevealBox, worldViewportBounds, type WorldBounds } from './canvasViewport';
+  import CanvasNodeCard from './CanvasNodeCard.svelte';
   import EditorMinimap from './EditorMinimap.svelte';
   import StepFinder from './StepFinder.svelte';
-  import { nodeIcon, nodeSummary } from './nodeSummary';
+  import { nodeSummary, nodeTags } from './nodeSummary';
+  import type { NodeOverlay } from './runOverlay';
 
   interface Props {
     graph: WorkflowGraph;
@@ -48,6 +50,9 @@
     marks?: Record<string, string>;
     /** The workspace's DB connections, so a production `db_query` gets its outward mark. */
     dbConnections?: readonly Connection[];
+    /** A run's step states over the cards; a card then opens its step in that run. */
+    overlay?: Record<string, NodeOverlay> | null;
+    onopenrunstep?: (nodeId: string) => void;
   }
   let {
     graph,
@@ -73,6 +78,8 @@
     readOnly = false,
     marks = {},
     dbConnections,
+    overlay = null,
+    onopenrunstep,
   }: Props = $props();
 
   const PAD = 32;
@@ -140,7 +147,7 @@
       .map((n) => {
         const p = layout.pos[n.id];
         if (!p) return null;
-        return { node: n, pos: p, summary: nodeSummary(n, ctx), sideEffect: nodeSideEffect(n, dbConnections) };
+        return { node: n, pos: p, summary: nodeSummary(n, ctx), tags: nodeTags(n, ctx), sideEffect: nodeSideEffect(n, dbConnections) };
       })
       .filter((x): x is NonNullable<typeof x> => x !== null),
   );
@@ -418,7 +425,7 @@
   }
 
   function nodeContextMenu(e: MouseEvent, n: WorkflowNode): void {
-    if (readOnly || n.kind === 'manual_trigger') return;
+    if (readOnly || overlay || n.kind === 'manual_trigger') return;
     e.preventDefault();
     e.stopPropagation();
     onselect(n.id);
@@ -463,7 +470,7 @@
     } else if (e.key.toLowerCase() === 'a' && !readOnly && onaddstep && surface) {
       e.preventDefault();
       showQuickAddMenu(surface);
-    } else if (!readOnly && (e.key === 'Delete' || e.key === 'Backspace')) {
+    } else if (!readOnly && !overlay && (e.key === 'Delete' || e.key === 'Backspace')) {
       if (selectedId) {
         if (byId.get(selectedId)?.kind === 'manual_trigger') return;
         e.preventDefault();
@@ -476,7 +483,15 @@
   }
 
   function onNodeKey(e: KeyboardEvent, id: string): void {
-    if (readOnly) return;
+    if ((e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowRight') && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      // A focused card travels to its neighbour; the canvas pans only from the background.
+      e.preventDefault();
+      e.stopPropagation();
+      const next = neighbourNode(layout, id, e.key);
+      if (next) void tick().then(() => surface?.querySelector<HTMLElement>(`[data-node-id="${CSS.escape(next)}"] .ec-main`)?.focus());
+      return;
+    }
+    if (readOnly || overlay) return;
     if (e.key === 'Delete' || e.key === 'Backspace') {
       if (byId.get(id)?.kind === 'manual_trigger') return;
       e.preventDefault();
@@ -580,31 +595,15 @@
 
     {#each visibleNodes as item (item.node.id)}
       {@const n = item.node}
-      {@const p = item.pos}
-      {@const se = item.sideEffect}
-      {@const bad = invalid[n.id]}
-      <div class="ec-node" class:selected={selectedId === n.id} class:invalid={!!bad} class:outward={!!se} class:marked={!!marks[n.id]} class:drop-target={dropTarget?.id === n.id && dropTarget.valid} class:drop-invalid={dropTarget?.id === n.id && !dropTarget.valid}
-        style="inset-inline-start: {p.x}px; inset-block-start: {p.y}px;" data-testid="wf-node" data-node-id={n.id} data-kind={n.kind}>
-        <button type="button" class="ec-main" aria-pressed={selectedId === n.id} aria-describedby="{hintId}-node"
-          aria-label="{label(n)}: {item.summary}{bad ? `. Problem: ${bad}` : ''}{se ? `. Posts outside Otto: ${se.summary}` : ''}"
-          onfocus={() => onNodeFocus(n.id)}
-          onblur={() => { if (focusedNodeId === n.id) focusedNodeId = null; }}
-          onclick={() => { onselect(n.id); onedgeselect(null); }} oncontextmenu={(e) => nodeContextMenu(e, n)} onkeydown={(e) => onNodeKey(e, n.id)}>
-          <span class="ec-tile"><Icon name={nodeIcon(n.kind)} size={14} /></span>
-          <span class="ec-text" dir="auto">
-            <span class="ec-name">{label(n)}</span>
-            <span class="ec-sum">{item.summary}</span>
-          </span>
-        </button>
-        {#if bad}<span class="ec-bad" title={bad} aria-hidden="true">!</span>
-        {:else if se}<span class="ec-out" title="Posts outside Otto: {se.summary}" aria-hidden="true"><Icon name="external" size={12} /></span>{/if}
-        {#if marks[n.id]}<span class="ec-mark">{marks[n.id]}</span>{/if}
-        {#if !readOnly}
-          <button type="button" class="ec-port" aria-label="Connect {label(n)} to…" title="Drag to a step, or click to pick one"
-            onfocus={() => onNodeFocus(n.id)}
-            onpointerdown={(e) => startConnect(e, n.id)} onclick={(e) => connectMenu(e, n)}></button>
-        {/if}
-      </div>
+      {@const run = overlay?.[n.id] ?? null}
+      <CanvasNodeCard node={n} pos={item.pos} summary={item.summary} tags={item.tags} sideEffect={item.sideEffect} bad={invalid[n.id]} mark={marks[n.id]}
+        selected={selectedId === n.id} drop={dropTarget?.id === n.id ? (dropTarget.valid ? 'valid' : 'invalid') : null} {readOnly} describedBy="{hintId}-node"
+        overlay={overlay ? run : null}
+        onfocus={() => onNodeFocus(n.id)}
+        onblur={() => { if (focusedNodeId === n.id) focusedNodeId = null; }}
+        onactivate={() => { if (overlay && onopenrunstep) { if (run) onopenrunstep(n.id); } else { onselect(n.id); onedgeselect(null); } }}
+        oncontext={(e) => nodeContextMenu(e, n)} onkey={(e) => onNodeKey(e, n.id)}
+        onportdown={(e) => startConnect(e, n.id)} onportclick={(e) => connectMenu(e, n)} />
     {/each}
   </div>
 
@@ -630,7 +629,7 @@
     <EditorMinimap {graph} {layout} {selectedId} {tx} {ty} {zoom} {viewW} {viewH} onpan={(nx, ny) => { tx = nx; ty = ny; }} />
   {/if}
 
-  <p class="ec-sr" id="{hintId}-node">Delete removes the step. Its port below connects it to another step.</p>
+  <p class="ec-sr" id="{hintId}-node">{overlay ? 'Enter opens the step in the run. Arrow keys move between steps.' : 'Enter opens its settings. Arrow keys move between steps, Delete removes the step, and its port below connects it to another step.'}</p>
   <p class="ec-sr" id="{hintId}-edge">Enter selects the connection, Delete removes it.</p>
 </div>
 
@@ -683,83 +682,6 @@
   }
   .ec-edge-add:hover { background: var(--accent-soft); }
   .ec-loose { position: absolute; font-size: var(--fs-xs); font-weight: 600; color: var(--text-dim); }
-  .ec-node { position: absolute; inline-size: 208px; block-size: 56px; contain: layout style; }
-  .ec-main {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    inline-size: 100%;
-    block-size: 100%;
-    padding: 0 12px;
-    border: 1px solid var(--separator);
-    border-radius: var(--radius-m);
-    background: var(--surface);
-    box-shadow: none;
-    color: var(--text);
-    font: inherit;
-    text-align: start;
-    cursor: pointer;
-  }
-  .ec-node.outward .ec-main,
-  .ec-node.invalid .ec-main { padding-inline-end: 24px; }
-  .ec-main:hover { border-color: var(--border-strong); }
-  .ec-node.selected .ec-main { border-color: var(--accent-line); background: var(--accent-soft); color: var(--accent-text); }
-  .ec-node.drop-target .ec-main { border-color: var(--accent); background: var(--accent-soft); box-shadow: 0 0 0 3px var(--accent-line); }
-  .ec-node.drop-invalid .ec-main { border-color: var(--danger); background: var(--danger-soft); box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 35%, transparent); }
-  .ec-node.invalid .ec-main { border-color: var(--danger); }
-  .ec-node.marked .ec-main { border-color: var(--warning); background: var(--warning-soft); }
-  .ec-mark {
-    position: absolute;
-    inset-block-start: -9px;
-    inset-inline-end: 8px;
-    padding-inline: 6px;
-    border-radius: 999px;
-    border: 1px solid var(--warning);
-    background: var(--surface);
-    color: var(--warning);
-    font-size: var(--fs-xs);
-    font-weight: 600;
-  }
-  .ec-main:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; }
-  .ec-tile {
-    display: grid;
-    place-items: center;
-    flex: none;
-    inline-size: 28px;
-    block-size: 28px;
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
-    color: var(--text-dim);
-  }
-  .ec-text { display: flex; flex-direction: column; min-inline-size: 0; }
-  .ec-name { font-size: var(--fs-m); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .ec-sum { font-size: var(--fs-xs); color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .ec-out,
-  .ec-bad { position: absolute; inset-block-start: 6px; inset-inline-end: 8px; color: var(--text-dim); pointer-events: auto; }
-  .ec-bad { font-weight: 600; font-size: var(--fs-s); color: var(--danger); }
-  .ec-port {
-    position: absolute;
-    overflow: visible;
-    inset-block-end: -6px;
-    inset-inline-start: calc(50% - 6px);
-    inline-size: 12px;
-    block-size: 12px;
-    padding: 0;
-    border: 1.5px solid var(--border-strong);
-    border-radius: 50%;
-    background: var(--surface);
-    cursor: crosshair;
-    opacity: 0.45;
-  }
-  /* A 24 px hit area around the 12 px dot. */
-  .ec-port::before { content: ''; position: absolute; inset: -8px; border-radius: 50%; }
-  .ec.connecting .ec-port,
-  .ec-node:hover .ec-port,
-  .ec-node.selected .ec-port,
-  .ec-port:focus-visible {
-    opacity: 1;
-    border-color: var(--accent-text);
-  }
   .ec-hud {
     position: absolute;
     inset-block-end: 12px;
@@ -791,7 +713,4 @@
   .ec-hud button.ec-pct { inline-size: auto; min-inline-size: 40px; padding-inline: 6px; border-radius: 999px; font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
   .ec-sep { inline-size: 1px; block-size: 14px; margin-inline: 2px; background: var(--border); }
   .ec-sr { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); }
-  @media (pointer: coarse) {
-    .ec-port { opacity: 1; inline-size: 20px; block-size: 20px; inset-block-end: -10px; inset-inline-start: calc(50% - 10px); }
-  }
 </style>

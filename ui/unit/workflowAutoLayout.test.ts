@@ -98,11 +98,11 @@ test('the scrubbed clones of the exported graphs: sound, and opened at a readabl
     assertSound(g, l);
     assert.deepEqual(l.loose, [], `${f}: every step hangs off the trigger`);
     const z = openZoom(l, CANVAS.w, CANVAS.h);
-    assert.ok(z >= 0.6 && z <= 1, `${f}: zoom ${z}`);
+    assert.ok(z >= 0.55 && z <= 1, `${f}: zoom ${z}`);
   }
 });
 
-test('a graph that would shrink below 60 % opens at 80 % (it scrolls)', () => {
+test('a graph that would shrink below 55 % opens at 80 % (it scrolls)', () => {
   assert.equal(openZoom({ width: 208, height: 3000 }, CANVAS.w, CANVAS.h), 0.8);
   assert.equal(openZoom({ width: 208, height: 56 }, CANVAS.w, CANVAS.h), 1);
 });

@@ -342,11 +342,11 @@
       {#if ws.currentId && !viewport.navDrawer && pinned.includes('templates')}
         <button type="button" class="btn small" data-icon="list" onclick={() => (creating = 'templates')}>Templates</button>
       {/if}
-      {#if tab === 'runs' && workflows.length}
-        <button type="button" class="btn primary" onclick={() => startRun()}><Icon name="play" size={12} /> Run…</button>
-      {/if}
       {#if ws.currentId && workflows.length && !viewport.navDrawer && pinned.includes('new')}
-        <button type="button" class="btn small" class:primary={tab === 'list'} data-icon="plus" onclick={() => (creating = 'new')}><Icon name="plus" size={12} /> New workflow</button>
+        <button type="button" class="btn small" data-icon="plus" onclick={() => (creating = 'new')}><Icon name="plus" size={12} /> New workflow</button>
+      {/if}
+      {#if workflows.length}
+        <button type="button" class="btn primary" data-testid="wf-header-run" onclick={() => startRun()}><Icon name="play" size={12} /> Run…</button>
       {/if}
     {/snippet}
   </PageHeader>
@@ -398,7 +398,8 @@
       runId: r.runId, nodeId: r.nodeId ?? null, childId: r.childId ?? null,
       onselect: (n: string | null, c: string | null) => router.go(runRoutePath(r.workflowId, r.runId, n, c)),
       onback: () => router.go('workflows/runs'),
-      onopenworkflow: () => router.go(`workflows/${r.workflowId}`),
+      // The editor opens on this run's step states (one click back: Open run).
+      onopenworkflow: () => { workflowsUi.editorFromRun = { workflowId: r.workflowId, runId: r.runId }; router.go(`workflows/${r.workflowId}`); },
       onrunagain: (run: WorkflowRun) => void runAgain(run),
     }} />
   {/key}
