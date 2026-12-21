@@ -59,7 +59,7 @@ that does the work.
    (these block creation), and who will see it. The body lists the request,
    the checks and the accepted findings as known issues. Nothing is sent
    until you confirm. You can also finish without a pull request; the
-   changes stay uncommitted in your checkout.
+   changes stay on the item's branch.
 6. **Archive.** A done, stopped or failed item can be deleted. This only
    archives it: the run, branch and pull request are untouched, and its
    number is never reused.
@@ -80,12 +80,11 @@ See [api.md § Factory](../contracts/api.md#factory). Live updates come as
 
 - Otto never merges and never deploys; `deploy` is in the stage type but not
   offered.
-- Checks are run by the agents. Otto observes their evidence (`run_by:
-  "agent"`) but runs no command itself.
-- There is no branch of its own yet: the changes are made in your checkout
-  (`branch: null`) until Thread Flows gets its own branch.
-- There are no acceptance criteria, risks or time estimates. A check has no
-  duration, and an agent has no last message.
+- Command checks are run by Otto itself where it can (`run_by: "otto"`,
+  with the measured duration); the rest by the agents (`run_by: "agent"`).
+- Each item's run works on its own branch, `factory/<key>` (e.g.
+  `factory/F-12`), in its own worktree: your checkout is not touched.
+- There are no acceptance criteria, risks or time estimates.
 - Cost is an estimate (tokens × model price) and is shown with "≈".
 - A pull request's state is not followed after it opens.
 - A run removed by Settings → Storage leaves the item with its last summary.
