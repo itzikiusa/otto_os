@@ -54,6 +54,7 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/state/connections", ACTION),
     // Specific events.
     ("/aws", OWN),             // aws_account_updated + console actions
+    ("/k8s/discover", ACTION), // previews an unsaved kubeconfig's contexts
     ("/k8s", OWN),             // k8s_cluster_updated (+ console actions)
     ("/personal-agents", OWN), // personal_agent_changed
     ("/workspaces/{}/personal-agents", OWN),
