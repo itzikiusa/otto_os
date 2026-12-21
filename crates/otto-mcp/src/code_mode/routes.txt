@@ -838,7 +838,7 @@ GET /ws/term/{session_id}	otto-bearer subprotocol only (?token= → 401); ws vie
 PATCH /agent-rooms/{id}	scheduled_tasks edit + ws editor · {name} · AgentRoom
 PATCH /argocd/connections/{id}	ci:Admin · partial { name?, url?, token?, workspace_id?, environment?, color?, allow_private? } (token absent or empty keeps the stored one; "" clears color) · ArgoCdConnection — a url on another origin needs token again (400 otherwise, nothing changes). A new token is written under a fresh Keychain item that replaces the old one only after the row…
 PATCH /aws/accounts/{id}	Aws:Admin · partial UpsertAwsAccountReq — omitted secret fields keep the stored secret; session_token: "" clears it; endpoint_url: "" clears the custom endpoint · AwsAccount
-PATCH /brokers/clusters/{id}	ws editor · UpsertClusterReq (absent *_password/ssh=keep, /null=clear; absent environment/read_only preserve the guard). An agent session's credential may not set read_only:false on a read-only cluster or move a prod cluster to another environment (403 "a person must change it in Message Brokers") · BrokerCluster
+PATCH /brokers/clusters/{id}	ws editor · UpsertClusterReq (absent *_password/ssh=keep, /null=clear; absent environment/read_only preserve the guard). An agent session's credential may not set read_only:false on a read-only cluster or move a prod cluster to another environment (403 "a person must change it in Message Brokers"). With a SASL password stored, changing the broker s…
 PATCH /browser/annotations/{id}	ws editor · Browser Edit · {comment} · BrowserAnnotation
 PATCH /browser/credentials/{id}	ws editor · Browser Edit · {username?, allow_agent_use?, notes?, password?} · BrowserCredential — an included password stages a new secret and commits its reference with the row patch
 PATCH /browser/tabs/{id}	ws editor · Browser Edit · {url?, title?, mode?} (mode ∈ reader\|live) · BrowserTab
@@ -881,7 +881,7 @@ PATCH /product/questions/{qid}	ws editor · UpdateQuestionReq · Question
 PATCH /product/stories/{sid}	ws editor · UpdateStoryReq {cwd?, stage?, watch_enabled?, watch_cadence_min?, tags?, parent_id?, tree_kind?, folder?} (parent_id: null detaches) · Story
 PATCH /product/stories/{sid}/draft	ws editor · UpdateDraftReq {title, body_md} (both required; partial → 422) · ProductStoryDetail — creates/updates the working RFC draft
 PATCH /product/testcases/{tid}	ws editor · UpdateTestcaseReq · ProductTestcase
-PATCH /product/tts/providers/{id}	product admin [Admin] · UpdateTtsProviderReq · 200 TtsProvider; 400 "The address changed: enter the key again…" when the endpoint origin or auth_header changes without a new api_key
+PATCH /product/tts/providers/{id}	product admin [Admin] · UpdateTtsProviderReq · 200 TtsProvider; 400 "The address changed: enter the key again…" when the endpoint origin (parsed as the request parses it; an endpoint with no single origin counts as changed) or auth_header changes without a new api_key
 PATCH /repos/{id}	ws editor (+ account owner, S4) · UpdateRepoReq · Repo — (re)bind the repo's hosting account (see the extended row below)
 PATCH /repos/{id}/prs/{number}	ws editor · UpdatePrReq · 204
 PATCH /repos/{id}/prs/{number}/comments/{cid}	ws editor · EditPrCommentReq {body} (non-empty) — {cid} is PrComment.id · PrComment (the edited comment, can_edit: true). Bitbucket PUT …/comments/{cid}; GitLab PUT …/merge_requests/{iid}/notes/{note} (a thread head's id is its discussion id — its first non-system note is resolved first; the response keeps the discussion id); GitHub PATCH on /pulls…
