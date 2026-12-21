@@ -17,9 +17,9 @@ function deferred<T>() {
 
 const src = (rel: string) => new URL(`../src/${rel}`, import.meta.url);
 
-// 1. workflows/runs/StateCards.svelte — invalid started_at / duration_ms must not throw RangeError
+// 1. workflows/runs/NeedsYouStack.svelte (the failure card; was StateCards) — invalid started_at / duration_ms must not throw RangeError
 test('StateCards failure calculation falls back safely on invalid started_at or huge duration_ms', () => {
-  const sc = componentFunctions(src('modules/workflows/runs/StateCards.svelte'), ['failureEndedIso'], {});
+  const sc = componentFunctions(src('modules/workflows/runs/NeedsYouStack.svelte'), ['failureEndedIso'], {});
   assert.equal(sc.failureEndedIso('not-a-date', 1000, '2026-01-01T00:00:00.000Z'), '2026-01-01T00:00:00.000Z');
   assert.equal(sc.failureEndedIso('2026-01-01T00:00:00.000Z', 9e16, '2026-01-01T00:00:00.000Z'), '2026-01-01T00:00:00.000Z');
   assert.equal(sc.failureEndedIso('2026-01-01T00:00:00.000Z', 5000, null), '2026-01-01T00:00:05.000Z');

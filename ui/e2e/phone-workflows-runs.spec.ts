@@ -54,7 +54,7 @@ for (const scheme of ['light', 'dark'] as const) test(`inbox → run → step �
   await live.getByRole('button').first().tap();
   await expect(page).toHaveURL(new RegExp(`#/workflows/${wf}/runs/${running}$`));
   const vh = page.viewportSize()!.height;
-  for (const id of ['wf-run-headline', 'wf-run-orbit']) {
+  for (const id of ['wf-run-headline', 'wf-now']) {
     const b = (await page.getByTestId(id).boundingBox())!;
     expect(b.y + b.height, `${id} on the first screen`).toBeLessThanOrEqual(vh);
   }

@@ -23,7 +23,8 @@ export function paneTabs(what: { result?: boolean; goal?: boolean; child?: boole
   if (kind === 'check' || (kind === 'loop' && what.goal)) return ['criteria', 'log', 'output'];
   if (kind === 'human_approval') return ['preview', 'log'];
   // An agent step asking to go ahead keeps its conversation (the tool call it asks about).
-  if (AGENT_KINDS.has(kind) || what.node?.thread) return ['conversation', 'output', 'files'];
+  // A finished agent step opens on what it produced (its brief heads the pane); its conversation is one tab away.
+  if (AGENT_KINDS.has(kind) || what.node?.thread) return what.node?.status === 'success' ? ['output', 'conversation', 'files'] : ['conversation', 'output', 'files'];
   if (what.node?.attention?.kind === 'approval') return ['preview', 'log'];
   return ['log', 'output'];
 }

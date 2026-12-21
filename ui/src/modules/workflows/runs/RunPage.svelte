@@ -37,7 +37,12 @@
   import GoalSummary from '../../../lib/components/GoalSummary.svelte';
   import { cancelQueued, pauseRun, rereview, resumeRun, retryStep, steerRun, stopRun } from './runActions';
   import { fallbackState, runMetrics, runTitle, runWord, stepDuration } from './runWords';
-  import { annotateRetriedChildren, defaultSelection, entrySteps, loopChildren, mergeStepChildren, orderSteps, RESULT, reuseMergedNode, settledNodes, stepNumber, type MergedNodeCacheEntry, type StepChild } from './stepOrder';
+  import NeedsYouStack from './NeedsYouStack.svelte';
+  import NowStrip from './NowStrip.svelte';
+  import RunActivityLog from './RunActivityLog.svelte';
+  import RunResultBriefs from './RunResultBriefs.svelte';
+  import { followTarget, holdFollow, inFlightSteps, nowAgents, type Selection } from './runFollow';
+  import { annotateRetriedChildren, entrySteps, loopChildren, mergeStepChildren, orderSteps, RESULT, reuseMergedNode, settledNodes, stepNumber, type MergedNodeCacheEntry, type StepChild } from './stepOrder';
   import { markRunOpened } from './seenRuns';
   import { registry } from '../../../lib/commands.svelte';
   import { workflowsUi } from '../workflowsUiState.svelte';
@@ -312,7 +317,31 @@
   // entries/openStep or churn StepPane's props while reading a live conversation.
   const entries = $derived(run ? orderSteps(nodes, graph) : []);
   const steps = $derived(entries.flatMap(entrySteps));
-  const selected = $derived(nodeId ? { node: nodeId, child: childId } : defaultSelection(runState, entries, run?.overview?.failed_step?.node_id));
+  // Follow live: no step in the address = the pane follows the live step,
+  // keeps the one it follows while that one still works, and holds still
+  // while the person scrolls, clicks or selects text in it.
+  const follow = $derived(!nodeId);
+  let followed: Selection | null = null;
+  let lastInputAt = 0;
+  let paneEl = $state<HTMLElement | null>(null);
+  $effect(() => {
+    const el = paneEl;
+    if (!el) return;
+    const note = (): void => { lastInputAt = Date.now(); };
+    const evs = ['wheel', 'pointerdown', 'keydown'] as const;
+    for (const e of evs) el.addEventListener(e, note, { passive: true });
+    return () => { for (const e of evs) el.removeEventListener(e, note); };
+  });
+  const followSel = $derived.by((): Selection => {
+    void now;
+    const next = followTarget(followed, runState, entries, run?.overview?.failed_step?.node_id);
+    const selecting = typeof document !== 'undefined' && !!document.getSelection()?.toString();
+    if (followed && (followed.node !== next.node || followed.child !== next.child) && holdFollow({ lastInputAt, now: Date.now(), selecting }) && live) return followed;
+    followed = next;
+    return next;
+  });
+  const selected = $derived(nodeId ? { node: nodeId, child: childId } : followSel);
+  const agents = $derived(run && live ? nowAgents(steps, now, graph) : []);
   const openStep = $derived(selected.node === RESULT ? null : (steps.find((s) => s.id === selected.node) ?? null));
   const navOrder = $derived<string[]>([
     ...(run?.status === 'success' || run?.status === 'canceled' ? [RESULT] : []),
@@ -335,7 +364,7 @@
   const workflowTitle = $derived(workflowName || workflowLabel || 'Workflow');
   const assignment = $derived(!fellBackToCurrentDef ? goalWorkPrompt(graph) : null);
   const title = $derived(run ? runTitle({ overview: run.overview ?? null, message: null, branch: null, repo: null, pr: null, workflowName: workflowTitle }) : 'Run');
-  const runLabel = $derived(run ? `Run #${run.id.slice(-8)}` : 'Run');
+  const runLabel = $derived(run ? `#${run.id.slice(-8)}` : 'Run');
   const metrics = $derived(run ? runMetrics(run, now, !inbox) : undefined);
   const badgeWord = $derived(run && !stale ? runWord(run.overview ?? { state: runState, attention: [] }, { raw: run.status }) : word);
   const crumbs = $derived(viewport.isPhone ? [] : [
@@ -358,7 +387,7 @@
   type Primary = { action: 'retry' | 'run-again' | 'resume'; label: string; icon: 'refresh' | 'play'; go: () => void } | null;
   const primary = $derived.by((): Primary => {
     if (!run) return null;
-    if (runState === 'failed' && failedNode) return { action: 'retry', label: 'Retry from this step…', icon: 'refresh', go: () => void retryStep(run.id, failedNode, true, { stepName: nodeName(failedNode), canRetryOnly: true }) };
+    if (runState === 'failed' && failedNode) return { action: 'retry', label: inbox ? `Retry from “${nodeName(failedNode)}”…` : 'Retry from this step…', icon: 'refresh', go: () => void retryStep(run.id, failedNode, true, { stepName: nodeName(failedNode), canRetryOnly: true }) };
     if (runState === 'paused') return { action: 'resume', label: 'Resume', icon: 'play', go: () => void resumeRun(run.id) };
     if ((runState === 'succeeded' || runState === 'canceled') && onrunagain) return { action: 'run-again', label: 'Run again…', icon: 'play', go: () => onrunagain(run) };
     return null;
@@ -432,7 +461,7 @@
     // A phone has no leading Back to runs (its header row holds ☰ or ‹ Run).
     if (viewport.navDrawer) items.unshift({ label: 'All runs', icon: 'chevronLeft', action: onback });
     if (onopenworkflow) items.push({ label: 'Open workflow', icon: 'workbench', action: onopenworkflow });
-    if (onrunagain && primary?.action !== 'run-again') items.push({ label: 'Edit inputs & re-run…', icon: 'play', action: () => onrunagain(r) });
+    if (onrunagain && primary?.action !== 'run-again' && runState !== 'failed') items.push({ label: 'Edit inputs & re-run…', icon: 'play', action: () => onrunagain(r) });
     if (runState === 'failed' && failedNode) items.push({ label: 'Retry this step only', icon: 'refresh', action: () => void retryStep(r.id, failedNode, false) });
     if (runState === 'canceled' && steps.some((s) => s.start !== null)) {
       const last = [...steps].reverse().find((s) => s.start !== null)!;
@@ -440,8 +469,8 @@
     }
     if (runState === 'succeeded' && graph.nodes.some((n) => n.kind === 'review_run')) items.push({ label: 'Re-review', icon: 'refresh', action: () => void rereview(r.id) });
     if (runState === 'running' || runState === 'waiting') {
-      items.push({ label: 'Pause', icon: 'pause', action: () => void pauseRun(r.id) });
-      items.push({ label: 'Add a note for the next step…', icon: 'note', action: () => void steerRun(r.id) });
+      items.push({ label: 'Pause…', icon: 'pause', action: () => void pauseRun(r.id, inFlightSteps(steps)) });
+      items.push({ label: 'Note for the next step…', icon: 'note', action: () => void steerRun(r.id) });
     }
     items.push(
       { separator: true },
@@ -459,7 +488,7 @@
     {#if sync.checkpointsError}
       <LoadState what="the loop history" variant="compact" error={sync.checkpointsError} empty onretry={() => sync.retryCheckpoints()} />
     {/if}
-    <RunOverview {run} {runState} word={word.word} {entries} {sync} {now} {nodeName} {criteria} onopenstep={openStepTab} staleSince={stale ? heardAt : null} {fellBackToCurrentDef} {defUnavailable} {defError} {defRetrying} onretrydef={() => void retryDefinition()} />
+    {#if inbox || viewport.navDrawer}{@render runTop(run)}{/if}
     <StepList
       {entries}
       {runState}
@@ -476,6 +505,12 @@
       limits={run.limits}
     />
   </div>
+{/snippet}
+
+{#snippet runTop(run: WorkflowRun)}
+  <RunOverview {run} {runState} word={word.word} {entries} {sync} {now} {nodeName} {criteria} onopenstep={openStepTab} staleSince={stale ? heardAt : null} {fellBackToCurrentDef} {defUnavailable} {defError} {defRetrying} onretrydef={() => void retryDefinition()} />
+  <NeedsYouStack {run} {runState} {sync} {now} {nodeName} onopenstep={openStepTab} {onrunagain} />
+  {#if live}<NowStrip {agents} {follow} {selected} onfollow={(on) => (on ? onselect(null, null) : select(selected.node, selected.child))} onfocus={select} />{/if}
 {/snippet}
 
 {#if inbox}
@@ -503,9 +538,9 @@
     {@render runList(run)}
   {/if}
 {:else}
-<PageHeader title={pushed ? (openStep?.name ?? 'Result') : runLabel} subtitle={metrics} class="wf-run-header" {crumbs} {more}>
+<PageHeader title={pushed ? (openStep?.name ?? 'Result') : title} subtitle={metrics} class="wf-run-header" {crumbs} {more}>
   {#snippet titleContent()}
-    {#if pushed}{openStep?.name ?? 'Result'}{:else}<span title={run ? `${title} · ${run.id}` : undefined}>{runLabel}</span>{/if}
+    {#if pushed}{openStep?.name ?? 'Result'}{:else}<span title={run ? `${title} · ${run.id}` : undefined} data-testid="wf-run-title">{title}</span> <span class="run-id">{runLabel}</span>{/if}
   {/snippet}
   {#snippet badge()}
     {#if run}
@@ -519,9 +554,6 @@
         <button type="button" class="btn" data-testid="wf-run-cancel" data-icon="x" data-label="Cancel run" onclick={() => void cancelQueued(run.id)}>Cancel run</button>
       {:else if showStop}
         <button type="button" class="btn danger" data-testid="wf-run-stop" data-label="Stop run…" data-overflow="-1" data-icon="stop" onclick={() => void stopRun(run.id)}><Icon name="stop" size={13} />Stop run…</button>
-      {/if}
-      {#if runState === 'failed' && onrunagain && !viewport.isPhone}
-        <button type="button" class="btn" data-testid="wf-run-edit-rerun" data-icon="edit" data-label="Edit inputs & re-run…" onclick={() => onrunagain(run)}>Edit inputs &amp; re-run…</button>
       {/if}
       {#if primary}
         <button type="button" class="btn primary" aria-label={primary.label} title={primary.label} data-testid="wf-run-primary" data-action={primary.action} onclick={primary.go}><Icon name={primary.icon} size={13} />{#if !viewport.isPhone}{primary.label}{/if}</button>
@@ -548,7 +580,8 @@
             <ListPane testid="wf-run-column">{@render runList(run)}</ListPane>
           {/if}
         {/snippet}
-        <div class="pane-col">
+        <div class="pane-col" bind:this={paneEl}>
+          {#if !viewport.navDrawer}{@render runTop(run)}{/if}
           {#if openStep && run.overview?.goal}
             {@const goal = run.overview.goal}
             <GoalSummary name="Workflow goal" status={badgeWord.word}
@@ -556,7 +589,10 @@
               detail={[`Iteration ${goal.iteration} of ${goal.max_iterations} · ${goal.criteria_met} of ${goal.criteria_total} criteria met`, assignment].filter(Boolean).join('\n\n')}
               waiting={goal.awaiting?.length ? 'Needs you' : null} action="Criteria" onaction={() => openStepTab(RESULT, 'criteria')} />
           {/if}
-          <StepPane {run} {sync} {workspaceId} {runState} cardNode={pushed || runState !== 'failed' ? null : failedNode} step={openStep} childId={selected.child} stepNo={openStep ? stepNumber(steps, openStep) : null} stepCount={steps.length} {now} tab={askedTab} {criteria} onselectchild={openStep ? selectChild : undefined} onprev={goPrevStep} onnext={goNextStep} hasPrev={hasPrevStep} hasNext={hasNextStep} />
+          <StepPane {run} {sync} {workspaceId} {runState} cardNode={pushed || runState !== 'failed' ? null : failedNode} step={openStep} childId={selected.child} stepNo={openStep ? stepNumber(steps, openStep) : null} stepCount={steps.length} {now} tab={askedTab} {criteria} onselectchild={openStep ? selectChild : undefined} onprev={goPrevStep} onnext={goNextStep} hasPrev={hasPrevStep} hasNext={hasNextStep}>
+            {#snippet resultExtra()}<RunResultBriefs {steps} onopenstep={(id) => select(id, null)} />{/snippet}
+          </StepPane>
+          <RunActivityLog {run} {nodeName} onopenstep={(id) => select(id, null)} />
         </div>
       </ListDetail>
     {/if}
@@ -569,6 +605,7 @@
   .summary-title { margin-block: var(--sp-3); font-size: var(--fs-xl); overflow-wrap: anywhere; }
   .summary-actions { margin-block-end: var(--sp-4); }
   .full-run { margin-inline-start: auto; color: var(--accent-text); }
+  :global(.wf-run-header) .run-id { font-size: var(--fs-s); font-weight: 400; color: var(--text-dim); }
 
   :global(.wf-run-header .ph-title-text) { font-size: var(--fs-xl); font-weight: 600; }
   :global(.wf-run-header .ph-sub) { font-variant-numeric: tabular-nums; }

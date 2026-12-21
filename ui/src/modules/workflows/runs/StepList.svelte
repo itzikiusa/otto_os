@@ -47,6 +47,7 @@
     type WaitingThreadRef,
   } from './stepOrder';
   import StepTimelineView from './StepTimelineView.svelte';
+  import { quietMs, quietWords, stepLimitS } from './runFollow';
 
   interface Props {
     entries: readonly StepEntry[];
@@ -399,7 +400,8 @@
 
 {#snippet stepRow(s: StepItem)}
   {@const w = stepWord(s.node, { now, run: runState, kind: s.kind, showDuration: false })}
-  {@const timing = stepRowTiming(s.node, now)}
+  {@const timing = stepRowTiming(s.node, now, s.node.status === 'running' ? stepLimitS(graph, s.id) : null)}
+  {@const quiet = s.node.status === 'running' && s.node.phase !== 'needs_you' ? quietMs(s.node.activity, now) : null}
   {@const phaseWord = w.glyph === 'clock' ? stepWord(s.node, { now, run: runState, kind: s.kind }).word : undefined}
   {@const meta = stepMetaById.get(s.id)}
   {@const rounds = meta?.rounds ?? null}
@@ -432,7 +434,8 @@
         <span class="word {w.tone}" title={phaseWord}>{w.word || 'Pending'}</span>
         {#if timing}<span class="step-time" data-testid="wf-step-time">{timing}</span>{/if}
       </span>
-      {#if line && line !== w.word}<span class="l2" data-testid={posLine ? 'wf-loop-position' : undefined} dir="auto">{line}</span>{/if}
+      {#if line && line !== w.word}<span class="l2" class:clamp={s.node.status === 'running'} data-testid={posLine ? 'wf-loop-position' : 'wf-step-line'} dir="auto" title={s.node.status === 'running' ? line : undefined}>{line}</span>{/if}
+      {#if quiet != null}<span class="l2 quiet" data-testid="wf-quiet"><Icon name="clock" size={12} />{quietWords(quiet)}{s.node.activity?.hold_reason ? ` — ${s.node.activity.hold_reason}` : ''}</span>{/if}
       {#if b}<span class="bar" aria-hidden="true"><span class="fill {s.node.status} {s.node.phase ?? ''}" style:inset-inline-start="{b.at}%" style:inline-size="{b.w}%"></span></span>{/if}
     </span>
   </button>
@@ -616,6 +619,8 @@
     .state-dot.working { animation: none; }
   }
   .l2 { font-size: var(--fs-s); color: var(--text-dim); overflow-wrap: anywhere; }
+  .l2.clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
+  .l2.quiet { display: inline-flex; align-items: center; gap: var(--sp-1); color: var(--warning); }
   .bar { position: relative; display: block; overflow: hidden; block-size: 3px; margin-block-start: var(--sp-1); border-radius: var(--radius-s); background: var(--surface-2); }
   .fill { position: absolute; inset-block: 0; border-radius: var(--radius-s); background: var(--text-dim); }
   .fill.running { background: var(--accent); }
