@@ -1,0 +1,43 @@
+//! Factory (slice 1): durable work items tracked through
+//! spec → plan → build → verify → review → ship, each backed by one
+//! otto-flows run (the engine). The item keeps what outlives the run: the
+//! person's request, the gates and who resolved them, the log, accepted
+//! findings (migration 0313). `machine` derives gates and state purely from
+//! the run's snapshot; `service` keeps each item in step with its run (the
+//! flows broadcast, coalesced) and sends `factory_item_updated`; `http` is
+//! the `/factory` router behind [`FactoryCtx`] (otto-server's
+//! `modules/ctx_impls.rs`). Slice 1 never merges or deploys, and never
+//! opens a pull request without a person's confirmation.
+
+mod actions;
+pub mod config;
+mod detail;
+pub mod honest;
+mod http;
+pub mod machine;
+pub mod mapping;
+pub mod service;
+pub mod store;
+pub mod types;
+
+use std::sync::Arc;
+
+use axum::Router;
+use otto_core::event::Event;
+use otto_state::DbPool;
+use tokio::sync::broadcast;
+
+pub use service::Factory;
+
+/// What the host gives Factory: the Thread Flows host (its service, roles
+/// and repositories), the database and the event bus.
+pub trait FactoryCtx: Send + Sync + 'static {
+    fn flows_ctx(&self) -> &dyn otto_flows::FlowsCtx;
+    fn pool(&self) -> DbPool;
+    fn events(&self) -> &broadcast::Sender<Event>;
+}
+
+/// The `/factory` routes; also starts following the flows broadcast.
+pub fn api_router(ctx: Arc<dyn FactoryCtx>) -> Router {
+    http::router(Factory::new(ctx))
+}

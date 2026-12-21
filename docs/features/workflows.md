@@ -1322,7 +1322,12 @@ focus a workflow and **Enter** to open it. Select the latest result to inspect
 that run, or use the play button to review inputs before starting a new one.
 Returning from the editor restores your filters and selection.
 
-Filter by **Needs you**, **Active**, **Last run failed** or **Never run**.
+Filter by **Needs you**, **Active**, **Last run failed** or **Never run** from
+the activity menu beside the search (the shared, viewport-clamped menu; the sort
+is a second menu). Each row's last-run cell says how the newest run went, when
+it finished (or *In progress*) and how long it took, and opens that run; a
+workflow that never ran says *Never run*. **Run…** is the header's one primary
+action on both tabs; the rest sits in the row's ⋯.
 The default order puts active workflows first, then finished runs by recency,
 then unused workflows. Choose **Recently edited** to see when definitions
 changed or **Name A–Z** for alphabetical order. An active count can accompany a
@@ -1367,6 +1372,8 @@ the new workflow in the editor.
        Other repository templates expect the run **input** to carry `repo_id` (and
        optionally `base`, `story_id`, `goals`) — a Slack `Action: Workflow` message
        or the Run dialog supplies these.
+       Template descriptions say this in plain words — what you get and what to
+       give when you start it (the branch, the Jira ticket or a short note).
      - **`ui-test-authoring`** — *UI test authoring*: `prepare_context` (app-fetched
        Jira context, if a ticket is referenced) → write UI tests → the same
        `fix → review_run` loop → **auto-opened `git_pr`** on pass → a final
@@ -1467,6 +1474,25 @@ only ever copied by you. Cancel sends nothing.
   wired in. **Connect** by dragging from a card's bottom port onto another card,
   or with the port's "Connect to…" menu. **Delete** removes the selected step or
   connection.
+- **Cards** (`CanvasNodeCard.svelte`, 208 × 64) say what the step does — an
+  agent step's first prompt sentence, else a plain phrase ("Opens a pull
+  request") — and carry labels (`nodeTags`): **Approval**, **Loop ×N**,
+  **Retry ×N**, a model that differs from the default, **Continues**. The
+  default provider/model/effort is said once in the inspector's Workflow view.
+- **Keyboard:** Tab reaches the cards, arrow keys move between them by rows
+  (`neighbourNode`), Enter opens the inspector, Delete removes the step.
+- **Problems** name their step or connection and use the inspector's words
+  for engine keys (`editor/problemText.ts`).
+- **A run on the canvas** (`editorRun.svelte.ts`, `EditorRunBar.svelte`): the
+  run the editor was opened from (the run page's *Open workflow*), else this
+  workflow's newest live run, is laid over the cards through the run page's
+  `RunSync` — each card's state as a glyph and a word, elapsed time, the live
+  activity line (`activity.activity`, else `activity.phase`) and **Needs
+  you**. The bar says *Viewing the run*; a card then opens its step on the run
+  page. **Other runs** replays any of the last 10 runs, **Open run** goes to
+  it, **Edit steps** hides the states (that run is not shown again by
+  itself); ⋯ → *Show the last run on the canvas* brings one back. The header's
+  clock button opens *Runs of this workflow*.
 - **The inspector** (right column, 360 px) is the selected step's form: agent
   steps get the prompt, provider · model · **effort** (the Threads model picker;
   empty = Default), skills, "continue the conversation of an earlier step" and
@@ -2043,10 +2069,14 @@ would let the steps after the gate run unapproved.
 - **Pause** (a running run's ⋯) stops the running steps and holds the run:
   its word is **Paused**, the reason "Paused by <you>", and its primary is
   **Resume**. The run's worktrees stay. **Resume** re-enters the run: finished steps and finished loop iterations are kept,
-  the steps that were in flight start again.
+  the steps that were in flight start again
+  (`overview.pause_restarts` names them, so the confirmation can). A soft pause that lets
+  them finish first is not built.
 - **Blocked** and **Out of budget** are a goal's holds ([Goals](./goal-loops.md)):
   **Resume** (after **Add a note first**, if you want to tell it something),
   or **Extend and resume…** with new totals.
+- **A message to the running step** (`…/nodes/{node_id}/steer`) joins the step's running turn, or waits for the same step's next turn boundary when the agent cannot take it mid-turn; it is kept on the step. A question can be answered from the card by its attention id (`…/attention/{id}/answer`).
+- **Typical times**: `overview.typical_ms` (the run) and `overview.steps_typical_ms` (per step) are medians over the workflow's last 20 successful runs (3 at least), cached 5 minutes; `overview.usage` sums tokens in/out, cached reads and cache writes.
 - **Add a note for the next step…** (a running run's ⋯; **Add a note first**
   on a held one) queues a note — up to 4,000 characters, at most 20 waiting.
   The next agent step that starts reads every waiting note as a `[steering]`
@@ -2131,6 +2161,8 @@ build on.
 | `GET /workflow-runs/{id}/context/read?path=` | ws viewer (the run's workspace) | `FsRead` of one context file (~400 KiB bound); the deliverable is `?path=final-output.md` |
 | `POST /workflow-runs/{id}/cancel` | ws editor | cancel a run; on a held run it drops the hold |
 | `POST /workflow-runs/{id}/retry-node` | ws editor | `{node_id, include_downstream?}` — re-enter a finished run in place (§3) |
+| `POST /workflow-runs/{id}/nodes/{node_id}/steer` | ws editor, a person's credential | `{message}` → `{delivered: "now"\|"queued"}` — a message to the running step's own thread, kept on its `human_log`; `overview.can_steer` lists the steps that take one; 409 when it is not running or has no open thread |
+| `POST /workflow-runs/{id}/attention/{attention_id}/answer` | ws editor, a person's credential | `{answer}` → `{node_id, already}` — answer a step's question by its attention id; a repeat is `already: true`, another answer 409 |
 | `POST /workflow-runs/{id}/nodes/{node_id}/skip` | ws editor | skip that one running step; 409 when it is not running or is the approval gate |
 | `POST /workflow-runs/{id}/pause` · `…/resume` | ws editor | hold a run / re-enter a held one (`{extend?: {iterations?, active_s?}}` = a goal's new totals) |
 | `POST /workflow-runs/{id}/steer` | ws editor, a person's credential | `{note}` — queue a note for the next agent step |

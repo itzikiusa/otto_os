@@ -157,7 +157,7 @@ impl Stage<'_> {
         let mut prior_commands = Vec::new();
         let (mut format_retries, mut clarifications, mut transient) = (0, 0, 0);
         loop {
-            let Some(snap) = self.when_runnable().await? else {
+            let Some(snap) = self.when_runnable_for(job.task).await? else {
                 return Ok(None);
             };
             let delegated: Vec<_> = snap
@@ -346,13 +346,30 @@ impl Stage<'_> {
     }
 
     pub(super) async fn when_runnable(&self) -> Result<Option<FlowRunSnapshot>> {
+        self.when_runnable_for(None).await
+    }
+
+    /// [`Self::when_runnable`], and for a task's job also until no blocking
+    /// question of that task is open: a task's question holds only its task
+    /// while independent tasks keep running.
+    pub(super) async fn when_runnable_for(
+        &self,
+        task: Option<&Id>,
+    ) -> Result<Option<FlowRunSnapshot>> {
         let mut events = self.service.store.subscribe();
         loop {
             let snap = self.service.store.snapshot(&self.run.id).await?;
             if !self.live(&snap) {
                 return Ok(None);
             }
-            if snap.run.status == RunStatus::Running {
+            let asking = task.is_some_and(|task| {
+                snap.questions.iter().any(|q| {
+                    q.blocking
+                        && q.status == QuestionStatus::Open
+                        && q.task_id.as_ref() == Some(task)
+                })
+            });
+            if snap.run.status == RunStatus::Running && !asking {
                 return Ok(Some(snap));
             }
             loop {
@@ -364,7 +381,7 @@ impl Stage<'_> {
                 };
                 match event {
                     Ok(Event::ThreadFlowUpdated { run_id, kind, .. })
-                        if run_id == self.run.id && kind == "run" =>
+                        if run_id == self.run.id && (kind == "run" || kind == "question") =>
                     {
                         break;
                     }
@@ -735,6 +752,9 @@ impl Stage<'_> {
             last_heartbeat_at: now,
             started_at: now,
             finished_at: None,
+            last_message: None,
+            last_activity_at: None,
+            quiet_secs: 0,
         };
         let registered = self
             .service
@@ -857,8 +877,12 @@ impl Stage<'_> {
                 .saturating_add(Duration::from_secs(initial_wait))
         };
         let mut session = agent.session_id.clone();
-        let mut heartbeat = Instant::now();
-        let mut nudge = None;
+        // What the agent is doing (`AgentProgress::Live`) and how long it has
+        // been silent: see `watchdog` for the quiet / nudge / stall policy.
+        let mut quiet = watchdog::QuietWatch::new(Instant::now());
+        let mut live = LiveState::default();
+        let mut line = String::new();
+        let mut throttle = watchdog::LineThrottle::default();
         let mut exit_error = None;
         let mut last_resource = Instant::now();
         let mut last_progress = Instant::now();
@@ -880,6 +904,7 @@ impl Stage<'_> {
             AgentStatus::Running,
             true,
             elapsed(),
+            None,
         )
         .await?;
         let result = loop {
@@ -899,7 +924,7 @@ impl Stage<'_> {
                 stop_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(15));
             },
             event = rx.recv(), if stream_open => {
-                let state_change = !matches!(&event, Some(AgentProgress::Activity(_)));
+                let state_change = !matches!(&event, Some(AgentProgress::Activity(_) | AgentProgress::Live(_)));
                 let (status, text) = match event {
                     Some(AgentProgress::Started(id)) => {
                         session = Some(id);
@@ -907,8 +932,18 @@ impl Stage<'_> {
                         (AgentStatus::Running, "Working".into())
                     }
                     // Late activity never hides a pending approval.
-                    Some(AgentProgress::Activity(_)) if waiting_input => {
-                        heartbeat = Instant::now();
+                    Some(AgentProgress::Activity(_) | AgentProgress::Live(_)) if waiting_input => {
+                        quiet.progress(Instant::now());
+                        continue;
+                    }
+                    Some(AgentProgress::Live(next)) => {
+                        let now = Instant::now();
+                        quiet.progress(now);
+                        line = next.activity;
+                        live = LiveState { last_message: next.last_message, last_activity_at: next.last_activity_at, quiet_secs: 0 };
+                        if throttle.offer(&live.key(&line), now) {
+                            self.beat(&agent.id, &session, Some(line.clone()), AgentStatus::Running, true, elapsed(), Some(&live)).await;
+                        }
                         continue;
                     }
                     Some(AgentProgress::Activity(text)) => (AgentStatus::Running, text),
@@ -922,10 +957,10 @@ impl Stage<'_> {
                     }
                     None => { stream_open = false; continue; }
                 };
-                heartbeat = Instant::now();
-                nudge = None;
+                quiet.progress(Instant::now());
+                live.quiet_secs = 0;
                 if state_change || last_progress.elapsed() >= Duration::from_millis(250) {
-                    self.beat(&agent.id, &session, Some(text), status, true, elapsed()).await;
+                    self.beat(&agent.id, &session, Some(text), status, true, elapsed(), Some(&live)).await;
                     last_progress = Instant::now();
                 }
             }
@@ -947,46 +982,44 @@ impl Stage<'_> {
                 let status = current.status;
                 let elapsed = elapsed();
                 let active = watchdog::active_secs(elapsed, current.lock_wait_secs);
-                let stall_after = watchdog::stall_after(agent.budget_secs);
+                let now = Instant::now();
+                let mut stalled = false;
                 if agent.budget_secs > 0 && active >= agent.budget_secs {
                     exit_error = Some("agent exceeded its active-time budget".into());
                     stop_deadline.get_or_insert(tokio::time::Instant::now() + Duration::from_secs(15));
                     child_cancel.cancel();
-                } else if status == AgentStatus::WaitingLock {
-                    heartbeat = Instant::now();
-                    nudge = None;
-                } else if status != AgentStatus::WaitingInput && heartbeat.elapsed() > stall_after {
-                    let busy = match &session {
-                        Some(thread) => self.service.executor.command_running(thread).await,
-                        None => false,
-                    };
-                    // A running command is never stopped for silence.
-                    if busy {
-                        heartbeat = Instant::now();
-                        nudge = None;
-                        self.beat(&agent.id, &session, Some("Command running".into()), status, true, elapsed).await;
-                        continue;
-                    }
-                    match nudge {
-                        None => {
+                } else if matches!(status, AgentStatus::WaitingLock | AgentStatus::WaitingInput) {
+                    // Waiting on the lock or a person is not silence.
+                    quiet.progress(now);
+                } else {
+                    // Ask the runtime only once the agent looks quiet: an open
+                    // command or tool on a live process is work.
+                    let busy = quiet.quiet(now) >= watchdog::QUIET_AFTER
+                        && match &session {
+                            Some(thread) => self.service.executor.command_running(thread).await,
+                            None => false,
+                        };
+                    match quiet.tick(now, busy) {
+                        watchdog::QuietAction::None => {}
+                        watchdog::QuietAction::Nudge => {
                             if let Some(thread) = &session { let _ = self.service.executor.nudge(thread).await; }
-                            nudge = Some(Instant::now());
                         }
-                        // An agent without a time budget is nudged once per
-                        // silence but never stopped for it.
-                        Some(_) if agent.budget_secs == 0 => {}
-                        // A nudge buys a second full stall window.
-                        Some(at) if at.elapsed() > stall_after => {
-                            exit_error = Some("agent stalled after a progress check".into());
-                            stop_deadline.get_or_insert(tokio::time::Instant::now() + Duration::from_secs(15));
-                            child_cancel.cancel();
-                            self.beat(&agent.id, &session, exit_error.clone(), AgentStatus::Stalled, false, elapsed).await;
+                        // Raised for a person; nothing is stopped.
+                        watchdog::QuietAction::Stall => {
+                            stalled = true;
+                            let minutes = quiet.quiet(now).as_secs() / 60;
+                            live.quiet_secs = quiet.quiet(now).as_secs();
+                            let note = format!("No progress for {minutes} min — needs attention");
+                            self.beat(&agent.id, &session, Some(note), AgentStatus::Stalled, false, elapsed, Some(&live)).await;
+                            self.service.notify_root(self.run, &format!("{} has made no progress for {minutes} minutes and needs attention.", agent.label)).await;
                         }
-                        _ => {}
                     }
                 }
-                if exit_error.is_none() {
-                    self.beat(&agent.id, &session, None, status, false, elapsed).await;
+                live.quiet_secs = quiet.quiet(now).as_secs();
+                if exit_error.is_none() && !stalled {
+                    // A live line held back by the throttle goes out now.
+                    let held = (status == AgentStatus::Running && throttle.flush(&live.key(&line), now)).then(|| line.clone());
+                    self.beat(&agent.id, &session, held, status, false, elapsed, Some(&live)).await;
                 }
                 if last_resource.elapsed() >= watchdog::RESOURCE_TICK {
                     last_resource = Instant::now();
@@ -1021,6 +1054,7 @@ impl Stage<'_> {
     }
 
     /// [`Self::progress`] for the watchdog loop: a failed write is logged.
+    #[allow(clippy::too_many_arguments)]
     async fn beat(
         &self,
         id: &str,
@@ -1029,15 +1063,17 @@ impl Stage<'_> {
         status: AgentStatus,
         heartbeat: bool,
         elapsed: Duration,
+        live: Option<&LiveState>,
     ) {
         if let Err(error) = self
-            .progress(id, session, activity, status, heartbeat, elapsed)
+            .progress(id, session, activity, status, heartbeat, elapsed, live)
             .await
         {
             tracing::warn!(run_id = %self.run.id, %error, "recording Thread Flow agent progress");
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn progress(
         &self,
         id: &str,
@@ -1046,6 +1082,7 @@ impl Stage<'_> {
         status: AgentStatus,
         heartbeat: bool,
         elapsed: Duration,
+        live: Option<&LiveState>,
     ) -> Result<()> {
         self.service
             .store
@@ -1064,6 +1101,9 @@ impl Stage<'_> {
                     }
                     if heartbeat {
                         agent.last_heartbeat_at = now;
+                    }
+                    if let Some(live) = live {
+                        live.apply(agent);
                     }
                     let active = watchdog::active_secs(elapsed, agent.lock_wait_secs);
                     let delta = active.saturating_sub(agent.active_secs);
@@ -1113,8 +1153,11 @@ impl Stage<'_> {
                 if a.model.is_none() {
                     a.model.clone_from(&output.model);
                 }
+                a.quiet_secs = 0;
                 if accepted {
-                    a.status = if a.status == AgentStatus::Stalled {
+                    // Stalled is never a kill: a stalled turn that still
+                    // finished cleanly reads Done.
+                    a.status = if a.status == AgentStatus::Stalled && output.error.is_some() {
                         AgentStatus::Stalled
                     } else if output.error.is_some() {
                         AgentStatus::Failed
@@ -1169,6 +1212,34 @@ impl Stage<'_> {
     }
 }
 
+/// The live fields the monitor keeps for its agent row.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct LiveState {
+    last_message: Option<String>,
+    last_activity_at: Option<chrono::DateTime<Utc>>,
+    quiet_secs: u64,
+}
+
+impl LiveState {
+    /// The throttle key of a live line: the line and the message it shows.
+    fn key(&self, line: &str) -> String {
+        format!(
+            "{line}\n{}",
+            self.last_message.as_deref().unwrap_or_default()
+        )
+    }
+
+    fn apply(&self, agent: &mut ThreadFlowAgent) {
+        if self.last_message.is_some() {
+            agent.last_message.clone_from(&self.last_message);
+        }
+        if self.last_activity_at.is_some() {
+            agent.last_activity_at = self.last_activity_at;
+        }
+        agent.quiet_secs = self.quiet_secs;
+    }
+}
+
 fn update_time(snap: &mut FlowRunSnapshot, step: &str, delta: u64) {
     if let Some(step) = snap.steps.iter_mut().find(|s| s.id == step) {
         step.active_secs = step.active_secs.saturating_add(delta);
@@ -1207,13 +1278,16 @@ fn reusable_thread(agent: &ThreadFlowAgent, history: &[ThreadFlowAgent]) -> Opti
     })
 }
 
+/// A task's question holds that task only (its worker waits in
+/// [`Stage::when_runnable_for`]); any other question holds the run.
 pub(super) fn wait_for_human(snap: &mut FlowRunSnapshot, step_id: &Id, task_id: Option<&Id>) {
-    snap.run.status = RunStatus::WaitingInput;
-    if let Some(step) = snap.steps.iter_mut().find(|step| &step.id == step_id) {
-        step.status = StepStatus::WaitingInput;
-    }
     if let Some(task) = snap.tasks.iter_mut().find(|task| Some(&task.id) == task_id) {
         task.status = TaskStatus::NeedsInput;
         task.updated_at = Utc::now();
+        return;
+    }
+    snap.run.status = RunStatus::WaitingInput;
+    if let Some(step) = snap.steps.iter_mut().find(|step| &step.id == step_id) {
+        step.status = StepStatus::WaitingInput;
     }
 }

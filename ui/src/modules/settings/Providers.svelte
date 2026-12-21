@@ -28,7 +28,7 @@
   import { providerCatalog } from './providerCatalog.svelte';
   import { harnessLabel } from '../../lib/providers';
   import { plural } from '../../lib/plural';
-  import { toastError } from '../../lib/toastError';
+  import { toastError } from '../../lib/toastError'; import { useResourceSync } from '../../lib/resourceSync.svelte';
   import { formToProvider, joinArgs, providerToForm, type ProviderDef } from './providerForm';
   import { BUILTIN_PROVIDER_UPDATES } from '../../lib/providerRegistry';
 
@@ -133,9 +133,11 @@
     else loading = false;
   });
 
-  async function loadSettings(): Promise<void> {
+  // Saved from another window or device: re-read quietly, not under an open form or a save.
+  useResourceSync({ kinds: ['settings'], refetch: () => { if (auth.isRoot && !formOpen && !saving && !savingAuto && !savingSkip) return loadSettings(true); } });
+  async function loadSettings(quiet = false): Promise<void> {
     const seq = ++settingsLoadSeq;
-    loading = true; loadError = '';
+    if (!quiet) loading = true; loadError = '';
     try {
       const next = await api.get<Record<string, unknown>>('/settings');
       if (destroyed || seq !== settingsLoadSeq) return;

@@ -1,7 +1,8 @@
 // Settings → Storage (GET /admin/storage, POST /admin/storage/{id}/clean,
 // PUT /admin/storage/{id}/retention). Mirrors crates/otto-server/src/storage/mod.rs.
 
-export type StorageGroup = 'database' | 'usage' | 'files';
+/** `outside` = Otto's folders outside its data folder (size only). */
+export type StorageGroup = 'database' | 'usage' | 'files' | 'outside';
 
 export interface StoragePart {
   label: string;

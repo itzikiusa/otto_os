@@ -10,6 +10,16 @@ use std::sync::Arc;
 /// "unknown" (`paths: None`).
 pub const REPO_CHANGED_MAX_PATHS: usize = 64;
 
+/// What a `resource_changed` write did. `deleted` = DELETE; `created` = a
+/// POST to a collection route (no object id in the path); else `updated`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceOp {
+    Created,
+    Updated,
+    Deleted,
+}
+
 /// Daemon-wide event. Serialized as JSON with a `type` tag, one per WS message.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -625,6 +635,15 @@ pub enum Event {
         kind: String,
         payload: serde_json::Value,
     },
+    /// A workspace's Factory work item changed (`rev` bumped), or it was
+    /// archived (`deleted`). Clients refetch the item. Workspace scoped,
+    /// same visibility as `ThreadFlowUpdated`.
+    FactoryItemUpdated {
+        workspace_id: Id,
+        item_id: Id,
+        rev: u64,
+        deleted: bool,
+    },
     /// Structured agent runtime: one normalized event of a runtime session
     /// (`otto_core::agent_runtime`). High-rate (token deltas) — published on
     /// the streaming path. Session-family scoped; the owner rides the event
@@ -703,6 +722,26 @@ pub enum Event {
     /// changed. A cue only (no data): clients refetch
     /// `GET /workspaces/{id}/connections` and its sections.
     ConnectionsChanged {},
+    /// A listed object changed: a successful write on one of the routes
+    /// `otto_sessions::live_resources::RESOURCE_RULES` names for `kind`
+    /// (`workspace`, `repo`, `jenkins_controller`, …). A cue only (ids, never
+    /// names or contents): clients refetch that kind's list. `workspace_id` +
+    /// `id` only when the route is under `/workspaces/{id}/…` (then delivered
+    /// to that workspace's viewers) or `user_id` is set (the actor's own
+    /// windows); otherwise every client gets an id-less cue. `origin` echoes
+    /// the writer's `X-Otto-Origin` window token.
+    ResourceChanged {
+        kind: String,
+        op: ResourceOp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_id: Option<Id>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<Id>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_id: Option<Id>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<String>,
+    },
     /// The caller's notice list changed without a new notice (mark-read,
     /// read-all, dismiss, clear). Owner-only; clients refetch
     /// `GET /notifications` (the tray's "needs you" glyph).
@@ -832,6 +871,7 @@ impl Event {
             Event::TranscriptLive { .. } => "transcript_live",
             Event::ArtifactAdded { .. } => "artifact_added",
             Event::ThreadFlowUpdated { .. } => "thread_flow_updated",
+            Event::FactoryItemUpdated { .. } => "factory_item_updated",
             Event::AgentRuntimeEvent { .. } => "agent_runtime_event",
             Event::K8sMonitorCycle { .. } => "k8s_monitor_cycle",
             Event::UiControlRequested { .. } => "ui_control_requested",
@@ -839,6 +879,7 @@ impl Event {
             Event::McpApprovalChanged { .. } => "mcp_approval_changed",
             Event::ResourceAccessChanged { .. } => "resource_access_changed",
             Event::ConnectionsChanged { .. } => "connections_changed",
+            Event::ResourceChanged { .. } => "resource_changed",
             Event::NotificationsChanged { .. } => "notifications_changed",
             Event::IdeFsChanged { .. } => "ide_fs_changed",
             Event::IdeDbWatchCheckpoint { .. } => "ide_db_watch_checkpoint",
@@ -978,6 +1019,14 @@ mod tests {
                 user_id: "u".into(),
             },
             Event::ConnectionsChanged {},
+            Event::ResourceChanged {
+                kind: "repo".into(),
+                op: ResourceOp::Deleted,
+                workspace_id: Some("w".into()),
+                id: Some("r".into()),
+                user_id: None,
+                origin: None,
+            },
             Event::IdeFsChanged {
                 user_id: "u".into(),
                 client_id: "c".into(),

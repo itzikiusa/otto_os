@@ -1,0 +1,725 @@
+//! Command checks Otto runs itself (`checks_run_by_daemon`): a passing check
+//! costs seconds of machine time and no agent turn, and its evidence says
+//! truthfully that Otto ran it.
+//!
+//! A command runs through otto-automation's `verify_command` (the one runner
+//! of the workflow `script`/`check` nodes): `/bin/sh -c` in its own process
+//! group — the whole group is killed on timeout, on cancel and when the
+//! future is dropped (a daemon shutdown included) — the daemon's environment
+//! scrubbed, `PATH` from the cached login shell, and the Seatbelt profile a
+//! session of the verifier's provider gets in that folder (the host's
+//! `SessionManager::process_sandbox_policy`, the same decision and profile as
+//! a session spawn). When the person turned the process sandbox off for
+//! sessions, the command runs unconfined exactly as an agent would; it never
+//! runs with more than an agent's privileges.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures_util::{StreamExt, stream};
+use otto_automation::verify_command::{self, End, Spec};
+use otto_core::{Id, Result, new_id};
+use tokio::sync::Semaphore;
+
+use super::{RepoCheckpoint, Stage};
+use crate::heavy_lock::HeavyLockManager;
+use crate::token_opt::is_owned;
+use crate::types::*;
+
+/// A light command's time limit.
+pub(crate) const LIGHT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// A heavy (shared-resource) command's time limit.
+pub(crate) const HEAVY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Light commands Otto runs at once, daemon-wide.
+const LIGHT_PARALLEL: usize = 2;
+static LIGHT: Semaphore = Semaphore::const_new(LIGHT_PARALLEL);
+/// Bytes of each stream kept in memory (the newest).
+const CAPTURE_BYTES: usize = 64 * 1024;
+/// The stored output: its first `HEAD_BYTES` and the rest from its end.
+pub(crate) const TAIL_BYTES: usize = 8 * 1024;
+const HEAD_BYTES: usize = 1024;
+
+/// What the daemon hands Otto's check runner.
+#[async_trait]
+pub trait CheckHost: Send + Sync + 'static {
+    /// The Seatbelt policy an agent session of `provider` in `cwd` would run
+    /// under; `None` when sessions run unconfined (the setting is off or
+    /// excludes `provider`, or the host has no Seatbelt).
+    async fn sandbox(&self, provider: &str, cwd: &Path) -> Option<otto_sandbox::SandboxPolicy>;
+    /// `PATH` of the cached login shell, so cargo/npm resolve as in a session.
+    fn login_path(&self) -> Option<String>;
+}
+
+/// Where Otto runs a round's checks when it has no checkout of its own: the
+/// flow folder the run integrates into. For a run on its own branch that is
+/// the flow folder inside the run's worktree (`cwd` may already be it: the
+/// driver hands stages the worktree's folder); a read-only run or one from
+/// before own branches uses the person's checkout as before.
+pub(super) fn check_cwd(cwd: &str, repo: &RepoCheckpoint) -> PathBuf {
+    let in_worktree = (repo.one().zip(repo.run_root("")))
+        .is_some_and(|(one, root)| one.branch.is_some() && Path::new(cwd).starts_with(root));
+    if in_worktree {
+        return PathBuf::from(cwd);
+    }
+    repo.work_dir(cwd).unwrap_or_else(|| PathBuf::from(cwd))
+}
+
+/// One command's run by Otto.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Ran {
+    pub(crate) command: String,
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) passed: bool,
+    pub(crate) timed_out: bool,
+    /// Redacted; at most `TAIL_BYTES` (head and tail).
+    pub(crate) output_tail: String,
+    pub(crate) duration_secs: f64,
+    pub(crate) lock_wait_secs: f64,
+    /// It ran but could not decide the check in the sandbox: what it needs.
+    pub(crate) blocked: Option<String>,
+    /// Otto could not start it (the check goes to the verifier instead).
+    pub(crate) not_run: Option<String>,
+}
+
+/// How a round's commands run.
+pub(crate) struct Runner<'a> {
+    pub(crate) cwd: &'a Path,
+    pub(crate) sandbox: Option<&'a otto_sandbox::SandboxPolicy>,
+    pub(crate) path: Option<String>,
+    pub(crate) run_id: &'a str,
+    /// The heavy-command lock, when the run uses it.
+    pub(crate) lock: Option<&'a Arc<HeavyLockManager>>,
+    /// `(light, heavy)` time limits.
+    pub(crate) timeouts: (Duration, Duration),
+}
+
+impl Runner<'_> {
+    /// Run each distinct command of `jobs` (`(command, heavy)`) once: light
+    /// ones `LIGHT_PARALLEL` at a time, heavy ones one by one through the
+    /// heavy lock. Keyed by the trimmed command; `None` when `stop` resolved.
+    pub(crate) async fn run<S, F>(
+        &self,
+        jobs: impl IntoIterator<Item = (String, bool)>,
+        stop: S,
+    ) -> Option<HashMap<String, Ran>>
+    where
+        S: Fn() -> F,
+        F: Future<Output = ()>,
+    {
+        let mut distinct: Vec<(String, bool)> = Vec::new();
+        for (command, heavy) in jobs {
+            let command = command.trim().to_string();
+            if command.is_empty() {
+                continue;
+            }
+            match distinct.iter_mut().find(|(c, _)| *c == command) {
+                Some((_, h)) => *h |= heavy,
+                None => distinct.push((command, heavy)),
+            }
+        }
+        let (heavy, light): (Vec<_>, Vec<_>) = distinct.into_iter().partition(|(_, h)| *h);
+        let stop = &stop;
+        let light = stream::iter(light)
+            .map(|(command, _)| async move {
+                let Ok(_slot) = LIGHT.acquire().await else {
+                    return (command, None);
+                };
+                let ran = self.one(&command, false, stop).await;
+                (command, ran)
+            })
+            .buffer_unordered(LIGHT_PARALLEL)
+            .collect::<Vec<_>>();
+        let heavy = async {
+            let mut out = Vec::new();
+            for (command, _) in heavy {
+                let ran = self.one(&command, true, stop).await;
+                let stopped = ran.is_none();
+                out.push((command, ran));
+                if stopped {
+                    break;
+                }
+            }
+            out
+        };
+        let (light, heavy) = tokio::join!(light, heavy);
+        let mut out = HashMap::new();
+        for (command, ran) in light.into_iter().chain(heavy) {
+            out.insert(command, ran?);
+        }
+        Some(out)
+    }
+
+    async fn one<S, F>(&self, command: &str, heavy: bool, stop: &S) -> Option<Ran>
+    where
+        S: Fn() -> F,
+        F: Future<Output = ()>,
+    {
+        let mut ran = Ran {
+            command: command.to_string(),
+            ..Ran::default()
+        };
+        let lease = match self.lock.filter(|_| heavy) {
+            Some(lock) => {
+                let holder = format!("otto-check-{}", new_id());
+                match lock
+                    .hold_for_command(self.run_id, holder, command, stop())
+                    .await
+                {
+                    Ok(Some(lease)) => Some(lease),
+                    Ok(None) => return None,
+                    Err(error) => {
+                        ran.not_run = Some(format!("the heavy lock refused it: {error}"));
+                        return Some(ran);
+                    }
+                }
+            }
+            None => None,
+        };
+        ran.lock_wait_secs = lease.as_ref().map_or(0.0, |l| secs(l.waited));
+        // An empty CDPATH, as a flow worker gets: a profile's value cannot
+        // send `cd ui` elsewhere.
+        let mut env = vec![("CDPATH".to_string(), String::new())];
+        if let Some(path) = &self.path {
+            env.push(("PATH".into(), path.clone()));
+        }
+        let cwd = self.cwd.to_string_lossy();
+        let tag = format!("flow-{}", self.run_id);
+        let timeout = if heavy {
+            self.timeouts.1
+        } else {
+            self.timeouts.0
+        };
+        let spec = Spec {
+            env: &env,
+            sandbox: self.sandbox,
+            cache_tag: Some(&tag),
+            output_cap: CAPTURE_BYTES,
+            ..Spec::new(&cwd, command, timeout)
+        };
+        let done = verify_command::execute(&spec, stop()).await;
+        drop(lease);
+        ran.duration_secs = done.duration_ms as f64 / 1000.0;
+        ran.output_tail = head_and_tail(&otto_core::redact::redact_text(&done.output).value);
+        match done.end {
+            End::Exited(code) => {
+                ran.exit_code = Some(code);
+                ran.passed = code == 0;
+                if !ran.passed {
+                    ran.blocked = blocked(code, &done.output, self.sandbox.is_some());
+                }
+            }
+            End::TimedOut => ran.timed_out = true,
+            End::Canceled => return None,
+            End::Failed(why) => ran.not_run = Some(why),
+        }
+        Some(ran)
+    }
+}
+
+fn secs(d: Duration) -> f64 {
+    (d.as_millis() as f64 / 100.0).round() / 10.0
+}
+
+/// At most `TAIL_BYTES` of `text`: its first `HEAD_BYTES` and its end.
+pub(crate) fn head_and_tail(text: &str) -> String {
+    if text.len() <= TAIL_BYTES {
+        return text.to_string();
+    }
+    let head = &text[..text.floor_char_boundary(HEAD_BYTES)];
+    let tail = crate::executor::tail(text, TAIL_BYTES - HEAD_BYTES - 64);
+    let omitted = text.len() - head.len() - tail.len();
+    format!("{head}\n[… {omitted} bytes omitted …]\n{tail}")
+}
+
+/// What a failed command needed that its sandboxed run did not have; `None`
+/// is an ordinary failure for a fixer. Narrow on purpose:
+/// - the command could not start (exit 126/127) or Seatbelt denied it
+///   (`sandbox-exec:` / `deny(1)` lines) decide alone;
+/// - a missing network, service or variable counts only when the output has
+///   no test runner's or compiler's own verdict, so a test that prints
+///   "connection refused" while failing stays the fixer's.
+pub(crate) fn blocked(code: i32, output: &str, sandboxed: bool) -> Option<String> {
+    let lower = output.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| lower.contains(w));
+    if code == 127 && has(&["command not found", "not found"]) {
+        return Some("a tool that is not installed on the login shell's PATH".into());
+    }
+    let denied = sandboxed && has(&["sandbox-exec:", "deny(1)"]);
+    if denied || (sandboxed && code == 126 && has(&["operation not permitted"])) {
+        return Some("access the sandbox denies (writes outside the run's folder)".into());
+    }
+    // A runner's or compiler's own verdict: the code ran and judged itself.
+    if has(&[
+        "test result:",
+        "panicked at",
+        "assert",
+        "tests passed",
+        "tests failed",
+        "failed tests",
+        "--- fail",
+        "failures:",
+        " passing",
+        " failing",
+        "tests:",
+        "error[e",
+        "traceback",
+        "expected",
+        "1 failed",
+        "failed,",
+    ]) {
+        return None;
+    }
+    if has(&[
+        "could not resolve host",
+        "name or service not known",
+        "nodename nor servname",
+        "temporary failure in name resolution",
+        "network is unreachable",
+        "getaddrinfo enotfound",
+    ]) {
+        return Some("network access".into());
+    }
+    if has(&[
+        "connection refused",
+        "econnrefused",
+        "could not connect to server",
+    ]) {
+        return Some("a running service (a connection was refused)".into());
+    }
+    if has(&["environment variable"]) && has(&["not set", "not present", "missing"]) {
+        return Some("a secret or environment variable the sandboxed run does not get".into());
+    }
+    if sandboxed && has(&["operation not permitted"]) {
+        return Some("access the sandbox denies (writes outside the run's folder)".into());
+    }
+    None
+}
+
+/// Changed files between trees `from` and `to`, relative to `cwd`.
+async fn changed_files(cwd: &Path, from: &str, to: &str) -> Result<Vec<String>> {
+    let out = crate::token_opt::git(
+        cwd,
+        &[
+            "diff",
+            "--name-only",
+            "--relative",
+            "--no-ext-diff",
+            "--no-renames",
+            from,
+            to,
+            "--",
+        ],
+    )
+    .await?;
+    Ok(String::from_utf8_lossy(&out)
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// The outcome of Otto's pass over a round's commands.
+pub(super) enum Pass {
+    /// Otto does not run them here; the verifier agent does.
+    Off,
+    /// The run stopped meanwhile.
+    Stopped,
+    Ran(HashMap<String, Ran>),
+}
+
+/// The checkpoint holding the tree a check passed on, by Otto.
+pub(super) fn ran_tree_key(check: &str) -> String {
+    format!("otto-ran-{check}")
+}
+
+impl Stage<'_> {
+    /// Run `jobs` (`(command, heavy)`) in `cwd`; `isolated` is a checkout of
+    /// Otto's own. `Off` when the preset turned the runner off, the daemon
+    /// wired no host, or a read-only run's verifier would get the forced
+    /// read-only profile Otto cannot reproduce without a sandbox.
+    pub(super) async fn run_commands(
+        &self,
+        cwd: &Path,
+        isolated: bool,
+        jobs: Vec<(String, bool)>,
+    ) -> Result<Pass> {
+        if !self.run.config.checks_run_by_daemon || jobs.is_empty() {
+            return Ok(Pass::Off);
+        }
+        let Some(host) = self.service.check_host() else {
+            return Ok(Pass::Off);
+        };
+        // The provider the verifier turn would run as, else a shell's.
+        let provider = self
+            .service
+            .executor
+            .resolve(&self.run.workspace_id, &self.verifier())
+            .await
+            .ok()
+            .and_then(|a| a.provider)
+            .unwrap_or_else(|| "shell".into());
+        let mut sandbox = host.sandbox(&provider, cwd).await;
+        if sandbox.is_none() && provider != "shell" {
+            sandbox = host.sandbox("shell", cwd).await;
+        }
+        if sandbox.is_none() && self.run.config.read_only && !isolated {
+            return Ok(Pass::Off);
+        }
+        let runner = Runner {
+            cwd,
+            sandbox: sandbox.as_ref(),
+            path: host.login_path(),
+            run_id: &self.run.id,
+            lock: self.run.config.use_heavy_lock.then_some(&self.service.lock),
+            timeouts: (LIGHT_TIMEOUT, HEAVY_TIMEOUT),
+        };
+        Ok(match runner.run(jobs, || self.stopped()).await {
+            Some(ran) => Pass::Ran(ran),
+            None => Pass::Stopped,
+        })
+    }
+
+    /// Resolves once the run is cancelled, paused or moved past this step.
+    async fn stopped(&self) {
+        let poll = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                match self.service.store.run(&self.run.id).await {
+                    Ok(run)
+                        if matches!(run.status, RunStatus::Running | RunStatus::WaitingInput)
+                            && run.current_step_id.as_ref() == Some(&self.step.id) => {}
+                    Ok(_) => return,
+                    Err(error) => {
+                        tracing::warn!(run_id = %self.run.id, %error, "watching a Thread Flow for Otto's check run");
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            () = self.cancel.cancelled() => {}
+            () = poll => {}
+        }
+    }
+
+    /// Whether `command` also fails on the run's starting tree, run once per
+    /// command in a checkout of it (kept for the run); `None` when that is
+    /// unknown (no Git, Otto off, it could not decide).
+    pub(super) async fn fails_on_base(&self, command: &str, heavy: bool) -> Result<Option<bool>> {
+        let Some(base) = self.repo.baseline() else {
+            return Ok(None);
+        };
+        let key = format!("otto-baseline-{}", short_hash(command.trim()));
+        if let Some(prior) = self.prior(&key).await? {
+            return Ok(prior.as_bool());
+        }
+        let path = (self.service.worktrees.join(&self.run.id))
+            .join(format!("otto-baseline-{}", self.step.step_order));
+        self.ready_checkout(&path, self.workspace(&path, &base))
+            .await?;
+        let cwd = self.subdir(&path);
+        let Pass::Ran(ran) = self
+            .run_commands(&cwd, true, vec![(command.to_string(), heavy)])
+            .await?
+        else {
+            return Ok(None);
+        };
+        let fails = ran
+            .get(command.trim())
+            .filter(|r| r.not_run.is_none() && r.blocked.is_none() && !r.timed_out)
+            .map(|r| !r.passed);
+        if let Some(fails) = fails {
+            self.mark(&key, serde_json::json!(fails)).await?;
+        }
+        Ok(fails)
+    }
+
+    /// Passed command checks Otto ran whose linked tasks' files the fixes
+    /// since did not change: the regression pass leaves them passed. A check
+    /// without linked tasks, one a fix owns, or with several repositories
+    /// is run again.
+    pub(super) async fn unaffected_passes(&self, snap: &FlowRunSnapshot) -> Result<HashSet<Id>> {
+        let mut keep = HashSet::new();
+        if self.repo.one().is_none() {
+            return Ok(keep);
+        }
+        let Some(now) = self.stamp().await? else {
+            return Ok(keep);
+        };
+        let mut diffs: HashMap<String, Vec<String>> = HashMap::new();
+        for c in snap.checks.iter().filter(|c| {
+            c.status == CheckStatus::Passed
+                && c.kind == CheckKind::Command
+                && !c.task_ids.is_empty()
+                && c.evidence
+                    .last()
+                    .is_some_and(|e| e.run_by == CheckRunBy::Otto)
+        }) {
+            let owned: Vec<String> = (snap.tasks.iter())
+                .filter(|t| c.task_ids.contains(&t.id))
+                .flat_map(|t| t.owned_files.iter().cloned())
+                .collect();
+            if owned.is_empty() || owned.iter().any(|f| f == "." || f.is_empty()) {
+                continue;
+            }
+            let Some(then) = (self.prior(&ran_tree_key(&c.id)).await?)
+                .and_then(|v| v.as_str().map(str::to_string))
+            else {
+                continue;
+            };
+            if !diffs.contains_key(&then) {
+                let changed = changed_files(Path::new(&self.run.cwd), &then, &now).await?;
+                diffs.insert(then.clone(), changed);
+            }
+            if !diffs[&then].iter().any(|f| is_owned(f, &owned)) {
+                keep.insert(c.id.clone());
+            }
+        }
+        Ok(keep)
+    }
+}
+
+fn short_hash(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text)
+        .iter()
+        .take(8)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Repo;
+
+    fn repo(branch: Option<&str>, root: &str, checkout: Option<&str>) -> RepoCheckpoint {
+        let mut repos = std::collections::BTreeMap::new();
+        repos.insert(
+            String::new(),
+            Repo {
+                root: root.into(),
+                baseline: String::new(),
+                clean_head: None,
+                head_ref: None,
+                checkout: checkout.map(Into::into),
+                branch: branch.map(Into::into),
+                base_branch: None,
+                base_sha: None,
+            },
+        );
+        RepoCheckpoint { repos }
+    }
+
+    #[test]
+    fn checks_run_in_the_runs_worktree_when_it_has_a_branch() {
+        let own = repo(Some("otto/flow-1"), "/data/wt/flow-1", Some("/me/repo"));
+        // The person's flow folder maps into the run's worktree…
+        assert_eq!(
+            check_cwd("/me/repo/svc", &own),
+            Path::new("/data/wt/flow-1/svc")
+        );
+        // …and a folder already inside the worktree stays.
+        assert_eq!(
+            check_cwd("/data/wt/flow-1/svc", &own),
+            Path::new("/data/wt/flow-1/svc")
+        );
+        // A read-only or legacy run: the checkout, as before.
+        let legacy = repo(None, "/me/repo", None);
+        assert_eq!(
+            check_cwd("/me/repo/svc", &legacy),
+            Path::new("/me/repo/svc")
+        );
+    }
+
+    use super::*;
+    use std::time::Instant;
+
+    fn runner(cwd: &Path) -> Runner<'_> {
+        Runner {
+            cwd,
+            sandbox: None,
+            path: None,
+            run_id: "run",
+            lock: None,
+            timeouts: (Duration::from_secs(20), Duration::from_secs(20)),
+        }
+    }
+
+    async fn run(r: &Runner<'_>, jobs: &[(&str, bool)]) -> HashMap<String, Ran> {
+        let jobs = jobs.iter().map(|(c, h)| (c.to_string(), *h));
+        r.run(jobs, std::future::pending).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_pass_a_failure_with_its_exit_code_and_its_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path());
+        let ran = run(
+            &r,
+            &[
+                ("echo ok > done.txt", false),
+                ("echo boom >&2; exit 3", false),
+            ],
+        )
+        .await;
+        let pass = &ran["echo ok > done.txt"];
+        assert!(pass.passed && pass.exit_code == Some(0) && pass.blocked.is_none());
+        assert!(dir.path().join("done.txt").exists(), "ran in its folder");
+        let fail = &ran["echo boom >&2; exit 3"];
+        assert_eq!((fail.passed, fail.exit_code), (false, Some(3)));
+        assert!(fail.output_tail.contains("boom"), "{}", fail.output_tail);
+        assert!(fail.blocked.is_none() && !fail.timed_out);
+    }
+
+    #[tokio::test]
+    async fn identical_commands_run_once_and_heavy_ones_wait_for_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = Arc::new(HeavyLockManager::default());
+        let r = Runner {
+            lock: Some(&lock),
+            ..runner(dir.path())
+        };
+        let ran = run(
+            &r,
+            &[
+                ("echo x >> count.txt", false),
+                ("  echo x >> count.txt ", true),
+                ("echo y >> other.txt", false),
+            ],
+        )
+        .await;
+        assert_eq!(ran.len(), 2);
+        let count = std::fs::read_to_string(dir.path().join("count.txt")).unwrap();
+        assert_eq!(count, "x\n", "a shared command ran once");
+        assert!(ran["echo x >> count.txt"].passed);
+        assert!(lock.status().holder.is_none(), "the lock is released");
+    }
+
+    #[tokio::test]
+    async fn a_timeout_kills_the_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Runner {
+            timeouts: (Duration::from_millis(300), Duration::from_millis(300)),
+            ..runner(dir.path())
+        };
+        let start = Instant::now();
+        let ran = run(&r, &[("(sleep 2; touch late) & sleep 30", false)]).await;
+        let ran = &ran["(sleep 2; touch late) & sleep 30"];
+        assert!(ran.timed_out && !ran.passed && ran.exit_code.is_none());
+        assert!(start.elapsed() < Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_millis(2300)).await;
+        assert!(!dir.path().join("late").exists(), "no orphan survived");
+    }
+
+    #[tokio::test]
+    async fn cancellation_stops_the_command_and_its_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path());
+        let jobs = vec![("(sleep 1; touch late) & sleep 30".to_string(), false)];
+        let start = Instant::now();
+        let out = r
+            .run(jobs, || tokio::time::sleep(Duration::from_millis(200)))
+            .await;
+        assert!(out.is_none(), "a stopped run records nothing");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert!(!dir.path().join("late").exists());
+    }
+
+    #[tokio::test]
+    async fn output_is_capped_to_head_and_tail_and_redacted() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path());
+        let cmd = "echo FIRST; i=0; while [ $i -lt 5000 ]; do echo line$i; i=$((i+1)); done; \
+                   echo token=ghp_abcdefghijklmnopqrstuvwxyz0123456789AB; exit 1";
+        let ran = run(&r, &[(cmd, false)]).await;
+        let out = &ran[cmd].output_tail;
+        assert!(out.len() <= TAIL_BYTES, "{}", out.len());
+        assert!(out.starts_with("FIRST") && out.contains("bytes omitted"));
+        assert!(out.contains("line4999"));
+        assert!(
+            !out.contains("ghp_abcdefghij"),
+            "a secret was stored: {out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_command_needing_what_the_sandbox_lacks_is_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path());
+        let ran = run(&r, &[("otto-no-such-tool-xyz --version", false)]).await;
+        let ran = &ran["otto-no-such-tool-xyz --version"];
+        assert_eq!(ran.exit_code, Some(127));
+        assert!(ran.blocked.as_deref().unwrap().contains("not installed"));
+        assert_eq!(
+            blocked(1, "Error: connect ECONNREFUSED 127.0.0.1:5432", false).as_deref(),
+            Some("a running service (a connection was refused)")
+        );
+        assert_eq!(
+            blocked(6, "curl: (6) Could not resolve host: example.com", true).as_deref(),
+            Some("network access")
+        );
+        assert!(blocked(1, "test a ... FAILED", true).is_none());
+        // A test's own text is not the environment: its runner judged it.
+        let test_said = "test retries_on_refusal ... FAILED\nError: connect ECONNREFUSED \
+                         127.0.0.1:5432\ntest result: FAILED. 3 passed; 1 failed";
+        assert!(blocked(101, test_said, true).is_none());
+        assert!(blocked(1, "AssertionError: Could not resolve host stub", false).is_none());
+        assert!(blocked(1, "sandbox-exec: deny(1) file-write-create /x", true).is_some());
+        assert!(blocked(1, "rm: x: Operation not permitted", false).is_none());
+        assert!(blocked(1, "rm: x: Operation not permitted", true).is_some());
+    }
+
+    #[test]
+    fn evidence_stored_before_the_runner_reads_as_run_by_the_agent() {
+        let e: CheckEvidence = serde_json::from_value(serde_json::json!({"round":1,
+            "kind":"command","passed":true,"summary":"ok","command":"cargo test",
+            "exit_code":0,"output_tail":"","value":null,"files":[],"session_id":"s",
+            "at":"2026-12-08T00:00:00Z"}))
+        .unwrap();
+        assert_eq!(e.run_by, CheckRunBy::Agent);
+        assert!(e.duration_secs.is_none() && !e.timed_out && e.blocked.is_none());
+        let config: FlowPresetConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(!config.checks_run_by_daemon, "opt-in");
+    }
+
+    /// The sandbox an agent session gets is the one the command runs under:
+    /// a write outside the run's folder is denied.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_sandboxed_check_cannot_write_outside_its_folder() {
+        if !otto_sandbox::is_supported() {
+            return;
+        }
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let root_path = std::fs::canonicalize(root.path()).unwrap();
+        let cwd = root_path.join("run");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let outside = root_path.join("outside.txt");
+        let policy = otto_sandbox::SandboxPolicy::for_agent(
+            &cwd,
+            &root_path.join("home"),
+            &root_path.join("Otto"),
+            &[],
+            otto_sandbox::NetworkPolicy::None,
+        );
+        let r = Runner {
+            sandbox: Some(&policy),
+            ..runner(&cwd)
+        };
+        let cmd = format!("echo ok > inside.txt && echo no > '{}'", outside.display());
+        let ran = run(&r, &[(cmd.as_str(), false)]).await;
+        assert!(cwd.join("inside.txt").exists(), "its folder stays writable");
+        assert!(!outside.exists(), "a write outside the folder got through");
+        let ran = &ran[cmd.as_str()];
+        assert!(!ran.passed);
+        assert!(
+            ran.blocked
+                .as_deref()
+                .unwrap_or_default()
+                .contains("sandbox")
+        );
+    }
+}

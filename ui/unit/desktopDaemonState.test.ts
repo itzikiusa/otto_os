@@ -4,6 +4,7 @@ import {
   daemonSupervisor,
   watchDaemon,
   installFailed,
+  healthyWarning,
   offlineDetail,
   supervisorErrorText,
   type DaemonReport,
@@ -83,4 +84,21 @@ test('a closed window ignores late supervisor setup and releases its listener', 
   await Promise.resolve();
   assert.equal(calls, 0);
   assert.equal(stops, 1);
+});
+
+test('a healthy but mismatched daemon is surfaced, not hidden (VS-01)', () => {
+  const flagged = report({
+    healthy: true,
+    daemon_version: '0.8.6-rc.8',
+    app_version: '0.8.6-rc.9',
+    detail: 'version mismatch: running daemon 0.8.6-rc.8, app 0.8.6-rc.9; install failed: bootout',
+  });
+  assert.equal(healthyWarning(flagged), flagged.detail);
+  assert.match(
+    healthyWarning(report({ healthy: true, daemon_version: '0.8.6-rc.8', app_version: '0.8.6-rc.9', detail: 'daemon healthy' })) ?? '',
+    /^version mismatch: running daemon 0\.8\.6-rc\.8, app 0\.8\.6-rc\.9/,
+  );
+  assert.equal(healthyWarning(report({ healthy: true, daemon_version: '0.2.0', detail: 'daemon healthy' })), null);
+  assert.equal(healthyWarning(report({ healthy: false, detail: 'version mismatch: x' })), null);
+  assert.equal(healthyWarning(null), null);
 });

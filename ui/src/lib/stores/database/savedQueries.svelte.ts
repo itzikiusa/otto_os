@@ -11,6 +11,7 @@ import { toastError } from '../../toastError';
 import { readIssue, type ReadIssue } from '../../readIssue';
 import type { QueryTab } from './model';
 import { confirmer } from '../../confirm.svelte';
+import { syncResource } from '../../resourceSync';
 
 /** ⌘S on a tab linked to a saved query (C-144): `clean` when the stored text
  *  already equals the tab's, `ask` when it changed since the tab loaded it
@@ -18,6 +19,12 @@ import { confirmer } from '../../confirm.svelte';
 export function savedQuerySaveDecision(base: string | undefined, current: string, mine: string): 'save' | 'ask' | 'clean' {
   if (mine === current) return 'clean';
   return base === undefined || base === current ? 'save' : 'ask';
+}
+
+/** `/workspaces/{id}/db` → `id` (the `resource_changed` workspace filter). */
+export function wsIdOf(base: string | null): string | null {
+  const m = base ? /^\/workspaces\/([^/]+)\//.exec(base) : null;
+  return m ? decodeURIComponent(m[1]) : null;
 }
 
 /** What the saved-queries store reads from (and asks of) its DatabaseStore host. */
@@ -49,6 +56,17 @@ export class DbSavedQueriesStore {
   private readonly host: SavedQueriesHost;
   constructor(host: SavedQueriesHost) {
     this.host = host;
+    // Saved, renamed or deleted on another window or device: re-read a list
+    // this store already loaded for the current workspace (its own writes it
+    // applies itself).
+    if (typeof window !== 'undefined') syncResource({
+      kinds: ['db_saved_query'],
+      ignoreOwn: true,
+      workspaceId: () => wsIdOf(this.host.wsBase()),
+      refetch: () => {
+        if (this.savedQueriesScope !== null && this.savedQueriesScope === this.host.wsBase()) return this.loadSavedQueries();
+      },
+    });
   }
 
   savedQueries: DbSavedQuery[] = $state.raw([]);

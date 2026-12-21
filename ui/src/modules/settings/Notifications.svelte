@@ -12,6 +12,7 @@
   import { auth } from '../../lib/stores/auth.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import type { Integration, NotificationSettings } from '../../lib/api/types';
   import { router } from '../../lib/router.svelte';
@@ -135,6 +136,9 @@
   // Set when the flags couldn't be read: the toggles would otherwise all show
   // OFF (the defaults) even if some are on, so they're disabled until a retry.
   let flagsError = $state('');
+
+  // Flags flipped from another window or device (not while one is saving here).
+  useResourceSync({ kinds: ['settings'], refetch: () => { if (auth.isRoot && savingFlags.size === 0) return loadChannelFlags(); } });
 
   let flagsReqId = 0;
   async function loadChannelFlags(): Promise<void> {

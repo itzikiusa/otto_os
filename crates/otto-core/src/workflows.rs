@@ -251,6 +251,10 @@ pub struct NodeActivity {
     /// Why the engine is holding a step that looks idle, when it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_reason: Option<String>,
+    /// What the agent is doing right now (structured runtime only; the PTY
+    /// runner has no timeline items and leaves it `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<crate::agent_runtime::LiveLine>,
 }
 
 // ---------------------------------------------------------------------------
@@ -424,6 +428,14 @@ pub struct HumanEntry {
     /// Display name.
     pub by: String,
     pub at: DateTime<Utc>,
+    /// `answer`: the runtime request it answered (`Attention::request_id`),
+    /// so a repeated answer by attention id is recognised.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// A live `steer`: `now` (into the running turn) | `queued` (the same
+    /// step's next turn boundary).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered: Option<String>,
 }
 
 /// The run state shown to people (`RunOverview::state`), computed from the
@@ -818,6 +830,18 @@ pub struct RunOverview {
     pub goal: Option<GoalProgress>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hold: Option<RunHold>,
+    /// Running steps whose thread takes a person's message now
+    /// (`POST /workflow-runs/{id}/nodes/{node_id}/steer`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub can_steer: Vec<String>,
+    /// Running steps with work in flight: Pause stops them and Resume starts
+    /// them again from the top (a queued or waiting step loses nothing).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pause_restarts: Vec<String>,
+    /// Per step: the median of its duration over the workflow's last 20
+    /// successful runs (`None` under 3). The WS projection drops it first.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub steps_typical_ms: std::collections::BTreeMap<String, u64>,
 }
 
 /// Hard serialized byte ceiling for `overview` on `workflow_run_updated` WS
@@ -836,6 +860,10 @@ impl RunOverview {
     /// detail / progress reads.
     pub fn ws_projected(&self) -> Option<Self> {
         let mut out = self.clone();
+        // HTTP reads carry every step's typical time; the event may not.
+        if ws_overview_json_len(&out) > WS_OVERVIEW_MAX_BYTES {
+            out.steps_typical_ms.clear();
+        }
         if let Some(goal) = out.goal.as_mut() {
             for c in &mut goal.criteria {
                 c.text = clip_utf8(&c.text, 80);

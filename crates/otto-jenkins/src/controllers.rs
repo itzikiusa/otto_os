@@ -275,31 +275,59 @@ pub async fn update(
                 .into(),
         ));
     }
-    let mut sref = cur.secret_ref.clone();
-    if let Some(token) = token {
-        let r = secret_ref_for(id);
-        otto_core::secrets::put_async(ctx.secrets(), &r, token).await?;
-        sref = Some(r);
-    }
-    sqlx::query(
+    let environment = req.environment.unwrap_or(cur.environment);
+    let prod_pattern = req
+        .prod_pattern
+        .map_or(cur.prod_pattern.clone(), |p| p.trim().to_string());
+    // The row is written pointing at the token it goes with: a new token goes
+    // under a fresh Keychain key that replaces the old one only once the
+    // UPDATE succeeded (R8) — a failed save never pairs the old URL with it.
+    let write_row = |sref: Option<String>| {
+        let (workspace_id, name, url, username, color, pattern, prod_pattern) = (
+            &workspace_id,
+            &name,
+            &url,
+            &username,
+            &color,
+            &pattern,
+            &prod_pattern,
+        );
+        async move {
+            sqlx::query(
         "UPDATE jenkins_controllers SET workspace_id = ?, name = ?, url = ?, username = ?, secret_ref = ?, \
          environment = ?, color = ?, allow_private = ?, version_pattern = ?, prod_pattern = ?, updated_at = ? WHERE id = ?",
     )
-    .bind(&workspace_id)
-    .bind(&name)
-    .bind(&url)
-    .bind(&username)
-    .bind(&sref)
-    .bind(req.environment.unwrap_or(cur.environment).as_str())
-    .bind(&color)
-    .bind(allow_private as i64)
-    .bind(&pattern)
-    .bind(req.prod_pattern.map_or(cur.prod_pattern.clone(), |p| p.trim().to_string()))
-    .bind(fmt(Utc::now()))
-    .bind(id)
-    .execute(&ctx.pool())
-    .await
-    .map_err(dberr("update jenkins controller"))?;
+            .bind(workspace_id)
+            .bind(name)
+            .bind(url)
+            .bind(username)
+            .bind(&sref)
+            .bind(environment.as_str())
+            .bind(color)
+            .bind(allow_private as i64)
+            .bind(pattern)
+            .bind(prod_pattern)
+            .bind(fmt(Utc::now()))
+            .bind(id)
+            .execute(&ctx.pool())
+            .await
+            .map_err(dberr("update jenkins controller"))
+            .map(|_| ())
+        }
+    };
+    match token {
+        Some(token) => {
+            otto_core::secrets::swap_secret(
+                ctx.secrets(),
+                &secret_ref_for(id),
+                cur.secret_ref.as_deref(),
+                token,
+                |r| write_row(Some(r)),
+            )
+            .await?
+        }
+        None => write_row(cur.secret_ref.clone()).await?,
+    }
     if pattern != cur.version_pattern {
         crate::facts::reread_versions(&ctx.pool(), id, pattern.as_deref()).await?;
     }

@@ -636,6 +636,8 @@ fn progress_projection_carries_the_bounded_run_view_fields() {
             iteration: None,
             by: "A".into(),
             at: at(i),
+            request_id: None,
+            delivered: None,
         })
         .collect();
     node.thread = Some(StepThread {

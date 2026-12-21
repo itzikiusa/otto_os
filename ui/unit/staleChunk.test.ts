@@ -29,3 +29,16 @@ test('never reloads offline or without storage', () => {
   assert.equal(reloadForStaleChunk(broken, Date.now(), reload, true), false);
   assert.equal(reloads, 0);
 });
+
+test('lazy-load failures reload only for a stale chunk (VS-04)', async () => {
+  const { isStaleChunkError, recoverFromChunkError } = await import('../src/lib/staleChunk.ts');
+  assert.equal(isStaleChunkError(new TypeError('Failed to fetch dynamically imported module: http://x/assets/Palette-abc.js')), true);
+  assert.equal(isStaleChunkError(new TypeError('Importing a module script failed.')), true);
+  assert.equal(isStaleChunkError(new Error('Unable to preload CSS for /assets/a.css')), true);
+  assert.equal(isStaleChunkError(new Error('x is not a function')), false);
+  let reloads = 0;
+  const reload = () => { reloads++; return true; };
+  assert.equal(recoverFromChunkError(new TypeError('error loading dynamically imported module'), reload), true);
+  assert.equal(recoverFromChunkError(new Error('boom'), reload), false);
+  assert.equal(reloads, 1);
+});

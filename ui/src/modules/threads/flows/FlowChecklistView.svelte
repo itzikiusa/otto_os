@@ -289,6 +289,8 @@
               <li class="fcl-ev" class:pass={ev.passed}>
                 <p class="fcl-ev-head"><Icon name={ev.passed ? 'check' : 'x'} size={12} /> {evidenceRound(c, ev.round)} · {ev.summary || (ev.passed ? 'Passed' : 'Failed')}{#if ev.session_id}<FlowThreadLink sessionId={ev.session_id} label="Verifier’s thread" />{/if}</p>
                 {#if ev.command}<p><code>{ev.command}</code>{ev.exit_code != null ? ` · exit ${ev.exit_code}` : ''}</p>{/if}
+                {#if ev.kind === 'command'}<p class="fcl-dim" data-testid="flow-evidence-runner">{ev.run_by === 'otto' ? `Run by Otto · ${Math.max(1, Math.round(ev.duration_secs ?? 0))}s${ev.lock_wait_secs ? ` · waited ${Math.round(ev.lock_wait_secs)}s for the lock` : ''}${ev.timed_out ? ' · timed out' : ''}` : 'Run by the agent'}</p>{/if}
+                {#if ev.blocked}<p class="fcl-dim" data-testid="flow-evidence-blocked">Blocked: needs {ev.blocked}</p>{/if}
                 {#if ev.value != null}<p class="num">Measured {ev.value}{c.metric?.unit ?? ''}{c.metric ? ` · target ${c.metric.target}${c.metric.unit}` : ''}</p>{/if}
                 {#if ev.output_tail}<pre class="fcl-pre">{ev.output_tail}</pre>{/if}
                 {#if ev.api}

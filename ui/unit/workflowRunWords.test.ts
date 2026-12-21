@@ -226,3 +226,11 @@ test('waitingThreadLabel and summarizerWaitWord name threads and reviewer counts
   assert.equal(summarizerWaitWord(0, 4), 'After 4 queued');
   assert.equal(summarizerWaitWord(0, 0), undefined);
 });
+
+test('a live message reads as a message; a queued one says so; a note stays a note', async () => {
+  const { humanLine } = await import('../src/modules/workflows/runs/runWaits.ts');
+  const base = { kind: 'steer' as const, text: 'use the v2 API', by: 'Dana', at: '2026-01-01T00:00:00Z' };
+  assert.equal(humanLine({ ...base, delivered: 'now' }), 'Dana messaged: “use the v2 API”');
+  assert.equal(humanLine({ ...base, delivered: 'queued' }, 'Build'), 'Dana messaged Build: “use the v2 API” (queued for its next turn)');
+  assert.match(humanLine(base), /^Dana left a note: /);
+});

@@ -15,6 +15,8 @@
   import CustomizeViewButton from '../../lib/components/CustomizeViewButton.svelte';
   import { pagePrefs, type ViewCustomization } from '../../lib/stores/pagePrefs.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
+  import Notice from '../../lib/components/Notice.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
@@ -136,6 +138,19 @@
         void ws.refreshActiveWorkflowRuns();
       }
     });
+  });
+
+  // Another client created, renamed or deleted a workflow (`resource_changed`):
+  // re-read the list. The open workflow, deleted elsewhere, closes to the list.
+  let goneNotice = $state(false);
+  useResourceSync({
+    kinds: ['workflow'],
+    workspaceId: () => ws.currentId,
+    refetch: () => (ws.currentId ? load(true) : undefined),
+    openId: () => (route.view === 'editor' || route.view === 'optimize' ? route.workflowId : null),
+    // Only a list read for this workspace can say the open workflow is gone.
+    has: (id) => loadedWs !== ws.currentId || workflows.some((w) => w.id === id),
+    onOpenDeleted: () => { goneNotice = true; router.go('workflows/all'); },
   });
 
   function refreshActiveView(tab: 'runs' | 'list'): void {
@@ -327,15 +342,18 @@
       {#if ws.currentId && !viewport.navDrawer && pinned.includes('templates')}
         <button type="button" class="btn small" data-icon="list" onclick={() => (creating = 'templates')}>Templates</button>
       {/if}
-      {#if tab === 'runs' && workflows.length}
-        <button type="button" class="btn primary" onclick={() => startRun()}><Icon name="play" size={12} /> Run…</button>
-      {/if}
       {#if ws.currentId && workflows.length && !viewport.navDrawer && pinned.includes('new')}
-        <button type="button" class="btn small" class:primary={tab === 'list'} data-icon="plus" onclick={() => (creating = 'new')}><Icon name="plus" size={12} /> New workflow</button>
+        <button type="button" class="btn small" data-icon="plus" onclick={() => (creating = 'new')}><Icon name="plus" size={12} /> New workflow</button>
+      {/if}
+      {#if workflows.length}
+        <button type="button" class="btn primary" data-testid="wf-header-run" onclick={() => startRun()}><Icon name="play" size={12} /> Run…</button>
       {/if}
     {/snippet}
   </PageHeader>
   <PageBody padded={false}>
+    {#if goneNotice}
+      <Notice title="Workflow deleted" ondismiss={() => (goneNotice = false)} dismissLabel="Dismiss the deleted-workflow notice">The workflow you had open was deleted from another window or device, so it was closed.</Notice>
+    {/if}
     {#if ws.currentId && !loading && !error && !workflows.length && !ws.activeWorkflowRuns.length}
       <!-- A first visit: which Automate tool fits, beside the empty state. -->
       <div class="read-col wf-guide"><AutomateGuide current="workflows" open /></div>
@@ -380,7 +398,8 @@
       runId: r.runId, nodeId: r.nodeId ?? null, childId: r.childId ?? null,
       onselect: (n: string | null, c: string | null) => router.go(runRoutePath(r.workflowId, r.runId, n, c)),
       onback: () => router.go('workflows/runs'),
-      onopenworkflow: () => router.go(`workflows/${r.workflowId}`),
+      // The editor opens on this run's step states (one click back: Open run).
+      onopenworkflow: () => { workflowsUi.editorFromRun = { workflowId: r.workflowId, runId: r.runId }; router.go(`workflows/${r.workflowId}`); },
       onrunagain: (run: WorkflowRun) => void runAgain(run),
     }} />
   {/key}

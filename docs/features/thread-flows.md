@@ -198,6 +198,43 @@ Selecting another evidence file opens a preview inside Otto. Text logs
 show up to the first 128 KiB as plain text. Use **Download** for the full
 file or to open binary evidence in a compatible app.
 
+### Run by Otto
+
+A preset can have command checks run by Otto itself instead of a verifier
+agent (the preset's `checks_run_by_daemon`, off by default: Otto runs them
+under the verifier's sandbox only, not the strictest of the run's agents,
+and also runs a check an agent added, so it is opt-in). A pass then costs seconds
+of machine time and no agent turn; the evidence says **Run by Otto · 6s**
+(an agent-run check says **Run by the agent**).
+
+- **Same confinement as a session.** The command runs as `/bin/sh -c` with
+  the Seatbelt profile a session of the verifier's provider would get in that
+  folder (Settings → process sandbox). With the sandbox off for sessions it
+  runs unconfined, as an agent would — never with more than an agent's
+  privileges. The daemon's environment is scrubbed; `PATH` is the cached
+  login shell's, so `cargo` and `npm` resolve.
+- **Where.** In the round's checkout of the tree being verified, else the
+  run's folder.
+- **Limits.** 10 minutes per command, 30 for a heavy one (a workspace build,
+  a benchmark), which also waits its turn at the heavy-command lock agents
+  use. At most two light commands run at once. A timeout, a pause or a
+  cancel kills the command's whole process group. Identical commands across
+  checks run once.
+- **Output.** The first 1 KiB and the end, at most 8 KiB, with secrets
+  redacted as in transcripts.
+- **Failures.** A failure goes to the builder or a fixer with the command,
+  exit code and output; afterwards Otto runs only the failed checks again
+  (plus passes whose tasks' files a fix changed). A failing check is also
+  run once on the starting tree: if it fails there too it is marked
+  pre-existing, not charged to the change.
+- **Blocked.** When the command could not start (not installed), the sandbox
+  denied it, or it needs network, a running service or a variable — and no
+  test runner judged it — the check shows **Blocked: needs …** and waits for
+  your decision instead of looping through fixes.
+
+Checks that are not commands (screenshots, API runs, inspections, judgement)
+keep the verifier agent.
+
 ### When a check keeps failing
 
 A failing check goes back to the agents as a fix task with its evidence. Each
@@ -234,6 +271,84 @@ scores and their average, with earlier rounds on expand.
 Review findings that are still open after the review rounds come to you as a
 question: **Fix more** or **Accept as known issue**.
 
+## Depth, budgets and stopped runs
+
+Every preset has a **depth**: Quick, Standard (default) or Deep. Depth sets
+the time each agent's turn gets, the run's whole budget and how many checks a
+task carries:
+
+| | Planner | Plan reviewer | Builder | Verifier | Reviewer | Summary | Run | Checks per task |
+|---|---|---|---|---|---|---|---|---|
+| Quick | 10 min | none | 15 min | 8 min | 8 min | 3 min | 1 h · 5 M tokens | 2 |
+| Standard | 10 min | 5 min | 20 min | 8 min | 8 min | 3 min | 3 h · 20 M tokens | 4 |
+| Deep | 20 min | 15 min | 40 min | 15 min | 15 min | 5 min | 8 h · 60 M tokens | 8 |
+
+Quick also runs one lead (no extra planners, no Plan Review step, no
+blueprint coverage reviewer), one fix round and one review pass. Any value
+can be set on the preset (`turn_budgets`, `run_budget_secs`,
+`run_budget_tokens`, `max_checks_per_task`; `0` turns one off).
+
+- **Turn budgets.** At 80% the agent is told to wrap up; at 100% to stop and
+  report what is left. A builder that ran out gets one smaller follow-up
+  task once its work is integrated. A builder, plan reviewer or summarizer
+  still running at 150% is ended; its work stays in its folder and the run
+  goes on (a timed-out plan review lets the plan proceed with a note).
+- **Run budget.** Only the time the run works counts: time it waits for
+  your answer, or is paused, does not. When it is reached the run is parked
+  with "Budget reached" and its result. Resume grants one full budget more.
+- **Questions.** A blocking question waits for you. A preset or run can set
+  `question_auto_answer_secs`: the question then shows "auto-answers in N
+  min" and the lead answers with its recommended option after that time,
+  saying you did not answer. A run that delegates questions answers at once.
+  A question that would skip, disable, ignore or remove a test or check, or
+  that pushes, merges, deploys, publishes, resets, drops or touches
+  production, credentials or secrets, always waits for you, whatever its
+  options say. You can still override an answer with a direction.
+- **Stopped runs.** A stop Resume can fix (the checkout of a run from
+  before own branches moved, a provider limit, a missing tool, a stalled or
+  timed-out agent, a budget) parks the run and says what Resume will do;
+  everything is kept. Other errors fail it. Either way the run shows a
+  **result**: what was asked, the tasks integrated and the files changed,
+  checks passed / failed / pending, what was not done with each task's state
+  and fix rounds, where the work is (the run's branch and worktree, or your
+  checkout for read-only and older runs), heavy-lock waits, why it stopped
+  and the next action.
+
+## The run's own branch
+
+A flow that writes never works in your checkout. When it starts it cuts its
+own local branch, `otto/flow-<short run id>` (or the name the caller gave;
+`-2`, `-3`… when taken), from your checkout's current commit and checks it
+out in its own worktree under Otto's data folder, beside the per-task
+worktrees. Tasks integrate into that worktree and each integration is a
+commit on the branch (`Flow task N: <title>`, no hooks). Checks, review and
+the summary run there.
+
+- **Keep working.** Switch branches, commit or pull in your checkout while the
+  flow runs: the run does not read it again and cannot fail because of it.
+- **Uncommitted changes are not included.** The branch starts from your last
+  commit; the run says so (`branch_notice`) and posts it to the thread.
+  Commit them first if the flow needs them.
+- **Getting the work.** The branch is a normal local branch: check it out in
+  the Git page, open a pull request from it, or press **Apply to my
+  checkout** in the pull-request sheet. Applying fast-forwards your branch,
+  or merges when both moved and nothing conflicts; it refuses — never forces,
+  stashes or resets — when your checkout has uncommitted changes or the
+  branch conflicts with it, naming the files.
+- **Conflicts between tasks.** A task whose files changed on the branch since
+  it started is merged three-way; when that conflicts the run pauses with the
+  files named, and Resume rebuilds the task from the branch.
+- **When the run ends** (completed or cancelled) anything left in its worktree
+  is committed as `wip: Otto flow leftovers` and the worktree is removed. The
+  branch is never deleted. Resume re-attaches the worktree, or checks the
+  branch out again if it was removed.
+- **Several repositories** get one branch and worktree each.
+- Read-only flows (reviews) keep reading your checkout as it is, uncommitted
+  edits included. Runs started before own branches worked in the checkout and
+  keep its old guard ("This run started before flows worked on their own
+  branch…"): return to the branch it started on to continue one, or start a
+  new run.
+
 ## Summary and pull request
 
 The Summary tab shows the report: the goal, what changed, every check with
@@ -246,9 +361,10 @@ When the run changed files in a Git repository registered in Otto, the
 Summary's main action is **Create pull request**. Before anything is sent it
 shows the repository and target branch, the new `flow/…` branch, the commit
 message, the title and description (drafted from the report, editable), and
-the files. Otto builds the commit in a separate worktree from your current
-commit: your checkout is never committed in or switched, and the flow's
-changes stay uncommitted in it. Two cases are shown first:
+the files. For a run on its own branch the pull request is that branch as it
+is: Otto pushes it and opens the pull request; your checkout is not touched.
+For a run from before own branches Otto builds the commit in a separate
+worktree from your current commit and two cases are shown first:
 
 - A changed file already had uncommitted edits of yours when the run started.
   The pull request is refused with those files listed; commit your own work

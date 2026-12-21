@@ -113,8 +113,8 @@ test('Review a failed run and inspect its workflow', async ({ page }) => {
   const search = page.getByLabel('Filter workflows');
   await expect(search).toBeFocused();
   await search.fill('archive 10');
-  await page.getByLabel('Filter by activity').selectOption('failed');
-  await page.getByLabel('Sort workflows').selectOption('name');
+  await pickMenu(page, 'wf-library-filter', 'Last run failed');
+  await pickMenu(page, 'wf-library-sort', 'Name A–Z');
   await expect(page.getByTestId('wf-workflow-row')).toHaveCount(1);
   await search.press('ArrowDown');
   await expect(wf.locator('.tr-main')).toBeFocused();
@@ -132,8 +132,8 @@ test('Review a failed run and inspect its workflow', async ({ page }) => {
   await page.goBack();
   await expect(search).toHaveValue('archive 10');
   await expect(wf.locator('.tr-main')).toBeFocused();
-  await expect(page.getByLabel('Filter by activity')).toHaveValue('failed');
-  await expect(page.getByLabel('Sort workflows')).toHaveValue('name');
+  await expect(page.getByTestId('wf-library-filter')).toContainText('Last run failed');
+  await expect(page.getByTestId('wf-library-sort')).toContainText('Name A–Z');
   await wf.getByRole('button',{name:/Open last run/}).click();
   await expect(page.getByTestId('wf-run-page')).toHaveAttribute('data-run-id', 'run0');
   await expect(page.getByTestId('wf-run-card')).toContainText('checksum');
@@ -184,7 +184,7 @@ test('Find workflows and steps in a narrow window', async ({page}) => {
   await expect(wf.locator('.duration')).toHaveText(/^Took\s+3m$/);
   await expect(workflowRow(page, 'flow1').locator('.duration')).toHaveText(/^Took\s+54s$/);
   await shot(page,'narrow');
-  await page.getByLabel('Sort workflows').selectOption('updated');
+  await pickMenu(page, 'wf-library-sort', 'Recently edited');
   await expect(wf.locator('.count')).toHaveText(/^Edited\s+just now$/);
   await page.setViewportSize({width: 320, height: 680});
   await page.getByLabel('Filter workflows').fill('no matches');
@@ -195,3 +195,9 @@ test('Find workflows and steps in a narrow window', async ({page}) => {
   await expect(page.getByTestId('wf-phone-outline').locator('.po-row')).toHaveCount(1);
   await expectNoHorizontalOverflow(page);
 });
+
+/** A library filter / sort: its ghost button, then the menu item (the shared, clamped ctxMenu). */
+async function pickMenu(page: import('@playwright/test').Page, testid: string, item: string): Promise<void> {
+  await page.getByTestId(testid).click();
+  await page.locator('.ctx-menu').getByRole('menuitemcheckbox', { name: item }).or(page.locator('.ctx-menu').getByRole('menuitem', { name: item })).first().click();
+}

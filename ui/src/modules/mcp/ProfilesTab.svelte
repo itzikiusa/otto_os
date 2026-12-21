@@ -10,6 +10,7 @@
   import Badge from '../../lib/components/Badge.svelte';
   import Tabs from '../../lib/components/Tabs.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
+  import Notice from '../../lib/components/Notice.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { toasts } from '../../lib/toast.svelte';
@@ -62,6 +63,18 @@
   });
 
   const profiles = $derived(mcpProfiles.profiles);
+  // The store follows `resource_changed` (mcp_profile): a profile open here
+  // that another window or device deleted closes with a notice.
+  let removedNotice = $state(false);
+  $effect(() => {
+    const gone = (id: string | null | undefined) => !!id && mcpProfiles.loaded && !profiles.some((p) => p.id === id);
+    untrack(() => {
+      if (gone(editor?.editing?.id)) editor = null;
+      else if (!gone(selectedId)) return;
+      selectedId = null;
+      removedNotice = true;
+    });
+  });
   const filteredProfiles = $derived.by(() => {
     const q = profileQuery.trim().toLowerCase();
     if (!q) return profiles;
@@ -234,6 +247,9 @@
       default is preselected) and see only those tools; outside agents can attach a single profile.
       Profiles only narrow — permissions, the Tools checklist and approvals still apply.
     </p>
+      {#if removedNotice}
+        <Notice title="Profile deleted" ondismiss={() => (removedNotice = false)}>The profile you had open was deleted elsewhere.</Notice>
+      {/if}
       {#if selected && cfg}
         <section class="detail" aria-label="{selected.name} profile">
           <div class="d-head">

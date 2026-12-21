@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { keyAt } from '../../lib/eachKeys';
   import { onDestroy } from 'svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import { announceShown } from '../../lib/announce.svelte';
@@ -209,7 +210,7 @@
             </tr>
           </thead>
           <tbody>
-            {#each caps.servers as server (server.lang)}
+            {#each caps.servers as server, si (keyAt(server.lang, si))}
               <tr>
                 <td class="lang-name">{langLabel(server.lang)}</td>
                 <td>

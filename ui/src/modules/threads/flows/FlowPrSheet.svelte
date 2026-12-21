@@ -5,7 +5,9 @@
   // person's uncommitted edits with the run's refuse the PR; a repository
   // Otto does not know gets a plain line and the changed files.
   import type { FlowPullRequest, FlowPullRequestPreview } from '../../../lib/api/types';
-  import { createFlowPullRequest, previewFlowPullRequest } from '../../../lib/api/thread-flows';
+  import { applyFlowBranch, createFlowPullRequest, previewFlowPullRequest } from '../../../lib/api/thread-flows';
+  import { confirmer } from '../../../lib/confirm.svelte';
+  import { toasts } from '../../../lib/toast.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import Modal from '../../../lib/components/Modal.svelte';
@@ -17,10 +19,12 @@
     runId: string;
     /** The repository's folder on a run over several repositories. */
     repo?: string;
+    /** The run's own branch; null for runs that worked in the checkout. */
+    branch?: string | null;
     onclose: () => void;
     oncreated: (pr: FlowPullRequest) => void;
   }
-  let { runId, repo, onclose, oncreated }: Props = $props();
+  let { runId, repo, branch = null, onclose, oncreated }: Props = $props();
   const scope = $derived(repo ? { repo } : {});
 
   let preview = $state.raw<FlowPullRequestPreview | null>(null);
@@ -55,6 +59,36 @@
   const canCreate = $derived(!!preview && registered && blocked.length === 0 && !preview.target_missing && preview.files.length > 0 && title.trim() !== '' && !busy);
   const dirty = $derived(!!preview && (title !== preview.title || description !== preview.description));
 
+  /** Bring the run's branch into the person's checkout: asked first, never forced. */
+  async function applyToCheckout(): Promise<void> {
+    if (busy) return;
+    busy = true;
+    try {
+      const plan = await applyFlowBranch(runId, { ...scope, dry_run: true });
+      if (plan.blocked) {
+        toasts.error('Can’t apply to your checkout', plan.blocked);
+        return;
+      }
+      if (plan.mode === 'up_to_date') {
+        toasts.info(`Your checkout already has ${plan.branch}.`);
+        return;
+      }
+      const how = plan.mode === 'fast_forward' ? 'moves forward to' : 'gets a merge commit of';
+      const where = plan.checkout_branch ?? 'its detached HEAD';
+      const ok = await confirmer.ask(
+        `${where} in ${plan.checkout} ${how} ${plan.branch} (${plural(plan.files.length, 'file')}). Nothing is pushed.`,
+        { title: 'Apply to your checkout?', confirmLabel: 'Apply' },
+      );
+      if (!ok) return;
+      const done = await applyFlowBranch(runId, { ...scope, dry_run: false });
+      toasts.success(`Applied ${done.branch} to your checkout`);
+    } catch (e) {
+      toastError('Couldn’t apply to your checkout', e);
+    } finally {
+      busy = false;
+    }
+  }
+
   async function create(): Promise<void> {
     if (!canCreate) return;
     busy = true;
@@ -72,6 +106,11 @@
   <div class="fpr" data-testid="flow-pr-sheet">
     <LoadState what="the pull request preview" loading={!preview && !error} {error} onretry={() => retry++} variant="panel" rows={4}>
       {#if preview}
+        {#if branch}
+          <p class="fpr-note dim" data-testid="flow-pr-branch">
+            <Icon name="branch" size={13} /> <span>The flow worked on its own branch <span class="mono">{branch}</span>; check it out in Git, or apply it to your checkout.</span>
+          </p>
+        {/if}
         {#if !registered}
           <p class="fpr-note" data-testid="flow-pr-unregistered">
             <Icon name="warning" size={13} /> This folder’s repository is not registered in Otto, so the pull request can’t be opened from here. Add it under Git, or open one by hand with these files.
@@ -108,7 +147,7 @@
         {/if}
 
         <section aria-label="Files">
-          <h5>{preview.files.length ? plural(preview.files.length, 'file') : 'No files'} {registered && blocked.length === 0 ? 'in one commit' : 'changed'}</h5>
+          <h5>{preview.files.length ? plural(preview.files.length, 'file') : 'No files'} {registered && blocked.length === 0 && !branch ? 'in one commit' : 'changed'}</h5>
           {#if preview.files.length}
             <ul class="fpr-files" data-testid="flow-pr-files">{#each preview.files as f (f)}<li class="mono">{f}</li>{/each}</ul>
           {:else}
@@ -126,7 +165,11 @@
         {#if canCreate || busy}
           <!-- Outward: where it goes and who sees it, before the button does it. -->
           <p class="fpr-where dim">
-            Creates <span class="mono">{preview.branch}</span> from your HEAD with only the flow’s changes, pushes it to origin and opens the pull request in {preview.repository}. Your checkout is not committed in or switched. Everyone with access to the repository can see the pull request.
+            {#if branch}
+              Pushes the flow’s own branch <span class="mono">{preview.branch}</span> to origin as it is and opens the pull request in {preview.repository}. Your checkout is not touched. Everyone with access to the repository can see the pull request.
+            {:else}
+              Creates <span class="mono">{preview.branch}</span> from your HEAD with only the flow’s changes, pushes it to origin and opens the pull request in {preview.repository}. Your checkout is not committed in or switched. Everyone with access to the repository can see the pull request.
+            {/if}
           </p>
         {/if}
       {/if}
@@ -136,6 +179,9 @@
   {#snippet footer()}
     {#if canCreate || busy}
       <label class="fpr-draft"><input type="checkbox" bind:checked={draft} disabled={busy} /> Open as draft</label>
+    {/if}
+    {#if branch && preview}
+      <button class="btn" disabled={busy} onclick={applyToCheckout} data-testid="flow-pr-apply" title="Merge the flow’s branch into your checkout, only if nothing conflicts">Apply to my checkout</button>
     {/if}
     <button class="btn" disabled={busy} onclick={onclose}>{canCreate || busy ? 'Cancel' : 'Close'}</button>
     {#if canCreate || busy}

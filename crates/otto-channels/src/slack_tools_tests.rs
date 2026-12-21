@@ -89,6 +89,8 @@ fn user(id: &str) -> User {
 /// shared secret store.
 async fn serve(slack_base: &str, uid: &str, as_me: AsMe, secrets: Arc<dyn SecretStore>) -> String {
     let dir = std::env::temp_dir().join(format!("otto-slack-tools-{}", otto_core::new_id()));
+    // Removed when the test runtime drops the server task that owns it.
+    let guard = TempDirGuard(dir.clone());
     let pool = otto_state::open(&dir.join("otto.db")).await.unwrap();
     let ctx = Ctx {
         integrations: IntegrationsRepo::new(pool.clone()),
@@ -105,9 +107,20 @@ async fn serve(slack_base: &str, uid: &str, as_me: AsMe, secrets: Arc<dyn Secret
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
+        let _guard = guard;
         let _ = axum::serve(listener, app).await;
     });
     format!("http://{addr}")
+}
+
+/// Deletes the per-test data dir on drop so runs don't leak
+/// `otto-slack-tools-*` folders into `$TMPDIR`.
+struct TempDirGuard(std::path::PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn auth_test(team_id: &str, team: &str) -> Value {

@@ -208,7 +208,8 @@
 </div>
 
 {#if wizardOpen}
-  <LazyMount lazy={ClusterWizardLazy} what="the cluster wizard" quiet onerror={() => { wizardOpen = false; editing = null; }} props={{ existing: editing, onclose: () => { wizardOpen = false; editing = null; } }} />
+  <LazyMount lazy={ClusterWizardLazy} what="the cluster wizard" quiet onerror={() => { wizardOpen = false; editing = null; }} props={{ existing: editing, onclose: () => { wizardOpen = false; editing = null; },
+    onrefresheks: isAdmin && editing?.source === 'eks' ? () => { const c = editing; wizardOpen = false; editing = null; configFor = c; } : undefined }} />
 {/if}
 
 {#if configFor && isAdmin}

@@ -5,6 +5,9 @@ All DTO names refer to types in `crates/otto-core/src/api.rs` (Rust) mirrored in
 import from the barrel, edit the area file). JSON: snake_case fields, RFC3339 timestamps, ULID ids.
 Auth: `Authorization: Bearer <token>` unless marked public. Errors: HTTP status per
 `otto_core::Error` variant + body `Problem{code,message}`.
+Writes may carry `X-Otto-Origin: <opaque window token>` (≤ 64 `[A-Za-z0-9_-]`;
+the UI sends it on every non-GET call): a 2xx write to a listed resource emits
+the WS `resource_changed` cue (ws.md), which echoes it as `origin`.
 
 **Session collaboration:** [Session rooms](./rooms.md) defines owner management,
 invitation admission, room-only credentials, chat/media/annotation actions and
@@ -93,7 +96,7 @@ connection library unusable for every non-root account.)
 | 24 | POST /api/v1/workspaces/{id}/orchestrate/execute | ws editor | ExecutePlanReq | `{"results":[{"action_index":0,"ok":true,"detail":"...","session_ids":["..."]}]}` — the plan is re-validated against the live workspace first (1..=10 actions, known providers/sessions/connections, `spawn_sessions.count` 1..=8); an invalid plan is 400 and nothing runs. |
 | 25 | GET /api/v1/workspaces/{id}/connections | ws viewer | — | `Connection[]` (includes global ones; secret never present) |
 | 26 | POST /api/v1/workspaces/{id}/connections | ws editor | UpsertConnectionReq | Connection |
-| 27 | PATCH /api/v1/connections/{id} | ws editor (global: `Connections:Admin`) | UpsertConnectionReq (PATCH semantics: absent secret = keep; absent `environment`/`read_only` = **preserve** the stored value — never reset to dev/false, so a partial PATCH can't disable the write-guard). An **agent session's credential** may not turn `read_only` off or move a `prod` connection to another environment (403 "a person must change it in Connections"; tightening and other fields stay open), and on an access-enforced connection it is held to the delegate rules even when its owner is root (root authority is withheld from agent credentials on this route) | Connection |
+| 27 | PATCH /api/v1/connections/{id} | ws editor (global: `Connections:Admin`) | UpsertConnectionReq (PATCH semantics: absent secret = keep; absent `environment`/`read_only` = **preserve** the stored value — never reset to dev/false, so a partial PATCH can't disable the write-guard). An **agent session's credential** may not turn `read_only` off or move a `prod` connection to another environment (403 "a person must change it in Connections"; tightening and other fields stay open), and on an access-enforced connection it is held to the delegate rules even when its owner is root (root authority is withheld from agent credentials on this route). On EVERY connection (access-enforced or not): changing `params` `host` / `port` / `jump` / `conn_string` / `identity_file` / `ssh` or the TLS settings (`tls`, `secure`, `ssl`) while a secret is stored needs `secret` again (400 "The address changed: enter the key again…"; the stored secret is never carried to a new address), and setting or changing an `identity_file` (own or tunnel) is root-only (403 "Only root can point a connection at a key file on this Mac.") | Connection |
 | 27a | PATCH /api/v1/connections/{id}/pin | ws editor (global: `Connections:Edit`) | `{pinned: bool}` | Toggle pinned/frecency flag; returns updated Connection |
 | 28 | DELETE /api/v1/connections/{id} | ws editor (global: `Connections:Admin`) | — | 204 (deletes Keychain secret too; in the same transaction deletes the connection's `db_widgets` and `db_query_history` rows and sets `db_saved_queries.connection_id` to NULL — PC-8) |
 | 29 | POST /api/v1/connections/{id}/open | ws editor | `{"title"?, "workspace_id"?, "cwd"?}` optional — `workspace_id` is required for a global connection (400 otherwise); `cwd` (SSH only) is `cd`-ed into before the profile's first command | Session. An **agent session's credential** cannot open a terminal on a Read-only or `prod` database/custom connection (403 — the native client would skip the DB Explorer's guards); SSH connections are unaffected |
@@ -105,7 +108,7 @@ connection library unusable for every non-root account.)
 | 31 | GET /api/v1/git/accounts | member | — | `GitAccount[]` (own accounts only; token never present) |
 | 32 | POST /api/v1/git/accounts | member | CreateGitAccountReq | GitAccount — `api_base_url` (here, on PATCH when changed, and on `/git/accounts/test`) must be an `https` URL with no credentials, query or fragment, whose host is not loopback / link-local (cloud metadata) / unspecified, literally or by DNS — `400` otherwise. Private ranges are allowed (self-hosted forges); plain `http` only when the daemon runs with `OTTO_GIT_ALLOW_HTTP_API=1` |
 | 33 | DELETE /api/v1/git/accounts/{id} | member (owner) | — | 204 |
-| 33a | PATCH /api/v1/git/accounts/{id} | member (owner) | `UpdateGitAccountReq {label?, username?, namespace?, api_base_url?, token?}` — `namespace`/`api_base_url` `""` clears; a non-empty `token` rotates the Keychain secret (the old secret is deleted only after the row points at the new one), empty/absent keeps it | GitAccount |
+| 33a | PATCH /api/v1/git/accounts/{id} | member (owner) | `UpdateGitAccountReq {label?, username?, namespace?, api_base_url?, token?, token_expires_at?}` — `namespace`/`api_base_url` `""` clears; `token_expires_at` is tri-state: absent keeps, `null` clears, an ISO timestamp sets; a non-empty `token` rotates the Keychain secret (the old secret is deleted only after the row points at the new one), empty/absent keeps it | GitAccount |
 | 34 | GET /api/v1/workspaces/{id}/repos | ws viewer | — | `Repo[]` |
 | 35 | POST /api/v1/workspaces/{id}/repos | ws editor | AddRepoReq | Repo (clone runs async; Notice events report progress/done) |
 | 36 | DELETE /api/v1/repos/{id} | ws editor | — | 204 (unregisters; never deletes files) |
@@ -3050,6 +3053,8 @@ workspace from the workflow/run row.
 | GET /workflow-runs/{id}/context/read | ws viewer on the run's workspace (as `context/browse`) | `?path=<rel>` (required) | `FsRead` (the `/fs/read` shape and ~400 KiB bound; binary → empty `content`, `truncated: true`) with a relative `path`. The run's deliverable is `?path=final-output.md`. Same `400`/`403`/`404` rules as `context/browse`; a key-like file name (the `/fs/read` deny list) is `403` for non-root. With `&download=1` the response is the file's bytes (`application/octet-stream`, `Content-Disposition: attachment; filename="<name>"`, `X-Content-Type-Options: nosniff`) under the same rules; over 50 MiB is `400` (DR-114: binary attachments on the run page) |
 | GET /sessions/{id}/files/browse | session owner, ws admin or root, plus ws viewer (share / MCP-only / agent-session tokens 403, as `/fs/*`) | `?path=<rel>` — relative to the session's canonical `cwd`; empty/absent = its root | `FsBrowse` (the `/fs/browse?files=true` shape) with `path`, `parent` and every entry `path` RELATIVE to the cwd (`parent: null` at its root). Accepts `name_filter` and reports `truncated` at the same 5,000-result limit as `/fs/browse`. Joined with `confine_join`; symlinks are followed only to targets inside the cwd. Non-root: key-like files, `otto.db*` / `secrets.json` are `403`, and so is any protected dir (Otto's data dir, `~/.ssh`, …) unless the session's cwd is itself one work dir strictly inside an agent work area (`AGENT_DATA_SUBDIRS`, never the area itself) — a cwd of `~` does not open other users' work dirs. `400` absolute path, `..` or an escaping symlink; `403` not allowed; `404` unknown session or missing path. At most four admitted per route — **409** "Filesystem access is busy. Retry shortly." beyond that — and a 10 s deadline, **502** on timeout (as `/fs/read`). Exists because engine-made session cwds (workflow worktrees, persona folders, goal-loop / scheduled / swarm work dirs) live in Otto's data dir, which `/fs/*` refuses non-root callers; `/fs/*` is unchanged |
 | GET /sessions/{id}/files/read | as `files/browse` | `?path=<rel>` (required) | `FsRead` (the `/fs/read` shape and ~400 KiB bound; binary → empty `content`, `truncated: true`) with a relative `path`. Same `400`/`403`/`404` rules, busy **409** and timeout **502** as `files/browse` |
+| POST /workflow-runs/{id}/nodes/{node_id}/steer | ws editor, a person's credential | `{message}` (≤ 4,000 chars) | `{delivered: "now" \| "queued"}` — the message joins the RUNNING step's thread through the runtime's steer (`now`), or, where the agent cannot take it mid-turn, waits in the thread's queue for the same step's next turn boundary (`queued`). Recorded on the step's `human_log` (`{kind: "steer", delivered, by, at}`); the overview's `can_steer` lists the steps that take one now. **409** when the step is not running, has not opened its thread yet ("try again in a moment"), or has none (terminal runner, non-agent step) |
+| POST /workflow-runs/{id}/attention/{attention_id}/answer | ws editor, a person's credential | `{answer}` | `{node_id, already}` — answers a step's question (`attention_id` = the attention's `request_id`) as answering it in the step's conversation does: free text for a text question, else the option whose value or label it names (400 when none fits). The step's `human_log` answer carries `request_id`. A repeat of the answer it already got is `{already: true}` (also after the step settled); **409** for a different answer or a wait that is not a question; **404** no such question on the run |
 | POST /workflow-runs/{id}/nodes/{node_id}/skip | ws editor | — | `{ok: true}` — skips that one running step (the chat `skip` marker): the step stops and is settled skipped, its running siblings continue, the effect arrives as `workflow_run_updated`. **409** when the step is not running or is the approval gate the run waits on |
 | POST /workflow-runs/{id}/cancel | ws editor | — | WorkflowRun — cancel a `pending`/`running` run (status-only, conditional: a no-op once the run settled; never rewrites `nodes` — the engine stops the in-flight step, marks the rest skipped and re-emits). A cancel that lands while the run is still starting up is honored: nothing executes |
 | POST /workflow-runs/{id}/retry-node | ws editor | `{node_id, include_downstream?}` | WorkflowRun — re-enter a **finished** run in place: the run reopens (back to running), out-of-scope nodes keep their prior state/output, in-scope nodes re-execute (same run id ⇒ same context dir + `otto-wf/<run_id>` worktree/branch — unlike the canvas "run from here", which mints a fresh run/worktree), then the run's final status is recomputed. Scope: the target step only (default; target must be `error`), or target + descendants with `include_downstream: true` (any settled target). If the failure blocked downstream steps, a single-step retry returns **409**. Use the explicit **Re-run from here** action to include those steps. `409` while the run is still active — including a just-canceled run whose engine driver has not stopped yet ("still stopping"; retry in a few seconds); `400` on a bad target. A retry starts a fresh restart-resume budget |
@@ -3249,7 +3254,13 @@ as before, so the previous build reads every row. New enums end in a catch-all
 - `WorkflowRun`, `RunListItem` and `ActiveWorkflowRun` gain `overview?: RunOverview` =
   `{rev, state, headline, steps_done, steps_total, now?, attention: AttentionRef[], queue?,
   failed_step?, deliverables, usage, time, origin?, subject?, elapsed_ms, typical_ms?, goal?,
-  hold?}` — `state`: `queued · running · waiting · needs_you · succeeded · failed · canceled ·
+  hold?, can_steer?: string[], pause_restarts?: string[], steps_typical_ms?: {[node_id]: ms}}` — `typical_ms` /
+  `steps_typical_ms`: medians of the run's / each step's duration over the workflow's last 20
+  successful runs (≥ 3 samples; cached 5 min); `usage` sums every step's thread and
+  sub-threads (input, output, cached reads, cache writes, reasoning, reported `cost_usd`);
+  `can_steer`: running steps whose live thread takes `…/nodes/{node_id}/steer`;
+  `pause_restarts`: running steps with work in flight that Pause stops and Resume starts again
+  (queued / waiting steps lose nothing; empty on a held run); `state`: `queued · running · waiting · needs_you · succeeded · failed · canceled ·
   paused · blocked · exhausted` (+ `unknown`); `now = {node_ids, node_names, phase, wait_text?,
   fan?: {done, total, running}}` (`fan` counts a review's reviewers only — not its scope
   assessment or summarizer; a settled run has no `now` and no `attention`, whatever
@@ -3920,7 +3931,7 @@ Asked by the update dialog before "Restart to update" (and usable by any restart
 
 | Method & path | Auth | Request | Response |
 |---|---|---|---|
-| GET /admin/storage | root | `?refresh=true` re-measures | `StorageReport {computed_at, data_dir_bytes, db_file_bytes, db_free_bytes, usage_store_bytes, usage_store_note: string\|null, categories: StorageCategory[]}`; `StorageCategory` = `{id, label, group: "database"\|"usage"\|"files", hint, bytes, parts: {label, bytes}[] (largest first, ≤ 12), cleanable, retention_days (0 = off)}` |
+| GET /admin/storage | root | `?refresh=true` re-measures | `StorageReport {computed_at, data_dir_bytes, db_file_bytes, db_free_bytes, usage_store_bytes, usage_store_note: string\|null, categories: StorageCategory[]}`; `StorageCategory` = `{id, label, group: "database"\|"usage"\|"files"\|"outside" (`outside` = size-only folders outside the data dir: `agent-context` per `<provider>/<project>` bundle of `~/.otto/context` labelled with its last use, `otto-temp` = `$TMPDIR/otto-*`), hint, bytes, parts: {label, bytes}[] (largest first, ≤ 12), cleanable, retention_days (0 = off)}` |
 | POST /admin/storage/{id}/clean | root; deleting needs a person's own credential | `{older_than_days: 1..3650, dry_run?: bool, confirm?: bool}` — `dry_run: true` is the preview; otherwise `confirm: true` is required | `StorageCleanReport {category, older_than_days, applied, items: {kind: "rows"\|"partition"\|"folder"\|"file", what, count, bytes}[], total_bytes, compaction: "reclaimed"\|"next_restart"\|null}` · 400 size-only category / window out of range / no `confirm` · 404 unknown id · 409 a clean-up already runs (or the usage store is not running) |
 | PUT /admin/storage/{id}/retention | root, a person's own credential | `{days: 0 \| 1..3650}` (0 = off) | `{id, days}` · 400 size-only category |
 
@@ -4305,7 +4316,11 @@ Run state is live in memory and write-through mirrored to SQLite
 (`vault_docs_runs`) at every transition. Each refine turn is also recorded as a
 `kind:"refine"` run. On startup, any row still
 `running|summarizing|reviewing|revising` and every active nested slot become
-`interrupted`; orphaned multi-writer drafts are soft-trashed. Cancel stops
+`interrupted` (parked): a multi-writer run's `_drafts/docs-run-<run8>/` stays
+in place — it is the only copy of the writers' work — and the run's `error`
+names that folder. `POST …/resume` continues it (only writers not `done`
+re-run, then the summarizer/review); `POST …/discard-drafts` is the explicit
+soft-trash. Nothing is moved or deleted by the restart itself. Cancel stops
 orchestration and terminates active writer, summarizer, reviewer, and revision
 sessions after a Ctrl+C grace period. The detached refine task cannot be
 stranded by a client disconnect, and its per-note session is rehydrated from
@@ -4388,6 +4403,8 @@ The response/persisted DTOs are mirrored in `ui/src/lib/api/types.ts`:
 | POST /vault/docs-agents/runs/{run_id}/review/rounds/{iteration}/reviewers/{index}/retry | ws editor (the run's ws, re-checked) | — | `202` — retries only the active `pending\|running\|error` reviewer in the current `reviewing` round. Completed peers/findings/docs remain. `409` for a stale round, wrong stage, non-retryable slot, or terminal run; max 5 user retries per slot, then terminal `error`. |
 | POST /vault/docs-agents/runs/{run_id}/review/rounds/{iteration}/revision/retry | ws editor (the run's ws, re-checked) | — | `202` — retries only the active `pending\|running\|error` final-author revision in the current `revising` round; same preservation, conflict, and retry-cap semantics. |
 | POST /vault/docs-agents/runs/{run_id}/cancel | ws editor (the run's ws, re-checked) | — | 204 — marks the run/review/current round and active nested slots `cancelled`, stops orchestration, and terminates active sessions; finished slots keep their results. 404 once terminal. |
+| POST /vault/docs-agents/runs/{run_id}/resume | ws editor (the run's ws, re-checked) | — | `VaultDocsRun` (state `running`) — continues an `interrupted` docs run: writers already `done` keep their drafts and are skipped, the rest reset to `pending` and re-run, then the summarizer (multi-writer) and the configured review loop; staged with the run's persisted `skills`. `409` when the run is not an interrupted docs run, is already live, or its vault is gone (the drafts stay put). |
+| POST /vault/docs-agents/runs/{run_id}/discard-drafts | ws editor (the run's ws, re-checked) | — | `VaultDocsRun` — explicit disposal of a terminal run's `_drafts/docs-run-<run8>/`: soft-moved into `<vault>/.trash/` (never deleted); writers lose their `done` mark so a later resume re-runs them. `409` while the run is active. |
 | POST /vault/docs-agents/runs/{run_id}/resolve | ws editor (the run's ws, re-checked) | `{outcome: "ok"\|"fixed"}` | `VaultDocsRun` — user disposition for a `done_with_findings` run: flips it to `done` durably and stamps `review.outcome` `resolved_ok`/`resolved_fixed`. `409` for any other state; `400` for an unknown outcome. |
 | DELETE /vault/docs-agents/runs/{run_id} | ws editor (the run's ws, re-checked) | — | `204` — history cleanup: drops one TERMINAL run's durable row (and any lingering registry snapshot). `409` while the run is active (cancel first). |
 | POST /workspaces/{ws}/vault/vaults/{id}/docs-agents/refine | ws editor | `{path, prompt, provider?, model?}` | `{session_id, reply}` — long request; one resumed session per (workspace, authenticated user, vault, note), rehydrated only from a session owned by that user in that workspace. `409` if a turn for that binding is already running. An explicit `provider` DIFFERENT from the bound session's starts a FRESH session (rebinds the note); same/omitted resumes. |
@@ -4425,7 +4442,7 @@ responses. The Schema Registry + metrics endpoints ride the same SOCKS tunnel. O
 | GET /workspaces/{wid}/brokers/clusters | ws viewer | — | `BrokerCluster[]` (workspace + global) |
 | POST /workspaces/{wid}/brokers/clusters | ws editor | `UpsertClusterReq` | `BrokerCluster` (201) |
 | GET /brokers/clusters/{id} | ws viewer | — | `BrokerCluster` |
-| PATCH /brokers/clusters/{id} | ws editor | `UpsertClusterReq` (absent `*_password`/`ssh`=keep, ``/`null`=clear; absent `environment`/`read_only` preserve the guard). An agent session's credential may not set `read_only:false` on a read-only cluster or move a `prod` cluster to another environment (403 "a person must change it in Message Brokers") | `BrokerCluster` |
+| PATCH /brokers/clusters/{id} | ws editor | `UpsertClusterReq` (absent `*_password`/`ssh`=keep, ``/`null`=clear; absent `environment`/`read_only` preserve the guard). An agent session's credential may not set `read_only:false` on a read-only cluster or move a `prod` cluster to another environment (403 "a person must change it in Message Brokers"). With a SASL password stored, changing the broker set (`bootstrap_servers`, order and case ignored), `security_protocol`, `sasl_mechanism`, `tls_skip_verify` or the tunnel needs `sasl_password` again; with a Schema Registry password stored, changing the registry's origin or `tls_skip_verify` needs `schema_registry_password` again (400 "The address changed: enter the key again…"). | `BrokerCluster` |
 | DELETE /brokers/clusters/{id} | ws editor | — | 204 (deletes Keychain secrets too) |
 | POST /brokers/clusters/{id}/test | ws editor | — | `TestClusterResp` (never 5xx — `ok:false` carries the error) |
 | GET /brokers/clusters/{id}/overview | ws viewer | — | `ClusterOverview` |
@@ -4458,7 +4475,9 @@ Notes:
 - `ClusterOverview` now includes optional `under_replicated_partitions` (ISR < replicas)
   and `leadership_imbalance` (coefficient of variation of leader counts per broker, 0=balanced).
 - `GroupResetReq` body: `{mode: 'earliest'|'latest'|'offset'|'timestamp', offset?: number,
-  timestamp_ms?: number, topic?: string, confirm?: boolean}`. Mutations on guarded clusters
+  timestamp_ms?: number, topic?: string, confirm?: boolean}`. `timestamp_ms` (epoch ms, ≥ 0) is
+  **required** when `mode = 'timestamp'` — without it the reset and its `?dry_run` answer **400**
+  `"timestamp mode needs timestamp_ms (epoch milliseconds)"`. Mutations on guarded clusters
   (production / read-only) require `confirm: true`. Writes an audit row to `broker_write_audit`.
 - `ProduceReq` now honors `headers: MessageHeader[]`, `key_base64: bool`, `value_base64: bool`
   (already in the DTO). A tombstone is produced by sending an empty string `value` with
@@ -4918,8 +4937,8 @@ change shared artifact/transcript read permissions.
 | Method & path | Auth | Request | Response |
 |---|---|---|---|
 | GET /api/v1/design/3d/providers | design view | — | `Media3dProvider[]` (includes built-in `otto-forge`, `trellis-2`, `hunyuan3d-omni` + custom providers; `has_api_key` boolean only) |
-| POST /api/v1/design/3d/providers | design admin [Admin] | `CreateMedia3dProviderReq` | 201 `Media3dProvider`; 400 when a set `cli_binary` is not an absolute path (a local CLI is never looked up on `PATH`) |
-| PATCH /api/v1/design/3d/providers/{id} | design admin [Admin] | `UpdateMedia3dProviderReq` | 200 `Media3dProvider`; same `cli_binary` rule (`""` clears it: the built-in `otto-forge` auto-detects again). Create and update of 3D and TTS providers answer 400 when a set `auth_header` is not an HTTP header name |
+| POST /api/v1/design/3d/providers | design admin [Admin] | `CreateMedia3dProviderReq` | 201 `Media3dProvider`; 400 when a set `cli_binary` is not an absolute path (a local CLI is never looked up on `PATH`); **403 unless root** when the provider runs a program on the Mac (`transport: "local_cli"`, `kind: "custom_cli"`, or a non-empty `cli_binary` / `cli_args_template` / `cli_workdir`) — "Only root can set up a local command-line provider…" |
+| PATCH /api/v1/design/3d/providers/{id} | design admin [Admin] | `UpdateMedia3dProviderReq` | 200 `Media3dProvider`; same `cli_binary` rule (`""` clears it: the built-in `otto-forge` auto-detects again). **403 unless root** when the edit switches the transport to `local_cli` or changes `cli_binary` / `cli_args_template` / `cli_workdir` (re-sending the stored values is fine). A stored API key stays bound to its address: changing the endpoint's origin (scheme, host, port) or `auth_header` without a new `api_key` → 400 "The address changed: enter the key again…" (also TTS PATCH). A new key replaces the old Keychain item only once the row is saved. Create and update of 3D and TTS providers answer 400 when a set `auth_header` is not an HTTP header name |
 | DELETE /api/v1/design/3d/providers/{id} | design admin [Admin] | — | 204 (409 on built-in presets) |
 | POST /api/v1/design/3d/providers/{id}/test | design admin [Admin] | — | 200 `ProviderTestResult` |
 | GET /api/v1/design/3d/presets | design view | — | `GameAssetPreset[]` (`low_poly_prop`, `stylized_character`, `environment_asset`, `hero_mesh`) |
@@ -4930,7 +4949,7 @@ change shared artifact/transcript read permissions.
 | POST /api/v1/design/3d/artifacts/{id}/export-workspace | design edit + ws editor | `ExportWorkspaceReq {relative_path, version_id?, overwrite?}` | 200 `ExportWorkspaceResp {path, absolute_path, size_bytes, format, sha256}` |
 | GET /api/v1/product/tts/providers | product view | — | `TtsProvider[]` (includes built-in zero-setup `macos-say` + custom providers) |
 | POST /api/v1/product/tts/providers | product admin [Admin] | `CreateTtsProviderReq` | 201 `TtsProvider` |
-| PATCH /api/v1/product/tts/providers/{id} | product admin [Admin] | `UpdateTtsProviderReq` | 200 `TtsProvider` |
+| PATCH /api/v1/product/tts/providers/{id} | product admin [Admin] | `UpdateTtsProviderReq` | 200 `TtsProvider`; 400 "The address changed: enter the key again…" when the endpoint origin (parsed as the request parses it; an endpoint with no single origin counts as changed) or `auth_header` changes without a new `api_key` |
 | DELETE /api/v1/product/tts/providers/{id} | product admin [Admin] | — | 204 (409 on built-in `macos-say`) |
 | POST /api/v1/product/tts/providers/{id}/test | product admin [Admin] | — | 200 `ProviderTestResult` |
 | GET /api/v1/product/tts/providers/{id}/voices | product view | — | `TtsVoice[]` (cached 5 min). OpenAI-compatible / Kokoro: `GET <endpoint>/v1/audio/voices`; a 404/405 or an empty list gives the built-in voices, an unreachable or failing endpoint is 502 (not cached) |
@@ -5267,10 +5286,10 @@ enforce the entity's workspace role.
 | # | Method + Path | Role | Body | Response |
 |---|---|---|---|---|
 | CP1 | GET /api/v1/workspaces/{wid}/mcp/servers | mcp:view + ws viewer | — | `McpServerDetail[]`: the workspace's own servers and the ones shared with it (`all_workspaces`, or `wid` in `shared_workspace_ids`; one predicate, `otto_state::mcp_scope::available_in`; a same-named own server wins a clash, then the oldest shared). Each carries `all_workspaces: bool` and `shared_workspace_ids: Id[]` (the other workspaces besides the home `workspace_id`, sorted). A caller who isn't a member of the home workspace, or may not `configure` the server, gets it redacted: no command/args/env/url/headers/secret key names and `shared_workspace_ids: []`. |
-| CP2 | POST /api/v1/workspaces/{wid}/mcp/servers | mcp:edit + ws editor; root in-handler (any transport) | CreateServerReq (`all_workspaces?: bool`, `shared_workspace_ids?: Id[]` — default home only; an unknown workspace is **400** and no server is created; `transport`: `stdio` · `http` Streamable HTTP · `sse` the legacy HTTP+SSE transport, governed only; `http`/`sse` need `url`) | McpServerDetail. Env keys (plain and secret) must be shell variable names `[A-Za-z_][A-Za-z0-9_]*`, else **400** naming the key; on PATCH only the supplied maps are checked. |
+| CP2 | POST /api/v1/workspaces/{wid}/mcp/servers | mcp:edit + ws editor; root in-handler (any transport) | CreateServerReq (`all_workspaces?: bool`, `shared_workspace_ids?: Id[]` — default home only; an unknown workspace is **400** and no server is created; `transport`: `stdio` · `http` Streamable HTTP · `sse` the legacy HTTP+SSE transport, governed only; `http`/`sse` need `url`) | McpServerDetail. If the Keychain write or owner-policy step fails after the row is inserted, the row and any written secret are rolled back, so a retry with the same name succeeds. Env keys (plain and secret) must be shell variable names `[A-Za-z_][A-Za-z0-9_]*`, else **400** naming the key; on PATCH only the supplied maps are checked. |
 | CP3 | GET /api/v1/mcp/servers/{id} | mcp:view + ws viewer | — | `{server, tools}` |
 | — | Where a server is available (CP1–CP5) | — | — | **Access rules.** Only a GOVERNED server is shared: a scope on a native server is **400** ("…run it through Otto first to share it"), and so is `runs: "native"` while it is shared. "All workspaces" = every workspace except Scratch, also ones added later; Scratch can't be picked (**400**); an archived workspace is not reached while archived. Settings (`configure`: CP4, CP5, CP6, CP6a, discover, tool patches; `manage_access` and the `/access/mcp_server/{id}` policy pages) need the role in the server's HOME workspace. Use (`discover`, `invoke`, `approve`, and `/access/mcp_server/{id}/capabilities` · `effective` for those operations) needs that role by real membership in a workspace the server is shared with; a user in none of them gets **403**/**404**, even when the access policy names them. An Enforced policy still decides on top. `POST /mcp/approvals/{id}/decide` also needs an editor role in the approval's workspace. `POST /mcp/servers/{id}/tools/{name}/invoke` runs in `workspace_id` (default the home) — the server must be available there (**403**) and the caller hold the role there; its allowlist, policies and audit apply. `POST /mcp/gateway/invoke` (and its run after an approval wait) is refused with **403** "this MCP server is not available in this workspace" for a session workspace the server doesn't reach. `PUT /workspaces/{wid}/mcp/allowlist` accepts a server available in `wid` that the caller may `discover`. `POST /mcp/policies/evaluate` needs `discover` on the server and a viewer role in the `workspace_id` it previews. `GET /mcp/servers/{id}/oauth` omits `auth_host` and `error` for anyone but a home-workspace configurer. Changing `all_workspaces` / `shared_workspace_ids` is owner-only (root authority): **403** "only the owner can change where an MCP server is available". A PATCH validates everything (owner, scope, env keys) before it writes and applies the scope after the fields (a name clash, **409**, leaves the scope unchanged); `all_workspaces: true` clears `shared_workspace_ids`. A direct delete of a home workspace row is refused while its server is shared. |
-| CP4 | PATCH /api/v1/mcp/servers/{id} | mcp:edit + ws editor | UpdateServerReq | McpServerDetail. `all_workspaces?: bool` / `shared_workspace_ids?: Id[]` replace where it is available (either one given; the omitted one keeps its value; the home in the list is ignored) — owner only, **403** otherwise; **400** for an unknown workspace (nothing changed). Sending only one of `secret_env` / `secret_headers` re-reads the stored secret blob: **409** and nothing written when the secret store can't be read ("MCP credentials are unavailable. Unlock the secret store and retry."), the blob doesn't parse ("Saved MCP credentials are invalid…") or the entry is missing while `has_secret` ("MCP credentials are missing. Save the server credentials again."). Sending both replaces the blob without reading it (the recovery path). Env keys (plain and secret) must be shell variable names `[A-Za-z_][A-Za-z0-9_]*`, else **400** naming the key; on PATCH only the supplied maps are checked. `runs: "native" \| "governed"` (optional) switches the run mode — owner only (**403** otherwise); `native` needs a stdio server (**400**). To native: the access policy turns Legacy (rules kept) and `managed` becomes `false`, so the next spawn writes it into `.mcp.json` and the gateway stops surfacing it; to governed: `managed` becomes `true` (out of `.mcp.json`) and kept rules are Enforced again. A same-mode `runs` is a no-op. Secrets are not moved (`secret_ref` is shared). |
+| CP4 | PATCH /api/v1/mcp/servers/{id} | mcp:edit + ws editor | UpdateServerReq | McpServerDetail. `all_workspaces?: bool` / `shared_workspace_ids?: Id[]` replace where it is available (either one given; the omitted one keeps its value; the home in the list is ignored) — owner only, **403** otherwise; **400** for an unknown workspace (nothing changed). Any secret change (`secret_env`, `secret_headers`, `remove_secret_env`, `remove_secret_headers`) re-reads the stored secret blob and merges per key: **409** and nothing written when the secret store can't be read ("MCP credentials are unavailable. Unlock the secret store and retry."), the blob doesn't parse ("Saved MCP credentials are invalid…") or the entry is missing while `has_secret` ("MCP credentials are missing. Save the server credentials again."). A save that re-enters or removes every stored key proceeds without the old blob (the recovery path). Env keys (plain and secret) must be shell variable names `[A-Za-z_][A-Za-z0-9_]*`, else **400** naming the key; on PATCH only the supplied maps are checked. `runs: "native" \| "governed"` (optional) switches the run mode — owner only (**403** otherwise); `native` needs a stdio server (**400**). To native: the access policy turns Legacy (rules kept) and `managed` becomes `false`, so the next spawn writes it into `.mcp.json` and the gateway stops surfacing it; to governed: `managed` becomes `true` (out of `.mcp.json`) and kept rules are Enforced again. A same-mode `runs` is a no-op. Secrets are not moved (`secret_ref` is shared). |
 | CP5 | DELETE /api/v1/mcp/servers/{id} | mcp:edit + ws editor | — | 204 |
 | CP6 | POST /api/v1/mcp/servers/{id}/health | mcp:edit + ws editor | — | McpServerDetail (health probed) |
 | CP6a | POST /api/v1/mcp/servers/{id}/oauth/start | mcp:edit + ws editor + a person in Otto (**403** for an agent session's / MCP / share credential and for a paired phone's device token) | `{client_id?, client_secret?}` (only when the authorization server offers no dynamic registration) | `{authorization_url, authorization_host, server, server_host}`. OAuth 2.1 per the MCP authorization spec for an `http`/`sse` server (**400** otherwise): the server's 401 `resource_metadata` hint or its `/.well-known/oauth-protected-resource` → the authorization server's RFC 8414 (else OIDC) metadata, which must list `S256`; the protected-resource `resource` must be this server and the metadata `issuer` the authorization server it came from (RFC 9728 §3.3, RFC 8414 §3.3) → RFC 7591 registration of a public client when `registration_endpoint` exists, else the given client (**502** "…enter a client id" without one) → a one-shot listener on `http://127.0.0.1:<random port>/callback` (that exact `redirect_uri`) for 5 min. The UI confirms the server and `authorization_host` before it opens the URL in the system browser; the daemon never opens one. The callback needs the exact path and the random `state` (constant-time); the code is exchanged with the PKCE verifier and `resource` (RFC 8707). Every discovery/registration/token request goes through the SSRF guard and must be https, unless the server URL itself is an explicit local target. Errors carry only the OAuth `error` code |
@@ -5295,12 +5314,15 @@ enforce the entity's workspace role.
 | CP22 | GET /api/v1/mcp/audit | mcp:view (ws-filtered) | `server_id?`, `tool?`, `decision?`, `rule_id?` (exact auto-approval rule before pagination), `limit` (default 200, max 1000), `offset`, `paged?` | `McpCallLogRow[]`; with `paged=true` the envelope `McpAuditPage {rows, next_offset, has_more}` instead — `has_more` is true when the LEDGER read filled `limit` and `next_offset` = `offset` + ledger rows read, so a page the visibility check shortened (even to empty) still pages on (the Audit tab uses it) — additive `caller_session_id?`; `otto.*` rows carry the resolved (else calling session's) `workspace_id`; for non-root callers a workspace-less `otto.*` row is listed only when `caller_user_id` is the caller. `limit`/`offset` page the ledger BEFORE the per-row visibility check, so a page can hold fewer than `limit` rows |
 | CP23 | GET /api/v1/mcp/stats | mcp:view (ws-filtered) | — | `McpToolStats[]` (same row scoping as CP22) |
 
-Control-plane `UpdateServerReq.secret_env` and `secret_headers` replace only the supplied
-map; omitting a map preserves it, and `{}` explicitly clears it. Saved credentials must
+Control-plane `UpdateServerReq.secret_env` and `secret_headers` merge per key: each key
+given is set (added or rotated), every other stored key is kept. `remove_secret_env?: string[]`
+/ `remove_secret_headers?: string[]` delete the named stored keys (unknown keys are ignored);
+omitting everything leaves the secrets untouched. `transport` is fixed at create: PATCH has
+no `transport` field (the UI disables the control in Edit). Saved credentials must
 be readable, valid string maps and contain every advertised secret key before a client
 is opened. Missing/unreadable/incomplete credentials fail with a recoverable conflict;
-Otto never silently invokes the server without its configured credentials. Replacing both
-maps allows recovery from a missing or corrupt saved blob.
+Otto never silently invokes the server without its configured credentials. A save that
+re-enters or removes every stored key recovers from a missing or corrupt saved blob.
 
 ### Otto as an MCP server (outward) + live-agent gateway
 
@@ -6543,11 +6565,12 @@ Admin = cluster registry + installs (see `crates/otto-server/src/policy.rs`).
 | GET /k8s/status | kubernetes:View | — | `K8sStatus { kubectl: ToolStatus, k9s: ToolStatus, install: { kubectl: InstallJob, k9s: InstallJob } }` |
 | POST /k8s/install | kubernetes:Admin | `{ tool: "kubectl"\|"k9s" }` | 202 `InstallJob` — background job (brew if present, else direct download into `<data_dir>/bin`); idempotent while `running`; progress via `/k8s/status` + WS `k8s_install_updated` |
 | GET /k8s/discover | kubernetes:View | — | `{ contexts: DiscoveredContext[] }` from `~/.kube/config` + every `$KUBECONFIG` entry via `kubectl config view -o json` (only `contexts[]` + `clusters[].cluster.server` are read — never key/cert/token material) |
+| POST /k8s/discover | kubernetes:Admin (root) | `PreviewKubeconfigReq { kubeconfig_yaml? \| kubeconfig_path? }` — exactly one (400 otherwise); `kubeconfig_yaml` ≤ 1 MiB (413) | `{ contexts: DiscoveredContext[] }` of a kubeconfig that is **not saved yet** — the Edit dialog's "Replace kubeconfig…" offers the NEW file's contexts before saving. Parsed in Rust (no kubectl, nothing written); `kubeconfig_path` passes the same path rules as `POST /k8s/clusters` (`~` ok, regular file, not inside Otto's data dir); pasted YAML must pass the **exec-plugin allow-list** for every user (400 naming the plugin). `kubeconfig_path` is `""` for pasted YAML. Never returns key/cert/token material |
 | GET /k8s/clusters | kubernetes:View | — | `K8sCluster[]` (name-sorted global library) |
 | POST /k8s/clusters | kubernetes:Admin | `UpsertK8sClusterReq { name, source?: "kubeconfig", kubeconfig_path?, context_name, default_namespace?, environment?, color?, known_namespaces?: string[] }` | 201 `K8sCluster` — `kubeconfig_path` (`~` ok) must exist; `source` other than `kubeconfig` ⇒ 400; the context's user must pass the **exec-plugin allow-list** (see below) ⇒ 400 naming the plugin |
 | POST /k8s/clusters/import | kubernetes:Admin | `{ name, kubeconfig_yaml, context_name?, default_namespace?, environment?, color? }` | 201 `K8sCluster` (`source: "imported"`) — writes `<data_dir>/kube/<id>.yaml` 0600, validates with `kubectl --kubeconfig <file> config view -o json`; `context_name` defaults to the file's `current-context`, `default_namespace` to that context's namespace; 1 MiB cap (413); EVERY user must pass the **exec-plugin allow-list** ⇒ 400 naming the plugin, nothing written |
 | GET /k8s/clusters/{id} | kubernetes:View | — | `K8sCluster` |
-| PATCH /k8s/clusters/{id} | kubernetes:Admin | partial `{ expected_updated_at?, name?, kubeconfig_path?, context_name?, default_namespace?, environment?, color?, known_namespaces?: string[] }` (`""` clears nullable strings; `known_namespaces` replaces the persisted list — namespaces offered in the picker even when the cluster forbids listing them; lowercased + deduped) | `K8sCluster` — `kubeconfig_path` is refused (400) for `imported`/`eks` rows (Otto-managed). Optional `expected_updated_at` is the RFC3339 timestamp from the reviewed cluster. A mismatch returns 409 and leaves the stored target unchanged. |
+| PATCH /k8s/clusters/{id} | kubernetes:Admin | partial `{ expected_updated_at?, name?, kubeconfig_path?, context_name?, default_namespace?, environment?, color?, known_namespaces?: string[], kubeconfig_yaml? }` (`""` clears nullable strings; `known_namespaces` replaces the persisted list — namespaces offered in the picker even when the cluster forbids listing them; lowercased + deduped) | `K8sCluster` — `kubeconfig_path` is refused (400) for `imported`/`eks` rows (Otto-managed). Optional `expected_updated_at` is the RFC3339 timestamp from the reviewed cluster. A mismatch returns 409 and leaves the stored target unchanged. **Replace a pasted kubeconfig:** `kubeconfig_yaml` (root only, `imported` rows only — 400 for `kubeconfig` rows, which change `kubeconfig_path`, and for `eks` rows, which use `refresh-kubeconfig`; blank/absent keeps the stored file) is validated exactly like an import (1 MiB cap → 413, exec-plugin allow-list over every user, `kubectl config view` on a private temp file) and `context_name` — or, when omitted, the current context — must exist in the NEW file (400 listing its contexts). Only then is `<data_dir>/kube/<id>.yaml` replaced by an atomic rename (0600); a refused replace leaves the old file and the row untouched, and a failed row update restores the old file. The id, access rules, namespaces, monitoring config and pod actions are kept; cached lists, the list proxy, probed capabilities and pod-HTTP proxies are dropped. Audited `k8s.replace_kubeconfig` (`{ context_name }`); the YAML is never returned, logged or audited. |
 | DELETE /k8s/clusters/{id} | kubernetes:Admin | — | 204 — also removes the Otto-owned kubeconfig file for `imported`/`eks` sources (user files are never touched) |
 | POST /k8s/clusters/{id}/refresh-kubeconfig | root with kubernetes:Admin, configure and linked AWS eks_import | `{ expected_updated_at?: string }` (RFC3339 from the reviewed cluster) | Updated `K8sCluster`. EKS only. Regenerates an Otto-managed file from the saved AWS account, region, EKS name and context. Validates before switching. Preserves cluster ID and settings. A concurrent edit returns 409. Does not run a cluster test. |
 | POST /k8s/clusters/{id}/test | kubernetes:View | — | `{ ok, latency_ms, message, server_version? }` (`kubectl version -o json --request-timeout=8s`; success bumps `last_used_at`) |
@@ -6564,7 +6587,7 @@ Admin = cluster registry + installs (see `crates/otto-server/src/policy.rs`).
 | POST /k8s/clusters/{id}/k9s | kubernetes:Edit | `{ workspace_id, ns?, write?, confirm_name? }` | 201 `Session` — `k9s [--kubeconfig ..] --context .. [-n <ns \| default_namespace>]`, plus `--readonly` on a **prod** cluster unless a person sets `write: true` with `confirm_name` = the cluster name (400 without it); an **agent session's credential** is refused (403); 400 `k9s not installed …` when missing; audited as `k8s.k9s` with `write`, `ok` / `error` — refusals too |
 | POST /k8s/clusters/{id}/actions | kubernetes:Edit | `K8sActionReq { action, kind, ns, name, params? }` | `{ ok, message, output?, steps? }` — see the action table below; audited as `k8s.action.<action>` (success AND failure, with `params` and `steps`); a multi-step plan that fails after ≥ 1 step ran returns `ok:false` + `steps: { step, status: "done"\|"failed"\|"skipped", error? }[]` (the cluster is half-applied) instead of an error; `rollout_status` returns `ok:false` + output when the rollout has not finished within 5 s instead of failing |
 
-**Kubeconfig exec-plugin allow-list (S11-303).** A kubeconfig user's credential plugin runs on the daemon host, so Otto runs only `aws`, `aws-iam-authenticator`, `gke-gcloud-auth-plugin` and `kubelogin` with any arguments, plus general CLIs only when their `args` start with the credential subcommand (`kubectl oidc-login get-token`, `tsh kube credentials`, `doctl kubernetes cluster kubeconfig exec-credential`, `gcloud config config-helper`, `az account get-access-token`), the `aws-vault` / `saml2aws` wrappers only as `<wrapper> exec … -- <an allowed, non-wrapper invocation>`, and any bare program name root lists in the setting `kubeconfig_exec_plugins` (`string[]`; `PUT /settings` refuses a path, shell, interpreter or wrapper with 400 and applies the list live) — matched on the command's basename (a bare name, or an absolute path whose basename and symlink-resolved target's basename are on the list; a relative path with a slash, a shell or any other program is refused). The plugin's `env` may not set `PATH`, `HOME`, `BASH_ENV`, `ENV`, `ZDOTDIR`, `NODE_OPTIONS`, `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`, `CLOUDSDK_CONFIG`, `AZURE_CONFIG_DIR` or any `DYLD_*` / `LD_*` / `PYTHON*` / `CLOUDSDK_PYTHON*` name, and a legacy `auth-provider` block with a `cmd-path` / `cmd-args` is refused. Checked on `POST /k8s/clusters/import` (every user), `POST /k8s/clusters` and `PATCH /k8s/clusters/{id}` when a `kubeconfig_path` / `context_name` is set (that context's user), the EKS import, and again whenever Otto derives a context's credential for kubectl (the file's mtime is part of the cache key, so an edit on disk is re-checked): a refused cluster's every kubectl / k9s call fails with 400 naming the plugin, and the plugin never runs.
+**Kubeconfig exec-plugin allow-list (S11-303).** A kubeconfig user's credential plugin runs on the daemon host, so Otto runs only `aws`, `aws-iam-authenticator`, `gke-gcloud-auth-plugin` and `kubelogin` with any arguments, plus general CLIs only when their `args` start with the credential subcommand (`kubectl oidc-login get-token`, `tsh kube credentials`, `doctl kubernetes cluster kubeconfig exec-credential`, `gcloud config config-helper`, `az account get-access-token`), the `aws-vault` / `saml2aws` wrappers only as `<wrapper> exec … -- <an allowed, non-wrapper invocation>`, and any bare program name root lists in the setting `kubeconfig_exec_plugins` (`string[]`; `PUT /settings` refuses a path, shell, interpreter or wrapper with 400 and applies the list live) — matched on the command's basename (a bare name, or an absolute path whose basename and symlink-resolved target's basename are on the list; a relative path with a slash, a shell or any other program is refused). The plugin's `env` may not set `PATH`, `HOME`, `BASH_ENV`, `ENV`, `ZDOTDIR`, `NODE_OPTIONS`, `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`, `CLOUDSDK_CONFIG`, `AZURE_CONFIG_DIR` or any `DYLD_*` / `LD_*` / `PYTHON*` / `CLOUDSDK_PYTHON*` name, and a legacy `auth-provider` block with a `cmd-path` / `cmd-args` is refused. Checked on `POST /k8s/clusters/import`, `PATCH /k8s/clusters/{id}` with `kubeconfig_yaml` and `POST /k8s/discover` with `kubeconfig_yaml` (every user), `POST /k8s/clusters` and `PATCH /k8s/clusters/{id}` when a `kubeconfig_path` / `context_name` is set (that context's user), the EKS import, and again whenever Otto derives a context's credential for kubectl (the file's mtime is part of the cache key, so an edit on disk is re-checked): a refused cluster's every kubectl / k9s call fails with 400 naming the plugin, and the plugin never runs.
 
 **Pod HTTP actions (K-3).** One HTTP request to a pod's container port, or to every running pod of a workload, through the API-server pod proxy (`pods/{pod}:{port}/proxy{path}` via a pooled per-cluster `kubectl proxy` on a private Unix socket that admits pod-proxy paths only) with a `kubectl port-forward` fallback when the proxy cannot start, fails at transport level or the API server refuses `pods/proxy`. Auth: a `GET` is graded like a read (cluster op `workloads_view`); any other method needs the `exec` op (Edit). Audited `k8s.pod_http` (success, failure and confirm refusals): cluster, context, environment, ns, pod/workload, method, port, path, redacted headers, `body_sha256` (never the body), per-pod status codes and transport.
 
@@ -6962,7 +6985,7 @@ addressed with `?app_namespace=` on every per-app route.
 | GET /argocd/connections | ci:View | — | `ArgoCdConnection[]` (name-sorted) — `{ id, workspace_id?, name, url, has_token, environment: "dev"\|"staging"\|"prod", color?, allow_private, created_by?, created_at, updated_at }`; never the token |
 | POST /argocd/connections | ci:Admin | `CreateArgoCdConnectionReq { name, url, token, workspace_id?, environment?, color?, allow_private? }` | 201 `ArgoCdConnection` — `url` normalised (trailing `/`); 400 with the next step for a URL with credentials, a non-http(s) scheme, plain http to a non-loopback host, a private / loopback address without `allow_private`, or cloud metadata |
 | GET /argocd/connections/{id} | ci:View | — | `ArgoCdConnection` |
-| PATCH /argocd/connections/{id} | ci:Admin | partial `{ name?, url?, token?, workspace_id?, environment?, color?, allow_private? }` (`token` absent or empty keeps the stored one; `""` clears `color`) | `ArgoCdConnection` — a `url` on another origin needs `token` again (400 otherwise, nothing changes) |
+| PATCH /argocd/connections/{id} | ci:Admin | partial `{ name?, url?, token?, workspace_id?, environment?, color?, allow_private? }` (`token` absent or empty keeps the stored one; `""` clears `color`) | `ArgoCdConnection` — a `url` on another origin needs `token` again (400 otherwise, nothing changes). A new token is written under a fresh Keychain item that replaces the old one only after the row update succeeds (a failed save leaves URL and token as they were; same for Jenkins controllers and Message Brokers clusters) |
 | DELETE /argocd/connections/{id} | ci:Admin | — | 204 — also deletes the Keychain item |
 | POST /argocd/connections/{id}/test | ci:View | — | `ArgoCdTestResp { ok, latency_ms, message, problem?, version?, username?, can_sync: "yes"\|"no"\|"unknown" }` — always 200; `GET /api/version`, `GET /api/v1/session/userinfo` (`loggedIn: false` = the token was not accepted, `problem: "auth"`) and `GET /api/v1/account/can-i/applications/sync/*`; `problem ∈ refused\|unreachable\|auth\|permission\|not_found\|redirected\|too_large\|upstream` |
 | GET /argocd/connections/{id}/apps?project=&q= | ci:View | — | `ArgoCdApp[]` (name-sorted) — `GET /api/v1/applications` (`projects=` when `project` is given; `q` = case-insensitive substring of the name, applied here), each mapped to only what a list shows: `{ name, app_namespace?, project, sync, health, health_message?, revision?, repo?, path?, chart?, target_revision?, images, destination: { server?, name?, namespace? }, auto_sync, operation?: { phase, message?, started_at?, finished_at? }, reconciled_at? }` — `sync` = `status.sync.status` (Synced, OutOfSync, Unknown), `health` = `status.health.status` (Healthy, Progressing, Degraded, Suspended, Missing, Unknown), `revision` = `status.sync.revision` (the first of `revisions` for a multi-source app), `repo`/`path`/`chart`/`target_revision` from `spec.source` (else the first of `spec.sources`), `images` = `status.summary.images`, `auto_sync` = `spec.syncPolicy.automated` present and not `enabled: false`, `operation` = `status.operationState` |
@@ -8242,7 +8265,7 @@ Full multi-language IDE over Local (`kind: "local"`) and Remote SSH (`kind: "ssh
 | POST /ide/projects/folders | Agents: Edit | `IdeProjectFolderReq` (`target`, `folder_path`) | `IdeEnvironmentResp` (attaches `folder_path` to `env.additional_roots`) |
 | DELETE /ide/projects/folders?kind=&root=&workspace_id=&connection_id=&folder_path= | Agents: Edit | query `IdeDeleteProjectFolderQuery` | `IdeEnvironmentResp` (detaches `folder_path` from `env.additional_roots`) |
 | POST /ide/projects/folders/bulk | Agents: Edit | `IdeBulkFoldersReq` (`target`, `folder_paths`) | `IdeBulkFoldersResp` (`additional_roots`) |
-| GET /ide/projects/{id}/security | Agents: Edit | — | `ProjectScans` (`SecurityOverview`) with settings, merged canonical `roots` (`primary_root` + `folders` + `ide_project_environments.additional_roots`), installed Trivy, Opengrep, Nuclei, gosec, Gitleaks, govulncheck, and OWASP ZAP (`zap`) versions/availability, programmatic Stage-2 `verifier_catalog` (`{ verifier_version, total_frameworks, languages: [{ language, module, count }] }`), and the 30 most recent scan summaries (including live `progress` for queued/running scans) |
+| GET /ide/projects/{id}/security | Agents: Edit | — | `ProjectScans` (`SecurityOverview`) with settings, merged canonical `roots` (`primary_root` + `folders` + `ide_project_environments.additional_roots`), installed Trivy, Opengrep, Nuclei, gosec, Gitleaks, govulncheck, and OWASP ZAP (`zap`) versions/availability, programmatic Stage-2 `verifier_catalog` (`{ verifier_version, total_frameworks, languages: [{ language, module, count }] }`; `language` is unique and is the row key, `module` names the source module and may repeat (C and C++ share `frameworks/c_cpp`), so never key a list by it), and the 30 most recent scan summaries (including live `progress` for queued/running scans) |
 | PUT /ide/projects/{id}/security | Agents: Edit | `ScanSettings` | saved `ScanSettings` |
 | POST /ide/projects/{id}/security/scans | Agents: Edit | optional `StartSecurityScanRequest` (`{ roots?: string[] }`; empty body scans all non-excluded project roots; non-empty `roots` scans only those validated project roots) | HTTP 202 with a queued `ScanSummary` (carrying `scanned_roots` and initial `progress`), HTTP 400 if any root is outside the project or all roots are excluded, HTTP 409 if the project already has a scan queued or running |
 | GET /ide/projects/{id}/security/scans/{scan_id} | Agents: Edit | — | `ScanDetail` (summary, normalized findings, annotations, `by_severity`, `finding_count`, `truncated`, and live `progress` + incremental findings while `queued` or `running`) |
@@ -8459,7 +8482,7 @@ Local container console backed by any Docker Engine API v1.47 Unix socket (Docke
 | GET /containers/contexts | containers:View | — | `ContainersContextsResp` (`active_context`, `active_socket`, discovered `contexts[]`) |
 | POST /containers/contexts/select | containers:Admin | `SelectContextReq` (`name?`, `socket_path?`) | `ContainersContextsResp` (persisted in `<data_dir>/containers-context.json`; never mutates `~/.docker/config.json`) |
 | GET /containers | containers:View | query `all?` (default `true`) | `ContainersListResp` (`containers[]` running-first, Compose `stacks[]`). A capped list sets `truncated`. |
-| POST /containers/run | human + containers:Edit (Admin class) | `RunContainerReq` (`image`, `name?`, `cmd?`, `env?`, `ports?`, `volumes?`, `working_dir?`, `restart_policy?`, `auto_remove?`, `pull_if_missing?`) | `RunContainerResp` (`id`, `short_id`, `warnings[]`); agent credentials and paired phones rejected with 403 |
+| POST /containers/run | human + containers:Edit (Admin class) | `RunContainerReq` (`image`, `name?`, `cmd?`, `env?`, `ports?`, `volumes?`, `working_dir?`, `restart_policy?`, `auto_remove?`, `pull_if_missing?`) | `RunContainerResp` (`id`, `short_id`, `warnings[]`); agent credentials and paired phones rejected with 403. **Host access is root-only:** any `volumes` entry whose source is a host path rather than a named/anonymous volume (`/abs`, `~/…`, `./rel`, `dir/sub`, `/var/run/docker.sock`, long syntax `type=bind,…`) returns 403 naming the refused mount unless the caller is root with a person's own credential at the Mac (never a device token, never an agent); named volumes (`pgdata:/data`) stay `containers:Edit`. The body has no `privileged` / network / pid / ipc / device / cap-add fields — those never reach Docker |
 | GET /containers/{id} | containers:View | — (secret env vars are always masked as `••••••••`; `reveal_secrets=true` is rejected with 403) | `ContainerDetail` |
 | POST /containers/{id}/secrets/reveal | human + containers:Edit (Secret class) | Optional `{key?: string}` | `ContainerDetail` (returns unmasked secret env vars; agent credentials, paired phones, and View-only callers rejected with 403). A supplied key reveals only that variable. A blank key is 400. |
 | DELETE /containers/{id} | containers:Edit | query `force?`, `v?` | `ContainerActionResp` |
@@ -8480,14 +8503,98 @@ Local container console backed by any Docker Engine API v1.47 Unix socket (Docke
 | POST /containers/images/pull/stream | containers:Edit | `PullImageReq` | NDJSON with `phase`, `reference`, `status`, and optional `id`, `progress`, `current`, `total`, `digest`, `error`. Disconnect cancels the upstream pull request. |
 | POST /containers/images/prune | containers:Edit | query `dangling_only?` (default `true`) | `PruneResp` |
 | GET /containers/images/{id} | containers:View | — (`id` is an image ID or URL-encoded reference such as `mongo%3A8`) | `ImageInspectResp` (`id`, `exposed_ports[]` — the image's `Config.ExposedPorts` keys such as `27017/tcp`, sorted by port; never its `Env`); 404 when the image is not local |
-| DELETE /containers/images/{id} | containers:Edit | query `force?` | `ContainerActionResp` |
+| DELETE /containers/images/{id} | containers:Edit | query `force?`, `expected_engine?` | `ContainerActionResp`. `expected_engine?` = `<active_context>::<socket_path>` from `GET /containers/status` (the engine the person confirmed); **409** `context_changed: …` when another engine is active, nothing is removed. Absent = no check |
 | GET /containers/volumes | containers:View | — | `VolumesListResp` (`volumes[]`); each volume can carry `usage_unknown`. |
-| POST /containers/volumes/prune | containers:Edit | — | `PruneResp` |
-| DELETE /containers/volumes/{name} | containers:Edit | query `force?` | `ContainerActionResp` |
+| POST /containers/volumes/prune | containers:Edit | query `expected_engine?` | `PruneResp`. `expected_engine?` = `<active_context>::<socket_path>` from `GET /containers/status` (the engine the person confirmed); **409** `context_changed: …` when another engine is active, nothing is removed. Absent = no check |
+| DELETE /containers/volumes/{name} | containers:Edit | query `force?`, `expected_engine?` | `ContainerActionResp`. `expected_engine?` = `<active_context>::<socket_path>` from `GET /containers/status` (the engine the person confirmed); **409** `context_changed: …` when another engine is active, nothing is removed. Absent = no check |
 | GET /containers/networks | containers:View | — | `NetworksListResp` (`networks[]`) |
 | POST /containers/networks/prune | containers:Edit | — | `PruneResp` |
 | DELETE /containers/networks/{id} | containers:Edit | — | `ContainerActionResp` |
-| POST /containers/system/prune | containers:Edit | `SystemPruneReq?` (`include_volumes?`, `all_unused_images?`) | `SystemPruneResp`. `errors: [{phase, error}]` describes failed phases alongside successful results. |
+| POST /containers/system/prune | containers:Edit | query `expected_engine?`; `SystemPruneReq?` (`include_volumes?`, `all_unused_images?`) | `SystemPruneResp`. `expected_engine?` = `<active_context>::<socket_path>` from `GET /containers/status` (the engine the person confirmed); **409** `context_changed: …` when another engine is active, nothing is removed. Absent = no check. `errors: [{phase, error}]` describes failed phases alongside successful results. |
+
+## Factory
+
+Factory (`crates/otto-factory`) tracks a **work item** through
+`spec → plan → build → verify → review → ship`. One Thread Flows run sits
+behind each item (Understand → spec, Blueprint → plan, Build → build,
+Verify → verify, Review → review, Summary → the item's `result`). Ship is
+the run's pull-request preview and create. Slice 1 never merges or
+deploys, and never opens a pull request without a person's confirmation,
+even with autonomy `hands_off`.
+
+Guards are the same as Thread Flows: the `Agents` feature (GET `View`,
+otherwise `Edit`), workspace Viewer to read and Editor to change, no share
+credentials, an MCP credential only in its own workspace, and a project
+workspace for non-root callers. Every `/factory/items/{id}` route checks the
+stored item's workspace (`403` for a non-member, `404` for an unknown or
+archived item). Resolving a gate, control, directions, pull-request creation
+and delete also need a signed-in person's own credential (`403` for an
+agent's or MCP credential, which could otherwise approve its own work).
+
+| Method | Path relative to `/api/v1` | Request and response |
+|---|---|---|
+| GET | `/workspaces/{wid}/factory/items` | Optional `state=active\|done\|all` (default `all`) and `limit` (default 200, max 500). Returns `{items: FactoryItemSummary[]}`: active items first, then items finished within the last 7 days, each group newest change first. |
+| POST | `/workspaces/{wid}/factory/items` | `CreateFactoryItemReq`. `repo_id` must be a repository of this workspace whose folder is inside the workspace folder (`404`/`403` otherwise). Starts the run unless `start: false`. If the run cannot start, the item is stored as `failed` with `error` set. Returns `201` and `FactoryItemDetail`. |
+| GET | `/factory/items/{id}` | Returns `FactoryItemDetail`. |
+| PATCH | `/factory/items/{id}` | `{title?, kind?, autonomy?}`. Stored only: a started run keeps its settings. Returns `FactoryItemDetail`. |
+| POST | `/factory/items/{id}/control` | `{action: "pause"\|"resume"\|"stop"\|"retry", reason?}`. On a `queued` item, `resume`/`retry` start it and `stop` stops it. Otherwise these map to the run's Pause / Resume / Cancel / Resume. Returns `FactoryItemDetail`; `409` when the run refuses. |
+| POST | `/factory/items/{id}/gates/{gate_id}` | `{action, answer?, note?}`. `action` is one of the gate's `actions[].id`; an action with `needs_answer` requires `answer` or `note`. The gate is claimed before the effect runs: of two concurrent resolves one runs the effect and the other gets `409`; an effect that fails reopens the gate (unless a newer open gate of its key exists). Calls the matching Thread Flows operation (see below). Returns `FactoryItemDetail`; `409` when the gate is already closed; `400` for an action the gate does not offer. |
+| POST | `/factory/items/{id}/directions` | `{message, rethink?}`. Proxies the run's directions. Returns `FactoryItemDetail`; `409` before the run starts or after it settles. |
+| GET | `/factory/items/{id}/diff` | Optional `path`. Returns `{base, files: FactoryFileChange[], patch?}`. `files` are the files the run's integrations wrote, counted from the run's starting tree to its recorded end tree (or to the working tree while it runs). `patch` is that file's unified diff, only for a `path` in `files` (`404` otherwise; no other path is read). |
+| GET | `/factory/items/{id}/pull-request/preview` | Workspace Editor. Returns `FactoryPrPreview` and sends nothing. `can_open` is false, with `reason` set, when the run has not finished, a PR exists, the repository is not registered or not editable, the base is missing, `blocked_files` is non-empty (files that mix the person's own edits with the run's: commit or revert them, then preview again; always empty for an own-branch run, whose pull request is its branch), or nothing changed. |
+| POST | `/factory/items/{id}/pull-request` | `{title, body, draft, head_guard}`; `head_guard` comes from the preview (`409` if HEAD moved since). Pushes the run's branch and opens the PR in the item's `base_branch` (the Thread Flows pull-request create), resolves the `open_pr` gate and logs it. Returns `FactoryItemDetail`. |
+| DELETE | `/factory/items/{id}` | Only when `state` is `done`, `stopped` or `failed` (`409` otherwise). Archives the item: its `F-<n>` number is never reused, and the run, branch and PR are untouched. Returns `{deleted: true}` and sends `factory_item_updated` with `deleted: true`. |
+
+Every change bumps `rev` and sends `factory_item_updated` (see ws.md):
+changes made through these routes, and changes of the item's run, coalesced
+over about 0.4 s.
+
+**Gates** are derived from the run and stored. Each gate kind, when it is
+raised, and what its actions do:
+
+| `kind` | Raised when | `actions[].id` → effect |
+|---|---|---|
+| `question` | a blocking question of the run is open | `option:<n>` / `answer` → answer it; `skip` → dismiss it (the agent decides) |
+| `approve_plan` | autonomy `ask_every_gate` paused the run after planning | `approve` → continue; `change` → send the note as a direction, then continue; `stop` |
+| `finding` | a verified finding has no fixer and review has stopped working on it | `fix` (only while the run is open) → direct the lead; `accept` → stored `accepted`, listed under Known issues in the PR body; `dismiss` → stored `dismissed` (and refuted in an open run) |
+| `check_decision` | a check needs a decision | `fix` / `skip` / `not_relevant` → the check decision |
+| `resume` | the run is paused (by a person, a daemon restart, or a rethink) | `resume`, `stop` |
+| `limit` | the run is paused at a provider rate or usage limit (`state` is `waiting`) | `resume`, `stop` |
+| `conflict` | the run failed on a conflict | `retry`, `stop` |
+| `open_pr` | the run completed with nothing else open and no PR | `open_pr` → `400`: use the preview route, then confirm; `finish` → done without a PR |
+
+A record gate (`question`, `approve_plan`, `finding`, `check_decision`) is
+never raised again after it is resolved. A condition gate is raised again
+whenever its condition returns. Open gates whose condition ended are
+marked `expired`. `gates` lists open gates first, newest first.
+`resolved_by` is the person's display name.
+
+**Mapping notes (slice 1).**
+- `created_by` is the creator's user id.
+- `criteria` is always `[]` and `criterion_id` always null (Thread Flows has
+  no acceptance criteria); `plan.risks` is `[]`.
+- `estimate` is null.
+- `branch` is the run's own branch: an item's run asks for
+  `factory/<key>` (e.g. `factory/F-12`; suffixed `-2`… when taken). Null
+  means the changes are in the person's checkout (a read-only run, or one
+  from before own branches).
+- A check's `run_by` is `"otto"` when the daemon ran the command itself and
+  `"agent"` otherwise; `duration_secs` is the measured run, rounded up to a
+  whole second (null when not measured).
+- An agent's `last_message` is its live line's last reply (≤ 400
+  characters); `activity` is the flow agent's live line; `quiet_secs` counts
+  from its last activity (its heartbeat before any).
+- `pr.state` is `draft` or `open`, from what was requested; Otto does not
+  follow the PR afterwards.
+- `FactoryTask.status` adds `skipped` (a task set aside by a stop or a
+  dropped stage) to the contract's values.
+- `cost.usd` is the sum of each agent's tokens × its model price
+  (`estimated: true`), and null when any agent that used tokens has no known
+  price.
+- A finding's `excerpt` is read from the repository (±3 lines), only for a
+  relative path that stays inside it after symlinks are resolved.
+- When Settings → Storage removes the run, the item keeps its last cached
+  summary.
 
 ## Thread Flows
 
@@ -8506,7 +8613,7 @@ gives every user implicit membership.
 | PUT | `/thread-flows/presets/{id}` | `UpdateFlowPresetReq`. Returns the updated preset. |
 | DELETE | `/thread-flows/presets/{id}` | For a built-in override, optional `workspace_id`. Returns `{deleted: true, reset_builtin: boolean}`. |
 | GET | `/workspaces/{wid}/thread-flows` | Optional `session_id`, `status` and `limit` (default 50, maximum 500). Returns `{runs: ThreadFlowRun[]}`, newest first. |
-| POST | `/workspaces/{wid}/thread-flows/start` | `StartThreadFlowReq`. Returns `201` and `FlowRunSnapshot`. |
+| POST | `/workspaces/{wid}/thread-flows/start` | `StartThreadFlowReq` (`branch?`: the run's branch name, suffixed `-2`, `-3`… when taken, `400` when Git would refuse it; `base?`: a commit-ish the branch starts from, resolved at start, `400` when it is not a commit or the flow folder is not inside one repository; both ignored for read-only flows). Returns `201` and `FlowRunSnapshot`. A run that writes works on its **own branch** (default `otto/flow-<last 8 of the run id>`) cut from `base` or the checkout's HEAD commit (a detached HEAD's commit; an empty root commit in a repository without commits), checked out in its own worktree under the daemon's data folder; tasks integrate into it and each integration is a commit on it, so the person's checkout is never written, switched or read again (switching branches, committing or pulling there does not affect the run). With several repositories each gets its own branch and worktree. A branch or worktree that cannot be made fails the run at once. `ThreadFlowRun` then carries `branch`, `base_branch` (null for a detached HEAD or explicit commit), `base_sha`, `worktree_path` (the flow folder in the run's worktree; null once removed), `branches[]` (`FlowBranch` `{repo, branch, base_branch, base_sha, checkout, worktree_path}` per repository) and `branch_notice` (e.g. the checkout had uncommitted changes, which are not on the branch). When the run is completed or cancelled its worktree's leftovers are committed as `wip: Otto flow leftovers` and the worktree is removed; the branch is never deleted. Resume re-attaches the worktree or checks the branch out again. A task whose files conflict with what is already on the branch pauses the run with the files named; Resume rebuilds that task from the branch. Rows from before own branches have these fields null/empty (they worked in the checkout and keep its branch guard). |
 | GET | `/thread-flows/{run_id}` | Returns `FlowRunSnapshot`. |
 | POST | `/thread-flows/{run_id}/control` | `{action, step_key?, reason?, adopt_reply?}`. Returns `FlowRunSnapshot`. |
 | POST | `/thread-flows/{run_id}/directions` | `{message, rethink?: boolean}`. A signed-in workspace editor with Agents Edit can redirect future turns. Returns `FlowRunSnapshot`. |
@@ -8515,7 +8622,8 @@ gives every user implicit membership.
 | POST | `/thread-flows/{run_id}/checks` | `AddFlowCheckReq`. Returns `201` and the check (source `user`). |
 | PATCH | `/thread-flows/{run_id}/checks/{cid}` | `UpdateFlowCheckReq`. Returns the check. |
 | POST | `/thread-flows/checks/{cid}/api-run` | Agents Edit, and API Client Edit since it writes there (403 otherwise). `{base_url}`. Runs an `api` check's `requests` through the API client and returns `ApiCheckRun`. Only a worker session of the run that owns the check may call it (403 otherwise, and for a person's token). `base_url` must be `http(s)://127.0.0.1`, `localhost` or `[::1]` (400 otherwise) on the port the daemon chose for the check's latest verifier turn and gave it in the prompt (400 on another port, 409 before any verifier turn); 400 for a check without requests, or with a request url that puts anything but a path, query or fragment right after `{{base_url}}`. |
-| POST | `/thread-flows/{run_id}/pull-request` | Agents Edit. `FlowPullRequestReq` `{dry_run, title?, description?, target_branch?, draft?, head?, repo?}`. With `dry_run: true` returns `FlowPullRequestPreview` `{repo, repos, repo_id, repository, target_branch, branch, commit_message, title, description, draft, files, commits_ahead, blocked_files, head, target_missing}` and sends nothing. A run in a folder holding several repositories side by side (the flow folder is not itself in Git) has one pull request per repository: `repo` names the repository's folder (`400` listing them when it is missing or unknown; omit it, `""`, when the flow folder is inside the repository), every field below is about that repository, and `repos` lists the folders of every repository the run wrote to. `repo_id`/`repository` are null when the folder's Git root is not a repository registered in Otto that the caller can edit; `branch` is `flow/<slug>`; `files` are the files the run's integrations wrote into the checkout that differ between the run's starting tree and the tree recorded when it ended (never other edits in the checkout); `commits_ahead` (`"<sha> <subject>"`, at most 50) are HEAD's commits the target lacks, which the PR includes; `blocked_files` are changed files that mix the person's edits with the run's: they already had uncommitted edits when the run started, or their end differs from what the run last wrote there (edited after the run wrote it, or a later task built on the person's edit); `head` is the checkout's HEAD the branch is cut from; `target_missing` is true when the target is neither on origin nor local (`commits_ahead` is then empty and unknown). Title defaults to the run title, description to the goal and final report, target to the repository's default branch. Without `dry_run` it creates the branch from HEAD in a temporary worktree, commits only those files (no hooks, no AI attribution), pushes it (with a lease when an earlier attempt already pushed that flow-owned branch), opens the PR and returns `201` with the `FlowPullRequest` recorded on the run (`thread_flow_updated` kind `run`). The person's checkout is never committed in or switched; the run's changes stay uncommitted there. `409` when `head` is given and HEAD moved since, the target is missing, the run has no recorded end tree (finished before this build, or without its Summary) or its tasks landed before the files they wrote were recorded, is not completed, already has a PR for that repository (the recorded `FlowPullRequest` carries `repo` when it is not `""`), wrote no files, has `blocked_files`, or its repository is not registered. |
+| POST | `/thread-flows/{run_id}/pull-request` | Agents Edit. `FlowPullRequestReq` `{dry_run, title?, description?, target_branch?, draft?, head?, repo?}`. With `dry_run: true` returns `FlowPullRequestPreview` `{repo, repos, repo_id, repository, target_branch, branch, commit_message, title, description, draft, files, commits_ahead, blocked_files, head, target_missing}` and sends nothing. A run in a folder holding several repositories side by side (the flow folder is not itself in Git) has one pull request per repository: `repo` names the repository's folder (`400` listing them when it is missing or unknown; omit it, `""`, when the flow folder is inside the repository), every field below is about that repository, and `repos` lists the folders of every repository the run wrote to. `repo_id`/`repository` are null when the folder's Git root is not a repository registered in Otto that the caller can edit; `branch` is `flow/<slug>` (for an own-branch run: the run's own branch); `files` are the files the run's integrations wrote into the checkout that differ between the run's starting tree and the tree recorded when it ended (never other edits in the checkout); `commits_ahead` (`"<sha> <subject>"`, at most 50) are HEAD's commits the target lacks, which the PR includes; `blocked_files` are changed files that mix the person's edits with the run's: they already had uncommitted edits when the run started, or their end differs from what the run last wrote there (edited after the run wrote it, or a later task built on the person's edit); `head` is the checkout's HEAD the branch is cut from; `target_missing` is true when the target is neither on origin nor local (`commits_ahead` is then empty and unknown). Title defaults to the run title, description to the goal and final report, target to the repository's default branch. Without `dry_run` it creates the branch from HEAD in a temporary worktree, commits only those files (no hooks, no AI attribution), pushes it (with a lease when an earlier attempt already pushed that flow-owned branch), opens the PR and returns `201` with the `FlowPullRequest` recorded on the run (`thread_flow_updated` kind `run`). The person's checkout is never committed in or switched; the run's changes stay uncommitted there. **Own-branch runs** (`ThreadFlowRun.branch` set): the pull request is the run's branch as it is — `head` is the branch's tip, `files` are the files it changed since `base_sha`, `commits_ahead` are the branch's commits the target lacks (the run's own commits included), `blocked_files` is always `[]`, and creation pushes that branch from the repository (no temporary worktree, no new commit); it works after the run ended and its worktree was removed; `409` when `head` is given and the branch moved since. `409` when `head` is given and HEAD moved since, the target is missing, the run has no recorded end tree (finished before this build, or without its Summary) or its tasks landed before the files they wrote were recorded, is not completed, already has a PR for that repository (the recorded `FlowPullRequest` carries `repo` when it is not `""`), wrote no files, has `blocked_files`, or its repository is not registered. |
+| POST | `/thread-flows/{run_id}/apply` | Agents Edit; a real apply needs a signed-in person (`403` otherwise). `FlowApplyReq` `{dry_run?, repo?}` (`repo`: the repository's folder in a multi-repository run, `400` listing them when unknown). Brings an own-branch run's branch into the person's checkout, never forced: returns `FlowApplyResult` `{repo, branch, checkout, checkout_branch, mode, files, blocked, applied, head}` where `mode` is `up_to_date` (nothing to do), `fast_forward` (HEAD is behind the branch) or `merge` (both moved: a merge commit `Merge Otto flow branch <branch>`, hooks off, only when `git merge-tree` finds no conflict); `files` are what the branch changes relative to HEAD; `head` is the checkout's HEAD after the call. Refused (`blocked` set on a dry run, `409` with the same reason otherwise) when the checkout has uncommitted tracked changes, is mid-merge, has no commits, or the branch conflicts with it (the conflicting files are named); nothing is stashed, reset or forced, and a failed merge is aborted. `409` for a run without its own branch. |
 | GET | `/thread-flows/{run_id}/checks/{cid}/evidence/{round}/{name}` | Agents View. One evidence file the verifier produced for that check and round (a name listed in that round's `CheckEvidence.files`; a task's own verification, round 0, names its files `folder/name`, one folder per verification, sent percent-encoded as one segment): PNG, JPEG, GIF, WebP, JSON or text at most 5 MB, or HTML (`.html`/`.htm`, `text/html`) at most 2 MB, served with its content type, `nosniff` and `Content-Security-Policy: sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:` for every file, so a file opened directly never runs script or reaches the daemon's origin. A `ui` check passes on an image or an HTML snapshot. `404` for any other name. Files are kept with the run. |
 | GET | `/thread-flows/{run_id}/attachments/{n}` | Agents View. Attachment `n` (0-based, the order of `ThreadFlowRun.attachments`) of the run's request, served with its content type, `nosniff` and the evidence files' `Content-Security-Policy`. `404` past the list. |
 | POST | `/thread-flows/{run_id}/findings` | `ReportFlowFindingReq`. Returns the finding with fingerprint and dedup disposition. |
@@ -8599,9 +8707,19 @@ the preceding Git source checkpoint.
 `instructions`, `discovery_passes` (1..=10, default 1), `finding_target`
 (0..=500, default 0), `speedup_target` (null or a multiplier greater than 1
 up to 10000), `verify_fix_rounds` (0..=20, default 3),
-`pause_after_planning` (default false), `explore_on_miss` and
+`pause_after_planning` (default false), `checks_run_by_daemon` (default
+false; true: the daemon runs command checks itself, under the verifier
+provider's session sandbox), `explore_on_miss` and
 `keep_only_measured_wins` (default false), `min_gain_pct` (0..=1000, default
-5), `explore_rounds` (0..=20, default 4) and `checks` (default `[]`, at
+5), `explore_rounds` (0..=20, default 4), `depth` (`quick` | `standard` |
+`deep`, default `standard`), `turn_budgets` (`{planner, plan_reviewer,
+builder, verifier, reviewer, summary}` seconds, each `null` = the depth's
+default and `0` = none; Standard: 600, 300, 1200, 480, 480, 180; Quick has no
+plan reviewer and a 900 s builder; Deep doubles), `run_budget_secs` and
+`run_budget_tokens` (`null` = the depth's default: 1 h / 3 h / 8 h and 5 M /
+20 M / 60 M fresh tokens; `0` = none), `question_auto_answer_secs` (`null` or
+`0` = wait for the person, the default; a number of seconds lets the lead
+answer after it; a run with `delegate_questions_to_ai` answers at once), `max_checks_per_task` (`null` = 2 / 4 / 8 by depth) and `checks` (default `[]`, at
 most 100): a preset's standing checks, each `{title, detail?, kind, priority,
 command?, how?, expect?, metric?, requests?, method?}`, validated like a check a
 person adds (a `command` or `metric` check needs its command, an `api` check
@@ -8651,7 +8769,49 @@ levels down) works over all of them: its `context_digest` carries `repos`
 `null`, `[]` and `""`. Run metrics
 include `tokens_in`, `tokens_out`, `tokens_cached`, `tokens_saved_estimate`,
 `budget_utilization_pct`, `active_secs`, `lock_wait_secs`, `heavy_lock_holder`,
-`heavy_lock_queue_depth`, and `resources`. Resource samples contain
+`heavy_lock_queue_depth`, `resources`, `wall_secs` (seconds the run worked:
+running with no blocking question open; waiting on a person, paused and
+parked time do not count), `budget_hits`, `budget_base_wall_secs` and
+`budget_base_tokens` (the usage at the last budget hit; `null` before one)
+and `budget_exhausted_agents`.
+
+**Governed runs.** Beside the step loop the daemon enforces each role's turn
+budget: at 80% the agent's thread gets a wrap-up note, at 100% a stop-and-
+report note (the agent is listed in `budget_exhausted_agents`; a builder's
+integrated task then gets one `Follow-up: …` task), and a builder, plan
+reviewer or summarizer still running at 150% is ended with a stand-in report
+for its turn, keeping its folder, and the run continues (a plan review that
+times out lets the plan proceed with a note). Reaching the run budget parks
+the run (`paused`, `error_message` starting `Budget reached:`); each Resume
+grants one full budget from the usage at that hit. By default a blocking
+question waits for the person. With `question_auto_answer_secs` set (or
+questions delegated to AI, which answers at once) it gets `auto_answer_at`;
+then the lead answers with `recommended` (`status: answered_ai`,
+`answered_by: "ai"`, the answer saying the person did not answer in time).
+A question whose text, context, options or recommendation waives or weakens
+verification (skip, disable, ignore, bypass, xfail, mute, suppress, comment
+out, remove or delete a test or check, …), is outward-facing or
+irreversible (push, merge, deploy, publish, release, force, reset, revert,
+drop, production, credentials, secrets, tokens, …), or is the
+pause-after-planning gate never gets a deadline, even when delegated, and
+says so in its `context`. Quick depth skips the
+blueprint's coverage reviewer, and every depth sets aside a task's checks
+over `max_checks_per_task` (`not_relevant`, decided by `plan`).
+
+**Stopped runs.** A run that stops is parked (`paused`) when Resume can fix
+it without changing the plan (the caller's branch moved, a provider limit, a
+missing tool, a timed-out, stalled or unstoppable agent, a heavy-lock wait, a
+budget) with `error_message` saying what Resume does; other errors fail it.
+Every failed, cancelled or paused run gets `outcome` (`{kind, reason,
+next_action, resume, recoverable, tasks: [{task_id, seq, title, state,
+detail, fix_rounds_used, fix_round_cap, budget_exhausted}], files_changed,
+checks_passed, checks_failed, checks_pending, findings_open, findings_fixed,
+work_paths, lock_waits: [{label, secs}], written_by, at}`) and, unless an
+agent already wrote one, a Markdown `summary_markdown` from the store. Resume
+clears both. A task whose builder finished stays `in_progress` when the run
+stops (never reset to `pending`).
+
+Resource samples contain
 `free_disk_gb`, `cpu_load_pct`, `ram_used_pct`, `warning`, and `sampled_at`.
 Comparison rows contain `metric`, `baseline`, `after`, `delta`, `improved`,
 and `unit`. Skill check rows contain `skill`, `kind`, `passed`, and `detail`.
@@ -8764,7 +8924,11 @@ recording; the blueprint may link but never drop or edit them). `attempts` count
 `rounds_allowed` starts at `verify_fix_rounds`. `preexisting` marks a check
 that failed on the untouched baseline. `evidence` keeps the last three rounds
 of `{round, kind, passed, summary, command, exit_code, output_tail, value,
-files, session_id, at, api?}` (kind `command`, `http`, `image`, `metric` or
+files, session_id, at, api?, run_by, duration_secs?, lock_wait_secs?,
+timed_out, blocked?}` (`run_by` `otto` when the daemon ran the command
+itself, else `agent` — the default for rows stored before it; Otto's runs
+add `duration_secs`, `lock_wait_secs`, `timed_out`, and `blocked` with what
+the sandboxed run lacked, which sends the check to the person; kind `command`, `http`, `image`, `metric` or
 `note`). Round `0` on an agent-verified check is the verification of the
 task it is linked to alone, on that task's copy before integration (no
 attempt counted; kept beside the last three rounds; the Verify stage verifies
@@ -8837,3 +9001,16 @@ it. `otto.report_flow_finding` uses the finding status route when
 `finding_id` is supplied. Run-ID tools accept `workspace_id` as a constraint.
 Workspace-pinned tokens supply it, and the REST handler compares it with the
 stored run's workspace. See [live Thread Flow events](./ws.md#thread-flow-updates).
+
+**Live line (Thread Flows agents + Workflows steps).** `ThreadFlowAgent` gains
+`last_message?: string|null` (the agent's newest message this turn, redacted,
+whitespace-collapsed, ≤ 400 chars), `last_activity_at?: string|null` and
+`quiet_secs: number` (migration 0315); `activity` is now the live line
+("Editing src/x.rs", "Running cargo test -p x", "Ran cargo test · exit 1",
+"Waiting for approval", "Thinking"). Quiet = no timeline change, no output and
+no open command/tool on a live process: ≥ 240 s shown as quiet, ≥ 600 s one
+nudge, ≥ 1200 s status `stalled` + a root-thread notice (nothing is stopped).
+`NodeRunState.activity` (`NodeActivity`) gains `live?: LiveLine` =
+`{ activity, detail?, last_message?, last_activity_at?, tool_kind? }`
+(`tool_kind`: edit|command|read|search|web|tool|subagent|approval|thinking|message).
+Only a tool call's subject is shown, never its output; PTY steps have no `live`.

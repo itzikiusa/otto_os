@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { ReportReturn, reportQuickFilters } from '../src/modules/ide/security/reportReturn.ts';
+import { panelFailureText, ReportReturn, reportQuickFilters, settingsButton } from '../src/modules/ide/security/reportReturn.ts';
 import type { ProjectScans, RunDastRequest, SecurityScanSummary } from '../src/lib/api/types/ide-security.ts';
 import {
   activeDastPrompt, confirmPassivePrompt, owaspZapPrompt, scheduledActivePrompt,
@@ -66,6 +66,22 @@ test('reopening settings discards an edited draft and restores the saved schedul
   assert.equal(state.cron, '0 9 * * *');
   assert.equal(state.timezone, 'UTC');
   assert.equal(state.schedulePreview, overview.schedule);
+});
+
+test('Settings is pressed only while open and disabled only, with a reason, before settings load', () => {
+  assert.deepEqual(settingsButton(false, true), { disabled: false, expanded: false, title: 'Show scan settings' });
+  assert.deepEqual(settingsButton(true, true), { disabled: false, expanded: true, title: 'Hide scan settings' });
+  // Open but nothing to show yet: never drawn as pressed, and the tooltip says why it waits.
+  const waiting = settingsButton(true, false);
+  assert.equal(waiting.disabled, true);
+  assert.equal(waiting.expanded, false);
+  assert.match(waiting.title, /load with/);
+});
+
+test('a panel that fails to render says what to do before the cause', () => {
+  const svelte = new Error('each_key_duplicate\nKeyed each block has duplicate key `frameworks/c_cpp` at indexes 7 and 8');
+  assert.equal(panelFailureText(svelte), 'Retry, or reload Otto if it happens again. (each_key_duplicate)');
+  assert.equal(panelFailureText(undefined), 'Retry, or reload Otto if it happens again.');
 });
 
 test('idle polling is slower and skips unchanged findings and diagnostics', async () => {

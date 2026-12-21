@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { keyAt } from '../../lib/eachKeys';
   import { getCollator } from '../../lib/intlCache';
   const PR_COLLATOR = getCollator();
   // The stage's "Pull requests" view (T3's footer git icon): the project's PRs
@@ -252,7 +253,7 @@
           />
         {/snippet}
         <ul class="tpr-list">
-          {#each shown as p (p.number)}
+          {#each shown as p, pi (keyAt(p.number, pi))}
             {@const targetRepoId = loadedRepoId ?? repo!.id}
             <li class="tpr-row reveal-host">
               <button

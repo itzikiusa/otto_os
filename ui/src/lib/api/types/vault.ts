@@ -371,4 +371,6 @@ export interface VaultDocsRun {
   error: string | null;
   started_at: string;
   finished_at: string | null;
+  /** Library skills the run was started with (reused by resume). */
+  skills?: string[];
 }

@@ -1293,6 +1293,12 @@ impl super::GitProvider for Bitbucket {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!({ "raw": c.body }));
         if let Some(path) = &c.path {
+            // Bitbucket Cloud cannot pin an inline comment to a commit: it
+            // anchors on the PR's current diff. When the client names the
+            // commit its line refers to and the head has moved since, refuse
+            // (Conflict) rather than put the comment beside different code.
+            self.check_head_now(r, number, c.commit_id.as_deref())
+                .await?;
             body.insert("inline".into(), inline_anchor(c, path));
         }
         if let Some(reply_to) = &c.in_reply_to {

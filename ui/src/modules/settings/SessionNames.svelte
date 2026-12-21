@@ -17,6 +17,7 @@
   import SectionIntro from './SectionIntro.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { guardUnsaved } from '../../lib/leaveGuard';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import type {
     NameThemesResp,
     NameThemeInfo,
@@ -54,6 +55,8 @@
   $effect(() => {
     void load();
   });
+  // A theme added, deleted or made active on another window or device.
+  useResourceSync({ kinds: ['name_theme'], refetch: () => { if (!busy()) return load(); } });
 
   async function load(): Promise<void> {
     const seq = typeof loadSeq === 'number' ? ++loadSeq : 0;

@@ -400,7 +400,11 @@ export function normalizeNotebookOutputs(outputs: readonly NotebookOutput[]): No
       }
       const html = joinLines(data['text/html']).trim();
       if (html) {
-        items.push({ kind: 'html', mime: 'text/html', text: html });
+        // Plotly/Altair/Bokeh/Folium emit HTML that only draws through <script>; the
+        // sandboxed frame runs none, so say why the box may be empty.
+        items.push(/<script\b/i.test(html)
+          ? { kind: 'html', mime: 'text/html', text: html, note: 'This output needs scripts (an interactive chart or map), which don’t run in Otto notebooks.' }
+          : { kind: 'html', mime: 'text/html', text: html });
         continue;
       }
       const jsonVal = data['application/json'];

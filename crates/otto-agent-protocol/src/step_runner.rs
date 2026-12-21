@@ -433,8 +433,10 @@ impl ThreadStepRunner {
             _place = Some(p);
         }
         let ev2 = ev.clone();
+        // A person's steer may start a turn just as the step's last one
+        // ended: wait it out and send after it, never fail the step on it.
         let run = otto_core::heap(|| {
-            self.rt.run_turn(id, &req, opts, move |e| {
+            self.rt.run_turn_when_free(id, &req, opts, move |e| {
                 let _ = ev2.send(e);
             })
         });

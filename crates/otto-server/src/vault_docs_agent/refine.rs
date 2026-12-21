@@ -212,6 +212,7 @@ pub(super) async fn refine(
         error: None,
         started_at: chrono::Utc::now().to_rfc3339(),
         finished_at: None,
+        skills: Vec::new(),
     };
     if let Err(e) = repo.upsert(&run_row(&turn_run)).await {
         warn!("vault_docs: persist refine turn {turn_id}: {e}");

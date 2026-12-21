@@ -679,6 +679,353 @@ async fn import_writes_a_private_kubeconfig_and_validates_it() {
     assert_eq!(st, StatusCode::BAD_REQUEST);
 }
 
+/// A pasted kubeconfig carrying a recognisable credential, so a test can
+/// assert it never reaches a response.
+fn pasted_kubeconfig(token: &str) -> String {
+    format!(
+        "apiVersion: v1\nkind: Config\ncurrent-context: kind-kind\nclusters:\n- name: kind-local\n  cluster:\n    server: https://127.0.0.1:6443\ncontexts:\n- name: kind-kind\n  context:\n    cluster: kind-local\n    user: kind-kind\n- name: prod\n  context:\n    cluster: kind-local\n    user: kind-kind\n    namespace: shop\nusers:\n- name: kind-kind\n  user:\n    token: {token}\n"
+    )
+}
+
+/// Every file in Otto's kube dir (a leftover temp file shows up here).
+fn kube_dir_entries(ctx: &TestCtx) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(ctx.data_dir.path().join("kube"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    v.sort();
+    v
+}
+
+/// Drain `K8sClusterUpdated` events from `rx` as `(cluster_id, deleted)`.
+fn cluster_events(rx: &mut broadcast::Receiver<Event>) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let Event::K8sClusterUpdated {
+            cluster_id,
+            deleted,
+        } = ev
+        {
+            out.push((cluster_id.to_string(), deleted));
+        }
+    }
+    out
+}
+
+/// Two replaces of one cluster's kubeconfig at once: they run one after the
+/// other, so the stored file is always the one the saved row came from —
+/// never a rollback to the original over the other's saved file.
+#[tokio::test]
+async fn concurrent_kubeconfig_replaces_keep_the_file_and_row_in_step() {
+    let (ctx, user) = TestCtx::new().await;
+    let (st, c, t) = call(
+        &ctx,
+        &user,
+        "POST",
+        "/k8s/clusters/import",
+        Some(
+            serde_json::json!({"name": "race", "kubeconfig_yaml": pasted_kubeconfig("orig-0000")}),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{t}");
+    let id = c["id"].as_str().unwrap().to_string();
+    let path = PathBuf::from(c["kubeconfig_path"].as_str().unwrap());
+    for round in 0..8 {
+        let (_, cur, _) = call(&ctx, &user, "GET", &format!("/k8s/clusters/{id}"), None).await;
+        let (a, b) = (
+            pasted_kubeconfig(&format!("a-{round}")),
+            pasted_kubeconfig(&format!("b-{round}")),
+        );
+        let uri = format!("/k8s/clusters/{id}");
+        let patch = |y: &str| {
+            Some(
+                serde_json::json!({"kubeconfig_yaml": y, "expected_updated_at": cur["updated_at"]}),
+            )
+        };
+        let ((sa, _, ta), (sb, _, tb)) = tokio::join!(
+            call(&ctx, &user, "PATCH", &uri, patch(&a)),
+            call(&ctx, &user, "PATCH", &uri, patch(&b)),
+        );
+        let ok: Vec<&str> = [(sa, a.as_str()), (sb, b.as_str())]
+            .into_iter()
+            .filter(|(s, _)| *s == StatusCode::OK)
+            .map(|(_, y)| y)
+            .collect();
+        assert_eq!(
+            ok.len(),
+            1,
+            "exactly one replace wins: {sa} {ta} / {sb} {tb}"
+        );
+        assert!(
+            [sa, sb].contains(&StatusCode::CONFLICT),
+            "the loser is told the cluster changed: {sa} {ta} / {sb} {tb}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap().trim(),
+            ok[0].trim(),
+            "the file is the winner's"
+        );
+        assert_eq!(kube_dir_entries(&ctx), vec![format!("{id}.yaml")]);
+    }
+}
+
+#[tokio::test]
+async fn replace_kubeconfig_keeps_the_id_and_swaps_the_file() {
+    let (ctx, user) = TestCtx::new().await;
+    let old_yaml = pasted_kubeconfig("old-secret-token-1111");
+    let (st, c, t) = call(
+        &ctx,
+        &user,
+        "POST",
+        "/k8s/clusters/import",
+        Some(serde_json::json!({"name": "rancher", "kubeconfig_yaml": old_yaml})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{t}");
+    let id = c["id"].as_str().unwrap().to_string();
+    let path = PathBuf::from(c["kubeconfig_path"].as_str().unwrap());
+    let mut rx = ctx.events.subscribe();
+
+    // Valid replace: same id, same path, new bytes, 0600, nothing echoed.
+    let new_yaml = pasted_kubeconfig("rotated-secret-token-2222");
+    let (st, up, t) = call(
+        &ctx,
+        &user,
+        "PATCH",
+        &format!("/k8s/clusters/{id}"),
+        Some(serde_json::json!({"kubeconfig_yaml": new_yaml, "expected_updated_at": c["updated_at"]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{t}");
+    assert_eq!(up["id"], id.as_str());
+    assert_eq!(up["source"], "imported");
+    assert_eq!(up["context_name"], "kind-kind", "current context kept");
+    assert_eq!(up["kubeconfig_path"], c["kubeconfig_path"]);
+    assert!(!t.contains("rotated-secret-token") && !t.contains("old-secret-token"));
+    assert!(!t.contains("kubeconfig_yaml"));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap().trim(),
+        new_yaml.trim()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    assert_eq!(kube_dir_entries(&ctx), vec![format!("{id}.yaml")]);
+    assert_eq!(cluster_events(&mut rx), vec![(id.clone(), false)]);
+    let audited: Vec<(String, String)> =
+        sqlx::query_as("SELECT action, COALESCE(detail, '') FROM audit_log WHERE target = ?")
+            .bind(&id)
+            .fetch_all(&ctx.pool)
+            .await
+            .unwrap();
+    assert!(
+        audited
+            .iter()
+            .any(|(a, d)| a == "k8s.replace_kubeconfig" && !d.contains("secret-token")),
+        "{audited:?}"
+    );
+
+    // A new context from the new file can be chosen in the same save.
+    let (st, up, t) = call(
+        &ctx,
+        &user,
+        "PATCH",
+        &format!("/k8s/clusters/{id}"),
+        Some(serde_json::json!({"kubeconfig_yaml": new_yaml, "context_name": "prod"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{t}");
+    assert_eq!(up["context_name"], "prod");
+
+    // Every refused replace leaves the stored file exactly as it was and no
+    // temp file behind.
+    let before = std::fs::read(&path).unwrap();
+    let refused = [
+        (
+            serde_json::json!({"kubeconfig_yaml": "apiVersion: v1\nusers: [unclosed"}),
+            StatusCode::BAD_REQUEST,
+            "not valid YAML",
+        ),
+        (
+            serde_json::json!({"kubeconfig_yaml": pasted_kubeconfig("x"), "context_name": "nope"}),
+            StatusCode::BAD_REQUEST,
+            "not found in the new kubeconfig",
+        ),
+        (
+            serde_json::json!({"kubeconfig_yaml": "apiVersion: v1\nkind: Config\ncontexts:\n- name: kind-kind\n  context: {cluster: c, user: u}\nusers:\n- name: u\n  user:\n    exec:\n      apiVersion: client.authentication.k8s.io/v1beta1\n      command: bash\n      args: [\"-c\", \"id\"]\n"}),
+            StatusCode::BAD_REQUEST,
+            "bash",
+        ),
+        (
+            serde_json::json!({"kubeconfig_yaml": format!("{}# {}\n", new_yaml, "x".repeat(1024 * 1024))}),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "1 MiB",
+        ),
+        (
+            serde_json::json!({"kubeconfig_yaml": new_yaml, "expected_updated_at": c["updated_at"]}),
+            StatusCode::CONFLICT,
+            "changed",
+        ),
+    ];
+    for (body, want, needle) in refused {
+        let (st, _, t) = call(
+            &ctx,
+            &user,
+            "PATCH",
+            &format!("/k8s/clusters/{id}"),
+            Some(body),
+        )
+        .await;
+        assert_eq!(st, want, "{t}");
+        assert!(t.contains(needle), "{needle}: {t}");
+        assert!(!t.contains("secret-token"), "{t}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "file untouched after {needle}"
+        );
+        assert_eq!(kube_dir_entries(&ctx), vec![format!("{id}.yaml")]);
+    }
+    let (_, got, _) = call(&ctx, &user, "GET", &format!("/k8s/clusters/{id}"), None).await;
+    assert_eq!(
+        got["context_name"], "prod",
+        "row untouched by refused saves"
+    );
+
+    // Blank YAML keeps the stored file (a rename still saves).
+    let (st, up, t) = call(
+        &ctx,
+        &user,
+        "PATCH",
+        &format!("/k8s/clusters/{id}"),
+        Some(serde_json::json!({"kubeconfig_yaml": "  ", "name": "rancher-2"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{t}");
+    assert_eq!(up["name"], "rancher-2");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    // Path-based and EKS clusters are not replaced by pasted YAML.
+    let file = create_cluster(&ctx, &user).await;
+    let (st, _, t) = call(
+        &ctx,
+        &user,
+        "PATCH",
+        &format!("/k8s/clusters/{}", file["id"].as_str().unwrap()),
+        Some(serde_json::json!({"kubeconfig_yaml": new_yaml})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{t}");
+    assert!(t.contains("kubeconfig_path"), "{t}");
+}
+
+#[tokio::test]
+async fn cluster_create_update_and_delete_each_broadcast() {
+    let (ctx, user) = TestCtx::new().await;
+    let mut rx = ctx.events.subscribe();
+    let c = create_cluster(&ctx, &user).await;
+    let id = c["id"].as_str().unwrap().to_string();
+    assert_eq!(cluster_events(&mut rx), vec![(id.clone(), false)]);
+
+    let (st, _, t) = call(
+        &ctx,
+        &user,
+        "PATCH",
+        &format!("/k8s/clusters/{id}"),
+        Some(serde_json::json!({"name": "renamed"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{t}");
+    assert_eq!(cluster_events(&mut rx), vec![(id.clone(), false)]);
+
+    let (st, imported, t) = call(
+        &ctx,
+        &user,
+        "POST",
+        "/k8s/clusters/import",
+        Some(serde_json::json!({"name": "p", "kubeconfig_yaml": pasted_kubeconfig("t")})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{t}");
+    assert_eq!(
+        cluster_events(&mut rx),
+        vec![(imported["id"].as_str().unwrap().to_string(), false)]
+    );
+
+    let (st, _, _) = call(&ctx, &user, "DELETE", &format!("/k8s/clusters/{id}"), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(cluster_events(&mut rx), vec![(id.clone(), true)]);
+
+    // A refused write announces nothing.
+    let (st, _, _) = call(
+        &ctx,
+        &user,
+        "PATCH",
+        &format!("/k8s/clusters/{}", imported["id"].as_str().unwrap()),
+        Some(serde_json::json!({"kubeconfig_yaml": "a: [b"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(cluster_events(&mut rx).is_empty());
+}
+
+#[tokio::test]
+async fn preview_lists_the_contexts_of_an_unsaved_kubeconfig() {
+    let (ctx, user) = TestCtx::new().await;
+    let yaml = pasted_kubeconfig("preview-secret-token-3333");
+    let (st, body, t) = call(
+        &ctx,
+        &user,
+        "POST",
+        "/k8s/discover",
+        Some(serde_json::json!({"kubeconfig_yaml": yaml})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{t}");
+    let names: Vec<&str> = body["contexts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["kind-kind", "prod"]);
+    assert_eq!(body["contexts"][0]["current"], true);
+    assert!(!t.contains("preview-secret-token"), "{t}");
+    // Nothing is written for a preview.
+    assert!(!ctx.data_dir.path().join("kube").exists());
+
+    // A file path works too (the user's own file, read in place).
+    let file = ctx.user_dir.path().join("rotated.yaml");
+    std::fs::write(&file, &yaml).unwrap();
+    let (st, body, t) = call(
+        &ctx,
+        &user,
+        "POST",
+        "/k8s/discover",
+        Some(serde_json::json!({"kubeconfig_path": file.to_string_lossy()})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{t}");
+    assert_eq!(body["contexts"].as_array().unwrap().len(), 2);
+    assert!(!t.contains("preview-secret-token"), "{t}");
+
+    for bad in [
+        serde_json::json!({}),
+        serde_json::json!({"kubeconfig_yaml": yaml, "kubeconfig_path": file.to_string_lossy()}),
+        serde_json::json!({"kubeconfig_yaml": "a: [b"}),
+        serde_json::json!({"kubeconfig_path": "/definitely/not/here.yaml"}),
+    ] {
+        let (st, _, t) = call(&ctx, &user, "POST", "/k8s/discover", Some(bad)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{t}");
+    }
+}
+
 #[tokio::test]
 async fn test_endpoint_uses_base_args_and_reports_server_version() {
     let (ctx, user) = TestCtx::new().await;

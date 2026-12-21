@@ -24,6 +24,7 @@ import {
   usageParts,
   type ToolCallBlock,
 } from '../src/modules/agents/conversation/format.ts';
+import { HTML_PREVIEW_BASE } from '../src/lib/render/previewText.ts';
 import { htmlDoc, parseDelimited, prettyJson, previewKind, previewKindForLang, requestKind } from '../src/modules/agents/conversation/preview.ts';
 import { ensureHljs, highlightLines, splitHighlighted } from '../src/lib/hl.ts';
 import type { Block, ToolKind, ToolResult, Turn, TurnUsage } from '../src/lib/api/types.ts';
@@ -269,7 +270,9 @@ test('preview parsers: kinds, CSV/TSV, JSON, HTML documents', () => {
   assert.equal(prettyJson('{"a":[1,2]}'), '{\n  "a": [\n    1,\n    2\n  ]\n}');
   assert.equal(prettyJson('{nope'), null);
   assert.match(htmlDoc('<p>x</p>'), /^<!doctype html>.*<body><p>x<\/p><\/body><\/html>$/s);
-  assert.equal(htmlDoc('<html><body>y</body></html>'), '<html><body>y</body></html>');
+  // A full document stays as written behind the shared light backdrop (dark mode readability).
+  assert.equal(htmlDoc('<html><body>y</body></html>'), `${HTML_PREVIEW_BASE}<html><body>y</body></html>`);
+  assert.ok(htmlDoc('<p>x</p>').includes(HTML_PREVIEW_BASE));
 });
 
 test('quoted user paths preserve the root and anchor without rendering other Markdown or HTML', () => {

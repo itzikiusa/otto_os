@@ -71,7 +71,7 @@ test('scheduled tasks: the start snapshot landing after the finish one is droppe
 });
 
 test('lazyComponent: a failed prefetch stays silent and the first open retries', async () => {
-  const { lazyComponent } = loadSource(new URL('../src/lib/lazy-component.svelte.ts', import.meta.url), {});
+  const { lazyComponent } = loadSource(new URL('../src/lib/lazy-component.svelte.ts', import.meta.url), { './staleChunk': { recoverFromChunkError: () => false } });
   let calls = 0;
   const lc = lazyComponent(() => {
     calls += 1;
@@ -88,7 +88,7 @@ test('lazyComponent: a failed prefetch stays silent and the first open retries',
 });
 
 test('lazyComponent: opening during a prefetch exposes its failure and allows retry', async () => {
-  const { lazyComponent } = loadSource(new URL('../src/lib/lazy-component.svelte.ts', import.meta.url), {}, { Error });
+  const { lazyComponent } = loadSource(new URL('../src/lib/lazy-component.svelte.ts', import.meta.url), { './staleChunk': { recoverFromChunkError: () => false } }, { Error });
   const prefetch = deferred<{ default: string }>();
   let calls = 0;
   const lc = lazyComponent(() => ++calls === 1 ? prefetch.promise : Promise.resolve({ default: 'Comp' }));

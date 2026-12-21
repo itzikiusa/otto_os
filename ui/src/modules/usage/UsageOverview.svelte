@@ -175,7 +175,7 @@
             <Icon name="chevronDown" size={12} />
           </button>
         {/if}
-        {#each headsUp as h (h.text)}
+        {#each headsUp as h (h.id)}
           <p class="heads-up" class:over={h.over}><Icon name="warning" size={14} /> {h.text}</p>
         {/each}
       </section>

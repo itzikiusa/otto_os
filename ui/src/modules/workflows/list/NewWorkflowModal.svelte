@@ -9,6 +9,7 @@
   import Icon, { asIcon } from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import Modal from '../../../lib/components/Modal.svelte';
+  import { ctxMenu } from '../../../lib/contextmenu.svelte';
   import { api } from '../../../lib/api/client';
   import type { Workflow, WorkflowTemplate } from '../../../lib/api/types';
   import { loadErrorText } from '../../../lib/loadError';
@@ -167,11 +168,10 @@
           onkeydown={(e) => { if (e.key === 'Escape' && tplQuery) { e.stopPropagation(); tplQuery = ''; } }} />
       {/if}
       {#if categories.length > 2}
-        <select class="input tpl-cat" aria-label="Template category" bind:value={tplCat}>
-          {#each categories as cat (cat)}
-            <option value={cat}>{cat === 'All' ? 'All categories' : cat}</option>
-          {/each}
-        </select>
+        <button type="button" class="btn ghost tpl-cat" aria-haspopup="menu" aria-label="Template category: {tplCat === 'All' ? 'All categories' : tplCat}" data-testid="wf-template-category"
+          onclick={(e) => { const el = e.currentTarget; ctxMenu.showAt(el, categories.map((cat) => ({ label: cat === 'All' ? 'All categories' : cat, checked: cat === tplCat, action: () => { tplCat = cat; el.focus(); } }))); }}>
+          {tplCat === 'All' ? 'All categories' : tplCat}<Icon name="chevronDown" size={12} />
+        </button>
       {/if}
     </div>
     <LoadState what="workflow templates" variant="compact" loading={tplLoading} error={tplError} empty={templates.length === 0} onretry={() => tplRetry++}>
@@ -224,7 +224,7 @@
     background: var(--surface); color: var(--text); font: inherit; font-size: var(--fs-m); resize: vertical;
   }
   .tpl-search { inline-size: min(200px, 100%); }
-  .tpl-cat { inline-size: auto; max-inline-size: 100%; }
+  .tpl-cat { display: inline-flex; align-items: center; gap: var(--sp-2); inline-size: auto; max-inline-size: 100%; }
   .tpl {
     display: flex; gap: var(--sp-4); align-items: center; inline-size: 100%; min-block-size: 44px;
     padding: var(--sp-4); scroll-margin-block-start: 96px;

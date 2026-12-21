@@ -5,6 +5,7 @@ pub const KNOWN_MODULES: &[&str] = &[
     "aws",
     "browser",
     "connections",
+    "factory",
     "git",
     "home",
     "ide",

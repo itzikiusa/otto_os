@@ -361,6 +361,30 @@ pub struct FlowPresetConfig {
     /// A Security Review's set-up (the `security-audit` preset); `None` is
     /// the static source review.
     pub security: Option<crate::security::SecurityRunConfig>,
+    /// Otto runs command checks itself, sandboxed like the verifier's
+    /// session, instead of asking a verifier agent to run them. Off by
+    /// default: the daemon does not yet pick the strictest sandbox among the
+    /// run's agents, nor hold back a check an agent added, so it is opt-in.
+    pub checks_run_by_daemon: bool,
+    /// How much the run does: Quick, Standard (default) or Deep. Fills in
+    /// every budget below that is left `None`.
+    pub depth: FlowDepth,
+    /// Per-role turn budgets in seconds; `None` = the depth's default,
+    /// `Some(0)` = no budget.
+    pub turn_budgets: TurnBudgets,
+    /// The run's wall-time budget in seconds; `None` = the depth's default,
+    /// `Some(0)` = none. Reaching it parks the run with its result.
+    pub run_budget_secs: Option<u64>,
+    /// The run's budget of fresh tokens (input not served from cache, plus
+    /// output); `None` = the depth's default, `Some(0)` = none.
+    pub run_budget_tokens: Option<u64>,
+    /// Seconds a blocking question waits for a person before the lead
+    /// answers it with its recommendation; `None` or `Some(0)` = wait for the
+    /// person (the default). A run that delegates questions never waits,
+    /// except on a question that must wait for the person.
+    pub question_auto_answer_secs: Option<u64>,
+    /// Checks the blueprint may link to one task; `None` = the depth's default.
+    pub max_checks_per_task: Option<usize>,
 }
 
 /// A preset's standing check: the fields a person adds to a run by hand.
@@ -466,6 +490,13 @@ impl Default for FlowPresetConfig {
             explore_rounds: 4,
             checks: Vec::new(),
             security: None,
+            checks_run_by_daemon: false,
+            depth: FlowDepth::Standard,
+            turn_budgets: TurnBudgets::default(),
+            run_budget_secs: None,
+            run_budget_tokens: None,
+            question_auto_answer_secs: None,
+            max_checks_per_task: None,
         }
     }
 }
@@ -500,6 +531,19 @@ pub struct FlowRunMetrics {
     pub heavy_lock_holder: Option<Id>,
     pub heavy_lock_queue_depth: usize,
     pub resources: Option<ResourceSnapshot>,
+    /// Seconds the run has worked: running, not waiting on a person, paused
+    /// or parked.
+    pub wall_secs: u64,
+    /// Times the run budget parked it; each Resume grants one more budget.
+    pub budget_hits: u32,
+    /// `wall_secs` at the last budget hit: the next wall-time cap is this
+    /// plus one budget. `None` before the first hit (and on older rows).
+    pub budget_base_wall_secs: Option<u64>,
+    /// Fresh tokens at the last budget hit: the next token cap is this plus
+    /// one budget.
+    pub budget_base_tokens: Option<u64>,
+    /// Agents whose turn reached its role's budget.
+    pub budget_exhausted_agents: Vec<Id>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -649,6 +693,51 @@ pub struct ThreadFlowRun {
     /// with its brief.
     #[serde(default, deserialize_with = "null_or_default")]
     pub attachments: Vec<FlowAttachment>,
+    /// The deterministic result of a run that stopped (failed, cancelled,
+    /// paused): what was done, what was not, why it stopped and what next.
+    #[serde(default)]
+    pub outcome: Option<FlowOutcome>,
+    /// The run's own local branch (`otto/flow-<short id>` unless the start
+    /// request named one), checked out in its own worktree under the
+    /// daemon's data folder. `None` for a read-only run and for a run from
+    /// before own branches, which worked in the person's checkout. With
+    /// several repositories this is the name every repository's branch has.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// The branch the run's branch was cut from; `None` when the base was
+    /// a detached HEAD or an explicit commit.
+    #[serde(default)]
+    pub base_branch: Option<String>,
+    /// The commit the run's branch was cut from.
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    /// The run's own worktree (the flow folder inside it): where tasks are
+    /// integrated and checks run. Removed when the run ends; the branch stays.
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    /// One entry per repository the run has a branch in.
+    #[serde(default, deserialize_with = "null_or_default")]
+    pub branches: Vec<FlowBranch>,
+    /// What the person should know about the branch: e.g. uncommitted
+    /// changes in their checkout were not included.
+    #[serde(default)]
+    pub branch_notice: Option<String>,
+}
+
+/// A repository's branch of an own-branch run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowBranch {
+    /// The repository's folder in the flow folder; empty when the flow
+    /// folder is inside the repository.
+    #[serde(default)]
+    pub repo: String,
+    pub branch: String,
+    pub base_branch: Option<String>,
+    pub base_sha: String,
+    /// The person's checkout (the repository's root) the branch lives in.
+    pub checkout: String,
+    /// The run's worktree of this repository; `None` once removed.
+    pub worktree_path: Option<String>,
 }
 
 /// A file the person attached to the flow's request, stored with the run's
@@ -820,6 +909,33 @@ pub struct CheckEvidence {
     /// The daemon's own API client run of an `api` check with requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api: Option<ApiCheckRun>,
+    /// Who ran the command: Otto itself (`engine/check_runner.rs`) or an
+    /// agent's turn, observed from its runtime. Rows from before the daemon
+    /// runner read as `agent`.
+    #[serde(default)]
+    pub run_by: CheckRunBy,
+    /// Wall-clock seconds of Otto's own run (lock wait excluded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<f64>,
+    /// Seconds Otto's run waited for the heavy-command lock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_wait_secs: Option<f64>,
+    /// Otto's run hit its timeout and its process group was killed.
+    #[serde(default)]
+    pub timed_out: bool,
+    /// Why Otto's sandboxed run could not decide the check ("needs a running
+    /// service"); it then waits for the person instead of a fixer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
+}
+
+/// Who ran a check's command.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckRunBy {
+    #[default]
+    Agent,
+    Otto,
 }
 
 /// A planned request of an `api` check, in the API client's step shape.
@@ -923,6 +1039,13 @@ pub struct ThreadFlowQuestion {
     pub blocking: bool,
     pub created_at: DateTime<Utc>,
     pub answered_at: Option<DateTime<Utc>>,
+    /// The asker's (or the lead's) recommended answer.
+    #[serde(default)]
+    pub recommended: Option<String>,
+    /// When the lead answers a blocking question with `recommended` if no
+    /// person has; `None` = no deadline.
+    #[serde(default)]
+    pub auto_answer_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -978,6 +1101,16 @@ pub struct ThreadFlowAgent {
     pub last_heartbeat_at: DateTime<Utc>,
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
+    /// The agent's newest message of this turn (redacted, ≤ 400 chars).
+    #[serde(default)]
+    pub last_message: Option<String>,
+    /// When the agent last produced anything (a timeline change or output).
+    #[serde(default)]
+    pub last_activity_at: Option<DateTime<Utc>>,
+    /// Seconds without progress while running (0 while a command runs or the
+    /// agent waits on a person or the heavy lock). See `watchdog::QUIET_AFTER`.
+    #[serde(default)]
+    pub quiet_secs: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1024,7 +1157,7 @@ where
     Option::deserialize(d).map(Some)
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 pub struct StartThreadFlowReq {
     pub preset_id: Id,
     pub root_session_id: Option<Id>,
@@ -1041,6 +1174,14 @@ pub struct StartThreadFlowReq {
     /// Images (PNG, JPEG, GIF, WebP) and PDFs: at most 6, 20 MiB in all.
     #[serde(default)]
     pub attachments: Vec<otto_core::agent_runtime::PromptImage>,
+    /// The run's branch name (a suffix is added when it exists); defaults
+    /// to `otto/flow-<short run id>`.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// The commit-ish the run's branch starts from; defaults to the
+    /// checkout's HEAD. Not with several repositories.
+    #[serde(default)]
+    pub base: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1170,4 +1311,127 @@ mod lenient_line_tests {
             serde_json::from_str(r#"{"line": 42.0}"#).expect("deserialize");
         assert_eq!(ok.line_start, Some(42));
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowDepth {
+    Quick,
+    #[default]
+    Standard,
+    Deep,
+}
+
+/// Per-role turn budgets in seconds (`None` = the depth's default,
+/// `Some(0)` = none). At 80% the agent is told to wrap up; at 100% to stop
+/// and report; a builder, plan reviewer or summarizer still running at
+/// 150% is ended and its work kept.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TurnBudgets {
+    pub planner: Option<u64>,
+    pub plan_reviewer: Option<u64>,
+    pub builder: Option<u64>,
+    pub verifier: Option<u64>,
+    pub reviewer: Option<u64>,
+    pub summary: Option<u64>,
+}
+
+/// What a stopped run leaves: written from the store, no agent needed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FlowOutcome {
+    /// `failed`, `paused`, `cancelled` or `budget`.
+    pub kind: String,
+    /// Why the run stopped, in plain words.
+    pub reason: String,
+    /// What the person can do next.
+    pub next_action: String,
+    /// What Resume does; empty when the run cannot be resumed.
+    pub resume: String,
+    /// Whether the stop keeps every finished turn and worktree.
+    pub recoverable: bool,
+    pub tasks: Vec<FlowTaskOutcome>,
+    pub files_changed: Vec<String>,
+    pub checks_passed: usize,
+    pub checks_failed: usize,
+    pub checks_pending: usize,
+    pub findings_open: usize,
+    pub findings_fixed: usize,
+    /// Where the work is: the run's folder and its kept worktrees.
+    pub work_paths: Vec<String>,
+    /// Seconds agents waited for the heavy lock, by agent label.
+    pub lock_waits: Vec<FlowLockWait>,
+    /// `deterministic` or `agent` (the summarizer rewrote it within 3 min).
+    pub written_by: String,
+    pub at: Option<DateTime<Utc>>,
+}
+
+/// One task in a stopped run's outcome.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FlowTaskOutcome {
+    pub task_id: Id,
+    pub seq: usize,
+    pub title: String,
+    /// `integrated`, `built` (work kept, not integrated), `running`,
+    /// `failed` (its checks failed after its fix rounds), `not_started`
+    /// or `skipped`.
+    pub state: String,
+    pub detail: String,
+    pub fix_rounds_used: u32,
+    pub fix_round_cap: u32,
+    pub budget_exhausted: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FlowLockWait {
+    pub label: String,
+    pub secs: u64,
+}
+
+/// `POST /thread-flows/{run_id}/apply`: bring an own-branch run's branch
+/// into the person's checkout. Nothing is forced or reset: a checkout with
+/// uncommitted changes, or a branch that conflicts with it, is refused.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct FlowApplyReq {
+    /// Say what would happen and change nothing.
+    pub dry_run: bool,
+    /// The repository's folder in a run over several repositories.
+    pub repo: Option<String>,
+}
+
+/// How a run's branch comes into the checkout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowApplyMode {
+    /// The checkout already holds every commit of the branch.
+    UpToDate,
+    /// The checkout's HEAD is behind the branch: it moves forward.
+    FastForward,
+    /// Both moved: a merge commit without conflicts.
+    Merge,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowApplyResult {
+    #[serde(default)]
+    pub repo: String,
+    pub branch: String,
+    /// The person's checkout (the repository's root).
+    pub checkout: String,
+    /// The branch checked out there; `None` on a detached HEAD.
+    pub checkout_branch: Option<String>,
+    pub mode: FlowApplyMode,
+    /// Files the branch changes relative to the checkout's HEAD.
+    pub files: Vec<String>,
+    /// Set when applying is refused, with why (dry runs only: a real
+    /// apply answers `409` instead).
+    pub blocked: Option<String>,
+    /// The checkout was changed (false for dry runs and `up_to_date`).
+    pub applied: bool,
+    /// The checkout's HEAD after the call.
+    pub head: String,
 }

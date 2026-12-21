@@ -154,6 +154,44 @@ impl MediaService {
         self.data_dir.join("media").join("tts")
     }
 
+    /// Persist a provider row with its key change applied so the row and the
+    /// Keychain never disagree: no `api_key` keeps `cur_ref`; a blank one clears
+    /// the key AFTER the row is saved; a new one goes under a fresh key that
+    /// replaces the old only once `write` succeeds
+    /// ([`otto_core::secrets::swap_secret`]).
+    async fn write_provider_secret<T, F, Fut>(
+        &self,
+        api_key: Option<&str>,
+        base_key: &str,
+        cur_ref: Option<String>,
+        write: F,
+    ) -> Result<T>
+    where
+        F: FnOnce(Option<String>) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        match api_key.map(str::trim) {
+            None => write(cur_ref).await,
+            Some("") => {
+                let t = write(None).await?;
+                if let Some(k) = cur_ref {
+                    let _ = delete_async(&self.secrets, &k).await;
+                }
+                Ok(t)
+            }
+            Some(key) => {
+                otto_core::secrets::swap_secret(
+                    &self.secrets,
+                    base_key,
+                    cur_ref.as_deref(),
+                    key,
+                    |r| write(Some(r)),
+                )
+                .await
+            }
+        }
+    }
+
     async fn has_secret(&self, key_ref: Option<&str>) -> bool {
         let Some(k) = key_ref.filter(|s| !s.trim().is_empty()) else {
             return false;
@@ -281,6 +319,7 @@ impl MediaService {
         req: UpdateMedia3dProviderReq,
     ) -> Result<Media3dProvider> {
         let mut rec = self.store.require_3d_provider(id).await?;
+        let was_bound_to = secret_binding(rec.endpoint_url.as_deref(), rec.auth_header.as_deref());
         if let Some(name) = req.name {
             rec.name = clean_provider_name(&name)?;
         }
@@ -329,29 +368,37 @@ impl MediaService {
         }
 
         // Determine final credential presence BEFORE validating endpoint URL.
+        let has_stored_key = self.has_secret(rec.secret_key_ref.as_deref()).await;
         let will_have_key = match &req.api_key {
             Some(s) => !s.trim().is_empty(),
-            None => self.has_secret(rec.secret_key_ref.as_deref()).await,
+            None => has_stored_key,
         };
+        // A stored key goes only to the address it was saved for (AZ2-02).
+        otto_core::secrets::require_secret_for_moved_address(
+            secret_binding_moved(
+                &was_bound_to,
+                &secret_binding(rec.endpoint_url.as_deref(), rec.auth_header.as_deref()),
+            ),
+            req.api_key.as_deref().is_some_and(|k| !k.trim().is_empty()),
+            has_stored_key,
+        )?;
         if let Some(url) = &rec.endpoint_url {
             validate_endpoint_url(url, will_have_key, rec.allow_local_network)?;
         }
 
-        if let Some(raw_key) = req.api_key {
-            let trimmed = raw_key.trim();
-            if trimmed.is_empty() {
-                if let Some(k) = rec.secret_key_ref.take() {
-                    let _ = delete_async(&self.secrets, &k).await;
-                }
-            } else {
-                let k = secret_key_3d(&rec.id);
-                put_async(&self.secrets, &k, trimmed).await?;
-                rec.secret_key_ref = Some(k);
-            }
-        }
-
         rec.updated_at = Utc::now();
-        let saved = self.store.update_3d_provider(&rec).await?;
+        let saved = self
+            .write_provider_secret(
+                req.api_key.as_deref(),
+                &secret_key_3d(&rec.id),
+                rec.secret_key_ref.clone(),
+                |sref| {
+                    let mut rec = rec.clone();
+                    rec.secret_key_ref = sref;
+                    async move { self.store.update_3d_provider(&rec).await }
+                },
+            )
+            .await?;
         let has_key = self.has_secret(saved.secret_key_ref.as_deref()).await;
         Ok(saved.into_public(has_key))
     }
@@ -1240,6 +1287,7 @@ impl MediaService {
         req: UpdateTtsProviderReq,
     ) -> Result<TtsProvider> {
         let mut rec = self.store.require_tts_provider(id).await?;
+        let was_bound_to = secret_binding(rec.endpoint_url.as_deref(), rec.auth_header.as_deref());
         if let Some(name) = req.name {
             rec.name = clean_provider_name(&name)?;
         }
@@ -1261,27 +1309,36 @@ impl MediaService {
         if let Some(h) = req.auth_header {
             rec.auth_header = clean_auth_header(Some(h))?;
         }
+        let has_stored_key = self.has_secret(rec.secret_key_ref.as_deref()).await;
         let will_have_key = match &req.api_key {
             Some(s) => !s.trim().is_empty(),
-            None => self.has_secret(rec.secret_key_ref.as_deref()).await,
+            None => has_stored_key,
         };
+        // A stored key goes only to the address it was saved for (AZ2-02).
+        otto_core::secrets::require_secret_for_moved_address(
+            secret_binding_moved(
+                &was_bound_to,
+                &secret_binding(rec.endpoint_url.as_deref(), rec.auth_header.as_deref()),
+            ),
+            req.api_key.as_deref().is_some_and(|k| !k.trim().is_empty()),
+            has_stored_key,
+        )?;
         if let Some(url) = &rec.endpoint_url {
             validate_endpoint_url(url, will_have_key, rec.allow_local_network)?;
         }
-        if let Some(raw_key) = req.api_key {
-            let trimmed = raw_key.trim();
-            if trimmed.is_empty() {
-                if let Some(k) = rec.secret_key_ref.take() {
-                    let _ = delete_async(&self.secrets, &k).await;
-                }
-            } else {
-                let k = secret_key_tts(&rec.id);
-                put_async(&self.secrets, &k, trimmed).await?;
-                rec.secret_key_ref = Some(k);
-            }
-        }
         rec.updated_at = Utc::now();
-        let saved = self.store.update_tts_provider(&rec).await?;
+        let saved = self
+            .write_provider_secret(
+                req.api_key.as_deref(),
+                &secret_key_tts(&rec.id),
+                rec.secret_key_ref.clone(),
+                |sref| {
+                    let mut rec = rec.clone();
+                    rec.secret_key_ref = sref;
+                    async move { self.store.update_tts_provider(&rec).await }
+                },
+            )
+            .await?;
         self.tts_voice_cache.lock().await.remove(id);
         let has_key = self.has_secret(saved.secret_key_ref.as_deref()).await;
         Ok(saved.into_public(has_key))
@@ -1597,6 +1654,26 @@ fn clean_cli_binary(raw: Option<String>) -> Result<Option<String>> {
         ));
     }
     Ok(bin)
+}
+
+/// What a provider's stored key is bound to: the endpoint (compared by its
+/// parsed origin) and the header it is sent in.
+fn secret_binding(endpoint: Option<&str>, auth_header: Option<&str>) -> (Option<String>, String) {
+    (
+        endpoint.map(str::to_string),
+        auth_header.unwrap_or("").trim().to_ascii_lowercase(),
+    )
+}
+
+/// Whether an edit moved a stored key's binding: another origin (an
+/// endpoint that cannot be bound to one origin always counts as moved —
+/// `otto_core::secrets::same_url_origin` fails closed) or another header.
+fn secret_binding_moved(
+    before: &(Option<String>, String),
+    after: &(Option<String>, String),
+) -> bool {
+    !otto_core::secrets::same_url_origin(before.0.as_deref(), after.0.as_deref())
+        || before.1 != after.1
 }
 
 fn clean_cli_args(args: Vec<String>) -> Result<Vec<String>> {

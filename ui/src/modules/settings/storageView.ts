@@ -70,6 +70,7 @@ export const GROUPS = [
   { id: 'database', label: 'State database' },
   { id: 'usage', label: 'Usage data' },
   { id: 'files', label: 'Files' },
+  { id: 'outside', label: 'Outside the data folder' },
 ] as const;
 
 /** A group's categories, largest first. */

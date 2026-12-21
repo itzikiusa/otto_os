@@ -1,0 +1,476 @@
+use super::*;
+use crate::mapping;
+use otto_flows::types::FlowPresetConfig;
+
+pub(crate) fn snap(status: RunStatus) -> FlowRunSnapshot {
+    let now = Utc::now();
+    let mut config = otto_flows::presets::builtins()
+        .into_iter()
+        .find(|p| p.id == "feature-implementation")
+        .unwrap()
+        .config;
+    config.verify_fix_rounds = 3;
+    let steps = (config.steps.iter().enumerate())
+        .map(|(i, s)| ThreadFlowStep {
+            id: format!("s{i}"),
+            run_id: "r".into(),
+            step_key: s.key.clone(),
+            title: s.title.clone(),
+            step_order: i,
+            status: StepStatus::Pending,
+            delegated_to_ai: false,
+            iteration: 0,
+            budget_secs: 0,
+            active_secs: 0,
+            lock_wait_secs: 0,
+            output_summary: None,
+            started_at: None,
+            finished_at: None,
+        })
+        .collect();
+    FlowRunSnapshot {
+        run: ThreadFlowRun {
+            directions: Vec::new(),
+            id: "r".into(),
+            workspace_id: "w".into(),
+            root_session_id: None,
+            preset_id: "feature-implementation".into(),
+            preset_name: "Feature".into(),
+            title: "t".into(),
+            prompt: "p".into(),
+            cwd: "/tmp".into(),
+            status,
+            current_step_id: None,
+            current_iteration: 0,
+            config,
+            external_links: Vec::new(),
+            skills: Vec::new(),
+            instructions: String::new(),
+            context_digest: None,
+            metrics: FlowRunMetrics::default(),
+            summary_markdown: None,
+            comparison: None,
+            error_message: None,
+            created_by: "u".into(),
+            created_at: now,
+            updated_at: now,
+            finished_at: None,
+            goal: None,
+            pull_requests: Vec::new(),
+            review_scores: Vec::new(),
+            attachments: Vec::new(),
+            outcome: None,
+            branch: None,
+            base_branch: None,
+            base_sha: None,
+            worktree_path: None,
+            branches: Vec::new(),
+            branch_notice: None,
+        },
+        steps,
+        tasks: Vec::new(),
+        questions: Vec::new(),
+        findings: Vec::new(),
+        agents: Vec::new(),
+        checks: Vec::new(),
+    }
+}
+
+/// Mark steps up to `key` completed and `key` running.
+fn at_step(s: &mut FlowRunSnapshot, key: &str) {
+    let idx = s.steps.iter().position(|x| x.step_key == key).unwrap();
+    for (i, step) in s.steps.iter_mut().enumerate() {
+        step.status = match i.cmp(&idx) {
+            std::cmp::Ordering::Less => StepStatus::Completed,
+            std::cmp::Ordering::Equal => StepStatus::Running,
+            std::cmp::Ordering::Greater => StepStatus::Pending,
+        };
+    }
+    s.run.current_step_id = Some(s.steps[idx].id.clone());
+}
+
+fn question(id: &str, text: &str, blocking: bool) -> ThreadFlowQuestion {
+    ThreadFlowQuestion {
+        id: id.into(),
+        run_id: "r".into(),
+        task_id: None,
+        step_key: None,
+        question: text.into(),
+        context: "why".into(),
+        options: vec!["A".into(), "B".into()],
+        status: QuestionStatus::Open,
+        answer: None,
+        answered_by: None,
+        blocking,
+        created_at: Utc::now(),
+        answered_at: None,
+        auto_answer_at: None,
+        recommended: None,
+    }
+}
+
+pub(crate) fn finding(id: &str, status: FindingStatus) -> ThreadFlowFinding {
+    serde_json::from_value(serde_json::json!({
+        "id": id, "run_id": "r", "round": 1, "lens": "correctness", "severity": "major",
+        "title": "Off by one", "file_path": "src/a.rs", "line_start": 3, "symbol": null,
+        "claim": "the loop skips the last item", "evidence": "", "fingerprint": id,
+        "duplicate_of": null, "status": status, "verifier_note": null,
+        "assigned_task_id": null, "reviewer_session_id": null, "fixer_session_id": null,
+        "created_at": Utc::now(), "updated_at": Utc::now()
+    }))
+    .unwrap()
+}
+
+fn check(id: &str, status: CheckStatus) -> ThreadFlowCheck {
+    serde_json::from_value(serde_json::json!({
+        "id": id, "run_id": "r", "seq": 0, "title": "cargo test", "detail": "", "kind": "command",
+        "priority": "high", "command": "cargo test", "how": "", "expect": "", "metric": null,
+        "source": "plan", "task_ids": [], "status": status, "attempts": 1, "rounds_allowed": 3,
+        "preexisting": false, "evidence": [], "triage": null, "decision": null,
+        "created_at": Utc::now(), "updated_at": Utc::now()
+    }))
+    .unwrap()
+}
+
+fn kinds(gates: &[WantedGate]) -> Vec<GateKind> {
+    gates.iter().map(|g| g.kind).collect()
+}
+
+fn none() -> (ItemFacts, HashMap<String, Mark>, HashSet<String>) {
+    Default::default()
+}
+
+fn stored(gates: &[WantedGate]) -> Vec<StoredGate> {
+    (gates.iter().enumerate())
+        .map(|(i, g)| StoredGate {
+            id: i.to_string(),
+            key: g.key.clone(),
+            kind: g.kind,
+            stage: g.stage,
+            title: g.title.clone(),
+            status: GateStatus::Open,
+        })
+        .collect()
+}
+
+#[test]
+fn a_running_run_is_running_in_its_stage_with_no_gates() {
+    let (facts, marks, settled) = none();
+    let mut s = snap(RunStatus::Running);
+    at_step(&mut s, "implement");
+    let gates = wanted_gates(&facts, &s, &marks, &settled);
+    assert!(gates.is_empty());
+    let d = derive(&facts, &s, &[]);
+    assert_eq!(
+        (d.state, d.stage),
+        (FactoryState::Running, FactoryStage::Build)
+    );
+    let track: Vec<_> = d.stages.iter().map(|c| c.status).collect();
+    use StageStatus::*;
+    assert_eq!(track, [Done, Done, Running, Pending, Pending, Pending]);
+}
+
+#[test]
+fn a_blocking_question_raises_a_question_gate_and_needs_you() {
+    let (facts, marks, settled) = none();
+    let mut s = snap(RunStatus::WaitingInput);
+    at_step(&mut s, "plan");
+    s.questions.push(question("q1", "Which DB?", true));
+    s.questions.push(question("q2", "FYI?", false));
+    let gates = wanted_gates(&facts, &s, &marks, &settled);
+    assert_eq!(kinds(&gates), [GateKind::Question]);
+    let ids: Vec<_> = gates[0].actions.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(ids, ["option:0", "option:1", "answer", "skip"]);
+    assert!(
+        gates[0]
+            .actions
+            .iter()
+            .all(|a| a.effect.is_some() || a.id.starts_with("option"))
+    );
+    let d = derive(&facts, &s, &stored(&gates));
+    assert_eq!(d.state, FactoryState::NeedsYou);
+    assert_eq!(d.now, "Which DB?");
+    // Once resolved it is never raised again.
+    let settled: HashSet<String> = ["question:q1".to_string()].into();
+    assert!(wanted_gates(&facts, &s, &marks, &settled).is_empty());
+}
+
+#[test]
+fn the_plan_pause_is_an_approve_plan_gate_on_the_plan_stage() {
+    let (facts, marks, settled) = none();
+    let mut s = snap(RunStatus::WaitingInput);
+    at_step(&mut s, "task_list");
+    s.questions
+        .push(question("p", "Review the checklist, then continue", true));
+    let gates = wanted_gates(&facts, &s, &marks, &settled);
+    assert_eq!(kinds(&gates), [GateKind::ApprovePlan]);
+    assert_eq!(gates[0].stage, FactoryStage::Plan);
+    assert!(
+        gates[0].actions[0]
+            .effect
+            .as_deref()
+            .unwrap()
+            .starts_with("Starts Build")
+    );
+    assert!(gates[0].actions[1].needs_answer);
+}
+
+#[test]
+fn a_verified_finding_without_a_fixer_raises_a_gate_once_review_stops() {
+    let (facts, mut marks, settled) = none();
+    let mut s = snap(RunStatus::Running);
+    at_step(&mut s, "review");
+    s.findings.push(finding("f1", FindingStatus::Verified));
+    assert!(
+        wanted_gates(&facts, &s, &marks, &settled).is_empty(),
+        "review still on it"
+    );
+    at_step(&mut s, "final_summary");
+    let gates = wanted_gates(&facts, &s, &marks, &settled);
+    assert_eq!(kinds(&gates), [GateKind::Finding]);
+    let ids: Vec<_> = gates[0].actions.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(ids, ["fix", "accept", "dismiss"]);
+    // Completed: no fixing any more; accepted: no gate.
+    s.run.status = RunStatus::Completed;
+    let gates = wanted_gates(&facts, &s, &marks, &settled);
+    let ids: Vec<_> = gates[0].actions.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(ids, ["accept", "dismiss"]);
+    marks.insert("f1".into(), Mark::Accepted);
+    assert_eq!(
+        kinds(&wanted_gates(&facts, &s, &marks, &settled)),
+        [GateKind::OpenPr]
+    );
+}
+
+#[test]
+fn a_check_needing_a_decision_raises_a_check_gate_keyed_by_round() {
+    let (facts, marks, settled) = none();
+    let mut s = snap(RunStatus::WaitingInput);
+    at_step(&mut s, "verify");
+    s.checks.push(check("c1", CheckStatus::NeedsDecision));
+    let gates = wanted_gates(&facts, &s, &marks, &settled);
+    assert_eq!(kinds(&gates), [GateKind::CheckDecision]);
+    assert_eq!(gates[0].key, "check:c1:3");
+    assert!(
+        gates[0].actions[0]
+            .effect
+            .as_deref()
+            .unwrap()
+            .contains("3 more rounds")
+    );
+}
+
+#[test]
+fn pauses_raise_resume_or_limit_and_set_paused_or_waiting() {
+    let (facts, marks, settled) = none();
+    let mut s = snap(RunStatus::Paused);
+    at_step(&mut s, "implement");
+    s.run.error_message = Some("Daemon restarted. Resume when ready.".into());
+    let gates = wanted_gates(&facts, &s, &marks, &settled);
+    assert_eq!(kinds(&gates), [GateKind::Resume]);
+    assert!(gates[0].title.starts_with("Otto restarted"));
+    assert_eq!(
+        derive(&facts, &s, &stored(&gates)).state,
+        FactoryState::Paused
+    );
+    s.run.error_message =
+        Some("Provider usage limit (Build · t1): x. Resume when the limit resets.".into());
+    let gates = wanted_gates(&facts, &s, &marks, &settled);
+    assert_eq!(kinds(&gates), [GateKind::Limit]);
+    let d = derive(&facts, &s, &stored(&gates));
+    assert_eq!(d.state, FactoryState::Waiting);
+    assert!(d.waiting_on.unwrap().contains("usage limit"));
+}
+
+#[test]
+fn a_conflict_failure_needs_you_and_other_failures_fail() {
+    let (facts, marks, settled) = none();
+    let mut s = snap(RunStatus::Failed);
+    at_step(&mut s, "implement");
+    s.run.error_message = Some("merge conflict in src/a.rs".into());
+    let gates = wanted_gates(&facts, &s, &marks, &settled);
+    assert_eq!(kinds(&gates), [GateKind::Conflict]);
+    assert_eq!(
+        derive(&facts, &s, &stored(&gates)).state,
+        FactoryState::NeedsYou
+    );
+    s.run.error_message = Some("agent crashed".into());
+    assert!(wanted_gates(&facts, &s, &marks, &settled).is_empty());
+    let d = derive(&facts, &s, &[]);
+    assert_eq!(
+        (d.state, d.now.as_str()),
+        (FactoryState::Failed, "agent crashed")
+    );
+}
+
+#[test]
+fn a_clean_completed_run_asks_for_the_pr_and_is_done_once_shipped() {
+    let (mut facts, marks, settled) = none();
+    let mut s = snap(RunStatus::Completed);
+    for step in &mut s.steps {
+        step.status = StepStatus::Completed;
+    }
+    let gates = wanted_gates(&facts, &s, &marks, &settled);
+    assert_eq!(kinds(&gates), [GateKind::OpenPr]);
+    let d = derive(&facts, &s, &stored(&gates));
+    assert_eq!(
+        (d.state, d.stage),
+        (FactoryState::NeedsYou, FactoryStage::Ship)
+    );
+    assert_eq!(d.stages[5].status, StageStatus::NeedsYou);
+    facts.done_without_pr = true;
+    assert!(wanted_gates(&facts, &s, &marks, &settled).is_empty());
+    let d = derive(&facts, &s, &[]);
+    assert_eq!(
+        (d.state, d.stages[5].status),
+        (FactoryState::Done, StageStatus::Done)
+    );
+}
+
+#[test]
+fn stopped_queued_and_failing_states() {
+    let (facts, _, _) = none();
+    assert_eq!(
+        derive(&facts, &snap(RunStatus::Cancelled), &[]).state,
+        FactoryState::Stopped
+    );
+    assert_eq!(
+        derive(&facts, &snap(RunStatus::Queued), &[]).state,
+        FactoryState::Queued
+    );
+    let mut s = snap(RunStatus::Running);
+    at_step(&mut s, "verify");
+    s.checks.push(check("c", CheckStatus::Failed));
+    let d = derive(&facts, &s, &[]);
+    assert_eq!(
+        (d.state, d.stages[3].status),
+        (FactoryState::Failing, StageStatus::Failing)
+    );
+}
+
+#[test]
+fn reconcile_inserts_new_and_expires_stale_gates() {
+    let wanted = vec![WantedGate {
+        key: "resume".into(),
+        stage: FactoryStage::Build,
+        kind: GateKind::Resume,
+        title: "Paused".into(),
+        body: String::new(),
+        reference: None,
+        actions: Vec::new(),
+    }];
+    let old = StoredGate {
+        id: "g1".into(),
+        key: "limit".into(),
+        kind: GateKind::Limit,
+        stage: FactoryStage::Build,
+        title: "Limit".into(),
+        status: GateStatus::Open,
+    };
+    let (insert, expire) = reconcile(&[old], &wanted);
+    assert_eq!(insert.len(), 1);
+    assert_eq!(expire, vec!["g1".to_string()]);
+    let (insert, expire) = reconcile(&stored(&wanted), &wanted);
+    assert!(insert.is_empty() && expire.is_empty(), "already open");
+}
+
+#[test]
+fn finding_status_map_and_cost() {
+    let marks: HashMap<String, Mark> = [("m".to_string(), Mark::Accepted)].into();
+    let st = |s| mapping::finding_status(&finding("x", s), &marks).0;
+    assert_eq!(st(FindingStatus::Verified), "open");
+    assert_eq!(st(FindingStatus::Assigned), "fixing");
+    assert_eq!(st(FindingStatus::Fixed), "fixed");
+    assert_eq!(st(FindingStatus::Reverified), "fixed");
+    assert_eq!(st(FindingStatus::Refuted), "dismissed");
+    assert_eq!(
+        mapping::finding_status(&finding("m", FindingStatus::Verified), &marks).0,
+        "accepted"
+    );
+    let s = snap(RunStatus::Running);
+    let c = mapping::cost(&s);
+    assert_eq!((c.usd, c.estimated, c.tokens_in), (Some(0.0), true, 0));
+    let _ = FlowPresetConfig::default();
+}
+
+#[test]
+fn an_item_without_a_run_is_queued_stopped_or_failed() {
+    assert_eq!(
+        derive_without_run(&ItemFacts::default()).state,
+        FactoryState::Queued
+    );
+    let stopped = ItemFacts {
+        stopped: true,
+        ..Default::default()
+    };
+    assert_eq!(derive_without_run(&stopped).state, FactoryState::Stopped);
+    let failed = ItemFacts {
+        error: Some("no repo".into()),
+        ..Default::default()
+    };
+    assert_eq!(derive_without_run(&failed).state, FactoryState::Failed);
+}
+
+/// Review F-B1: an item's run works on its own branch, so the copy names the
+/// branch; "your checkout" is said only for a run without one.
+#[test]
+fn the_copy_names_the_runs_branch_and_says_checkout_only_without_one() {
+    let (mut facts, marks, settled) = none();
+    let mut s = snap(RunStatus::Completed);
+    for step in &mut s.steps {
+        step.status = StepStatus::Completed;
+    }
+    let effect = |s: &FlowRunSnapshot, facts: &ItemFacts| {
+        let gates = wanted_gates(facts, s, &marks, &settled);
+        let finish = gates[0].actions.iter().find(|a| a.id == "finish").unwrap();
+        finish.effect.clone().unwrap()
+    };
+    assert!(effect(&s, &facts).contains("uncommitted in your checkout"));
+    s.run.branch = Some("factory/F-12".into());
+    let finish = effect(&s, &facts);
+    assert!(finish.contains("on branch factory/F-12"), "{finish}");
+    assert!(finish.contains("your checkout is untouched"), "{finish}");
+    facts.done_without_pr = true;
+    assert_eq!(
+        derive(&facts, &s, &[]).now,
+        "Done: the changes are on branch factory/F-12"
+    );
+
+    let mut p = snap(RunStatus::Paused);
+    at_step(&mut p, "implement");
+    p.run.branch = Some("factory/F-12".into());
+    p.run.error_message = Some("x".into());
+    let gates = wanted_gates(&ItemFacts::default(), &p, &marks, &settled);
+    let stop = gates[0].actions.iter().find(|a| a.id == "stop").unwrap();
+    assert!(
+        stop.effect
+            .as_deref()
+            .unwrap()
+            .contains("on branch factory/F-12"),
+        "{stop:?}"
+    );
+    p.run.status = RunStatus::Failed;
+    p.run.error_message = Some("merge conflict in src/a.rs".into());
+    let gates = wanted_gates(&ItemFacts::default(), &p, &marks, &settled);
+    assert_eq!(gates[0].title, "A change conflicts with the run's branch");
+}
+
+/// Review F-S3: a budget pause says so, and Resume says it grants a budget.
+#[test]
+fn a_budget_pause_is_titled_and_its_resume_grants_one_more_budget() {
+    let (facts, marks, settled) = none();
+    let mut s = snap(RunStatus::Paused);
+    at_step(&mut s, "implement");
+    s.run.error_message = Some("Budget reached: 60 min. Resume grants one more budget.".into());
+    let gates = wanted_gates(&facts, &s, &marks, &settled);
+    assert_eq!(gates[0].title, "Budget reached");
+    let resume = &gates[0].actions[0];
+    assert!(
+        resume
+            .effect
+            .as_deref()
+            .unwrap()
+            .starts_with("Grants one more budget"),
+        "{resume:?}"
+    );
+}

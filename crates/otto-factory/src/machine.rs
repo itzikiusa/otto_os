@@ -1,0 +1,775 @@
+//! The pure state machine: an item's gates, state, stage and track derived
+//! from its flow run snapshot and its stored rows. No IO; every input is a
+//! value, so each rule is unit-tested without a database or an agent.
+
+use std::collections::{HashMap, HashSet};
+
+use chrono::{DateTime, Utc};
+use otto_flows::types::*;
+use serde::{Deserialize, Serialize};
+
+use crate::honest::clip;
+use crate::types::*;
+
+/// What the item itself knows besides its run.
+#[derive(Debug, Clone, Default)]
+pub struct ItemFacts {
+    /// A person finished it without a pull request.
+    pub done_without_pr: bool,
+    /// Stopped before a run started.
+    pub stopped: bool,
+    /// Why the run could not start.
+    pub error: Option<String>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+/// A person's stored call on a finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    Accepted,
+    Dismissed,
+}
+
+/// A gate the run's condition asks for, before it is stored.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WantedGate {
+    /// Identifies the condition: one open gate per key.
+    pub key: String,
+    pub stage: FactoryStage,
+    pub kind: GateKind,
+    pub title: String,
+    pub body: String,
+    pub reference: Option<GateRef>,
+    pub actions: Vec<GateAction>,
+}
+
+/// A stored gate, as the reconciler needs it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredGate {
+    pub id: String,
+    pub key: String,
+    pub kind: GateKind,
+    pub stage: FactoryStage,
+    pub title: String,
+    pub status: GateStatus,
+}
+
+/// The text the flow's plan-approval pause asks (otto-flows'
+/// `PAUSE_QUESTION`); switch to an explicit flag once the question has one.
+pub fn is_plan_approval(q: &ThreadFlowQuestion) -> bool {
+    q.question == "Review the checklist, then continue"
+}
+
+/// Gates about one record (a question, finding or check round): once
+/// resolved they stay resolved. The others are conditions of the run
+/// (paused, limit, conflict, ready to ship): raised again whenever the
+/// condition holds and no gate of that key is open.
+pub fn is_record_gate(kind: GateKind) -> bool {
+    matches!(
+        kind,
+        GateKind::Question | GateKind::ApprovePlan | GateKind::Finding | GateKind::CheckDecision
+    )
+}
+
+fn action(id: &str, label: &str, style: &str, effect: Option<String>) -> GateAction {
+    GateAction {
+        id: id.into(),
+        label: label.into(),
+        style: style.into(),
+        needs_answer: false,
+        effect,
+    }
+}
+
+fn answer(mut a: GateAction) -> GateAction {
+    a.needs_answer = true;
+    a
+}
+
+fn stop(run: &ThreadFlowRun) -> GateAction {
+    action(
+        "stop",
+        "Stop",
+        "danger",
+        Some(format!(
+            "Stops the run; what it already changed stays {}",
+            changes_at(run)
+        )),
+    )
+}
+
+/// Where the run's changes are: its own branch (every item's run asks for
+/// `factory/<key>`) or, for a run without one, the person's checkout.
+pub fn changes_at(run: &ThreadFlowRun) -> String {
+    match run.branch.as_deref() {
+        Some(branch) => format!("on branch {branch}; your checkout is untouched"),
+        None => "in your checkout".into(),
+    }
+}
+
+/// The kind of the step (its position in the run's config).
+pub fn step_kind(run: &ThreadFlowRun, step: &ThreadFlowStep) -> Option<StepKind> {
+    run.config
+        .steps
+        .get(step.step_order)
+        .filter(|spec| spec.key == step.step_key)
+        .or_else(|| run.config.steps.iter().find(|s| s.key == step.step_key))
+        .map(|spec| spec.kind)
+}
+
+/// Understand → spec, Blueprint → plan, Build → build, Verify → verify,
+/// Review → review, Summary → ship.
+pub fn stage_of(kind: StepKind) -> FactoryStage {
+    use StepKind::*;
+    match kind {
+        Plan | PlanReview | Scan | VerifyFindings => FactoryStage::Spec,
+        TaskList => FactoryStage::Plan,
+        Implement | TaskReview | Summary => FactoryStage::Build,
+        VerifyGate => FactoryStage::Verify,
+        FullReview | FixLoop => FactoryStage::Review,
+        FinalSummary => FactoryStage::Ship,
+    }
+}
+
+fn step_stage(snap: &FlowRunSnapshot, step: &ThreadFlowStep) -> FactoryStage {
+    step_kind(&snap.run, step).map_or(FactoryStage::Build, stage_of)
+}
+
+/// The stage the run is in.
+pub fn current_stage(snap: &FlowRunSnapshot) -> FactoryStage {
+    if snap.run.status == RunStatus::Completed {
+        return FactoryStage::Ship;
+    }
+    let current = snap.run.current_step_id.as_ref();
+    let step = snap
+        .steps
+        .iter()
+        .find(|s| Some(&s.id) == current)
+        .or_else(|| {
+            snap.steps.iter().rev().find(|s| {
+                matches!(
+                    s.status,
+                    StepStatus::Running | StepStatus::WaitingInput | StepStatus::Failed
+                )
+            })
+        })
+        .or_else(|| (snap.steps.iter().rev()).find(|s| s.status == StepStatus::Completed));
+    step.map_or(FactoryStage::Spec, |s| step_stage(snap, s))
+}
+
+fn limit_reason(reason: &str) -> bool {
+    let r = reason.to_ascii_lowercase();
+    r.contains("rate limit") || r.contains("usage limit")
+}
+
+fn conflict_reason(reason: &str) -> bool {
+    reason.to_ascii_lowercase().contains("conflict")
+}
+
+/// A review step is still working through findings.
+fn reviewing(snap: &FlowRunSnapshot) -> bool {
+    !snap.run.status.terminal()
+        && snap.steps.iter().any(|s| {
+            matches!(
+                step_kind(&snap.run, s),
+                Some(StepKind::FixLoop | StepKind::FullReview)
+            ) && !matches!(s.status, StepStatus::Completed | StepStatus::Skipped)
+        })
+}
+
+/// A verified finding no fixer took, which no person decided on yet.
+pub fn finding_needs_you(f: &ThreadFlowFinding, marks: &HashMap<String, Mark>) -> bool {
+    f.status == FindingStatus::Verified
+        && f.assigned_task_id.is_none()
+        && f.duplicate_of.is_none()
+        && !marks.contains_key(&f.id)
+}
+
+/// The gates the run asks for now. `settled`: keys of record gates already
+/// resolved (never raised again).
+pub fn wanted_gates(
+    facts: &ItemFacts,
+    snap: &FlowRunSnapshot,
+    marks: &HashMap<String, Mark>,
+    settled: &HashSet<String>,
+) -> Vec<WantedGate> {
+    let run = &snap.run;
+    let stage = current_stage(snap);
+    let mut out = Vec::new();
+    let mut push = |g: WantedGate| {
+        if !(is_record_gate(g.kind) && settled.contains(&g.key)) {
+            out.push(g);
+        }
+    };
+    for q in snap
+        .questions
+        .iter()
+        .filter(|q| q.status == QuestionStatus::Open)
+    {
+        let reference = Some(GateRef {
+            kind: "question".into(),
+            id: q.id.clone(),
+        });
+        if is_plan_approval(q) {
+            let tasks = snap.tasks.len();
+            let agents = run.config.max_parallel_agents.min(tasks.max(1));
+            push(WantedGate {
+                key: format!("plan:{}", q.id),
+                stage: FactoryStage::Plan,
+                kind: GateKind::ApprovePlan,
+                title: "Approve the plan".into(),
+                body: format!(
+                    "{tasks} task{} and {} check{} are ready. Approve to start building, or send notes first.",
+                    plural(tasks),
+                    snap.checks.len(),
+                    plural(snap.checks.len())
+                ),
+                reference,
+                actions: vec![
+                    action(
+                        "approve",
+                        "Approve plan",
+                        "primary",
+                        Some(format!(
+                            "Starts Build: {tasks} task{} on up to {agents} agent{} at once",
+                            plural(tasks),
+                            plural(agents)
+                        )),
+                    ),
+                    answer(action(
+                        "change",
+                        "Send notes, then continue",
+                        "default",
+                        Some("Sends your notes to the lead as a direction, then continues".into()),
+                    )),
+                    stop(run),
+                ],
+            });
+            continue;
+        }
+        if !q.blocking {
+            continue;
+        }
+        let mut actions: Vec<GateAction> = (q.options.iter().enumerate())
+            .map(|(i, o)| action(&format!("option:{i}"), o, "default", None))
+            .collect();
+        let style = if actions.is_empty() {
+            "primary"
+        } else {
+            "default"
+        };
+        actions.push(answer(action(
+            "answer",
+            "Answer",
+            style,
+            Some("Sends your answer to the agent that asked; the run continues".into()),
+        )));
+        actions.push(action(
+            "skip",
+            "Let the agent decide",
+            "ghost",
+            Some("Dismisses the question; the agent goes on with its own judgment".into()),
+        ));
+        let stage = (q.step_key.as_ref())
+            .and_then(|k| snap.steps.iter().find(|s| &s.step_key == k))
+            .map_or(stage, |s| step_stage(snap, s));
+        push(WantedGate {
+            key: format!("question:{}", q.id),
+            stage,
+            kind: GateKind::Question,
+            title: clip(&q.question, 200),
+            body: q.context.clone(),
+            reference,
+            actions,
+        });
+    }
+    if !reviewing(snap) {
+        let open = !run.status.terminal();
+        let checks = snap.checks.len();
+        for f in snap.findings.iter().filter(|f| finding_needs_you(f, marks)) {
+            let mut actions = Vec::new();
+            if open {
+                actions.push(action(
+                    "fix",
+                    "Fix it",
+                    "primary",
+                    Some(format!(
+                        "Directs the lead to fix it; the {checks} check{} run again afterwards",
+                        plural(checks)
+                    )),
+                ));
+            }
+            actions.push(action(
+                "accept",
+                "Accept as a known issue",
+                if open { "default" } else { "primary" },
+                Some("Ships as is; listed under known issues in the pull request body".into()),
+            ));
+            actions.push(action(
+                "dismiss",
+                "Dismiss",
+                "ghost",
+                Some("Records that it is not a problem; nothing changes in the code".into()),
+            ));
+            let at = match (f.file_path.as_str(), f.line_start) {
+                ("", _) => String::new(),
+                (file, Some(line)) => format!("\n\n{file}:{line}"),
+                (file, None) => format!("\n\n{file}"),
+            };
+            push(WantedGate {
+                key: format!("finding:{}", f.id),
+                stage: FactoryStage::Review,
+                kind: GateKind::Finding,
+                title: format!("{}: {}", severity(f.severity), clip(&f.title, 180)),
+                body: format!("{}{at}", f.claim),
+                reference: Some(GateRef {
+                    kind: "finding".into(),
+                    id: f.id.clone(),
+                }),
+                actions,
+            });
+        }
+    }
+    for c in snap
+        .checks
+        .iter()
+        .filter(|c| c.status == CheckStatus::NeedsDecision)
+    {
+        let rounds = run.config.verify_fix_rounds;
+        let (body, effort) = match &c.triage {
+            Some(t) => (
+                format!("{}\n\nTo fix: {}\nRisk: {}", t.why, t.to_fix, t.risk),
+                format!(" (a {} fix)", format!("{:?}", t.effort).to_lowercase()),
+            ),
+            None => (c.detail.clone(), String::new()),
+        };
+        push(WantedGate {
+            key: format!("check:{}:{}", c.id, c.rounds_allowed),
+            stage: FactoryStage::Verify,
+            kind: GateKind::CheckDecision,
+            title: format!("A check needs your decision: {}", clip(&c.title, 160)),
+            body,
+            reference: Some(GateRef {
+                kind: "check".into(),
+                id: c.id.clone(),
+            }),
+            actions: vec![
+                action(
+                    "fix",
+                    "Keep fixing",
+                    "primary",
+                    Some(format!(
+                        "Gives the fixers {rounds} more round{}{effort}, then runs this check again",
+                        plural(rounds as usize)
+                    )),
+                ),
+                action(
+                    "skip",
+                    "Skip this check",
+                    "default",
+                    Some("Ships without it; the summary lists it as skipped".into()),
+                ),
+                action(
+                    "not_relevant",
+                    "Not relevant",
+                    "ghost",
+                    Some("Drops it from the checklist".into()),
+                ),
+            ],
+        });
+    }
+    let reason = run.error_message.clone().unwrap_or_default();
+    match run.status {
+        RunStatus::Paused if limit_reason(&reason) => push(WantedGate {
+            key: "limit".into(),
+            stage,
+            kind: GateKind::Limit,
+            title: "Paused at a provider limit".into(),
+            body: reason,
+            reference: None,
+            actions: vec![
+                action(
+                    "resume",
+                    "Resume now",
+                    "primary",
+                    Some(
+                        "Retries the step; if the limit has not reset it pauses here again".into(),
+                    ),
+                ),
+                stop(run),
+            ],
+        }),
+        RunStatus::Paused => {
+            let budget = reason.starts_with("Budget reached");
+            let title = if budget {
+                "Budget reached"
+            } else if reason.starts_with("Daemon restarted") {
+                "Otto restarted: resume when ready"
+            } else if reason.contains("rethink") {
+                "Paused to rethink the remaining work"
+            } else {
+                "Paused"
+            };
+            let step = current_step_title(snap).unwrap_or_else(|| "current".into());
+            push(WantedGate {
+                key: "resume".into(),
+                stage,
+                kind: GateKind::Resume,
+                title: title.into(),
+                body: reason,
+                reference: None,
+                actions: vec![
+                    action(
+                        "resume",
+                        "Resume",
+                        "primary",
+                        Some(if budget {
+                            format!("Grants one more budget and continues from the {step} step")
+                        } else {
+                            format!("Continues from the {step} step")
+                        }),
+                    ),
+                    stop(run),
+                ],
+            });
+        }
+        RunStatus::Failed if conflict_reason(&reason) => push(WantedGate {
+            key: "conflict".into(),
+            stage,
+            kind: GateKind::Conflict,
+            title: if run.branch.is_some() {
+                "A change conflicts with the run's branch".into()
+            } else {
+                "A change conflicts with your checkout".into()
+            },
+            body: reason,
+            reference: None,
+            actions: vec![
+                action(
+                    "retry",
+                    "Retry",
+                    "primary",
+                    Some("Runs the failed step again; resolve the conflict first".into()),
+                ),
+                stop(run),
+            ],
+        }),
+        _ => {}
+    }
+    let clean = out.is_empty();
+    if clean && ships(facts, snap) {
+        let passed = (snap.checks.iter())
+            .filter(|c| c.status == CheckStatus::Passed)
+            .count();
+        let accepted = marks.values().filter(|m| **m == Mark::Accepted).count();
+        out.push(WantedGate {
+            key: "open_pr".into(),
+            stage: FactoryStage::Ship,
+            kind: GateKind::OpenPr,
+            title: "Ready for a pull request".into(),
+            body: format!(
+                "{passed} of {} check{} passed; {accepted} known issue{}.",
+                snap.checks.len(),
+                plural(snap.checks.len()),
+                plural(accepted)
+            ),
+            reference: None,
+            actions: vec![
+                action(
+                    "open_pr",
+                    "Open pull request…",
+                    "primary",
+                    Some("Shows the preview first; nothing is sent until you confirm".into()),
+                ),
+                action(
+                    "finish",
+                    "Finish without a pull request",
+                    "default",
+                    Some(match snap.run.branch.as_deref() {
+                        Some(branch) => format!(
+                            "Marks the item done; the changes stay on branch {branch} \
+                             (your checkout is untouched): apply them to your checkout or \
+                             open a pull request later"
+                        ),
+                        None => "Marks the item done; the changes stay uncommitted in your \
+                                 checkout"
+                            .into(),
+                    }),
+                ),
+            ],
+        });
+    }
+    out
+}
+
+/// A completed run that still waits for its pull request.
+fn ships(facts: &ItemFacts, snap: &FlowRunSnapshot) -> bool {
+    snap.run.status == RunStatus::Completed
+        && !snap.run.config.read_only
+        && snap.run.pull_requests.is_empty()
+        && !facts.done_without_pr
+}
+
+/// What to store: the wanted gates no open gate holds yet, and the ids of
+/// open gates whose condition is gone (expired).
+pub fn reconcile(stored: &[StoredGate], wanted: &[WantedGate]) -> (Vec<WantedGate>, Vec<String>) {
+    let open: HashSet<&str> = (stored.iter())
+        .filter(|g| g.status == GateStatus::Open)
+        .map(|g| g.key.as_str())
+        .collect();
+    let keys: HashSet<&str> = wanted.iter().map(|g| g.key.as_str()).collect();
+    let insert = (wanted.iter())
+        .filter(|g| !open.contains(g.key.as_str()))
+        .cloned()
+        .collect();
+    let expire = (stored.iter())
+        .filter(|g| g.status == GateStatus::Open && !keys.contains(g.key.as_str()))
+        .map(|g| g.id.clone())
+        .collect();
+    (insert, expire)
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
+pub fn severity(s: Severity) -> &'static str {
+    match s {
+        Severity::Blocker => "critical",
+        Severity::Major => "major",
+        Severity::Minor => "minor",
+        Severity::Note => "note",
+    }
+}
+
+fn current_step_title(snap: &FlowRunSnapshot) -> Option<String> {
+    let id = snap.run.current_step_id.as_ref()?;
+    snap.steps
+        .iter()
+        .find(|s| &s.id == id)
+        .map(|s| s.title.clone())
+}
+
+/// The summary fields derived from the run (cached on the item row so the
+/// list never loads a run).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Derived {
+    pub state: FactoryState,
+    pub stage: FactoryStage,
+    pub now: String,
+    pub waiting_on: Option<String>,
+    pub stages: Vec<StageCell>,
+    pub active_secs: u64,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+impl Default for Derived {
+    fn default() -> Self {
+        Self {
+            state: FactoryState::Queued,
+            stage: FactoryStage::Spec,
+            now: "Queued: not started yet".into(),
+            waiting_on: None,
+            stages: FactoryStage::TRACK
+                .map(|stage| StageCell {
+                    stage,
+                    status: StageStatus::Pending,
+                })
+                .to_vec(),
+            active_secs: 0,
+            finished_at: None,
+        }
+    }
+}
+
+/// An item that has no run (yet).
+pub fn derive_without_run(facts: &ItemFacts) -> Derived {
+    let mut d = Derived::default();
+    if facts.stopped {
+        d.state = FactoryState::Stopped;
+        d.now = "Stopped before it started".into();
+        d.finished_at = facts.finished_at;
+    } else if let Some(error) = &facts.error {
+        d.state = FactoryState::Failed;
+        d.now = clip(error, 200);
+        d.finished_at = facts.finished_at;
+    }
+    d
+}
+
+/// State, stage, track and the one-line "now" of an item with a run, given
+/// its open gates (after [`reconcile`]).
+pub fn derive(facts: &ItemFacts, snap: &FlowRunSnapshot, open: &[StoredGate]) -> Derived {
+    let run = &snap.run;
+    let stage = current_stage(snap);
+    let blocking: Vec<&StoredGate> = open.iter().filter(|g| g.kind != GateKind::OpenPr).collect();
+    let reason = run.error_message.clone().unwrap_or_default();
+    let lock_wait = snap
+        .agents
+        .iter()
+        .any(|a| a.finished_at.is_none() && a.status == AgentStatus::WaitingLock);
+    let verifying = stage == FactoryStage::Verify
+        && snap
+            .checks
+            .iter()
+            .any(|c| c.status == CheckStatus::Failed && c.attempts > 0);
+    let pr = run.pull_requests.first();
+    let (state, waiting_on) = match run.status {
+        RunStatus::Cancelled => (FactoryState::Stopped, None),
+        RunStatus::Failed if open.iter().any(|g| g.kind == GateKind::Conflict) => {
+            (FactoryState::NeedsYou, None)
+        }
+        RunStatus::Failed => (FactoryState::Failed, None),
+        RunStatus::Completed if pr.is_some() || facts.done_without_pr || run.config.read_only => {
+            (FactoryState::Done, None)
+        }
+        RunStatus::Completed => (FactoryState::NeedsYou, None),
+        RunStatus::Paused if open.iter().any(|g| g.kind == GateKind::Limit) => {
+            (FactoryState::Waiting, Some(clip(&reason, 160)))
+        }
+        RunStatus::Paused => (FactoryState::Paused, None),
+        RunStatus::Queued => (FactoryState::Queued, None),
+        RunStatus::Running | RunStatus::WaitingInput if !blocking.is_empty() => {
+            (FactoryState::NeedsYou, None)
+        }
+        _ if lock_wait => (
+            FactoryState::Waiting,
+            Some(match run.metrics.heavy_lock_queue_depth {
+                0 => "Heavy-build lock".to_string(),
+                n => format!("Heavy-build lock · {n} queued"),
+            }),
+        ),
+        RunStatus::WaitingInput => (
+            FactoryState::Waiting,
+            Some("An answer in the flow run".into()),
+        ),
+        _ if verifying => (FactoryState::Failing, None),
+        _ => (FactoryState::Running, None),
+    };
+    let now = match state {
+        FactoryState::NeedsYou => open
+            .iter()
+            .find(|g| g.kind != GateKind::OpenPr)
+            .or(open.first())
+            .map_or_else(|| "Needs you".into(), |g| g.title.clone()),
+        FactoryState::Waiting => format!("Waiting: {}", waiting_on.clone().unwrap_or_default()),
+        FactoryState::Paused if !reason.is_empty() => clip(&reason, 200),
+        FactoryState::Paused => "Paused".into(),
+        FactoryState::Queued => "Starting".into(),
+        FactoryState::Done => match pr {
+            Some(pr) => format!("Pull request #{} opened", pr.number),
+            None if facts.done_without_pr => match run.branch.as_deref() {
+                Some(branch) => format!("Done: the changes are on branch {branch}"),
+                None => "Done: the changes are in your checkout".into(),
+            },
+            None => "Done".into(),
+        },
+        FactoryState::Stopped => "Stopped".into(),
+        FactoryState::Failed => clip(if reason.is_empty() { "Failed" } else { &reason }, 200),
+        FactoryState::Running | FactoryState::Failing => {
+            let step = current_step_title(snap).unwrap_or_else(|| "Working".into());
+            let live = (snap.agents.iter())
+                .filter(|a| a.finished_at.is_none())
+                .find_map(crate::honest::agent_activity);
+            match live {
+                Some(line) => clip(&format!("{step} · {line}"), 200),
+                None => step,
+            }
+        }
+    };
+    let finished_at = match state {
+        FactoryState::Done => pr
+            .map(|p| p.created_at)
+            .or(facts.finished_at)
+            .or(run.finished_at),
+        FactoryState::Stopped | FactoryState::Failed => run.finished_at.or(facts.finished_at),
+        _ => None,
+    };
+    Derived {
+        state,
+        stage,
+        now,
+        waiting_on,
+        stages: track(facts, snap, open, state),
+        active_secs: run.metrics.active_secs,
+        finished_at,
+    }
+}
+
+/// The six-stage track.
+pub fn track(
+    facts: &ItemFacts,
+    snap: &FlowRunSnapshot,
+    open: &[StoredGate],
+    state: FactoryState,
+) -> Vec<StageCell> {
+    let current = current_stage(snap);
+    let failing = state == FactoryState::Failing;
+    FactoryStage::TRACK
+        .map(|stage| {
+            let status = stage_status(facts, snap, open, stage, current, failing);
+            StageCell { stage, status }
+        })
+        .to_vec()
+}
+
+fn stage_status(
+    facts: &ItemFacts,
+    snap: &FlowRunSnapshot,
+    open: &[StoredGate],
+    stage: FactoryStage,
+    current: FactoryStage,
+    failing: bool,
+) -> StageStatus {
+    let run = &snap.run;
+    if open.iter().any(|g| g.stage == stage) {
+        return StageStatus::NeedsYou;
+    }
+    let steps: Vec<&ThreadFlowStep> = (snap.steps.iter())
+        .filter(|s| step_stage(snap, s) == stage)
+        .collect();
+    let live =
+        |s: &&ThreadFlowStep| matches!(s.status, StepStatus::Running | StepStatus::WaitingInput);
+    if stage == FactoryStage::Ship {
+        return if !run.pull_requests.is_empty() || facts.done_without_pr {
+            StageStatus::Done
+        } else if steps.iter().any(live) {
+            StageStatus::Running
+        } else if run.status == RunStatus::Completed && run.config.read_only {
+            StageStatus::Skipped
+        } else {
+            StageStatus::Pending
+        };
+    }
+    if steps.is_empty() {
+        return if stage < current || run.status == RunStatus::Completed {
+            StageStatus::Skipped
+        } else {
+            StageStatus::Pending
+        };
+    }
+    if steps.iter().any(live) {
+        return if failing && stage == FactoryStage::Verify {
+            StageStatus::Failing
+        } else {
+            StageStatus::Running
+        };
+    }
+    if steps.iter().any(|s| s.status == StepStatus::Failed) {
+        return StageStatus::Failing;
+    }
+    let settled =
+        |s: &&ThreadFlowStep| matches!(s.status, StepStatus::Completed | StepStatus::Skipped);
+    if steps.iter().all(settled) {
+        return if steps.iter().all(|s| s.status == StepStatus::Skipped) {
+            StageStatus::Skipped
+        } else {
+            StageStatus::Done
+        };
+    }
+    StageStatus::Pending
+}
+
+#[cfg(test)]
+#[path = "machine_tests.rs"]
+mod tests;

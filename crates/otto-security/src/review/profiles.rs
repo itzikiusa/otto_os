@@ -344,25 +344,46 @@ pub async fn update(
         ));
     }
     check_secondary(pool, &old.target_id, &spec, id).await?;
-    let hint = match &secret {
-        Some(secret) => {
-            put_async(secrets, &old.secret_ref, &encode(secret)?).await?;
-            hint(secret)
+    let spec_json = encode(&spec)?;
+    // The row is written pointing at the secret it goes with: a new secret
+    // goes under a fresh Keychain key that replaces the old one only once the
+    // UPDATE succeeded (R1) — a failed save (say, a duplicate name) leaves
+    // both the stored secret and the spec as they were.
+    let write_row = |secret_ref: String, hint: String| {
+        let (spec_json, name) = (&spec_json, &spec.name);
+        async move {
+            sqlx::query(
+                "UPDATE security_auth_profiles SET name = ?, spec_json = ?, secret_ref = ?, \
+                 username_hint = ?, last_login_json = NULL, updated_at = ? WHERE id = ?",
+            )
+            .bind(name)
+            .bind(spec_json)
+            .bind(secret_ref)
+            .bind(hint)
+            .bind(now())
+            .bind(id)
+            .execute(pool)
+            .await
+            .map_err(unique_name)
+            .map(|_| ())
         }
-        None => old.username_hint,
     };
-    sqlx::query(
-        "UPDATE security_auth_profiles SET name = ?, spec_json = ?, username_hint = ?, \
-         last_login_json = NULL, updated_at = ? WHERE id = ?",
-    )
-    .bind(&spec.name)
-    .bind(encode(&spec)?)
-    .bind(hint)
-    .bind(now())
-    .bind(id)
-    .execute(pool)
-    .await
-    .map_err(unique_name)?;
+    match &secret {
+        Some(secret) => {
+            let h = hint(secret);
+            otto_core::secrets::swap_secret(
+                secrets,
+                &secret_key(id),
+                Some(&old.secret_ref)
+                    .filter(|r| !r.is_empty())
+                    .map(String::as_str),
+                &encode(secret)?,
+                |r| write_row(r, h),
+            )
+            .await?
+        }
+        None => write_row(old.secret_ref.clone(), old.username_hint).await?,
+    }
     get(pool, id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("profile {id}")))

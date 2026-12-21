@@ -983,7 +983,7 @@ async fn run_pull_if_missing_and_lifecycle_mutations_omit_background_header() {
         Some(tmp.path().join("home")),
         Some(mock.socket_path.clone()),
     );
-    let app = api_router(Arc::new(ctx));
+    let app = api_router(Arc::new(ctx)).layer(Extension(test_user()));
 
     let run_body = json!({
         "image": "alpine:3.20",
@@ -2125,7 +2125,7 @@ async fn input_validation_rejects_bad_ports_host_ip_workdir_nul_and_negative_sin
         Some(tmp.path().join("home")),
         Some(mock.socket_path.clone()),
     );
-    let app = api_router(Arc::new(ctx));
+    let app = api_router(Arc::new(ctx)).layer(Extension(test_user()));
     let human = RequestCredential {
         agent: false,
         root_withheld: false,
@@ -2661,4 +2661,178 @@ async fn cancelled_pull_stream_closes_upstream_request_without_waiting_for_next_
         .expect("pull task must finish promptly after cancel")
         .unwrap();
     srv.abort();
+}
+
+#[test]
+fn host_access_classifier_separates_binds_from_named_volumes() {
+    use crate::host_access::is_host_bind;
+    for host in [
+        "/Users/me:/h:rw",
+        "/var/run/docker.sock:/var/run/docker.sock",
+        "~/code:/src",
+        "~:/h",
+        "./data:/data",
+        "../up:/up",
+        "data/sub:/d",
+        "type=bind,source=/Users/me,target=/h",
+        "type=volume,source=/etc,target=/e",
+        "source=/x,target=/y",
+        "/:/host",
+    ] {
+        assert!(is_host_bind(host), "{host} must be host access");
+    }
+    for named in [
+        "pgdata:/var/lib/postgresql/data",
+        "my_vol-1.x:/d:ro",
+        "/anonymous/container/path",
+        "type=volume,source=cache,target=/c",
+        "type=tmpfs,target=/tmp",
+    ] {
+        assert!(!is_host_bind(named), "{named} must be a plain volume");
+    }
+}
+
+#[tokio::test]
+async fn run_refuses_host_binds_for_non_root_and_device_tokens() {
+    use otto_core::auth::AuthContext;
+    let tmp = TempDir::new().unwrap();
+    let mock = MockDockerServer::start(tmp.path()).await;
+    let ctx: Arc<dyn ContainersCtx> = Arc::new(TestCtxWrapper::new(
+        tmp.path().join("data"),
+        Some(tmp.path().join("home")),
+        Some(mock.socket_path.clone()),
+    ));
+    let mut non_root = test_user();
+    non_root.0.is_root = false;
+    let human = || RequestCredential {
+        agent: false,
+        root_withheld: false,
+    };
+    let body = |vol: &str| json!({ "image": "alpine:3.20", "volumes": [vol] });
+    let refused = [
+        "/Users/owner:/h:rw",
+        "/var/run/docker.sock:/var/run/docker.sock",
+        "~/.ssh:/s",
+        "./x:/x",
+        "type=bind,source=/Users/owner,target=/h",
+    ];
+
+    // Non-root person with Containers:Edit: every host-access form is 403.
+    let app = api_router(ctx.clone()).layer(Extension(non_root.clone()));
+    for vol in refused {
+        let (s, b) = with_request_credential(
+            human(),
+            send_json(
+                app.clone(),
+                Method::POST,
+                "/containers/run",
+                Some(body(vol)),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{vol}: {b}");
+        assert!(b.to_string().contains("only the root user"), "{b}");
+    }
+    // ...but a named volume is still plain Edit.
+    let (s, b) = with_request_credential(
+        human(),
+        send_json(
+            app.clone(),
+            Method::POST,
+            "/containers/run",
+            Some(body("pgdata:/data")),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    // Root with a paired phone's device token: refused regardless of role.
+    let mut device = AuthContext::automation(&test_user().0, "test");
+    device.device_id = Some("phone_1".into());
+    let app_dev = api_router(ctx.clone())
+        .layer(Extension(test_user()))
+        .layer(Extension(device));
+    let (s, b) = with_request_credential(
+        human(),
+        send_json(
+            app_dev,
+            Method::POST,
+            "/containers/run",
+            Some(body("/Users/owner:/h")),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(b.to_string().contains("paired phone"), "{b}");
+
+    // Root person at the Mac: host binds allowed.
+    let app_root = api_router(ctx.clone()).layer(Extension(test_user()));
+    for vol in refused {
+        let (s, b) = with_request_credential(
+            human(),
+            send_json(
+                app_root.clone(),
+                Method::POST,
+                "/containers/run",
+                Some(body(vol)),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{vol}: {b}");
+    }
+}
+
+#[tokio::test]
+async fn destructive_requests_refuse_an_engine_other_than_the_confirmed_one() {
+    let tmp = TempDir::new().unwrap();
+    let mock = MockDockerServer::start(tmp.path()).await;
+    let ctx = TestCtxWrapper::new(
+        tmp.path().join("data"),
+        Some(tmp.path().join("home")),
+        Some(mock.socket_path.clone()),
+    );
+    let app = api_router(Arc::new(ctx));
+    let (s, b) = send_json(app.clone(), Method::GET, "/containers/status", None).await;
+    assert_eq!(s, StatusCode::OK);
+    let confirmed = format!(
+        "{}::{}",
+        b["active_context"].as_str().unwrap(),
+        b["socket_path"].as_str().unwrap()
+    );
+    let other = "colima::/Users/x/.colima/default/docker.sock";
+
+    // Another engine is active than the one named in the confirm → 409, nothing runs.
+    for (method, path) in [
+        (
+            Method::DELETE,
+            "/containers/volumes/pg_data?force=false&expected_engine=",
+        ),
+        (Method::POST, "/containers/volumes/prune?expected_engine="),
+        (Method::POST, "/containers/system/prune?expected_engine="),
+        (
+            Method::DELETE,
+            "/containers/images/sha256:img-dangling?expected_engine=",
+        ),
+    ] {
+        let (s, b) = send_json(app.clone(), method, &format!("{path}{other}"), None).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{path}: {b}");
+        assert!(b.to_string().contains("context_changed"), "{b}");
+    }
+    // The confirmed engine is still the active one → the delete runs.
+    let (s, _) = send_json(
+        app.clone(),
+        Method::DELETE,
+        &format!("/containers/volumes/pg_data?force=false&expected_engine={confirmed}"),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = send_json(
+        app,
+        Method::POST,
+        &format!("/containers/volumes/prune?expected_engine={confirmed}"),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
 }

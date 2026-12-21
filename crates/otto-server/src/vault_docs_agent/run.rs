@@ -114,6 +114,13 @@ pub(super) async fn run_docs(
     // re-spawns a FRESH session with the same prompt (new done-marker each
     // attempt; the old one is embedded in the old prompt). A failed writer
     // keeps listening for a retry while any PEER is still moving.
+    // A RESUMED run (after a restart) skips the writers that already finished:
+    // their drafts are in the vault and the slot reports success at once, so
+    // only the unfinished writers re-run (fresh runs have none `done`).
+    let finished: HashSet<usize> = super::lock_ok(&reg)
+        .get(&run_id)
+        .map(|e| finished_writers(&e.run))
+        .unwrap_or_default();
     let writer_ctl = writer_control(&reg, &run_id, &cancel, &retries);
     let mut slots = Vec::with_capacity(m);
     for (i, w) in writers.iter().cloned().enumerate() {
@@ -149,7 +156,8 @@ pub(super) async fn run_docs(
             results: (m == 1).then(|| results_path.clone()),
             role: AuthorRole::Writer(i),
         };
-        slots.push(move || turn.clone().run());
+        let turn = (!finished.contains(&i)).then_some(turn);
+        slots.push(move || writer_attempt(turn.clone()));
     }
     let done = otto_agent_run::fanout::run_slots(slots, &writer_ctl).await;
     let any_ok = done.as_ref().is_some_and(|d| !d.is_empty());
@@ -178,7 +186,7 @@ pub(super) async fn run_docs(
         let _ = ctx.vault.scan(vault.id).await;
         let after = note_paths(&ctx, vault.id).await;
         let written = resolve_written(&results_path, &before, &after, &target_dir);
-        with_run(&reg, &run_id, |r| r.written = written);
+        with_run(&reg, &run_id, |r| keep_written(r, written));
         if any_ok {
             if let Some(primary_writer) = writers.first() {
                 let author_sid = super::lock_ok(&reg)
@@ -325,7 +333,7 @@ pub(super) async fn run_docs(
 
     let after = note_paths(&ctx, vault.id).await;
     let written = resolve_written(&results_path, &before, &after, &target_dir);
-    with_run(&reg, &run_id, |r| r.written = written);
+    with_run(&reg, &run_id, |r| keep_written(r, written));
     match &sum_err {
         None => {
             let author_sid = super::lock_ok(&reg)
@@ -360,4 +368,21 @@ pub(super) async fn run_docs(
         finalize_run(&reg, &repo, &run_id).await;
     }
     let _ = tokio::fs::remove_file(&results_path).await;
+}
+
+/// One writer attempt: `None` is a writer that already finished before a
+/// restart (resume) — its drafts are reused, nothing re-runs.
+pub(super) async fn writer_attempt(turn: Option<AuthorTurn>) -> Result<(), String> {
+    match turn {
+        Some(turn) => turn.run().await,
+        None => Ok(()),
+    }
+}
+
+/// A resumed run whose final author already wrote (and recorded) `written`
+/// before the restart keeps that list when this pass resolves nothing new.
+pub(super) fn keep_written(run: &mut VaultDocsRun, written: Vec<String>) {
+    if !written.is_empty() || run.written.is_empty() {
+        run.written = written;
+    }
 }

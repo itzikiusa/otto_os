@@ -169,8 +169,12 @@ impl FlowAgentExecutor for MockFlowExecutor {
     }
 }
 
+mod branch;
 mod capacity;
+mod check_runner;
 mod factory;
+mod governed;
+mod live;
 mod multirepo;
 mod record;
 mod security;
@@ -192,6 +196,9 @@ async fn flow_pool() -> sqlx::SqlitePool {
         include_str!("../../../otto-state/migrations/0263_thread_flow_attachments.sql"),
         include_str!("../../../otto-state/migrations/0265_thread_flow_finding_verdicts.sql"),
         include_str!("../../../otto-state/migrations/0311_thread_flow_directions.sql"),
+        include_str!("../../../otto-state/migrations/0314_thread_flow_branch.sql"),
+        include_str!("../../../otto-state/migrations/0315_thread_flow_agent_live.sql"),
+        include_str!("../../../otto-state/migrations/0317_thread_flow_outcome.sql"),
     ] {
         sqlx::raw_sql(ddl).execute(&pool).await.unwrap();
     }
@@ -266,6 +273,8 @@ fn request(path: &Path, steps: Vec<FlowStepSpec>, patch: Value) -> StartThreadFl
         instructions: String::new(),
         config_override: Some(override_),
         attachments: Vec::new(),
+        branch: None,
+        base: None,
     }
 }
 
@@ -286,7 +295,7 @@ async fn until(service: &FlowsService, id: &Id, expected: RunStatus) -> FlowRunS
         }
     })
     .await
-    .expect("expected flow state")
+    .unwrap_or_else(|_| panic!("expected flow state {expected:?}"))
 }
 
 #[test]
@@ -757,7 +766,8 @@ async fn worktree_tasks_integrate_disjoint_changes_and_keep_the_callers_index() 
             assert!(turn.prompt.contains("integration-skill"));
             assert_eq!(
                 std::fs::read_to_string(turn.cwd.join("user.txt")).unwrap(),
-                "caller also has unstaged changes\n"
+                "base\n",
+                "the run's branch starts from the last commit, not the checkout's edits"
             );
             std::fs::write(turn.cwd.join(file), "worker change\n").unwrap();
             std::fs::write(turn.cwd.join(".mcp.json"), "fixture launcher secret").unwrap();
@@ -787,16 +797,24 @@ async fn worktree_tasks_integrate_disjoint_changes_and_keep_the_callers_index() 
     let start = svc.start("w".into(), "u".into(), req).await.unwrap();
     let end = until(&svc, &start.run.id, RunStatus::Completed).await;
     for file in ["a.txt", "b.txt"] {
-        assert_eq!(
-            tokio::fs::read_to_string(repo.join(file)).await.unwrap(),
-            "worker change\n"
-        );
+        assert_eq!(landed(repo.join(file)).unwrap(), "worker change\n");
     }
     assert_eq!(
-        tokio::fs::read_to_string(repo.join("user.txt"))
-            .await
-            .unwrap(),
+        std::fs::read_to_string(repo.join("user.txt")).unwrap(),
         "caller also has unstaged changes\n"
+    );
+    // The checkout never got the work: it is on the run's branch.
+    assert_eq!(
+        std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+        "base\n"
+    );
+    assert!(end.run.branch.as_deref().unwrap().starts_with("otto/flow-"));
+    assert!(
+        end.run
+            .branch_notice
+            .as_deref()
+            .unwrap()
+            .contains("uncommitted")
     );
     let staged = otto_git_cmd::hardened_command()
         .current_dir(&repo)
@@ -1323,17 +1341,14 @@ async fn a_skipped_build_gate_step_lets_the_review_run_without_a_gate() {
 }
 
 #[tokio::test]
-async fn a_worktree_task_builds_on_preexisting_dirty_files_and_keeps_the_index() {
+async fn a_dirty_checkout_is_left_alone_and_the_run_says_so() {
     let executor = MockFlowExecutor::new(|turn, _| {
         if turn.role == AgentRole::Planner {
             return json!({"checklist":[{"title":"Tests pass"}],"tasks":[{"title":"Update settings","owned_files":["user.txt"]}]});
         }
         if turn.role == AgentRole::Implementer {
             let file = turn.cwd.join("user.txt");
-            assert_eq!(
-                std::fs::read_to_string(&file).unwrap(),
-                "caller also has unstaged changes\n"
-            );
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "base\n");
             std::fs::write(file, "worker overwrote this\n").unwrap();
         }
         json!({"summary":"updated"})
@@ -1356,13 +1371,19 @@ async fn a_worktree_task_builds_on_preexisting_dirty_files_and_keeps_the_index()
         )
         .await
         .unwrap();
-    // The worker started from the caller's working copy (dirty files
-    // included), so its owned edit lands on top of them.
-    until(&svc, &run.run.id, RunStatus::Completed).await;
+    // The worker started from the last commit on the run's own branch; the
+    // person's uncommitted edits stay theirs, and the run says so.
+    let done = until(&svc, &run.run.id, RunStatus::Completed).await;
     assert_eq!(
-        std::fs::read_to_string(repo.join("user.txt")).unwrap(),
+        landed(repo.join("user.txt")).unwrap(),
         "worker overwrote this\n"
     );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("user.txt")).unwrap(),
+        "caller also has unstaged changes\n"
+    );
+    let notice = done.run.branch_notice.unwrap();
+    assert!(notice.contains("1 uncommitted change(s)"), "{notice}");
     let staged = otto_git_cmd::hardened_command()
         .current_dir(&repo)
         .args(["show", ":user.txt"])
@@ -1379,7 +1400,7 @@ async fn a_worktree_task_builds_on_preexisting_dirty_files_and_keeps_the_index()
 }
 
 #[tokio::test]
-async fn a_task_refuses_owned_files_the_caller_changed_after_dispatch() {
+async fn a_task_conflicting_with_its_branch_pauses_the_run_with_the_files() {
     let executor = MockFlowExecutor::new(|turn, _| {
         if turn.role == AgentRole::Planner {
             return json!({"checklist":[{"title":"Tests pass"}],"tasks":[{"title":"Update A","owned_files":["a.txt"]}]});
@@ -1388,9 +1409,9 @@ async fn a_task_refuses_owned_files_the_caller_changed_after_dispatch() {
             return json!({"summary":"covered"});
         }
         std::fs::write(turn.cwd.join("a.txt"), "worker change\n").unwrap();
-        // The person edits the same file in their checkout meanwhile.
-        let repo = turn.run.cwd.clone();
-        std::fs::write(Path::new(&repo).join("a.txt"), "edited by the person\n").unwrap();
+        // Someone edits the same file in the run's own worktree meanwhile.
+        let work = turn.cwd.ancestors().nth(1).unwrap().join(INTEGRATION_DIR);
+        std::fs::write(work.join("a.txt"), "edited by someone\n").unwrap();
         json!({"summary":"updated"})
     });
     let (svc, _, fs) = setup(executor).await;
@@ -1411,17 +1432,18 @@ async fn a_task_refuses_owned_files_the_caller_changed_after_dispatch() {
         )
         .await
         .unwrap();
-    let failed = until(&svc, &run.run.id, RunStatus::Failed).await;
+    // A clear gate, not a failure: Resume rebuilds the task from the branch.
+    let paused = until(&svc, &run.run.id, RunStatus::Paused).await;
+    let message = paused.run.error_message.unwrap();
     assert!(
-        failed
-            .run
-            .error_message
-            .unwrap()
-            .contains("changed in the task's owned files since dispatch")
+        message.contains("conflicts with work already on branch otto/flow-"),
+        "{message}"
     );
+    assert!(message.contains("a.txt"), "{message}");
+    // The person's checkout is untouched.
     assert_eq!(
         std::fs::read_to_string(repo.join("a.txt")).unwrap(),
-        "edited by the person\n"
+        "base\n"
     );
 }
 
@@ -1596,10 +1618,7 @@ async fn a_skill_check_repair_turn_rescues_a_task_in_the_same_thread() {
     let run = svc.start("w".into(), "u".into(), req).await.unwrap();
     let done = until(&svc, &run.run.id, RunStatus::Completed).await;
     assert!(crate::service::skills_passed(&done.tasks[0], true));
-    assert_eq!(
-        std::fs::read_to_string(repo.join("a.txt")).unwrap(),
-        "worker change\n"
-    );
+    assert_eq!(landed(repo.join("a.txt")).unwrap(), "worker change\n");
     let calls = executor.calls.lock().unwrap();
     assert_eq!(calls.len(), 4);
     assert_eq!(calls[3].thread.as_deref(), Some("worker-3"));
@@ -1768,7 +1787,8 @@ async fn hitting_the_token_cap_stops_new_turns_and_reports_the_token_percentage(
         )
         .await
         .unwrap();
-    let failed = until(&svc, &run.run.id, RunStatus::Failed).await;
+    // A budget parks the run (Resume grants more) instead of failing it.
+    let failed = until(&svc, &run.run.id, RunStatus::Paused).await;
     assert_eq!(executor.calls.lock().unwrap().len(), 1);
     assert_eq!(failed.run.metrics.tokens_in, 10);
     assert_eq!(failed.run.metrics.tokens_out, 5);
@@ -1903,8 +1923,10 @@ async fn failed_conductor_hands_the_question_to_a_person() {
         if turn.role == AgentRole::Conductor {
             return json!("invalid report");
         }
+        // Delegated runs answer routine questions at once; one that approves
+        // something outward-facing still waits for the person.
         if n == 1 {
-            return json!({"questions":[{"question":"Which option?"}]});
+            return json!({"questions":[{"question":"Approve publishing the release notes?"}]});
         }
         assert!(turn.prompt.contains("Option A"));
         json!({"summary":"done"})
@@ -1924,6 +1946,10 @@ async fn failed_conductor_hands_the_question_to_a_person() {
         .unwrap();
     let waiting = until(&svc, &run.run.id, RunStatus::WaitingInput).await;
     assert!(waiting.questions[0].blocking);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let waiting = svc.snapshot(&run.run.id).await.unwrap();
+    assert_eq!(waiting.questions[0].status, QuestionStatus::Open);
+    assert!(waiting.questions[0].auto_answer_at.is_none());
     svc.answer(
         &run.run.id,
         &waiting.questions[0].id,
@@ -2056,7 +2082,7 @@ async fn answering_wakes_the_questioning_worker_while_a_peer_is_busy() {
 }
 
 #[tokio::test]
-async fn integration_rejects_a_branch_switch_even_with_identical_source() {
+async fn the_person_switching_branch_and_committing_mid_run_does_not_touch_the_run() {
     let executor = Arc::new(MockFlowExecutor {
         auto_verify: true,
         calls: Mutex::new(Vec::new()),
@@ -2126,6 +2152,21 @@ async fn integration_rejects_a_branch_switch_even_with_identical_source() {
         .await
         .unwrap();
     assert!(switched.status.success(), "{switched:?}");
+    let committed = otto_git_cmd::hardened_command()
+        .current_dir(&repo)
+        .args([
+            "-c",
+            "user.name=P",
+            "-c",
+            "user.email=p@example.invalid",
+            "commit",
+            "-qam",
+            "mine",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(committed.status.success(), "{committed:?}");
     svc.control(
         id,
         ControlFlowReq {
@@ -2137,31 +2178,21 @@ async fn integration_rejects_a_branch_switch_even_with_identical_source() {
     )
     .await
     .unwrap();
-    let failed = until(&svc, id, RunStatus::Failed).await;
+    let done = until(&svc, id, RunStatus::Completed).await;
+    assert_eq!(landed(repo.join("a.txt")).unwrap(), "worker change\n");
+    // The person's branch and commit are as they left them.
+    let head = otto_git_cmd::hardened_command()
+        .current_dir(&repo)
+        .args(["log", "-1", "--format=%s %D"])
+        .output()
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&head.stdout).starts_with("mine HEAD -> another-branch"));
     assert_eq!(
-        executor.calls.lock().unwrap().len(),
-        1,
-        "drift was detected before another agent ran"
-    );
-    assert!(
-        failed
-            .run
-            .error_message
-            .as_deref()
-            .unwrap()
-            .contains("another-branch")
-    );
-    assert!(
-        failed
-            .run
-            .error_message
-            .unwrap()
-            .contains("branch or HEAD changed")
-    );
-    assert_ne!(
         std::fs::read_to_string(repo.join("a.txt")).unwrap(),
-        "worker change\n"
+        "base\n"
     );
+    assert!(done.run.error_message.is_none());
 }
 
 #[test]
@@ -3061,6 +3092,8 @@ async fn performance_optimization_multi_repo_external_paths_and_wrapped_gate_com
             "review_fix_iterations": 1
         })),
         attachments: Vec::new(),
+        branch: None,
+        base: None,
     };
     let started = svc.start("w".into(), "u".into(), req).await.unwrap();
     let done = until(&svc, &started.run.id, RunStatus::Completed).await;
@@ -3088,6 +3121,8 @@ async fn performance_optimization_multi_repo_external_paths_and_wrapped_gate_com
             "review_fix_iterations": 1
         })),
         attachments: Vec::new(),
+        branch: None,
+        base: None,
     };
     let ro_started = svc.start("w".into(), "u".into(), ro_req).await.unwrap();
     let ro_done = until(&svc, &ro_started.run.id, RunStatus::Completed).await;
@@ -3172,6 +3207,8 @@ async fn every_builtin_preset_completes_end_to_end_in_git_repo() {
                 "review_fix_iterations": 1
             })),
             attachments: Vec::new(),
+            branch: None,
+            base: None,
         };
         let mut req = req;
         if preset.config.explore_on_miss {
@@ -3448,6 +3485,8 @@ async fn continue_after_gate_failure_reruns_without_replaying_poisoned_checkpoin
             "review_lenses": ["correctness"]
         })),
         attachments: Vec::new(),
+        branch: None,
+        base: None,
     };
     let ro_start = ro_svc.start("w".into(), "u".into(), ro_req).await.unwrap();
     let ro_done = until(&ro_svc, &ro_start.run.id, RunStatus::Completed).await;
@@ -4542,7 +4581,11 @@ async fn a_150_check_checklist_reaches_the_coverage_and_summary_agents_complete(
     let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
     until(&svc, &id, RunStatus::Completed).await;
     // The run's cleanup follows its completion.
-    let dir = crate::token_opt::context_dir(&tokio::fs::canonicalize(&repo).await.unwrap(), &id);
+    // The context folder lives in the run's own worktree, which goes too.
+    let snap = svc.snapshot(&id).await.unwrap();
+    let work = svc.worktrees.join(&id).join(INTEGRATION_DIR);
+    let dir = crate::token_opt::context_dir(&work, &id);
+    let _ = snap;
     for _ in 0..100 {
         if !dir.exists() {
             break;
@@ -5212,6 +5255,11 @@ async fn checks_and_new_run_and_task_fields_round_trip_through_the_store() {
         session_id: Some("verifier-1".into()),
         at: now,
         api: None,
+        run_by: CheckRunBy::Agent,
+        duration_secs: None,
+        lock_wait_secs: None,
+        timed_out: false,
+        blocked: None,
     }];
     check.triage = Some(CheckTriage {
         why: "a synchronous read".into(),
@@ -6440,8 +6488,11 @@ async fn verifier_claims_pass_only_on_observed_commands_and_measurements() {
             verifier_output(turn, n, rows, ran)
         }),
     );
-    let (svc, id, _fs) =
-        start_checklist_run(executor.clone(), json!({"verify_fix_rounds":1})).await;
+    let (svc, id, _fs) = start_checklist_run(
+        executor.clone(),
+        json!({"verify_fix_rounds":1,"max_checks_per_task":20}),
+    )
+    .await;
     let waiting = until(&svc, &id, RunStatus::WaitingInput).await;
     let by = |seq: usize| waiting.checks.iter().find(|c| c.seq == seq).unwrap();
     let last = |seq: usize| by(seq).evidence.last().unwrap().clone();
@@ -7293,7 +7344,7 @@ async fn a_tasks_own_failing_check_goes_back_to_its_thread_then_integrates() {
     assert!(fix.thread.is_some(), "the same thread");
     assert!(fix.prompt.contains("Tests pass") && fix.prompt.contains("exit 1"));
     // Both turns' work was integrated once, after the checks passed.
-    let text = std::fs::read_to_string(fs.path().join("repo/a.txt")).unwrap();
+    let text = landed(fs.path().join("repo/a.txt")).unwrap();
     assert_eq!(text.matches("work").count(), 2, "{text}");
 }
 
@@ -7443,7 +7494,7 @@ async fn a_task_out_of_attempts_integrates_and_verify_takes_over() {
     // Integrated as it stood; Verify checked the integrated tree before any fix task.
     assert_eq!(done.tasks.len(), 1);
     assert_eq!(done.tasks[0].status, TaskStatus::Done);
-    let text = std::fs::read_to_string(fs.path().join("repo/a.txt")).unwrap();
+    let text = landed(fs.path().join("repo/a.txt")).unwrap();
     assert_eq!(text.matches("work").count(), 3, "{text}");
     let calls = executor.calls.lock().unwrap();
     let fixes = calls
@@ -8051,14 +8102,14 @@ async fn review_fixes_run_one_at_a_time_and_may_write_their_tests() {
                     json!({"summary":"Changed src/a.rs and test/a_test.rs."})
                 }
                 AgentRole::Fixer => {
-                    let before = std::fs::read_to_string(turn.cwd.join("test/a_test.rs")).ok();
+                    let before = landed(turn.cwd.join("test/a_test.rs")).ok();
                     *seen.lock().unwrap() = before.clone();
                     write(
                         "test/a_test.rs",
                         &format!("{}assert!(true);\n", before.unwrap_or_default()),
                     );
                     // It builds on the person's edit of b.txt.
-                    let theirs = std::fs::read_to_string(turn.cwd.join("b.txt")).unwrap();
+                    let theirs = landed(turn.cwd.join("b.txt")).unwrap();
                     write("b.txt", &format!("{theirs}fixed\n"));
                     json!({"summary":"Changed test/a_test.rs."})
                 }
@@ -8117,12 +8168,13 @@ async fn review_fixes_run_one_at_a_time_and_may_write_their_tests() {
         "the second fix starts from the first one's tree"
     );
     assert_eq!(
-        std::fs::read_to_string(repo.join("test/a_test.rs")).unwrap(),
+        landed(repo.join("test/a_test.rs")).unwrap(),
         "#[test] fn total() {}\nassert!(true);\n"
     );
     assert_eq!(
-        std::fs::read_to_string(repo.join("b.txt")).unwrap(),
-        "person edit\nfixed\n"
+        landed(repo.join("b.txt")).unwrap(),
+        "base\nfixed\n",
+        "the branch starts from the last commit, not the person's edit"
     );
     let written: BTreeMap<String, String> = serde_json::from_value(
         svc.store
@@ -8136,7 +8188,7 @@ async fn review_fixes_run_one_at_a_time_and_may_write_their_tests() {
         written.keys().collect::<Vec<_>>(),
         ["b.txt", "src/a.rs", "test/a_test.rs"]
     );
-    // b.txt holds the person's edit under the fix: kept out of the PR.
+    // The person edited b.txt in their checkout meanwhile; the branch did not see it.
     let ctx = Arc::new(PrCtx(
         svc,
         Arc::new(AnyRole),
@@ -8148,7 +8200,8 @@ async fn review_fixes_run_one_at_a_time_and_may_write_their_tests() {
         preview["files"],
         json!(["b.txt", "src/a.rs", "test/a_test.rs"])
     );
-    assert_eq!(preview["blocked_files"], json!(["b.txt"]));
+    // The run's own branch never holds the person's edit: nothing blocked.
+    assert_eq!(preview["blocked_files"], json!([]));
 }
 
 #[tokio::test]
@@ -8385,9 +8438,23 @@ async fn a_pull_request_carries_only_the_runs_changes_and_leaves_the_checkout_al
     assert_eq!(preview["files"], json!(["a.txt"]));
     assert_eq!(preview["blocked_files"], json!([]));
     let ahead = preview["commits_ahead"].as_array().unwrap();
-    assert!(ahead.len() == 1 && ahead[0].as_str().unwrap().ends_with("Ahead of main"));
+    // The run's own commit(s), then the checkout's commit it started from.
+    assert!(
+        ahead.len() >= 2
+            && ahead
+                .last()
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .ends_with("Ahead of main")
+    );
     let pr_branch = preview["branch"].as_str().unwrap().to_string();
-    assert!(pr_branch.starts_with("flow/"), "{pr_branch}");
+    assert!(pr_branch.starts_with("otto/flow-"), "{pr_branch}");
+    // The pull request's head is the run's branch tip.
+    assert_eq!(
+        preview["head"].as_str().unwrap(),
+        git_out(&repo, &["rev-parse", &format!("refs/heads/{pr_branch}")]).await
+    );
     // Nothing was sent by the preview.
     assert!(ctx.2.lock().unwrap().is_empty());
     let (status, pr) = post_pr(ctx.clone(), &id, json!({"title":"Say done","draft":true})).await;
@@ -8404,24 +8471,20 @@ async fn a_pull_request_carries_only_the_runs_changes_and_leaves_the_checkout_al
     assert!(
         sent.description.contains("The files say done") && !sent.description.contains("Claude")
     );
-    // The remote branch holds one commit on HEAD with only the run's file.
+    // The remote branch is the run's branch: HEAD plus only the run's file.
     let remote = repo.parent().unwrap().join("remote.git");
     let tip = format!("refs/heads/{pr_branch}");
     assert_eq!(
-        git_out(&remote, &["rev-parse", &format!("{tip}^")]).await,
-        head
+        git_out(&remote, &["rev-parse", &tip]).await,
+        preview["head"].as_str().unwrap()
     );
     assert_eq!(
-        git_out(&remote, &["diff", "--name-only", &format!("{tip}^"), &tip]).await,
+        git_out(&remote, &["diff", "--name-only", &head, &tip]).await,
         "a.txt"
     );
     assert_eq!(
         git_out(&remote, &["show", &format!("{tip}:a.txt")]).await,
         "done by the flow"
-    );
-    assert_eq!(
-        git_out(&remote, &["log", "-1", "--format=%s", &tip]).await,
-        "Say done"
     );
     // The person's checkout: same HEAD, branch and index; the run's change
     // still uncommitted; the temporary worktree gone.
@@ -8436,8 +8499,14 @@ async fn a_pull_request_carries_only_the_runs_changes_and_leaves_the_checkout_al
     );
     assert_eq!(
         std::fs::read_to_string(repo.join("a.txt")).unwrap(),
-        "done by the flow\n"
+        "base\n"
     );
+    for _ in 0..100 {
+        if git_out(&repo, &["worktree", "list"]).await.lines().count() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(
         git_out(&repo, &["worktree", "list"]).await.lines().count(),
         1
@@ -8484,118 +8553,6 @@ async fn two_presses_at_once_open_one_pull_request() {
 }
 
 #[tokio::test]
-async fn a_file_dirty_before_the_run_blocks_its_pull_request() {
-    let (svc, id, _fs, _repo) = finished_run_with_remote(&["a.txt", "user.txt"]).await;
-    let ctx = Arc::new(PrCtx(
-        svc.clone(),
-        Arc::new(AnyRole),
-        Mutex::default(),
-        Default::default(),
-    ));
-    let (_, preview) = post_pr(ctx.clone(), &id, json!({"dry_run":true})).await;
-    assert_eq!(preview["files"], json!(["a.txt", "user.txt"]));
-    assert_eq!(preview["blocked_files"], json!(["user.txt"]));
-    let (status, error) = post_pr(ctx.clone(), &id, json!({})).await;
-    assert_eq!(status, axum::http::StatusCode::CONFLICT);
-    assert!(
-        error["message"].as_str().unwrap().contains("user.txt"),
-        "{error}"
-    );
-    assert!(ctx.2.lock().unwrap().is_empty());
-    assert!(
-        svc.snapshot(&id)
-            .await
-            .unwrap()
-            .run
-            .pull_requests
-            .is_empty()
-    );
-}
-
-#[tokio::test]
-async fn a_file_the_person_edited_after_the_run_wrote_it_blocks_the_pull_request() {
-    let (svc, id, _fs, repo) = finished_run_with_remote(&["a.txt", "docs/a.md"]).await;
-    let ctx = Arc::new(PrCtx(
-        svc.clone(),
-        Arc::new(AnyRole),
-        Mutex::default(),
-        Default::default(),
-    ));
-    std::fs::write(repo.join("a.txt"), "done by the flow\nand by me\n").unwrap();
-    let end = crate::token_opt::tree(&repo).await.unwrap();
-    svc.store
-        .change(&id, |_, out| {
-            checkpoint(out, FINAL_TREE, &end);
-            Ok(())
-        })
-        .await
-        .unwrap();
-    let (_, preview) = post_pr(ctx.clone(), &id, json!({"dry_run":true})).await;
-    assert_eq!(preview["files"], json!(["a.txt", "docs/a.md"]));
-    assert_eq!(preview["blocked_files"], json!(["a.txt"]));
-    let (status, error) = post_pr(ctx.clone(), &id, json!({})).await;
-    assert_eq!(status, axum::http::StatusCode::CONFLICT);
-    assert!(
-        error["message"].as_str().unwrap().contains("a.txt"),
-        "{error}"
-    );
-    assert!(ctx.2.lock().unwrap().is_empty());
-    // A run whose tasks landed with no record of what they wrote is refused.
-    sqlx::query("DELETE FROM thread_flow_events WHERE kind = 'checkpoint' AND json_extract(payload_json, '$.key') = ?")
-        .bind(WRITTEN_BLOBS)
-        .execute(svc.store.pool.writer())
-        .await
-        .unwrap();
-    let (status, error) = post_pr(ctx, &id, json!({"dry_run":true})).await;
-    assert_eq!(status, axum::http::StatusCode::CONFLICT);
-    assert!(
-        error["message"]
-            .as_str()
-            .unwrap()
-            .contains("before Otto recorded"),
-        "{error}"
-    );
-}
-
-#[tokio::test]
-async fn a_pull_request_holds_only_what_the_run_wrote_and_needs_its_end_tree() {
-    let (svc, id, _fs, repo) = finished_run_with_remote(&["docs/a.md"]).await;
-    let ctx = Arc::new(PrCtx(
-        svc.clone(),
-        Arc::new(AnyRole),
-        Mutex::default(),
-        Default::default(),
-    ));
-    // The person added a file in the task's folder before the end tree was taken.
-    std::fs::write(repo.join("docs/mine.md"), "mine\n").unwrap();
-    let end = crate::token_opt::tree(&repo).await.unwrap();
-    svc.store
-        .change(&id, |_, out| {
-            checkpoint(out, FINAL_TREE, &end);
-            Ok(())
-        })
-        .await
-        .unwrap();
-    let (_, preview) = post_pr(ctx.clone(), &id, json!({"dry_run":true})).await;
-    assert_eq!(preview["files"], json!(["docs/a.md"]));
-    // A run with no recorded end tree never falls back to the live checkout.
-    sqlx::query("DELETE FROM thread_flow_events WHERE kind = 'checkpoint' AND json_extract(payload_json, '$.key') = ?")
-        .bind(FINAL_TREE)
-        .execute(svc.store.pool.writer())
-        .await
-        .unwrap();
-    let (status, error) = post_pr(ctx, &id, json!({"dry_run":true})).await;
-    assert_eq!(status, axum::http::StatusCode::CONFLICT);
-    assert!(
-        error["message"]
-            .as_str()
-            .unwrap()
-            .contains("no recorded end tree"),
-        "{error}"
-    );
-}
-
-#[tokio::test]
 async fn a_retry_after_a_failed_pull_request_replaces_the_pushed_branch() {
     let (svc, id, _fs, repo) = finished_run_with_remote(&["a.txt"]).await;
     let fails = std::sync::atomic::AtomicBool::new(true);
@@ -8612,8 +8569,8 @@ async fn a_retry_after_a_failed_pull_request_replaces_the_pushed_branch() {
     let remote = repo.parent().unwrap().join("remote.git");
     let tip = format!("refs/heads/{}", pr["branch"].as_str().unwrap());
     assert_eq!(
-        git_out(&remote, &["log", "-1", "--format=%s", &tip]).await,
-        "Second try"
+        git_out(&remote, &["rev-parse", &tip]).await,
+        git_out(&repo, &["rev-parse", &tip]).await
     );
 }
 
@@ -8633,9 +8590,11 @@ async fn a_pull_request_needs_the_previewed_head_and_a_known_target() {
     assert_eq!(status, axum::http::StatusCode::CONFLICT);
     let (_, preview) = post_pr(ctx.clone(), &id, json!({"dry_run":true})).await;
     assert_eq!(preview["target_missing"], json!(false));
-    std::fs::write(repo.join("d.txt"), "later\n").unwrap();
-    git_out(&repo, &["add", "d.txt"]).await;
-    git_out(&repo, &["commit", "-q", "-m", "Later", "--only", "d.txt"]).await;
+    // Someone moves the run's branch after the preview.
+    let tip = format!("refs/heads/{}", preview["branch"].as_str().unwrap());
+    let tree = git_out(&repo, &["rev-parse", &format!("{tip}^{{tree}}")]).await;
+    let moved = git_out(&repo, &["commit-tree", &tree, "-p", &tip, "-m", "Later"]).await;
+    git_out(&repo, &["update-ref", &tip, &moved]).await;
     let (status, error) = post_pr(ctx.clone(), &id, json!({"head":preview["head"]})).await;
     assert_eq!(status, axum::http::StatusCode::CONFLICT);
     assert!(
@@ -8746,6 +8705,23 @@ async fn start_moonshot(
         tokio::fs::write(repo.join("bench.txt"), "harness\n")
             .await
             .unwrap();
+        // Committed: the run's branch starts from the last commit.
+        git_out(&repo, &["add", "bench.txt"]).await;
+        git_out(
+            &repo,
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-qm",
+                "harness",
+                "--only",
+                "bench.txt",
+            ],
+        )
+        .await;
     }
     let run = svc
         .start(
@@ -8812,7 +8788,7 @@ async fn moonshot_bets_are_measured_and_only_combined_wins_are_kept() {
     );
     assert_eq!(task("Bet B").bet.as_ref().unwrap().expected, "2");
     // Only the winner reached the checkout.
-    let text = |f: &str| std::fs::read_to_string(repo.join(f)).unwrap_or_default();
+    let text = |f: &str| landed(repo.join(f)).unwrap_or_default();
     assert_eq!(
         (text("a.txt"), text("b.txt"), text("c.txt")),
         ("fast\n".into(), "base\n".into(), String::new())
@@ -8942,10 +8918,7 @@ async fn a_moonshot_stops_after_two_flat_rounds_and_the_person_decides() {
     .unwrap();
     let done = until(&svc, &id, RunStatus::Completed).await;
     assert_eq!(done.checks[0].status, CheckStatus::Skipped);
-    assert_eq!(
-        std::fs::read_to_string(repo.join("a.txt")).unwrap(),
-        "fast\n"
-    );
+    assert_eq!(landed(repo.join("a.txt")).unwrap(), "fast\n");
     let calls = executor.calls.lock().unwrap();
     let summary = calls
         .iter()
@@ -9644,4 +9617,81 @@ async fn an_api_check_url_stays_on_base_url() {
     for ok in ["{{base_url}}/path?x=1", "{{base_url}}", "{{base_url}}?q=1"] {
         svc.add_check(&id, with_url(ok)).await.unwrap();
     }
+}
+
+/// What a finished own-branch run left at checkout path `path`: the file as
+/// committed on the newest `otto/flow-*` branch of its repository (the run
+/// never writes the checkout itself). `NotFound` when the branch lacks it.
+// Sync on purpose: called inside sync mock scripts and assertions.
+#[allow(clippy::disallowed_methods)]
+fn landed(path: impl AsRef<Path>) -> std::io::Result<String> {
+    let path = path.as_ref();
+    let mut root = path.parent().unwrap_or(path);
+    while !root.join(".git").exists() {
+        root = root.parent().ok_or(std::io::ErrorKind::NotFound)?;
+    }
+    let git = |args: &[&str]| {
+        otto_git_cmd::hardened_std_command()
+            .current_dir(root)
+            .args(args)
+            .output()
+    };
+    let out = git(&[
+        "for-each-ref",
+        "--sort=-committerdate",
+        "--format=%(refname:short)",
+        "--count=1",
+        "refs/heads/otto/",
+    ])?;
+    let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let rel = path
+        .strip_prefix(root)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let out = git(&["show", &format!("{branch}:{rel}")])?;
+    if !out.status.success() {
+        return Err(std::io::ErrorKind::NotFound.into());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[tokio::test]
+async fn a_run_from_before_own_branches_parks_when_its_checkout_moves() {
+    // Legacy runs integrate into the person's checkout: a moved branch is a
+    // pause (Resume once it is back), with the message saying why.
+    let fs = tempfile::tempdir().unwrap();
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let head = crate::token_opt::head_ref(&repo).await.unwrap();
+    let legacy = Repo {
+        root: repo.to_string_lossy().into_owned(),
+        baseline: String::new(),
+        clean_head: None,
+        head_ref: Some(format!("{}\nsomewhere-else", "0".repeat(40))),
+        checkout: None,
+        branch: None,
+        base_branch: None,
+        base_sha: None,
+    };
+    let error = legacy.check_branch().await.unwrap_err();
+    let message = error.public_message();
+    assert!(
+        message.contains("started before flows worked on their own branch"),
+        "{message}"
+    );
+    assert!(message.contains("somewhere-else"), "{message}");
+    let stop = outcome::classify(&error);
+    assert_eq!(stop.status, RunStatus::Paused, "{}", stop.reason);
+    assert!(
+        stop.resume.contains("Switch the checkout back"),
+        "{}",
+        stop.resume
+    );
+    // Unmoved, it goes on.
+    let same = Repo {
+        head_ref: Some(head),
+        ..legacy
+    };
+    same.check_branch().await.unwrap();
 }

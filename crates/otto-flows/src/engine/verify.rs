@@ -3,13 +3,14 @@
 //! stuck and wait for the person's decision.
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use otto_core::{Id, Result};
 use serde_json::json;
 
 use super::agents::{Call, wait_for_human};
+use super::check_runner::{Pass, Ran, check_cwd, ran_tree_key};
 use super::moonshot;
 use super::review::{command_folder, command_matches_any_evidence_in, fix_title};
 use super::tasks::{MAX_TASK_FIXES, REVERT_CHECK};
@@ -52,6 +53,18 @@ struct Verdict {
     output_tail: String,
     value: Option<f64>,
     api: Option<ApiCheckRun>,
+    /// Otto ran the command itself.
+    otto: Option<OttoRun>,
+    /// It failed on the run's starting tree too (Otto's baseline run).
+    preexisting: bool,
+}
+
+/// What Otto's own run of a check's command adds to its evidence.
+struct OttoRun {
+    duration_secs: f64,
+    lock_wait_secs: f64,
+    timed_out: bool,
+    blocked: Option<String>,
 }
 
 impl Stage<'_> {
@@ -164,6 +177,8 @@ impl Stage<'_> {
                 && self.prior("verify-regression").await?.is_none()
             {
                 let fixed: DateTime<Utc> = serde_json::from_value(fixed)?;
+                // Otto's passes whose tasks' files no fix touched stand.
+                let unaffected = self.unaffected_passes(&snap).await?;
                 let next = round + 1;
                 self.service
                     .store
@@ -173,6 +188,7 @@ impl Stage<'_> {
                                 if c.kind != CheckKind::Human
                                     && c.status == CheckStatus::Passed
                                     && c.evidence.last().is_none_or(|e| e.at < fixed)
+                                    && !unaffected.contains(&c.id)
                                 {
                                     c.status = CheckStatus::Pending;
                                     // Fresh rounds, as a recheck grants.
@@ -201,7 +217,7 @@ impl Stage<'_> {
     }
 
     /// The verifier's provider: `roles.verifier`, else the skeptic's.
-    fn verifier(&self) -> FlowRoleAssignment {
+    pub(super) fn verifier(&self) -> FlowRoleAssignment {
         let roles = &self.run.config.roles;
         if roles.verifier == FlowRoleAssignment::default() {
             roles.skeptic.clone()
@@ -325,7 +341,9 @@ impl Stage<'_> {
                     .filter_map(|a| a.session_id.as_ref()),
             )
             .collect();
-        let folder = cwd.clone().unwrap_or_else(|| PathBuf::from(&self.run.cwd));
+        let folder = cwd
+            .clone()
+            .unwrap_or_else(|| check_cwd(&self.run.cwd, self.repo));
         let mut verdicts = Vec::new();
         let mut pending = pending;
         if scope.revert {
@@ -357,10 +375,21 @@ impl Stage<'_> {
                     output_tail: String::new(),
                     value: None,
                     api: None,
+                    otto: None,
+                    preexisting: false,
                 };
                 verdicts.push((c.clone(), verdict, Vec::new(), None));
                 false
             });
+        }
+        // Otto runs the command checks itself; only what it cannot decide
+        // (no command, a judgement, a check it could not start) reaches the
+        // verifier agent.
+        let baseline = scope.round > 0 && !scope.revert && !untouched;
+        let isolated = checkout.is_some();
+        let otto = self.otto_checks(&mut pending, &mut verdicts, &folder, isolated, baseline);
+        if !Box::pin(otto).await? {
+            return Ok(false);
         }
         for (chunk, (shared, batch)) in batches(&pending, checkout.is_some()).iter().enumerate() {
             // A long queue can outlive a person's edits. Leave changed rows
@@ -519,9 +548,25 @@ impl Stage<'_> {
                             (None, _) => value,
                         });
                     }
+                    let blocked = verdict.otto.as_ref().and_then(|o| o.blocked.clone());
+                    if verdict.passed
+                        && verdict.otto.is_some()
+                        && let (Some(stamp), Some(_)) = (stamp.as_deref(), self.repo.one())
+                    {
+                        checkpoint(out, &self.key(&ran_tree_key(&c.id)), stamp);
+                    }
                     c.status = if verdict.passed {
                         CheckStatus::Passed
-                    } else if untouched && c.kind == CheckKind::Command {
+                    } else if let Some(needs) = blocked {
+                        // Not a fixer's problem: the person decides.
+                        c.triage = Some(CheckTriage {
+                            why: format!("Otto could not run it in the sandbox: it needs {needs}."),
+                            to_fix: "Run it where that is available and mark the result, or skip it or mark it not relevant.".into(),
+                            effort: CheckEffort::Small,
+                            risk: String::new(),
+                        });
+                        CheckStatus::NeedsDecision
+                    } else if (untouched || verdict.preexisting) && c.kind == CheckKind::Command {
                         c.preexisting = true;
                         if c.task_ids.is_empty() {
                             CheckStatus::NeedsDecision
@@ -552,6 +597,67 @@ impl Stage<'_> {
             let _ = tokio::fs::remove_dir_all(folder.join(EVIDENCE_DIR)).await;
         }
         Ok(recorded)
+    }
+
+    /// Otto's own run of the command checks in `pending` in `folder`
+    /// (`isolated`: a checkout of Otto's). Each one it decided leaves
+    /// `pending` with its verdict; with `baseline` a failure is also run on
+    /// the starting tree once, so a failure from before the flow is not
+    /// charged to the change. False when the run stopped.
+    async fn otto_checks(
+        &self,
+        pending: &mut Vec<ThreadFlowCheck>,
+        verdicts: &mut Vec<(ThreadFlowCheck, Verdict, Vec<String>, Option<Id>)>,
+        folder: &Path,
+        isolated: bool,
+        baseline: bool,
+    ) -> Result<bool> {
+        let command =
+            |c: &ThreadFlowCheck| c.command.as_deref().unwrap_or_default().trim().to_string();
+        // A replay check runs `ottod cases` against the recorded original:
+        // its verifier keeps it.
+        let runnable = |c: &ThreadFlowCheck| {
+            c.kind == CheckKind::Command
+                && c.requests.is_empty()
+                && c.source != "record"
+                && !command(c).is_empty()
+        };
+        let heavy = |c: &ThreadFlowCheck| super::scheduling::shared(c, isolated);
+        let jobs = (pending.iter().filter(|c| runnable(c)))
+            .map(|c| (command(c), heavy(c)))
+            .collect();
+        let ran = match self.run_commands(folder, isolated, jobs).await? {
+            Pass::Off => return Ok(true),
+            Pass::Stopped => return Ok(false),
+            Pass::Ran(ran) => ran,
+        };
+        let mut base: BTreeMap<String, Option<bool>> = BTreeMap::new();
+        let mut decided = HashSet::new();
+        for c in pending.iter().filter(|c| runnable(c)) {
+            let Some(r) = ran.get(&command(c)) else {
+                continue;
+            };
+            if let Some(why) = &r.not_run {
+                tracing::warn!(run_id = %self.run.id, check = %c.id, %why, "Otto could not run a check's command; its verifier will");
+                continue;
+            }
+            let mut verdict = otto_verdict(r);
+            if baseline && !r.passed && r.blocked.is_none() && !r.timed_out {
+                let fails = match base.get(&r.command) {
+                    Some(fails) => *fails,
+                    None => {
+                        let fails = Box::pin(self.fails_on_base(&r.command, heavy(c))).await?;
+                        base.insert(r.command.clone(), fails);
+                        fails
+                    }
+                };
+                verdict.preexisting = fails == Some(true);
+            }
+            decided.insert(c.id.clone());
+            verdicts.push((c.clone(), verdict, Vec::new(), None));
+        }
+        pending.retain(|c| !decided.contains(&c.id));
+        Ok(true)
     }
 
     /// Verify the checks linked to this task alone in a scratch copy of its
@@ -1170,6 +1276,37 @@ impl Scope {
     }
 }
 
+/// The verdict of Otto's own run of a check's command.
+fn otto_verdict(r: &Ran) -> Verdict {
+    let took = format!("run by Otto in {:.0} s", r.duration_secs.max(1.0));
+    let summary = match (r.exit_code, &r.blocked) {
+        _ if r.passed => format!("The command passed ({took})."),
+        (Some(code), Some(needs)) => format!(
+            "Blocked: needs {needs}. The command exited {code} in Otto's sandboxed run ({took})."
+        ),
+        _ if r.timed_out => format!("The command timed out and Otto stopped it ({took})."),
+        (Some(code), None) => format!("The command failed with exit {code} ({took})."),
+        (None, _) => format!("The command failed ({took})."),
+    };
+    Verdict {
+        passed: r.passed,
+        kind: EvidenceKind::Command,
+        summary,
+        command: Some(r.command.clone()),
+        exit_code: r.exit_code,
+        output_tail: r.output_tail.clone(),
+        value: None,
+        api: None,
+        otto: Some(OttoRun {
+            duration_secs: r.duration_secs,
+            lock_wait_secs: r.lock_wait_secs,
+            timed_out: r.timed_out,
+            blocked: r.blocked.clone(),
+        }),
+        preexisting: false,
+    }
+}
+
 /// The evidence entry of one verdict.
 fn evidence(
     v: Verdict,
@@ -1178,6 +1315,7 @@ fn evidence(
     session_id: Option<Id>,
     at: DateTime<Utc>,
 ) -> CheckEvidence {
+    let otto = v.otto.as_ref();
     CheckEvidence {
         round,
         kind: v.kind,
@@ -1191,6 +1329,15 @@ fn evidence(
         session_id,
         at,
         api: v.api,
+        run_by: if otto.is_some() {
+            CheckRunBy::Otto
+        } else {
+            CheckRunBy::Agent
+        },
+        duration_secs: otto.map(|o| o.duration_secs),
+        lock_wait_secs: otto.map(|o| o.lock_wait_secs),
+        timed_out: otto.is_some_and(|o| o.timed_out),
+        blocked: otto.and_then(|o| o.blocked.clone()),
     }
 }
 
@@ -1315,6 +1462,8 @@ fn judge(
         output_tail: String::new(),
         value: None,
         api: None,
+        otto: None,
+        preexisting: false,
     };
     // A command decides these kinds; a reply without their row only lacks a note.
     let commanded = matches!(
@@ -1357,6 +1506,8 @@ fn judge(
                 output_tail: ran.output_tail.clone().unwrap_or_default(),
                 value: None,
                 api: None,
+                otto: None,
+                preexisting: false,
             };
             if ran.exit_code.is_none() && ran.output_tail.is_none() {
                 verdict.passed = false;
@@ -1469,6 +1620,8 @@ fn judge_api(run: Option<ApiCheckRun>) -> Verdict {
         output_tail: String::new(),
         value: None,
         api: run,
+        otto: None,
+        preexisting: false,
     }
 }
 
@@ -1540,9 +1693,13 @@ pub(super) fn fix_brief(c: &ThreadFlowCheck) -> String {
         let _ = write!(brief, "\nCommand: {command}");
     }
     if let Some(e) = c.evidence.last() {
+        let by = match e.run_by {
+            CheckRunBy::Otto => ", run by Otto in the sandbox",
+            CheckRunBy::Agent => "",
+        };
         let _ = write!(
             brief,
-            "\nFailing evidence (round {}): {}",
+            "\nFailing evidence (round {}{by}): {}",
             e.round, e.summary
         );
         if let Some(command) = &e.command {

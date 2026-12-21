@@ -646,7 +646,12 @@ async fn a_restart_mid_step_keeps_one_set_of_record_checks() {
         .await
         .unwrap();
     // A paused run keeps its checkouts; the step must neither recreate nor wipe it.
-    let base = tree(&repo).await.unwrap();
+    // The run's checkouts start from its branch's base, not the checkout.
+    let base_sha = svc.snapshot(&id).await.unwrap().run.base_sha.unwrap();
+    let base = crate::token_opt::git(&repo, &["rev-parse", &format!("{base_sha}^{{tree}}")])
+        .await
+        .unwrap();
+    let base = String::from_utf8(base).unwrap().trim().to_string();
     crate::token_opt::prepare_worktree(&repo, &checkout, &base)
         .await
         .unwrap();

@@ -87,6 +87,17 @@ fn question_text(child: &RuntimeSession, request_id: &str, r: &RuntimeRequest) -
 }
 
 impl AgentRuntime {
+    /// One request of thread `id`, pending or resolved (its form and answers).
+    pub async fn request(&self, id: &Id, request_id: &str) -> Result<RuntimeRequest> {
+        let live = self.live(id).await?;
+        let st = live.lock();
+        st.proj
+            .requests
+            .get(request_id)
+            .cloned()
+            .ok_or_else(|| Error::NotFound("no such request".into()))
+    }
+
     /// `POST /runtime-sessions/{id}/peers/{peer}/answer`: thread `caller`
     /// answers a question its own subagent `peer` asks.
     pub async fn answer_child(

@@ -52,7 +52,7 @@ fn registry_ids_are_unique_and_claimed_paths_never_overlap() {
             _ => {}
         }
         assert!(
-            ["database", "usage", "files"].contains(&c.group),
+            ["database", "usage", "files", "outside"].contains(&c.group),
             "{}",
             c.id
         );
@@ -89,6 +89,8 @@ fn assemble_claims_each_table_and_path_once_and_puts_the_rest_in_other() {
         .into_iter()
         .map(|(p, b)| (p.to_string(), b))
         .collect(),
+        context: vec![],
+        temp: vec![],
     };
     let cats = assemble(&tables, &ch, &fs);
     let of = |id: &str| cats.iter().find(|c| c.id == id).unwrap();
@@ -668,4 +670,78 @@ fn perf_old_entries_early_exit_beats_full_walk_by_over_10x() {
             "expected >=10x speedup from old_tree early-exit, got {speedup:.1}x"
         );
     }
+}
+
+#[test]
+fn loose_copies_context_and_temp_are_their_own_size_only_categories() {
+    let fs = files::FsSizes {
+        top: vec![
+            ("otto.db".into(), 600),
+            ("otto.db-wal".into(), 6),
+            ("otto.db.backup-pre103fix".into(), 28),
+            ("otto.db.brick-backup-1783870774".into(), 36),
+            ("snips".into(), 9),
+        ],
+        paths: HashMap::new(),
+        context: vec![("codex/-Users-x · last used 64 d ago".into(), 10_000)],
+        temp: vec![("otto-slack-tools-1".into(), 4)],
+    };
+    let cats = assemble(&[], &[], &fs);
+    let of = |id: &str| cats.iter().find(|c| c.id == id).unwrap();
+    assert_eq!(of("db-copies").bytes, 64);
+    assert_eq!(of("db-copies").parts.len(), 2);
+    assert_eq!(
+        of("files-other").bytes,
+        9,
+        "loose copies are not 'other files'"
+    );
+    assert_eq!(of("agent-context").bytes, 10_000);
+    assert_eq!(of("otto-temp").bytes, 4);
+    for id in ["db-copies", "agent-context", "otto-temp"] {
+        assert!(!of(id).cleanable, "{id} is size only");
+    }
+    assert!(!of("db-copies")
+        .parts
+        .iter()
+        .any(|p| p.label.starts_with("otto.db-")));
+}
+
+#[test]
+fn context_bundles_are_measured_per_provider_project_and_links_are_not_followed() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("big"), vec![1u8; 64 * 1024]).unwrap();
+    let bundle = root.path().join("codex/-Users-a");
+    std::fs::create_dir_all(bundle.join("codex-home")).unwrap();
+    std::fs::write(bundle.join("CONTEXT.md"), "x").unwrap();
+    std::fs::write(bundle.join(".otto-cwd"), "/Users/a").unwrap();
+    // A symlinked "project" and a link inside a bundle both point outside.
+    std::os::unix::fs::symlink(outside.path(), root.path().join("codex/-Users-link")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), bundle.join("codex-home/escape")).unwrap();
+    std::fs::write(root.path().join("stray-file"), "x").unwrap();
+
+    let now = SystemTime::now() + Duration::from_secs(3 * 86_400 + 60);
+    let got = files::measure_context(root.path(), now);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, "codex/-Users-a · last used 3 d ago");
+    assert!(
+        got[0].1 < 64 * 1024,
+        "the link target is never counted: {}",
+        got[0].1
+    );
+    assert!(files::measure_context(&root.path().join("missing"), now).is_empty());
+}
+
+#[test]
+fn only_prefixed_temp_entries_are_measured() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("otto-slack-tools-1")).unwrap();
+    std::fs::write(dir.path().join("otto-review-r-0.json"), "{}").unwrap();
+    std::fs::create_dir(dir.path().join("someone-else")).unwrap();
+    let mut got: Vec<String> = files::measure_prefixed(dir.path(), TEMP_PREFIX)
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    got.sort();
+    assert_eq!(got, ["otto-review-r-0.json", "otto-slack-tools-1"]);
 }

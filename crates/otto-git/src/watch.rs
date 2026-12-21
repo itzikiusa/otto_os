@@ -104,7 +104,7 @@ struct RepoState {
     git_dir: PathBuf,
     /// A linked worktree's common git dir, where its branch refs live.
     common_dir: Option<PathBuf>,
-    ignore: RwLock<Gitignore>,
+    ignore: RwLock<IgnoreSet>,
     /// Coalesces `.gitignore` reload tasks off the notify callback thread.
     rebuilding_ignore: AtomicBool,
     events: Mutex<broadcast::Sender<Event>>,
@@ -558,11 +558,46 @@ fn resolve_git_dir(root: &Path) -> Option<PathBuf> {
     None
 }
 
+/// The repo's ignore rules, each `.gitignore` scoped to its own directory.
+///
+/// One `GitignoreBuilder` rooted at the repo matches EVERY added glob
+/// relative to the repo root, so a nested `vendor/x/.gitignore` listing
+/// `Makefile` used to hide the root `Makefile` too: its save emitted no
+/// `RepoStatusChanged`, and the Git page kept serving the 60 s watched
+/// status memo. Git scopes a nested file to its directory, and so do we.
+pub(crate) struct IgnoreSet {
+    /// Global excludes, `info/exclude` and the top-level `.gitignore`.
+    top: Gitignore,
+    /// Nested `.gitignore` matchers, deepest directory first.
+    nested: Vec<(PathBuf, Gitignore)>,
+}
+
+impl IgnoreSet {
+    /// Git precedence: the deepest `.gitignore` that has an opinion wins.
+    fn is_ignored(&self, path: &Path, is_dir: bool) -> bool {
+        for (dir, gi) in &self.nested {
+            if !path.starts_with(dir) || path == dir {
+                continue;
+            }
+            let m = gi.matched_path_or_any_parents(path, is_dir);
+            if m.is_ignore() {
+                return true;
+            }
+            if m.is_whitelist() {
+                return false;
+            }
+        }
+        self.top
+            .matched_path_or_any_parents(path, is_dir)
+            .is_ignore()
+    }
+}
+
 /// Global gitignore (`core.excludesFile` / `~/.config/git/ignore`),
 /// `info/exclude`, top-level `.gitignore`, and nested `.gitignore` files up to
 /// depth 4 (skipping `.git`, `node_modules`, and `target`).
 #[allow(clippy::disallowed_methods)] // sync: runs in `touch` (spawn_blocking) and the notify thread
-fn build_ignore(root: &Path, git_dir: &Path) -> Gitignore {
+fn build_ignore(root: &Path, git_dir: &Path) -> IgnoreSet {
     const MAX_DEPTH: usize = 4;
     const MAX_DIRS: usize = 1024;
     let mut b = GitignoreBuilder::new(root);
@@ -573,6 +608,7 @@ fn build_ignore(root: &Path, git_dir: &Path) -> Gitignore {
     }
     let _ = b.add(git_dir.join("info").join("exclude"));
     let _ = b.add(root.join(".gitignore"));
+    let mut nested: Vec<(PathBuf, Gitignore)> = Vec::new();
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
     let mut visited = 0usize;
     while let Some((dir, depth)) = stack.pop() {
@@ -599,18 +635,26 @@ fn build_ignore(root: &Path, git_dir: &Path) -> Gitignore {
             visited += 1;
             let gi = p.join(".gitignore");
             if gi.is_file() {
-                let _ = b.add(gi);
+                let mut nb = GitignoreBuilder::new(&p);
+                let _ = nb.add(gi);
+                if let Ok(m) = nb.build() {
+                    nested.push((p.clone(), m));
+                }
             }
             if depth + 1 < MAX_DEPTH && visited < MAX_DIRS {
                 stack.push((p, depth + 1));
             }
         }
     }
-    b.build().unwrap_or_else(|_| Gitignore::empty())
+    nested.sort_by_key(|(d, _)| std::cmp::Reverse(d.components().count()));
+    IgnoreSet {
+        top: b.build().unwrap_or_else(|_| Gitignore::empty()),
+        nested,
+    }
 }
 
 /// Could a change at `path` alter this repo's `git status`?
-fn relevant(root: &Path, git_dir: &Path, path: &Path, ignore: &Gitignore) -> bool {
+fn relevant(root: &Path, git_dir: &Path, path: &Path, ignore: &IgnoreSet) -> bool {
     if let Ok(rel) = path.strip_prefix(git_dir) {
         return match rel.components().next() {
             // The git dir itself: macOS FSEvents coalesces directory events
@@ -640,9 +684,7 @@ fn relevant(root: &Path, git_dir: &Path, path: &Path, ignore: &Gitignore) -> boo
     // DIRECTORY itself (`target` when `target/out.o` is written), and a
     // directory-only rule (`target/`) matches it only as a directory. A path
     // that is gone stats as "not a dir" — at worst one extra status read.
-    !ignore
-        .matched_path_or_any_parents(path, path.is_dir())
-        .is_ignore()
+    !ignore.is_ignored(path, path.is_dir())
 }
 
 #[cfg(test)]
@@ -728,6 +770,28 @@ mod tests {
             &root2.join("dist/app.js"),
             &ig2
         ));
+    }
+
+    #[test]
+    fn a_nested_gitignore_only_applies_below_its_own_directory() {
+        // A vendored CMake project ignoring its generated `Makefile` must not
+        // hide the repo's own root `Makefile` (or `src/Makefile`).
+        let (_d, root) = repo_with_ignore("");
+        std::fs::create_dir_all(root.join("vendor/lib/sub")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("vendor/lib/.gitignore"), "Makefile\n/gen\n").unwrap();
+        std::fs::write(root.join("vendor/lib/sub/.gitignore"), "!Makefile\n").unwrap();
+        let git_dir = root.join(".git");
+        let ig = build_ignore(&root, &git_dir);
+        let rel = |p: &str| relevant(&root, &git_dir, &root.join(p), &ig);
+
+        assert!(rel("Makefile"));
+        assert!(rel("src/Makefile"));
+        assert!(rel("gen"));
+        assert!(!rel("vendor/lib/Makefile"));
+        assert!(!rel("vendor/lib/gen"));
+        // A deeper `.gitignore` re-includes it, as git does.
+        assert!(rel("vendor/lib/sub/Makefile"));
     }
 
     #[test]

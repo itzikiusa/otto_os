@@ -52,6 +52,9 @@ pub enum AgentProgress {
     Waiting(String),
     /// The wait was answered and the turn goes on.
     Resumed,
+    /// What the agent is doing right now, from its timeline items
+    /// (`otto_agent_protocol::live_line`; structured runtime only).
+    Live(otto_core::agent_runtime::LiveLine),
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -488,7 +491,13 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
                         }
                         Some(StepEvent::NeedsYou(att)) => { let _ = progress.send(AgentProgress::Waiting(att.text)); }
                         Some(StepEvent::Waiting(reason)) => { let _ = progress.send(AgentProgress::Activity(reason.text)); }
-                        Some(StepEvent::Activity(activity)) => { let _ = progress.send(AgentProgress::Activity(activity.phase)); }
+                        Some(StepEvent::Activity(activity)) => {
+                            // The live line when the runtime has one, else the bare phase.
+                            let _ = progress.send(match activity.live {
+                                Some(line) => AgentProgress::Live(line),
+                                None => AgentProgress::Activity(activity.phase),
+                            });
+                        }
                         Some(StepEvent::Working) => {
                             let _ = progress.send(AgentProgress::Activity("Working".into()));
                         }

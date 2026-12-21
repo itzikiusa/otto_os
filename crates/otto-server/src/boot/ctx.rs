@@ -129,6 +129,10 @@ impl ServerCtx {
             ide: ide.clone(),
             secrets: secrets.clone(),
         }));
+        flows.set_check_host(Arc::new(crate::modules::FlowCheckHost {
+            manager: manager.clone(),
+            ide: ide.clone(),
+        }));
         let db_assist = crate::db_assist::new_registry(&data_dir);
         ServerCtx::new(ServerCtxInner {
             scratches_home,

@@ -36,7 +36,7 @@
   Otto can’t reach the daemon at <bdi dir="ltr">{daemonOrigin()}</bdi>.
 </div>
 <div class="boot-hint">
-  Check the daemon log at <span class="mono">~/Library/Logs/Otto/ottod.log.YYYY-MM-DD</span>, then retry. Otto keeps trying in the background.
+  Check the daemon logs in <span class="mono" dir="ltr">~/Library/Logs/Otto/</span>: crashes and startup refusals are in <span class="mono" dir="ltr">ottod.stderr.log</span>, everything else in <span class="mono" dir="ltr">ottod.log.YYYY-MM-DD</span>. Then retry. Otto keeps trying in the background.
 </div>
 {#if daemonDetail}
   <div class="boot-hint mono">{daemonDetail}</div>

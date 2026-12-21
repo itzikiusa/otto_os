@@ -22,6 +22,7 @@ export * from './types/database';
 export * from './types/design';
 export * from './types/design-assist';
 export * from './types/events';
+export * from './types/factory';
 export * from './types/fs'; // FsBrowse reports incomplete host and session directory listings.
 export * from './types/git';
 export * from './types/issue-follow-up';
@@ -69,6 +70,8 @@ export type { SessionUsage, UsageReport, UsageSummary, UnattendedBudget, Unatten
 export * from './types/worktree-ready';
 export * from './types/vault';
 export * from './types/workflows';
+export * from './types/live-line';
+export * from './types/workflow-reach';
 
 /** Optional params on steps that launch a new workflow agent thread. */
 export interface WorkflowThreadOptions {

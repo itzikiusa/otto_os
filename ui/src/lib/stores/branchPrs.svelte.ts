@@ -6,6 +6,7 @@ import { api } from '../api/client';
 import { gitApi } from '../api/git';
 import type { GitAccount, GitProviderKind, PrSummary, Repo } from '../api/types';
 import { forgeLabel } from '../gitNextStep';
+import { syncResource } from '../resourceSync';
 
 const ACCOUNTS_TTL_MS = 60_000;
 const FAILED_RETRY_MS = 30_000;
@@ -68,6 +69,22 @@ class BranchPrs {
       const { [key]: _gone, ...rest } = this.unlinked;
       this.unlinked = rest;
     }
+  }
+
+  /** A git account was added, edited or removed (here or on another
+   *  client): re-read the forges, and re-ask every "needs an account" key. */
+  accountsChanged(): void {
+    this.forget(null, null);
+    const keys = Object.keys(this.unlinked);
+    if (!keys.length) return;
+    const next = { ...this.byKey };
+    for (const key of keys) {
+      this.genByKey.set(key, (this.genByKey.get(key) ?? 0) + 1);
+      this.inflight.delete(key);
+      delete next[key];
+    }
+    this.byKey = next;
+    this.unlinked = {};
   }
 
   private async ensureAccountProviders(): Promise<Set<GitProviderKind>> {
@@ -133,3 +150,9 @@ class BranchPrs {
 }
 
 export const branchPrs = new BranchPrs();
+
+// ws.md § `resource_changed`: an account change elsewhere can turn "connect
+// an account" into a real PR lookup (and back).
+if (typeof window !== 'undefined') {
+  syncResource({ kinds: ['git_account'], refetch: () => branchPrs.accountsChanged() });
+}

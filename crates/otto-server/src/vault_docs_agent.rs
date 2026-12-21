@@ -24,7 +24,8 @@
 //! transition — runs therefore survive a daemon restart as HISTORY. Orchestration
 //! itself does not survive: any row still non-terminal at startup was killed by
 //! the restart, and [`recover_interrupted`] flips it (and its non-terminal
-//! agents) to `interrupted` + soft-trashes the run's orphaned `_drafts` dir.
+//! agents) to `interrupted`, keeping the run's `_drafts` dir in place for
+//! `resume` (re-runs only unfinished writers) or an explicit discard.
 //! Cancel signals every admitted turn and prevents later stage admission.
 //! The sessions are BACKGROUND (`meta.source = "vault-docs"` is in
 //! `BACKGROUND_SESSION_SOURCES`): embedded in the Vault view's run panel, never
@@ -58,12 +59,14 @@ use crate::state::ServerCtx;
 mod authors;
 mod prompts;
 mod refine;
+mod resume;
 mod retry;
 mod review_loop;
 mod run;
 use authors::*;
 pub use prompts::*;
 use refine::*;
+use resume::*;
 use retry::*;
 use review_loop::*;
 use run::*;
@@ -250,6 +253,11 @@ pub struct VaultDocsRun {
     pub error: Option<String>,
     pub started_at: String,
     pub finished_at: Option<String>,
+    /// The library skills the run was started with — persisted so a
+    /// `resume` after a restart stages the same packages (absent on rows
+    /// written before resume existed → no extra skills).
+    #[serde(default)]
+    pub skills: Vec<String>,
 }
 
 fn default_run_kind() -> String {
@@ -634,6 +642,11 @@ pub fn routes() -> Router<ServerCtx> {
             "/vault/docs-agents/runs/{run_id}/agents/{index}/retry",
             post(retry_agent),
         )
+        .route("/vault/docs-agents/runs/{run_id}/resume", post(resume_run))
+        .route(
+            "/vault/docs-agents/runs/{run_id}/discard-drafts",
+            post(discard_drafts),
+        )
         .route(
             "/vault/docs-agents/runs/{run_id}/summarizer/retry",
             post(retry_summarizer),
@@ -742,6 +755,24 @@ async fn start_run(
         })
         .unwrap_or_default();
 
+    // Sanitize requested skills: simple names only (the stager also guards),
+    // deduped, at most 4 — a prepared prompt sends one or two.
+    let skills: Vec<String> = {
+        let mut seen = HashSet::new();
+        req.skills
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 64
+                    && s.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                    && seen.insert(s.clone())
+            })
+            .take(4)
+            .collect()
+    };
+
     let run_id = otto_core::new_id().to_string();
     let multi = writers.len() > 1;
     let run = VaultDocsRun {
@@ -779,7 +810,9 @@ async fn start_run(
         error: None,
         started_at: chrono::Utc::now().to_rfc3339(),
         finished_at: None,
+        skills: skills.clone(),
     };
+    docs_budget_gate(&ctx, &ws_id, run_providers(&run)).await?;
     let repo = otto_state::VaultDocsRunsRepo::new(ctx.pool.clone());
     let persist_tx = {
         let reg = ctx.vault_docs_runs.clone();
@@ -802,24 +835,6 @@ async fn start_run(
     if let Err(e) = repo.upsert(&run_row(&run)).await {
         warn!("vault_docs: persist new run {run_id}: {e}");
     }
-
-    // Sanitize requested skills: simple names only (the stager also guards),
-    // deduped, at most 4 — a prepared prompt sends one or two.
-    let skills: Vec<String> = {
-        let mut seen = HashSet::new();
-        req.skills
-            .iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| {
-                !s.is_empty()
-                    && s.len() <= 64
-                    && s.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                    && seen.insert(s.clone())
-            })
-            .take(4)
-            .collect()
-    };
 
     otto_core::supervise::spawn_boxed(run_docs(
         ctx.clone(),
@@ -1142,8 +1157,9 @@ fn mark_run_interrupted(run: &mut VaultDocsRun) -> bool {
         return false;
     }
     run.state = "interrupted".into();
-    run.error
-        .get_or_insert_with(|| "interrupted by a daemon restart".into());
+    if run.error.is_none() {
+        run.error = Some(interrupted_message(run));
+    }
     run.finished_at = Some(chrono::Utc::now().to_rfc3339());
     for a in &mut run.agents {
         if matches!(a.state.as_str(), "pending" | "running") {
@@ -1228,41 +1244,21 @@ async fn persist_interrupted_row(
 }
 
 /// Startup sweep (awaited before admission): every run row still
-/// non-terminal was killed by the restart — mark it `interrupted`, soft-trash
-/// its orphaned `_drafts` dir (multi-writer docs runs), and rescan the touched
-/// vaults (in the background) so the tree stops showing the leftovers.
+/// non-terminal was killed by the restart — PARK it as `interrupted`. A
+/// multi-writer docs run's `_drafts/docs-run-<run8>/` dir is the only copy of
+/// its writers' work, so it stays exactly where it is (LJ-01): the run can be
+/// resumed from it (`POST …/resume` re-runs only the unfinished writers, then
+/// the summarizer), or the person keeps / discards the drafts explicitly.
+/// Nothing is moved or deleted here.
 pub async fn recover_interrupted(ctx: ServerCtx) -> otto_core::Result<()> {
     let repo = otto_state::VaultDocsRunsRepo::new(ctx.pool.clone());
     let rows = repo.list_unfinished().await?;
     let mut marked = 0usize;
-    let mut rescan: HashSet<i64> = HashSet::new();
     for mut row in rows {
-        if let Some(run) = persist_interrupted_row(&repo, &mut row).await? {
-            if run.kind == "docs" && run.agents.len() > 1 {
-                // Vault may be gone/re-scoped — resolve tolerantly.
-                if let Ok(vault) = ctx.vault.get_scoped(&row.ws_id, row.vault_id).await {
-                    if trash_orphan_drafts(&vault.root_path, &run.id) {
-                        rescan.insert(row.vault_id);
-                    }
-                }
-            }
-        }
+        persist_interrupted_row(&repo, &mut row).await?;
         marked += 1;
     }
-    tracing::info!(
-        "vault_docs: marked {marked} interrupted run(s) from before restart \
-         ({} vault(s) to rescan after drafts cleanup)",
-        rescan.len()
-    );
-    // A rescan walks the whole vault: off boot's critical path (it is awaited
-    // before the listener serves), so a large vault never delays startup.
-    if !rescan.is_empty() {
-        otto_core::supervise::spawn_boxed(async move {
-            for vault_id in rescan {
-                let _ = ctx.vault.scan(vault_id).await;
-            }
-        });
-    }
+    tracing::info!("vault_docs: parked {marked} interrupted run(s) from before restart");
     Ok(())
 }
 
@@ -1475,6 +1471,7 @@ mod lock_ok_tests {
             error: None,
             started_at: chrono::Utc::now().to_rfc3339(),
             finished_at: Some(chrono::Utc::now().to_rfc3339()),
+            skills: Vec::new(),
         };
         lock_ok(&reg).insert(
             run_id.clone(),

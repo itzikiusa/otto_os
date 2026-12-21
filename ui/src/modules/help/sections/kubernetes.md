@@ -27,6 +27,8 @@ Each action is a plain `kubectl` call under your kubeconfig's identity. Otto nev
 **Clusters overview**
 - Cluster cards show the environment, the context and default namespace, the server version, and capability chips: **metrics** (metrics-server), **rollouts** (Argo Rollouts CRD) and **argocd** (Argo CD Application CRD).
 - The card menu includes **Open**, **Test connection** and **Refresh capabilities**. Depending on your permissions, it also shows **Manage access…**, **Edit…** and **Remove cluster…**. Admins can see **Update kubeconfig…** for file-based and EKS clusters. Deleting a pasted or EKS cluster also removes Otto's copy of its kubeconfig. Your own kubeconfig files are never touched.
+- Credentials rotated? In **Edit…**, expand **Replace kubeconfig…** to paste a new kubeconfig (pasted clusters) or point at another file (file-based clusters). Otto never shows the stored file; leaving the box empty keeps it. The **Context** list then shows the new file's contexts. The cluster keeps its ID, access rules and settings, and works right away. EKS clusters refresh from AWS instead.
+- Cluster changes made on another computer or window appear here without a refresh, including after your computer wakes from sleep.
 - **Install k9s** in the header when k9s is missing (admins only).
 - **Monitor** opens the monitoring dashboards.
 

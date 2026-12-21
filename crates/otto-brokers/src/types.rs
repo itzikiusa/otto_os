@@ -330,6 +330,31 @@ pub struct CreateTopicReq {
     pub confirm: bool,
 }
 
+impl GroupResetReq {
+    /// Reject a request whose mode needs a value it does not carry. A
+    /// `timestamp` reset without `timestamp_ms` used to resolve as
+    /// `offsets_for_times(0)` and silently rewind the group to EARLIEST, so
+    /// the server refuses it (HTTP 400) before touching the cluster.
+    pub fn validate(&self) -> otto_core::Result<()> {
+        if let OffsetResetMode::Timestamp = self.mode {
+            match self.timestamp_ms {
+                None => {
+                    return Err(otto_core::Error::Invalid(
+                        "timestamp mode needs timestamp_ms (epoch milliseconds)".into(),
+                    ))
+                }
+                Some(ts) if ts < 0 => {
+                    return Err(otto_core::Error::Invalid(
+                        "timestamp_ms must not be negative".into(),
+                    ))
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct AlterConfigsReq {
     pub configs: Vec<ConfigKv>,
@@ -909,6 +934,25 @@ pub struct NewLagAlertReq {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn group_reset_timestamp_mode_requires_timestamp_ms() {
+        let parse =
+            |v: serde_json::Value| -> super::GroupResetReq { serde_json::from_value(v).unwrap() };
+        // Missing (or misspelled) timestamp_ms is a 400, never a rewind to 0.
+        let missing = parse(serde_json::json!({"mode": "timestamp", "ts": 5}));
+        let err = missing.validate().unwrap_err();
+        assert!(matches!(err, otto_core::Error::Invalid(ref m) if m.contains("timestamp_ms")));
+        let neg = parse(serde_json::json!({"mode": "timestamp", "timestamp_ms": -1}));
+        assert!(neg.validate().is_err());
+        let ok =
+            parse(serde_json::json!({"mode": "timestamp", "timestamp_ms": 1_700_000_000_000i64}));
+        assert!(ok.validate().is_ok());
+        // Other modes do not need it.
+        assert!(parse(serde_json::json!({"mode": "earliest"}))
+            .validate()
+            .is_ok());
+    }
+
     #[test]
     fn explicit_reset_offset_uses_the_documented_object_shape() {
         let request: super::GroupResetReq = serde_json::from_value(serde_json::json!({

@@ -910,6 +910,9 @@ pub use step::{
     SubThreadUse, TranscriptDigest, WaitDetail, WaitReason, ATTENTION_TEXT_MAX,
 };
 
+mod live;
+pub use live::{LiveLine, LiveToolKind, LIVE_COMMAND_MAX, LIVE_MESSAGE_MAX};
+
 mod outcome;
 pub use outcome::{
     error_class, limit_kind, LimitKind, TurnOutcome, ERROR_CLASS_AUTH, ERROR_CLASS_PROVIDER,

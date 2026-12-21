@@ -725,3 +725,22 @@ fn a_running_goal_says_its_iteration_and_its_criteria() {
     );
     assert_eq!(o.headline, "Iteration 2 of 6 — 1 of 3 criteria met");
 }
+
+#[test]
+fn pause_restarts_names_the_steps_with_work_in_flight() {
+    let r = run(
+        "running",
+        json!([
+            running("n2", "working"),
+            running("n3", "queued"),
+            running("n4", "needs_you")
+        ]),
+    );
+    assert_eq!(
+        ov(&r).pause_restarts,
+        vec!["n2".to_string(), "n4".to_string()]
+    );
+    assert!(ov(&run("success", json!([done("n2")])))
+        .pause_restarts
+        .is_empty());
+}

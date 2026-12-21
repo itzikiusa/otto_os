@@ -755,7 +755,9 @@ every member with `viewer`+ on the event's `workspace_id` (root receives all);
 **owner-scoped events** (`ui_control_requested`, `secret_request_updated`,
 `notifications_changed`, `ide_fs_changed`, `ide_db_watch_checkpoint`) reach only the user named by their `user_id` (not root);
 **broadcast events** (`Notice`, `resource_access_changed`, `connections_changed`, a workspace-less
-`mcp_approval_changed`) reach every authenticated client. The sections below
+`mcp_approval_changed`, an id-less `resource_changed`) reach every authenticated client;
+`resource_changed` is workspace-scoped when it carries `workspace_id` and owner-scoped when
+it carries `user_id` (§ `resource_changed`). The sections below
 cover every variant (`Event::type_name()` in
 `crates/otto-core/src/event.rs` is the authoritative list; each `## …`/`### …`
 heading is one feature family). `ui/unit/eventContract.test.ts` checks every variant's tag is
@@ -1074,7 +1076,8 @@ non-terminal so the view converges even with no WS connection.
   UTF-8 JSON bytes: `now.node_ids` ≤ 8, `attention` ≤ 8, `deliverables` ≤ 12,
   `goal.awaiting` ≤ 8, `goal.criteria` projected via `ws_projected` to at most
   the last 3 history points per criterion with `progress.values` omitted, then
-  remaining contributors clipped/trimmed in priority order to stay ≤ 4 KiB;
+  remaining contributors clipped/trimmed in priority order to stay ≤ 4 KiB —
+  `steps_typical_ms` is the first dropped, `can_steer` is kept;
   omitted if even the minimal bounded representation cannot fit; full 50-round
   history, `progress.values`, and unclipped names stay on HTTP detail reads), so
   attention, queue, phase and wait show without a GET.
@@ -1996,8 +1999,13 @@ registry and its installers are global, like connections. Emitted by
 ```
 
 - `k8s_cluster_updated` — after `POST /k8s/clusters`, `POST /k8s/clusters/import`,
-  `PATCH /k8s/clusters/{id}` (`deleted: false`) and `DELETE /k8s/clusters/{id}`
-  (`deleted: true`). Clients re-fetch `GET /k8s/clusters` (or drop the row).
+  `PATCH /k8s/clusters/{id}` (including a `kubeconfig_yaml` replace),
+  `POST /k8s/clusters/{id}/refresh-kubeconfig`, the AWS EKS import
+  (`deleted: false`) and `DELETE /k8s/clusters/{id}` (`deleted: true`); a
+  refused write emits nothing. Clients re-fetch `GET /k8s/clusters` (or drop the
+  row; a view open on a deleted cluster returns to the list). The event is the
+  only cue, so a client re-fetches the list after the socket reconnects or the
+  server sends `resync` (events may have been missed).
 - `k8s_install_updated` — `tool ∈ kubectl | k9s`, `state ∈ running | done | failed`
   (`idle` is never broadcast). Clients polling `GET /k8s/status` every 1.5 s during
   an install can stop on `done`/`failed`; the full `InstallJob` (log tail, error)
@@ -2118,6 +2126,67 @@ Clients keep a slow safety poll (Otto: 5 min, `ui/src/lib/live.ts` `liveQuery`)
 and refetch after a reconnect / `resync`; while the socket is down they fall
 back to their old poll cadence.
 
+### `resource_changed`
+
+The generic "a listed object changed — refetch your list" cue, so a create,
+edit, reorder or delete made by one client (another window, a phone, a second
+computer) shows in every other client without a reload.
+
+```json
+{"type":"resource_changed","kind":"db_dashboard","op":"created","workspace_id":"01J…","origin":"9f2c…"}
+{"type":"resource_changed","kind":"vault","op":"deleted","workspace_id":"01J…","id":"01J…"}
+{"type":"resource_changed","kind":"jenkins_controller","op":"updated"}
+{"type":"resource_changed","kind":"api_token","op":"deleted","id":"01J…","user_id":"01J…"}
+```
+
+- **Emitted** by one `route_layer` on the protected API router
+  (`crates/otto-sessions/src/live_resources.rs` `notify_resource_changes`)
+  after a **2xx** non-GET call whose matched route template is listed for a
+  kind in `RESOURCE_RULES` — handlers do nothing. A failed write sends
+  nothing. A route two lists show emits once per kind
+  (`POST /scheduled-tasks/{id}/convert-to-workflow` → `workflow` +
+  `scheduled_task`).
+- `op`: `deleted` for DELETE; `created` for a POST to a collection route (no
+  object id in the path); otherwise `updated`.
+- **Ids only** — never names, contents or secrets. `origin` echoes the
+  writer's `X-Otto-Origin` request header (an opaque per-window token, ≤ 64
+  `[A-Za-z0-9_-]`; the UI sends it on every write) so a store that already
+  applied its own write can skip its own echo.
+- **Scope:**
+  - a route under `/workspaces/{id}/…` → `workspace_id` (+ `id` when the path
+    has one), delivered to that workspace's viewers+ (root receives all);
+  - a per-user kind (`api_token`, `name_theme`) → `user_id` = the actor
+    (+ `id`), delivered to that user's own windows and devices only;
+  - any other route → no `workspace_id`, no `id`: every authenticated client
+    gets the bare cue and the list refetch applies visibility (as
+    `connections_changed` does). The `workspace` kind is always this shape (a
+    deleted or left workspace has no members to scope to).
+- **Kinds** (`LIVE_RESOURCE_KINDS` in `ui/src/lib/api/types/events.ts` mirrors the
+  table): `workspace` (create/rename/archive/members), `repo`, `git_account`,
+  `issue_account`, `broker_cluster`, `jenkins_controller` (incl. env links and
+  presets), `argocd_connection`, `gha_connection` (incl. pins), `mcp_server`
+  (control-plane and legacy workspace servers, tool toggles, allowlist),
+  `mcp_profile`, `mcp_policy`, `mcp_auto_approve`, `mcp_token`, `workflow`,
+  `workflow_trigger`, `scheduled_task`, `agent_room` (rooms and their
+  members), `skill` (the `/library` skills, souls,
+  context), `vault`, `thread_flow_preset`, `plugin`, `user`, `api_token`,
+  `settings` (`/settings`, import, PR-review, skill-eval), `db_saved_query`,
+  `db_dashboard` (dashboards and widgets), `network_profile`, `name_theme`.
+- **Consumers** follow it through `syncResource` / `useResourceSync`
+  (`ui/src/lib/resourceSync.ts`): one trailing-debounced refetch per burst,
+  only for their workspace (or a workspace-less cue), nothing while the window
+  or kept-alive page is hidden (one read when shown), a refetch after a
+  reconnect / lag `resync` and after the window was hidden ≥ 5 min, and a
+  deleted open object returns its view to the list with an inline notice.
+- **Guards:** `crates/otto-server/tests/live_resources.rs` fails when a
+  registered mutating route is neither in `RESOURCE_RULES` nor classified as
+  "not a list write" (with its reason), when a rule names no registered route,
+  or when the kinds drift from the TS list or this section;
+  `ui/unit/resourceSync.test.ts` fails on a kind no UI code subscribes to.
+- Resources with their own specific event keep it (`connections_changed`,
+  `aws_account_updated`, `k8s_cluster_updated`, `personal_agent_changed`,
+  `api_client_changed`, `design_*`, `product_changed`, …).
+
 ### Tool result image previews
 
 `turn_item.updated` / runtime snapshots preserve `dynamic_tool.images?` as
@@ -2150,6 +2219,23 @@ clients refetch the review. No extra event shape is introduced. A fix-goal launc
 returns a Goal Loop id and subsequent progress/cancellation uses the existing Goal
 Loop event contract.
 
+## Factory item updates
+
+`/ws/events` delivers `factory_item_updated` to viewers of the item's
+workspace who have the Agents View grant (the same rule as
+`thread_flow_updated`). It is sent on every change of an item: changes made
+through the Factory routes, and changes of the item's flow run, coalesced
+over about 0.4 s.
+
+```json
+{ "type": "factory_item_updated", "workspace_id": "<id>", "item_id": "<id>", "rev": 12, "deleted": false }
+```
+
+`rev` grows with every change. `deleted: true` means the item was archived;
+drop it. Clients refetch the item (and its list row) on this event, and
+refetch everything after a reconnect or a `resync` frame. See the
+[Factory REST contract](./api.md#factory).
+
 ## Thread Flow updates
 
 `/ws/events` delivers `thread_flow_updated` to viewers of the event's
@@ -2177,7 +2263,15 @@ timestamps, `directions` and `review_scores` stay); when `prompt`, `config` or `
 changed it carries `"_clipped": true`, so clients refetch the snapshot. The `metrics` payload is `FlowRunMetrics`. The `summary`
 payload is
 `{summary_markdown: string | null, comparison: ComparisonMetric[] | null}`.
+The `run` header carries `outcome` (a stopped run's deterministic result, see
+api.md "Stopped runs"); a `question` row carries `recommended` and
+`auto_answer_at` (the time the lead answers it; `null` waits for the person).
 Events are broadcast as soon as the data and audit record commit together. A payload over 64 KiB is clipped and carries `"_clipped": true`:
 treat it as a signal to refetch the REST snapshot rather than as the row. Use
 the REST snapshot after reconnect or a `resync` frame. See the
 [Thread Flows REST contract](./api.md#thread-flows).
+
+**Live line.** `thread_flow_updated` `agent` payloads carry `last_message`,
+`last_activity_at`, `quiet_secs` (written at most once per second per agent when
+the line changes, plus the 5 s watchdog tick); `workflow_run_updated` `node.activity`
+may carry `live` (`LiveLine`, see api.md), persisted at most every 5 s.

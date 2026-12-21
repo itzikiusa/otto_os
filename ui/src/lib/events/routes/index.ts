@@ -18,6 +18,7 @@ import { usageStore, databaseStore, personalAgentsStore } from './stores';
 export type { EventOf, EventRoutes, EventType } from './types';
 export { usageStore, databaseStore, personalAgentsStore };
 export { resyncAutomation } from './automation';
+export { resyncCloud } from './cloud';
 
 export const featureRoutes: EventRoutes = {
   ...shellRoutes,
@@ -48,8 +49,12 @@ export const LIVE_ONLY_EVENTS: readonly EventType[] = [
   'mcp_approval_changed',
   'resource_access_changed',
   'connections_changed',
+  // Every list follows it through `syncResource` (lib/resourceSync.ts).
+  'resource_changed',
   'ide_fs_changed',
   'ide_db_watch_checkpoint',
   // Threads' flow store patches its snapshots itself (modules/threads/flows).
   'thread_flow_updated',
+  // The Factory store refetches the item and its row itself (modules/factory/factoryStore.svelte.ts).
+  'factory_item_updated',
 ];

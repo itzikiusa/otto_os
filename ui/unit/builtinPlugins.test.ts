@@ -42,17 +42,17 @@ test('Rust consumers match the actual registry with explicit, reviewed allowed i
   // Independently pin the previous public sets. Adding a page to either
   // surface requires an intentional review, even after regenerating Rust.
   const components = `agents api assistant aws brokers browser canvas ci connections containers
-    database design git history home ide insights kubernetes loops mcp mission-control other
+    database design factory git history home ide insights kubernetes loops mcp mission-control other
     personal-agents plugin product proof rooms run-with-otto scheduled-tasks settings shell
     skills-eval snip swarm threads usage vault walkthroughs workbench workflows`.split(/\s+/);
   assert.deepEqual([...TELEMETRY_COMPONENTS].sort(), components.sort());
-  const panes = `agents api aws browser connections git home ide insights kubernetes loops mcp
+  const panes = `agents api aws browser connections factory git home ide insights kubernetes loops mcp
     product rooms scheduled-tasks settings skills-eval threads usage vault workbench workflows`.split(/\s+/);
   const actual = [...BUILTIN_PAGES].flatMap(([id, page]) => page.commandPane ? [id] : []);
   assert.deepEqual(actual.sort(), panes.sort());
   const allowed = commandPageIds(BUILTIN_PAGES, new Set(availableModules(() => true, []).map((m) => m.id)));
   assert.deepEqual([...allowed].sort(), `agents api aws brokers browser canvas ci connections containers
-    database design git home ide insights kubernetes mcp personal-agents rooms scheduled-tasks settings
+    database design factory git home ide insights kubernetes mcp personal-agents rooms scheduled-tasks settings
     skills-eval threads usage vault workbench workflows`.split(/\s+/).sort());
   assert.deepEqual([...commandPageIds(BUILTIN_PAGES, new Set())], ['settings']);
 });

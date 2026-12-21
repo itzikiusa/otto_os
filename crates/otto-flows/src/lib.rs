@@ -2,8 +2,10 @@
 
 mod api;
 mod api_checks;
+mod branch;
 mod engine;
 pub mod executor;
+pub mod factory_hooks;
 pub mod heavy_lock;
 mod playbooks;
 pub mod presets;
@@ -16,18 +18,24 @@ pub mod types;
 mod watchdog;
 
 pub use api::{FlowRepo, FlowsCtx, api_router};
+pub use engine::CheckHost;
 pub use executor::{FlowAgentExecutor, RuntimeFlowExecutor};
 pub use security::{SecurityHost, SecurityRunConfig};
 pub use service::FlowsService;
 
-/// Apply the Agents feature grant before distributing flow row bodies on WS.
+/// Apply the Agents feature grant before distributing flow row bodies (and
+/// Factory item updates) on WS.
 pub async fn can_view_event(
     event: &otto_core::event::Event,
     user: &otto_core::domain::User,
     grants: otto_state::GrantsRepo,
 ) -> bool {
     use otto_core::domain::{Capability, Feature, SCRATCH_WORKSPACE_ID};
-    let otto_core::event::Event::ThreadFlowUpdated { workspace_id, .. } = event else {
+    use otto_core::event::Event;
+    // A Factory item is a view of its flow run: the same rule.
+    let (Event::ThreadFlowUpdated { workspace_id, .. }
+    | Event::FactoryItemUpdated { workspace_id, .. }) = event
+    else {
         return true;
     };
     user.is_root

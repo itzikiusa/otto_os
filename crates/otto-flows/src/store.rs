@@ -87,7 +87,8 @@ row!(ThreadFlowRun, "thread_flow_runs", "created_at DESC, id DESC";
     summary_markdown, comparison_json: Json => comparison, error_message, created_by,
     created_at, updated_at, finished_at, goal, pull_requests_json: Json => pull_requests,
     review_scores_json: Json => review_scores, attachments_json: Json => attachments,
-    directions_json: Json => directions,
+    directions_json: Json => directions, outcome_json: Json => outcome, branch, base_branch,
+    base_sha, worktree_path, branches_json: Json => branches, branch_notice,
 );
 
 row!(ThreadFlowStep, "thread_flow_steps", "step_order, id";
@@ -112,7 +113,8 @@ row!(ThreadFlowCheck, "thread_flow_checks", "seq, id";
 
 row!(ThreadFlowQuestion, "thread_flow_questions", "created_at, id";
     id, run_id, task_id, step_key, question, context, options_json: Json => options,
-    status, answer, answered_by, blocking: Bool, created_at, answered_at,
+    status, answer, answered_by, blocking: Bool, created_at, answered_at, recommended,
+    auto_answer_at,
 );
 
 row!(ThreadFlowFinding, "thread_flow_findings", "round, created_at, id";
@@ -125,6 +127,7 @@ row!(ThreadFlowAgent, "thread_flow_agents", "started_at, id";
     id, run_id, role, label, provider, model, session_id, task_id, lens, worktree_path,
     status, activity, budget_secs, active_secs, lock_wait_secs, tokens_in, tokens_out,
     tokens_cached, last_heartbeat_at, started_at, finished_at,
+    last_message, last_activity_at, quiet_secs,
 );
 
 // Both table names and projections come only from the static Row definitions.

@@ -198,6 +198,18 @@ export function resolveDocsRun(runId: string, outcome: 'ok' | 'fixed') {
   return api.post<VaultDocsRun>(`/vault/docs-agents/runs/${enc(runId)}/resolve`, { outcome });
 }
 
+/** Continue an INTERRUPTED docs run (a restart parks it): finished writers'
+ *  drafts are reused, only unfinished writers re-run, then the summarizer. */
+export function resumeDocsRun(runId: string) {
+  return api.post<VaultDocsRun>(`/vault/docs-agents/runs/${enc(runId)}/resume`, {});
+}
+
+/** Explicit "Discard" for a finished run's `_drafts/docs-run-<id8>/` folder:
+ *  soft-moved into the vault's `.trash/` (recoverable, never deleted). */
+export function discardDocsRunDrafts(runId: string) {
+  return api.post<VaultDocsRun>(`/vault/docs-agents/runs/${enc(runId)}/discard-drafts`, {});
+}
+
 /** History cleanup — deletes one TERMINAL run's durable row (409 while active). */
 export function deleteDocsRun(runId: string) {
   return api.del<void>(`/vault/docs-agents/runs/${enc(runId)}`);

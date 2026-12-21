@@ -15,6 +15,7 @@
   import { COPY_FAILED_BODY, copyTextOrThrow } from '../../lib/clipboard';
   import { mcpCpExtraApi } from './cp-api';
   import ToolSelection from './ToolSelection.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import type { McpOttoToolInfo, McpScope, McpTokenInfo, User } from '../../lib/api/types';
 
   interface Props {
@@ -78,6 +79,9 @@
       if (!destroyed && seq === tokensSeq) tokensLoaded = true;
     }
   }
+
+  // Tokens created, rotated or revoked from another window or device.
+  useResourceSync({ kinds: ['mcp_token'], refetch: () => (tokensLoaded ? loadTokens() : undefined) });
 
   /** The owner list failed to load: the picker falls back to "Me" and says why. */
   let usersError = $state<string | null>(null);

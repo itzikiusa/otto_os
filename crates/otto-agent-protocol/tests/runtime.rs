@@ -5342,6 +5342,10 @@ async fn unattended_activity_reports_streaming_without_subagents() {
     };
     assert!(activity.subagents.is_empty());
     assert!(activity.last_progress_at.is_some());
+    // The live line rides the heartbeat (an ACP agent streaming its reply).
+    let live = activity.live.as_ref().expect("a live line");
+    assert_eq!(live.activity, "Writing a reply", "{live:?}");
+    assert!(live.last_activity_at.is_some());
     cancel.cancel();
     assert_eq!(
         wait.await.unwrap().ended,

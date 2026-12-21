@@ -11,6 +11,7 @@
   import FlowBadge from './FlowBadge.svelte';
   import { questionMeta } from './flowModel';
   import { threadFlows } from './threadFlowsStore.svelte';
+  import { pollWhileVisible } from '../../../lib/poll';
 
   let { snap }: { snap: FlowRunSnapshot } = $props();
   const open = $derived(snap.questions.filter((q) => q.status === 'open'));
@@ -44,6 +45,23 @@
     void send(q, draft(q));
   }
 
+  /** The clock the auto-answer countdowns read; ticks while a deadline is open. */
+  let now = $state(Date.now());
+  $effect(() => {
+    if (!open.some((q) => q.auto_answer_at)) return;
+    const ticker = pollWhileVisible(() => { now = Date.now(); }, { ms: 15_000 });
+    return () => ticker.stop();
+  });
+  /** "Auto-answers in 8 min with “64 MiB”", "Waits for your answer" for a
+   *  blocking question without a deadline (the default), else null. */
+  function countdown(q: ThreadFlowQuestion): string | null {
+    if (q.status !== 'open') return null;
+    if (!q.auto_answer_at) return q.blocking && !delegatedToAi(snap, q) ? 'Waits for your answer' : null;
+    const mins = Math.max(0, Math.ceil((Date.parse(q.auto_answer_at) - now) / 60_000));
+    const rec = q.recommended ? ` with “${q.recommended}”` : ' with the lead’s recommendation';
+    return mins > 0 ? `Auto-answers in ${mins} min${rec}` : `Auto-answering now${rec}`;
+  }
+
   const who = (q: ThreadFlowQuestion): string =>
     q.status === 'answered_ai' ? 'AI conductor' : !q.answered_by || q.answered_by === auth.me?.id ? 'You' : q.answered_by;
 </script>
@@ -66,6 +84,7 @@
         </div>
         {#if q.step_key}<span class="fqv-step">Step · {q.step_key.replace(/_/g, ' ')}</span>{/if}
         {#if q.context}<p class="fqv-ctx" dir="auto">{q.context}</p>{/if}
+        {#if countdown(q)}<span class="fqv-step" data-testid="flow-question-countdown-{q.id}">{countdown(q)}</span>{/if}
         {#if q.status === 'open' && !delegated}
           {#if q.options.length > 0}
             <div class="fqv-opts">

@@ -12,7 +12,7 @@ use axum::{Extension, Json, Router};
 use bytes::Bytes;
 use futures_util::stream;
 use otto_core::api::Problem;
-use otto_core::auth::AuthUser;
+use otto_core::auth::{AuthContext, AuthUser};
 use otto_core::domain::{Session, WorkspaceRole};
 use otto_core::{Error, Result};
 use otto_pty::CommandSpec;
@@ -98,6 +98,21 @@ pub struct RemoveContainerQuery {
     pub force: Option<bool>,
     #[serde(default)]
     pub v: Option<bool>,
+}
+
+/// `?expected_engine=<active_context>::<socket_path>` on a destructive request:
+/// the engine the person confirmed (the UI's `activeContextKey`, built from
+/// `GET /containers/status`). Absent = no check (scripts / older clients).
+#[derive(Debug, Default, Deserialize)]
+pub struct EngineGuardQuery {
+    #[serde(default)]
+    pub expected_engine: Option<String>,
+}
+
+/// The key the UI compares against: `<context_name>::<socket_path>`, the same
+/// two fields `GET /containers/status` reports as `active_context` / `socket_path`.
+pub fn engine_key(ep: &crate::contexts::ResolvedEndpoint) -> String {
+    format!("{}::{}", ep.context_name, ep.socket_path.to_string_lossy())
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -192,6 +207,42 @@ where
     }
 }
 
+/// [`with_client`] for a destructive request (C-1): resolve the active endpoint
+/// ONCE, refuse with 409 when it is not the engine the person confirmed, and
+/// run `op` against exactly that endpoint — the daemon re-picks "the active
+/// engine" per request (Docker CLI context, first reachable engine), so
+/// without this a delete could land on another engine's same-named volume.
+async fn with_confirmed_client<T, F, Fut>(
+    ctx: &dyn ContainersCtx,
+    guard: &EngineGuardQuery,
+    op: F,
+) -> ApiResult<Json<T>>
+where
+    F: FnOnce(DockerClient) -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let ep = ctx.containers().active_endpoint().await;
+    if let Some(expected) = guard.expected_engine.as_deref().filter(|e| !e.is_empty()) {
+        let actual = engine_key(&ep);
+        if expected != actual {
+            return Err(ApiErr(Error::Conflict(format!(
+                "context_changed: the active Docker engine is now '{}' ({}), not the one you confirmed; reload and try again",
+                ep.context_name,
+                ep.socket_path.display()
+            ))));
+        }
+    }
+    match op(DockerClient::new(ep.socket_path)).await {
+        Ok(val) => Ok(Json(val)),
+        Err(err) => {
+            if matches!(err, Error::Upstream(_)) {
+                ctx.containers().invalidate_cache().await;
+            }
+            Err(err.into())
+        }
+    }
+}
+
 async fn status(State(ctx): State<Arc<dyn ContainersCtx>>) -> Json<ContainersStatusResp> {
     let ep = ctx.containers().active_endpoint().await;
     let cli = ctx.containers().locate_docker_cli().await;
@@ -254,6 +305,8 @@ async fn list_containers(
 
 async fn run_container(
     State(ctx): State<Arc<dyn ContainersCtx>>,
+    user: Option<Extension<AuthUser>>,
+    auth: Option<Extension<AuthContext>>,
     Json(req): Json<RunContainerReq>,
 ) -> ApiResult<Json<RunContainerResp>> {
     // Reject non-human agent credentials: bind-mounting host paths into a new
@@ -265,6 +318,13 @@ async fn run_container(
         )
         .into());
     }
+    // Host bind mounts / the Docker socket are host authority: root only,
+    // never a device token (AZ-01).
+    crate::host_access::require_host_access(
+        &req,
+        user.as_ref().map(|Extension(AuthUser(u))| u),
+        auth.as_ref().map(|Extension(a)| a),
+    )?;
     with_client(&ctx, |c| async move { c.run_container(&req).await }).await
 }
 
@@ -656,9 +716,15 @@ async fn remove_image(
     State(ctx): State<Arc<dyn ContainersCtx>>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<ForceQuery>,
+    Query(guard): Query<EngineGuardQuery>,
 ) -> ApiResult<Json<ContainerActionResp>> {
     let force = q.force.unwrap_or(false);
-    with_client(&ctx, |c| async move { c.remove_image(&id, force).await }).await
+    with_confirmed_client(
+        &ctx,
+        &guard,
+        |c| async move { c.remove_image(&id, force).await },
+    )
+    .await
 }
 
 async fn prune_images(
@@ -679,13 +745,20 @@ async fn remove_volume(
     State(ctx): State<Arc<dyn ContainersCtx>>,
     AxumPath(name): AxumPath<String>,
     Query(q): Query<ForceQuery>,
+    Query(guard): Query<EngineGuardQuery>,
 ) -> ApiResult<Json<ContainerActionResp>> {
     let force = q.force.unwrap_or(false);
-    with_client(&ctx, |c| async move { c.remove_volume(&name, force).await }).await
+    with_confirmed_client(&ctx, &guard, |c| async move {
+        c.remove_volume(&name, force).await
+    })
+    .await
 }
 
-async fn prune_volumes(State(ctx): State<Arc<dyn ContainersCtx>>) -> ApiResult<Json<PruneResp>> {
-    with_client(&ctx, |c| async move { c.prune_volumes().await }).await
+async fn prune_volumes(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
+    Query(guard): Query<EngineGuardQuery>,
+) -> ApiResult<Json<PruneResp>> {
+    with_confirmed_client(&ctx, &guard, |c| async move { c.prune_volumes().await }).await
 }
 
 async fn list_networks(
@@ -707,10 +780,11 @@ async fn prune_networks(State(ctx): State<Arc<dyn ContainersCtx>>) -> ApiResult<
 
 async fn system_prune(
     State(ctx): State<Arc<dyn ContainersCtx>>,
+    Query(guard): Query<EngineGuardQuery>,
     body: Option<Json<SystemPruneReq>>,
 ) -> ApiResult<Json<SystemPruneResp>> {
     let req = body.map(|Json(r)| r).unwrap_or_default();
-    with_client(&ctx, |c| async move { c.system_prune(&req).await }).await
+    with_confirmed_client(&ctx, &guard, |c| async move { c.system_prune(&req).await }).await
 }
 
 #[cfg(test)]

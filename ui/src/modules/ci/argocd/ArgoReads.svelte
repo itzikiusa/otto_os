@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { keyAt } from '../../../lib/eachKeys';
   import { safeJsonParseObject, safeJsonParseResult } from '../../../lib/safeJson';
   // The Argo CD application tabs read on demand (DESIGN §8 "Reads", §11 "Nothing
   // runs for a tab that is not shown"): Diff (live against desired, per
@@ -152,7 +153,7 @@
             </ul>
           {:else if kind === 'diff' && diff}
             <ul class="list">
-              {#each diff as d, i (`${d.kind}/${d.namespace}/${d.name}`)}
+              {#each diff as d, i (keyAt(`${d.group ?? ''}/${d.kind}/${d.namespace}/${d.name}`, i))}
                 <li class="item">
                   <button type="button" class="ihead" aria-expanded={open.has(i)} onclick={() => toggle(i)}>
                     <Icon name={open.has(i) ? 'chevronDown' : 'chevronRight'} size={12} />

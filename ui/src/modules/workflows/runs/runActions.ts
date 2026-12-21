@@ -95,7 +95,25 @@ export async function skipStep(runId: string, nodeId: string): Promise<boolean> 
   }
 }
 
-export function pauseRun(runId: string): Promise<boolean> {
+/** "“Build”, “Test” and 2 more". */
+export function stepNames(names: readonly string[], max = 3): string {
+  const q = names.slice(0, max).map((n) => `“${n}”`);
+  if (names.length > max) return `${q.join(', ')} and ${names.length - max} more`;
+  return q.length > 1 ? `${q.slice(0, -1).join(', ')} and ${q[q.length - 1]}` : (q[0] ?? '');
+}
+
+/** Pause a running run. Pausing stops the steps in flight and Resume starts
+ *  them over, so their work so far is lost: say which, and ask first. */
+export async function pauseRun(runId: string, inFlight: readonly string[] = []): Promise<boolean> {
+  if (inFlight.length) {
+    const ok = await confirmer.ask(
+      inFlight.length === 1
+        ? `${stepNames(inFlight)} is stopped now and starts over when you resume — the work in flight is lost. Finished steps are kept.`
+        : `${stepNames(inFlight)} are stopped now and start over when you resume — the work in flight is lost. Finished steps are kept.`,
+      { title: 'Pause the run?', confirmLabel: 'Pause run', danger: true },
+    );
+    if (!ok) return false;
+  }
   return attempt('pause the run', 'Run paused', () => api.post(`${run(runId)}/pause`, {}));
 }
 
@@ -104,9 +122,10 @@ export function resumeRun(runId: string, extend?: { iterations?: number; active_
   return attempt('resume the run', 'Run resumed', () => api.post(`${run(runId)}/resume`, extend ? { extend } : {}));
 }
 
-/** "Add a note for the next step…": the note reaches the next agent step. */
+/** "Note for the next step…": the note waits for the next agent step that
+ *  starts; a step already running never sees it. */
 export async function steerRun(runId: string): Promise<boolean> {
-  const note = await confirmer.promptText('The next agent step reads this note before it starts.', { title: 'Add a note for the next step', confirmLabel: 'Add note', placeholder: 'Also check the migration rollback' });
+  const note = await confirmer.promptText('The next agent step to start reads this note. Steps already running don’t see it.', { title: 'Note for the next step', confirmLabel: 'Add note', placeholder: 'Also check the migration rollback' });
   return !!note?.trim() && attempt('add the note', 'Note added', () => api.post(`${run(runId)}/steer`, { note: note.trim() }));
 }
 

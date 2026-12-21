@@ -295,7 +295,7 @@ pub fn policy_for(method: &Method, matched_path: &str) -> PolicyDecision {
             Require(Database, rw)
         }
         "sessions" => sessions_policy(p, get),
-        "thread-flows" => Require(Agents, rw),
+        "thread-flows" | "factory" => Require(Agents, rw),
         "snips" | "scratches" | "projects" | "runtime-sessions" | "providers"
         | "secret-requests" | "app" | "name-themes" => match p {
             "/providers/models" => Require(Agents, View),
@@ -690,7 +690,7 @@ fn workspaces_policy(
             "/workspaces/{id}/sessions/open" => Require(Agents, Edit),
             _ => Deny,
         },
-        "thread-flows" => Require(Agents, if get { View } else { Edit }),
+        "thread-flows" | "factory" => Require(Agents, if get { View } else { Edit }),
         "security-targets" if p == "/workspaces/{wid}/security-targets" => {
             Require(Agents, if get { View } else { Edit })
         }
@@ -1036,7 +1036,9 @@ fn simulators_policy(p: &str, get: bool) -> Option<PolicyDecision> {
 /// Containers console (`/containers/*`): View = daemon status, contexts,
 /// lists, inspect, logs, stats; Edit = lifecycle, exec PTY, run, pull, delete,
 /// prune; Admin = switch active Docker context & start/stop/restart embedded
-/// Kiri runtime.
+/// Kiri runtime. `run` with a host bind mount / the Docker socket is host
+/// authority: the body-level gate `otto_containers::host_access` makes it
+/// root-only (never a device token) — a route template cannot see the body.
 fn containers_policy(p: &str, get: bool) -> Option<PolicyDecision> {
     use Capability::{Admin, Edit, View};
     use Feature::Containers;
@@ -1159,7 +1161,8 @@ pub fn route_class(method: &Method, matched_path: &str) -> Option<RouteClass> {
                     | "/simulators/devices/{id}"
                     | "/simulators/devices/{id}/apps/install"
                     // 3D generation + TTS provider registration/modification/testing
-                    // (can register local CLI binaries, HTTP endpoints, and Keychain keys).
+                    // (HTTP endpoints and Keychain keys; a local CLI binary/argv is
+                    // additionally ROOT-only in otto-media's handlers — AZ2-01).
                     | "/design/3d/providers"
                     | "/design/3d/providers/{id}"
                     | "/design/3d/providers/{id}/test"

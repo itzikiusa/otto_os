@@ -332,12 +332,14 @@ const sameStringSet = (a: Set<string> | null, b: Set<string> | null): boolean =>
   a === b || (!!a && !!b && a.size === b.size && [...a].every((k) => b.has(k)));
 const isTimelineVisible = (i: TurnItem): boolean =>
   !i.parent_item_id && !isLostConversation(i) && !(i.type === 'dynamic_tool' && HIDDEN_TOOLS.has(i.tool_name));
-function getOrCreateDayRow(day: string, time: number, now: Date): DayTimelineRow {
-  const label = dayLabel(time, now), cacheKey = `${day}\0${label}`;
+// The separator id carries its anchor item: the same date can start two segments
+// when item times step back across midnight, and a repeated `{#each}` key throws.
+function getOrCreateDayRow(day: string, time: number, now: Date, anchorId: string): DayTimelineRow {
+  const label = dayLabel(time, now), cacheKey = `${day}\0${label}\0${anchorId}`;
   let dayRow = dayRowCache.get(cacheKey);
   if (!dayRow) {
     if (dayRowCache.size >= 256) dayRowCache.clear();
-    dayRowCache.set(cacheKey, (dayRow = { kind: 'day', id: `day:${day}`, label }));
+    dayRowCache.set(cacheKey, (dayRow = { kind: 'day', id: `day:${day}@${anchorId}`, label }));
   }
   return dayRow;
 }
@@ -457,7 +459,7 @@ export function timelineRows(items: readonly TurnItem[], turns: readonly Provide
   const trackRowDay = (row: TimelineRow): void => {
     const anchor = rowAnchorItem.get(row), info = anchor ? cachedItemDay(anchor) : null, day = info?.day ?? '';
     if (!multiDay) { if (day) { if (!firstDay) firstDay = lastDay = day; else if (day !== firstDay) { multiDay = true; promotedToMultiDay = true; } } return; }
-    if (!promotedToMultiDay) { if (day && day !== lastDay) { lastDay = day; tailFinalRows.push(getOrCreateDayRow(day, info!.time, now)); } tailFinalRows.push(row); }
+    if (!promotedToMultiDay) { if (day && day !== lastDay) { lastDay = day; tailFinalRows.push(getOrCreateDayRow(day, info!.time, now, anchor!.id)); } tailFinalRows.push(row); }
   };
   const pushCheckpoint = (itemCount: number): void => {
     const rawRowCount = prefixRawLen + tailRawRows.length;
@@ -581,15 +583,7 @@ function withDays(rows: TimelineRow[], _items: readonly TurnItem[], now: Date = 
       const { time, day } = cachedItemDay(anchor);
       if (day && day !== last) {
         last = day;
-        const label = dayLabel(time, now);
-        const cacheKey = `${last}\0${label}`;
-        let dayRow = dayRowCache.get(cacheKey);
-        if (!dayRow) {
-          if (dayRowCache.size >= 256) dayRowCache.clear();
-          dayRow = { kind: 'day', id: `day:${last}`, label };
-          dayRowCache.set(cacheKey, dayRow);
-        }
-        out.push(dayRow);
+        out.push(getOrCreateDayRow(day, time, now, anchor.id));
       }
     }
     out.push(r);

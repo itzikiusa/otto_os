@@ -615,7 +615,11 @@ revision** replaces only the active slot (up to five user retries), preserving
 completed peers, findings, and docs. **Cancel** remains available and
 terminates active embedded sessions. After a daemon restart, active
 author/review/revision states become `interrupted`; completed history remains
-readable, and orphaned writer drafts are soft-trashed.
+readable, and writer drafts stay in `_drafts/docs-run-<id8>/` (the run's error
+names the folder). **Resume** re-runs only the writers that had not finished,
+then the summarizer and review; **Keep drafts** leaves them, **Discard** moves
+them to the vault's `.trash/` after a confirmation. Nothing is moved by the
+restart itself.
 
 Reviewer sessions are enforced read-only, not merely instructed to be: their
 MCP catalog and dispatcher omit/deny Vault write, text-file write, rename, and

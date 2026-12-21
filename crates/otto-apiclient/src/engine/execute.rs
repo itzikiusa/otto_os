@@ -405,6 +405,23 @@ pub async fn run_saved(
 /// `headers` carries the caller attribution (`x-otto-agent`, session id) that
 /// history and the agent secret-scrubbing rules read; `auth` is the request's
 /// credential (an automation passes [`AuthContext::automation`]).
+/// History snapshot of an ad-hoc request: auth members redacted, header/query
+/// rows masked by name, and url/body scrubbed against `secret_values` — the
+/// same treatment the saved-request snapshot in [`run_saved`] applies.
+pub(crate) fn adhoc_request_snapshot(req: &ExecuteApiReq, secret_values: &[String]) -> Value {
+    json!({
+        "method": req.method,
+        "url": api_secrets::scrub_str(&req.url, secret_values),
+        "headers": api_secrets::mask_kv_rows(&req.headers),
+        "query": api_secrets::mask_kv_rows(&req.query),
+        "body_mode": req.body_mode,
+        "body": api_secrets::scrub_str(&req.body, secret_values),
+        "auth": api_secrets::redact_auth(&req.auth),
+        "environment_id": req.environment_id,
+        "ssh_connection_id": req.ssh_connection_id,
+    })
+}
+
 pub async fn execute_service(
     ctx: &dyn ApiClientCtx,
     wid: &Id,
@@ -494,17 +511,11 @@ pub async fn execute_service(
         ),
         None => caller_source(headers),
     };
-    let request_snapshot = json!({
-        "method": req.method,
-        "url": req.url,
-        "headers": api_secrets::mask_kv_rows(&req.headers),
-        "query": api_secrets::mask_kv_rows(&req.query),
-        "body_mode": req.body_mode,
-        "body": req.body,
-        "auth": api_secrets::redact_auth(&req.auth),
-        "environment_id": req.environment_id,
-        "ssh_connection_id": req.ssh_connection_id,
-    });
+    // url/body are scrubbed against the environment's secret values exactly
+    // like the saved-request snapshot (a literal `?api_key=…` would otherwise
+    // land in History and the `ApiHistoryAppended` broadcast verbatim).
+    let (_, snapshot_secrets) = collect_secrets(&env_blob, secret_keys, &req.auth);
+    let mut request_snapshot = adhoc_request_snapshot(&req, &snapshot_secrets);
 
     // Resolve `$secret` auth markers in-memory, immediately before send. The
     // referenced request must live in this workspace.
@@ -517,7 +528,13 @@ pub async fn execute_service(
     )
     .await
     {
-        Ok(r) => r,
+        Ok(r) => {
+            // Resolved `$secret` auth members are secret values too: scrub
+            // them from the stored url/body as the saved-request path does.
+            let (_, resolved) = collect_secrets(&env_blob, secret_keys, &r.auth);
+            request_snapshot = adhoc_request_snapshot(&req, &resolved);
+            r
+        }
         Err(msg) => {
             let secret_values: Vec<String> = env_blob.values().cloned().collect();
             record_history(

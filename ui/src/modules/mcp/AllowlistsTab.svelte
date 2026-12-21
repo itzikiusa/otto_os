@@ -13,6 +13,7 @@
   import { mcpCpApi } from '../../lib/api/mcp';
   import { toasts } from '../../lib/toast.svelte';
   import type { McpServerDetail, McpToolAccess } from '../../lib/api/types';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
 
   interface Props {
     wsId: string;
@@ -76,6 +77,14 @@
       if (seq === loadSeq && targetWs === wsId) loading = false;
     }
   }
+
+  // The allowlist saved from another window or device (`mcp_server` covers
+  // its PUT): re-read — unless this grid holds unsaved edits.
+  useResourceSync({
+    kinds: ['mcp_server'],
+    workspaceId: () => wsId,
+    refetch: () => (loadedForWorkspace && !dirty && !saving ? load() : undefined),
+  });
 
   $effect(() => {
     void wsId;

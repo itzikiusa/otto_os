@@ -6,6 +6,7 @@
 // Loaded only with the lazy flow components, so page:threads never carries it.
 import { appLive, onLive, type LiveEvent } from '../../../lib/live';
 import { loadErrorText } from '../../../lib/loadError';
+import { syncResource } from '../../../lib/resourceSync';
 import * as flowsApi from '../../../lib/api/thread-flows';
 import type { AddFlowCheckReq, FlowControlAction, FlowPreset, FlowRunSnapshot, FlowRunStatus, StartThreadFlowReq, ThreadFlowCheck, ThreadFlowRun, UpdateFlowCheckReq } from '../../../lib/api/types';
 import { runtimeThreads } from '../runtime/runtimeThreads.svelte';
@@ -258,6 +259,12 @@ class ThreadFlowsStore {
     }
   }
 
+  /** A preset was saved or deleted on another client (`resource_changed`):
+   *  re-read the loaded list; a never-loaded one has nothing stale. */
+  presetsChanged(): void {
+    if (this.presetsFor !== undefined) void this.loadPresets(this.presetsFor, true);
+  }
+
   /** Create (no id) or update a preset; the list updates in place. */
   async savePreset(p: FlowPreset, workspaceId: string | null): Promise<FlowPreset> {
     const body = {
@@ -334,3 +341,5 @@ class ThreadFlowsStore {
 }
 
 export const threadFlows = new ThreadFlowsStore();
+// This window's own preset writes are applied in place above.
+if (typeof window !== 'undefined') syncResource({ kinds: ['thread_flow_preset'], ignoreOwn: true, refetch: () => threadFlows.presetsChanged() });

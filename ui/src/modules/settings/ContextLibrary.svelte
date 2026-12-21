@@ -24,6 +24,8 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
+  import Notice from '../../lib/components/Notice.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
@@ -139,6 +141,31 @@
       if (request.current && tab === t) loading = false;
     }
   }
+
+  // Another client changed the library (`resource_changed` kind `skill`):
+  // re-read this tab's list (and the default soul) without touching the
+  // editor. An entry open here that was deleted closes — unless it holds
+  // unsaved edits, which stay (saving recreates it).
+  let refreshSeq = 0;
+  let goneEntry = $state<{ name: string; kept: boolean } | null>(null);
+  async function refreshList(): Promise<void> {
+    const t = tab, seq = ++refreshSeq;
+    if (t === 'souls') void loadDefaultSoul();
+    try {
+      const list = await fetchEntries(t);
+      if (seq === refreshSeq && tab === t && !loading) entries = list;
+    } catch { /* the next cue or a reload retries; the shown list stays */ }
+  }
+  useResourceSync({
+    kinds: ['skill'],
+    refetch: refreshList,
+    openId: () => (isNew ? null : selected),
+    has: (name) => entries.some((e) => e.name === name),
+    onOpenDeleted: (name) => {
+      goneEntry = { name, kept: dirty };
+      if (!dirty) closeEditor();
+    },
+  });
 
   let defaultSoulReqId = 0;
   async function loadDefaultSoul(): Promise<void> {
@@ -396,6 +423,11 @@
   </PageHeader>
   <PageBody fill padded={false}>
   <p class="purpose">{purpose[tab]}</p>
+  {#if goneEntry}
+    <Notice title={`“${goneEntry.name}” was deleted`} ondismiss={() => (goneEntry = null)} dismissLabel="Dismiss the deleted-entry notice">
+      {goneEntry.kept ? 'It was removed on another device. Your unsaved edits are still open — Save to recreate it.' : 'It was removed on another device, so it was closed.'}
+    </Notice>
+  {/if}
   <div id="lib-panel" class="lib-panel" role="tabpanel" aria-labelledby={`lib-tab-${tab}`} inert={saving}>
     <LoadState what={`library ${meta.label.toLowerCase()}`} {loading} error={loadError} empty={loading || !!loadError} rows={4} onretry={() => void loadTab(tab)}>
       <ListDetail module="settings" pane="context-library" name={meta.label} open={phoneOpen} onback={() => (phoneOpen = false)} empty={entries.length === 0 && !isNew} legacy={{ w: 'settings.contextLibrary.listW' }}>

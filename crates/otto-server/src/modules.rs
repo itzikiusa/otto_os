@@ -53,7 +53,7 @@ use otto_review::worktree::{teardown_pr_worktree, PrWorktree};
 // and re-exports, by name, what the rest of the crate imports from here.
 mod browser_proxy;
 mod ctx_impls;
-pub use ctx_impls::SecurityReviewHost;
+pub use ctx_impls::{FlowCheckHost, SecurityReviewHost};
 mod pr_draft;
 pub(crate) mod review;
 mod session_input;
@@ -884,6 +884,7 @@ pub fn module_routers(ctx: &ServerCtx) -> (Vec<Router>, Vec<Router>) {
         otto_simulators::api_router(shared.clone()),
         otto_agent_protocol::api_router(shared.clone()),
         otto_flows::api_router(shared.clone()),
+        otto_factory::api_router(shared.clone()),
         otto_k8s::api_router(shared.clone()),
         otto_containers::api_router(shared.clone()),
         otto_jenkins::api_router(shared.clone()),

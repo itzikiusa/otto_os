@@ -47,7 +47,7 @@ test('the run page paints within 300 ms of a large run arriving', async ({ page 
   await expect(page.getByTestId('wf-step-child').first()).toBeVisible({ timeout: 20_000 });
   const painted = Date.now();
   expect(painted - served, 'first paint after the response').toBeLessThanOrEqual(300);
-  await expect(page.getByTestId('wf-run-orbit')).toHaveAttribute('data-grouped', 'true');
+  await expect(page.getByTestId('wf-now')).toBeVisible(); // a running run shows the Now strip, not the ring
 });
 
 for (const screen of ['runs', 'all'] as const) test(`≤ 2 requests in 5 idle seconds on ${screen}`, async ({ page }) => {

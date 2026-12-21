@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { keyAt } from '../../../lib/eachKeys';
   // Run workflow (`workflow_dispatch`): the ref, then the inputs the workflow
   // file declares at that ref, in its order — string, number, choice,
   // boolean and environment, the defaults filled in, required ones marked.
@@ -127,7 +128,7 @@
             {@const opts = i.type === 'choice' ? (i.options ?? []) : form.environments}
             <select {id} class="input" bind:value={values[i.name]} disabled={busy}>
               {#if !i.required}<option value="">—</option>{/if}
-              {#each opts as o (o)}<option value={o}>{o}</option>{/each}
+              {#each opts as o, oi (keyAt(o, oi))}<option value={o}>{o}</option>{/each}
             </select>
           {:else}
             <input {id} class="input" dir="auto" type={i.type === 'number' ? 'number' : 'text'} bind:value={values[i.name]} disabled={busy} />

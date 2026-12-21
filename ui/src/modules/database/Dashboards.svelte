@@ -5,6 +5,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import Notice from '../../lib/components/Notice.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import WidgetCard from './WidgetCard.svelte';
   import { database } from '../../lib/stores/database.svelte';
@@ -226,6 +227,12 @@
       {/if}
     {/if}
   </div>
+
+  {#if database.dash.removedDashboardName}
+    <Notice title="Dashboard deleted" ondismiss={() => (database.dash.removedDashboardName = null)} dismissLabel="Dismiss the deleted-dashboard notice">
+      “{database.dash.removedDashboardName}” was deleted on another device.
+    </Notice>
+  {/if}
 
   <LoadState
     what="dashboards"

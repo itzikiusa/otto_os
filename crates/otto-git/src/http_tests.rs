@@ -3469,3 +3469,46 @@ fn test_resp_scrubs_internal_errors_and_strips_public_sentinel() {
     assert!(!public.ok);
     assert_eq!(public.error.as_deref(), Some("safe operator hint"));
 }
+
+#[tokio::test]
+async fn git_account_token_expiry_is_keep_clear_or_set() {
+    let (_pool, ctx, user, _ws) = fixture().await;
+    let acct = seed_account(&ctx, &user, GitProviderKind::Bitbucket, "exp").await;
+    let patch =
+        |v: serde_json::Value| -> UpdateGitAccountReq { serde_json::from_value(v).unwrap() };
+    let run = |req: UpdateGitAccountReq| {
+        update_account(
+            State(dyn_ctx(&ctx)),
+            Extension(auth(&user, false)),
+            Path(acct.id.clone()),
+            Json(req),
+        )
+    };
+    let stored = || async {
+        ctx.store
+            .get_account(&acct.id)
+            .await
+            .unwrap()
+            .token_expires_at
+    };
+    // set
+    let Json(set) = run(patch(
+        serde_json::json!({"token_expires_at": "2027-01-01T00:00:00Z"}),
+    ))
+    .await
+    .unwrap();
+    assert!(set.token_expires_at.is_some());
+    assert!(stored().await.is_some());
+    // absent → keep
+    let Json(kept) = run(patch(serde_json::json!({"label": "renamed"})))
+        .await
+        .unwrap();
+    assert_eq!(kept.token_expires_at, set.token_expires_at);
+    assert!(stored().await.is_some());
+    // explicit null → clear (EC-04)
+    let Json(cleared) = run(patch(serde_json::json!({"token_expires_at": null})))
+        .await
+        .unwrap();
+    assert_eq!(cleared.token_expires_at, None);
+    assert_eq!(stored().await, None);
+}

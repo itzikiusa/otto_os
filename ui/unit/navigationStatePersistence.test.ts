@@ -218,6 +218,7 @@ test('brokers store persists active cluster sub-tab per cluster id and clears on
     '../api/client': { api },
     './workspace.svelte': { ws },
     '../loadError': { loadErrorText: (e: unknown) => String(e) },
+    '../resourceSync': { syncResource() { return { stop() {}, resume() {} }; } },
   });
 
   await brokers.load('ws-1', { withSections: false });

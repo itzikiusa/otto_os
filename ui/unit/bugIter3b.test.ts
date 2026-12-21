@@ -724,6 +724,7 @@ test('Slice A stores encode workspace, session, cluster, and dashboard IDs', asy
     '../../toastError': { toastError: () => {} },
     '../../toast.svelte': { toasts: { success: () => {} } },
     '../../database/sql-dialect': { obviousWriteVerb: () => null },
+    '../../resourceSync': { syncResource: () => ({ stop() {}, resume() {} }) },
   });
   const dashStore = new (dashMod.DbDashboardsStore as new (h: unknown) => {
     runWidget: (id: string) => Promise<unknown>;

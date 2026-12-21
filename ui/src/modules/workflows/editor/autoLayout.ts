@@ -13,9 +13,9 @@
 import type { WorkflowGraph, WorkflowNode } from '../../../lib/api/types';
 
 export const CARD_W = 208;
-export const CARD_H = 56;
+export const CARD_H = 64;
 /** Top of one layer to the top of the next. */
-export const LAYER_PITCH = 94;
+export const LAYER_PITCH = 100;
 const COL_GAP = 24;
 /** Extra room above the "Not connected" row for its label. */
 const LOOSE_GAP = 40;
@@ -207,9 +207,10 @@ export function autoLayout(graph: WorkflowGraph, isTrigger: (kind: string) => bo
 }
 
 /** The zoom an editor opens at: the whole graph when it fits (never above
- *  100 %); a graph that would shrink below 60 % opens at 80 % instead, its
- *  trigger at the top, and scrolls. */
+ *  100 %); a graph that would shrink below 55 % opens at 80 % instead, its
+ *  trigger at the top, and scrolls. (55 %, not 60 %: the 64 px cards with a
+ *  run-state row keep a dozen steps whole on a laptop screen.) */
 export function openZoom(layout: Pick<Layout, 'width' | 'height'>, viewW: number, viewH: number, pad = 32): number {
   const fit = Math.min(1, (viewW - 2 * pad) / Math.max(1, layout.width), (viewH - 2 * pad) / Math.max(1, layout.height));
-  return fit < 0.6 ? 0.8 : fit;
+  return fit < 0.55 ? 0.8 : fit;
 }

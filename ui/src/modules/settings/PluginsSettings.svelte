@@ -23,6 +23,7 @@
   import StatusBadge from '../../lib/components/StatusBadge.svelte';
   import { formatSeconds } from '../../lib/metric-format';
   import { loadErrorText } from '../../lib/loadError';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import PluginLogDrawer from './PluginLogDrawer.svelte';
 
   type PluginAdminRow = PluginRecord & {
@@ -87,6 +88,8 @@
     }
   }
   onMount(() => void load());
+  // Another admin (or window) installed, toggled or removed a plugin.
+  useResourceSync({ kinds: ['plugin'], refetch: () => (busy === null ? load() : undefined) });
 
   function errText(e: unknown): string {
     return loadErrorText(e);

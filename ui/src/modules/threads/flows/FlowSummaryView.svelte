@@ -74,6 +74,7 @@
   <FlowPrSheet
     runId={run.id}
     repo={repo || undefined}
+    branch={run.branches?.find((b) => b.repo === repo)?.branch ?? run.branch ?? null}
     onclose={() => (sheet = null)}
     oncreated={(row) => {
       created = { ...created, [repo]: row };
@@ -103,7 +104,9 @@
         <button class="fsv-pr-link" onclick={() => void openExternal(pr.url)} title={pr.url}>
           <Icon name="pr" size={13} /> <span>#{pr.number} {pr.title}</span> <Icon name="external" size={12} />
         </button>
-        <p class="fsv-dim">The flow’s changes are still uncommitted in your checkout; <span class="mono">{pr.branch}</span> holds them.</p>
+        {#if !run.branch}
+          <p class="fsv-dim">The flow’s changes are still uncommitted in your checkout; <span class="mono">{pr.branch}</span> holds them.</p>
+        {/if}
       </div>
     {/if}
     {#if repos.length}
@@ -126,6 +129,16 @@
           </li>
         {/each}
       </ul>
+    {/if}
+    {#if run.branch}
+      <p class="fsv-dim" data-testid="flow-branch">
+        The work is on the run’s branch <span class="mono">{run.branch}</span>{run.branch_notice ? `. ${run.branch_notice}` : ''}
+      </p>
+    {/if}
+    {#if run.outcome}
+      <p class="fsv-dim" data-testid="flow-outcome-next">
+        {run.outcome.recoverable ? 'Parked — ' : ''}{run.outcome.next_action}
+      </p>
     {/if}
     {#if run.summary_markdown}
       <Markdown md={run.summary_markdown} small emoji={false} />

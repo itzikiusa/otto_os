@@ -147,6 +147,7 @@ pub fn api_router(ctx: Arc<dyn FlowsCtx>) -> Router {
         )
         .route("/thread-flows/checks/{cid}/api-run", post(run_api_check))
         .route("/thread-flows/{run_id}/pull-request", post(pull_request))
+        .route("/thread-flows/{run_id}/apply", post(apply_branch))
         .route("/thread-flows/{run_id}/findings", post(report_finding))
         .route(
             "/thread-flows/{run_id}/findings/{fid}",
@@ -459,7 +460,7 @@ pub(crate) async fn confined_checkout(root: &std::path::Path, cwd: &str) -> Resu
         })
     {
         return Err(Error::Forbidden(
-            "flow checkout must be within the workspace".into(),
+            "this repository is outside the workspace folder; a run can only work in a repository inside it".into(),
         ));
     }
     cwd.into_os_string()
@@ -746,6 +747,34 @@ async fn pull_request(
         let pr = crate::pull_request::create(&*ctx, &user, &run, &req).await?;
         (StatusCode::CREATED, Json(pr)).into_response()
     })
+}
+
+/// Bring an own-branch run's branch into the person's checkout: only a
+/// signed-in person asks, and only when nothing needs forcing.
+async fn apply_branch(
+    State(ctx): State<Arc<dyn FlowsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+    Path(run): Path<Id>,
+    Query(scope): Query<WorkspaceQuery>,
+    Json(req): Json<FlowApplyReq>,
+) -> ApiResult<Json<FlowApplyResult>> {
+    scoped_run_access(
+        &*ctx,
+        &user,
+        auth.as_deref(),
+        &run,
+        WorkspaceRole::Editor,
+        scope.workspace_id.as_ref(),
+    )
+    .await?;
+    if !req.dry_run && !auth.as_deref().is_some_and(AuthContext::is_human) {
+        return Err(Error::Forbidden(
+            "only a signed-in person can apply a flow's branch to their checkout".into(),
+        )
+        .into());
+    }
+    Ok(Json(ctx.flows().apply_branch(&run, &req).await?))
 }
 
 async fn report_finding(

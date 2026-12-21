@@ -45,7 +45,8 @@
   import { reportExports } from './securityReportExport';
   import { activeDastPrompt, confirmPassivePrompt, owaspZapPrompt, scheduledActivePrompt } from './securityDastPrompts';
   import SecurityResults from './SecurityResults.svelte';
-  import { focusCollapsedControl, GROUP_PAGE_SIZE, ReportReturn, reportQuickFilters, revealPanel } from './reportReturn';
+  import { focusCollapsedControl, GROUP_PAGE_SIZE, ReportReturn, reportQuickFilters, revealPanel, settingsButton } from './reportReturn';
+  import SecurityPanelBoundary from './SecurityPanelBoundary.svelte';
   import SecurityFindingGroup from './SecurityFindingGroup.svelte';
   import SecurityFindingsToolbar from './SecurityFindingsToolbar.svelte';
   import SecurityReviewRules from './SecurityReviewRules.svelte';
@@ -84,7 +85,7 @@
   let loading = $state(true);
   let error = $state('');
   let acting = $state(false);
-  let showSettings = $state(initialUi.showSettings);
+  let showSettings = $state(false); // Never restored: an open panel above a restored scroll position would make the first click close it unseen.
   let showRoutes = $state(false);
   let showFilters = $state(initialUi.showFilters);
   let showSuppressed = $state(initialUi.showSuppressed);
@@ -602,7 +603,7 @@
   $effect.pre(() => focusCollapsedControl(viewport.isPhone));
   const secondary = $derived([
     { label: 'API Routes', inMenu: true, disabled: acting, expanded: showRoutes, action: toggleRoutes },
-    { label: 'Settings', disabled: !settings || acting, expanded: showSettings, action: toggleSettings },
+    { label: 'Settings', ...settingsButton(showSettings, !!settings), action: toggleSettings },
     ...(onAudit ? [{ label: 'AI Audit', inMenu: true, disabled: acting, action: onAudit }] : []),
     ...(passiveRunReady ? [{ label: 'Run passive audit', disabled: acting || passiveLoading || !!active, action: runPassive }] : []),
   ]);
@@ -691,7 +692,7 @@
   {#snippet actions()}
     {#if !viewport.isPhone}
       {#each secondary as item (item.label)}
-        <button type="button" class="btn small ghost" data-report-control onclick={item.action} disabled={item.disabled}
+        <button type="button" class="btn small ghost" data-report-control onclick={item.action} disabled={item.disabled} title={'title' in item ? item.title : undefined}
           aria-expanded={'expanded' in item ? item.expanded : undefined}>{item.label}</button>
       {/each}
     {/if}
@@ -716,7 +717,7 @@
         onretry={() => void editorReport.update(base, latestFileScan(overview?.scans ?? []), null, onDiagnostics, { retry: true })} />
       {#if error && detail}<p class="sec-error" use:announceShown={{ text: error, assertive: true }}>{error}</p>{/if}
 
-      {#if showSettings && settings}
+      {#if showSettings && settings}<SecurityPanelBoundary panel="settings" what="security settings" reload={() => refresh()}>
         <SecuritySettingsPanel
           {base} bind:settings roots={projectRoots}
           bind:excludes bind:cron bind:timezone {schedulePreview}
@@ -733,11 +734,10 @@
           onRevokePassive={revokePassive} onToggleScheduledActive={(input) => void toggleScheduledActive(input)}
           onEdgeAuditDone={(scanId) => refresh(scanId)}
         />
-      {/if}
-
-      {#if showRoutes}
+      </SecurityPanelBoundary>{/if}
+      {#if showRoutes}<SecurityPanelBoundary panel="routes" what="API routes" reload={() => refresh()}>
         <SecurityRoutesPanel {base} {projectName} onOpenEndpoint={openDiscoveredEndpoint} onClose={() => { showRoutes = false; }} />
-      {/if}
+      </SecurityPanelBoundary>{/if}
       <SecurityReviewsLine roots={projectRoots} />
       {#if overview?.schedule && !showSettings}
         <p class="sec-muted">Next scan {overview.schedule.next_runs[0] ? when(overview.schedule.next_runs[0], overview.schedule.timezone) : 'unavailable'} · {overview.schedule.timezone}</p>

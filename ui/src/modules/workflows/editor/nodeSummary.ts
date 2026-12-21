@@ -1,7 +1,9 @@
-// A node card's icon and second line (pure; ux.md §9.2). The icon carries the
-// family on a neutral tile; the line says what the step does in words —
-// "Claude · Default · High", "6 lenses × Claude, Codex · pass ≥ 80",
-// "Runs pr_gates.sh · 15 min limit" — never the kind's raw name.
+// A node card's icon, second line and tags (pure; ux.md §9.2). The icon
+// carries the family on a neutral tile; the line says what the step does in
+// words — an agent step's purpose ("Write tests from the brief"), "6 lenses ×
+// Claude, Codex · pass ≥ 80", "Runs pr_gates.sh · 15 min limit" — never the
+// kind's raw name. The model shows only where a step departs from the
+// workflow's default (`nodeTags`), so a card never reads "Claude · Default · Default".
 import type { WorkflowNode } from '../../../lib/api/types';
 import type { IconName } from '../../../lib/components/Icon.svelte';
 import { formatSeconds } from '../../../lib/metric-format.ts';
@@ -163,10 +165,74 @@ export function nodeSummary(node: WorkflowNode, ctx: SummaryContext = {}): strin
     case 'transform':
       return 'Sets fields on the data';
   }
-  if (AGENT_KINDS.includes(node.kind)) {
+  if (AGENT_KINDS.includes(node.kind)) return purposeLine(p.prompt) || AGENT_PURPOSE[node.kind] || 'No prompt yet';
+  return '';
+}
+
+/** What an agent step without its own prompt does. */
+const AGENT_PURPOSE: Record<string, string> = {
+  product_analyze: 'Analyzes the story',
+  product_rewrite: 'Rewrites the story',
+  product_plan: 'Plans the work for the story',
+  canvas: 'Draws a diagram',
+  git_pr: 'Opens a pull request',
+  self_improve: 'Offers skill and memory improvements',
+  prepare_context: 'Fetches the Jira ticket',
+};
+
+/** The first sentence of a prompt, without markdown marks or test-script lines. */
+export function purposeLine(prompt: unknown): string {
+  const line = str(prompt).split('\n').map((l) => l.replace(/^[#>*\-\s]+/, '').trim())
+    .find((l) => l && !/^OTTO_FAKE:/i.test(l)) ?? '';
+  const sentence = line.split(/(?<=[.!?])\s/)[0].replace(/[.:;]$/, '');
+  return cut(sentence, 72);
+}
+
+/** A small word on a card: an approval gate, a loop, a retry policy, a
+ *  model that differs from the default, a continued thread. */
+export interface NodeTag {
+  id: 'approval' | 'loop' | 'retry' | 'model' | 'continues';
+  icon: IconName;
+  word: string;
+  title: string;
+}
+
+/** The card's tags, in a fixed order. `defaultProvider` is what an empty pick
+ *  resolves to — the workflow default the header names once. */
+export function nodeTags(node: WorkflowNode, ctx: SummaryContext = {}): NodeTag[] {
+  const p = (node.params ?? {}) as Params;
+  const out: NodeTag[] = [];
+  if (node.kind === 'human_approval') out.push({ id: 'approval', icon: 'shield', word: 'Approval', title: 'The run waits here until a person approves' });
+  if (node.kind === 'loop') {
+    const max = typeof p.max_iterations === 'number' ? p.max_iterations : null;
+    out.push({ id: 'loop', icon: 'refresh', word: max ? `Loop ×${max}` : 'Loop', title: max ? `Repeats up to ${max} times` : 'Repeats until its condition holds' });
+  }
+  const tries = typeof node.retry?.max_attempts === 'number' ? node.retry.max_attempts : 0;
+  if (tries > 1) out.push({ id: 'retry', icon: 'refresh', word: `Retry ×${tries}`, title: `Tries up to ${tries} times if it fails` });
+  const runsAgent = AGENT_KINDS.includes(node.kind) && !(node.kind === 'prepare_context' && !str(p.prompt));
+  if (runsAgent) {
+    const model = modelTag(p, ctx.defaultProvider ?? '');
+    if (model) out.push({ id: 'model', icon: 'assistant', word: model, title: `Runs on ${model} instead of the workflow default` });
     const from = str(p.continue_from);
     const src = from ? ctx.nodes?.find((n) => n.id === from) : undefined;
-    return modelChip(p, ctx.defaultProvider) + (src ? ` · continues ${src.name || src.id}` : '');
+    if (src) out.push({ id: 'continues', icon: 'link', word: 'Continues', title: `Continues the conversation of “${src.name || src.id}”` });
   }
-  return '';
+  return out;
+}
+
+/** "Codex · gpt-5 · High" — only the parts that differ from the default
+ *  (empty when the step uses the default provider, model and effort). */
+export function modelTag(p: Params, defaultProvider: string): string {
+  const prov = str(p.provider);
+  const parts: string[] = [];
+  if (prov && prov !== defaultProvider) parts.push(providerName(prov));
+  if (str(p.model)) parts.push(str(p.model));
+  const effort = EFFORT_NAMES[str(p.effort)];
+  if (effort) parts.push(parts.length ? effort : `${effort} effort`);
+  return parts.join(' · ');
+}
+
+/** "Claude · default model · default effort": the workflow default, said once. */
+export function defaultsLine(defaultProvider: string): string {
+  return `Agent steps use ${providerName(defaultProvider)} with its default model and effort unless a step says otherwise.`;
 }

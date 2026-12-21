@@ -12,6 +12,7 @@ pub(super) const UI_COMPONENTS: &[&str] = &[
     "containers",
     "database",
     "design",
+    "factory",
     "git",
     "history",
     "home",

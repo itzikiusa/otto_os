@@ -383,6 +383,18 @@ impl otto_flows::FlowsCtx for ServerCtx {
     }
 }
 
+impl otto_factory::FactoryCtx for ServerCtx {
+    fn flows_ctx(&self) -> &dyn otto_flows::FlowsCtx {
+        self
+    }
+    fn pool(&self) -> otto_state::DbPool {
+        self.pool.clone()
+    }
+    fn events(&self) -> &tokio::sync::broadcast::Sender<otto_core::event::Event> {
+        &self.events
+    }
+}
+
 /// The Security Review's daemon side for otto-flows (which keeps no
 /// otto-security dependency): the job (D1–D10) and the agents' test cases run
 /// in otto-ide's `http::security_targets`, through the daemon's one client.
@@ -1209,3 +1221,27 @@ impl Spawner for PtySpawner {
 // ---------------------------------------------------------------------------
 // Orchestrator routes (contract #23, #24)
 // ---------------------------------------------------------------------------
+
+/// Otto's own Thread Flow command checks: a session's sandbox decision and
+/// profile for the provider and folder, and the cached login-shell `PATH`.
+pub struct FlowCheckHost {
+    pub manager: Arc<otto_sessions::SessionManager>,
+    pub ide: Arc<otto_ide::IdeEngine>,
+}
+
+#[async_trait::async_trait]
+impl otto_flows::CheckHost for FlowCheckHost {
+    async fn sandbox(
+        &self,
+        provider: &str,
+        cwd: &std::path::Path,
+    ) -> Option<otto_sandbox::SandboxPolicy> {
+        self.manager.process_sandbox_policy(provider, cwd).await
+    }
+    fn login_path(&self) -> Option<String> {
+        self.ide
+            .environments
+            .cached_shell_env_snapshot()
+            .remove("PATH")
+    }
+}

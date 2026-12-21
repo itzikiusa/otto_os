@@ -34,7 +34,9 @@ test('a question waits in Needs you and is answered in the step\'s conversation'
   await openRun(page, wf, run);
   const card = page.locator('[data-testid="wf-run-card"][data-kind="question"]');
   await expect(card).toContainText('Which environment?');
-  await card.getByRole('button', { name: 'Answer in the conversation' }).click();
+  // The question is answerable in place (Needs you), or — when the thread can't take it from here — in the conversation.
+  await expect(card.getByTestId('wf-question-form').or(card.getByRole('button', { name: 'Answer in the conversation' }))).toBeVisible();
+  await openRun(page, wf, run, 'a');
   await expect(page.getByTestId('wf-step-tab-conversation')).toHaveAttribute('aria-selected', 'true');
   const convo = page.getByTestId('wf-step-conversation');
   await expect(convo).toBeVisible();

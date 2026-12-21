@@ -17,6 +17,7 @@
   import AutoApproveForm from './AutoApproveForm.svelte';
   import { tick } from 'svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
 
   interface Props {
     isMcpAdmin: boolean;
@@ -78,6 +79,8 @@
     void revision;
     void load();
   });
+  // Rules added, switched or removed from another window or device.
+  useResourceSync({ kinds: ['mcp_auto_approve'], refetch: () => load() });
 
   function targetLabel(rule: McpAutoApproveRule): string {
     return rule.target_kind === 'category' ? `${rule.target} writes` : `otto.${rule.target}`;

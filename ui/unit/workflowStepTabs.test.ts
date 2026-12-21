@@ -25,7 +25,9 @@ test('each kind of step opens on its own first tab', () => {
   assert.deepEqual(paneTabs({ kind: 'loop', goal: true }), ['criteria', 'log', 'output']);
   assert.deepEqual(paneTabs({ kind: 'loop' }), ['log', 'output']);
   // A deterministic kind that still ran an agent (a thread) shows its conversation.
-  assert.equal(paneTabs({ kind: 'git_checkout', node: node('a', 'success', 0, 1, { thread: { thread_id: 't', runner: 'threads', provider: 'claude', turns: 1, usage: {} as never } }) })[0], 'conversation');
+  assert.equal(paneTabs({ kind: 'git_checkout', node: node('a', 'success', 0, 1, { thread: { thread_id: 't', runner: 'threads', provider: 'claude', turns: 1, usage: {} as never } }) })[1], 'conversation');
+  // A finished agent step opens on its output.
+  assert.equal(paneTabs({ kind: 'agent_prompt', node: node('a', 'success', 0, 1) })[0], 'output');
 });
 
 test('phase segments run until the next phase, the last until the end', () => {

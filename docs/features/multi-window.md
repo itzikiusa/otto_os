@@ -99,6 +99,18 @@ Browser panel cannot use that command.
 - Every window is a full workspace surface: any module, any workspace, any
   session — including the same session in two windows (both attach to the one
   daemon PTY, like two viewers of the same terminal).
+- Lists stay current across windows, a phone and a second computer: a
+  successful create, edit or delete of a listed object (workspaces, repos, git
+  and issue accounts, broker clusters, CI connections, MCP servers / profiles
+  / policies / rules / tokens, workflows and triggers, scheduled tasks, agent
+  rooms, skills, vaults, thread-flow presets, plugins, users, API tokens,
+  settings, saved queries, dashboards, network profiles, name themes) sends
+  the id-only `resource_changed` cue (ws.md § `resource_changed`) and every
+  other client re-reads that list once. A window that was hidden catches up
+  when shown; one that was hidden ≥ 5 min, asleep or reconnected re-reads its
+  lists. An object deleted elsewhere while open returns to its list with an
+  inline notice. Connections, AWS accounts, Kubernetes clusters, personal
+  agents, the API client and Design Hall keep their own events.
 - The dock badge (working-agent count) is written by the **main** window only —
   it's app-global, so one writer keeps it consistent.
 - **Settings → Notifications → Hide notification previews** is off by default.

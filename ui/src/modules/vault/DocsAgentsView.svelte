@@ -44,7 +44,7 @@
   import { rel } from '../../lib/stores/now.svelte'; import { fmtLocalDateTime } from '../../lib/dateFmt';
   import Badge from '../../lib/components/Badge.svelte';
   import type { BadgeTone } from '../../lib/status';
-  import { DOCS_TEMPLATES } from './docsTemplates';
+  import { DOCS_TEMPLATES } from './docsTemplates'; import InterruptedRunActions from './InterruptedRunActions.svelte';
   import { vault } from './vault.svelte';
   import type { Poller } from '../../lib/poll';
   import { liveQuery } from '../../lib/live';
@@ -752,7 +752,7 @@
             {cancelling ? 'Canceling…' : 'Cancel'}
           </button>
         {/if}
-        {#if run.state === 'done_with_findings'}
+        <InterruptedRunActions {run} onresumed={startPoll} />{#if run.state === 'done_with_findings'}
           <button
             class="ghost"
             title="Prefill a fix run from this run’s outstanding findings"

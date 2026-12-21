@@ -4,6 +4,7 @@
 import { runtimePluginEntries } from '../pluginNavigation';
 import { api } from '../api/client';
 import { asIcon, type IconName } from '../components/Icon.svelte';
+import { syncResource } from '../resourceSync';
 
 /** Enabled-plugin nav info (GET /plugins). */
 export interface PluginNav {
@@ -40,6 +41,8 @@ class PluginsStore {
   /** Enabled plugins for the current user's sidebar (UI filters by canPlugin). */
   list = $state.raw<PluginNav[]>([]);
   private bySlug = new Map<string, PluginNav>();
+  /** A load was asked for (the shell's sidebar); cues re-read only then. */
+  loaded = false;
 
   navigation(canView: (slug: string) => boolean) {
     return runtimePluginEntries(this.list, canView);
@@ -47,6 +50,7 @@ class PluginsStore {
 
   /** Refresh the enabled-plugin list (non-fatal on error). */
   async load(): Promise<void> {
+    this.loaded = true;
     try {
       const raw = await api.get<(Omit<PluginNav, 'icon'> & { icon: string })[]>('/plugins');
       const next = raw.map((p) => ({ ...p, icon: asIcon(p.icon, 'box') }));
@@ -65,3 +69,5 @@ class PluginsStore {
 }
 
 export const plugins = new PluginsStore();
+// Installed, enabled, disabled or removed on another client: the sidebar follows.
+if (typeof window !== 'undefined') syncResource({ kinds: ['plugin'], refetch: () => (plugins.loaded ? plugins.load() : undefined) });

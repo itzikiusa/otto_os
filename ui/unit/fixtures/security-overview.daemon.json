@@ -1,0 +1,87 @@
+{
+  "settings": {
+    "checks": [
+      "vulnerability",
+      "secret",
+      "misconfiguration",
+      "sast"
+    ],
+    "excludes": [],
+    "parallelism": 1,
+    "memory_mib": 1024,
+    "timeout_secs": 600,
+    "include_tests": true,
+    "excluded_roots": [],
+    "root_excludes": {}
+  },
+  "engine": null,
+  "scans": [],
+  "opengrep": null,
+  "nuclei": null,
+  "schedule": null,
+  "baseline": null,
+  "roots": [
+    "/project/go_utilities",
+    "/project/go_casino_kit",
+    "/project/go_bonus",
+    "/project/go_deposit",
+    "/project/go_wallet",
+    "/project/go_player"
+  ],
+  "verifier_catalog": {
+    "verifier_version": "otto-verifier-10",
+    "total_frameworks": 1288,
+    "languages": [
+      {
+        "language": "Java",
+        "module": "frameworks/java",
+        "count": 139
+      },
+      {
+        "language": "Python",
+        "module": "frameworks/python",
+        "count": 150
+      },
+      {
+        "language": "JS/TS",
+        "module": "frameworks/js_ts",
+        "count": 143
+      },
+      {
+        "language": "Svelte",
+        "module": "frameworks/svelte",
+        "count": 111
+      },
+      {
+        "language": "Go",
+        "module": "frameworks/go",
+        "count": 129
+      },
+      {
+        "language": "Rust",
+        "module": "frameworks/rust",
+        "count": 125
+      },
+      {
+        "language": "C#",
+        "module": "frameworks/csharp",
+        "count": 135
+      },
+      {
+        "language": "C",
+        "module": "frameworks/c_cpp",
+        "count": 122
+      },
+      {
+        "language": "C++",
+        "module": "frameworks/c_cpp",
+        "count": 118
+      },
+      {
+        "language": "Zig",
+        "module": "frameworks/zig",
+        "count": 116
+      }
+    ]
+  }
+}

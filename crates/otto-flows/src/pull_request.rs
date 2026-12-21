@@ -15,6 +15,8 @@ use crate::types::*;
 
 struct Plan {
     preview: FlowPullRequestPreview,
+    /// An own-branch run: `root` is where Git runs and the branch is the head.
+    own: bool,
     run: ThreadFlowRun,
     rel: String,
     root: PathBuf,
@@ -69,6 +71,9 @@ async fn plan(ctx: &dyn FlowsCtx, user: &User, id: &str, req: &FlowPullRequestRe
             "name the repository of this pull request, one of: {names}"
         )));
     };
+    if let (Some(branch), Some(checkout)) = (&state.branch, &state.checkout) {
+        return branch_plan(ctx, user, &repo, &rel, branch, checkout, snap.run, req).await;
+    }
     let (root, base, clean_head) = (
         PathBuf::from(&state.root),
         state.baseline.clone(),
@@ -148,6 +153,7 @@ async fn plan(ctx: &dyn FlowsCtx, user: &User, id: &str, req: &FlowPullRequestRe
     };
     Ok(Plan {
         preview,
+        own: false,
         run: snap.run,
         rel,
         root,
@@ -170,6 +176,7 @@ pub(crate) async fn create(
     let _one = OPENING.lock(id).await;
     let Plan {
         preview: p,
+        own,
         run,
         rel,
         root,
@@ -207,6 +214,41 @@ pub(crate) async fn create(
             "these files mix your own edits with the flow's; open the pull request by hand: {}",
             clip(&p.blocked_files.join(", "), 1000)
         ));
+    }
+    if own {
+        // The run's branch is the pull request's head as it is: push it.
+        let pr = CreatePrReq {
+            title: p.title.clone(),
+            description: p.description.clone(),
+            source_branch: p.branch.clone(),
+            target_branch: p.target_branch.clone(),
+            draft: Some(p.draft),
+            reviewers: None,
+        };
+        let pushed = format!("refs/remotes/origin/{}", p.branch);
+        let replace = git(&root, &["rev-parse", "--verify", "-q", &pushed])
+            .await
+            .is_ok();
+        let (number, url) = ctx
+            .open_flow_pr(user, &repo_id, &root, &pr, replace)
+            .await?;
+        let row = FlowPullRequest {
+            repo: rel,
+            repo_id,
+            number,
+            url,
+            branch: p.branch,
+            title: p.title,
+            created_at: Utc::now(),
+        };
+        ctx.flows()
+            .store
+            .change(id, |snap, _| {
+                snap.run.pull_requests.push(row.clone());
+                Ok(())
+            })
+            .await?;
+        return Ok(row);
     }
     let path = at(&ctx.flows().worktrees.join(id).join("pull-request"), &rel);
     let checkout = path
@@ -356,4 +398,112 @@ fn describe(run: &ThreadFlowRun) -> String {
     )
     .trim()
     .to_string()
+}
+
+/// The pull request of an own-branch run's repository `rel`: its branch as
+/// it is (head = the branch's tip), the files the branch changed since its
+/// base. Works after the run ended and its worktree went away.
+#[allow(clippy::too_many_arguments)]
+async fn branch_plan(
+    ctx: &dyn FlowsCtx,
+    user: &User,
+    repo: &RepoCheckpoint,
+    rel: &str,
+    branch: &str,
+    checkout: &str,
+    run: ThreadFlowRun,
+    req: &FlowPullRequestReq,
+) -> Result<Plan> {
+    // The repository's own checkout: the run's worktree goes away when the
+    // run settles, maybe while this request pushes.
+    let root = PathBuf::from(checkout);
+    let state = &repo.repos[rel];
+    let base = state.base_sha.clone().unwrap_or_default();
+    let tip = git(
+        &root,
+        &[
+            "rev-parse",
+            "--verify",
+            "-q",
+            &format!("refs/heads/{branch}^{{commit}}"),
+        ],
+    )
+    .await
+    .map_err(|_| Error::Conflict(format!("the flow's branch {branch} no longer exists")))?;
+    let head = String::from_utf8_lossy(&tip).trim().to_string();
+    let files = git(
+        &root,
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            &base,
+            &head,
+            "--",
+        ],
+    )
+    .await?;
+    let files: Vec<String> = String::from_utf8_lossy(&files)
+        .split_terminator('\0')
+        .map(str::to_string)
+        .collect();
+    let found = ctx.flow_repo(user, Path::new(checkout)).await?;
+    let given = |v: &Option<String>| {
+        v.as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let target = given(&req.target_branch)
+        .or_else(|| found.as_ref().map(|r| r.default_branch.clone()))
+        .unwrap_or_else(|| "main".into());
+    let title = given(&req.title).unwrap_or_else(|| run.title.clone());
+    let ahead = ahead_of(&root, &target, &head).await;
+    let preview = FlowPullRequestPreview {
+        repo: rel.to_string(),
+        repos: repo.branches().into_iter().map(|b| b.repo).collect(),
+        repo_id: found.as_ref().map(|r| r.id.clone()),
+        repository: found.map(|r| r.name),
+        target_missing: ahead.is_none(),
+        commits_ahead: ahead.unwrap_or_default(),
+        head,
+        target_branch: target,
+        branch: branch.to_string(),
+        commit_message: title.clone(),
+        description: given(&req.description).unwrap_or_else(|| describe(&run)),
+        title,
+        draft: req.draft.unwrap_or(false),
+        files,
+        blocked_files: Vec::new(),
+    };
+    Ok(Plan {
+        preview,
+        own: true,
+        run,
+        rel: rel.to_string(),
+        root,
+        base,
+        end: String::new(),
+    })
+}
+
+/// `tip`'s commits the target branch lacks; `None` when the target is
+/// neither on origin nor local.
+async fn ahead_of(root: &Path, target: &str, tip: &str) -> Option<Vec<String>> {
+    for base in [
+        format!("refs/remotes/origin/{target}"),
+        format!("refs/heads/{target}"),
+    ] {
+        let range = format!("{base}..{tip}");
+        if let Ok(out) = git(root, &["log", "--format=%h %s", "-n", "50", &range, "--"]).await {
+            return Some(
+                String::from_utf8_lossy(&out)
+                    .lines()
+                    .map(str::to_string)
+                    .collect(),
+            );
+        }
+    }
+    None
 }

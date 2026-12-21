@@ -1,0 +1,66 @@
+// Factory store: a slower, older answer never lands last (latestOnly ticket
+// + rev guard), events refetch only newer items, `deleted` drops the row.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { loadSource, deferred } from './sourceHarness.ts';
+import * as model from '../src/modules/factory/factoryModel.ts';
+
+function store(api: Record<string, unknown>, live: { fn?: (ev: Record<string, unknown>) => void } = {}) {
+  return loadSource(new URL('../src/modules/factory/factoryStore.svelte.ts', import.meta.url), {
+    '../../lib/live': { onLive: (_t: string[], fn: (ev: Record<string, unknown>) => void) => { live.fn = fn; return () => {}; } },
+    '../../lib/api/factory': api,
+    './factoryModel': model,
+  }).factory;
+}
+const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
+const item = (id: string, rev: number, title = `t${rev}`) => ({ id, rev, title, workspace_id: 'w', state: 'running', updated_at: '2026-12-21T00:00:00Z' });
+
+test('an item fetch that answers after a newer one cannot replace it', async () => {
+  const pending: ReturnType<typeof deferred<unknown>>[] = [];
+  const f = store({ getFactoryItem: () => { const d = deferred<unknown>(); pending.push(d); return d.promise; } });
+  const first = f.loadItem('a');
+  const second = f.loadItem('a');
+  pending[1].resolve(item('a', 5, 'new'));
+  await second;
+  pending[0].resolve(item('a', 4, 'old'));
+  await first;
+  assert.equal(f.details.a.title, 'new');
+});
+
+test('a written detail with an older rev is ignored', () => {
+  const f = store({});
+  f.put(item('a', 7, 'seven'));
+  f.put(item('a', 6, 'six'));
+  assert.equal(f.details.a.title, 'seven');
+});
+
+test('a list answer for a workspace we left never lands', async () => {
+  const pending: { ws: string; d: ReturnType<typeof deferred<unknown>> }[] = [];
+  const f = store({ listFactoryItems: (ws: string) => { const d = deferred<unknown>(); pending.push({ ws, d }); return d.promise; } });
+  const a = f.loadList('w1');
+  const b = f.loadList('w2');
+  pending[1].d.resolve({ items: [item('b', 1)] });
+  await b;
+  pending[0].d.resolve({ items: [item('a', 1)] });
+  await a;
+  assert.equal(f.listWs, 'w2');
+  assert.deepEqual(f.items.map((r: { id: string }) => r.id), ['b']);
+});
+
+test('events: an already-held rev is skipped, a newer one refetches, deleted drops the row', async () => {
+  let gets = 0;
+  const live: { fn?: (ev: Record<string, unknown>) => void } = {};
+  const f = store({ listFactoryItems: async () => ({ items: [item('a', 3)] }), getFactoryItem: async () => { gets++; return item('a', 4); } }, live);
+  await f.loadList('w');
+  f.put(item('a', 3));
+  live.fn!({ type: 'factory_item_updated', workspace_id: 'w', item_id: 'a', rev: 3, deleted: false });
+  await flush();
+  assert.equal(gets, 0);
+  live.fn!({ type: 'factory_item_updated', workspace_id: 'w', item_id: 'a', rev: 4, deleted: false });
+  await flush();
+  assert.equal(gets, 1);
+  assert.equal(f.items[0].rev, 4);
+  live.fn!({ type: 'factory_item_updated', workspace_id: 'w', item_id: 'a', rev: 5, deleted: true });
+  assert.equal(f.items.length, 0);
+  assert.equal(f.details.a, undefined);
+});

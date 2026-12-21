@@ -158,7 +158,7 @@ test('GitAccounts.fromDateInput handles invalid dates and load/testForm drop sta
   const dLoad = deferred<Array<{ id: string; label: string; user_id: string; provider: string; api_base_url: null; username: string; token_ref: string; token_expires_at: null }>>();
   const dTest = deferred<{ ok: boolean; login: string }>();
   const urls: string[] = [];
-  const ga = componentFunctions(src('modules/git/GitAccounts.svelte'), ['fromDateInput', 'load', 'testForm', 'closeModal', 'save'], {
+  const ga = componentFunctions(src('modules/git/GitAccounts.svelte'), ['fromDateInput', 'toDateInput', 'load', 'testForm', 'closeModal', 'save'], {
     disposed: false,
     loadSeq: 0,
     formTestSeq: 0,

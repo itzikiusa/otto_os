@@ -29,60 +29,33 @@
 </script>
 
 <script lang="ts">
-  // The run's one runState card between the facts line and the steps (ux.md
-  // §4.3): the failing step's OWN error, the approval / question / usage
-  // limit / verify card with its buttons (so the header has no primary for
-  // the same action), the hold card, what the run delivered, or a goal run's
-  // criteria. Engine approval gates keep RunSync's preview-then-approve flow.
-  import ApprovalActions from '../../../lib/components/ApprovalActions.svelte';
-  import Badge from '../../../lib/components/Badge.svelte';
+  // The run's one state card (ux.md §4.3) for what is not a wait on a person
+  // (those are the "Needs you" stack, NeedsYouStack.svelte): a held goal
+  // (Resume, Extend and resume…), what the run delivered, or a goal run's
+  // criteria.
   import Icon from '../../../lib/components/Icon.svelte';
-  import LoadState from '../../../lib/components/LoadState.svelte';
   import Modal from '../../../lib/components/Modal.svelte';
-  import { copyWithToast } from '../../../lib/clipboard';
   import { elapsed } from '../../../lib/statusWords';
   import type { RunSync } from '../runSync.svelte';
   import { announceShown } from '../../../lib/announce.svelte';
-  import { confirmer } from '../../../lib/confirm.svelte';
-  import { toasts } from '../../../lib/toast.svelte';
   import { extendProblem, extendProposal } from '../goal/goalExtend';
   import type { ScopedCriterion } from '../goal/goalCheck';
-  import { answerRequest, resumeRun, steerRun, verifyCriterion } from './runActions';
+  import { resumeRun, steerRun } from './runActions';
   import { isHttpUrl } from '../../../lib/browserDeepLink';
-  import { clockTime, deliverablesInOrder, deliverableWord, errorParts } from './runWords';
+  import { deliverablesInOrder, deliverableWord } from './runWords';
   import GoalCard from './GoalCard.svelte';
 
   interface Props {
     run: WorkflowRun;
     runState: RunState;
     sync: RunSync;
-    nodeName: (id: string) => string;
-    /** Open a step in the pane, on a tab. */
-    onopenstep: (nodeId: string, tab?: string) => void;
     criteria?: readonly (Criterion | ScopedCriterion)[];
   }
-  let { run, runState, sync, nodeName, onopenstep, criteria = [] }: Props = $props();
+  let { run, runState, sync, criteria = [] }: Props = $props();
 
-  const kind = $derived(cardKind(run, runState));
-  const wait = $derived(oldestWait(run));
-  const extraWaits = $derived(Math.max(0, (run.overview?.attention?.length ?? 0) - 1));
-  const waitName = $derived(wait ? (wait.name && wait.name !== wait.node_id ? wait.name : nodeName(wait.node_id)) : '');
-  let busy = $state<'approve' | 'deny' | null>(null);
-
-  function failureEndedIso(startedAt: string | null | undefined, durationMs: number | null | undefined, fallback: string | null | undefined): string | null | undefined {
-    const endedMs = startedAt && durationMs != null ? Date.parse(startedAt) + durationMs : NaN;
-    const endedDt = Number.isFinite(endedMs) ? new Date(endedMs) : null;
-    return endedDt && !Number.isNaN(endedDt.getTime()) ? endedDt.toISOString() : fallback;
-  }
-
-  const failure = $derived.by(() => {
-    const fs = run.overview?.failed_step;
-    const node = run.nodes.find((n) => n.node_id === fs?.node_id) ?? run.nodes.find((n) => n.status === 'error');
-    const error = fs?.error ?? node?.error ?? run.error ?? 'The run failed.';
-    const child = node?.children?.find((c) => c.status === 'error');
-    const ended = failureEndedIso(node?.started_at, node?.duration_ms, run.finished_at);
-    const meta = [node ? nodeName(node.node_id) : fs?.name, child?.label, child ? null : node?.thread?.provider, ended ? `failed at ${clockTime(ended)}` : null];
-    return { ...errorParts(error), rawError: error, nodeId: node?.node_id ?? fs?.node_id ?? null, meta: meta.filter(Boolean).join(' · ') };
+  const kind = $derived.by(() => {
+    const k = cardKind(run, runState);
+    return k === 'hold' || k === 'delivered' || k === 'goal' ? k : null;
   });
 
   const holdSummary = $derived.by(() => {
@@ -96,32 +69,9 @@
     return parts.filter(Boolean).join(' · ');
   });
 
-  async function decide(approve: boolean, note?: string | null): Promise<void> {
-    if (!wait?.thread_id || !wait.request_id) {
-      // An engine approval gate (human_approval / a publish gate).
-      await sync.approveRun(approve, note);
-      return;
-    }
-    busy = approve ? 'approve' : 'deny';
-    await answerRequest(wait, approve, note);
-    busy = null;
-  }
-
-  // Where the gate's action lands and who sees it: a publish gate's own
-  // target (from its preview, shown once loaded), else the run's subject.
-  const dest = $derived.by((): { where: string; who: string } | null => {
-    const p = sync.approvalNeedsPreview ? sync.approvalPreview : null;
-    if (p?.kind === 'rfc') return { where: `Confluence space ${p.request.space_key}`, who: `people with access to space ${p.request.space_key}` };
-    if (p?.kind === 'jira') return { where: `Jira project ${p.request.project_key} (${p.request.issue_type})`, who: `people with access to project ${p.request.project_key}` };
-    if (sync.approvalNeedsPreview) return null;
-    const s = run.overview?.subject;
-    const where = s?.pr ? `${s.pr.repo} · PR #${s.pr.number}` : (s?.ticket?.key ?? s?.repo ?? null);
-    return where ? { where, who: 'people with access to it' } : null;
-  });
-
   // Hold: Extend and resume… (caps +50 %, never at or below what is used).
   let extending = $state(false);
-  let actionBusy = $state<'extend' | 'resume' | 'verify' | null>(null);
+  let actionBusy = $state<'extend' | 'resume' | null>(null);
   let iterations = $state(0);
   let minutes = $state(0);
   const extendBlocked = $derived(extendProblem(run.overview?.goal, iterations, minutes));
@@ -147,99 +97,11 @@
       actionBusy = null;
     }
   }
-
-  // Verify: record what you checked; "Not met…" asks for a note.
-  let evidence = $state('');
-  async function record(met: boolean): Promise<void> {
-    if (!wait?.criterion_id || actionBusy) return;
-    // The criterion asked about, fixed before the prompt: another client may answer it meanwhile.
-    const runId = run.id, nodeId = wait.node_id, criterionId = wait.criterion_id;
-    const note = evidence.trim() || (met ? '' : ((await confirmer.promptText('The next iteration reads your note as the reason.', { title: 'Not met', confirmLabel: 'Record as not met', placeholder: 'What is still wrong' })) ?? '').trim());
-    if (!note || actionBusy) return;
-    if (run.id !== runId || wait?.criterion_id !== criterionId || wait.node_id !== nodeId) {
-      toasts.info('Not recorded', 'That check was already answered.');
-      return;
-    }
-    actionBusy = 'verify';
-    try {
-      if (await verifyCriterion(runId, nodeId, criterionId, met, note)) evidence = '';
-    } finally {
-      actionBusy = null;
-    }
-  }
 </script>
 
 {#if kind}
   <section class="scard {kind}" data-testid="wf-run-card" data-kind={kind} aria-label="Run status">
-    {#if kind === 'error'}
-      <h3 class="title danger"><Icon name="x" size={13} /><span dir="auto">{failure.title}</span></h3>
-      {#if failure.body}<p class="body" dir="auto">{failure.body}</p>{/if}
-      {#if failure.meta}<p class="meta">{failure.meta}</p>{/if}
-      <div class="actions">
-        <button type="button" class="btn small" onclick={() => void copyWithToast(failure.rawError, 'Error')}>
-          <Icon name="copy" size={12} />Copy error
-        </button>
-        {#if failure.nodeId}
-          {@const failId = failure.nodeId}
-          <button type="button" class="btn small" onclick={() => onopenstep(failId, 'conversation')}>
-            <Icon name="chevronRight" size={12} />Jump to failed step
-          </button>
-        {/if}
-      </div>
-    {:else if kind === 'approval'}
-      <h3 class="title">
-        <Icon name="shield" size={13} />
-        <span dir="auto">{waitName || nodeName(run.approval_node_id ?? '')} asks to go ahead</span>
-        {#if extraWaits > 0}<Badge label="+{extraWaits} more waiting" tone="warn" />{/if}
-      </h3>
-      {#if dest}<p class="meta">Where: <strong dir="auto">{dest.where}</strong> · Who sees it: {dest.who}</p>{/if}
-      {#if wait?.text}<p class="body" dir="auto">{wait.text}</p>{/if}
-      {#if sync.approvalNeedsPreview}
-        {#if sync.approvalPreviewLoading || sync.approvalPreviewError}
-          <LoadState what="the publication preview" variant="compact" loading={sync.approvalPreviewLoading} error={sync.approvalPreviewError} empty onretry={() => sync.retryApprovalPreview()} />
-        {:else if sync.approvalPreview}
-          <p class="body" dir="auto"><strong>{sync.approvalPreview.request.reviewed_content.title}</strong> — publish via {sync.approvalPreview.account_label}.</p>
-        {/if}
-      {/if}
-      {#if wait}<button type="button" class="link" onclick={() => onopenstep(wait.node_id, 'preview')}>Inspect full preview</button>{/if}
-      <div class="actions">
-        <ApprovalActions
-          busy={busy ?? (sync.approving ? sync.approvingKind : null)}
-          disabled={!wait?.request_id && sync.approvalBlocked}
-          disabledReason="Load and review the publication preview before approving."
-          denyTarget="the run at {waitName || 'this step'}"
-          denyHint="Denying stops the run; nothing is posted."
-          onapprove={() => decide(true)}
-          ondeny={(reason) => decide(false, reason)}
-        />
-      </div>
-    {:else if kind === 'question' && wait}
-      <h3 class="title">
-        <Icon name="comment" size={13} />
-        <span dir="auto">{waitName} asks:</span>
-        {#if extraWaits > 0}<Badge label="+{extraWaits} more waiting" tone="warn" />{/if}
-      </h3>
-      <p class="body" dir="auto">{wait.text.split('\n')[0]}</p>
-      <div class="actions"><button type="button" class="btn primary" onclick={() => onopenstep(wait.node_id, 'conversation')}>Answer in the conversation</button></div>
-    {:else if kind === 'limit' && wait}
-      <h3 class="title">
-        <Icon name="clock" size={13} />
-        <span dir="auto">{wait.text || `The usage limit stopped ${waitName}.`}</span>
-        {#if extraWaits > 0}<Badge label="+{extraWaits} more waiting" tone="warn" />{/if}
-      </h3>
-      {#if wait.resets_at}<p class="body">Otto continues it at {clockTime(wait.resets_at)}, when the limit resets.</p>{/if}
-    {:else if kind === 'verify' && wait}
-      <h3 class="title">
-        <Icon name="userCheck" size={13} />
-        <span dir="auto">Check that {wait.text} — record what you verified</span>
-        {#if extraWaits > 0}<Badge label="+{extraWaits} more waiting" tone="warn" />{/if}
-      </h3>
-      <textarea class="input" rows="3" dir="auto" aria-label="What you verified" placeholder="What you checked and what you saw" disabled={actionBusy === 'verify'} bind:value={evidence}></textarea>
-      <div class="actions">
-        <button type="button" class="btn" data-testid="wf-verify-not-met" disabled={actionBusy !== null} onclick={() => void record(false)}>Not met…</button>
-        <button type="button" class="btn primary" data-testid="wf-verify-record" disabled={actionBusy !== null || !evidence.trim()} onclick={() => void record(true)}>{actionBusy === 'verify' ? 'Recording…' : 'Record'}</button>
-      </div>
-    {:else if kind === 'hold'}
+    {#if kind === 'hold'}
       <h3 class="title"><Icon name="pause" size={13} /><span dir="auto">{run.overview?.hold?.reason ?? run.hold?.reason ?? 'The run is held.'}</span></h3>
       {#if holdSummary}<p class="meta">{holdSummary}</p>{/if}
       <div class="actions">
@@ -291,15 +153,6 @@
     border-radius: var(--radius-l);
     background: var(--surface);
   }
-  .scard.error {
-    overflow-wrap: anywhere;
-    border-color: color-mix(in srgb, var(--danger) 32%, var(--border));
-    background: color-mix(in srgb, var(--danger-soft) 32%, var(--surface));
-  }
-  .scard.approval,
-  .scard.question,
-  .scard.limit,
-  .scard.verify,
   .scard.hold {
     border-color: var(--warning);
     background: var(--warning-soft);
@@ -315,14 +168,6 @@
   .title :global(svg) {
     flex: none;
     margin-block-start: var(--sp-1);
-  }
-  .title.danger {
-    color: var(--danger);
-  }
-  .body {
-    margin: 0;
-    font-size: var(--fs-m);
-    overflow-wrap: anywhere;
   }
   .meta {
     margin: 0;

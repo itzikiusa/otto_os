@@ -14,6 +14,7 @@
   import { toastError } from '../../../lib/toastError';
   import { plural } from '../../../lib/plural';
   import { ghaApi } from '../../../lib/api/gha';
+  import { annotationLevel } from './ghaModel';
   import type { GhaAnnotations, GhaArtifact, GhaArtifacts, GhaChanges, GhaJob, GhaRun } from '../../../lib/api/types';
   import { formatBytes, streamArtifactDownload } from '../jenkins/artifactDownload';
   import { keepScroll } from '../argocd/keepScroll';
@@ -66,7 +67,6 @@
   const arts = $derived(data && 'artifacts' in data ? data : null);
   const changes = $derived(data && 'commits' in data ? data : null);
   const fileUrl = (path: string, line: number) => `https://github.com/${run.repo}/blob/${run.head_sha}/${path}#L${line}`;
-  const LEVEL = { failure: { icon: 'x', tone: 'danger', word: 'Error' }, warning: { icon: 'warning', tone: 'warning', word: 'Warning' }, notice: { icon: 'info', tone: 'info', word: 'Notice' } } as const;
   const failedJobs = $derived(jobs.filter((j) => ghaStatus(j).key === 'failed'));
 
   let busy = $state.raw<Record<number, number>>({});
@@ -112,7 +112,7 @@
     {:else}
       <ul class="list" aria-label="Problems">
         {#each notes.annotations as a, i (i)}
-          {@const l = LEVEL[a.level]}
+          {@const l = annotationLevel(a.level)}
           <li class="problem">
             <button type="button" class="open" onclick={() => onjob(a.job_id)} title="Show the log of {a.job_name}" data-testid="gha-annotation">
               <span class="lv tone-{l.tone}"><Icon name={l.icon} size={12} /><span class="sr">{l.word}</span></span>

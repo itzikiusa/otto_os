@@ -1,4 +1,5 @@
 <script lang="ts" module>
+  import { keyAt } from '../../../lib/eachKeys';
   import type { QuestionAnswer as DraftQuestionAnswer } from '../../../lib/api/types';
   // Preserve draft answers while stepping through multiple pending requests (Next/Prev).
   const draftStore = new Map<string, { answers: [string, DraftQuestionAnswer][]; other: [string, boolean][] }>();
@@ -106,7 +107,7 @@
       <legend dir="auto">{q.header}{q.required ? '' : ' (optional)'}</legend>
       <p class="question-prompt" dir="auto">{q.prompt}</p>
       {#if live}
-        {#each q.options as option (option.value)}
+        {#each q.options as option, oi (keyAt(option.value, oi))}
           <label class="question-option">
             <input type={q.kind === 'multi' ? 'checkbox' : 'radio'} name={`${request.id}-${index}`}
               checked={!other.get(q.id) && (answers.get(q.id)?.type === 'single' ? (answers.get(q.id) as Extract<QuestionAnswer, { type: 'single' }>).value === option.value : answers.get(q.id)?.type === 'multi' && (answers.get(q.id) as Extract<QuestionAnswer, { type: 'multi' }>).values.includes(option.value))}

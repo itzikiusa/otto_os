@@ -127,7 +127,7 @@ pub fn api_router(ctx: Arc<dyn K8sCtx>) -> Router {
     Router::new()
         .route("/k8s/status", get(status))
         .route("/k8s/install", post(install_tool))
-        .route("/k8s/discover", get(discover))
+        .route("/k8s/discover", get(discover).post(preview_kubeconfig))
         .route("/k8s/clusters", get(list_clusters).post(create_cluster))
         .route("/k8s/clusters/import", post(import_cluster))
         .route(
@@ -231,6 +231,17 @@ async fn discover(
 ) -> ApiResult<Json<Value>> {
     crate::access::require_setup_authority(&user)?;
     let contexts = clusters::discover(ctx.data_dir()).await?;
+    Ok(Json(json!({ "contexts": contexts })))
+}
+
+/// `POST /k8s/discover` — contexts of a kubeconfig that is not saved yet.
+async fn preview_kubeconfig(
+    State(ctx): State<Arc<dyn K8sCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Json(req): Json<clusters::PreviewKubeconfigReq>,
+) -> ApiResult<Json<Value>> {
+    crate::access::require_setup_authority(&user)?;
+    let contexts = clusters::preview_contexts(ctx.data_dir(), req).await?;
     Ok(Json(json!({ "contexts": contexts })))
 }
 
@@ -361,7 +372,24 @@ async fn update_cluster(
     Json(req): Json<PatchK8sClusterReq>,
 ) -> ApiResult<Json<otto_state::K8sCluster>> {
     crate::access::check(&ctx.pool(), &user, &id, "configure", None).await?;
-    Ok(Json(Clusters::new(&ctx).update(&id, &user, req).await?))
+    // A replaced kubeconfig is a credential change: audited like the EKS
+    // refresh (the YAML itself is never logged).
+    let replacing = req
+        .kubeconfig_yaml
+        .as_deref()
+        .is_some_and(|y| !y.trim().is_empty());
+    let updated = Clusters::new(&ctx).update(&id, &user, req).await?;
+    if replacing {
+        audit(
+            &ctx,
+            &user,
+            "k8s.replace_kubeconfig",
+            &id,
+            json!({ "context_name": updated.context_name }),
+        )
+        .await;
+    }
+    Ok(Json(updated))
 }
 
 async fn delete_cluster(

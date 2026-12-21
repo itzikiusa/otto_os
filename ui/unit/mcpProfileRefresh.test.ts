@@ -9,6 +9,7 @@ test('a profile save during loading forces a post-save refresh shared by waiting
     '../api/mcp':{mcpCpApi:{cpProfiles:async()=>++reads===1 ? old.promise
       : {profiles:[{id:'saved'}],groups:[],default_id:'saved'}}},
     '../mcpProfiles':{selectionLabel:()=>''},
+    '../resourceSync':{syncResource(){return {stop(){},resume(){}};}},
   });
   const initial = mcpProfiles.load(), shared = mcpProfiles.load();
   const afterSave = mcpProfiles.load(true), also = mcpProfiles.load(true);

@@ -65,6 +65,14 @@ pub struct UpdateServerReq {
     pub headers: Option<BTreeMap<String, String>>,
     pub secret_env: Option<BTreeMap<String, String>>,
     pub secret_headers: Option<BTreeMap<String, String>>,
+    /// Stored secret env keys to delete. `secret_env` / `secret_headers` set
+    /// (add or rotate) only the keys they carry; every other stored key is
+    /// kept unless it is named here (EC-01).
+    #[serde(default)]
+    pub remove_secret_env: Vec<String>,
+    /// Stored secret header keys to delete (see `remove_secret_env`).
+    #[serde(default)]
+    pub remove_secret_headers: Vec<String>,
     pub injection_risk: Option<String>,
     pub default_tool_access: Option<String>,
     pub enabled: Option<bool>,
