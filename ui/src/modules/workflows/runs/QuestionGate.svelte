@@ -9,6 +9,7 @@
   // options could not be read can still be answered there in words.
   import { announce, announceShown } from '../../../lib/announce.svelte';
   import { loadErrorText } from '../../../lib/loadError';
+  import { ApiError } from '../../../lib/api/client';
   import type { RuntimeQuestion, RuntimeRequest } from '../../../lib/api/types';
   import GateCard from './GateCard.svelte';
   import { answerWorkflowAttention } from '../../../lib/api/workflows';
@@ -62,6 +63,13 @@
     picked[q.id] = q.kind === 'multi' ? (on ? [...cur, value] : cur.filter((v) => v !== value)) : [value];
   }
 
+  /** A 409 from the run's answer route: the question already has a
+   *  different answer (or none it can take) — retrying would not help. */
+  function failure(err: unknown, tail: string): string {
+    if (err instanceof ApiError && err.status === 409) return 'Already answered: this question is closed.';
+    return `Couldn’t send the answer. ${loadErrorText(err)} ${tail}`;
+  }
+
   async function send(e: SubmitEvent): Promise<void> {
     e.preventDefault();
     if (!form || busy) return;
@@ -71,11 +79,15 @@
     busy = true;
     try {
       const one = byRun ? oneAnswer(questions, answers) : null;
-      if (one != null) await answerWorkflowAttention(runId, requestId, { answer: one });
-      else await sendAnswers(threadId, form.id, answers);
-      announce('Answer sent');
+      if (one != null) {
+        const r = await answerWorkflowAttention(runId, requestId, { answer: one });
+        announce(r.already ? 'Already answered' : 'Answer sent');
+      } else {
+        await sendAnswers(threadId, form.id, answers);
+        announce('Answer sent');
+      }
     } catch (err) {
-      error = `Couldn’t send the answer. ${loadErrorText(err)} Try again.`;
+      error = failure(err, 'Try again.');
     } finally {
       busy = false;
     }
@@ -89,11 +101,11 @@
     busy = true;
     error = null;
     try {
-      await answerWorkflowAttention(runId, requestId, { answer });
+      const r = await answerWorkflowAttention(runId, requestId, { answer });
       words = '';
-      announce('Answer sent');
+      announce(r.already ? 'Already answered' : 'Answer sent');
     } catch (err) {
-      error = `Couldn’t send the answer. ${loadErrorText(err)} Try again, or answer in the conversation.`;
+      error = failure(err, 'Try again, or answer in the conversation.');
     } finally {
       busy = false;
     }

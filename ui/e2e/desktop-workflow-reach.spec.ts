@@ -130,13 +130,24 @@ test('a question whose options cannot be read is answered in words through the r
     ] } as Record<string, unknown> };
   await serve(page, hold);
   let answered: unknown = null;
-  await page.route(`**/api/v1/workflow-runs/${hold.run.id}/attention/rq9/answer`, (r) => { answered = r.request().postDataJSON(); return r.fulfill({ json: { node_id: 'a', already: false } }); });
+  let calls = 0;
+  await page.route(`**/api/v1/workflow-runs/${hold.run.id}/attention/rq9/answer`, (r) => {
+    answered = r.request().postDataJSON();
+    calls += 1;
+    // The daemon's answer to a question that is already closed: 409.
+    if (calls > 1) return r.fulfill({ status: 409, json: { error: 'the question was already answered' } });
+    return r.fulfill({ json: { node_id: 'a', already: false } });
+  });
   await page.goto(`/#/workflows/${wf}/runs/${hold.run.id}`);
   const words = page.getByTestId('wf-needs-you').getByTestId('wf-question-words');
   await expect(words).toBeVisible({ timeout: 20_000 });
   await words.getByRole('textbox').fill('staging');
   await words.getByTestId('wf-question-send').click();
   await expect.poll(() => answered).toEqual({ answer: 'staging' });
+  // Answering a closed question says so instead of "Answer sent".
+  await words.getByRole('textbox').fill('production');
+  await words.getByTestId('wf-question-send').click();
+  await expect(words.getByText('Already answered: this question is closed.')).toBeVisible();
   // The step that waits on the person is in the stack, not in Now.
   await expect(page.getByTestId('wf-now').getByTestId('wf-now-agent')).toHaveCount(0);
   await expectNoHorizontalOverflow(page);

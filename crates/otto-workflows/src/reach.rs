@@ -188,9 +188,14 @@ pub fn answer_text(answers: &[QuestionAnswer]) -> String {
 }
 
 /// Whether a recorded answer is `answer`: the runtime keeps a structured
-/// answer as `<question>: <answer>` lines, a free one as the text.
+/// answer as `<question>: <answer>` lines, a free one as the text. An empty
+/// record is no answer at all, so it never matches (a closed question's
+/// empty record must not read as "already answered with this").
 pub fn same_answer(recorded: &str, answer: &str) -> bool {
     let (r, a) = (recorded.trim(), answer.trim());
+    if r.is_empty() {
+        return false;
+    }
     r == a
         || r.lines()
             .all(|l| l.trim() == a || l.trim_end().ends_with(&format!(": {a}")))
@@ -273,6 +278,8 @@ mod tests {
         assert!(answers_from_text(&[q(QuestionKind::Text, false)], " ").is_err());
         assert!(same_answer("Which branch?: main", "main"));
         assert!(!same_answer("Which branch?: main", "dev"));
+        assert!(!same_answer("", "main"));
+        assert!(!same_answer("  \n", "main"));
     }
 
     #[test]
