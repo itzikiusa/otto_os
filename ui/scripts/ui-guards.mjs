@@ -442,6 +442,7 @@ const RULES = {
   'raw-set-interval': 'raw setInterval — use pollWhileVisible / liveQuery (lib/poll.ts, lib/live.ts); clocks go on INTERVAL_ALLOW',
   'status-as-text': 'color: var(--status-*) — status tokens are for dots/bars; text uses --success/--danger/--warning/--text-dim',
   'token-fallback': 'var(--token, fallback) on a token defined in lib/tokens.css — drop the fallback',
+  'iframe-srcdoc': 'hand-rolled <iframe srcdoc> — render HTML through lib/components/preview/HtmlFrame.svelte (one sandbox, CSP, scripts toggle + "uses scripts" notice, light backdrop) or at least buildHtmlPreviewDoc / HTML_PREVIEW_BASE',
   'radius-literal': 'off-scale border-radius literal — use var(--radius-s|m|l) (0, 1-2px hairlines, 50%, 999px allowed)',
   'heavy-weight': 'font-weight ≥ 650 (or bold in a font: shorthand) — chrome uses 400/500/600',
   'local-pill-class': 'local pill look (background / radius / padding on a local .pill/.chip/.badge/.tag) — use <Badge> (lib/components/Badge.svelte)',
@@ -813,6 +814,15 @@ for (const f of files) {
   for (const d of detectIconButtonName(markup)) {
     if (allowed(f.text, d.index)) continue;
     problems.push(`${f.rel}:${lineOf(f.text, d.index)}  icon-only <button> missing ${d.detail} — add both (name the action)`);
+  }
+}
+
+// ---------- iframe-srcdoc: one HTML preview policy (HtmlFrame) ----------
+for (const f of files) {
+  if (!f.path.endsWith('.svelte') || f.path.endsWith('lib/components/preview/HtmlFrame.svelte')) continue;
+  const markup = markupOf(f.text);
+  for (const t of startTags(f.text, ['iframe'], markup)) {
+    if (/(?:^|\s)srcdoc\s*=/.test(t.attrs)) hit('iframe-srcdoc', f, t.start, '<iframe srcdoc>');
   }
 }
 

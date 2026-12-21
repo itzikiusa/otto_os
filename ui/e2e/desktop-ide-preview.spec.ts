@@ -114,13 +114,16 @@ test('HTML runs sandboxed without Otto’s origin; JSON tree; images and SVG as 
   const frameEl = pane(page).getByTestId('file-preview-html-frame');
   await expect(frameEl).toBeVisible();
   await expect(frameEl).toHaveAttribute('sandbox', '');
-  await expect(pane(page).getByTestId('file-preview-scripts-state')).toHaveText(/Scripts off/);
+  await expect(pane(page).getByTestId('file-preview-scripts-state')).toHaveAttribute('data-state', 'off');
+  // The page has a script: an inline notice says why parts may be missing.
+  await expect(pane(page).getByTestId('file-preview-scripts-notice')).toBeVisible();
   const frame = page.frameLocator('[data-testid="file-preview-html-frame"]');
   await expect(frame.getByRole('heading', { name: 'Sandboxed Page' })).toBeVisible();
   await expect(frame.locator('#probe')).toHaveText('not run');
 
   await pane(page).getByTestId('file-preview-scripts-toggle').click();
   await expect(pane(page).getByTestId('file-preview-html-frame')).toHaveAttribute('sandbox', 'allow-scripts');
+  await expect(pane(page).getByTestId('file-preview-scripts-notice')).toHaveCount(0);
   const sandboxAttr = await pane(page).getByTestId('file-preview-html-frame').getAttribute('sandbox');
   expect(sandboxAttr ?? '').not.toContain('allow-same-origin');
   // Asserted from inside the frame: its own script cannot reach the parent or Otto's storage.

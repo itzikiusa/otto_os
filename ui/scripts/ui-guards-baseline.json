@@ -350,6 +350,21 @@
   "hover-only-reveal": {},
   "html-escape": {},
   "icon-size": {},
+  "iframe-srcdoc": {
+    "src/modules/agents/conversation/PreviewBody.svelte": 1,
+    "src/modules/api/ResponseViewer.svelte": 1,
+    "src/modules/browser/LocalFileView.svelte": 1,
+    "src/modules/design-hall/ArtifactStage.svelte": 3,
+    "src/modules/design-hall/ArtifactThumb.svelte": 1,
+    "src/modules/ide/editor/IdeNotebookOutputs.svelte": 1,
+    "src/modules/insights/ReportDetail.svelte": 1,
+    "src/modules/panels/OutputsPanel.svelte": 1,
+    "src/modules/product/ActionCard.svelte": 1,
+    "src/modules/product/MockupLivePreview.svelte": 2,
+    "src/modules/product/MockupViewer.svelte": 2,
+    "src/modules/vault/FileViewer.svelte": 1,
+    "src/modules/workflows/RunFinalOutput.svelte": 1
+  },
   "index-keyed-reorder": {},
   "inline-retry": {
     "src/App.svelte": 1,

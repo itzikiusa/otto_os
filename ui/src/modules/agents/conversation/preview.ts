@@ -2,6 +2,7 @@
 // file renders AS, and the parsers behind the rendered views (CSV/TSV table,
 // pretty JSON). Kept DOM-free so they are unit-testable.
 
+import { HTML_PREVIEW_BASE } from '../../../lib/render/previewText.ts';
 import { safeJsonParseResult } from '../../../lib/safeJson.ts';
 
 export type PreviewKind = 'markdown' | 'html' | 'svg' | 'image' | 'json' | 'csv' | 'tsv' | 'code';
@@ -130,6 +131,6 @@ export function splitName(path: string): { dir: string; base: string } {
  *  the frame is `sandbox=""`). */
 export function htmlDoc(html: string): string {
   const hasHtml = /<html[\s>]/i.test(html);
-  if (hasHtml) return html;
-  return `<!doctype html><html><head><meta charset="utf-8"><style>body{font:14px/1.5 -apple-system,system-ui,sans-serif;margin:16px;}</style></head><body>${html}</body></html>`;
+  if (hasHtml) return `${HTML_PREVIEW_BASE}${html}`;
+  return `<!doctype html><html><head><meta charset="utf-8">${HTML_PREVIEW_BASE}<style>body{font:14px/1.5 -apple-system,system-ui,sans-serif;margin:16px;}</style></head><body>${html}</body></html>`;
 }

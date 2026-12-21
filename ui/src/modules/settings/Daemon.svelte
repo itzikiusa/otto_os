@@ -497,9 +497,9 @@
       <div>
         <div class="log-line">
           <span class="dim">Files</span>
-          <span class="mono path" dir="ltr">ottod.log.YYYY-MM-DD</span>
+          <span class="mono path" dir="ltr">ottod.log.YYYY-MM-DD · ottod.stderr.log</span>
         </div>
-        <p class="hint-line">Otto keeps a file for each day. Open the log viewer to copy the folder this daemon uses.</p>
+        <p class="hint-line">Otto keeps a file for each day; crashes and startup refusals (such as another daemon holding the lock) go to ottod.stderr.log. Open the log viewer to copy the folder this daemon uses.</p>
       </div>
       <div class="log-actions">
         <button class="btn small" use:restoreLogs onclick={(e) => openLogs(e.currentTarget)}>Open log viewer</button>

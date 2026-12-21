@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
 import * as kinds from '../src/lib/components/filePreviewKind.ts';
-import { buildHtmlPreviewDoc, parseDelimitedTable } from '../src/lib/render/previewText.ts';
+import { buildHtmlPreviewDoc, HTML_PREVIEW_BASE, htmlLooksEmpty, htmlUsesScripts, parseDelimitedTable } from '../src/lib/render/previewText.ts';
 
 const {
   availablePreviewModes, defaultPreviewMode, effectivePreviewMode, filePreviewKind, headingOrdinalAtLine,
@@ -114,11 +114,55 @@ test('HTML frame: never same-origin; scripts only on request, still no network',
   const on = buildHtmlPreviewDoc('<p>x</p>', { scripts: true });
   assert.match(on, /script-src 'unsafe-inline'/);
   assert.doesNotMatch(on, /connect-src|script-src[^;"]*https/);
-  // Byte-identical to the Workbench preview's former inline document.
+  // The Workbench preview's CSP, then the shared light backdrop, then the page.
   assert.equal(
     off,
-    "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data: blob: https:; style-src 'unsafe-inline' https:; font-src data: https:\"><p>x</p>",
+    "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data: blob: https:; style-src 'unsafe-inline' https:; font-src data: https:\">" +
+      HTML_PREVIEW_BASE +
+      '<p>x</p>',
   );
+});
+
+test('HTML preview backdrop: light scheme + opaque page, before the page so its own styles win', () => {
+  assert.match(HTML_PREVIEW_BASE, /<meta name="color-scheme" content="light">/);
+  assert.match(HTML_PREVIEW_BASE, /background:Canvas/);
+  assert.match(HTML_PREVIEW_BASE, /color:CanvasText/);
+  const doc = buildHtmlPreviewDoc('<style>html{background:black}</style><p>x</p>');
+  assert.ok(doc.indexOf(HTML_PREVIEW_BASE) < doc.indexOf('background:black'));
+  assert.ok(buildHtmlPreviewDoc('<svg></svg>', { svg: true }).includes(HTML_PREVIEW_BASE));
+});
+
+test('htmlUsesScripts: script elements and inline handlers, not prose that mentions them', () => {
+  assert.equal(htmlUsesScripts('<canvas id=c></canvas><script>draw()</script>'), true);
+  assert.equal(htmlUsesScripts('<SCRIPT src="app.js"></SCRIPT>'), true);
+  assert.equal(htmlUsesScripts('<body onload="init()"><div></div></body>'), true);
+  assert.equal(htmlUsesScripts('<button onclick=go()>Go</button>'), true);
+  assert.equal(htmlUsesScripts('<h1>Hello</h1><p>one, two</p>'), false);
+  assert.equal(htmlUsesScripts('<p>the &lt;script&gt; tag and the word onion=good</p>'), false);
+  assert.equal(htmlUsesScripts('<scripted-thing></scripted-thing>'), false);
+});
+
+test('htmlLooksEmpty: blank when only scripts/styles/empty containers remain', () => {
+  assert.equal(htmlLooksEmpty('<html><head><style>p{}</style></head><body><div id="root"></div><script>render()</script></body></html>'), true);
+  assert.equal(htmlLooksEmpty('<body> &nbsp; <!-- hi --> </body>'), true);
+  assert.equal(htmlLooksEmpty('<p>Hello</p>'), false);
+  assert.equal(htmlLooksEmpty('<img src="data:image/png;base64,AA">'), false);
+  assert.equal(htmlLooksEmpty('<canvas></canvas><script>draw()</script>'), false);
+});
+
+test('HTML scripts-on memory: per file, default off, junk-safe, capped', () => {
+  assert.deepEqual(kinds.parseHtmlScriptsOn(null), []);
+  assert.deepEqual(kinds.parseHtmlScriptsOn('{bad'), []);
+  assert.deepEqual(kinds.parseHtmlScriptsOn('{"a":1}'), []);
+  assert.deepEqual(kinds.parseHtmlScriptsOn('["/w/a.html", 3, "", "/w/a.html", "/w/b.html"]'), ['/w/a.html', '/w/b.html']);
+  assert.deepEqual(kinds.nextHtmlScriptsOn(['/w/a.html'], '/w/b.html', true), ['/w/a.html', '/w/b.html']);
+  assert.deepEqual(kinds.nextHtmlScriptsOn(['/w/a.html', '/w/b.html'], '/w/a.html', false), ['/w/b.html']);
+  assert.deepEqual(kinds.nextHtmlScriptsOn(['/w/a.html', '/w/b.html'], '/w/a.html', true), ['/w/b.html', '/w/a.html']);
+  const many = Array.from({ length: kinds.HTML_SCRIPTS_ON_MAX }, (_, i) => `/w/${i}.html`);
+  const next = kinds.nextHtmlScriptsOn(many, '/w/new.html', true);
+  assert.equal(next.length, kinds.HTML_SCRIPTS_ON_MAX);
+  assert.equal(next.at(-1), '/w/new.html');
+  assert.equal(next[0], '/w/1.html');
 });
 
 test('headingOrdinalAtLine: the section the cursor is in, skipping fences and front matter', () => {

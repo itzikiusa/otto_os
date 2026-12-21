@@ -25,6 +25,8 @@
   import CodeEditor from '../../lib/components/CodeEditor.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { safeJsonParseObject } from '../../lib/safeJson';
+  import { buildHtmlPreviewDoc, htmlUsesScripts } from '../../lib/render/previewText';
+  import { htmlSandboxFor } from '../../lib/components/filePreviewKind';
   import type { DesignArtifact } from '../../lib/api/types';
   import DeviceFrame, { type DeviceKind } from '../../lib/design/DeviceFrame.svelte';
   import DesignBoard from '../../lib/design/DesignBoard.svelte';
@@ -140,6 +142,13 @@
   });
   /** What the (non-interactive) previews render: iframe, SVG, diagrams. */
   const shown = $derived<Inner>(preview === source ? inner : innerOf(previewDoc, preview));
+  // Scripts stay off (an HTML artifact that draws with script used to render a
+  // silent blank page); the notice says why and runs them on request, in the
+  // same sandbox + CSP as the Workbench preview (no network, no access to Otto).
+  let scriptsFor = $state<string | null>(null);
+  const htmlScripts = $derived(scriptsFor === artifact.id);
+  const htmlNeedsScripts = $derived(shown.kind === 'html' && htmlUsesScripts(shown.src));
+  const htmlSrc = $derived(buildHtmlPreviewDoc(shown.src, { scripts: htmlScripts }));
 
   /** Emit an edit of the inner source, re-wrapped for canvas docs. */
   function emitInner(next: string): void {
@@ -257,6 +266,17 @@
         {/snippet}
       </LazyMount>
     {:else if kind === 'html' || inner.kind === 'html'}
+      {#if htmlNeedsScripts && !compact}
+        <div class="scripts-notice" data-testid="design-artifact-scripts-notice">
+          {#if htmlScripts}
+            <span>Scripts on · sandboxed: no network, no access to Otto.</span>
+            <button type="button" class="btn small ghost" onclick={() => (scriptsFor = null)}>Turn off</button>
+          {:else}
+            <span>This page uses scripts, which are off. Turn scripts on to see it (sandboxed: no network, no access to Otto).</span>
+            <button type="button" class="btn small" onclick={() => (scriptsFor = artifact.id)}>Turn scripts on</button>
+          {/if}
+        </div>
+      {/if}
       {#if compact || device === 'none'}
         <!-- Fit: render at a 1280px desktop viewport and scale it into the pane,
              so a page reads as a page (not reflowed to the pane’s width). -->
@@ -264,8 +284,8 @@
           <iframe
             class="doc scaled"
             title={artifact.title}
-            sandbox=""
-            srcdoc={shown.src}
+            sandbox={htmlSandboxFor(htmlScripts)}
+            srcdoc={htmlSrc}
             style:width={`${FIT_W}px`}
             style:height={`${Math.ceil(fitH / fitScale)}px`}
             style:transform={`scale(${fitScale})`}
@@ -274,7 +294,7 @@
         </div>
       {:else}
         <DeviceFrame {device}>
-          <iframe class="doc" title={artifact.title} sandbox="" srcdoc={shown.src}></iframe>
+          <iframe class="doc" title={artifact.title} sandbox={htmlSandboxFor(htmlScripts)} srcdoc={htmlSrc}></iframe>
         </DeviceFrame>
       {/if}
     {:else if shown.kind === 'svg'}
@@ -429,6 +449,17 @@
   }
   .compact .doc {
     min-height: 0;
+  }
+  .scripts-notice {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+    padding: 6px 10px;
+    border-radius: var(--radius-s);
+    background: var(--warning-soft);
+    color: var(--text);
+    font-size: var(--fs-xs);
   }
   .fit {
     position: relative;

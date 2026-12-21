@@ -1079,7 +1079,7 @@ async fn service_loaded_async(target: &str) -> bool {
 /// menu-bar item's right-click menu (error-handling-5-01).
 fn not_answering_detail(waited: Duration) -> String {
     format!(
-        "daemon loaded but not answering after {} s — click Restart daemon (Otto's offline screen or the menu-bar item) to replace a wedged process; see ~/Library/Logs/Otto/ottod.log.YYYY-MM-DD",
+        "daemon loaded but not answering after {} s — click Restart daemon (Otto's offline screen or the menu-bar item) to replace a wedged process; see ~/Library/Logs/Otto/ottod.stderr.log (crashes, lock refusals) and ottod.log.YYYY-MM-DD",
         waited.as_secs()
     )
 }
