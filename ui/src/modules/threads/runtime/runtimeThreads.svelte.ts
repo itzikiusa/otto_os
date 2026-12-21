@@ -12,7 +12,7 @@ import { router } from '../../../lib/router.svelte';
 import { noteRuntimeWaiting, syncRuntimeWaiting } from '../../../lib/stores/runtimeAttention.svelte';
 import { uiControl } from '../../../lib/stores/uiControl.svelte';
 import type {
-  ApprovalDecision, AskChildReq, AskChildResp, PeerInfo, QuestionAnswer, PromptDelivery, ProviderSession, ProviderSessionStatus,
+  ApprovalDecision, AskChildReq, AskChildResp, PeerInfo, QuestionAnswer, PromptDelivery, ProviderSession,
   RuntimeInterruptResp, RuntimeEvent, RuntimePromptReq, RuntimePromptResp, RuntimeSession,
   RuntimeSessionStatus, Session, UnqueuePromptResp,
 } from '../../../lib/api/types';
@@ -20,6 +20,7 @@ import { isRuntimeProvider, RUNTIME_PROVIDERS, sessionProviderSlug } from '../..
 import type { RuntimeThreadStart } from './runtimeThreadStart';
 import { threads } from '../threadsStore.svelte';
 import { acceptedSelection, asThreadSession, confirmsEffort, keepOutcome, liveSelection, turnOutcomeOf } from './runtimeThreadStatus';
+import { sessionStatusOf } from './sessionStatus';
 import { inWatchedFamily, isEngineThread } from './childThreads';
 import { threadPrefs } from './threadPrefs.svelte';
 
@@ -28,9 +29,6 @@ export type { QueuedExecutionSettings } from './queuedDrafts';
 export { isEngineThread, isRuntimeProvider, RUNTIME_PROVIDERS, asThreadSession, confirmsEffort, keepOutcome, turnOutcomeOf };
 
 const THREAD_COLLATOR = getCollator();
-const SESSION_STATUS: Record<ProviderSessionStatus, RuntimeSessionStatus> = {
-  starting: 'starting', ready: 'idle', running: 'working', waiting: 'awaiting_permission', stopped: 'dormant', error: 'dormant',
-};
 export function isRuntimeThread(s: Session | null | undefined): boolean {
   return s?.meta?.runtime === 'structured';
 }
@@ -502,7 +500,7 @@ class RuntimeThreads {
       return;
     }
     if (ev.type === 'provider_session.updated') {
-      const status = SESSION_STATUS[ev.provider_session.status];
+      const status = sessionStatusOf(ev.provider_session.status, prior?.status);
       this.seen[ev.session_id] = {
         status, ts: ev.ts, seq: ev.sequence,
         outcome: status === 'working' || status === 'starting' ? { last_turn_status: null, last_error_class: null } : prior?.outcome,
@@ -531,7 +529,7 @@ class RuntimeThreads {
     if (row && (ev.type === 'provider_session.updated' || ev.type === 'provider_turn.updated')) {
       if (ev.type === 'provider_session.updated') {
         const ps = ev.provider_session;
-        const status = SESSION_STATUS[ps.status];
+        const status = sessionStatusOf(ps.status, row.status);
         // A new turn clears how the last one ended (the daemon's rule for `last_turn_status`).
         const fresh = status === 'working' || status === 'starting' ? { last_turn_status: null, last_error_class: null } : {};
         this.setRow({
