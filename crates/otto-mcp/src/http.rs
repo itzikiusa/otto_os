@@ -561,42 +561,53 @@ async fn create_server(
             return Err(ApiErr(e));
         }
     }
-    // Persist secret values to the keychain (never to the row).
-    if !req.secret_env.is_empty() || !req.secret_headers.is_empty() {
-        let blob = json!({ "env": req.secret_env, "headers": req.secret_headers }).to_string();
-        let sref = McpService::secret_ref(&server.id);
-        otto_core::secrets::put_async(ctx.mcp_secrets(), &sref, &blob)
-            .await
-            .map_err(ApiErr)?;
-        ctx.mcp()
-            .registry()
-            .set_secret_meta(
+    // Secret + owner policy (SF-04): a failure after the row exists rolls the
+    // row and any written secret back, so a failed create leaves nothing and
+    // a retry with the same name succeeds.
+    let has_secrets = !req.secret_env.is_empty() || !req.secret_headers.is_empty();
+    let sref = McpService::secret_ref(&server.id);
+    let finish = async {
+        if has_secrets {
+            let blob = json!({ "env": req.secret_env, "headers": req.secret_headers }).to_string();
+            otto_core::secrets::put_async(ctx.mcp_secrets(), &sref, &blob).await?;
+            ctx.mcp()
+                .registry()
+                .set_secret_meta(
+                    &server.id,
+                    Some(&sref),
+                    &secret_env_keys,
+                    &secret_header_keys,
+                )
+                .await?;
+        }
+        let operations: Vec<String> =
+            otto_core::access::operations_for(otto_core::access::ResourceKind::McpServer)
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+        otto_state::ResourceAccessRepo::new(ctx.mcp_pool().clone())
+            .initialize_owner_policy(
+                otto_core::access::ResourceKind::McpServer,
                 &server.id,
-                Some(&sref),
-                &secret_env_keys,
-                &secret_header_keys,
+                &user.id,
+                &operations,
+                &[],
+                &otto_core::access::AccessActor {
+                    real_user_id: user.id.clone(),
+                    effective_user_id: None,
+                },
             )
-            .await
-            .map_err(ApiErr)?;
+            .await?;
+        Ok::<(), Error>(())
     }
-    let operations: Vec<String> =
-        otto_core::access::operations_for(otto_core::access::ResourceKind::McpServer)
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-    otto_state::ResourceAccessRepo::new(ctx.mcp_pool().clone())
-        .initialize_owner_policy(
-            otto_core::access::ResourceKind::McpServer,
-            &server.id,
-            &user.id,
-            &operations,
-            &[],
-            &otto_core::access::AccessActor {
-                real_user_id: user.id.clone(),
-                effective_user_id: None,
-            },
-        )
-        .await?;
+    .await;
+    if let Err(e) = finish {
+        if has_secrets {
+            let _ = otto_core::secrets::delete_async(ctx.mcp_secrets(), &sref).await;
+        }
+        let _ = ctx.mcp().registry().delete(&server.id).await;
+        return Err(ApiErr(e));
+    }
     ctx.mcp()
         .registry()
         .get(&server.id)
@@ -631,6 +642,24 @@ async fn get_server(
     })))
 }
 
+/// Per-key secret merge for a PATCH (EC-01): `set` adds or rotates only its
+/// own keys, `remove` deletes the named keys, every other stored key is kept.
+pub(crate) fn merge_secret_map(
+    mut stored: std::collections::BTreeMap<String, String>,
+    set: Option<&std::collections::BTreeMap<String, String>>,
+    remove: &[String],
+) -> std::collections::BTreeMap<String, String> {
+    for k in remove {
+        stored.remove(k);
+    }
+    if let Some(set) = set {
+        for (k, v) in set {
+            stored.insert(k.clone(), v.clone());
+        }
+    }
+    stored
+}
+
 async fn update_server(
     Path(id): Path<Id>,
     State(ctx): State<Arc<dyn McpCtx>>,
@@ -657,7 +686,9 @@ async fn update_server(
                 .is_some_and(|v| Some(v) != server.url.as_ref())
             || req.headers.as_ref().is_some_and(|v| v != &server.headers)
             || req.secret_env.is_some()
-            || req.secret_headers.is_some())
+            || req.secret_headers.is_some()
+            || !req.remove_secret_env.is_empty()
+            || !req.remove_secret_headers.is_empty())
     {
         return Err(ApiErr(Error::Forbidden(
             "only the owner can change MCP credentials or commands".into(),
@@ -712,23 +743,56 @@ async fn update_server(
         };
         ctx.mcp().set_run_mode(&id, mode, &actor).await?;
     }
-    // Each supplied map replaces that map; omitted maps retain their secrets.
-    // Replacing both maps is also the recovery path for a missing/corrupt blob.
+    // Secrets merge per key (EC-01): a supplied map sets (adds or rotates)
+    // only the keys it carries, `remove_secret_*` deletes the named keys, and
+    // every other stored secret is kept.
     // The per-server secret lock spans the read of the stored blob through
     // `set_secret_meta`: the workspace MCP-servers route writes the `env` half
     // of the same blob under it (CA-5-03).
-    if req.secret_env.is_some() || req.secret_headers.is_some() {
+    let touches_secrets = req.secret_env.is_some()
+        || req.secret_headers.is_some()
+        || !req.remove_secret_env.is_empty()
+        || !req.remove_secret_headers.is_empty();
+    if touches_secrets {
         let _secrets_guard = ctx.mcp().lock_secrets(&id).await;
         // Re-read the row under the lock: `resolve_secrets` follows its
         // secret ref, which a concurrent writer may just have set.
         let server = ctx.mcp().registry().get(&id).await.map_err(ApiErr)?;
-        let (old_env, old_headers) = if req.secret_env.is_none() || req.secret_headers.is_none() {
-            ctx.mcp().resolve_secrets(&server).await?
-        } else {
-            Default::default()
+        // A failed read refuses the save (merging onto an empty map would
+        // silently drop every untouched secret) unless this save re-enters
+        // or removes every stored key — the recovery path for a
+        // missing/corrupt blob.
+        let (old_env, old_headers) = match ctx.mcp().resolve_secrets(&server).await {
+            Ok(maps) => maps,
+            Err(e) => {
+                let covered = |stored: &[String],
+                               set: Option<&std::collections::BTreeMap<String, String>>,
+                               remove: &[String]| {
+                    stored
+                        .iter()
+                        .all(|k| remove.contains(k) || set.is_some_and(|m| m.contains_key(k)))
+                };
+                if covered(
+                    &server.secret_env_keys,
+                    req.secret_env.as_ref(),
+                    &req.remove_secret_env,
+                ) && covered(
+                    &server.secret_header_keys,
+                    req.secret_headers.as_ref(),
+                    &req.remove_secret_headers,
+                ) {
+                    Default::default()
+                } else {
+                    return Err(ApiErr(e));
+                }
+            }
         };
-        let env = req.secret_env.clone().unwrap_or(old_env);
-        let headers = req.secret_headers.clone().unwrap_or(old_headers);
+        let env = merge_secret_map(old_env, req.secret_env.as_ref(), &req.remove_secret_env);
+        let headers = merge_secret_map(
+            old_headers,
+            req.secret_headers.as_ref(),
+            &req.remove_secret_headers,
+        );
         let blob = json!({ "env": env, "headers": headers }).to_string();
         let sref = McpService::secret_ref(&id);
         otto_core::secrets::put_async(ctx.mcp_secrets(), &sref, &blob)
@@ -1823,6 +1887,25 @@ async fn stats(
 #[cfg(test)]
 mod policy_input_tests {
     use super::*;
+
+    /// EC-01: rotating one secret keeps the others; only an explicit
+    /// removal deletes a stored key.
+    #[test]
+    fn secret_patch_merges_per_key() {
+        let stored: std::collections::BTreeMap<String, String> = [
+            ("GITHUB_TOKEN".to_string(), "old".to_string()),
+            ("SLACK_TOKEN".to_string(), "keep".to_string()),
+            ("GONE".to_string(), "x".to_string()),
+        ]
+        .into();
+        let set = [("GITHUB_TOKEN".to_string(), "new".to_string())].into();
+        let out = merge_secret_map(stored.clone(), Some(&set), &["GONE".to_string()]);
+        assert_eq!(out.get("GITHUB_TOKEN").map(String::as_str), Some("new"));
+        assert_eq!(out.get("SLACK_TOKEN").map(String::as_str), Some("keep"));
+        assert!(!out.contains_key("GONE"));
+        // Nothing supplied, nothing removed ⇒ unchanged.
+        assert_eq!(merge_secret_map(stored.clone(), None, &[]), stored);
+    }
 
     /// Create, update and import all store a rule's `match` through this: an
     /// absent match is "every call", a typo'd key is a 400 (it used to be

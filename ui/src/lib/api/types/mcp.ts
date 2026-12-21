@@ -182,10 +182,15 @@ export interface UpdateMcpControlServerReq {
   env?: Record<string, string>;
   url?: string | null;
   headers?: Record<string, string>;
-  /** Present replaces this map; omitted preserves it. Empty clears it. */
+  /** Sets (adds or rotates) only the keys given; every other stored secret
+   *  env key is kept (merge per key, EC-01). */
   secret_env?: Record<string, string>;
-  /** Present replaces this map; omitted preserves it. Empty clears it. */
+  /** Sets (adds or rotates) only the headers given; others are kept. */
   secret_headers?: Record<string, string>;
+  /** Stored secret env keys to delete. */
+  remove_secret_env?: string[];
+  /** Stored secret header keys to delete. */
+  remove_secret_headers?: string[];
   injection_risk?: McpInjectionRisk;
   default_tool_access?: McpToolAccess;
   enabled?: boolean;

@@ -24,6 +24,7 @@
   } from '../../lib/api/types';
   import { MCP_SERVER_TEMPLATES, type McpServerTemplate } from './templates';
   import AvailableIn from './AvailableIn.svelte';
+  import { secretPatch } from './secretPatch';
   import { scopeBody, scopeConfirm, scopeMode as inferScopeMode, scopeOf, widens, type Scope, type ScopeMode } from './serverScope';
   import { confirmer } from '../../lib/confirm.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
@@ -58,6 +59,11 @@
   let headersText = $state(formatKv(initial?.headers));
   let secretHeadersText = $state('');
   let secretHeadersDirty = $state(false);
+  // Stored secret keys the person marked for removal (edit only). Untouched
+  // stored keys are kept by the daemon; typed keys add or rotate (EC-01).
+  let removedEnv = $state<string[]>([]);
+  let removedHeaders = $state<string[]>([]);
+  const toggle = (list: string[], k: string): string[] => (list.includes(k) ? list.filter((x) => x !== k) : [...list, k]);
   // governance
   let injectionRisk = $state<McpInjectionRisk>((initial?.injection_risk as McpInjectionRisk) ?? 'medium');
   let defaultToolAccess = $state<McpToolAccess>((initial?.default_tool_access as McpToolAccess) ?? 'allow');
@@ -183,13 +189,17 @@
         if (nextCmd !== server.command) patch.command = nextCmd;
         if (JSON.stringify(nextArgs) !== JSON.stringify(server.args)) patch.args = nextArgs;
         if (JSON.stringify(nextEnv) !== JSON.stringify(server.env)) patch.env = nextEnv;
-        if (secretEnvDirty) patch.secret_env = parseKv(secretEnvText);
+        const sp = secretPatch(secretEnvDirty ? parseKv(secretEnvText) : {}, server.secret_env_keys, removedEnv);
+        if (sp.set) patch.secret_env = sp.set;
+        if (sp.remove) patch.remove_secret_env = sp.remove;
       } else {
         const nextUrl = url.trim();
         const nextHeaders = parseKv(headersText);
         if (nextUrl !== (server.url ?? '')) patch.url = nextUrl;
         if (JSON.stringify(nextHeaders) !== JSON.stringify(server.headers)) patch.headers = nextHeaders;
-        if (secretHeadersDirty) patch.secret_headers = parseKv(secretHeadersText);
+        const sp = secretPatch(secretHeadersDirty ? parseKv(secretHeadersText) : {}, server.secret_header_keys, removedHeaders);
+        if (sp.set) patch.secret_headers = sp.set;
+        if (sp.remove) patch.remove_secret_headers = sp.remove;
       }
       if (scope.all !== baseScope.all || JSON.stringify(scope.shared) !== JSON.stringify(baseScope.shared)) {
         Object.assign(patch, scopeBody(scope));
@@ -290,11 +300,12 @@
     {#if runs === 'governed'}
     <label class="field">
       <span>Transport</span>
-      <select bind:value={transport}>
+      <select bind:value={transport} disabled={isEdit} title={isEdit ? 'The transport can’t be changed after the server is added — add a new server for another transport.' : undefined}>
         <option value="stdio">stdio (spawn a local command)</option>
         <option value="http">http (Streamable HTTP / JSON-RPC)</option>
         <option value="sse">sse (older HTTP + event stream servers)</option>
       </select>
+      {#if isEdit}<span class="env-note">Fixed after the server is added. To switch transport, add a new server.</span>{/if}
     </label>
     {/if}
     {/if}
@@ -324,9 +335,12 @@
       </label>
       <label class="field">
         <span>Secret env <em>(KEY=value — stored in Keychain, never shown again)</em></span>
-        <textarea dir="ltr" bind:value={secretEnvText} rows="2" class="mono" placeholder={isEdit && server?.secret_env_keys.length ? `Saved: ${server.secret_env_keys.join(', ')} (leave untouched to keep)` : 'GITHUB_TOKEN=ghp_…'} aria-invalid={envError != null} aria-describedby={envError ? 'mcp-server-env-err' : undefined} oninput={() => { envError = null; secretEnvDirty = true; }}></textarea>
+        <textarea dir="ltr" bind:value={secretEnvText} rows="2" class="mono" placeholder={isEdit && server?.secret_env_keys.length ? 'KEY=value — adds or rotates only that key' : 'GITHUB_TOKEN=ghp_…'} aria-invalid={envError != null} aria-describedby={envError ? 'mcp-server-env-err' : undefined} oninput={() => { envError = null; secretEnvDirty = true; }}></textarea>
         {#if envError}<span id="mcp-server-env-err" class="field-error">{envError}</span>{/if}
       </label>
+      {#if isEdit && server?.secret_env_keys.length}
+        {@render storedKeys(server.secret_env_keys, removedEnv, (k) => (removedEnv = toggle(removedEnv, k)))}
+      {/if}
     {:else}
       <label class="field">
         <span>URL</span>
@@ -339,8 +353,11 @@
       </label>
       <label class="field">
         <span>Secret headers <em>(stored in Keychain, never shown again)</em></span>
-        <textarea dir="ltr" bind:value={secretHeadersText} rows="2" class="mono" placeholder={isEdit && server?.secret_header_keys.length ? `Saved: ${server.secret_header_keys.join(', ')} (leave untouched to keep)` : 'Authorization=Bearer …'} oninput={() => (secretHeadersDirty = true)}></textarea>
+        <textarea dir="ltr" bind:value={secretHeadersText} rows="2" class="mono" placeholder={isEdit && server?.secret_header_keys.length ? 'Name=value — adds or rotates only that header' : 'Authorization=Bearer …'} oninput={() => (secretHeadersDirty = true)}></textarea>
       </label>
+      {#if isEdit && server?.secret_header_keys.length}
+        {@render storedKeys(server.secret_header_keys, removedHeaders, (k) => (removedHeaders = toggle(removedHeaders, k)))}
+      {/if}
     {/if}
 
     {#if runs === 'governed'}
@@ -395,7 +412,46 @@
   {/snippet}
 </Modal>
 
+{#snippet storedKeys(keys: string[], removed: string[], onToggle: (k: string) => void)}
+  <div class="stored-keys" data-testid="mcp-stored-secret-keys">
+    <span class="stored-label">Stored (kept unless removed):</span>
+    {#each keys as k (k)}
+      <button
+        type="button"
+        class="stored-key mono"
+        class:removed={removed.includes(k)}
+        aria-pressed={removed.includes(k)}
+        title={removed.includes(k) ? `Keep ${k}` : `Remove ${k} on save`}
+        onclick={() => onToggle(k)}
+      >{k} · {removed.includes(k) ? 'removed — undo' : 'stored'}</button>
+    {/each}
+  </div>
+{/snippet}
+
 <style>
+  .stored-keys {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+  }
+  .stored-key {
+    font-size: var(--fs-xs);
+    padding-block: 2px;
+    padding-inline: 6px;
+    border-radius: var(--radius-s);
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--text);
+    cursor: pointer;
+  }
+  .stored-key.removed {
+    color: var(--danger);
+    text-decoration: line-through;
+    border-color: var(--danger);
+  }
   .form {
     display: flex;
     flex-direction: column;
