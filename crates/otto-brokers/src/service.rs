@@ -309,6 +309,22 @@ impl BrokersService {
         let gate = open_lock(&self.client_locks, id);
         let _changing = gate.lock().await;
         let row = self.repo.get(id).await?;
+        // A stored password goes only to the address it was saved for (B-5,
+        // as AZ2-02 for connections): moving the brokers, the protocol or
+        // mechanism (TLS / SASL off would send it in clear), certificate
+        // checks or the tunnel needs the SASL password again; moving the
+        // Schema Registry needs its password again.
+        let (sasl_moved, sr_moved) = secret_moves(&row, &req);
+        otto_core::secrets::require_secret_for_moved_address(
+            sasl_moved,
+            req.sasl_password.is_some(),
+            row.secret_ref.is_some(),
+        )?;
+        otto_core::secrets::require_secret_for_moved_address(
+            sr_moved,
+            req.schema_registry_password.is_some(),
+            row.sr_secret_ref.is_some(),
+        )?;
 
         // Secret handling: absent password = keep; non-empty = set; empty = clear.
         // A new password goes under a FRESH key; the superseded / cleared key is
@@ -2020,6 +2036,53 @@ fn full_update(
 }
 
 /// Serialize a tunnel config to the JSON we persist (None → no tunnel).
+/// Whether an update moves where the stored SASL password (first) and the
+/// Schema Registry password (second) would be sent (the registry is reached
+/// directly, not through the tunnel, but shares the certificate setting). Fails closed: a stored
+/// tunnel that no longer parses counts as moved when a tunnel is given, and
+/// a registry URL that has no single origin counts as moved.
+fn secret_moves(
+    row: &otto_state::broker_clusters::BrokerClusterRow,
+    req: &UpsertClusterReq,
+) -> (bool, bool) {
+    fn brokers(list: &str) -> Vec<String> {
+        let mut v: Vec<String> = list
+            .split(',')
+            .map(|b| b.trim().to_ascii_lowercase())
+            .filter(|b| !b.is_empty())
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+    let skip_verify = req.tls_skip_verify.unwrap_or(row.tls_skip_verify) != row.tls_skip_verify;
+    let tunnel = req.ssh.as_ref().is_some_and(|new| {
+        let stored = row
+            .ssh_config
+            .as_deref()
+            .map(serde_json::from_str::<SshTunnelConfig>);
+        match stored {
+            None => new.is_some(),
+            Some(Ok(old)) => ssh_to_json(Some(&old)) != ssh_to_json(new.as_ref()),
+            Some(Err(_)) => true,
+        }
+    });
+    let sasl = brokers(&req.bootstrap_servers) != brokers(&row.bootstrap_servers)
+        || !req
+            .security_protocol
+            .as_str()
+            .eq_ignore_ascii_case(&row.security_protocol)
+        || req.sasl_mechanism.map(|m| m.as_str().to_ascii_lowercase())
+            != row.sasl_mechanism.as_deref().map(str::to_ascii_lowercase)
+        || skip_verify
+        || tunnel;
+    let new_sr = norm(req.schema_registry_url.clone());
+    let sr =
+        !otto_core::secrets::same_url_origin(row.schema_registry_url.as_deref(), new_sr.as_deref())
+            || skip_verify;
+    (sasl, sr)
+}
+
 fn ssh_to_json(ssh: Option<&SshTunnelConfig>) -> Option<String> {
     ssh.and_then(|c| serde_json::to_string(c).ok())
 }
@@ -3041,5 +3104,90 @@ mod secret_swap_tests {
                 .map(String::as_str),
             Some("new-pw")
         );
+    }
+
+    /// B-5: an edit that moves where a stored password goes — other brokers,
+    /// TLS/SASL changed, certificate checks off, another registry — needs
+    /// the password again; a rename or reordering the same brokers does not.
+    #[tokio::test]
+    async fn a_moved_cluster_needs_its_password_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = otto_state::open(&dir.path().join("brokers.db"))
+            .await
+            .unwrap();
+        let user = otto_core::new_id();
+        sqlx::query("INSERT INTO users(id,username,password_hash,display_name,is_root,disabled,created_at) VALUES(?,?, 'hash','Fixture',1,0,strftime('%Y-%m-%dT%H:%M:%fZ','now'))")
+            .bind(&user).bind(&user).execute(&pool).await.unwrap();
+        let mem = Arc::new(Mem::default());
+        let svc = BrokersService::new(BrokerClustersRepo::new(pool.clone()), mem.clone(), None);
+        let base = serde_json::json!({
+            "name": "k", "bootstrap_servers": "a:9093,b:9093", "security_protocol": "sasl_ssl",
+            "sasl_mechanism": "scram_sha_256", "sasl_username": "u",
+            "schema_registry_url": "https://sr.internal", "schema_registry_username": "sr"
+        });
+        let with = |patch: serde_json::Value| -> UpsertClusterReq {
+            let mut v = base.clone();
+            for (k, x) in patch.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            serde_json::from_value(v).unwrap()
+        };
+        let c = svc
+            .create_cluster(
+                None,
+                user,
+                with(
+                    serde_json::json!({"sasl_password": "pw", "schema_registry_password": "srpw"}),
+                ),
+            )
+            .await
+            .unwrap();
+        let moved = |e: Error| matches!(&e, Error::Invalid(m) if m.contains("The address changed"));
+        for patch in [
+            serde_json::json!({"bootstrap_servers": "evil:9093"}),
+            serde_json::json!({"bootstrap_servers": "a:9093,b:9093,evil:9093"}),
+            serde_json::json!({"security_protocol": "sasl_plaintext"}),
+            serde_json::json!({"sasl_mechanism": "plain"}),
+            serde_json::json!({"tls_skip_verify": true}),
+            serde_json::json!({"schema_registry_url": "https://evil.example"}),
+            serde_json::json!({"schema_registry_url": "https://evil.example\\@sr.internal"}),
+        ] {
+            let err = svc
+                .update_cluster(&c.id, with(patch.clone()))
+                .await
+                .unwrap_err();
+            assert!(moved(err), "{patch}");
+        }
+        let row = svc.repo.get(&c.id).await.unwrap();
+        assert_eq!(row.bootstrap_servers, "a:9093,b:9093");
+        assert_eq!(
+            row.schema_registry_url.as_deref(),
+            Some("https://sr.internal")
+        );
+        // Not a move: a rename, the same brokers reordered, another path on
+        // the same registry origin.
+        svc.update_cluster(
+            &c.id,
+            with(
+                serde_json::json!({"name": "k2", "bootstrap_servers": "B:9093, a:9093",
+                "schema_registry_url": "https://sr.internal/v2"}),
+            ),
+        )
+        .await
+        .unwrap();
+        // With the password again, the move goes through.
+        svc.update_cluster(
+            &c.id,
+            with(serde_json::json!({"bootstrap_servers": "c:9093", "sasl_password": "pw2"})),
+        )
+        .await
+        .unwrap();
+        svc.update_cluster(
+            &c.id,
+            with(serde_json::json!({"bootstrap_servers": "c:9093",
+                "schema_registry_url": "https://sr2.internal", "schema_registry_password": "srpw2"})),
+        )
+        .await
+        .unwrap();
     }
 }

@@ -1249,7 +1249,10 @@ fn needs_credential_migration(conn: &Connection) -> bool {
 }
 
 /// Where a connection's stored secret goes: the fields that pick the host it
-/// is sent to (and the key file it is used with).
+/// is sent to (and the key file it is used with) and how it travels there —
+/// the TLS settings (`tls` {mode, verify, ca_cert, …}, the `secure`
+/// shorthand, legacy `ssl`): turning TLS or certificate checks off would
+/// send the stored password in clear or to whoever answers.
 fn secret_address(p: &serde_json::Value) -> serde_json::Value {
     let f = |k: &str| p.get(k).cloned().unwrap_or(serde_json::Value::Null);
     serde_json::json!([
@@ -1258,7 +1261,10 @@ fn secret_address(p: &serde_json::Value) -> serde_json::Value {
         f("jump"),
         f("conn_string"),
         f("identity_file"),
-        f("ssh")
+        f("ssh"),
+        f("tls"),
+        f("secure"),
+        f("ssl")
     ])
 }
 
@@ -1464,6 +1470,11 @@ mod tests {
         for params in [
             serde_json::json!({"host":"attacker.example","port":3306}),
             serde_json::json!({"host":"db.internal","port":3307}),
+            // B-5: same host, but TLS off / no certificate check / the
+            // shorthand dropped — the password would travel in clear.
+            serde_json::json!({"host":"db.internal","port":3306,"tls":{"mode":"disabled"}}),
+            serde_json::json!({"host":"db.internal","port":3306,"tls":{"mode":"required","verify":false}}),
+            serde_json::json!({"host":"db.internal","port":3306,"secure":false}),
         ] {
             let mut moved = req.clone();
             moved.secret = None;
