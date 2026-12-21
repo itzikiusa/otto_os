@@ -110,8 +110,7 @@ pub(crate) async fn post_review_comment(
         Ok(_) => return Ok(()),
         Err(e) => e,
     };
-    let inline = comment.path.is_some() && comment.line.is_some();
-    if !(inline && inline_anchor_rejected(&err)) {
+    if !falls_back_to_general(comment, &err) {
         tracing::warn!(comment = %comment.id, "failed to post comment to PR: {err}");
         return Err(err.to_string());
     }
@@ -133,6 +132,15 @@ pub(crate) async fn post_review_comment(
             Err(e.to_string())
         }
     }
+}
+
+/// Whether a refused post is retried as a general comment: the forge
+/// rejected the ANCHOR of a comment that has one. A file-level comment
+/// (path, no line) is anchored too — Bitbucket refuses it with a Conflict
+/// once the PR head moved past the reviewed commit — so it falls back like
+/// a line comment, naming its file and the reviewed commit.
+fn falls_back_to_general(comment: &ReviewComment, err: &Error) -> bool {
+    comment.path.is_some() && inline_anchor_rejected(err)
 }
 
 /// The head the reviewers read (`scope_plan.head_sha`), when recorded.

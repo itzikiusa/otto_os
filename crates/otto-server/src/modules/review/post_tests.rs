@@ -253,3 +253,34 @@ async fn the_reviewed_note_marks_only_anchored_fallbacks() {
     c.path = None;
     assert_eq!(with_reviewed_note("b".into(), &c, Some("abc1234ffff")), "b");
 }
+
+/// A file-level comment (path, no line) refused for its anchor (Bitbucket's
+/// Conflict after a push) is retried as a general comment naming the file
+/// and the reviewed commit, like a line comment; one with no path is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_comment_refused_after_a_push_falls_back_to_a_general_comment() {
+    let r = rig().await;
+    let mut c = r
+        .ctx
+        .reviews_store
+        .add_comment(
+            &r.review_id,
+            Some("src/x.rs"),
+            None,
+            CommentSeverity::Warn,
+            "x",
+        )
+        .await
+        .unwrap();
+    let moved = Error::Conflict("PR changed — re-check".into());
+    assert!(falls_back_to_general(&c, &moved));
+    assert!(!falls_back_to_general(
+        &c,
+        &Error::Upstream("502: bad gateway".into())
+    ));
+    let body = with_reviewed_note(general_comment_body(&c), &c, Some("abc1234ffff"));
+    assert!(body.starts_with("_Reviewed at abc1234_"), "{body}");
+    assert!(body.contains("**`src/x.rs`**"), "{body}");
+    c.path = None;
+    assert!(!falls_back_to_general(&c, &moved));
+}
