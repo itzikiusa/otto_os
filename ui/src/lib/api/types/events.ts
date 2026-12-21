@@ -663,6 +663,16 @@ export type OttoEvent =
       failed_items: number;
     }
   | {
+      /** A Factory work item changed (including fan-out from its flow run's
+       *  `thread_flow_updated`) — workspace-scoped. The Factory store
+       *  refetches the item and its list row; `deleted` drops both. */
+      type: 'factory_item_updated';
+      workspace_id: Id;
+      item_id: Id;
+      rev: number;
+      deleted: boolean;
+    }
+  | {
       /** A Thread Flow run changed (run, step, task, question, finding, agent,
        *  check, metrics or summary) — workspace-scoped; `payload` is that entity's
        *  new row (`run`: a lean header — status, timestamps, error, current

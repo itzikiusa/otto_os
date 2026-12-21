@@ -22,6 +22,7 @@ export * from './types/database';
 export * from './types/design';
 export * from './types/design-assist';
 export * from './types/events';
+export * from './types/factory';
 export * from './types/fs'; // FsBrowse reports incomplete host and session directory listings.
 export * from './types/git';
 export * from './types/issue-follow-up';

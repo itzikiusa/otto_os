@@ -31,6 +31,7 @@ export const PAGES = [
   'usage',
   'vault',
   'workflows',
+  'factory',
   'loops',
   'canvas',
   'design',
