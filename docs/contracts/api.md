@@ -8527,8 +8527,9 @@ otherwise `Edit`), workspace Viewer to read and Editor to change, no share
 credentials, an MCP credential only in its own workspace, and a project
 workspace for non-root callers. Every `/factory/items/{id}` route checks the
 stored item's workspace (`403` for a non-member, `404` for an unknown or
-archived item). Directions and pull-request creation also need a signed-in
-person's own credential (`403` otherwise).
+archived item). Resolving a gate, control, directions, pull-request creation
+and delete also need a signed-in person's own credential (`403` for an
+agent's or MCP credential, which could otherwise approve its own work).
 
 | Method | Path relative to `/api/v1` | Request and response |
 |---|---|---|
@@ -8537,10 +8538,10 @@ person's own credential (`403` otherwise).
 | GET | `/factory/items/{id}` | Returns `FactoryItemDetail`. |
 | PATCH | `/factory/items/{id}` | `{title?, kind?, autonomy?}`. Stored only: a started run keeps its settings. Returns `FactoryItemDetail`. |
 | POST | `/factory/items/{id}/control` | `{action: "pause"\|"resume"\|"stop"\|"retry", reason?}`. On a `queued` item, `resume`/`retry` start it and `stop` stops it. Otherwise these map to the run's Pause / Resume / Cancel / Resume. Returns `FactoryItemDetail`; `409` when the run refuses. |
-| POST | `/factory/items/{id}/gates/{gate_id}` | `{action, answer?, note?}`. `action` is one of the gate's `actions[].id`; an action with `needs_answer` requires `answer` or `note`. Calls the matching Thread Flows operation (see below). Returns `FactoryItemDetail`; `409` when the gate is already closed; `400` for an action the gate does not offer. |
+| POST | `/factory/items/{id}/gates/{gate_id}` | `{action, answer?, note?}`. `action` is one of the gate's `actions[].id`; an action with `needs_answer` requires `answer` or `note`. The gate is claimed before the effect runs: of two concurrent resolves one runs the effect and the other gets `409`; an effect that fails reopens the gate (unless a newer open gate of its key exists). Calls the matching Thread Flows operation (see below). Returns `FactoryItemDetail`; `409` when the gate is already closed; `400` for an action the gate does not offer. |
 | POST | `/factory/items/{id}/directions` | `{message, rethink?}`. Proxies the run's directions. Returns `FactoryItemDetail`; `409` before the run starts or after it settles. |
 | GET | `/factory/items/{id}/diff` | Optional `path`. Returns `{base, files: FactoryFileChange[], patch?}`. `files` are the files the run's integrations wrote, counted from the run's starting tree to its recorded end tree (or to the working tree while it runs). `patch` is that file's unified diff, only for a `path` in `files` (`404` otherwise; no other path is read). |
-| GET | `/factory/items/{id}/pull-request/preview` | Workspace Editor. Returns `FactoryPrPreview` and sends nothing. `can_open` is false, with `reason` set, when the run has not finished, a PR exists, the repository is not registered or not editable, the base is missing, files are `blocked_files`, or nothing changed. |
+| GET | `/factory/items/{id}/pull-request/preview` | Workspace Editor. Returns `FactoryPrPreview` and sends nothing. `can_open` is false, with `reason` set, when the run has not finished, a PR exists, the repository is not registered or not editable, the base is missing, `blocked_files` is non-empty (files that mix the person's own edits with the run's: commit or revert them, then preview again; always empty for an own-branch run, whose pull request is its branch), or nothing changed. |
 | POST | `/factory/items/{id}/pull-request` | `{title, body, draft, head_guard}`; `head_guard` comes from the preview (`409` if HEAD moved since). Pushes the run's branch and opens the PR in the item's `base_branch` (the Thread Flows pull-request create), resolves the `open_pr` gate and logs it. Returns `FactoryItemDetail`. |
 | DELETE | `/factory/items/{id}` | Only when `state` is `done`, `stopped` or `failed` (`409` otherwise). Archives the item: its `F-<n>` number is never reused, and the run, branch and PR are untouched. Returns `{deleted: true}` and sends `factory_item_updated` with `deleted: true`. |
 
