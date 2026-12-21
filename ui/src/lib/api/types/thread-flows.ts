@@ -505,6 +505,12 @@ export interface ThreadFlowAgent {
   last_heartbeat_at: string;
   started_at: string;
   finished_at: string | null;
+  /** The agent's newest message this turn (redacted, ≤ 400 chars). */
+  last_message?: string | null;
+  /** When the agent last produced anything (timeline change or output). */
+  last_activity_at?: string | null;
+  /** Seconds without progress; shown as "Quiet for Nm" from 240 s. */
+  quiet_secs?: number;
 }
 
 /** `GET /thread-flows/{id}`, `POST …/start`, `POST …/control`. */

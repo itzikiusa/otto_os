@@ -387,7 +387,7 @@ export function stepLine2(n: NodeRunState): string {
   if (n.status === 'running') {
     if (n.phase === 'waiting') return n.wait?.text ?? '';
     if (n.phase === 'needs_you') return n.attention?.text ?? '';
-    return n.activity?.phase ?? '';
+    return n.activity?.live?.activity ?? n.activity?.phase ?? '';
   }
   if (n.status === 'skipped' || n.status === 'success') return n.brief ?? '';
   return '';

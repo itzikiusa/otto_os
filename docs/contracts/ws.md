@@ -2249,3 +2249,8 @@ Events are broadcast as soon as the data and audit record commit together. A pay
 treat it as a signal to refetch the REST snapshot rather than as the row. Use
 the REST snapshot after reconnect or a `resync` frame. See the
 [Thread Flows REST contract](./api.md#thread-flows).
+
+**Live line.** `thread_flow_updated` `agent` payloads carry `last_message`,
+`last_activity_at`, `quiet_secs` (written at most once per second per agent when
+the line changes, plus the 5 s watchdog tick); `workflow_run_updated` `node.activity`
+may carry `live` (`LiveLine`, see api.md), persisted at most every 5 s.

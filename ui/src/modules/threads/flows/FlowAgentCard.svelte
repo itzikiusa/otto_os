@@ -24,6 +24,8 @@
     <span title="Active time vs heavy-lock wait">{durationLabel(a.active_secs)} active{a.lock_wait_secs || a.status === 'waiting_lock' ? ` · ${durationLabel(a.lock_wait_secs)} lock wait` : ''}</span>
   </div>
   {#if a.activity}<p class="fac-act ellipsis" dir="auto" title={a.activity}>{a.activity}</p>{/if}
+  {#if !a.finished_at && (a.quiet_secs ?? 0) >= 240}<p class="fac-act">Quiet for {Math.floor((a.quiet_secs ?? 0) / 60)}m</p>{/if}
+  {#if a.last_message}<p class="fac-act ellipsis" dir="auto" title={a.last_message}>{a.last_message}</p>{/if}
   <FlowThreadLink sessionId={a.session_id} testid="flow-agent-open-{a.id}" />
 </li>
 

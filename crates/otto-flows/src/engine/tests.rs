@@ -171,6 +171,7 @@ impl FlowAgentExecutor for MockFlowExecutor {
 
 mod capacity;
 mod factory;
+mod live;
 mod multirepo;
 mod record;
 mod security;
@@ -192,6 +193,7 @@ async fn flow_pool() -> sqlx::SqlitePool {
         include_str!("../../../otto-state/migrations/0263_thread_flow_attachments.sql"),
         include_str!("../../../otto-state/migrations/0265_thread_flow_finding_verdicts.sql"),
         include_str!("../../../otto-state/migrations/0311_thread_flow_directions.sql"),
+        include_str!("../../../otto-state/migrations/0315_thread_flow_agent_live.sql"),
     ] {
         sqlx::raw_sql(ddl).execute(&pool).await.unwrap();
     }

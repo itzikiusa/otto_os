@@ -579,6 +579,10 @@ pub fn verdict(
 /// The step-log line for a phase (design §4, verbatim). `provider` only feeds
 /// `Booting`; the countdown phases carry their TOTAL, because they are logged
 /// once on entry (see the emission rule in `run_node_agent`).
+///
+/// PTY sessions have no structured timeline items, so this phase line is
+/// their whole "what is it doing" (`NodeActivity::live` stays `None`); the
+/// live line (`otto_agent_protocol::live_line`) is structured-runtime only.
 pub fn phase_line(p: &Phase, provider: &str) -> String {
     match p {
         Phase::Booting => format!("⏳ starting {provider} session"),

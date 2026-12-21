@@ -8841,3 +8841,16 @@ it. `otto.report_flow_finding` uses the finding status route when
 `finding_id` is supplied. Run-ID tools accept `workspace_id` as a constraint.
 Workspace-pinned tokens supply it, and the REST handler compares it with the
 stored run's workspace. See [live Thread Flow events](./ws.md#thread-flow-updates).
+
+**Live line (Thread Flows agents + Workflows steps).** `ThreadFlowAgent` gains
+`last_message?: string|null` (the agent's newest message this turn, redacted,
+whitespace-collapsed, ≤ 400 chars), `last_activity_at?: string|null` and
+`quiet_secs: number` (migration 0315); `activity` is now the live line
+("Editing src/x.rs", "Running cargo test -p x", "Ran cargo test · exit 1",
+"Waiting for approval", "Thinking"). Quiet = no timeline change, no output and
+no open command/tool on a live process: ≥ 240 s shown as quiet, ≥ 600 s one
+nudge, ≥ 1200 s status `stalled` + a root-thread notice (nothing is stopped).
+`NodeRunState.activity` (`NodeActivity`) gains `live?: LiveLine` =
+`{ activity, detail?, last_message?, last_activity_at?, tool_kind? }`
+(`tool_kind`: edit|command|read|search|web|tool|subagent|approval|thinking|message).
+Only a tool call's subject is shown, never its output; PTY steps have no `live`.

@@ -391,6 +391,7 @@ impl AgentRuntime {
                     activity.phase = if look.turn { "Working" } else { "Finishing" }.into();
                 }
                 activity.last_progress_at = Some(activity.updated_at);
+                activity.live = live_of(&root.lock(), since, look.turn);
                 on(StepEvent::Activity(activity));
                 last_report = look.last_activity.map(|at| (at, now));
                 heartbeat_due = None;
@@ -846,25 +847,28 @@ fn state_has_active_work(st: &State) -> bool {
         return true;
     }
     let recent = st.last_provider_activity().elapsed() < ACTIVE_STREAM_WINDOW;
+    // An open tool item counts only while the agent's process lives: a
+    // crashed agent leaves its last command "running" forever.
     st.turn.as_ref().is_some_and(|turn| {
-        st.proj.items.values().any(|item| {
-            item.turn_id.as_ref() == Some(&turn.id)
-                && item.status == TurnItemStatus::Running
-                && match item.kind {
-                    TurnItemKind::CommandExecution { .. }
-                    | TurnItemKind::DynamicTool { .. }
-                    | TurnItemKind::WebSearch { .. }
-                    | TurnItemKind::FileChange { .. }
-                    | TurnItemKind::Subagent { .. } => true,
-                    TurnItemKind::Reasoning {
-                        streaming: true, ..
+        st.proc.is_some()
+            && st.proj.items.values().any(|item| {
+                item.turn_id.as_ref() == Some(&turn.id)
+                    && item.status == TurnItemStatus::Running
+                    && match item.kind {
+                        TurnItemKind::CommandExecution { .. }
+                        | TurnItemKind::DynamicTool { .. }
+                        | TurnItemKind::WebSearch { .. }
+                        | TurnItemKind::FileChange { .. }
+                        | TurnItemKind::Subagent { .. } => true,
+                        TurnItemKind::Reasoning {
+                            streaming: true, ..
+                        }
+                        | TurnItemKind::AssistantMessage {
+                            streaming: true, ..
+                        } => recent,
+                        _ => false,
                     }
-                    | TurnItemKind::AssistantMessage {
-                        streaming: true, ..
-                    } => recent,
-                    _ => false,
-                }
-        })
+            })
     })
 }
 
@@ -964,6 +968,24 @@ fn subagents(proj: &Projection, since: u32) -> Vec<otto_core::workflows::Subagen
 }
 
 /// A step's activity from its sub-agent rows.
+/// The step's live line: the timeline items of its turns (ordinal above
+/// `since`), with the newest provider activity (output included) as its time.
+fn live_of(st: &State, since: u32, running: bool) -> Option<otto_core::agent_runtime::LiveLine> {
+    let items = st
+        .proj
+        .turns
+        .values()
+        .filter(|t| t.ordinal > since)
+        .filter_map(|t| st.proj.items_by_turn.get(&t.id))
+        .flatten()
+        .filter_map(|id| st.proj.items.get(id));
+    let mut line = crate::live_line::project(items, &st.session.cwd, running)?;
+    let quiet =
+        chrono::Duration::from_std(st.last_provider_activity().elapsed()).unwrap_or_default();
+    line.last_activity_at = line.last_activity_at.max(Some(chrono::Utc::now() - quiet));
+    Some(line)
+}
+
 fn sub_activity(
     rows: &[otto_core::workflows::SubagentActivity],
 ) -> otto_core::workflows::NodeActivity {
@@ -978,5 +1000,6 @@ fn sub_activity(
         pending_tasks: running as u32,
         subagents: rows.to_vec(),
         hold_reason: None,
+        live: None,
     }
 }

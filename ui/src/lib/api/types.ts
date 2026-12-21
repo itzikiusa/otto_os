@@ -69,6 +69,7 @@ export type { SessionUsage, UsageReport, UsageSummary, UnattendedBudget, Unatten
 export * from './types/worktree-ready';
 export * from './types/vault';
 export * from './types/workflows';
+export * from './types/live-line';
 
 /** Optional params on steps that launch a new workflow agent thread. */
 export interface WorkflowThreadOptions {

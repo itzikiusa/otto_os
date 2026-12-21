@@ -38,6 +38,7 @@ pub mod fakes {
 pub mod holder;
 pub mod host;
 mod http;
+pub mod live_line;
 mod native_work;
 pub mod pi;
 pub mod process;

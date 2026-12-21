@@ -978,6 +978,16 @@ pub struct ThreadFlowAgent {
     pub last_heartbeat_at: DateTime<Utc>,
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
+    /// The agent's newest message of this turn (redacted, ≤ 400 chars).
+    #[serde(default)]
+    pub last_message: Option<String>,
+    /// When the agent last produced anything (a timeline change or output).
+    #[serde(default)]
+    pub last_activity_at: Option<DateTime<Utc>>,
+    /// Seconds without progress while running (0 while a command runs or the
+    /// agent waits on a person or the heavy lock). See `watchdog::QUIET_AFTER`.
+    #[serde(default)]
+    pub quiet_secs: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -251,6 +251,10 @@ pub struct NodeActivity {
     /// Why the engine is holding a step that looks idle, when it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_reason: Option<String>,
+    /// What the agent is doing right now (structured runtime only; the PTY
+    /// runner has no timeline items and leaves it `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<crate::agent_runtime::LiveLine>,
 }
 
 // ---------------------------------------------------------------------------
