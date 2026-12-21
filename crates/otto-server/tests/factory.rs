@@ -231,14 +231,87 @@ async fn factory_items_follow_their_run_and_stay_in_their_workspace() {
     assert_eq!(detail["branch"], "factory/F-1", "{detail}");
     let gate = detail["gates"][0]["id"].as_str().unwrap().to_string();
     let url = format!("{base}/factory/items/{id}/gates/{gate}");
-    let resolved = post(
-        url.clone(),
-        json!({"action":"answer","answer":"answer from HTTP"}),
+
+    // An agent's credential (here: an agent session's API token, the kind
+    // the run's own agents hold) may read the item but not act as the person:
+    // resolve, control, directions, the pull request and delete are 403.
+    let now = chrono::Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO sessions (id, workspace_id, kind, provider, title, status, cwd, created_by, created_at, last_active_at)
+         VALUES ('factory-agent', ?, 'agent', 'claude', 't', 'idle', '/tmp', ?, ?, ?)",
     )
-    .await;
-    assert_eq!(resolved.status(), 200);
-    let again = post(url, json!({"action":"answer","answer":"again"})).await;
+    .bind(&ws.id)
+    .bind(&owner.id)
+    .bind(&now)
+    .bind(&now)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let agent = auth
+        .issue_session_api_token(&owner.id, &"factory-agent".to_string())
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(
+        get(format!("{base}/factory/items/{id}"), agent.clone())
+            .await
+            .status(),
+        200
+    );
+    for (method, path, body) in [
+        (
+            "POST",
+            format!("gates/{gate}"),
+            json!({"action":"answer","answer":"from an agent"}),
+        ),
+        ("POST", "control".into(), json!({"action":"stop"})),
+        (
+            "POST",
+            "directions".into(),
+            json!({"message":"do it my way"}),
+        ),
+        (
+            "POST",
+            "pull-request".into(),
+            json!({"title":"t","body":"","draft":false,"head_guard":"x"}),
+        ),
+        ("DELETE", String::new(), json!({})),
+    ] {
+        let url = format!("{base}/factory/items/{id}/{path}");
+        let url = url.trim_end_matches('/');
+        let res = http
+            .request(method.parse().unwrap(), url)
+            .bearer_auth(&agent)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 403, "{method} {url}");
+    }
+
+    // Two resolves at once: the gate is claimed before its effect, so one
+    // answers the question and the other gets 409 (the effect runs once).
+    let (a, b) = tokio::join!(
+        post(
+            url.clone(),
+            json!({"action":"answer","answer":"answer from HTTP"})
+        ),
+        post(url.clone(), json!({"action":"answer","answer":"again"})),
+    );
+    let mut codes = [a.status().as_u16(), b.status().as_u16()];
+    codes.sort_unstable();
+    assert_eq!(codes, [200, 409]);
+    let again = post(url, json!({"action":"answer","answer":"later"})).await;
     assert_eq!(again.status(), 409);
+    let after: Value = get(format!("{base}/factory/items/{id}"), bearer.clone())
+        .await
+        .json()
+        .await
+        .unwrap();
+    let answered = (after["log"].as_array().unwrap().iter())
+        .filter(|l| l["text"].as_str().is_some_and(|t| t.contains("→ ")))
+        .count();
+    assert_eq!(answered, 1, "{}", after["log"]);
 
     // Delete only once finished: stop it first (control → the run's Cancel).
     let del = http

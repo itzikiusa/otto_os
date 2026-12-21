@@ -201,6 +201,7 @@ async fn delete(
     Path(id): Path<Id>,
 ) -> ApiResult<Json<Value>> {
     let row = item(&f, &user, auth.as_deref(), &id, WorkspaceRole::Editor).await?;
+    person_only(auth.as_deref(), "delete an item")?;
     f.delete(&row).await?;
     Ok(Json(json!({"deleted": true})))
 }
@@ -213,6 +214,9 @@ async fn control(
     Json(req): Json<ControlReq>,
 ) -> ApiResult<Json<FactoryItemDetail>> {
     let row = item(&f, &user, auth.as_deref(), &id, WorkspaceRole::Editor).await?;
+    // Stop, resume and retry redirect the run and are logged as the person:
+    // an agent's credential (the run's own, too) may not do them.
+    person_only(auth.as_deref(), "control the item")?;
     let person = auth.as_deref().is_some_and(AuthContext::is_person);
     f.control(&row, &user, person, req).await?;
     fresh(&f, &id).await
@@ -226,6 +230,9 @@ async fn resolve(
     Json(req): Json<ResolveGateReq>,
 ) -> ApiResult<Json<FactoryItemDetail>> {
     let row = item(&f, &user, auth.as_deref(), &id, WorkspaceRole::Editor).await?;
+    // A gate is the person's call (approve the plan, waive a check, send a
+    // fix direction): never an agent's, which would approve its own work.
+    person_only(auth.as_deref(), "resolve a gate")?;
     f.resolve_gate(&row, &user, &gate, req).await?;
     fresh(&f, &id).await
 }
