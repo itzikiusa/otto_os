@@ -80,8 +80,10 @@ See [api.md § Factory](../contracts/api.md#factory). Live updates come as
 
 - Otto never merges and never deploys; `deploy` is in the stage type but not
   offered.
-- Command checks are run by Otto itself where it can (`run_by: "otto"`,
-  with the measured duration); the rest by the agents (`run_by: "agent"`).
+- Checks are run by the agents (`run_by: "agent"`). Only when the run's
+  settings turn on daemon-run checks (`checks_run_by_daemon`, off by
+  default) does Otto run command checks itself (`run_by: "otto"`, with the
+  measured duration).
 - Each item's run works on its own branch, `factory/<key>` (e.g.
   `factory/F-12`), in its own worktree: your checkout is not touched.
 - There are no acceptance criteria, risks or time estimates.
