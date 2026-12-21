@@ -47,17 +47,17 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { toastError } from '../../lib/toastError';
-  import { showProfileMenu, loadCopyTools } from './connectionMenu';
-  import { manualChecks } from './connectionChecks.svelte';
-  import { environmentLabel, copySummary, addressMatches } from './connectionEndpoints';
+  import { loadErrorText } from '../../lib/loadError';
   import { copyWithToast } from '../../lib/clipboard';
+  import { connectionUriWithoutPassword } from './connectionUriFormat';
   import { popoutItems } from '../../lib/popoutMenu';
   import { lsGet, lsSet } from '../../lib/storage';
   import { plural } from '../../lib/plural';
+  import { buildDbCliSnippet, cliLabelForKind } from '../../lib/database/cliSnippet';
   import { directorySessions } from './directorySessions.svelte';
   import { rel } from '../../lib/stores/now.svelte';
   import type { ConnectionPrefill } from './ConnectionForm.svelte';
-  import type { BrokerCluster, Connection, ConnectionKind, ConnectionSection } from '../../lib/api/types';
+  import type { BrokerCluster, Connection, ConnectionKind, ConnectionSection, DbTestResult, TestConnectionResp } from '../../lib/api/types';
   import {
     DATABASE_KINDS as DB_KINDS, KIND_LABEL, KIND_ORDER, buildSectionIndex, fromCluster, fromConnection, directoryGroups, recentIds, directoryColumns, type LibraryView, type DirectoryOrder, rankItems,
     resolveActiveSearchItem, stepSearchSelection, type ListItem,
@@ -68,8 +68,6 @@
   const ImportLazy = lazyComponent(() => import('./ConnectionImportDialog.svelte'));
   const ClusterFormLazy = lazyComponent(() => import('../brokers/ClusterForm.svelte')); // ui-guards: allow — Kafka clusters are created from this list
   const SftpLazy = lazyComponent(() => import('./SftpBrowser.svelte'));
-  const RecoveryLazy = lazyComponent(() => import('./RouteRecovery.svelte'));
-  const DrainLazy = lazyComponent(() => import('./DrainConnection.svelte'));
   const AccessLazy = lazyComponent(() => import('../../lib/components/ResourceAccess.svelte'));
   const ALL_KINDS: ConnectionKind[] = ['ssh', ...DB_KINDS, 'custom'];
   const isDb = (c: Connection): boolean => DB_KINDS.includes(c.kind);
@@ -128,7 +126,7 @@
       section = null;
     }
   });
-  const checks = manualChecks();
+  let testing = $state.raw<Record<string, true>>({});
   const sessions = directorySessions();
   const allItems = $derived([
     ...connectionList.rows.map(fromConnection),
@@ -196,9 +194,7 @@
   const workbench = untrack(() => workbenchOpenState.focusedId());
   let activeSearchId = $state<string | null>(prior?.workbench === workbench ? prior.id : workbench ?? prior?.id ?? null);
   let detailsId = $state<string | null>(null);
-  const details = $derived(detailsId ? results.find(i => i.id === detailsId) ?? itemIndex.byId.get(detailsId) : undefined);
-  const sharedHop = $derived(hasQuery && shown.length > 1 &&
-    shown.some(i => i.hops?.some(h => addressMatches(h, q.trim().toLowerCase(), true))));
+  const details = $derived(detailsId ? itemIndex.byId.get(detailsId) : undefined);
   $effect(() => { if (details?.conn) untrack(() => warmRowAccess(details?.conn)); });
   // Recent links carry a device-local visit ID. Resolve it again in this
   // account and workspace. Opening details must never start a connection.
@@ -256,10 +252,7 @@
   }
   function handleRowActivate(e: MouseEvent, item: ListItem): void { if (e.detail < 2) open(item); }
   function handleRowDetails(item: ListItem): void { selectRow(item.id, document.activeElement === searchInput); detailsId = item.id; }
-  function handleRowWarm(item: ListItem): void {
-    warmRowAccess(item.conn);
-    if (item.conn) void loadCopyTools().catch(() => {});
-  }
+  function handleRowWarm(item: ListItem): void { warmRowAccess(item.conn); }
   // Preload the view only. Inspecting, scrolling or right-clicking must
   // never create a database connection, even briefly.
   function handleRowPrewarm(): void {
@@ -332,8 +325,7 @@
       }
     } else if (e.key === 'Enter' && activeSearchItem) {
       e.preventDefault();
-      if (sharedHop) handleRowDetails(activeSearchItem);
-      else open(activeSearchItem);
+      open(activeSearchItem);
     } else if (e.key === 'Escape' && q) {
       e.preventDefault();
       q = '';
@@ -385,14 +377,12 @@
     router.go(`database/${item.id}`);
   }
   function rowStatus(item: ListItem) {
-    return checks.busy(item.id) ? null : sessions.status(item);
+    return testing[item.id] ? null : sessions.status(item);
   }
   let form = $state.raw<{ existing: Connection | null; prefill: ConnectionPrefill | null; kinds: ConnectionKind[] } | null>(null);
   let importOpen = $state(false);
   let clusterForm = $state.raw<{ cluster: BrokerCluster | null } | null>(null);
   let sftpFor = $state.raw<Connection | null>(null);
-  let recoveryFor = $state.raw<Connection | null>(null);
-  let drainFor = $state.raw<Connection | null>(null);
   let accessFor = $state.raw<Connection | null>(null);
   function closeSftp(): void {
     sftpFor = null; // SftpBrowser releases its state and in-flight operations on destroy.
@@ -401,7 +391,7 @@
     resourceAccess.subscribe((change) => {
       if (change.type !== 'reset' || !change.identity) return;
       form = clusterForm = null;
-      sftpFor = accessFor = drainFor = recoveryFor = null;
+      sftpFor = accessFor = null;
       importOpen = false;
       q = environment = '';
       sessionsOpen = false; collapsed = []; positions.clear(); view = 'library'; order = null; recent = [];
@@ -471,6 +461,27 @@
     void resourceAccess.load('connection', c.id);
   }
 
+  async function test(c: Connection): Promise<void> {
+    if (testing[c.id]) return;
+    const current = connectionList.captureRevision(c);
+    testing = { ...testing, [c.id]: true };
+    try {
+      if (isDb(c)) {
+        const r = await api.post<DbTestResult>(`/connections/${encodeURIComponent(c.id)}/db/test`, {});
+        if (current()) connectionList.recordCheck(c.id, { ok: r.ok, message: r.message, latencyMs: r.latency_ms ?? null, serverVersion: r.server_version ?? null });
+      } else {
+        const r = await api.post<TestConnectionResp>(`/connections/${encodeURIComponent(c.id)}/test`, {});
+        if (current()) connectionList.recordCheck(c.id, { ok: r.ok, message: r.message, latencyMs: r.latency_ms });
+      }
+    } catch (e) {
+      const reason = loadErrorText(e);
+      if (current()) connectionList.recordCheck(c.id, { ok: false, message: `Test couldn’t complete — ${reason}`, latencyMs: null });
+    } finally {
+      const { [c.id]: _, ...rest } = testing;
+      testing = rest;
+    }
+  }
+
   async function openBesideAgents(c: Connection): Promise<void> {
     const { database } = await import('../../lib/stores/database.svelte');
     await database.loadConnections();
@@ -506,39 +517,34 @@
 
   function connMenu(e: MouseEvent, c: Connection): void {
     warmRowAccess(c);
-    showProfileMenu(e, c, profileActions);
-  }
-  function profileActions(c: Connection, tools?: typeof import('./connectionCopy')): MenuItem[] {
+    const cli = buildDbCliSnippet(c);
+    const cliName = cliLabelForKind(c.kind);
+    const uri = connectionUriWithoutPassword(c);
     const admin = can(c, 'configure', 'admin');
-    return [
+    ctxMenu.show(e, [
       { label: isDb(c) ? 'Open' : 'Open terminal', icon: isDb(c) ? 'db' : 'terminal', action: () => open(fromConnection(c)) },
       previewAction(c.id),
-      copyAction(fromConnection(c)),
-      ...(isDb(c) && workbenchOpenState.dbStoreLoaded && workbenchOpenState.openConnIds.includes(c.id)
-        ? [{ label: 'Close when idle…', action: () => (drainFor = c) }] : []),
-      ...(c.kind === 'ssh' && auth.isRoot ? [{ label: 'Recheck routes…', action: () => (recoveryFor = c) }] : []),
       pins.action(fromConnection(c)),
       ...(isDb(c) ? [{ label: 'Open beside agents (split)', icon: 'split', action: () => void openBesideAgents(c) }] : []),
       ...(c.kind === 'ssh' && can(c, 'sftp_read', 'view') ? [{ label: 'Browse files (SFTP)', icon: 'folder', action: () => (sftpFor = c) }] : []),
-      ...(tools?.copyActions(c) ?? []),
+      ...(cli && cliName ? [{ label: `Copy as ${cliName}`, icon: 'copy', action: () => void copyWithToast(cli, `${cliName} command`) }] : []),
+      ...(uri ? [{ label: 'Copy connection URI (no password)', icon: 'copy', action: () => void copyWithToast(uri, 'Connection URI') }] : []),
       ...(isDb(c) ? popoutItems(`database/${c.id}`, c.name) : []),
       { separator: true },
-      { label: 'Test', icon: 'refresh', disabled: checks.busy(c.id), action: () => void checks.test(fromConnection(c)) },
+      { label: 'Test', icon: 'refresh', disabled: !!testing[c.id], action: () => void test(c) },
       ...(admin ? [{ label: 'Edit', icon: 'edit', action: () => edit(c) }] : []),
       ...(admin && auth.isRoot ? [{ label: 'Duplicate without password', icon: 'copy', action: () => void showPrompt({ action: 'duplicate', profile: c, edit }) }] : []),
       ...(admin && connectionList.sections.length > 0 ? [{ label: 'Move to section', icon: 'folder', children: moveItems(c.section_id, (id) => void moveTo(c, id)) }] : []),
-      { label: auth.isRoot || can(c, 'manage_access', 'admin') ? 'Access…' : 'My access…', icon: 'key', action: () => (accessFor = c) },
+      ...(auth.isRoot || can(c, 'manage_access', 'admin') ? [{ label: 'Access…', icon: 'key', action: () => (accessFor = c) }] : []),
       ...(admin ? [{ separator: true }, { label: 'Delete…', icon: 'trash', danger: true, action: () => void showPrompt({ action: 'removeProfile', profile: c }) }] : []),
-    ];
+    ]);
   }
 
   function clusterMenu(e: MouseEvent, cl: BrokerCluster): void {
     ctxMenu.show(e, [
       { label: 'Open', icon: 'split', action: () => open(fromCluster(cl)) },
       previewAction(cl.id),
-      copyAction(results.find(i => i.id === cl.id) ?? fromCluster(cl)),
       pins.action(fromCluster(cl)),
-      { label: 'Test', icon: 'refresh', disabled: checks.busy(cl.id), action: () => void checks.test(fromCluster(cl)) },
       { label: 'Open in Message Brokers page', icon: 'split', action: () => { brokers.select(cl.id); router.go('brokers'); } },
       { separator: true },
       { label: 'Edit…', icon: 'edit', action: () => (clusterForm = { cluster: cl }) },
@@ -590,10 +596,10 @@
     }
   }
 
-  function copyAction(item: ListItem): MenuItem {
-    return { label: 'Copy details with environment', icon: 'copy', action: () => void copyWithToast(copySummary(item), 'Connection details') };
+  function envWord(i: ListItem): string {
+    const env = i.environment === 'prod' ? 'Production' : i.environment === 'staging' ? 'Staging' : i.environment === 'dev' ? 'Development' : '';
+    return [env, i.readOnly ? 'read-only' : ''].filter(Boolean).join(' · ');
   }
-  const envWord = (item: ListItem) => environmentLabel(item, sharedHop);
   const subtitle = $derived(ws.currentId && connectionList.loaded && allItems.length > 0 ? `${allItems.length} saved` : undefined);
 </script>
 <svelte:window onkeydown={focusSearch} />
@@ -719,12 +725,12 @@
   <!-- Capture focus and Escape immediately, including during a cold import. -->
   <Modal title="Connection details" width={480} onclose={() => (detailsId = null)}>
     <LazyMount lazy={OverviewLazy} what="connection details" props={{
-      item, items: allItems, onpeer: (peer: ListItem) => handleRowDetails(peer), label: item.name, identity: labels.get(item.id), folder: pathOfSection(item.sectionId), onreveal: () => revealProfile(item),
+      item, label: item.name, identity: labels.get(item.id), folder: pathOfSection(item.sectionId), onreveal: () => revealProfile(item),
       oncopy: () => copyWithToast(item.destination, 'Destination'),
       onedit: item.conn && can(item.conn, 'configure', 'admin') ? () => { detailsId = null; if (item.conn) edit(item.conn); } : undefined,
       pin: pins.action(item), pinned: pins.isPinned(item),
       status: rowStatus(item), environment: envWord(item), onopen: () => open(item),
-      check: connectionList.checks[item.id], ontest: () => void checks.test(item),
+      check: connectionList.checks[item.id], ontest: item.conn ? () => item.conn && void test(item.conn) : undefined,
     }} />
   </Modal>
 {/if}
@@ -738,7 +744,7 @@
       lastUsed={view === 'recent' && item.lastOpened ? rel(Date.parse(item.lastOpened)) : ''}
       onselect={selectRow} onstep={stepRow} tabbable={tabStop === item.id}
       selected={(activeSearchItem?.id ?? activeSearchId) === item.id} optionId={hasQuery ? searchOptionId(item.id) : undefined}
-      onactivate={handleRowActivate} ondetails={handleRowDetails} onwarm={handleRowWarm} onprewarm={handleRowPrewarm} onmenu={itemMenu} ontest={checks.test} />
+      onactivate={handleRowActivate} ondetails={handleRowDetails} onwarm={handleRowWarm} onprewarm={handleRowPrewarm} onmenu={itemMenu} ontest={test} />
   {/snippet}</WindowedRows>
   {/key}
 {/snippet}
@@ -758,15 +764,9 @@
 {#if sftpFor}
   <LazyMount lazy={SftpLazy} what="the SFTP browser" quiet onerror={closeSftp} props={{ conn: sftpFor, onclose: closeSftp }} />
 {/if}
-{#if recoveryFor}
-  <LazyMount lazy={RecoveryLazy} what="route checks" props={{ profile: recoveryFor, items: allItems, check: checks.test, onclose: () => recoveryFor = null }} />
-{/if}
-{#if drainFor}
-  <LazyMount lazy={DrainLazy} what="active queries" props={{ profile: drainFor, onclose: () => drainFor = null }} />
-{/if}
 {#if accessFor}
   <Modal title={`Access · ${accessFor.name}`} width={820} onclose={() => (accessFor = null)}>
-    <LazyMount lazy={AccessLazy} what="access settings" variant="panel" props={{ kind: 'connection', resourceId: accessFor.id, selfOnly: !auth.isRoot && !can(accessFor, 'manage_access', 'admin') }} />
+    <LazyMount lazy={AccessLazy} what="access settings" variant="panel" props={{ kind: 'connection', resourceId: accessFor.id }} />
   </Modal>
 {/if}
 

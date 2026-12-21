@@ -121,10 +121,6 @@ class ThreadMeta {
   private writeSeen(id: string): void {
     if ((typeof document !== 'undefined' && document.hidden) || runtimeThreads.removed(id)) return;
     const rt = runtimeThreads.get(id);
-    // A background seen mark advances last_sequence. Keep an approval's
-    // exact revision valid on all devices until the pending turn resolves.
-    // The focused thread schedules a fresh mark on turn.terminal.
-    if (rt?.status === 'awaiting_permission') return;
     const owner = rt?.created_by ?? this.session(id)?.created_by;
     if (!owner || owner !== auth.me?.id) return;
     const ended = this.endedAt(id);

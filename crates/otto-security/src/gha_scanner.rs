@@ -993,17 +993,6 @@ pub fn scan_roots_blocking(
         return Ok(None);
     }
 
-    let active_rules: Vec<String> = [
-        "otto-gha-env-injection",
-        "otto-gha-excessive-permissions",
-        "otto-gha-hardcoded-secret",
-        "otto-gha-pwn-request",
-        "otto-gha-script-injection",
-        "otto-gha-unpinned-action",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect();
     let now = crate::store::now();
     let run = EngineRun {
         name: ENGINE_NAME.into(),
@@ -1018,12 +1007,6 @@ pub fn scan_roots_blocking(
             peak_rss_bytes: 0,
         },
         mode: ScanMode::Full,
-        provenance: Some(crate::EngineProvenance {
-            rule_pack_revision: Some(format!("{ENGINE_NAME}@{ENGINE_VERSION}")),
-            active_rules,
-            active_rules_recorded: true,
-            ..Default::default()
-        }),
     };
 
     Ok(Some((run, findings)))

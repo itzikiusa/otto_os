@@ -342,7 +342,6 @@ export async function performMutateFs(
   op: 'mkdir' | 'create_file' | 'rename' | 'delete' | 'duplicate',
   path: string,
   destPath?: string,
-  expectedSha?: string,
 ): Promise<boolean> {
   // A typed destination ("src/x.ts") is project-relative; tabs and the tree key on absolute paths.
   path = host.resolvePath(path);
@@ -359,7 +358,6 @@ export async function performMutateFs(
       op,
       path,
       dest_path: destPath,
-      ...(op === 'delete' && expectedSha ? { expected_sha256: expectedSha } : {}),
       local_history_enabled: prefs.localHistoryEnabled,
       local_history_retention_days: prefs.localHistoryRetentionDays,
     });

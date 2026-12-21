@@ -81,21 +81,10 @@ pub(in crate::workflow_engine) async fn execute(
         .await
         .map_err(|e| otto_core::Error::Internal(format!("{kind}: {e}")))?;
     cancel.0 = None;
-    // The workflow persists the step error. Use the same safe diagnostic as
-    // database HTTP responses, including the Keychain recovery instruction.
-    let result = result.map_err(|e| match e.public_message() {
+    let result = result.map_err(|e| match e.to_string() {
         m if m.contains(READ_ONLY_PREFIX) => otto_core::Error::Forbidden(format!(
             "db_query is read-only: use a Write SQL step for this statement ({m})"
         )),
-        // Preserve a revoked or expired grant as an authorization failure
-        // instead of reporting a database outage to the workflow operator.
-        _ if matches!(
-            e,
-            otto_core::Error::Forbidden(_) | otto_core::Error::NotFound(_)
-        ) =>
-        {
-            e
-        }
         m => otto_core::Error::Upstream(format!("{kind}: {m}")),
     })?;
     let rows_returned = result.rows.len();

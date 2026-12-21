@@ -41,8 +41,6 @@
   import { argoOpen } from './argoOpen.svelte';
   import { forgetArgoLinks } from './argoLinks';
   import ArgoAppList from './ArgoAppList.svelte';
-  import RollbackReview from './RollbackReview.svelte';
-  import { verify, traffic, type Watch } from './deployment';
   import ArgoAppPage from './ArgoAppPage.svelte';
 
   const SyncModal = lazyComponent(() => import('./ArgoSyncModal.svelte'));
@@ -85,8 +83,6 @@
   let tree = $state.raw<ArgoCdTree | null>(null);
   let rollouts = $state.raw<ArgoCdRollout[]>([]);
   let detailError = $state('');
-  let watches = $state<Record<string, Watch>>({});
-  let review = $state.raw<{ key: string; current: ArgoCdHistoryEntry; entry: ArgoCdHistoryEntry }>();
   let syncOpen = $state(false);
   let sheetOpen = $state(false);
 
@@ -102,11 +98,8 @@
     const [connection, app, ns] = parsed;
     return { connection, app, ns: ns || undefined };
   });
-  const watch = $derived(refKey ? watches[refKey] : undefined);
-  const verification = $derived(watch && detail && tree ? verify(watch, detail, tree) : null);
   /** A sync or a rollout is moving: read the application more often. */
   const busy = $derived(
-    (watch && verification?.state === 'waiting' && Date.now() - watch.accepted < 600000) ||
     detail?.operation?.phase === 'Running' || detail?.operation?.phase === 'Terminating' || detail?.health === 'Progressing',
   );
 
@@ -138,7 +131,6 @@
       tree = warm?.tree ?? null;
       rollouts = warm?.rollouts ?? [];
       detailError = '';
-      review = undefined;
       syncOpen = false;
       sheetOpen = false;
     });
@@ -177,7 +169,6 @@
       if (push) setPhone(true);
       return;
     }
-    review = undefined;
     syncOpen = false;
     sheetOpen = false;
     selKey = key;
@@ -232,9 +223,6 @@
         d.resources.some((x) => x.kind === 'Rollout') ? argocdApi.rollouts(r, signal) : Promise.resolve([]),
       ]);
       if (!still()) return true;
-      if (watch && !watch.started && refKey && d.last_operation?.started_at && d.last_operation.started_at !== watch.previous && !d.last_operation.dry_run) {
-        watches[refKey] = { ...watch, started: d.last_operation.started_at };
-      }
       detail = d;
       tree = t;
       rollouts = ro;
@@ -278,14 +266,8 @@
   }
 
   const appAction = (id: 'refresh' | 'hard_refresh' | 'stop') => ref && trackAction(runAppAction(conn, ref, id));
-  function resourceAction(action: string, target: ArgoTarget) {
-    const ro = rollouts.find(x => x.name === target.name && x.namespace === target.namespace && target.kind === 'Rollout');
-    const weights = ro && ro.strategy === 'canary' && ['resume','promote-full','skip-current-step'].includes(action) ? traffic(ro, action === 'promote-full') : '';
-    if (ref) trackAction(runResourceAction(conn, ref, action, target, weights));
-  }
-  function rollback(entry: ArgoCdHistoryEntry) {
-    if (refKey && detail?.history[0]) review = { key:refKey, current:detail.history[0], entry };
-  }
+  const resourceAction = (action: string, target: ArgoTarget) => ref && trackAction(runResourceAction(conn, ref, action, target));
+  const rollback = (e: ArgoCdHistoryEntry) => ref && trackAction(runRollback(conn, ref, e));
   const setTab = (t: ArgoTab) => {
     tab = t;
     setArgoViewState(connId, { tab: t });
@@ -392,7 +374,7 @@
             onaction={() => void openExternal(conn.url)}
           />
         {:else if selApp && ref}
-          {#key refKey}
+          {#key selKey}
             <ArgoAppPage
               {conn}
               {ref}
@@ -400,8 +382,6 @@
               {detail}
               {tree}
               {rollouts}
-              {verification}
-              ondismiss={() => { if (refKey) delete watches[refKey]; }}
               error={detailError}
               {canEdit}
               {tab}
@@ -434,22 +414,13 @@
   </PageBody>
 </div>
 
-{#if review && review.key === refKey && ref && review.current.id === detail?.history[0]?.id && !detail?.auto_sync}
-  <RollbackReview {apps} current={review.current} entry={review.entry} r={ref}
-    onclose={() => review = undefined}
-    onreview={(sequence) => {
-      if (review && ref) trackAction(runRollback(conn, ref, review.entry, sequence, review.current));
-      review = undefined;
-    }} />
-{/if}
 {#if syncOpen && detail && ref && SyncModal.component}
   <SyncModal.component
     {conn}
     r={ref}
     {detail}
     onclose={() => (syncOpen = false)}
-    ondone={(res: ArgoCdActionResult, target: ArgoAppRef, tracking?: Watch) => {
-      if (tracking) watches[JSON.stringify([target.connection, target.app, target.ns ?? ''])] = tracking;
+    ondone={(res: ArgoCdActionResult, target: ArgoAppRef) => {
       if (ref === target) syncOpen = false;
       acted(res, target.connection);
     }}

@@ -67,7 +67,6 @@ pub struct OttoInvokeReq {
 pub async fn otto_tools_invoke(
     State(ctx): State<ServerCtx>,
     CurrentAuthContext(auth): CurrentAuthContext,
-    headers: axum::http::HeaderMap,
     untimed: Option<axum::Extension<crate::telemetry::UntimedMark>>,
     Query(q): Query<std::collections::HashMap<String, String>>,
     Json(req): Json<OttoInvokeReq>,
@@ -78,11 +77,6 @@ pub async fn otto_tools_invoke(
             mark.mark();
         }
     }
-    let client = ctx
-        .mcp
-        .register_bridge_client(&headers, &auth, crate::ui_bridge::calling_session(&auth))
-        .await;
-
     enforce_invoke_profile(&ctx.pool, &q, req.profile.as_deref(), &req.tool).await?;
     let mut env = governed_invoke(
         &ctx,
@@ -94,14 +88,11 @@ pub async fn otto_tools_invoke(
         q.get("mode").is_some_and(|m| m == "code"),
     )
     .await?;
-    ctx.mcp
-        .record_bridge_invocation(client, &req.tool, &env)
-        .await;
-    let bare = req.tool.strip_prefix("otto.").unwrap_or(&req.tool);
     // perf2/10-mcp R4: a UI tool's reply carries the calling session's UI
     // grant AFTER the call (it may just have been allowed or revoked), so the
     // stdio bridge re-lists from this field instead of a second request to
     // `GET /mcp/otto-server/enabled`.
+    let bare = req.tool.strip_prefix("otto.").unwrap_or(&req.tool);
     if crate::ui_commands::is_ui_tool(bare) {
         if let (Some(sid), Some(obj)) = (
             crate::ui_bridge::calling_session(&auth),
@@ -467,14 +458,18 @@ pub(crate) async fn governed_invoke(
     // bridge (session-bound, grant-gated, target-picked), not a self-call —
     // it needs `auth`'s session binding, which `execute_otto_tool` discards.
     if is_ui {
-        return Ok(dispatch_ui_call(
-            &stages,
-            arguments,
-            calling_session.as_ref(),
-            pending_audit,
-            started,
-        )
-        .await);
+        return Ok(
+            match crate::ui_bridge::run(ctx, auth, &short, arguments).await {
+                Ok(value) => pending_audit.finish_outward(Ok(value), started, None).await,
+                Err(e) => {
+                    let msg = otto_core::redact::redact_text(&e.message).value;
+                    pending_audit
+                        .finish_error(&format!("{}: {msg}", e.code), started)
+                        .await;
+                    ui_error_envelope(&e.code, &msg)
+                }
+            },
+        );
     }
     let result = if native_approval.is_some() {
         // This row records the authorization. The bridge uses the original
@@ -517,105 +512,6 @@ pub(crate) async fn governed_invoke(
     Ok(pending_audit
         .finish_outward(result, started, auto_approved_by.as_ref())
         .await)
-}
-
-/// Apply structured turn transitions as the runtime publishes them, before
-/// any UI command can arrive for that turn. The runtime supplies the owner.
-pub(crate) fn observe_runtime_turn(
-    guard: &otto_mcp::ui_control_guard::UiControlGuard,
-    event: &otto_core::event::Event,
-) {
-    use otto_core::agent_runtime::RuntimeEventBody;
-    let otto_core::event::Event::AgentRuntimeEvent {
-        owner_id,
-        session_id,
-        event,
-        ..
-    } = event
-    else {
-        return;
-    };
-    let RuntimeEventBody::ProviderTurnUpdated { provider_turn } = &event.body else {
-        return;
-    };
-    if provider_turn.status.is_terminal() {
-        if guard
-            .active_turn_for_session_for_owner(owner_id, session_id)
-            .as_deref()
-            == Some(provider_turn.id.as_str())
-        {
-            guard.clear_session_turn_for_owner(owner_id, session_id);
-        }
-    } else {
-        guard.set_session_turn_for_owner(owner_id, session_id, &provider_turn.id);
-    }
-}
-
-/// Announce the focus change before dispatch and close the matching intent
-/// and audit entry for each bridge outcome.
-async fn dispatch_ui_call(
-    stages: &OttoStages<'_>,
-    arguments: &Value,
-    calling_session: Option<&otto_core::domain::Session>,
-    pending_audit: otto_mcp::PendingAuditRow,
-    started: std::time::Instant,
-) -> Value {
-    let (ctx, auth, tool, short) = (stages.ctx, stages.auth, stages.tool, stages.short);
-    let sid = crate::ui_bridge::calling_session(auth)
-        .map(String::as_str)
-        .unwrap_or("anonymous-ui-session");
-    // The turn belongs to the runtime. An extra argument cannot retag
-    // activity under a different turn in the owner's audit trail.
-    let mut intent_arguments;
-    let intent_args = if arguments.get("turn_id").is_some() {
-        intent_arguments = arguments.clone();
-        if let Some(obj) = intent_arguments.as_object_mut() {
-            obj.remove("turn_id");
-        }
-        &intent_arguments
-    } else {
-        arguments
-    };
-    let intent = ctx.mcp.ui_control().begin_session_intent_for_owner(
-        &auth.effective_user.id,
-        sid,
-        calling_session,
-        tool,
-        short,
-        intent_args,
-    );
-    if !intent.executed {
-        pending_audit
-            .finish_error(&format!("{}: {}", intent.decision, intent.reason), started)
-            .await;
-        return ui_error_envelope(&intent.decision, &intent.reason);
-    }
-    match crate::ui_bridge::run(ctx, auth, short, arguments).await {
-        Ok(value) => {
-            ctx.mcp.ui_control().finish_pane_intent_for_owner(
-                &auth.effective_user.id,
-                &intent.intent_id,
-                true,
-                Some("allowed"),
-                None,
-            );
-            pending_audit.finish_outward(Ok(value), started, None).await
-        }
-        Err(e) => {
-            let msg = otto_core::redact::redact_text(&e.message).value;
-            ctx.mcp.ui_control().finish_pane_intent_for_owner(
-                &auth.effective_user.id,
-                &intent.intent_id,
-                false,
-                Some(&e.code),
-                Some(&msg),
-            );
-            pending_audit
-                .finish_error(&format!("{}: {msg}", e.code), started)
-                .await;
-            ui_error_envelope(&e.code, &msg)
-        }
-    }
 }
 
 fn bound_arguments(auth: &AuthContext, short: &str, arguments: &Value) -> Option<Value> {
@@ -1060,28 +956,6 @@ async fn deny_audit(ctx: &ServerCtx, audit: &mut NewCallLog, reason: &str) -> Va
     audit.decision = "denied".into();
     audit.decision_reason = Some(reason.to_string());
     let _ = ctx.mcp.call_log().insert(audit.clone()).await;
-    // Record refused UI commands into the grouped agent UI activity trail (OT-24.16).
-    let bare = audit.tool.strip_prefix("otto.").unwrap_or(&audit.tool);
-    if let (Some(owner), Some(spec)) = (
-        audit.caller_user_id.as_deref(),
-        crate::ui_commands::by_tool(bare),
-    ) {
-        let sid = audit
-            .caller_session_id
-            .as_deref()
-            .unwrap_or("anonymous-ui-session");
-        ctx.mcp.ui_control().evaluate_pane_intent_for_owner(
-            owner,
-            sid,
-            audit.caller_kind.as_deref().unwrap_or("Agent"),
-            "active-turn",
-            &audit.tool,
-            &spec.route,
-            reason,
-            !matches!(spec.risk, crate::ui_commands::Risk::Read),
-            false,
-        );
-    }
     json!({"decision":"denied","executed":false,"reason":reason})
 }
 
@@ -1647,7 +1521,10 @@ pub(crate) async fn execute_otto_tool(
         return ask_human_approval(ctx, user, args).await;
     }
     if tool == "request_secret" {
-        return crate::secret_request::execute(ctx, user, args, session).await;
+        return ctx
+            .agent_runtime
+            .request_secret(&ctx.events, args, session)
+            .await;
     }
     // A short-lived token of the effective user, so the self-call reuses the
     // target endpoint's native RBAC. Reused across calls for a minute and
@@ -1756,7 +1633,6 @@ pub async fn otto_server_status(
 pub async fn otto_server_enabled(
     State(ctx): State<ServerCtx>,
     CurrentAuthContext(auth): CurrentAuthContext,
-    headers: axum::http::HeaderMap,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> ApiResult<Json<Value>> {
     // `?profiles=a,b`: the resolved `ToolFilter` a stdio bridge narrows by.
@@ -1793,11 +1669,6 @@ pub async fn otto_server_enabled(
                 .map(|s| format!("otto.{s}")),
         );
     }
-    let client = ctx
-        .mcp
-        .register_bridge_client(&headers, &auth, crate::ui_bridge::calling_session(&auth))
-        .await;
-    ctx.mcp.record_bridge_catalog(client, enabled.len()).await;
     Ok(Json(json!({
         "enabled": enabled,
         "outward_enabled": outward_on,
@@ -2004,15 +1875,6 @@ pub async fn otto_server_config(
         settings
             .put(otto_sessions::mcp::CODE_MODE_DEFAULT_KEY, &json!(mode))
             .await?;
-        let summary = if mode {
-            "Enabled Code Mode as default MCP surface"
-        } else {
-            "Switched default MCP surface to Classic tools"
-        };
-        ctx.mcp
-            .config_revisions()
-            .record_config_change("code_mode_default", summary);
-        let _ = ctx.mcp.mark_external_clients_needing_update(summary).await;
         ctx.audit(otto_state::NewAuditEntry {
             user_id: Some(user.id.clone()),
             action: "mcp.code_mode.default".into(),
@@ -2031,10 +1893,6 @@ pub async fn otto_server_config(
                 .await
                 .map_err(ApiError)?,
         );
-        let _ = ctx
-            .mcp
-            .mark_external_clients_needing_update("Rotated Otto MCP bearer token")
-            .await;
         ctx.audit(otto_state::NewAuditEntry {
             user_id: Some(user.id.clone()),
             action: "mcp.otto_server.token_mint".into(),
@@ -2240,7 +2098,6 @@ pub struct GatewayInvokeReq {
 pub async fn gateway_invoke(
     State(ctx): State<ServerCtx>,
     CurrentUser(user): CurrentUser,
-    headers: axum::http::HeaderMap,
     Json(req): Json<GatewayInvokeReq>,
 ) -> ApiResult<Json<Value>> {
     let server = ctx.mcp.registry().get(&req.server_id).await?;
@@ -2277,7 +2134,6 @@ pub async fn gateway_invoke(
         caller_kind: "gateway".into(),
         direction: "outbound".into(),
         caller_session_id: req.session_id.clone(),
-        client_transport: Some(otto_mcp::ClientTransport::for_gateway(&headers)),
     };
     let invoke = || {
         ctx.mcp
@@ -2315,80 +2171,6 @@ pub async fn gateway_invoke(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn runtime_turns_scope_allowed_and_refused_ui_actions_to_the_owner() {
-        use otto_core::agent_runtime::{
-            ProviderTurn, ProviderTurnStatus, RuntimeEvent, RuntimeEventBody, TurnOrigin,
-        };
-        let guard = otto_mcp::ui_control_guard::UiControlGuard::new();
-        let publish = |id: &str, status: ProviderTurnStatus| {
-            let provider_turn = ProviderTurn {
-                id: id.into(),
-                ordinal: 1,
-                status,
-                started_at: None,
-                completed_at: None,
-                turn_token_usage: None,
-                context_used_tokens: None,
-                origin: TurnOrigin::User,
-                model: None,
-                effort: None,
-                input: None,
-            };
-            let event = RuntimeEvent {
-                session_id: "session".into(),
-                sequence: 1,
-                ts: chrono::Utc::now(),
-                body: RuntimeEventBody::ProviderTurnUpdated { provider_turn },
-            };
-            observe_runtime_turn(
-                &guard,
-                &otto_core::event::Event::AgentRuntimeEvent {
-                    workspace_id: "workspace".into(),
-                    owner_id: "alice".into(),
-                    session_id: "session".into(),
-                    event: std::sync::Arc::new(event),
-                },
-            );
-        };
-        publish("first", ProviderTurnStatus::Running);
-        guard.begin_session_intent_for_owner(
-            "alice",
-            "session",
-            None,
-            "otto.ui_state",
-            "ui_state",
-            &json!({}),
-        );
-        publish("first", ProviderTurnStatus::Completed);
-        publish("second", ProviderTurnStatus::Running);
-        publish("first", ProviderTurnStatus::Completed);
-        guard.evaluate_pane_intent_for_owner(
-            "alice",
-            "session",
-            "Agent",
-            "active-turn",
-            "otto.ui_open",
-            "git",
-            "denied",
-            true,
-            false,
-        );
-        publish("second", ProviderTurnStatus::Cancelled);
-        let groups = guard.activity_trail_for_owner("alice");
-        assert_eq!(groups.len(), 2);
-        assert!(groups
-            .iter()
-            .any(|g| g.turn_id == "first" && g.actions[0].executed));
-        assert!(groups
-            .iter()
-            .any(|g| g.turn_id == "second" && !g.actions[0].executed));
-        assert!(guard
-            .active_turn_for_session_for_owner("alice", "session")
-            .is_none());
-        assert!(guard.activity_trail_for_owner("bob").is_empty());
-    }
 
     // The pure catalog / routing / pin tests moved with the code to
     // `otto_mcp::outward`; these need `agent_refs` (server-side).

@@ -4075,7 +4075,6 @@ dependencies = [
  "otto-agent-protocol",
  "otto-agent-run",
  "otto-core",
- "otto-git-cmd",
  "otto-pty",
  "otto-review",
  "otto-sessions",
@@ -4150,7 +4149,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tonic",
- "tower",
  "tracing",
  "uuid",
 ]
@@ -4272,8 +4270,6 @@ dependencies = [
  "otto-netguard",
  "otto-ssh",
  "otto-state",
- "prost-reflect",
- "protox",
  "rdkafka",
  "reqwest",
  "rustls",
@@ -4306,7 +4302,6 @@ dependencies = [
  "libc",
  "otto-core",
  "otto-netguard",
- "otto-state",
  "reqwest",
  "scraper",
  "serde",
@@ -4382,7 +4377,6 @@ dependencies = [
  "roxmltree",
  "serde",
  "serde_json",
- "sha2 0.11.3",
  "shell-words",
  "sqlx",
  "tempfile",
@@ -4475,7 +4469,6 @@ dependencies = [
  "hex",
  "klickhouse",
  "mongodb",
- "nix 0.32.0",
  "otto-core",
  "otto-rbac",
  "otto-ssh",
@@ -4483,7 +4476,6 @@ dependencies = [
  "otto-telemetry",
  "rcgen",
  "redis",
- "regex",
  "reqwest",
  "rustls",
  "rustls-native-certs",
@@ -4542,19 +4534,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "otto-events"
-version = "0.7.0"
-dependencies = [
- "axum",
- "futures-util",
- "otto-core",
- "serde",
- "serde_json",
  "tokio",
  "tracing",
 ]
@@ -4700,22 +4679,16 @@ version = "0.7.0"
 dependencies = [
  "axum",
  "chrono",
- "dirs 7.0.0",
  "hex",
- "otto-agent-run",
- "otto-automation",
  "otto-context",
  "otto-core",
- "otto-git",
  "otto-orchestrator",
  "otto-sessions",
- "otto-skills",
  "otto-state",
  "otto-transcript",
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "sqlx",
  "tempfile",
  "tokio",
  "tracing",
@@ -4958,31 +4931,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "otto-plugins"
-version = "0.7.0"
-dependencies = [
- "axum",
- "base64 0.23.1",
- "chrono",
- "futures-util",
- "hex",
- "otto-agent-run",
- "otto-core",
- "otto-git",
- "otto-netguard",
- "otto-state",
- "rand 0.10.5",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "sqlx",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "otto-product"
 version = "0.7.0"
 dependencies = [
@@ -4997,7 +4945,6 @@ dependencies = [
  "otto-context",
  "otto-core",
  "otto-design",
- "otto-git-cmd",
  "otto-improve",
  "otto-issues",
  "otto-memory",
@@ -5066,7 +5013,6 @@ dependencies = [
  "otto-sessions",
  "otto-skills",
  "otto-state",
- "otto-transcript",
  "serde",
  "serde_json",
  "tempfile",
@@ -5123,7 +5069,6 @@ dependencies = [
  "libc",
  "memchr",
  "otto-core",
- "otto-git-cmd",
  "otto-netguard",
  "otto-sandbox",
  "otto-state",
@@ -5185,7 +5130,6 @@ dependencies = [
  "otto-dbviewer",
  "otto-design",
  "otto-design-assist",
- "otto-events",
  "otto-flows",
  "otto-gha",
  "otto-git",
@@ -5202,7 +5146,6 @@ dependencies = [
  "otto-netguard",
  "otto-orchestrator",
  "otto-phone",
- "otto-plugins",
  "otto-product",
  "otto-pty",
  "otto-rbac",
@@ -5352,19 +5295,14 @@ dependencies = [
 name = "otto-storage"
 version = "0.7.0"
 dependencies = [
- "base64 0.23.1",
  "chrono",
- "hex",
- "otto-agent-protocol",
  "otto-core",
  "otto-gha",
  "otto-jenkins",
  "otto-state",
  "otto-usage",
- "rustix",
  "serde",
  "serde_json",
- "sha2 0.11.3",
  "sqlx",
  "tempfile",
  "tokio",
@@ -5437,7 +5375,6 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "sha2 0.11.3",
  "sqlx",
  "sysinfo",
  "tempfile",
@@ -5501,7 +5438,7 @@ dependencies = [
 
 [[package]]
 name = "ottod"
-version = "0.8.6-rc.7"
+version = "0.8.6-rc.8"
 dependencies = [
  "axum",
  "axum-server",
@@ -5534,7 +5471,6 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
- "uuid",
  "x509-parser",
 ]
 

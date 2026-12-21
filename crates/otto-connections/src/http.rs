@@ -43,16 +43,6 @@ pub trait ConnectionsCtx: Send + Sync + 'static {
     fn db_tester(&self) -> Option<Arc<dyn DbTester>> {
         None
     }
-    /// Optional bridge to the API client's shared SOCKS pool. Missing
-    /// integrations fail closed, without falling back to a direct request.
-    fn warm_api_tunnel<'a>(
-        &'a self,
-        _id: &'a Id,
-        _actor: &'a Id,
-        _expected: &'a serde_json::Value,
-    ) -> otto_core::auth::BoxFuture<'a, otto_core::Result<()>> {
-        Box::pin(async { Err(Error::Invalid("API tunnel recovery is unavailable".into())) })
-    }
     /// Optional shared feature-grant cache (`AuthCache::grant_cache`) so
     /// global-connection checks avoid redundant SQLite `user_grants` reads.
     fn grant_cache(&self) -> Option<otto_state::GrantCache> {
@@ -72,14 +62,6 @@ impl ConnectionsCtx for Arc<dyn ConnectionsCtx> {
     }
     fn pool(&self) -> DbPool {
         (**self).pool()
-    }
-    fn warm_api_tunnel<'a>(
-        &'a self,
-        id: &'a Id,
-        actor: &'a Id,
-        expected: &'a serde_json::Value,
-    ) -> otto_core::auth::BoxFuture<'a, otto_core::Result<()>> {
-        (**self).warm_api_tunnel(id, actor, expected)
     }
     fn db_tester(&self) -> Option<Arc<dyn DbTester>> {
         (**self).db_tester()
@@ -218,10 +200,6 @@ pub fn api_router(ctx: Arc<dyn ConnectionsCtx>) -> Router {
         .route(
             "/connections/{id}/sftp/transfers/{transfer_id}/cancel",
             post(crate::transfers::cancel),
-        )
-        .route(
-            "/connections/{id}/sftp/preview",
-            post(crate::transfers::preview),
         )
         .route("/connections/{id}/sftp/list", get(sftp_list))
         .route("/connections/{id}/sftp/read", get(sftp_read))
@@ -620,8 +598,6 @@ pub struct TestConnectionOut {
     pub resp: TestConnectionResp,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) inspection: Option<crate::inspection::Observations>,
 }
 
 /// #30 POST /connections/{id}/test — editor
@@ -675,11 +651,7 @@ async fn test_connection(
     // including DB-over-SSH-tunnel connections (params["ssh"]["identity_file"]).
     // Independent of the probe outcome.
     resp.warn_key_perms = key_perms_warning_for(&conn.params);
-    Ok(Json(TestConnectionOut {
-        resp,
-        detail,
-        inspection: None,
-    }))
+    Ok(Json(TestConnectionOut { resp, detail }))
 }
 
 /// POST /connections/unsaved/test — ws editor + root. Test-before-save for an
@@ -688,34 +660,17 @@ async fn test_connection(
 async fn test_unsaved_connection(
     State(ctx): State<Arc<dyn ConnectionsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
-    Query(options): Query<crate::inspection::TestOptions>,
     Json(req): Json<TestUnsavedConnectionReq>,
 ) -> ApiResult<Json<TestConnectionOut>> {
     ctx.roles()
         .check(&user, &req.workspace_id, WorkspaceRole::Editor)
         .await?;
-    if let Some(mode) = options.inspect {
-        if user.disabled || !otto_core::auth::root_authority(&user) {
-            return Err(otto_core::auth::root_refusal().into());
-        }
-        let (resp, inspection) =
-            crate::inspection::inspect(mode, req.kind, &req.params, ctx.as_ref(), &user).await?;
-        return Ok(Json(TestConnectionOut {
-            resp,
-            detail: None,
-            inspection,
-        }));
-    }
     let (mut resp, detail) = ctx
         .connections()
         .test_unsaved_detailed(&user.id, req.kind, req.params.clone())
         .await?;
     resp.warn_key_perms = key_perms_warning_for(&req.params);
-    Ok(Json(TestConnectionOut {
-        resp,
-        detail,
-        inspection: None,
-    }))
+    Ok(Json(TestConnectionOut { resp, detail }))
 }
 
 /// PATCH /connections/{id}/pin — editor (global: root); toggle the pinned flag.
@@ -832,9 +787,6 @@ pub async fn resolve_ssh_params_for(
         require_conn_owner_or_root(user, &conn)?;
     }
     ctx.connections().authorize(id, &user.id, operation).await?;
-    if operation == "sftp_write" && conn.read_only {
-        return Err(Error::Forbidden("This SSH profile is read-only".into()));
-    }
     let params = sftp_params_for(&conn)?;
     Ok((conn, params))
 }
@@ -906,26 +858,6 @@ async fn sftp_list(
             .await
             .map_err(ApiErr)?,
     };
-    let mut entries = entries;
-    // ls -la cannot tell a target from a literal " -> " inside the name.
-    // Read targets directly with SSH_FXP_READLINK. A refused or slow extension
-    // must never hide the listing or guess a target.
-    if entries.iter().any(|e| e.kind == "symlink") {
-        let resolve = async {
-            let Ok(mut channel) = sftp.channel().await else {
-                return;
-            };
-            for entry in entries.iter_mut().filter(|e| e.kind == "symlink").take(128) {
-                let link = format!("{}/{}", path.trim_end_matches('/'), entry.name);
-                match channel.readlink(&link).await {
-                    Ok(target) => entry.symlink_target = Some(target),
-                    Err(Error::NotFound(_) | Error::Forbidden(_)) => continue,
-                    Err(_) => break,
-                }
-            }
-        };
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), resolve).await;
-    }
     Ok(Json(SftpListResp {
         path,
         entries: entries

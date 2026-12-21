@@ -206,13 +206,10 @@ export interface PatchMcpToolReq {
   injection_risk?: McpInjectionRisk;
   /** A person reviewed the tool's current description / schema. */
   acknowledge?: boolean;
-  /** The hash that was reviewed when acknowledging a pending capability change. */
-  expected_capability_hash?: string | null;
 }
 
 /** `POST /mcp/servers/{id}/tools/{name}/invoke` body. */
 export interface McpInvokeReq {
-  client_transport?: import('./mcp-operations').McpClientTransport | null;
   arguments?: unknown;
   dry_run?: boolean;
   workspace_id?: string | null;

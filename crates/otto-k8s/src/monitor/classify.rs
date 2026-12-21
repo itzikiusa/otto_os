@@ -43,11 +43,6 @@ pub struct ContainerSnap {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct PodSnap {
-    /// Per-cycle coverage. Absent on legacy snapshots or disabled collectors.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metrics_observed: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub probe_failures: Option<u32>,
     pub namespace: String,
     pub name: String,
     #[serde(default)]
@@ -214,8 +209,6 @@ pub fn snapshot_pod(item: &Value) -> PodSnap {
         .iter()
         .any(|c| s(c, "/type") == Some("Ready") && s(c, "/status") == Some("True"));
     PodSnap {
-        metrics_observed: None,
-        probe_failures: None,
         namespace: s(item, "/metadata/namespace").unwrap_or("").to_string(),
         name,
         uid: s(item, "/metadata/uid").unwrap_or("").to_string(),

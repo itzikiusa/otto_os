@@ -181,8 +181,6 @@ pub struct Job {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conclusion: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub created_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<String>,
@@ -202,8 +200,7 @@ pub struct Job {
 
 pub fn job(v: &Value) -> Job {
     let status = s(v, "status").unwrap_or_default();
-    let (created, started, completed) =
-        (s(v, "created_at"), s(v, "started_at"), s(v, "completed_at"));
+    let (started, completed) = (s(v, "started_at"), s(v, "completed_at"));
     Job {
         id: n(v, "id"),
         name: s(v, "name").unwrap_or_default(),
@@ -215,7 +212,6 @@ pub fn job(v: &Value) -> Job {
         status,
         conclusion: s(v, "conclusion"),
         duration_ms: span(started.as_deref(), completed.as_deref()),
-        created_at: created,
         started_at: started,
         completed_at: completed,
         runner_name: s(v, "runner_name").filter(|r| !r.is_empty()),

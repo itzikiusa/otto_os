@@ -27,8 +27,6 @@ export interface ClipEntry {
 export interface ClipStatus {
   enabled: boolean;
   paused: boolean;
-  /** Present on hosts supporting exclusions before capture. */
-  excluded_bundle_ids?: string[];
   /** macOS "Paste from Other Apps" for Otto: allowed (or never asked), ask, denied. */
   access: 'allowed' | 'ask' | 'denied';
   /** Accessibility granted: Return pastes; otherwise it copies only. */
@@ -46,9 +44,8 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
 
 export const clip = {
   status: () => call<ClipStatus>('clipboard_status'),
-  set: (o: { enabled?: boolean; paused?: boolean; excludedBundleIds?: string[] }) =>
-    call<ClipStatus>('clipboard_set', { enabled: o.enabled ?? null, paused: o.paused ?? null,
-      ...(o.excludedBundleIds ? { excludedBundleIds: o.excludedBundleIds } : {}) }),
+  set: (o: { enabled?: boolean; paused?: boolean }) =>
+    call<ClipStatus>('clipboard_set', { enabled: o.enabled ?? null, paused: o.paused ?? null }),
   clear: () => call<ClipStatus>('clipboard_clear'),
   openSettings: (pane: 'accessibility' | 'paste') => call<void>('clipboard_open_settings', { pane }),
   hide: () => call<void>('clipboard_hide'),

@@ -3,22 +3,19 @@ import type { RecapCapture } from './room-recap-types';
 export type RoomRole = 'host' | 'viewer' | 'editor';
 export type RoomAdmission = 'pending' | 'admitted';
 export interface RoomCredential { room_id: string; member_id: string; token: string }
-export interface RoomInvite { id: string; invite: string; url: string; expires_at: string }
-export interface RoomInvitationStatus {id: string; role: RoomRole; expires_at: string; opened_by: string | null; opened_name: string | null}
+export interface RoomInvite { invite: string; url: string; expires_at: string }
 export interface RoomMember {
-  microphone_error?: boolean; recap_speaker?: string;
   id: string; name: string; role: RoomRole; admission: RoomAdmission; connected: boolean;
   generation: number; control_requested: boolean; audio_joined: boolean; muted: boolean;
   room_muted: boolean; presenter_requested: boolean; presenter_allowed: boolean;
 }
 export interface RoomMessage { seq: number; member_id: string; name: string; text: string; nonce: string; created_at: string }
-export interface RoomPresentation { frozen_by_host?: boolean; id: string; member_id: string; generation: number; title: string; width: number; height: number; clear_epoch: number }
+export interface RoomPresentation { id: string; member_id: string; generation: number; title: string; width: number; height: number; clear_epoch: number }
 export interface RoomAnnotationGrant { source_id: string; member_id: string; requested: boolean; allowed: boolean; blocked: boolean; epoch: number }
 export type RoomAnnotationTool = 'pointer' | 'highlight' | 'pen';
 export interface RoomPoint { x: number; y: number }
 export interface RoomAnnotation { id: string; source_id: string; source_generation: number; clear_epoch: number; grant_epoch: number; member_id: string; tool: RoomAnnotationTool; points: RoomPoint[]; expires_at: string }
 export interface RoomSnapshot {
-  owner_member_id?: string; invitations?: RoomInvitationStatus[];
   room_id: string; member_id: string; admission: RoomAdmission; recap?: RecapCapture;
   session_id?: string; session_title?: string; provider?: string; host_member_id?: string;
   driver_member_id?: string; grant_epoch?: number; audio_epoch?: number; audio_enforced_epoch?: number; expires_at?: string;
@@ -27,21 +24,15 @@ export interface RoomSnapshot {
 }
 export type RoomSubscriptionTier = 'hidden' | 'preview' | 'grid' | 'full';
 export type RoomAction =
-  | {type: 'revoke_invite'; id: string}
-  | {type: 'transfer_host'; member_id: string; generation: number}
-  | {type: 'microphone_error'; failed: boolean}
   | { type: 'heartbeat' | 'request_ice' | 'recap_pause' | 'recap_stop' | 'request_control' | 'release_control' | 'leave' | 'end' | 'request_present' }
   | { type: 'admit' | 'role'; member_id: string; role: RoomRole }
-  | { type: 'grant_control'; generation?: number; member_id: string }
-  | { type: 'reject' | 'remove'; member_id: string }
+  | { type: 'reject' | 'grant_control' | 'remove'; member_id: string }
   | { type: 'chat'; text: string; nonce: string }
-  | {type:'recap_speaker'; recap_id:string; label:string}
   | { type: 'recap_consent'; epoch: number; allow: boolean }
-  | { type: 'recap_start' | 'recap_speech_start'; epoch: number }
+  | { type: 'recap_start'; epoch: number }
   | { type: 'audio_applied'; epoch: number }
   | { type: 'audio'; joined: boolean; muted: boolean }
   | { type: 'mute'; member_id: string; muted: boolean }
-  | {type:'freeze_present'; source_id:string; generation:number; frozen:boolean}
   | { type: 'grant_present'; member_id: string; allowed: boolean }
   | { type: 'update_present'; source_id: string; width: number; height: number }
   | { type: 'start_present'; title: string; width: number; height: number }

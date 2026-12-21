@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { tunnelDial, compressionSamples } from './inspection';
   import { announce } from '../../lib/announce.svelte';
   import { copyWithToast } from '../../lib/clipboard';
   import { formatBytes } from '../../lib/metric-format';
@@ -57,26 +56,6 @@
     return map;
   });
 
-  async function loadOverview(id: string, current: () => boolean) {
-    try {
-      const data = await api.get<ClusterOverview>(`/brokers/clusters/${encodeURIComponent(id)}/overview`);
-      if (current()) overview = data;
-    } catch (e) {
-      if (current()) error = loadErrorText(e);
-    } finally { if (current()) loading = false; }
-  }
-  async function loadMetrics(id: Id, signal: AbortSignal, current: () => boolean) {
-    try {
-      const sample = await fetchClusterMetricsShared(id, signal);
-      if (!current()) return;
-      metrics = sample;
-      metricsError = null;
-      return sample;
-    } catch (e) {
-      if (current()) metricsError = loadErrorText(e);
-      throw e; // the poller backs off on failure
-    }
-  }
   $effect(() => {
     const id = clusterId;
     void attempt;
@@ -87,7 +66,17 @@
     metricsError = null;
     let alive = true;
 
-    void loadOverview(id, () => alive && id === clusterId);
+    void api
+      .get<ClusterOverview>(`/brokers/clusters/${id}/overview`)
+      .then((o) => {
+        if (alive) overview = o;
+      })
+      .catch((e) => {
+        if (alive) error = loadErrorText(e);
+      })
+      .finally(() => {
+        if (alive) loading = false;
+      });
 
     // Chained (never overlapping), paused while hidden, aborted on leave: the
     // metrics sweep is a cluster-wide ListOffsets pass that can outlast a 4 s
@@ -97,12 +86,19 @@
     const cadence = quietCadence({ min: METRICS_MIN_MS, max: METRICS_MAX_MS, quietAfter: 3 });
     let lastTotal: number | null = null;
     const poller = pollWhileVisible(
-      async (signal) => {
-        const sample = await loadMetrics(id, signal, () => alive && id === clusterId);
-        if (!sample) return;
-        cadence.sample(lastTotal !== sample.total_messages);
-        lastTotal = sample.total_messages;
-      },
+      (signal) =>
+        fetchClusterMetricsShared(id, signal)
+          .then((m) => {
+            if (!alive) return;
+            metrics = m;
+            metricsError = null;
+            cadence.sample(lastTotal !== m.total_messages);
+            lastTotal = m.total_messages;
+          })
+          .catch((e) => {
+            if (alive) metricsError = loadErrorText(e);
+            throw e; // the poller backs off on failure
+          }),
       {
         get ms() {
           return cadence.ms;
@@ -276,24 +272,15 @@
 
     <section>
       <h4>Brokers</h4>
-      {#each metrics?.brokers ?? [] as meter}
-        {@const ratio = compressionSamples(meter.extra ?? [])}
-        {#if ratio}
-          <p class="muted small">{meter.instance} · Producer batch compression {ratio} (compressed / original bytes, exporter average)</p>
-        {/if}
-      {/each}
       <div class="brokers">
         {#each overview.brokers as b (b.id)}
-          {@const bm = brokerMetricsByKey.get(String(b.id)) ?? brokerMetricsByKey.get(b.host) ?? (metrics?.brokers.length === 1 && overview.brokers.length === 1 ? metrics.brokers[0] : undefined)}
+          {@const bm = brokerMetricsByKey.get(String(b.id)) ?? brokerMetricsByKey.get(b.host) ?? metrics?.brokers[0]}
           <div class="broker">
             <div class="broker-head">
               <span class="mono">#{b.id}</span>
               <span class="host">{b.host}:{b.port}</span>
               <span class="leaders">{b.partition_leaders} leaders</span>
             </div>
-            {#if b.tunnel_dial}
-              <span class="small" class:dial-failed={!['connected', 'unobserved'].includes(b.tunnel_dial)}>{tunnelDial(b.tunnel_dial)}</span>
-            {/if}
             {#if metrics?.prometheus_available && bm}
               <div class="metric">
                 <span class="ml">CPU</span>
@@ -339,7 +326,6 @@
 </div>
 
 <style>
-  .dial-failed { color: var(--danger); }
   .connecting {
     display: flex;
     flex-direction: column;

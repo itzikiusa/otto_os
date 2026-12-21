@@ -110,7 +110,6 @@ export interface ClusterOverview {
 }
 
 export interface BrokerNode {
-  tunnel_dial?: 'unobserved' | 'connected' | 'socks_failed' | 'socks_timeout' | 'tls_failed' | 'tls_timeout';
   id: number;
   host: string;
   port: number;
@@ -145,9 +144,6 @@ export interface PartitionInfo {
   high: number;
   message_count: number;
 }
-
-/** GET .../topics/{topic}/configs?defaults_for={replicaId} */
-export type BrokerTopicDefaults = Record<string, string>;
 
 export interface TopicConfigEntry {
   name: string;
@@ -185,7 +181,6 @@ export type StartPosition =
   | { type: 'timestamp'; timestamp_ms: number };
 
 export interface ConsumeReq {
-  headers_only?: boolean;
   partition?: number | null;
   start?: StartPosition;
   limit?: number;
@@ -232,7 +227,6 @@ export interface MessageHeader {
 }
 
 export interface KafkaMessage {
-  timestamp_type?: 'CreateTime' | 'LogAppendTime' | 'NotAvailable';
   partition: number;
   offset: number;
   timestamp_ms: number | null;
@@ -267,19 +261,7 @@ export interface ConsumeResp {
   next_offsets?: { partition: number; offset: number }[];
 }
 
-export interface BrokerSchemaPin {
-  id: number;
-  version: number;
-}
-
-export interface BrokerRecordCheck {
-  pin: BrokerSchemaPin;
-  issue: string | null;
-}
-
 export interface ProduceReq {
-  /** Checked publishes must still match this topic-value schema. */
-  schema_pin?: BrokerSchemaPin;
   partition?: number | null;
   key?: string | null;
   value: string;
@@ -323,7 +305,6 @@ export interface GroupOffset {
   partition: number;
   current_offset: number;
   high_watermark: number;
-  low_watermark?: number;
   lag: number;
 }
 
@@ -349,7 +330,7 @@ export interface GroupResetReq {
   timestamp_ms?: number;
   /** Scope to a single topic (omit = all topics the group has offsets for). */
   topic?: string;
-  /** Confirmation for a production reset. Read-only clusters allow only a preview. */
+  /** Explicit confirm for guarded (prod / read-only) clusters. */
   confirm?: boolean;
 }
 
@@ -411,18 +392,4 @@ export interface BrokerSchemaVersionDetail {
   id: number;
   schema_type: string;
   schema: string;
-}
-
-
-export interface BrokerCompatCheckResp {
-  reader?: 'full' | 'partial' | 'incompatible';
-  compatible: boolean;
-  messages: string[];
-}
-
-export interface BrokerCompatCheckReq {
-  avro_writer_id?: number;
-  schema: string;
-  schema_type?: string;
-  version?: number;
 }

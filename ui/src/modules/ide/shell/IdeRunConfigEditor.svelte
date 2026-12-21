@@ -46,8 +46,6 @@
     { value: 'dotnet_build', label: '.NET · dotnet build', short: 'dotnet build', eco: 'dotnet' },
     { value: 'dotnet_run', label: '.NET · dotnet run', short: 'dotnet run', eco: 'dotnet' },
     { value: 'dotnet_test', label: '.NET · dotnet test', short: 'dotnet test', eco: 'dotnet' },
-    { value: 'unity_attach', label: 'Unity · Attach Editor', short: 'Unity', eco: 'dotnet' },
-    { value: 'xcode', label: 'Apple · Xcode / Simulator', short: 'Xcode', eco: 'swift' },
     { value: 'node', label: 'JS/TS · Node file', short: 'Node', eco: 'node' },
     { value: 'npm', label: 'JS/TS · npm script', short: 'npm', eco: 'node' },
     { value: 'vitest', label: 'JS/TS · Vitest', short: 'Vitest', eco: 'node' },
@@ -84,15 +82,8 @@
   import Switch from '../../../lib/components/Switch.svelte';
   import { ctxMenu } from '../../../lib/contextmenu.svelte';
   import { plural } from '../../../lib/plural';
-  import { splitArgs } from '../../../lib/shellArgs';
   import { toasts } from '../../../lib/toast.svelte';
   import { parseDotenvBlock } from './IdeShellEnvCard.svelte';
-  import IdeRunConfigCompare from '../run/IdeRunConfigCompare.svelte';
-  import {
-    collectPortOccupantsFromSessions,
-    extractDebugPortFromArgs,
-    type RunConfigLike,
-  } from '../ideRunDebugEnv';
 
   interface Props {
     cfgDraft: ConfigDraft;
@@ -124,60 +115,6 @@
   // null = follow the draft (open when an advanced field has a value); a click pins it.
   let advancedPinned = $state<boolean | null>(null);
   let advancedFor = $state('');
-  let compareConfigId = $state('');
-
-  const draftArgs = $derived(splitArgs(cfgDraft.argsText));
-  const draftBuildFlags = $derived(splitArgs(cfgDraft.buildFlagsText));
-  const draftEnvOverrides = $derived.by(() => {
-    const map: Record<string, string> = {};
-    for (const o of cfgDraft.overrides) {
-      const k = o.key.trim();
-      if (k) map[k] = o.value;
-    }
-    return map;
-  });
-
-  const primaryCompareConfig = $derived<RunConfigLike>({
-    id: cfgDraft.id || 'draft',
-    name: cfgDraft.name || 'Current configuration',
-    runner: cfgDraft.runner,
-    command: cfgDraft.command || null,
-    args: draftArgs,
-    build_flags: draftBuildFlags,
-    cwd: cfgDraft.cwd || null,
-    env_overrides: draftEnvOverrides,
-    env_file: cfgDraft.env_file || null,
-    inherit_shell_env: cfgDraft.inherit_shell_env,
-    sdk_path: cfgDraft.sdk_path || null,
-    before_launch: cfgDraft.before_launch || null,
-    target_path: cfgDraft.target_path || null,
-    test_filter: cfgDraft.test_filter || null,
-    maven_profiles: cfgDraft.maven_profiles,
-    spring_profiles: cfgDraft.spring_profiles,
-    skip_tests: cfgDraft.skip_tests,
-    offline: cfgDraft.offline,
-  });
-
-  const comparableConfigs = $derived(
-    ide.runConfigs.filter((c) => c.id !== cfgDraft.id),
-  );
-
-  const secondaryCompareConfig = $derived<RunConfigLike | null>(
-    comparableConfigs.find((c) => c.id === compareConfigId) ?? null,
-  );
-
-  const draftLaunchPort = $derived(extractDebugPortFromArgs(draftArgs));
-  const livePortOccupants = $derived(collectPortOccupantsFromSessions(ide.debugSessions));
-
-  function reassignDraftPort(nextPort: number): void {
-    const curPort = draftLaunchPort;
-    if (curPort != null) {
-      cfgDraft.argsText = cfgDraft.argsText.replace(new RegExp(`(:|=|\\s)${curPort}\\b`), `$1${nextPort}`);
-    } else {
-      cfgDraft.argsText = `${cfgDraft.argsText.trim()} --port ${nextPort}`.trim();
-    }
-    toasts.info(`Switched debug port to ${nextPort}`);
-  }
 
   const savedConfigs = $derived(ide.runConfigs.filter((c) => !c.auto_detected));
   const detectedConfigs = $derived(ide.runConfigs.filter((c) => c.auto_detected));
@@ -495,35 +432,6 @@
     {#if cfgValidationError}
       <div class="env-err" use:announceShown={{ text: cfgValidationError, assertive: true }}>{cfgValidationError}</div>
     {/if}
-
-    <div class="env-compare-wrap" data-testid="ide-cfg-diagnostics-wrap">
-      {#if comparableConfigs.length > 0}
-        <div class="env-compare-bar">
-          <label for="cfg-compare-with" class="env-sec-title">Compare with configuration</label>
-          <select
-            id="cfg-compare-with"
-            class="input env-compare-sel"
-            bind:value={compareConfigId}
-            data-testid="ide-cfg-compare-select"
-          >
-            <option value="">None (show inherited env &amp; pre-launch checks only)</option>
-            {#each comparableConfigs as c (c.id)}
-              <option value={c.id}>{c.name} ({runnerShortLabel(c.runner)})</option>
-            {/each}
-          </select>
-        </div>
-      {/if}
-      <IdeRunConfigCompare
-        primaryConfig={primaryCompareConfig}
-        secondaryConfig={secondaryCompareConfig}
-        projectEnvVars={ide.projectEnv?.env_vars ?? []}
-        shellEnv={ide.shellEnv?.vars ?? {}}
-        target={ide.target}
-        launchPort={draftLaunchPort}
-        portOccupants={livePortOccupants}
-        onreassignport={reassignDraftPort}
-      />
-    </div>
   </div>
 </div>
 
@@ -561,9 +469,6 @@
   .env-key-in { flex: 0 1 180px; min-inline-size: 120px; font-family: var(--font-mono); }
   .env-val-in { flex: 1; min-inline-size: 0; }
   .env-err { font-size: var(--fs-xs); color: var(--danger); }
-  .env-compare-wrap { display: flex; flex-direction: column; gap: 8px; margin-block-start: 6px; }
-  .env-compare-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-  .env-compare-sel { max-inline-size: 280px; font-size: var(--fs-xs); }
 
   @media (max-width: 640px) {
     /* minmax(0, …): a 1fr track's floor is its widest child, and the runner

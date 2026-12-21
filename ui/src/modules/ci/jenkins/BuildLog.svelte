@@ -14,14 +14,8 @@
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { confirmer } from '../../../lib/confirm.svelte';
-  import { copyWithToast } from '../../../lib/clipboard';
   import { openExternal } from '../../../lib/external';
-  import {
-    formatAnsiFreeExcerpt,
-    resolveLogSourceBinding,
-  } from '../p5InsightsModel';
   import { toastError } from '../../../lib/toastError';
-  import LogNotices from './LogNotices.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import { usePageActive } from '../../../lib/pageActive.svelte';
@@ -151,11 +145,8 @@
   // ── search ───────────────────────────────────────────────────────────
   let findText = $state(untrack(() => view.find.text));
   let findTimer: ReturnType<typeof setTimeout> | undefined;
-  let searchAllAttempts = $state(false);
-  let notices = $state.raw<ReturnType<typeof LogNotices> | undefined>();
   const search = $derived(model.search);
   const hitLine = $derived(search && !search.loading ? (search.hits[view.find.hit]?.line ?? -1) : -1);
-
   function onFind(): void {
     clearTimeout(findTimer);
     findTimer = setTimeout(() => {
@@ -164,26 +155,12 @@
       void model.runSearch(q, view.find.matchCase).then(() => {
         if (model.search?.count) void goHit(0);
       });
-      if (searchAllAttempts && source.crossAttemptSearch) {
-        void notices?.search(q, view.find.matchCase);
-      }
     }, 250);
   }
   $effect(() => () => clearTimeout(findTimer));
   function toggleCase(): void {
     patch({ find: { ...view.find, matchCase: !view.find.matchCase, hit: 0 } });
     void model.runSearch(view.find.text, view.find.matchCase);
-    if (searchAllAttempts && source.crossAttemptSearch) {
-      void notices?.search(view.find.text, view.find.matchCase);
-    }
-  }
-  function toggleAllAttempts(): void {
-    searchAllAttempts = !searchAllAttempts;
-    if (searchAllAttempts && findText.trim() && source.crossAttemptSearch) {
-      void notices?.search(findText.trim(), view.find.matchCase);
-    } else if (!searchAllAttempts) {
-      void notices?.search('', false);
-    }
   }
   async function goHit(k: number): Promise<void> {
     const s = model.search;
@@ -272,18 +249,6 @@
   $effect(() => {
     void rows;
     untrack(seek);
-  });
-
-  let lastInitialSeq = 0;
-  $effect(() => {
-    const o = outline;
-    const init = source.initialLine;
-    if (!o || !init || init.seq === lastInitialSeq) return;
-    lastInitialSeq = init.seq;
-    untrack(() => {
-      landed = true;
-      reveal(Math.max(0, init.line - 1), init.stage ?? 0, init.block ?? -1, true);
-    });
   });
 
   // Landing, once the outline is there: where the person left, else the
@@ -444,28 +409,9 @@
       { separator: true },
       { label: 'Jump to first error', icon: 'warning', disabled: !outline?.first_error, action: () => { const f = outline?.first_error; if (f) reveal(f.line, f.stage, f.block, true); } },
       { label: 'Jump to end', icon: 'arrowDown', disabled: count === 0, action: jumpEnd },
-      { label: 'Copy ANSI-free excerpt', icon: 'copy', disabled: count === 0, action: () => void copyAnsiFreeExcerpt() },
       { separator: true },
       { label: source.open.label, icon: 'external', action: () => void openExternal(source.open.url) },
     ]);
-  }
-  async function copyAnsiFreeExcerpt(): Promise<void> {
-    if (!outline) return;
-    const end = Math.min(outline.lines, Math.max(1, (view.anchor?.line ?? 0) + 120));
-    const start = Math.max(0, end - 120);
-    const lines = [];
-    for (let i = start; i < end; i++) {
-      const ln = model.line(i);
-      if (!ln) continue;
-      const stg = outline.stages.find((s) => i >= s.lines[0] && i < s.lines[1]);
-      lines.push({
-        timestamp: ln.ts ? new Date(ln.ts).toISOString() : undefined,
-        stageLabel: stg?.name ?? 'build',
-        rawText: ln.text,
-      });
-    }
-    const excerpt = formatAnsiFreeExcerpt(resolveLogSourceBinding(source), lines);
-    await copyWithToast(excerpt.text, 'ANSI-free log excerpt');
   }
   function cycleTime(): void {
     patch({ time: time === 'clock' ? 'elapsed' : time === 'elapsed' ? 'off' : 'clock' });
@@ -498,19 +444,6 @@
         <button type="button" class="icon-btn" onclick={() => void goHit(view.find.hit + 1)} disabled={!search.count} aria-label="Next match" title="Next match (↩)"><Icon name="chevronDown" size={12} /></button>
       {/if}
       <button type="button" class="icon-btn case" class:on={view.find.matchCase} onclick={toggleCase} aria-pressed={view.find.matchCase} aria-label="Match case" title="Match case">Aa</button>
-      {#if source.crossAttemptSearch}
-        <button
-          type="button"
-          class="chip-btn"
-          class:on={searchAllAttempts}
-          aria-pressed={searchAllAttempts}
-          onclick={toggleAllAttempts}
-          title="Search across all attempts of this revision"
-          data-testid="jk-log-all-attempts"
-        >
-          All attempts
-        </button>
-      {/if}
     {/if}
   </div>
 {/snippet}
@@ -567,14 +500,6 @@
   {#if model.error && outline}
     <div class="stale"><LoadState what="the log" error={model.error} onretry={() => model.retry()} variant="compact" empty={false} /></div>
   {/if}
-  <LogNotices
-    bind:this={notices}
-    {source}
-    reconnectMarker={model.reconnectMarker}
-    {searchAllAttempts}
-    {findText}
-    {reveal}
-  />
   {#if !outline}
     {#if model.error}
       <LoadState what="the log" error={model.error} onretry={() => model.retry()} variant="compact" empty />

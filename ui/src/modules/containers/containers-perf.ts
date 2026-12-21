@@ -5,7 +5,6 @@
 
 import type {
   ContainerLogLine,
-  EngineEvents,
   ContainerSummary,
   ImageSummary,
   PullStreamEvent,
@@ -60,7 +59,6 @@ export type ContainerListRow =
     };
 
 export interface ImagePullLayer {
-  downloadBytes?: number;
   status: string;
   progress?: string;
   current?: number;
@@ -294,7 +292,6 @@ export function applyPullStreamEvent(job: ImagePullJob, ev: PullStreamEvent): Im
       progress: ev.progress ?? undefined,
       current: ev.current ?? undefined,
       total: ev.total ?? undefined,
-      downloadBytes: ev.status === 'Downloading' && ev.total != null ? ev.total : layers[ev.id]?.downloadBytes,
     };
   }
   const summary = ev.id ? `${ev.id}: ${ev.status}` : ev.status || job.summary;
@@ -425,7 +422,3 @@ export function runtimeActionConfirm(
 }
 
 
-
-export function shouldRefresh(events: EngineEvents | null, lastRefreshMs: number, nowMs: number): boolean {
-  return !events || events.missed || events.changed.length > 0 || nowMs - lastRefreshMs >= 30_000;
-}

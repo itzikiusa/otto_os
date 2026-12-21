@@ -26,7 +26,6 @@
     providerName,
     usingCredits,
     windowReset,
-    windowStale,
     windowText,
   } from './limitsText';
 
@@ -124,16 +123,15 @@
               <div class="wins">
                 {#each a.windows as w (w.id)}
                   {@const reset = windowReset(w, now)}
-                  {@const old = stale || windowStale(w, staleAfter, now)}
-                  {@const text = windowText(w, old, w.observed_at ?? a.taken_at, now)}
+                  {@const text = windowText(w, stale, w.observed_at ?? a.taken_at, now)}
                   {@const left = reset ? null : w.left_percent}
-                  <div class="win" class:stale={old} class:inactive={w.active === false} data-testid="limits-window-{w.id}">
+                  <div class="win" class:stale class:inactive={w.active === false} data-testid="limits-window-{w.id}">
                     <span class="win-name">{w.name}</span>
                     {#if left === null}
                       <!-- A blank meter looks like zero allowance. -->
                       <span class="win-text dim" role="img" aria-label={meterLabel(a, w, text)}>{text}</span>
                     {:else}
-                      <span class="win-text num" class:dim={old || w.active === false}>{text}</span>
+                      <span class="win-text num" class:dim={stale || w.active === false}>{text}</span>
                       <div class="bar {barTone(left)}" role="meter" aria-valuemin="0" aria-valuemax="100"
                         aria-valuenow={left} aria-valuetext={text} aria-label={meterLabel(a, w, text)}>
                         <div class="left" style:inline-size="{Math.max(0, Math.min(100, left))}%"></div>

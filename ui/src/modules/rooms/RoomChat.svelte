@@ -15,7 +15,7 @@
   import type { RoomMessage, RoomAction } from '../../lib/api/room-types';
   import Icon from '../../lib/components/Icon.svelte';
   let {
-    messages, memberId, mention, onread, speechOnly = false,
+    messages,
     send,
     connected,
     recapState = null,
@@ -25,10 +25,6 @@
     onpending,
   }: {
     messages: RoomMessage[];
-    memberId: string;
-    mention: number | null;
-    onread: (seq: number) => void;
-    speechOnly?: boolean;
     send: (action: RoomAction) => boolean;
     connected: boolean;
     recapState?: string | null;
@@ -43,7 +39,7 @@
   let pending = $state<{ text: string; nonce: string } | null>(untrack(() => initialPending));
   $effect(() => { ondraft?.(draft); });
   $effect(() => { onpending?.(pending); });
-  const delivered = $derived(pending && messages.some(m => m.member_id === memberId && m.nonce === pending?.nonce));
+  const delivered = $derived(pending && messages.some(m => m.nonce === pending?.nonce));
   const bytes = $derived(utf8Encoder.encode(draft).length);
   let formEl = $state<HTMLFormElement | null>(null);
   let inputEl = $state<HTMLTextAreaElement | null>(null);
@@ -51,7 +47,6 @@
 
   // Codex UX #127: state-aware privacy copy (accurate for both live agent and consented recap).
   const privacyHint = $derived.by(() => {
-    if (speechOnly) return 'Shared with the room. Microphone-only capture excludes chat.';
     if (recapState === 'capturing') {
       return 'Shared with this room — not sent to the live agent. Recap capture is active, so messages are saved in the host’s local archive.';
     }
@@ -113,11 +108,10 @@
 </script>
 <section aria-label="Room chat">
   <h2>Chat</h2><p class="hint">{privacyHint}</p>
-  {#if mention}<button class="btn small" onclick={() => {const target = listEl?.querySelector<HTMLElement>(`[data-seq="${mention}"]`); if (target && mention) {target.focus(); target.scrollIntoView({block:'nearest'}); onread(mention);}}}>Jump to latest unread mention</button>{/if}
   <div class="log">
     <div class="messages" bind:this={listEl} onscroll={onScroll} role="log" aria-label="Room messages" aria-relevant="additions">
       {#if !messages.length}<p class="hint">Say hello to the room.</p>{/if}
-      {#each messages as message (message.seq)}<article data-seq={message.seq} tabindex="-1" class:mentioned={message.seq === mention}><header><strong>{message.name}</strong><time datetime={message.created_at}>{formatChatTime(message.created_at)}</time></header><p>{message.text}</p></article>{/each}
+      {#each messages as message (message.seq)}<article><header><strong>{message.name}</strong><time datetime={message.created_at}>{formatChatTime(message.created_at)}</time></header><p>{message.text}</p></article>{/each}
     </div>
     {#if !atBottom && messages.length > 0}
       <button class="btn small jump" type="button" onclick={toBottom}><Icon name="arrowDown" size={12} /> Jump to latest</button>
@@ -156,7 +150,6 @@
   .pending-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
   .pending-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
   form { flex-shrink: 0; }
-  article.mentioned, article:focus {background:var(--accent-soft);}
   article { padding-block: 12px; } header { display: flex; justify-content: space-between; gap: 8px; }
   time { color: var(--text-dim); font-size: var(--fs-s); } article p { white-space: pre-wrap; overflow-wrap: anywhere; margin-block: 4px 0; line-height: 1.5; }
   form { display: grid; gap: 8px; } textarea { resize: vertical; width: 100%; min-height: 64px; max-height: 180px; }

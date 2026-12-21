@@ -30,8 +30,7 @@
   import { toastError } from '../../lib/toastError';
   import { canDecideTriageApproval, requesterMayDecideApproval, triageBlockedReason } from '../../shell/triageModel';
   import { mcpCpExtraApi } from './cp-api';
-  import { pendingOf } from './pending';
-  import { argsLine, summarySentences } from './mcpHome';
+  import { argsLine, pendingOf, summarySentences } from './mcpHome';
   import { canOfferRule } from '../../lib/mcpApprovals';
   import { isSlackPost, slackMessage } from '../../lib/slackMessage';
   import SlackMessage from './SlackMessage.svelte';

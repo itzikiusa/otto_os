@@ -686,9 +686,6 @@ pub fn merge_max(a: &mut ClaudeLine, b: &ClaudeLine) {
 /// unrelated lines.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodexRecord {
-    /// Optional size of the last individual turn. This is a subset of the
-    /// cumulative total, for detecting incomplete imports only.
-    pub last_tokens: Option<u64>,
     pub model: Option<String>,
     pub timestamp: Option<String>,
     pub usage: Option<ParsedUsage>,
@@ -768,16 +765,7 @@ struct CodexWirePayload<'a> {
 #[derive(Deserialize)]
 struct CodexWireInfo {
     #[serde(default, deserialize_with = "lenient_map")]
-    last_token_usage: Option<CodexLastTurn>,
-    #[serde(default, deserialize_with = "lenient_map")]
     total_token_usage: Option<CodexWireTotal>,
-}
-
-#[derive(Deserialize)]
-struct CodexLastTurn {
-    // Invalid/missing last-turn evidence must never hide a valid total.
-    input_tokens: Option<Value>,
-    output_tokens: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -869,16 +857,9 @@ pub fn parse_codex_record(line: &str) -> Option<CodexRecord> {
     };
     // These can occur in pairs or the rollout can end after the first
     // snapshot. Only thread totals can share the persistent delta counter.
-    let mut last_tokens = None;
     let total = match kind {
         "event_msg" if payload.kind.as_deref() == Some("token_count") => {
-            let info = payload.info?;
-            last_tokens = info.last_token_usage.and_then(|last| {
-                last.input_tokens?
-                    .as_u64()?
-                    .checked_add(last.output_tokens?.as_u64()?)
-            });
-            info.total_token_usage
+            payload.info?.total_token_usage
         }
         "token_usage_record" => payload.thread_token_usage,
         _ => None,
@@ -897,7 +878,6 @@ pub fn parse_codex_record(line: &str) -> Option<CodexRecord> {
         return None;
     }
     Some(CodexRecord {
-        last_tokens,
         model,
         usage,
         timestamp: wire.timestamp.map(|t| t.into_owned()),
@@ -2278,7 +2258,6 @@ mod tests {
                 }
             }
         }"#;
-        assert_eq!(parse_codex_record(line).unwrap().last_tokens, Some(47063));
         let got = parse_codex_line(line, "codex").expect("token_count parses");
         assert_eq!(
             got,

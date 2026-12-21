@@ -1,5 +1,4 @@
 <script lang="ts">
-  import type { GhaRunAnalysisResp } from '../ciAnalysisModel';
   // A GitHub Actions run (the Jenkins build page's layout, DESIGN §3): the
   // facts row (status, the run picker, the attempt picker, workflow, event,
   // branch @ commit, who, duration; on a phone it folds to status and
@@ -8,7 +7,7 @@
   // History. The Log tab is the Jenkins page's structured log view
   // (../jenkins/BuildLog.svelte) on the picked job's log; GitHub serves a
   // job's log only once that job has finished, and the page says so.
-  import { onDestroy, untrack, type Snippet } from 'svelte';
+  import type { Snippet } from 'svelte';
   import StatusBadge from '../../../lib/components/StatusBadge.svelte';
   import Badge from '../../../lib/components/Badge.svelte';
   import Tabs from '../../../lib/components/Tabs.svelte';
@@ -19,30 +18,13 @@
   import { now, rel } from '../../../lib/stores/now.svelte';
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import { lazyComponent } from '../../../lib/lazy-component.svelte';
-  import { api, isAbortError } from '../../../lib/api/client';
   import { ghaApi } from '../../../lib/api/gha';
-  import type { GhaArtifact, GhaConnection, GhaJob, GhaRunSummary, GhaRunView, GhaStep } from '../../../lib/api/types';
+  import type { GhaConnection, GhaJob, GhaRunSummary, GhaRunView, GhaStep } from '../../../lib/api/types';
   import BuildLog from '../jenkins/BuildLog.svelte';
   import InputBanner from '../jenkins/input/InputBanner.svelte';
   import { logApiAt } from '../jenkins/log/logApi';
-  import { attemptLogViewKey } from '../jenkins/log/logViewState.svelte';
   import { durationText } from '../jenkins/jenkinsModel';
-  import CiFailureTriageCard from '../CiFailureTriageCard.svelte';
-  import CiRunInsightsCard from '../CiRunInsightsCard.svelte';
-  import {
-    isolateGhaRunFailures,
-    type RunRerunAdvisory,
-  } from '../ciAnalysisModel';
-  import type { AttemptRevisionBinding } from '../p5InsightsModel';
-  import { ciInvestigationTracker } from '../investigationTracker.svelte';
   import { ghaStatus, refText, runMs } from './ghaModel';
-  import {
-    deriveGhaRunStaticInsights,
-    deriveGhaRunTimedInsights,
-    searchGhaRunLogsAcrossAttempts,
-    type ArtifactProvenanceEntry,
-    type RunAnnotationEntry,
-  } from './ghaRunPageHelpers';
   import type { GhaHistoryFilter, GhaTab } from './ghaViewState';
   import GhaJobGraph from './GhaJobGraph.svelte';
 
@@ -70,115 +52,14 @@
     ontab: (t: GhaTab) => void;
     onscroll: (t: GhaTab, top: number) => void;
     onhistory: (f: GhaHistoryFilter) => void;
-    onreview: (environmentId?: number) => void;
+    onreview: () => void;
     onretry: () => void;
-    /** Open an evidence-backed read-only investigation on a failed job (OT-25.26). */
-    oninvestigate?: (job: GhaJob) => void;
-    /** Scoped rerun of one confirmed intermittent flaky job (OT-25.02). */
-    onscopedrerun?: (job: GhaJob) => void;
-    /** Report the latest rerun advisory up to the console's Re-run action (OT-25.02). */
-    onadvisory?: (advisory: RunRerunAdvisory | null) => void;
   }
-  let { conn, view, runs, job, open, tab, tabScroll, history, error, phoneAction, onpickrun, onattempt, onjob, ontoggle, ontab, onscroll, onhistory, onreview, onretry, oninvestigate, onscopedrerun, onadvisory }: Props = $props();
+  let { conn, view, runs, job, open, tab, tabScroll, history, error, phoneAction, onpickrun, onattempt, onjob, ontoggle, ontab, onscroll, onhistory, onreview, onretry }: Props = $props();
 
   const run = $derived(view.run);
   const attempt = $derived(view.jobs[0]?.run_attempt ?? run.run_attempt);
   const st = $derived(ghaStatus(run));
-  const localIsolation = $derived(isolateGhaRunFailures(view.graph, view.jobs));
-  let serverAnalysis = $state.raw<GhaRunAnalysisResp | null>(null);
-  let runArtifacts = $state.raw<GhaArtifact[]>([]);
-  let runAnnotations = $state.raw<RunAnnotationEntry[]>([]);
-  let artifactProvenanceById = $state.raw<ReadonlyMap<string, ArtifactProvenanceEntry>>(new Map());
-  let analysisAbort: AbortController | null = null;
-  let analysisSeq = 0;
-  onDestroy(() => {
-    analysisAbort?.abort();
-    analysisSeq++;
-  });
-  // Always load `/run/analysis?include_insights=true` for the selected run & attempt so
-  // workflow conditions, pipeline diff, reusable inputs, matrix, job environments,
-  // runner-image flakes, parameter diff, and PR-blocking checks are populated from real data.
-  const analysisKey = $derived(`${conn.id}|${run.repo}|${run.id}|${attempt}|${run.status}`);
-  $effect(() => {
-    const k = analysisKey;
-    untrack(() => {
-      analysisAbort?.abort();
-      serverAnalysis = null;
-      runArtifacts = [];
-      runAnnotations = [];
-      artifactProvenanceById = new Map();
-      onadvisory?.(null);
-      if (!k) return;
-      const ac = new AbortController();
-      analysisAbort = ac;
-      const seq = ++analysisSeq;
-      const qs = new URLSearchParams({
-        repo: run.repo,
-        run_id: String(run.id),
-        attempt: String(attempt),
-        include_insights: 'true',
-      }).toString();
-      void api
-        .get<GhaRunAnalysisResp>(`/gha/connections/${encodeURIComponent(conn.id)}/run/analysis?${qs}`, ac.signal)
-        .then((res) => {
-          if (ac.signal.aborted || seq !== analysisSeq) return;
-          serverAnalysis = res;
-          if (res.failure_isolation.actionable_count > 0) onadvisory?.(res.rerun_advisory);
-        })
-        .catch((e) => {
-          if (isAbortError(e) || seq !== analysisSeq) return;
-        });
-
-      // Load actual artifacts, provenance, & check-run annotations for completed runs to feed OT-25.06 & OT-25.20.
-      if (run.status === 'completed') {
-        const provQs = new URLSearchParams({
-          repo: run.repo,
-          run_id: String(run.id),
-          attempt: String(attempt),
-        }).toString();
-        void Promise.all([
-          ghaApi.artifacts(conn.id, run.repo, run.id).catch(() => null),
-          ghaApi.annotations(conn.id, run.repo, run.id, attempt).catch(() => null),
-          api
-            .get<{ artifacts: { artifact_id?: string; run_attempt?: number; source_commit_sha?: string }[] }>(
-              `/gha/connections/${encodeURIComponent(conn.id)}/run/provenance?${provQs}`,
-              ac.signal,
-            )
-            .catch(() => null),
-        ]).then(([artsRes, notesRes, provRes]) => {
-          if (ac.signal.aborted || seq !== analysisSeq) return;
-          if (artsRes) runArtifacts = artsRes.artifacts;
-          if (notesRes) {
-            runAnnotations = notesRes.annotations.map((a) => ({
-              job_id: a.job_id,
-              title: a.title,
-              message: a.message,
-            }));
-          }
-          if (provRes) {
-            const m = new Map<string, { run_attempt?: number; source_commit_sha?: string }>();
-            for (const p of provRes.artifacts) {
-              if (p.artifact_id) {
-                m.set(String(p.artifact_id), {
-                  run_attempt: p.run_attempt,
-                  source_commit_sha: p.source_commit_sha,
-                });
-              }
-            }
-            artifactProvenanceById = m;
-          }
-        });
-      }
-    });
-  });
-  const serverInsights = $derived(serverAnalysis?.insights ?? null);
-  const effectiveIsolation = $derived(serverAnalysis?.failure_isolation ?? localIsolation);
-  const effectiveAdvisory = $derived(serverAnalysis?.rerun_advisory ?? null);
-  const failedTarget = $derived(
-    job && ghaStatus(job).key === 'failed'
-      ? job
-      : view.jobs.find((j) => ghaStatus(j).key === 'failed'),
-  );
   let factsOpen = $state(false);
   const folded = $derived(viewport.isPhone && !factsOpen);
   // A step picked in the graph: the log shows it (per job: the log is keyed by job).
@@ -212,138 +93,15 @@
     onjob(j.id);
     step = { id: s.number, name: s.name };
   }
-  const p5Binding = $derived<AttemptRevisionBinding>({
-    buildId: String(run.id),
-    revision: run.head_sha,
-    attempt,
-    provider: 'github_actions',
-  });
-
-  // OT-25.19: Cross-attempt log search across attempts of the same run & exact revision,
-  // preserving original job IDs and 1-based line numbers so jumping opens that exact job & line.
-  let pendingAttemptJump = $state.raw<{
-    attempt: number;
-    jobId?: number;
-    lineNumber: number;
-    stageId?: number;
-    blockId?: number;
-    seq: number;
-  } | null>(null);
-  let jumpSeq = 0;
-
-  $effect(() => {
-    const jump = pendingAttemptJump;
-    if (!jump || attempt !== jump.attempt) return;
-    if (jump.jobId !== undefined && job?.id !== jump.jobId) {
-      const targetJob = view.jobs.find((j) => j.id === jump.jobId);
-      if (targetJob) {
-        untrack(() => {
-          ontab('log');
-          step = null;
-          onjob(targetJob.id);
-        });
-      }
-    }
-  });
-
-  async function crossAttemptSearch(
-    query: string,
-    matchCase: boolean,
-    signal: AbortSignal,
-  ) {
-    return searchGhaRunLogsAcrossAttempts({
-      connId: conn.id,
-      view,
-      attempt,
-      jobName: job?.name,
-      query,
-      matchCase,
-      signal,
-    });
-  }
-
   const source = $derived(
     job && {
-      key: attemptLogViewKey('github_actions', conn.id, run.repo, run.id, attempt, job.id, run.head_sha),
+      key: `gha|${conn.id}|${run.repo}|${job.id}`,
       api: logApiAt(ghaApi.logBase(conn.id), { job: run.repo, number: job.id }),
-      stem: `${run.name}-${run.run_number}-a${attempt}-${job.name}`,
+      stem: `${run.name}-${run.run_number}-${job.name}`,
       open: { label: 'Open in GitHub', url: job.html_url },
       remote: `https://github.com/${run.repo}`,
       part: 'step',
-      binding: {
-        buildId: String(run.id),
-        revision: run.head_sha,
-        attempt: job.run_attempt,
-        provider: 'github_actions' as const,
-      },
-      initialLine:
-        pendingAttemptJump &&
-        pendingAttemptJump.attempt === attempt &&
-        (pendingAttemptJump.jobId === undefined || pendingAttemptJump.jobId === job.id)
-          ? {
-              line: pendingAttemptJump.lineNumber,
-              stage: pendingAttemptJump.stageId,
-              block: pendingAttemptJump.blockId,
-              seq: pendingAttemptJump.seq,
-            }
-          : null,
-      crossAttemptSearch: run.attempts > 1 ? crossAttemptSearch : undefined,
-      onSelectAttemptHit: (
-        att: number,
-        lineNumber: number,
-        hitJobId?: string | number,
-        stageId?: number,
-        blockId?: number,
-      ) => {
-        const numericJobId =
-          typeof hitJobId === 'number'
-            ? hitJobId
-            : typeof hitJobId === 'string' && /^\d+$/.test(hitJobId)
-              ? Number(hitJobId)
-              : undefined;
-        pendingAttemptJump = {
-          attempt: att,
-          jobId: numericJobId,
-          lineNumber,
-          stageId,
-          blockId,
-          seq: ++jumpSeq,
-        };
-        ontab('log');
-        step = null;
-        onattempt(att);
-      },
     },
-  );
-
-  const dependentNodeKeys = $derived(
-    new Set(view.graph.nodes.filter((n) => n.needs.length > 0).map((n) => n.key)),
-  );
-  const p5Static = $derived(
-    deriveGhaRunStaticInsights({
-      view,
-      binding: p5Binding,
-      effectiveIsolation,
-      serverInsights,
-      runArtifacts,
-      runAnnotations,
-    }),
-  );
-  const p5Timed = $derived(
-    deriveGhaRunTimedInsights({
-      view,
-      binding: p5Binding,
-      attempt,
-      nowMs: now(),
-      dependentNodeKeys,
-      serverInsights,
-      trackedInvestigations: ciInvestigationTracker.forRun('github_actions', run.repo, String(run.id), {
-        attempt,
-        revision: run.head_sha,
-      }),
-      runArtifacts,
-      artifactProvenanceById,
-    }),
   );
 </script>
 
@@ -368,71 +126,12 @@
       {#if run.actor}<span class="meta"><Icon name="user" size={12} /> {run.actor.login}</span>{/if}
       <span class="meta" title="Duration">{durationText(runMs(run, now()))}</span>
     {/if}
-    {#if oninvestigate && failedTarget}
-      <button
-        type="button"
-        class="btn small diag"
-        onclick={() => oninvestigate(failedTarget)}
-        title="Open a read-only investigation pinned to {run.head_sha.slice(0, 8)}"
-        data-testid="gha-diagnose-btn"
-      >
-        <Icon name="assistant" size={12} />Investigate failure…
-      </button>
-    {/if}
   </div>
 
-  {#if waiting.length}<InputBanner inputs={waiting} primary={viewport.navDrawer} title="Waiting for approval" onreview={(id) => onreview(Number(id) || undefined)} />{/if}
+  {#if waiting.length}<InputBanner inputs={waiting} primary={viewport.navDrawer} title="Waiting for approval" onreview={onreview} />{/if}
   {#if error}<div class="part"><LoadState variant="compact" what="the run" {error} {onretry} empty={false} /></div>{/if}
 
   <GhaJobGraph graph={view.graph} jobs={view.jobs} job={job?.id ?? null} {open} {ontoggle} onjob={(j) => { ontab('log'); step = null; onjob(j.id); }} onstep={pickStep} />
-
-  {#if effectiveIsolation.actionable_count > 0}
-    <CiFailureTriageCard
-      isolation={effectiveIsolation}
-      advisory={effectiveAdvisory}
-      onselectjob={(id) => {
-        const target = view.jobs.find((j) => String(j.id) === id);
-        if (target) {
-          ontab('log');
-          step = null;
-          onjob(target.id);
-        }
-      }}
-      oninvestigate={oninvestigate
-        ? (id) => {
-            const target = view.jobs.find((j) => String(j.id) === id) ?? failedTarget;
-            if (target) oninvestigate(target);
-          }
-        : undefined}
-      onscopedrerun={onscopedrerun
-        ? (id) => {
-            const target = view.jobs.find((j) => String(j.id) === id);
-            if (target) onscopedrerun(target);
-          }
-        : undefined}
-    />
-  {/if}
-
-  <CiRunInsightsCard
-    binding={p5Binding}
-    queueWait={p5Timed.queueWait}
-    missingTests={p5Static.missingTests}
-    flakyByImage={p5Static.flakyByImage}
-    testDurationDelta={p5Timed.testDurationDelta}
-    siblingBreakdown={p5Static.siblingBreakdown}
-    skippedJobs={p5Static.skippedJobs}
-    pipelineDiff={p5Static.pipelineDiff}
-    paramComparison={p5Static.paramComparison}
-    inheritedInputs={p5Static.inheritedInputs}
-    currentMatrix={p5Static.matrixInfo?.spec ?? null}
-    observedVariantDurationMs={p5Static.matrixInfo?.observedVariantDurationMs ?? 60_000}
-    waitingBlockers={p5Static.waitingBlockers}
-    expiryReminders={p5Timed.expiryReminders}
-    onresolveinvestigation={(id) => ciInvestigationTracker.markResolved(id, true)}
-    prWatch={p5Static.prWatch}
-    prWatchNote={p5Static.prWatchNote}
-    {onreview}
-  />
 
   <div class="tabs-row">
     <Tabs label="Run details" {tabs} value={tab} onchange={ontab} idBase="gha-run" />
@@ -483,9 +182,6 @@
     align-items: center;
     gap: 6px 10px;
     padding: 10px 16px 4px;
-  }
-  .diag {
-    margin-inline-start: auto;
   }
   .num {
     font-weight: 600;

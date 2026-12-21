@@ -5,13 +5,6 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-dirs.workspace = true
-otto-agent-run.workspace = true
-otto-automation.workspace = true
-otto-git.workspace = true
-otto-skills.workspace = true
-sqlx.workspace = true
-tempfile.workspace = true
 hex = { workspace = true }
 otto-core = { workspace = true }
 # Library skill writes go through `otto_context::Library` (the editor's lock +

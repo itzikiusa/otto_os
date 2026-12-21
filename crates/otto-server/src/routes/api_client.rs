@@ -453,14 +453,12 @@ pub async fn list_cookies(
         .map_err(|_| ApiError(Error::Internal("cookie jar poisoned".into())))?;
     let cookies: Vec<Value> = store
         .iter_any()
-        .filter(|c| !c.is_expired())
         .map(|c| {
             json!({
                 "name": c.name(),
                 "value": c.value(),
-                // Use the effective site and default path, including host-only cookies.
-                "domain": c.domain.as_cow().unwrap_or_default(),
-                "path": c.path.as_ref(),
+                "domain": c.domain().unwrap_or(""),
+                "path": c.path().unwrap_or("/"),
             })
         })
         .collect();

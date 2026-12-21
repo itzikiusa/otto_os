@@ -125,7 +125,6 @@ export interface GhaStep {
 }
 
 export interface GhaJob {
-  created_at?: string;
   id: number;
   name: string;
   status: GhaStatus;

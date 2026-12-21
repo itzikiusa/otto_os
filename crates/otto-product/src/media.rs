@@ -305,46 +305,23 @@ pub async fn upload_attachment(
         .map_err(|e| ApiError(Error::Internal(format!("write attachment: {e}"))))?;
 
     let size_bytes = bytes.len() as i64;
-    let sha = otto_core::text::bytes_sha256(&bytes);
     let kind = req
         .kind
         .filter(|k| !k.trim().is_empty())
         .unwrap_or_else(|| default_kind_for_mime(&req.mime));
-    let clean_name = sanitize_filename(&req.filename);
-    let initial_meta = if kind == "mockup" || kind == "design" {
-        let elements = std::str::from_utf8(&bytes)
-            .ok()
-            .map(|t| crate::delivery_intel::extract_mockup_elements(&req.mime, t))
-            .unwrap_or_default();
-        let snap = crate::delivery_intel::MockupRevisionSnapshot {
-            name: clean_name.clone(),
-            revision: "v1".into(),
-            sha256: sha.clone(),
-            elements: elements.clone(),
-            notes: clean_name.clone(),
-        };
-        serde_json::to_string(&serde_json::json!({
-            "version": "v1",
-            "elements": elements,
-            "revision_history": [snap],
-        }))
-        .ok()
-    } else {
-        None
-    };
     let att = ctx
         .attachments()
         .create(NewAttachment {
             story_id: story.id.clone(),
             workspace_id: story.workspace_id.clone(),
-            filename: clean_name,
+            filename: sanitize_filename(&req.filename),
             mime: req.mime.clone(),
             size_bytes,
-            sha256: Some(sha),
+            sha256: None,
             storage_path: rel,
             kind,
             source: "user".into(),
-            meta_json: initial_meta,
+            meta_json: None,
             created_by: user.id.clone(),
         })
         .await
@@ -741,14 +718,6 @@ pub async fn publish_content(
     } else {
         otto_core::text::bytes_sha256(bytes)
     };
-
-    // Retain before/after revision snapshots for in-place mockup/design
-    // refinements (OT-32.13) BEFORE unlinking `previous.storage_path`.
-    let prev_bytes =
-        read_confined_attachment_capped(data_dir, &previous.storage_path, 256 * 1024).await;
-    let enriched_meta =
-        build_revision_meta_json(previous, prev_bytes.as_deref(), bytes, &sha, meta_json);
-
     let result = repo
         .publish_content(
             previous,
@@ -756,7 +725,7 @@ pub async fn publish_content(
             bytes.len() as i64,
             &sha,
             conditional,
-            enriched_meta,
+            meta_json,
         )
         .await;
     match &result {
@@ -770,102 +739,6 @@ pub async fn publish_content(
         }
     }
     result
-}
-
-/// Read up to `cap` bytes from a confined attachment path for revision diffing.
-async fn read_confined_attachment_capped(
-    data_dir: &Path,
-    storage_path: &str,
-    cap: usize,
-) -> Option<Vec<u8>> {
-    let root = data_dir.join(ATTACH_ROOT);
-    let full = otto_core::paths::confine_join(data_dir, storage_path)?;
-    if !path_within(&root, &full) {
-        return None;
-    }
-    let meta = tokio::fs::symlink_metadata(&full).await.ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() as usize > cap {
-        return None;
-    }
-    tokio::fs::read(&full).await.ok()
-}
-
-/// Merge revision snapshot history into `meta_json` whenever an attachment's
-/// content is refined in place (OT-32.13), preserving all existing metadata
-/// keys (`assist_session_id`, `format`, `group`, `approved`, `status`, etc.).
-fn build_revision_meta_json(
-    previous: &ProductAttachment,
-    prev_bytes: Option<&[u8]>,
-    new_bytes: &[u8],
-    new_sha: &str,
-    incoming_meta: Option<String>,
-) -> Option<String> {
-    let mut merged = serde_json::Map::new();
-    if let Some(prev_raw) = previous.meta_json.as_deref() {
-        if let Ok(serde_json::Value::Object(obj)) = serde_json::from_str(prev_raw) {
-            for (k, v) in obj {
-                merged.insert(k, v);
-            }
-        }
-    }
-    if let Some(inc_raw) = incoming_meta.as_deref() {
-        if let Ok(serde_json::Value::Object(obj)) = serde_json::from_str(inc_raw) {
-            for (k, v) in obj {
-                merged.insert(k, v);
-            }
-        }
-    }
-
-    let mut history: Vec<crate::delivery_intel::MockupRevisionSnapshot> = merged
-        .get("revision_history")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default();
-
-    if history.is_empty() {
-        let prev_elements = prev_bytes
-            .and_then(|b| std::str::from_utf8(b).ok())
-            .map(|t| crate::delivery_intel::extract_mockup_elements(&previous.mime, t))
-            .unwrap_or_default();
-        let prev_sha = previous
-            .sha256
-            .clone()
-            .or_else(|| prev_bytes.map(otto_core::text::bytes_sha256))
-            .unwrap_or_else(|| previous.id.clone());
-        history.push(crate::delivery_intel::MockupRevisionSnapshot {
-            name: previous.filename.clone(),
-            revision: "v1".into(),
-            sha256: prev_sha,
-            elements: prev_elements,
-            notes: previous.filename.clone(),
-        });
-    }
-
-    let new_elements = std::str::from_utf8(new_bytes)
-        .ok()
-        .map(|t| crate::delivery_intel::extract_mockup_elements(&previous.mime, t))
-        .unwrap_or_default();
-
-    let is_duplicate = history
-        .last()
-        .is_some_and(|last| last.sha256 == new_sha && last.elements == new_elements);
-    if !is_duplicate {
-        let next_rev = format!("v{}", history.len() + 1);
-        history.push(crate::delivery_intel::MockupRevisionSnapshot {
-            name: previous.filename.clone(),
-            revision: next_rev.clone(),
-            sha256: new_sha.to_string(),
-            elements: new_elements.clone(),
-            notes: previous.filename.clone(),
-        });
-        if history.len() > 10 {
-            let drop_n = history.len() - 10;
-            history.drain(0..drop_n);
-        }
-        merged.insert("version".into(), serde_json::Value::String(next_rev));
-    }
-    merged.insert("elements".into(), serde_json::json!(new_elements));
-    merged.insert("revision_history".into(), serde_json::json!(history));
-    serde_json::to_string(&serde_json::Value::Object(merged)).ok()
 }
 
 /// Best-effort remove one confined attachment file under `ATTACH_ROOT`.
@@ -1468,97 +1341,5 @@ mod tests {
             .body(Body::empty())
             .expect("sanitized NFD filename must produce valid HTTP header");
         assert_eq!(resp.status(), StatusCode::OK);
-    }
-
-    #[test]
-    fn ot32_13_in_place_refinement_retains_before_after_snapshots_and_ignores_unrelated_mockups() {
-        let now = chrono::Utc::now();
-        let before_html = b"<h1>Checkout</h1><button>Pay Now</button>";
-        let after_html =
-            b"<h1>Checkout</h1><label>Promo code</label><input placeholder=\"Promo code\" /><button>Pay Now</button>";
-
-        let before_att = ProductAttachment {
-            id: "att-checkout".into(),
-            story_id: "s1".into(),
-            workspace_id: "ws1".into(),
-            filename: "checkout.html".into(),
-            mime: "text/html".into(),
-            size_bytes: before_html.len() as i64,
-            sha256: Some(otto_core::text::bytes_sha256(before_html)),
-            storage_path: "product/attachments/s1/att-checkout.html".into(),
-            kind: "mockup".into(),
-            source: "agent".into(),
-            meta_json: Some(r#"{"assist_session_id":"sess-1","format":"html"}"#.into()),
-            created_by: "u1".into(),
-            created_at: now,
-            updated_at: now,
-        };
-
-        let after_sha = otto_core::text::bytes_sha256(after_html);
-        let new_meta = build_revision_meta_json(
-            &before_att,
-            Some(before_html),
-            after_html,
-            &after_sha,
-            Some(r#"{"assist_session_id":"sess-1","format":"html","group":"web"}"#.into()),
-        );
-        let updated_att = ProductAttachment {
-            size_bytes: after_html.len() as i64,
-            sha256: Some(after_sha),
-            meta_json: new_meta,
-            ..before_att.clone()
-        };
-
-        // In-place refinement on ONE attachment row produces a real before/after pair!
-        let (base, latest) =
-            crate::delivery_intel::select_mockup_revision_pair(std::slice::from_ref(&updated_att))
-                .expect("in-place refined mockup must produce a before/after pair");
-        assert_eq!(base.revision, "v1");
-        assert_eq!(latest.revision, "v2");
-        let cmp = crate::delivery_intel::compare_mockup_revisions_with_criteria(
-            "## Acceptance Criteria\n- AC-1: Shopper can enter a promo code at checkout.\n- AC-2: Profile avatar renders in header.",
-            &base,
-            &latest,
-        );
-        assert!(cmp.changed);
-        assert!(
-            cmp.added_elements
-                .iter()
-                .any(|e| e.to_ascii_lowercase().contains("promo code")),
-            "expected Promo code in added_elements, got {:?}",
-            cmp.added_elements
-        );
-        assert!(
-            cmp.affected_criteria
-                .iter()
-                .any(|c| c.criterion_id == "AC-1"),
-            "expected AC-1 to be linked to promo code delta"
-        );
-        assert!(
-            !cmp.affected_criteria
-                .iter()
-                .any(|c| c.criterion_id == "AC-2"),
-            "unrelated criterion must stay unaffected"
-        );
-
-        // Two unrelated images must NEVER qualify as revisions of the same mockup.
-        let img1 = ProductAttachment {
-            id: "att-login".into(),
-            filename: "login-screen.png".into(),
-            mime: "image/png".into(),
-            meta_json: None,
-            ..before_att.clone()
-        };
-        let img2 = ProductAttachment {
-            id: "att-settings".into(),
-            filename: "settings-screen.png".into(),
-            mime: "image/png".into(),
-            meta_json: None,
-            ..before_att
-        };
-        assert!(
-            crate::delivery_intel::select_mockup_revision_pair(&[img1, img2]).is_none(),
-            "two unrelated images must not pair as mockup revisions"
-        );
     }
 }

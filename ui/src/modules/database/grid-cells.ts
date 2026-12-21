@@ -97,7 +97,7 @@ export function buildCell(v: unknown, idx: number, ci: number, pos: number, o: C
   } else if (isComplex(v)) {
     cls += ' json';
     if (o.expandJson) cls += ' wrap';
-    td.title = 'Click to select · Enter to expand';
+    td.title = 'Click to expand';
     k = 'j';
     td.append(clip(previewJson(v, CELL_MAX, o.expandJson)), expandButton());
   } else {

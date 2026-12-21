@@ -256,25 +256,15 @@ pub fn export(scan: &ScanDetail, roots: &[PathBuf]) -> Value {
         }
         results.push(item);
     }
-    let mut run_obj = json!({
-        "tool": tool(&scan.scan, rules),
-        "invocations": [invocation(&scan.scan)],
-        "results": results,
-        "properties": {"ottoScanId": scan.scan.id, "ottoScanStatus": scan.scan.status},
-    });
-    let vcs_entries: Vec<Value> = scan
-        .scan
-        .vcs_provenance
-        .iter()
-        .filter_map(sarif_vcs_entry)
-        .collect();
-    if !vcs_entries.is_empty() {
-        run_obj["versionControlProvenance"] = json!(vcs_entries);
-    }
     let mut report = json!({
         "version": "2.1.0",
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
-        "runs": [run_obj],
+        "runs": [{
+            "tool": tool(&scan.scan, rules),
+            "invocations": [invocation(&scan.scan)],
+            "results": results,
+            "properties": {"ottoScanId": scan.scan.id, "ottoScanStatus": scan.scan.status},
+        }],
     });
     if scan.truncated
         || scan.scan.truncated
@@ -311,35 +301,16 @@ fn rule_descriptor(finding: &Finding, level: &str) -> Value {
 }
 
 /// Otto is the driver; every scanner that ran is an extension with its own
-/// version and optional rule-pack / advisory-DB provenance, so a reader can
-/// distinguish code changes from scanner, rule, or DB changes.
+/// version, so a reader can tell which engine builds produced the rows.
 fn tool(scan: &ScanSummary, rules: Vec<Value>) -> Value {
     let extensions: Vec<Value> = scan
         .engines
         .iter()
         .map(|run| {
-            let mut props = json!({
-                "ottoMode": run.mode,
-                "ottoUpdatedAt": run.version.updated_at,
-            });
-            if let Some(prov) = &run.provenance {
-                if let Some(rev) = &prov.rule_pack_revision {
-                    props["ottoRulePackRevision"] = json!(rev);
-                }
-                if let Some(db_ts) = &prov.db_updated_at {
-                    props["ottoDbUpdatedAt"] = json!(db_ts);
-                }
-                if let Some(db_digest) = &prov.db_digest {
-                    props["ottoDbDigest"] = json!(db_digest);
-                }
-                if !prov.active_rules.is_empty() || prov.active_rules_recorded {
-                    props["ottoActiveRules"] = json!(prov.active_rules);
-                }
-            }
             json!({
                 "name": run.name,
                 "version": run.version.version,
-                "properties": props,
+                "properties": {"ottoMode": run.mode, "ottoUpdatedAt": run.version.updated_at},
             })
         })
         .collect();
@@ -352,48 +323,6 @@ fn tool(scan: &ScanSummary, rules: Vec<Value>) -> Value {
         tool["extensions"] = json!(extensions);
     }
     tool
-}
-
-fn sarif_vcs_entry(vcs: &crate::VcsProvenance) -> Option<Value> {
-    let mut obj = serde_json::Map::new();
-    if let Some(repo) = vcs.repository_uri.as_deref().map(str::trim).filter(|v| {
-        !v.is_empty()
-            && v.len() <= 2048
-            && !v.contains(['@', '?', '#', '%', '\\'])
-            && !v.chars().any(char::is_control)
-            && !Path::new(v).is_absolute()
-    }) {
-        obj.insert("repositoryUri".into(), json!(repo));
-    }
-    if let Some(rev) =
-        vcs.revision_id.as_deref().map(str::trim).filter(|v| {
-            (v.len() == 40 || v.len() == 64) && v.bytes().all(|b| b.is_ascii_hexdigit())
-        })
-    {
-        obj.insert("revisionId".into(), json!(rev.to_ascii_lowercase()));
-    }
-    if let Some(branch) = vcs
-        .branch
-        .as_deref()
-        .map(str::trim)
-        .filter(|b| !b.is_empty() && b.len() <= 256 && !b.chars().any(char::is_control))
-    {
-        obj.insert("branch".into(), json!(branch));
-    }
-    if obj.is_empty() {
-        return None;
-    }
-    let mut vcs_props = serde_json::Map::new();
-    if vcs.dirty {
-        vcs_props.insert("ottoWorkingTreeDirty".into(), json!(true));
-    }
-    if let Some(status) = vcs.dirty_status {
-        vcs_props.insert("ottoWorkingTreeStatus".into(), json!(status));
-    }
-    if !vcs_props.is_empty() {
-        obj.insert("properties".into(), Value::Object(vcs_props));
-    }
-    Some(Value::Object(obj))
 }
 
 /// SARIF 2.1 §3.20: a failed, cancelled or unfinished scan must not read as
@@ -463,14 +392,12 @@ pub async fn export_saved(
     .await
     .map_err(db_error)?;
     let mut report = export(scan, roots);
-    if report["runs"][0].get("versionControlProvenance").is_none() {
-        if let Some(source) = raw
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .and_then(source::Source::validated)
-        {
-            report["runs"][0]["properties"]["ottoReportedSource"] = json!(source);
-        }
+    if let Some(source) = raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .and_then(source::Source::validated)
+    {
+        report["runs"][0]["properties"]["ottoReportedSource"] = json!(source);
     }
     Ok(report)
 }
@@ -1302,11 +1229,6 @@ mod tests {
                 ],
                 truncated: false,
                 progress: None,
-                vcs_provenance: Vec::new(),
-                workspace_graph_digest: None,
-                manifest_health: Vec::new(),
-                workspaces: Vec::new(),
-                installed_packages: None,
             },
             findings: vec![finding.clone()],
             annotations: crate::FindingAnnotations::default(),
@@ -1314,7 +1236,6 @@ mod tests {
             truncated: false,
             by_severity: None,
             finding_count: Some(1),
-            remediation_proofs: Vec::new(),
         };
 
         // 1. Export with reordered roots `[root_b, root_a]` -> `root_index` must remap 1 -> 0!

@@ -704,7 +704,6 @@ impl ResourceAccessRepo {
                 children: None,
                 grantable_operations: grantable_operations.to_vec(),
                 credential_connection_id: None,
-                metadata: None,
             }],
         };
         self.put_policy(&policy, expected_revision, actor).await

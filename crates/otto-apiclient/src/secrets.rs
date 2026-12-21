@@ -353,7 +353,6 @@ pub fn mask_kv_rows(rows: &Value) -> Value {
                     .is_some_and(sensitive_header_key)
                 {
                     if let Some(obj) = item.as_object_mut() {
-                        obj.remove("query_format"); // raw spellings may contain the credential
                         obj.insert("value".into(), Value::String(MASK.into()));
                     }
                 }

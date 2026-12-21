@@ -3,7 +3,6 @@
   // Images tab: list local Docker images, pull from a registry, inspect
   // digests/tags, launch a container from an image, delete an image, or prune
   // dangling/unused images. All destructive actions confirm with danger: true.
-  import { sharingText, pullEstimate } from './engine-review';
   import Icon from '../../lib/components/Icon.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import Modal from '../../lib/components/Modal.svelte';
@@ -37,7 +36,6 @@
     contextKey?: string;
     contextLabel?: string;
     onrefresh: () => void;
-    onreview: () => Promise<void>;
     onpull: () => void;
     oncancelpull?: () => void;
     onretrypull?: (reference: string) => void;
@@ -55,7 +53,6 @@
     contextKey = '',
     contextLabel = 'the local Docker engine',
     onrefresh,
-    onreview,
     onpull,
     oncancelpull,
     onretrypull,
@@ -136,30 +133,25 @@
     confirming = true;
     let ok = false;
     try {
-      const layers = img.id.startsWith('sha256:') ? await containersApi.sharing(img.id, startContext) : null;
-      if (contextKey !== startContext || destroyed) return;
       ok = await confirmer.ask(
-        (usage === 'in_use'
+        usage === 'in_use'
           ? `“${label}” on ${contextLabel} is referenced by a container. Force removing it may leave stopped containers unable to restart.`
           : usage === 'unknown'
             ? `Container usage for “${label}” (${formatBytes(img.size_bytes)}) on ${contextLabel} could not be verified. Remove it anyway?`
-            : `Remove image “${label}” (${formatBytes(img.size_bytes)}) from ${contextLabel}?`) + `\n\n${img.id}\n${layers ? sharingText(layers) : "Layer details unavailable."}`,
+            : `Remove image “${label}” (${formatBytes(img.size_bytes)}) from ${contextLabel}?`,
         {
           title: 'Remove image',
           confirmLabel: usage === 'in_use' ? 'Force remove image' : 'Remove image',
           danger: true,
         },
       );
-    } catch (e) {
-      toastError('Couldn’t verify shared layers', e);
-      return;
     } finally {
       confirming = false;
     }
     if (!ok || contextKey !== startContext || (typeof destroyed === 'boolean' && destroyed) || busyId || pruning) return;
     busyId = img.id;
     try {
-      await containersApi.removeImage(img.id, { force: img.in_use }, startContext);
+      await containersApi.removeImage(img.id, { force: img.in_use });
       if (contextKey !== startContext || (typeof destroyed === 'boolean' && destroyed)) return;
       toasts.success('Image removed', label);
       onrefresh();
@@ -172,13 +164,34 @@
 
   async function pruneImages(): Promise<void> {
     if (busyId || pruning || (typeof confirming === 'boolean' && confirming) || (typeof destroyed === 'boolean' && destroyed)) return;
+    const startContext = contextKey;
+    confirming = true;
+    let ok = false;
+    try {
+      ok = await confirmer.ask(
+        `Remove all dangling (untagged) images not used by any container on ${contextLabel}? This frees local disk space.`,
+        {
+          title: 'Prune dangling images',
+          confirmLabel: 'Prune images',
+          danger: true,
+        },
+      );
+    } finally {
+      confirming = false;
+    }
+    if (!ok || contextKey !== startContext || (typeof destroyed === 'boolean' && destroyed) || busyId || pruning) return;
     pruning = true;
     try {
-      if (!/^[a-f0-9]{64}$/.test(contextKey)) {
-        await confirmer.ask('Refresh the Docker context to review ownership safely.', { title: 'Engine identity unavailable', confirmLabel: 'Close', danger: false });
-        return;
-      }
-      await onreview();
+      const res = await containersApi.pruneImages({ danglingOnly: true });
+      if (contextKey !== startContext || (typeof destroyed === 'boolean' && destroyed)) return;
+      const count = res.deleted.length;
+      toasts.success(
+        count > 0 ? `Pruned ${plural(count, 'image')}` : 'No dangling images to prune',
+        res.space_reclaimed_bytes > 0 ? `Reclaimed ${formatBytes(res.space_reclaimed_bytes)}` : undefined,
+      );
+      onrefresh();
+    } catch (e) {
+      if (contextKey === startContext && !(typeof destroyed === 'boolean' && destroyed)) toastError('Couldn’t prune images', e);
     } finally {
       pruning = false;
     }
@@ -236,13 +249,12 @@
       </button>
       <button type="button" class="btn small danger" disabled={pruning || images.length === 0} onclick={() => void pruneImages()}>
         <Icon name="trash" size={12} />
-        {pruning ? 'Reviewing…' : 'Prune…'}
+        {pruning ? 'Pruning…' : 'Prune…'}
       </button>
     </div>
   </div>
 
   {#if pullJob}
-    {@const estimate = pullEstimate(pullJob)}
     <div class="ct-pull-panel" data-testid="image-pull-panel">
       <div class="ct-pull-head">
         <span class="ct-mono ct-strong" dir="ltr">{pullJob.reference}</span>
@@ -257,7 +269,6 @@
         {/if}
         <span class="ct-pull-summary">
           {pullJob.summary}{#if pullLayerCount > 0} · {plural(pullLayerCount, 'layer')}{/if}
-          {#if pullLayerCount} · {estimate.cached} cached · {formatBytes(estimate.bytes)} download{estimate.pending ? ` + ${estimate.pending} unknown` : ''}{/if}
         </span>
         <span class="ct-pull-spacer"></span>
         {#if pullJob.status === 'running' && oncancelpull}

@@ -28,20 +28,14 @@ pub const MAX_DOWNLOAD_BYTES: u64 = 200 * 1024 * 1024;
 /// Concurrent in-flight guard verdicts (DNS lookups) per process.
 const GUARD_SLOTS: usize = 64;
 
-/// Which cookie jar and profile directory a process serves.
-///
-/// Both ephemeral and persistent profiles are strictly scoped by
-/// `(workspace, owner)` (OT-23.02) so switching workspaces or identities never
-/// shares browser processes, cookies, HTTP auth caches, or site storage.
+/// Which cookie jar a process serves.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ProcessKey {
-    /// Throwaway contexts scoped to `(workspace, owner, headed)`.
-    Ephemeral {
-        workspace: String,
-        owner: String,
-        headed: bool,
-    },
-    /// Persistent jar scoped to `(workspace, owner, name)`.
+    /// Throwaway: one browser context per session inside it.
+    Ephemeral,
+    /// Throwaway contexts using a window on the daemon host.
+    EphemeralHeaded,
+    /// Persistent jar scoped to (workspace, owner, name).
     Profile {
         workspace: String,
         owner: String,
@@ -50,41 +44,13 @@ pub enum ProcessKey {
 }
 
 impl ProcessKey {
-    pub fn ephemeral(workspace: &str, owner: &str, headed: bool) -> Self {
-        Self::Ephemeral {
-            workspace: workspace.to_string(),
-            owner: owner.to_string(),
-            headed,
-        }
-    }
-
     pub fn is_ephemeral(&self) -> bool {
-        matches!(self, Self::Ephemeral { .. })
-    }
-
-    pub fn workspace_id(&self) -> &str {
-        match self {
-            Self::Ephemeral { workspace, .. } | Self::Profile { workspace, .. } => workspace,
-        }
-    }
-
-    pub fn owner_id(&self) -> &str {
-        match self {
-            Self::Ephemeral { owner, .. } | Self::Profile { owner, .. } => owner,
-        }
-    }
-
-    pub fn matches_scope(&self, workspace: &str, owner: &str) -> bool {
-        self.workspace_id() == workspace && self.owner_id() == owner
+        matches!(self, Self::Ephemeral | Self::EphemeralHeaded)
     }
 
     pub fn for_profile(workspace: &str, owner: &str, profile: &str) -> Self {
-        Self::for_profile_mode(workspace, owner, profile, false)
-    }
-
-    pub fn for_profile_mode(workspace: &str, owner: &str, profile: &str, headed: bool) -> Self {
         if profile == EPHEMERAL_PROFILE {
-            Self::ephemeral(workspace, owner, headed)
+            ProcessKey::Ephemeral
         } else {
             ProcessKey::Profile {
                 workspace: workspace.to_string(),
@@ -97,15 +63,8 @@ impl ProcessKey {
     pub fn user_data_dir(&self, data_dir: &std::path::Path) -> PathBuf {
         let base = data_dir.join("browser");
         match self {
-            ProcessKey::Ephemeral {
-                workspace,
-                owner,
-                headed,
-            } => base
-                .join("ephemeral")
-                .join(safe_segment(workspace))
-                .join(safe_segment(owner))
-                .join(if *headed { "headed-udd" } else { "udd" }),
+            ProcessKey::Ephemeral => base.join("ephemeral-udd"),
+            ProcessKey::EphemeralHeaded => base.join("ephemeral-headed-udd"),
             ProcessKey::Profile {
                 workspace,
                 owner,
@@ -118,14 +77,14 @@ impl ProcessKey {
         }
     }
 
-    /// Quarantine folder for a profile's downloads, always scoped by
-    /// `(workspace, owner)`.
+    /// Quarantine folder for a profile's downloads (ephemeral sessions get a
+    /// per-(workspace, owner) folder via [`ephemeral_downloads_dir`]).
     pub fn downloads_dir(&self, data_dir: &std::path::Path) -> PathBuf {
         let base = data_dir.join("browser").join("downloads");
         match self {
-            ProcessKey::Ephemeral {
-                workspace, owner, ..
-            } => ephemeral_downloads_dir(data_dir, workspace, owner),
+            ProcessKey::Ephemeral | ProcessKey::EphemeralHeaded => {
+                base.join("ephemeral").join("_default")
+            }
             ProcessKey::Profile {
                 workspace,
                 owner,
@@ -139,16 +98,8 @@ impl ProcessKey {
 
     pub fn log_name(&self) -> String {
         match self {
-            ProcessKey::Ephemeral {
-                workspace,
-                owner,
-                headed,
-            } => format!(
-                "chrome-ephemeral{}-{}-{}.log",
-                if *headed { "-headed" } else { "" },
-                safe_segment(workspace),
-                safe_segment(owner)
-            ),
+            ProcessKey::Ephemeral => "chrome-ephemeral.log".into(),
+            ProcessKey::EphemeralHeaded => "chrome-ephemeral-headed.log".into(),
             ProcessKey::Profile {
                 workspace,
                 owner,
@@ -300,7 +251,7 @@ impl ChromeProcess {
     #[cfg(test)]
     pub(crate) fn for_test_with_conn(conn: Arc<CdpConn>) -> Arc<Self> {
         Arc::new(Self {
-            key: ProcessKey::ephemeral("ws-1", "alice", false),
+            key: ProcessKey::Ephemeral,
             build: ChromeBuild::Chrome,
             version: "fixture".into(),
             headed: false,
@@ -510,20 +461,7 @@ impl ChromeProcess {
         .unwrap_or(false);
         let session = req.frame_id.as_deref().and_then(|f| self.session(f));
         let agent_drives = session.as_ref().is_some_and(|s| s.agent_drives());
-        let guard_spa = session
-            .as_ref()
-            .is_some_and(|s| s.effective_guard_spa_mutations());
-        if allowed {
-            if let Some(s) = &session {
-                if req.is_document() {
-                    if guard::is_outward_method(&req.method) {
-                        s.record_pending_form(&req.url, &req.method);
-                    } else {
-                        s.record_safe_document_nav(&req.url);
-                    }
-                }
-            }
-        }
+        let guard_spa = session.as_ref().is_some_and(|s| s.guard_spa_mutations());
         let via = event.session_id.clone();
         // Ordinary fetches can resume while a separately bounded approval
         // waits on a person. Retain only the parsed request in that path.
@@ -981,19 +919,10 @@ mod tests {
     #[test]
     fn profile_keys_scope_jars_by_workspace_owner_and_name() {
         let d = Path::new("/data");
-        let e1 = ProcessKey::for_profile("w1", "u1", EPHEMERAL_PROFILE);
-        let e2 = ProcessKey::for_profile("w1", "u2", EPHEMERAL_PROFILE);
-        let e3 = ProcessKey::for_profile("w2", "u1", EPHEMERAL_PROFILE);
-        assert_eq!(e1, ProcessKey::ephemeral("w1", "u1", false));
-        assert!(e1.is_ephemeral());
-        assert_ne!(e1.user_data_dir(d), e2.user_data_dir(d));
-        assert_ne!(e1.user_data_dir(d), e3.user_data_dir(d));
-        assert_ne!(e1.downloads_dir(d), e2.downloads_dir(d));
-        assert_ne!(e1.downloads_dir(d), e3.downloads_dir(d));
-        assert!(e1.matches_scope("w1", "u1"));
-        assert!(!e1.matches_scope("w1", "u2"));
-        assert!(!e1.matches_scope("w2", "u1"));
-
+        assert_eq!(
+            ProcessKey::for_profile("w1", "u1", EPHEMERAL_PROFILE),
+            ProcessKey::Ephemeral
+        );
         let a = ProcessKey::for_profile("w1", "u1", "work");
         let b = ProcessKey::for_profile("w1", "u2", "work");
         let c = ProcessKey::for_profile("w2", "u1", "work");
@@ -1036,7 +965,7 @@ mod tests {
         let (read, write) = tokio::io::split(ours);
         let (conn, mut events) = CdpConn::start(read, write);
         let proc = Arc::new(ChromeProcess {
-            key: ProcessKey::ephemeral("w1", "u1", false),
+            key: ProcessKey::Ephemeral,
             build: ChromeBuild::Chrome,
             version: "fixture".into(),
             headed: false,

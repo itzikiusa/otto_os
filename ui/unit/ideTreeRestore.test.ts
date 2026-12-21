@@ -9,7 +9,7 @@ function slicesWith(get: (url: string) => Promise<unknown>) {
   const imports = {
     svelte: { tick: async () => {} },
     '../../../lib/api/client': { api: { get }, ApiError: class extends Error { status = 0; }, getToken: () => '', laneFetch: () => { throw new Error('unused'); } },
-    '../../../lib/components/cm-ide-drafts': { ideWebStorage: () => null, readIdeUndoDraft: () => null, removeIdeUndoDraft: () => {}, writeIdeUndoDraftImmediate: () => {} },
+    '../../../lib/components/cm-ide-drafts': { readIdeUndoDraft: () => null, removeIdeUndoDraft: () => {}, writeIdeUndoDraftImmediate: () => {} },
     '../../../lib/components/cm-ide-prefs': { readIdePreferences: () => ({}) },
     '../../../lib/confirm.svelte': { confirmer: {} },
     '../../../lib/toast.svelte': { toasts: {} },

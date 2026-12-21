@@ -9,20 +9,8 @@ impl DbViewerService {
         candidate: &AccessPolicy,
         actor_user_id: &Id,
     ) -> Result<()> {
-        self.review_access_policy(candidate, actor_user_id)
-            .await
-            .map(|_| ())
-    }
-
-    /// Report only the scope actually observed by this validation. A profile
-    /// skipped by the owner exemption contributes no proof.
-    pub async fn review_access_policy(
-        &self,
-        candidate: &AccessPolicy,
-        actor_user_id: &Id,
-    ) -> Result<Vec<Value>> {
         if candidate.mode != AccessMode::Enforced {
-            return Ok(Vec::new());
+            return Ok(());
         }
         otto_core::access::validate_policy(candidate)?;
         let actor = otto_state::UsersRepo::new(self.connections.pool())
@@ -36,7 +24,7 @@ impl DbViewerService {
         }
         let logical = self.connections.get(&candidate.resource_id).await?;
         let Some(engine) = Engine::from_kind(logical.kind) else {
-            return Ok(Vec::new()); // SSH operation gates do not offer arbitrary DB scripts.
+            return Ok(()); // SSH operation gates do not offer arbitrary DB scripts.
         };
         let repo = otto_state::resource_access::ResourceAccessRepo::new(self.connections.pool());
         let checker = otto_rbac::resource_access::ResourceAccess::new(self.connections.pool());
@@ -47,7 +35,6 @@ impl DbViewerService {
         > = std::collections::HashMap::new();
         for rule in &candidate.rules {
             if rule.effect != RuleEffect::Allow
-                || !rule.active_at(chrono::Utc::now())
                 || !rule.operations.iter().any(|op| {
                     matches!(
                         op.as_str(),
@@ -141,92 +128,6 @@ impl DbViewerService {
                 }
             }
         }
-        Ok(coverage(candidate, &grants_cache))
-    }
-}
-
-fn coverage(
-    candidate: &AccessPolicy,
-    grants_cache: &std::collections::HashMap<Id, Vec<crate::native_access::NativeGrant>>,
-) -> Vec<Value> {
-    let mut proof = vec![];
-    for rule in &candidate.rules {
-        if rule.effect != RuleEffect::Allow || !rule.active_at(chrono::Utc::now()) {
-            continue;
-        }
-        let profile = rule
-            .credential_connection_id
-            .as_ref()
-            .unwrap_or(&candidate.resource_id);
-        let Some(grants) = grants_cache.get(profile) else {
-            continue;
-        };
-        for op in rule.operations.iter().filter(|op| {
-            matches!(
-                op.as_str(),
-                "db_query" | "db_browse" | "db_data" | "db_schema"
-            )
-        }) {
-            let proven = grants
-                .iter()
-                .filter(|grant| {
-                    grant.operation == op.as_str()
-                        && rule
-                            .children
-                            .as_ref()
-                            .is_none_or(|children| children.contains(&grant.child))
-                })
-                .map(|grant| &grant.child)
-                .collect::<std::collections::BTreeSet<_>>();
-            proof.push(
-                serde_json::json!({"rule_id":rule.id,"operation":op,"covered":proven.len(),
-                    "requested":rule.children.as_ref().map(Vec::len)}),
-            );
-        }
-    }
-    proof
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use otto_core::access::{AccessRule, ResourceKind};
-
-    #[test]
-    fn proof_compares_selected_profile_to_each_requested_operation() {
-        let mut rule = AccessRule {
-            id: "limited".into(),
-            subject_kind: SubjectKind::User,
-            subject_id: "reader".into(),
-            effect: RuleEffect::Allow,
-            operations: vec!["db_query".into(), "db_data".into()],
-            children: Some(vec!["orders".into(), "ledger".into()]),
-            grantable_operations: vec![],
-            credential_connection_id: Some("alternate".into()),
-            metadata: None,
-        };
-        let mut policy = AccessPolicy {
-            kind: ResourceKind::Connection,
-            resource_id: "main".into(),
-            mode: AccessMode::Enforced,
-            revision: 1,
-            rules: vec![rule.clone()],
-        };
-        let grants =
-            crate::native_access::mysql_grants(&["GRANT SELECT ON `orders`.* TO `u`@`%`".into()])
-                .unwrap();
-        let cache = std::collections::HashMap::from([("alternate".to_string(), grants)]);
-        let report = coverage(&policy, &cache);
-        assert_eq!(report[0]["operation"], "db_query");
-        assert_eq!(report[0]["covered"], 1);
-        assert_eq!(report[0]["requested"], 2);
-        assert_eq!(report[1]["operation"], "db_data");
-        assert_eq!(report[1]["covered"], 0);
-        rule.credential_connection_id = None;
-        policy.rules = vec![rule];
-        assert!(
-            coverage(&policy, &cache).is_empty(),
-            "an uninspected profile has no proof"
-        );
+        Ok(())
     }
 }

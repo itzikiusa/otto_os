@@ -2,10 +2,6 @@
   // Container Overview tab: summary metadata grid, clickable localhost port
   // links, environment variables with masked secrets + click-to-reveal,
   // mounts, networks, and collapsible labels.
-  import LazyMount from '../../lib/components/LazyMount.svelte';
-  import { lazyComponent } from '../../lib/lazy-component.svelte';
-  const ContainerChecks = lazyComponent(() => import('./ContainerChecks.svelte'));
-  import { exposure, mountAdvice, restartExplanation } from './engine-review';
   import Icon from '../../lib/components/Icon.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -16,6 +12,7 @@
   import type { ContainerDetail, ContainerSummary } from '../../lib/api/types/containers';
   import {
     containerStateInfo,
+    dedupePorts,
     displayEnvEntry,
     formatPortMapping,
     portUrl,
@@ -23,8 +20,6 @@
 
   interface Props {
     container: ContainerSummary;
-    contextKey: string;
-    members: ContainerSummary[];
     detail: ContainerDetail | null;
     loading: boolean;
     error: string | null;
@@ -38,8 +33,6 @@
 
   let {
     container,
-    contextKey,
-    members,
     detail,
     loading,
     error,
@@ -52,7 +45,6 @@
   }: Props = $props();
 
   let showLabels = $state(false);
-  let checksOpen = $state(false);
   let envQuery = $state('');
   const envLw = new ListWindow('tbody tr:not(.tw-spacer)', { min: 80, overscan: 15, rowH: 30 });
   const envKeyLowerCache = new WeakMap<object, string>();
@@ -65,12 +57,11 @@
   $effect(() => {
     void container.id;
     showLabels = false;
-    checksOpen = false;
     envQuery = '';
   });
 
   const stateBadge = $derived(containerStateInfo(detail?.state ?? container.state));
-  const ports = $derived(detail?.ports ?? container.ports);
+  const ports = $derived(dedupePorts(detail?.ports ?? container.ports));
   const labelEntries = $derived(Object.entries(detail?.labels ?? container.labels ?? {}));
   const cmdLine = $derived(
     detail ? [...detail.entrypoint, ...detail.cmd].join(' ') : container.command,
@@ -161,34 +152,12 @@
         </dl>
       </div>
 
-      {#if detail.restart_count || detail.health_checks?.length || detail.oom_killed || detail.exit_code}
-        <details class="ct-section">
-          <summary>Restarts · {detail.restart_count ?? '—'} · {restartExplanation(detail)}</summary>
-          {#each detail.health_checks ?? [] as check}
-            <div>{check.end} · Health probe exit {check.exit_code ?? '—'}</div>
-          {/each}
-        </details>
-      {/if}
-      <div class="ct-section">
-        <details class="checks" bind:open={checksOpen}>
-          <summary>Image, ports and configuration</summary>
-          {#if checksOpen}
-            {#key detail.id}
-              <LazyMount lazy={ContainerChecks} what="container checks" variant="compact" props={{ detail, members, target: contextKey }} />
-            {/key}
-          {/if}
-        </details>
-      </div>
-
       {#if ports.length > 0}
         <div class="ct-section">
           <h3 class="section-title">Ports</h3>
           <div class="ct-ports-list">
-            {#each ports as p (`${p.ip ?? ''}:${p.public_port ?? ''}:${p.private_port}/${p.protocol}`)}
+            {#each ports as p (`${p.public_port ?? ''}:${p.private_port}/${p.protocol}`)}
               {@const href = portUrl(p)}
-              {#if p.public_port}
-                <span class:ct-exposed={exposure(p) !== 'Loopback'} dir="ltr">{p.ip || '?'} · {exposure(p)}</span>
-              {/if}
               {#if href}
                 <button
                   type="button"
@@ -365,13 +334,7 @@
                         </button>
                       </span>
                     </td>
-                    <td>
-                      <details>
-                        <summary>{m.rw && !m.mode?.split(',').includes('ro') ? 'Read/Write' : 'Read-only'}{m.mode ? ` · ${m.mode}` : ''}</summary>
-                        <p>{mountAdvice(m, detail.process_user)}</p>
-                        <code dir="ltr">{m.source} → {m.destination}</code>
-                      </details>
-                    </td>
+                    <td>{m.rw ? 'Read/Write' : 'Read-only'}</td>
                   </tr>
                 {/each}
               </tbody>
@@ -478,11 +441,6 @@
 </div>
 
 <style>
-  .ct-exposed { color: var(--warning); font-weight: 500; }
-  summary { cursor: pointer; }
-  .checks { overflow-wrap: anywhere; font-size: var(--fs-s); }
-  .checks > summary { font-weight: 500; }
-  td details[open] { white-space: normal; overflow-wrap: anywhere; min-inline-size: 180px; }
   .ct-overview-scroll {
     flex: 1;
     min-block-size: 0;

@@ -291,14 +291,6 @@ Pod and workload drawers also have a **Monitor** button (opens the workload
 in the Monitor, row expanded) and an **HTTP** tab (next section, *Pod HTTP
 actions*); the pod Metrics tab ends with a **History (Monitor)** section.
 
-### Investigate a rollout
-
-In Overview, **Build timeline** takes a snapshot of controller and pod events, conditions, revision labels, restart counters and the last eight lines of authorized previous logs. **Watch every 30s** refreshes while the page is visible. The drawer checks up to eight selector matches, prioritizing unhealthy replicas. It retains the latest 300 entries in memory while this overview stays open. Pod UID and termination time are rechecked after reading logs. A replacement during the read produces a gap. Select a timestamp to bookmark a two-minute interval across the replicas. Clock warnings indicate possible skew relative to the viewing device.
-
-A Service’s **Check ready pods** checks its selector against Pod Ready conditions. For an evicted pod the timeline shows current node pressure when permitted. The Argo link verifies the workload and application identities, local cluster destination and destination namespace. An exact current revision opens the application. Past revisions open their matching deployment IDs and dates in the drawer. Unverified or remote destinations stay closed. Before a long watch, the drawer warns when a plugin credential expires in the next 15 minutes. A cache renewal without a reported expiry is labeled separately. In Logs, enable **Timestamps** to check for missing overlap on refresh. Rotation and tail truncation can both produce a gap.
-
-Scale and restart confirmations estimate how many ready replicas may remain and report matching disruption budgets. The restart estimate models one unavailable replica or all replicas for Recreate. A controller may proceed despite an eviction budget. Missing budget data means that the estimate cannot establish coverage.
-
 ### Logs
 
 `GET …/pods/{ns}/{name}/logs?container=&tail=500&since=&previous=&follow=&timestamps=`

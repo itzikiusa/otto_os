@@ -263,12 +263,7 @@ pub fn run_post(run: &PersonalAgentRun, label: &str, report: Option<&str>) -> Po
     // The chat renders a notice ending in this marker as a result card with
     // "Open report" (ui `runNoticeOf`); a notice is plain text, so the run id
     // rides along in it.
-    let delivery = match (run.delivered, run.delivery_error.is_some()) {
-        (true, true) => " · Delivery incomplete",
-        (false, true) => " · Channel delivery failed",
-        _ => "",
-    };
-    let notice = format!("{notice}{delivery} [otto-run:{}]", run.id);
+    let notice = format!("{notice} [otto-run:{}]", run.id);
     let turn = if run.trigger != "manual"
         || run.mode == "proactive"
         || run.status != "ok"
@@ -347,28 +342,34 @@ async fn read_report_prefix(path: &str, max_bytes: usize) -> Option<String> {
 
 /// Post a finished run's result into its agent's chat — in the background,
 /// best-effort (a run never fails over its chat post).
-pub fn post_run_result(
-    ctx: &dyn AssistantCtx,
-    agent: &PersonalAgent,
-    run_id: &str,
-    routine: Option<&str>,
-    goal: Option<&str>,
-) {
+pub fn post_run_result(ctx: &dyn AssistantCtx, agent: &PersonalAgent, run_id: &str) {
     // The offline E2E stub has no real agent CLI to answer a chat turn.
     if otto_core::e2e::isolated() {
         return;
     }
     let (ctx, agent, run_id) = (ctx.clone_arc(), agent.clone(), run_id.to_string());
-    let (routine, goal) = (routine.map(str::to_owned), goal.map(str::to_owned));
     tokio::spawn(async move {
         const MAX_REPORT_READ_BYTES: usize = 24 * 1024;
         let repo = crate::personal_agents_engine::repo(ctx.as_ref());
         let Ok(run) = repo.get_run(&run_id).await else {
             return;
         };
-        // Use the admitted goal/routine even after a delayed run. Renaming
-        // or deleting one during execution must not relabel the result.
-        let label = run_label(&run, routine.as_deref(), goal.as_deref());
+        let routine_fut = async {
+            match run.schedule_id.as_deref() {
+                Some(s) => Ok(repo.get_schedule(s).await.ok().map(|s| s.directive)),
+                None => Ok(None),
+            }
+        };
+        let goal_fut = async {
+            match run.goal_id.as_deref() {
+                Some(g) => Ok(repo
+                    .autonomy(&agent.id)
+                    .await
+                    .ok()
+                    .and_then(|a| a.goals.into_iter().find(|x| x.id == g).map(|x| x.text))),
+                None => Ok(None),
+            }
+        };
         let report_fut = async {
             if run.trigger == "manual" && run.status == "ok" && !run.skipped_delivery {
                 match run.report_path.as_deref() {
@@ -379,21 +380,23 @@ pub fn post_run_result(
                 Ok(None)
             }
         };
-        let (report, chat) = match tokio::try_join!(report_fut, async {
-            if run.trigger == "manual" && run.status == "ok" && !run.skipped_delivery {
-                return owner_chat(ctx.as_ref(), &agent).await;
-            }
-            let fresh = repo.get(&agent.id).await?;
-            Ok(fresh.chat_session_id.filter(|id| !id.is_empty()))
-        },)
-        {
-            Ok((report, Some(chat))) => (report, chat),
-            Ok((_, None)) => return,
-            Err(e) => {
-                warn!(agent = %agent.id, "posting a run result: no chat: {e}");
-                return;
-            }
-        };
+        let (routine, goal, report, chat) =
+            match tokio::try_join!(routine_fut, goal_fut, report_fut, async {
+                if run.trigger == "manual" && run.status == "ok" && !run.skipped_delivery {
+                    return owner_chat(ctx.as_ref(), &agent).await;
+                }
+                let fresh = repo.get(&agent.id).await?;
+                Ok(fresh.chat_session_id.filter(|id| !id.is_empty()))
+            },)
+            {
+                Ok((routine, goal, report, Some(chat))) => (routine, goal, report, chat),
+                Ok((_, _, _, None)) => return,
+                Err(e) => {
+                    warn!(agent = %agent.id, "posting a run result: no chat: {e}");
+                    return;
+                }
+            };
+        let label = run_label(&run, routine.as_deref(), goal.as_deref());
         let post = run_post(&run, &label, report.as_deref());
         let posted = if post.turn == Turn::Never {
             match ctx.agent_runtime().get(&chat).await {
@@ -541,18 +544,6 @@ pub(crate) mod tests {
             routine_label("List my open pull requests and flag the ones waiting on me for review"),
             "List my open pull requests and flag the ones…"
         );
-    }
-
-    #[test]
-    fn delayed_goal_reports_keep_the_original_goal_and_distinguish_delivery_errors() {
-        let mut r = run("ok", "proactive", "proactive");
-        r.delivery_error = Some("unavailable".into());
-        r.delivered = false;
-        let label = run_label(&r, None, Some("Watch builds"));
-        let notice = run_post(&r, &label, None).notice;
-        assert!(notice.contains("Proactive · Watch builds ran"));
-        assert!(notice.contains("Channel delivery failed"));
-        assert!(!notice.contains("Watch builds failed"));
     }
 
     #[test]

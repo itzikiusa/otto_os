@@ -15,13 +15,10 @@
   interface Props {
     selected: Finding[];
     hiddenCount?: number;
-    disabled?: boolean;
-    repoId?: string;
-    reviewId?: string;
     onupdated: (f: Finding) => void;
     onclear: (keepIds?: string[]) => void;
   }
-  let { selected, hiddenCount = 0, disabled = false, repoId = '', reviewId = '', onupdated, onclear }: Props = $props();
+  let { selected, hiddenCount = 0, onupdated, onclear }: Props = $props();
   let busy = $state(false);
   let destroyed = false;
   onDestroy(() => { destroyed = true; });
@@ -44,14 +41,7 @@
   };
 
   async function run(action: BulkAction): Promise<void> {
-    if (busy || (typeof disabled === 'boolean' && disabled)) return;
-    const targetRepoId = typeof repoId === 'string' ? repoId : '';
-    const targetReviewId = typeof reviewId === 'string' ? reviewId : '';
-    const stillBound = (): boolean =>
-      !destroyed
-      && !(typeof disabled === 'boolean' && disabled)
-      && (typeof repoId !== 'string' || repoId === targetRepoId)
-      && (typeof reviewId !== 'string' || reviewId === targetReviewId);
+    if (busy) return;
     const eligible = selected.filter((f) => canBulk(f, action));
     if (eligible.length === 0) {
       toasts.warn(`None of the selected findings can be marked “${LABEL[action]}”`);
@@ -62,21 +52,21 @@
       `${LABEL[action]}: ${plural(eligible.length, 'finding')}${skipped ? ` (${skipped} skipped — their status doesn’t allow it)` : ''}.${action === 'accept' ? '' : ' Their draft comments are declined, so Post all won’t send them.'}`,
       { title: `${LABEL[action]} — ${plural(eligible.length, 'finding')}?`, confirmLabel: `${LABEL[action]} ${eligible.length}`, danger: false },
     );
-    if (!ok || !stillBound() || busy) return;
+    if (!ok || destroyed || busy) return;
     busy = true;
     announce(`Updating ${plural(eligible.length, 'finding')}…`);
     const failedIds: string[] = [];
     try {
       for (const f of eligible) {
-        if (!stillBound()) return;
+        if (destroyed) return;
         try {
           const updated = await CALL[action](f.id);
-          if (stillBound()) onupdated(updated);
+          if (!destroyed) onupdated(updated);
         } catch {
           failedIds.push(f.id);
         }
       }
-      if (!stillBound()) return;
+      if (destroyed) return;
       if (failedIds.length > 0) {
         lastFailedAction = action;
         lastFailedCount = failedIds.length;
@@ -101,14 +91,14 @@
       {#if hiddenCount > 0}<span class="dim fbb-hidden">({hiddenCount} hidden by filter excluded)</span>{/if}
     </span>
     {#if lastFailedAction && lastFailedCount > 0}
-      <button class="btn small" disabled={busy || disabled} onclick={() => lastFailedAction && void run(lastFailedAction)}>
+      <button class="btn small" disabled={busy} onclick={() => lastFailedAction && void run(lastFailedAction)}>
         Try {LABEL[lastFailedAction]} again ({selected.length})
       </button>
     {/if}
     {#each ACTIONS as a (a)}
-      <button class="btn small" disabled={busy || disabled} onclick={() => void run(a)}>{LABEL[a]}</button>
+      <button class="btn small" disabled={busy} onclick={() => void run(a)}>{LABEL[a]}</button>
     {/each}
-    <button class="btn small ghost" disabled={busy || disabled} onclick={() => onclear()}>Clear</button>
+    <button class="btn small ghost" disabled={busy} onclick={() => onclear()}>Clear</button>
     {#if busy}<span class="dim fbb-busy">Updating…</span>{/if}
   </div>
 {/if}

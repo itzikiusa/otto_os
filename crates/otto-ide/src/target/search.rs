@@ -1070,30 +1070,6 @@ impl CompiledMask {
 pub(super) struct CompiledFileGlob {
     positives: Vec<CompiledMask>,
     negatives: Vec<CompiledMask>,
-    exclude_dependency_trees: bool,
-}
-
-const DEPENDENCY_TREE_SEGMENTS: &[&str] = &[
-    "node_modules",
-    "target",
-    "vendor",
-    ".venv",
-    "venv",
-    "dist",
-    "build",
-    ".gradle",
-    "pods",
-    ".next",
-    ".nuxt",
-    "coverage",
-    "__pycache__",
-];
-
-pub(super) fn is_dependency_tree_rel_path(rel_path: &str) -> bool {
-    rel_path.replace('\\', "/").split('/').any(|seg| {
-        let low = seg.to_ascii_lowercase();
-        DEPENDENCY_TREE_SEGMENTS.contains(&low.as_str())
-    })
 }
 
 pub(super) fn masks(glob: &str) -> impl Iterator<Item = &str> {
@@ -1104,18 +1080,10 @@ pub(super) fn masks(glob: &str) -> impl Iterator<Item = &str> {
 
 impl CompiledFileGlob {
     pub(super) fn compile(file_glob: Option<&str>) -> Self {
-        Self::compile_with_dependency_exclusion(file_glob, false)
-    }
-
-    pub(super) fn compile_with_dependency_exclusion(
-        file_glob: Option<&str>,
-        exclude_dependency_trees: bool,
-    ) -> Self {
         let Some(glob) = file_glob.map(str::trim).filter(|g| !g.is_empty()) else {
             return Self {
                 positives: Vec::new(),
                 negatives: Vec::new(),
-                exclude_dependency_trees,
             };
         };
         let mut positives = Vec::new();
@@ -1132,18 +1100,10 @@ impl CompiledFileGlob {
         Self {
             positives,
             negatives,
-            exclude_dependency_trees,
         }
-    }
-
-    pub(super) fn is_active(&self) -> bool {
-        self.exclude_dependency_trees || !self.positives.is_empty() || !self.negatives.is_empty()
     }
 
     pub(super) fn matches(&self, rel_path: &str) -> bool {
-        if self.exclude_dependency_trees && is_dependency_tree_rel_path(rel_path) {
-            return false;
-        }
         if self.negatives.iter().any(|m| m.matches(rel_path)) {
             return false;
         }
@@ -2688,7 +2648,7 @@ fn scan_text_paths_slice(
     }
 
     let target = limit.saturating_add(1);
-    let has_glob = compiled_glob.is_active();
+    let has_glob = !compiled_glob.positives.is_empty() || !compiled_glob.negatives.is_empty();
 
     // Fast inline path for trigram-narrowed candidate sets (`<= 32` files): zero
     // thread-spawn or mutex overhead.
@@ -3080,10 +3040,7 @@ pub(super) fn search_local_sync_cancellable(
 ) -> Result<IdeSearchResp> {
     let matcher = build_matcher(&req.query, req.regex, req.case_sensitive, req.whole_word)?;
     let prefilter = LiteralBytePrefilter::new(&req.query, req.regex, req.case_sensitive);
-    let compiled_glob = CompiledFileGlob::compile_with_dependency_exclusion(
-        req.file_glob.as_deref(),
-        req.exclude_dependency_trees,
-    );
+    let compiled_glob = CompiledFileGlob::compile(req.file_glob.as_deref());
 
     if matches!(req.mode, IdeSearchMode::Text) {
         return search_local_text_parallel(
@@ -3136,7 +3093,7 @@ pub(super) fn search_local_sync_cancellable(
     };
 
     // Pre-filter files by compiled glob once using zero-alloc Cow relative paths.
-    let has_glob = compiled_glob.is_active();
+    let has_glob = !compiled_glob.positives.is_empty() || !compiled_glob.negatives.is_empty();
     let multi_snapshots: Vec<DirtySnapshot> = match &candidates {
         CandidateFiles::MultiRoot { roots, .. } => snapshot_multi_root_dirty(roots),
         _ => Vec::new(),
@@ -3584,7 +3541,6 @@ mod tests {
             file_glob: None,
             scope_path: None,
             limit: Some(limit),
-            exclude_dependency_trees: false,
         }
     }
 

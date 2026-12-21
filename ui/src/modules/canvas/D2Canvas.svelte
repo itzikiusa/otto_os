@@ -30,7 +30,6 @@
   import { copyText } from '../../lib/clipboard';
   import type { CanvasDoc, CanvasFormat } from '../../lib/canvas/types';
   import { docFromAssist } from './assistDoc';
-  import { previewD2Changes } from './canvasOps';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -55,12 +54,6 @@
   let generating = $state(false);
   let exportingPng = $state(false);
   let codeOpen = $state(false);
-  // OT-34.23: stage & preview D2 edits before replacing the scene source.
-  let previewBeforeReplace = $state(true);
-  let stagedD2 = $state<string | null>(null);
-  const d2Preview = $derived(
-    stagedD2 !== null ? previewD2Changes(1, canvas.source ?? '', stagedD2) : null,
-  );
   // Seeded synchronously (not in onMount) — canvas.rawDoc is already populated
   // by the store's open() before this component mounts, and the render $effect
   // below must see the right value on its very first run.
@@ -103,11 +96,6 @@
   let pendingCode: string | null = null;
   function onCode(value: string): void {
     if (canvas.saveContext !== saveContext) return;
-    if (previewBeforeReplace) {
-      stagedD2 = value === (canvas.source ?? '') ? null : value;
-      void renderNow(value);
-      return;
-    }
     if (codeTimer) clearTimeout(codeTimer);
     pendingCode = value;
     // Unsaved typing wins over live agent pushes (ingestDoc skips while dirty).
@@ -117,16 +105,6 @@
       pendingCode = null;
       void saveD2(value);
     }, 500);
-  }
-  function applyStagedD2(): void {
-    if (stagedD2 === null) return;
-    const next = stagedD2;
-    stagedD2 = null;
-    void saveD2(next);
-  }
-  function cancelStagedD2(): void {
-    stagedD2 = null;
-    void renderNow(canvas.source ?? '');
   }
   /** Unmount (scene switch / navigation) inside the debounce window: PUT the
    *  last typed text straight to THIS scene — `saveD2` would drop it, since
@@ -235,7 +213,7 @@
     lastRendered = '';
     renderError = '';
     renderErrorKind = null;
-    void renderNow(stagedD2 ?? pendingCode ?? canvas.source ?? '');
+    void renderNow(pendingCode ?? canvas.source ?? '');
   }
 
   async function downloadPng(): Promise<void> {
@@ -330,9 +308,9 @@
     });
   });
 
-  // Render whenever the active preview/saved source, sketch toggle, or app theme changes.
+  // Render whenever the source, sketch toggle, or app theme changes.
   $effect(() => {
-    const src = stagedD2 ?? canvas.source; // dependency (OT-34.23: keep staged preview in sync across theme/sketch changes)
+    const src = canvas.source; // dependency
     const _sk = sketch; // dependency
     const _scheme = ui.resolvedScheme; // dependency
     void renderNow(src ?? '');
@@ -363,34 +341,13 @@
       <section class="code-pane" aria-label="D2 source">
         <div class="code-head">
           <span><Icon name="layers" size={13} /> D2 source</span>
-          <label class="preview-chk" title="Preview diagram changes before replacing the saved D2 source">
-            <input type="checkbox" bind:checked={previewBeforeReplace} data-testid="d2-preview-mode" />
-            <span>Preview first</span>
-          </label>
+          <span class="code-hint">edits save + render live</span>
         </div>
-        {#if d2Preview?.hasChanges}
-          <div class="d2-stage-bar" data-testid="d2-change-preview">
-            <div class="d2-stage-meta">
-              <strong>Previewing changes</strong>
-              <span class="mono">
-                +{d2Preview.addedNodes.length} / −{d2Preview.removedNodes.length} nodes ·
-                {d2Preview.lineChanges.length} {d2Preview.lineChanges.length === 1 ? 'line' : 'lines'}
-              </span>
-              {#each d2Preview.warnings as w (w)}
-                <span class="d2-warn"><Icon name="warning" size={12} /> {w}</span>
-              {/each}
-            </div>
-            <div class="d2-stage-acts">
-              <button type="button" class="btn small ghost" onclick={cancelStagedD2} data-testid="d2-cancel-preview">Cancel</button>
-              <button type="button" class="btn small primary" disabled={!d2Preview.balancedBraces} onclick={applyStagedD2} data-testid="d2-apply-preview">Replace source</button>
-            </div>
-          </div>
-        {/if}
         <div class="code-body">
           <CodeEditor
             path="canvas.d2"
             root=""
-            content={stagedD2 ?? canvas.source ?? ''}
+            content={canvas.source ?? ''}
             readOnly={false}
             completionSource={() => null}
             onchange={onCode}
@@ -529,43 +486,10 @@
     align-items: center;
     gap: 6px;
   }
-  .preview-chk {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: var(--fs-xs);
-    font-weight: 500;
+  .code-hint {
     color: var(--text-dim);
-    cursor: pointer;
-  }
-  .d2-stage-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 8px;
-    padding-block: 8px;
-    padding-inline: 12px;
-    border-block-end: 1px solid var(--border);
-    background: var(--info-soft);
+    font-weight: 500;
     font-size: var(--fs-xs);
-  }
-  .d2-stage-meta {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 0;
-  }
-  .d2-warn {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    color: var(--warning);
-  }
-  .d2-stage-acts {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
   }
   .code-body {
     flex: 1 1 auto;

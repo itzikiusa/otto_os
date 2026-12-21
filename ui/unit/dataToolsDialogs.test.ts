@@ -84,7 +84,6 @@ function recovery() {
   let history = [{ selector: 'HEAD@{0}', sha: 'a'.repeat(40), subject: 'Recovered change' }];
   const context = component('../src/modules/git/RecoveryTools.svelte', {
     id: 'repo', alive: true, mode: 'history', busy: false, error: '', entries: [], more: true, bisect: null,
-    interruptedInv: null, bisectInsights: null,
     loadErrorText,
     git: { refreshStatus: async () => {} },
     api: { get: async (url: string) => {
@@ -103,8 +102,6 @@ test('Recovery Refresh retries failed active history from offset zero', async ()
   succeed();
   await c.run(c.refresh);
   assert.equal(requests.filter(url => url.endsWith('/reflog?limit=50&skip=0')).length, 2);
-  assert.ok(requests.includes('/repos/repo/recovery/interrupted'));
-  assert.ok(requests.includes('/repos/repo/bisect/insights'));
   assert.equal(c.entries[0]?.subject, 'Recovered change');
   assert.equal(c.error, '');
 });

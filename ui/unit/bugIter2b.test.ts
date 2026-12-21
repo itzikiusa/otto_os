@@ -389,8 +389,6 @@ test('GitToolbar drops stale status on repo switch and aborts stashWithMessage a
 test('PublishModal.doLocal guards re-entrancy and drops stale artifact response', async () => {
   const d = deferred<{ publish: { id: string } }>();
   const pm = componentFunctions(src('modules/design-hall/site/PublishModal.svelte'), ['doLocal'], {
-    blockedByPreflight: true,
-    preflightResolvedVersionId: 'v1',
     artifact: { id: 'site-1' },
     history: [],
     busy: false,
@@ -400,11 +398,7 @@ test('PublishModal.doLocal guards re-entrancy and drops stale artifact response'
     loadErrorText: String,
     publishLocal: () => d.promise,
   });
-  await pm.doLocal();
-  assert.equal(pm.busy, false);
-  pm.blockedByPreflight = false;
   const p1 = pm.doLocal();
-  assert.equal(pm.busy, true);
   await pm.doLocal(); // re-entrancy ignored while busy
   pm.artifact = { id: 'site-2' };
   d.resolve({ publish: { id: 'pub-1' } });
@@ -525,10 +519,7 @@ test('DiagnoseAside.testAgain encodes connId and drops stale probe after connect
   const d = deferred<{ ok: boolean; latency_ms: number; message: string }>();
   const urls: string[] = [];
   const da = componentFunctions(src('modules/database/DiagnoseAside.svelte'), ['testAgain'], {
-    a: { conn: { id: 'conn/1' }, sessionId: 's1', generation: 1 },
-    selected: { id: 'conn/1' },
-    connectionList: { captureRevision: () => () => true },
-    outdated: false,
+    a: { conn: { id: 'conn/1' }, sessionId: 's1' },
     retest: null,
     retesting: false,
     retestSeq: 0,
@@ -537,7 +528,7 @@ test('DiagnoseAside.testAgain encodes connId and drops stale probe after connect
     api: { post: (url: string) => { urls.push(url); return d.promise; } },
   });
   const p = da.testAgain();
-  da.a = { conn: { id: 'conn/2' }, sessionId: 's2', generation: 2 };
+  da.a = { conn: { id: 'conn/2' }, sessionId: 's2' };
   d.resolve({ ok: true, latency_ms: 12, message: '' });
   await p;
   assert.deepEqual(urls, ['/connections/conn%2F1/test']);
@@ -725,12 +716,11 @@ test('git API helpers encode repoId/reviewId and prAiOverlay aborts post after P
     },
     '../../lib/confirm.svelte': { confirmer: { ask: async () => false } },
     '../../lib/confirmOutward': { confirmOutward: () => dConfirm.promise },
-    '../../lib/events.svelte': { reviewBus: { tick: 0, reviewId: null }, findingBus: { tick: 0, repoId: null, prNumber: null } },
+    '../../lib/events.svelte': { reviewBus: { tick: 0, reviewId: null } },
     '../../lib/toast.svelte': { toasts: { success() {}, error() {}, info() {} } },
     '../../lib/toastError': { toastError() {} },
     './pr-agent-bridge.svelte': { prAgentBridge: { askToFix() {} } },
     './reviewTriageApi': { askDismissal: async () => null },
-    './diffAiOverlay': { shouldRefreshOverlayForFindingEvent: () => false },
   });
   const overlay = createPrAiOverlay({
     repoId: () => 'repo/1',

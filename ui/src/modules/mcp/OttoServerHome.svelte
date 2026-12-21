@@ -12,8 +12,6 @@
   import { toasts } from '../../lib/toast.svelte';
   import { copyWithToast } from '../../lib/clipboard';
   import { mcpCpExtraApi, type McpGatewayToolRow } from './cp-api';
-  import ClientVerificationPanel from './ClientVerificationPanel.svelte';
-  import SessionControlPanel from './SessionControlPanel.svelte';
   import McpConnectionHelp from './McpConnectionHelp.svelte';
   import type { CatalogRead, ClientObservation, Symptom, Transport } from './connectionSummary';
   import ExposePanel from './ExposePanel.svelte';
@@ -398,9 +396,6 @@
       {/if}
     {/if}
   </section>
-
-  <ClientVerificationPanel {refreshKey} />
-  <SessionControlPanel {refreshKey} />
 
   <div class="expose-wrap">
     <button

@@ -10,7 +10,6 @@
 //! [`JenkinsCtx`]; otto-server implements it in `modules/ctx_impls.rs`.
 pub mod actions;
 pub mod agent;
-pub mod analysis;
 pub mod assist;
 pub mod builds;
 pub mod catalog;
@@ -29,10 +28,8 @@ pub mod jobs;
 pub mod kept;
 pub mod lsp;
 pub mod nodes;
-pub mod p5_insights;
 pub mod pins;
 pub mod pipeline;
-pub mod provenance;
 pub mod reads;
 pub mod registry;
 pub mod replay;

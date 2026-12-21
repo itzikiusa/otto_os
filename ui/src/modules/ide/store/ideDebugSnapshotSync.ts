@@ -3,16 +3,6 @@ import { safeJsonParseObject } from '../../../lib/safeJson.ts';
 
 import { api } from '../../../lib/api/client';
 import { loadErrorText } from '../../../lib/loadError';
-import {
-  clearWatchPauseMetadata,
-  markWatchDeferred,
-  stampWatchEvaluation,
-  toWatchExpressionItems,
-} from '../debug/ideWatchMeta.ts';
-import {
-  planWatchEvaluationForStep,
-  retainSelectedWatchesForRestart,
-} from '../ideRunDebugSession.ts';
 import { canonicalizeLocalProjectPath } from '../shell/ideProjectHelpers';
 import type { DebugAndEnvHost } from './ideDebugAndEnvController';
 import {
@@ -78,15 +68,8 @@ function watchEvalKey(dbg: IdeDebugSessionSnapshot, watches: readonly IdeWatch[]
   return `${dbg.id}|${dbg.stop_seq ?? 0}|${dbg.active_thread_id ?? ''}|${dbg.active_frame_id ?? ''}|${sig}`;
 }
 
-/** `force`: re-evaluate at the same stop (a variable was edited, Refresh was pressed).
- *  OT-17.14: during automatic stepping (`autoStepping` or `stopped_reason === 'step'` without
- *  `force`), expensive/slow watches are deferred BEFORE dispatching `/evaluate`.
- *  OT-17.16: every accepted result is stamped with session, stop_seq and frame provenance. */
-export async function refreshWatchValues(
-  host: DebugAndEnvHost,
-  force = false,
-  opts?: { autoStepping?: boolean; slowThresholdMs?: number; maxAutoEvalWatches?: number },
-): Promise<void> {
+/** `force`: re-evaluate at the same stop (a variable was edited, Refresh was pressed). */
+export async function refreshWatchValues(host: DebugAndEnvHost, force = false): Promise<void> {
   const dbg = host.activeDebug;
   if (!dbg || dbg.state !== 'paused' || host.watches.length === 0) return;
   const evalKey = watchEvalKey(dbg, host.watches);
@@ -98,65 +81,21 @@ export async function refreshWatchValues(
   if (!force && (slot.evaluatedKey === evalKey || slot.inFlightKey === evalKey)) return;
   slot.inFlightKey = evalKey;
   const snapshotWatches = host.watches.slice();
-  const autoStepping = !force && Boolean(opts?.autoStepping ?? dbg.stopped_reason === 'step');
-  const plans = planWatchEvaluationForStep(toWatchExpressionItems(snapshotWatches), {
-    autoStepping,
-    slowThresholdMs: opts?.slowThresholdMs,
-    maxAutoEvalWatches: opts?.maxAutoEvalWatches,
-  });
   const sessionId = encodeURIComponent(dbg.id);
-  const stopSeq = dbg.stop_seq ?? 0;
   const frameId = dbg.active_frame_id ?? undefined;
   const results = new Array<IdeWatch>(snapshotWatches.length);
-  // OT-17.16: stage provenance and deferral metadata beside results and commit BOTH
-  // only after verifying the same session, stop_seq, frame_id, and watch list are still active.
-  const stagedStamps = new Array<{
-    id: string;
-    expression: string;
-    sessionId: string;
-    stopSeq: number;
-    frameId: number | null;
-    evalMs: number;
-  } | null>(snapshotWatches.length).fill(null);
-  const stagedDeferred = new Array<{ id: string; expression: string; reason: string } | null>(
-    snapshotWatches.length,
-  ).fill(null);
-  const toEvaluate: number[] = [];
-
-  for (let i = 0; i < snapshotWatches.length; i++) {
-    const w = snapshotWatches[i];
-    const plan = plans[i];
-    if (plan?.action === 'defer_during_auto_step') {
-      // Preserve prior value & provenance so UI shows prior-pause freshness badge (OT-17.16).
-      stagedDeferred[i] = { id: w.id, expression: w.expression, reason: plan.reason };
-      results[i] = w;
-    } else {
-      toEvaluate.push(i);
-    }
-  }
-
   let cursor = 0;
   const CONCURRENCY = 4;
   const worker = async (): Promise<void> => {
-    while (cursor < toEvaluate.length) {
-      const idx = toEvaluate[cursor++];
+    while (cursor < snapshotWatches.length) {
+      const idx = cursor++;
       const w = snapshotWatches[idx];
       if (!host.activeDebug || host.activeDebug.id !== dbg.id || host.activeDebug.state !== 'paused') break;
-      const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
       try {
         const resp = await api.bg.post<{ result: string; var_type?: string }>(
           `/ide/debug/sessions/${sessionId}/evaluate`,
           { expression: w.expression, frame_id: frameId, context: 'watch' },
         );
-        const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
-        stagedStamps[idx] = {
-          id: w.id,
-          expression: w.expression,
-          sessionId: dbg.id,
-          stopSeq,
-          frameId: dbg.active_frame_id ?? null,
-          evalMs: Math.max(0, Math.round(t1 - t0)),
-        };
         results[idx] = { ...w, value: resp.result, var_type: resp.var_type, error: null };
       } catch (e) {
         results[idx] = { ...w, value: '', error: loadErrorText(e) };
@@ -164,27 +103,12 @@ export async function refreshWatchValues(
     }
   };
   try {
-    if (toEvaluate.length > 0) {
-      await Promise.all(Array.from({ length: Math.min(CONCURRENCY, toEvaluate.length) }, () => worker()));
-    }
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, snapshotWatches.length) }, () => worker()));
   } finally {
     if (slot.inFlightKey === evalKey) slot.inFlightKey = null;
   }
   const cur = host.activeDebug;
   if (!cur || cur.state !== 'paused' || watchEvalKey(cur, host.watches) !== evalKey) return;
-  for (let i = 0; i < snapshotWatches.length; i++) {
-    const def = stagedDeferred[i];
-    if (def) markWatchDeferred(def.id, def.expression, def.reason);
-    const stamp = stagedStamps[i];
-    if (stamp) {
-      stampWatchEvaluation(stamp.id, stamp.expression, {
-        sessionId: stamp.sessionId,
-        stopSeq: stamp.stopSeq,
-        frameId: stamp.frameId,
-        evalMs: stamp.evalMs,
-      });
-    }
-  }
   slot.evaluatedKey = evalKey;
   host.watches = results;
 }
@@ -312,45 +236,17 @@ export function debugRevealTarget(
   return path && line ? { path, line, key: `${path}:${line}` } : null;
 }
 
-/** Apply persisted watch retention selection and clear prior values & pause provenance
- *  on a successful debug restart — works for BOTH in-place restarts (same session ID)
- *  and ended-session relaunches (OT-17.10). */
-export function applyWatchRetentionOnRestart(
-  host: { replEntries: IdeReplEntry[]; watches: IdeWatch[] },
-): void {
-  watchEvalCache.delete(host);
-  if (host.replEntries.length > 0) host.replEntries = [];
-  if (host.watches.length === 0) return;
-  const allIds = host.watches.map((w) => w.id);
-  clearWatchPauseMetadata(allIds);
-  const retainedItems = retainSelectedWatchesForRestart(toWatchExpressionItems(host.watches), false);
-  const retainedById = new Set(retainedItems.map((r) => r.id));
-  const filtered = host.watches.filter((w) => retainedById.has(w.id));
-  const listChanged = filtered.length !== host.watches.length;
-  if (listChanged || filtered.some((w) => w.value !== '…' || w.error || w.var_type != null)) {
-    host.watches = filtered.map((w) => ({ ...w, value: '…', var_type: null, error: null }));
-  }
-}
-
-/** A different session arrived (e.g. switching between live sessions in the switcher):
- *  clear REPL results and watch values for the other process, WITHOUT dropping
- *  deselected watches merely on switching sessions (OT-17.10). */
+/** A different session arrived: the old one's REPL results and watch values
+ *  describe another process. Input history and the watch expressions stay. */
 export function resetForNewDebugSession(
   host: { replEntries: IdeReplEntry[]; watches: IdeWatch[] },
   prev: Pick<IdeDebugSessionSnapshot, 'id'> | null | undefined,
   next: Pick<IdeDebugSessionSnapshot, 'id'>,
-  opts?: { applyRetention?: boolean },
 ): void {
   if (!prev || prev.id === next.id) return;
-  if (opts?.applyRetention) {
-    applyWatchRetentionOnRestart(host);
-    return;
-  }
   watchEvalCache.delete(host);
   if (host.replEntries.length > 0) host.replEntries = [];
-  if (host.watches.length === 0) return;
-  clearWatchPauseMetadata(host.watches.map((w) => w.id));
-  if (host.watches.some((w) => w.value !== '…' || w.error || w.var_type != null)) {
+  if (host.watches.some((w) => w.value !== '…' || w.error)) {
     host.watches = host.watches.map((w) => ({ ...w, value: '…', var_type: null, error: null }));
   }
 }

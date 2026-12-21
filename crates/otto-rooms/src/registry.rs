@@ -77,7 +77,6 @@ pub fn retain_since<T>(
 pub const RATE_LIMITED: &str = "Too many events; retry shortly";
 pub struct Member {
     pub view: RoomMember,
-    pub request_order: u64,
     pub hash: Digest,
     pub joined: Instant,
     pub disconnected: Option<Instant>,
@@ -93,10 +92,7 @@ pub struct Member {
 impl Member {
     fn new(name: String, role: RoomRole, hash: Digest, admission: RoomAdmission) -> Self {
         Self {
-            request_order: 0,
             view: RoomMember {
-                microphone_error: false,
-                recap_speaker: None,
                 id: uuid::Uuid::new_v4().to_string(),
                 name,
                 role,
@@ -132,7 +128,6 @@ impl Member {
     }
 }
 struct Invite {
-    id: String,
     role: RoomRole,
     created: Instant,
 }
@@ -145,10 +140,6 @@ pub struct Room {
     pub provider: String,
     pub spawn_seq: u64,
     pub host: String,
-    /// Immutable session lease principal, independent of delegated moderation.
-    pub owner_member: String,
-    pub request_counter: u64,
-    opened: VecDeque<RoomInvitationStatus>,
     pub driver: String,
     pub grant_epoch: u64,
     pub created: Instant,
@@ -241,9 +232,6 @@ impl RoomRegistry {
             provider: provider.into(),
             spawn_seq: 0,
             host: member_id.clone(),
-            owner_member: member_id.clone(),
-            request_counter: 0,
-            opened: VecDeque::new(),
             driver: member_id.clone(),
             grant_epoch: 0,
             created: Instant::now(),
@@ -320,16 +308,6 @@ impl RoomRegistry {
         });
     }
     pub async fn invite(&self, id: &str, owner: &str, role: RoomRole) -> Result<String> {
-        self.issue_invite(id, owner, role)
-            .await
-            .map(|(_, token)| token)
-    }
-    pub(crate) async fn issue_invite(
-        &self,
-        id: &str,
-        owner: &str,
-        role: RoomRole,
-    ) -> Result<(String, String)> {
         let room = self.get(id).await?;
         let mut room = room.lock().await;
         room.live()?;
@@ -344,17 +322,14 @@ impl RoomRegistry {
             return Err(Error::Conflict("Too many outstanding invitations".into()));
         }
         let (token, hash) = Capability::issue();
-        let invite_id = uuid::Uuid::new_v4().to_string();
         room.invites.insert(
             hash,
             Invite {
-                id: invite_id.clone(),
                 role,
                 created: Instant::now(),
             },
         );
-        room.changed();
-        Ok((invite_id, token))
+        Ok(token)
     }
     pub async fn join(&self, id: &str, token: &str, display_name: &str) -> Result<RoomCredential> {
         let display_name = name(display_name)?;
@@ -386,17 +361,10 @@ impl RoomRegistry {
             .filter(|i| i.created.elapsed() < INVITE_TTL)
             .ok_or(Error::Unauthorized)?;
         let role = invite.role;
-        let mut status = invite.status();
         room.invites.remove(&digest);
         let (token, hash) = Capability::issue();
         let member = Member::new(display_name, role, hash, RoomAdmission::Pending);
         let member_id = member.view.id.clone();
-        status.opened_by = Some(member_id.clone());
-        status.opened_name = Some(member.view.name.clone());
-        if room.opened.len() >= 32 {
-            room.opened.pop_front();
-        }
-        room.opened.push_back(status);
         room.members.insert(member_id.clone(), member);
         room.changed();
         Ok(RoomCredential {
@@ -467,10 +435,7 @@ impl RoomRegistry {
         let room = room.lock().await;
         let member = Self::authenticate_in(&room, token)?;
         room.admitted(&member)?;
-        if !room.member(&member)?.view.connected
-            || room.driver != member
-            || room.grant_epoch != epoch
-        {
+        if room.driver != member || room.grant_epoch != epoch {
             return Err(Error::Forbidden("You don't control the terminal".into()));
         }
         Ok((room.id.clone(), room.session.clone(), member))
@@ -488,36 +453,7 @@ impl RoomRegistry {
         room.snapshot(member)
     }
 }
-impl Invite {
-    fn status(&self) -> RoomInvitationStatus {
-        let remaining = INVITE_TTL.saturating_sub(self.created.elapsed());
-        RoomInvitationStatus {
-            id: self.id.clone(),
-            role: self.role,
-            opened_by: None,
-            opened_name: None,
-            expires_at: (Utc::now() + chrono::Duration::from_std(remaining).unwrap_or_default())
-                .to_rfc3339(),
-        }
-    }
-}
 impl Room {
-    pub(crate) fn revoke_invite(&mut self, actor: &str, id: &str) -> Result<()> {
-        if actor != self.owner_member {
-            return Err(forbidden("Only the session owner can revoke invitations"));
-        }
-        let before = self.invites.len();
-        self.invites.retain(|_, invite| invite.id != id);
-        if self.invites.len() == before {
-            return Err(invalid("This invitation has already been used or expired"));
-        }
-        Ok(())
-    }
-    pub(crate) fn expire_invites(&mut self) -> bool {
-        let before = self.invites.len();
-        self.invites.retain(|_, i| i.created.elapsed() < INVITE_TTL);
-        before != self.invites.len()
-    }
     pub fn live(&self) -> Result<()> {
         if self.ended || self.created.elapsed() >= ROOM_TTL {
             Err(Error::Unauthorized)
@@ -584,7 +520,7 @@ impl Room {
         if !m.view.connected {
             m.disconnected = Some(Instant::now());
         }
-        self.recap_member_changed(id, "A participant was admitted");
+        self.recap_interrupt("A participant was admitted", false);
         Ok(())
     }
     pub fn changed(&self) {
@@ -603,18 +539,7 @@ impl Room {
             })
             .map(|m| m.view.clone())
             .collect();
-        // Active requests sort first, preserving the order in which this room
-        // accepted them even when several arrive in the same clock tick.
-        members.sort_by_key(|m| {
-            (
-                if m.control_requested {
-                    self.members[&m.id].request_order
-                } else {
-                    u64::MAX
-                },
-                m.id.clone(),
-            )
-        });
+        members.sort_by(|a, b| a.id.cmp(&b.id));
         members
     }
 
@@ -624,8 +549,6 @@ impl Room {
         let member = self.member(id)?;
         let admitted = member.view.admission == RoomAdmission::Admitted;
         Ok(RoomSnapshot {
-            owner_member_id: admitted.then(|| self.owner_member.clone()),
-            invitations: None,
             recap: None,
             room_id: self.id.clone(),
             member_id: id.into(),
@@ -652,18 +575,6 @@ impl Room {
         let member = self.member(id)?;
         let admitted = member.view.admission == RoomAdmission::Admitted;
         let snap = RoomSnapshot {
-            owner_member_id: admitted.then(|| self.owner_member.clone()),
-            invitations: (admitted && id == self.owner_member).then(|| {
-                let mut rows: Vec<_> = self
-                    .invites
-                    .values()
-                    .filter(|i| i.created.elapsed() < INVITE_TTL)
-                    .map(Invite::status)
-                    .collect();
-                rows.sort_by(|a, b| b.expires_at.cmp(&a.expires_at));
-                rows.extend(self.opened.iter().rev().cloned());
-                rows
-            }),
             recap: if admitted {
                 self.recap.as_ref().map(|r| r.view.clone())
             } else {
@@ -743,7 +654,6 @@ impl Room {
         }
         if let Some(member) = self.members.get_mut(id) {
             member.view.control_requested = false;
-            member.view.microphone_error = false;
             member.view.audio_joined = false;
             member.view.muted = true;
             member.view.presenter_allowed = false;
@@ -756,7 +666,6 @@ impl Room {
             self.marks.clear();
             for m in self.members.values_mut() {
                 m.view.audio_joined = false;
-                m.view.microphone_error = false;
                 m.view.muted = true;
                 m.view.presenter_allowed = false;
                 m.view.presenter_requested = false;
@@ -778,10 +687,10 @@ impl Room {
         let was_admitted = member.view.admission == RoomAdmission::Admitted;
         let reclaim = self.driver == id || id == self.host;
         if reclaim {
-            self.driver = self.owner_member.clone();
+            self.driver = self.host.clone();
         }
         if was_admitted {
-            self.recap_member_changed(id, "A participant disconnected");
+            self.recap_interrupt("A participant disconnected", false);
         }
         reclaim
     }
@@ -797,7 +706,7 @@ impl Room {
         let generation = member.view.generation;
         let is_admitted = member.view.admission == RoomAdmission::Admitted;
         if is_admitted {
-            self.recap_member_changed(id, "A participant connected");
+            self.recap_interrupt("A participant connected", false);
         }
         Ok(generation)
     }
@@ -805,7 +714,6 @@ impl Room {
         self.recap_interrupt(reason, true);
         self.ended = true;
         self.invites.clear();
-        self.opened.clear();
         self.members.clear();
         self.presentations.clear();
         self.grants.clear();

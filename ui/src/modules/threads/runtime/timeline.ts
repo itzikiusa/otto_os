@@ -27,8 +27,6 @@ import { keepIfSame, sameItems } from './stableMap.ts';
 
 export interface PendingApproval {
   requestId: string;
-  createdAt?: string;
-  sentence?: string;
   kind: RequestKind;
   prompt: string | null;
   reason: string | null;
@@ -42,13 +40,17 @@ export interface PendingApproval {
 export function pendingApprovals(p: RuntimeProjection): PendingApproval[] {
   const pending = p.requests.filter((r) => r.status === 'pending');
   if (pending.length === 0) return [];
-  const byReqId = pending.length > 1 ? new Map<string, ApprovalItem>() : null;
-  if (byReqId) for (const it of p.items) if (it.type === 'approval_request') byReqId.set(it.request_id, it);
+  let byReqId: Map<string, ApprovalItem> | null = null;
+  if (pending.length > 1) {
+    byReqId = new Map();
+    for (const it of p.items) if (it.type === 'approval_request') byReqId.set(it.request_id, it);
+  }
   return pending.map((r) => {
-    const approval = byReqId ? byReqId.get(r.id)
-      : p.items.findLast((i): i is ApprovalItem => i.type === 'approval_request' && i.request_id === r.id);
+    const approval = byReqId
+      ? (byReqId.get(r.id) ?? null)
+      : ((p.items.findLast((i) => i.type === 'approval_request' && i.request_id === r.id) as ApprovalItem | undefined) ?? null);
     return {
-      requestId: r.id, createdAt: r.created_at, kind: r.kind, prompt: approval?.prompt ?? null, reason: approval?.reason ?? null,
+      requestId: r.id, kind: r.kind, prompt: approval?.prompt ?? null, reason: approval?.reason ?? null,
       options: (approval?.options ?? []).map((o) => (o.always ? { ...o, decision: 'decline_always' as const } : o)),
       canRespond: r.response_capability.type === 'live',
     };

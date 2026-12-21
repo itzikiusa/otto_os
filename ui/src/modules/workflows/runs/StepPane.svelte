@@ -16,19 +16,15 @@
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { readRunContext, workflowNodeDetail } from '../../../lib/api/workflows';
   import { loadErrorText } from '../../../lib/loadError';
-  import type { AttachmentRef, Criterion, NodeRunState, RunState, StepThread, WorkflowGraph, WorkflowRun } from '../../../lib/api/types';
+  import type { AttachmentRef, Criterion, NodeRunState, RunState, StepThread, WorkflowRun } from '../../../lib/api/types';
   import RunFinalOutput from '../RunFinalOutput.svelte';
   import type { RunSync } from '../runSync.svelte';
   import CriteriaTable from '../goal/CriteriaTable.svelte';
   import { criterionRows, latestCheck, type ScopedCriterion } from '../goal/goalCheck';
   import GoalCard from './GoalCard.svelte';
   import { cardKind } from './StateCards.svelte';
-  import ApprovalPreview from './ApprovalPreview.svelte';
-  import CorrectTransform from './CorrectTransform.svelte';
-  import { editableTransformFields } from './runEvidence';
   import StepConversation from './StepConversation.svelte';
   import StepDataView from './StepDataView.svelte';
-  import { missingOrigin } from '../inspector/variables';
   import StepErrorBanner from './StepErrorBanner.svelte';
   import StepFiles from './StepFiles.svelte';
   import StepLogView from './StepLogView.svelte';
@@ -53,8 +49,6 @@
 
   interface Props {
     run: WorkflowRun;
-    pinned?: WorkflowGraph | null;
-    retryPreview?: (id: string) => string;
     sync: RunSync;
     workspaceId: string;
     runState: RunState;
@@ -71,7 +65,6 @@
     /** The step whose failure the run's card beside the pane already shows. */
     cardNode?: string | null;
     /** Select a sub-thread row (or null to return to the parent step). */
-    onsource?: (id: string | null) => void;
     onselectchild?: (childId: string | null) => void;
     /** Navigate to the previous / next step in execution order. */
     onprev?: () => void;
@@ -79,7 +72,7 @@
     hasPrev?: boolean;
     hasNext?: boolean;
   }
-  let { run, pinned = null, retryPreview, sync, workspaceId, runState, step, childId, stepNo = null, stepCount, now, tab: asked = null, criteria = [], cardNode = null, onsource, onselectchild, onprev, onnext, hasPrev = false, hasNext = false }: Props = $props();
+  let { run, sync, workspaceId, runState, step, childId, stepNo = null, stepCount, now, tab: asked = null, criteria = [], cardNode = null, onselectchild, onprev, onnext, hasPrev = false, hasNext = false }: Props = $props();
   // Maximize hides the run column (the list pane); "Show Run" / ⌘B bring it back.
   const listDetail = getContext<ListDetailCtx | undefined>(LIST_DETAIL);
 
@@ -235,7 +228,6 @@
   };
   const attachments = $derived<AttachmentRef[]>(run.attachments ?? []);
   /** The failing step's own words, on every tab (the run's card shows one failure only, and none on a pushed phone pane). */
-  const source = $derived(!child && node?.status === 'error' ? missingOrigin(body?.error ?? node.error, run.nodes) : undefined);
   const failed = $derived(!child && node?.status === 'error' && node.node_id !== cardNode && (body?.error ?? node.error) ? stepErrorDisplay((body?.error ?? node.error)!, showingThread) : null);
   // Result → Input: a text attachment previews in place; any downloads.
   let shown = $state<{ path: string; text: string | null; error: string | null } | null>(null);
@@ -267,9 +259,6 @@
   // Retry needs a settled run; Skip a running step. Neither: no ⋯ at all.
   const runLive = $derived(run.status === 'pending' || run.status === 'running');
   const hasStepMenu = $derived(!!node && ((!runLive && node.status !== 'pending' && node.status !== 'running') || (node.status === 'running' && step?.kind !== 'human_approval')));
-  let correction = $state.raw<{
-    runId: string; nodeId: string; rev: number; label: string; preview: string; original: ReturnType<typeof editableTransformFields>;
-  } | null>(null);
   function stepMenu(e: MouseEvent): void {
     if (!node) return;
     const id = node.node_id;
@@ -279,24 +268,13 @@
       if (node.status === 'error') {
         items.push({ label: 'Retry only this step', icon: 'refresh', action: () => void retryStep(run.id, id, false) });
       } else if (node.status !== 'pending' && node.status !== 'running') {
-        if (step?.kind === 'transform' && pinned && node.status === 'success' && run.rev != null) {
-          const original = editableTransformFields(pinned, id, output);
-          const edit = { runId: run.id, nodeId: id, rev: run.rev, label: step.name, preview: retryPreview?.(id) ?? '', original };
-          if (Object.keys(original).length && edit.preview) {
-            items.push({ label: 'Correct values and retry…', action: () => { correction = edit; } });
-          }
-        }
-        items.push({ label: 'Retry from here', icon: 'refresh', action: () => void retryStep(run.id, id, true, { preview: retryPreview?.(id), stepName: step?.name, canRetryOnly: false }) });
+        items.push({ label: 'Retry from here', icon: 'refresh', action: () => void retryStep(run.id, id, true, { stepName: step?.name, canRetryOnly: false }) });
       }
     }
     if (node.status === 'running' && step?.kind !== 'human_approval') items.push(...(items.length ? [{ separator: true }] : []), { label: 'Skip this step…', icon: 'stepOver', danger: true, action: () => void skipStep(run.id, id) });
     ctxMenu.showAt(e.currentTarget as HTMLElement, items, { align: 'end' });
   }
 </script>
-
-{#if correction}
-  <CorrectTransform {...correction} onclose={() => { correction = null; }} />
-{/if}
 
 <section class="pane" class:conv-pane={showingThread} data-testid="wf-step-pane" data-node-id={step?.id ?? '_result'} data-child-id={child?.id ?? undefined} aria-label={child?.label ?? step?.name ?? 'Run result'}>
   <header class="ph">
@@ -385,12 +363,6 @@
     {/if}
     {#if failed}
       <StepErrorBanner title={failed.title} body={failed.body} collapseBody={failed.collapseBody} />
-    {/if}
-    {#if source && onsource}
-      {@const origin = source.id}
-      <button type="button" class="btn small" onclick={() => onsource?.(origin)}>
-        {origin ? 'Open source step · ' + origin : 'Open run input'}
-      </button>
     {/if}
   </header>
 
@@ -507,14 +479,9 @@
         {:else if tab === 'log'}
           <StepLogView logs={body?.logs ?? []} live={node?.status === 'running'} />
         {:else if tab === 'preview'}
-          {#if step && step.id === run.approval_node_id && run.waiting_approval && sync.approvalRequest}
-            <ApprovalPreview graph={pinned} id={step.id} request={sync.approvalRequest}
-              prompt={node?.attention?.text} content={sync.approvalBody} {output} />
-          {:else}
-            {#if node?.attention?.text}<p class="lead" dir="auto">{node.attention.text}</p>{/if}
-            {#if step?.id === run.approval_node_id && sync.approvalBody}<pre class="log" dir="auto">{sync.approvalBody}</pre>{/if}
-            {#if output != null}<StepDataView value={output} label="Preview output" />{/if}
-          {/if}
+          {#if node?.attention?.text}<p class="lead" dir="auto">{node.attention.text}</p>{/if}
+          {#if sync.approvalBody}<pre class="log" dir="auto">{sync.approvalBody}</pre>{/if}
+          {#if output != null}<StepDataView value={output} label="Preview output" />{/if}
         {:else if tab === 'output'}
           {#if output != null}<StepDataView value={output} label="Step output" />
           {:else}<p class="none">This step has no output{node?.status === 'running' ? ' yet' : ''}.</p>{/if}

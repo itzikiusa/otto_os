@@ -14,13 +14,7 @@
   import { phoneApi } from '../api/phone';
   import { ApiError } from '../api/client';
   import type { PairingCreated, PairingView, PhoneAccessStatus } from '../api/types';
-  import {
-    continueHandoffUrl, continueUrl, forecastInvitationExpiry, validNext,
-    validateApprovalDeviceName, type HandoffBinding,
-  } from '../phonePair';
-  import { phoneTask } from '../phoneTask';
-  import type { MachineIdentity } from '../remoteComputer';
-  import { lsGet } from '../storage';
+  import { continueUrl, secondsLeft, validNext } from '../phonePair';
   import { loadErrorText } from '../loadError';
   import { toasts } from '../toast.svelte';
   import { copyTextOrThrow } from '../clipboard';
@@ -54,10 +48,6 @@
   let creating = $state(false);
   let createError = $state('');
   let deciding = $state(false);
-  let machine = $state.raw<MachineIdentity | null>(null);
-  let handoff = $state.raw<HandoffBinding | null>(null);
-  let approvalName = $state(lsGet('otto_phone_approval_name') ?? '');
-  const nameCheck = $derived(validateApprovalDeviceName(approvalName));
   let closed = false;
 
   let qrCanvas = $state<HTMLCanvasElement | null>(null);
@@ -67,21 +57,16 @@
     loadError = '';
     try {
       status = await phoneApi.status();
-      if (status.serving && !closed) {
-        machine = await phoneApi.identity(status.serving.url);
-        if (closed) return;
+      if (status.serving) {
         if (next) {
-          handoff = await phoneTask(next, machine.machineId);
           try {
             deviceCount = (await phoneApi.devices()).length;
           } catch {
             deviceCount = 0;
           }
         }
-        if (closed) return;
         mode = next && deviceCount > 0 ? 'continue' : 'pair';
         if (mode === 'pair') void createCode();
-        else if (next && handoff) handoff = await phoneApi.createHandoff(next, machine, handoff);
       }
     } catch (e) {
       loadError = loadErrorText(e);
@@ -98,16 +83,16 @@
   });
 
   async function createCode(): Promise<void> {
-    if (closed || !machine || creating || deciding) return;
+    if (creating) return;
     creating = true;
     createError = '';
     view = null;
     pairing = null;
     try {
-      pairing = await phoneApi.createPairing(next, machine, handoff);
+      pairing = await phoneApi.createPairing(next);
     } catch (e) {
       createError =
-        e instanceof ApiError && e.status === 409 && e.code !== 'machine_identity_mismatch'
+        e instanceof ApiError && e.status === 409
           ? 'Phone access is off — turn it on in Settings → Phone access.'
           : loadErrorText(e);
     } finally {
@@ -130,12 +115,7 @@
       if (stop || closed) return;
       try {
         const v = await phoneApi.pairing(p.id);
-        if (stop || closed || pairing !== p) return;
-        if (deciding) {
-          timer = setTimeout(() => void tick(), 1500);
-          return;
-        }
-        if (view?.status === 'approved' || view?.status === 'denied' || view?.status === 'consumed') return;
+        if (stop) return;
         view = v;
         if (v.status === 'approved' || v.status === 'consumed') {
           onpaired?.();
@@ -155,9 +135,7 @@
   });
 
   const qrUrl = $derived(
-    mode === 'continue' && status?.serving && next
-      ? handoff ? continueHandoffUrl(status.serving.url, handoff) : continueUrl(status.serving.url, next)
-      : pairing?.url ?? null,
+    mode === 'continue' && status?.serving && next ? continueUrl(status.serving.url, next) : pairing?.url ?? null,
   );
 
   // Render the QR (the `qrcode` chunk loads only when a QR is shown).
@@ -174,8 +152,7 @@
     return () => { stale = true; };
   });
 
-  const forecast = $derived(forecastInvitationExpiry(view?.expires_at ?? pairing?.expires_at, now()));
-  const left = $derived(forecast.remainingSecs);
+  const left = $derived(secondsLeft(view?.expires_at ?? pairing?.expires_at, now()));
   const phase = $derived.by(() => {
     if (!pairing) return 'none';
     const s = view?.status ?? 'waiting';
@@ -184,12 +161,10 @@
   });
 
   async function decide(approve: boolean): Promise<void> {
-    if (!pairing || !machine || deciding || closed || (approve && !nameCheck.valid)) return;
+    if (!pairing || deciding) return;
     deciding = true;
     try {
-      view = approve
-        ? await phoneApi.approve(pairing.id, machine, nameCheck.cleaned || undefined)
-        : await phoneApi.deny(pairing.id, machine);
+      view = approve ? await phoneApi.approve(pairing.id) : await phoneApi.deny(pairing.id);
       if (approve) {
         toasts.success('Phone paired', view.device_label ?? 'Your phone is signed in.');
         onpaired?.();
@@ -221,9 +196,7 @@
     if (createError) return createError;
     if (mode === 'continue') return '';
     switch (phase) {
-      case 'waiting': return forecast.atRisk
-        ? 'This code may expire before setup finishes. Create a new code if needed.'
-        : 'Pairing code ready. Scan it with your phone.';
+      case 'waiting': return 'Pairing code ready. Scan it with your phone.';
       case 'claimed': return `Pair ${view?.device_label ?? 'a phone'}? Confirmation code ${view?.confirm_code?.split('').join(' ') ?? ''}.`;
       case 'approved': return 'Phone paired.';
       case 'denied': return 'Pairing denied.';
@@ -281,26 +254,14 @@
           </p>
           <canvas class="ph-qr" bind:this={qrCanvas} aria-label="Pairing QR code"></canvas>
           <p class="ph-dim">Code expires in {fmt(left)} · single use</p>
-          {#if forecast.atRisk}
-            <p class="ph-dim">This code may expire before setup finishes.</p>
-            <button class="btn" onclick={() => void createCode()}>New code</button>
-          {/if}
         {:else if phase === 'claimed' && view}
           <div class="ph-claim">
             <p class="ph-lead">Pair <strong>{view.device_label ?? 'a phone'}</strong>{view.peer_ip ? ` from ${view.peer_ip}` : ''}?</p>
             <div class="ph-code" aria-label="Confirmation code {view.confirm_code ?? ''}">{view.confirm_code ?? '——'}</div>
             <p class="ph-dim">Check the phone shows the same code. Approving signs that phone in as you (revocable any time).</p>
-            <div class="field">
-              <label for="phone-approval-name">Phone name (optional)</label>
-              <input id="phone-approval-name" class="input" dir="auto" bind:value={approvalName} disabled={deciding}
-                aria-invalid={!nameCheck.valid} aria-describedby={nameCheck.valid ? undefined : 'phone-name-error'} />
-              {#if !nameCheck.valid}
-                <span id="phone-name-error" class="ph-err">{nameCheck.error}</span>
-              {/if}
-            </div>
             <div class="ph-actions">
               <button class="btn danger ph-act" disabled={deciding} onclick={() => void decide(false)}>Deny</button>
-              <button class="btn primary ph-act" disabled={deciding || !nameCheck.valid} onclick={() => void decide(true)}>{deciding ? 'Working…' : 'Approve'}</button>
+              <button class="btn primary ph-act" disabled={deciding} onclick={() => void decide(true)}>{deciding ? 'Working…' : 'Approve'}</button>
             </div>
             <p class="ph-dim">Expires in {fmt(left)}</p>
           </div>
@@ -340,8 +301,6 @@
   }
   .ph-off,
   .ph-claim {
-    max-inline-size: 100%;
-    overflow-wrap: anywhere;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -404,8 +363,6 @@
   }
   .ph-actions {
     display: flex;
-    flex-wrap: wrap;
-    justify-content: center;
     gap: 8px;
   }
 </style>

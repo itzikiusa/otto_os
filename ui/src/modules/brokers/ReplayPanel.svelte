@@ -12,7 +12,6 @@
 </script>
 
 <script lang="ts">
-  import RangePreview from './RangePreview.svelte';
   import { onDestroy, tick } from 'svelte';
   import { getCollator } from '../../lib/intlCache';
   const TOPIC_COLLATOR = getCollator();
@@ -296,15 +295,6 @@
       </div>
     </details>
 
-    {#if selectorType === 'offset_range' && !blockReason && toOffset - fromOffset < 100}
-      {@const transform = { ...(setKey.trim() ? { set_key: setKey.trim() } : {}), ...(addHeaderKey.trim() && addHeaderVal.trim() ? { add_header: [addHeaderKey.trim(), addHeaderVal.trim()] } : {}) }}
-      {#key JSON.stringify([cluster, sourceTopic, targetTopic, partition, fromOffset, toOffset, transform])}
-        <RangePreview {cluster} source={sourceTopic.trim()} target={targetTopic.trim()} range={{ type: 'offset_range', partition, from: fromOffset, to: toOffset }} {transform} />
-      {/key}
-    {:else}
-    {#if selectorType === 'offset_range' && !blockReason}
-      <p class="muted small">Select at most 100 offsets to preview and resume. Larger ranges use one bulk send.</p>
-    {/if}
     <button
       class="btn primary"
       onclick={runReplay}
@@ -313,7 +303,6 @@
     >
       {running ? 'Replaying…' : 'Replay'}
     </button>
-    {/if}
     {#if blockReason && sourceTopic.trim() && targetTopic.trim()}
       <p class="field-err">{blockReason}</p>
     {/if}

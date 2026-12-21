@@ -75,8 +75,6 @@ export interface JenkinsEnvRow extends JenkinsEnvResolved {
   commit?: JenkinsEnvCommit;
   /** With a path: the newest commit that touched it (a folder per environment). */
   changed?: JenkinsEnvCommit;
-  introduced?: JenkinsEnvCommit;
-  version_note?: string;
   version?: string;
   build?: number;
   source_commit?: string;

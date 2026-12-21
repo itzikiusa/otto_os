@@ -14,9 +14,6 @@ use super::Gone;
 pub struct FsSizes {
     /// Every top-level entry of the data dir with its bytes on disk.
     pub top: Vec<(String, u64)>,
-    /// Top-level entries with unreadable descendants. Empty key means the
-    /// data directory listing itself was incomplete.
-    pub incomplete: std::collections::HashSet<String>,
     /// The bytes of each claimed path (relative to the data dir).
     pub paths: HashMap<String, u64>,
 }
@@ -43,19 +40,10 @@ pub fn measure(dir: &Path, claimed: &[&str]) -> FsSizes {
     }
 
     let mut top: Vec<(String, u64)> = Vec::with_capacity(claimed.len());
-    let mut incomplete = std::collections::HashSet::new();
-    let entries = std::fs::read_dir(dir);
-    if entries.is_err() {
-        incomplete.insert(String::new());
-    }
-    for entry in entries.into_iter().flatten() {
-        let Ok(entry) = entry else {
-            incomplete.insert(String::new());
-            continue;
-        };
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let entry_path = entry.path();
-        let (bytes, partial) = if let Some(nested) = nested_by_top.remove(name.as_str()) {
+        let bytes = if let Some(nested) = nested_by_top.remove(name.as_str()) {
             let max_depth = nested
                 .iter()
                 .map(|(p, _)| p.components().count())
@@ -64,12 +52,8 @@ pub fn measure(dir: &Path, claimed: &[&str]) -> FsSizes {
             let targets: HashMap<PathBuf, usize> = nested.into_iter().collect();
             walk_claiming(&entry_path, &targets, max_depth, &mut totals)
         } else {
-            let tree = walk(&entry_path);
-            (tree.bytes, tree.incomplete)
+            walk(&entry_path).bytes
         };
-        if partial {
-            incomplete.insert(name.clone());
-        }
         if let Some(&idx) = direct_by_top.get(name.as_str()) {
             if let Some(slot) = totals.get_mut(idx) {
                 *slot = bytes;
@@ -82,11 +66,7 @@ pub fn measure(dir: &Path, claimed: &[&str]) -> FsSizes {
     for (idx, p) in claimed.iter().enumerate() {
         paths.insert((*p).to_string(), totals[idx]);
     }
-    FsSizes {
-        top,
-        paths,
-        incomplete,
-    }
+    FsSizes { top, paths }
 }
 
 /// Walk `root` once, accumulating both its total allocated bytes and the exact
@@ -96,15 +76,13 @@ fn walk_claiming(
     targets: &HashMap<PathBuf, usize>,
     max_target_depth: usize,
     totals: &mut [u64],
-) -> (u64, bool) {
-    let mut partial = false;
+) -> u64 {
     let mut total = 0u64;
     let root_depth = root.components().count();
     let mut stack: Vec<(PathBuf, usize, Option<usize>)> = Vec::with_capacity(64);
     stack.push((root.to_path_buf(), root_depth, None));
     while let Some((p, depth, active)) = stack.pop() {
         let Ok(m) = std::fs::symlink_metadata(&p) else {
-            partial = true;
             continue;
         };
         let bytes = m.blocks().saturating_mul(512);
@@ -123,19 +101,16 @@ fn walk_claiming(
         }
         if m.is_dir() {
             let next_depth = depth.saturating_add(1);
-            let Ok(entries) = std::fs::read_dir(&p) else {
-                partial = true;
-                continue;
-            };
-            for entry in entries {
-                match entry {
-                    Ok(e) => stack.push((e.path(), next_depth, bucket)),
-                    Err(_) => partial = true,
-                }
-            }
+            stack.extend(
+                std::fs::read_dir(&p)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| (e.path(), next_depth, bucket)),
+            );
         }
     }
-    (total, partial)
+    total
 }
 
 #[derive(Default)]
@@ -284,19 +259,7 @@ fn old_tree(p: &Path, cutoff: SystemTime) -> Option<Tree> {
 /// Entries under `rel_paths` (a folder's children, or the file itself)
 /// whose newest mtime — anywhere inside — is before `cutoff`. An entry with
 /// anything modified since stays whole.
-#[cfg(test)]
 pub fn old_entries(dir: &Path, rel_paths: &[&str], cutoff: SystemTime) -> Vec<Gone> {
-    inspect_entries(dir, rel_paths, cutoff, None)
-}
-
-/// A folder ages as a unit by its newest modification. Only a requested
-/// preview needs the extra walk of retained entries.
-pub fn inspect_entries(
-    dir: &Path,
-    rel_paths: &[&str],
-    cutoff: SystemTime,
-    mut oldest: Option<&mut Option<SystemTime>>,
-) -> Vec<Gone> {
     let mut out = Vec::with_capacity(rel_paths.len());
     for rel in rel_paths {
         let base = dir.join(rel);
@@ -318,13 +281,6 @@ pub fn inspect_entries(
         for e in entries {
             if let Some(t) = old_tree(&e, cutoff) {
                 out.extend(gone(dir, &e, &t));
-            } else if let Some(slot) = oldest.as_deref_mut() {
-                let t = walk(&e);
-                if !t.incomplete {
-                    if let Some(mt) = t.newest {
-                        *slot = Some(slot.map_or(mt, |prev| prev.min(mt)));
-                    }
-                }
             }
         }
     }
@@ -352,11 +308,8 @@ pub fn flow_folders(dir: &Path, ids: Vec<String>) -> (Vec<String>, Vec<Gone>) {
     let ids: Vec<String> = ids
         .into_iter()
         .filter(|id| {
-            !id.is_empty()
-                && !id.contains('/')
-                && !matches!(id.as_str(), "." | "..")
-                && entry_metadata(dir, &worktrees.join(id))
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            entry_metadata(dir, &worktrees.join(id))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
         })
         .collect();
     let folders = ids

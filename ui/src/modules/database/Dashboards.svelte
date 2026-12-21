@@ -10,7 +10,6 @@
   import { database } from '../../lib/stores/database.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
-  import WidgetEstimate from './WidgetEstimate.svelte';
   import type { DbViz, DbWidget } from '../../lib/api/types';
   import { isDbKind } from '../../lib/stores/database/model';
 
@@ -294,7 +293,6 @@
         {/each}
       </div>
     </div>
-    <WidgetEstimate id={editing?.connection_id ?? wConn} statement={wStatement} />
     {#if needsAxes || wViz === 'pie' || wViz === 'number'}
       <div class="field-row">
         {#if needsAxes || wViz === 'pie'}

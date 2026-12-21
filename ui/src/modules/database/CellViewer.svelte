@@ -11,12 +11,6 @@
   import Icon from '../../lib/components/Icon.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import type { EditFlow } from './EditFlow.svelte';
-  import { copyNumericText } from './spreadsheet-copy';
-  import { precisionRisk } from './grid-inspection';
-  function copyText(value: string, label: string) {
-    if (precisionRisk(value)) void copyNumericText(value,label,false);
-    else void copyWithToast(value,['Copied',label]);
-  }
   import { copyWithToast } from './results-format';
   import { binaryCellBytes, bytesToHex, bytesToHexCompact } from '../../lib/database/binary-cells';
   import { prettySource, validJson } from '../../lib/database/blob-text';
@@ -149,28 +143,37 @@
       }
       return { label: 'UUID', items };
     }
-    return timestampInfo(raw);
+    // Unix epoch seconds (10 digits) or milliseconds (13 digits)
+    if (/^\d{10}$/.test(raw) || /^\d{13}$/.test(raw)) {
+      const num = Number(raw);
+      const ms = raw.length === 10 ? num * 1000 : num;
+      const d = new Date(ms);
+      if (!Number.isNaN(d.getTime()) && d.getUTCFullYear() >= 1970 && d.getUTCFullYear() <= 2200) {
+        return {
+          label: raw.length === 10 ? 'Unix epoch (s)' : 'Unix epoch (ms)',
+          items: [
+            { k: 'UTC', v: d.toISOString() },
+            { k: 'Local', v: formatDateTime(d) },
+          ],
+        };
+      }
+    }
+    // ISO-8601 date/time
+    if (/^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/.test(raw)) {
+      const d = new Date(raw.includes('T') || raw.endsWith('Z') ? raw : raw.replace(' ', 'T'));
+      if (!Number.isNaN(d.getTime())) {
+        return {
+          label: 'Timestamp',
+          items: [
+            { k: 'Local', v: formatDateTime(d) },
+            { k: 'UTC', v: d.toISOString() },
+            { k: 'Epoch ms', v: String(d.getTime()) },
+          ],
+        };
+      }
+    }
+    return null;
   });
-
-  function timestampInfo(raw: string) {
-    const epoch = /^\d{10}$|^\d{13}$/.test(raw);
-    // Offset-free wall times have no unambiguous instant. Normalize both
-    // compact forms for WebKit before parsing.
-    if (!epoch && !/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}(?::?\d{2})?)$/.test(raw)) return null;
-    const d = epoch
-      ? new Date(Number(raw) * (raw.length === 10 ? 1000 : 1))
-      : new Date(raw.replace(' ', 'T').replace(/([+-]\d{2})$/, '$1:00').replace(/([+-]\d{2})(\d{2})$/, '$1:$2'));
-    if (Number.isNaN(d.getTime()) || (epoch && (d.getUTCFullYear() < 1970 || d.getUTCFullYear() > 2200))) return null;
-    return {
-      label: epoch ? (raw.length === 10 ? 'Unix epoch (s)' : 'Unix epoch (ms)') : 'Timestamp',
-      items: [
-        { k: 'Raw', v: raw },
-        { k: 'Local · ' + Intl.DateTimeFormat().resolvedOptions().timeZone, v: formatDateTime(d) },
-        { k: 'UTC', v: d.toISOString() },
-        { k: 'Epoch ms', v: String(d.getTime()) },
-      ],
-    };
-  }
 </script>
 
 {#if flow.viewer}
@@ -196,7 +199,7 @@
               <button type="button" aria-pressed={asHex} class:active={asHex} onclick={() => mode = 'hex'}>Hex</button>
             </div>
             {#if !asHex}
-              <button class="btn small" onclick={() => copyText(activeText, 'Full text copied')}>Copy text</button>
+              <button class="btn small" onclick={() => copyWithToast(activeText, ['Copied', 'Full text copied'])}>Copy text</button>
             {/if}
           {/if}
           {#if flow.viewer.sql}
@@ -236,7 +239,7 @@
             <button class="btn small" onclick={() => copyWithToast('NULL', ['Copied', 'SQL NULL copied'])} title="Copy SQL NULL literal"><Icon name="copy" size={12} />Copy SQL NULL</button>
             <button class="btn small" onclick={() => copyWithToast('null', ['Copied', 'JSON null copied'])} title="Copy JSON null literal"><Icon name="copy" size={12} />Copy JSON null</button>
           {:else if !bytes && !flow.viewer.binary}
-            <button class="btn small" onclick={() => copyText(copyValue, 'Full cell value copied')} title="Copy full value"><Icon name="file" size={12} />Copy</button>
+            <button class="btn small" onclick={() => copyWithToast(copyValue, ['Copied', 'Full cell value copied'])} title="Copy full value"><Icon name="file" size={12} />Copy</button>
           {/if}
         </div>
       </div>

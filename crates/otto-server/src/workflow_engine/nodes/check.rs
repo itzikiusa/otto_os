@@ -36,7 +36,6 @@ pub(in crate::workflow_engine) async fn execute(
     let steps = input.get("_steps").cloned().unwrap_or_else(|| json!({}));
     let ictx =
         json!({"iteration": iteration, "steps": steps, "last": input, "input": env.run_input});
-    otto_workflows::http::check_criteria(&cp, &ictx)?;
     // On a task of its own (a fresh stack): a check inside a loop sits deep
     // in the driver's poll stack, and its commands' frames overflowed a
     // 2 MiB worker on Resume. Dropping the step aborts the task (and so the
@@ -197,27 +196,7 @@ pub(in crate::workflow_engine) async fn execute(
         None => None,
     };
     let prev = check_run::previous_progress(prev.as_ref());
-    let mut required = eval.clone();
-    required
-        .criteria
-        .retain(|a| cp.criteria.iter().any(|c| !c.advisory && c.id == a.id));
-    let mut progress =
-        criteria::record_progress(prev.as_ref().map(|(s, n)| (s.as_str(), *n)), &required);
-    // A, B, A is a cycle too. Read the persisted same-step checkpoint so
-    // restarting between the two patches does not reset the detector.
-    if progress.1 == 1 && prev.is_some() {
-        if let Some(id) = check_run::previous_iteration_id(&node.id)
-            .and_then(|id| check_run::previous_iteration_id(&id))
-        {
-            let prior = repo.checkpoint(run_id, &id).await?.and_then(|c| c.output);
-            if let Some((sig, count)) = check_run::previous_progress(prior.as_ref()) {
-                if progress.0 == sig {
-                    progress.1 = count.saturating_add(1);
-                    logs.push(format!("Failure repeated from {id}. Compare this check with the intervening attempt."));
-                }
-            }
-        }
-    }
+    let progress = criteria::record_progress(prev.as_ref().map(|(s, n)| (s.as_str(), *n)), &eval);
     let out = CheckOutput::new(&cp.criteria, &eval, progress, review);
     env.files
         .write_named(&format!("{base}.md"), &out.step_file());

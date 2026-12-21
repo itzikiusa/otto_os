@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { announceShown } from '../../../lib/announce.svelte';
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import { plural } from '../../../lib/plural';
   import { loadErrorText } from '../../../lib/loadError'; import { safeJsonParseObject } from '../../../lib/safeJson';
@@ -25,7 +26,6 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { confirmer } from '../../../lib/confirm.svelte';
-  import { toastError } from '../../../lib/toastError';
   import { toasts } from '../../../lib/toast.svelte';
   import { router } from '../../../lib/router.svelte';
   import { auth } from '../../../lib/stores/auth.svelte';
@@ -37,6 +37,7 @@
   import type {
     BrandDoc,
     BrandExportFormat,
+    BrandImpactResp,
     DesignArtifact,
     DesignLearnedRule,
     DesignSaveResult,
@@ -55,9 +56,7 @@
   import ProseSection from './ProseSection.svelte';
   import UsedIn from './UsedIn.svelte';
   import ImpactModal from './ImpactModal.svelte';
-  import BrandStatusBanners from './BrandStatusBanners.svelte';
-  import { brandExport, brandImpact, getLearned, propagateBrandChanges } from './api';
-  import { executeSaveAndPropagate, type ExtendedBrandImpactResp } from './propagation';
+  import { brandExport, brandImpact, getLearned } from './api';
   import { copyWithToast } from '../../../lib/clipboard';
   import { diffTokens, normalizeBrandDoc, parseBrandDoc, rulesForKit, serializeBrandDoc, validateBrandDoc } from './tokens';
   import { guardUnsaved } from '../../../lib/leaveGuard';
@@ -173,7 +172,7 @@
   const needsApproval = $derived(!!head && !!artifact && head.id !== artifact.approved_version_id);
 
   // ── Used in (a plain impact listing) ──────────────────────────────────────
-  let usage = $state.raw<ExtendedBrandImpactResp | null>(null);
+  let usage = $state.raw<BrandImpactResp | null>(null);
   let usageLoading = $state(false);
   let usageError = $state<string | null>(null);
   let usageTimer: ReturnType<typeof setTimeout> | null = null;
@@ -216,7 +215,7 @@
   const kitRules = $derived(rulesForKit(rules, doc));
 
   // ── Live impact of the unsaved changes (debounced) ────────────────────────
-  let draftImpact = $state.raw<ExtendedBrandImpactResp | null>(null);
+  let draftImpact = $state.raw<BrandImpactResp | null>(null);
   let impactFor = $state('');
   let impactLoading = $state(false);
   let impactError = $state<string | null>(null);
@@ -297,10 +296,8 @@
     await save();
   }
 
-  let propagating = $state(false);
-
-  async function save(base: string | null = baseVersionId): Promise<boolean> {
-    if (saving) return false;
+  async function save(base: string | null = baseVersionId): Promise<void> {
+    if (saving) return;
     saving = true;
     const text = draftText;
     const changes = localChanges;
@@ -312,14 +309,14 @@
       } catch (e) {
         if (!(e instanceof ApiError) || e.status !== 409) throw e;
         const retryBase = await resolveConflict();
-        if (!retryBase) return false;
+        if (!retryBase) return;
         res = await api.commitVersion(id, { content: text, base_version: retryBase, message });
       }
       applySaved(res, text);
       showImpact = false;
       if (!res.created) {
         toasts.info('No changes to save', 'The kit matches the current version.');
-        return false;
+        return;
       }
       const followers = usage?.consumers.filter((c) => c.policy === 'follow_approved').length ?? 0;
       toasts.success(
@@ -334,54 +331,10 @@
           payload: { source: 'brand_kit', tokens: changes.slice(0, 20).map((c) => ({ token: c.token, change: c.change, before: c.before, after: c.after })) },
         });
       }
-      return true;
     } catch (e) {
       toasts.error('Couldn’t save the brand kit', errText(e));
-      return false;
     } finally {
       saving = false;
-    }
-  }
-
-  /** Commit the reviewed brand kit changes AND propagate them to eligible dependent designs
-   *  (creating review-status versions while preserving prior approvals and approved exceptions). */
-  async function saveAndPropagate(): Promise<void> {
-    if (saving || propagating) return;
-    const proposedDoc = doc;
-    const message = commitMessage();
-    const reviewedImpact = draftImpact;
-    const approvedVersionId = artifact?.approved_version_id ?? null;
-    const preSaveBaseId = baseVersionId;
-    propagating = true;
-    try {
-      const { saved, result: prop } = await executeSaveAndPropagate({
-        proposedDoc,
-        commitMessage: message,
-        reviewedImpact,
-        approvedVersionId,
-        baseVersionId: preSaveBaseId,
-        save: () => save(),
-        propagate: (req) => propagateBrandChanges(id, req),
-      });
-      if (!saved || !prop) return;
-      const updated = prop.updated_artifacts.length;
-      const preserved = prop.preserved_exceptions.length;
-      const parts: string[] = [];
-      if (updated > 0) {
-        parts.push(`${plural(updated, 'design')} updated in review (prior approvals retained)`);
-      }
-      if (preserved > 0) {
-        parts.push(`${plural(preserved, 'approved override')} preserved`);
-      }
-      toasts.success(
-        'Brand changes propagated',
-        parts.length ? parts.join(' · ') : 'All dependent designs are already up to date.',
-      );
-      void loadUsage();
-    } catch (e) {
-      toastError('Kit saved. Couldn’t update linked designs', e);
-    } finally {
-      propagating = false;
     }
   }
 
@@ -619,28 +572,65 @@
           {/each}
         </nav>
 
-        <BrandStatusBanners
-          {readonly}
-          {newerHead}
-          {dirty}
-          {issues}
-          {localChanges}
-          {impactFresh}
-          {draftImpact}
-          {impactError}
-          {bannerNote}
-          {saving}
-          {nextSeq}
-          {needsApproval}
-          {head}
-          {approved}
-          {canEdit}
-          onload={() => void load()}
-          onrevert={() => void revert()}
-          onopenimpact={openImpact}
-          onsave={() => void requestSave()}
-          onapprove={approve}
-        />
+        {#if readonly}
+          <p class="banner neutral"><Icon name="eye" size={14} /> You can view this kit but not edit it. Ask a workspace admin for Design Hall edit access.</p>
+        {/if}
+
+        {#if newerHead}
+          <div class="banner warn" use:announceShown={'A newer version of this kit was saved while you were editing.'}>
+            <Icon name="warning" size={14} />
+            <span>A newer version of this kit was saved while you were editing.</span>
+            <span class="grow"></span>
+            <button class="btn small" onclick={() => void load()}>Load it (discard mine)</button>
+          </div>
+        {/if}
+
+        {#if dirty && issues.length > 0}
+          <div class="banner bad" data-testid="brand-issues" use:announceShown={`Fix ${issues.length === 1 ? 'this' : `${issues.length} problems`} before saving: ${issues[0]}`}>
+            <Icon name="warning" size={14} />
+            <span>Fix {issues.length === 1 ? 'this' : `${issues.length} problems`} before saving: <span class="mono">{issues[0]}</span></span>
+            <span class="grow"></span>
+            <button class="btn small ghost" onclick={() => void revert()}>Revert</button>
+          </div>
+        {:else if dirty}
+          <div class="banner info" data-testid="brand-banner" use:announceShown={bannerNote}>
+            <Icon name="info" size={14} />
+            <span>
+              {#if localChanges.length === 0}
+                Unsaved changes to logos, imagery or voice.
+              {:else if impactFresh && draftImpact}
+                {#if draftImpact.affected_count > 0}
+                  Changing {localChanges.length === 1 ? 'a token' : `${localChanges.length} tokens`} affects
+                  <b>{draftImpact.affected_count} {draftImpact.affected_count === 1 ? 'artifact' : 'artifacts'} in {draftImpact.affected_studio_count} {draftImpact.affected_studio_count === 1 ? 'studio' : 'studios'}</b>.
+                {:else if draftImpact.artifact_count > 0}
+                  {localChanges.length === 1 ? 'This change doesn’t' : 'These changes don’t'} reach any of the {draftImpact.artifact_count} designs that use this kit.
+                {:else}
+                  No designs use this kit yet — nothing else changes.
+                {/if}
+              {:else if impactError}
+                Couldn’t check which designs use these tokens.
+              {:else}
+                Checking which designs use {localChanges.length === 1 ? 'this token' : 'these tokens'}…
+              {/if}
+            </span>
+            <span class="grow"></span>
+            {#if localChanges.length > 0}
+              <button class="btn small" onclick={openImpact} data-testid="brand-preview-impact">Preview impact</button>
+            {/if}
+            <button class="btn small" onclick={() => void requestSave()} disabled={saving} data-testid="brand-banner-save">Save as v{nextSeq}</button>
+            <button class="btn small ghost" onclick={() => void revert()}>Revert</button>
+          </div>
+        {:else if needsApproval && head && canEdit}
+          <div class="banner neutral" data-testid="brand-approval">
+            <Icon name="info" size={14} />
+            <span>
+              v{head.seq} is saved but not approved. Designs that follow the approved kit
+              {approved ? `still use v${approved.seq}` : 'pick it up once you accept it'}.
+            </span>
+            <span class="grow"></span>
+            <button class="btn small" onclick={approve}>Accept v{head.seq}</button>
+          </div>
+        {/if}
 
         <ColorsSection bind:doc {readonly} rules={kitRules} />
         <TypeSection bind:doc {readonly} />
@@ -659,7 +649,6 @@
 
   {#if showImpact}
     <ImpactModal
-      kitId={id}
       impact={impactFresh ? draftImpact : null}
       loading={impactLoading}
       error={impactError}
@@ -667,15 +656,9 @@
       approvedSeq={approved?.seq ?? null}
       canSave={dirty && issues.length === 0 && canEdit}
       {saving}
-      {propagating}
       onclose={() => (showImpact = false)}
       onsave={() => void save()}
-      onpropagate={() => void saveAndPropagate()}
       onretry={() => void runImpact(draftText)}
-      onrefresh={() => {
-        void runImpact(draftText);
-        void loadUsage();
-      }}
     />
   {/if}
 {/if}
@@ -719,6 +702,55 @@
   }
   .navchip:hover {
     background: var(--hover);
+  }
+  .banner {
+    margin: 0;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: var(--radius-m);
+    flex-wrap: wrap;
+    font-size: var(--fs-m);
+    margin-block-end: -16px;
+  }
+  .banner.info {
+    background: var(--info-soft);
+    border: 1px solid color-mix(in srgb, var(--info) 30%, transparent);
+  }
+  .banner.info > :global(svg) {
+    color: var(--info);
+  }
+  .banner.bad {
+    background: var(--danger-soft);
+    border: 1px solid color-mix(in srgb, var(--danger) 30%, transparent);
+  }
+  .banner.bad > :global(svg) {
+    color: var(--danger);
+  }
+  .banner.warn {
+    background: var(--warning-soft);
+    border: 1px solid color-mix(in srgb, var(--warning) 30%, transparent);
+  }
+  .banner.warn > :global(svg) {
+    color: var(--warning);
+  }
+  .banner.neutral {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--text);
+  }
+  .banner.neutral > :global(svg) {
+    color: var(--text-dim);
+  }
+  .banner b {
+    font-weight: 600;
+  }
+  .banner .mono {
+    font-size: var(--fs-s);
+  }
+  .grow {
+    flex: 1;
   }
   .switcher {
     display: inline-flex;

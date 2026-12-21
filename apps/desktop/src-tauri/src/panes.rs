@@ -456,90 +456,36 @@ pub async fn pane_to_guest(app: AppHandle, webview: Webview, message: Value) -> 
     app.emit_to(String::from(&pair.child), "otto://pane-to-guest", message)
         .map_err(err)
 }
-fn sanitize_scale(scale: f64) -> f64 {
-    if scale.is_finite() && (0.5..=8.0).contains(&scale) {
-        scale
-    } else {
-        1.0
-    }
-}
-
-/// Convert physical position/size captured at potentially distinct backing
-/// scales into an AppKit logical-point `WinFrame` (OT-38.02 mixed-DPI fix).
-fn logical_frame_from_physical(
-    label: &str,
-    position: PhysicalPosition<i32>,
-    size: PhysicalSize<u32>,
-    pos_scale: f64,
-    size_scale: f64,
-) -> crate::windows::WinFrame {
-    let pos_scale = sanitize_scale(pos_scale);
-    let size_scale = sanitize_scale(size_scale);
-    let position = position.to_logical::<f64>(pos_scale);
-    let size = size.to_logical::<f64>(size_scale);
-    crate::windows::WinFrame {
-        label: label.into(),
-        x: position.x.round() as i32,
-        y: position.y.round() as i32,
-        w: size.width.round().max(1.0) as u32,
-        h: size.height.round().max(1.0) as u32,
-        fullscreen: false,
-        scale: Some(1.0),
-    }
-}
-
-#[cfg(test)]
-fn fit_logical_frame(
-    label: &str,
-    position: PhysicalPosition<i32>,
-    size: PhysicalSize<u32>,
-    pos_scale: f64,
-    size_scale: f64,
-    monitors: &[(i32, i32, u32, u32)],
-) -> crate::windows::WinFrame {
-    let mut frame = logical_frame_from_physical(label, position, size, pos_scale, size_scale);
-    crate::windows::clamp_frame(&mut frame, monitors);
-    crate::windows::fit_frame(&mut frame, monitors);
-    frame
-}
-
 fn fit_window(
     app: &AppHandle,
     win: &Window,
     position: PhysicalPosition<i32>,
     size: PhysicalSize<u32>,
-    pos_scale: f64,
-    size_scale: f64,
+    source_scale: f64,
 ) -> Result<(), String> {
-    let mut frame = logical_frame_from_physical(win.label(), position, size, pos_scale, size_scale);
+    let position = position.to_logical::<f64>(source_scale);
+    let size = size.to_logical::<f64>(source_scale);
+    let mut frame = crate::windows::WinFrame {
+        label: win.label().into(),
+        x: position.x.round() as i32,
+        y: position.y.round() as i32,
+        w: size.width.round() as u32,
+        h: size.height.round() as u32,
+        fullscreen: false,
+        scale: Some(1.),
+    };
     crate::windows::placement::Displays::current(app).fit(&mut frame);
-    let before_scale = win.scale_factor().ok();
-    let target_size = LogicalSize::new(frame.w as f64, frame.h as f64);
-    let target_pos = LogicalPosition::new(frame.x as f64, frame.y as f64);
-    win.set_size(target_size).map_err(err)?;
-    win.set_position(target_pos).map_err(err)?;
-    // Moving across mixed-DPI monitors (e.g. 2x Retina ↔ 1x external) can
-    // change the window's backing scale mid-transition; re-applying the
-    // logical size & position once ensures AppKit commits the exact rect.
-    if win.scale_factor().ok() != before_scale {
-        win.set_size(target_size).map_err(err)?;
-        win.set_position(target_pos).map_err(err)?;
-    }
-    Ok(())
+    win.set_position(LogicalPosition::new(frame.x as f64, frame.y as f64))
+        .map_err(err)?;
+    win.set_size(LogicalSize::new(frame.w as f64, frame.h as f64))
+        .map_err(err)
 }
 fn restore_host(app: &AppHandle, pair: &Pair) -> Result<(), String> {
     if let Some(saved) = &pair.saved {
         let host = host_window(app, pair)?;
         host.set_fullscreen(false).map_err(err)?;
         host.unmaximize().map_err(err)?;
-        fit_window(
-            app,
-            &host,
-            saved.position,
-            saved.size,
-            saved.scale,
-            saved.scale,
-        )?;
+        fit_window(app, &host, saved.position, saved.size, saved.scale)?;
         host.set_always_on_top(saved.top).map_err(err)?;
         host.set_min_size(Some(LogicalSize::new(980.0, 640.0)))
             .map_err(err)?;
@@ -640,38 +586,27 @@ pub async fn pane_detach(
         });
     }
     let transition = (|| -> Result<(), String> {
-        let saved_scale = sanitize_scale(saved.scale);
-        let cascade = (48.0 * saved_scale).round() as i32;
         if pane == Mode::Primary {
-            fit_window(
-                &app,
-                &companion,
-                saved.position,
-                saved.size,
-                saved_scale,
-                saved_scale,
-            )?;
+            fit_window(&app, &companion, saved.position, saved.size, saved.scale)?;
             host.set_fullscreen(false).map_err(err)?;
             host.unmaximize().map_err(err)?;
             host.set_min_size(Some(LogicalSize::new(480.0, 360.0)))
                 .map_err(err)?;
-            let scale = sanitize_scale(host.scale_factor().map_err(err)?);
+            let scale = host.scale_factor().map_err(err)?;
             fit_window(
                 &app,
                 &host,
-                PhysicalPosition::new(saved.position.x + cascade, saved.position.y + cascade),
+                PhysicalPosition::new(saved.position.x + 48, saved.position.y + 48),
                 PhysicalSize::new((900.0 * scale) as u32, (680.0 * scale) as u32),
-                saved_scale,
-                scale,
+                saved.scale,
             )?;
         } else {
             fit_window(
                 &app,
                 &companion,
-                PhysicalPosition::new(saved.position.x + cascade, saved.position.y + cascade),
-                PhysicalSize::new((900.0 * saved_scale) as u32, (680.0 * saved_scale) as u32),
-                saved_scale,
-                saved_scale,
+                PhysicalPosition::new(saved.position.x + 48, saved.position.y + 48),
+                PhysicalSize::new((900.0 * saved.scale) as u32, (680.0 * saved.scale) as u32),
+                saved.scale,
             )?;
         }
         layout_child(&app, &mut pair)?;
@@ -883,18 +818,6 @@ pub fn destroyed(app: &AppHandle, label: &str) {
         });
     }
 }
-/// Host labels of all currently detached side/primary panes (used by the
-/// pre-update readiness inventory in `updater/readiness.rs`, OT-38.01).
-pub fn active_detached_panes() -> Vec<String> {
-    let mut out: Vec<String> = pairs()
-        .values()
-        .filter(|p| p.mode != Mode::Attached)
-        .map(|p| p.host.clone())
-        .collect();
-    out.sort();
-    out
-}
-
 /// Persist original host geometry during a detach, including direct OS Quit.
 /// This avoids dispatching reparent synchronously inside AppKit exit callbacks.
 pub fn original_frame(label: &str) -> Option<crate::windows::WinFrame> {
@@ -989,38 +912,5 @@ mod tests {
         assert!(!is_latest_resize_gen(&gens, "main", g1));
         assert!(is_latest_resize_gen(&gens, "main", g2));
         assert!(is_latest_resize_gen(&gens, "w2", other));
-    }
-
-    #[test]
-    fn mixed_dpi_fit_window_preserves_logical_size_across_distinct_scales() {
-        // Retina 2x primary (1440x876 logical) + 1x external (1920x1056 logical).
-        let monitors = [(0, 24, 1440, 876), (1440, 24, 1920, 1056)];
-        // Position captured on 2x Retina (200px, 160px -> 100pt, 80pt) while
-        // detached size was measured at 1x scale (900x680 -> 900x680pt).
-        let frame = fit_logical_frame(
-            "main",
-            PhysicalPosition::new(200, 160),
-            PhysicalSize::new(900, 680),
-            2.0,
-            1.0,
-            &monitors,
-        );
-        assert_eq!((frame.x, frame.y, frame.w, frame.h), (100, 80, 900, 680));
-        assert_eq!(frame.scale, Some(1.0));
-    }
-
-    #[test]
-    fn mixed_dpi_fit_window_sanitizes_invalid_scales_and_clamps_to_monitor() {
-        let monitors = [(0, 24, 1440, 876)];
-        // Invalid scale (0.0 / NaN) falls back to 1.0 and oversized off-screen frame clamps in.
-        let frame = fit_logical_frame(
-            "otto-pane-window-main",
-            PhysicalPosition::new(5000, 5000),
-            PhysicalSize::new(2000, 1400),
-            0.0,
-            f64::NAN,
-            &monitors,
-        );
-        assert_eq!((frame.x, frame.y, frame.w, frame.h), (0, 24, 1440, 876));
     }
 }

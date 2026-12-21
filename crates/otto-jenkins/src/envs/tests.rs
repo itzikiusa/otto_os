@@ -490,27 +490,12 @@ async fn a_version_file_without_the_key_falls_back_to_the_subject() {
         rows[0].version.as_deref(),
         Some(format!("1.0.1-12-{}", &f.c[2][..7]).as_str())
     );
-    assert_eq!(
-        rows[0].version_note.as_deref(),
-        Some("Cannot resolve “no” in no.such.key")
-    );
-    assert_eq!(rows[0].introduced, rows[0].commit);
-    assert_eq!(rows[0].error, None);
     link.version_file = "missing.yml".into();
     link.version_key = "app.service.version".into();
-    // The resolved row, not the link template, is what the reader uses.
-    for env in &mut link.environments {
-        env.version_path = link.version_file.clone();
-    }
     let rows = read_environments(&Reader::new(&f.data), &link)
         .await
         .unwrap();
     assert_eq!(rows[1].build, Some(11));
-    assert_eq!(
-        rows[1].version_note.as_deref(),
-        Some("Version file missing or unreadable")
-    );
-    assert_eq!(rows[1].introduced, rows[1].commit);
     assert_eq!(rows[1].error, None);
 }
 
@@ -526,11 +511,6 @@ async fn a_head_without_a_version_says_why() {
         .await
         .unwrap();
     assert_eq!(rows[1].version, None);
-    assert_eq!(rows[1].introduced, None);
-    assert_eq!(
-        rows[1].version_note.as_deref(),
-        Some("Cannot resolve “nope” in app.nope")
-    );
     let why = rows[1].error.as_deref().unwrap();
     assert!(
         why.contains("has no app.nope") && why.contains("subject names none"),
@@ -1703,17 +1683,9 @@ async fn a_cache_made_the_old_way_still_reads() {
     let old = cached_environments(&reader, &link).await.unwrap();
     let mut seen = 0;
     assert_eq!(net(&f.deploy, &mut seen), 2);
-    // A depth-one cache cannot prove which commit introduced the
-    // version. A refresh brings the parents and fills just that field.
-    let mut expected = old;
-    for row in &mut expected {
-        assert!(row.introduced.is_none());
-        let head = row.commit.as_ref().unwrap();
-        assert_eq!(head.sha, heads[&format!("refs/heads/{}", row.env.branch)]);
-        row.introduced = Some(head.clone());
-    }
-    assert_eq!(read_environments(&reader, &link).await.unwrap(), expected);
-    assert_eq!(expected[0].build, Some(12));
+    // Read now: the same rows, one network git.
+    assert_eq!(read_environments(&reader, &link).await.unwrap(), old);
+    assert_eq!(old[0].build, Some(12));
     assert_eq!(net(&f.deploy, &mut seen), 1);
     // A deploy moves staging: its new version file rides in that one fetch.
     deploy_version(&f, "eu/staging/shop/gateway", "1.0.9-29-abcdef9", false);
@@ -1743,146 +1715,4 @@ async fn the_table_behind_a_saved_answer_refreshes_in_one_network_git() {
         1,
         "one environment's version moved"
     );
-}
-
-#[tokio::test]
-async fn introduced_skips_non_version_edits_in_the_same_file() {
-    let f = fixture();
-    let work = f._tmp.path().join("deploy-work");
-    let path = "envs/staging/gateway/values.yml";
-    let key = "app.service.version";
-    let version = "1.0.3-14-abcdef0";
-    let text = format!("app:\n  service:\n    version: {version}\n");
-    let original = commit(&work, path, &text, "deploy new version");
-    let next = commit(&work, path, &format!("{text}replicas: 4\n"), "scale");
-    let dir = work.join(".git");
-    let origin = git::introduced(&dir, &next, path, key, version)
-        .await
-        .unwrap();
-    assert_eq!(origin.sha, original);
-}
-
-#[test]
-fn version_key_diagnostics_never_include_yaml_values() {
-    let note = version_diagnostic(Some("image: [secret"), "image").unwrap();
-    assert!(
-        note.starts_with("Invalid YAML at line ")
-            && note.contains(", column ")
-            && !note.contains("secret"),
-        "{note}"
-    );
-    assert_eq!(
-        version_diagnostic(None, "image.tag").as_deref(),
-        Some("Version file missing or unreadable")
-    );
-    assert_eq!(
-        version_diagnostic(Some("image: {name: redacted}"), "image.tag").as_deref(),
-        Some("Cannot resolve “tag” in image.tag")
-    );
-    assert_eq!(
-        version_diagnostic(Some("image: {tag: 42}"), "image.tag"),
-        None
-    );
-    for text in [
-        "image: {tag: false}",
-        "image: {tag: null}",
-        "image: {tag: {name: v1}}",
-    ] {
-        assert_eq!(
-            version_diagnostic(Some(text), "image.tag").as_deref(),
-            Some("image.tag must be a string or number")
-        );
-    }
-    assert_eq!(
-        version_diagnostic(Some("image: {tag: []}"), "image.tag").as_deref(),
-        Some("image.tag must be a string or number")
-    );
-    assert_eq!(
-        version_diagnostic(Some("image: {tag: v1}"), "image.tag"),
-        None
-    );
-}
-
-#[tokio::test]
-async fn introduced_distinguishes_root_creation_from_a_later_file_addition() {
-    let root = tempfile::tempdir().unwrap();
-    let work = root.path();
-    g(work, &["init", "-q", "-b", "main"]);
-    let text = "image: {tag: v1}\n";
-    let initial = commit(work, "base.yml", text, "root");
-    let added = commit(work, "prod/values.yml", text, "add production");
-    let head = commit(work, "README.md", "unrelated", "documentation");
-    for (path, expected) in [("base.yml", initial), ("prod/values.yml", added)] {
-        let origin = git::introduced(&work.join(".git"), &head, path, "image.tag", "v1")
-            .await
-            .unwrap();
-        assert_eq!(origin.sha, expected);
-    }
-}
-
-#[tokio::test]
-async fn introduced_never_credits_a_shallow_boundary_for_an_existing_key() {
-    let root = tempfile::tempdir().unwrap();
-    let work = root.path().join("work");
-    std::fs::create_dir_all(&work).unwrap();
-    g(&work, &["init", "-q", "-b", "main"]);
-    let path = "values.yml";
-    commit(&work, path, "tag: v1\n", "root");
-    commit(&work, path, "tag: v1\ncount: 1\n", "boundary");
-    let head = commit(&work, path, "tag: v1\ncount: 2\n", "scale");
-    let local = format!("file://{}", work.display());
-    g(
-        root.path(),
-        &["clone", "-q", "--bare", "--depth=2", &local, "shallow.git"],
-    );
-    let dir = root.path().join("shallow.git");
-    assert_eq!(g(&dir, &["rev-parse", "--is-shallow-repository"]), "true");
-    assert!(git::introduced(&dir, &head, path, "tag", "v1")
-        .await
-        .is_none());
-    // Another key *did* change within the same retained history.
-    let count = git::introduced(&dir, &head, path, "count", "2")
-        .await
-        .unwrap();
-    assert_eq!(count.sha, head);
-}
-
-#[tokio::test]
-async fn version_origin_survives_refresh_after_same_file_edits_and_yaml_fallback() {
-    let f = fixture();
-    let reader = Reader::new(&f.data);
-    let work = f._tmp.path().join("deploy-work");
-    let bare = f.deploy.trim_start_matches("file://");
-    let file = "envs/staging/gateway/values.yml";
-    let mut link = fixture_link(&f);
-    link.environments.truncate(2);
-    for (e, name) in link.environments.iter_mut().zip(["staging", "production"]) {
-        e.path = format!("envs/{name}/gateway");
-        e.version_path = format!("{}/values.yml", e.path);
-        e.branch = "main".into();
-    }
-    let version = "app: {service: {version: v2}}\n";
-    let intro = commit(&work, file, version, "deploy v2");
-    g(&work, &["push", "-q", bare, "main"]);
-    let first = read_environments(&reader, &link).await.unwrap();
-    assert_eq!(first[0].introduced.as_ref().unwrap().sha, intro);
-    assert_ne!(first[1].introduced.as_ref().unwrap().sha, intro);
-    let scale = commit(&work, file, &format!("{version}replicas: 5\n"), "scale");
-    g(&work, &["push", "-q", bare, "main"]);
-    let refreshed = read_environments(&reader, &link).await.unwrap();
-    assert_eq!(refreshed[0].changed.as_ref().unwrap().sha, scale);
-    assert_eq!(refreshed[0].introduced.as_ref().unwrap().sha, intro);
-    assert_eq!(refreshed[1].introduced, first[1].introduced);
-    let fallback = commit(&work, file, "app: [private", "gateway ver: v3");
-    g(&work, &["push", "-q", bare, "main"]);
-    let rows = read_environments(&reader, &link).await.unwrap();
-    assert_eq!(rows[0].introduced.as_ref().unwrap().sha, fallback);
-    assert_eq!(rows[0].version.as_deref(), Some("v3"));
-    assert_eq!(rows[0].error, None);
-    assert!(rows[0]
-        .version_note
-        .as_deref()
-        .unwrap()
-        .starts_with("Invalid YAML"));
-    assert_eq!(rows[1].introduced, first[1].introduced);
 }

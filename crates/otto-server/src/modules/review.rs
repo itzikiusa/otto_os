@@ -6,7 +6,7 @@ use super::*;
 
 mod fix;
 mod lifecycle;
-pub mod post;
+pub(crate) mod post;
 mod resume;
 mod retry;
 mod routes;

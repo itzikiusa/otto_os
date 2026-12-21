@@ -7,84 +7,15 @@
 //     `otto:init` with the viewer's token — so an invalid slug gets NO init.
 //   - Messages are honoured only from the plugin's own frame window.
 
-import type { ScopedPluginTokenResp } from '../../lib/api/types/plugin-operations.ts';
 import { pluginSlugOk } from '../../lib/pluginNavigation.ts';
 export { pluginSlugOk };
-export type { ScopedPluginTokenResp };
 
 export interface PluginInitDeps {
   /** Daemon base URL (no trailing slash). */
   baseUrl: string;
-  /** The bearer token supplied to the frame (prefer a scoped `otto_pf_*` token). */
+  /** The viewer's bearer token. */
   token: string | null;
   providers: unknown;
-}
-
-export const SCOPED_PLUGIN_TOKEN_PREFIX = 'otto_pf_';
-
-/** Only tokens minted with the dedicated plugin-iframe prefix are accepted by
- *  isolated plugin frames — a viewer's master Otto bearer token is refused. */
-export function isScopedPluginToken(token: string | null | undefined): token is string {
-  return typeof token === 'string' && token.startsWith(SCOPED_PLUGIN_TOKEN_PREFIX) && token.length > SCOPED_PLUGIN_TOKEN_PREFIX.length;
-}
-
-/** Mint a short-lived, single-plugin iframe token without touching the viewer's
- *  master bearer token. Falls back from POST to GET on 403 for view-only users. */
-export async function fetchScopedPluginToken(
-  slug: string,
-  client: {
-    post: <T>(path: string, body?: unknown) => Promise<T>;
-    get: <T>(path: string) => Promise<T>;
-  },
-): Promise<ScopedPluginTokenResp> {
-  if (!pluginSlugOk(slug)) {
-    throw new Error('Invalid plugin slug');
-  }
-  const path = `/plugins/${encodeURIComponent(slug)}/iframe-token`;
-  let resp: ScopedPluginTokenResp;
-  try {
-    resp = await client.post<ScopedPluginTokenResp>(path, {});
-  } catch (err) {
-    const status = (err as { status?: number } | null)?.status;
-    if (status === 403 || status === 405) {
-      resp = await client.get<ScopedPluginTokenResp>(path);
-    } else {
-      throw err;
-    }
-  }
-  if (!resp || resp.slug !== slug || !isScopedPluginToken(resp.token)) {
-    throw new Error('Daemon did not issue a valid plugin-scoped session token');
-  }
-  const expectedBase = `/plugins/${encodeURIComponent(slug)}/api`;
-  if (resp.api_base !== expectedBase && resp.api_base !== `/plugins/${slug}/api`) {
-    throw new Error('Daemon returned an unexpected plugin API base');
-  }
-  return resp;
-}
-
-/** Hand the frame its `otto:init` extras using ONLY a validated, single-plugin
- *  scoped token (`otto_pf_*`). Never forwards a master Otto bearer token. */
-export function postScopedPluginInit(
-  slug: string,
-  origin: string,
-  post: (extra: Record<string, unknown>) => void,
-  session: ScopedPluginTokenResp,
-  providers: unknown,
-): boolean {
-  if (!pluginSlugOk(slug) || session.slug !== slug || !isScopedPluginToken(session.token)) {
-    return false;
-  }
-  const cleanOrigin = origin.replace(/\/+$/, '');
-  const apiBase = `${cleanOrigin}/plugins/${encodeURIComponent(slug)}/api`;
-  post({
-    slug,
-    apiBase,
-    token: session.token,
-    tokenScope: session.scope,
-    tokenExpiresAt: session.expires_at,
-    providers,
-  });
-  return true;
 }
 
 /** The desktop serves the host and the plugin from different origins.

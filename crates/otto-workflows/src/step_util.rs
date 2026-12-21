@@ -382,7 +382,6 @@ pub fn record(st: &mut NodeRunState, n: StepNote) -> bool {
                     if c.status == "running" {
                         c.status = "success".into();
                     }
-                    c.turns = Some(old.turns);
                     c.usage = old.usage.clone();
                     c.ended_at = Some(chrono::Utc::now());
                 } else {
@@ -397,7 +396,6 @@ pub fn record(st: &mut NodeRunState, n: StepNote) -> bool {
                         started_at: None,
                         ended_at: None,
                         note: None,
-                        turns: Some(old.turns),
                         usage: old.usage,
                     });
                 }
@@ -421,7 +419,6 @@ pub fn record(st: &mut NodeRunState, n: StepNote) -> bool {
                         started_at: Some(chrono::Utc::now()),
                         ended_at: None,
                         note: None,
-                        turns: None,
                         usage: Default::default(),
                     }),
                 }
@@ -489,7 +486,6 @@ pub fn record(st: &mut NodeRunState, n: StepNote) -> bool {
                         "success"
                     }
                     .into();
-                    c.turns = Some(o.turns);
                     (c.usage, c.ended_at) = (o.usage.clone(), Some(chrono::Utc::now()));
                 }
             }
@@ -517,7 +513,6 @@ pub fn record(st: &mut NodeRunState, n: StepNote) -> bool {
                     started_at: None,
                     ended_at: None,
                     note: None,
-                    turns: None,
                     usage: s.usage.clone(),
                 }));
             st.wait = None;
@@ -970,9 +965,7 @@ mod iteration_row_tests {
         // An unlabelled step keeps today's "earlier turn" archive.
         let mut st = NodeRunState::default();
         record(&mut st, started("x", None));
-        st.thread.as_mut().unwrap().turns = 3;
         record(&mut st, started("y", None));
-        assert_eq!(st.children[0].turns, Some(3));
         assert_eq!(st.children[0].label, "claude · earlier turn");
     }
 }

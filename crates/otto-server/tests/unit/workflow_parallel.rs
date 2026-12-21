@@ -135,58 +135,6 @@ async fn a_failing_sibling_lets_the_other_finish_and_poisons_only_its_own_branch
     );
 }
 
-/// Exercise the scheduler's persisted phase, including the actual backoff,
-/// remaining active budget and the independent branch's operation count.
-#[tokio::test]
-async fn retry_phase_records_backoff_and_remaining_budget_without_repeating_a_sibling() {
-    let mut gate = node("gate", "budget_gate", json!({}));
-    gate.retry = Some(otto_core::workflows::RetryPolicy {
-        max_attempts: 1,
-        backoff_ms: 25,
-        factor: 2.0,
-    });
-    let graph = WorkflowGraph {
-        nodes: vec![
-            node("start", "log", json!({})),
-            gate,
-            node("record", "log", json!({})),
-        ],
-        edges: vec![edge("start", "gate"), edge("start", "record")],
-    };
-    let (ctx, ws, wf, id, repo, _tmp) = setup("retry-clock", graph).await;
-    otto_state::SettingsRepo::new(ctx.pool.clone())
-        .put(crate::budget::BUDGETS_KEY, &json!({"enforce":"invalid"}))
-        .await
-        .unwrap();
-    run_workflow(
-        ctx,
-        ws,
-        wf,
-        id.clone(),
-        json!({}),
-        RunScope::default(),
-        None,
-    )
-    .await;
-    let run = repo.get_run(&id).await.unwrap();
-    let gate = state(&run, "gate");
-    assert_eq!((gate.status, gate.attempts), (NodeStatus::Error, Some(2)));
-    let sibling = state(&run, "record");
-    assert_eq!(
-        (sibling.status, sibling.attempts),
-        (NodeStatus::Success, Some(1))
-    );
-    let notes: Vec<_> = gate
-        .phases
-        .iter()
-        .filter(|m| m.phase == otto_core::workflows::StepPhase::Queued)
-        .filter_map(|m| m.note.as_deref()?.strip_prefix("attempt 2 of 2 in 25ms, "))
-        .collect();
-    assert_eq!(notes.len(), 1, "{:?}", gate.phases);
-    let (remaining, _) = notes[0].split_once("ms active time left — ").unwrap();
-    assert!((1..=RUN_WALL_CLOCK_TIMEOUT.as_millis()).contains(&remaining.parse::<u128>().unwrap()));
-}
-
 /// Three nodes running at once all stop at a cancel; nothing settles as a
 /// success afterwards and the run is `canceled`.
 #[tokio::test]

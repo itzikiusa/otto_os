@@ -37,14 +37,6 @@ impl ActiveBudget {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Active time left when scheduling a retry. A parked run's clock is frozen.
-    pub(super) fn remaining(&self) -> Duration {
-        let state = self.lock();
-        state
-            .deadline
-            .saturating_duration_since(state.paused.unwrap_or_else(Instant::now))
-    }
-
     pub(super) fn expired(&self) -> bool {
         let state = self.lock();
         state.paused.is_none() && Instant::now() >= state.deadline
@@ -135,20 +127,6 @@ impl Drop for Park<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn retry_budget_freezes_at_park_and_saturates_after_the_deadline() {
-        let budget = ActiveBudget::new(Duration::ZERO);
-        let parked_at = Instant::now() - Duration::from_secs(30);
-        {
-            let mut state = budget.lock();
-            state.paused = Some(parked_at);
-            state.deadline = parked_at + Duration::from_secs(21);
-        }
-        assert_eq!(budget.remaining(), Duration::from_secs(21));
-        budget.lock().paused = None;
-        assert_eq!(budget.remaining(), Duration::ZERO);
-    }
 
     /// CR1-022: a settle while the slot is being re-taken does not release
     /// (and pause) a second time; the re-take ends the parked state.

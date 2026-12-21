@@ -1,8 +1,7 @@
 <script lang="ts">
-  import { restartsTotal, visibleWorkloads } from './visibleWorkloads';
-  import { rel, now } from '../../../lib/stores/now.svelte';
+  const MON_COLLATOR = getCollator();
+  import { rel } from '../../../lib/stores/now.svelte'; import { getCollator } from '../../../lib/intlCache';
   import { rowMenu as rowMenuKeys } from '../../../lib/rowMenu';
-  import { toasts } from '../../../lib/toast.svelte';
   import { loadErrorText } from '../../../lib/loadError';
   import { radioKey } from '../../../lib/radioKey';
   // Per-cluster Monitor view — the Monitor half of the cluster workspace
@@ -104,6 +103,12 @@
   function goTab(id: string): void {
     router.go(monitorPath(cluster.id, id));
   }
+  /** Monitor → Resources: a workload's pods (namespace + filter set). */
+  function openPods(r: K8sMonitorWorkloadRow): void {
+    if (r.namespace && k8s.clusterId === cluster.id && k8s.namespace !== '') k8s.setNamespace(r.namespace);
+    k8s.presetFilter(cluster.id, 'pods', r.workload);
+    router.go(resourcesPath(cluster.id, 'pods'));
+  }
   /** Monitor → a pod's drawer on a one-shot tab (without overwriting the user's remembered tab). */
   function openPod(
     podNs: string,
@@ -111,7 +116,20 @@
     tab: K8sDrawerTab,
     logs?: { container?: string; previous?: boolean; expectedPodUid?: string; expectedFinishedAt?: string },
   ): void {
-    k8s.setTransientTab(tab, { ns: podNs, name: pod }, logs ? { ns: podNs, pod, ...logs } : null);
+    k8s.setTransientTab(
+      tab,
+      { ns: podNs, name: pod },
+      logs
+        ? {
+            ns: podNs,
+            pod,
+            container: logs.container,
+            previous: logs.previous,
+            expectedPodUid: logs.expectedPodUid,
+            expectedFinishedAt: logs.expectedFinishedAt,
+          }
+        : null,
+    );
     if (podNs && k8s.clusterId === cluster.id && k8s.namespace !== '' && k8s.namespace !== podNs) k8s.setNamespace(podNs);
     router.go(resourcesPath(cluster.id, 'pods', podNs, pod));
   }
@@ -120,28 +138,10 @@
     k8s.presetFilter(cluster.id, 'pods', workload);
     router.go(resourcesPath(cluster.id, 'pods'));
   }
-  let changingMaintenance = $state(false);
-  async function setMaintenance(id:string, row:K8sMonitorWorkloadRow, mute:boolean) {
-    if (!canEdit || changingMaintenance || cluster.id !== id || !rows.includes(row)) return;
-    const { namespace, kind, workload } = row;
-    changingMaintenance = true;
-    try {
-      await k8sApi.monitorMaintenance(id, {namespace, kind, workload}, mute);
-      if (cluster.id !== id) return;
-      toasts.success(mute ? 'Muted alerts for 30 minutes' : 'Resumed alerts', `${namespace}/${workload} · Your monitor and watchdog digest`);
-      await loadWorkloads(true);
-    } catch (e) {
-      if (cluster.id === id) toasts.error('Couldn’t change maintenance alerts', loadErrorText(e));
-    } finally { changingMaintenance = false; }
-  }
   function rowMenu(e: MouseEvent, r: K8sMonitorWorkloadRow): void {
     e.preventDefault();
-    const id = cluster.id;
-    const muted = (r.maintenance_until ?? 0) * 1000 > Date.now();
     ctxMenu.show(e, [
-      { label: 'Open pods', icon: 'box', action: () => openWorkloadPods(r.namespace, r.workload) },
-      { label: muted ? 'Resume my alerts' : 'Mute my monitor and watchdog alerts for 30 minutes',
-        disabled: !canEdit || changingMaintenance, action: () => void setMaintenance(id, r, !muted) },
+      { label: 'Open pods', icon: 'box', action: () => openPods(r) },
       { label: 'Show trends', icon: 'chart', action: () => void toggle(r) },
     ]);
   }
@@ -262,7 +262,21 @@
   // (possibly namespace-filtered) rows — otherwise picking one namespace made
   // every other option vanish.
   const namespaces = $derived(allNamespaces.length ? allNamespaces : [...new Set(rows.map((r) => r.namespace))].sort());
-  const visible = $derived(visibleWorkloads(rows, filter, sortKey, sortDir));
+  function restartsTotal(r: K8sMonitorWorkloadRow): number {
+    return r.restarts.oom + r.restarts.crash + r.restarts.probe + r.restarts.unknown;
+  }
+  const visible = $derived.by(() => {
+    const q = filter.trim().toLowerCase();
+    const list = rows.filter((r) => !q || r.workload.toLowerCase().includes(q) || r.namespace.toLowerCase().includes(q));
+    const key = sortKey;
+    const dir = sortDir;
+    return list.sort((a, b) => {
+      const av = key === 'restarts_total' ? restartsTotal(a) : (a[key] as number | string);
+      const bv = key === 'restarts_total' ? restartsTotal(b) : (b[key] as number | string);
+      if (typeof av === 'string' && typeof bv === 'string') return dir * MON_COLLATOR.compare(av, bv);
+      return dir * ((av as number) - (bv as number));
+    });
+  });
   function sortBy(key: typeof sortKey): void {
     if (sortKey === key) sortDir = sortDir === 1 ? -1 : 1;
     else {
@@ -475,7 +489,7 @@
       {#if rbacMessage(status?.metrics_server)}
         <Badge tone="warn" title={rbacMessage(status?.metrics_server) ?? ''} label="metrics-server: RBAC denied — CPU unavailable" />
       {:else if credentialsRejected(status?.metrics_server)}<Badge tone="warn" title={status?.metrics_server} label="metrics-server: credentials rejected — reconnecting" />
-      {:else if status?.metrics_server === 'ok'}<Badge tone="ok" label="Metrics server responding" />
+      {:else if status?.metrics_server === 'ok'}<Badge tone="ok" label="metrics-server ok" />
       {:else if status?.metrics_server === 'disabled'}
         <Badge title="Metrics-server probing is off in Settings" label="metrics-server off" />
       {/if}
@@ -517,24 +531,17 @@
             {#each shown as r, j (`${r.namespace}/${r.workload}`)}
               {@const key = `${r.namespace}/${r.workload}`}
               {@const total = restartsTotal(r)}
-              {@const until = (r.maintenance_until ?? 0) * 1000}
-              {@const muted = !!until && until > now()}
               <tr use:rowMenuKeys class="wl-row" aria-rowindex={win ? win.start + j + 2 : undefined} class:open={expanded === key} onclick={() => void toggle(r)} oncontextmenu={(e) => rowMenu(e, r)}>
                 <td>
                   <div class="wlname"><button class="workload-toggle" aria-expanded={expanded === key} onclick={(e) => { e.stopPropagation(); void toggle(r); }}>{r.workload}</button><span class="dim small"> {r.kind}{namespaces.length > 1 ? ` · ${r.namespace}` : ''}</span></div>
-                  {#if muted}
-                    <button class="btn small" disabled={!canEdit || changingMaintenance} onclick={(e) => { e.stopPropagation(); void setMaintenance(cluster.id, r, false); }}>Resume alerts · muted until {new Date(until).toLocaleTimeString()}</button>
-                  {:else if r.crashloop || r.probe_failures}
-                    <Badge tone="bad" label={r.crashloop ? `CrashLoopBackOff ×${r.crashloop}` : 'Probes failing'} />
-                  {/if}
-                  <div class="pct">Metrics server {r.metrics_sampled ?? "—"}/{r.pods} · memory {r.mem_sampled}/{r.pods} · probes {r.probe_sampled ?? '—'}/{r.pods} pods{#if r.probe_failures} · {r.probe_failures} failed{/if}{#if muted && r.crashloop} · {r.crashloop} crash loops{/if}</div>
+                  {#if r.crashloop}<Badge tone="bad" label="CrashLoopBackOff ×{r.crashloop}" />{/if}
                 </td>
                 <td class="num mono">{r.ready}<span class="dim">/{r.pods}</span></td>
                 <td class="num mono">
                   {#if r.mem_sampled > 0}
                     <span title="average per pod">{formatBytes(r.mem_avg)}</span>
                     {#if r.pods > 1}<span class="dim"> · max </span><span title="hungriest pod: {r.mem_max_pod}">{formatBytes(r.mem_max)}</span>{/if}
-                    <div class="pct" class:warn={r.mem_pct >= 85}>{#if r.pods_detail.some(p => p.mem_limit > 0 && (p.memory_observed || p.mem_bytes > 0))}{fmtPct(r.mem_pct, 0)} of limit (worst sampled pod){:else}No sampled limits{/if}</div>
+                    <div class="pct" class:warn={r.mem_pct >= 85}>{fmtPct(r.mem_pct, 0)} of limit{#if r.pods > 1}{' '}(worst pod){/if}{#if r.mem_sampled < r.pods}{' '}· {r.mem_sampled}/{r.pods} sampled{/if}</div>
                   {:else}
                     <span class="dim" title="No memory sample yet — configure a memory probe (e.g. the Go actuator preset) or grant metrics-server">—</span>
                     {#if r.mem_limit > 0}<div class="pct">limit {formatBytes(r.mem_limit / Math.max(1, r.pods))}/pod</div>{/if}
@@ -562,7 +569,7 @@
                   <td colspan="11">
                     <div class="detail-tools">
                       <span class="dim small">Pods behind {r.workload}</span>
-                      <button class="btn small" onclick={() => openWorkloadPods(r.namespace, r.workload)} data-testid="k8s-monitor-open-pods"><Icon name="box" size={12} /> Open pods in Resources</button>
+                      <button class="btn small" onclick={() => openPods(r)} data-testid="k8s-monitor-open-pods"><Icon name="box" size={12} /> Open pods in Resources</button>
                     </div>
                     <table class="pods" data-testid="k8s-monitor-pods">
                       <thead>
@@ -575,7 +582,6 @@
                           <tr class="pod-row" class:bad={p.crashloop || pr > 0 || (p.mem_pct >= 85)}>
                             <td class="mono">
                               <button class="linkish mono" onclick={() => openPod(r.namespace, p.pod, unhealthy ? 'overview' : 'metrics')} title={unhealthy ? 'Open this pod’s crash overview in Resources' : 'Open this pod (Metrics) in Resources'}>{p.pod}</button>
-                              {#if p.probe_failures}<div class="pct">{p.probe_failures} failed probes</div>{/if}
                               {#if p.crashloop || pr > 0 || p.restarts_lifetime > 0}
                                 <button class="linkish small prev-link" onclick={() => openPod(r.namespace, p.pod, 'logs', { previous: true })} title="Open previous (crashed) container logs">Prev logs</button>
                               {/if}
@@ -583,7 +589,7 @@
                             <td class="mono dim">{p.node || '—'}</td>
                             <td><Badge tone={p.crashloop ? 'bad' : p.ready ? 'ok' : 'neutral'} label={p.crashloop ? 'CrashLoopBackOff' : p.ready ? 'Ready' : p.phase} /></td>
                             <td class="num mono">
-                              {#if p.memory_observed || p.mem_bytes > 0}{formatBytes(p.mem_bytes)}{#if p.mem_limit > 0}<div class="pct" class:warn={p.mem_pct >= 85}>{fmtPct(p.mem_pct, 0)} of {formatBytes(p.mem_limit)}</div>{/if}{:else}<span class="dim">—</span>{/if}
+                              {#if p.mem_bytes > 0}{formatBytes(p.mem_bytes)}{#if p.mem_limit > 0}<div class="pct" class:warn={p.mem_pct >= 85}>{fmtPct(p.mem_pct, 0)} of {formatBytes(p.mem_limit)}</div>{/if}{:else}<span class="dim">—</span>{/if}
                             </td>
                             <td class="num mono" class:bad={pr > 0}>{pr}{#if pr}<div class="pct">{#if p.restarts.oom}oom {p.restarts.oom} {/if}{#if p.restarts.crash}crash {p.restarts.crash} {/if}{#if p.restarts.probe}probe {p.restarts.probe} {/if}{#if p.restarts.unknown}? {p.restarts.unknown}{/if}</div>{/if}</td>
                             <td class="num mono dim">{p.restarts_lifetime}</td>

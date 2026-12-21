@@ -12,7 +12,7 @@ function setup() {
       database: { activeDb: 'orders' }, connectionId: 'c1', node: 'orders', statement: 'SELECT * FROM orders',
       source: { id: 'c1', node: 'orders', statement: 'SELECT * FROM orders', mask: true, current: () => true },
       canExport: true, writeVerb: null, auth: { isRoot: true }, closed: false,
-      exportingPath: false, diskWarning: '', exportProgress: null, exportAbort: null, exportName: 'out.csv', exportLimit: '',
+      exportingPath: false, exportProgress: null, exportAbort: null, exportName: 'out.csv', exportLimit: '',
       exportDir: 'exports', mask: true, exportFormat: 'csv', limitError: null, AbortController, DOMException,
       LS_FORMAT: 'fmt', LS_DIR: 'dir', lsSet: () => {}, fmtBytes: String, pluralNoun: () => 'rows',
       ondone: () => {}, onclose: () => {}, confirmer: { ask: () => approval.promise },
@@ -22,7 +22,6 @@ function setup() {
         writes.push(path);
         report(body.overwrite ? { done: true, bytes: 10, rows: 1 } : { error: 'file_exists: out.csv' });
       },
-      announce: () => {},
       toastError: (_: string, err: Error) => errors.push(err.message),
       toasts: { info() {}, success: (v: string) => successes.push(v) },
     });
@@ -81,20 +80,4 @@ test('export limits must fit a positive integer or be blank', () => {
   const { state } = setup();
   for (const v of [2.5, -1, 0, '1e75']) assert.ok(state.rowLimitError(v));
   for (const v of [null, '', 50, '200']) assert.equal(state.rowLimitError(v), null);
-});
-
-test('a low-space receipt keeps the query draft and reports the reserve without retrying', async () => {
-  const { state, successes, errors } = setup();
-  let attempts = 0;
-  const warning = 'Export stopped. Only 511 MiB free. Otto reserves 512 MiB for drafts and local state.';
-  state.postNdjsonStream = async (_: string, _body: unknown, report: (data: object) => void) => {
-    attempts++;
-    report({ error: warning });
-  };
-  await state.runPathExport();
-  assert.equal(attempts, 1);
-  assert.equal(state.diskWarning, warning);
-  assert.equal(state.statement, 'SELECT * FROM orders');
-  assert.equal(state.exportingPath, false);
-  assert.deepEqual([successes, errors], [[], []]);
 });

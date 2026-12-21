@@ -668,20 +668,7 @@ pub(super) async fn handle_stopped_event(
     if entry.is_terminal() || conn.wire.is_retired() {
         return;
     }
-    // OT-17.02: verify source bindings BEFORE publishing the Paused snapshot so
-    // console hints, stale breakpoint annotations, and step preflight are ready
-    // the moment the stop becomes visible (no race between pause and Step Over).
-    let current_bps = entry.read_snapshot().breakpoints;
-    let preflight_binding =
-        compute_stop_source_binding(entry, &target, &frames, &current_bps).await;
-    if entry.is_terminal() || conn.wire.is_retired() {
-        return;
-    }
-
     let async_scopes = pending_inline.as_ref().map(|_| scopes.clone());
-    let stale_notice =
-        "Source modified after build — rebuild or inspect matching revision before stepping";
-    let root_path = std::path::Path::new(&target.root);
     let published = entry.mutate_and_broadcast(|snap| {
         if matches!(snap.state, IdeDebugState::Terminated | IdeDebugState::Error) {
             return;
@@ -699,24 +686,7 @@ pub(super) async fn handle_stopped_event(
         snap.stack_frames = frames;
         snap.scopes = scopes;
         snap.inline_values = inline_values;
-        if let Some((_, ref stale_set)) = preflight_binding {
-            if !stale_set.is_empty() {
-                for bp in &mut snap.breakpoints {
-                    if bp.enabled
-                        && bp.message.is_none()
-                        && breakpoint_matches_stale(&bp.path, root_path, stale_set)
-                    {
-                        bp.message = Some(stale_notice.to_string());
-                    }
-                }
-            }
-        }
     });
-    if published.state == IdeDebugState::Paused {
-        if let Some((report, _)) = preflight_binding {
-            record_stop_source_binding(entry, published.stop_seq, report);
-        }
-    }
     if let (Some((path, line)), Some(async_scopes)) = (pending_inline, async_scopes) {
         if published.state == IdeDebugState::Paused && published.active_frame_id == active_fid {
             spawn_async_inline_values(
@@ -730,86 +700,6 @@ pub(super) async fn handle_stopped_event(
             );
         }
     }
-}
-
-async fn compute_stop_source_binding(
-    entry: &SessionEntry,
-    target: &IdeTargetSpec,
-    frames: &[IdeStackFrame],
-    bps: &[crate::types::IdeBreakpoint],
-) -> Option<(super::source_binding::SourceBindingReport, BTreeSet<String>)> {
-    if target.kind != crate::types::IdeTargetKind::Local {
-        return None;
-    }
-    let fp = entry
-        .source_binding
-        .read()
-        .ok()
-        .and_then(|g| g.fingerprint.clone());
-    let fp = fp.filter(|f| f.has_verifiable_signal())?;
-
-    let session_id = entry.read_snapshot().id;
-    let root = target.root.clone();
-    let frames_owned = frames.to_vec();
-    let bps_owned = bps.to_vec();
-    let report = tokio::task::spawn_blocking(move || {
-        super::source_binding::verify_source_bindings(
-            &session_id,
-            Some(std::path::Path::new(&root)),
-            &fp,
-            &frames_owned,
-            &bps_owned,
-        )
-    })
-    .await
-    .ok()?;
-    let stale_set: BTreeSet<String> = report.stale_files.iter().cloned().collect();
-    Some((report, stale_set))
-}
-
-fn record_stop_source_binding(
-    entry: &SessionEntry,
-    stop_seq: u32,
-    report: super::source_binding::SourceBindingReport,
-) {
-    let mut warn_msg: Option<String> = None;
-    if let Ok(mut binding) = entry.source_binding.write() {
-        if report.overall_status == super::source_binding::SourceBindingStatus::Stale {
-            if binding.last_warned_files != report.stale_files {
-                binding.last_warned_files = report.stale_files.clone();
-                if let Some(prompt) = &report.rebuild_prompt {
-                    warn_msg = Some(format!("[source-binding] {}\n", prompt.message));
-                }
-            }
-        } else {
-            binding.last_warned_files.clear();
-        }
-        binding.verified_at_stop_seq = Some(stop_seq);
-        binding.latest_report = Some(report);
-    }
-
-    if let Some(msg) = warn_msg {
-        if let Some(arc) = entry.upgrade() {
-            arc.append_output("console", msg);
-        }
-    }
-}
-
-fn breakpoint_matches_stale(
-    bp_path: &str,
-    workspace_root: &std::path::Path,
-    stale_set: &BTreeSet<String>,
-) -> bool {
-    if stale_set.contains(bp_path) {
-        return true;
-    }
-    let p = std::path::Path::new(bp_path);
-    if let Ok(rel) = p.strip_prefix(workspace_root) {
-        if stale_set.contains(&rel.to_string_lossy().replace('\\', "/")) {
-            return true;
-        }
-    }
-    false
 }
 
 pub(super) async fn select_frame_and_refresh(

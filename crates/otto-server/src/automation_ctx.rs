@@ -56,17 +56,6 @@ impl AutomationCtx for ServerCtx {
     fn admit_unattended(&self) -> BoxFut<'_, Result<()>> {
         Box::pin(crate::budget::unattended::admit(self))
     }
-    fn admit_scheduled<'a>(
-        &'a self,
-        workspace_id: &'a str,
-        provider: &'a str,
-    ) -> BoxFut<'a, Result<()>> {
-        Box::pin(async move {
-            self.admit_unattended().await?;
-            crate::budget::admit_spend(&self.pool, &self.usage, workspace_id, provider).await?;
-            Ok(())
-        })
-    }
     fn security_scan_tick(&self) -> BoxFut<'_, Result<()>> {
         Box::pin(async move {
             let (scheduled, reminders) = tokio::join!(

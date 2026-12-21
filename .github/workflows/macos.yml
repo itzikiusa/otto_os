@@ -60,7 +60,6 @@ on:
       - 'crates/otto-memory/**'
       - 'crates/otto-orchestrator/**'
       - 'crates/otto-phone/**'
-      - 'crates/otto-plugins/**'
       - 'crates/otto-product/**'
       - 'crates/otto-pty/**'
       - 'crates/otto-rbac/**'
@@ -121,7 +120,6 @@ on:
       - 'crates/otto-memory/**'
       - 'crates/otto-orchestrator/**'
       - 'crates/otto-phone/**'
-      - 'crates/otto-plugins/**'
       - 'crates/otto-product/**'
       - 'crates/otto-pty/**'
       - 'crates/otto-rbac/**'
@@ -308,7 +306,7 @@ jobs:
           if [ "$EVENT" = pull_request ] || [ "$EVENT" = push ]; then
             echo "MAC_SCOPE=-p otto-keychain -p otto-pty -p otto-sandbox -p otto-sessions -p otto-ssh --lib --bins" >> "$GITHUB_ENV"
           else
-            echo "MAC_SCOPE=-p otto-agent-protocol -p otto-apiclient -p otto-automation -p otto-browser -p otto-containers -p otto-dbviewer -p otto-ide -p otto-keychain -p otto-media -p otto-pty -p otto-rooms -p otto-sandbox -p otto-security -p otto-server -p otto-sessions -p otto-ssh -p otto-state -p otto-telemetry-collector -p otto-usage -p ottod --features otto-server/test-util --lib --bins --test holder --test ring_allocation --test seatbelt_exec --test agent_messaging --test broadcast_e2e --test folder_trust_overcome --test isolation --test persist_restart --test terminal_latency --test lightpanda --test lightpanda_login --test snips --test profile_lock" >> "$GITHUB_ENV"
+            echo "MAC_SCOPE=-p otto-agent-protocol -p otto-apiclient -p otto-automation -p otto-browser -p otto-containers -p otto-ide -p otto-keychain -p otto-media -p otto-pty -p otto-rooms -p otto-sandbox -p otto-security -p otto-server -p otto-sessions -p otto-ssh -p otto-state -p otto-telemetry-collector -p ottod --features otto-server/test-util --lib --bins --test holder --test ring_allocation --test seatbelt_exec --test agent_messaging --test broadcast_e2e --test folder_trust_overcome --test isolation --test persist_restart --test terminal_latency --test lightpanda --test lightpanda_login --test snips --test profile_lock" >> "$GITHUB_ENV"
           fi
 
       - name: Cache Cargo registry & git checkouts

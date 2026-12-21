@@ -271,7 +271,7 @@ test('a failed load with ingested rows settles, keeps the rows and reports the e
 });
 
 test('the bell spins only until a load settles and shows rows + inline Retry on a failed refresh', () => {
-  const src = readFileSync(new URL('../src/shell/NotificationPanel.svelte', import.meta.url), 'utf8');
+  const src = readFileSync(new URL('../src/shell/NotificationBell.svelte', import.meta.url), 'utf8');
   assert.match(src, /\{:else if !notifications\.settled\}/, 'spinner keys on settled, not loaded');
   assert.doesNotMatch(src, /\{:else if !notifications\.loaded\}/);
   // The rows branch sits inside LoadState with the store's error, so a failed

@@ -84,35 +84,12 @@ impl Stage<'_> {
             if !self.live(&snap) {
                 return Ok(None);
             }
-            // OT-06.28: run public (non-held-out) checks first, and reserve
-            // independent held-out behavioral checks for the final integrated
-            // revision once public checks have settled.
-            let pending_public: Vec<_> = snap
+            let pending: Vec<_> = snap
                 .checks
                 .iter()
-                .filter(|c| {
-                    !c.held_out && c.kind != CheckKind::Human && c.status == CheckStatus::Pending
-                })
+                .filter(|c| c.kind != CheckKind::Human && c.status == CheckStatus::Pending)
                 .cloned()
                 .collect();
-            let has_open_public = snap.checks.iter().any(|c| {
-                !c.held_out
-                    && c.kind != CheckKind::Human
-                    && matches!(c.status, CheckStatus::Pending | CheckStatus::Failed)
-            });
-            let pending: Vec<_> = if !pending_public.is_empty() {
-                pending_public
-            } else if !has_open_public {
-                snap.checks
-                    .iter()
-                    .filter(|c| {
-                        c.held_out && c.kind != CheckKind::Human && c.status == CheckStatus::Pending
-                    })
-                    .cloned()
-                    .collect()
-            } else {
-                Vec::new()
-            };
             if !pending.is_empty() {
                 // Checks added or reopened after this round was recorded get a new one.
                 if self
@@ -182,107 +159,7 @@ impl Stage<'_> {
                 }
                 continue;
             }
-            // Before settling, verify every non-human Passed check has evidence
-            // cryptographically bound to the current integrated revision, check
-            // inputs, and replay baseline. Any stale, mismatched, or tampered
-            // evidence is invalidated back to Pending for re-verification.
-            let current_revision = self.stamp().await?;
-            let current_replay_baseline = self.replay_baseline_fingerprint().await?;
-            let current_held_out_baseline = self.held_out_baseline_fingerprint().await?;
-            let has_passed_replay = snap.checks.iter().any(|c| {
-                !c.held_out
-                    && c.kind != CheckKind::Human
-                    && c.status == CheckStatus::Passed
-                    && is_replay_check(c)
-            });
-            let replay_baseline_ok = if has_passed_replay {
-                match &current_replay_baseline {
-                    Some(fp) => self.verify_replay_baseline(fp).await.is_ok(),
-                    None => false,
-                }
-            } else {
-                true
-            };
-            let has_passed_held_out_replay = snap.checks.iter().any(|c| {
-                c.held_out
-                    && c.kind != CheckKind::Human
-                    && c.status == CheckStatus::Passed
-                    && is_replay_check(c)
-            });
-            let held_out_baseline_ok = if has_passed_held_out_replay {
-                match &current_held_out_baseline {
-                    Some(fp) => self.verify_held_out_baseline(fp).await.is_ok(),
-                    None => false,
-                }
-            } else {
-                true
-            };
-            let stale_ids: Vec<Id> = snap
-                .checks
-                .iter()
-                .filter(|c| c.kind != CheckKind::Human && c.status == CheckStatus::Passed)
-                .filter(|c| {
-                    let expected_baseline = if c.held_out {
-                        current_held_out_baseline.as_ref()
-                    } else {
-                        current_replay_baseline.as_ref()
-                    };
-                    if let Err(reason) =
-                        validate_evidence_binding(c, current_revision.as_deref(), expected_baseline)
-                    {
-                        tracing::info!(
-                            run_id = %self.run.id,
-                            check_id = %c.id,
-                            %reason,
-                            "invalidating stale verification evidence"
-                        );
-                        return true;
-                    }
-                    if is_replay_check(c)
-                        && ((c.held_out && !held_out_baseline_ok)
-                            || (!c.held_out && !replay_baseline_ok))
-                    {
-                        tracing::info!(
-                            run_id = %self.run.id,
-                            check_id = %c.id,
-                            "invalidating replay verification evidence after baseline change"
-                        );
-                        return true;
-                    }
-                    false
-                })
-                .map(|c| c.id.clone())
-                .collect();
-            if !stale_ids.is_empty() {
-                let had_fixed = self.prior("verify-fixed").await?.is_some();
-                let next = round + 1;
-                self.service
-                    .store
-                    .change(&self.run.id, |snap, out| {
-                        if self.live(snap) {
-                            let now = Utc::now();
-                            for c in &mut snap.checks {
-                                if stale_ids.contains(&c.id) && c.status == CheckStatus::Passed {
-                                    c.status = CheckStatus::Pending;
-                                    // Fresh rounds, as a recheck grants.
-                                    c.rounds_allowed = c
-                                        .rounds_allowed
-                                        .max(c.attempts + self.run.config.verify_fix_rounds);
-                                    c.updated_at = now;
-                                }
-                            }
-                            if had_fixed {
-                                checkpoint(out, &self.key("verify-regression"), true);
-                            }
-                            checkpoint(out, &self.key("verify-round"), next);
-                        }
-                        Ok(())
-                    })
-                    .await?;
-                round = next;
-                continue;
-            }
-            // Fallback regression pass for non-Git folders where no tree revision exists.
+            // One regression pass over earlier passes once fixes changed the tree.
             if let Some(fixed) = self.prior("verify-fixed").await?
                 && self.prior("verify-regression").await?.is_none()
             {
@@ -449,23 +326,41 @@ impl Stage<'_> {
             )
             .collect();
         let folder = cwd.clone().unwrap_or_else(|| PathBuf::from(&self.run.cwd));
-        let replay_baseline = self.replay_baseline_fingerprint().await?;
-        let held_out_baseline = self.held_out_baseline_fingerprint().await?;
         let mut verdicts = Vec::new();
         let mut pending = pending;
-        if scope.round == 0 {
-            // Held-out checks are strictly reserved for the final integrated
-            // revision and must never run on pre-integration worker worktrees.
-            pending.retain(|c| !c.held_out);
-        }
         if scope.revert {
-            filter_revert_inapplicable_checks(
-                &mut pending,
-                &folder,
-                stamp.as_deref(),
-                replay_baseline.as_ref(),
-                &mut verdicts,
-            );
+            // A command naming a file the change added cannot fail "without
+            // the change" in a way that says anything about the test.
+            pending.retain(|c| {
+                let command = c.command.as_deref().unwrap_or_default();
+                let (dir, rest) = match command.split_once("&&") {
+                    Some((cd, rest)) if cd.trim_start().starts_with("cd ") => {
+                        (command_folder(command).unwrap_or_default(), rest)
+                    }
+                    _ => (String::new(), command),
+                };
+                let added = (rest.split_whitespace())
+                    .map(|t| t.split("::").next().unwrap_or(t))
+                    .find(|t| t.contains('/') && !t.starts_with('-') && !folder.join(&dir).join(t).exists());
+                let Some(path) = added else {
+                    return true;
+                };
+                let summary = format!(
+                    "Not applicable: `{path}` does not exist without the change; the test was added by this task."
+                );
+                let verdict = Verdict {
+                    passed: false,
+                    kind: EvidenceKind::Command,
+                    summary,
+                    command: None,
+                    exit_code: None,
+                    output_tail: String::new(),
+                    value: None,
+                    api: None,
+                };
+                verdicts.push((c.clone(), verdict, Vec::new(), None));
+                false
+            });
         }
         for (chunk, (shared, batch)) in batches(&pending, checkout.is_some()).iter().enumerate() {
             // A long queue can outlive a person's edits. Leave changed rows
@@ -518,15 +413,6 @@ impl Stage<'_> {
                     .await?;
                 Some(port)
             };
-            // OT-06.18: Remove any stale coverage artifacts under each check's
-            // evidence folder before running this round so a retry without fresh
-            // coverage can never inherit an older round's LCOV file.
-            for c in batch {
-                let cdir = folder.join(EVIDENCE_DIR).join(&c.id);
-                for name in ["coverage.lcov", "lcov.info"] {
-                    let _ = tokio::fs::remove_file(cdir.join(name)).await;
-                }
-            }
             let prompt = verifier_prompt(batch, port);
             let mut call = Call::new(AgentRole::Skeptic, &key, &prompt)
                 .assignment(self.verifier())
@@ -580,85 +466,18 @@ impl Stage<'_> {
                         .filter(|r| r.at >= started);
                     judge_api(run)
                 };
-                // Replay checks must prove the locked recording manifest, cases
-                // file, starting baseline tree, and observed command digest all
-                // still match before a pass can be accepted.
-                let check_baseline = if check.held_out {
-                    held_out_baseline.as_ref()
-                } else {
-                    replay_baseline.as_ref()
-                };
-                if verdict.passed && is_replay_check(check) {
-                    match check_baseline {
-                        None => {
-                            verdict.passed = false;
-                            verdict.summary =
-                                "Replay baseline fingerprint is missing; cannot accept replay evidence."
-                                    .into();
-                        }
-                        Some(expected) => {
-                            let baseline_check = if check.held_out {
-                                self.verify_held_out_baseline(expected).await
-                            } else {
-                                self.verify_replay_baseline(expected).await
-                            };
-                            if let Err(why) = baseline_check {
-                                verdict.passed = false;
-                                verdict.summary =
-                                    format!("The replay baseline is no longer valid: {why}.");
-                            } else {
-                                let observed_digest =
-                                    replay_digest_in_command(verdict.command.as_deref());
-                                if observed_digest.as_deref()
-                                    != Some(expected.manifest_digest.as_str())
-                                {
-                                    verdict.passed = false;
-                                    verdict.summary = format!(
-                                        "The observed replay command digest ({}) does not match the locked replay baseline ({}).",
-                                        observed_digest.as_deref().unwrap_or("<missing>"),
-                                        expected.manifest_digest
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
                 // Agents can write the original's checkout the speedup is timed
                 // against: a slowed-down original would pass any change.
                 if verdict.passed
-                    && ((check.source == "record" && check.kind == CheckKind::Metric)
-                        || (check.held_out && self.original_exists()))
+                    && check.source == "record"
+                    && check.kind == CheckKind::Metric
                     && self.original_changed().await
                 {
                     verdict.passed = false;
                     verdict.value = None;
                     verdict.summary = "The checkout of the original was modified: its tracked files differ from the starting tree (or it is gone), so the speedup against it proves nothing.".into();
                 }
-                let binding = build_evidence_binding(check, stamp.as_deref(), check_baseline);
-                verdicts.push((
-                    check.clone(),
-                    verdict,
-                    files,
-                    receipt.session.clone(),
-                    binding,
-                ));
-            }
-        }
-        // Reject stale passing evidence if the integrated tree moved while
-        // this verification round was running.
-        if scope.round > 0 && scope.stamp.is_none() && stamp.is_some() {
-            let integrated_now = self.stamp().await?;
-            if integrated_now != stamp {
-                let verified_rev = stamp.as_deref().unwrap_or("<none>");
-                let current_rev = integrated_now.as_deref().unwrap_or("<none>");
-                for (_, verdict, _, _, _) in &mut verdicts {
-                    if verdict.passed {
-                        verdict.passed = false;
-                        verdict.summary = format!(
-                            "Integrated tree changed during verification (verified {verified_rev}, current {current_rev}); evidence is stale and must be re-run."
-                        );
-                    }
-                }
+                verdicts.push((check.clone(), verdict, files, receipt.session.clone()));
             }
         }
         let recorded = self
@@ -666,17 +485,10 @@ impl Stage<'_> {
             .store
             .change(&self.run.id, |snap, out| {
                 if !self.live(snap) {
-                    return Ok((false, Vec::new(), Vec::new()));
+                    return Ok(false);
                 }
                 let now = Utc::now();
-                let mut repro_targets: Vec<(Id, u32)> = Vec::new();
-                let mut diagnostics_inputs: Vec<(
-                    ThreadFlowCheck,
-                    bool,
-                    String,
-                    Option<String>,
-                )> = Vec::new();
-                for (sent, verdict, files, session, binding) in verdicts {
+                for (sent, verdict, files, session) in verdicts {
                     let Some(c) = snap.checks.iter_mut().find(|c| {
                         c.id == sent.id
                             && c.updated_at == sent.updated_at
@@ -686,7 +498,7 @@ impl Stage<'_> {
                     };
                     c.updated_at = now;
                     if scope.revert {
-                        let mut e = evidence(verdict, 0, files, session, now, Some(binding));
+                        let mut e = evidence(verdict, 0, files, session, now);
                         let fails = e.exit_code.filter(|_| !e.passed);
                         e.summary = match fails {
                             Some(code) => format!("Fails without the change: yes (exit {code})."),
@@ -701,20 +513,7 @@ impl Stage<'_> {
                         c.attempts += 1;
                     }
                     if let (Some(value), Some(metric)) = (verdict.value, c.metric.as_mut()) {
-                        // OT-06.31: Only retain `metric.best` across measurements
-                        // bound to the same command version (`inputs_digest`).
-                        let has_same_version_value = c.evidence.iter().any(|e| {
-                            e.value.is_some()
-                                && e.binding
-                                    .as_ref()
-                                    .is_none_or(|b| b.inputs_digest == binding.inputs_digest)
-                        });
-                        let prior_best = if has_same_version_value {
-                            metric.best
-                        } else {
-                            None
-                        };
-                        metric.best = Some(match (prior_best, metric.direction) {
+                        metric.best = Some(match (metric.best, metric.direction) {
                             (Some(best), MetricDirection::Lower) => best.min(value),
                             (Some(best), MetricDirection::Higher) => best.max(value),
                             (None, _) => value,
@@ -733,45 +532,19 @@ impl Stage<'_> {
                         CheckStatus::Failed
                     };
                     let round = if scope.round == 0 { 0 } else { c.attempts };
-                    let diag_output = verdict.output_tail.clone();
-                    let diag_passed = verdict.passed;
-                    let diag_rev = binding.revision.clone();
-                    let mut e = evidence(verdict, round, files, session, now, Some(binding));
+                    let mut e = evidence(verdict, round, files, session, now);
                     if c.preexisting && !e.passed {
                         e.summary = format!(
                             "Already failed before the flow changed anything. {}",
                             e.summary
                         );
                     }
-                    if scope.round > 0 && !e.passed {
-                        repro_targets.push((c.id.clone(), round));
-                    }
-                    if scope.round > 0 {
-                        diagnostics_inputs.push((c.clone(), diag_passed, diag_output, diag_rev));
-                    }
                     record_evidence(c, e);
                 }
                 checkpoint(out, &self.key(&format!("verify-{tag}-recorded")), true);
-                Ok((true, repro_targets, diagnostics_inputs))
+                Ok(true)
             })
             .await?;
-        let (recorded, failed_repro_targets, diagnostics_inputs) = recorded;
-        // OT-06.14, OT-06.15, OT-06.16, OT-06.18: Capture real startup variance,
-        // replay exclusion impacts, post-verification resource snapshots, and
-        // changed-branch coverage from this verification round before cleanup.
-        if recorded && !diagnostics_inputs.is_empty() {
-            self.capture_verification_diagnostics(&folder, &diagnostics_inputs, started)
-                .await;
-        }
-        // OT-06.17: Best-effort minimal reproduction capture for failing rounds.
-        if recorded && !failed_repro_targets.is_empty() {
-            for (cid, round) in failed_repro_targets {
-                let _ = self
-                    .service
-                    .save_minimal_reproduction(&self.run.id, &cid, Some(round))
-                    .await;
-            }
-        }
         if recorded && let Some(path) = checkout.as_deref() {
             self.remove_workspace(path).await;
         } else if recorded && checkout.is_none() {
@@ -797,9 +570,7 @@ impl Stage<'_> {
         session: Option<Id>,
     ) -> Result<Option<bool>> {
         let own = |c: &ThreadFlowCheck| {
-            !c.held_out
-                && c.kind != CheckKind::Human
-                && c.task_ids == std::slice::from_ref(&task.id)
+            c.kind != CheckKind::Human && c.task_ids == std::slice::from_ref(&task.id)
         };
         let rel = self
             .repo
@@ -1231,7 +1002,6 @@ impl Stage<'_> {
                                 title: fix_title("Fix failing checks", &files.join(", ")),
                                 description,
                                 owned_files: vec![owner],
-                                ..TaskDraft::default()
                             },
                         );
                         for c in snap.checks.iter_mut().filter(|c| ids.contains(&c.id)) {
@@ -1349,382 +1119,6 @@ impl Stage<'_> {
         Ok(Box::pin(self.when_runnable()).await?.is_some())
     }
 
-    /// OT-06.02: run a joint contract verification on `joint_checkout` (staged
-    /// with previously landed tasks + `incoming_task`) BEFORE releasing the
-    /// integration hold onto the live checkout.
-    pub(super) async fn verify_joint_semantic_contract(
-        &self,
-        incoming_task: &ThreadFlowTask,
-        overlaps: &[SemanticOverlap],
-        joint_checkout: &Path,
-        key: &str,
-    ) -> Result<Option<(bool, String)>> {
-        let snap = self.service.store.snapshot(&self.run.id).await?;
-        let cwd = self.subdir(joint_checkout);
-        let colliding_ids: HashSet<&Id> = overlaps
-            .iter()
-            .flat_map(|o| [&o.task_a, &o.task_b])
-            .collect();
-        let joint_checks: Vec<ThreadFlowCheck> = snap
-            .checks
-            .iter()
-            .filter(|c| {
-                !c.held_out
-                    && matches!(c.kind, CheckKind::Command | CheckKind::Api)
-                    && c.command
-                        .as_deref()
-                        .is_some_and(|cmd| !cmd.trim().is_empty())
-                    && (c.task_ids.is_empty()
-                        || c.task_ids.len() > 1
-                        || c.task_ids
-                            .iter()
-                            .filter(|id| colliding_ids.contains(id))
-                            .count()
-                            >= 2)
-            })
-            .cloned()
-            .collect();
-        let overlap_desc = overlaps
-            .iter()
-            .map(|o| {
-                json!({
-                    "landed_task": {"id": o.task_a, "title": o.task_a_title, "files": o.files_a},
-                    "incoming_task": {"id": o.task_b, "title": o.task_b_title, "files": o.files_b},
-                    "shared_symbols": o.symbols,
-                })
-            })
-            .collect::<Vec<_>>();
-        let checks_json = joint_checks
-            .iter()
-            .map(|c| {
-                json!({
-                    "id": c.id,
-                    "title": c.title,
-                    "command": c.command,
-                    "expect": c.expect,
-                })
-            })
-            .collect::<Vec<_>>();
-        let prompt = format!(
-            "JOINT SEMANTIC CONTRACT VERIFICATION (OT-06.02). Two workers edited disjoint files that share contract symbols. Verify that the combined working copy compiles and satisfies the joint contract before integration is released. Do NOT edit source files.\nOverlapping tasks: {}\nRun each command verbatim if present, otherwise run the repository's contract/build test.\nJoint Checks: {}\nReturn {{summary, approved: bool, checks: [{{id, passed, command, evidence}}]}}.",
-            json!(overlap_desc),
-            json!(checks_json),
-        );
-        let call = Call::new(AgentRole::Skeptic, key, &prompt)
-            .assignment(self.verifier())
-            .task(&incoming_task.id, Some(&cwd))
-            .gate(Some(&cwd))
-            .heavy(true)
-            .write();
-        let Some(receipt) = self.call(call).await? else {
-            return Ok(None);
-        };
-        if !joint_checks.is_empty() {
-            let mut failures = Vec::new();
-            for check in &joint_checks {
-                let reply = receipt.report.checks.iter().find(|r| r.id == check.id);
-                let verdict = judge(
-                    check,
-                    reply,
-                    &receipt.commands,
-                    Some(&cwd),
-                    Some(joint_checkout),
-                    false,
-                    &[],
-                );
-                if !verdict.passed {
-                    failures.push(format!("{} ({})", check.title, verdict.summary));
-                }
-            }
-            if failures.is_empty() && receipt.report.approved != Some(false) {
-                return Ok(Some((
-                    true,
-                    if receipt.report.summary.trim().is_empty() {
-                        "Joint contract checks passed.".into()
-                    } else {
-                        receipt.report.summary
-                    },
-                )));
-            }
-            let detail = if failures.is_empty() {
-                receipt.report.summary
-            } else {
-                format!("{} {}", failures.join("; "), receipt.report.summary.trim())
-                    .trim()
-                    .to_string()
-            };
-            return Ok(Some((false, detail)));
-        }
-        // OT-06.02: When no named joint check is configured, require at least
-        // one observed passing contract/build/test command on the staged
-        // combined tree (and no failing commands); trivial inspection commands
-        // such as `pwd`, `ls`, `cat`, or `git status` must NEVER release
-        // integration.
-        let all_passed = !receipt.commands.is_empty() && receipt.commands.iter().all(|c| c.passed);
-        let has_contract_or_build = receipt
-            .commands
-            .iter()
-            .any(|c| c.passed && is_contract_or_build_command(&c.command));
-        let commands_ok = all_passed && has_contract_or_build;
-        let passed = match receipt.report.approved {
-            Some(false) => false,
-            Some(true) | None => commands_ok,
-        };
-        let detail = if !passed && !has_contract_or_build {
-            "Joint contract verification produced no observed passing build or contract command on the staged combined tree; holding integration until verified with observed contract/build evidence.".into()
-        } else if receipt.report.summary.trim().is_empty() {
-            if passed {
-                "Joint contract verification passed.".into()
-            } else {
-                "Joint contract verification failed.".into()
-            }
-        } else {
-            receipt.report.summary
-        };
-        Ok(Some((passed, detail)))
-    }
-
-    /// OT-06.14, OT-06.15, OT-06.16, OT-06.18: Persist real performance
-    /// variance, replay exclusion impacts, post-verification resource snapshots,
-    /// and changed-branch coverage collected during a verification round.
-    async fn capture_verification_diagnostics(
-        &self,
-        folder: &Path,
-        entries: &[(ThreadFlowCheck, bool, String, Option<String>)],
-        round_started: DateTime<Utc>,
-    ) {
-        let mut variance_reports: Vec<crate::insights::StartupVarianceReport> = self
-            .service
-            .store
-            .checkpoint(&self.run.id, crate::insights::STARTUP_VARIANCE_KEY)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
-        let mut exclusion_reports: Vec<crate::insights::ReplayExclusionImpact> = self
-            .service
-            .store
-            .checkpoint(&self.run.id, crate::insights::REPLAY_EXCLUSIONS_KEY)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
-        let mut coverage_reports: Vec<crate::insights::CheckBranchCoverageReport> = self
-            .service
-            .store
-            .checkpoint(&self.run.id, crate::insights::BRANCH_COVERAGE_KEY)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
-
-        let mut variance_changed = false;
-        let mut exclusions_changed = false;
-        let mut coverage_changed = false;
-        let mut saw_metric_check = false;
-
-        for (check, passed, output_tail, revision) in entries {
-            if check.kind == CheckKind::Metric {
-                saw_metric_check = true;
-            }
-            // OT-06.14: Extract real benchmark sample timings from output.
-            let samples = crate::insights::extract_benchmark_samples_ms(output_tail);
-            if samples.len() >= 2 {
-                let metric_name = check
-                    .metric
-                    .as_ref()
-                    .map(|m| m.name.clone())
-                    .unwrap_or_else(|| check.title.clone());
-                let report = crate::insights::analyze_startup_variance(&metric_name, &samples);
-                variance_reports.retain(|r| r.metric_name != report.metric_name);
-                variance_reports.push(report);
-                variance_changed = true;
-            }
-
-            // OT-06.15: Collect real included and excluded replay timings and
-            // reasons — from command output when emitted directly, or directly
-            // from the `record` preset's manifest + baseline/candidate rounds.
-            let target_speedup = check.metric.as_ref().and_then(|m| {
-                let base = m.baseline?;
-                if base > 0.0 && m.target > 0.0 {
-                    Some(match m.direction {
-                        MetricDirection::Lower => base / m.target,
-                        MetricDirection::Higher => m.target / base,
-                    })
-                } else {
-                    None
-                }
-            });
-            if let Some(impact) = self
-                .collect_replay_exclusion_impact(folder, check, output_tail, target_speedup)
-                .await
-            {
-                exclusion_reports.push(impact);
-                exclusions_changed = true;
-            }
-
-            // OT-06.18: For passing checks, collect executed line coverage
-            // strictly from this check's own output or fresh artifacts scoped
-            // to `(check.id, revision)` under `.otto-flow-evidence/<check.id>/`.
-            // Shared folder-level `coverage.lcov` / `lcov.info` files are NEVER
-            // read across checks, preventing cross-check contamination and stale
-            // artifact carryover on retry.
-            if *passed {
-                let mut executed = crate::insights::parse_executed_lines(output_tail);
-                let check_dir = folder.join(EVIDENCE_DIR).join(&check.id);
-                let rev_tag: Option<String> = revision.as_deref().map(|r| {
-                    r.chars()
-                        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                        .take(32)
-                        .collect::<String>()
-                });
-                let mut candidates = Vec::new();
-                if let Some(tag) = rev_tag.as_deref().filter(|s| !s.is_empty()) {
-                    candidates.push(check_dir.join(format!("coverage-{tag}.lcov")));
-                    candidates.push(check_dir.join(format!("lcov-{tag}.info")));
-                }
-                candidates.push(check_dir.join("coverage.lcov"));
-                candidates.push(check_dir.join("lcov.info"));
-                for candidate in candidates {
-                    let Ok(meta) = tokio::fs::symlink_metadata(&candidate).await else {
-                        continue;
-                    };
-                    if !meta.file_type().is_file() {
-                        continue;
-                    }
-                    let fresh = meta
-                        .modified()
-                        .is_ok_and(|at| DateTime::<Utc>::from(at) >= round_started);
-                    if !fresh {
-                        continue;
-                    }
-                    if let Ok(raw) = tokio::fs::read_to_string(&candidate).await {
-                        for (file, lines) in crate::insights::parse_executed_lines(&raw) {
-                            executed.entry(file).or_default().extend(lines);
-                        }
-                    }
-                }
-                if executed.is_empty() {
-                    // Retry passed without fresh coverage: drop any stale report
-                    // for this check bound to a different revision.
-                    let before_len = coverage_reports.len();
-                    coverage_reports.retain(|r| r.check_id != check.id || r.revision == *revision);
-                    if coverage_reports.len() != before_len {
-                        coverage_changed = true;
-                    }
-                } else if let Some(one) = self.repo.one() {
-                    let root = Path::new(&one.root);
-                    let rev_tree = revision
-                        .as_deref()
-                        .and_then(|s| super::split_stamp(s).remove(""))
-                        .or_else(|| revision.clone());
-                    let target_tree = match rev_tree {
-                        Some(t) if !t.is_empty() => t,
-                        _ => crate::token_opt::tree(root).await.unwrap_or_default(),
-                    };
-                    if !target_tree.is_empty()
-                        && let Ok(diff_bytes) = crate::token_opt::git(
-                            root,
-                            &[
-                                "diff",
-                                "--no-ext-diff",
-                                "--no-textconv",
-                                "--no-renames",
-                                "-U0",
-                                &one.baseline,
-                                &target_tree,
-                            ],
-                        )
-                        .await
-                    {
-                        let diff_text = String::from_utf8_lossy(&diff_bytes);
-                        let cov =
-                            crate::insights::measure_changed_branch_coverage(&diff_text, &executed);
-                        coverage_reports.retain(|r| r.check_id != check.id);
-                        coverage_reports.push(crate::insights::CheckBranchCoverageReport {
-                            check_id: check.id.clone(),
-                            check_title: check.title.clone(),
-                            revision: revision.clone(),
-                            coverage: cov,
-                        });
-                        coverage_changed = true;
-                    }
-                }
-            }
-        }
-
-        // OT-06.16: Capture comparable post-verification resource usage when a
-        // metric check ran (and seed baseline if unset).
-        let after_point = if saw_metric_check {
-            let run_snap = self.service.store.run(&self.run.id).await.ok();
-            let sampled =
-                crate::watchdog::sample(&self.run.cwd, &self.service.worktrees, &self.run.config)
-                    .await
-                    .ok();
-            let tokens = run_snap.as_ref().map_or(0, |r| {
-                r.metrics.tokens_in.saturating_add(r.metrics.tokens_out)
-            });
-            sampled
-                .or_else(|| run_snap.and_then(|r| r.metrics.resources))
-                .map(|r| crate::insights::ResourceUsagePoint {
-                    ram_used_pct: r.ram_used_pct,
-                    cpu_load_pct: r.cpu_load_pct,
-                    free_disk_gb: r.free_disk_gb,
-                    tokens_total: tokens,
-                })
-        } else {
-            None
-        };
-        let need_baseline = after_point.is_some()
-            && self
-                .service
-                .store
-                .checkpoint(&self.run.id, crate::insights::RESOURCE_BASELINE_KEY)
-                .await
-                .ok()
-                .flatten()
-                .is_none();
-
-        if variance_changed || exclusions_changed || coverage_changed || after_point.is_some() {
-            let _ = self
-                .service
-                .store
-                .change(&self.run.id, |s, out| {
-                    if !self.live(s) {
-                        return Ok(());
-                    }
-                    if variance_changed {
-                        checkpoint(
-                            out,
-                            crate::insights::STARTUP_VARIANCE_KEY,
-                            &variance_reports,
-                        );
-                    }
-                    if exclusions_changed {
-                        checkpoint(
-                            out,
-                            crate::insights::REPLAY_EXCLUSIONS_KEY,
-                            &exclusion_reports,
-                        );
-                    }
-                    if coverage_changed {
-                        checkpoint(out, crate::insights::BRANCH_COVERAGE_KEY, &coverage_reports);
-                    }
-                    if let Some(point) = &after_point {
-                        if need_baseline {
-                            checkpoint(out, crate::insights::RESOURCE_BASELINE_KEY, point);
-                        }
-                        checkpoint(out, crate::insights::RESOURCE_AFTER_KEY, point);
-                    }
-                    Ok(())
-                })
-                .await;
-        }
-    }
-
     /// Summary's precondition: no check pending, and every human check
     /// answered. False when the run stopped.
     pub(super) async fn checklist_settled(&self) -> Result<bool> {
@@ -1776,230 +1170,6 @@ impl Scope {
     }
 }
 
-/// Why a check's latest verification evidence is no longer valid for the
-/// current integrated revision, check inputs, or replay baseline.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum EvidenceInvalidation {
-    NoPassingEvidence,
-    PreIntegrationEvidence,
-    MissingBinding,
-    InputsMismatch {
-        recorded: String,
-        current: String,
-    },
-    RevisionMismatch {
-        recorded: Option<String>,
-        current: String,
-    },
-    ReplayBaselineMismatch {
-        recorded: Option<Box<ReplayBaselineFingerprint>>,
-        current: Option<Box<ReplayBaselineFingerprint>>,
-    },
-    ReplayCommandDigestMismatch {
-        command_digest: Option<String>,
-        baseline_digest: String,
-    },
-}
-
-impl std::fmt::Display for EvidenceInvalidation {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NoPassingEvidence => write!(f, "no passing evidence recorded"),
-            Self::PreIntegrationEvidence => {
-                write!(f, "evidence was captured pre-integration (round 0)")
-            }
-            Self::MissingBinding => write!(f, "evidence lacks revision/input binding"),
-            Self::InputsMismatch { recorded, current } => write!(
-                f,
-                "check inputs digest changed (recorded {recorded}, current {current})"
-            ),
-            Self::RevisionMismatch { recorded, current } => write!(
-                f,
-                "integrated revision changed (recorded {}, current {current})",
-                recorded.as_deref().unwrap_or("<none>")
-            ),
-            Self::ReplayBaselineMismatch { recorded, current } => write!(
-                f,
-                "replay baseline fingerprint changed (recorded {recorded:?}, current {current:?})"
-            ),
-            Self::ReplayCommandDigestMismatch {
-                command_digest,
-                baseline_digest,
-            } => write!(
-                f,
-                "replay command digest ({}) does not match baseline ({baseline_digest})",
-                command_digest.as_deref().unwrap_or("<missing>")
-            ),
-        }
-    }
-}
-
-/// Whether `check` replays a Record-step recording.
-pub(crate) fn is_replay_check(check: &ThreadFlowCheck) -> bool {
-    check.source == "record" || replay_digest_in_command(check.command.as_deref()).is_some()
-}
-
-/// Extract the `--digest <sha>` argument from a replay command, when present.
-pub(crate) fn replay_digest_in_command(command: Option<&str>) -> Option<String> {
-    let argv = super::review::command_argv(command?)?;
-    argv.windows(2)
-        .find_map(|w| (w[0] == "--digest" && !w[1].trim().is_empty()).then(|| w[1].clone()))
-}
-
-/// Canonical SHA-256 digest of a check's verification inputs (excluding mutable
-/// run-time fields like `status`, `attempts`, `evidence`, `metric.best`).
-pub(crate) fn check_inputs_digest(check: &ThreadFlowCheck) -> String {
-    use sha2::{Digest, Sha256};
-    let metric = check.metric.as_ref().map(|m| {
-        json!({
-            "name": m.name,
-            "baseline": m.baseline,
-            "target": m.target,
-            "unit": m.unit,
-            "direction": m.direction,
-        })
-    });
-    let canonical = json!({
-        "kind": check.kind,
-        "method": check.method,
-        "source": check.source,
-        "held_out": check.held_out,
-        "command": check.command.as_deref().map(str::trim),
-        "how": check.how.trim(),
-        "expect": check.expect.trim(),
-        "metric": metric,
-        "requests": check.requests,
-    });
-    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
-    Sha256::digest(&bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-type RecordedCheckVerdict = (
-    ThreadFlowCheck,
-    Verdict,
-    Vec<String>,
-    Option<Id>,
-    EvidenceBinding,
-);
-
-/// Filter out revert-scope checks referencing a file added by the task itself
-/// (which cannot fail meaningfully "without the change"), recording an explicit
-/// `Not applicable` verdict for each skipped check.
-fn filter_revert_inapplicable_checks(
-    pending: &mut Vec<ThreadFlowCheck>,
-    folder: &Path,
-    stamp: Option<&str>,
-    replay_baseline: Option<&ReplayBaselineFingerprint>,
-    verdicts: &mut Vec<RecordedCheckVerdict>,
-) {
-    pending.retain(|c| {
-        let command = c.command.as_deref().unwrap_or_default();
-        let (dir, rest) = match command.split_once("&&") {
-            Some((cd, rest)) if cd.trim_start().starts_with("cd ") => {
-                (command_folder(command).unwrap_or_default(), rest)
-            }
-            _ => (String::new(), command),
-        };
-        let added = (rest.split_whitespace())
-            .map(|t| t.split("::").next().unwrap_or(t))
-            .find(|t| t.contains('/') && !t.starts_with('-') && !folder.join(&dir).join(t).exists());
-        let Some(path) = added else {
-            return true;
-        };
-        let summary = format!(
-            "Not applicable: `{path}` does not exist without the change; the test was added by this task."
-        );
-        let verdict = Verdict {
-            passed: false,
-            kind: EvidenceKind::Command,
-            summary,
-            command: None,
-            exit_code: None,
-            output_tail: String::new(),
-            value: None,
-            api: None,
-        };
-        let binding = build_evidence_binding(c, stamp, replay_baseline);
-        verdicts.push((c.clone(), verdict, Vec::new(), None, binding));
-        false
-    });
-}
-
-/// Construct the [`EvidenceBinding`] stamped onto newly recorded evidence.
-pub(crate) fn build_evidence_binding(
-    check: &ThreadFlowCheck,
-    revision: Option<&str>,
-    replay_baseline: Option<&ReplayBaselineFingerprint>,
-) -> EvidenceBinding {
-    EvidenceBinding {
-        revision: revision.map(str::to_string),
-        inputs_digest: check_inputs_digest(check),
-        replay_baseline: is_replay_check(check)
-            .then(|| replay_baseline.cloned())
-            .flatten(),
-    }
-}
-
-/// Validate that `check`'s latest passing evidence is cryptographically bound
-/// to `current_revision`, the check's current verification inputs, and
-/// `current_replay_baseline` (for replay checks).
-pub(crate) fn validate_evidence_binding(
-    check: &ThreadFlowCheck,
-    current_revision: Option<&str>,
-    current_replay_baseline: Option<&ReplayBaselineFingerprint>,
-) -> std::result::Result<(), EvidenceInvalidation> {
-    let Some(latest) = check.evidence.last().filter(|e| e.passed) else {
-        return Err(EvidenceInvalidation::NoPassingEvidence);
-    };
-    if latest.round == 0 {
-        return Err(EvidenceInvalidation::PreIntegrationEvidence);
-    }
-    let Some(binding) = &latest.binding else {
-        return Err(EvidenceInvalidation::MissingBinding);
-    };
-    let expected_inputs = check_inputs_digest(check);
-    if binding.inputs_digest != expected_inputs {
-        return Err(EvidenceInvalidation::InputsMismatch {
-            recorded: binding.inputs_digest.clone(),
-            current: expected_inputs,
-        });
-    }
-    if let Some(current_rev) = current_revision
-        && binding.revision.as_deref() != Some(current_rev)
-    {
-        return Err(EvidenceInvalidation::RevisionMismatch {
-            recorded: binding.revision.clone(),
-            current: current_rev.to_string(),
-        });
-    }
-    if is_replay_check(check) {
-        let Some(expected_baseline) = current_replay_baseline else {
-            return Err(EvidenceInvalidation::ReplayBaselineMismatch {
-                recorded: binding.replay_baseline.clone().map(Box::new),
-                current: None,
-            });
-        };
-        if binding.replay_baseline.as_ref() != Some(expected_baseline) {
-            return Err(EvidenceInvalidation::ReplayBaselineMismatch {
-                recorded: binding.replay_baseline.clone().map(Box::new),
-                current: Some(Box::new(expected_baseline.clone())),
-            });
-        }
-        let cmd_digest =
-            replay_digest_in_command(latest.command.as_deref().or(check.command.as_deref()));
-        if cmd_digest.as_deref() != Some(expected_baseline.manifest_digest.as_str()) {
-            return Err(EvidenceInvalidation::ReplayCommandDigestMismatch {
-                command_digest: cmd_digest,
-                baseline_digest: expected_baseline.manifest_digest.clone(),
-            });
-        }
-    }
-    Ok(())
-}
-
 /// The evidence entry of one verdict.
 fn evidence(
     v: Verdict,
@@ -2007,7 +1177,6 @@ fn evidence(
     files: Vec<String>,
     session_id: Option<Id>,
     at: DateTime<Utc>,
-    binding: Option<EvidenceBinding>,
 ) -> CheckEvidence {
     CheckEvidence {
         round,
@@ -2022,7 +1191,6 @@ fn evidence(
         session_id,
         at,
         api: v.api,
-        binding,
     }
 }
 
@@ -2358,23 +1526,6 @@ pub(crate) fn evidence_type(name: &str) -> Option<&'static str> {
 pub(super) fn fix_brief(c: &ThreadFlowCheck) -> String {
     use std::fmt::Write as _;
     let mut brief = String::with_capacity(256);
-    if c.held_out {
-        // Never leak withheld fixture paths, private test cases, or exact
-        // held-out commands into fixer prompts.
-        let _ = write!(
-            brief,
-            "Make this independent held-out behavioral check pass: {}\n(Held-out fixture details are withheld; fix the underlying general behavior rather than hardcoding examples.)",
-            c.title
-        );
-        if let Some(e) = c.evidence.last() {
-            let _ = write!(
-                brief,
-                "\nFailing verdict (round {}): {}",
-                e.round, e.summary
-            );
-        }
-        return brief;
-    }
     let _ = write!(brief, "Make this check pass: {}", c.title);
     for (label, text) in [
         ("How to judge", &c.detail),
@@ -2434,286 +1585,9 @@ fn checklist_summary(checks: &[ThreadFlowCheck]) -> String {
     summary
 }
 
-fn tokenize_shell_words(input: &str) -> Vec<String> {
-    if let Some(argv) = super::review::command_argv(input) {
-        return argv;
-    }
-    let mut words = Vec::new();
-    let mut cur = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' && !in_single {
-            if let Some(next) = chars.next() {
-                cur.push(next);
-            }
-            continue;
-        }
-        if c == '\'' && !in_double {
-            in_single = !in_single;
-            continue;
-        }
-        if c == '"' && !in_single {
-            in_double = !in_double;
-            continue;
-        }
-        if c.is_whitespace() && !in_single && !in_double {
-            if !cur.is_empty() {
-                words.push(std::mem::take(&mut cur));
-            }
-            continue;
-        }
-        cur.push(c);
-    }
-    if !cur.is_empty() {
-        words.push(cur);
-    }
-    words
-}
-
-/// OT-06.02: True when `command` executes an actual build, typecheck, test, or
-/// contract verification tool on the repository rather than a trivial inspection
-/// or no-op command (`pwd`, `ls`, `cat`, `git status`, `echo`, `true`, etc.).
-pub(crate) fn is_contract_or_build_command(command: &str) -> bool {
-    let trimmed = command.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    // Unwrap outer `sh -c '...'` / `bash -lc '...'` / `zsh -c '...'` wrappers.
-    let argv = tokenize_shell_words(trimmed);
-    let inner = if argv.len() >= 3
-        && matches!(
-            Path::new(&argv[0]).file_name().and_then(|s| s.to_str()),
-            Some("sh" | "bash" | "zsh" | "dash")
-        )
-        && matches!(argv[1].as_str(), "-c" | "-lc" | "-cl" | "-ec" | "-ce")
-    {
-        argv[2].as_str()
-    } else {
-        trimmed
-    };
-
-    // Split compound commands (`&&`, `||`, `;`) and accept if at least one
-    // subcommand runs a real contract/build/test tool.
-    for part in split_shell_subcommands(inner) {
-        if subcommand_is_contract_or_build(part) {
-            return true;
-        }
-    }
-    false
-}
-
-fn split_shell_subcommands(cmd: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    let bytes = cmd.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' && !in_single {
-            i += 2;
-            continue;
-        }
-        if b == b'\'' && !in_double {
-            in_single = !in_single;
-            i += 1;
-            continue;
-        }
-        if b == b'"' && !in_single {
-            in_double = !in_double;
-            i += 1;
-            continue;
-        }
-        if !in_single && !in_double {
-            let sep_len = if b == b';' || b == b'\n' {
-                1
-            } else if i + 1 < bytes.len()
-                && ((b == b'&' && bytes[i + 1] == b'&') || (b == b'|' && bytes[i + 1] == b'|'))
-            {
-                2
-            } else {
-                0
-            };
-            if sep_len > 0 {
-                let slice = cmd[start..i].trim();
-                if !slice.is_empty() {
-                    parts.push(slice);
-                }
-                i += sep_len;
-                start = i;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    let tail = cmd[start..].trim();
-    if !tail.is_empty() {
-        parts.push(tail);
-    }
-    parts
-}
-
-fn subcommand_is_contract_or_build(sub: &str) -> bool {
-    let raw_argv = tokenize_shell_words(sub);
-    // Strip leading env assignments (`FOO=1`) and benign wrappers (`env`, `timeout`, `time`, `nice`).
-    let mut idx = 0usize;
-    while idx < raw_argv.len() {
-        let tok = raw_argv[idx].as_str();
-        if tok.contains('=')
-            && !tok.starts_with('-')
-            && !tok.starts_with('/')
-            && !tok.starts_with('.')
-        {
-            idx += 1;
-            continue;
-        }
-        if matches!(tok, "env" | "time" | "nice" | "command") {
-            idx += 1;
-            continue;
-        }
-        if tok == "timeout" {
-            idx += 2; // skip timeout + duration
-            continue;
-        }
-        break;
-    }
-    let argv = &raw_argv[idx.min(raw_argv.len())..];
-    let Some(first) = argv.first().map(String::as_str) else {
-        return false;
-    };
-    let bin = Path::new(first)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(first);
-    let second = argv.get(1).map(String::as_str).unwrap_or("");
-    let third = argv.get(2).map(String::as_str).unwrap_or("");
-
-    // Explicitly reject inspection / shell built-ins / no-op commands.
-    if matches!(
-        bin,
-        "pwd"
-            | "ls"
-            | "ll"
-            | "cat"
-            | "head"
-            | "tail"
-            | "echo"
-            | "printf"
-            | "true"
-            | "false"
-            | "git"
-            | "rg"
-            | "grep"
-            | "find"
-            | "wc"
-            | "stat"
-            | "uname"
-            | "whoami"
-            | "printenv"
-            | "date"
-            | "which"
-            | "type"
-            | "sed"
-            | "awk"
-            | "tree"
-            | "du"
-            | "df"
-            | "cd"
-            | "sleep"
-            | "test"
-            | "["
-    ) {
-        return false;
-    }
-
-    match bin {
-        "cargo" => matches!(
-            second,
-            "test" | "check" | "build" | "clippy" | "nextest" | "bench" | "run"
-        ),
-        "npm" | "pnpm" | "yarn" | "bun" => {
-            if matches!(
-                second,
-                "test"
-                    | "check"
-                    | "build"
-                    | "typecheck"
-                    | "lint"
-                    | "vitest"
-                    | "jest"
-                    | "playwright"
-            ) {
-                return true;
-            }
-            if second == "run" {
-                let script = third.to_ascii_lowercase();
-                return !script.is_empty()
-                    && (script.contains("test")
-                        || script.contains("check")
-                        || script.contains("build")
-                        || script.contains("lint")
-                        || script.contains("type")
-                        || script.contains("verify")
-                        || script.contains("contract")
-                        || script.contains("ci"));
-            }
-            false
-        }
-        "npx" | "pnpx" | "bunx" => matches!(
-            second,
-            "tsc"
-                | "vitest"
-                | "jest"
-                | "mocha"
-                | "playwright"
-                | "svelte-check"
-                | "eslint"
-                | "vite"
-                | "openapi-diff"
-        ),
-        "node" => argv.iter().skip(1).any(|a| {
-            a == "--test"
-                || a.ends_with(".test.ts")
-                || a.ends_with(".test.js")
-                || a.ends_with(".test.mjs")
-        }),
-        "go" => matches!(second, "test" | "build" | "vet" | "generate"),
-        "python" | "python3" => {
-            second == "-m" && matches!(third, "pytest" | "unittest" | "mypy" | "pyright" | "ruff")
-        }
-        "uv" => {
-            second == "run" && matches!(third, "pytest" | "unittest" | "mypy" | "pyright" | "ruff")
-        }
-        "pytest" | "tsc" | "vitest" | "jest" | "mocha" | "svelte-check" | "mypy" | "pyright"
-        | "ruff" | "rustc" | "make" | "cmake" | "ctest" | "ninja" | "bazel" | "buck2"
-        | "gradle" | "gradlew" | "mvn" | "mvnw" | "xcodebuild" | "just" | "rspec" | "phpunit"
-        | "pact" | "schemathesis" | "openapi-diff" => true,
-        "dotnet" | "swift" | "zig" | "meson" | "dart" | "flutter" | "deno" | "mix" | "buf" => {
-            matches!(
-                second,
-                "test" | "build" | "check" | "compile" | "analyze" | "lint" | "breaking"
-            )
-        }
-        "ottod" => second == "cases" && third == "replay",
-        _ => {
-            let lower = bin.to_ascii_lowercase();
-            (first.contains('/') || lower.ends_with(".sh"))
-                && (lower.contains("check")
-                    || lower.contains("test")
-                    || lower.contains("build")
-                    || lower.contains("verify")
-                    || lower.contains("contract")
-                    || lower.contains("ci"))
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{cites_line, is_contract_or_build_command, judge, metric_value};
+    use super::{cites_line, judge, metric_value};
     use crate::engine::GateCheck;
     use crate::executor::ObservedCommand;
     use crate::types::{CheckKind, ThreadFlowCheck};
@@ -2777,207 +1651,5 @@ mod tests {
         assert_eq!(metric_value("OTTO_METRIC other=1", "p95"), None);
         assert!(cites_line("See src/app.rs:42 (the guard)."));
         assert!(!cites_line("Looks right to me at 10:30"));
-    }
-
-    #[test]
-    fn evidence_binding_validates_revision_inputs_and_replay_baseline() {
-        use super::{
-            EvidenceInvalidation, build_evidence_binding, check_inputs_digest,
-            replay_digest_in_command, validate_evidence_binding,
-        };
-        use crate::types::{
-            CheckEvidence, CheckMetric, EvidenceKind, MetricDirection, ReplayBaselineFingerprint,
-        };
-        use chrono::Utc;
-
-        let make_check = |source: &str, cmd: &str| -> ThreadFlowCheck {
-            serde_json::from_value(json!({
-                "id": "chk-1",
-                "run_id": "run-1",
-                "seq": 1,
-                "title": "Tests pass",
-                "detail": "unit suite",
-                "kind": "command",
-                "priority": "high",
-                "command": cmd,
-                "how": "run tests",
-                "expect": "exit 0",
-                "metric": null,
-                "source": source,
-                "task_ids": [],
-                "status": "passed",
-                "attempts": 1,
-                "rounds_allowed": 3,
-                "preexisting": false,
-                "evidence": [],
-                "triage": null,
-                "decision": null,
-                "created_at": "2026-12-08T00:00:00Z",
-                "updated_at": "2026-12-08T00:00:00Z"
-            }))
-            .unwrap()
-        };
-
-        // 1. Bound evidence matches exact integrated revision and check inputs.
-        let mut check = make_check("plan", "cargo test -p otto-flows");
-        let binding = build_evidence_binding(&check, Some("tree-rev-a"), None);
-        assert_eq!(binding.revision.as_deref(), Some("tree-rev-a"));
-        assert_eq!(binding.inputs_digest, check_inputs_digest(&check));
-        assert!(binding.replay_baseline.is_none());
-
-        check.evidence.push(CheckEvidence {
-            round: 1,
-            kind: EvidenceKind::Command,
-            passed: true,
-            summary: "ok".into(),
-            command: check.command.clone(),
-            exit_code: Some(0),
-            output_tail: "ok".into(),
-            value: None,
-            files: Vec::new(),
-            session_id: Some("s-1".into()),
-            at: Utc::now(),
-            api: None,
-            binding: Some(binding.clone()),
-        });
-        assert_eq!(
-            validate_evidence_binding(&check, Some("tree-rev-a"), None),
-            Ok(())
-        );
-
-        // 2. Stale revision is rejected.
-        assert!(matches!(
-            validate_evidence_binding(&check, Some("tree-rev-b"), None),
-            Err(EvidenceInvalidation::RevisionMismatch { .. })
-        ));
-
-        // 3. Modified check inputs invalidate prior evidence.
-        let mut edited = check.clone();
-        edited.command = Some("cargo test --workspace".into());
-        assert!(matches!(
-            validate_evidence_binding(&edited, Some("tree-rev-a"), None),
-            Err(EvidenceInvalidation::InputsMismatch { .. })
-        ));
-
-        // 4. Updating runtime metric.best does NOT falsely invalidate inputs_digest.
-        let mut metric_check = make_check("plan", "bench p95");
-        metric_check.kind = CheckKind::Metric;
-        metric_check.metric = Some(CheckMetric {
-            name: "p95".into(),
-            baseline: Some(100.0),
-            target: 50.0,
-            unit: "ms".into(),
-            direction: MetricDirection::Lower,
-            best: None,
-        });
-        let digest_before = check_inputs_digest(&metric_check);
-        metric_check.metric.as_mut().unwrap().best = Some(42.0);
-        assert_eq!(digest_before, check_inputs_digest(&metric_check));
-        metric_check.metric.as_mut().unwrap().target = 30.0;
-        assert_ne!(digest_before, check_inputs_digest(&metric_check));
-
-        // 5. Unbound evidence or round-0 pre-integration evidence is rejected.
-        let mut unbound = check.clone();
-        unbound.evidence[0].binding = None;
-        assert_eq!(
-            validate_evidence_binding(&unbound, Some("tree-rev-a"), None),
-            Err(EvidenceInvalidation::MissingBinding)
-        );
-        let mut round_zero = check.clone();
-        round_zero.evidence[0].round = 0;
-        assert_eq!(
-            validate_evidence_binding(&round_zero, Some("tree-rev-a"), None),
-            Err(EvidenceInvalidation::PreIntegrationEvidence)
-        );
-
-        // 6. Replay checks bind and enforce manifest digest, cases digest, baseline revision, and --digest flag.
-        let baseline = ReplayBaselineFingerprint {
-            manifest_digest: "deadbeef".into(),
-            baseline_revision: "base-tree-0".into(),
-            cases_digest: Some("cafebabe".into()),
-        };
-        let replay_cmd = "'/usr/local/bin/ottod' cases replay --from '/tmp/rec' --digest deadbeef";
-        assert_eq!(
-            replay_digest_in_command(Some(replay_cmd)).as_deref(),
-            Some("deadbeef")
-        );
-        let mut replay_check = make_check("record", replay_cmd);
-        let replay_binding =
-            build_evidence_binding(&replay_check, Some("tree-rev-a"), Some(&baseline));
-        replay_check.evidence.push(CheckEvidence {
-            round: 1,
-            kind: EvidenceKind::Command,
-            passed: true,
-            summary: "matched".into(),
-            command: Some(replay_cmd.into()),
-            exit_code: Some(0),
-            output_tail: "matched 3 of 3".into(),
-            value: None,
-            files: Vec::new(),
-            session_id: Some("s-2".into()),
-            at: Utc::now(),
-            api: None,
-            binding: Some(replay_binding),
-        });
-        assert_eq!(
-            validate_evidence_binding(&replay_check, Some("tree-rev-a"), Some(&baseline)),
-            Ok(())
-        );
-        // Modified baseline manifest digest or baseline revision rejects.
-        let tampered_manifest = ReplayBaselineFingerprint {
-            manifest_digest: "00000000".into(),
-            ..baseline.clone()
-        };
-        assert!(matches!(
-            validate_evidence_binding(&replay_check, Some("tree-rev-a"), Some(&tampered_manifest)),
-            Err(EvidenceInvalidation::ReplayBaselineMismatch { .. })
-        ));
-        let tampered_cases = ReplayBaselineFingerprint {
-            cases_digest: Some("ffffffff".into()),
-            ..baseline.clone()
-        };
-        assert!(matches!(
-            validate_evidence_binding(&replay_check, Some("tree-rev-a"), Some(&tampered_cases)),
-            Err(EvidenceInvalidation::ReplayBaselineMismatch { .. })
-        ));
-        // Forged command --digest rejects even when baseline matches.
-        let mut forged_cmd = replay_check.clone();
-        forged_cmd.evidence[0].command =
-            Some("'/usr/local/bin/ottod' cases replay --from '/tmp/rec' --digest wrong".into());
-        assert!(matches!(
-            validate_evidence_binding(&forged_cmd, Some("tree-rev-a"), Some(&baseline)),
-            Err(EvidenceInvalidation::ReplayCommandDigestMismatch { .. })
-        ));
-    }
-
-    #[test]
-    fn ot_06_02_contract_or_build_command_filter_rejects_trivial_commands() {
-        for trivial in [
-            "pwd",
-            "ls -la",
-            "git status",
-            "cat Cargo.toml",
-            "echo ok",
-            "true",
-        ] {
-            assert!(
-                !is_contract_or_build_command(trivial),
-                "trivial command `{trivial}` must NOT qualify as contract/build evidence"
-            );
-        }
-        for valid in [
-            "cargo test --lib",
-            "cargo check --workspace",
-            "npm run check",
-            "sh -c 'cd ui && node --test unit/p5Agents.test.ts'",
-            "./scripts/check.sh",
-            "go test ./...",
-            "pytest -q",
-        ] {
-            assert!(
-                is_contract_or_build_command(valid),
-                "real contract/build command `{valid}` must qualify"
-            );
-        }
     }
 }

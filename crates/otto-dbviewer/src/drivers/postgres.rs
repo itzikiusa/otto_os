@@ -13,7 +13,6 @@
 //! keeping every downstream path (`db:<schema>/table:<t>`) identical in shape to
 //! MySQL's.
 
-mod session;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -68,7 +67,6 @@ const INLINE_DECODE_CELLS: usize = 16 * 1024;
 /// cache, exactly like [`crate::drivers::mysql::MysqlDriver`].
 #[derive(Default)]
 pub struct PostgresDriver {
-    sessions: session::Sessions,
     pools: ResourceCache<sqlx::PgPool>,
     completions: crate::complete::CompletionCache,
     /// Per-`cache_key` server version captured by `schema_root` / `test`.
@@ -700,7 +698,6 @@ impl Driver for PostgresDriver {
     /// Evict + close the cached pool for `cache_key` (connection close, or a
     /// config change superseded it); also drops the matching completion snapshot.
     fn detach(&self, cache_key: &str) -> Option<std::sync::Arc<dyn Driver>> {
-        self.sessions.retire(cache_key);
         let captured = Self::default();
         for (key, value) in self.pools.take_where(|key| key == cache_key) {
             captured.pools.insert_ready(key, value);
@@ -710,7 +707,6 @@ impl Driver for PostgresDriver {
     }
 
     async fn close(&self, cache_key: &str) {
-        self.sessions.retire(cache_key);
         let pool = self.pools.remove(cache_key);
         if let Some(pool) = pool {
             pool.close().await;
@@ -993,15 +989,6 @@ impl Driver for PostgresDriver {
         Ok(())
     }
 
-    async fn pg_workspace(
-        &self,
-        cfg: &ResolvedConfig,
-        owner: &str,
-        req: &types::PgWorkspaceRequest,
-    ) -> Result<Value> {
-        self.workspace_step(cfg, owner, req).await
-    }
-
     /// Structured query plan via `EXPLAIN (FORMAT JSON)`. Postgres returns the
     /// plan as a single `json` cell (a one-element array). The statement is
     /// EXPLAIN-wrapped — never executed raw (no `ANALYZE`, so no side effects).
@@ -1114,7 +1101,7 @@ impl Driver for PostgresDriver {
         let pool = self.pool(cfg).await?;
         let mut conn = acquire(&pool).await?;
         let mut conn = conn
-            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .begin_with("BEGIN READ ONLY")
             .await
             .map_err(types::upstream)?;
         // Always explicit (inside the transaction, so it reverts on rollback):

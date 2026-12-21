@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { announceShown } from '../../lib/announce.svelte';
   import { announce } from '../../lib/announce.svelte'; import { formatNumber } from '../../lib/intlCache'; import { safeJsonParseArray, safeJsonParseResult } from '../../lib/safeJson';
   import Badge from '../../lib/components/Badge.svelte';
   import { plural } from '../../lib/plural';
@@ -23,13 +22,6 @@
   const isPageActive = usePageActive();
   import { adaptiveCadence } from '../../lib/pollBackoff';
   import { TableWindow } from '../../lib/tableWindow.svelte';
-  import ConfigComparison from './ConfigComparison.svelte';
-  import SampleInspection from './SampleInspection.svelte';
-  import MaskedCopy from './MaskedCopy.svelte';
-  import { timestampLabel, retentionChange } from './inspection';
-  import TopicPartitions from './TopicPartitions.svelte';
-  import { correlation, reconcile } from './schemaInspection';
-  import type { BrokerSchemaPin, BrokerRecordCheck } from '../../lib/api/types';
   import { copySelectedAsJson, exportPeek } from './messageExport';
   import type { BrokerCluster, ConsumeReq, ConsumeResp, KafkaMessage, MessageHeader,
     ProduceReq, StartPosition, TopicDetail, ValueFormat } from '../../lib/api/types';
@@ -135,6 +127,20 @@
 
   // Partitions tab: skew math + TableWindow virtualization.
   const partitionsList = $derived(detail?.partitions ?? []);
+  const maxPartCount = $derived(partitionsList.reduce((m, p) => (p.message_count > m ? p.message_count : m), 1));
+  const avgPartCount = $derived(
+    partitionsList.length > 0
+      ? partitionsList.reduce((s, p) => s + p.message_count, 0) / partitionsList.length
+      : 0,
+  );
+  const partsTw = new TableWindow();
+  const partsWin = $derived(partsTw.range(partitionsList.length));
+  let partsEl = $state<HTMLDivElement>();
+  $effect(() => {
+    void partsWin;
+    partsTw.measure(partsEl);
+  });
+
   // Config tab: filter + overridden-only toggle + TableWindow virtualization.
   let cfgQuery = $state('');
   let cfgOverriddenOnly = $state(false);
@@ -393,49 +399,6 @@
   /** Inline field error for the produce form (shown under Value, not a toast). */
   let pValueErr = $state<string | null>(null);
   let produceError = $state<string | null>(null);
-  let checkSchema = $state(true);
-  let checkedSchema = $state.raw<BrokerSchemaPin | null>(null);
-  let uncertain = $state.raw<ProduceReq | null>(null);
-  let lookup = $state('');
-  let looking = $state(false);
-
-  async function checkDelivery() {
-    const pending = uncertain, current = captureTopic();
-    if (!pending || looking) return;
-    looking = true;
-    try {
-      const r = await readMessages({ start: { type: 'latest' }, limit: 500, partition: pending.partition, headers_only: true }, reads.signal);
-      if (current() && pending === uncertain) lookup = reconcile(pending, r.messages);
-    } catch (e) {
-      if (current() && pending === uncertain) lookup = 'Unresolved. ' + loadErrorText(e);
-    } finally {
-      looking = false;
-    }
-  }
-
-  async function validateRecord(req: ProduceReq, current: () => boolean) {
-    const url = `/brokers/clusters/${encodeURIComponent(cluster.id)}/topics/${encodeURIComponent(topic)}/validate`;
-    try {
-      const result = await api.post<BrokerRecordCheck>(url, {
-        value: req.value, value_base64: req.value_base64, schema_pin: req.schema_pin ?? checkedSchema ?? undefined,
-      }, reads.signal);
-      if (!current() || !checkSchema) return false;
-      if (!Number.isInteger(result.pin?.id) || !Number.isInteger(result.pin?.version) || result.pin.version < 1) {
-        throw new Error('Missing registry version.');
-      }
-      checkedSchema = result.pin;
-      if (result.issue !== null) {
-        pValueErr = result.issue || 'Review this schema before sending.';
-        return false;
-      }
-      req.schema_pin = result.pin;
-      pValueErr = null;
-      return true;
-    } catch (e) {
-      if (current()) pValueErr = 'Schema Registry check failed. ' + loadErrorText(e);
-      return false;
-    }
-  }
   let pKeyEl = $state<HTMLInputElement>();
   let pValueEl = $state<HTMLTextAreaElement>();
 
@@ -623,8 +586,8 @@
     const jt = untrack(() => jumpTarget);
     if (jt && jt.topic === topic && jt.seq !== lastAppliedJumpSeq) {
       lastAppliedJumpSeq = jt.seq;
-      partition = jt.latest ? '' : jt.partition;
-      startMode = jt.latest ? 'latest' : 'offset';
+      partition = jt.partition;
+      startMode = 'offset';
       startOffset = jt.offset;
     }
     loadDetail();
@@ -637,8 +600,8 @@
     if (jumpTarget && jumpTarget.topic === topic && jumpTarget.seq !== lastAppliedJumpSeq) {
       lastAppliedJumpSeq = jumpTarget.seq;
       tab = 'messages';
-      partition = jumpTarget.latest ? '' : jumpTarget.partition;
-      startMode = jumpTarget.latest ? 'latest' : 'offset';
+      partition = jumpTarget.partition;
+      startMode = 'offset';
       startOffset = jumpTarget.offset;
       autoPoll = false;
       void untrack(() => consume());
@@ -883,13 +846,13 @@
   function captureTopic() {
     const { signal } = reads;
     const key = () => JSON.stringify([topic, cluster.id, cluster.bootstrap_servers, cluster.ssh,
-      cluster.security_protocol, cluster.sasl_mechanism, cluster.sasl_username, cluster.environment, cluster.read_only, cluster.schema_registry_url]);
+      cluster.security_protocol, cluster.sasl_mechanism, cluster.sasl_username, cluster.environment, cluster.read_only]);
     const reviewed = key();
     return () => !signal.aborted && key() === reviewed;
   }
 
   async function produce() {
-    if (producing || cluster.read_only || uncertain) return;
+    if (producing || cluster.read_only) return;
     const current = captureTopic();
     produceError = null;
     if (pValueMode === 'payload' && !pValue) {
@@ -933,13 +896,6 @@
         headers: pHeaders,
       });
     const submittedDraft = currentDraftSnapshot();
-    const validating = !!cluster.schema_registry_url && checkSchema && pValueMode !== 'tombstone';
-    if (validating) {
-      producing = true;
-      try {
-        if (!(await validateRecord(frozenReq, current)) || !produceDraftMatches(submittedDraft, currentDraftSnapshot())) return;
-      } finally { producing = false; }
-    }
 
     if (guarded) {
       const valueDesc =
@@ -971,11 +927,9 @@
 
     producing = true;
     try {
-      if (guarded && validating && !(await validateRecord(frozenReq, current))) return;
-      if (!current() || !produceDraftMatches(submittedDraft, currentDraftSnapshot())) return;
       const r = await api.post<{ partition: number; offset: number }>(frozenUrl, frozenReq);
-      if (!current()) return;
       toasts.success(`Produced to partition ${r.partition} @ offset ${r.offset}`);
+      if (!current()) return;
       if (!pKeepInputs && produceDraftMatches(submittedDraft, currentDraftSnapshot())) {
         pValue = '';
         pKey = '';
@@ -985,17 +939,7 @@
       }
       loadDetail(true);
     } catch (e) {
-      if (!current()) return;
-      if (validating && e && typeof e === 'object' && 'status' in e && e.status === 400) {
-        pValueErr = loadErrorText(e);
-        return;
-      }
       produceError = loadErrorText(e);
-      if (!(e && typeof e === 'object' && 'status' in e && [400, 401, 403, 404].includes(Number(e.status)))) {
-        const id = correlation(frozenReq);
-        uncertain = { partition: frozenReq.partition, headers: id ? [id] : [], value: '' };
-        lookup = id ? '' : 'No unique correlation ID was supplied.';
-      }
     } finally {
       producing = false;
     }
@@ -1316,7 +1260,6 @@
 
     {#if consumeError}<p class="field-err pad-err">{consumeError}</p>{/if}
 
-    <SampleInspection scope={JSON.stringify([ws.currentId, cluster.id, topic])} {messages} mask={maskPayloads} read={readMessages} />
     <div class="msg-layout">
       <div
         class="msg-list"
@@ -1483,7 +1426,6 @@
               {/if}
             </div>
 
-            <p class="muted small">{timestampLabel(msg.timestamp_type)}</p>
             {#if msg.key}
               <div class="sec-bar">
                 <h5>Key <span class="muted">({msg.key.format})</span></h5>
@@ -1528,9 +1470,6 @@
                 <Icon name="copy" size={12} />
               </button>
             </div>
-            {#if selectedJson.ok && msg.value && !msg.value.truncated}
-              {#key selKey}<MaskedCopy text={msg.value.text} />{/key}
-            {/if}
             {#if msg.value?.notice}<p class="muted small schema-notice">{msg.value.notice}</p>{/if}
             {#if msg.value?.truncated}
               {#if fullErr && !fullLoading}
@@ -1607,7 +1546,76 @@
     {#if !detail && !detailErr}
       <div class="pad"><Skeleton rows={4} label="partitions" /></div>
     {:else if detail}
-      <TopicPartitions {partitionsList} {peekPartition} />
+      <div
+        class="tw-table-wrap"
+        class:windowed={partsTw.active(partitionsList.length)}
+        bind:this={partsEl}
+        bind:clientHeight={partsTw.viewH}
+        onscroll={partsTw.onscroll}
+      >
+        <table class="grid full">
+          <thead>
+            <tr>
+              <th>Partition</th>
+              <th>Leader</th>
+              <th>Replicas</th>
+              <th>ISR</th>
+              <th>Low</th>
+              <th>High</th>
+              <th>Messages</th>
+              <th class="skew-col">Skew</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            {#if partsWin.top}<tr class="tw-spacer" aria-hidden="true"><td colspan="9" style="height:{partsWin.top}px"></td></tr>{/if}
+            {#each partitionsList.slice(partsWin.start, partsWin.end) as p (p.id)}
+              {@const underRep = p.isr.length < p.replicas.length}
+              {@const offline = p.isr.length === 0 && p.replicas.length > 0}
+              {@const skewed = partitionsList.length > 1 && avgPartCount > 0 && p.message_count > avgPartCount * 2}
+              <tr>
+                <td class="mono">P{p.id}</td>
+                <td>{p.leader}</td>
+                <td class="mono">{p.replicas.join(', ')}</td>
+                <td class="mono">
+                  <span class="isr-cell">
+                    {p.isr.join(', ')}
+                    {#if offline}
+                      <Badge tone="bad" label="Offline" title="No in-sync replicas" />
+                    {:else if underRep}
+                      <Badge tone="warn" label="Under-rep" title="ISR ({p.isr.length}) < replicas ({p.replicas.length})" />
+                    {/if}
+                  </span>
+                </td>
+                <td class="muted mono">{INT_FMT.format(p.low)}</td>
+                <td class="muted mono">{INT_FMT.format(p.high)}</td>
+                <td class="mono">{INT_FMT.format(p.message_count)}</td>
+                <td class="skew-col">
+                  <div
+                    class="skew-bar-wrap"
+                    title="{INT_FMT.format(p.message_count)} msgs ({maxPartCount > 0 ? Math.round((p.message_count / maxPartCount) * 100) : 0}% of max partition)"
+                  >
+                    <div
+                      class="skew-bar"
+                      class:skew-warn={skewed}
+                      style="width: {maxPartCount > 0 ? Math.max(p.message_count > 0 ? 4 : 0, Math.round((p.message_count / maxPartCount) * 100)) : 0}%"
+                    ></div>
+                  </div>
+                </td>
+                <td class="part-act">
+                  <button
+                    type="button"
+                    class="btn small"
+                    onclick={() => peekPartition(p.id)}
+                    title="Peek latest messages in partition {p.id}"
+                  >Peek</button>
+                </td>
+              </tr>
+            {/each}
+            {#if partsWin.bottom}<tr class="tw-spacer" aria-hidden="true"><td colspan="9" style="height:{partsWin.bottom}px"></td></tr>{/if}
+          </tbody>
+        </table>
+      </div>
     {/if}
   {:else if tab === 'config'}
     {#if !cluster.read_only}
@@ -1617,11 +1625,6 @@
       <button type="button" class="btn small" onclick={setConfig} disabled={cluster.read_only || cfgSaving || !cfgName.trim()} title={cluster.read_only ? 'Read-only cluster — config changes are disabled' : cfgName.trim() ? `Set ${cfgName.trim()}` : 'Enter a config name first'}>{cfgSaving ? 'Setting…' : 'Set'}</button>
     </div>
     {/if}
-    {#if !cluster.read_only && cfgValue.trim()}
-      {@const impact = retentionChange(detail?.configs ?? [], cfgName.trim(), cfgValue.trim(), messages, Date.now())}
-      {#if impact}<p class="muted small pad">{impact}</p>{/if}
-    {/if}
-    {#if detail}<ConfigComparison clusterId={cluster.id} {detail} />{/if}
     <div class="cfg-filter">
       <input
         dir="ltr"
@@ -1807,31 +1810,13 @@
           </div>
         {/each}
       </div>
-      {#if cluster.schema_registry_url && pValueMode !== 'tombstone'}
-        {#if pValueMode === 'empty' && pValueErr}<span class="field-err">{pValueErr}</span>{/if}
-        <label class="chk-opt">
-          <input type="checkbox" disabled={producing} bind:checked={checkSchema} onchange={() => { pValueErr = null; }} />
-          Check {topic}-value before sending{checkedSchema ? ' · last checked v' + checkedSchema.version : ''}
-        </label>
-        <span class="muted small">Checks JSON fields or Base64 Protobuf bytes. A schema change stops the send for review. The original bytes are preserved.</span>
-      {/if}
-      {#if uncertain}
-        <div use:announceShown={lookup || 'Delivery unconfirmed'}>
-          <p class="field-err">Delivery unconfirmed. Sending again could create a duplicate.</p>
-          {#if correlation(uncertain)}
-            <button type="button" class="btn small" onclick={checkDelivery} disabled={looking}>{looking ? 'Checking…' : 'Check latest 500 headers'}</button>
-          {/if}
-          {lookup}
-          <button type="button" class="btn small" disabled={looking} onclick={() => { uncertain = null; lookup = ''; }}>Dismiss and allow a new send</button>
-        </div>
-      {/if}
       {#if produceError}<p class="field-err">{produceError}</p>{/if}
       <div class="produce-actions">
         <button
           type="button"
           class="btn primary"
           onclick={produce}
-          disabled={cluster.read_only || producing || !!uncertain}
+          disabled={cluster.read_only || producing}
           title={cluster.read_only ? 'Read-only cluster — producing is disabled' : 'Produce message (⌘↵)'}
         >
           {producing
@@ -2097,6 +2082,26 @@
     width: 100%;
     display: table;
   }
+  .isr-cell {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .skew-col { width: 100px; }
+  .skew-bar-wrap {
+    width: 88px;
+    height: 7px;
+    background: color-mix(in srgb, var(--text-dim) 16%, transparent);
+    border-radius: var(--radius-s);
+    overflow: hidden;
+  }
+  .skew-bar {
+    height: 100%;
+    background: var(--accent);
+    border-radius: var(--radius-s);
+  }
+  .skew-bar.skew-warn { background: var(--warning); }
+  .part-act { text-align: end; width: 64px; }
   .cfg-filter {
     display: flex;
     align-items: center;

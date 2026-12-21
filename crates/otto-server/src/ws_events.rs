@@ -9,26 +9,16 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
+use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
-#[cfg(test)]
-use futures_util::SinkExt;
-use futures_util::StreamExt;
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use otto_core::auth::AuthContext;
 #[cfg(test)]
 use otto_core::auth::RoleChecker;
 use otto_core::domain::{User, WorkspaceRole};
 use otto_core::event::Event;
 use otto_core::{Error, Id};
-use otto_events::protocol::{
-    is_diagnostics_snapshot_request, parse_boot_id, parse_reconnect_complete,
-    parse_subscribe_request, parse_view_memory_sample, replace_queue, run_writer, schedule_resync,
-    scope_of, QueueBoundary, Scope, WriterControl, CTRL_QUEUE_CAP, EVENT_QUEUE_CAP,
-    MAX_RESTORED_SESSIONS,
-};
-#[cfg(test)]
-use otto_events::protocol::{resync_frame, MAX_TOPICS, MAX_TOPIC_LEN};
 use serde::Deserialize;
 use tokio::sync::{mpsc, watch};
 
@@ -39,156 +29,82 @@ use crate::state::ServerCtx;
 /// First browser subprotocol, echoed on a successful upgrade.
 pub(crate) const BEARER_SUBPROTOCOL: &str = "otto-bearer";
 
-/// Current HTTP/WS contract version served by this daemon (OT-38.10).
-pub const DAEMON_API_VERSION: u32 = crate::routes::meta::API_VERSION;
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-pub struct EventsWsQuery {
-    #[serde(default)]
-    pub client_version: Option<String>,
-    #[serde(default)]
-    pub client_api_version: Option<u32>,
-    #[serde(default, alias = "since_seq")]
-    pub since_bus_seq: Option<u64>,
-    #[serde(default)]
-    pub boot_id: Option<String>,
-    #[serde(default)]
-    pub restored_sessions: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct ClientVersionHeader {
-    client_version: Option<String>,
-    client_api_version: Option<u32>,
-    since_bus_seq: Option<u64>,
-    boot_id: Option<String>,
-    restored_sessions: Vec<String>,
-}
-
-/// Structured mismatch notice emitted to remote web clients when their UI or
-/// API version diverges from the running daemon (OT-38.10).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct VersionMismatchNotice {
-    pub client_version: Option<String>,
-    pub daemon_version: String,
-    pub client_api_version: Option<u32>,
-    pub daemon_api_version: u32,
-    pub severity: &'static str,
-    pub detail: String,
-    pub action: &'static str,
-}
-
-/// Evaluate whether a remote web client's version or API contract version
-/// mismatches this daemon (OT-38.10).
-pub fn evaluate_client_version(
-    client_version: Option<&str>,
-    client_api_version: Option<u32>,
-    daemon_version: &str,
-    daemon_api_version: u32,
-) -> Option<VersionMismatchNotice> {
-    if let Some(c_api) = client_api_version {
-        if c_api != daemon_api_version {
-            return Some(VersionMismatchNotice {
-                client_version: client_version.map(String::from),
-                daemon_version: daemon_version.to_string(),
-                client_api_version: Some(c_api),
-                daemon_api_version,
-                severity: "breaking",
-                detail: format!(
-                    "Remote web client API v{c_api} is incompatible with daemon API v{daemon_api_version}."
-                ),
-                action: "Hard-reload the browser tab to load the matching web client.",
-            });
-        }
-    }
-    if let Some(c_ver) = client_version.filter(|s| !s.trim().is_empty()) {
-        if c_ver.trim() != daemon_version.trim() {
-            return Some(VersionMismatchNotice {
-                client_version: Some(c_ver.trim().to_string()),
-                daemon_version: daemon_version.to_string(),
-                client_api_version,
-                daemon_api_version,
-                severity: "minor",
-                detail: format!(
-                    "Remote web client v{} differs from daemon v{daemon_version}.",
-                    c_ver.trim()
-                ),
-                action: "Reload the page to sync UI assets with the running daemon.",
-            });
-        }
-    }
-    None
-}
-
-fn version_mismatch_frame(notice: &VersionMismatchNotice) -> String {
-    serde_json::json!({
-        "type": "version_mismatch",
-        "client_version": notice.client_version,
-        "daemon_version": notice.daemon_version,
-        "client_api_version": notice.client_api_version,
-        "daemon_api_version": notice.daemon_api_version,
-        "severity": notice.severity,
-        "detail": notice.detail,
-        "action": notice.action,
-    })
-    .to_string()
-}
-
-fn reconnect_timing_frame(
-    reconnect_ms: u64,
-    restored_sessions: &[String],
-    replay_frames: u64,
-    required_snapshot: bool,
-) -> String {
-    serde_json::json!({
-        "type": "reconnect_timing",
-        "reconnect_ms": reconnect_ms,
-        "restored_sessions": restored_sessions,
-        "replay_frames": replay_frames,
-        "required_snapshot": required_snapshot,
-    })
-    .to_string()
-}
-
-fn client_version_from_handshake(
-    headers: &HeaderMap,
-    query: &EventsWsQuery,
-) -> ClientVersionHeader {
-    let client_version = headers
-        .get("x-otto-client-version")
-        .and_then(|v| v.to_str().ok())
-        .or(query.client_version.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 64)
-        .map(String::from);
-    let client_api_version = headers
-        .get("x-otto-client-api-version")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .or(query.client_api_version);
-    let restored_sessions = query
-        .restored_sessions
-        .as_deref()
-        .map(|csv| {
-            csv.split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && s.len() <= 128)
-                .take(MAX_RESTORED_SESSIONS)
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default();
-    ClientVersionHeader {
-        client_version,
-        client_api_version,
-        since_bus_seq: query.since_bus_seq,
-        boot_id: query.boot_id.as_deref().and_then(parse_boot_id),
-        restored_sessions,
-    }
-}
-
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 const INBOUND_DEADLINE: Duration = Duration::from_secs(2 * PING_INTERVAL.as_secs());
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const CTRL_QUEUE_CAP: usize = 32;
+const EVENT_QUEUE_CAP: usize = 128;
+const WRITER_BATCH_MAX: usize = 16;
+
+enum QueueBoundary {
+    Subscribe(String),
+    Resync(u64),
+}
+
+enum WriterControl {
+    Frame(Message),
+    Replace(QueueBoundary, mpsc::Receiver<Message>),
+}
+
+impl WriterControl {
+    fn into_frame(
+        self,
+        events: &mut mpsc::Receiver<Message>,
+        pending: &mut Option<Self>,
+    ) -> Message {
+        match self {
+            Self::Frame(frame) => frame,
+            Self::Replace(boundary, fresh) => {
+                let text = match boundary {
+                    QueueBoundary::Subscribe(ack) => match events.try_recv() {
+                        Ok(old) => {
+                            *pending = Some(Self::Replace(QueueBoundary::Subscribe(ack), fresh));
+                            return old;
+                        }
+                        Err(_) => ack,
+                    },
+                    QueueBoundary::Resync(skipped) => {
+                        resync_frame(skipped.saturating_add(events.len() as u64))
+                    }
+                };
+                *events = fresh;
+                Message::Text(text.into())
+            }
+        }
+    }
+}
+
+fn replace_queue(
+    ctrl: &mpsc::Sender<WriterControl>,
+    events: &mut mpsc::Sender<Message>,
+    boundary: QueueBoundary,
+) -> bool {
+    let (tx, rx) = mpsc::channel(EVENT_QUEUE_CAP);
+    if ctrl.try_send(WriterControl::Replace(boundary, rx)).is_err() {
+        return false;
+    }
+    *events = tx;
+    true
+}
+
+fn schedule_resync(
+    fanout: &mut crate::ws_fanout::FanSubscription,
+    ctrl: &mpsc::Sender<WriterControl>,
+    events: &mut mpsc::Sender<Message>,
+    mut skipped: u64,
+) -> bool {
+    use crate::ws_fanout::FanItem;
+    // Drain the backlog while keeping the installed topic filter.
+    for _ in 0..512 {
+        let missed = match tokio::task::unconstrained(fanout.recv()).now_or_never() {
+            Some(Some(FanItem::Event(_))) => 1,
+            Some(Some(FanItem::Lagged(n))) => n,
+            _ => return replace_queue(ctrl, events, QueueBoundary::Resync(skipped)),
+        };
+        skipped = skipped.saturating_add(missed);
+    }
+    false
+}
 
 #[cfg(test)]
 async fn send_within<S>(sink: &mut S, frame: Message, budget: Duration) -> bool
@@ -201,6 +117,63 @@ where
     )
 }
 
+async fn run_writer<S>(
+    mut sink: S,
+    mut ctrl_rx: mpsc::Receiver<WriterControl>,
+    mut ev_rx: mpsc::Receiver<Message>,
+) where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    let mut pacer = crate::ws_fanout::Pacer::new();
+    let mut pending: Option<WriterControl> = None;
+    loop {
+        let first = match pending.take() {
+            Some(m) => m.into_frame(&mut ev_rx, &mut pending),
+            None => tokio::select! {
+                biased;
+                msg = ctrl_rx.recv() => match msg {
+                    Some(m) => m.into_frame(&mut ev_rx, &mut pending),
+                    None => break,
+                },
+                Some(m) = ev_rx.recv() => m,
+            },
+        };
+        let mut closing = matches!(first, Message::Close(_));
+        let mut batch_bytes = frame_len(&first);
+        let flush_ok = tokio::time::timeout(SEND_TIMEOUT, async {
+            sink.feed(first).await.map_err(|_| ())?;
+            for _ in 1..WRITER_BATCH_MAX {
+                if closing {
+                    break;
+                }
+                let next = pending
+                    .take()
+                    .or_else(|| ctrl_rx.try_recv().ok())
+                    .map(|m| m.into_frame(&mut ev_rx, &mut pending))
+                    .or_else(|| ev_rx.try_recv().ok());
+                let Some(m) = next else { break };
+                closing = matches!(m, Message::Close(_));
+                batch_bytes += frame_len(&m);
+                sink.feed(m).await.map_err(|_| ())?;
+            }
+            sink.flush().await.map_err(|_| ())
+        })
+        .await;
+        if !matches!(flush_ok, Ok(Ok(()))) || closing {
+            break;
+        }
+        pacer.sent(batch_bytes).await;
+    }
+}
+
+fn frame_len(msg: &Message) -> usize {
+    match msg {
+        Message::Text(t) => t.len(),
+        Message::Binary(b) => b.len(),
+        _ => 0,
+    }
+}
+
 fn inbound_expired(since_inbound: Duration) -> bool {
     since_inbound > INBOUND_DEADLINE
 }
@@ -208,7 +181,6 @@ fn inbound_expired(since_inbound: Duration) -> bool {
 pub async fn events_ws(
     ws: WebSocketUpgrade,
     headers: HeaderMap,
-    Query(q): Query<EventsWsQuery>,
     State(ctx): State<ServerCtx>,
 ) -> Response {
     let Some(token) = token_from_subprotocol(&headers) else {
@@ -235,7 +207,6 @@ pub async fn events_ws(
     }
     let ui_capable = crate::ui_bridge::is_human(&auth);
     let user = auth.effective_user;
-    let client_header = client_version_from_handshake(&headers, &q);
     let max_frame = crate::ui_bridge::MAX_CLIENT_FRAME;
     ws.max_message_size(max_frame)
         .max_frame_size(max_frame)
@@ -248,7 +219,6 @@ pub async fn events_ws(
                 ui_capable,
                 token,
                 authenticated_generation,
-                client_header,
             )
         })
 }
@@ -285,11 +255,7 @@ pub(crate) const CLOSE_AUTH_REVOKED: u16 = 4401;
 /// generation or deadline unacknowledged so the socket retries next tick.
 async fn still_authorized(ctx: &ServerCtx, token: &str, user: &User) -> Option<bool> {
     match ctx.authenticator.authenticate(token).await {
-        Ok(auth) => Some(
-            auth.effective_user.id == user.id
-                && auth.effective_user.is_root == user.is_root
-                && !scope_denied(&auth),
-        ),
+        Ok(auth) => Some(auth.effective_user.id == user.id && !scope_denied(&auth)),
         Err(Error::Internal(_)) => None,
         Err(_) => Some(false),
     }
@@ -331,25 +297,6 @@ fn subscribe_revocations() -> watch::Receiver<u64> {
     rx
 }
 
-// The shell repeats its version when subscriptions change. Report one
-// mismatch per transition, using the same running build as GET /meta.
-fn changed_mismatch<'a>(
-    previous: &'a mut Option<VersionMismatchNotice>,
-    daemon: &str,
-    client: Option<&str>,
-    api: Option<u32>,
-) -> Option<&'a VersionMismatchNotice> {
-    if client.is_none() && api.is_none() {
-        return None;
-    }
-    let next = evaluate_client_version(client, api, daemon, DAEMON_API_VERSION);
-    if *previous == next {
-        return None;
-    }
-    *previous = next;
-    previous.as_ref()
-}
-
 async fn handle_events(
     socket: WebSocket,
     ctx: ServerCtx,
@@ -357,7 +304,6 @@ async fn handle_events(
     ui_capable: bool,
     token: String,
     authenticated_generation: u64,
-    client_header: ClientVersionHeader,
 ) {
     let mut events =
         crate::ws_fanout::subscribe_filtered(&ctx.events, user.id.clone(), user.is_root);
@@ -366,17 +312,6 @@ async fn handle_events(
     let (ctrl_tx, ctrl_rx) = mpsc::channel(CTRL_QUEUE_CAP);
     let (mut ev_tx, ev_rx) = mpsc::channel(EVENT_QUEUE_CAP);
     let writer = tokio::spawn(run_writer(sink, ctrl_rx, ev_rx));
-    let mut last_mismatch = None;
-    if let Some(notice) = changed_mismatch(
-        &mut last_mismatch,
-        &ctx.version,
-        client_header.client_version.as_deref(),
-        client_header.client_api_version,
-    ) {
-        let _ = ctrl_tx.try_send(WriterControl::Frame(Message::Text(
-            version_mismatch_frame(notice).into(),
-        )));
-    }
     let mut topics: Option<HashSet<String>> = None;
     let mut ping = tokio::time::interval(PING_INTERVAL);
     ping.tick().await;
@@ -388,60 +323,6 @@ async fn handle_events(
     reauth.tick().await;
     let mut seen_generation = authenticated_generation;
     let mut retry_reauth = otto_rbac::tokens::revocation_generation() != seen_generation;
-    let mut last_sent_seq: u64 = 0;
-
-    // When the client supplies `since_bus_seq` on the handshake URL, run
-    // reconnect replay BEFORE entering the live select loop so replay is
-    // strictly ordered ahead of any live delivery (OT-38.25).
-    if let Some(since_seq) = client_header.since_bus_seq {
-        let reconnect_started = std::time::Instant::now();
-        if let Some(outcome) = replay_or_resync(
-            &ctx,
-            &user,
-            &topics,
-            &mut caches,
-            &mut events,
-            &ctrl_tx,
-            &mut ev_tx,
-            &mut last_sent_seq,
-            since_seq,
-            client_header.boot_id.as_deref(),
-        )
-        .await
-        {
-            let reconnect_ms = reconnect_started.elapsed().as_millis() as u64;
-            let now_s = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            crate::ws_fanout::record_reconnect_timing(crate::ws_fanout::ReconnectTimingSample {
-                session_ids: client_header.restored_sessions.clone(),
-                reconnect_ms,
-                replay_frames: outcome.replayed_frames,
-                required_snapshot: outcome.required_snapshot,
-                recorded_at: now_s,
-            });
-            if !client_header.restored_sessions.is_empty() {
-                let _ = ctrl_tx.try_send(WriterControl::Frame(Message::Text(
-                    reconnect_timing_frame(
-                        reconnect_ms,
-                        &client_header.restored_sessions,
-                        outcome.replayed_frames,
-                        outcome.required_snapshot,
-                    )
-                    .into(),
-                )));
-            }
-        } else {
-            drop(ev_tx);
-            drop(ctrl_tx);
-            writer.abort();
-            if let Some((conn, _)) = &ui {
-                ctx.ui_bridge.unregister(conn);
-            }
-            return;
-        }
-    }
 
     loop {
         if retry_reauth {
@@ -461,208 +342,76 @@ async fn handle_events(
             }
         }
         let skipped = tokio::select! {
-                    changed = rev_rx.changed() => {
-                        if changed.is_ok() && *rev_rx.borrow_and_update() != seen_generation {
-                            retry_reauth = true;
-                        }
-                        0
-                    }
-                    _ = reauth.tick() => { retry_reauth = true; 0 }
-                    _ = tokio::time::sleep(REVOCATION_POLL), if retry_reauth => 0,
-                    event = events.recv() => match event {
-                        Some(crate::ws_fanout::FanItem::Event(frame)) => {
-                            if frame.seq > 0 && frame.seq <= last_sent_seq {
-                                continue;
-                            }
-                            let event = &frame.event;
-                            if topics.as_ref().is_some_and(|t| !t.contains(event.type_name())) {
-                                continue;
-                            }
-                            caches.expire(std::time::Instant::now());
-                            let ok = allowed(&ctx, &user, event, &mut caches).await;
-                            caches.forget(event);
-                            if !ok {
-                                continue;
-                            }
-                            let Some(text) = frame.text_with_seq() else { continue };
-                            match ev_tx.try_send(Message::Text(text)) {
-                                Ok(()) => {
-                                    if frame.seq > last_sent_seq {
-                                        last_sent_seq = frame.seq;
-                                    }
-                                    continue;
-                                }
-                                Err(mpsc::error::TrySendError::Closed(_)) => break,
-                                Err(mpsc::error::TrySendError::Full(_)) => 1,
-                            }
-                        }
-                        Some(crate::ws_fanout::FanItem::Lagged(skipped)) => skipped,
-                        None => break,
-                    },
-                    _ = ping.tick() => {
-                        if inbound_expired(last_inbound.elapsed()) {
-                            tracing::debug!("events ws: no client frame within the liveness deadline — closing");
-                            break;
-                        }
-                        if ctrl_tx.try_send(WriterControl::Frame(Message::Ping(Bytes::new()))).is_err() {
-                            break;
-                        }
-                        0
-                    }
-                    frame = async { ui.as_mut()?.1.recv().await }, if ui.is_some() => {
-                        let Some(text) = frame else { break };
-                        if ctrl_tx.try_send(WriterControl::Frame(Message::Text(text.into()))).is_err() {
-                            break;
-                        }
-                        0
-                    },
-                    incoming = stream.next() => match incoming {
-                        Some(Ok(Message::Text(text))) => {
-                            last_inbound = std::time::Instant::now();
-                            if let Some(sub) = parse_subscribe_request(text.as_str()) {
-                                let reconnect_started = std::time::Instant::now();
-                                if let Some(notice) = changed_mismatch(
-            &mut last_mismatch, &ctx.version, sub.client_version.as_deref(), sub.client_api_version,
-        ) {
-            let _ = ctrl_tx.try_send(WriterControl::Frame(Message::Text(
-                version_mismatch_frame(notice).into(),
-            )));
-        }
-                let ack = subscribe_ack(sub.topics.as_ref(), events.latest_seq());
-                                topics = sub.topics;
-                                events.set_topics(topics.clone());
-                                if !replace_queue(&ctrl_tx, &mut ev_tx, QueueBoundary::Subscribe(ack)) {
-                                    break;
-                                }
-                                if let Some(since_seq) = sub.since_seq {
-                                    let Some(outcome) = replay_or_resync(
-                                        &ctx,
-                                        &user,
-                                        &topics,
-                                        &mut caches,
-                                        &mut events,
-                                        &ctrl_tx,
-                                        &mut ev_tx,
-                                        &mut last_sent_seq,
-                                        since_seq,
-                                        sub.boot_id.as_deref(),
-                                    )
-                                    .await
-                                    else {
-                                        break;
-                                    };
-                                    let reconnect_ms = reconnect_started.elapsed().as_millis() as u64;
-                                    let now_s = std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .map(|d| d.as_secs() as i64)
-                                        .unwrap_or(0);
-                                    crate::ws_fanout::record_reconnect_timing(
-                                        crate::ws_fanout::ReconnectTimingSample {
-                                            session_ids: sub.restored_sessions.clone(),
-                                            reconnect_ms,
-                                            replay_frames: outcome.replayed_frames,
-                                            required_snapshot: outcome.required_snapshot,
-                                            recorded_at: now_s,
-                                        },
-                                    );
-                                    if !sub.restored_sessions.is_empty() {
-                                        let _ = ctrl_tx.try_send(WriterControl::Frame(Message::Text(
-                                            reconnect_timing_frame(
-                                                reconnect_ms,
-                                                &sub.restored_sessions,
-                                                outcome.replayed_frames,
-                                                outcome.required_snapshot,
-                                            )
-                                            .into(),
-                                        )));
-                                    }
-                                }
-                                continue;
-                            }
-                            if let Some(since_seq) = parse_resume(text.as_str()) {
-                                let reconnect_started = std::time::Instant::now();
-                                let Some(outcome) = replay_or_resync(
-                                    &ctx,
-                                    &user,
-                                    &topics,
-                                    &mut caches,
-                                    &mut events,
-                                    &ctrl_tx,
-                                    &mut ev_tx,
-                                    &mut last_sent_seq,
-                                    since_seq,
-                                    None,
-                                )
-                                .await
-                                else {
-                                    break;
-                                };
-                                let reconnect_ms = reconnect_started.elapsed().as_millis() as u64;
-                                let now_s = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map(|d| d.as_secs() as i64)
-                                    .unwrap_or(0);
-                                crate::ws_fanout::record_reconnect_timing(
-                                    crate::ws_fanout::ReconnectTimingSample {
-                                        session_ids: Vec::new(),
-                                        reconnect_ms,
-                                        replay_frames: outcome.replayed_frames,
-                                        required_snapshot: outcome.required_snapshot,
-                                        recorded_at: now_s,
-                                    },
-                                );
-                                continue;
-                            }
-                            if let Some(done) = parse_reconnect_complete(text.as_str()) {
-                                let now_s = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map(|d| d.as_secs() as i64)
-                                    .unwrap_or(0);
-                                crate::ws_fanout::record_reconnect_timing(
-                                    crate::ws_fanout::ReconnectTimingSample {
-                                        session_ids: done.restored_sessions.clone(),
-                                        reconnect_ms: done.total_ms,
-                                        replay_frames: done.replay_frames,
-                                        required_snapshot: done.required_snapshot,
-                                        recorded_at: now_s,
-                                    },
-                                );
-                                let _ = ctrl_tx.try_send(WriterControl::Frame(Message::Text(
-                                    reconnect_timing_frame(
-                                        done.total_ms,
-                                        &done.restored_sessions,
-                                        done.replay_frames,
-                                        done.required_snapshot,
-                                    )
-                                    .into(),
-                                )));
-                                continue;
-                            }
-                            if let Some(sample) = parse_view_memory_sample(text.as_str()) {
-                                if let Some(tel) = ctx.telemetry.as_ref() {
-                                    tel.record_view_memory(&sample.view_id, &sample.route, sample.rss_mb);
-                                }
-                                continue;
-                            }
-                            if is_diagnostics_snapshot_request(text.as_str()) {
-                                let frame = diagnostics_snapshot_frame(&ctx, ui_capable && user.is_root);
-                                let _ = ctrl_tx.try_send(WriterControl::Frame(Message::Text(frame.into())));
-                                continue;
-                            }
-                            if let Some((conn, _)) = &ui {
-                                ctx.ui_bridge.on_client_frame(conn, text.as_str());
-                            }
-                            continue;
-                        }
-                        Some(Ok(_)) => { last_inbound = std::time::Instant::now(); 0 }
-                        _ => break,
-                    },
-                };
-        if skipped > 0 {
-            if !schedule_resync(&mut events, &ctrl_tx, &mut ev_tx, skipped) {
-                break;
+            changed = rev_rx.changed() => {
+                if changed.is_ok() && *rev_rx.borrow_and_update() != seen_generation {
+                    retry_reauth = true;
+                }
+                0
             }
-            last_sent_seq = last_sent_seq.max(events.latest_seq());
+            _ = reauth.tick() => { retry_reauth = true; 0 }
+            _ = tokio::time::sleep(REVOCATION_POLL), if retry_reauth => 0,
+            event = events.recv() => match event {
+                Some(crate::ws_fanout::FanItem::Event(frame)) => {
+                    let event = &frame.event;
+                    if topics.as_ref().is_some_and(|t| !t.contains(event.type_name())) {
+                        continue;
+                    }
+                    caches.expire(std::time::Instant::now());
+                    let ok = allowed(&ctx, &user, event, &mut caches).await;
+                    caches.forget(event);
+                    if !ok {
+                        continue;
+                    }
+                    let Some(text) = frame.text() else { continue };
+                    match ev_tx.try_send(Message::Text(text)) {
+                        Ok(()) => continue,
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        Err(mpsc::error::TrySendError::Full(_)) => 1,
+                    }
+                }
+                Some(crate::ws_fanout::FanItem::Lagged(skipped)) => skipped,
+                None => break,
+            },
+            _ = ping.tick() => {
+                if inbound_expired(last_inbound.elapsed()) {
+                    tracing::debug!("events ws: no client frame within the liveness deadline — closing");
+                    break;
+                }
+                if ctrl_tx.try_send(WriterControl::Frame(Message::Ping(Bytes::new()))).is_err() {
+                    break;
+                }
+                0
+            }
+            frame = async { ui.as_mut()?.1.recv().await }, if ui.is_some() => {
+                let Some(text) = frame else { break };
+                if ctrl_tx.try_send(WriterControl::Frame(Message::Text(text.into()))).is_err() {
+                    break;
+                }
+                0
+            },
+            incoming = stream.next() => match incoming {
+                Some(Ok(Message::Text(text))) => {
+                    last_inbound = std::time::Instant::now();
+                    if let Some(filter) = parse_subscribe(text.as_str()) {
+                        let ack = subscribe_ack(filter.as_ref());
+                        topics = filter;
+                        events.set_topics(topics.clone());
+                        if !replace_queue(&ctrl_tx, &mut ev_tx, QueueBoundary::Subscribe(ack)) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if let Some((conn, _)) = &ui {
+                        ctx.ui_bridge.on_client_frame(conn, text.as_str());
+                    }
+                    continue;
+                }
+                Some(Ok(_)) => { last_inbound = std::time::Instant::now(); 0 }
+                _ => break,
+            },
+        };
+        if skipped > 0 && !schedule_resync(&mut events, &ctrl_tx, &mut ev_tx, skipped) {
+            break;
         }
     }
     drop(ev_tx);
@@ -679,186 +428,255 @@ async fn handle_events(
     }
 }
 
-/// Build the live diagnostics snapshot frame delivered to desktop diagnostics
-/// panels over `/ws/events` (OT-38.21, OT-38.22, OT-38.23, OT-38.24, OT-38.28).
-fn diagnostics_snapshot_frame(ctx: &ServerCtx, global_access: bool) -> String {
-    // The global ring contains session IDs from multiple owners.
-    let reconnect_samples = if global_access {
-        crate::ws_fanout::recent_reconnect_timings()
-    } else {
-        Vec::new()
-    };
-    let (cpu_split, view_memory, upgrade_latency, storage_split) = if global_access {
-        match ctx.telemetry.as_ref() {
-            Some(tel) => (
-                tel.latest_cpu_workload_split(),
-                tel.view_memory_growth(),
-                tel.upgrade_latency_comparison(),
-                Some(tel.storage_timing_split()),
-            ),
-            None => (None, Vec::new(), None, None),
-        }
-    } else {
-        (None, Vec::new(), None, None)
-    };
+const MAX_TOPICS: usize = 64;
+const MAX_TOPIC_LEN: usize = 64;
+
+fn parse_subscribe(text: &str) -> Option<Option<HashSet<String>>> {
+    #[derive(Deserialize)]
+    struct Subscribe {
+        #[serde(rename = "type")]
+        kind: String,
+        topics: Vec<String>,
+    }
+    let f: Subscribe = serde_json::from_str(text).ok()?;
+    if f.kind != "subscribe"
+        || f.topics.len() > MAX_TOPICS
+        || f.topics
+            .iter()
+            .any(|t| t.is_empty() || t.len() > MAX_TOPIC_LEN)
+    {
+        return None;
+    }
+    Some((!f.topics.is_empty()).then(|| f.topics.into_iter().collect()))
+}
+
+fn subscribe_ack(filter: Option<&HashSet<String>>) -> String {
+    let topics = filter.map(|t| {
+        let mut v: Vec<&String> = t.iter().collect();
+        v.sort();
+        v
+    });
     serde_json::json!({
-        "type": "diagnostics_snapshot",
+        "type": "subscribe_ack",
+        "topics": topics,
         "boot_id": crate::transport::boot_id(),
-        "cpu_split": cpu_split,
-        "view_memory": view_memory,
-        "upgrade_latency": upgrade_latency,
-        "storage_split": storage_split,
-        "reconnect_samples": reconnect_samples,
     })
     .to_string()
 }
 
-#[cfg(test)]
-fn parse_subscribe(text: &str) -> Option<Option<HashSet<String>>> {
-    parse_subscribe_request(text).map(|r| r.topics)
+fn resync_frame(skipped: u64) -> String {
+    serde_json::json!({ "type": "resync", "skipped": skipped }).to_string()
 }
 
-fn parse_resume(text: &str) -> Option<u64> {
-    #[derive(Deserialize)]
-    struct Resume {
-        #[serde(rename = "type")]
-        kind: String,
-        #[serde(alias = "since_seq")]
-        since_bus_seq: u64,
-    }
-    let r: Resume = serde_json::from_str(text).ok()?;
-    (r.kind == "resume").then_some(r.since_bus_seq)
+/// How a single event is scoped on the wire.
+enum Scope<'a> {
+    Everyone,
+    User(&'a Option<Id>),
+    Workspace(&'a Id),
+    Session {
+        workspace_id: &'a Id,
+        session_id: &'a Id,
+        owner: Option<&'a Id>,
+    },
+    Owner(&'a Id),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ReplayOutcome {
-    replayed_frames: u64,
-    required_snapshot: bool,
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn replay_or_resync(
-    ctx: &ServerCtx,
-    user: &User,
-    topics: &Option<HashSet<String>>,
-    caches: &mut AuthCaches,
-    events: &mut crate::ws_fanout::FanSubscription,
-    ctrl_tx: &mpsc::Sender<WriterControl>,
-    ev_tx: &mut mpsc::Sender<Message>,
-    last_sent_seq: &mut u64,
-    since_seq: u64,
-    prior_boot: Option<&str>,
-) -> Option<ReplayOutcome> {
-    // If live delivery already raced ahead of the client's resume cursor
-    // (`since_seq < *last_sent_seq`), frames in `(since_seq, *last_sent_seq)`
-    // cannot be spliced in-order without risking gaps. Force a snapshot resync
-    // so the client reconciles cleanly instead of silently suppressing them
-    // (OT-38.25).
-    // A prior daemon can have the same numeric cursor. Never replay
-    // unrelated events when the connection belongs to a different boot.
-    let boot_changed = prior_boot.is_some_and(|id| id != crate::transport::boot_id());
-    if boot_changed || (*last_sent_seq > 0 && since_seq < *last_sent_seq) {
-        let latest_seq = (*last_sent_seq).max(events.latest_seq());
-        let skipped = if boot_changed {
-            0
-        } else {
-            latest_seq.saturating_sub(since_seq).max(1)
-        };
-        let ok = replace_queue(
-            ctrl_tx,
-            ev_tx,
-            QueueBoundary::Resync {
-                skipped,
-                latest_seq,
-            },
-        );
-        if ok {
-            *last_sent_seq = latest_seq;
-            return Some(ReplayOutcome {
-                replayed_frames: 0,
-                required_snapshot: true,
-            });
-        }
-        return None;
-    }
-
-    match events.replay_since(since_seq) {
-        crate::ws_fanout::ReplayResult::Replayed { frames, latest_seq } => {
-            let mut replayed_frames = 0u64;
-            for frame in frames {
-                if frame.seq > 0 && frame.seq <= *last_sent_seq {
-                    continue;
-                }
-                if topics
-                    .as_ref()
-                    .is_some_and(|t| !t.contains(frame.event.type_name()))
-                {
-                    continue;
-                }
-                caches.expire(std::time::Instant::now());
-                let ok = allowed(ctx, user, &frame.event, caches).await;
-                caches.forget(&frame.event);
-                if !ok {
-                    continue;
-                }
-                let Some(text) = frame.text_with_seq() else {
-                    continue;
-                };
-                match ev_tx.try_send(Message::Text(text)) {
-                    Ok(()) => {
-                        replayed_frames = replayed_frames.saturating_add(1);
-                        if frame.seq > *last_sent_seq {
-                            *last_sent_seq = frame.seq;
-                        }
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => return None,
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        let ok = schedule_resync(events, ctrl_tx, ev_tx, 1);
-                        if ok {
-                            *last_sent_seq = (*last_sent_seq).max(events.latest_seq());
-                            return Some(ReplayOutcome {
-                                replayed_frames,
-                                required_snapshot: true,
-                            });
-                        }
-                        return None;
-                    }
-                }
-            }
-            *last_sent_seq = (*last_sent_seq).max(latest_seq);
-            Some(ReplayOutcome {
-                replayed_frames,
-                required_snapshot: false,
-            })
-        }
-        crate::ws_fanout::ReplayResult::Missed {
-            skipped,
-            latest_seq,
+/// Classify an event into its delivery [`Scope`]. Pure (no I/O), so the routing
+/// table is exercised directly by the unit tests below.
+fn scope_of(event: &Event) -> Scope<'_> {
+    match event {
+        Event::Notice { .. } => Scope::Everyone,
+        Event::Notification { user_id, .. } => Scope::User(user_id),
+        // Session-family events carry `session_id` + `workspace_id`; the owner is
+        // resolved lazily. `SessionCreated` carries the full `Session`, so its
+        // owner (`created_by`) is known without a lookup.
+        Event::SessionStatus {
+            session_id,
+            workspace_id,
             ..
-        } => {
-            let ok = replace_queue(
-                ctrl_tx,
-                ev_tx,
-                QueueBoundary::Resync {
-                    skipped,
-                    latest_seq,
-                },
-            );
-            if ok {
-                *last_sent_seq = (*last_sent_seq).max(latest_seq);
-                Some(ReplayOutcome {
-                    replayed_frames: 0,
-                    required_snapshot: true,
-                })
-            } else {
-                None
-            }
         }
+        | Event::SessionMetaUpdated {
+            session_id,
+            workspace_id,
+            ..
+        }
+        | Event::TrailAppended {
+            session_id,
+            workspace_id,
+            ..
+        }
+        | Event::TasksUpdated {
+            session_id,
+            workspace_id,
+            ..
+        }
+        // Conversation view: transcript prose / tool output and produced
+        // artifacts are session-private, exactly like the trail.
+        | Event::TranscriptAppended {
+            session_id,
+            workspace_id,
+            ..
+        }
+        | Event::TranscriptLive {
+            session_id,
+            workspace_id,
+            ..
+        }
+        | Event::ArtifactAdded {
+            session_id,
+            workspace_id,
+            ..
+        } => Scope::Session {
+            workspace_id,
+            session_id,
+            owner: None,
+        },
+        Event::SessionRenamed {
+            session_id,
+            workspace_id,
+            ..
+        }
+        | Event::SessionAttention {
+            session_id,
+            workspace_id,
+            ..
+        } => Scope::Session {
+            workspace_id,
+            session_id,
+            owner: None,
+        },
+        // No `sessions` row (runtime, or already deleted): the owner rides the event.
+        Event::AgentRuntimeEvent {
+            workspace_id,
+            session_id,
+            owner_id,
+            ..
+        }
+        | Event::SessionRemoved {
+            workspace_id,
+            session_id,
+            owner_id,
+        } => Scope::Session {
+            workspace_id,
+            session_id,
+            owner: Some(owner_id),
+        },
+        Event::SessionCreated { session } | Event::SessionArchiveChanged { session } => Scope::Session {
+            workspace_id: &session.workspace_id,
+            session_id: &session.id,
+            owner: Some(&session.created_by),
+        },
+        // Improvement (self-reflection) events are workspace-scoped — gate them
+        // on viewer access to that workspace, but with no owner axis.
+        Event::ImprovementRunStarted { workspace_id, .. }
+        | Event::ImprovementRunFinished { workspace_id, .. }
+        | Event::ImprovementEditApplied { workspace_id, .. }
+        | Event::ImprovementApprovalPending { workspace_id, .. }
+        // Product events are workspace-scoped.
+        | Event::ProductChanged { workspace_id, .. }
+        | Event::PlanRun { workspace_id, .. }
+        // Review, workflow, and skill-eval events are workspace-scoped too.
+        | Event::ReviewChanged { workspace_id, .. }
+        | Event::WorkflowRunUpdated { workspace_id, .. }
+        | Event::SkillEvalUpdated { workspace_id, .. }
+        | Event::SkillReviewUpdated { workspace_id, .. }
+        // Live canvas-document edits + the agent-session-started signal go to the
+        // scene's workspace members.
+        | Event::CanvasUpdated { workspace_id, .. }
+        // API-client history writes go to every member of the request's workspace.
+        | Event::ApiHistoryAppended { workspace_id, .. }
+        | Event::ApiRunProgress { workspace_id, .. }
+        | Event::ApiClientChanged { workspace_id, .. }
+        | Event::CanvasSessionStarted { workspace_id, .. }
+        // A session's referenced-scenes set changed — workspace-member scoped like
+        // the other canvas events (Canvas is a workspace-shared tool).
+        | Event::CanvasRefsChanged { workspace_id, .. }
+        // A watched repo's working tree changed: its workspace's members (the
+        // REST status read applies the per-repo role check).
+        | Event::RepoStatusChanged { workspace_id, .. }
+        // Browser tab/annotation updates go to the workspace's members, like
+        // the other canvas-family live-edit events.
+        | Event::BrowserTabUpdated { workspace_id, .. }
+        | Event::BrowserAnnotationAdded { workspace_id, .. }
+        // A remote live session's lifecycle tick (no URL/title — owner-private
+        // details stay on the per-tab REST/WS surface).
+        | Event::BrowserLiveSessionUpdated { workspace_id, .. }
+        // Live mockup-source edits + the mockup-agent-started signal go to the
+        // story's workspace members (same delivery as canvas).
+        | Event::MockupUpdated { workspace_id, .. }
+        | Event::MockupSessionStarted { workspace_id, .. }
+        // Design Hall graph events (artifact content/meta, link moves, captured
+        // learning signals) go to the artifact's workspace members, exactly like
+        // the canvas/mockup live-edit events they supersede.
+        | Event::DesignArtifactUpdated { workspace_id, .. }
+        | Event::DesignLinkUpdated { workspace_id, .. }
+        | Event::DesignLearningUpdate { workspace_id, .. }
+        // Design-assist turn states + variant-run completion: workspace
+        // members, like the canvas/mockup agent-session-started signals.
+        | Event::DesignAssistUpdated { workspace_id, .. }
+        | Event::DesignVariantsReady { workspace_id, .. }
+        | Event::DesignSourceChanged { workspace_id, .. }
+        // Live DB-Assistant answer edits + the assist-agent-started signal +
+        // live agent MCP DB activity go to the workspace members.
+        | Event::DbAssistUpdated { workspace_id, .. }
+        | Event::DbAssistSessionStarted { workspace_id, .. }
+        | Event::DbMcpActivity { workspace_id, .. }
+        // Findings-workflow events (status changes, agent-action started) are
+        // workspace-scoped, like reviews.
+        | Event::FindingUpdated { workspace_id, .. }
+        | Event::FindingActionStarted { workspace_id, .. }
+        // Budget-exceeded alerts are scoped to the workspace that crossed the cap
+        // (it carries `workspace_id`), so they go to that workspace's members.
+        | Event::BudgetExceeded { workspace_id, .. }
+        | Event::ScheduledTaskRunUpdated { workspace_id, .. }
+        | Event::ThreadFlowUpdated { workspace_id, .. }
+        | Event::PersonalAgentRunUpdated { workspace_id, .. }
+        | Event::PersonalAgentActivity { workspace_id, .. }
+        | Event::PersonalAgentChanged { workspace_id, .. }
+        | Event::AgentRoomMessage { workspace_id, .. } => Scope::Workspace(workspace_id),
+        // Usage tick, self-improvement updates, and insight-ready are global
+        // (no workspace axis — insights are a cross-workspace cadence report).
+        // Deliver them to every authenticated client, matching the `Notice` pattern.
+        Event::UsageMetricsTick { .. }
+        | Event::ImprovementUpdated { .. }
+        | Event::InsightReady { .. } => Scope::Everyone,
+        // AWS / Kubernetes console registries are global libraries (like
+        // connections); the install-job ticks are machine-wide.
+        Event::AwsAccountUpdated { .. }
+        | Event::AwsInstallUpdated { .. }
+        | Event::K8sClusterUpdated { .. }
+        | Event::K8sInstallUpdated { .. }
+        // The Chromium download job is machine-wide, like the k8s installer.
+        | Event::BrowserEngineInstallUpdated { .. }
+        | Event::K8sMonitorCycle { .. } => Scope::Everyone,
+        // MCP approval invalidations go to the approval's workspace members.
+        // Workspace-less ones (and the row-less consume/expiry signals) carry
+        // only an opaque id + status — no title/tool/args — so every
+        // authenticated client may use them as a "refetch your list" cue; the
+        // REST list applies visibility. Same for the access-changed cue.
+        Event::McpApprovalChanged {
+            workspace_id: Some(workspace_id),
+            ..
+        } => Scope::Workspace(workspace_id),
+        Event::McpApprovalChanged {
+            workspace_id: None, ..
+        }
+        | Event::ResourceAccessChanged { .. }
+        // The connection-library cue carries no data; the list route applies
+        // visibility on the refetch.
+        | Event::ConnectionsChanged { .. } => Scope::Everyone,
+        // Agent UI control asks ONLY the session's owner (the one person who
+        // can grant it) — not workspace admins, not root.
+        Event::UiControlRequested { user_id, .. }
+        // A secret request is the thread owner's alone.
+        | Event::SecretRequestUpdated { user_id, .. }
+        // A notice-list change (read/dismiss) cues only the actor's windows.
+        | Event::NotificationsChanged { user_id }
+        // Folder paths of one IDE window's project: its user's alone.
+        | Event::IdeFsChanged { user_id, .. }
+        // A DB Watch checkpoint cue: the watch's creator alone.
+        | Event::IdeDbWatchCheckpoint { user_id, .. } => Scope::Owner(user_id),
     }
-}
-
-fn subscribe_ack(filter: Option<&HashSet<String>>, latest_seq: u64) -> String {
-    otto_events::protocol::subscribe_ack(filter, latest_seq, crate::transport::boot_id())
 }
 
 const AUTH_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -991,20 +809,12 @@ async fn allowed(ctx: &ServerCtx, user: &User, event: &Event, caches: &mut AuthC
     let role = match caches.roles.get(workspace_id) {
         Some(role) => *role,
         None => {
-            let q_start = std::time::Instant::now();
             let role = ctx
                 .workspaces
                 .role_of(user, workspace_id)
                 .await
                 .ok()
                 .flatten();
-            if let Some(tel) = ctx.telemetry.as_ref() {
-                tel.record_storage_timing(
-                    "ws_events.workspace_role.query_exec",
-                    otto_telemetry::diagnostics::StorageTimingKind::QueryExecution,
-                    q_start.elapsed().as_secs_f64() * 1000.0,
-                );
-            }
             caches.roles.insert(workspace_id.clone(), role);
             role
         }
@@ -1112,36 +922,19 @@ mod tests {
     }
 
     #[test]
-    fn subscribe_ack_carries_sorted_topics_boot_id_and_latest_seq() {
+    fn subscribe_ack_carries_sorted_topics_and_boot_id() {
         let set: std::collections::HashSet<String> = ["notification", "mcp_approval_changed"]
             .map(String::from)
             .into();
-        let v: serde_json::Value = serde_json::from_str(&subscribe_ack(Some(&set), 17)).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&subscribe_ack(Some(&set))).unwrap();
         assert_eq!(v["type"], "subscribe_ack");
         assert_eq!(
             v["topics"],
             serde_json::json!(["mcp_approval_changed", "notification"])
         );
         assert_eq!(v["boot_id"], crate::transport::boot_id());
-        assert_eq!(v["latest_bus_seq"], 17);
-        let v: serde_json::Value = serde_json::from_str(&subscribe_ack(None, 0)).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&subscribe_ack(None)).unwrap();
         assert!(v["topics"].is_null());
-        assert_eq!(v["latest_bus_seq"], 0);
-    }
-
-    #[test]
-    fn subscribe_and_resume_frames_parse_since_seq() {
-        let req = parse_subscribe_request(
-            r#"{"type":"subscribe","topics":["notice"],"since_bus_seq":42}"#,
-        )
-        .expect("valid subscribe with since_bus_seq");
-        assert_eq!(req.since_seq, Some(42));
-        assert!(req.topics.unwrap().contains("notice"));
-        assert_eq!(
-            parse_resume(r#"{"type":"resume","since_bus_seq":99}"#),
-            Some(99)
-        );
-        assert_eq!(parse_resume(r#"{"type":"other","since_bus_seq":99}"#), None);
     }
 
     #[test]
@@ -1173,17 +966,8 @@ mod tests {
 
     #[test]
     fn resync_frame_shape() {
-        let v: serde_json::Value = serde_json::from_str(&resync_frame(42, 128)).unwrap();
-        assert_eq!(
-            v,
-            serde_json::json!({
-                "type": "resync",
-                "missed_events": true,
-                "boot_id": crate::transport::boot_id(),
-                "skipped": 42,
-                "latest_bus_seq": 128,
-            })
-        );
+        let v: serde_json::Value = serde_json::from_str(&resync_frame(42)).unwrap();
+        assert_eq!(v, serde_json::json!({"type": "resync", "skipped": 42}));
     }
 
     #[tokio::test]
@@ -1196,10 +980,7 @@ mod tests {
         assert!(replace_queue(
             &ctrl_tx,
             &mut ev_tx,
-            QueueBoundary::Resync {
-                skipped: 1,
-                latest_seq: 99,
-            }
+            QueueBoundary::Resync(1)
         ));
         ev_tx.try_send(Message::Text("fresh".into())).unwrap();
 
@@ -1212,7 +993,7 @@ mod tests {
             },
         ));
         let writer = tokio::spawn(run_writer(sink, ctrl_rx, ev_rx));
-        let resync = resync_frame(1 + EVENT_QUEUE_CAP as u64, 99);
+        let resync = resync_frame(1 + EVENT_QUEUE_CAP as u64);
         for expected in [resync, "fresh".into()] {
             let received = tokio::time::timeout(Duration::from_secs(2), sent_rx.recv())
                 .await
@@ -1223,294 +1004,6 @@ mod tests {
         drop(ev_tx);
         writer.await.unwrap();
         assert!(sent_rx.recv().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn resync_survives_backlog_larger_than_512_without_dropping_socket() {
-        let (ctrl_tx, ctrl_rx) = mpsc::channel(CTRL_QUEUE_CAP);
-        let (mut ev_tx, ev_rx) = mpsc::channel(EVENT_QUEUE_CAP);
-        let (bus, _keep) = tokio::sync::broadcast::channel(1024);
-        let mut fanout = crate::ws_fanout::subscribe_filtered(&bus, "user".into(), false);
-        for i in 0..640 {
-            let _ = bus.send(Event::Notice {
-                level: "info".into(),
-                title: format!("burst-{i}"),
-                body: String::new(),
-            });
-        }
-        // Let the hub pump ingest the burst into the subscriber queue + lag counter.
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while fanout.latest_seq() < 640 && std::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        assert!(
-            schedule_resync(&mut fanout, &ctrl_tx, &mut ev_tx, 1),
-            "burst > 512 must emit resync instead of silently dropping the socket"
-        );
-        let (sent_tx, mut sent_rx) = mpsc::unbounded_channel();
-        let sink = Box::pin(futures_util::sink::unfold(
-            sent_tx,
-            |tx, frame| async move {
-                tx.send(frame).map_err(|_| ())?;
-                Ok::<_, ()>(tx)
-            },
-        ));
-        let writer = tokio::spawn(run_writer(sink, ctrl_rx, ev_rx));
-        let frame = tokio::time::timeout(Duration::from_secs(2), sent_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let Message::Text(text) = frame else {
-            panic!("expected resync text frame");
-        };
-        let parsed: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
-        assert_eq!(parsed["type"], "resync");
-        assert_eq!(parsed["missed_events"], true);
-        assert!(parsed["skipped"].as_u64().unwrap() >= 640);
-        assert!(parsed["latest_bus_seq"].as_u64().unwrap() >= 640);
-        drop(ctrl_tx);
-        drop(ev_tx);
-        writer.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn different_boot_forces_snapshot_and_non_root_gets_no_global_diagnostics() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let pool = crate::test_support::mem_pool().await;
-        let ctx = ServerCtx::for_tests(&pool, tmp.path().to_path_buf()).await;
-        let alice = user("alice", false);
-        let (ctrl_tx, mut ctrl_rx) = mpsc::channel(CTRL_QUEUE_CAP);
-        let (mut ev_tx, _ev_rx) = mpsc::channel(EVENT_QUEUE_CAP);
-        let (bus, _keep) = tokio::sync::broadcast::channel(1024);
-        let mut events = crate::ws_fanout::subscribe_filtered(&bus, alice.id.clone(), false);
-        let mut last = 0;
-        let result = replay_or_resync(
-            &ctx,
-            &alice,
-            &None,
-            &mut AuthCaches::new(std::time::Instant::now()),
-            &mut events,
-            &ctrl_tx,
-            &mut ev_tx,
-            &mut last,
-            0,
-            Some("previous-boot"),
-        )
-        .await
-        .unwrap();
-        assert!(result.required_snapshot);
-        assert_eq!(result.replayed_frames, 0);
-        assert!(matches!(
-            ctrl_rx.try_recv(),
-            Ok(WriterControl::Replace(
-                QueueBoundary::Resync { skipped: 0, .. },
-                _
-            ))
-        ));
-        let frame: serde_json::Value =
-            serde_json::from_str(&diagnostics_snapshot_frame(&ctx, alice.is_root)).unwrap();
-        assert_eq!(frame["boot_id"], crate::transport::boot_id());
-        assert_eq!(frame["reconnect_samples"], serde_json::json!([]));
-        assert_eq!(frame["view_memory"], serde_json::json!([]));
-        assert!(frame["cpu_split"].is_null());
-        assert!(frame["storage_split"].is_null());
-        assert!(frame["upgrade_latency"].is_null());
-    }
-
-    #[tokio::test]
-    async fn replay_or_resync_replays_in_window_and_emits_resync_after_window() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let pool = crate::test_support::mem_pool().await;
-        let ctx = ServerCtx::for_tests(&pool, tmp.path().to_path_buf()).await;
-        let alice = user("alice", false);
-        let mut caches = AuthCaches::new(std::time::Instant::now());
-        let (ctrl_tx, ctrl_rx) = mpsc::channel(CTRL_QUEUE_CAP);
-        let (mut ev_tx, ev_rx) = mpsc::channel(EVENT_QUEUE_CAP);
-        let (bus, _keep) = tokio::sync::broadcast::channel(1024);
-        let mut fanout = crate::ws_fanout::subscribe_filtered(&bus, alice.id.clone(), false);
-
-        for i in 1..=4 {
-            let _ = bus.send(Event::Notice {
-                level: "info".into(),
-                title: format!("msg-{i}"),
-                body: String::new(),
-            });
-        }
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while fanout.latest_seq() < 4 && std::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-
-        // In-window resume from seq 2 replays only seq 3 and seq 4 (no duplicates).
-        let mut last_sent_seq = 2;
-        assert!(replay_or_resync(
-            &ctx,
-            &alice,
-            &None,
-            &mut caches,
-            &mut fanout,
-            &ctrl_tx,
-            &mut ev_tx,
-            &mut last_sent_seq,
-            2,
-            None,
-        )
-        .await
-        .is_some());
-        assert_eq!(last_sent_seq, 4);
-
-        // Overflow past the replay window, then resume from seq 2 → resync frame.
-        let overflow = crate::ws_fanout::REPLAY_RING_CAPACITY + 20;
-        for i in 0..overflow {
-            let _ = bus.send(Event::Notice {
-                level: "info".into(),
-                title: format!("evict-{i}"),
-                body: String::new(),
-            });
-        }
-        let target = 4 + overflow as u64;
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while fanout.latest_seq() < target && std::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        assert!(replay_or_resync(
-            &ctx,
-            &alice,
-            &None,
-            &mut caches,
-            &mut fanout,
-            &ctrl_tx,
-            &mut ev_tx,
-            &mut last_sent_seq,
-            2,
-            None,
-        )
-        .await
-        .is_some());
-        assert_eq!(last_sent_seq, target);
-
-        let (sent_tx, mut sent_rx) = mpsc::unbounded_channel();
-        let sink = Box::pin(futures_util::sink::unfold(
-            sent_tx,
-            |tx, frame| async move {
-                tx.send(frame).map_err(|_| ())?;
-                Ok::<_, ()>(tx)
-            },
-        ));
-        let writer = tokio::spawn(run_writer(sink, ctrl_rx, ev_rx));
-        let frame = tokio::time::timeout(Duration::from_secs(2), sent_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let Message::Text(text) = frame else {
-            panic!("expected resync text frame");
-        };
-        let parsed: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
-        assert_eq!(parsed["type"], "resync");
-        assert_eq!(parsed["missed_events"], true);
-        assert_eq!(parsed["latest_bus_seq"].as_u64(), Some(target));
-        assert!(parsed["skipped"].as_u64().unwrap() >= target - 2);
-        drop(ctrl_tx);
-        drop(ev_tx);
-        writer.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn early_live_event_before_resume_triggers_snapshot_resync_instead_of_dropping() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let pool = crate::test_support::mem_pool().await;
-        let ctx = ServerCtx::for_tests(&pool, tmp.path().to_path_buf()).await;
-        let alice = user("alice", false);
-        let mut caches = AuthCaches::new(std::time::Instant::now());
-        let (ctrl_tx, ctrl_rx) = mpsc::channel(CTRL_QUEUE_CAP);
-        let (mut ev_tx, ev_rx) = mpsc::channel(EVENT_QUEUE_CAP);
-        let (bus, _keep) = tokio::sync::broadcast::channel(64);
-        let mut fanout = crate::ws_fanout::subscribe_filtered(&bus, alice.id.clone(), false);
-
-        for i in 1..=8 {
-            let _ = bus.send(Event::Notice {
-                level: "info".into(),
-                title: format!("ev-{i}"),
-                body: String::new(),
-            });
-        }
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while fanout.latest_seq() < 8 && std::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-
-        // Simulate live frame 8 already having been delivered before `subscribe(since_bus_seq: 5)`.
-        let mut last_sent_seq = 8;
-        let outcome = replay_or_resync(
-            &ctx,
-            &alice,
-            &None,
-            &mut caches,
-            &mut fanout,
-            &ctrl_tx,
-            &mut ev_tx,
-            &mut last_sent_seq,
-            5,
-            None,
-        )
-        .await
-        .expect("resync outcome");
-        assert!(
-            outcome.required_snapshot,
-            "early live event racing ahead of since_bus_seq must request snapshot resync"
-        );
-        assert_eq!(outcome.replayed_frames, 0);
-
-        let (sent_tx, mut sent_rx) = mpsc::unbounded_channel();
-        let sink = Box::pin(futures_util::sink::unfold(
-            sent_tx,
-            |tx, frame| async move {
-                tx.send(frame).map_err(|_| ())?;
-                Ok::<_, ()>(tx)
-            },
-        ));
-        let writer = tokio::spawn(run_writer(sink, ctrl_rx, ev_rx));
-        let frame = tokio::time::timeout(Duration::from_secs(2), sent_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let Message::Text(text) = frame else {
-            panic!("expected resync text frame");
-        };
-        let parsed: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
-        assert_eq!(parsed["type"], "resync");
-        assert_eq!(parsed["latest_bus_seq"].as_u64(), Some(8));
-        assert!(parsed["skipped"].as_u64().unwrap() >= 3);
-        drop(ctrl_tx);
-        drop(ev_tx);
-        writer.await.unwrap();
-    }
-
-    #[test]
-    fn handshake_query_and_reconnect_complete_parsing() {
-        let headers = HeaderMap::new();
-        let q = EventsWsQuery {
-            client_version: Some("0.8.5".into()),
-            client_api_version: Some(2),
-            since_bus_seq: Some(42),
-            boot_id: Some(" boot-z ".into()),
-            restored_sessions: Some("s1, s2, ".into()),
-        };
-        let parsed = client_version_from_handshake(&headers, &q);
-        assert_eq!(parsed.client_version.as_deref(), Some("0.8.5"));
-        assert_eq!(parsed.client_api_version, Some(2));
-        assert_eq!(parsed.since_bus_seq, Some(42));
-        assert_eq!(parsed.boot_id.as_deref(), Some("boot-z"));
-        assert_eq!(parsed.restored_sessions, vec!["s1", "s2"]);
-
-        let done = parse_reconnect_complete(
-            r#"{"type":"reconnect_complete","restored_sessions":["s1","s2"],"total_ms":415,"replay_frames":3,"required_snapshot":true}"#,
-        )
-        .expect("reconnect_complete");
-        assert_eq!(done.total_ms, 415);
-        assert_eq!(done.replay_frames, 3);
-        assert!(done.required_snapshot);
-        assert_eq!(done.restored_sessions, vec!["s1", "s2"]);
     }
 
     #[tokio::test]
@@ -1539,7 +1032,7 @@ mod tests {
             if matches!(f.event, Event::Notice { .. })));
 
         ev_tx.try_send(Message::Text("before".into())).unwrap();
-        let ack = subscribe_ack(Some(&topics), fanout.latest_seq());
+        let ack = subscribe_ack(Some(&topics));
         assert!(replace_queue(
             &ctrl_tx,
             &mut ev_tx,
@@ -1555,7 +1048,7 @@ mod tests {
             },
         ));
         let writer = tokio::spawn(run_writer(sink, ctrl_rx, ev_rx));
-        for expected in [resync_frame(2, 0), "before".into(), ack, "after".into()] {
+        for expected in [resync_frame(2), "before".into(), ack, "after".into()] {
             let received = tokio::time::timeout(Duration::from_secs(2), sent_rx.recv())
                 .await
                 .unwrap();
@@ -2150,93 +1643,5 @@ mod tests {
         assert!(!inbound_expired(PING_INTERVAL));
         assert!(!inbound_expired(INBOUND_DEADLINE));
         assert!(inbound_expired(INBOUND_DEADLINE + Duration::from_secs(1)));
-    }
-
-    #[test]
-    fn repeat_subscriptions_report_only_new_mismatches() {
-        let mut last = None;
-        let running = "0.8.6-rc.4";
-        let api = DAEMON_API_VERSION;
-        assert!(changed_mismatch(&mut last, running, Some(running), Some(api)).is_none());
-        let outdated = Some("0.7.0");
-        assert_eq!(
-            changed_mismatch(&mut last, running, outdated, Some(api))
-                .unwrap()
-                .daemon_version,
-            running
-        );
-        assert!(changed_mismatch(&mut last, running, None, None).is_none());
-        assert!(changed_mismatch(&mut last, running, outdated, Some(api)).is_none());
-        assert_eq!(
-            changed_mismatch(&mut last, running, outdated, Some(api + 1))
-                .unwrap()
-                .severity,
-            "breaking"
-        );
-        assert!(changed_mismatch(&mut last, running, Some(running), Some(api)).is_none());
-        assert!(last.is_none());
-    }
-
-    #[test]
-    fn reports_remote_web_client_version_and_api_mismatches() {
-        assert!(evaluate_client_version(Some("0.8.6"), Some(1), "0.8.6", 1).is_none());
-
-        let minor =
-            evaluate_client_version(Some("0.8.4"), Some(1), "0.8.6", 1).expect("version skew");
-        assert_eq!(minor.severity, "minor");
-        assert!(minor.detail.contains("v0.8.4"), "{}", minor.detail);
-        let frame = version_mismatch_frame(&minor);
-        assert!(frame.contains("\"type\":\"version_mismatch\""), "{frame}");
-
-        let breaking =
-            evaluate_client_version(Some("0.8.6"), Some(2), "0.8.6", 1).expect("API skew");
-        assert_eq!(breaking.severity, "breaking");
-        assert!(breaking.detail.contains("API v2"), "{}", breaking.detail);
-    }
-
-    #[test]
-    fn subscribe_request_parses_client_version_and_restored_sessions_for_reconnect_timing() {
-        let parsed = parse_subscribe_request(
-            r#"{"type":"subscribe","topics":["session_status"],"since_seq":42,"client_version":"0.8.5","client_api_version":1,"restored_sessions":["s-1","s-2"]}"#,
-        )
-        .expect("valid subscribe with reconnect metadata");
-        assert_eq!(parsed.since_seq, Some(42));
-        assert_eq!(parsed.client_version.as_deref(), Some("0.8.5"));
-        assert_eq!(parsed.client_api_version, Some(1));
-        assert_eq!(parsed.restored_sessions, vec!["s-1", "s-2"]);
-
-        let frame = reconnect_timing_frame(88, &parsed.restored_sessions, 5, false);
-        assert!(frame.contains("\"type\":\"reconnect_timing\""), "{frame}");
-        assert!(frame.contains("\"reconnect_ms\":88"), "{frame}");
-    }
-
-    #[test]
-    fn parses_view_memory_sample_diagnostics_request_and_boot_scoped_resync_ot38_23_25() {
-        let sample = parse_view_memory_sample(
-            r#"{"type":"view_memory_sample","view_id":"main","route":"/threads/t-1","rss_mb":142.5}"#,
-        )
-        .expect("valid view_memory_sample");
-        assert_eq!(sample.view_id, "main");
-        assert_eq!(sample.route, "/threads/t-1");
-        assert!((sample.rss_mb - 142.5).abs() < 0.01);
-        assert!(parse_view_memory_sample(
-            r#"{"type":"view_memory_sample","view_id":"","route":"/","rss_mb":10}"#
-        )
-        .is_none());
-
-        assert!(is_diagnostics_snapshot_request(
-            r#"{"type":"diagnostics_snapshot"}"#
-        ));
-        assert!(!is_diagnostics_snapshot_request(r#"{"type":"ping"}"#));
-
-        let resync = resync_frame(3, 12);
-        assert!(resync.contains("\"boot_id\""), "{resync}");
-        assert!(resync.contains("\"latest_bus_seq\":12"), "{resync}");
-
-        let sub = parse_subscribe_request(
-            r#"{"type":"subscribe","topics":["notice"],"since_bus_seq":100,"boot_id":"boot-old"}"#,
-        )
-        .expect("subscribe with boot_id");
-        assert_eq!(sub.boot_id.as_deref(), Some("boot-old"));
     }
 }

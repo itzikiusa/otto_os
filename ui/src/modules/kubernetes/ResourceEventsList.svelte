@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { groupEvents, skew } from './investigation';
   import Badge from '../../lib/components/Badge.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { ListWindow } from '../../lib/listWindow.svelte';
@@ -20,13 +19,12 @@
   }
   let { events, isWorkload = false, podIssue = null, canLogs = false, onopenprevlogs, onopenpods, oncopy }: Props = $props();
 
-  const sorted = $derived(sortResourceEvents(groupEvents(events)));
+  const sorted = $derived(sortResourceEvents(events));
   const warningCount = $derived(sorted.filter((e) => e.type !== 'Normal').length);
   // Default to Warnings only when warnings exist, until the user explicitly toggles.
   let userFilter = $state<'auto' | 'all' | 'warnings'>('auto');
   const warnOnly = $derived(userFilter === 'warnings' || (userFilter === 'auto' && warningCount > 0));
   const visible = $derived(warnOnly ? sorted.filter((e) => e.type !== 'Normal') : sorted);
-  const occurrences = $derived(visible.reduce((total, e) => total + e.count, 0));
   const evLw = new ListWindow('li.ev-item', { min: 40, overscan: 10, rowH: 72 });
   const evWin = $derived(evLw.range(visible.length));
 
@@ -59,7 +57,7 @@
   <div class="dim pad">No events for this object.</div>
 {:else}
 <div class="ev-bar">
-  <span class="dim">{visible.length === sorted.length ? sorted.length : `${visible.length} of ${sorted.length}`} {sorted.length === 1 ? 'group' : 'groups'} · {occurrences} {occurrences === 1 ? 'occurrence' : 'occurrences'}</span>
+  <span class="dim">{visible.length} of {events.length} {events.length === 1 ? 'event' : 'events'}</span>
   <button
     type="button"
     class="pill-toggle"
@@ -75,7 +73,7 @@
 {#if !visible.length}
   <div class="dim pad">
     No warning events for this object.
-    <button type="button" class="link-btn" onclick={() => (userFilter = 'all')}>Show all {sorted.length} {sorted.length === 1 ? 'group' : 'groups'}</button>
+    <button type="button" class="link-btn" onclick={() => (userFilter = 'all')}>Show all {events.length} events</button>
   </div>
 {:else}
   <ol class="ev-list" data-testid="k8s-events-list" {@attach evLw.attach}>
@@ -99,8 +97,6 @@
             <Icon name="copy" size={12} />
           </button>
         </div>
-        {#if ev.count > 1}<div class="dim">First {ev.first_seen || 'unknown'} · Last {ev.last_seen || 'unknown'}</div>{/if}
-        {#if skew(ev.first_seen, ev.last_seen, now())}<div class="dim">{skew(ev.first_seen, ev.last_seen, now())}</div>{/if}
         <div class="ev-msg">{ev.message || '—'}</div>
       </li>
     {/each}

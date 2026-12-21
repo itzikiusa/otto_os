@@ -106,7 +106,6 @@ test('JSON cell + JSON-view document editing round-trips through review', async 
 
   // ── 1. Grid: edit the complex `items` cell through the viewer ──
   await page.locator('.cell.json').first().click();
-  await page.keyboard.press('Enter');
   const viewer = page.locator('.cell-viewer');
   await expect(viewer).toBeVisible();
   await viewer.getByRole('button', { name: 'Edit', exact: true }).click();
@@ -326,7 +325,6 @@ test('oversized nested Mongo values are explicitly read-only and safe projection
     await expect(page.locator('.edit-note')).toContainText('shortened for display');
     await page.locator('.view-seg .vs', {hasText:'Grid'}).click();
     await page.locator('.cell.json').first().click();
-    await page.keyboard.press('Enter');
     const viewer = page.getByRole('dialog').filter({has:page.locator('.cell-viewer')});
     await expect(viewer).toHaveAccessibleName(/Row #1/);
     await expect(viewer).toBeVisible();

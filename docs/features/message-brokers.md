@@ -524,12 +524,14 @@ immutable).
 
 ## 10. Guards (production / read-only)
 
-A **read-only** cluster blocks every mutation, even after confirmation.
-This covers topic creation and deletion, configuration edits, producing,
-offset resets and replay. Reads and offset previews remain available.
-On writable production clusters, a person must confirm writes. The request
-carries `confirm=true` in the body or the query for topic deletion.
-An agent's own confirmation cannot authorize the change.
+A cluster is **write-guarded** when `environment = "prod"` **or**
+`read_only = true`. On a guarded cluster, every **mutation** — create/delete
+topic, alter configs, produce, reset offsets, replay — is rejected with **`403`**
+unless the request carries an explicit **`confirm`** (`confirm=true` in the body,
+or `?confirm=true` on the query for `DELETE` topic). The UI sets `confirm`
+automatically and shows the guard state (the `prod` env badge and a `read-only`
+pill in the cluster header). The guard exactly mirrors the DB Explorer's
+write-gate. Reads are never guarded.
 
 Every successful write on any cluster (guarded or not) is recorded to the
 `broker_write_audit` table (migration `0052`) with the cluster id, the
@@ -656,8 +658,8 @@ MSK/private clusters over an SSH bastion; multi-tab + sectioned sidebar.
   (including Amazon's CA, so MSK validates by default); **Skip TLS verify**
   accepts any certificate chain/hostname (signatures still verified) for
   self-signed brokers.
-- **Write-guards + audit.** Production mutations need confirmation.
-  Read-only blocks writes. Every write is audited (`broker_write_audit`), and replays record
+- **Write-guards + audit.** Production/read-only mutations need explicit
+  `confirm`; every write is audited (`broker_write_audit`), and replays record
   per-message evidence.
 - **PII masking.** Peek supports `mask: true` to redact key/value/header text
   server-side before it leaves the daemon.

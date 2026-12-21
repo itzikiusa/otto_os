@@ -22,18 +22,8 @@
   import ProviderIcon from '../../lib/components/ProviderIcon.svelte';
   import AgentByline from '../../lib/components/AgentByline.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
-  import PlanReview from './PlanReview.svelte';
   import PromoteToVaultButton from './PromoteToVaultButton.svelte';
   import { loadErrorText } from '../../lib/loadError';
-  import {
-    fetchPlanImpact,
-    type PlanImpactReport,
-  } from './planImpact';
-  import {
-    confirmStoryAssumption,
-    fetchStoryProvenance,
-    type ProvenanceReport,
-  } from './provenance';
 
   // ── Provider selection (Otto's REAL provider list, like NewSession) ──────────
   // Drop the 'shell' pseudo-provider — it can't plan. Fall back to ['claude'] if
@@ -94,70 +84,6 @@
   let planVersion = $state<ProductStoryVersion | null>(null);
   let body = $state<string>('');
   let loading = $state(false);
-
-  // Requirement-revision impact report (OT-32.01) & provenance gate (OT-32.03).
-  let planImpact = $state<PlanImpactReport | null>(null);
-  let impactLoading = $state(false);
-  let impactExpanded = $state(true);
-  let provenance = $state<ProvenanceReport | null>(null);
-  let provenanceLoading = $state(false);
-  let provenanceExpanded = $state(true);
-  let assumptionNotes = $state<Record<string, string>>({});
-  let confirmingId = $state<string | null>(null);
-  let guardSeq = 0;
-
-  async function loadPlanGuards(sid: string): Promise<void> {
-    const seq = ++guardSeq;
-    const owns = product.captureSelection();
-    const current = () => seq === guardSeq && owns();
-    impactLoading = true;
-    provenanceLoading = true;
-    try {
-      const [imp, prov] = await Promise.allSettled([
-        fetchPlanImpact(sid),
-        fetchStoryProvenance(sid),
-      ]);
-      if (!current()) return;
-      if (imp.status === 'fulfilled') planImpact = imp.value;
-      if (prov.status === 'fulfilled') provenance = prov.value;
-    } finally {
-      if (current()) {
-        impactLoading = false;
-        provenanceLoading = false;
-      }
-    }
-  }
-
-  async function decideAssumption(criterionId: string, criterionText: string, confirmed: boolean): Promise<void> {
-    const sid = story?.id;
-    if (!sid || confirmingId) return;
-    const note = (assumptionNotes[criterionId] ?? '').trim() || (confirmed ? 'Confirmed by owner' : 'Rejected by owner');
-    confirmingId = criterionId;
-    try {
-      const updated = await confirmStoryAssumption(sid, {
-        criterion_id: criterionId,
-        criterion_text: criterionText,
-        decision_note: note,
-        confirmed,
-      });
-      if (product.selectedId === sid) {
-        provenance = updated;
-        toasts.success(confirmed ? 'Assumption confirmed' : 'Assumption rejected', updated.ready_to_start ? 'All mandatory criteria are grounded.' : 'Review remaining unconfirmed assumptions.');
-      }
-    } catch (e) {
-      toastError('Couldn’t record owner decision', e);
-    } finally {
-      confirmingId = null;
-    }
-  }
-
-  $effect(() => {
-    const sid = story?.id;
-    const pvId = planVersion?.id;
-    if (sid && pvId) {
-      void loadPlanGuards(sid);
-    }
-  });
 
   // Parsed tasks (re-derived whenever `body` changes).
   const tasks = $derived<Task[]>(parsePlan(body).tasks);
@@ -299,17 +225,13 @@
   // Depends on the story id only (storyReset.svelte.ts).
   onStoryChange(() => product.selectedId, (sid) => {
     ++loadSeq;
-    ++guardSeq;
     planVersion = null;
     body = '';
-    planImpact = null;
-    provenance = null;
-    assumptionNotes = {};
     showRaw = false;
     planSessionIds = [];
     clearPoll();
     if (sid) void initialLoad();
-  }, () => { ++loadSeq; ++guardSeq; clearPoll(); });
+  }, () => { ++loadSeq; clearPoll(); });
 
   // Subscribe to `product_changed { section: 'plan' }` WS events for faster feedback.
   $effect(() => {
@@ -468,6 +390,17 @@
     body = updated; // optimistic; `tasks` re-derives automatically
     scheduleSave(body);
   }
+
+  function statusLabel(s: Status): string {
+    if (s === 'done') return 'done';
+    if (s === 'in_progress') return 'in progress';
+    return 'todo';
+  }
+
+  function taskCount(t: Task): string {
+    const done = t.items.filter((i) => i.status === 'done').length;
+    return `${done}/${t.items.length}`;
+  }
 </script>
 
 <!-- One ALWAYS-mounted live region for progress-check failures: a region
@@ -621,20 +554,35 @@
           </div>
         </section>
 
-        <PlanReview
-          {planImpact}
-          {provenance}
-          {provenanceLoading}
-          bind:impactExpanded
-          bind:provenanceExpanded
-          bind:assumptionNotes
-          {confirmingId}
-          {decideAssumption}
-          {tasks}
-          {saving}
-          {cycleItem}
-          nextStatus={NEXT}
-        />
+        {#if tasks.length === 0}
+          <div class="muted">The plan has no recognizable tasks. View the raw markdown to inspect it.</div>
+        {/if}
+
+        <div class="tasks">
+          {#each tasks as task (task.lineIndex)}
+            <section class="pl-card task" class:done={task.status === 'done'}>
+              <header class="task-head">
+                <span class="task-status status-{task.status}">{statusLabel(task.status)}</span>
+                <h3 class="task-title">{task.title}</h3>
+                <span class="task-count">{taskCount(task)}</span>
+              </header>
+              <ul class="items">
+                {#each task.items as item (item.lineIndex)}
+                  <li class="item status-{item.status}">
+                    <button
+                      class="checkbox status-{item.status}"
+                      title="Mark {statusLabel(NEXT[item.status])}"
+                      aria-label="Toggle: currently {statusLabel(item.status)}"
+                      onclick={() => cycleItem(item.lineIndex, item.status)}
+                      disabled={saving}
+                    >{#if item.status === 'done'}<Icon name="check" size={12} />{:else if item.status === 'in_progress'}<Icon name="dot" size={12} />{/if}</button>
+                    <span class="item-text">{item.text}</span>
+                  </li>
+                {/each}
+              </ul>
+            </section>
+          {/each}
+        </div>
 
         {#if showRaw}
           <section class="pl-card raw">
@@ -772,6 +720,63 @@
   .ph-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-inline-start: auto; }
   .saving { font-size: var(--fs-xs); color: var(--text-dim); font-style: italic; }
   .saved-tick { font-size: var(--fs-xs); color: var(--success); font-weight: 600; }
+
+  /* Tasks */
+  .tasks { display: flex; flex-direction: column; gap: 10px; }
+  .task { padding: 10px 14px; }
+  .task.done { opacity: 0.75; }
+  .task-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 8px;
+  }
+  .task-title {
+    font-size: var(--fs-m);
+    font-weight: 600;
+    color: var(--text);
+    margin: 0;
+    flex: 1;
+  }
+  .task-count { font-size: var(--fs-s); color: var(--text-dim); font-variant-numeric: tabular-nums; }
+  .task-status {
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: .06em;
+    padding: 2px 8px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+  .status-todo { background: var(--surface-2); color: var(--text-dim); }
+  .status-in_progress { background: var(--warning-soft); color: var(--warning); }
+  .status-done { background: var(--success-soft); color: var(--success); }
+
+  .items { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 4px; }
+  .item { display: flex; align-items: flex-start; gap: 8px; font-size: var(--fs-m); line-height: 1.5; }
+  .item.status-done .item-text { text-decoration: line-through; color: var(--text-dim); }
+  .item-text { color: var(--text); padding-top: 1px; }
+  .checkbox {
+    flex-shrink: 0;
+    width: 18px;
+    height: 18px;
+    border-radius: var(--radius-s);
+    border: 1.5px solid var(--border);
+    background: var(--surface);
+    color: var(--surface);
+    font-size: var(--fs-s);
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    padding: 0;
+    transition: background var(--dur-fast), border-color var(--dur-fast);
+  }
+  .checkbox:disabled { cursor: not-allowed; opacity: var(--disabled-opacity); }
+  .checkbox.status-done { background: var(--success); border-color: var(--success); }
+  .checkbox.status-in_progress { background: var(--warning); border-color: var(--warning); font-weight: 600; }
+  .checkbox.status-todo:hover:not(:disabled) { border-color: var(--accent); }
 
   /* Raw markdown */
   .raw { padding: 14px 16px; }

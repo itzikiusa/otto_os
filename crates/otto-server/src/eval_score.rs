@@ -7,32 +7,18 @@
 //! No agent is involved, so it runs in both `generate` mode (after validation)
 //! and `score_only` mode (no agent at all).
 
-use otto_automation::skill_scoring::collect_iteration_signals;
-pub(crate) use otto_automation::skill_scoring::{cancellable, rescore_validation};
-use otto_core::domain::{EvalIteration, EvalScore, GoldenTask, ScoreWeights, SkillEval};
+use otto_core::domain::{
+    DiffScore, EvalIteration, EvalScore, GoldenTask, ScoreWeights, SignalScore, SkillEval,
+};
+use otto_core::eval_score::{
+    compute_composite, diff_score, human_score, signal_from_cmd, signal_score,
+};
 use otto_core::Result;
 
 use crate::state::ServerCtx;
 
-// Keep the public scoring API available through the existing server module.
-pub use otto_automation::skill_scoring::{
-    apply_fixture_outcomes, breakdown_by_language_and_task, build_blinded_presentations,
-    capture_minimal_failing_input, check_criteria_invalidation, classify_eval_failure,
-    collect_required_fixture_checks, compare_eval_environments, compare_improvement_vs_token_cost,
-    compute_repeated_score_ranges, detect_train_eval_duplicates, deterministic_check_failures,
-    export_reproducible_recipe, rescore_with_human, run_required_fixture_checks,
-    score_blinded_pairs, scoring_criteria_fingerprint, strip_candidate_identifiers,
-    track_single_edit_behavior_changes, verify_benchmark_pin, verify_reused_fixture_setup,
-    BenchmarkPin, BenchmarkPinVerification, BlindedJudgmentInput, BlindedPairReport,
-    BlindedPresentation, CandidateSlot, CriteriaInvalidationStatus, DeterministicCheckOutcome,
-    DuplicateTaskMatch, DuplicateTaskReport, EnvironmentComparisonReport, EnvironmentDifference,
-    EvalEnvironmentSnapshot, EvalTaskSample, FailureClassification, FixtureSetupSpec,
-    InstructionEditAttribution, LanguageTaskBreakdown, LanguageTaskBucket, LanguageTaskSample,
-    MinimalFailingInput, PairedExampleInput, PairedExampleReport, PinMismatch, RecipeExampleInput,
-    RecipeExportRequest, RepeatedRunSample, ReproducibleEvalRecipe, RequiredFixtureCheck,
-    RevisionCostSample, RevisionFixtureBinding, ScoreRangeSummary, ScoringCriteriaSnapshot,
-    SharedFixtureVerification, SingleEditOutcome, TokenEfficiencyReport,
-};
+/// Wall-clock cap per test/lint command during iteration scoring.
+const CMD_TIMEOUT_SECS: u64 = 600;
 
 /// Serialize rating writes, retry admission and final score publication for one
 /// evaluation. The lock is never held while agents run. Weak entries are pruned
@@ -136,6 +122,22 @@ pub async fn score_iteration(
     .await
 }
 
+/// Dropping a command future terminates its owned process group.
+pub(crate) async fn cancellable<T>(
+    cancel: &std::sync::atomic::AtomicBool,
+    future: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        _ = async {
+            while !cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        } => Err(otto_core::Error::Conflict("evaluation cancelled".into())),
+        result = future => result,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn score_iteration_inner(
     ctx: &ServerCtx,
@@ -156,17 +158,36 @@ async fn score_iteration_inner(
         });
     };
 
-    let signals = collect_iteration_signals(
-        eval, &worktree, _golden, diff_base, test_cmd, lint_cmd, cancel,
-    )
-    .await?;
+    // 1. Diff-quality signal over the iteration's changes.
+    let diff = score_worktree_diff(&worktree, diff_base).await;
+
+    // 2. Tests + lint command signals.
+    let tests = cancellable(cancel, run_cmd_signal(&worktree, test_cmd, cancel)).await?;
+    let lint = cancellable(cancel, run_cmd_signal(&worktree, lint_cmd, cancel)).await?;
 
     // Commands can take minutes. Re-read user edits only after they finish, and
     // serialize score publication with ratings and validation retries.
     let _guard = update_guard(&eval.id).await;
     let iter = ctx.skill_evals_store.get_iteration(&iter.id).await?;
 
-    let score = signals.into_score(&iter, weights);
+    // 3. Review signal from the iteration's validator findings.
+    let (review, review_passed) = review_signal(&iter);
+
+    // 4. Human rating signal (when present).
+    let human = human_score(iter.human_rating, &iter.human_note, &iter.human_rater);
+
+    let mut score = EvalScore {
+        tests,
+        lint,
+        diff,
+        review,
+        human,
+        weights: weights.clone(),
+        composite: 0.0,
+        proof_status: String::new(),
+        done_score: 0,
+    };
+    finalize_eval_score(&mut score, review_passed);
 
     ctx.skill_evals_store
         .publish_iter_scoring(
@@ -180,11 +201,213 @@ async fn score_iteration_inner(
     Ok(score)
 }
 
+/// Re-derive an iteration's score after a human rating change WITHOUT re-running
+/// commands: re-reads the persisted signals, updates the human signal,
+/// recomputes the verification status, and recomputes the composite.
+/// Deterministic and cheap — a star rating never re-runs tests.
+pub fn rescore_with_human(iter: &EvalIteration, rating: u8, note: &str, rater: &str) -> EvalScore {
+    // A recorded zero weight is intentional (e.g. lint-only scoring). Only an
+    // absent score needs defaults; EvalScore::default already supplies them.
+    let mut score = iter.scoring.clone().unwrap_or_default();
+    let (_, review_passed) = review_signal(iter);
+    score.human = human_score(Some(rating), note, rater);
+    finalize_eval_score(&mut score, review_passed);
+    score
+}
+
+/// Refresh only validator evidence after retry; original test/lint commands
+/// are not re-run. Admission cleared the published score until this succeeds.
+pub(crate) fn rescore_validation(iter: &EvalIteration, previous: Option<EvalScore>) -> EvalScore {
+    let mut score = previous.unwrap_or_default();
+    let (review, review_passed) = review_signal(iter);
+    score.review = review;
+    score.human = human_score(iter.human_rating, &iter.human_note, &iter.human_rater);
+    finalize_eval_score(&mut score, review_passed);
+    score
+}
+
+fn finalize_eval_score(score: &mut EvalScore, review_passed: bool) {
+    score.composite = compute_composite(score);
+    let any_failed = (score.tests.ran && score.tests.score < 100.0)
+        || (score.lint.ran && score.lint.score < 100.0)
+        || (score.review.ran && !review_passed);
+    let status = if any_failed {
+        "failed"
+    } else if score.diff.ran
+        && score.tests.ran
+        && score.tests.score >= 100.0
+        && looks_like_test_command(&score.tests.detail)
+    {
+        "passed"
+    } else if score.tests.ran
+        || score.lint.ran
+        || score.diff.ran
+        || score.review.ran
+        || score.human.rating.is_some()
+    {
+        "partial"
+    } else {
+        "missing"
+    };
+    score.proof_status = status.to_string();
+    score.done_score = score.composite.round().clamp(0.0, 100.0) as u8;
+}
+
+/// True if `cmd` looks like a recognized test/quality runner (not a trivial `true`).
+fn looks_like_test_command(cmd: &str) -> bool {
+    let c = cmd.to_lowercase();
+    const NEEDLES: &[&str] = &[
+        "cargo test",
+        "cargo nextest",
+        "go test",
+        "npm test",
+        "npm run test",
+        "npm run check",
+        "yarn test",
+        "pnpm test",
+        "jest",
+        "vitest",
+        "playwright test",
+        "pytest",
+        "python -m pytest",
+        "go vet",
+        "cargo clippy",
+        "svelte-check",
+        "ctest",
+        "gradle test",
+        "mvn test",
+        "rspec",
+        "phpunit",
+    ];
+    NEEDLES.iter().any(|n| c.contains(n))
+}
+
+fn is_risky_file(path: &str) -> bool {
+    let p = path.to_lowercase();
+    if p.contains("migrations/")
+        || p.ends_with(".sql")
+        || p.starts_with(".github/workflows/")
+        || p == "cargo.toml"
+        || p.ends_with("/cargo.toml")
+        || p == "package.json"
+        || p.ends_with("/package.json")
+    {
+        return true;
+    }
+    let base = p.rsplit('/').next().unwrap_or(&p);
+    const RISKY_WORDS: &[&str] = &[
+        "auth",
+        "rbac",
+        "policy",
+        "secret",
+        "secrets",
+        "keychain",
+        "sandbox",
+        "netguard",
+        "permission",
+        "permissions",
+        "password",
+        "passwords",
+        "crypto",
+        "token",
+        "tokens",
+        "credential",
+        "credentials",
+    ];
+    base.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .any(|w| RISKY_WORDS.contains(&w))
+}
+
+async fn score_worktree_diff(cwd: &str, base: Option<&str>) -> DiffScore {
+    let git = otto_git::LocalGit::new(cwd);
+    if git.rev_parse("HEAD").await.is_err() {
+        return DiffScore::default();
+    }
+    let target = match base {
+        Some(b) => otto_git::DiffTarget::Range(b.to_string(), "HEAD".to_string()),
+        None => otto_git::DiffTarget::Working,
+    };
+    let opts = otto_git::DiffOpts {
+        summary: true,
+        ..otto_git::DiffOpts::default()
+    };
+    let Ok(resp) = git.diff_with(&target, &opts).await else {
+        return DiffScore::default();
+    };
+    if resp.files.is_empty() {
+        return DiffScore::default();
+    }
+    let files = resp.files.len() as u32;
+    let additions: u32 = resp.files.iter().filter_map(|f| f.added).sum();
+    let deletions: u32 = resp.files.iter().filter_map(|f| f.deleted).sum();
+    let risky_files: Vec<&str> = resp
+        .files
+        .iter()
+        .map(|f| f.path.as_str())
+        .filter(|p| is_risky_file(p))
+        .collect();
+    let migration_touched = risky_files
+        .iter()
+        .any(|s| s.contains("migrations/") || s.ends_with(".sql"));
+    let loc = (additions + deletions) as usize;
+    // Diff-alone risk (excludes test/review failure penalties so signals are not double-counted).
+    let mut risk: i32 = ((loc / 20) as i32).min(40) + ((risky_files.len() as i32) * 8).min(32) + 10;
+    if migration_touched {
+        risk += 10;
+    }
+    diff_score(
+        files,
+        additions,
+        deletions,
+        risky_files.len() as u32,
+        risk.clamp(0, 100) as u8,
+    )
+}
+
+/// Run a test/lint command (if configured) and map it to a 0/100 gate signal.
+async fn run_cmd_signal(
+    cwd: &str,
+    cmd: Option<&str>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<SignalScore> {
+    match cmd {
+        Some(c) if !c.trim().is_empty() => {
+            let run = otto_automation::verify_command::run(cwd, c, CMD_TIMEOUT_SECS, cancel).await;
+            let ok = run.success;
+            Ok(signal_from_cmd(
+                true,
+                ok,
+                format!("`{c}` → {}", if ok { "passed" } else { "failed" }),
+            ))
+        }
+        _ => Ok(SignalScore::default()),
+    }
+}
+
+/// Aggregate the iteration's validator findings into `(SignalScore, passed)`.
+/// Returns `(default, true)` when the iteration has no validators.
+pub(crate) fn review_signal(iter: &EvalIteration) -> (SignalScore, bool) {
+    if iter.agents.is_empty() {
+        return (SignalScore::default(), true);
+    }
+    let mut findings = Vec::new();
+    for a in &iter.agents {
+        findings.extend(a.findings.clone());
+    }
+    let (findings_passed, findings_score) = crate::skill_eval::score_findings(&findings);
+    let complete = iter.agents.iter().all(|agent| agent.status == "done");
+    let passed = complete && findings_passed;
+    let score = if complete { findings_score } else { 0.0 };
+    (
+        signal_score(true, score, format!("{} finding(s)", findings.len())),
+        passed,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use otto_automation::skill_scoring::review_signal;
-    use otto_core::eval_score::human_score;
     use serde_json::json;
     use std::sync::{
         atomic::{AtomicBool, Ordering},

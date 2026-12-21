@@ -32,7 +32,7 @@
   import type { McpServerDetail } from '../../lib/api/types';
   import { mcpUiState } from './mcpUiState.svelte';
   import { mcpCpExtraApi } from './cp-api';
-  import { pendingOf } from './pending';
+  import { pendingOf } from './mcpHome';
   import type { McpApproval, McpApprovalCursor } from '../../lib/api/types';
   import { EVENT_COMPLETE_SAFETY_MS } from '../../lib/live';
   import LazyMount from '../../lib/components/LazyMount.svelte';
@@ -49,8 +49,6 @@
   const AuditTab = lazyComponent(() => import('./AuditTab.svelte'));
 
   const ServerForm = lazyComponent(() => import('./ServerForm.svelte'));
-  // Lazy-load the Agent UI Control safety bar to keep the eager `page:mcp` chunk within budget.
-  const AgentUiControlBar = lazyComponent(() => import('./AgentUiControlBar.svelte'));
 
   const customization = {
     pageId: 'mcp',
@@ -362,10 +360,6 @@
       {/if}
     {/snippet}
   </PageHeader>
-
-  <LazyMount lazy={AgentUiControlBar} what="agent UI control" props={{
-    refreshKey, activePane: 'mcp', inspectActivity: section === 'activity' || section === 'audit',
-  }} />
 
   <!-- The Otto-server panel is a readable page and takes the shared body
        gutter; the server and activity sections are full-bleed lists whose own

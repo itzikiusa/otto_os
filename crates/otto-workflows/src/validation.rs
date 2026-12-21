@@ -94,15 +94,9 @@ pub fn validate(graph: &WorkflowGraph) -> Vec<Issue> {
                 IssueClass::Save,
             ))
         } else if let Some(condition) = &edge.condition {
-            match otto_core::expr::referenced_paths(condition) {
-                Err(e) => Some((format!("Invalid branch expression: {e}"), IssueClass::Run)),
-                Ok(paths) => paths.iter().filter_map(|p| p.first()).find(|key| {
-                    !matches!(key.as_str(), "output" | "input" | "node" | "run")
-                }).map(|key| (
-                    format!("Review this connection. Bare field “{key}” resolves to null. Use output.{key} for the source result or choose the intended input, node or run field."),
-                    IssueClass::Warning,
-                )),
-            }
+            otto_core::expr::validate(condition)
+                .err()
+                .map(|e| (format!("Invalid branch expression: {e}"), IssueClass::Run))
         } else {
             None
         };
@@ -462,39 +456,12 @@ fn validate_node(node: &WorkflowNode, root_id: &str, depth: usize, push: &mut Pu
         issue("access_mode", message.to_string(), IssueClass::Save);
     }
     let required: &[&str] = match node.kind.as_str() {
-        "api_run" if str_param(p, "request_id").is_some() => &[],
         "http_request" | "api_run" => &["url"],
         "db_query" | "db_execute" => &["connection_id", "statement"],
         "broker_peek" => &["cluster_id", "topic"],
         "script" => &["command"],
         _ => &[],
     };
-    if node.kind == "api_run" {
-        if let Some(mode) = p.get("body_mode") {
-            if !matches!(
-                mode.as_str(),
-                Some("none" | "json" | "raw" | "form" | "multipart" | "graphql")
-            ) {
-                issue(
-                    "body_mode",
-                    "Choose a supported HTTP body mode.".into(),
-                    IssueClass::Run,
-                );
-            }
-        }
-        if let Some(bindings) = p.get("path_bindings") {
-            if !bindings.as_object().is_some_and(|map| {
-                map.values()
-                    .all(|v| v.as_str().is_some_and(crate::bindings::is_reference))
-            }) {
-                issue(
-                    "path_bindings",
-                    "Map each path parameter to a run input or an earlier step.".into(),
-                    IssueClass::Run,
-                );
-            }
-        }
-    }
     for key in required {
         if str_param(p, key).is_none() {
             issue(

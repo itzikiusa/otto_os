@@ -33,7 +33,6 @@ export interface ScopedCriterion extends Criterion {
 }
 
 export interface CriterionRow {
-  advisory?: boolean;
   /** Unique key `${step_id}::${id}` so identical criterion ids in separate check steps stay distinct. */
   key: string;
   step_id: string;
@@ -326,7 +325,6 @@ export function criterionRows(
         step_id,
         step_name: step_name || gc?.step_name || '',
         id: c.id,
-        ...(c.advisory ? {advisory: true} : {}),
         text: c.text || r?.text || gc?.text || c.id,
         method: c.verify,
         state,
@@ -355,7 +353,6 @@ export function criterionRows(
           step_id,
           step_name: gc?.step_name ?? '',
           id: r.id,
-          ...(r.advisory ? {advisory: true} : {}),
           text: r.text || r.id,
           method: r.verify,
           state,
@@ -375,7 +372,6 @@ export function criterionRows(
         step_id: '',
         step_name: '',
         id: r.id,
-        ...(r.advisory ? {advisory: true} : {}),
         text: r.text || r.id,
         method: r.verify,
         state,
@@ -470,10 +466,9 @@ export function observedPairs(p?: CriterionProgress): { key: string; value: stri
 
 /** The card's "Criteria m of t met", counted from the rows it lists so the
  *  line and the table never disagree; the run's own counts when it lists none. */
-export function metCount(rows: readonly Pick<CriterionRow, 'state' | 'advisory'>[], goal: { criteria_met: number; criteria_total: number }): { met: number; total: number } {
+export function metCount(rows: readonly Pick<CriterionRow, 'state'>[], goal: { criteria_met: number; criteria_total: number }): { met: number; total: number } {
   if (!rows.length) return { met: goal.criteria_met, total: goal.criteria_total };
-  const required = rows.filter((r) => !r.advisory);
-  return { met: required.filter((r) => r.state === 'met').length, total: required.length };
+  return { met: rows.filter((r) => r.state === 'met').length, total: rows.length };
 }
 
 /** A goal's active time: the loop's own once it stopped; while it runs (the

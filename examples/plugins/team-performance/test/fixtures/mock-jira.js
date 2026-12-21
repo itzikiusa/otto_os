@@ -238,22 +238,4 @@ function startMockJira() {
   });
 }
 
-/** The plugin only sees the host API. Match the read-only broker envelope
- *  and never relay its bearer token to the Jira fixture. */
-async function brokerJira(req, send, port) {
-  if (req.method !== 'POST' || req.headers.authorization !== 'Bearer ptok') return send(403, {});
-  try {
-    let raw = '';
-    for await (const chunk of req) raw += chunk;
-    const payload = JSON.parse(raw);
-    const { account, method, path, query } = payload;
-    if (account !== 'acc1' || method !== 'GET' || !path.startsWith('/rest/') || path.includes('?')
-      || Object.keys(payload).sort().join(',') !== 'account,method,path,query') return send(403, {});
-    const response = await fetch(`http://127.0.0.1:${port}${path}?${new URLSearchParams(query)}`, { redirect: 'error' });
-    return send(200, { status: response.status, content_type: 'application/json', body: await response.json() });
-  } catch {
-    return send(502, {});
-  }
-}
-
-module.exports = { startMockJira, dataset, brokerJira };
+module.exports = { startMockJira, dataset };

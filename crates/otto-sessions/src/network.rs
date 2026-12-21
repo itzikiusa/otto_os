@@ -49,21 +49,11 @@ impl Opener for SshOpener {
         endpoint: &'a NetworkEndpoint,
     ) -> OpenFuture<'a> {
         Box::pin(async move {
-            let tunnel = match endpoint.local_port {
-                Some(port) => {
-                    SshTunnel::open_on_port(
-                        config,
-                        &endpoint.remote_host,
-                        endpoint.remote_port,
-                        port,
-                    )
-                    .await?
-                }
-                None => {
-                    SshTunnel::open(config, &endpoint.remote_host, endpoint.remote_port).await?
-                }
-            };
-            Ok(Box::new(tunnel) as Box<dyn Tunnel>)
+            Ok(
+                Box::new(
+                    SshTunnel::open(config, &endpoint.remote_host, endpoint.remote_port).await?,
+                ) as Box<dyn Tunnel>,
+            )
         })
     }
 }
@@ -84,9 +74,6 @@ impl ActiveNetwork {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
-        status
-            .forwards_ended_at
-            .get_or_insert_with(chrono::Utc::now);
         if status.status != "error" {
             status.status = "stopped".into();
         }
@@ -102,7 +89,6 @@ impl ActiveNetwork {
                 .unwrap_or_else(|| "SSH tunnel exited; restart the session to reconnect".into());
             tunnels.clear();
             let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
-            status.forwards_ended_at = Some(chrono::Utc::now());
             status.status = "error".into();
             status.error = Some(error);
             return false;
@@ -216,15 +202,6 @@ pub async fn authorize(pool: &DbPool, user: &User, profile: &NetworkProfile) -> 
     if user.disabled {
         return Err(Error::Forbidden("account disabled".into()));
     }
-    if profile
-        .input
-        .endpoints
-        .iter()
-        .any(|ep| ep.local_port.is_some())
-        && !otto_core::auth::root_authority(user)
-    {
-        return Err(otto_core::auth::root_refusal());
-    }
     if WorkspacesRepo::new(pool.clone())
         .role_of(user, &profile.workspace_id)
         .await?
@@ -325,22 +302,6 @@ async fn prepare_profile(
     opener: &dyn Opener,
 ) -> Result<PreparedNetwork> {
     profile.input.validate()?;
-    // Check every requested port before opening even the first SSH session.
-    // ssh itself remains authoritative if another process wins the bind race.
-    for port in profile
-        .input
-        .endpoints
-        .iter()
-        .filter_map(|ep| ep.local_port)
-    {
-        tokio::net::TcpListener::bind(("127.0.0.1", port))
-            .await
-            .map_err(|_| {
-                Error::Conflict(format!(
-                    "Local port {port} is unavailable. Check its owner or choose a temporary port."
-                ))
-            })?;
-    }
     let mut tunnels = Vec::new();
     let mut endpoints = Vec::new();
     let mut env = Vec::new();
@@ -378,8 +339,6 @@ async fn prepare_profile(
             profile_id: Some(profile.id.clone()),
             profile_name: Some(profile.input.name.clone()),
             profile_version: Some(profile.version),
-            forwards_started_at: Some(chrono::Utc::now()),
-            forwards_ended_at: None,
             status: "connected".into(),
             error: None,
             endpoints,
@@ -497,7 +456,6 @@ mod tests {
             children: None,
             grantable_operations: vec![],
             credential_connection_id: None,
-            metadata: None,
         });
         policies
             .put_policy(&policy, policy.revision, &actor)
@@ -511,21 +469,6 @@ mod tests {
             .await
             .unwrap();
         assert!(authorize(&pool, &user, &profile).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn occupied_local_port_aborts_before_any_forward() {
-        let (mut profile, cfg, opener) = fixture();
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .unwrap();
-        let port = listener.local_addr().unwrap().port();
-        profile.input.endpoints[0].local_port = Some(port);
-        let result = prepare_profile(&profile, &cfg, &opener).await;
-        assert!(
-            matches!(result, Err(Error::Conflict(message)) if message.contains(&port.to_string()))
-        );
-        assert_eq!(opener.dropped.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -543,43 +486,12 @@ mod tests {
             name: "fail".into(),
             remote_host: "redis.internal".into(),
             remote_port: 6379,
-            local_port: None,
             host_env: None,
             port_env: None,
         });
         assert!(prepare_profile(&profile, &cfg, &opener).await.is_err());
         assert_eq!(opener.dropped.load(Ordering::SeqCst), 2);
     }
-    #[tokio::test]
-    async fn shared_bastion_disconnect_preserves_the_other_profile_and_its_forward() {
-        let (mut first, cfg, staging) = fixture();
-        let (mut second, _, production) = fixture();
-        first.id = "stage".into();
-        second.id = "prod".into();
-        second.input.endpoints[0].remote_host = "prod.internal".into();
-        let active = |prepared: PreparedNetwork| ActiveNetwork {
-            status: Mutex::new(prepared.status),
-            tunnels: Mutex::new(prepared.tunnels),
-        };
-        let stage = active(prepare_profile(&first, &cfg, &staging).await.unwrap());
-        let prod = active(prepare_profile(&second, &cfg, &production).await.unwrap());
-        staging.alive.store(false, Ordering::SeqCst);
-        assert!(!stage.inspect());
-        assert!(prod.inspect());
-        let failed = stage.status.lock().unwrap();
-        let healthy = prod.status.lock().unwrap();
-        assert_eq!(failed.profile_id.as_deref(), Some("stage"));
-        assert_eq!(failed.status, "error");
-        assert!(failed.forwards_started_at.is_some());
-        assert!(failed.forwards_ended_at.is_some());
-        assert_eq!(healthy.profile_id.as_deref(), Some("prod"));
-        assert_eq!(healthy.status, "connected");
-        assert!(healthy.forwards_ended_at.is_none());
-        assert_eq!(healthy.endpoints[0].remote_host, "prod.internal");
-        assert_eq!(production.dropped.load(Ordering::SeqCst), 0);
-        assert_eq!(staging.dropped.load(Ordering::SeqCst), 1);
-    }
-
     #[tokio::test]
     async fn network_pty_exit_releases_forwards_and_marks_stopped() {
         let (profile, cfg, opener) = fixture();
@@ -629,8 +541,6 @@ mod tests {
         opener.alive.store(false, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(1100)).await;
         assert_eq!(runtime.status("s").status, "error");
-        assert!(runtime.status("s").forwards_started_at.is_some());
-        assert!(runtime.status("s").forwards_ended_at.is_some());
         assert!(runtime
             .status("s")
             .error

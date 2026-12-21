@@ -162,23 +162,12 @@ pub fn run_overview(
     deliverables.truncate(MAX_DELIVERABLES);
 
     let mut usage = TurnTokenUsage::default();
-    let mut seen = std::collections::HashSet::new();
     for n in &run.nodes {
         if let Some(t) = &n.thread {
-            if seen.insert((&t.thread_id, t.start_ordinal)) {
-                add_usage(&mut usage, &t.usage, &t.provider);
-            }
+            add_usage(&mut usage, &t.usage);
         }
         for c in &n.children {
-            // A loop exposes its most recent thread twice, as the step's
-            // thread and as a labelled child. Count that turn just once.
-            if let Some(id) = &c.thread_id {
-                if n.thread.as_ref().is_some_and(|t| &t.thread_id == id) || !seen.insert((id, None))
-                {
-                    continue;
-                }
-            }
-            add_usage(&mut usage, &c.usage, &c.provider);
+            add_usage(&mut usage, &c.usage);
         }
     }
 
@@ -592,13 +581,9 @@ pub fn time_buckets(run: &WorkflowRun, end: DateTime<Utc>) -> TimeBuckets {
     t
 }
 
-fn add_usage(sum: &mut TurnTokenUsage, u: &TurnTokenUsage, provider: &str) {
+fn add_usage(sum: &mut TurnTokenUsage, u: &TurnTokenUsage) {
     sum.input_tokens += u.input_tokens;
     sum.output_tokens += u.output_tokens;
-    // Match Threads' turnTokens: these agents report thinking separately.
-    if matches!(provider, "gemini" | "opencode" | "agy") {
-        sum.output_tokens += u.reasoning_tokens.unwrap_or(0);
-    }
     let add = |a: Option<u64>, b: Option<u64>| {
         if a.is_none() && b.is_none() {
             None
@@ -607,7 +592,6 @@ fn add_usage(sum: &mut TurnTokenUsage, u: &TurnTokenUsage, provider: &str) {
         }
     };
     sum.cached_input_tokens = add(sum.cached_input_tokens, u.cached_input_tokens);
-    sum.cache_write_tokens = add(sum.cache_write_tokens, u.cache_write_tokens);
     sum.reasoning_tokens = add(sum.reasoning_tokens, u.reasoning_tokens);
     sum.cost_usd = match (sum.cost_usd, u.cost_usd) {
         (None, None) => None,

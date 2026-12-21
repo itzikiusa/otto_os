@@ -1,6 +1,4 @@
 <script lang="ts">
-  import { trackLocalEdits } from '../../lib/pwaEdits';
-  import { trackDocument } from '../../lib/openDocument.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { announce, announceShown, focusAppContent } from '../../lib/announce.svelte';
   // Vault v3 — the docs home: a list pane with Files | Search | Tags views
@@ -46,7 +44,6 @@
   import { clearVaultAssetCache } from './noteDomHelpers';
   import { searchIndexChip, searchIndexNotice } from './searchIndex';
   import { vault } from './vault.svelte';
-  $effect(() => trackLocalEdits('Vault note', () => ({ dirty: vault.dirty, saving: vault.saving })));
   import { handleVaultChord, openVaultSwitcherMenu, openVaultTabMenu } from './vaultTabMenu';
   import { consumeVaultDeepLink, parseVaultDeepLink } from './ottoRefs';
   import { registerVaultPort } from '../../lib/uiCommands/vaultPort';
@@ -174,9 +171,6 @@
   });
 
   const isPageActive = usePageActive();
-  trackDocument('vault', () => vault.centerMode === 'note'
-    ? vault.note?.meta.title || vault.notePath?.split('/').pop()
-    : vault.centerMode === 'file' ? vault.filePath?.split('/').pop() : undefined);
 
   // ⌘K: the page's verbs (the same ones the toolbar and ⌘O / ⌘N offer).
   $effect(() => {

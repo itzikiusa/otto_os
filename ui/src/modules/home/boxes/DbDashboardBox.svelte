@@ -7,7 +7,6 @@
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../../lib/loadError';
-  import { refreshWidget } from './widgetQueue';
   import WidgetCard from '../../database/WidgetCard.svelte';
   import { database } from '../../../lib/stores/database.svelte';
   import { ws } from '../../../lib/stores/workspace.svelte';
@@ -114,7 +113,7 @@
     {/if}
     <div class="grid">
       {#each widgets as w (w.id)}
-        <WidgetCard refreshGate={refreshWidget} widget={w} refreshSecs={dashboard.refresh_secs ?? null} {active} />
+        <WidgetCard widget={w} refreshSecs={dashboard.refresh_secs ?? null} {active} />
       {/each}
     </div>
   {/if}

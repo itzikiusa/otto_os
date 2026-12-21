@@ -12,8 +12,6 @@
 //
 // Pure module (no runes) so it unit-tests under `node --test`.
 
-import type { QueryResult } from '../api/types';
-
 /** Default total budget across every resident result (estimated bytes). */
 export const DEFAULT_RESULT_BUDGET = 96 * 1024 * 1024;
 /** Results smaller than this are never worth releasing (re-running costs more). */
@@ -47,48 +45,6 @@ function cellBytes(v: unknown): number {
   }
 }
 
-// Auto-limited SELECT / find pages can be resumed by offset. Account for
-// EVERY cell once, including large outliers the general sampler would miss.
-// Store no page contents in the bookkeeping. The previous-offset trail
-// makes Back accurate even when pages end on different byte boundaries.
-const measuredRows = new WeakMap<unknown[][], number>();
-const clipped = new WeakSet<QueryResult>();
-const back = new WeakMap<QueryResult, number[]>();
-
-export function isCacheClipped(result: QueryResult) { return clipped.has(result); }
-export function priorPage(result: QueryResult | null) { return result && back.get(result)?.at(-1); }
-export function boundPage(
-  result: QueryResult, limit: number, offset: number, previous: QueryResult | null, previousOffset: number,
-): QueryResult {
-  if (!result.auto_limited || !result.rows.length || result.more_results?.length) return result;
-  let used = 0;
-  let count = 0;
-  for (const row of result.rows) {
-    let size = 32;
-    for (const v of row) size += cellBytes(v);
-    if (used + size > limit) break;
-    used += size;
-    count++;
-  }
-  const cut = count < result.rows.length;
-  const page = cut ? {
-    ...result, rows:result.rows.slice(0,count), stats:{...result.stats,row_count:count},
-    // Never resume from a cursor AFTER the omitted rows.
-    next_cursor: undefined,
-    truncated: count > 0, truncated_reason: 'bytes' as const,
-    ...(count ? {} : {message:'One row exceeds the result cache budget. Select fewer columns or increase the budget.'}),
-  } : result;
-  if (cut) clipped.add(page);
-  measuredRows.set(page.rows, used);
-  if (previous && offset > 0) {
-    const trail = back.get(previous) ?? [];
-    if (offset === previousOffset + previous.rows.length) back.set(page, [...trail.slice(-127),previousOffset]);
-    else if (offset === trail.at(-1)) back.set(page,trail.slice(0,-1));
-    else if (offset === previousOffset) back.set(page,trail);
-  }
-  return page;
-}
-
 /** Estimated JS heap a result holds: sampled rows, extrapolated (+ batch sets),
  *  plus any derived `grid-view-cache` scan/filter/sort structures attached to it. */
 export function estimateResultBytes(r: ResultLike | null | undefined): number {
@@ -96,9 +52,7 @@ export function estimateResultBytes(r: ResultLike | null | undefined): number {
   let total = 0;
   const rows = r.rows ?? [];
   const n = rows.length;
-  const measured = measuredRows.get(rows);
-  if (measured !== undefined) total += measured + gridCacheHooks.bytesOf(rows);
-  else if (n > 0) {
+  if (n > 0) {
     const step = Math.max(1, Math.floor(n / SAMPLE_ROWS));
     let sampled = 0;
     let bytes = 0;

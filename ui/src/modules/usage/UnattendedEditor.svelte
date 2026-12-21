@@ -8,7 +8,7 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { guardUnsaved } from '../../lib/leaveGuard';
-  import { initialBudget, budgetProblem, budgetTime, readingText, reserveOutlook, selectedWindow } from './unattendedBudget';
+  import { initialBudget, budgetProblem, budgetTime, readingText, selectedWindow } from './unattendedBudget';
 
   let { onclose }: { onclose: () => void } = $props();
   const path = '/usage/budgets/unattended';
@@ -65,7 +65,7 @@
     const title = off ? 'Turn off the unattended budget?' : 'Apply this budget across all workspaces?';
     const summary = off
       ? 'Future starts will no longer check this reserve or stop time. Existing spend caps remain in place.'
-      : `${row?.label} · ${readingText(row, draft.timezone)}\n\nPause at ${draft.reserve_percent}% or less, when this interval could reach the reserve, or without a fresh reading. Check each start against a ${draft.interval_minutes} minute interval. ${draft.renew_until ? 'Renew from ' + draft.stop_at + ' until ' + draft.renew_until : 'Stop at ' + draft.stop_at} (${draft.timezone}).\n\n${scope}`;
+      : `${row?.label} · ${readingText(row, draft.timezone)}\n\nPause at ${draft.reserve_percent}% or less, or without a fresh reading. Check each start against a ${draft.interval_minutes} minute interval. ${draft.renew_until ? 'Renew from ' + draft.stop_at + ' until ' + draft.renew_until : 'Stop at ' + draft.stop_at} (${draft.timezone}).\n\n${scope}`;
     if (typeof confirming === 'boolean') confirming = true;
     let ok = false;
     try {
@@ -120,10 +120,7 @@
             </select>
           </label>
           {#if row && (!report.config || dirty)}<p>{readingText(row, draft.timezone)}</p>{/if}
-          {#if row && !problem}
-            <p data-testid="reserve-outlook">{reserveOutlook(draft, rows, report.checked_at)}</p>
-          {/if}
-          <p>Otto uses the next check interval to estimate whether a step fits, up to the reset. If recent use could reach the reserve, new starts pause. Credits, tokens and spend caps are separate.</p>
+          <p>One window sets the reserve. Credits, tokens and spend caps are separate.</p>
           <div class="pair">
             <label>Reserve (%)<input class="input" type="number" min="1" max="99" step="1" bind:value={draft.reserve_percent} /></label>
             <label>Check interval

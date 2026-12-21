@@ -344,10 +344,6 @@ pub struct ProviderTurn {
     pub completed_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_token_usage: Option<TurnTokenUsage>,
-    /// Last provider context-window observation during this specific turn.
-    /// An absent reading never inherits the previous turn's occupancy.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context_used_tokens: Option<u64>,
     /// `agent` = a turn the agent started on its own (no user message).
     #[serde(default, skip_serializing_if = "TurnOrigin::is_user")]
     pub origin: TurnOrigin,
@@ -2728,7 +2724,6 @@ mod tests {
                     started_at: Some(ts()),
                     completed_at: None,
                     turn_token_usage: None,
-                    context_used_tokens: None,
                     origin: TurnOrigin::Agent,
                     model: Some("opus".into()),
                     effort: Some("high".into()),
@@ -2816,11 +2811,6 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(turn.origin, TurnOrigin::User);
-        assert_eq!(turn.context_used_tokens, None);
-        assert!(serde_json::to_value(&turn)
-            .unwrap()
-            .get("context_used_tokens")
-            .is_none());
         assert!(serde_json::to_value(&turn).unwrap().get("origin").is_none());
         assert_eq!(
             (turn.model.as_deref(), turn.effort.as_deref()),

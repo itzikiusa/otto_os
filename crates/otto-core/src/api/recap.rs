@@ -13,8 +13,6 @@ pub enum RecapState {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecapCapture {
-    #[serde(default)]
-    pub speech_only: bool,
     pub pending_jobs: u32,
     pub id: String,
     pub state: RecapState,

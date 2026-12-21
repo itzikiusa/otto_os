@@ -15,12 +15,6 @@ import { transcript } from '../../lib/stores/transcript.svelte';
 import { SCRATCH_WORKSPACE_ID, ws } from '../../lib/stores/workspace.svelte';
 import { toastError } from '../../lib/toastError';
 import { buildSideChatPrompt } from './sideChatPrompt';
-import {
-  prepareSideChatContext,
-  prepareSideChatPrompt,
-  type SideChatContextSnapshot,
-} from './sideChatBudget';
-export { prepareSideChatContext, prepareSideChatPrompt, type SideChatContextSnapshot } from './sideChatBudget';
 import { isRuntimeThread } from './runtime/runtimeThreads.svelte';
 import { runtimeViews } from './runtime/runtimeView.svelte';
 import { threadRepos } from './threadRepos.svelte';
@@ -51,16 +45,7 @@ function runtimeTurns(id: string): Turn[] {
   );
 }
 
-export interface SideChatBudgetOptions {
-  includeChangedFiles?: boolean;
-  maxTurns?: number;
-  /** Optional preloaded context snapshot shared with the live token preview (OT-03.07). */
-  contextSnapshot?: SideChatContextSnapshot | null;
-}
-
-/** Load the real thread-bound context snapshot (branch, changed files, and
- *  runtime OR legacy transcript turns) so preview and dispatch match. */
-export async function loadSideChatMainContext(main: Session): Promise<SideChatContextSnapshot> {
+async function mainContext(main: Session): Promise<Parameters<typeof buildSideChatPrompt>[1]> {
   const repo = threadRepos.repoFor(main.cwd, main.workspace_id);
   const runtime = isRuntimeThread(main);
   const [tx, status] = await Promise.all([
@@ -88,11 +73,7 @@ export function sideChatProvider(main: Pick<Session, 'provider'> & Partial<Sessi
 }
 
 /** Start `main`'s side chat with `question`; returns the new session. */
-export async function startSideChat(
-  main: Session,
-  question: string,
-  budget?: SideChatBudgetOptions,
-): Promise<Session | null> {
+export async function startSideChat(main: Session, question: string): Promise<Session | null> {
   const q = question.trim();
   if (!q) return null;
   try {
@@ -105,8 +86,7 @@ export async function startSideChat(
       ...(provider === main.provider && cfg.pinnedModel ? { model: cfg.pinnedModel } : {}),
       ...(provider === main.provider && cfg.effort ? { effort: cfg.effort } : {}),
     };
-    const rawCtx = budget?.contextSnapshot ?? (await loadSideChatMainContext(main));
-    const { prompt } = prepareSideChatPrompt(q, rawCtx, budget);
+    const prompt = buildSideChatPrompt(q, await mainContext(main));
     // openSessionWithPrompt targets the current workspace unless scratch
     // is explicit. Do not send the original transcript to a new workspace.
     const scratch = main.workspace_id === SCRATCH_WORKSPACE_ID;

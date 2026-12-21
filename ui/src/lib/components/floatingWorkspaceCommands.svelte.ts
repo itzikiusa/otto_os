@@ -5,9 +5,7 @@ import type { Repo, Session, WorkspaceWithRole } from '../api/types';
 import type { Command } from '../commands.svelte';
 import { openInOtto } from '../desktop';
 import { focusSessionCommands, listedSession } from '../paletteSessions';
-import { navigationCommands } from '../navigationIntent';
-import { ui } from '../stores/ui.svelte';
-import { moduleHome, availableModules, goToEntries } from '../sidebar';
+import { availableModules, goToEntries } from '../sidebar';
 import { auth } from '../stores/auth.svelte';
 import { plugins } from '../stores/plugins.svelte';
 import { sessionRoute } from '../stores/sessionBuckets';
@@ -49,7 +47,8 @@ export class FloatingWorkspaceCommands {
       const entries = plugins.navigation((slug) => auth.canPlugin(slug, 'view'));
       return [
         { id: 'bar.open-otto', title: 'Open Otto', group: 'Navigate', keywords: 'main window app show', run: go() },
-        ...navigationCommands(goToEntries(availableModules(f => auth.can(f, 'view'), entries)), ui.sidebarHidden, navigate, moduleHome),
+        ...goToEntries(availableModules(f => auth.can(f, 'view'), entries))
+          .map(e => ({ id: e.id, title: e.title, group: 'Navigate', detail: e.detail, keywords: e.keywords, run: go(e.route) })),
         { id: 'core.go-settings', title: 'Go to Settings', group: 'Navigate', keywords: 'preferences appearance', run: go('settings/appearance') },
       ];
     };

@@ -45,7 +45,7 @@ export interface Memory {
   /** 'shared' (all workspace members) or 'private' (creator-only). */
   visibility: string;
   /** Lifecycle state (0056_memory_lifecycle.sql). */
-  state: 'suggested' | 'accepted' | 'stale' | 'contradicted' | 'quarantined';
+  state: 'suggested' | 'accepted' | 'stale' | 'contradicted';
   /** JSON provenance record — op + source ids (merge/split/import). */
   provenance_json: string | null;
   /** Unix epoch seconds when soft-deleted; null = live. */

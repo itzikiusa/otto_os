@@ -43,7 +43,6 @@ function setup(overrides: Record<string, unknown> = {}, ask = async () => false)
       ['/treeRefresh', treeRefresh],
       ['/backlinkPaging', backlinkPaging],
       ['/vaultNavigation', vaultNavigation],
-      ['/p5Api', { p5VaultApi: { recordRead: overrides.recordRead ?? (async () => {}) } }],
       ['/api/vault', api],
       ['/api/client', {ApiError, authedBlobUrl: unused('client.authedBlobUrl'),
         authedResponse: overrides.authedResponse ?? (async () => new Response('file contents'))}],
@@ -682,30 +681,4 @@ test('a failed read after a successful rename never sends edits to the old path'
   assert.equal(v.notePath,'b.md');
   v.onDraftChange('more edits'); await v.saveNow();
   assert.deepEqual(writes,['b.md']);
-});
-
-test('OT-31.06: successful user note opens record readership once per view', async () => {
-  const recorded: Array<{ ws: string; id: number; path: string }> = [];
-  const v = setup({
-    recordRead: async (ws: string, id: number, path: string) => {
-      recorded.push({ ws, id, path });
-    },
-  });
-  v.dirty = false;
-  await v.open('orphan.md');
-  await v.open('orphan.md');
-  assert.equal(recorded.length, 2);
-  assert.deepEqual(recorded.map((r) => r.path), ['orphan.md', 'orphan.md']);
-
-  // A failed note open must NOT record a read.
-  const recordedFail: string[] = [];
-  const vFail = setup({
-    vaultNote: async () => { throw new Error('not found'); },
-    recordRead: async (_ws: string, _id: number, path: string) => {
-      recordedFail.push(path);
-    },
-  });
-  vFail.dirty = false;
-  await vFail.open('missing.md');
-  assert.equal(recordedFail.length, 0);
 });

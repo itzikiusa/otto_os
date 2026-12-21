@@ -7,7 +7,7 @@
 // daemon versions. Pure formatting + gating logic stays free of top-level
 // Svelte/DOM imports so `node --test` can import this module directly.
 
-import type { PreflightFinding, PushPreflightReq, PushPreflightResp, PushTarget } from '../../lib/api/types';
+import type { PreflightFinding, PushPreflightReq, PushPreflightResp } from '../../lib/api/types';
 export type { PreflightFinding, PushPreflightReq, PushPreflightResp } from '../../lib/api/types';
 
 export type PushPreflightResult =
@@ -20,64 +20,9 @@ export interface PushPreflightConfirmOpts {
   danger: boolean;
 }
 
-export interface PushTrackingContext {
-  localBranch: string;
-  existingUpstream: string | null;
-  /** `true` = remote ref verified present (e.g. `remote_sha` known); `false` =
-   *  remote ref verified absent; `null` = unknown / unverified destination (OT-13.11). */
-  remoteBranchExists: boolean | null;
-  targetRemoteBranch?: string | null;
-}
-
-export interface RemoteRefProbeResult {
-  sha?: string | null;
-  source?: string | null;
-}
-
-/** Derive the first-push tracking context from `PushTarget` using resolved
- *  remote-ref evidence (`remote_sha` or optional live `ls-remote` probe) —
- *  NEVER `destination_hash` (which is the push URL hash and is always truthy,
- *  OT-13.11). Represents an unverified remote destination as `null` (unknown). */
-export function resolvePushTrackingContext(
-  resolvedTarget: Pick<PushTarget, 'branch' | 'remote' | 'destination_ref' | 'remote_sha'>,
-  status: { branch?: string | null; upstream?: string | null },
-  liveRemoteRef?: RemoteRefProbeResult | null,
-): PushTrackingContext {
-  const destBranch = resolvedTarget.destination_ref.replace(/^refs\/heads\//, '');
-  const localRemoteSha =
-    typeof resolvedTarget.remote_sha === 'string' && resolvedTarget.remote_sha.trim().length > 0
-      ? resolvedTarget.remote_sha.trim()
-      : null;
-  const liveSha =
-    typeof liveRemoteRef?.sha === 'string' && liveRemoteRef.sha.trim().length > 0
-      ? liveRemoteRef.sha.trim()
-      : null;
-
-  let remoteBranchExists: boolean | null;
-  if (localRemoteSha !== null || liveSha !== null) {
-    remoteBranchExists = true;
-  } else if (liveRemoteRef?.source === 'remote_absent') {
-    remoteBranchExists = false;
-  } else {
-    remoteBranchExists = null;
-  }
-
-  return {
-    localBranch: resolvedTarget.branch || status.branch || '',
-    existingUpstream: status.upstream ?? null,
-    remoteBranchExists,
-    targetRemoteBranch: destBranch,
-  };
-}
-
 export interface PushPreflightDeps {
   post?: (path: string, body: PushPreflightReq) => Promise<PushPreflightResp>;
-  confirm?: (
-    message: string,
-    opts: PushPreflightConfirmOpts,
-    tracking?: PushTrackingContext,
-  ) => Promise<boolean>;
-  tracking?: PushTrackingContext;
+  confirm?: (message: string, opts: PushPreflightConfirmOpts) => Promise<boolean>;
 }
 
 const MAX_ITEMS_PER_BUCKET = 6;
@@ -164,10 +109,8 @@ async function defaultPost(path: string, body: PushPreflightReq): Promise<PushPr
   return api.post<PushPreflightResp>(path, body);
 }
 
-/** Run the outgoing push preflight gate and prompt on findings OR on an ordinary
- *  first push (no existing upstream) so the user sees the exact tracking
- *  relationship (`local -> remote/branch`) before publishing.
- *  Returns `{ ok: true }` when safe, skipped (404/405/501), or explicitly confirmed;
+/** Run the outgoing push preflight gate and prompt on findings.
+ *  Returns `{ ok: true }` when safe, skipped (404/405/501), or explicitly bypassed;
  *  returns `{ ok: false, canceled: true, resp }` when the user declines. */
 export async function runPushPreflight(
   repoId: string,
@@ -175,71 +118,22 @@ export async function runPushPreflight(
   deps: PushPreflightDeps = {},
 ): Promise<PushPreflightResult> {
   const post = deps.post ?? defaultPost;
-  const tracking = deps.tracking;
   let resp: PushPreflightResp;
   try {
     resp = await post(`/repos/${repoId}/push/preflight`, req);
   } catch (err) {
-    if (isPreflightUnsupported(err)) {
-      if (tracking && !tracking.existingUpstream) {
-        const cleanResp: PushPreflightResp = { ok: true, commits_ahead: 0 };
-        const opts: PushPreflightConfirmOpts = {
-          title: 'Publish branch & set upstream',
-          confirmLabel: 'Publish & push',
-          danger: false,
-        };
-        const proceed = deps.confirm
-          ? await deps.confirm(formatFirstPushTrackingMessage(req, tracking), opts, tracking)
-          : await (await import('./pushReview')).askPushReview(cleanResp, req, opts, tracking);
-        return proceed ? { ok: true, skipped: true } : { ok: false, canceled: true, resp: cleanResp };
-      }
-      return { ok: true, skipped: true };
-    }
+    if (isPreflightUnsupported(err)) return { ok: true, skipped: true };
     throw err;
   }
+  if (!hasPreflightIssues(resp)) return { ok: true, resp };
 
-  const issues = hasPreflightIssues(resp);
-  const isFirstPush = Boolean(tracking && !tracking.existingUpstream);
-
-  if (!issues && !isFirstPush) return { ok: true, resp };
-
-  const opts: PushPreflightConfirmOpts = issues
-    ? {
-        title: 'Push safety check found issues',
-        confirmLabel: 'Push anyway',
-        danger: true,
-      }
-    : {
-        title: 'Publish branch & set upstream',
-        confirmLabel: 'Publish & push',
-        danger: false,
-      };
-  const message = issues
-    ? formatPreflightSummary(resp, req)
-    : formatFirstPushTrackingMessage(req, tracking!);
+  const opts = {
+    title: 'Push safety check found issues',
+    confirmLabel: 'Push anyway',
+    danger: true,
+  };
   const proceed = deps.confirm
-    ? await deps.confirm(message, opts, tracking)
-    : await (await import('./pushReview')).askPushReview(resp, req, opts, tracking);
-  return proceed
-    ? { ok: true, bypassed: issues, resp }
-    : { ok: false, canceled: true, resp };
-}
-
-function formatFirstPushTrackingMessage(
-  req: PushPreflightReq,
-  tracking: PushTrackingContext,
-): string {
-  const remote = req.remote || 'origin';
-  const dest = (tracking.targetRemoteBranch || req.branch || tracking.localBranch).trim();
-  const cmd =
-    dest === tracking.localBranch
-      ? `git push --set-upstream ${remote} ${tracking.localBranch}`
-      : `git push --set-upstream ${remote} ${tracking.localBranch}:${dest}`;
-  if (tracking.remoteBranchExists === true) {
-    return `First push will link ${tracking.localBranch} → ${remote}/${dest} (existing remote branch).\n\n${cmd}`;
-  }
-  if (tracking.remoteBranchExists === false) {
-    return `First push will create ${remote}/${dest} and set it as upstream for ${tracking.localBranch}.\n\n${cmd}`;
-  }
-  return `First push will publish ${tracking.localBranch} → ${remote}/${dest} and set upstream (remote branch existence unknown until push).\n\n${cmd}`;
+    ? await deps.confirm(formatPreflightSummary(resp, req), opts)
+    : await (await import('./pushReview')).askPushReview(resp, req, opts);
+  return proceed ? { ok: true, bypassed: true, resp } : { ok: false, canceled: true, resp };
 }

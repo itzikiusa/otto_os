@@ -91,13 +91,10 @@ test('B2-UI-02: isSameOrigin and embedGuest ignore cross-origin MessageEvents', 
       runMenu: (id: string) => calls.push(`menu:${id}`),
     });
     // Cross-origin message with matching source must be ignored
-    listeners.message({ source: parentWin, origin: 'https://evil.example', data: { ns: SIDE_NS, type: 'run-command', id: 'evil', target: 'live' } });
+    listeners.message({ source: parentWin, origin: 'https://evil.example', data: { ns: SIDE_NS, type: 'run-command', id: 'evil' } });
     assert.deepEqual(calls, []);
-    // Legacy messages have no pane identity and cannot run a command.
-    listeners.message({ source: parentWin, origin: 'http://127.0.0.1:7700', data: { ns: SIDE_NS, type: 'run-command', id: 'unbound' } });
-    assert.deepEqual(calls, []);
-    // Same-origin message with matching source and a target is accepted
-    listeners.message({ source: parentWin, origin: 'http://127.0.0.1:7700', data: { ns: SIDE_NS, type: 'run-command', id: 'ok', target: 'live' } });
+    // Same-origin message with matching source is accepted
+    listeners.message({ source: parentWin, origin: 'http://127.0.0.1:7700', data: { ns: SIDE_NS, type: 'run-command', id: 'ok' } });
     assert.deepEqual(calls, ['cmd:ok']);
     stop();
   } finally {

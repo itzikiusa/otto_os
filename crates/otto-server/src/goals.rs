@@ -22,22 +22,7 @@ pub async fn start_built(
     origin_ref: Option<&str>,
 ) -> Result<(Workflow, WorkflowRun)> {
     crate::workflow_validation::ensure_valid(&built.graph)?;
-    // Check the first billable goal worker before creating the run. Later
-    // steps (including the evaluator) use their own resolved provider.
-    let ws = ctx.workspaces.get(ws_id).await?;
-    let first = built
-        .graph
-        .nodes
-        .iter()
-        .find_map(|node| node.params.get("steps")?.as_array()?.first());
-    let requested = first.and_then(|step| {
-        step.pointer("/params/provider")
-            .or_else(|| step.pointer("/params/reviewers/0/providers/0"))
-            .or_else(|| step.pointer("/params/providers/0"))?
-            .as_str()
-    });
-    let provider = ctx.resolve_provider(Some(&ws), requested).await?;
-    let budget = crate::budget::check_budget(ctx, ws_id, &provider).await;
+    let budget = crate::budget::check_budget(ctx, ws_id, "").await;
     if budget.blocked {
         return Err(Error::Invalid(
             budget
@@ -45,6 +30,7 @@ pub async fn start_built(
                 .unwrap_or_else(|| "Agent budget exceeded".into()),
         ));
     }
+    let ws = ctx.workspaces.get(ws_id).await?;
     workflow_engine::ensure_run_location(ctx, &ws, &built.input).await?;
     let repo = WorkflowsRepo::new(ctx.pool.clone());
     let (wf, run, admitted) = repo

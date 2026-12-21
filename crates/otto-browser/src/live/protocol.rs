@@ -251,11 +251,6 @@ pub enum ServerMsg {
         code: &'static str,
         message: String,
     },
-    /// Emitted right before `Closed { reason: "crashed" }` so viewers can
-    /// restore safe read-only locations and marks without resubmitting forms.
-    RecoveryAvailable {
-        snapshot: Box<crate::recovery::TabRecoverySnapshot>,
-    },
     Closed {
         reason: &'static str,
     },

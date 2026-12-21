@@ -13,7 +13,6 @@
   import Markdown from '../../agents/conversation/Markdown.svelte'; // ui-guards: allow — shared chat markdown
   import FlowBadge from './FlowBadge.svelte';
   import FlowPrSheet from './FlowPrSheet.svelte';
-  import FlowReportExtras from './FlowReportExtras.svelte';
   import { BET, TREND, writtenRepos, betLedger, betOutcome, comparisonTrend, compactNumber, durationLabel, reviewRoundLabel, reviewRounds, reviewStop, timesLabel } from './flowModel';
   let { snap }: { snap: FlowRunSnapshot } = $props();
   const run = $derived(snap.run);
@@ -75,7 +74,6 @@
   <FlowPrSheet
     runId={run.id}
     repo={repo || undefined}
-    tasks={snap.tasks}
     onclose={() => (sheet = null)}
     oncreated={(row) => {
       created = { ...created, [repo]: row };
@@ -232,7 +230,6 @@
       <p class="fsv-dim">No sample yet.</p>
     {/if}
   </section>
-  <FlowReportExtras {snap} />
 </div>
 
 <style>

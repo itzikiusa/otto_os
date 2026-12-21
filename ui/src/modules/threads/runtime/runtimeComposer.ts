@@ -401,31 +401,9 @@ export function deriveSessionError(startError: string | null | undefined, p: Run
 }
 
 export function deriveActivePlan(p: RuntimeProjection | null, turn: ProviderTurn | null): PlanArtifact | null {
-  if (!p || !turn || p.plans.length === 0) return null;
-  // Prefer the current turn's plan when it still has open work.
-  const current = p.plans.findLast((x) => x.turn_id === turn.id);
-  if (current && current.steps.some((s) => s.status !== 'completed')) return current;
-  // Otherwise keep the latest historical plan visible while it still has open
-  // steps or while later turns have edited files (so plan supersession badges
-  // remain visible across turns, OT-03.19).
-  const latestIncomplete = p.plans.findLast((x) => x.steps.some((s) => s.status !== 'completed'));
-  if (latestIncomplete) return latestIncomplete;
-  const latestPlan = p.plans.at(-1) ?? null;
-  if (!latestPlan?.turn_id) return null;
-  const planTurnIdx = p.turns.findIndex((t) => t.id === latestPlan.turn_id);
-  if (planTurnIdx < 0) return null;
-  const laterTurnIds = new Set(p.turns.slice(planTurnIdx + 1).map((t) => t.id));
-  const hasLaterEdit =
-    laterTurnIds.size > 0 &&
-    p.items.some(
-      (it) =>
-        it.turn_id != null &&
-        laterTurnIds.has(it.turn_id) &&
-        it.status === 'completed' &&
-        (it.type === 'file_change' ||
-          (it.type === 'dynamic_tool' && /^(?:edit|write|patch|create|update|str_replace|apply_patch)/i.test(it.tool_name))),
-    );
-  return hasLaterEdit ? latestPlan : null;
+  if (!p || !turn) return null;
+  const pl = p.plans.findLast((x) => x.turn_id === turn.id);
+  return pl && pl.steps.some((s) => s.status !== 'completed') ? pl : null;
 }
 
 export function buildRuntimeBanners(opts: {
@@ -441,18 +419,15 @@ export function buildRuntimeBanners(opts: {
   switchTo?: string | null;
   /** The last turn hit the provider's usage limit (RuntimeUsageLimit). */
   limited?: boolean;
-  /** True when the current steering draft conflicts with a queued prompt (OT-03.05). */
-  hasSteeringConflict?: boolean;
   /** Another feature drives the thread (a workflow step): none of the lines
    *  that act on it — Revive / Stop, the next message's switch, the limit's
    *  Switch provider / Retry. */
   readOnly?: boolean;
 }): BannerBlock[] {
-  if (opts.readOnly) return buildRuntimeBanners({ ...opts, readOnly: false, queueShown: false, switchTo: null, limited: false, freshContext: false, hasSteeringConflict: false });
+  if (opts.readOnly) return buildRuntimeBanners({ ...opts, readOnly: false, queueShown: false, switchTo: null, limited: false, freshContext: false });
   return [
     ...(opts.sessionError ? [{ key: 'error', label: 'error', urgent: true }] : []),
     ...(opts.uiAsk ? [{ key: 'ui', label: 'UI control request', urgent: true }] : []),
-    ...(opts.hasSteeringConflict ? [{ key: 'steering-conflict', label: 'steering conflict', urgent: true }] : []),
     ...(opts.hasPlan ? [{ key: 'plan', label: 'plan' }] : []),
     // Revive / Reopen is the thread's next action, not a quiet notice: it
     // always shows with its button, never behind "N more" (an error, which
@@ -501,7 +476,7 @@ export function composerPlaceholderText(
 ): string {
   if (closed) return 'Send a message to reopen this thread';
   // The dock above is the one place to answer; typing here still sends.
-  if (approvals.size > 0) return 'Answer above or send a message';
+  if (approvals.size > 0) return 'Answer above, or type to send a message instead';
   if (plan) return 'Plan mode: the agent researches and proposes, and changes nothing. ⌃⇧P leaves Plan';
   if (running) return steer ? 'Steer: the agent reads this at its next step' : 'Queue a follow-up for when this turn ends';
   return agentChat ? `Message ${agentChat}…` : 'Ask anything. @ files or agents, / commands';

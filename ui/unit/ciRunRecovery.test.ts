@@ -3,7 +3,6 @@ import { test } from 'node:test';
 import { componentFunctions } from './componentFunctions.ts';
 import { deferred, loadSource } from './sourceHarness.ts';
 import { ghaStatus, isLive } from '../src/modules/ci/github/ghaModel.ts';
-import { evaluateRerunGuard } from '../src/modules/ci/ciAnalysisModel.ts';
 
 const file = (name: string) => new URL(`../src/modules/ci/${name}`, import.meta.url);
 const github = file('github/GhaConsole.svelte');
@@ -24,21 +23,10 @@ function jenkins(which: string, api: any) {
 
 test('the previous Jenkins job cannot supply facts for the same number of the new job', async () => {
   const stale = deferred<any>();
-  // Both requests include stages. Only the previous job’s paginated History tab is slow.
-  let waiting = false;
-  const store = jenkins('History', { history: (_: string, job: string, opts: any) => {
-    assert.equal(opts.stages, true);
-    if (job === 'old' && opts.offset === 0) {
-      waiting = true;
-      return stale.promise;
-    }
-    return reply(55);
-  } });
+  const store = jenkins('History', { history: (_: string, job: string, opts: any) => opts.stages ? stale.promise : reply(55) });
   await store.open('c', 'old', yes);
   const late = store.loadTab('c', 'old', '', 'all', yes);
-  assert.equal(waiting, true);
   await store.open('c', 'new', yes);
-  assert.equal(store.facts(55)?.number, 55);
   stale.resolve({ rows: [{ number: 2, version: 'old' }] });
   await late;
   assert.equal(store.facts(2), undefined);
@@ -217,7 +205,6 @@ test('GitHub cancel and rerun never act on a replacement attempt or a mixed job 
     '../../../lib/confirm.svelte': { confirmer: { ask: yes, choose: () => ({ value: 'rerun_job' }) } },
     '../../../lib/api/gha': { ghaApi: { action: (_: string, body: any) => { posts.push(body); return {}; } } },
     '../../../lib/toast.svelte': { toasts: { success() {} } }, '../../../lib/toastError': { toastError: assert.fail },
-    '../ciAnalysisModel': { evaluateRerunGuard },
   });
   const run = { id: 1, repo: 'a', status: 'completed', run_attempt: 1, head_sha: 'abc' };
   const s = componentFunctions(github, ['more'], {

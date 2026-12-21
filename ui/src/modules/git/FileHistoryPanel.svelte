@@ -22,14 +22,6 @@
   import { loadErrorText } from '../../lib/loadError';
   import { ListWindow } from '../../lib/listWindow.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
-  import {
-    buildHistoricalCommitDiffUrl,
-    fileRenamesPageUrl,
-    formatRenameStepLabel,
-    mergeDaemonRenameTraces,
-    type DaemonRenameTrace,
-    type FileRenameStep,
-  } from './gitWorktreeBranchInsights';
 
   interface Props {
     repoId: string;
@@ -42,26 +34,6 @@
   let loading = $state(true);
   let error = $state<string | null>(null);
   let retryRev = $state(0);
-  let renameTrace = $state.raw<DaemonRenameTrace | null>(null);
-  const renameStepBySha = $derived.by(() => {
-    const map = new Map<string, FileRenameStep>();
-    for (const s of renameTrace?.steps ?? []) {
-      map.set(s.sha, {
-        sha: s.sha,
-        shortSha: s.short_sha,
-        timestamp: s.timestamp,
-        author: s.author,
-        subject: s.subject,
-        status: s.status,
-        previousPath: s.previous_path ?? null,
-        path: s.path,
-        similarityPct: s.similarity_pct ?? null,
-        folderMoved: s.folder_moved,
-      });
-    }
-    return map;
-  });
-
   /** The entry whose change to this file shows under the list. */
   let selected = $state<string | null>(null);
   let shown = $state.raw<DiffResp | null>(null);
@@ -69,60 +41,14 @@
   let diffRetry = $state(0);
   $effect(() => {
     const [id, p, sha] = [repoId, path, selected, diffRetry];
-    const initialStep = sha ? renameStepBySha.get(sha) ?? null : null;
     shown = null;
     diffError = null;
     if (!sha) return;
     const ctl = new AbortController();
-    void (async () => {
-      try {
-        // OT-13.05: If the selected commit is not yet in `renameStepBySha`
-        // (e.g. deep page or race while loading), resolve its historical path
-        // on demand before issuing the path-scoped commit diff request.
-        let step = initialStep;
-        if (!step) {
-          const idx = commits.findIndex((c) => c.sha === sha);
-          if (idx >= 0) {
-            const onDemand = await api
-              .get<DaemonRenameTrace>(fileRenamesPageUrl(id, p, 1, idx), ctl.signal)
-              .catch(() => null);
-            if (ctl.signal.aborted) return;
-            if (onDemand && onDemand.steps.length > 0) {
-              renameTrace = mergeDaemonRenameTraces(renameTrace, onDemand);
-              const matched = onDemand.steps.find((s) => s.sha === sha);
-              if (matched) {
-                step = {
-                  sha: matched.sha,
-                  shortSha: matched.short_sha,
-                  timestamp: matched.timestamp,
-                  author: matched.author,
-                  subject: matched.subject,
-                  status: matched.status,
-                  previousPath: matched.previous_path ?? null,
-                  path: matched.path,
-                  similarityPct: matched.similarity_pct ?? null,
-                  folderMoved: matched.folder_moved,
-                };
-              }
-            }
-          }
-        }
-        const { url, isRename } = buildHistoricalCommitDiffUrl(id, p, sha, step);
-        const d = await api.get<DiffResp>(url, ctl.signal);
-        if (ctl.signal.aborted) return;
-        if (isRename && step) {
-          const wanted = new Set([step.path, step.previousPath!]);
-          const matched = d.files.filter(
-            (f) => wanted.has(f.path) || (f.old_path ? wanted.has(f.old_path) : false),
-          );
-          shown = { ...d, files: matched };
-        } else {
-          shown = d;
-        }
-      } catch (e: unknown) {
-        if (!ctl.signal.aborted && !isAbortError(e)) diffError = loadErrorText(e);
-      }
-    })();
+    api.get<DiffResp>(`/repos/${id}/diff?target=${encodeURIComponent(`commit:${sha}`)}&path=${encodeURIComponent(p)}`, ctl.signal).then(
+      (d) => void (shown = d),
+      (e: unknown) => void (!ctl.signal.aborted && !isAbortError(e) && (diffError = loadErrorText(e))),
+    );
     return () => ctl.abort();
   });
   /** One page of the log. A full page means there may be more — say so and
@@ -149,37 +75,6 @@
     return commits.filter((c) => commitHaystack(c).includes(q));
   });
 
-  /** OT-13.05: historical rename/folder-move hops observed for the selected commit. */
-  const renameStepForShown = $derived.by((): FileRenameStep | null => {
-    if (!selected) return null;
-    const traced = renameStepBySha.get(selected);
-    if (traced?.previousPath && traced.previousPath !== traced.path) return traced;
-    if (!shown) return null;
-    const hit = shown.files.find((f) => f.old_path && f.old_path !== f.path);
-    if (!hit || !hit.old_path) return null;
-    const c = commits.find((row) => row.sha === selected);
-    const oldDir = hit.old_path.includes('/') ? hit.old_path.slice(0, hit.old_path.lastIndexOf('/')) : '';
-    const newDir = hit.path.includes('/') ? hit.path.slice(0, hit.path.lastIndexOf('/')) : '';
-    return {
-      sha: selected,
-      shortSha: c?.short_sha ?? selected.slice(0, 7),
-      timestamp: 0,
-      author: c?.author ?? '',
-      subject: c?.subject ?? '',
-      status: 'renamed',
-      previousPath: hit.old_path,
-      path: hit.path,
-      similarityPct: null,
-      folderMoved: oldDir !== newDir,
-    };
-  });
-
-  const chronologicalMoveChain = $derived(
-    renameTrace && renameTrace.rename_count > 0
-      ? [...renameTrace.distinct_paths].reverse()
-      : [],
-  );
-
   const lw = new ListWindow('.fh-item', { min: 150, overscan: 20, rowH: 44 });
   const win = $derived(lw.range(filteredCommits.length));
 
@@ -199,15 +94,6 @@
     moreBusy = false;
     // Switching files aborts the previous request; a late response is dropped.
     const ctl = new AbortController();
-    renameTrace = null;
-    api
-      .get<DaemonRenameTrace>(fileRenamesPageUrl(id, p, PAGE, 0), ctl.signal)
-      .then((trace) => {
-        if (!ctl.signal.aborted) renameTrace = trace;
-      })
-      .catch(() => {
-        /* best-effort rename trace */
-      });
     api
       .get<CommitInfo[]>(logUrl(id, p, 0), ctl.signal)
       .then((rows) => {
@@ -246,17 +132,10 @@
     moreBusy = true;
     moreError = null;
     try {
-      const skip = commits.length;
-      const [rows, nextTrace] = await Promise.all([
-        api.get<CommitInfo[]>(logUrl(id, p, skip), ctl.signal),
-        api
-          .get<DaemonRenameTrace>(fileRenamesPageUrl(id, p, PAGE, skip), ctl.signal)
-          .catch(() => null),
-      ]);
+      const rows = await api.get<CommitInfo[]>(logUrl(id, p, commits.length), ctl.signal);
       if (seq !== moreSeq || ctl.signal.aborted || id !== repoId || p !== path) return;
       const seen = new Set(commits.map((c) => c.sha));
       commits = [...commits, ...rows.filter((c) => !seen.has(c.sha))];
-      if (nextTrace) renameTrace = mergeDaemonRenameTraces(renameTrace, nextTrace);
       hasMore = rows.length >= PAGE;
     } catch (e) {
       if (seq === moreSeq && !ctl.signal.aborted && id === repoId && p === path) moreError = loadErrorText(e);
@@ -312,13 +191,6 @@
     </button>
   </header>
 
-  {#if chronologicalMoveChain.length > 1}
-    <div class="fh-rename-note" data-testid="file-history-move-chain" title={renameTrace?.summary}>
-      <Icon name="branch" size={12} />
-      <span class="mono" dir="ltr">{chronologicalMoveChain.join(' → ')}</span>
-    </div>
-  {/if}
-
   {#if !loading && !error && commits.length > 0}
     <div class="fh-filter-bar">
       <input
@@ -346,18 +218,12 @@
         <ul class="fh-list" use:listNav={{ rows: '.fh-row' }} {@attach lw.attach}>
           {#if win.top}<li class="fh-spacer" aria-hidden="true" style="height:{win.top}px"></li>{/if}
           {#each filteredCommits.slice(win.start, win.end) as c (c.sha)}
-            {@const rowStep = renameStepBySha.get(c.sha)}
             <li class="fh-item">
               <button type="button" class="fh-row" class:sel={selected === c.sha} aria-current={selected === c.sha} onfocus={() => (selected = c.sha)} onclick={() => { selected = c.sha; gitBridge.focusCommit(repoId, c.sha); }}>
                 <span class="fh-subject" title={c.subject}>{c.subject}</span>
                 <span class="fh-meta">
                   <span class="mono">{c.short_sha}</span>
                   · {c.author} · <span title={when(c.date)}>{rel(c.date, { compact: true })}</span>
-                  {#if rowStep?.previousPath && rowStep.previousPath !== rowStep.path}
-                    · <span class="mono" dir="ltr">{formatRenameStepLabel(rowStep)}</span>
-                  {:else if rowStep && rowStep.path !== path}
-                    · <span class="mono" dir="ltr">{rowStep.path}</span>
-                  {/if}
                 </span>
               </button>
               <button
@@ -397,12 +263,6 @@
       {:else if shown.files.length === 0}
         <p class="fh-msg">This commit changed the file under an earlier name — open it in the graph to see it.</p>
       {:else}
-        {#if renameStepForShown}
-          <div class="fh-rename-note" data-testid="file-history-rename-trail">
-            <Icon name="chevronRight" size={12} />
-            <span class="mono" dir="ltr">{formatRenameStepLabel(renameStepForShown)}</span>
-          </div>
-        {/if}
         <DiffViewer diff={shown} {repoId} loadFile={repoDiffFileLoader(repoId, `commit:${selected}`)} />
       {/if}
     </div>
@@ -419,16 +279,6 @@
   }
   .fh-more-err {
     color: var(--danger);
-  }
-  .fh-rename-note {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 4px 10px;
-    font-size: var(--fs-xs);
-    color: var(--accent-text);
-    background: var(--accent-soft);
-    border-block-end: 1px solid var(--border);
   }
   .fh {
     display: flex;

@@ -206,7 +206,6 @@ fn engine_run_with_version(name: &str, version: EngineVersion, wall_ms: u64) -> 
             peak_rss_bytes: 0,
         },
         mode: ScanMode::Full,
-        provenance: None,
     }
 }
 

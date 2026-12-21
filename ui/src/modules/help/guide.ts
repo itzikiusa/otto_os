@@ -286,17 +286,6 @@ function countOccurrencesCapped(haystack: string, needle: string, cap: number): 
   return count;
 }
 
-// Exact command aliases and common substrings of CLI errors (paths, branch
-// names and hostnames vary). Return a useful next step even before text loads.
-const remedies: Record<string, { aliases: string[]; errors: string[]; help: string }> = {
-  git: { aliases: ['git status', 'git st', 'git co', 'git push', 'checkout', 'pull request', 'pr'], errors: ['has no upstream branch', 'no upstream configured', 'not a git repository', 'non-fast-forward', 'permission denied (publickey)'], help: 'Check the checkout, upstream and hosting account in Git.' },
-  agents: { aliases: ['claude', 'codex', 'agy', 'shell', 'terminal', 'new session'], errors: ['command not found', 'executable not found', 'sign-in required', 'not logged in'], help: 'Check the CLI and subscription login before starting a session.' },
-  'scheduled-tasks': { aliases: ['cron', 'crontab', 'schedule', 'recurring job'], errors: ['invalid cron', 'invalid timezone'], help: 'Check the cadence and time zone in the schedule.' },
-  connections: { aliases: ['ssh', 'sftp', 'bastion'], errors: ['connection refused', 'host key verification failed', 'connection timed out'], help: 'Check the address, tunnel and host key before reconnecting.' },
-  settings: { aliases: ['preferences', 'prefs'], errors: ['Failed to fetch', 'Load failed', 'Unauthorized', 'Forbidden'], help: 'Check the daemon, sign-in and feature access.' },
-  'command-bar': { aliases: ['palette', 'spotlight', 'command palette'], errors: [], help: 'Press ⌘K to search pages and commands.' },
-};
-
 /** Score one guide for a lower-cased, trimmed query (0 = no match). */
 function scoreOne(s: GuideSection, q: string, qNoSpace: string, isKeys: boolean, normKeys: string, words: string[]): SearchHit | null {
   const ix = indexOf(s);
@@ -336,10 +325,6 @@ function scoreOne(s: GuideSection, q: string, qNoSpace: string, isKeys: boolean,
   // Every word somewhere (multi-word queries: "resume session").
   if (bestScore < 12 && words.length > 1) {
     if (words.every((w) => ix.haystack.includes(w))) take(12, 'body', words[0]);
-  }
-  const remedy = Object.hasOwn(remedies, s.id) ? remedies[s.id] : undefined;
-  if (remedy && bestScore < 80 && (remedy.aliases.includes(q) || remedy.errors.some(e => q.includes(e.toLowerCase())))) {
-    return { section: s, score: 80, match: { kind: 'summary', text: remedy.help } };
   }
   if (bestScore === 0) return null;
   if (!bestKind) return { section: s, score: bestScore };

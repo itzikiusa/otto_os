@@ -13,12 +13,9 @@
 
 mod fetch;
 mod finish;
-mod policy;
-mod readiness;
 mod stage;
 #[cfg(test)]
 mod testkit;
-mod verify;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -30,31 +27,15 @@ mod manifest;
 use manifest::Update;
 use tokio::sync::Notify;
 
-#[allow(unused_imports)]
-pub use fetch::DiskHeadroomReport;
 pub use finish::LastResult;
-#[allow(unused_imports)]
-pub use policy::{
-    BackgroundFailureHistory, BandwidthCap, DeferralReason, PluginCompatibilityReport,
-    ReleaseNoteItem, RestartDeferral,
-};
-#[allow(unused_imports)]
-pub use readiness::{
-    ActiveWorkItem, CheckpointManifest, ReadinessInventory, WorkDisposition, WorkKind,
-};
-#[allow(unused_imports)]
-pub use stage::SpaceRequirementBreakdown;
-#[allow(unused_imports)]
-pub use verify::{UpgradeVerification, EXPECTED_API_VERSION};
 
 pub const EVENT: &str = "otto://update";
 pub const MENU_ID: &str = "check-updates";
 /// Otto ▸ Restart to Update to <version>, present only while an update is staged.
 pub const RESTART_MENU_ID: &str = "restart-update";
-/// System-wide Applications install path (`~/Applications/Otto.app` is also supported).
+/// The only place a release copy updates itself in.
 const INSTALL_PATH: &str = "/Applications/Otto.app";
 const META_URL: &str = "http://127.0.0.1:7700/api/v1/meta";
-const HEALTH_URL: &str = "http://127.0.0.1:7700/api/v1/health";
 const FIRST_CHECK: Duration = Duration::from_secs(60);
 /// A check is one small manifest read; a busy updater (downloading, restarting)
 /// skips the tick, while a staged updater checks for an even newer release.
@@ -141,33 +122,6 @@ pub struct UpdateState {
     pub checking_newer: bool,
     /// A release newer than the staged bundle (present only while `Staged`).
     pub newer: Option<NewerUpdate>,
-    /// Remaining disk headroom relative to the critical state reserve (OT-38.03).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub disk_headroom: Option<fetch::DiskHeadroomReport>,
-    /// Active tasks checkpointed right before the last update restart (OT-38.01).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub restored_checkpoint: Option<readiness::CheckpointManifest>,
-    /// Post-upgrade desktop/daemon/API/DB/window verification checklist (OT-38.02).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub post_upgrade: Option<verify::UpgradeVerification>,
-    /// Bandwidth cap settings (including active-call throttling) (OT-38.12).
-    pub bandwidth_cap: policy::BandwidthCap,
-    /// Combined free-space requirement for staging, rollback, and local reserve (OT-38.14).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub space_breakdown: Option<stage::SpaceRequirementBreakdown>,
-    /// Persisted user-selected restart deferral across launches (OT-38.15).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub restart_deferral: Option<policy::RestartDeferral>,
-    /// True while a matching persisted restart deferral is actively suppressing
-    /// restart reminders for the currently staged version (OT-38.15).
-    #[serde(default)]
-    pub restart_prompt_suppressed: bool,
-    /// Repeated background update failure history & explanation for Settings (OT-38.16).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub failure_history: Option<policy::BackgroundFailureHistory>,
-    /// Preview of installed plugin compatibility with the pending release (OT-38.11).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub plugin_compatibility: Option<policy::PluginCompatibilityReport>,
 }
 
 /// Snapshot of a staged bundle held while downloading a superseding release so
@@ -202,12 +156,6 @@ struct Prefs {
     skipped: Option<String>,
     #[serde(default)]
     last_check: Option<i64>,
-    #[serde(default)]
-    bandwidth_cap: policy::BandwidthCap,
-    #[serde(default)]
-    restart_deferral: Option<policy::RestartDeferral>,
-    #[serde(default)]
-    failure_history: policy::BackgroundFailureHistory,
 }
 
 /// Where the updater keeps its files.
@@ -263,44 +211,6 @@ fn release_channel(not_release: bool, flag: Option<&str>) -> Channel {
     } else {
         Channel::Source
     }
-}
-
-/// Allowed bundle locations that Otto may update in place: `/Applications/Otto.app`
-/// and `~/Applications/Otto.app` (OT-38.02).
-fn allowed_install_paths(home: Option<&Path>) -> Vec<PathBuf> {
-    let mut paths = vec![PathBuf::from(INSTALL_PATH)];
-    if let Some(h) = home {
-        paths.push(h.join("Applications").join("Otto.app"));
-    }
-    paths
-}
-
-/// Resolve the target install path for the running bundle, preferring the
-/// matching allowed path (`/Applications/Otto.app` or `~/Applications/Otto.app`).
-fn resolve_install_path(bundle: Option<&Path>, home: Option<&Path>) -> PathBuf {
-    let allowed = allowed_install_paths(home);
-    if let Some(b) = bundle {
-        if let Some(matched) = allowed.iter().find(|p| p.as_path() == b) {
-            return matched.clone();
-        }
-    }
-    PathBuf::from(INSTALL_PATH)
-}
-
-/// Like [`install_blocker`], accepting any path in `allowed_paths`
-/// (`/Applications/Otto.app` or `~/Applications/Otto.app`).
-fn install_blocker_for_paths(
-    bundle: &Path,
-    allowed_paths: &[PathBuf],
-    staging: &Path,
-) -> Option<String> {
-    if let Some(matched) = allowed_paths.iter().find(|p| p.as_path() == bundle) {
-        return install_blocker(bundle, matched, staging);
-    }
-    Some(format!(
-        "Move Otto to the Applications folder (/Applications or ~/Applications) to get updates (it runs from {}).",
-        bundle.display()
-    ))
 }
 
 /// Why the bundle at `bundle` can't replace itself, if it can't.
@@ -364,40 +274,6 @@ fn apply_recovered_result(
     let recovered = r.is_some();
     let prefs_changed = apply_result(state, prefs, r);
     (recovered || prefs_changed, prefs_changed)
-}
-
-/// Apply the post-upgrade verification checklist before declaring an upgrade
-/// successful (OT-38.02). A failed verification downgrades `last_result` to a
-/// rollback notice and persistently skips the broken version. Returns `true`
-/// if `prefs` changed.
-fn apply_post_upgrade_verification(
-    state: &mut UpdateState,
-    prefs: &mut Prefs,
-    verification: verify::UpgradeVerification,
-) -> bool {
-    let ok = verification.ok;
-    let summary = verification.summary.clone();
-    state.post_upgrade = Some(verification);
-    if ok {
-        return false;
-    }
-    let downgraded = match state.last_result.take() {
-        Some(mut prev) => {
-            prev.ok = false;
-            prev.skip = true;
-            prev.reason = summary;
-            prev
-        }
-        None => LastResult {
-            ok: false,
-            skip: true,
-            from: String::new(),
-            to: state.current.clone(),
-            reason: summary,
-            log: String::new(),
-        },
-    };
-    apply_result(state, prefs, Some(downgraded))
 }
 
 /// Semver comparison: true iff `candidate` is strictly newer than `baseline`.
@@ -748,7 +624,6 @@ impl From<fetch::FetchError> for Fail {
                 ErrorKind::Offline,
                 format!("Otto couldn't reach GitHub ({m}). Check the connection and try again."),
             ),
-            fetch::FetchError::InsufficientDisk(_, m) => Fail(ErrorKind::Disk, m),
             fetch::FetchError::Refused(m) => Fail(ErrorKind::Failed, m),
         }
     }
@@ -785,40 +660,15 @@ async fn find_update(app: &AppHandle, endpoint: &reqwest::Url) -> Result<Option<
     Ok(update)
 }
 
-/// Download (capped, disk-headroom guarded, and release-identity resumable),
-/// verify the minisign signature and its signed version (the plugin), then
-/// unpack and codesign-check the bundle.
+/// Download (capped), verify the minisign signature and its signed version
+/// (the plugin), then unpack and codesign-check the bundle.
 async fn download_and_stage(
     update: &Update,
     updates: PathBuf,
     signers: Vec<String>,
     progress: impl FnMut(u64, Option<u64>),
 ) -> Result<PathBuf, Fail> {
-    let guard = fetch::DiskHeadroomGuard::for_critical_state(&updates);
-    let _ = stage::private_dir(&updates);
-    let fetched = fetch::get_resumable(
-        &update.download_url,
-        fetch::ARCHIVE_MAX,
-        &updates,
-        &update.version,
-        &update.signature,
-        Some(&guard),
-        || with(|i| i.prefs.bandwidth_cap.effective_bytes_per_sec()).flatten(),
-        progress,
-    )
-    .await?;
-    if fetched.resumed_from_bytes > 0 {
-        crate::lifecycle::event(&format!(
-            "update: resumed {} from {} bytes after identity check",
-            update.version, fetched.resumed_from_bytes
-        ));
-    } else if let Some(reason) = fetched.restart_reason {
-        crate::lifecycle::event(&format!(
-            "update: restarted {} download cleanly ({reason})",
-            update.version
-        ));
-    }
-    let bytes = fetched.bytes;
+    let bytes = fetch::get(&update.download_url, fetch::ARCHIVE_MAX, progress).await?;
     update.verify(&bytes).map_err(|e| {
         Fail(
             ErrorKind::Verify,
@@ -859,15 +709,8 @@ pub fn attach_menu(menu: &muda::Submenu) {
 }
 
 /// "Restart to Update to <version>" while an update is staged, else none.
-/// Honors any active persisted restart deferral for that version (OT-38.15).
 fn restart_label(s: &UpdateState) -> Option<String> {
     let v = s.version.as_deref().filter(|_| s.phase == Phase::Staged)?;
-    if s.restart_deferral
-        .as_ref()
-        .is_some_and(|d| d.is_active_for(v, now_secs()))
-    {
-        return None;
-    }
     Some(format!("Restart to Update to {v}"))
 }
 
@@ -896,21 +739,12 @@ fn sync_restart_menu(_: &AppHandle, label: Option<String>) {
     });
 }
 
-fn fail(app: &AppHandle, err: Fail) {
-    fail_with_origin(app, err, false);
-}
-
-fn fail_with_origin(app: &AppHandle, Fail(kind, msg): Fail, is_background: bool) {
+fn fail(app: &AppHandle, Fail(kind, msg): Fail) {
     crate::lifecycle::durable(&format!("update: {msg}"));
     with(|i| {
         i.state.phase = Phase::Error;
         i.state.error_kind = Some(kind);
-        i.state.error = Some(msg.clone());
-        if is_background {
-            i.prefs.failure_history.record(kind, &msg, now_secs());
-            i.state.failure_history = Some(i.prefs.failure_history.clone());
-            save_prefs(&i.paths.prefs(), &i.prefs);
-        }
+        i.state.error = Some(msg);
     });
     publish(app);
 }
@@ -978,38 +812,23 @@ async fn await_startup_recovery() {
 /// thread, then perform stale staging cleanup and interrupted-install recovery
 /// on a background worker while gating update checks behind recovery.
 pub fn init(app: &AppHandle) {
-    let home = dirs::home_dir();
-    let data = home
-        .clone()
+    let data = dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("Library/Application Support/Otto");
-    let running = running_bundle();
-    let allowed_paths = allowed_install_paths(home.as_deref());
     let paths = Paths {
-        data: data.clone(),
-        app: resolve_install_path(running.as_deref(), home.as_deref()),
+        data,
+        app: PathBuf::from(INSTALL_PATH),
     };
     let current = env!("CARGO_PKG_VERSION").to_string();
     let updates = paths.updates();
     let slot = paths.slot();
     let previous = paths.previous();
-    let mut prefs = load_prefs(&paths.prefs());
-    // Clear any restart deferral that has expired or already landed (OT-38.15).
-    if prefs
-        .restart_deferral
-        .as_ref()
-        .is_some_and(|d| d.version == current || !d.is_active_for(&d.version, now_secs()))
-    {
-        prefs.restart_deferral = None;
-        save_prefs(&paths.prefs(), &prefs);
-    }
+    let prefs = load_prefs(&paths.prefs());
     let channel = channel();
-    let blocked = match running {
-        Some(b) => install_blocker_for_paths(&b, &allowed_paths, &paths.data),
+    let blocked = match running_bundle() {
+        Some(b) => install_blocker(&b, &paths.app, &paths.data),
         None => Some("Otto could not tell where it is installed.".into()),
     };
-    let failure_history =
-        (prefs.failure_history.consecutive_failures > 0).then(|| prefs.failure_history.clone());
     let state = UpdateState {
         channel,
         current: current.clone(),
@@ -1018,9 +837,6 @@ pub fn init(app: &AppHandle) {
         auto_install: prefs.auto_install,
         prereleases: prefs.prereleases,
         last_check: prefs.last_check,
-        bandwidth_cap: prefs.bandwidth_cap.clone(),
-        restart_deferral: prefs.restart_deferral.clone(),
-        failure_history,
         ..UpdateState::default()
     };
     let _ = INNER.set(Mutex::new(Inner {
@@ -1038,7 +854,7 @@ pub fn init(app: &AppHandle) {
     tokio::spawn(async move {
         let updates_bg = updates.clone();
         let current_bg = current.clone();
-        let (in_flight, landed, restored_ckpt) = tokio::task::spawn_blocking(move || {
+        let (in_flight, landed) = tokio::task::spawn_blocking(move || {
             // An interrupted supersede unpack leaves only `staging.new`; never
             // touched by the finisher, so always sweep it off the main thread.
             let _ = std::fs::remove_dir_all(updates_bg.join(stage::STAGING_NEW));
@@ -1051,48 +867,18 @@ pub fn init(app: &AppHandle) {
             let landed = (!in_flight)
                 .then(|| finish::read_result(&updates_bg))
                 .flatten();
-            let restored_ckpt = readiness::read_checkpoint(&updates_bg);
-            (in_flight, landed, restored_ckpt)
+            (in_flight, landed)
         })
         .await
-        .unwrap_or((false, None, None));
-
-        // Before committing upgrade success, validate desktop+daemon versions,
-        // UI API compatibility, SQLite DB state, and restored windows (OT-38.02).
-        let verification = if landed.as_ref().is_some_and(|r| r.ok && r.to == current) {
-            Some(
-                verify::verify_live_upgrade(
-                    &current,
-                    verify::EXPECTED_API_VERSION,
-                    META_URL,
-                    HEALTH_URL,
-                    &data,
-                    Duration::from_secs(15),
-                )
-                .await,
-            )
-        } else {
-            None
-        };
+        .unwrap_or((false, None));
 
         let should_publish = with(|i| {
-            let mut changed = false;
-            if let Some(ckpt) = restored_ckpt {
-                i.state.restored_checkpoint = Some(ckpt);
-                changed = true;
-            }
-            let (recovered_pub, mut prefs_changed) =
+            let (should_publish, prefs_changed) =
                 apply_recovered_result(&mut i.state, &mut i.prefs, landed);
-            if let Some(ver) = verification {
-                if apply_post_upgrade_verification(&mut i.state, &mut i.prefs, ver) {
-                    prefs_changed = true;
-                }
-                changed = true;
-            }
             if prefs_changed {
                 save_prefs(&i.paths.prefs(), &i.prefs);
             }
-            recovered_pub || changed
+            should_publish
         })
         .unwrap_or(false);
         RECOVERY_DONE.store(true, std::sync::atomic::Ordering::Release);
@@ -1117,29 +903,8 @@ pub fn init(app: &AppHandle) {
                         updates.join("previous").join(stage::BUNDLE),
                     );
                     let r = finish::settle(&updates, &slot, &prev, &current);
-                    let ver = if r.as_ref().is_some_and(|res| res.ok && res.to == current) {
-                        Some(
-                            verify::verify_live_upgrade(
-                                &current,
-                                verify::EXPECTED_API_VERSION,
-                                META_URL,
-                                HEALTH_URL,
-                                &data,
-                                Duration::from_secs(15),
-                            )
-                            .await,
-                        )
-                    } else {
-                        None
-                    };
                     with(|i| {
-                        let mut save = apply_result(&mut i.state, &mut i.prefs, r);
-                        if let Some(v) = ver {
-                            if apply_post_upgrade_verification(&mut i.state, &mut i.prefs, v) {
-                                save = true;
-                            }
-                        }
-                        if save {
+                        if apply_result(&mut i.state, &mut i.prefs, r) {
                             save_prefs(&i.paths.prefs(), &i.prefs);
                         }
                     });
@@ -1325,10 +1090,9 @@ async fn check(app: &AppHandle, mode: CheckMode) {
             publish(app);
             let Some(url) = endpoint(&cfg) else {
                 drop(guard);
-                return fail_with_origin(
+                return fail(
                     app,
                     Fail(ErrorKind::Failed, "no update endpoint is configured".into()),
-                    !manual,
                 );
             };
             let manifest = match listing_url(&url).filter(|_| prereleases) {
@@ -1339,11 +1103,6 @@ async fn check(app: &AppHandle, mode: CheckMode) {
             let auto = with(|i| {
                 i.prefs.last_check = Some(now_secs());
                 i.state.last_check = i.prefs.last_check;
-                if found.is_ok() {
-                    // OT-38.16 & OT-38.27: record real successful contact and reset consecutive failure history.
-                    i.prefs.failure_history.record_success(now_secs());
-                    i.state.failure_history = None;
-                }
                 save_prefs(&i.paths.prefs(), &i.prefs);
                 i.state.checking_newer = false;
                 i.state.newer = None;
@@ -1359,17 +1118,6 @@ async fn check(app: &AppHandle, mode: CheckMode) {
                         i.state.size = update_size(u);
                         i.state.received = 0;
                         i.state.release_url = release_url(&url, &u.version);
-                        i.state.plugin_compatibility = Some(policy::preview_plugin_compatibility(
-                            &i.paths.data,
-                            &u.version,
-                            verify::EXPECTED_API_VERSION,
-                        ));
-                        let avail = stage::free_bytes(&i.paths.updates());
-                        i.state.space_breakdown = Some(stage::space_requirement_breakdown(
-                            &i.paths.app,
-                            i.state.size,
-                            avail,
-                        ));
                         i.update = Some(u.clone());
                         !manual && i.prefs.auto_install && i.state.blocked.is_none()
                     }
@@ -1389,11 +1137,11 @@ async fn check(app: &AppHandle, mode: CheckMode) {
             .unwrap_or(false);
             drop(guard);
             match found {
-                Err(e) => fail_with_origin(app, e, !manual),
+                Err(e) => fail(app, e),
                 Ok(_) => {
                     publish(app);
                     if auto {
-                        download(app, true);
+                        download(app);
                     }
                 }
             }
@@ -1403,7 +1151,7 @@ async fn check(app: &AppHandle, mode: CheckMode) {
 
 /// Start the download + staging of the announced update (returns at once;
 /// progress arrives as events).
-fn download(app: &AppHandle, is_background: bool) {
+fn download(app: &AppHandle) {
     let job = with(|i| {
         if i.state.channel != Channel::Release {
             return Err(None);
@@ -1418,16 +1166,12 @@ fn download(app: &AppHandle, is_background: bool) {
         };
         let need = stage::needed_bytes(&i.paths.app);
         let _ = stage::private_dir(&i.paths.updates());
-        let guard = fetch::DiskHeadroomGuard::for_critical_state(i.paths.updates());
-        match guard.check(need) {
-            Ok(report) => {
-                i.state.disk_headroom = report;
-            }
-            Err(fetch::FetchError::InsufficientDisk(report, msg)) => {
-                i.state.disk_headroom = Some(report);
-                return Err(Some(Fail(ErrorKind::Disk, msg)));
-            }
-            Err(e) => return Err(Some(e.into())),
+        if let Some(free) = stage::free_bytes(&i.paths.updates()).filter(|f| *f < need) {
+            let gb = |b: u64| b as f64 / 1e9;
+            return Err(Some(Fail(
+                ErrorKind::Disk,
+                format!("Not enough free disk space: the update needs about {:.1} GB and {:.1} GB is free.", gb(need), gb(free)),
+            )));
         }
         i.state.phase = Phase::Downloading;
         i.state.received = 0;
@@ -1437,7 +1181,7 @@ fn download(app: &AppHandle, is_background: bool) {
     });
     let (update, updates, signers) = match job {
         Some(Ok(j)) => j,
-        Some(Err(Some(e))) => return fail_with_origin(app, e, is_background),
+        Some(Err(Some(e))) => return fail(app, e),
         _ => return,
     };
     publish(app);
@@ -1461,26 +1205,11 @@ fn download(app: &AppHandle, is_background: bool) {
         .await;
         match res {
             Ok(_) => {
-                with(|i| {
-                    i.state.phase = Phase::Staged;
-                    i.prefs.failure_history.record_success(now_secs());
-                    i.state.failure_history = None;
-                    i.state.restart_prompt_suppressed = i
-                        .prefs
-                        .restart_deferral
-                        .as_ref()
-                        .is_some_and(|d| d.is_active_for(&update.version, now_secs()));
-                    i.state.plugin_compatibility = Some(policy::preview_plugin_compatibility(
-                        &i.paths.data,
-                        &update.version,
-                        verify::EXPECTED_API_VERSION,
-                    ));
-                    save_prefs(&i.paths.prefs(), &i.prefs);
-                });
+                with(|i| i.state.phase = Phase::Staged);
                 crate::lifecycle::durable(&format!("update: {} staged", update.version));
                 publish(&handle);
             }
-            Err(e) => fail_with_origin(&handle, e, is_background),
+            Err(e) => fail(&handle, e),
         }
     });
 }
@@ -1508,21 +1237,18 @@ fn download_newer(app: &AppHandle, background: bool) {
         };
         let need = stage::needed_bytes(&i.paths.app);
         let _ = stage::private_dir(&i.paths.updates());
-        let guard = fetch::DiskHeadroomGuard::for_critical_state(i.paths.updates());
-        match guard.check(need) {
-            Ok(report) => {
-                i.state.disk_headroom = report;
+        if let Some(free) = stage::free_bytes(&i.paths.updates()).filter(|f| *f < need) {
+            let gb = |b: u64| b as f64 / 1e9;
+            if !background {
+                i.state.error = Some(format!(
+                    "Not enough free disk space: the update needs about {:.1} GB and {:.1} GB is free.",
+                    gb(need),
+                    gb(free)
+                ));
+                i.state.error_kind = Some(ErrorKind::Disk);
+                return Err(true);
             }
-            Err(fetch::FetchError::InsufficientDisk(report, msg)) => {
-                i.state.disk_headroom = Some(report);
-                if !background {
-                    i.state.error = Some(msg);
-                    i.state.error_kind = Some(ErrorKind::Disk);
-                    return Err(true);
-                }
-                return Err(false);
-            }
-            Err(_) => return Err(false),
+            return Err(false);
         }
         i.staged_fallback = Some(StagedSnapshot {
             version: i.state.version.clone(),
@@ -1619,14 +1345,10 @@ fn download_newer(app: &AppHandle, background: bool) {
     });
 }
 
-/// Hand the staged bundle to the finisher and quit. Enforces the pre-update
-/// readiness gate (blocking blind restart while uncheckpointed writes are in
-/// flight unless `force` is true), flushes active drafts/windows, and persists
-/// a checkpoint manifest so every task is accounted for after restart (OT-38.01).
-fn restart(app: &AppHandle, expected_version: Option<String>, force: bool) -> Result<(), String> {
-    let inv = readiness::snapshot_inventory();
-    readiness::evaluate_restart_gate(&inv, force)?;
-
+/// Hand the staged bundle to the finisher and quit. The UI has already shown
+/// what a restart ends (`GET /api/v1/system/restart-impact`) and got the
+/// person's click.
+fn restart(app: &AppHandle, expected_version: Option<String>) -> Result<(), String> {
     let job = with(|i| {
         begin_restart(&mut i.state, expected_version.as_deref())
             .map(|to| (i.paths.clone(), i.state.current.clone(), to))
@@ -1653,11 +1375,6 @@ fn restart(app: &AppHandle, expected_version: Option<String>, force: bool) -> Re
             return Err(msg);
         }
     }
-    if let Err(e) = readiness::prepare_restart_checkpoint(app, &updates, &from, &to, force) {
-        with(|i| i.state.phase = Phase::Staged);
-        publish(app);
-        return Err(e);
-    }
     let launched = finish::launch(&finish::Job {
         updates: &updates,
         app: &paths.app,
@@ -1669,7 +1386,6 @@ fn restart(app: &AppHandle, expected_version: Option<String>, force: bool) -> Re
         meta_url: META_URL,
     });
     if let Err(e) = launched {
-        readiness::clear_checkpoint(&updates);
         fail(
             app,
             Fail(
@@ -1730,7 +1446,7 @@ pub async fn update_check(app: AppHandle, quick: Option<bool>) -> UpdateState {
 }
 
 pub fn update_download(app: AppHandle) -> UpdateState {
-    download(&app, false);
+    download(&app);
     snapshot()
 }
 
@@ -1742,58 +1458,7 @@ pub fn update_download_newer(app: AppHandle) -> UpdateState {
 }
 
 pub fn update_restart(app: AppHandle, expected_version: Option<String>) -> Result<(), String> {
-    restart(&app, expected_version, false)
-}
-
-#[allow(dead_code)]
-pub fn update_restart_forced(
-    app: AppHandle,
-    expected_version: Option<String>,
-    force: bool,
-) -> Result<(), String> {
-    restart(&app, expected_version, force)
-}
-
-/// Snapshot of active work items and detached panes before restarting (OT-38.01).
-#[allow(dead_code)]
-pub fn update_readiness() -> ReadinessInventory {
-    readiness::snapshot_inventory()
-}
-
-/// Register/update an active in-flight task (workflow write, unsaved draft, build)
-/// in the pre-update readiness inventory (OT-38.01).
-#[allow(dead_code)]
-pub fn update_report_work(item: ActiveWorkItem) -> ReadinessInventory {
-    readiness::register_work(item);
-    readiness::snapshot_inventory()
-}
-
-/// Mark an active task as cleanly checkpointed/flushed (OT-38.01).
-#[allow(dead_code)]
-pub fn update_mark_checkpointed(id: String) -> ReadinessInventory {
-    readiness::mark_checkpointed(&id);
-    readiness::snapshot_inventory()
-}
-
-/// Remove a completed task from the pre-update readiness inventory (OT-38.01).
-#[allow(dead_code)]
-pub fn update_clear_work(id: String) -> ReadinessInventory {
-    readiness::clear_work(&id);
-    readiness::snapshot_inventory()
-}
-
-/// Live disk headroom snapshot relative to the critical state reserve (OT-38.03).
-#[allow(dead_code)]
-pub fn update_disk_headroom() -> Option<DiskHeadroomReport> {
-    with(|i| {
-        let guard = fetch::DiskHeadroomGuard::for_critical_state(i.paths.updates());
-        let need = stage::needed_bytes(&i.paths.app);
-        let avail = guard.available_bytes()?;
-        let report = guard.evaluate(avail, need);
-        i.state.disk_headroom = Some(report.clone());
-        Some(report)
-    })
-    .flatten()
+    restart(&app, expected_version)
 }
 
 /// "Install updates automatically" (download + stage in the background).
@@ -1847,173 +1512,10 @@ pub fn update_skip(app: AppHandle, version: Option<String>) -> UpdateState {
 pub fn update_result_seen(app: AppHandle) -> UpdateState {
     with(|i| {
         i.state.last_result = None;
-        i.state.post_upgrade = None;
-        i.state.restored_checkpoint = None;
         finish::clear_result(&i.paths.updates());
-        readiness::clear_checkpoint(&i.paths.updates());
     });
     publish(&app);
     snapshot()
-}
-
-/// Preview compatibility of installed plugins against the candidate update
-/// version (OT-38.11).
-pub fn update_plugin_compatibility(target_version: Option<String>) -> PluginCompatibilityReport {
-    with(|i| {
-        let ver = target_version
-            .or_else(|| i.state.version.clone())
-            .unwrap_or_else(|| i.state.current.clone());
-        let report =
-            policy::preview_plugin_compatibility(&i.paths.data, &ver, verify::EXPECTED_API_VERSION);
-        i.state.plugin_compatibility = Some(report.clone());
-        report
-    })
-    .unwrap_or_else(|| {
-        policy::evaluate_plugin_compatibility(
-            &[],
-            env!("CARGO_PKG_VERSION"),
-            verify::EXPECTED_API_VERSION,
-        )
-    })
-}
-
-/// Apply a bandwidth cap preference update while keeping transient `active_call`
-/// state strictly host-owned so changing presets from a stale panel never turns
-/// off active-call throttling (OT-38.12).
-fn apply_bandwidth_cap_preferences(
-    cap: &mut policy::BandwidthCap,
-    manual_kbps: Option<u32>,
-    active_call_kbps: Option<u32>,
-) {
-    cap.manual_kbps = manual_kbps;
-    if let Some(c) = active_call_kbps {
-        cap.active_call_kbps = c.max(32);
-    }
-}
-
-/// Update bandwidth cap settings (including automatic throttling during active
-/// calls) and persist across launches (OT-38.12).
-pub fn update_set_bandwidth_cap(
-    app: AppHandle,
-    manual_kbps: Option<u32>,
-    active_call_kbps: Option<u32>,
-    _active_call: Option<bool>,
-) -> UpdateState {
-    with(|i| {
-        // Keep transient room/call state strictly host-owned (`set_active_call_from_host`).
-        apply_bandwidth_cap_preferences(&mut i.prefs.bandwidth_cap, manual_kbps, active_call_kbps);
-        i.state.bandwidth_cap = i.prefs.bandwidth_cap.clone();
-        save_prefs(&i.paths.prefs(), &i.prefs);
-    });
-    publish(&app);
-    snapshot()
-}
-
-/// Combined free-space breakdown for staging + rollback + critical reserve (OT-38.14).
-pub fn update_space_requirements() -> SpaceRequirementBreakdown {
-    with(|i| {
-        let avail = stage::free_bytes(&i.paths.updates());
-        let breakdown = stage::space_requirement_breakdown(&i.paths.app, i.state.size, avail);
-        i.state.space_breakdown = Some(breakdown.clone());
-        breakdown
-    })
-    .unwrap_or_else(|| {
-        let fallback = PathBuf::from(INSTALL_PATH);
-        stage::space_requirement_breakdown(&fallback, None, stage::free_bytes(&fallback))
-    })
-}
-
-/// Acknowledge completion (or failure) of a pre-update checkpoint flush from
-/// an open app window (OT-38.01).
-pub fn update_checkpoint_ack(
-    request_id: String,
-    window_label: String,
-    ok: bool,
-    error: Option<String>,
-    checkpointed_ids: Vec<String>,
-) -> bool {
-    readiness::acknowledge_checkpoint(&request_id, &window_label, ok, error, checkpointed_ids)
-}
-
-/// Update active-call throttling state directly from live desktop call/room
-/// lifecycle events so ongoing transfers throttle immediately (OT-38.12).
-pub fn set_active_call_from_host(app: &AppHandle, active: bool) {
-    let changed = with(|i| {
-        if i.prefs.bandwidth_cap.active_call == active {
-            return false;
-        }
-        i.prefs.bandwidth_cap.active_call = active;
-        i.state.bandwidth_cap = i.prefs.bandwidth_cap.clone();
-        true
-    })
-    .unwrap_or(false);
-    if changed {
-        publish(app);
-    }
-}
-
-/// Persist or clear a user-selected restart deferral across launches (OT-38.15).
-pub fn update_defer_restart(
-    app: AppHandle,
-    version: Option<String>,
-    hours: Option<u32>,
-    reason: Option<DeferralReason>,
-) -> UpdateState {
-    with(|i| {
-        match (version, hours) {
-            (Some(v), Some(h)) if h > 0 => {
-                let now = now_secs();
-                let deferral = RestartDeferral {
-                    version: v.clone(),
-                    until_epoch_secs: now.saturating_add(i64::from(h) * 3600),
-                    reason: reason.unwrap_or(DeferralReason::ForHours),
-                    set_at: now,
-                };
-                i.state.restart_prompt_suppressed = i
-                    .state
-                    .version
-                    .as_deref()
-                    .is_some_and(|sv| deferral.is_active_for(sv, now));
-                i.prefs.restart_deferral = Some(deferral.clone());
-                i.state.restart_deferral = Some(deferral);
-            }
-            _ => {
-                i.prefs.restart_deferral = None;
-                i.state.restart_deferral = None;
-                i.state.restart_prompt_suppressed = false;
-            }
-        }
-        save_prefs(&i.paths.prefs(), &i.prefs);
-    });
-    publish(&app);
-    snapshot()
-}
-
-/// Filter pending release notes by enabled modules and attach canonical
-/// command/setting deep-links (OT-38.17).
-pub fn update_filtered_notes(
-    enabled_modules: Vec<String>,
-    notes_override: Option<String>,
-) -> Vec<ReleaseNoteItem> {
-    let notes = notes_override.or_else(|| with(|i| i.state.notes.clone()).flatten());
-    match notes {
-        Some(md) => policy::filter_release_notes(&md, &enabled_modules),
-        None => Vec::new(),
-    }
-}
-
-/// True while an update download or restart handover is active (used by
-/// `quit::inspect_quit_blockers` for OT-38.19).
-pub fn is_busy_for_quit() -> Option<String> {
-    with(|i| match i.state.phase {
-        Phase::Downloading => Some(format!(
-            "Downloading Otto {}",
-            i.state.version.as_deref().unwrap_or("update")
-        )),
-        Phase::Restarting => Some("Handing off staged update to installer".into()),
-        _ => None,
-    })
-    .flatten()
 }
 
 #[cfg(test)]
@@ -2849,118 +2351,5 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(restart_label(&unknown), None);
-    }
-
-    #[test]
-    fn user_applications_folder_is_accepted_alongside_system_applications() {
-        let dir = temp_dir("user-apps");
-        let home = dir.join("home");
-        let user_apps = home.join("Applications");
-        let bundle_name = Path::new(INSTALL_PATH).file_name().unwrap();
-        let user_app = user_apps.join(bundle_name);
-        std::fs::create_dir_all(&user_app).unwrap();
-
-        let allowed = allowed_install_paths(Some(&home));
-        assert!(allowed.contains(&PathBuf::from(INSTALL_PATH)));
-        assert!(allowed.contains(&user_app));
-
-        assert_eq!(
-            resolve_install_path(Some(&user_app), Some(&home)),
-            user_app,
-            "user Applications bundle resolves as its own install path"
-        );
-        assert_eq!(
-            install_blocker_for_paths(&user_app, &allowed, &dir),
-            None,
-            "writable user Applications bundle on the same volume is allowed to self-update"
-        );
-
-        let downloads = home.join("Downloads").join(bundle_name);
-        let blocked = install_blocker_for_paths(&downloads, &allowed, &dir).unwrap();
-        assert!(
-            blocked.contains("/Applications or ~/Applications"),
-            "{blocked}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn restart_label_honors_active_persisted_deferral_until_expiry() {
-        let now = now_secs();
-        let active = UpdateState {
-            phase: Phase::Staged,
-            version: Some("1.2.3".into()),
-            restart_deferral: Some(RestartDeferral {
-                version: "1.2.3".into(),
-                until_epoch_secs: now + 3600,
-                reason: DeferralReason::ForHours,
-                set_at: now,
-            }),
-            ..Default::default()
-        };
-        assert_eq!(restart_label(&active), None);
-
-        let expired = UpdateState {
-            restart_deferral: Some(RestartDeferral {
-                version: "1.2.3".into(),
-                until_epoch_secs: now - 10,
-                reason: DeferralReason::ForHours,
-                set_at: now - 3610,
-            }),
-            ..active
-        };
-        assert_eq!(
-            restart_label(&expired).as_deref(),
-            Some("Restart to Update to 1.2.3")
-        );
-    }
-
-    #[test]
-    fn failed_post_upgrade_verification_downgrades_success_to_rollback_notice_and_skips() {
-        let mut st = UpdateState {
-            current: "1.2.3".into(),
-            last_result: Some(LastResult {
-                ok: true,
-                skip: false,
-                from: "1.2.2".into(),
-                to: "1.2.3".into(),
-                reason: "Updated to 1.2.3.".into(),
-                log: "/tmp/finish.log".into(),
-            }),
-            ..Default::default()
-        };
-        let mut prefs = Prefs::default();
-        let bad = verify::UpgradeVerification {
-            ok: false,
-            desktop_version: "1.2.3".into(),
-            daemon_version: Some("1.2.3".into()),
-            expected_api_version: verify::EXPECTED_API_VERSION,
-            daemon_api_version: Some(99),
-            checks: vec![],
-            rollback_recommended: true,
-            summary: "Post-upgrade verification failed: incompatible UI API v99.".into(),
-        };
-        assert!(apply_post_upgrade_verification(&mut st, &mut prefs, bad));
-        assert_eq!(prefs.skipped.as_deref(), Some("1.2.3"));
-        assert_eq!(st.skipped.as_deref(), Some("1.2.3"));
-        let res = st.last_result.as_ref().unwrap();
-        assert!(!res.ok && res.skip);
-        assert!(res.reason.contains("incompatible UI API"), "{}", res.reason);
-        assert!(st.post_upgrade.as_ref().unwrap().rollback_recommended);
-    }
-
-    #[test]
-    fn changing_call_cap_preset_during_active_call_preserves_host_throttling_ot38_12() {
-        let mut cap = policy::BandwidthCap {
-            manual_kbps: None,
-            active_call_kbps: 512,
-            active_call: true,
-        };
-        assert_eq!(cap.effective_bytes_per_sec(), Some(512 * 1024));
-        // Updating active_call_kbps preference must NEVER reset host-owned active_call=true.
-        apply_bandwidth_cap_preferences(&mut cap, None, Some(256));
-        assert!(cap.active_call);
-        assert_eq!(cap.active_call_kbps, 256);
-        assert_eq!(cap.effective_bytes_per_sec(), Some(256 * 1024));
     }
 }

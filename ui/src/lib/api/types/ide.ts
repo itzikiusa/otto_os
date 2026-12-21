@@ -792,5 +792,3 @@ export type { IdeDebugDisassembleResp, IdeDebugReadMemoryResp, IdeDisassembledIn
 export interface IdeDebugSetVariableResp { value: string; var_type?: string | null; variables_reference: number; }
 /** GET /ide/debug/sessions/{id}/port?port= — the debuggee listens there (an agent start's `ready_port`). */
 export interface IdeDebugPortResp { open: boolean; }
-
-export type { IdeFileRangeQuery, IdeFileRangeResp } from './ide-file-range';

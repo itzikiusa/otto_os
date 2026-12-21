@@ -23,10 +23,8 @@ You can also press `?` anywhere outside a text field to open the shortcut sheet 
 - **App-wide shortcuts**: navigation, panels, find, reload, zoom and CLI updates work on every page.
 - **Sessions and panes**: open, close, reopen and cycle tabs, jump to a tab by number, split the view and move panes around.
 - **Terminal keys**: new lines in an agent prompt, copy and paste, scrollback search and a per-terminal font size.
-<!-- audience:desktop -->
 - **Desktop menus**: new windows, quit, hide, minimise and full screen from the macOS menu bar.
 - **System-wide chords**: the desktop app adds chords that work in any app: the Otto bar and snipping.
-<!-- end-audience -->
 - **Threads**: switch threads, stop the agent, answer an approval and step through your messages without the mouse.
 - **Page shortcuts**: a few pages add a chord or reuse a global one for their own action while you're on them. They're listed in the last table below.
 
@@ -131,7 +129,6 @@ On a provider card, `↑` and `↓` also move between available providers. Use `
 | `⌘-` | Zoom out |
 | `⌘0` | Reset zoom |
 
-<!-- audience:desktop -->
 **Desktop app menus**
 
 | Keys | Action |
@@ -150,8 +147,6 @@ On a provider card, `↑` and `↓` also move between available providers. Use `
 |---|---|
 | `⌥Space` | Show or hide the Otto bar over any app |
 | `⌘⌃⇧2` | Take a snip |
-
-<!-- end-audience -->
 
 **Threads**
 
@@ -200,21 +195,14 @@ On a provider card, `↑` and `↓` also move between available providers. Use `
 - In the [IDE](#/walkthroughs/ide), the active keymap takes precedence over matching app shortcuts. Open **Keymap** in IDE settings to check the bindings for **JetBrains**, **VS Code / Standard** or **Vim**.
 - In a terminal, `⌘C` or `⌃⇧C` copies selected text. Paste with `⌘V` or `⌃⇧V`. `⌃C` still interrupts the running program.
 - In a browser tab, the browser keeps `⌘T`, `⌘W` and `⌘⇧T` for itself. Use `⌃⇧T` and `⌃⇧W` instead, or install Otto as an app.
-<!-- audience:phone -->
 - On a phone, choose **Menu → Commands** for the command palette. A terminal session’s **⋯** menu includes **New session…** and **Find in terminal**. With multiple sessions and edit access, choose **Share and hand over → Broadcast to all sessions…**.
-<!-- end-audience -->
-<!-- audience:desktop -->
 - The system-wide chords only work while the desktop app is running. Change or turn off the snip chord in **Settings → Snipping**. If another app already holds a chord, only that chord stops working.
-<!-- end-audience -->
 - Backspace outside a text field does nothing, so a missed click never navigates away from the page.
 
-<!-- audience:desktop -->
 ## Clipboard History (desktop app)
 
 - **Default global shortcut:** `⌘⌃⇧V` opens the floating Clipboard History panel over any app (customizable in **Settings → Clipboard history**).
 - **Keyboard-first flow:** type immediately to filter text, links, files, and images; use `↑` / `↓` to move selection, `↵` to paste into the active app (or copy if Accessibility isn’t granted), and `⌘K` for **Copy to Clipboard**, **Pin/Unpin**, **Delete Entry**, **Pause Capture**, or **Clear History**.
-
-<!-- end-audience -->
 
 ## Related
 

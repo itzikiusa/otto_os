@@ -193,8 +193,6 @@ pub struct K8sRow {
 /// `GET /k8s/clusters/{id}/nodes` row.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeRow {
-    #[serde(default)]
-    pub pressure: Vec<String>,
     pub name: String,
     pub status: String,
     pub roles: String,
@@ -237,7 +235,6 @@ pub struct EventRow {
     pub count: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_seen: Option<String>,
-    pub first_seen: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -949,15 +946,6 @@ fn pod(row: &mut K8sRow, item: &Value) {
     row.ip = s(item, "/status/podIP").map(str::to_string);
     row.images = images(item);
     row.health = Some(health);
-    put_opt(&mut row.extra, "uid", s(item, "/metadata/uid"));
-    let ready = arr(item, "/status/conditions")
-        .iter()
-        .find(|c| s(c, "/type") == Some("Ready"));
-    put_opt(
-        &mut row.extra,
-        "pod_ready",
-        ready.and_then(|c| s(c, "/status")),
-    );
     put(&mut row.extra, "phase", phase);
     put_opt(&mut row.extra, "qos", s(item, "/status/qosClass"));
     put(&mut row.extra, "containers", total);
@@ -1552,15 +1540,6 @@ pub fn node(item: &Value, now: DateTime<Utc>) -> NodeRow {
     }
     roles.sort();
     NodeRow {
-        pressure: arr(item, "/status/conditions")
-            .iter()
-            .filter(|c| s(c, "/status") == Some("True"))
-            .filter_map(|c| {
-                s(c, "/type")
-                    .filter(|v| v.ends_with("Pressure"))
-                    .map(str::to_owned)
-            })
-            .collect(),
         name: s(item, "/metadata/name").unwrap_or("").to_string(),
         status,
         roles: if roles.is_empty() {
@@ -1770,10 +1749,6 @@ pub fn parse_events(list: &Value) -> Vec<EventRow> {
                     reason: s(e, "/reason").unwrap_or("").to_string(),
                     message: s(e, "/message").unwrap_or("").to_string(),
                     count: event_count(e),
-                    first_seen: s(e, "/firstTimestamp")
-                        .or_else(|| s(e, "/eventTime"))
-                        .or_else(|| s(e, "/metadata/creationTimestamp"))
-                        .map(str::to_owned),
                     last_seen: last,
                 },
             )
@@ -2742,39 +2717,6 @@ fn describe_args(kind: Kind, ns_args: &[String], name: &str) -> Vec<String> {
     a
 }
 
-/// Estimate disruption exposure from the template, without disclosing
-/// unrelated budgets, selectors or their labels. A v1 empty selector covers
-/// every pod in the namespace, a null selector covers none.
-pub(crate) fn budgets_for(manifest: &Value, list: &Value) -> Option<Vec<Value>> {
-    let labels = manifest.pointer("/spec/template/metadata/labels")?;
-    let labels = string_map(Some(labels));
-    let ns = s(manifest, "/metadata/namespace")?;
-    let mut result = Vec::new();
-    for pdb in list.get("items")?.as_array()? {
-        if s(pdb, "/metadata/namespace") != Some(ns) {
-            continue;
-        }
-        let Some(selector) = pdb.pointer("/spec/selector").and_then(Value::as_object) else {
-            continue;
-        };
-        if selector.is_empty() {
-            if s(pdb, "/apiVersion") != Some("policy/v1") {
-                continue;
-            }
-        } else if !WorkloadSelector::from_item(pdb)?.matches_labels(&labels) {
-            continue;
-        }
-        let current = i(pdb, "/status/observedGeneration")
-            .is_some_and(|g| Some(g) == i(pdb, "/metadata/generation"));
-        result.push(json!({
-            "name": s(pdb, "/metadata/name"),
-            "allowed": if current { i(pdb, "/status/disruptionsAllowed") } else { None },
-            "required": if current { i(pdb, "/status/desiredHealthy") } else { None },
-        }));
-    }
-    Some(result)
-}
-
 /// Which sections of `GET /k8s/clusters/{id}/resource` to fetch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DetailSections {
@@ -3053,23 +2995,6 @@ mod tests {
         DateTime::parse_from_rfc3339("2026-09-01T12:00:00Z")
             .unwrap()
             .with_timezone(&Utc)
-    }
-
-    #[test]
-    fn disruption_checks_match_namespace_template_and_generation() {
-        let workload = json!({"metadata":{"namespace":"red"},"spec":{"template":{"metadata":{"labels":{"app":"api"}}}}});
-        let mut pdb = json!({"apiVersion":"policy/v1","metadata":{"name":"guard","namespace":"red","generation":1},
-            "spec":{"selector":{"matchLabels":{"app":"api"}}},"status":{"observedGeneration":1,"desiredHealthy":1,"disruptionsAllowed":0}});
-        let check = |p: &Value| budgets_for(&workload, &json!({"items":[p]})).unwrap();
-        assert_eq!(check(&pdb)[0]["allowed"], 0);
-        pdb["metadata"]["namespace"] = json!("blue");
-        assert!(check(&pdb).is_empty());
-        pdb["metadata"]["namespace"] = json!("red");
-        pdb["spec"]["selector"]["matchLabels"]["app"] = json!("other");
-        assert!(check(&pdb).is_empty());
-        pdb["spec"]["selector"] = json!({});
-        pdb["metadata"]["generation"] = json!(2);
-        assert!(check(&pdb)[0]["allowed"].is_null());
     }
 
     #[test]

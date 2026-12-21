@@ -7,31 +7,11 @@ Otto intersects three checks for a governed operation: the user's feature/page g
 1. As the owner, open Settings → Access groups. Create groups, add members, and optionally create named operation presets. Presets are copied into rules; editing a preset does not silently change existing grants.
 2. Open the Access editor for a connection, MCP server, AWS account or Kubernetes cluster. Add group rules and individual user rules. Include `discover` for each visible scope, then select the permitted operations.
 3. Specify exact child names when access is restricted. Blank/all children includes future children. An explicit deny wins over grants from any group or user, including direct user grants. Denying a user an operation therefore reduces inherited group rights.
-4. Preview the selected user's effective access at the parent and child levels. For an existing resource in Legacy mode, review the before/after preview before enabling enforcement. Each policy save requires a fresh review token, including same-mode changes. If the destination changes, review again to compare the previous and current targets. The root account also sees safe endpoint labels where available.
+4. Preview the selected user's effective access at the parent and child levels. For an existing resource in Legacy mode, review the before/after preview before enabling enforcement. Save uses the policy revision and rejects stale edits.
 
 New resources start enforced and private to their creator. Existing resources retain legacy behavior until their owner explicitly activates enforcement; this avoids changing access silently during the SQLite upgrade. Root bypasses resource rules but still follows reviewed production-change requirements. A limited administrator is an ordinary user with delegated operations, not root.
 
 Only the owner manages groups and attaches or changes native credentials. A delegated resource administrator can manage permitted operations within an explicit grantable ceiling. They cannot expand their own rights, remove existing denies, change enforcement mode or assign execution credentials. Native profile, context, command, credential and environment edits are owner-only; cosmetic configuration can be delegated.
-
-## Review changes and exceptions
-
-In **Settings → Groups & access**, add or remove a member to preview gained and lost operations and surviving denies. Each affected enforced resource has separate parent, named child and remaining child results. Before deleting a group, expand each member’s results to check whether lifting a deny would expose a resource. If another administrator changes access, open a fresh preview before applying. **Review access** shows one team’s rules and exports a local JSON file without names, identifiers, notes or credentials. When no policy references the team, the review suggests another group with identical membership if one exists. This comparison does not change membership.
-
-Use **Review approvals and direct integrations** for the oldest 100 pending database changes by environment and owner. An approval needs an independent person who can approve all its targets. A marked change freeze indicates that the selected executor matches an explicit execution deny. The queue also lists saved direct MCP integrations to migrate. Reconnect clients after enabling the gateway.
-
-In a resource’s **Access** editor, choose **Effective access** and a second person to compare saved permissions. Open a denied operation’s request draft to copy it for review. Nothing is sent automatically. Use **Rules** to inspect all-child rules, differences from copied presets and any missing credential references. Earlier copies may have no recorded preset. Native verification shows how many requested databases have matching observed privileges. An absent result means Otto has no proof for that operation.
-
-Root can set an expiration on an Allow without delegation or access management. Enter a local time. The daemon stores a UTC instant and stops applying the grant on subsequent governed decisions. Other grants remain in force. Review dates and exception notes are informational. Mark a reviewed-execution deny as a change freeze to flag matching requests. The deny remains active until someone explicitly edits it. Before downgrading to a release without expiration support, remove timed grants because an older daemon can ignore the expiration metadata.
-
-A saved schedule and a pending approval do not extend an Allow. The next scheduled database step checks its acting user when it runs. A registered MCP call checks again before sending, even on an open gateway session. Otto cannot recall commands already sent, detached shells, native database clients or direct MCP processes outside its gateway. Stop those processes separately when maintenance ends.
-
-If a registered MCP alias changes after a preview, compare the current and previous server IDs and routing revisions before repeating the call. A changed destination invalidates an earlier approval. Review the replacement card in **MCP → Approvals**. A server administrator can inspect the registration when the destination is unfamiliar. Cards omit hosts, command lines and credentials.
-
-On a visible connection or MCP server without management rights, choose **My access** to inspect your own permissions. Select an optional child scope, check access, then choose a denied operation to draft a request. You can edit and copy the text. Otto sends nothing.
-
-When reviewing a submission grant, check the named database warnings for people who cannot obtain independent approval. The approval list checks each existing request against every target, including both author identities. **Show more approvals** loads the next 100. The same report shows the latest enforcement revision and time for each migrated MCP registration. Reconnect clients launched earlier through Otto. External restarts cannot be confirmed from policy history.
-
-For MCP, review recent calls against the proposed resource policy. This uses current group memberships and up to 200 recorded outbound calls in 30 days. The suggested exact tool list covers observed successful calls that the candidate still permits. Consider occasional work before narrowing access.
 
 ## Resource scopes and operations
 
@@ -64,28 +44,6 @@ In Database Explorer → ⋯ → Database changes:
 5. Inspect per-target attempts and the audit history. Cancellation requests stop further dispatch. An uncertain attempt retains a target lock and requires explicit reconciliation; Otto never retries an uncertain migration automatically.
 
 Reviewed execution currently supports MySQL and PostgreSQL. It is not an automatic rollback engine: DDL may commit before a later statement fails. A failed later statement is recorded as an unknown outcome with completed-statement progress, not success. Restart recovery likewise marks interrupted execution unknown and preserves locks. A reconciled partial outcome releases the lock; inspect it and prepare a separate compensating change when needed.
-
-### Check a revision before execution
-
-Include `-- expect rows 1..10` on its own line above a statement. Open **Statement impact** to see that advisory range, index and implicit commit warnings, related changes across the authorized active queue and disk estimates from your table and free-space measurements. Paste view definitions to find direct and downstream dependencies. View matching covers simple unquoted FROM and JOIN names. Verify complex queries against the catalog.
-
-**Rehearse on a synthetic copy** accepts an array of tables such as the following.
-
-```json
-[{"name":"orders","columns":["id","active"],"primary_key":"id","not_null":["active"],"rows":[[1,0],[2,0]]}]
-```
-
-Use synthetic values only. A disposable in-memory SQLite database runs simple updates, deletes, column additions and index builds. It commits each successful statement, verifies the resulting effect where possible and stops on the first failure. To simulate conflicts, set `primary_key` to one column name and list columns in `unique` or `not_null`. Review history retains per-statement outcomes without fixture values. Counts and observed lock times describe only the fixture. The estimated log payload uses the average fixture row size for before and after images.
-
-For a simple single-table UPDATE or DELETE with a literal assignment and optional literal comparisons joined by AND, validation also runs bounded read-only probes with the author's access. Other reviewers can see the matching count. A changed count or column signature before execution invalidates approval. This check reflects the author's visibility at that instant. Concurrent changes after a probe are possible. Complex statements and batches require manual verification.
-
-Reviewers can select a range in the saved SQL and attach a question. The originating reviewer can resolve it after comparing the revised SQL to a rejection. After approval, the approving identity can record an execution start window using both operators' availability. No execution is scheduled. When a rollout finishes or is reconciled and all targets are free, Otto sends a private notice to the author, including when the change view is closed.
-
-### Reconcile an interrupted rollout
-
-Inspect each target separately. **Inspect added columns** checks simple column additions on the original target with your read-only query permission. A column may predate the migration. Confirm only effects supported by independent evidence. Use **Draft compensation** to create a separate draft with commented suggestions in reverse order. Review backups and dependencies before editing the draft. Resolve the original attempt separately before executing another change on its target.
-
-Once the outcome is known, an independent operator can attest read-only evidence. Only evidence recorded after reconciliation clears the verification warning. Add aftercare checks with a due date, record observed results when the checks finish, and review outstanding risks before closing.
 
 ## Legacy MCP activation
 

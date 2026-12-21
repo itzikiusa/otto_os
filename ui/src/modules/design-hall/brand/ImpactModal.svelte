@@ -1,112 +1,49 @@
 <script lang="ts">
-  // The impact preview (proposal §3.3 + OT-34.02): before a token change is saved,
-  // show what changes, which designs see it, reviewable per-artifact exceptions
-  // (`approved_exception`), and approval requirements for changed versions.
-  import type { BrandTokenChange, Id } from '../../../lib/api/types';
+  // The impact preview (proposal §3.3): before a token change is saved, show
+  // what changes, which designs see it and when they move (follow approved →
+  // on approve; follow latest → on save; pinned → never until updated), plus
+  // contrast warnings for the proposed colours. Nothing is saved from here
+  // unless the person presses "Save as vN".
+  import type { BrandConsumer, BrandImpactResp, BrandTokenChange } from '../../../lib/api/types';
   import Badge from '../../../lib/components/Badge.svelte';
+  import type { BadgeTone } from '../../../lib/status';
   import Modal from '../../../lib/components/Modal.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
-  import { confirmer } from '../../../lib/confirm.svelte';
-  import { toasts } from '../../../lib/toast.svelte';
-  import { toastError } from '../../../lib/toastError';
   import StudioBadge from '../StudioBadge.svelte';
   import { openArtifact } from '../nav';
   import { studioInfo } from '../model';
   import { normalizeHex } from './tokens';
-  import { deleteBrandException, setBrandException } from './api';
-  import {
-    propagationBadge,
-    summarizePropagationCounts,
-    type ExtendedBrandConsumer,
-    type ExtendedBrandImpactResp,
-  } from './propagation';
 
   interface Props {
-    kitId?: Id;
-    impact: ExtendedBrandImpactResp | null;
+    impact: BrandImpactResp | null;
     loading: boolean;
     error: string | null;
     nextSeq: number;
     approvedSeq: number | null;
     canSave: boolean;
     saving: boolean;
-    propagating?: boolean;
     onclose: () => void;
     onsave: () => void;
-    onpropagate?: () => void;
     onretry: () => void;
-    onrefresh?: () => void;
   }
-  let {
-    kitId,
-    impact,
-    loading,
-    error,
-    nextSeq,
-    approvedSeq,
-    canSave,
-    saving,
-    propagating = false,
-    onclose,
-    onsave,
-    onpropagate,
-    onretry,
-    onrefresh,
-  }: Props = $props();
+  let { impact, loading, error, nextSeq, approvedSeq, canSave, saving, onclose, onsave, onretry }: Props = $props();
 
   const affected = $derived(impact?.consumers.filter((c) => c.affected.length > 0) ?? []);
   const untouched = $derived(impact ? impact.artifact_count - affected.length : 0);
   const impactReady = $derived(!!impact && !loading && !error);
-  const planCounts = $derived(summarizePropagationCounts(impact));
-  let busyExceptionId = $state<string | null>(null);
 
+  function when(c: BrandConsumer): { text: string; tone: BadgeTone } {
+    if (c.policy === 'pinned') return { text: 'pinned · stays until updated', tone: 'warn' };
+    if (c.policy === 'follow_latest') return { text: 'follows latest · changes on save', tone: 'info' };
+    return { text: `follows approved · changes when you approve v${nextSeq}`, tone: 'accent' };
+  }
   function isColor(ch: BrandTokenChange): boolean {
     return ch.token.startsWith('color.');
   }
-
-  async function toggleException(c: ExtendedBrandConsumer): Promise<void> {
-    if (!kitId || !canSave || busyExceptionId) return;
-    const aid = c.artifact.id;
-    if (c.approved_exception) {
-      busyExceptionId = aid;
-      try {
-        await deleteBrandException(kitId, aid);
-        toasts.info('Exception removed', `${c.artifact.title} will receive brand updates again.`);
-        onrefresh?.();
-      } catch (e) {
-        toastError('Couldn’t remove the exception', e);
-      } finally {
-        busyExceptionId = null;
-      }
-      return;
-    }
-    const reason = await confirmer.promptText(
-      `Explain why "${c.artifact.title}" intentionally overrides ${c.affected.join(', ')}.`,
-      {
-        title: 'Keep brand override (Exception)',
-        confirmLabel: 'Approve exception',
-        placeholder: 'e.g. Dark launch campaign intentionally uses custom accent',
-      },
-    );
-    if (!reason || !reason.trim()) return;
-    busyExceptionId = aid;
-    try {
-      await setBrandException(kitId, aid, {
-        tokens: c.affected,
-        reason: reason.trim(),
-      });
-      toasts.success('Override preserved', `Recorded approved exception for ${c.artifact.title}.`);
-      onrefresh?.();
-    } catch (e) {
-      toastError('Couldn’t save the exception', e);
-    } finally {
-      busyExceptionId = null;
-    }
-  }
 </script>
 
-<Modal title="Impact of your changes" width={680} {onclose}>
+<Modal title="Impact of your changes" width={640} {onclose}>
   <div class="imp" data-testid="brand-impact-modal">
     {#if (loading || error) && !impact}
       <LoadState what="the impact preview" rows={4} {loading} {error} empty={true} {onretry} />
@@ -121,18 +58,6 @@
           <b>{impact.affected_studio_count} {impact.affected_studio_count === 1 ? 'studio' : 'studios'}</b>.
         {/if}
       </p>
-
-      {#if impact.changes.length > 0 && affected.length > 0}
-        <div class="plan-bar" aria-label="Propagation summary">
-          <Badge tone="accent" label="{planCounts.toPropagate} to update · approval required" />
-          {#if planCounts.preservedExceptions > 0}
-            <Badge tone="ok" label="{planCounts.preservedExceptions} {planCounts.preservedExceptions === 1 ? 'override' : 'overrides'} preserved" />
-          {/if}
-          {#if planCounts.pinned > 0}
-            <Badge tone="warn" label="{planCounts.pinned} pinned" />
-          {/if}
-        </div>
-      {/if}
 
       {#if impact.changes.length}
         <ul class="changes" aria-label="Token changes">
@@ -163,27 +88,12 @@
       {#if affected.length}
         <ul class="rows" aria-label="Designs that change">
           {#each affected as c (c.artifact.id)}
-            {@const w = propagationBadge(c, nextSeq)}
+            {@const w = when(c)}
             <li>
               <StudioBadge studio={c.artifact.studio} />
-              <div class="meta-col">
-                <button class="linkish t" onclick={() => openArtifact(c.artifact.id)} title="Open {c.artifact.title}">{c.artifact.title}</button>
-                {#if c.approved_exception?.reason}
-                  <span class="dim reason">Exception: {c.approved_exception.reason}</span>
-                {/if}
-              </div>
+              <button class="linkish t" onclick={() => openArtifact(c.artifact.id)} title="Open {c.artifact.title}">{c.artifact.title}</button>
               <Badge tone={w.tone} label={w.text} />
               <span class="mono dim aff" title={c.affected.join(', ')}>{c.whole_kit ? 'whole kit' : c.affected.join(', ')}</span>
-              {#if kitId && canSave && c.policy !== 'pinned'}
-                <button
-                  class="btn xs exc-btn"
-                  disabled={busyExceptionId === c.artifact.id}
-                  onclick={() => void toggleException(c)}
-                  title={c.approved_exception ? 'Remove approved exception' : 'Preserve override as an approved exception'}
-                >
-                  {c.approved_exception ? 'Clear override' : 'Keep override'}
-                </button>
-              {/if}
             </li>
           {/each}
         </ul>
@@ -211,28 +121,16 @@
   </div>
 
   {#snippet footer()}
-    <button class="btn" onclick={onclose} disabled={saving || propagating}>Close</button>
+    <button class="btn" onclick={onclose}>Close</button>
     <button
-      class="btn"
-      class:primary={!onpropagate || planCounts.toPropagate === 0}
+      class="btn primary"
       onclick={onsave}
-      disabled={!canSave || saving || propagating || !impactReady}
+      disabled={!canSave || saving || !impactReady}
       title={!impactReady ? (loading ? 'Waiting for impact check…' : 'Impact check failed — retry above before saving') : undefined}
       data-testid="brand-impact-save"
     >
       {saving ? 'Saving…' : loading ? 'Checking impact…' : `Save as v${nextSeq}`}
     </button>
-    {#if onpropagate && planCounts.toPropagate > 0}
-      <button
-        class="btn primary"
-        onclick={onpropagate}
-        disabled={!canSave || saving || propagating || !impactReady}
-        title="Save the kit and create review versions for affected designs while preserving approved overrides"
-        data-testid="brand-impact-propagate"
-      >
-        {propagating ? 'Propagating…' : `Save & propagate (${planCounts.toPropagate})`}
-      </button>
-    {/if}
   {/snippet}
 </Modal>
 
@@ -322,30 +220,8 @@
   .studios .chip {
     color: var(--text);
   }
-  .plan-bar {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    align-items: center;
-  }
-  .meta-col {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .reason {
-    font-size: var(--fs-xs);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .exc-btn {
-    flex: none;
-    white-space: nowrap;
-  }
   .t {
+    flex: 1;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;

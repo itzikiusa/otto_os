@@ -37,13 +37,12 @@
     /** Change the node (the editor marks the workflow unsaved). */
     onedit: (mutate: (n: WorkflowNode) => void) => void;
     onzoom: (field: string, label: string) => void;
-    onsource?: (id: string) => void;
     onduplicate?: (id: string) => void;
     ondelete?: (id: string) => void;
     rawDraft?: RawParamsDraft | null;
     onrawchange?: (draft: RawParamsDraft | null) => void;
   }
-  let { node, graph, types, wsId, pickers, defaultProvider, workflowName, onedit, onzoom, onsource, onduplicate, ondelete, rawDraft = null, onrawchange }: Props = $props();
+  let { node, graph, types, wsId, pickers, defaultProvider, workflowName, onedit, onzoom, onduplicate, ondelete, rawDraft = null, onrawchange }: Props = $props();
   const ids = $props.id();
 
   function openStepActions(e: MouseEvent): void {
@@ -80,7 +79,7 @@
   <label class="si-name-l" for="{ids}-name">Name</label>
   <input dir="auto" id="{ids}-name" class="si-name" type="text" value={node.name} oninput={(e) => { const v = e.currentTarget.value; onedit((n) => { n.name = v; }); }} />
 
-  <NodeParams {node} {graph} {onsource} {set} setParams={(p) => onedit((n) => { n.params = p; })} {wsId} {pickers} {workflowName} {onzoom} {rawDraft} {onrawchange} {types}
+  <NodeParams {node} {set} setParams={(p) => onedit((n) => { n.params = p; })} {wsId} {pickers} {workflowName} {onzoom} {rawDraft} {onrawchange} {types}
     body={OWN.has(node.kind) ? editorForm : undefined} />
 
   {#if node.kind !== 'manual_trigger' && node.kind !== 'agent_prompt'}
@@ -101,7 +100,7 @@
 
 {#snippet editorForm()}
   {#if node.kind === 'agent_prompt'}
-    <AgentStep {node} {onsource} {graph} {set} {onedit} {pickers} {defaultProvider} {onzoom} />
+    <AgentStep {node} {graph} {set} {onedit} {pickers} {defaultProvider} {onzoom} />
   {:else if node.kind === 'git_pr'}
     <GitPr {node} {set} {wsId} {pickers} />
     <span class="np-label np-sec">Agent (drafts the PR message)</span>

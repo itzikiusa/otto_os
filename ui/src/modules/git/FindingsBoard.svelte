@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import { plural } from '../../lib/plural';
-  import FindingEvidenceTimeline from './FindingEvidenceTimeline.svelte';
+  import Skeleton from '../../lib/components/Skeleton.svelte';
   // The Review Findings workflow board. For a completed review it lists the
   // persisted Finding rows (GET /reviews/{id}/findings) as expandable cards — a
   // status chip + severity chip + category + path:Lstart–Lend + reviewer +
@@ -14,13 +14,12 @@
   import Badge from '../../lib/components/Badge.svelte';
   import type { BadgeTone } from '../../lib/status';
   import Icon from '../../lib/components/Icon.svelte';
-  import { api, listFindings, getFinding } from '../../lib/api/client';
+  import { listFindings, getFinding } from '../../lib/api/client';
   import type {
     Finding,
     FindingDetail,
     FindingStatus,
     FindingSeverity,
-    ReviewAgentState,
   } from '../../lib/api/types';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
@@ -29,17 +28,11 @@
   import FindingActions from './FindingActions.svelte';
   import ProofPackView from './ProofPackView.svelte';
   import FindingsBulkBar from './FindingsBulkBar.svelte';
-  import FindingWorkbenchPanel from './FindingWorkbenchPanel.svelte';
   import PriorFindings from './PriorFindings.svelte';
   import { canBulk, groupFindings, moveFocus, type GroupBy } from './findingsTriage';
-  import { dedupeFindings, findingMatchesOwner } from './reviewRepoBinding';
-  import { fromApiFinding, loadWorkbenchSnapshot } from './reviewFindingsModel';
-  import { expireDueAcceptedRisks } from './reviewGovernance';
-  import { extractUnsafeFixBlocks, type UnsafeFixAnnotation } from './reviewFixEvidence';
   import { acceptFinding, falsePositiveFinding } from '../../lib/api/client';
   import { confirmer } from '../../lib/confirm.svelte';
   import { toastError } from '../../lib/toastError';
-  import { announceShown } from '../../lib/announce.svelte';
   import { copyWithToast } from '../../lib/clipboard';
   import { git } from '../../lib/stores/git.svelte';
   import { router } from '../../lib/router.svelte';
@@ -48,65 +41,9 @@
   interface Props {
     reviewId: string;
     workspaceId: string;
-    /** Reviewed repository id — verified against each finding before enabling actions. */
-    repoId?: string;
     readOnly?: boolean;
-    /** True when the reviewed repository's workspace ownership could not be verified. */
-    actionsDisabled?: boolean;
-    /** Human-readable explanation shown when actions are disabled for ownership. */
-    actionsDisabledReason?: string | null;
-    /** Actual reviewed head commit SHA (OT-15.20, OT-15.24). */
-    reviewedRevision?: string;
-    /** Actual reviewed base commit SHA (OT-15.20, OT-15.24). */
-    reviewedBaseRevision?: string | null;
-    /** Source branch of the reviewed PR / branch (OT-15.11). */
-    sourceBranch?: string | null;
-    /** Changed paths from the reviewed diff (OT-15.13, OT-15.16). */
-    diffPaths?: readonly string[];
-    /** Omitted paths from coverage (OT-15.16). */
-    omittedPaths?: readonly string[];
-    /** Actual per-file line counts at reviewed head (or `null` when unknown — OT-15.20). */
-    fileLineBounds?: Readonly<Record<string, number | null>>;
-    /** Actual per-file line counts at reviewed base (or `null` when unknown — OT-15.20). */
-    baseFileLineBounds?: Readonly<Record<string, number | null>>;
-    /** Review agent rows for lens-cost analytics (OT-15.17). */
-    reviewAgents?: readonly ReviewAgentState[];
-    /** Optional release tag for cross-release recurrence tracking (OT-15.25). */
-    releaseTag?: string | null;
   }
-  let {
-    reviewId,
-    workspaceId,
-    repoId = '',
-    readOnly = false,
-    actionsDisabled = false,
-    actionsDisabledReason = null,
-    reviewedRevision = 'HEAD',
-    reviewedBaseRevision = null,
-    sourceBranch = null,
-    diffPaths = [],
-    omittedPaths = [],
-    fileLineBounds = {},
-    baseFileLineBounds = {},
-    reviewAgents = [],
-    releaseTag = null,
-  }: Props = $props();
-
-  const ownershipVerified = $derived(!actionsDisabled && workspaceId.trim() !== '');
-  const boardActionsDisabled = $derived(readOnly || !ownershipVerified);
-  function canActOnFinding(f: Finding): boolean {
-    if (boardActionsDisabled) return false;
-    return findingMatchesOwner(f, { repoId: repoId || null, workspaceId, reviewId });
-  }
-  function findingDisabledReason(f: Finding): string | null {
-    if (!ownershipVerified) {
-      return actionsDisabledReason ?? 'Repository workspace ownership could not be verified — finding actions are disabled.';
-    }
-    if (!findingMatchesOwner(f, { repoId: repoId || null, workspaceId, reviewId })) {
-      return 'This finding belongs to a different repository or workspace — actions are disabled.';
-    }
-    return null;
-  }
+  let { reviewId, workspaceId, readOnly = false }: Props = $props();
 
   let findings: Finding[] = $state.raw([]);
   let loading = $state(true);
@@ -125,19 +62,12 @@
   let sevFilter: FindingSeverity | 'all' = $state('all');
 
   let showProofPack = $state(false);
-  let showWorkbench = $state(false);
-  let unsafeBlockedByFinding: Record<string, string> = $state.raw({});
 
   const STATUSES: FindingStatus[] = ['open', 'accepted', 'fixed', 'verified', 'false_positive', 'waived'];
   const SEVERITIES: FindingSeverity[] = ['critical', 'high', 'medium', 'low', 'info'];
 
-  // Initial + reviewId-change load (also hydrate saved unsafe-fix blocks so
-  // reload enforces & displays saved rationales even while Workbench is closed — OT-15.07).
+  // Initial + reviewId-change load.
   $effect(() => {
-    const snap = loadWorkbenchSnapshot<{ unsafeAnnotations?: UnsafeFixAnnotation[] }>(
-      `otto.review.workbench.v1.${reviewId}`,
-    );
-    unsafeBlockedByFinding = extractUnsafeFixBlocks(snap.meta?.unsafeAnnotations);
     void load(reviewId);
     return () => { gen++; };
   });
@@ -150,64 +80,6 @@
     if (_tick > 0 && findingBus.reviewId && findingBus.reviewId === reviewId) {
       void reload();
     }
-  });
-
-  // Eagerly hydrate canonical finding details (trigger_condition, source_lens,
-  // report_order, diff_side, reviewed_revision) whenever Workbench opens so
-  // clustering, precision analytics, and brief export never depend on manual
-  // card expansion (OT-15.05, OT-15.06, OT-15.15, OT-15.24).
-  async function ensureDetailsLoaded(): Promise<Record<string, FindingDetail>> {
-    const missing = findings.filter((f) => !details[f.id]).map((f) => f.id);
-    if (missing.length > 0) {
-      await Promise.all(missing.map((id) => loadDetail(id, true)));
-    }
-    return details;
-  }
-
-  $effect(() => {
-    if (!showWorkbench || findings.length === 0) return;
-    const missing = findings.filter((f) => !details[f.id] && !detailLoading[f.id]);
-    if (missing.length > 0) {
-      void Promise.all(missing.map((f) => loadDetail(f.id, true)));
-    }
-  });
-
-  // OT-15.12: Idempotently expire due accepted/waived risks on load/refresh
-  // even before opening Workbench (preserving later review dates untouched).
-  const autoExpiredKeys = new Set<string>();
-  $effect(() => {
-    if (boardActionsDisabled || findings.length === 0) return;
-    const snap = loadWorkbenchSnapshot<{ riskDates?: Record<string, string> }>(
-      `otto.review.workbench.v1.${reviewId}`,
-    );
-    const riskDates = snap.meta?.riskDates ?? {};
-    if (Object.keys(riskDates).length === 0) return;
-    const today = new Date().toISOString().slice(0, 10);
-    const eligible = findings
-      .filter((f) => (f.status === 'waived' || f.status === 'accepted') && Boolean(riskDates[f.id]?.trim()))
-      .filter((f) => !autoExpiredKeys.has(`${f.id}:${riskDates[f.id]}:${today}`));
-    if (eligible.length === 0) return;
-    const anchored = eligible.map((f) =>
-      fromApiFinding(f, {
-        revision: reviewedRevision,
-        baseRevision: reviewedBaseRevision,
-        detail: details[f.id] ?? null,
-        sourceBranch,
-      }),
-    );
-    for (const f of eligible) autoExpiredKeys.add(`${f.id}:${riskDates[f.id]}:${today}`);
-    const mine = gen;
-    const targetReviewId = reviewId;
-    void expireDueAcceptedRisks(anchored, riskDates, today, (fid, payload) =>
-      api.post<Finding>(`/findings/${encodeURIComponent(fid)}/reopen`, payload),
-    )
-      .then(({ results }) => {
-        if (mine !== gen || reviewId !== targetReviewId) return;
-        for (const updated of results) patchFinding(updated);
-      })
-      .catch(() => {
-        for (const f of eligible) autoExpiredKeys.delete(`${f.id}:${riskDates[f.id]}:${today}`);
-      });
   });
 
   // Generation guard: switching reviews quickly must never let the previous
@@ -223,25 +95,23 @@
     detailGen.clear();
     try {
       const next = await listFindings(rid);
-      if (mine !== gen || rid !== reviewId) return;
-      findings = dedupeFindings(next);
+      if (mine !== gen) return;
+      findings = next;
       loadError = null;
     } catch (e) {
-      if (mine === gen && rid === reviewId) loadError = loadErrorText(e);
+      if (mine === gen) loadError = loadErrorText(e);
     } finally {
-      if (mine === gen && rid === reviewId) loading = false;
+      if (mine === gen) loading = false;
     }
   }
 
   /** Silent refetch (no loading flicker) — used by the WS bus. */
   async function reload(): Promise<void> {
     const mine = gen;
-    const targetReviewId = reviewId;
-    const targetRepoId = repoId;
     try {
-      const next = await listFindings(targetReviewId);
-      if (mine !== gen || reviewId !== targetReviewId || repoId !== targetRepoId) return;
-      findings = dedupeFindings(next);
+      const next = await listFindings(reviewId);
+      if (mine !== gen) return;
+      findings = next;
       loadError = null;
       reloadError = null;
       // Refresh any open detail so its timeline reflects the new events.
@@ -250,13 +120,11 @@
       }
     } catch (e) {
       // Non-blocking: keep what is on screen and say the refresh failed.
-      if (mine === gen && reviewId === targetReviewId && repoId === targetRepoId) reloadError = loadErrorText(e);
+      if (mine === gen) reloadError = loadErrorText(e);
     }
   }
 
   function patchFinding(f: Finding): void {
-    if (f.review_id && f.review_id !== reviewId) return;
-    if (repoId && f.repo_id && f.repo_id !== repoId) return;
     findings = findings.map((x) => (x.id === f.id ? f : x));
   }
 
@@ -314,16 +182,14 @@
   const ordered = $derived(groups.flatMap((g) => g.items));
   let selected: Record<string, boolean> = $state.raw({});
   const visibleIds = $derived(new Set(filtered.map((f) => f.id)));
-  const selectedList = $derived(filtered.filter((f) => selected[f.id] && canActOnFinding(f)));
-  const hiddenSelectedCount = $derived(findings.filter((f) => selected[f.id] && canActOnFinding(f) && !visibleIds.has(f.id)).length);
+  const selectedList = $derived(filtered.filter((f) => selected[f.id]));
+  const hiddenSelectedCount = $derived(findings.filter((f) => selected[f.id] && !visibleIds.has(f.id)).length);
   let focusIdx = $state(-1);
   let showKeys = $state(false);
   let listEl: HTMLElement | null = $state(null);
 
   function toggleSelect(id: string): void {
-    if (boardActionsDisabled) return;
-    const f = findings.find((x) => x.id === id);
-    if (f && !canActOnFinding(f)) return;
+    if (readOnly) return;
     selected = { ...selected, [id]: !selected[id] };
   }
   function clearSelection(keepIds?: string[]): void {
@@ -340,28 +206,16 @@
   onDestroy(() => { boardDestroyed = true; });
   /** One-key triage on the focused card: a = accept, d = not a problem. */
   async function quick(f: Finding, action: 'accept' | 'false_positive'): Promise<void> {
-    const allowed = typeof canActOnFinding === 'function' ? canActOnFinding(f) : !readOnly;
-    if (!allowed || !canBulk(f, action) || triagingIds.has(f.id)) return;
-    const mine = typeof gen === 'number' ? gen : 0;
-    const targetReviewId = typeof reviewId === 'string' ? reviewId : '';
-    const targetRepoId = typeof repoId === 'string' ? repoId : '';
-    const targetWorkspaceId = typeof workspaceId === 'string' ? workspaceId : '';
-    const stillBound = (): boolean =>
-      !boardDestroyed
-      && (typeof gen !== 'number' || mine === gen)
-      && (typeof reviewId !== 'string' || reviewId === targetReviewId)
-      && (typeof repoId !== 'string' || repoId === targetRepoId)
-      && (typeof workspaceId !== 'string' || workspaceId === targetWorkspaceId)
-      && (typeof canActOnFinding === 'function' ? canActOnFinding(f) : !readOnly);
+    if (readOnly || !canBulk(f, action) || triagingIds.has(f.id)) return;
     const title = f.title || f.body.split('\n')[0];
     if (action === 'false_positive' && !(await confirmer.ask(`Mark “${title}” not a problem? Its draft comment is declined.`, { title: 'Not a problem', confirmLabel: 'Not a problem', danger: false }))) return;
-    if (!stillBound() || triagingIds.has(f.id)) return;
+    if (boardDestroyed || readOnly || triagingIds.has(f.id)) return;
     triagingIds.add(f.id);
     try {
       const updated = await (action === 'accept' ? acceptFinding(f.id) : falsePositiveFinding(f.id, 'Keyboard triage: not a problem'));
-      if (stillBound()) patchFinding(updated);
+      if (!boardDestroyed) patchFinding(updated);
     } catch (e) {
-      if (stillBound()) toastError(action === 'accept' ? 'Couldn’t accept the finding' : 'Couldn’t dismiss the finding', e);
+      if (!boardDestroyed) toastError(action === 'accept' ? 'Couldn’t accept the finding' : 'Couldn’t dismiss the finding', e);
     } finally {
       triagingIds.delete(f.id);
     }
@@ -394,9 +248,9 @@
       toggle(f.id);
     } else if (e.key === 'o' && f) {
       openFindingLocation(f);
-    } else if (!boardActionsDisabled && e.key === 'x' && f) toggleSelect(f.id);
-    else if (!boardActionsDisabled && e.key === 'a' && f) void quick(f, 'accept');
-    else if (!boardActionsDisabled && e.key === 'd' && f) void quick(f, 'false_positive');
+    } else if (!readOnly && e.key === 'x' && f) toggleSelect(f.id);
+    else if (!readOnly && e.key === 'a' && f) void quick(f, 'accept');
+    else if (!readOnly && e.key === 'd' && f) void quick(f, 'false_positive');
     else if (e.key === '?') showKeys = !showKeys;
     else return;
     e.preventDefault();
@@ -411,6 +265,10 @@
   }
   // Wire values (`false_positive`) never go on screen — lib/labels words them.
   const statusLabel = sentenceCase;
+  function transitionLabel(from: string | null, to: string | null): string {
+    if (from && to) return ` · ${statusLabel(from)} → ${statusLabel(to)}`;
+    return '';
+  }
 
   /** Finding status / severity → the shared Badge tone. */
   const STATUS_TONE: Record<string, BadgeTone> = { accepted: 'accent', fixed: 'warn', verified: 'ok' };
@@ -423,12 +281,7 @@
   }
 </script>
 
-<div
-  class="fb"
-  data-workspace-id={workspaceId}
-  data-repo-id={repoId || null}
-  data-ownership-verified={ownershipVerified ? 'true' : 'false'}
->
+<div class="fb" data-workspace-id={workspaceId}>
   <!-- Header: counts + Proof Pack -->
   <div class="fb-header">
     <span class="fb-count">{plural(findings.length, 'finding')}</span>
@@ -439,47 +292,10 @@
       <Badge label={`${statusCounts['open']} open`} />
     {/if}
     <span class="grow"></span>
-    <button
-      class="btn small ghost"
-      aria-pressed={showWorkbench}
-      onclick={() => (showWorkbench = !showWorkbench)}
-      disabled={findings.length === 0}
-    >
-      Workbench
-    </button>
     <button class="btn small ghost" onclick={() => (showProofPack = true)} disabled={findings.length === 0}>
       Proof Pack
     </button>
   </div>
-
-  {#if showWorkbench && findings.length > 0}
-    <FindingWorkbenchPanel
-      {reviewId}
-      {workspaceId}
-      {repoId}
-      {findings}
-      {details}
-      {reviewedRevision}
-      {reviewedBaseRevision}
-      {sourceBranch}
-      {diffPaths}
-      {omittedPaths}
-      {reviewAgents}
-      {releaseTag}
-      readOnly={boardActionsDisabled}
-      {ensureDetailsLoaded}
-      onfindingupdated={patchFinding}
-      onunsafeblockschange={(blocks) => (unsafeBlockedByFinding = blocks)}
-    />
-  {/if}
-
-  {#if !readOnly && !ownershipVerified}
-    {@const ownerMsg = actionsDisabledReason ?? 'Repository workspace ownership could not be verified — finding actions are disabled.'}
-    <div class="fb-owner-warn" role="group" aria-label="Ownership notice" data-testid="fb-ownership-notice" use:announceShown={{ text: ownerMsg }}>
-      <Icon name="warning" size={12} />
-      <span>{ownerMsg}</span>
-    </div>
-  {/if}
 
   <!-- error + nothing → inline error; error + findings → the board with a stale bar. -->
   <LoadState
@@ -538,12 +354,12 @@
         <button class="icon-btn fb-keys-btn" aria-label="Keyboard shortcuts" title="Keyboard shortcuts" aria-expanded={showKeys} onclick={() => (showKeys = !showKeys)}>?</button>
       </div>
       {#if showKeys}
-        <p class="dim fb-keys" data-testid="findings-keys">Focus a finding, then: <kbd>j</kbd>/<kbd>k</kbd> move · <kbd>Enter</kbd>/<kbd>Space</kbd> expand · <kbd>o</kbd> open{#if !boardActionsDisabled} · <kbd>x</kbd> select · <kbd>a</kbd> accept · <kbd>d</kbd> not a problem{/if} · <kbd>?</kbd> this hint</p>
+        <p class="dim fb-keys" data-testid="findings-keys">Focus a finding, then: <kbd>j</kbd>/<kbd>k</kbd> move · <kbd>Enter</kbd>/<kbd>Space</kbd> expand · <kbd>o</kbd> open{#if !readOnly} · <kbd>x</kbd> select · <kbd>a</kbd> accept · <kbd>d</kbd> not a problem{/if} · <kbd>?</kbd> this hint</p>
       {/if}
     </div>
 
-    {#if !boardActionsDisabled}
-      <FindingsBulkBar selected={selectedList} hiddenCount={hiddenSelectedCount} disabled={boardActionsDisabled} {repoId} {reviewId} onupdated={patchFinding} onclear={clearSelection} />
+    {#if !readOnly}
+      <FindingsBulkBar selected={selectedList} hiddenCount={hiddenSelectedCount} onupdated={patchFinding} onclear={clearSelection} />
     {/if}
     <!-- Finding cards, grouped; j/k/x/a/d triage the focused card. -->
     <div class="fb-list" bind:this={listEl}>
@@ -552,13 +368,10 @@
       {#each g.items as f (f.id)}
         {@const isOpen = !!expanded[f.id]}
         {@const detail = details[f.id]}
-        {@const actionable = canActOnFinding(f)}
-        {@const disabledWhy = findingDisabledReason(f)}
         <div class="fb-card card" class:fb-regressed={f.regressed} class:fb-focused={ordered[focusIdx]?.id === f.id} data-finding-id={f.id}>
           <div class="fb-card-top">
-          {#if !boardActionsDisabled}
-            <input type="checkbox" class="fb-select" disabled={!actionable} checked={actionable && !!selected[f.id]} onchange={() => toggleSelect(f.id)}
-              title={disabledWhy ?? undefined}
+          {#if !readOnly}
+            <input type="checkbox" class="fb-select" checked={!!selected[f.id]} onchange={() => toggleSelect(f.id)}
               aria-label={`Select “${f.title || f.body.split('\n')[0]}”`} />
           {/if}
           <button
@@ -620,23 +433,69 @@
 
           {#if isOpen}
             <div class="fb-detail">
-              <FindingEvidenceTimeline
-                {f} {detail}
-                loading={!!detailLoading[f.id]}
-                error={!!detailError[f.id]}
-                {reviewedRevision} {reviewedBaseRevision} {sourceBranch} {fileLineBounds} {baseFileLineBounds}
-                onretry={() => void loadDetail(f.id)}
-              />
-
-              {#if unsafeBlockedByFinding[f.id]}
-                <div class="fb-unsafe-warn" role="note" data-testid="fb-unsafe-fix-rationale">
-                  <Icon name="warning" size={12} />
-                  <span><strong>Unsafe suggested fix (auto-apply blocked):</strong> {unsafeBlockedByFinding[f.id]}</span>
+              {#if f.evidence}
+                <div class="fb-field">
+                  <div class="fb-field-head">
+                    <span class="fb-field-label">Evidence</span>
+                    <button
+                      type="button"
+                      class="btn small ghost fb-copy-btn"
+                      aria-label="Copy evidence"
+                      title="Copy evidence"
+                      onclick={() => void copyWithToast(f.evidence!, 'Evidence')}
+                    ><Icon name="copy" size={12} /> Copy</button>
+                  </div>
+                  <pre class="fb-pre">{f.evidence}</pre>
                 </div>
               {/if}
+              {#if f.agent_reasoning_summary}
+                <div class="fb-field">
+                  <span class="fb-field-label">Agent reasoning</span>
+                  <p class="fb-field-text">{f.agent_reasoning_summary}</p>
+                </div>
+              {/if}
+              {#if f.suggested_fix}
+                <div class="fb-field">
+                  <div class="fb-field-head">
+                    <span class="fb-field-label">Suggested fix</span>
+                    <button
+                      type="button"
+                      class="btn small ghost fb-copy-btn"
+                      aria-label="Copy suggested fix"
+                      title="Copy suggested fix"
+                      onclick={() => void copyWithToast(f.suggested_fix!, 'Suggested fix')}
+                    ><Icon name="copy" size={12} /> Copy</button>
+                  </div>
+                  <pre class="fb-pre">{f.suggested_fix}</pre>
+                </div>
+              {/if}
+              {#if !f.evidence && !f.agent_reasoning_summary && !f.suggested_fix}
+                <p class="fb-field-text">{f.body}</p>
+              {/if}
+
+              <!-- Timeline -->
+              <div class="fb-field">
+                <span class="fb-field-label">Timeline</span>
+                {#if detailLoading[f.id] && !detail}
+                  <Skeleton rows={2} height={14} label="the timeline" />
+                {:else if detail && detail.events.length > 0}
+                  <ul class="fb-timeline">
+                    {#each detail.events as ev (ev.id)}
+                      <li class="fb-event">
+                        <span class="fb-event-kind">{statusLabel(ev.kind)}</span>
+                        <span class="dim fb-event-meta">{ev.actor}{transitionLabel(ev.from_status, ev.to_status)}</span>
+                      </li>
+                    {/each}
+                  </ul>
+                {:else if detail}
+                  <p class="dim" style="font-size: var(--fs-xs)">No events yet.</p>
+                {:else if detailError[f.id]}
+                  <LoadState variant="compact" what="the timeline" error="Try again." empty onretry={() => void loadDetail(f.id)} />
+                {/if}
+              </div>
 
               <!-- Action bar -->
-              {#if !readOnly}<FindingActions finding={f} disabled={!actionable} disabledReason={disabledWhy} unsafeFixBlockedReason={unsafeBlockedByFinding[f.id] ?? null} onupdated={patchFinding} />{/if}
+              {#if !readOnly}<FindingActions finding={f} onupdated={patchFinding} />{/if}
             </div>
           {/if}
         </div>
@@ -668,20 +527,6 @@
     flex-wrap: wrap;
   }
   .fb-count { font-size: var(--fs-s); font-weight: 600; }
-  .fb-owner-warn,
-  .fb-unsafe-warn {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding-block: 6px;
-    padding-inline: 10px;
-    border-radius: var(--radius-m);
-    border: 1px solid color-mix(in srgb, var(--warning) 45%, var(--border));
-    background: var(--warning-soft);
-    color: var(--text);
-    font-size: var(--fs-xs);
-    line-height: 1.4;
-  }
   .fb-empty { font-size: var(--fs-s); padding: 12px 0; }
 
   /* Filters */
@@ -779,6 +624,42 @@
     flex-direction: column;
     gap: 8px;
   }
+  .fb-field { display: flex; flex-direction: column; gap: 2px; }
+  .fb-field-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .fb-copy-btn {
+    padding: 0 6px;
+    height: 22px;
+    font-size: var(--fs-xs);
+  }
+  .fb-field-label {
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    letter-spacing: .06em;
+    text-transform: uppercase;
+    color: var(--text-dim);
+  }
+  .fb-field-text { margin: 0; font-size: var(--fs-s); line-height: 1.5; white-space: pre-wrap; }
+  .fb-pre {
+    margin: 0;
+    padding: 6px 8px;
+    background: var(--surface-2);
+    border-radius: var(--radius-s);
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    line-height: 1.45;
+    white-space: pre-wrap;
+    overflow-x: auto;
+    max-height: 200px;
+  }
+  .fb-timeline { list-style: none; margin: 0; padding: 0; }
+  .fb-event { font-size: var(--fs-xs); line-height: 1.55; display: flex; gap: 6px; flex-wrap: wrap; }
+  .fb-event-kind { font-weight: 600; text-transform: capitalize; }
+
   .grow { flex: 1; }
   .dim { color: var(--text-dim); }
   .mono { font-family: var(--font-mono); }

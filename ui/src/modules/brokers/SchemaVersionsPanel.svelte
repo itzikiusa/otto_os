@@ -4,7 +4,6 @@
   // subject is selected. Fetches all registered versions and lets the operator
   // compare any two via the shared DiffView component (word-level diff).
 
-  import RetainedSchemas from './RetainedSchemas.svelte';
   import { SchemaVersionCache } from './schemaVersionCache';
   import { api } from '../../lib/api/client';
   import { toastError } from '../../lib/toastError';
@@ -39,7 +38,7 @@
   const detailError = $derived(detailErrors.A ?? detailErrors.B);
   let selectedA = $state<number | null>(null);
   let selectedB = $state<number | null>(null);
-  const versionBase = () => `/brokers/clusters/${encodeURIComponent(cluster.id)}/schema-registry/subjects/${encodeURIComponent(subject)}/versions`;
+  const versionBase = () => `/brokers/clusters/${cluster.id}/schema-registry/subjects/${encodeURIComponent(subject)}/versions`;
   function cancelLoads() {
     listController?.abort(); detailControllers.A?.abort(); detailControllers.B?.abort();
     compatController?.abort();
@@ -135,8 +134,8 @@
     checkedSchema = null;
     try {
       const res = await api.post<CompatCheckResp>(
-        `/brokers/clusters/${encodeURIComponent(cluster.id)}/schema-registry/subjects/${encodeURIComponent(subject)}/compatibility`,
-        { schema: candidate, schema_type: diffB?.schema_type },
+        `/brokers/clusters/${cluster.id}/schema-registry/subjects/${encodeURIComponent(subject)}/compatibility`,
+        { schema: candidate },
         controller.signal,
       );
       if (controller.signal.aborted || seq !== compatSeq || gen !== generation || candidate !== compatSchema) return;
@@ -224,7 +223,6 @@
         placeholder={'{"type":"record","name":"...","fields":[...]}'}
         rows="5"
       ></textarea>
-      <RetainedSchemas clusterId={cluster.id} {subject} {versions} candidate={compatSchema} />
       <div class="compat-row">
         <button class="btn small" onclick={checkCompat} disabled={compatLoading || !compatSchema.trim()}>
           {compatLoading ? 'Checking…' : 'Check'}

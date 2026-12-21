@@ -54,9 +54,6 @@ export type DeliveryDestination = Record<string, unknown> | null | undefined;
 /** Where a saved destination points, in words; '' for none (no confirm). */
 export function savedDestWhere(dest: DeliveryDestination): string {
   const d = dest ?? {};
-  if (Array.isArray(d.also) && d.also.length) {
-    return [savedDestWhere({...d, also: undefined}), ...d.also.map((item) => savedDestWhere({...item, also: undefined}))].join(', ');
-  }
   const chat = typeof d.chat_id === 'string' ? d.chat_id.trim() : '';
   switch (d.type as string) {
     case 'slack':
@@ -74,9 +71,6 @@ export function savedDestWhere(dest: DeliveryDestination): string {
 
 /** Who can read a delivered report — by destination type, or a saved destination. */
 export function destWho(dest: string | DeliveryDestination): string {
-  if (typeof dest === 'object' && Array.isArray(dest?.also) && dest.also.length) {
-    return [...new Set([destWho(String(dest.type)), ...dest.also.map((item) => destWho(String(item.type)))])].join(' ');
-  }
   const type = typeof dest === 'string' ? dest : ((dest ?? {}).type as string | undefined) ?? '';
   switch (type) {
     case 'slack':

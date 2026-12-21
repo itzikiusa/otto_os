@@ -5,15 +5,7 @@
 // server-sent `workspace/applyEdit`, answered through the sink the IDE registers.
 
 import type { EditorView } from '@codemirror/view';
-import {
-  flattenWorkspaceEditTextEdits,
-  parseLspWorkspaceEdit,
-  posToLsp,
-  workspaceEditToTextEdits,
-  type LspFileTextEdit,
-  type LspRange,
-  type ParsedLspWorkspaceEdit,
-} from './cm-ide-lsp-completion.ts';
+import { posToLsp, workspaceEditToTextEdits, type LspFileTextEdit, type LspRange } from './cm-ide-lsp-completion.ts';
 import { pathToFileUri } from '../fileUri.ts';
 
 export type LspActionGroup = 'fix' | 'refactor' | 'source';
@@ -25,8 +17,6 @@ export interface PooledLspAction {
   isPreferred: boolean;
   /** The edits, asked of `codeAction/resolve` on first use; empty when there are none. */
   edits?: () => Promise<LspFileTextEdit[]>;
-  /** Full ordered workspace edit (create / edit with revision / rename + unsupported checks). */
-  workspaceEdit?: () => Promise<ParsedLspWorkspaceEdit>;
   /** A command-only action: the server makes the edit and sends it back (`workspace/applyEdit`). */
   execute?: () => Promise<void>;
 }
@@ -51,21 +41,19 @@ const BROWSE_ONLY_KINDS = new Set(['source.doc', 'source.assembly', 'source.free
 
 /** Title of the command whose `workspace/applyEdit` is awaited (shown on its preview). */
 let runningCommandTitle: string | null = null;
-let applyEditSink: ((title: string, edits: LspFileTextEdit[], plan?: ParsedLspWorkspaceEdit) => Promise<boolean>) | null = null;
+let applyEditSink: ((title: string, edits: LspFileTextEdit[]) => Promise<boolean>) | null = null;
 
 /** The IDE's apply path (preview, one undo step per file, Local History) for server-sent edits. */
 export function setLspApplyEditSink(sink: typeof applyEditSink): void {
   applyEditSink = sink;
 }
 
-/** Answer a server's `workspace/applyEdit`: rejects incomplete/unsupported edits up front, and applies only when confirmed. */
+/** Answer a server's `workspace/applyEdit`: applied only when the IDE applied it (a cancelled preview is `false`). */
 export async function answerLspApplyEdit(params: unknown): Promise<{ applied: boolean; failureReason?: string }> {
   const p = params as { label?: string; edit?: unknown } | null;
-  const plan = parseLspWorkspaceEdit(p?.edit);
-  if (plan.error) return { applied: false, failureReason: plan.error };
-  if (!applyEditSink || plan.operations.length === 0) return { applied: false, failureReason: 'Nothing to apply' };
-  const edits = flattenWorkspaceEditTextEdits(plan);
-  const applied = await applyEditSink(p?.label || runningCommandTitle || 'Language server edit', edits, plan);
+  const edits = workspaceEditToTextEdits(p?.edit);
+  if (!applyEditSink || edits.length === 0) return { applied: false, failureReason: 'Nothing to apply' };
+  const applied = await applyEditSink(p?.label || runningCommandTitle || 'Language server edit', edits);
   return applied ? { applied } : { applied, failureReason: 'Not applied' };
 }
 
@@ -90,23 +78,15 @@ export function lspActionsFrom(raw: RawAction[], rpc: Rpc, opts: { canResolve: b
     const base = { title: item.title, kind, group: lspActionGroup(kind), isPreferred: Boolean(item.isPreferred) };
     const cmd: RawCommand | null = typeof item.command === 'string' ? (item as RawCommand) : (item.command ?? null);
     if (item.edit) {
-      const plan = parseLspWorkspaceEdit(item.edit);
-      const edits = plan.error ? [] : flattenWorkspaceEditTextEdits(plan);
-      out.push({ ...base, edits: () => Promise.resolve(edits), workspaceEdit: () => Promise.resolve(plan) });
+      const edits = workspaceEditToTextEdits(item.edit);
+      out.push({ ...base, edits: () => Promise.resolve(edits) });
     } else if (cmd?.command === 'java.apply.workspaceEdit') {
       // jdtls: a command the client runs itself, carrying the edit.
-      const plan = parseLspWorkspaceEdit(cmd.arguments?.[0]);
-      const edits = plan.error ? [] : flattenWorkspaceEditTextEdits(plan);
-      out.push({ ...base, edits: () => Promise.resolve(edits), workspaceEdit: () => Promise.resolve(plan) });
+      const edits = workspaceEditToTextEdits(cmd.arguments?.[0]);
+      out.push({ ...base, edits: () => Promise.resolve(edits) });
     } else if (canResolve && (item.data !== undefined || !cmd)) {
-      let resolvedPlan: Promise<ParsedLspWorkspaceEdit> | null = null;
-      let resolvedEdits: Promise<LspFileTextEdit[]> | null = null;
-      const loadPlan = () => (resolvedPlan ??= rpc.request('codeAction/resolve', item).then((r) => parseLspWorkspaceEdit((r as RawAction | null)?.edit)));
-      out.push({
-        ...base,
-        workspaceEdit: loadPlan,
-        edits: () => (resolvedEdits ??= loadPlan().then((plan) => (plan.error ? [] : flattenWorkspaceEditTextEdits(plan)))),
-      });
+      let resolved: Promise<LspFileTextEdit[]> | null = null;
+      out.push({ ...base, edits: () => (resolved ??= rpc.request('codeAction/resolve', item).then((r) => workspaceEditToTextEdits((r as RawAction | null)?.edit))) });
     } else if (cmd && commands) {
       out.push({
         ...base,

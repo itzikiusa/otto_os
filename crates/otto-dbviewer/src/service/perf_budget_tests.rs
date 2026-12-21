@@ -523,7 +523,6 @@ async fn shop_only_reader(service: &DbViewerService, conn: &Id, root: Id) -> Id 
         children: Some(vec!["shop".into()]),
         grantable_operations: vec![],
         credential_connection_id: None,
-        metadata: None,
     }];
     repo.put_policy(
         &policy,

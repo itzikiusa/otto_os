@@ -5,7 +5,7 @@
 // rebase), "Force push with lease". Force is never sent without that explicit
 // pick, and it is always the lease form, which the daemon refuses when the
 // remote moved since it was last fetched and integrated.
-import { api, ApiError } from '../../lib/api/client';
+import { ApiError } from '../../lib/api/client';
 import { gitApi } from '../../lib/api/git';
 import { git } from '../../lib/stores/git.svelte';
 import { loadErrorText } from '../../lib/loadError';
@@ -15,11 +15,7 @@ import { confirmer } from '../../lib/confirm.svelte';
 import { commitLines, runPull } from './pullFlow';
 import { plural } from '../../lib/plural';
 import { pushRefusal } from './push-errors';
-import {
-  resolvePushTrackingContext,
-  runPushPreflight,
-  type RemoteRefProbeResult,
-} from './pushPreflight';
+import { runPushPreflight } from './pushPreflight';
 
 /** What the rejection dialog resolved to — exported for tests. */
 export type RejectedChoice = 'pull' | 'force' | null;
@@ -79,37 +75,12 @@ export async function runPush(
     const resolvedDestBranch = resolvedTarget.destination_ref.replace(/^refs\/heads\//, '');
     const resolvedDestLabel = `${resolvedTarget.remote}/${resolvedDestBranch}`;
     if (!opts?.skipPreflight && typeof runPushPreflight === 'function') {
-      // OT-13.11: On first push without a locally known `remote_sha`, probe
-      // the remote read-only (`ls-remote`) so an empty remote reports a new
-      // branch and an unreachable remote reports unknown — never using
-      // `destination_hash` (push URL hash).
-      let liveRemoteRef: RemoteRefProbeResult | null = null;
-      if (!status.upstream && !resolvedTarget.remote_sha && typeof api !== 'undefined') {
-        liveRemoteRef = await api
-          .get<RemoteRefProbeResult>(
-            `/repos/${encodeURIComponent(repoId)}/remote-ref?branch=${encodeURIComponent(resolvedDestBranch)}&remote=${encodeURIComponent(resolvedTarget.remote)}`,
-          )
-          .catch(() => null);
-      }
-      const tracking =
-        typeof resolvePushTrackingContext === 'function'
-          ? resolvePushTrackingContext(resolvedTarget, status, liveRemoteRef)
-          : {
-              localBranch: resolvedTarget.branch || status.branch,
-              existingUpstream: status.upstream ?? null,
-              remoteBranchExists: resolvedTarget.remote_sha ? true : null,
-              targetRemoteBranch: resolvedDestBranch,
-            };
-      const gate = await runPushPreflight(
-        repoId,
-        {
-          remote: resolvedTarget.remote,
-          branch: resolvedDestBranch,
-          expected_target: resolvedTarget,
-          force: Boolean(opts?.forceWithLease),
-        },
-        { tracking },
-      );
+      const gate = await runPushPreflight(repoId, {
+        remote: resolvedTarget.remote,
+        branch: resolvedDestBranch,
+        expected_target: resolvedTarget,
+        force: Boolean(opts?.forceWithLease),
+      });
       if (!gate.ok) return false;
     }
     const s = await git.push(repoId, body);

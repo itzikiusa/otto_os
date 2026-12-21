@@ -82,33 +82,6 @@ pub fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
     }
 }
 
-/// Extract an archive into `dest`, locate its `SKILL.md`, and verify that every
-/// referenced script exists inside the extracted skill package (OT-33.14).
-#[allow(clippy::disallowed_methods)] // sync helper called inside spawn_blocking
-pub fn extract_archive_and_verify_scripts(
-    archive: &Path,
-    dest: &Path,
-    skill_name: &str,
-    revision_id: &str,
-) -> Result<(PathBuf, crate::governance::ScriptVerificationReport)> {
-    extract_archive(archive, dest)?;
-    let skill_file = find_skill_file(dest)
-        .ok_or_else(|| Error::NotFound("no SKILL.md / .md inside archive".into()))?;
-    let confined = otto_core::paths::resolves_under(dest, &skill_file).ok_or_else(|| {
-        Error::Forbidden("archive skill file escapes extraction directory".into())
-    })?;
-    let skill_root = confined.parent().unwrap_or(dest);
-    let body = read_skill_file_capped(&confined)?;
-    let report = crate::governance::verify_referenced_scripts(
-        skill_root,
-        skill_name,
-        revision_id,
-        &archive.display().to_string(),
-        &body,
-    );
-    Ok((confined, report))
-}
-
 /// Read a skill file up to [`MAX_SKILL_FILE_BYTES`] with a single bounded read
 /// (no TOCTOU gap and refuses symlinks).
 pub fn read_skill_file_capped(path: &Path) -> Result<String> {

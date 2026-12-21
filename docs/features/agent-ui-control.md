@@ -409,14 +409,3 @@ purpose.
 
 - [Agent sessions](./agent-sessions.md), [MCP Control Plane](./mcp-control-plane.md), [Side by side / multi-window](./multi-window.md)
 - [Database Explorer](./database-explorer.md), [Kubernetes console](./kubernetes-console.md), [AWS console](./aws-console.md), [Message Brokers](./message-brokers.md), [Vault](./vault.md), [Workflows](./workflows.md), [Scheduled Tasks](./scheduled-tasks.md), [Home](./home.md), [Agent Swarm](./agent-swarm.md), [Goal Loops](./goal-loops.md)
-
-## Keep control while reading
-
-Selecting text in an Otto pane pauses automated navigation in that document.
-The agent can still read state. Clear the selection before asking it to try
-again. The selection signal contains the pane, length and active flag. It
-does not include selected text.
-
-Press **⌘⇧Escape** on Mac or **Ctrl+Shift+Escape** where the system delivers
-that shortcut to Otto to reclaim driven panes. The Stop button on the driving
-bar remains available for the current session.

@@ -13,7 +13,6 @@
   // change to a linked artifact never silently alters what was shipped.
   // Nothing here uploads anywhere; "Publish as claude.ai artifact" is not built.
   import Modal from '../../../lib/components/Modal.svelte';
-  import LoadState from '../../../lib/components/LoadState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import { loadErrorText } from '../../../lib/loadError';
@@ -22,11 +21,9 @@
   import type { DesignArtifact, DesignPublish, DesignSiteLocalResp } from '../../../lib/api/types';
   import type { AuditFinding } from './engine/audit';
   import type { SiteDoc } from './engine/types';
-  import { exportZip, listPublishes, pinnedEmbedPoster, previewHtml, publishLocal, siteExportPreflight, type SitePreflightResp } from './siteApi';
-  import { SitePreflightGuard } from './preflightGuard';
+  import { exportZip, listPublishes, pinnedEmbedPoster, previewHtml, publishLocal } from './siteApi';
   import { baseUrl } from '../../../lib/api/client';
   import { auth } from '../../../lib/stores/auth.svelte';
-  import { preflightOfflinePreview, type OfflinePinnedAssetRef } from '../review/designChecks';
 
   // Name the REAL audience (S18-10): the daemon's actual host:port, and the
   // reach the listener setting gives — not a hardcoded "127.0.0.1, this Mac".
@@ -58,64 +55,19 @@
   let fetchedDirty = $state<boolean | null>(null);
   const dirty = $derived(unsaved ?? fetchedDirty);
   let history = $state.raw<DesignPublish[]>([]);
-  const preflightGuard = new SitePreflightGuard();
-  let preflightResp = $state.raw<SitePreflightResp | null>(null);
-  let preflightLoading = $state(false);
-  let preflightError = $state<string | null>(null);
-  let preflightResolvedVersionId = $state<string | null>(null);
-  let allowMissingExport = $state(false);
   let busy = $state(false);
   /** What failed (the headline, never the raw exception) + the dim cause. */
   let error = $state<{ what: string; detail: string } | null>(null);
   let local = $state<DesignSiteLocalResp | null>(null);
 
   let destroyed = false;
-  onDestroy(() => {
-    destroyed = true;
-    preflightGuard.reset();
-  });
-
-  function syncPreflightSnapshot(): void {
-    const snap = preflightGuard.snapshot();
-    preflightResp = snap.resp;
-    preflightLoading = snap.loading;
-    preflightError = snap.error;
-    preflightResolvedVersionId = snap.resolvedVersionId;
-  }
-
-  function runPreflight(id: string, version?: string): void {
-    const ver = version ?? null;
-    allowMissingExport = false;
-    const gen = preflightGuard.start(id, ver);
-    syncPreflightSnapshot();
-    if (!ver) return;
-    void siteExportPreflight(id, ver)
-      .then((res) => {
-        if (destroyed || artifact.id !== id || (artifact.head_version_id ?? null) !== ver) return;
-        if (preflightGuard.resolve(gen, id, ver, res)) syncPreflightSnapshot();
-      })
-      .catch((e) => {
-        if (destroyed || artifact.id !== id || (artifact.head_version_id ?? null) !== ver) return;
-        if (preflightGuard.reject(gen, id, ver, loadErrorText(e))) syncPreflightSnapshot();
-      })
-      .finally(() => {
-        if (destroyed) return;
-        if (preflightGuard.finish(gen, id, ver)) syncPreflightSnapshot();
-      });
-  }
+  onDestroy(() => { destroyed = true; });
 
   $effect(() => {
     const id = artifact.id;
-    const ver = artifact.head_version_id ?? undefined;
     let alive = true;
     fetchedDirty = null;
     history = [];
-    if (ver) {
-      runPreflight(id, ver);
-    } else {
-      preflightGuard.reset(id);
-      syncPreflightSnapshot();
-    }
     if (unsaved === undefined) {
       void design
         .fetchContent(id, { asText: true })
@@ -131,36 +83,14 @@
   const pages = $derived(doc.pages.length);
   const errors = $derived(findings.filter((f) => f.level === 'error'));
   const seq = $derived(artifact.head_seq);
-  const currentExportVersionId = $derived(artifact.head_version_id ?? null);
-  // OT-34.15: resolve dependencies for the CURRENT export version (never stale publish history)
-  // before ZIP / local preview export, distinguishing lookup errors from verified assets.
-  const preflight = $derived.by(() => {
-    if (!preflightResp) return null;
-    const refs: OfflinePinnedAssetRef[] = preflightResp.pinned.map((item) => ({
-      role: String(item.role ?? 'image'),
-      uri: String(item.uri ?? ''),
-      artifactId: String(item.artifact_id ?? ''),
-      title: String(item.title ?? item.uri ?? 'Linked asset'),
-      policy: String(item.policy ?? 'follow_approved'),
-      missing: Boolean(item.missing),
-    }));
-    return preflightOfflinePreview(preflightResp.seq ?? seq ?? null, refs);
-  });
-  const blockedByPreflight = $derived(
-    preflightLoading ||
-      !!preflightError ||
-      (!!currentExportVersionId && (!preflight || preflightResolvedVersionId !== currentExportVersionId)) ||
-      (!!preflight && !preflight.readyForOffline && !allowMissingExport),
-  );
 
   async function doZip(): Promise<void> {
-    if (busy || blockedByPreflight) return;
+    if (busy) return;
     const targetId = artifact.id;
-    const exportVer = preflightResolvedVersionId ?? artifact.head_version_id ?? undefined;
     busy = true;
     error = null;
     try {
-      const r = await exportZip(targetId, exportVer);
+      const r = await exportZip(targetId);
       if (!(await downloadBlob(r.blob, r.filename))) return;
       toasts.success(`Saved ${r.filename}`, `v${r.seq ?? seq} · every linked artifact pinned in the publish record.`);
       if (!destroyed && artifact.id === targetId) onclose();
@@ -172,13 +102,12 @@
   }
 
   async function doLocal(): Promise<void> {
-    if (busy || blockedByPreflight) return;
+    if (busy) return;
     const targetId = artifact.id;
-    const exportVer = preflightResolvedVersionId ?? artifact.head_version_id ?? undefined;
     busy = true;
     error = null;
     try {
-      const res = await publishLocal(targetId, exportVer);
+      const res = await publishLocal(targetId);
       if (destroyed || artifact.id !== targetId) return;
       local = res;
       history = [res.publish, ...history].slice(0, 5);
@@ -252,34 +181,6 @@
       {/if}
     {/if}
 
-    {#if preflightLoading}
-      <p class="banner" data-testid="site-offline-preflight-loading"><Icon name="info" size={12} /> Checking linked assets for v{seq}…</p>
-    {:else if preflightError}
-      <div data-testid="site-offline-preflight-error">
-        <LoadState what="linked assets" variant="compact" error={preflightError} empty
-          errorTitle={`Couldn’t verify linked assets for v${seq}`}
-          onretry={() => runPreflight(artifact.id, artifact.head_version_id ?? undefined)} />
-      </div>
-    {:else if preflight && !preflight.readyForOffline}
-      <div class="banner warn preflight" data-testid="site-offline-preflight" use:announceShown={preflight.summary}>
-        <div class="pf-head"><Icon name="warning" size={12} /> <strong>{preflight.summary}</strong></div>
-        <ul class="pf-list">
-          {#each preflight.missingAssets as m (m.uri + m.artifactId)}
-            <li>
-              <span class="chip">{m.role}</span>
-              <span class="mono">{m.title}</span>
-              <span class="dim">{m.remediation}</span>
-            </li>
-          {/each}
-        </ul>
-        <label class="pf-override">
-          <input type="checkbox" bind:checked={allowMissingExport} data-testid="site-offline-allow-missing" />
-          <span>Proceed anyway with missing linked assets</span>
-        </label>
-      </div>
-    {:else if preflight && preflight.readyForOffline && preflight.totalLinkedAssets > 0}
-      <p class="banner" data-testid="site-offline-preflight-ok"><Icon name="check" size={12} /> {preflight.summary}</p>
-    {/if}
     {#if errors.length}
       <p class="banner"><Icon name="info" size={12} /> {plural(errors.length, 'accessibility issue')} on this site — see Checks in the Design panel. Publishing still works.</p>
     {/if}
@@ -312,12 +213,12 @@
   {#snippet footer()}
     <button class="btn" onclick={onclose}>Cancel</button>
     {#if mode === 'zip'}
-      <button class="btn primary" disabled={busy || !artifact.head_version_id || blockedByPreflight} onclick={() => void doZip()} data-testid="site-export-zip">
-        <Icon name="download" size={12} /> {busy ? 'Exporting…' : preflightLoading ? 'Checking assets…' : 'Export .zip'}
+      <button class="btn primary" disabled={busy || !artifact.head_version_id} onclick={() => void doZip()} data-testid="site-export-zip">
+        <Icon name="download" size={12} /> {busy ? 'Exporting…' : 'Export .zip'}
       </button>
     {:else if !local}
-      <button class="btn primary" disabled={busy || !artifact.head_version_id || blockedByPreflight} onclick={() => void doLocal()} data-testid="site-publish-local">
-        <Icon name="globe" size={12} /> {busy ? 'Publishing…' : preflightLoading ? 'Checking assets…' : 'Publish preview'}
+      <button class="btn primary" disabled={busy || !artifact.head_version_id} onclick={() => void doLocal()} data-testid="site-publish-local">
+        <Icon name="globe" size={12} /> {busy ? 'Publishing…' : 'Publish preview'}
       </button>
     {:else}
       <button class="btn primary" disabled={busy} onclick={() => void openLocal()} data-testid="site-open-local"><Icon name="eye" size={12} /> Open preview</button>
@@ -334,39 +235,6 @@
   }
   .lead {
     margin: 0;
-  }
-  .preflight {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 6px;
-  }
-  .pf-head {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-  .pf-list {
-    margin: 0;
-    padding: 0;
-    list-style: none;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    font-size: var(--fs-xs);
-  }
-  .pf-list li {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-  .pf-override {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: var(--fs-xs);
-    cursor: pointer;
-    padding-block-start: 4px;
   }
   .checks,
   .warns,

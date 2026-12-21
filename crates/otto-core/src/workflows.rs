@@ -347,9 +347,6 @@ pub struct ChildThread {
     /// "12 findings".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    /// Settled turns when retained from a retry or loop attempt.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub turns: Option<u32>,
     #[serde(default)]
     pub usage: TurnTokenUsage,
 }
@@ -999,9 +996,6 @@ pub enum VerifyKind {
 /// One acceptance criterion of a `check` node or a goal.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Criterion {
-    /// An observation that does not gate completion. Omit false for stable revisions.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub advisory: bool,
     /// `[a-z0-9-]{1,64}`, unique in the node.
     pub id: String,
     /// What must be true, ≤ 500 chars.
@@ -1022,9 +1016,6 @@ pub struct Criterion {
 /// One criterion's result in a `check` step's output.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CriterionResult {
-    /// An observation that does not gate completion. Omit false for stable revisions.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub advisory: bool,
     pub id: String,
     pub text: String,
     pub verify: VerifyKind,
@@ -1444,14 +1435,6 @@ pub struct RetryRunNodeReq {
     pub node_id: String,
     #[serde(default)]
     pub include_downstream: bool,
-    #[serde(default)]
-    pub correction: Option<TransformCorrection>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct TransformCorrection {
-    pub expected_rev: i64,
-    pub fields: serde_json::Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

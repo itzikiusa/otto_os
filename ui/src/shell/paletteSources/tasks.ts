@@ -35,13 +35,13 @@ export function commandsForTasks(scope: TaskScope): Command[] {
   return saved.tasks.flatMap(task => {
     const links = task.links.filter(link => allowed(link.kind));
     const keys = links.flatMap(l => l.kind === 'product' ? l.label.split(' · ', 1) : []);
-    const keywords = ['task', task.name, ...keys, ...task.details?.issues ?? [], task.details?.archived ? 'archived' : ''].join(' ');
+    const keywords = ['task', task.name, ...keys].join(' ');
     return links.filter(l => l.uid).map(link => ({
       id: 'task.' + link.uid,
       artifact: { ...linkedArtifact(link, linkIdentity(link)), available: () => searchable(link, scope) },
       title: 'Open ' + link.label,
       group: link.kind === 'git' && link.tab === 'pr' ? 'Pull request' : groups[link.kind],
-      detail: task.name + (task.details?.archived ? ' · Archived' : ''),
+      detail: task.name,
       keywords: keywords + ' ' + link.kind,
       run: async () => {
         const seq = ++latest;

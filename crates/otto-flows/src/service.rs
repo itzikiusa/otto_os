@@ -6,7 +6,6 @@ use std::time::Duration;
 use chrono::Utc;
 use futures_util::{FutureExt, StreamExt, stream};
 use otto_agent_protocol::AgentRuntime;
-use otto_agent_run::step::StepRunner;
 use otto_core::{Error, Id, Result, cancel_signal::CancelSignal, event::Event, new_id};
 use otto_sessions::SessionManager;
 use otto_state::DbPool;
@@ -73,12 +72,6 @@ pub struct FlowsService {
     pub(crate) preset_writes: Mutex<()>,
     /// One integration gate per Git root (see [`Self::integrate`]).
     integration: otto_core::keyed_lock::KeyedLocks<String>,
-    /// OT-06.03: Per-run lock serializing integration journal read, sequence
-    /// allocation, and persistence across simultaneous multi-repo integrations.
-    pub(crate) journal_locks: otto_core::keyed_lock::KeyedLocks<String>,
-    /// OT-06.32: Shared per-(run, attempt) staggered retry coordinator so
-    /// concurrent eligible workers never collide on retry delays.
-    retry_stagger: std::sync::Mutex<HashMap<(Id, u32), crate::insights::RetryStaggerSchedule>>,
     /// Runs whose root thread already heard about the current resource
     /// shortage; cleared once a sample comes back clean.
     resource_notices: std::sync::Mutex<HashSet<Id>>,
@@ -105,8 +98,6 @@ impl FlowsService {
             jobs: Mutex::new(HashMap::new()),
             preset_writes: Mutex::new(()),
             integration: otto_core::keyed_lock::KeyedLocks::new(),
-            journal_locks: otto_core::keyed_lock::KeyedLocks::new(),
-            retry_stagger: std::sync::Mutex::default(),
             resource_notices: std::sync::Mutex::default(),
             security: std::sync::OnceLock::new(),
         });
@@ -125,7 +116,7 @@ impl FlowsService {
                 };
                 let status = service.lock.status();
                 let active: HashSet<_> = status
-                    .holders
+                    .holder
                     .iter()
                     .map(|h| h.run_id.clone())
                     .chain(status.waiting.iter().map(|w| w.run_id.clone()))
@@ -148,38 +139,11 @@ impl FlowsService {
         manager: Arc<SessionManager>,
         data_dir: &std::path::Path,
     ) -> Arc<Self> {
-        Self::daemon_with_runner(pool, events, runtime, manager, data_dir, |runner| runner)
-    }
-
-    pub fn daemon_with_runner(
-        pool: DbPool,
-        events: broadcast::Sender<Event>,
-        runtime: AgentRuntime,
-        manager: Arc<SessionManager>,
-        data_dir: &std::path::Path,
-        decorate: impl FnOnce(Arc<dyn StepRunner>) -> Arc<dyn StepRunner>,
-    ) -> Arc<Self> {
-        Self::daemon_with_resets_and_runner(
-            pool, events, runtime, manager, data_dir, None, decorate,
-        )
-    }
-
-    pub fn daemon_with_resets_and_runner(
-        pool: DbPool,
-        events: broadcast::Sender<Event>,
-        runtime: AgentRuntime,
-        manager: Arc<SessionManager>,
-        data_dir: &std::path::Path,
-        resets: Option<crate::executor::UsageResetsLookup>,
-        decorate: impl FnOnce(Arc<dyn StepRunner>) -> Arc<dyn StepRunner>,
-    ) -> Arc<Self> {
-        let executor = Arc::new(RuntimeFlowExecutor::new_with_resets(
+        let executor = Arc::new(RuntimeFlowExecutor::new(
             runtime,
             manager,
             pool.clone(),
             events.clone(),
-            resets,
-            decorate,
         ));
         // Initialization (seeding built-in presets and recovering stale runs)
         // is awaited deterministically by `boot::recover_before_serve` before
@@ -192,209 +156,6 @@ impl FlowsService {
             executor,
             data_dir.join("otto-runs").join("thread-flow-worktrees"),
         )
-    }
-
-    /// Configure the heavy-check scheduler's machine capacity slot pool.
-    pub fn set_heavy_max_slots(&self, max_slots: usize) {
-        self.lock.set_max_slots(max_slots);
-    }
-
-    /// Read the per-task integration boundary journal recorded for `run_id`.
-    pub async fn integration_journal(&self, run_id: &str) -> Result<Vec<TaskIntegrationRecord>> {
-        Ok(self
-            .store
-            .checkpoint(run_id, crate::engine::INTEGRATION_JOURNAL)
-            .await?
-            .map(serde_json::from_value)
-            .transpose()?
-            .unwrap_or_default())
-    }
-
-    /// Read recorded cross-task semantic verification reports for `run_id`.
-    pub async fn semantic_conflicts(&self, run_id: &str) -> Result<Vec<SemanticConflictReport>> {
-        Ok(self
-            .store
-            .checkpoint(run_id, crate::engine::SEMANTIC_CONFLICTS_KEY)
-            .await?
-            .map(serde_json::from_value)
-            .transpose()?
-            .unwrap_or_default())
-    }
-
-    /// Reconstruct interrupted per-task integrations against the live checkout,
-    /// promoting already-applied patches without re-applying them and rolling
-    /// back partial writes strictly inside the interrupted task's files while
-    /// preserving local user edits.
-    pub async fn reconstruct_integrations(
-        &self,
-        run_id: &str,
-    ) -> Result<IntegrationRecoveryReport> {
-        let repo: RepoCheckpoint = self
-            .store
-            .checkpoint(run_id, "repo")
-            .await?
-            .map(serde_json::from_value)
-            .transpose()?
-            .unwrap_or_default();
-        let mut journal = self.integration_journal(run_id).await?;
-        let mut combined = IntegrationRecoveryReport {
-            local_edits_preserved: true,
-            ..IntegrationRecoveryReport::default()
-        };
-        let mut recovered_records = Vec::new();
-        for (rel, state) in &repo.repos {
-            let _lock = self.integrate(&state.root).await;
-            let partial = crate::engine::integration::reconstruct_repo_integrations(
-                Path::new(&state.root),
-                rel,
-                &mut journal,
-            )
-            .await?;
-            for tid in &partial.recovered_already_applied {
-                if let Some(rec) = journal
-                    .iter()
-                    .rev()
-                    .find(|r| r.repo_rel == *rel && &r.task_id == tid)
-                    .cloned()
-                {
-                    recovered_records.push(rec);
-                }
-            }
-            combined.landed_task_ids.extend(partial.landed_task_ids);
-            combined
-                .recovered_already_applied
-                .extend(partial.recovered_already_applied);
-            combined
-                .rolled_back_partial
-                .extend(partial.rolled_back_partial);
-            combined.pending_task_ids.extend(partial.pending_task_ids);
-            combined.local_edits_preserved &= partial.local_edits_preserved;
-        }
-        let snap = self.store.snapshot(run_id).await?;
-        let mut written_updates: Vec<(String, std::collections::BTreeMap<String, String>)> =
-            Vec::new();
-        for rec in &recovered_records {
-            let written_key = crate::engine::written_blobs(&rec.repo_rel);
-            let mut written: std::collections::BTreeMap<String, String> = self
-                .store
-                .checkpoint(run_id, &written_key)
-                .await?
-                .map(serde_json::from_value)
-                .transpose()?
-                .unwrap_or_default();
-            for (path, blob) in &rec.after_blobs {
-                written.insert(path.clone(), blob.clone());
-            }
-            written_updates.push((written_key, written));
-        }
-        self.store
-            .change(run_id, |s, out| {
-                checkpoint(out, crate::engine::INTEGRATION_JOURNAL, &journal);
-                for (wkey, wval) in &written_updates {
-                    checkpoint(out, wkey, wval);
-                }
-                for rec in &recovered_records {
-                    if let Some(step) = snap.steps.iter().find(|st| st.step_key == rec.step_key) {
-                        checkpoint(
-                            out,
-                            &format!("{}:{}-integrated", step.id, rec.attempt_key),
-                            &rec.worker_end_tree,
-                        );
-                    }
-                    if let Some(task) = s.tasks.iter_mut().find(|t| t.id == rec.task_id)
-                        && !matches!(task.status, TaskStatus::Done | TaskStatus::Skipped)
-                    {
-                        task.status = TaskStatus::Done;
-                        task.updated_at = Utc::now();
-                    }
-                }
-                Ok(())
-            })
-            .await?;
-        Ok(combined)
-    }
-
-    /// Roll back a single landed task's changes to its recorded `pre_tree`,
-    /// preserving all other landed tasks and all local user edits.
-    pub async fn rollback_task_integration(
-        &self,
-        run_id: &str,
-        task_id: &str,
-    ) -> Result<TaskIntegrationRecord> {
-        let repo: RepoCheckpoint = self
-            .store
-            .checkpoint(run_id, "repo")
-            .await?
-            .map(serde_json::from_value)
-            .transpose()?
-            .unwrap_or_default();
-        let mut journal = self.integration_journal(run_id).await?;
-        let target_rel = journal
-            .iter()
-            .rev()
-            .find(|r| r.task_id == task_id && r.state == TaskIntegrationState::Landed)
-            .map(|r| r.repo_rel.clone())
-            .ok_or_else(|| {
-                Error::NotFound(format!("landed integration record for task '{task_id}'"))
-            })?;
-        let state = repo.repos.get(&target_rel).ok_or_else(|| {
-            Error::Conflict(format!("repository '{target_rel}' is not tracked for run"))
-        })?;
-        let _lock = self.integrate(&state.root).await;
-        let rolled = crate::engine::integration::rollback_single_task(
-            Path::new(&state.root),
-            &target_rel,
-            &mut journal,
-            task_id,
-        )
-        .await?;
-        let written_key = crate::engine::written_blobs(&target_rel);
-        let mut written: std::collections::BTreeMap<String, String> = self
-            .store
-            .checkpoint(run_id, &written_key)
-            .await?
-            .map(serde_json::from_value)
-            .transpose()?
-            .unwrap_or_default();
-        // Restore written-blobs for rolled-back paths to their prior landed
-        // blob (or remove if they returned to baseline).
-        for path in &rolled.paths {
-            if let Some(prev) = journal
-                .iter()
-                .rev()
-                .find(|r| {
-                    r.repo_rel == target_rel
-                        && r.state == TaskIntegrationState::Landed
-                        && r.after_blobs.contains_key(path)
-                })
-                .and_then(|r| r.after_blobs.get(path))
-            {
-                written.insert(path.clone(), prev.clone());
-            } else {
-                written.remove(path);
-            }
-        }
-        let snap = self.store.snapshot(run_id).await?;
-        let integrated_key = snap
-            .steps
-            .iter()
-            .find(|st| st.step_key == rolled.step_key)
-            .map(|st| format!("{}:{}-integrated", st.id, rolled.attempt_key));
-        self.store
-            .change(run_id, |s, out| {
-                checkpoint(out, crate::engine::INTEGRATION_JOURNAL, &journal);
-                checkpoint(out, &written_key, &written);
-                if let Some(ikey) = &integrated_key {
-                    checkpoint(out, ikey, serde_json::Value::Null);
-                }
-                if let Some(task) = s.tasks.iter_mut().find(|t| t.id == task_id) {
-                    task.status = TaskStatus::Pending;
-                    task.updated_at = Utc::now();
-                }
-                Ok(())
-            })
-            .await?;
-        Ok(rolled)
     }
 
     /// Fast idempotent preset seeding — safe to await before serving so
@@ -528,11 +289,6 @@ impl FlowsService {
     pub async fn snapshot(&self, id: &str) -> Result<FlowRunSnapshot> {
         self.initialize().await?;
         self.store.snapshot(id).await
-    }
-
-    /// Snapshot of in-process store lock contention and update timing counters.
-    pub fn store_contention_metrics(&self) -> crate::store::StoreContentionMetrics {
-        self.store.contention_metrics()
     }
 
     /// The daemon side of Security Review runs; set once at boot.
@@ -771,113 +527,18 @@ impl FlowsService {
         self.integration.lock(root).await
     }
 
-    /// OT-06.32: Allocate a staggered retry slot for `worker_key` at `attempt`
-    /// in `run_id` through the shared per-run schedule, retaining at least
-    /// `min_gap_ms` separation after jitter and caps across concurrent eligible
-    /// workers.
-    pub(crate) fn allocate_staggered_retry(
-        &self,
-        run_id: &str,
-        worker_key: &str,
-        attempt: u32,
-        base_delay_ms: u64,
-        min_gap_ms: u64,
-    ) -> (Duration, crate::insights::RetryStaggerSchedule) {
-        let effective_gap = min_gap_ms.max(1);
-        let now = Utc::now();
-        let mut guard = self
-            .retry_stagger
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.len() > 512 {
-            guard.clear();
-        }
-        let schedule = guard
-            .entry((run_id.to_string(), attempt))
-            .or_insert_with(|| crate::insights::RetryStaggerSchedule {
-                attempt,
-                min_gap_ms: effective_gap,
-                slots: Vec::new(),
-            });
-        schedule.min_gap_ms = effective_gap;
-        if let Some(existing) = schedule
-            .slots
-            .iter()
-            .find(|slot| slot.worker_key == worker_key)
-        {
-            return (
-                Duration::from_millis(existing.total_delay_ms),
-                schedule.clone(),
-            );
-        }
-        let idx = schedule.slots.len();
-        let (exp_base, mut stagger_offset, jitter) =
-            crate::insights::compute_staggered_retry_delay_ms(
-                worker_key,
-                idx,
-                attempt,
-                base_delay_ms,
-                effective_gap,
-            );
-        let mut total = exp_base
-            .saturating_add(stagger_offset)
-            .saturating_add(jitter);
-        if let Some(prev) = schedule.slots.last()
-            && total < prev.total_delay_ms.saturating_add(effective_gap)
-        {
-            let target = prev.total_delay_ms.saturating_add(effective_gap);
-            stagger_offset = stagger_offset.saturating_add(target - total);
-            total = target;
-        }
-        let slot = crate::insights::RetryStaggerSlot {
-            worker_key: worker_key.to_string(),
-            worker_index: idx,
-            attempt,
-            base_delay_ms: exp_base,
-            stagger_offset_ms: stagger_offset,
-            jitter_ms: jitter,
-            total_delay_ms: total,
-            scheduled_at: now + chrono::Duration::milliseconds(total as i64),
-        };
-        schedule.slots.push(slot);
-        (Duration::from_millis(total), schedule.clone())
-    }
-
-    pub(crate) fn clear_retry_stagger(&self, run_id: &str) {
-        let mut guard = self
-            .retry_stagger
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.retain(|(rid, _), _| rid != run_id);
-    }
-
-    /// Sample host resources and record them on the run (display only). Also
-    /// captures the first baseline reading (`RESOURCE_BASELINE_KEY`) if unset so
-    /// OT-06.16 speedup-vs-resource comparisons always have a baseline point.
+    /// Sample host resources and record them on the run (display only).
     pub(crate) async fn record_resources(&self, id: &str) -> Result<ResourceSnapshot> {
         let run = self.store.run(id).await?;
         let sample = crate::watchdog::sample(&run.cwd, &self.worktrees, &run.config).await?;
-        self.store.update_run_resources(id, &sample).await?;
-        if self
-            .store
-            .checkpoint(id, crate::insights::RESOURCE_BASELINE_KEY)
-            .await?
-            .is_none()
-        {
-            let point = crate::insights::ResourceUsagePoint {
-                ram_used_pct: sample.ram_used_pct,
-                cpu_load_pct: sample.cpu_load_pct,
-                free_disk_gb: sample.free_disk_gb,
-                tokens_total: run.metrics.tokens_in.saturating_add(run.metrics.tokens_out),
-            };
-            let _ = self
-                .store
-                .change(id, |_s, out| {
-                    checkpoint(out, crate::insights::RESOURCE_BASELINE_KEY, &point);
-                    Ok(())
-                })
-                .await;
-        }
+        self.store
+            .change(id, |snap, _| {
+                if !snap.run.status.terminal() {
+                    snap.run.metrics.resources = Some(sample.clone());
+                }
+                Ok(())
+            })
+            .await?;
         if sample.warning.is_none() {
             self.resource_notices().remove(id);
         }
@@ -994,7 +655,7 @@ impl FlowsService {
         Ok(())
     }
 
-    pub(crate) async fn launch(self: &Arc<Self>, id: &str) {
+    async fn launch(self: &Arc<Self>, id: &str) {
         let mut jobs = self.jobs.lock().await;
         if jobs.contains_key(id) {
             return;
@@ -1574,16 +1235,8 @@ impl FlowsService {
     }
 
     pub async fn add_check(&self, id: &str, req: AddFlowCheckReq) -> Result<ThreadFlowCheck> {
-        let question_id = req.question_id.clone();
-        let mut prior_prov: Vec<crate::insights::ChecklistProvenanceEntry> = self
-            .store
-            .checkpoint(id, crate::insights::CHECKLIST_PROVENANCE_KEY)
-            .await?
-            .map(serde_json::from_value)
-            .transpose()?
-            .unwrap_or_default();
         self.store
-            .change(id, |snap, out| {
+            .change(id, |snap, _| {
                 ensure_open(snap)?;
                 let now = Utc::now();
                 let check = ThreadFlowCheck {
@@ -1598,7 +1251,6 @@ impl FlowsService {
                     how: req.how,
                     expect: req.expect,
                     method: req.method.unwrap_or(CheckMethod::for_kind(req.kind)),
-                    held_out: req.held_out,
                     metric: req.metric,
                     requests: req.requests,
                     source: "user".into(),
@@ -1614,25 +1266,6 @@ impl FlowsService {
                     updated_at: now,
                 };
                 validate_check(snap, &check, true)?;
-                if let Some(qid) = question_id.as_ref()
-                    && let Some(q) = snap.questions.iter().find(|q| &q.id == qid)
-                {
-                    prior_prov.push(crate::insights::ChecklistProvenanceEntry {
-                        check_id: check.id.clone(),
-                        check_title: check.title.clone(),
-                        question_id: q.id.clone(),
-                        question_text: q.question.clone(),
-                        answer_text: q.answer.clone().unwrap_or_default(),
-                        answered_by: q.answered_by.clone().unwrap_or_else(|| "user".into()),
-                        answered_at: q.answered_at.unwrap_or(now),
-                        change_kind: "added".into(),
-                        diff_summary: format!(
-                            "Added check '{}' from user clarification.",
-                            check.title
-                        ),
-                    });
-                    checkpoint(out, crate::insights::CHECKLIST_PROVENANCE_KEY, &prior_prov);
-                }
                 snap.checks.push(check.clone());
                 Ok(check)
             })
@@ -1663,46 +1296,18 @@ impl FlowsService {
         req: UpdateFlowCheckReq,
     ) -> Result<ThreadFlowCheck> {
         let req_status = req.status.is_some();
-        let question_id = req.question_id.clone();
-        let command_edit_reason = req.command_edit_reason.clone();
-        let mut prior_prov: Vec<crate::insights::ChecklistProvenanceEntry> = self
-            .store
-            .checkpoint(id, crate::insights::CHECKLIST_PROVENANCE_KEY)
-            .await?
-            .map(serde_json::from_value)
-            .transpose()?
-            .unwrap_or_default();
-        let mut prior_replay_versions: Vec<crate::insights::ReplayCommandVersion> = self
-            .store
-            .checkpoint(id, crate::insights::REPLAY_COMMAND_VERSIONS_KEY)
-            .await?
-            .map(serde_json::from_value)
-            .transpose()?
-            .unwrap_or_default();
         let (check, resume) = self
             .store
-            .change(id, |snap, out| {
+            .change(id, |snap, _| {
                 ensure_open(snap)?;
                 let config = &snap.run.config;
                 let (rounds, explore) = (config.verify_fix_rounds, config.explore_rounds);
                 let explores = config.explore_on_miss;
-                let check_idx = snap
+                let check = snap
                     .checks
-                    .iter()
-                    .position(|c| c.id == cid)
+                    .iter_mut()
+                    .find(|c| c.id == cid)
                     .ok_or_else(|| Error::NotFound("flow check".into()))?;
-                let old_command = snap.checks[check_idx].command.clone();
-                let old_title = snap.checks[check_idx].title.clone();
-                let old_evidence_rounds: Vec<u32> = snap.checks[check_idx]
-                    .evidence
-                    .iter()
-                    .map(|e| e.round)
-                    .collect();
-                let was_replay = snap.checks[check_idx].source == "record"
-                    || old_command
-                        .as_deref()
-                        .is_some_and(|c| c.contains("cases replay") || c.contains("--digest"));
-                let check = &mut snap.checks[check_idx];
                 let now = Utc::now();
                 let reset = |check: &mut ThreadFlowCheck| {
                     check.status = CheckStatus::Pending;
@@ -1716,80 +1321,16 @@ impl FlowsService {
                     || req.how.is_some()
                     || req.expect.is_some()
                     || req.metric.is_some()
-                    || req.requests.is_some()
-                    || req.held_out.is_some();
+                    || req.requests.is_some();
                 // A check stored before the command rule still takes decisions.
                 let commanded =
                     req.kind.is_some() || req.command.is_some() || req.requests.is_some();
                 macro_rules! set {
                     ($($field:ident),+) => { $(if let Some(v) = req.$field { check.$field = v; })+ };
                 }
-                set!(title, detail, kind, priority, command, how, expect, metric, requests, method, task_ids, held_out);
+                set!(title, detail, kind, priority, command, how, expect, metric, requests, method, task_ids);
                 if edited {
                     reset(check);
-                    // OT-06.31: When the command changes, clear `metric.best`
-                    // so prior measurements from an older command version can
-                    // never mask a slower measurement under the new command.
-                    if check.command != old_command
-                        && let Some(metric) = check.metric.as_mut()
-                    {
-                        metric.best = None;
-                    }
-                }
-                // OT-06.31: Version replay command edits and record invalidated rounds.
-                if was_replay
-                    && check.command != old_command
-                    && let Some(new_cmd) = check
-                        .command
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                {
-                    let had_v1 = prior_replay_versions.iter().any(|v| v.check_id == cid);
-                    if !had_v1
-                        && let Some(prev) = old_command
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                    {
-                        prior_replay_versions.push(crate::insights::ReplayCommandVersion {
-                            check_id: check.id.clone(),
-                            version: 1,
-                            command: prev.to_string(),
-                            command_sha256: crate::insights::sha256_str(prev),
-                            edited_by: "record".into(),
-                            reason: "Initial recorded replay command".into(),
-                            invalidated_rounds: Vec::new(),
-                            edited_at: check.created_at,
-                        });
-                    }
-                    let next_ver = prior_replay_versions
-                        .iter()
-                        .filter(|v| v.check_id == cid)
-                        .map(|v| v.version)
-                        .max()
-                        .unwrap_or(0)
-                        + 1;
-                    prior_replay_versions.push(crate::insights::ReplayCommandVersion {
-                        check_id: check.id.clone(),
-                        version: next_ver,
-                        command: new_cmd.to_string(),
-                        command_sha256: crate::insights::sha256_str(new_cmd),
-                        edited_by: actor.into(),
-                        reason: command_edit_reason
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("Replay command edited; prior results invalidated")
-                            .to_string(),
-                        invalidated_rounds: old_evidence_rounds,
-                        edited_at: now,
-                    });
-                    checkpoint(
-                        out,
-                        crate::insights::REPLAY_COMMAND_VERSIONS_KEY,
-                        &prior_replay_versions,
-                    );
                 }
                 match req.status {
                     None => {}
@@ -1817,7 +1358,6 @@ impl FlowsService {
                     }
                     let note = req.note.unwrap_or_default();
                     let round = check.attempts;
-                    let inputs_digest = crate::engine::check_inputs_digest(check);
                     let verdict = |passed: bool, summary: &str| CheckEvidence {
                         round,
                         kind: EvidenceKind::Note,
@@ -1831,11 +1371,6 @@ impl FlowsService {
                         session_id: None,
                         at: now,
                         api: None,
-                        binding: Some(EvidenceBinding {
-                            revision: None,
-                            inputs_digest: inputs_digest.clone(),
-                            replay_baseline: None,
-                        }),
                     };
                     match decision {
                         CheckDecisionKind::Passed | CheckDecisionKind::Fails if !human => {
@@ -1877,27 +1412,6 @@ impl FlowsService {
                 }
                 check.updated_at = now;
                 let check = check.clone();
-                // OT-06.08: Record clarification provenance when edit cites a question.
-                if let Some(qid) = question_id.as_ref()
-                    && let Some(q) = snap.questions.iter().find(|q| &q.id == qid)
-                {
-                    prior_prov.push(crate::insights::ChecklistProvenanceEntry {
-                        check_id: check.id.clone(),
-                        check_title: check.title.clone(),
-                        question_id: q.id.clone(),
-                        question_text: q.question.clone(),
-                        answer_text: q.answer.clone().unwrap_or_default(),
-                        answered_by: q.answered_by.clone().unwrap_or_else(|| actor.into()),
-                        answered_at: q.answered_at.unwrap_or(now),
-                        change_kind: "updated".into(),
-                        diff_summary: if old_title != check.title {
-                            format!("Renamed '{}' -> '{}'", old_title, check.title)
-                        } else {
-                            format!("Updated check '{}' after user clarification.", check.title)
-                        },
-                    });
-                    checkpoint(out, crate::insights::CHECKLIST_PROVENANCE_KEY, &prior_prov);
-                }
                 validate_check(snap, &check, commanded)?;
                 // A not-relevant mark or an edit that reopens the check can
                 // release the wait as a decision does.
@@ -2104,7 +1618,7 @@ impl FlowsService {
     /// (`remove_agent`), so a long build is never cut off.
     pub(crate) async fn admit_heavy(
         &self,
-        mut req: AcquireHeavyLockReq,
+        req: AcquireHeavyLockReq,
         cancel: &CancelSignal,
         wait: Option<Duration>,
     ) -> Result<HeavyLockLease> {
@@ -2117,9 +1631,6 @@ impl FlowsService {
         let snap = self.store.snapshot(&run).await?;
         if snap.run.status != RunStatus::Running {
             return Err(Error::Conflict("the flow is not running".into()));
-        }
-        if req.repo_key.as_deref().is_none_or(|k| k.trim().is_empty()) {
-            req.repo_key = Some(snap.run.cwd.clone());
         }
         let a = snap
             .agents
@@ -2194,9 +1705,8 @@ impl FlowsService {
     pub async fn release(&self, id: &str) -> Result<()> {
         let holder = self
             .heavy_status()
-            .holders
-            .into_iter()
-            .find(|h| h.lease_id == id)
+            .holder
+            .filter(|h| h.lease_id == id)
             .ok_or_else(|| Error::NotFound("heavy lock lease".into()))?;
         if !self.lock.release(id) {
             return Err(Error::NotFound("heavy lock lease".into()));
@@ -2205,8 +1715,38 @@ impl FlowsService {
     }
 
     pub(crate) async fn lock_metrics(&self, run: &str) -> Result<()> {
-        let state = self.lock.status();
-        self.store.update_lock_metrics(run, &state).await
+        self.store
+            .change(run, |snap, _| {
+                let state = self.lock.status();
+                for agent in &mut snap.agents {
+                    if agent.status == AgentStatus::WaitingLock
+                        && agent.finished_at.is_none()
+                        && !state
+                            .waiting
+                            .iter()
+                            .any(|waiter| waiter.agent_id == agent.id)
+                        && state
+                            .holder
+                            .as_ref()
+                            .is_none_or(|holder| holder.agent_id != agent.id)
+                    {
+                        agent.status = AgentStatus::Running;
+                        agent.activity = "Running".into();
+                        agent.last_heartbeat_at = Utc::now();
+                    }
+                }
+                snap.run.metrics.heavy_lock_holder = state
+                    .holder
+                    .filter(|h| h.run_id == snap.run.id)
+                    .map(|h| h.agent_id);
+                snap.run.metrics.heavy_lock_queue_depth = state
+                    .waiting
+                    .iter()
+                    .filter(|waiter| waiter.run_id == snap.run.id)
+                    .count();
+                Ok(())
+            })
+            .await
     }
 }
 
@@ -2267,9 +1807,8 @@ impl LockAdmission<'_> {
                 snap.run.metrics.lock_wait_secs =
                     snap.run.metrics.lock_wait_secs.saturating_add(increment);
                 snap.run.metrics.heavy_lock_holder = state
-                    .holders
-                    .into_iter()
-                    .find(|h| h.run_id == snap.run.id)
+                    .holder
+                    .filter(|h| h.run_id == snap.run.id)
                     .map(|h| h.agent_id);
                 snap.run.metrics.heavy_lock_queue_depth = state
                     .waiting
@@ -2326,7 +1865,7 @@ pub(crate) fn blocking_questions(snap: &FlowRunSnapshot) -> bool {
 
 /// Move a waiting run back to running once nothing needs the person: no
 /// blocking question open and no check waiting for a decision.
-pub(crate) fn resume_waiting(snap: &mut FlowRunSnapshot) -> bool {
+fn resume_waiting(snap: &mut FlowRunSnapshot) -> bool {
     // Summary waits until every human check has its verdict.
     let at_summary = snap
         .steps

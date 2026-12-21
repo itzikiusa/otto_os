@@ -5,15 +5,12 @@
   import { onMount, tick, untrack } from 'svelte'; import { formatTime } from '../intlCache';
   import Icon, { type IconName } from './Icon.svelte';
   import ProviderIcon from './ProviderIcon.svelte';
-  import BarSpaceEditor from './BarSpaceEditor.svelte';
-  import { draftKey, readBarDraft, saveBarDraft } from '../barDraft';
-  import { MAX_THREAD } from '../floatingBar';
+  import ModelPicker from './ModelPicker.svelte';
   import { api, isAbortError } from '../api/client';
   import { loadErrorText } from '../loadError';
   import type { Action, SearchHit } from '../api/types';
   import { registry, type Command } from '../commands.svelte';
-  import { recordUsage as rememberCommand } from '../commandSearch';
-  const recordUsage = (id: string) => rememberCommand(id, Date.now(), auth.me?.id);
+  import { recordUsage } from '../commandSearch';
   import { preview, threadQuery } from '../artifactSearch';
   import { ArtifactResults } from '../artifactResults.svelte';
   import ArtifactMore from './ArtifactMore.svelte';
@@ -31,7 +28,6 @@
   } from '../floatingBar';
   import { ask, appHost, confirmClose, confirmPlan, windowHost, type AskReply } from '../ask';
   import { describeAction } from '../orchestrate';
-  import { reading } from '../reading.svelte';
   import { barStore } from '../stores/bar.svelte';
   import { auth } from '../stores/auth.svelte';
   import { ui } from '../stores/ui.svelte';
@@ -39,7 +35,7 @@
   import { router } from '../router.svelte';
   import { keyContext } from '../keys';
   import { radioKey } from '../radioKey';
-  import { defaultAgentProvider } from '../providers';
+  import { agentProviders, defaultAgentProvider } from '../providers';
   import { bar, onDesktopEvent, openInOtto } from '../desktop';
   import { openHitInApp } from '../searchHitOpen';
   import { threadCommands } from '../paletteThreads.svelte';
@@ -106,13 +102,6 @@
   // The panel follows the main window through localStorage, which is not reactive.
   let followedWorkspace = $state(inApp ? null : windowHost.currentWorkspace());
   const spaceWorkspace = $derived(space.workspaceId ?? (inApp ? ws.currentId : followedWorkspace));
-  const owner = $derived(draftKey(auth.me?.id, spaceWorkspace, spaceIdx));
-  let saved = $state(true);
-  $effect.pre(() => {
-    query = readBarDraft(owner);
-    saved = true;
-  });
-  $effect(() => { saved = saveBarDraft(owner, query); });
   const popout = inApp ? null : new FloatingWorkspaceCommands(() => spaceWorkspace);
   const workspaceList = $derived(inApp ? ws.workspaces : (popout?.workspaces ?? []));
   const spaceWorkspaceName = $derived(
@@ -202,29 +191,6 @@
   const showPanel = $derived(inApp && !open ? false : view !== null);
   const listOpen = $derived(showPanel && (view === 'results' || view === 'recent'));
   const activeId = $derived(listOpen && selected >= 0 ? `fb-opt-${selected}` : undefined);
-
-  let trimRequest = $state<{ owner: string; text: string; first: string } | null>(null);
-  let keepDraft = $state<HTMLButtonElement>();
-  function requestAsk(text: string): void {
-    if (!text.trim() || trimRequest) return;
-    if (thread.length >= MAX_THREAD) {
-      trimRequest = { owner, text, first: thread[0].id };
-      void tick().then(() => keepDraft?.focus());
-      return;
-    }
-    void submitAsk(text);
-  }
-  function finishTrim(confirm: boolean): void {
-    const request = trimRequest;
-    trimRequest = null;
-    inputEl?.focus();
-    if (confirm && request && owner === request.owner && thread[0]?.id === request.first && query === request.text) {
-      void submitAsk(request.text);
-    }
-  }
-  $effect(() => {
-    if (trimRequest && (trimRequest.owner !== owner || trimRequest.text !== query)) trimRequest = null;
-  });
 
   // ── actions ─────────────────────────────────────────────────────────────
   function closeBar(): void {
@@ -328,18 +294,13 @@
   function runRow(row: BarRow<Command, SearchHit> | undefined): void {
     if (!row) return;
     if (row.kind === 'cmd') void runCommand(row.cmd);
-    else if (row.kind === 'ask') requestAsk(query);
+    else if (row.kind === 'ask') void submitAsk(row.text);
     else if (inApp) { closeBar(); openHitInApp(row.hit); } else openRoute(hitRoute(row.hit));
   }
 
   function onKey(e: KeyboardEvent): void {
     const a = barKeyAction(e);
     if (!a) return;
-    if (trimRequest && (a.type === 'run' || a.type === 'ask' || a.type === 'escape')) {
-      e.preventDefault();
-      if (a.type === 'escape') finishTrim(false);
-      return;
-    }
     switch (a.type) {
       case 'space':
         e.preventDefault();
@@ -357,12 +318,12 @@
       case 'run':
         e.preventDefault();
         if (listOpen) runRow(rows[selected]);
-        else if (!results.scoped && query.trim() !== '') requestAsk(query);
+        else if (!results.scoped && query.trim() !== '') void submitAsk(query);
         return;
       case 'ask':
         e.preventDefault();
         if (listOpen && rows[selected]?.kind === 'cmd' && threadPick.openBeside((rows[selected] as { cmd: Command }).cmd.id)) return;
-        if (!results.scoped) requestAsk(query);
+        if (!results.scoped) void submitAsk(query);
         return;
       case 'escape':
         e.preventDefault();
@@ -426,7 +387,7 @@
     void thread.length;
     void view;
     void tick().then(() => {
-      if (threadEl && !reading.pause) threadEl.scrollTop = threadEl.scrollHeight;
+      if (threadEl) threadEl.scrollTop = threadEl.scrollHeight;
     });
   });
 
@@ -658,18 +619,70 @@
               </div>
             {/if}
 
-            {#if !saved || barStore.saveFailed}
-              <div class="note">Storage is full or unavailable. Keep this window open and copy your draft before reloading.</div>
-            {/if}
-            {#if trimRequest}
-              <div class="trim" role="group" aria-label="History limit">
-                <span id="{uid}-trim">Sending will remove the oldest reply from this space. Keep the draft instead?</span>
-                <button class="btn small" bind:this={keepDraft} aria-describedby="{uid}-trim" onclick={() => finishTrim(false)}>Keep draft</button>
-                <button class="btn small" onclick={() => finishTrim(true)}>Remove oldest and send</button>
-              </div>
-            {/if}
             {#if view === 'space'}
-              <BarSpaceEditor {workspaceList} done={() => { editing = false; inputEl?.focus(); }} />
+              <section class="editor" aria-labelledby="fb-space-title">
+                <header class="ed-head">
+                  <span class="sp-num">{spaceLabel(spaceIdx)}</span>
+                  <h2 id="fb-space-title">Space settings</h2>
+                  <span class="grow"></span>
+                  <button class="btn small" onclick={() => (editing = false)}>Done</button>
+                </header>
+                <div class="ed-grid">
+                  <label class="ed-field">
+                    <span>Name</span>
+                    <input dir="auto"
+                      class="input"
+                      value={space.name}
+                      maxlength="24"
+                      onchange={(e) => barStore.patchSpace(spaceIdx, { name: e.currentTarget.value.trim() || space.name })}
+                    />
+                  </label>
+                  <label class="ed-field">
+                    <span>Workspace</span>
+                    <select
+                      class="input"
+                      value={space.workspaceId ?? ''}
+                      onchange={(e) => barStore.patchSpace(spaceIdx, { workspaceId: e.currentTarget.value || null })}
+                    >
+                      <option value="">Follow Otto (selected workspace)</option>
+                      {#each workspaceList as w (w.id)}
+                        <option value={w.id}>{w.name}</option>
+                      {/each}
+                    </select>
+                  </label>
+                  <label class="ed-field">
+                    <span>Agent</span>
+                    <select
+                      class="input"
+                      value={space.provider}
+                      onchange={(e) => barStore.patchSpace(spaceIdx, { provider: e.currentTarget.value, model: '' })}
+                    >
+                      <option value="">Default ({providerName(defaultAgentProvider())})</option>
+                      {#each agentProviders() as p (p)}
+                        <option value={p}>{providerName(p)}</option>
+                      {/each}
+                    </select>
+                  </label>
+                  <div class="ed-model">
+                    <ModelPicker
+                      id="fb-space-model"
+                      {provider}
+                      value={space.model}
+                      onchange={(m) => barStore.patchSpace(spaceIdx, { model: m })}
+                      hint="Kept with this space for its assistant thread; Ask Otto plans with the orchestrator today."
+                    />
+                  </div>
+                </div>
+                <footer class="ed-foot">
+                  <span class="dim">Spaces live on this Mac. ⌃1–⌃4 switch.</span>
+                  <span class="grow"></span>
+                  <button
+                    class="btn small"
+                    disabled={thread.length === 0}
+                    onclick={() => barStore.clearThread(spaceIdx)}
+                  >Clear thread</button>
+                </footer>
+              </section>
             {:else if view === 'thread'}
               <div class="thread-head">
                 <span class="sp-num">{spaceLabel(spaceIdx)}</span>
@@ -742,7 +755,6 @@
                     class="opt"
                     class:ask={row.kind === 'ask'}
                     class:sel={i === selected}
-                    class:expanded-result={(row.kind === 'hit' && row.hit.kind === 'repo') || row.kind === 'cmd' && (row.cmd.disabled || row.cmd.id.startsWith('repo.') || row.cmd.detail === 'Hidden in sidebar')}
                     class:disabled={row.kind === 'cmd' && row.cmd.disabled}
                     role="option"
                     aria-selected={i === selected}
@@ -758,13 +770,13 @@
                       <span class="opt-meta" dir="auto">{space.name}</span>
                       {#if i === selected}<kbd>↵</kbd>{:else}<kbd>⌘↵</kbd>{/if}
                     {:else if row.kind === 'cmd'}
-                      <span class="opt-title" dir="auto">{row.cmd.title}</span>
+                      <span class="opt-title">{row.cmd.title}</span>
                       {#if row.cmd.detail}<span class="opt-detail">{row.cmd.detail}</span>{/if}
                       <span class="grow"></span>
                       {#if row.cmd.group}<span class="opt-meta" dir="auto" data-tone={th ? threadPick.tone(row.cmd.id) : undefined}>{row.cmd.group}</span>{/if}
                       {#if row.cmd.shortcut}<kbd>{row.cmd.shortcut}</kbd>{/if}
                     {:else}
-                      <span class="opt-title" dir="auto">{row.hit.title}</span>
+                      <span class="opt-title">{row.hit.title}</span>
                       {#if preview(row.hit)}<span class="opt-detail">{preview(row.hit)}</span>{/if}
                       <span class="grow"></span>
                       <span class="opt-meta" dir="auto">{row.hit.kind.replace('_', ' ')}</span>
@@ -840,7 +852,6 @@
           <span class="sep" aria-hidden="true"></span>
           <button
             class="fb-chip model"
-            aria-label="Change model and workspace for {space.name} · {modelLabel}"
             onclick={() => (editing = !editing)}
             aria-expanded={editing}
             title="{space.name}: {providerName(provider)} · {modelLabel} — change the space’s agent, model and workspace"
@@ -1373,6 +1384,56 @@
     background: var(--hover);
   }
 
+  /* ── space editor ─────────────────────────────────────────────────────── */
+  .editor {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 4px 6px 2px;
+  }
+  .ed-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .ed-head h2 {
+    margin: 0;
+    font-size: var(--fs-m);
+    font-weight: 600;
+  }
+  .ed-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    align-items: start;
+  }
+  .ed-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+    font-size: var(--fs-s);
+    font-weight: 500;
+    color: var(--text-dim);
+  }
+  .ed-field .input {
+    width: 100%;
+    min-width: 0;
+  }
+  @media (max-width: 640px) {
+    .ed-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+  .ed-foot {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: var(--fs-xs);
+  }
+  .dim {
+    color: var(--text-dim);
+  }
   .grow {
     flex: 1;
   }
@@ -1381,24 +1442,5 @@
     .surface {
       transition: none;
     }
-  }
-
-  @media (max-width: 640px) {
-    .bar-row .k-hint, .bar-row .mic, .bar-row .sep { display: none; }
-    .bar-row .fb-chip { max-inline-size: 92px; }
-    .bar-row { gap: 4px; }
-    .bar-row .fb-chip-label { display: none; }
-    .bar-row .fb-chip { gap: 2px; padding-inline: 4px; }
-    .bar-row .input-main { min-inline-size: 0; }
-  }
-  .trim { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 10px; }
-  .opt.expanded-result { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; padding-block: 6px; row-gap: 2px; }
-  .expanded-result .grow { display: none; }
-  .expanded-result .opt-detail { grid-row: 2; grid-column: 2 / -1; }
-  .expanded-result kbd { display: none; }
-  .expanded-result .opt-title, .expanded-result .opt-detail {
-    white-space: normal;
-    overflow-wrap: anywhere;
-    unicode-bidi: isolate;
   }
 </style>

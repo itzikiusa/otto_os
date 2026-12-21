@@ -189,16 +189,6 @@ pub trait Driver: Send + Sync {
         None
     }
 
-    /// Explicit development-session actions, separate from EXPLAIN and Run.
-    async fn pg_workspace(
-        &self,
-        _cfg: &ResolvedConfig,
-        _owner: &str,
-        _request: &crate::types::PgWorkspaceRequest,
-    ) -> Result<serde_json::Value> {
-        Err(crate::types::invalid("PostgreSQL required"))
-    }
-
     /// Produce a normalized `DbQueryPlan` for `statement` by running the engine's
     /// native EXPLAIN (the statement is EXPLAIN-wrapped, **never executed raw** —
     /// read-only by construction). `node` scopes the active database (same
@@ -386,7 +376,7 @@ pub trait Driver: Send + Sync {
         );
         // A file error is the cause; the driver only saw its effect (a closed
         // channel), so it wins.
-        written.map_err(crate::export::disk::write_error)?;
+        written.map_err(|e| otto_core::Error::Internal(format!("write export file: {e}")))?;
         exported
     }
 

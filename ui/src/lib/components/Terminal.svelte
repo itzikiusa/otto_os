@@ -54,15 +54,9 @@
   import type { SessionStatus as ParkedStatus } from '../api/types';
   import { type TermFlow as FlowT, type WriteQueue as QueueT } from './termFlow';
   import { applySnapshot, decodeTermFrame, type SnapshotTarget } from './termProtocol';
-  import { PARK_SCROLLBACK, captureOrPreserveParkAnchor, createRuntimeTermPark, parkScrollbackTarget, registerTermParkChecker, resolveParkAnchorRestore, type ParkAnchor, type ParkHistoryGap } from './termPark';
-  import TermParkGapStrip from './TermParkGapStrip.svelte';
-  import TermInputRecoveryBanner from './TermInputRecoveryBanner.svelte';
-  import TermP5Chrome from './TermP5Chrome.svelte';
-  import { TermInputRecoveryController, type InputRecoveryAction, type InputRecoverySegments } from './termInputRecovery';
-  import { termOutputScheduler } from './termOutputScheduler';
+  import { RUNTIME_PARK_BUDGET_BYTES, RUNTIME_PARK_CAP, RUNTIME_PARK_SCROLLBACK, parkedTerminalBytes, registerTermParkChecker, TermPark } from './termPark';
   import { clearFindMemos } from './termFindMemo';
   import { CompactQueue } from './termCompactQueue';
-  let nextPaneSchedId = 1;
 
   /** Resize compacts for every Terminal in this window: one in flight, the
    *  most recently focused pane first (perf F1, termCompactQueue.ts). */
@@ -95,8 +89,6 @@
      *  from one snapshot once it sizes the PTY again. */
     gridDirty: boolean;
     lastFocus: number;
-    parkAnchor: ParkAnchor | null;
-    historyGap: ParkHistoryGap | null;
   }
 
   /** What a `grid` frame tells a viewer: the PTY's real grid + who sizes it. */
@@ -106,8 +98,7 @@
     owner: 'self' | 'other' | 'none';
   }
 
-  function disposeParked(e: ParkedEngine, key?: string): void {
-    if (key) termOutputScheduler.unregister(`parked:${key}`);
+  function disposeParked(e: ParkedEngine): void {
     const s = e.sock;
     s.onopen = null;
     s.onmessage = null;
@@ -126,7 +117,8 @@
     }
   }
 
-  const termPark = createRuntimeTermPark<ParkedEngine>(disposeParked);
+  const termPark = new TermPark<ParkedEngine>(disposeParked, RUNTIME_PARK_CAP, undefined, undefined, undefined,
+    e => parkedTerminalBytes(e.term), RUNTIME_PARK_BUDGET_BYTES, e => e.lastFocus, true);
   registerTermParkChecker((sid) => termPark.has(sid));
   let parkIdentity = 0;
   if (typeof window !== 'undefined') window.addEventListener('otto:auth-changed', () => {
@@ -138,21 +130,22 @@
   /** While parked the engine keeps up with its session on its own: bytes
    *  parse (the renderer is paused while detached), credit acks flow, snapshots
    *  rebuild by the same rule as a live Terminal, and a close evicts it. */
-  function wireParked(key: string, e: ParkedEngine, buildActive = false): void {
+  function wireParked(key: string, e: ParkedEngine): void {
     e.flow.setSink((frame) => {
       if (e.sock.readyState === WebSocket.OPEN) e.sock.send(JSON.stringify(frame));
     });
     e.writes.rebind(
+      // Charge growth after parsing, once per coalesced write. A buffered
+      // frame may arrive before a session is adopted or re-parked.
       (bytes, done) => e.term.write(bytes, () => {
         done();
         if (termPark.has(key)) termPark.enforceBudget(key);
       }),
       () => e.sock.readyState === WebSocket.OPEN,
     );
-    termOutputScheduler.bindWriteQueue(`parked:${key}`, e.writes, 'background', undefined, { visibility: 'hidden', buildActive });
     e.sock.onopen = null;
     e.sock.onerror = null;
-    e.sock.onclose = () => { termOutputScheduler.unregister(`parked:${key}`); termPark.evict(key, e); };
+    e.sock.onclose = () => termPark.evict(key, e);
     // A snapshot replaces output retired by the daemon. Even a compact
     // requested before parking must apply; skipping it loses those bytes.
     const snapTarget: SnapshotTarget = {
@@ -170,7 +163,6 @@
       if (!f) return;
       switch (f.type) {
         case 'output':
-          if (f.bytes.byteLength >= 4096) termOutputScheduler.setBuildActive(`parked:${key}`, true);
           e.writes.push(f.bytes, undefined, e.flow.credit);
           break;
         case 'snapshot': {
@@ -225,13 +217,11 @@
   import { WebglAddon } from '@xterm/addon-webgl';
   import '@xterm/xterm/css/xterm.css';
   import { wsConnect, wsUrl, WS_BEARER_SUBPROTOCOL } from '../api/client';
-  import { getSharedRemoteTransport } from '../remoteComputer';
   import type { SessionStatus, TermSearchMatch, WsSearchResultFrame, WsTermFlowFrame, WsTermProbeFrame, WsTermResyncFrame, WsTermScrollbackRequestFrame } from '../api/types';
   import type { CompactClient } from './termCompactQueue';
   import { createTerminalTouch } from './termTouch';
   import { TermGridSync, COLLAPSE_CONFIRM_MS, DESKTOP_RESIZE_SETTLE_MS, PHONE_RESIZE_CONFIRM_MS, PHONE_RESIZE_SETTLE_MS, resizeSendStep, shouldDeferLocalResize } from './termGridSync';
-  import { EMBED_SCROLLBACK, QuietRepaint, RowLinkCache, TermFlow, WEBGL_HIDE_GRACE_MS, WriteQueue, hasCursorOrErase, inspectPasteSafety, pasteReviewDialog, resizeDecision } from './termFlow';
-  import { TermResumeController, initialResumeSnapshot, resumeOverlayModel, type ResumeStateSnapshot } from './termResumeState';
+  import { EMBED_SCROLLBACK, QuietRepaint, RowLinkCache, TermFlow, WEBGL_HIDE_GRACE_MS, WriteQueue, hasCursorOrErase, inspectPasteSafety, resizeDecision } from './termFlow';
   import { isLoopbackOrigin, reconnectDelay } from './guestReconnect';
   import { cancelFitBatch, scheduleFitBatch, stabilizeAutoFontSize } from './termFitBatch';
   import { KeyLatency, ProbeClock, fmtMs, fmtPair, loopMonitor, termLatencyEnabled, type EchoStats } from './termLatency';
@@ -261,21 +251,16 @@
   import TermKeysBar from './TermKeysBar.svelte';
   import Icon from './Icon.svelte';
   import { terminalReply } from './terminalInput';
-  import { guardSelection, clearGuardedSelection, captureSelectionForReflow, restoreSelectionAfterReflow } from './termSelection';
-  import { TermP5Bridge, type TermP5ChromeSnapshot } from './termP5Bridge';
-  import { createPaneResizeCoalescer } from './termFitBatch';
-  import { termSessionP5 } from './termSessionP5Registry';
-  import { cleanCommandForCopy } from './termScrollbackOps';
+  import { guardSelection } from './termSelection';
   import { attachTermWheel, syncViewportScroll } from './termWheel';
   import { plural } from '../plural';
-  import { announceShown } from '../announce.svelte';
 
   interface Props {
     sessionId: string;
     readOnly?: boolean;
     resumable?: boolean;
     restartable?: boolean;
-    onrestart?: () => void | Promise<unknown>;
+    onrestart?: () => void;
     restartNonce?: number;
     forceDark?: boolean;
     /** Full-screen agent TUI pane (claude/codex/grok…). */
@@ -447,22 +432,6 @@
   /** A view-only attach found the session suspended — the exited overlay then
    *  says how to wake it (typing or Resume) instead of "resumes on open". */
   let dormantView = $state(false);
-  let resumeSnap: ResumeStateSnapshot = $state(initialResumeSnapshot());
-  const resumeCtl = new TermResumeController((next) => { resumeSnap = next; });
-  const resumeOverlay = $derived(resumeOverlayModel(resumeSnap));
-  function sendResumeChunk(data: string): boolean {
-    for (const frame of inputFrames(data, true, !!socketFactory)) if (!sendJson(frame)) return false;
-    return true;
-  }
-  function flushResumeResult(sent: string[]): void { if (sent.length > 0) resyncOnInput(); }
-  function triggerSuspendedResume(viaRestart = true): void {
-    if (viaRestart && onrestart) { void Promise.resolve(onrestart()).catch(() => {}); return; }
-    resumeCtl.beginResume(false); exitCode = null; dormantView = false; connect({ view: false });
-  }
-  function retryResume(): void {
-    resetRetries(); resumeCtl.retry(); exitCode = null; dormantView = false; connect({ view: false });
-  }
-  function discardUnsentResumeInput(): void { resumeCtl.discardUnsent(); }
   let disconnected = $state(false);
   let reconnecting = $state(false);
 
@@ -662,18 +631,10 @@
   }
   let findResultsEl: HTMLDivElement | null = $state(null);
 
-  function sendJson(obj: unknown): boolean {
+  function sendJson(obj: unknown): void {
     if ((obj as { type?: string } | null)?.type === 'input') obj = inputAtGrid(obj as WsTermInputFrame);
     const frame = transformFrame ? transformFrame(obj) : obj;
-    if (frame === null || !sock || sock.readyState !== WebSocket.OPEN) return false;
-    try {
-      const rt = typeof getSharedRemoteTransport === 'function' ? getSharedRemoteTransport() : null;
-      const out = rt && (rt.guard.activeIdentity || rt.guard.requiresReselection)
-        ? rt.prepareWsSend(frame as Record<string, unknown>)
-        : frame;
-      sock.send(JSON.stringify(out));
-      return true;
-    } catch { return false; }
+    if (frame !== null && sock && sock.readyState === WebSocket.OPEN) sock.send(JSON.stringify(frame));
   }
 
   // A phone and a laptop can BOTH retain focus. Send the intended local
@@ -702,7 +663,7 @@
 
   // Flow control & write queue (SA-02 / A3; termFlow.ts). Microtask pump
   // coalesces consecutive burst chunks into one `term.write()` call per turn.
-  const flowSink = (frame: WsTermFlowFrame): void => { sendJson(frame); };
+  const flowSink = (frame: WsTermFlowFrame): void => sendJson(frame);
   const writeSink = (bytes: Uint8Array, done: () => void): void => {
     if (!term) return done();
     term.write(bytes, done);
@@ -710,37 +671,6 @@
   const canSendNow = (): boolean => sock?.readyState === WebSocket.OPEN;
   let flow = new TermFlow(flowSink);
   let writes = new WriteQueue(writeSink, flow, canSendNow, (fn) => queueMicrotask(fn));
-  const paneSchedId = `term:${nextPaneSchedId++}`;
-  let unbindOutputSched: (() => void) | null = null;
-  let lastKeystrokeAt = 0;
-  function bindOutputScheduler(): void {
-    unbindOutputSched?.();
-    const focused = !!term?.textarea && typeof document !== 'undefined' && document.activeElement === term.textarea;
-    const visibility = focused ? 'focused' : (typeof document !== 'undefined' && document.hidden ? 'hidden' : 'visible');
-    unbindOutputSched = termOutputScheduler.bindWriteQueue(paneSchedId, writes, focused ? 'focused' : 'background', undefined, { visibility, buildActive: p5Bridge?.isBuildActive ?? false });
-  }
-  let p5Snap = $state<TermP5ChromeSnapshot>({ gapBanner: null, ptyAuthority: null, writerOffer: null, bracketedPaste: null, bellState: null, commandBlocks: [], writerReadOnly: false });
-  let cmdSearchOpen = $state(false);
-  const p5Bridge = new TermP5Bridge({ sessionId: untrack(() => sessionId), rootCwd: untrack(() => ws.getSession(sessionId)?.cwd ?? ''), provider: untrack(() => ws.getSession(sessionId)?.provider ?? null), scheduler: termOutputScheduler, paneSchedId, onChange: (snap) => { p5Snap = snap; } });
-  $effect(() => { const s = ws.getSession(sessionId); p5Bridge.setSession(sessionId, s?.cwd ?? '', s?.provider ?? null); });
-  bindOutputScheduler();
-  let inputRecoverySnap = $state<InputRecoverySegments>(new TermInputRecoveryController().snapshot());
-  const inputRecovery = new TermInputRecoveryController((snap) => { inputRecoverySnap = snap; });
-  function sendTrackedUserInput(data: string): void {
-    if (typeof p5Bridge !== 'undefined' && p5Bridge.isWriterReadOnly) return;
-    inputRecovery.enqueuePayload(data);
-    inputRecovery.transmitPending((chunk) => {
-      if (!sock || sock.readyState !== WebSocket.OPEN) return false;
-      for (const frame of inputFrames(chunk.text, true, !!socketFactory)) {
-        if (!sendJson(socketFactory ? frame : { ...frame, seq: chunk.seq })) return false;
-      }
-      return true;
-    });
-  }
-  function resolveInputRecovery(action: InputRecoveryAction): void {
-    const text = inputRecovery.resolveDecision(action);
-    if (text) sendTrackedUserInput(text);
-  }
   /** A `resync` is in flight: don't ask again until its snapshot lands. */
   let resyncPending = false;
   function resyncOnInput(): void {
@@ -754,7 +684,9 @@
   // Shared send path for TermKeysBar — identical to what term.onData uses.
   // readOnly is enforced here so viewer shares can't type via the accessory bar.
   function sendSeqToTerm(seq: string): void {
-    if (!readOnly) onTermData(seq, true);
+    if (readOnly) return;
+    sendJson({ type: 'input', data: textToBase64(seq) });
+    resyncOnInput();
   }
 
   // Touch input is independent of width (including landscape and tablets).
@@ -871,10 +803,7 @@
     } else if (shareToken) {
       sock = new WebSocket(wsUrl(`/ws/term/${sessionId}`), [WS_BEARER_SUBPROTOCOL, shareToken]);
     } else {
-      const params = new URLSearchParams();
-      if (viewAttach) params.set('view', '1');
-      params.set('label', viewport.navDrawer ? 'Phone' : `Pane ${paneSchedId.replace('term:', '')}`);
-      sock = wsConnect(`/ws/term/${sessionId}?${params.toString()}`);
+      sock = wsConnect(`/ws/term/${sessionId}${viewAttach ? '?view=1' : ''}`);
     }
     sock.binaryType = 'arraybuffer';
     wireSocket(sock);
@@ -912,16 +841,12 @@
     // Snapshot is a full-screen paint already; still force a clean redraw so
     // nothing from the previous process lingers.
     paint: (bytes) => {
-      const t = term, restore = reading, wasRestoringGap = parkGapRestoring;
+      const t = term;
+      const restore = reading;
       paintPtyBytes(bytes, true, 0, () => {
-        if (!t || t !== term) return;
-        if (wasRestoringGap || pendingParkAnchor) {
-          if (wasRestoringGap) parkGapRestoring = false;
-          if (pendingParkAnchor) applyPendingParkAnchor(t, true); else parkGap = null;
-          syncViewportScroll(t); updateScrollState();
-        }
-        if (reading !== restore || !restore) return;
-        reading = null; restoringSelection = true;
+        if (t !== term || reading !== restore || !restore) return;
+        reading = null;
+        restoringSelection = true;
         try { restore(); syncViewportScroll(t); } finally { restoringSelection = false; }
       });
     },
@@ -939,33 +864,18 @@
   /** The live engine's switch over one decoded `/ws/term` frame. */
   function onTermFrame(f: TermFrame): void {
     switch (f.type) {
-      case 'output': {
-        if (typeof resumeCtl !== 'undefined' && resumeCtl.active) flushResumeResult(resumeCtl.onFirstLiveOutput(sendResumeChunk));
-        const p5Out = typeof p5Bridge !== 'undefined' ? p5Bridge.onLiveOutput(f.bytes) : null;
-        const ksStart = p5Out?.matchedKeystrokeAtMs ?? 0;
-        const latDone = keyLat?.frame(performance.now(), () => performance.now());
-        const onEchoParsed = ksStart > 0 && typeof termOutputScheduler !== 'undefined'
-          ? () => { latDone?.(); const rec = () => termOutputScheduler.recordKeystrokeLatency(performance.now() - ksStart); if (typeof requestAnimationFrame === 'function') requestAnimationFrame(rec); else rec(); }
-          : latDone;
-        paintPtyBytes(f.bytes, false, flow.credit, onEchoParsed);
+      case 'output':
+        // write() only updates the buffer + marks dirty cells; the renderer
+        // then paints *those* cells. Agent TUIs rewrite status/prompt rows in
+        // place — if a cell is no longer dirty, the previous frame stays
+        // (cursor ghosts, stacked "-- INSERT --" lines). Agent panes get ONE
+        // trailing full viewport repaint per output burst; shells only after
+        // cursor/erase frames (paintPtyBytes).
+        paintPtyBytes(f.bytes, false, flow.credit, keyLat?.frame(performance.now(), () => performance.now()));
         break;
-      }
       case 'snapshot':
         // Not live output — never credited, never painted as a PTY burst.
         onSnapshot(f.epoch, f.bytes, f.grid);
-        if (typeof p5Bridge !== 'undefined') p5Bridge.onSnapshot({ bytes: f.bytes, overflowGap: f.overflowGap });
-        break;
-      case 'input_ack':
-        if (typeof inputRecovery !== 'undefined') inputRecovery.acknowledgeSeq(f.seq, f.bytes, f.seqs);
-        break;
-      case 'writer_authority':
-        if (typeof p5Bridge !== 'undefined') p5Bridge.onWriterAuthority(f);
-        break;
-      case 'input_origin':
-        if (typeof p5Bridge !== 'undefined') p5Bridge.onInputOrigin(f.entry);
-        break;
-      case 'input_trail':
-        if (typeof p5Bridge !== 'undefined') p5Bridge.onInputTrail(f.entries);
         break;
       case 'credit':
         flow.granted(f.window);
@@ -988,18 +898,16 @@
         }
         probingAfterExit = false;
         exitProbes = 0;
-        if (typeof resumeCtl !== 'undefined') flushResumeResult(resumeCtl.onServerStatus(f.status as SessionStatus, sendResumeChunk));
         onstatus?.(f.status as SessionStatus);
         break;
       case 'exit':
-        exitCode = f.code; if (typeof resumeCtl !== 'undefined') resumeCtl.onServerStatus('exited', sendResumeChunk); onstatus?.('exited'); // no `status` frame follows an exit (otto-sessions ws.rs)
+        exitCode = f.code; onstatus?.('exited'); // no `status` frame follows an exit (otto-sessions ws.rs)
         break;
       case 'ended': // room relay: every re-upgrade would be refused (termRoom.ts)
         if (socketFactory) { closedByUs = true; reconnecting = false; term?.write(endedLine(f.reason)); }
         break;
       case 'error':
-        if (f.code === 'input_failed' && f.seqs?.length && typeof inputRecovery !== 'undefined') inputRecovery.markSeqsFailed(f.seqs);
-        if (!f.silent) term?.write(`\r\n\x1b[31m[otto] ${f.code}: ${f.message}\x1b[0m\r\n`);
+        term?.write(`\r\n\x1b[31m[otto] ${f.code}: ${f.message}\x1b[0m\r\n`);
         break;
       case 'grid':
         receiveGrid(f);
@@ -1036,19 +944,42 @@
       connected = true;
       reconnecting = false;
       reconnectAttempts = 0;
-      if (typeof inputRecovery !== 'undefined') inputRecovery.onSocketReconnect();
-      liveResizeCoalescer.resetForReconnect();
+      // Credit flow control first: frames sent after the daemon's `credit`
+      // reply count against the window (an older daemon ignores the offer
+      // and this socket stays on pause/resume).
+      // Binary snapshots (N3) only on a direct /ws/term socket: the room relay
+      // (socketFactory) rejects unknown fields on its `credit` frame.
       flow.offer(!socketFactory);
+      // Primary pane: take size authority BEFORE pushing our grid, so a
+      // passive viewer attaching later can't stomp it (see claimOnAttach doc).
       if (claimOnAttach && !readOnly) sendJson({ type: 'claim' });
+      // Re-measure against the CURRENT container box before syncing the PTY: the
+      // earlier first-fit may have run while the pane was briefly narrow, and a
+      // plain shell can't reflow stale output later — so fit here (forced resize
+      // guarantees the freshly-(re)attached PTY gets our real grid, not the
+      // server's spawn-time 80×24), then verify again as layout settles.
       safeFit(true);
+      // Attach WITH our grid (perf F1): a viewer that may resize has the
+      // daemon resize the PTY + emulator BEFORE it captures the snapshot, so
+      // the snapshot already matches this xterm and the TUI's SIGWINCH
+      // repaint arrives as live bytes. Recording the grid as sent makes the
+      // forced confirm below find nothing changed — no follow-up compact, one
+      // snapshot per attach (it used to be two: one at the old PTY grid, then
+      // a compact once the forced resize confirmed).
       const want = term?.options.scrollback ?? scrollback;
       const req: WsTermScrollbackRequestFrame = { type: 'scrollback', lines: want };
-      if (term && !readOnly) { req.cols = term.cols; req.rows = term.rows; lastCols = term.cols; lastRows = term.rows; localReflowed = false; }
+      if (term && !readOnly) {
+        req.cols = term.cols;
+        req.rows = term.rows;
+        lastCols = term.cols;
+        lastRows = term.rows;
+        localReflowed = false;
+      }
       gridSync.snapshotAsked = true;
       sendJson(req);
       sendResize(true);
       verifyFitSoon();
-      serverSearchQueue = [];
+      serverSearchQueue = []; // discard searches attempted before the socket opened
       if (findOpen && findQuery) scheduleServerSearch(findQuery);
     };
 
@@ -1078,9 +1009,6 @@
         guestRefusals++;
       }
       if (exitCode === null) {
-        if (typeof inputRecovery !== 'undefined') inputRecovery.onSocketDrop();
-        if (typeof p5Bridge !== 'undefined') p5Bridge.onDisconnect();
-        if (typeof resumeCtl !== 'undefined' && resumeCtl.currentPhase === 'resuming') resumeCtl.onConnectionFailed();
         disconnected = true;
         scheduleReconnect();
       } else if (!socketFactory && exitProbes < MAX_EXIT_PROBES) {
@@ -1134,14 +1062,10 @@
       const d = resizeDecision({ sentChanged, localReflowed, force, preferDom, prev: { cols: lastCols, rows: lastRows }, next: { cols: term.cols, rows: term.rows } });
       localReflowed = false;
       if (d.send) {
+        lastCols = term.cols;
+        lastRows = term.rows;
         if (sentChanged) cancelResizeCompact();
-        if (typeof liveResizeCoalescer !== 'undefined') {
-          liveResizeCoalescer.submit(term.cols, term.rows);
-        } else {
-          lastCols = term.cols;
-          lastRows = term.rows;
-          sendJson({ type: 'resize', cols: lastCols, rows: lastRows });
-        }
+        sendJson({ type: 'resize', cols: lastCols, rows: lastRows });
       }
       if (d.compact) scheduleResizeCompact();
       return;
@@ -1273,14 +1197,7 @@
     rebuild: () => rebuildFromServer(),
     setForeign: (g) => (foreignGrid = g),
     foreign: () => foreignGrid,
-    isMirrored: () => (ws.getSession(sessionId)?.viewers ?? 0) > 1,
-    onAuthorityChange: (view) => p5Bridge.onAuthorityChange(view),
   });
-  const liveResizeCoalescer = createPaneResizeCoalescer((g) => {
-    lastCols = g.cols;
-    lastRows = g.rows;
-    sendJson({ type: 'resize', cols: g.cols, rows: g.rows });
-  }, DESKTOP_RESIZE_SETTLE_MS);
 
   function sendResize(force = false): void {
     if (!term) return;
@@ -1341,26 +1258,6 @@
   let preferredGrid: FitGrid | null = null;
   let reading: ReturnType<typeof captureReading> = null;
   let restoringSelection = false;
-  let pendingParkAnchor: ParkAnchor | null = null;
-  let parkGap = $state.raw<ParkHistoryGap | null>(null);
-  let parkGapRestoring = $state(false);
-  function applyPendingParkAnchor(t: XTerm, fromSnapshot = false): void {
-    const anchor = pendingParkAnchor;
-    if (!anchor) return;
-    let out: ReturnType<typeof resolveParkAnchorRestore>;
-    restoringSelection = true;
-    try { out = resolveParkAnchorRestore(t, anchor, parkGap, fromSnapshot); } finally { restoringSelection = false; }
-    if (out.selectionRestored && t.hasSelection()) { const text = t.getSelection(); if (t.textarea && !composing) t.textarea.value = text; onselection?.(text); }
-    pendingParkAnchor = out.nextAnchor; parkGap = out.nextGap; updateScrollState();
-  }
-  function restoreTrimmedHistory(): void {
-    if (!term || !connected || parkGapRestoring) return;
-    parkGapRestoring = true;
-    const targetLines = Math.max(term.options.scrollback ?? scrollback, PARK_SCROLLBACK);
-    if ((term.options.scrollback ?? 0) < targetLines) term.options.scrollback = targetLines;
-    rebuildFromServer();
-  }
-  function dismissParkGap(): void { parkGap = null; pendingParkAnchor = null; parkGapRestoring = false; }
 
   function mirroring(): boolean {
     return !!gridSync.pty?.cols && (gridSync.owner === 'other' || (gridSync.owner === 'self' && gridSync.owed && gridSync.differs()));
@@ -1401,9 +1298,7 @@
     if (fitGrid) horizontalOverflow = fitTerminalScreen(term, container, fitGrid, g, mirroring() && !localView);
     if (differs) {
       if (latencyOn) console.debug('[otto term]', sessionId, reason, g.cols, g.rows);
-      const selReflow = typeof captureSelectionForReflow === 'function' ? captureSelectionForReflow(term) : null;
       term.resize(g.cols, g.rows);
-      if (typeof restoreSelectionAfterReflow === 'function') restoreSelectionAfterReflow(term, selReflow, g.cols);
       localReflowed = reason !== 'mirror';
     }
     syncViewportScroll(term);
@@ -1862,10 +1757,7 @@
   // is resolved on click against the session's folders (lib/pathLinks/open.ts).
   function localFileContext(): { target: PathLinkTarget; allowed: boolean } {
     const session = ws.getSession(sessionId);
-    const liveCwd = termSessionP5.liveShellCwd(sessionId) ?? session?.cwd;
-    const extraRoots = session?.cwd && liveCwd && session.cwd !== liveCwd ? [session.cwd] : undefined;
-    const isLocalKind = session?.kind === 'agent' || ((session?.kind as string) === 'shell' && session?.provider !== 'k8s' && !session?.connection_id);
-    return { target: { sessionId, cwd: liveCwd, extraRoots, workspaceId: session?.workspace_id }, allowed: !shareToken && !socketFactory && isLocalKind };
+    return { target: { sessionId, cwd: session?.cwd, workspaceId: session?.workspace_id }, allowed: !shareToken && !socketFactory && session?.kind === 'agent' };
   }
   const rowLinkCache = new RowLinkCache<(TerminalLink & { startX: number; endX: number })[]>(256);
   let hoveredLink: VerifiedTerminalLink | null = null; // the right-click target (onLinkMenu)
@@ -1901,13 +1793,16 @@
       !readOnly && term === targetTerminal && sessionId === targetSession &&
       sock === targetSocket && targetSocket?.readyState === WebSocket.OPEN &&
       transformFrame === targetTransform;
-    const bpLive = typeof p5Bridge !== 'undefined' ? p5Bridge.bracketedPasteStatus() : null;
-    const bpMode = Boolean(targetTerminal?.modes?.bracketedPasteMode ?? bpLive?.enabled);
-    const check = inspectPasteSafety(pastedText, { bracketedPasteMode: bpMode });
+    const check = inspectPasteSafety(pastedText);
     if (!check.needsConfirm) { if (canDeliver()) targetTerminal?.paste(pastedText); return; }
-    const dialog = pasteReviewDialog(check);
     void confirmer
-      .ask(dialog.body, { title: dialog.title, confirmLabel: dialog.confirmLabel, danger: dialog.danger })
+      .ask(check.preview, {
+        title: check.dangerous
+          ? `Paste potentially destructive command (${plural(check.lineCount, 'line')})?`
+          : `Paste ${plural(check.lineCount, 'line')} into terminal?`,
+        confirmLabel: 'Paste',
+        danger: check.dangerous,
+      })
       .then((ok) => { if (ok && canDeliver()) targetTerminal?.paste(pastedText); });
   }
   function pasteFromClipboard(): void {
@@ -1927,13 +1822,11 @@
     const items: MenuItem[] = [
       ...(url ? [{ label: 'Open link', icon: 'external', action: () => { if (socketFactory) void copyWithToast(url, 'the link'); else void openExternal(url); } }, { label: 'Copy link', icon: 'link', action: () => void copyWithToast(url, 'the link') }, { separator: true }] : []),
       { label: 'Copy', icon: 'copy', hint: '⌘C', disabled: !hasSel, action: () => { const s = term?.getSelection(); if (s) void copyText(s); } },
-      ...(hasSel ? [{ label: 'Copy clean command', icon: 'copy', action: () => { const s = term?.getSelection(); if (s) void copyWithToast(cleanCommandForCopy(s), 'Clean command copied'); } }] : []),
       ...(!readOnly ? [{ label: 'Paste', icon: 'note', hint: '⌘V', action: () => pasteFromClipboard() }] : []),
       { separator: true },
       { label: 'Select all', hint: '⌘A', action: () => term?.selectAll() },
-      ...(hasSel ? [{ label: 'Clear selection', icon: 'x', action: () => clearGuardedSelection(term) }] : []),
+      ...(hasSel ? [{ label: 'Clear selection', icon: 'x', action: () => term?.clearSelection() }] : []),
       { label: 'Find in terminal', icon: 'search', hint: '⌘F', action: () => openFind() },
-      { label: 'Filter commands', icon: 'search', action: () => { cmdSearchOpen = true; } },
     ];
     ctxMenu.show(e, items);
   }
@@ -2070,7 +1963,7 @@
       // Prevent the default so ONLY our newline sequence is sent.
       e.preventDefault();
       e.stopPropagation();
-      if (!readOnly) onTermData('\x1b\r', true);
+      if (!readOnly) sendJson({ type: 'input', data: textToBase64('\x1b\r') });
       return false; // suppress xterm's default `\r` (which would submit)
     }
 
@@ -2122,27 +2015,11 @@
     return true;
   }
 
-  function onTermData(data: string, forceUser = false): void {
+  function onTermData(data: string): void {
     if (readOnly) return;
-    const user = forceUser || !terminalReply(data);
-    if (user && dormantView && exitCode !== null) {
-      resumeCtl.beginResume(false);
-      resumeCtl.recordInput(data, false);
-      exitCode = null; dormantView = false; connect({ view: false });
-      return;
-    }
-    if (user && typeof resumeCtl !== 'undefined' && resumeCtl.active) {
-      if (resumeCtl.recordInput(data, false).action !== 'send') return;
-    }
-    if (user) {
-      if (typeof p5Bridge !== 'undefined' && p5Bridge.isWriterReadOnly) return;
-      keyLat?.input(performance.now());
-      if (typeof termOutputScheduler !== 'undefined') termOutputScheduler.notifyKeystroke(paneSchedId);
-      if (typeof p5Bridge !== 'undefined') p5Bridge.noteUserKeystroke(data, performance.now());
-      if (typeof lastKeystrokeAt === 'number') lastKeystrokeAt = performance.now();
-    }
-    if (user && typeof sendTrackedUserInput === 'function') sendTrackedUserInput(data);
-    else for (const frame of inputFrames(data, user, !!socketFactory)) sendJson(frame);
+    const user = !terminalReply(data);
+    if (user) keyLat?.input(performance.now());
+    for (const frame of inputFrames(data, user, !!socketFactory)) sendJson(frame);
     if (user) resyncOnInput();
   }
 
@@ -2184,8 +2061,6 @@
   function onTermFocus(): void {
     keyContext.terminalFocused = true;
     keyContext.openFind = openFind;
-    if (typeof termOutputScheduler !== 'undefined') termOutputScheduler.setFocused(paneSchedId);
-    if (typeof p5Bridge !== 'undefined') p5Bridge.setVisibility('focused');
     // Focus can come from a sheet, tab restore or a tap to select text.
     // Only deliberate input and the takeover action move an occupied grid.
     gridSync.onWindowBack();
@@ -2201,8 +2076,6 @@
     }
   }
   function onTermBlur(): void {
-    if (typeof termOutputScheduler !== 'undefined') termOutputScheduler.setPriority(paneSchedId, 'background');
-    if (typeof p5Bridge !== 'undefined') p5Bridge.setVisibility(typeof document !== 'undefined' && document.hidden ? 'hidden' : 'visible');
     if (keyContext.openFind !== openFind) return;
     keyContext.terminalFocused = false;
     keyContext.openFind = null;
@@ -2216,12 +2089,11 @@
     t.attachCustomKeyEventHandler(termKeyHandler);
     commands = claimOnAttach ? commandMarks(t, (value) => { hasMarks = value; }) : undefined;
     const subs = [
-      t.onData((data) => onTermData(data)),
+      t.onData(onTermData),
       t.onSelectionChange(onTermSelection),
       t.onBinary(onTermBinary),
       t.onScroll(updateScrollState),
-      ...(t.buffer?.onBufferChange ? [t.buffer.onBufferChange((buf) => { if (buf.type === 'normal' && pendingParkAnchor) applyPendingParkAnchor(t, false); })] : []),
-      t.onBell(() => { if (p5Bridge.shouldAlertBell()) triggerBellPulse(); }),
+      t.onBell(triggerBellPulse),
       { dispose: guardSelection(t) },
       bindLinkOwner(t, { allowFiles: () => localFileContext().allowed, activate: activateLink, hover: hoverTerminalLink }),
       { dispose: claimUrlPress(t, () => hoveredLink?.kind === 'url') },
@@ -2261,16 +2133,10 @@
 
   /** Close the socket and dispose the xterm (the non-parking teardown). */
   function disposeEngine(): void {
-    if (typeof unbindOutputSched === 'function') { unbindOutputSched(); unbindOutputSched = null; }
     cancelHoverProbe(); writes.dropQueued(); closedByUs = true;
     sock?.close(); sock = null;
     dropWebgl(); touchGesture.cancel();
     term?.dispose(); term = fit = search = null;
-    pendingParkAnchor = null;
-    parkGap = null;
-    parkGapRestoring = false;
-    resumeCtl.reset();
-    if (typeof inputRecovery !== 'undefined') inputRecovery.reset();
   }
 
   /** Worth parking: a settled, live, attached stream (its first snapshot
@@ -2282,16 +2148,12 @@
 
   /** Hand the engine to the parking lot (caller checked canPark and already
    *  ran unbindTerm). The xterm keeps parsing, detached, with no GPU
-   *  context and at most the daemon's history depth (4,000 lines); cache-budget
-   *  pressure trims lowest-priority parked panes on demand and records a gap. */
+   *  context and at most the daemon's history depth. */
   function parkEngine(): void {
     const t = term!;
     const key = connectedSid!;
-    const parkAnchor = captureOrPreserveParkAnchor(t, pendingParkAnchor);
-    const existingGap = parkGap;
     dropWebgl();
-    const parkDepth = parkScrollbackTarget(t.options.scrollback);
-    if ((t.options.scrollback ?? 0) > parkDepth) t.options.scrollback = parkDepth;
+    if ((t.options.scrollback ?? 0) > RUNTIME_PARK_SCROLLBACK) t.options.scrollback = RUNTIME_PARK_SCROLLBACK;
     // Park at the PTY's grid, not at whatever passing size the leaving layout
     // measured: a parked engine keeps parsing the TUI's cursor moves for
     // minutes, and at the wrong size they land on the wrong cells (G1).
@@ -2334,11 +2196,8 @@
       lastRows,
       needsCompact: needsCompact && preferDom,
       grid: gridSync.pty ? { ...gridSync.pty, owner: gridSync.owner } : null, gridDirty: gridSync.owed, lastFocus: autoFocus ? Math.max(gpuClient.lastFocus, performance.now()) : gpuClient.lastFocus,
-      parkAnchor,
-      historyGap: existingGap,
     };
-    if (typeof unbindOutputSched === 'function') { unbindOutputSched(); unbindOutputSched = null; }
-    wireParked(key, e, typeof p5Bridge !== 'undefined' && p5Bridge.isBuildActive);
+    wireParked(key, e);
     termPark.put(key, e);
     term = null;
     fit = null;
@@ -2346,10 +2205,8 @@
     sock = null;
     connected = false;
     connectedSid = null;
-    if (typeof dismissParkGap === 'function') dismissParkGap();
     flow = new TermFlow(flowSink);
     writes = new WriteQueue(writeSink, flow, canSendNow, (fn) => queueMicrotask(fn));
-    if (typeof bindOutputScheduler === 'function') bindOutputScheduler();
     invalidateFitCache();
   }
 
@@ -2359,7 +2216,7 @@
     const e = termPark.take(sid);
     if (!e) return false;
     if (e.sock.readyState !== WebSocket.OPEN || !e.term.element) {
-      disposeParked(e, sid);
+      disposeParked(e);
       return false;
     }
     invalidateFitCache();
@@ -2370,10 +2227,8 @@
     sock = e.sock;
     flow = e.flow;
     writes = e.writes;
-    if (typeof termOutputScheduler !== 'undefined') termOutputScheduler.unregister(`parked:${sid}`);
     flow.setSink(flowSink);
     writes.rebind(writeSink, canSendNow);
-    if (typeof bindOutputScheduler === 'function') bindOutputScheduler();
     // Report what was parsed while parked: the daemon sends what it held,
     // or ONE snapshot if the parked stream overflowed (perf F9).
     syncAckHold();
@@ -2389,9 +2244,6 @@
     gridSync.pty = e.grid ? { cols: e.grid.cols, rows: e.grid.rows } : null;
     gridSync.owner = e.grid?.owner ?? 'none';
     gridSync.owed = e.gridDirty;
-    pendingParkAnchor = e.parkAnchor ?? null;
-    parkGap = e.historyGap ?? null;
-    parkGapRestoring = false;
     // A snapshot the parked socket asked for has landed (or never will):
     // don't let that request suppress the rebuild this engine owes.
     gridSync.snapshotAsked = false; gpuClient.lastFocus = Math.max(gpuClient.lastFocus, e.lastFocus);
@@ -2446,12 +2298,10 @@
       else { container?.setAttribute('data-cols', String(term.cols)); container?.setAttribute('data-rows', String(term.rows)); }
       verifyFitSoon();
       forceViewportRefresh();
-      const willRebuild = gridSync.owed && !gridSync.snapshotAsked && gridSync.owner === 'other';
-      if (!willRebuild && typeof applyPendingParkAnchor === 'function') applyPendingParkAnchor(term, false);
       syncViewportScroll(term);
       wheelCtl?.syncScrollbar();
       // Restore a mirror without taking the active device’s grid.
-      if (willRebuild) rebuildFromServer();
+      if (gridSync.owed && !gridSync.snapshotAsked && gridSync.owner === 'other') rebuildFromServer();
       gridSync.settle();
     });
   }
@@ -2477,7 +2327,6 @@
     reconnecting = false;
     exitCode = null;
     dormantView = false;
-    resumeCtl.reset();
     reconnectAttempts = 0;
     reading = null;
     preferredGrid = measuredGrid = null;
@@ -2542,12 +2391,7 @@
     if (gpuLimit() === 0 && liveWebgl) stealGpuSlotFor(gpuClient);
     attachWebgl();
     const onGpuWake = (): void => { if (document.visibilityState === 'visible' && isPageActive()) { cancelWebglIdle(); if (onScreen) retryWebglNow(); } else if (webglAddon) disposeWebglAfterIdle(); };
-    const onPageVis = (): void => {
-      syncAckHold();
-      const vis = document.visibilityState === 'visible' && isPageActive() && onScreen;
-      p5Bridge.setVisibility(vis ? (document.activeElement === term?.textarea ? 'focused' : 'visible') : 'hidden');
-      if (vis) onCompactWake();
-    };
+    const onPageVis = (): void => { syncAckHold(); if (document.visibilityState === 'visible' && isPageActive()) onCompactWake(); };
     document.addEventListener('visibilitychange', onPageVis);
     document.addEventListener('visibilitychange', onGpuWake);
     window.addEventListener('focus', onGpuWake);
@@ -2556,9 +2400,13 @@
     const gpuIo = typeof IntersectionObserver === 'function'
       ? new IntersectionObserver((entries) => {
           onScreen = entries[entries.length - 1].isIntersecting;
-          p5Bridge.setVisibility(onScreen && document.visibilityState === 'visible' ? (document.activeElement === term?.textarea ? 'focused' : 'visible') : 'hidden');
-          if (onScreen) { cancelWebglIdle(); retryWebglNow(); onCompactWake(); }
-          else if (webglAddon) disposeWebglAfterIdle();
+          if (onScreen) {
+            cancelWebglIdle();
+            retryWebglNow();
+            onCompactWake();
+          } else if (webglAddon) {
+            disposeWebglAfterIdle();
+          }
         })
       : null;
     gpuIo?.observe(container);
@@ -2610,7 +2458,7 @@
         return;
       }
       const pastedText = e.clipboardData?.getData('text/plain') ?? '';
-      if (!inspectPasteSafety(pastedText, { bracketedPasteMode: Boolean(term?.modes?.bracketedPasteMode) }).needsConfirm) return;
+      if (!inspectPasteSafety(pastedText).needsConfirm) return;
       e.preventDefault();
       e.stopPropagation();
       pasteTextWithGuard(pastedText, term, sessionId, sock, transformFrame);
@@ -2696,13 +2544,24 @@
       if (refitTimer) clearTimeout(refitTimer);
       cancelFitBatch(fitEntry);
       cancelResizeTimer();
-      liveResizeCoalescer.dispose();
       resizeForcePending = false;
-      if (resizeCompactTimer !== null) { clearTimeout(resizeCompactTimer); resizeCompactTimer = null; }
-      if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+      if (resizeCompactTimer !== null) {
+        clearTimeout(resizeCompactTimer);
+        resizeCompactTimer = null;
+      }
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
       stopReconnectCountdown();
-      if (bellTimer !== null) { clearTimeout(bellTimer); bellTimer = null; }
-      if (tuiRefreshRaf !== null) { cancelAnimationFrame(tuiRefreshRaf); tuiRefreshRaf = null; }
+      if (bellTimer !== null) {
+        clearTimeout(bellTimer);
+        bellTimer = null;
+      }
+      if (tuiRefreshRaf !== null) {
+        cancelAnimationFrame(tuiRefreshRaf);
+        tuiRefreshRaf = null;
+      }
       tuiCleanup.cancel();
       cancelWebglRetry();
       cancelWebglIdle();
@@ -2860,7 +2719,7 @@
     if (!n || n === seenRestartNonce || !term) return;
     seenRestartNonce = n;
     untrack(() => {
-      exitCode = null; dormantView = false; resumeCtl.reset();
+      exitCode = null;
       disconnected = false;
       connect();
     });
@@ -3080,7 +2939,6 @@
       class:local-view={localView}
       inert={viewport.navDrawer && phoneView !== 'terminal'}
       class:ro={readOnly}
-      class:has-gap={!!parkGap}
       class:force-dark={forceDark}
       class:rtl-bidi={ui.rtlBidi}
       bind:this={container}
@@ -3094,23 +2952,7 @@
       oncontextmenu={onLinkMenu}
     ></div>
 
-    {#if resumeOverlay.visible && (resumeOverlay.phase === 'failed' || exitCode === null)}
-      <div
-        class="term-overlay resume"
-        data-resume-phase={resumeOverlay.phase}
-        use:announceShown={{ text: `${resumeOverlay.headline} ${resumeOverlay.detail}` }}
-      >
-        {#if resumeOverlay.phase === 'resuming'}<span class="spinner resume-spin" aria-hidden="true"></span>{/if}
-        <span class="ov-status {resumeOverlay.tone}">{resumeOverlay.headline}</span>
-        <span class="ov-detail">{resumeOverlay.detail}</span>
-        {#if resumeOverlay.canRetry}
-          <button type="button" class="btn" onclick={retryResume}>Retry resume</button>
-        {/if}
-        {#if resumeOverlay.canDiscardUnsent}
-          <button type="button" class="btn ghost" onclick={discardUnsentResumeInput}>Discard held</button>
-        {/if}
-      </div>
-    {:else if exitCode !== null}
+    {#if exitCode !== null}
       <!-- Shared exit vocabulary (lib/status.ts): "Ended", "Suspended —
            resumes on open", or "Failed (exit N)" — never a bare "exited (0)". -->
       <!-- A dormant view (a suspended session, incl. a shell after a daemon
@@ -3122,7 +2964,10 @@
         {#if (restartable || resumable || dormantView) && !readOnly}
           <button
             class="btn"
-            onclick={() => triggerSuspendedResume(!(resumable || dormantView))}
+            onclick={() => {
+              if (onrestart) onrestart();
+              else { exitCode = null; connect({ view: false }); }
+            }}
             title={resumable || dormantView ? 'Resume the session where it left off' : onrestart ? 'Start the session again in this pane' : 'Reconnect to the session'}
           >{resumable || dormantView ? 'Resume' : onrestart ? 'Restart session' : 'Reconnect'}</button>
         {/if}
@@ -3171,23 +3016,72 @@
       </div>
     {/if}
 
-    {#if parkGap}
-      <TermParkGapStrip gap={parkGap} belowRo={readOnly} {connected} restoring={parkGapRestoring} onrestore={restoreTrimmedHistory} ondismiss={dismissParkGap} />
-    {/if}
-    {#if inputRecoverySnap.needsDecision}
-      <TermInputRecoveryBanner segments={inputRecoverySnap} onresolve={resolveInputRecovery} />
-    {/if}
-    <TermP5Chrome gapBanner={p5Snap.gapBanner} ptyAuthority={p5Snap.ptyAuthority ?? (foreignGrid ? gridSync.authorityView() : null)} writerOffer={p5Snap.writerOffer} bracketedPaste={p5Snap.bracketedPaste} bellState={p5Snap.bellState} commandBlocks={p5Snap.commandBlocks} commandSearchOpen={cmdSearchOpen} onreloadhistory={() => rebuildFromServer()} ondismissgap={() => p5Bridge.dismissGap()} ontakesizecontrol={() => { prepareTakeover(); gridSync.claim(); }} ontakewritecontrol={() => { sendJson({ type: 'take_write' }); }} onackbracketedpaste={() => p5Bridge.acknowledgeBracketedPaste()} onunmutebell={() => p5Bridge.unmuteBell()} onjumpcommand={(block) => { term?.scrollToLine(Math.max(0, block.startLine)); term?.focus(); }} onopencommandsearch={() => { cmdSearchOpen = true; }} onclosecommandsearch={() => { cmdSearchOpen = false; }} />
   </div>
-  {#if viewport.navDrawer && keybarVisible}<TermKeysBar sendSeq={sendSeqToTerm} {readOnly} />{/if}
+
+  <!-- Task 5.2: key accessory bar — only mounted on phone, only shown when the
+       keyboard is toggled on. Rendered below the terminal canvas (not overlaid)
+       so it never covers the scrollback. The sendSeq prop wires directly to
+       sendSeqToTerm which uses the same sendJson path as term.onData. -->
+  {#if viewport.navDrawer && keybarVisible}
+    <TermKeysBar sendSeq={sendSeqToTerm} {readOnly} />
+  {/if}
 </div>
 
 <style>
-  .term-outer { width: 100%; height: 100%; display: contents; }
-  .term-outer.phone { display: flex; flex-direction: column; }
-  .term-outer.phone .term-wrap { flex: 1; min-height: 0; }
-  .term-wrap { position: relative; width: 100%; height: 100%; background: var(--term-bg); overflow: hidden; contain: content; }
-  .term-host { position: absolute; inset-block: 6px 4px; inset-inline: 8px 0; overflow-x: auto; overflow-y: hidden; overscroll-behavior: contain;
+  /* ── Task 5.1/5.2/5.3: phone outer wrapper ───────────────────────────────
+     On phone the outer div is a vertical flex column: the canvas fills the
+     available height (flex:1) and TermKeysBar stacks below it with its natural
+     height. On desktop this wrapper is transparent — just passes 100%/100%
+     through to .term-wrap exactly as before. */
+  .term-outer {
+    width: 100%;
+    height: 100%;
+    display: contents; /* desktop: no layout impact — children see the parent's box */
+  }
+  .term-outer.phone {
+    display: flex;
+    flex-direction: column;
+  }
+  .term-outer.phone .term-wrap {
+    flex: 1;
+    min-height: 0; /* allow flex child to shrink below its content height */
+  }
+
+  /* Containment (r3-01-01 / r3-12-01): a terminal repaint used to dirty
+     layout all the way up to the page root, and every frame re-ran the
+     ancestor grids' track sizing. `content` (layout + paint + style) makes
+     this box a layout/paint boundary without size containment — its size
+     still comes from the parent (100 %), so nothing collapses. It already
+     clipped (overflow: hidden), and nothing inside is position: fixed, so
+     layout containment changes no geometry. */
+  .term-wrap {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    background: var(--term-bg);
+    overflow: hidden;
+    contain: content;
+  }
+  /* Force dark: the wrapper is a `.otto-force-dark` island (tokens.css), so
+     in a light scheme it re-declares the dark token set — --term-bg, the
+     surfaces, borders and text — and the find bar, overlays, badges and
+     toolbar inside read as one dark widget with the canvas. */
+  /* The xterm host gets full `strict` containment: its box is fixed by the
+     insets (absolutely positioned), never by its content, so size
+     containment is free — xterm's row rebuilds and canvas resizes stay
+     inside it and never reach the page. No contain-intrinsic-size needed:
+     an inset-sized abspos box has no content-based size to replace. The
+     find bar, overlays and toolbar are siblings, not children, so the
+     paint clip can't cut them off. */
+  .term-host {
+    position: absolute;
+    /* Logical insets resolve against this box's own `direction: ltr`, so the
+       8 px gutter stays on the left (the terminal grid is always LTR). */
+    inset-block: 6px 4px;
+    inset-inline: 8px 0;
+    overflow-x: auto;
+    overflow-y: hidden;
+    overscroll-behavior: contain;
     direction: ltr;
     contain: strict;
     touch-action: none;
@@ -3326,35 +3220,175 @@
     font-size: var(--fs-xs);
     opacity: 0.9;
   }
-  .term-overlay.dim { opacity: 0.7; }
-  .ov-status { font-size: var(--fs-xs); color: var(--text-dim); }
-  .ov-status.danger { color: var(--danger); }
-  .ov-status.warning { color: var(--warning); }
-  .ov-status.success { color: var(--success); }
-  .term-overlay.resume { flex-wrap: wrap; max-inline-size: calc(100% - 16px); border-radius: var(--radius-m); padding-block: 4px; padding-inline: 10px 8px; }
-  .ov-detail { font-size: var(--fs-xs); color: var(--text-dim); }
-  .resume-spin { --spinner-size: 12px; }
-  .term-overlay .btn { padding: 1px 8px; font-size: var(--fs-xs); }
-  .term-host.ro { inset-block-start: 30px; }
-  .term-host.has-gap { inset-block-start: 32px; }
-  .term-host.ro.has-gap { inset-block-start: 56px; }
-  .ro-strip { position: absolute; inset-block-start: 0; inset-inline: 0; block-size: 24px; z-index: 4; display: flex; align-items: center; gap: 6px; padding-inline: 10px; font-size: var(--fs-xs); color: var(--text-dim); background: var(--surface-2); border-block-end: 1px solid var(--border); min-inline-size: 0; }
-  .ro-label { font-weight: 600; color: var(--text); flex-shrink: 0; }
-  .ro-why { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .lat-hud { position: absolute; top: 6px; inset-inline-start: 8px; z-index: 6; display: grid; grid-template-columns: auto auto; column-gap: 8px; padding: 4px 8px; max-width: calc(100% - 16px); background: color-mix(in srgb, var(--surface) 88%, transparent); border: 1px solid var(--border); border-radius: var(--radius-s); color: var(--text); font-family: var(--font-mono); font-size: var(--fs-xs); line-height: 1.35; pointer-events: none; }
-  .lat-k { color: var(--text-dim); pointer-events: auto; }
-  .lat-v { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .desk-toolbar { position: absolute; bottom: 6px; inset-inline-start: 8px; z-index: 5; display: flex; align-items: center; gap: 2px; padding: 2px 4px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-s); opacity: 0.7; transition: opacity var(--dur-enter) ease-out; }
-  .desk-toolbar:hover { opacity: 1; }
-  .tb-copy.tb-active { color: var(--accent-text); }
-  .tb-size { min-width: 28px; color: var(--text-dim); user-select: none; }
-  .tb-sep { width: 1px; height: 12px; background: var(--border); margin: 0 2px; }
-  .term-wrap.bell-pulse { box-shadow: inset 0 0 0 2px var(--accent-line-strong); }
-  @media (prefers-reduced-motion: reduce) { .term-wrap.bell-pulse { box-shadow: none; } }
-  .find-opt { font-family: var(--font-mono); font-size: var(--fs-xs); padding: 2px 4px; min-width: 22px; }
-  .find-opt.active { color: var(--accent-text); background: var(--accent-soft); }
-  .find-clear { opacity: 0.7; }
-  .jump-bottom { position: absolute; bottom: 12px; inset-inline-end: 16px; z-index: 6; display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border-strong); background: var(--surface); color: var(--text); font-size: var(--fs-xs); box-shadow: var(--shadow-card); cursor: pointer; transition: background var(--dur-fast); }
-  .jump-bottom:hover { background: var(--surface-2); }
-  .jump-unread { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex-shrink: 0; }
+  .term-overlay.dim {
+    opacity: 0.7;
+  }
+  /* The capsule is the overlay itself; its status word is plain text in the
+     tone colour (Ended / Suspended / Failed / Disconnected). */
+  .ov-status {
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+  }
+  .ov-status.danger {
+    color: var(--danger);
+  }
+  .ov-status.warning {
+    color: var(--warning);
+  }
+  .ov-status.success {
+    color: var(--success);
+  }
+  .term-overlay .btn {
+    padding: 1px 8px;
+    font-size: var(--fs-xs);
+  }
+  /* Read-only notice: a slim strip across the top; the host starts below it. */
+  .term-host.ro {
+    top: 30px;
+  }
+  .ro-strip {
+    position: absolute;
+    top: 0;
+    inset-inline: 0;
+    height: 24px;
+    z-index: 4;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 10px;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+    background: var(--surface-2);
+    border-bottom: 1px solid var(--border);
+    min-width: 0;
+  }
+  .ro-label {
+    font-weight: 600;
+    color: var(--text);
+    flex-shrink: 0;
+  }
+  .ro-why {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* ── Latency HUD (opt-in, termLatency.ts) — top-start corner, clear of the
+     find bar (top-end) and the toolbar (bottom-start). Click-through. */
+  .lat-hud {
+    position: absolute;
+    top: 6px;
+    inset-inline-start: 8px;
+    z-index: 6;
+    display: grid;
+    grid-template-columns: auto auto;
+    column-gap: 8px;
+    padding: 4px 8px;
+    max-width: calc(100% - 16px);
+    background: color-mix(in srgb, var(--surface) 88%, transparent);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    line-height: 1.35;
+    pointer-events: none;
+  }
+  .lat-k {
+    color: var(--text-dim);
+    pointer-events: auto;
+  }
+  .lat-v {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* ── Desktop terminal toolbar (font zoom + copy-on-select) ─────────────
+     Sits bottom-left, well away from the find-bar (top-right) and overlay
+     badges. Only shown on desktop when ui.termToolbar is on. */
+  .desk-toolbar {
+    position: absolute;
+    bottom: 6px;
+    inset-inline-start: 8px;
+    z-index: 5;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px 4px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    opacity: 0.7;
+    transition: opacity var(--dur-enter) ease-out;
+  }
+  .desk-toolbar:hover {
+    opacity: 1;
+  }
+  /* Shared .icon-btn / .btn.small.ghost; only the active copy toggle and the
+     size readout differ. */
+  .tb-copy.tb-active {
+    color: var(--accent-text);
+  }
+  .tb-size {
+    min-width: 28px;
+    color: var(--text-dim);
+    user-select: none;
+  }
+  .tb-sep {
+    width: 1px;
+    height: 12px;
+    background: var(--border);
+    margin: 0 2px;
+  }
+  .term-wrap.bell-pulse {
+    box-shadow: inset 0 0 0 2px var(--accent-line-strong);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .term-wrap.bell-pulse {
+      box-shadow: none;
+    }
+  }
+  .find-opt {
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    padding: 2px 4px;
+    min-width: 22px;
+  }
+  .find-opt.active {
+    color: var(--accent-text);
+    background: var(--accent-soft);
+  }
+  .find-clear {
+    opacity: 0.7;
+  }
+  .jump-bottom {
+    position: absolute;
+    bottom: 12px;
+    inset-inline-end: 16px;
+    z-index: 6;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    color: var(--text);
+    font-size: var(--fs-xs);
+    box-shadow: var(--shadow-card);
+    cursor: pointer;
+    transition: background var(--dur-fast);
+  }
+  .jump-bottom:hover {
+    background: var(--surface-2);
+  }
+  .jump-unread {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex-shrink: 0;
+  }
 </style>

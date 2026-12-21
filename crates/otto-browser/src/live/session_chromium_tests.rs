@@ -37,14 +37,13 @@ async fn real_chromium_resource_bursts_keep_navigation_and_frames_live() {
         .await
         .unwrap();
     let forbidden_port = forbidden.local_addr().unwrap().port();
-    let key = ProcessKey::ephemeral("fixture", "fixture", false);
     let proc = ChromeProcess::start(
-        key.clone(),
+        ProcessKey::Ephemeral,
         LaunchSpec {
             binary,
             build: ChromeBuild::Chrome,
             headed: false,
-            user_data_dir: key.user_data_dir(data.path()),
+            user_data_dir: ProcessKey::Ephemeral.user_data_dir(data.path()),
             viewport: Viewport::default(),
             extra_args: proxy.chrome_args(),
             log_path: data.path().join("chrome.log"),

@@ -3116,28 +3116,6 @@
         },
         "name": {
           "type": "string"
-        },
-        "purpose": {
-          "type": "string",
-          "description": "Scoped purpose for the secret (e.g. \"otto.verify_own_api_token\" for automatic single-use local verification on approval, \"http:api.example.com\", or \"deploy:prod\"). Purpose-scoped requests always return a single-use opaque handle (`delivery: \"handle\"`), never raw secret bytes."
-        },
-        "delivery": {
-          "type": "string",
-          "enum": [
-            "handle",
-            "value"
-          ],
-          "description": "Delivery mode: `handle` returns a short-lived opaque handle redeemable only by trusted host tools; `value` is rejected whenever `purpose` is set."
-        },
-        "ttl_seconds": {
-          "type": "integer",
-          "minimum": 1,
-          "description": "Optional handle lease TTL in seconds."
-        },
-        "max_uses": {
-          "type": "integer",
-          "minimum": 1,
-          "description": "Optional maximum trusted redemptions for the handle (defaults to 1)."
         }
       }
     },

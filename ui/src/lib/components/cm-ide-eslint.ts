@@ -12,7 +12,7 @@ import { forEachDiagnostic, setDiagnostics, type Diagnostic } from '@codemirror/
 import type { Extension } from '@codemirror/state';
 import { ViewPlugin, type EditorView, type ViewUpdate } from '@codemirror/view';
 import { pathToFileUri } from '../fileUri.ts';
-import { flattenWorkspaceEditTextEdits, lspToPos, parseLspWorkspaceEdit, posToLsp, type LspFileTextEdit } from './cm-ide-lsp-completion.ts';
+import { lspToPos, posToLsp, workspaceEditToTextEdits, type LspFileTextEdit } from './cm-ide-lsp-completion.ts';
 import { IDE_LSP_DIAGNOSTICS_EVENT, noteLspStatus } from './cm-ide-lsp-reconnect.ts';
 import { ESLINT_LANG, eslintLanguageId, eslintProblems, type RawEslintDiagnostic } from './cm-ide-eslint-model.ts';
 
@@ -219,9 +219,7 @@ class EslintClient {
     } finally {
       captures.delete(root);
     }
-    const plan = parseLspWorkspaceEdit(edit);
-    if (plan.error || plan.operations.some((op) => op.kind !== 'edit')) return [];
-    return flattenWorkspaceEditTextEdits(plan);
+    return workspaceEditToTextEdits(edit);
   }
 
   /** ESLint's fixes for 1-based `line`: each rule's fix and suggestions, "disable" comments
@@ -261,12 +259,7 @@ class EslintClient {
         range: { start: { line: 0, character: 0 }, end: posToLsp(doc, doc.length) },
         context: { diagnostics: [], only: ['source.fixAll.eslint'] },
       })) ?? [];
-      const edits: LspFileTextEdit[] = [];
-      for (const a of actions) {
-        const plan = parseLspWorkspaceEdit(a.edit);
-        if (plan.error || plan.operations.some((op) => op.kind !== 'edit')) return null;
-        edits.push(...flattenWorkspaceEditTextEdits(plan));
-      }
+      const edits = actions.flatMap((a) => workspaceEditToTextEdits(a.edit));
       return edits.length ? edits : null;
     } catch {
       return null;

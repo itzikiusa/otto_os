@@ -161,7 +161,6 @@ pub async fn open_room_window(
         .build()
         // Framework errors can include the URL; do not echo an invitation.
         .map_err(|_| "Otto could not open the room window".to_string())?;
-    crate::updater::set_active_call_from_host(&app, true);
     Ok(label)
 }
 

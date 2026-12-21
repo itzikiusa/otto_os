@@ -8,12 +8,6 @@
   import { router } from '../../../lib/router.svelte';
   import { askDescription, askTokenName, tokenMenu } from './edit';
   import { contrast, contrastLevel, cssVarName, inkOf, normalizeHex, tokenLabel, uniqueName, renameKey } from './tokens';
-  import {
-    applyInteractiveStateSpecsToBrandColors,
-    extractInteractiveStateSpecsFromBrand,
-    validateComponentStateContrast,
-    type InteractiveStateSpec,
-  } from '../review/designChecks';
 
   interface Props {
     doc: BrandDoc;
@@ -33,36 +27,6 @@
   const ink = $derived(inkOf(doc));
   const entries = $derived(Object.entries(doc.color ?? {}));
   const primaryName = $derived(doc.color?.primary ? 'primary' : (entries[0]?.[0] ?? null));
-  // OT-34.10: read the component's actual per-state color tokens and focus surface
-  // (never fabricating hover=default or active=ink when explicit state tokens exist).
-  const baseStateSpecs = $derived(extractInteractiveStateSpecsFromBrand(doc.color ?? {}, primaryName ?? 'primary'));
-  let editingStates = $state(false);
-  let draftStateSpecs = $state<InteractiveStateSpec[] | null>(null);
-  const activeStateSpecs = $derived(editingStates && draftStateSpecs ? draftStateSpecs : baseStateSpecs);
-  const stateContrast = $derived(validateComponentStateContrast('Primary Action', activeStateSpecs));
-
-  function openStateEditor(): void {
-    draftStateSpecs = baseStateSpecs.map((s) => ({ ...s }));
-    editingStates = true;
-  }
-
-  function updateDraftState(index: number, field: 'fgHex' | 'bgHex' | 'focusRingHex' | 'adjacentSurfaceHex', val: string): void {
-    if (!draftStateSpecs) return;
-    draftStateSpecs = draftStateSpecs.map((s, i) => (i === index ? { ...s, [field]: val.toUpperCase() } : s));
-  }
-
-  function cancelStateEditor(): void {
-    draftStateSpecs = null;
-    editingStates = false;
-  }
-
-  function applyStateEditor(): void {
-    if (!draftStateSpecs || readonly) return;
-    const baseKey = primaryName ?? 'primary';
-    doc.color = applyInteractiveStateSpecsToBrandColors(doc.color, baseKey, draftStateSpecs);
-    draftStateSpecs = null;
-    editingStates = false;
-  }
 
   function setColor(name: string, value: string): void {
     const tok = doc.color[name];
@@ -183,49 +147,6 @@
       {/if}
     </div>
   {/if}
-
-  <div class="state-matrix" data-testid="brand-state-contrast" aria-label="Interactive state contrast matrix">
-    <div class="sm-head">
-      <strong>Interactive state contrast</strong>
-      <span class="dim">
-        {stateContrast.allStatesPass
-          ? 'All interactive states pass WCAG AA'
-          : `${stateContrast.failingStates.length} ${stateContrast.failingStates.length === 1 ? 'state needs' : 'states need'} attention`}
-      </span>
-      <span class="grow"></span>
-      {#if !readonly && !editingStates}
-        <button type="button" class="btn xs ghost" onclick={openStateEditor} data-testid="brand-state-edit">Edit state tokens</button>
-      {/if}
-    </div>
-    <div class="sm-pills">
-      {#each stateContrast.states as st (st.state)}
-        <span class="cb {st.passes ? 'pass' : 'fail'}" title={st.issue ?? `${st.state}: ${st.textRatio.toFixed(2)}:1 (${st.textLevel})`}>
-          {st.state} · {st.textRatio.toFixed(1)}:1 {st.passes ? st.textLevel : 'fail'}{#if st.focusRingRatio != null} · ring {st.focusRingRatio.toFixed(1)}:1{/if}
-        </span>
-      {/each}
-    </div>
-    {#if editingStates && draftStateSpecs}
-      <div class="sm-editor" data-testid="brand-state-editor">
-        {#each draftStateSpecs as st, idx (st.state)}
-          {#if st.state !== 'default'}
-            <div class="sm-row">
-              <span class="sm-name">{st.state}</span>
-              <label class="sm-field"><span>FG</span><input dir="ltr" class="input xs mono" value={st.fgHex} oninput={(e) => updateDraftState(idx, 'fgHex', e.currentTarget.value)} aria-label="{st.state} foreground hex" /></label>
-              <label class="sm-field"><span>BG</span><input dir="ltr" class="input xs mono" value={st.bgHex} oninput={(e) => updateDraftState(idx, 'bgHex', e.currentTarget.value)} aria-label="{st.state} background hex" /></label>
-              {#if st.state === 'focus'}
-                <label class="sm-field"><span>Ring</span><input dir="ltr" class="input xs mono" value={st.focusRingHex ?? ''} oninput={(e) => updateDraftState(idx, 'focusRingHex', e.currentTarget.value)} aria-label="focus ring hex" /></label>
-                <label class="sm-field"><span>Surface</span><input dir="ltr" class="input xs mono" value={st.adjacentSurfaceHex ?? ''} oninput={(e) => updateDraftState(idx, 'adjacentSurfaceHex', e.currentTarget.value)} aria-label="focus adjacent surface hex" /></label>
-              {/if}
-            </div>
-          {/if}
-        {/each}
-        <div class="sm-actions">
-          <button type="button" class="btn xs ghost" onclick={cancelStateEditor} data-testid="brand-state-cancel">Cancel</button>
-          <button type="button" class="btn xs primary" onclick={applyStateEditor} data-testid="brand-state-apply">Apply state tokens</button>
-        </div>
-      </div>
-    {/if}
-  </div>
 </section>
 
 <style>
@@ -422,63 +343,6 @@
   }
   .pchip:hover {
     box-shadow: 0 0 0 1px var(--border-strong);
-  }
-  .state-matrix {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding-block: 10px;
-    padding-inline: 12px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    background: var(--surface);
-  }
-  .sm-head {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 8px;
-    font-size: var(--fs-s);
-  }
-  .sm-pills {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-  .sm-editor {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding-block-start: 8px;
-    border-block-start: 1px solid var(--border);
-  }
-  .sm-row {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 8px;
-  }
-  .sm-name {
-    min-inline-size: 64px;
-    font-size: var(--fs-s);
-    font-weight: 600;
-    text-transform: capitalize;
-  }
-  .sm-field {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
-  .sm-field input {
-    inline-size: 86px;
-  }
-  .sm-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 6px;
   }
   @media (prefers-reduced-motion: reduce) {
     .swc-c {

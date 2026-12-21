@@ -12,8 +12,6 @@ use sqlx::Row;
 
 use crate::convert::{dberr, fmt, ts};
 
-pub mod inbox;
-
 /// A persisted workflow trigger row.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WorkflowTrigger {
@@ -46,9 +44,6 @@ pub struct WorkflowTrigger {
     /// The short reason of a `"rejected"` attempt.
     #[serde(default)]
     pub last_detail: Option<String>,
-    /// Delivery diagnostics on event triggers returned by the list endpoint.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub event_stats: Option<inbox::EventStats>,
 }
 
 /// Fields required to create a trigger.
@@ -84,7 +79,6 @@ fn row_to_trigger(r: &sqlx::sqlite::SqliteRow) -> Result<WorkflowTrigger> {
             .and_then(|s| ts(&s).ok()),
         last_outcome: r.get("last_outcome"),
         last_detail: r.get("last_detail"),
-        event_stats: None,
     })
 }
 
@@ -135,14 +129,7 @@ impl TriggersRepo {
         .await
         .map_err(dberr("list triggers"))?;
 
-        let mut triggers = rows
-            .iter()
-            .map(row_to_trigger)
-            .collect::<Result<Vec<_>>>()?;
-        if triggers.iter().any(|t| t.kind == "event") {
-            self.load_event_stats(workflow_id, &mut triggers).await?;
-        }
-        Ok(triggers)
+        rows.iter().map(row_to_trigger).collect()
     }
 
     /// Include workspace identity so a local event can filter before loading definitions.
@@ -337,24 +324,10 @@ impl TriggersRepo {
         }
         let eligibility_changed =
             current.spec != new_spec || current.enabled != new_enabled || author.is_some();
-        let row = sqlx::query(
-            "UPDATE workflow_triggers SET spec_json=?1, enabled=?2, armed_at=COALESCE(?3,armed_at),
-                admission_generation=admission_generation+?4,
-                event_overlap=CASE WHEN ?4 THEN NULL ELSE event_overlap END,
-                updated_by=COALESCE(?5,updated_by),
-                updated_by_at=CASE WHEN ?5 IS NULL THEN updated_by_at ELSE ?6 END
-             WHERE id=?7 RETURNING *",
-        )
-        .bind(new_spec.to_string())
-        .bind(new_enabled as i64)
-        .bind(armed_at)
-        .bind(i64::from(eligibility_changed))
-        .bind(author)
-        .bind(fmt(Utc::now()))
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(dberr("update trigger"))?;
+        let row=sqlx::query("UPDATE workflow_triggers SET spec_json=?,enabled=?,armed_at=COALESCE(?,armed_at),admission_generation=admission_generation+?,updated_by=COALESCE(?,updated_by),updated_by_at=CASE WHEN ? IS NULL THEN updated_by_at ELSE ? END WHERE id=? RETURNING *")
+            .bind(new_spec.to_string()).bind(new_enabled as i64).bind(armed_at).bind(i64::from(eligibility_changed))
+            .bind(author).bind(author).bind(fmt(Utc::now())).bind(id)
+            .fetch_one(&mut *tx).await.map_err(dberr("update trigger"))?;
         let updated = row_to_trigger(&row)?;
         tx.commit().await.map_err(dberr("commit trigger edit"))?;
         Ok(updated)
@@ -547,7 +520,7 @@ mod tests {
         assert!(parsed.as_object().is_some());
     }
 
-    pub(super) async fn mem_pool() -> DbPool {
+    async fn mem_pool() -> DbPool {
         let opts = sqlx::sqlite::SqliteConnectOptions::new()
             .in_memory(true)
             .foreign_keys(false);

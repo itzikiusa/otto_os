@@ -5,14 +5,14 @@
 <script lang="ts">
   import { announce } from '../../lib/announce.svelte';
   import PemField from './PemField.svelte';
-  import { reviewRouteChange } from './routeImpact';
-  import { rotationPending, routeEdited } from './connectionRoutes';
-  import RoutePreview from './RoutePreview.svelte';
   import TunnelFields from './TunnelFields.svelte';
   import { argvWarningFor, PROD_NAME_RE } from './connection-warnings';
   import { parseConnectionUri } from './connectionUri';
   import { toastError } from '../../lib/toastError';
   import { loadErrorText } from '../../lib/loadError';
+  // New/Edit connection sheet — unified form with optional SSH tunnel toggle.
+  // Field layout: name / kind / host / port / user / database / password /
+  //   [SSH section: jump host + identity file] / first command.
   import { auth } from '../../lib/stores/auth.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import Icon from '../../lib/components/Icon.svelte';
@@ -39,11 +39,20 @@
     ondiagnose?: (probe: { message: string; hint?: string | null; detail?: string | null }) => void;
   }
   let { existing, prefill = null, onclose, onsaved, ondiagnose, kinds = ['ssh', 'mysql', 'postgres', 'redis', 'mongodb', 'clickhouse', 'custom'] }: Props = $props();
-  import { KIND_LABEL as kindLabels } from '../../lib/database/kindLabel';
+  // Display names for the kind chips / toasts (the raw enum is lowercase).
+  const kindLabels: Record<ConnectionKind, string> = {
+    ssh: 'SSH', mysql: 'MySQL', postgres: 'PostgreSQL', redis: 'Redis',
+    mongodb: 'MongoDB', clickhouse: 'ClickHouse', custom: 'Custom',
+  };
+  // Which kinds support the db field
   const hasDatabaseField = new Set<ConnectionKind>(['mysql', 'postgres', 'clickhouse', 'redis', 'mongodb']);
+  // Which kinds need host/port/user (not mongodb / custom)
   const hasHostFields = new Set<ConnectionKind>(['ssh', 'mysql', 'postgres', 'redis', 'clickhouse']);
+  // Which kinds can have a password (all except ssh by default)
   const hasPasswordField = new Set<ConnectionKind>(['mysql', 'postgres', 'redis', 'mongodb', 'clickhouse', 'custom']);
-  const jumpKinds = hasDatabaseField;
+  // Kinds whose terminal client can run ON a jump host (`params.jump`). MongoDB
+  // and Custom terminals ignore it, so they don't offer the toggle.
+  const jumpKinds = new Set<ConnectionKind>(['mysql', 'postgres', 'redis', 'clickhouse']);
   // svelte-ignore state_referenced_locally
   let name = $state(existing?.name ?? prefill?.name ?? '');
   // svelte-ignore state_referenced_locally
@@ -82,8 +91,10 @@
   let environment = $state<Environment>(existing?.environment ?? prefill?.environment ?? 'dev');
   // svelte-ignore state_referenced_locally
   let readOnly = $state(existing?.read_only ?? false);
-  // Driver tunnel and terminal jump host remain independent.
-  const tlsKinds = hasDatabaseField;
+  // ── TLS + SSH-tunnel (DB engines) ──────────────────────────────────────────
+  // These write structured objects into params.tls / params.ssh for the four DB
+  // kinds, on top of the existing flat jump/identity_file fields (left intact).
+  const tlsKinds = new Set<ConnectionKind>(['mysql', 'postgres', 'redis', 'mongodb', 'clickhouse']);
   // Engines with a meaningful session time zone (renders datetimes in this zone).
   const tzKinds = new Set<ConnectionKind>(['mysql', 'postgres', 'clickhouse']);
   type TlsMode = 'disabled' | 'preferred' | 'required';
@@ -156,6 +167,8 @@
       toastError('Couldn’t create section', e);
     }
   }
+  // SSH toggle: ON by default for 'ssh' kind, OFF for others.
+  // When editing, turn it on if jump or identity_file is already set.
   // svelte-ignore state_referenced_locally
   let sshEnabled = $state(
     kind === 'ssh' ||
@@ -310,9 +323,7 @@
     auth.isRoot && environment !== 'prod' && !dismissedProdSuggest && PROD_NAME_RE.test(`${name} ${fHost} ${fConnString}`),
   );
   // Keep enabled SSH tunnel gated by tunnel host so we never silently test or save direct!
-  const explorerMissing = $derived(tlsKinds.has(kind) && tunnelOpen && !tunHost.trim());
-  const terminalMissing = $derived(tlsKinds.has(kind) && sshEnabled && !fJump.trim());
-  const tunnelMissingHost = $derived(explorerMissing || terminalMissing);
+  const tunnelMissingHost = $derived(tlsKinds.has(kind) && tunnelOpen && !tunHost.trim());
 
   function onHostPaste(e: ClipboardEvent): void {
     const pasted = e.clipboardData?.getData('text/plain')?.trim() ?? '';
@@ -360,10 +371,8 @@
   /** The settings the shown result was measured against — editing any field
    *  afterwards clears it, so a green "Connected" never vouches for values
    *  that were never tested. */
-  let testedSig = $state('');
-  const formSig = $derived(JSON.stringify([kind, buildParams(), secret, tunnelOpen, tunHost, sshEnabled, environment, readOnly, ws.currentId]));
-  const originalTarget = untrack(() => formSig);
-  const needsTest = $derived(rotationPending(existing, secret, testResult?.ok === true, formSig === testedSig));
+  let testedSig = '';
+  const formSig = $derived(JSON.stringify([kind, buildParams(), secret, tunnelOpen, tunHost]));
   const dirtySig = $derived(JSON.stringify([buildParams(), secret, name])); // no kind: picking one is not typing
   const openedSig = untrack(() => dirtySig); // typed since opening → Esc / ✕ / backdrop ask first
   $effect(() => {
@@ -378,7 +387,7 @@
   $effect(() => () => { testSeq++; });
   async function testUnsaved(): Promise<void> {
     if (testing || !auth.isRoot) return;
-    if (typeof explorerMissing !== 'undefined' && explorerMissing) {
+    if (typeof tunnelMissingHost !== 'undefined' && tunnelMissingHost) {
       moreOpen = true;
       fieldErrors = { ...fieldErrors, tunnel: 'Enter an SSH tunnel host before testing, or turn off SSH tunnel.' };
       testResult = { ok: false, detail: 'SSH tunnel is enabled without a tunnel host.' };
@@ -420,10 +429,10 @@
     formBody?.querySelector<HTMLElement>('[aria-invalid=true], .ssh-section:has(.field-error) input')?.focus();
   }
   async function save(): Promise<void> {
-    if (busy || testing || needsTest || (!existing && !auth.isRoot) || name.trim() === '') return;
+    if (busy || (!existing && !auth.isRoot) || name.trim() === '') return;
     if (tunnelMissingHost) {
       moreOpen = true;
-      saveError = terminalMissing ? 'Enter a terminal jump host or turn off Connect via SSH.' : 'Enter an SSH tunnel host or turn off SSH tunnel before saving.';
+      saveError = 'Enter an SSH tunnel host or turn off SSH tunnel before saving.';
       fieldErrors = { tunnel: saveError };
       announce(saveError, { assertive: true });
       await focusInvalid();
@@ -443,10 +452,6 @@
     };
     if (auth.isRoot && secret !== '') body.secret = secret;
     try {
-      if (existing && auth.isRoot && routeEdited(kind, existing.params, body.params)) {
-        const snapshot = formSig;
-        if (!await reviewRouteChange(existing, body.params) || snapshot !== formSig) return;
-      }
       const saved = existing
         ? await api.patch<Connection>(`/connections/${encodeURIComponent(existing.id)}`, body)
         : await api.post<Connection>(`/workspaces/${encodeURIComponent(ws.currentId ?? '')}/connections`, body);
@@ -688,7 +693,7 @@
           <Icon name={showSecret ? 'eyeOff' : 'eye'} size={14} />
         </button>
       </div>
-      <span class="hint">{needsTest ? 'Test the new password before saving. The current password stays in Keychain until the update succeeds.' : 'Stored in the macOS Keychain — never in the database.'}</span>
+      <span class="hint">Stored in the macOS Keychain — never in the database.</span>
     </div>
   {/if}
   </fieldset>
@@ -851,16 +856,16 @@
     <div class="ssh-section">
       <div class="field">
         <label for="cf-jump">
-          {kind === 'ssh' ? 'Jump host (optional)' : 'SSH bastion / jump host'}
+          {kind === 'ssh' ? 'Jump host' : 'SSH bastion / jump host'}
+          <span class="dim">(optional)</span>
         </label>
         <input dir="ltr"
           id="cf-jump"
           class="input mono"
-          bind:value={fJump} aria-invalid={terminalMissing}
+          bind:value={fJump}
           placeholder="bastion.example.com"
           spellcheck="false"
         />
-        {#if terminalMissing}<span class="field-error">Enter a terminal jump host or turn off Connect via SSH.</span>{/if}
       </div>
 
       <div class="field">
@@ -911,9 +916,6 @@
       {#if tlsKinds.has(kind) && tunnelOpen}<span>via SSH</span>{/if}
     </div>
   {/if}
-  {#if auth.isRoot && tlsKinds.has(kind) && (sshEnabled || tunnelOpen || existingSsh || existing?.params?.jump)}
-    <RoutePreview params={buildParams()} {kind} {existing} {secret} {explorerMissing} {terminalMissing} />
-  {/if}
   <!-- Keep one live region mounted through testing, failure, edits and retry. -->
   <div class="test-result" role="status">
   {#if testing}<span class="sr-only">Testing…</span>{/if}
@@ -928,8 +930,7 @@
       {#if !testResult.ok}<p class="test-panel-msg mono">{testResult.detail}</p>{/if}
       {#if testResult.hint}<p class="test-panel-hint"><strong>What to check:</strong> {testResult.hint}</p>{/if}
       {#if testResult.warn}<p class="test-panel-warn">{testResult.warn}</p>{/if}
-      {#if !testResult.ok && existing && ondiagnose && formSig !== originalTarget}<p>{needsTest ? 'Retest the replacement password, or clear it and restore the saved settings to diagnose the current connection.' : 'Save your changes and test the saved profile before asking an agent to diagnose it.'}</p>
-      {:else if !testResult.ok && existing && ondiagnose && (kind === 'ssh' || tlsKinds.has(kind))}<div><button class="btn small" onclick={() => testResult && ondiagnose?.({ message: testResult.detail, hint: testResult.hint, detail: testResult.stderr })} data-testid="conn-diagnose"><Icon name="assistant" size={12} />Diagnose with an agent…</button></div>{/if}
+      {#if !testResult.ok && existing && ondiagnose && (kind === 'ssh' || tlsKinds.has(kind))}<div><button class="btn small" onclick={() => testResult && ondiagnose?.({ message: testResult.detail, hint: testResult.hint, detail: testResult.stderr })} data-testid="conn-diagnose"><Icon name="assistant" size={12} />Diagnose with an agent…</button></div>{/if}
     </div>
   {/if}
 
@@ -945,8 +946,8 @@
     {#if testableKinds.has(kind)}
       <button
         class="btn"
-        disabled={!auth.isRoot || testing || busy || explorerMissing}
-        title={!auth.isRoot ? 'Only the owner can test connection settings' : explorerMissing ? 'Enter a tunnel host' : 'Test these settings without saving'}
+        disabled={!auth.isRoot || testing || busy || tunnelMissingHost}
+        title={!auth.isRoot ? 'Only the owner can test connection settings' : tunnelMissingHost ? 'Enter an SSH tunnel host first, or turn off SSH tunnel' : 'Test these settings without saving'}
         onclick={testUnsaved}
       >
         {testing ? 'Testing…' : 'Test'}
@@ -954,8 +955,8 @@
     {/if}
     <button
       class="btn primary"
-      disabled={(!existing && !auth.isRoot) || busy || testing || needsTest || name.trim() === '' || tunnelMissingHost}
-      title={!existing && !auth.isRoot ? 'Only the owner can create connections' : terminalMissing ? 'Enter a terminal jump host' : explorerMissing ? 'Enter a tunnel host' : needsTest ? 'Test the new password before saving' : name.trim() === '' ? 'Enter a name first' : 'Save (⌘↵)'}
+      disabled={(!existing && !auth.isRoot) || busy || name.trim() === '' || tunnelMissingHost}
+      title={!existing && !auth.isRoot ? 'Only the owner can create connections' : tunnelMissingHost ? 'Enter an SSH tunnel host first, or turn off SSH tunnel' : name.trim() === '' ? 'Enter a name first' : 'Save (⌘↵)'}
       onclick={save}
     >
       {busy ? 'Saving…' : existing ? 'Save changes' : 'Create connection'} <span class="kbd">⌘↵</span>

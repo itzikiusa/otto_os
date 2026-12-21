@@ -47,26 +47,6 @@ impl Consent {
         self.state = RecapState::Capturing;
         Ok(())
     }
-    pub fn start_speech(&mut self, host: &str, epoch: u64) -> Result<()> {
-        if self.epoch != epoch
-            || !matches!(self.state, RecapState::AwaitingConsent | RecapState::Ready)
-            || !self.consented.contains(host)
-        {
-            return Err(Error::Forbidden(
-                "The host must consent before starting separate microphone capture".into(),
-            ));
-        }
-        self.state = RecapState::Capturing;
-        Ok(())
-    }
-    /// A speech-only interval can continue for unchanged, individually
-    /// approved tracks. A reconnect never inherits that member's consent.
-    pub fn change_speaker(&mut self, id: &str, required: BTreeSet<String>) {
-        self.epoch += 1;
-        self.required = required;
-        self.consented
-            .retain(|member| member != id && self.required.contains(member));
-    }
     pub fn interrupt(&mut self, required: BTreeSet<String>, stop: bool) {
         if self.state == RecapState::Stopped {
             return;
@@ -116,23 +96,6 @@ mod tests {
         c.consent("guest", 2, false).unwrap();
         assert_eq!(c.epoch, 3);
         assert!(!c.accepts(2));
-    }
-    #[test]
-    fn separate_tracks_keep_only_uninterrupted_approvals() {
-        let mut c = Consent::new(BTreeSet::from(["host".into(), "guest".into()]));
-        assert!(c.start_speech("host", 1).is_err());
-        c.consent("host", 1, true).unwrap();
-        c.start_speech("host", 1).unwrap();
-        c.consent("guest", 1, true).unwrap();
-        let all = BTreeSet::from(["host".into(), "guest".into(), "late".into()]);
-        c.change_speaker("late", all.clone());
-        assert!(!c.accepts(1));
-        assert!(!c.consented.contains("late"));
-        c.consent("late", 2, true).unwrap();
-        c.change_speaker("guest", all);
-        assert!(c.accepts(3));
-        assert_eq!(c.consented, BTreeSet::from(["host".into(), "late".into()]));
-        assert!(c.consent("guest", 2, true).is_err());
     }
     #[test]
     fn stopped_recaps_cannot_restart() {

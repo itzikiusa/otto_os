@@ -1,34 +1,7 @@
 import { getCollator } from '../../lib/intlCache.ts';
 import type { Repo, Session, Turn, TurnItem } from '../../lib/api/types';
 
-export type PatchGapReason =
-  | 'binary_file'
-  | 'renamed_path'
-  | 'elided_patch'
-  | 'truncated_patch'
-  | 'missing_patch'
-  | 'malformed_patch'
-  | 'delete_only_hunk';
-
-export type OverlapStatus = 'overlap' | 'disjoint' | 'unprovable';
-
-export interface OverlapAssessment {
-  status: OverlapStatus;
-  range: Span | null;
-  reasons: PatchGapReason[];
-  explanation: string;
-}
-
-type Edit = {
-  path: string;
-  time: number;
-  patch?: string;
-  turn: string;
-  tool: string;
-  truncated?: boolean;
-  elided?: boolean;
-  source: object;
-};
+type Edit = { path: string; time: number; patch?: string; turn: string; tool: string; truncated?: boolean; source: object };
 type Span = { start: number; end: number };
 type Owner = { session: Session; edits: Edit[] };
 type Input = {
@@ -37,88 +10,6 @@ type Input = {
 };
 type File = { path: string; checkout: string; owners: Map<string, Owner> };
 export const EDIT_MINUTES = 15;
-
-const BINARY_PATCH_RE = /(?:^|\n)(?:Binary files |GIT binary patch\b)/;
-const RENAME_META_RE = /(?:^|\n)(?:rename from |rename to |copy from |copy to |similarity index )/;
-
-function hasRenamedHeaders(patch: string): boolean {
-  let oldPath: string | null = null;
-  let newPath: string | null = null;
-  for (const line of patch.split('\n')) {
-    if (line.startsWith('--- ')) {
-      const p = line.slice(4).trim().replace(/^a\//, '');
-      if (p && p !== '/dev/null') oldPath = p;
-    } else if (line.startsWith('+++ ')) {
-      const p = line.slice(4).trim().replace(/^b\//, '');
-      if (p && p !== '/dev/null') newPath = p;
-      break;
-    }
-  }
-  return Boolean(oldPath && newPath && oldPath !== newPath);
-}
-
-function isValidDeleteOnlyUnifiedPatch(patch: string): boolean {
-  let left = 0, right = 0, hunks = 0, removed = 0, added = 0, headers = 0;
-  for (const text of patch.split('\n')) {
-    if (!left && !right) {
-      if (text.startsWith('+++ ') && ++headers > 1) return false;
-      if (!text.startsWith('@@')) continue;
-      const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(text);
-      if (!match) return false;
-      left = Number(match[2] ?? '1');
-      right = Number(match[4] ?? '1');
-      hunks++;
-      continue;
-    }
-    if (text.startsWith('\\ No newline')) continue;
-    if (text.startsWith('+')) { right--; added++; }
-    else if (text.startsWith('-')) { left--; removed++; }
-    else if (text.startsWith(' ')) { left--; right--; }
-    else return false;
-    if (left < 0 || right < 0) return false;
-  }
-  return !left && !right && hunks > 0 && added === 0 && removed > 0;
-}
-
-/** Classify why an individual edit cannot prove exact line coordinates, if at all. */
-export function editPatchGapReason(edit: Pick<Edit, 'patch' | 'truncated' | 'elided'>): PatchGapReason | null {
-  if (edit.elided) return 'elided_patch';
-  if (!edit.patch || !edit.patch.trim()) return 'missing_patch';
-  if (BINARY_PATCH_RE.test(edit.patch)) return 'binary_file';
-  if (RENAME_META_RE.test(edit.patch) || hasRenamedHeaders(edit.patch)) return 'renamed_path';
-  if (edit.truncated) return 'truncated_patch';
-  const spans = addedRanges(edit.patch);
-  if (spans.length === 0) {
-    return isValidDeleteOnlyUnifiedPatch(edit.patch) ? 'delete_only_hunk' : 'malformed_patch';
-  }
-  return null;
-}
-
-const GAP_PHRASE: Record<PatchGapReason, string> = {
-  binary_file: 'a binary file diff has no line hunks',
-  renamed_path: 'the patch includes a renamed or copied path',
-  elided_patch: 'patch detail was omitted from the live record',
-  truncated_patch: 'a patch was truncated before the end of the diff',
-  missing_patch: 'no unified patch was recorded for one or more edits',
-  malformed_patch: 'available patch hunks are incomplete or span multiple files',
-  delete_only_hunk: 'a deletion-only hunk has no added post-edit line numbers to compare',
-};
-
-export function formatOverlapExplanation(status: OverlapStatus, range: Span | null, reasons: readonly PatchGapReason[]): string {
-  if (status === 'overlap' && range) {
-    return range.start === range.end
-      ? `Confirmed overlap on line ${range.start} from recorded patches.`
-      : `Confirmed overlap on lines ${range.start}–${range.end} from recorded patches.`;
-  }
-  if (status === 'disjoint') {
-    return 'Recorded patches modify separate lines in this file.';
-  }
-  const phrases = reasons.map((r) => GAP_PHRASE[r]);
-  if (phrases.length === 0) return 'Overlap cannot be proven from the available patch data.';
-  if (phrases.length === 1) return `Overlap cannot be proven because ${phrases[0]}.`;
-  const last = phrases[phrases.length - 1];
-  return `Overlap cannot be proven because ${phrases.slice(0, -1).join('; ')} and ${last}.`;
-}
 
 // Only the added runs of a complete unified hunk have positive line
 // coordinates in its result. Shared context, removed lines and generated
@@ -159,7 +50,7 @@ export function addedRanges(patch?: string): Span[] {
 // immutable and may be large, so parse it once while its store holds it.
 const parsed = new WeakMap<object, Span[]>();
 function ranges(edit: Edit): Span[] {
-  if (!edit.patch || edit.elided) return [];
+  if (!edit.patch) return [];
   let spans = parsed.get(edit.source);
   if (!spans) {
     spans = addedRanges(edit.patch);
@@ -181,42 +72,6 @@ function overlap(owners: Owner[]): Span | null {
   return null;
 }
 
-/** Three-way overlap proof: confirmed hunk overlap, proven disjoint lines,
- *  or unprovable due to missing/omitted/truncated/binary/renamed patches. */
-function assessOverlap(owners: Owner[]): OverlapAssessment {
-  const hit = overlap(owners);
-  if (hit) {
-    return {
-      status: 'overlap',
-      range: hit,
-      reasons: [],
-      explanation: formatOverlapExplanation('overlap', hit, []),
-    };
-  }
-  const seen = new Set<PatchGapReason>();
-  for (const o of owners) {
-    for (const e of o.edits) {
-      const gap = editPatchGapReason(e);
-      if (gap) seen.add(gap);
-    }
-  }
-  if (seen.size > 0) {
-    const reasons = [...seen];
-    return {
-      status: 'unprovable',
-      range: null,
-      reasons,
-      explanation: formatOverlapExplanation('unprovable', null, reasons),
-    };
-  }
-  return {
-    status: 'disjoint',
-    range: null,
-    reasons: [],
-    explanation: formatOverlapExplanation('disjoint', null, []),
-  };
-}
-
 // A path must resolve inside a known local checkout, or the same exact
 // working folder when Git metadata isn't loaded. Never guess a symlink,
 // collapse '..', fold case, or join on a basename, branch or remote URL.
@@ -235,32 +90,13 @@ function* recorded(turns: readonly Turn[], items: readonly TurnItem[], since: nu
       const input = b.input as { file_path?: unknown; path?: unknown } | null;
       const path = b.result.file_path || input?.file_path || input?.path;
       if (typeof path !== 'string' || !path) continue;
-      yield {
-        path,
-        time,
-        turn: turn.id,
-        tool: b.id,
-        truncated: b.result.truncated,
-        elided: b.result.elided,
-        source: b.result,
-        patch: b.result.elided ? undefined : b.result.patch ?? undefined,
-      };
+      yield { path, time, turn: turn.id, tool: b.id, truncated: b.result.truncated, source: b.result, patch: b.result.elided ? undefined : b.result.patch ?? undefined };
     }
   }
   for (const item of items) {
     if (item.type !== 'file_change' || !item.turn_id || item.status !== 'completed' || item.error || item.parent_item_id) continue;
     const time = Date.parse(item.completed_at ?? item.updated_at);
-    if (time >= since && item.file_name) {
-      yield {
-        path: item.file_name,
-        time,
-        turn: item.turn_id,
-        tool: item.id,
-        elided: item.detail_omitted,
-        source: item,
-        patch: item.detail_omitted ? undefined : item.diff_str,
-      };
-    }
+    if (time >= since && item.file_name) yield { path: item.file_name, time, turn: item.turn_id, tool: item.id, source: item, patch: item.detail_omitted ? undefined : item.diff_str };
   }
 }
 
@@ -304,24 +140,17 @@ export function localEditFiles(
 }
 
 const EDIT_OVERLAP_COLLATOR = getCollator();
-const STATUS_RANK: Record<OverlapStatus, number> = { overlap: 0, unprovable: 1, disjoint: 2 };
 
 export function sharedEdits(
   rows: readonly { session: Session; stale: boolean }[], repos: readonly Pick<Repo, 'workspace_id' | 'path'>[], records: Input, now: number,
 ) {
-  const since = now - EDIT_MINUTES * 60_000;
-  const { loaded, files } = localEditFiles(rows, repos, records, now, since);
+  const { loaded, files } = localEditFiles(rows, repos, records, now, now - EDIT_MINUTES * 60_000);
   const shared = [];
   for (const [key, file] of files) {
     if (file.owners.size < 2) continue;
     const owners = [...file.owners.values()];
-    const assessment = assessOverlap(owners);
-    shared.push({ key, path: file.path, checkout: file.checkout, owners, range: assessment.range, overlap: assessment });
+    shared.push({ key, path: file.path, checkout: file.checkout, owners, range: overlap(owners) });
   }
-  shared.sort(
-    (a, b) =>
-      STATUS_RANK[a.overlap.status] - STATUS_RANK[b.overlap.status] ||
-      EDIT_OVERLAP_COLLATOR.compare(a.path, b.path),
-  );
-  return { loaded, shared, windowMinutes: EDIT_MINUTES, since, until: now };
+  shared.sort((a, b) => Number(!!b.range) - Number(!!a.range) || EDIT_OVERLAP_COLLATOR.compare(a.path, b.path));
+  return { loaded, shared };
 }

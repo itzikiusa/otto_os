@@ -29,7 +29,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import { onTabKey } from '../../lib/tabKeys';
   import EmptyState from '../../lib/components/EmptyState.svelte';
-  import { isCacheClipped, BUDGET_STORAGE_KEY, isReleased, releasedRows, resultBudget } from '../../lib/stores/db-result-budget';
+  import { isReleased, releasedRows, resultBudget } from '../../lib/stores/db-result-budget';
   import { findInPage } from '../../lib/findinpage.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { downloadBlob } from '../../lib/downloadBlob';
@@ -61,10 +61,6 @@
   // (and Home's DB widget) stays lean.
   import InsertActions, { insertItems } from './InsertActions.svelte';
   import { EditFlow, SET_EMPTY, SET_NULL, type RowPatch } from './EditFlow.svelte';
-  import { orderRisk, precisionRisk } from './grid-inspection';
-  import { filterPresetScope, filterPresetItems } from './grid-presets';
-  import MongoSample from './MongoSample.svelte';
-  let sampleOpen = $state(false);
   import { qid, valueLiteral } from './edit-sql';
   import { ALT_BATCH, altBatchSize, cellStr, copyWithToast, isComplex } from './results-format';
   import { newExpansionState } from '../../lib/jsonTree/expansion-plan';
@@ -76,8 +72,6 @@
   import { bufferIsRan, serverSortSql } from './server-sort';
   import { fillMenu, planFill } from './grid-fill';
   import { api } from '../../lib/api/client';
-  import { copyNumericText, confirmPrecision } from './spreadsheet-copy';
-  import { CheckedPages } from './checked-pages';
   import { carryOrDrop, carryScope, parkOpenEditors, restorePending } from './pending-carry';
   import { hiddenCols } from './hidden-cols.svelte';
   import { tableLayoutKey } from './grid-layout';
@@ -219,7 +213,7 @@
   /** The DB Assistant spawns an agent — the editor's Ask AI buttons need this too. */
   const canAssist = $derived(auth.can('agents', 'edit'));
   const cancelQuery = $derived.by<(() => void) | null>(() => {
-    const cancel = oncancel ?? (hosted ? () => void database.abortQuery(undefined, { report: true }) : null);
+    const cancel = oncancel ?? (hosted ? () => void database.abortQuery() : null);
     return cancel ? () => { cancelAsked = true; cancel(); } : null;
   });
 
@@ -299,7 +293,7 @@
         runAnnounce = 'Running query';
       } else if (!now && wasRunning) {
         runAnnounce = cancelAsked
-          ? 'Stopped waiting for the query. Check the server cancellation result.'
+          ? 'Query canceled'
           : error
             ? 'Query failed'
             : elapsed >= 1 ? `Query finished in ${elapsed} s` : 'Query finished';
@@ -307,6 +301,7 @@
       wasRunning = now;
     });
   });
+
   // ── Footer pager (single auto-limited result only) ───────────────────────────
   // `auto_limited` (the server's applied LIMIT) lives on the top-level result and
   // is present only for a single paginatable SELECT / Mongo find — never batches.
@@ -317,10 +312,13 @@
   const pageTo = $derived(offset + pageRowCount);
   // Drivers fetch one row past the page: `truncated` says a next page exists.
   const hasNextPage = $derived(pageSize > 0 && !!result?.truncated);
+  const hasOrderBy = $derived(/\border\s+by\b/i.test(statement ?? ''));
+
   // Mini widget grids are previews — cap their rendering. The main grid renders
   // ALL fetched rows via windowed virtualization (only the visible slice is in
   // the DOM), so there's no row cap there.
   const MINI_MAX = 200;
+
   // The rows we render/filter/sort over. Re-seeded whenever the upstream result
   // changes (edits run against the DB and refresh via re-query, not in place).
   // `$state.raw`: only ever REASSIGNED. A deep proxy made every filter / sort /
@@ -333,7 +331,6 @@
   // whether the view state should reset).
   let prevColKey: string | null = null;
   // The tab whose view state is live in this instance (non-reactive).
-  const checkedPages = new CheckedPages();
   let prevTabKey: string | null = null;
   // The result the live view state was built on (non-reactive): on a tab
   // switch `resultProp` is already the INCOMING tab's when the effect runs.
@@ -359,10 +356,6 @@
   $effect(() => {
     // Rows always re-seed (edits re-query, not patch in place); a new result of the SAME tab + shape carries its drafts by key (pending-carry.ts).
     const scope = untrack(() => carryScope(statement, ranNode, connectionId)), moved = (tabKey ?? null) === prevTabKey && resultProp !== shownResult ? untrack(() => carryOrDrop(flow, liveRows, colKey === prevColKey && scope === shownScope && shownTarget?.() !== false)) : null;
-    const checked = untrack(() => checkedPages.move(
-      tabKey && statement && !mini && shownTarget?.() !== false && !error ? JSON.stringify([tabKey, colKey, connectionId, ranNode, statement, database.accessRevision]) : '',
-      offset, flow.result, result, flow.editPkCols, flow.selected,
-    ));
     liveRows = result ? (mini ? result.rows.slice(0, MINI_MAX) : result.rows) : [];
     // A different query tab: park the outgoing tab's sort/search/filters and
     // un-applied edits, and bring back the incoming tab's (when its result is
@@ -404,10 +397,10 @@
     }
     // A new result clears the selection and the (index-keyed) drafts; the carried ones come back on their rows.
     flow.resetForResult();
-    if (checked.size) flow.selected = checked;
     if (moved && moved.dropped + (moved.carry ? untrack(() => restorePending(flow, moved.carry!, liveRows)) : 0) > 0) toasts.info('Some un-applied changes were dropped', moved.carry ? 'Their rows are no longer in the result.' : 'The query, its database or its connection changed, so they were not moved onto the new result.');
     compare = null; shownResult = resultProp; shownScope = scope;
   });
+
   $effect(() => { if (flow.pending.size === 0) pendingOnly = false; }); // the filter ends with the last draft
   // Tell the store how many un-applied edits the active tab holds (a tab
   // close asks before discarding them). Explorer grids only.
@@ -418,6 +411,7 @@
       database.livePendingEdits = 0;
     };
   });
+
   // Engine behind this result (drives dialect for inline edits).
   const engine = $derived(hosted ? (database.capabilities?.engine ?? null) : null);
   const rerunSafe = $derived(!!statement && isSingleRead(statement, splitModeFor(engine))); // C-082
@@ -426,6 +420,7 @@
   const layoutKey = $derived(hosted ? tableLayoutKey(connectionId, statement, engine, ranNode) : null);
   const hideScope = $derived(layoutKey ?? tabKey);
   const hiddenNow = $derived(hosted ? hiddenCols.of(hideScope, colKey).filter((n) => colKey.split('\u0001').includes(n)) : []);
+
   // "Expand JSON" mode pretty-prints complex grid cells inline (GridView grows
   // its rows to a fixed taller height so the virtualization math stays exact).
   let expandJson = $state(false);
@@ -435,6 +430,7 @@
   // it through `expansion-plan.ts`'s helpers (`setOverride`/`setExpansionMode`),
   // which bump its `version` — that is what their derived plans key on.
   let expansion = $state(newExpansionState());
+
   // Result view mode: columnar grid, one JSON object per row, or a vertical
   // row-per-record layout (like Postgres `\x` / ClickHouse FORMAT Vertical).
   // Controlled by the `viewMode` prop when the owner has a query tab to keep it
@@ -477,6 +473,7 @@
       flow.selected.size ? viewRows.slice(0, VIEW_CAP).findIndex(row => flow.selected.has(row.idx)) : -1) : -1;
     altShown = Math.max(selectedIndex + 1, altBatchSize(r?.columns.length ?? 1));
   });
+
   // ── Search / filter ─────────────────────────────────────────────────────────
   // `searchInput` is what the box shows; `search` is what filters. Above
   // SEARCH_DEBOUNCE_ROWS loaded rows the filter pass (every row, plus the
@@ -537,6 +534,7 @@
     const rows = liveRows;
     if (!filtering) untrack(() => dropScan(rows));
   });
+
   // ── Quick-filter chips, applied CLIENT-SIDE over the loaded rows ─────────────
   // "Filter:"/"Exclude:" (database.filters) narrow the grid IMMEDIATELY here — the
   // same chips also rewrite the statement so pressing Run re-queries the server
@@ -563,6 +561,7 @@
     return out;
   });
   const chipMatches = (row: unknown[]): boolean => chipsMatch(row, compiledChips, cellStr);
+
   // ── Header filter row (per column, client-side) ──────────────────────────────
   // Toggled from the toolbar; each column gets a "contains" box (plus =exact,
   // >n / <n, NULL, !NULL). Keyed by ORIGINAL column index; cleared when the
@@ -638,6 +637,7 @@
     filterRow = !filterRow;
     if (!filterRow) setColFilters({});
   }
+
   const unfilteredMemo = new WeakMap<unknown[][], ViewRow[]>();
   function unfilteredView(rows: unknown[][]): ViewRow[] {
     let v = unfilteredMemo.get(rows);
@@ -647,6 +647,7 @@
     }
     return v;
   }
+
   let asyncFiltered = $state.raw<{ key: string; rows: unknown[][]; view: ViewRow[] } | null>(null);
   let filteringBusy = $state(false);
   const filterKey = $derived.by(() => {
@@ -703,6 +704,7 @@
       return out;
     });
   });
+
   // ── Row detail side panel (grid view) ────────────────────────────────────────
   // The record under the grid's cursor, one field per line — TablePlus's
   // "row detail". Remembered per device; the panel is user-toggled, so it never
@@ -741,12 +743,14 @@
     const next = viewRows[Math.max(0, Math.min(viewRows.length - 1, pos + delta))];
     if (next) detailIdx = next.idx;
   }
+
   // ── Sort (client-side, over the filtered view) ───────────────────────────────
   // A header click cycles the primary column none → asc → desc → none; Shift+
   // click adds / flips / drops a secondary key (grid-sort.ts compares).
   let sortCol = $state<number | null>(null);
   let sortDir = $state<'asc' | 'desc' | null>(null);
   const sorting = $derived(sortCol !== null && sortDir !== null);
+
   /** Secondary sort keys after sortCol / sortDir (Shift+click a header, C-218). */
   let sortThen = $state.raw<SortKey[]>([]);
   const sortKeys = $derived<SortKey[]>(sortCol !== null && sortDir !== null ? [{ col: sortCol, dir: sortDir }, ...sortThen] : []);
@@ -757,6 +761,7 @@
     else if (sortDir === 'asc') sortDir = 'desc';
     else setSort(null);
   }
+
   // Final displayed rows: filter first, then sort (grid-sort.ts, stable). The
   // last sorted view is kept per rows array: switching back to a sorted tab
   // skips the 100k-string collator sort (150–400 ms in JSC).
@@ -768,6 +773,7 @@
     const keys = sortKeys;
     return memoSort(liveRows, base, keys.map((k) => `${k.col}|${k.dir}`).join(','), () => sortView(base, keys));
   });
+
   // Filtered/sorted rows as plain objects (for the JSON / vertical views),
   // capped. `idx` is the ORIGINAL liveRows index so per-document edits can
   // target the row's key regardless of filter/sort order.
@@ -817,6 +823,7 @@
       return o;
     });
   });
+
   // ── Edit flow ────────────────────────────────────────────────────────────────
   // Editability, cell drafts, selection, viewer / doc editor and the review
   // modal live on ONE EditFlow instance. Its inputs are pushed from here (a
@@ -834,6 +841,7 @@
   const canExport = $derived(!!connectionId && resourceAccess.can('connection',connectionId,'db_export','database','view',accessChild));
   $effect(()=>{if(connectionId)void resourceAccess.load('connection',connectionId,accessChild);});
   $effect(()=>{if(connectionId&&editAccessChild!==accessChild&&editAccessChild!==undefined)void resourceAccess.load('connection',connectionId,editAccessChild);});
+
   // `viewOrder` per view array (memoised like `unfilteredView`): a tab switch
   // back to an unchanged 100k-row view reuses it instead of re-mapping.
   const viewOrderMemo = new WeakMap<{ row: unknown[]; idx: number }[], number[]>();
@@ -874,6 +882,7 @@
     void database.capabilities?.sql;
     void flow.resolveTarget(true);
   });
+
   // "Query by value" / "Add to query": write the rebuilt query into the editor
   // AND the clipboard — never run it (the user reviews + presses Run). The query
   // is built from the active statement by the same WHERE/find-filter splicer the
@@ -889,28 +898,27 @@
       toasts.success(title, ok ? 'Query updated & copied — press Run to execute' : 'Query updated — press Run to execute'),
     );
   }
+
   // ── Quick-filter context menus (cell + header) ───────────────────────────────
   function shortLabel(v: unknown): string {
     const s = v === null || v === undefined ? 'NULL' : cellStr(v);
     return s.length > 28 ? s.slice(0, 28) + '…' : s;
   }
   /** All FKs whose `columns` include `col` — drives in-grid FK nav. */
-  const pageRisk = $derived(showPager && (hasNextPage || offset > 0) && engine !== 'mongodb' ? orderRisk(statement ?? '', flow.editPkCols) : null);
   function fksForColumn(col: string): DbForeignKey[] {
     return flow.editFks.filter((fk) => fk.columns.includes(col));
   }
+
   /** Build `SELECT * FROM <ref_table> WHERE <ref_col> = <val> [AND …] LIMIT 1`
    *  targeting the row a single-table FK points at. Every FK column is matched
    *  to its referenced column using THIS row's values (composite-FK safe). A
    *  NULL local value short-circuits to null (no navigable target). */
   function fkTargetSql(fk: DbForeignKey, rowIdx: number): string | null {
-    if (!result || result.cells_truncated || result.masked || fk.columns.length !== fk.ref_columns.length) return null;
-    if (new Set(fk.columns).size !== fk.columns.length || new Set(fk.ref_columns).size !== fk.ref_columns.length) return null;
+    if (!result) return null;
     const conds: string[] = [];
     for (let i = 0; i < fk.columns.length; i++) {
       const localCol = fk.columns[i];
-      const refCol = fk.ref_columns[i];
-      if (!refCol || result.columns.filter(c => c.name === localCol).length !== 1) return null;
+      const refCol = fk.ref_columns[i] ?? fk.ref_columns[0];
       const ci = result.columns.findIndex((c) => c.name === localCol);
       if (ci < 0) return null;
       const v = liveRows[rowIdx][ci];
@@ -923,11 +931,12 @@
       : qid(engine, fk.ref_table);
     return `SELECT * FROM ${ref} WHERE ${conds.join(' AND ')} LIMIT 1`;
   }
+
   /** C-213: the row an FK field of the detail row references — one keyed SELECT … LIMIT 1, peeked in the detail pane (the tab's result is untouched). */
   function peekFk(ci: number): Promise<QueryResult> | null {
     const fk = fksForColumn(result?.columns[ci]?.name ?? '')[0];
     const sql = fk && detailRow !== null && connectionId ? fkTargetSql(fk, detailRow) : null;
-    return sql && database.selectedConnId === connectionId && database.tab.ranCurrent?.() !== false ? api.post<QueryResult>(`${database.connBase(connectionId!)}/query`, { statement: sql, node: flow.scopeNode(), read_only: true }) : null;
+    return sql ? api.post<QueryResult>(`${database.connBase(connectionId!)}/query`, { statement: sql, node: flow.scopeNode() }) : null;
   }
   function buildCellMenuItems(ci: number, v: unknown, rowIdx: number): MenuItem[] {
     const col = result?.columns[ci]?.name;
@@ -945,13 +954,7 @@
       const sql = fkTargetSql(fk, rowIdx);
       if (sql) {
         const refLabel = fk.ref_schema ? `${fk.ref_schema}.${fk.ref_table}` : fk.ref_table;
-        items.push({ label: `→ Go to ${refLabel}`, icon: 'external', action: () => {
-          if (!connectionId || database.selectedConnId !== connectionId || database.tab.ranCurrent?.() === false) return;
-          const node = flow.scopeNode();
-          database.newTab(sql);
-          database.tab.name = fk.ref_table;
-          void database.runQuery(sql, node, { readOnly: true, strictReadOnly: true });
-        } });
+        items.push({ label: `→ Go to ${refLabel}`, icon: 'external', action: () => void database.openInNewTab(sql, { run: true, name: fk.ref_table, node: flow.scopeNode() ?? undefined }) });
       }
     }
     const fe = engine === 'mysql' || engine === 'clickhouse' || engine === 'mongodb' || engine === 'postgres' ? engine : null;
@@ -968,11 +971,7 @@
     if (items.length > 0) items.push({ separator: true });
     items.push(
       { label: 'Expand value', icon: 'maximize', action: () => flow.openCell(v, rowIdx, ci) },
-      { label: 'Copy value', icon: 'file', action: () => {
-        const text = v == null ? '' : gridText(v, ci);
-        if (precisionRisk(text)) void copyNumericText(text, 'Cell value copied', false);
-        else void copyWithToast(text);
-      } },
+      { label: 'Copy value', icon: 'file', action: () => copyWithToast(v === null || v === undefined ? '' : gridText(v, ci)) },
       { label: flow.rawDocLabel, icon: 'eye', action: () => flow.openRawDoc(rowIdx) },
     );
     if (flow.pendingValue(rowIdx, ci) !== undefined) items.push({ label: 'Revert cell edit', icon: 'undo', action: () => flow.revertCell(rowIdx, ci) });
@@ -1028,6 +1027,7 @@
       `${INT_FMT.format(literals.length)} distinct values as IN (…)`,
     ]);
   }
+
   function headerMenu(
     e: MouseEvent,
     ci: number,
@@ -1062,6 +1062,7 @@
       ...(hiddenNow.length ? [{ label: `Show all columns (${hiddenNow.length} hidden)`, icon: 'eye' as const, action: () => hiddenCols.showAll(hideScope, colKey) }] : []),
     ]);
   }
+
   // Per-chip "add value" input text (keyed by chip index).
   let addValText = $state<Record<number, string>>({});
   function submitFilterValue(i: number): void {
@@ -1071,6 +1072,7 @@
     database.chips.addFilterValue(i, text, c?.kind === 'col' ? result?.columns.find((x) => x.name === c.column)?.type_hint : null);
     addValText[i] = '';
   }
+
   // ── Export / copy (reflect the current filtered + sorted view) ───────────────
   function exportText(v: unknown): string {
     if (v === null || v === undefined) return '';
@@ -1153,20 +1155,16 @@
     if (typeof v === 'string' && /^[=+\-@]/.test(s)) s = `'${s}`;
     return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; // not-sql: CSV field quoting
   }
+
   const exportScope = $derived.by(() => {
     const parts: string[] = [];
     if (resultScope.filtered) parts.push('filtered');
     if (sorting) parts.push('sorted');
     return parts.length ? ` (${parts.join(' + ')} view)` : '';
   });
-  function copyApproval() {
-    const source = resultScope;
-    if (!source.rows.some(row => row.some(precisionRisk))) return true;
-    return confirmPrecision().then(ok => ok && source === resultScope && !filterStale);
-  }
+
   async function copyTsv(): Promise<void> {
     if (filterStale) return;
-    if (!await copyApproval()) return;
     const scope = exportScope;
     try {
       await withProgress('TSV', () => copyBuilt(tsvParts));
@@ -1202,7 +1200,6 @@
     `${INT_FMT.format(copyScopeCount)} ${resultScope.filtered ? 'filtered ' : ''}${pluralNoun(copyScopeCount, 'row')}`,
   );
   async function copyAs(kind: 'csv' | 'json' | 'markdown' | 'columns'): Promise<void> {
-    if (kind === 'csv' && !await copyApproval()) return;
     if (kind !== 'columns' && filterStale) return;
     try {
       const what = kind === 'columns' ? 'Column names copied' : `${copyScopeLabel} copied as ${kind === 'markdown' ? 'Markdown' : kind.toUpperCase()}`;
@@ -1213,6 +1210,7 @@
       toasts.error('Couldn’t copy', 'Select the text and copy it manually.');
     }
   }
+
   // Focused column quick stats (sum · avg · distinct) for `.grid-foot`.
   let focusCol = $state<number | null>(null);
   let statsColOverride = $state<number | null>(null);
@@ -1242,6 +1240,7 @@
       colStats = { col: col.name, ci, summary };
     });
   });
+
   function openStatsMenu(e: MouseEvent): void {
     if (!result) return;
     const items: MenuItem[] = [];
@@ -1263,6 +1262,7 @@
     }
     showMenu(e, items);
   }
+
   // ── Toolbar menus ────────────────────────────────────────────────────────────
   // One row, fixed height: the rarely-used verbs live in two menus (Export:
   // copy + download + export + import; ⋯) instead of a wrapping strip of
@@ -1353,7 +1353,6 @@
     const btn = e.currentTarget as HTMLElement | null;
     const items: MenuItem[] = viewport.navDrawer ? [...(mode === 'grid' ? [{ label: 'Filter row', icon: 'filter', checked: filterRow, action: toggleFilterRow }, { label: 'Row detail', icon: 'info', checked: showDetail, action: toggleDetail }] : []), ...(flow.insert.target ? [{ label: engine === 'mongodb' ? 'Insert document' : 'Add row', icon: 'plus', action: () => void flow.insert.open() }] : []), { separator: true }, ...exportItems(), { separator: true }] : [];
     if (engine === 'mongodb' && connectionId) {
-      items.push({ label: 'Field type frequencies…', disabled: !result?.rows.length, action: () => (sampleOpen = true) });
       items.push({ label: 'Aggregate pipeline…', icon: 'layers', action: () => (pipelineOpen = true) });
     }
     if (mode !== 'grid') {
@@ -1374,25 +1373,6 @@
         action: () => (expandJson = !expandJson),
       });
     }
-    if (hosted) items.push({
-      label: 'Result cache · ' + Math.ceil(resultBudget.total / 1048576) + ' MiB estimated', icon: 'grid',
-      children: [32, 64, 96, 192].map(mb => ({
-        label: mb + ' MiB' + (mb === 96 ? ' (default)' : ''), checked: resultBudget.budget === mb * 1048576,
-        action: () => {
-          resultBudget.budget = mb * 1048576;
-          try { localStorage.setItem(BUDGET_STORAGE_KEY, String(mb)); } catch { /* Session only. */ }
-          database.enforceResultBudget();
-          toasts.info('Result cache updated', 'Active queries and unsaved edits stay in memory.');
-        },
-      })),
-    });
-    if (hosted && mode === 'grid' && !result?.masked) {
-      const scope = filterPresetScope(auth.me?.id, ws.currentId, database.accessRevision, connectionId, ranNode, colKey);
-      items.push({ label: 'Grid filters', icon: 'filter', children: filterPresetItems(scope, colFiltersInput, next => {
-        setColFilters(next);
-        filterRow = true;
-      }) });
-    }
     if (mode === 'grid') items.push({ label: 'Go to column…', icon: 'search', action: () => columnsMenu(btn, true) });
     if (hosted && hideScope) items.push({ label: hiddenNow.length ? `Columns… (${hiddenNow.length} hidden)` : 'Columns…', icon: 'columns', action: () => columnsMenu(btn, false) });
     if (hosted && database.capabilities?.sql && engine !== 'mongodb' && bufferIsRan(database.tab?.statement, statement)) items.push({ label: 'Filter on the server…', icon: 'filter', action: () => void serverFilter() });
@@ -1402,14 +1382,17 @@
     if (connectionId && canAssist) items.push({ label: 'Examine with AI', icon: 'sparkle', action: examineWithAi });
     showMenu(e, items);
   }
+
   // ── Large-batch streaming export to a local file ─────────────────────────────
   // The dialog itself (format / folder / row limit / live progress) is
   // ExportDialog.svelte; it mounts fresh on every open.
   let showExportDialog = $state(false);
+
   function openExportDialog(): void {
     if (tabKey && database.tab?.ranCurrent?.() === false) return void toasts.info('Connection settings changed. Run the query again before exporting.');
     if (canExport) showExportDialog = true;
   }
+
   // Paste the query + result rows into the running agent's input (bracketed
   // paste, not auto-submitted) so it can act on the real DB state.
   // B2a: open the redacted-preview dialog instead of injecting raw text.
@@ -1440,6 +1423,7 @@
     };
     sendToAgentOpen = true;
   }
+
   // ── Examine with AI (investigate) ────────────────────────────────────────────
   // Open the embedded DB Assistant in investigate mode, seeded with the current
   // statement + a small sample of the result columns/rows. The agent runs in its
@@ -1457,6 +1441,7 @@
     if (sample.length) lines.push(`Sample rows:\n${JSON.stringify(sample, null, 2)}`);
     database.openAssist('investigate', lines.join('\n\n'));
   }
+
   // "Ask AI to fix" (from the error panel): open the DB Assistant in investigate
   // mode seeded with the failed statement + the engine error, so the agent can
   // diagnose and propose a corrected query. Same path as examineWithAi.
@@ -1468,6 +1453,7 @@
     database.openAssist('investigate', parts.join('\n\n'));
   }
 </script>
+
 {#snippet runningCard()}
   <!-- Inline running card (mini grids only — the main grid keeps its frame). -->
   <div class="rg-overlay rg-inline">
@@ -1482,6 +1468,7 @@
     </div>
   </div>
 {/snippet}
+
 {#snippet loadingFrame()}
   <!-- First run on a tab (nothing to dim yet): draw the FINAL frame — toolbar,
        grid box with its header band and row skeletons, status bar — at the
@@ -1508,6 +1495,7 @@
     </div>
   </div>
 {/snippet}
+
 <span class="sr-only" role="status">{runAnnounce}</span>
 {#if !mini && resultSets.length > 1}
   <!-- Multi-statement batch: a segmented switcher over the result sets. Errored
@@ -1657,6 +1645,7 @@
         </button>
       </div>
     {/if}
+
     {#if !mini && flow.selected.size > 0}
       <div class="sel-bar">
         <span class="sel-count">{flow.selected.size} selected{hiddenSelected ? ` (${hiddenSelected} hidden)` : ''}</span>
@@ -1691,6 +1680,7 @@
         {#if flow.editable}<span class="sel-hint">you’ll review the statement before it runs</span>{/if}
       </div>
     {/if}
+
     {#if !mini && hosted && database.filters.length > 0}
       <div class="filter-bar">
         <span class="fb-label"><Icon name="search" size={12} />Filters</span>
@@ -1730,6 +1720,7 @@
         {:else}<span class="fb-hint">{result.truncated || hasNextPage || offset > 0 ? 'in loaded rows' : 'in these rows'}</span><button class="fb-clear" onclick={() => void database.runQuery()}>Filter on server</button>{/if}
       </div>
     {/if}
+
     {#if !mini && activeColFilters.length > 0 && (!filterRow || mode !== 'grid')}
       <div class="filter-bar">
         <span class="fb-label"><Icon name="filter" size={12} />Column filters</span>
@@ -1745,6 +1736,7 @@
         <button class="fb-clear" onclick={() => setColFilters({})}>Clear</button>
       </div>
     {/if}
+
     {#if !mini && liveRows.length === 0 && !running && offset === 0}<AddRowButton {flow} variant="cta" />{/if}
     <!-- WP4: filter bar -->
     {#if engine === 'mongodb' && !mini && statement}
@@ -1912,9 +1904,7 @@
           <span class="dot">·</span>
           <span>{INT_FMT.format(result.rows_affected)} affected</span>
         {/if}
-        {#if result.truncated && isCacheClipped(result)}
-          <span class="trunc-badge" title="Use Next to continue at the first omitted row.">Page limited by result cache</span>
-        {:else if result.truncated && result.truncated_reason === 'bytes'}
+        {#if result.truncated && result.truncated_reason === 'bytes'}
           <span
             class="trunc-badge"
             title="The response reached the 32 MB size budget. Narrow the query to retrieve omitted data."
@@ -1935,7 +1925,7 @@
               onkeydown={(e) => { if (e.isComposing || e.keyCode === 229) return; const p = Number(e.currentTarget.value); if (e.key === 'Enter' && Number.isSafeInteger(p) && p >= 1) void (e.preventDefault(), database.runPage({ page: p })); }} />
             <span class="pg-range mono">rows {INT_FMT.format(pageFrom)}–{INT_FMT.format(pageTo)}</span>
             <button class="pg-btn" disabled={!hasNextPage} onclick={() => database.runPage(1)} title="Next page" aria-label="Next page">Next<Icon name="chevronRight" size={12} /></button>
-            {#if pageRisk}<span class="pg-unordered" title={pageRisk.note}>{pageRisk.label}</span>{/if}
+            {#if !hasOrderBy}<span class="pg-unordered" title="Without an ORDER BY, row order can shift between pages">unordered</span>{/if}
           </span>
         {/if}
         <span class="grow"></span>
@@ -1979,19 +1969,20 @@
     {/if}
   </div>
 {/if}
-{#if sampleOpen && result && engine === 'mongodb'}
-  <MongoSample {result} onclose={() => (sampleOpen = false)} />
-{/if}
+
 {#if flow.viewer}
   <LazyMount lazy={CellViewerLazy} what="the cell viewer" quiet onerror={() => (flow.viewer = null)} props={{ flow }} />
 {/if}
+
 {#if flow.docEditor}
   <LazyMount lazy={DocEditorLazy} what="the document editor" quiet props={{ flow }} onerror={() => (flow.docEditor = null)} />
 {/if}
+
 <InsertRowHost {flow} active={hosted && !mini} {running} result={resultProp ?? null} failed={!!error} {canModify} />
 {#if flow.rawDoc}
   <LazyMount lazy={RawDocViewerLazy} what="the document viewer" quiet props={{ flow }} onerror={() => (flow.rawDoc = null)} />
 {/if}
+
 {#if showExportDialog && connectionId && statement}
   <LazyMount
     lazy={ExportDialogLazy}
@@ -2001,6 +1992,7 @@
     onerror={() => (showExportDialog = false)}
   />
 {/if}
+
 {#if compare && result}
   <LazyMount
     lazy={RecordDiffLazy}
@@ -2016,6 +2008,7 @@
     onerror={() => (compare = null)}
   />
 {/if}
+
 {#if connectionId && pipelineMounted}
   <LazyMount
     lazy={AggregateBuilderLazy}
@@ -2032,6 +2025,7 @@
     onerror={() => { pipelineOpen = false; pipelineMounted = false; }}
   />
 {/if}
+
 {#if flow.reviewSql}
   <LazyMount
     lazy={ReviewModalLazy}
@@ -2051,6 +2045,7 @@
     onerror={() => flow.closeReview()}
   />
 {/if}
+
 {#if sendToAgentOpen && ws.current && sendToAgentPayload !== null}
   <LazyMount
     lazy={ContextPacketDialogLazy}
@@ -2066,6 +2061,7 @@
     onerror={() => (sendToAgentOpen = false)}
   />
 {/if}
+
 <style>
   .grid-wrap {
     display: flex;
@@ -2148,6 +2144,7 @@
     font-size: var(--fs-m);
     color: var(--text);
   }
+  
   .rg-overlay-text {
     font-variant-numeric: tabular-nums;
   }

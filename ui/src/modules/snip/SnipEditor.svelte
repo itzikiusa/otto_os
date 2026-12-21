@@ -9,9 +9,8 @@
   // clipboard — the user can paste into a session at any moment (R4).
   import { onMount, tick, untrack } from 'svelte';
   import { router } from '../../lib/router.svelte';
-  import { editableStorage } from './editableStorage';
-  import { auth } from '../../lib/stores/auth.svelte';
-  import { ApiError } from '../../lib/api/client';
+  import { snipApi } from '../../lib/snip';
+  import { ApiError, authedBlobUrl } from '../../lib/api/client';
   import { toasts } from '../../lib/toast.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -127,13 +126,6 @@
   }
 
   let loadSeq = 0;
-  const { snipApi, authedBlobUrl } = editableStorage(auth.me?.id, snipId, async (layers, counters, stale) => {
-    const mod = await ensureAnnoMod();
-    if (stale()) return;
-    annos = layers;
-    ({ nextId, nextBadge } = counters);
-    savedHash = mod.annosHash(layers);
-  });
   async function loadImage(): Promise<void> {
     const seq = typeof loadSeq === 'number' ? ++loadSeq : 0;
     const stale = () => destroyed || (typeof loadSeq === 'number' && seq !== loadSeq);
@@ -142,7 +134,7 @@
     try {
       // Load annotation engine in parallel with image fetch; prefer annotated copy if present.
       const modPromise = ensureAnnoMod();
-      try { acquiredUrl = await authedBlobUrl(`/snips/${encodeURIComponent(snipId)}/annotated`, stale); }
+      try { acquiredUrl = await authedBlobUrl(`/snips/${encodeURIComponent(snipId)}/annotated`); }
       catch (e) {
         if (e instanceof ApiError && e.status === 404) acquiredUrl = await snipApi.imageUrl(snipId);
         else throw e;
@@ -214,6 +206,27 @@
   let penDrawnPts = 0;
   let penDrawnId = -1;
 
+  function renderCache(
+    existing: HTMLCanvasElement | null,
+    reuse: boolean,
+    image: HTMLImageElement,
+    list: Anno[],
+    cw: number,
+    ch: number,
+    scale: number,
+  ): HTMLCanvasElement | null {
+    const mod = annoMod;
+    if (!mod) return null;
+    if (existing && reuse && existing.width === cw && existing.height === ch) return existing;
+    const c = existing ?? document.createElement('canvas');
+    c.width = cw;
+    c.height = ch;
+    const bctx = c.getContext('2d');
+    if (!bctx) return null;
+    mod.render(bctx, image, list, scale);
+    return c;
+  }
+
   function redraw(): void {
     const mod = annoMod;
     if (!canvasEl || !img || !mod) return;
@@ -231,9 +244,9 @@
       return;
     }
     const base = drafting
-      ? (baseLayer = mod.renderCache(baseLayer, baseFor === annos, img, annos, cw, ch, scale), baseFor = annos, baseLayer)
+      ? (baseLayer = renderCache(baseLayer, baseFor === annos, img, annos, cw, ch, scale), baseFor = annos, baseLayer)
       : moving
-        ? (dragBase = mod.renderCache(dragBase, true, img, annos.filter((a) => a.id !== selected), cw, ch, scale))
+        ? (dragBase = renderCache(dragBase, true, img, annos.filter((a) => a.id !== selected), cw, ch, scale))
         : null;
     if (drafting?.tool === 'highlight' && base) {
       if (!hlMask || hlMask.width !== cw || hlMask.height !== ch || hlDrawnId !== drafting.id) {
@@ -364,7 +377,7 @@
         if (deleting) return true;
         const resp = hash === null
           ? await snipApi.copy(snipId)
-          : await snipApi.saveAnnotatedPng(snipId, await flatten(img!, snapshot), snapshot);
+          : await snipApi.saveAnnotatedPng(snipId, await flatten(img!, snapshot));
         if (deleting) return true;
         if (hash !== null) savedHash = hash;
         copyState = annos !== snapshot ? 'pending' : resp.copied ? 'copied' : 'failed';
@@ -577,7 +590,22 @@
 
   function fitTextInImage(a: Anno): Anno {
     const ctx = canvasEl?.getContext('2d');
-    return img && ctx && annoMod ? annoMod.fitTextInImage(ctx, img, a) : a;
+    const mod = annoMod;
+    if (!img || !ctx || !mod) return a;
+    const maxW = Math.max(80, Math.min(img.width - 8, a.maxW ?? img.width - 8));
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.font = `600 ${a.font}px ui-sans-serif, system-ui, sans-serif`;
+    const lines = mod.wrapTextLines(ctx, a.text ?? '', maxW);
+    let width = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const w = ctx.measureText(lines[i]).width;
+      if (w > width) width = w;
+    }
+    ctx.restore();
+    const x = Math.max(4, Math.min(a.x1, img.width - width - 4));
+    const y = Math.max(4, Math.min(a.y1, img.height - a.font * 1.25 * lines.length - 4));
+    return mod.moveAnno({ ...a, maxW }, x - a.x1, y - a.y1);
   }
 
   function commitText(): void {

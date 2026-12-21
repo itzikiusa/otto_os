@@ -24,7 +24,7 @@ function chips(doc: Document, text: string): HTMLElement {
   return wrap;
 }
 
-export function renderGuideHtml(markdown: string, available?: ReadonlySet<string>): string {
+export function renderGuideHtml(markdown: string): string {
   const safe = renderMarkdownGfm(markdown);
   const doc = new DOMParser().parseFromString(`<body>${safe}</body>`, 'text/html');
   const body = doc.body;
@@ -63,13 +63,6 @@ export function renderGuideHtml(markdown: string, available?: ReadonlySet<string
 
   for (const a of Array.from(body.querySelectorAll('a[href]'))) {
     const href = a.getAttribute('href') ?? '';
-    if (available && href.startsWith('#/walkthroughs/') && !available.has(href.slice('#/walkthroughs/'.length))) {
-      // Keep inline prose readable, and remove unavailable entries from Related.
-      const li = a.parentElement;
-      if (li?.tagName === 'LI' && li.childNodes.length === 1) li.remove();
-      else a.replaceWith(...Array.from(a.childNodes));
-      continue;
-    }
     if (/^https?:/i.test(href)) {
       a.setAttribute('target', '_blank');
       a.setAttribute('rel', 'noopener noreferrer');

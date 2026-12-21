@@ -20,7 +20,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { startMockJira, brokerJira } = require('./fixtures/mock-jira.js');
+const { startMockJira } = require('./fixtures/mock-jira.js');
 
 const PLUGIN_DIR = path.join(__dirname, '..');
 const UI_DIR = path.join(PLUGIN_DIR, 'ui');
@@ -166,7 +166,7 @@ before(async () => {
     const send = (code, obj) => { s.writeHead(code, { 'Content-Type': 'application/json' }); s.end(JSON.stringify(obj)); };
     if (u.pathname === '/repos') return send(200, [{ id: 'r1', name: 'fixture', path: repoDir, remote_url: null }]);
     if (u.pathname === '/jira/accounts') return send(200, [{ id: 'acc1', label: 'Fixture Jira', base_url: `http://127.0.0.1:${jiraPort}`, email: 'e@e' }]);
-    if (u.pathname === '/jira/proxy') return brokerJira(q, send, jiraPort);
+    if (u.pathname === '/jira/credentials') return send(200, { base_url: `http://127.0.0.1:${jiraPort}`, email: 'e@e', token: 'tok' });
     if (u.pathname === '/agents/run') {
       let b = '';
       q.on('data', (c) => (b += c));

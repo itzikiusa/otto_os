@@ -9,7 +9,7 @@
   import { git } from '../../lib/stores/git.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { gitBridge } from '../../lib/diff/gitBridge.svelte';
-  import GraphFileTool from './graph/GraphFileTool.svelte';
+  import { focusAppContent } from '../../lib/announce.svelte';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
   import { detailFit, LIST_PANE, type PaneRange } from '../../lib/components/side/paneKeys';
@@ -28,7 +28,6 @@
   import { createGraphRefIndex } from './graph/graphRefIndex.svelte';
   import { createGraphViewport } from './graph/graphViewport.svelte';
   import { createGraphSelection } from './graph/graphSelection.svelte';
-  import { describeHistoryScopeAncestry } from './graph/historyScope';
   import { createRefPopover } from './graph/refPopoverState.svelte';
   import HistoryPicker from './graph/HistoryPicker.svelte';
   import RefSidebar from './graph/RefSidebar.svelte';
@@ -105,7 +104,6 @@
     get commits() { return data.commits; },
     get laneNames() { return index.laneNames; },
     get headSha() { return index.headSha; },
-    get selectedSha() { return sel.selectedSha; },
     get loadingMore() { return data.loadingMore; },
     get hasMore() { return data.hasMore; },
     loadMore: () => void data.loadMore(),
@@ -113,7 +111,6 @@
     initialScrollTop: cachedUi?.scrollTop,
     onscrolltop: (scrollTop) => graphCache.patchUi(repoId, { scrollTop }),
   });
-  const ancestryNote = $derived(describeHistoryScopeAncestry(data.scope, data.commits));
   const sel = createGraphSelection({
     get repoId() { return repoId; },
     get status() { return status; },
@@ -237,6 +234,9 @@
   }
 
   // A file's history / blame or a compare (through `gitBridge`) takes the Detail pane while open.
+  const FileHistoryLazy = lazyComponent(() => import('./FileHistoryPanel.svelte'));
+  const BlameLazy = lazyComponent(() => import('./BlamePanel.svelte'));
+  const CompareLazy = lazyComponent(() => import('./graph/ComparePane.svelte'));
   const fileTool = $derived(gitBridge.fileTool?.repoId === repoId ? gitBridge.fileTool : null);
   const detailTitle = $derived(
     fileTool ? { history: 'File history', blame: 'Blame', compare: 'Compare' }[fileTool.kind] : sel.wipSelected ? 'Changes' : 'Commit detail',
@@ -244,6 +244,20 @@
   function closeDetail(): void {
     if (fileTool) gitBridge.closeFileTool();
     else sel.closeDetail();
+  }
+  /** Move focus into the file tool on open and back to its opener (the diff
+   *  header's ⋯, still mounted under it) on close, never down to <body>. */
+  function toolFocus(el: HTMLElement): () => void {
+    const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    el.focus({ preventScroll: true });
+    return () => {
+      const hadFocus = el.contains(document.activeElement);
+      requestAnimationFrame(() => {
+        if (!hadFocus && document.activeElement && document.activeElement !== document.body) return;
+        if (prev?.isConnected) prev.focus({ preventScroll: true });
+        else void focusAppContent();
+      });
+    };
   }
 </script>
 
@@ -290,12 +304,6 @@
   <HistoryPicker head={index.headSha} onhead={(sha) => void sel.revealSha(sha, 'HEAD', { quiet: detailSheet })} branch={status.branch} busy={!!checkoutBusy || !!openWtBusy} refs={data.refs} worktrees={data.worktrees}
     currentPath={currentRepoPath} onbranch={(b) => void sel.selectBranchRow(b)} onworktree={(w) => void actions.openWorktree(w)} />
   <GraphSearchBar {repoId} scope={data.scope} onscope={(s) => void data.setScope(s)} />
-  {#if data.scope !== 'all' || ancestryNote.hasHiddenParents}
-    <div class="graph-ancestry-note" data-testid="graph-ancestry-note" title={ancestryNote.explanation}>
-      <Icon name="branch" size={12} />
-      <span><strong>{ancestryNote.label}</strong> — {ancestryNote.explanation}</span>
-    </div>
-  {/if}
   <div class="graph-panel" class:tight={vp.tight} class:single-line={vp.singleLine} bind:this={vp.panelEl} onscroll={vp.onScroll}>
     {#if data.commitsError && data.commits.length === 0}
       <LoadState what="commits" error={data.commitsError} empty loading={data.commitsLoading} onretry={() => data.retryCommits()} />
@@ -413,7 +421,15 @@
         {#if !fileTool && sel.wipSelected}<span class="dim">{plural(changeCount(status), noun)}</span>{/if}
       {/snippet}
       {#if fileTool}
-        <GraphFileTool {repoId} {fileTool} />
+        <div class="file-tool" tabindex="-1" {@attach toolFocus}>
+          {#if fileTool.kind === 'history'}
+            <LazyMount lazy={FileHistoryLazy} what="the file history" variant="panel" props={{ repoId, path: fileTool.path }} />
+          {:else if fileTool.kind === 'blame'}
+            <LazyMount lazy={BlameLazy} what="the blame view" variant="panel" props={{ repoId, path: fileTool.path, rev: fileTool.rev, line: fileTool.line }} />
+          {:else}
+            <LazyMount lazy={CompareLazy} what="the comparison" variant="panel" props={{ repoId, base: fileTool.base ?? '', rev: fileTool.rev ?? '' }} />
+          {/if}
+        </div>
       {/if}
       <!-- Stays mounted under the file tool: closing it returns to the same diff. -->
       <div class="detail-host" hidden={!!fileTool}>
@@ -599,11 +615,15 @@
     }
   }
   /* The Detail pane's body: the file tool, or the commit / WIP under it. */
+  .file-tool,
   .detail-host {
     flex: 1;
     min-height: 0;
     display: flex;
     flex-direction: column;
+  }
+  .file-tool:focus {
+    outline: none;
   }
   .detail-host[hidden] {
     display: none;
@@ -888,16 +908,6 @@
   }
 
   /* Shared utilities */
-  .graph-ancestry-note {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 4px 10px;
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    background: var(--surface);
-    border-block-end: 1px solid var(--border);
-  }
   .dim {
     color: var(--text-dim);
   }

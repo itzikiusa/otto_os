@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { trackDocument } from '../../lib/openDocument.svelte';
   import { setDraftNavigation } from './draftNavigation';
   import { rowMenu } from '../../lib/rowMenu';
   import Icon from '../../lib/components/Icon.svelte';
@@ -60,6 +59,7 @@
   const PlanTabLazy = lazyComponent(() => import('./PlanTab.svelte'));
   const MockupsTabLazy = lazyComponent(() => import('./MockupsTab.svelte'));
   const ChatTabLazy = lazyComponent(() => import('./ChatTab.svelte'));
+
   let importOpen = $state(false); const isPageActive = usePageActive();
   let draftCreating = $state(false);
   /** A failed story-list load (the store's `error`) — shown inline with Retry. */
@@ -67,6 +67,7 @@
   /** A failed open of the selected story (the store's `detailError`) — inline
    *  in the content pane with Retry. */
   const detailError = $derived(product.detailError);
+
   async function loadStories(): Promise<void> {
     try {
       await product.loadStories();
@@ -340,7 +341,6 @@
 
   /** The selected story's parent epic (breadcrumb) and epic-ness (Add child ▾). */
   const selectedStory = $derived(product.detail?.story ?? null);
-  trackDocument('product', () => selectedStory?.id === product.selectedId ? selectedStory?.title : undefined);
   const selectedParent = $derived(product.parentOf(selectedStory));
   const selectedIsEpic = $derived(
     !!selectedStory && (selectedStory.tree_kind === 'epic' || product.childrenOf(selectedStory.id).length > 0),

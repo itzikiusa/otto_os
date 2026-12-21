@@ -11,8 +11,8 @@ terminal input, presenting permissions and moderation.
    On desktop, the room opens in its own native window; your workspace and
    sidebar stay where they are. **Open room** in the Rooms lobby focuses the
    existing room window. Browser hosting keeps the inline room view.
-   Enter the name that participants should see. Guests see the live terminal viewport and room-era conversation.
-   The session owner retains scrollback access. Anyone granted control can execute commands with
+   Enter the name that participants should see. The shared terminal includes
+   its available history; anyone granted control can execute commands with
    that session's permissions.
 2. Choose **Invite someone**, select view-only or editor access, and copy the
    invitation. Each invitation is single-use and expires after ten minutes.
@@ -23,24 +23,7 @@ terminal input, presenting permissions and moderation.
    type. The host can take control back at any time, including by typing in
    the original session pane.
 5. **End room** disconnects participants and ends sharing. The underlying
-   session and agent continue running. The owner can inspect separate session
-   links before and after closing a room. Revocation disables that specific link.
-   A link label describes the intended recipient. Otto cannot identify every
-   person who has a copy.
-
-**Invitation activity** lists unused invitations and the display name supplied
-at redemption. A visit that stops before entry stays private. Revoking an unused
-invitation does not affect admitted people. Remove a participant in **People**
-to end that person's room access.
-
-**People** shows the control queue in request order. The host can grant any
-connected editor control. A reconnect clears that person's request and old
-control grants. For a handoff, finish any active recap, choose **Transfer
-hosting** beside a connected participant, then leave after the host label
-updates. Media must be rejoined. The current controller keeps control through
-the transfer. If that person leaves, terminal input returns to the session
-owner. The new host can moderate, grant existing editors control and end the
-room. The session owner keeps archive access and the ability to mint links.
+   session and agent continue running.
 
 A room shares one already-running local process. Connection terminals, remote
 SSH/database sessions and resource-bound agents are ineligible. A process exit
@@ -53,18 +36,6 @@ Chat is separate from terminal input and never becomes an agent prompt. Messages
 are attributed by the server. A room retains up to 200 messages, with a maximum
 of 4096 UTF-8 bytes per message. Chat history disappears when the room ends.
 
-An unconfirmed message stays available to resend with the same nonce. The
-composer also retains a separate draft during temporary outages. Mention
-someone using @ followed by their display name. The latest unread mention
-can be opened from the chat pane after reconnecting.
-
-**Test microphone locally** records a four-second sample that can be played
-and discarded on your device. The sample is never sent to a participant.
-The media controls report chat connectivity, connected voice mixes and the
-number of visible video streams separately. A video-only peer reconnecting
-does not affect the voice count. If the browser reports limited outgoing
-capacity, Otto reserves bandwidth for voice and lowers video quality first.
-
 Voice requires an explicit **Join audio** gesture and microphone permission.
 The host coordinates room audio; guests join after the host. Microphone mute,
 room moderation and leaving audio are separate from terminal access. The host
@@ -74,15 +45,9 @@ mixes audio for each guest without sending that guest their own microphone.
 
 The host can grant presenting permission to multiple participants. Each person
 can share one source at a time, selected through the platform's capture picker.
-Choose **Preview screen** and pick a window or tab. The client rejects full
-displays and sources whose isolation the browser cannot report. Trim the
-four edges until only the intended region is visible. **Share this region**
-sends just the preview pixels, without the original window title or system
-audio. Content appearing inside that region remains visible, including
-in-app alerts. Use **Freeze frame** before private navigation. Resizing the
-source ends sharing so the region can be checked again. The host can also
-freeze another presentation on cooperating clients. Releasing a host freeze
-leaves the presenter's own freeze intact.
+The available screen, window, application or tab choices depend on the browser
+and macOS capture implementation. A particular IDE window can be shared when
+that picker offers it. Otto does not silently select a capture source.
 
 Each viewer chooses their own grid or pinned screen. Pinning does not change
 anyone else's layout. Hidden views unsubscribe from video; a host still needs
@@ -163,10 +128,9 @@ the source window retains the capability for reopening while it stays alive.
 
 ## Performance and current limits
 
-The host coordinates WebRTC. Each presenter publishes a cropped canvas stream.
-The host forwards received tracks directly. Bandwidth estimates are upper
-bounds. When WebRTC reports outgoing capacity, Otto reduces video bitrate
-and frame rate before suspending video to reserve bandwidth for voice.
+The media topology uses the host as the WebRTC coordinator. Screens are forwarded
+as received video tracks, without canvas recapture in the production client.
+Bandwidth profiles favor the pinned screen and reduce grid/preview resolution.
 
 The synthetic native probe establishes track forwarding in WKWebView with four
 simulated participants. It does **not** establish production performance across
@@ -209,33 +173,12 @@ shared-screen samples and annotations. It produces a saved activity timeline
 and an attributed Codex draft with an overview, decisions, action items and open
 questions. The full accepted transcript is retained independently of the summary.
 
-For full capture the host prepares a recap, then every connected admitted participant opts in.
+The host prepares a recap, then every connected admitted participant opts in.
 Capture starts only after the host selects Start. A new participant, consent
 withdrawal or disconnection pauses capture and invalidates pending media work.
 Resuming requires fresh consent and a host action. Joining voice or presenting
 alone does not enable recap capture. A visible room banner shows its state.
 Only content already shared into this room is eligible for capture.
-
-With speech recognition ready, an opted-in host can choose **Start approved
-microphones only** while other participants decide. This excludes terminal
-activity, chat, annotations and screens. Late or reconnecting participants must
-opt in before their microphones are included. Other approved speakers can
-continue during a membership change. Pending recognition from the previous
-interval is discarded. Disconnecting the host pauses the entire recap.
-If two members share a microphone track, the host client immediately stops
-local capture and asks the server to pause the recap.
-
-Participants can suggest corrections to their own speaker names in the recap
-banner. During live review the owner can apply those suggestions to older
-speech, correct individual speakers, record decisions linked to event numbers,
-and accept proposed commitments. **Copy reviewed draft** includes the local
-changes. These edits survive closing and reopening the panel on the same
-page. Copy the review before leaving the page. The timeline retains its
-original attributions. Choose **Transcript only** in the archive browser to
-skip terminal and image payloads. Browsers reporting Save-Data start in
-this mode. **Redact for a task** opens a review of
-a speech or chat excerpt before saving a paused task in the chosen workspace.
-Review all text before saving because pattern matching can miss private data.
 
 Finish stops new capture and shows the remaining recognition jobs while already
 accepted speech finishes, for up to three minutes. Ending the room waits for

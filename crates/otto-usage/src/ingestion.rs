@@ -6,8 +6,6 @@
 //! commit). Never delete/recreate a corrupt journal: a failure must stop
 //! ingestion, preserving evidence for recovery.
 
-pub(crate) mod import_gaps;
-
 use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -93,8 +91,6 @@ impl IngestionJournal {
         sqlx::query("CREATE TABLE IF NOT EXISTS checkpoint_parts (path TEXT PRIMARY KEY, payload TEXT NOT NULL)")
             .execute(&pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS outbox (sequence INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL)")
-            .execute(&pool).await?;
-        sqlx::query("CREATE INDEX IF NOT EXISTS outbox_external_session ON outbox(json_extract(payload, '$.session_id')) WHERE json_extract(payload, '$.workspace_id') = 'external'")
             .execute(&pool).await?;
         if let Err(err) = Self::lightweight_health_probe(&pool).await {
             return Err(Self::diagnose_if_corrupt(&pool, err).await);
@@ -774,30 +770,6 @@ impl IngestionJournal {
             .await?;
         tx.commit().await?;
         Ok(done.rows_affected() == 1)
-    }
-
-    /// Relabel queued rows in place without touching the replay key.
-    pub(crate) async fn relink(
-        &self,
-        raw: &str,
-        provider: &str,
-        account: &str,
-        patch: &Value,
-    ) -> sqlx::Result<()> {
-        sqlx::query(
-            "UPDATE outbox SET payload = json_patch(payload, ?1)
-            WHERE json_extract(payload, '$.workspace_id') = 'external'
-              AND json_extract(payload, '$.session_id') = ?2
-              AND json_extract(payload, '$.provider') = ?3
-              AND coalesce(json_extract(payload, '$.account_id'), '') IN ('', ?4)",
-        )
-        .bind(patch.to_string())
-        .bind(raw)
-        .bind(provider)
-        .bind(account)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
     }
 
     pub async fn pending_count(&self) -> Result<u64, sqlx::Error> {

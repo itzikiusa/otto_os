@@ -39,35 +39,11 @@
     finding: Finding;
     /** Patch the board's copy with the server's updated finding. */
     onupdated: (f: Finding) => void;
-    /** Disable all mutations when repository/workspace ownership isn't verified. */
-    disabled?: boolean;
-    /** Tooltip shown on disabled controls when `disabled` is true. */
-    disabledReason?: string | null;
-    /** Saved unsafe-fix annotation blocking one-click auto-apply (OT-15.07). */
-    unsafeFixBlockedReason?: string | null;
   }
-  let {
-    finding,
-    onupdated,
-    disabled = false,
-    disabledReason = null,
-    unsafeFixBlockedReason = null,
-  }: Props = $props();
+  let { finding, onupdated }: Props = $props();
 
   // Which action is in flight (disables the whole bar). Empty = idle.
   let busy = $state('');
-  let actionSeq = 0;
-  let lastFindingId = '';
-  $effect(() => {
-    const id = finding.id;
-    if (lastFindingId !== '' && lastFindingId !== id) {
-      actionSeq++;
-      busy = '';
-      jiraOpen = false;
-      jiraKey = '';
-    }
-    lastFindingId = id;
-  });
   // The busy line is spoken through the shell's announcer (an inserted
   // status element is silent); the two buttons that relabel themselves are not.
   $effect(() => {
@@ -111,27 +87,16 @@
     fn: () => Promise<Finding>,
     ok: string,
   ): Promise<void> {
-    if (busy || (typeof disabled === 'boolean' && disabled)) return;
-    const targetId = finding.id;
-    const targetRepoId = finding.repo_id;
-    const targetReviewId = finding.review_id;
-    const seq = typeof actionSeq === 'number' ? ++actionSeq : 0;
-    const stillCurrent = (): boolean =>
-      !(typeof destroyed === 'boolean' && destroyed)
-      && finding.id === targetId
-      && finding.repo_id === targetRepoId
-      && finding.review_id === targetReviewId
-      && (typeof actionSeq !== 'number' || actionSeq === seq);
+    if (busy) return;
     busy = label;
     try {
       const f = await fn();
-      if (!stillCurrent()) return;
       onupdated(f);
       toasts.success(ok);
     } catch (e) {
-      if (stillCurrent()) toastError(`Couldn’t ${label}`, e);
+      toastError(`Couldn’t ${label}`, e);
     } finally {
-      if (typeof actionSeq !== 'number' || actionSeq === seq) busy = '';
+      busy = '';
     }
   }
 
@@ -141,126 +106,59 @@
     fn: () => Promise<{ finding: Finding; session_id?: string | null }>,
     ok: string,
   ): Promise<void> {
-    if (busy || (typeof disabled === 'boolean' && disabled)) return;
-    const targetId = finding.id;
-    const targetRepoId = finding.repo_id;
-    const targetReviewId = finding.review_id;
-    const seq = typeof actionSeq === 'number' ? ++actionSeq : 0;
-    const stillCurrent = (): boolean =>
-      !(typeof destroyed === 'boolean' && destroyed)
-      && finding.id === targetId
-      && finding.repo_id === targetRepoId
-      && finding.review_id === targetReviewId
-      && (typeof actionSeq !== 'number' || actionSeq === seq);
+    if (busy) return;
     busy = label;
     try {
       const resp = await fn();
-      if (!stillCurrent()) return;
       onupdated(resp.finding);
       toasts.success(ok, resp.session_id ? 'Agent session started — watch it in Agents.' : undefined);
     } catch (e) {
-      if (stillCurrent()) toastError(`Couldn’t ${label}`, e);
+      toastError(`Couldn’t ${label}`, e);
     } finally {
-      if (typeof actionSeq !== 'number' || actionSeq === seq) busy = '';
+      busy = '';
     }
   }
 
-  async function doFix(): Promise<void> {
-    if (unsafeFixBlockedReason) {
-      const proceed = await confirmer.ask(
-        `This suggested fix was annotated as unsafe and auto-apply is blocked:\n\n${unsafeFixBlockedReason}\n\nLaunch a manual fix session anyway?`,
-        {
-          title: 'Unsafe suggested fix blocked',
-          confirmLabel: 'Run manual fix anyway',
-          danger: true,
-        },
-      );
-      if (!proceed) return;
-    }
-    const id = finding.id;
-    void runAgent('ask agent to fix', () => fixFinding(id), 'Fix agent started');
-  }
-  interface VerifyFindingPayload {
-    finding: Finding;
-    session_id?: string | null;
-    note?: string | null;
-    outcome?: 'verified' | 'failed' | 'unverified';
-    verified_commit?: string | null;
-    baseline_commit?: string | null;
-    baseline_outcome?: 'failed' | 'passed' | 'unverified' | null;
-    baseline_summary?: string | null;
-    fixed_summary?: string | null;
+  function doFix(): void {
+    void runAgent('ask agent to fix', () => fixFinding(finding.id), 'Fix agent started');
   }
   function doVerify(): void {
-    // Verify is judged synchronously and is evidence-based: read the explicit
-    // latest `outcome` separate from historical `finding.status` (OT-15.28) so
-    // re-verifying a previously verified finding never shows a false "Verified"
-    // toast when the latest check is unverified or failed.
-    if (busy || (typeof disabled === 'boolean' && disabled)) return;
-    const targetId = finding.id;
-    const targetRepoId = finding.repo_id;
-    const targetReviewId = finding.review_id;
-    const seq = typeof actionSeq === 'number' ? ++actionSeq : 0;
-    const stillCurrent = (): boolean =>
-      !(typeof destroyed === 'boolean' && destroyed)
-      && finding.id === targetId
-      && finding.repo_id === targetRepoId
-      && finding.review_id === targetReviewId
-      && (typeof actionSeq !== 'number' || actionSeq === seq);
+    // Verify is judged synchronously and is evidence-based: say plainly when
+    // it did NOT verify (and why) instead of a generic "started" toast.
+    if (busy) return;
     busy = 'verify';
-    verifyFinding(targetId)
-      .then((raw) => {
-        const resp = raw as VerifyFindingPayload;
-        if (!stillCurrent()) return;
+    verifyFinding(finding.id)
+      .then((resp) => {
         onupdated(resp.finding);
-        const latestOutcome =
-          resp.outcome ?? (resp.finding.status === 'verified' ? 'verified' : 'unverified');
-        if (latestOutcome === 'verified') {
-          const beforeAfter =
-            resp.baseline_outcome && resp.baseline_commit
-              ? `Before (${resp.baseline_commit.slice(0, 8)}): ${resp.baseline_outcome} → After: ${resp.note ?? 'passed'}`
-              : (resp.note ?? undefined);
-          toasts.success('Verified', beforeAfter);
-        } else if (latestOutcome === 'failed') {
-          const detail =
-            resp.finding.status === 'verified'
-              ? `${resp.note ?? 'Linked test failed.'} (Prior verification remains in history.)`
-              : (resp.note ?? undefined);
-          toasts.error('Linked test didn’t pass', detail);
+        if (resp.finding.status === 'verified') {
+          toasts.success('Verified', resp.note ?? undefined);
         } else {
-          const detail =
-            resp.finding.status === 'verified'
-              ? `${resp.note ?? 'Latest check could not verify the fix.'} (Prior verification remains in history.)`
-              : (resp.note ?? undefined);
-          toasts.warn('Not verified', detail);
+          toasts.warn('Not verified', resp.note ?? undefined);
         }
       })
       .catch((e: unknown) => {
-        if (stillCurrent()) toastError('Couldn’t verify the finding', e);
+        toastError('Couldn’t verify the finding', e);
       })
       .finally(() => {
-        if (typeof actionSeq !== 'number' || actionSeq === seq) busy = '';
+        busy = '';
       });
   }
   function doRegressionTest(): void {
-    const id = finding.id;
     void runAgent(
       'add regression test',
-      () => regressionTestFinding(id),
+      () => regressionTestFinding(finding.id),
       'Regression-test agent started',
     );
   }
   async function resolveFinding(kind: 'waive' | 'false_positive'): Promise<void> {
-    if (busy || (typeof disabled === 'boolean' && disabled)) return;
+    if (busy) return;
     const id = finding.id;
-    const targetRepoId = finding.repo_id;
-    const targetReviewId = finding.review_id;
     const waive = kind === 'waive';
     const reason = await confirmer.promptText(
       `Record why “${finding.title || finding.body.split('\n')[0]}” ${waive ? 'is being waived' : 'is a false positive'}. The reason stays in its history.`,
       { title: waive ? 'Waive finding' : 'Mark false positive', confirmLabel: waive ? 'Waive' : 'Mark false positive', placeholder: 'Reason' },
     );
-    if (!reason || (typeof destroyed === 'boolean' && destroyed) || (typeof disabled === 'boolean' && disabled) || finding.id !== id || finding.repo_id !== targetRepoId || finding.review_id !== targetReviewId) return;
+    if (!reason || finding.id !== id) return;
     await run(
       waive ? 'waive' : 'mark false positive',
       () => waive ? waiveFinding(id, reason) : falsePositiveFinding(id, reason),
@@ -271,34 +169,24 @@
     void resolveFinding('false_positive');
   }
   function doRequireApproval(): void {
-    const id = finding.id;
-    void run('require approval', () => requireApprovalFinding(id), 'Approval required');
+    void run('require approval', () => requireApprovalFinding(finding.id), 'Approval required');
   }
   function doRepoRule(): void {
     // The repo-rule endpoint returns the RepoRule, not the Finding; refetch is
     // driven by the WS finding_updated. We just toast + note success here.
-    if (busy || (typeof disabled === 'boolean' && disabled)) return;
-    const snap = finding;
-    const seq = typeof actionSeq === 'number' ? ++actionSeq : 0;
-    const stillCurrent = (): boolean =>
-      !(typeof destroyed === 'boolean' && destroyed)
-      && finding.id === snap.id
-      && finding.repo_id === snap.repo_id
-      && finding.review_id === snap.review_id
-      && (typeof actionSeq !== 'number' || actionSeq === seq);
+    if (busy) return;
     busy = 'add to repo rule';
-    findingToRepoRule(snap.id, {})
+    findingToRepoRule(finding.id, {})
       .then(() => {
-        if (!stillCurrent()) return;
         // Reflect the link locally so the button disables until the WS refetch.
-        onupdated({ ...snap, repo_rule_id: 'pending' });
+        onupdated({ ...finding, repo_rule_id: 'pending' });
         toasts.success('Added to repo rules', 'It will be injected into future agent sessions.');
       })
       .catch((e: unknown) => {
-        if (stillCurrent()) toastError('Couldn’t add it to the repository rules', e);
+        toastError('Couldn’t add it to the repository rules', e);
       })
       .finally(() => {
-        if (typeof actionSeq !== 'number' || actionSeq === seq) busy = '';
+        busy = '';
       });
   }
 
@@ -345,10 +233,8 @@
       toasts.warn('Enter a project or team key');
       return;
     }
-    if (busy || (typeof disabled === 'boolean' && disabled) || (typeof jiraConfirming === 'boolean' && jiraConfirming) || (typeof destroyed === 'boolean' && destroyed)) return;
+    if (busy || (typeof jiraConfirming === 'boolean' && jiraConfirming) || (typeof destroyed === 'boolean' && destroyed)) return;
     const findingId = finding.id;
-    const targetRepoId = finding.repo_id;
-    const targetReviewId = finding.review_id;
     const findingTitle = finding.title || finding.body.split('\n')[0];
     if (typeof jiraConfirming === 'boolean') jiraConfirming = true;
     // Several tracker accounts connected: the server won't guess which one — ask.
@@ -357,7 +243,7 @@
     try {
       try {
         const accounts = await listIssueAccounts();
-        if ((typeof destroyed === 'boolean' && destroyed) || (typeof disabled === 'boolean' && disabled) || finding.id !== findingId || finding.repo_id !== targetRepoId || finding.review_id !== targetReviewId) return;
+        if ((typeof destroyed === 'boolean' && destroyed) || finding.id !== findingId) return;
         if (accounts.length > 1) {
           const picked = await confirmer.choose(`Which account should ${key} be created in?`, {
             title: 'Choose an issue-tracker account',
@@ -366,7 +252,7 @@
               value: a.id,
             })),
           });
-          if (!picked.value || (typeof destroyed === 'boolean' && destroyed) || (typeof disabled === 'boolean' && disabled) || finding.id !== findingId || finding.repo_id !== targetRepoId || finding.review_id !== targetReviewId) return;
+          if (!picked.value || (typeof destroyed === 'boolean' && destroyed) || finding.id !== findingId) return;
           account = accounts.find((a) => a.id === picked.value);
         } else {
           account = accounts[0];
@@ -384,71 +270,69 @@
         what: findingTitle,
         who: 'Everyone with access to the project; watchers may be notified.',
       });
-      if (!ok || busy || (typeof destroyed === 'boolean' && destroyed) || (typeof disabled === 'boolean' && disabled) || finding.id !== findingId || finding.repo_id !== targetRepoId || finding.review_id !== targetReviewId) return;
+      if (!ok || busy || (typeof destroyed === 'boolean' && destroyed) || finding.id !== findingId) return;
     } finally {
       if (typeof jiraConfirming === 'boolean') jiraConfirming = false;
     }
-    const seq = typeof actionSeq === 'number' ? ++actionSeq : 0;
     busy = 'convert to Jira';
     try {
       const f = await findingToJira(findingId, { project_key: key, account_id: account?.id });
-      if ((typeof destroyed === 'boolean' && destroyed) || finding.id !== findingId || finding.repo_id !== targetRepoId || finding.review_id !== targetReviewId || (typeof actionSeq === 'number' && actionSeq !== seq)) return;
+      if ((typeof destroyed === 'boolean' && destroyed) || finding.id !== findingId) return;
       onupdated(f);
       toasts.success(`${tracker} issue created`, f.jira_key ?? undefined);
       jiraOpen = false;
       jiraKey = '';
     } catch (e) {
       // 400 {code:'invalid'} when no account is configured — show its message.
-      if (!(typeof destroyed === 'boolean' && destroyed) && finding.id === findingId) toastError(`Couldn’t convert it to a ${tracker} issue`, e);
+      if (!(typeof destroyed === 'boolean' && destroyed)) toastError(`Couldn’t convert it to a ${tracker} issue`, e);
     } finally {
-      if (typeof actionSeq !== 'number' || actionSeq === seq) busy = '';
+      busy = '';
     }
   }
 
   // --- Overflow menu (accept / waive / approve / reject) ---------------------
   function openOverflow(e: MouseEvent): void {
-    const locked = disabled || !!busy;
     const items: MenuItem[] = [
       {
         label: convertedLabel ?? 'Convert to issue…',
         icon: 'ticket',
-        disabled: !canJira || locked,
+        disabled: !canJira || !!busy,
         action: openJira,
       },
       {
         label: finding.linked_test ? 'Regression test added' : 'Add regression test',
         icon: 'check',
-        disabled: !canRegressionTest || locked,
+        disabled: !canRegressionTest || !!busy,
         action: doRegressionTest,
       },
       {
         label: finding.repo_rule_id ? 'In repo rules' : 'Add to repo rules',
         icon: 'book',
-        disabled: !canRepoRule || locked,
+        disabled: !canRepoRule || !!busy,
         action: doRepoRule,
       },
       {
         label: finding.requires_human_approval ? 'Approval required' : 'Require human approval',
         icon: 'userCheck',
-        disabled: !canRequireApproval || locked,
+        disabled: !canRequireApproval || !!busy,
         action: doRequireApproval,
       },
       {
         label: 'Mark false positive…',
         icon: 'eyeOff',
-        disabled: !canFalsePositive || locked,
+        disabled: !canFalsePositive || !!busy,
         action: doFalsePositive,
       },
       { separator: true },
     ];
     items.push({
       label: 'Accept',
-      disabled: !canAccept || locked,
-      action: () => { const id = finding.id; void run('accept', () => acceptFinding(id), 'Accepted'); },
+      disabled: !canAccept || !!busy,
+      action: () => void run('accept', () => acceptFinding(finding.id), 'Accepted'),
     });
     items.push({
       label: 'Waive…',
-      disabled: !canWaive || locked,
+      disabled: !canWaive || !!busy,
       action: () => void resolveFinding('waive'),
     });
     ctxMenu.show(e, items);
@@ -460,11 +344,11 @@
     <span class="fa-gate-text">This finding needs a human decision. Approving accepts it; denying marks it a false positive.</span>
     <ApprovalActions
       busy={busy === 'approve' ? 'approve' : busy === 'deny' ? 'deny' : null}
-      disabled={disabled || !!busy}
+      disabled={!!busy}
       denyTarget="this finding"
       denyTitle="Deny finding"
-      onapprove={() => { const id = finding.id; return run('approve', () => approveFinding(id, 'approve'), 'Approved'); }}
-      ondeny={(reason) => { const id = finding.id; return run('deny', () => approveFinding(id, 'reject', reason ?? undefined), 'Denied'); }}
+      onapprove={() => run('approve', () => approveFinding(finding.id, 'approve'), 'Approved')}
+      ondeny={(reason) => run('deny', () => approveFinding(finding.id, 'reject', reason ?? undefined), 'Denied')}
     />
   </div>
 {:else if finding.approval_decision && finding.approved_at}
@@ -477,28 +361,21 @@
   </div>
 {/if}
 
-{#if unsafeFixBlockedReason}
-  <div class="fa-unsafe-block" role="note" aria-label="Unsafe fix blocked">
-    <Icon name="warning" size={12} />
-    <span><strong>Auto-apply blocked:</strong> {unsafeFixBlockedReason}</span>
-  </div>
-{/if}
-
 <div class="fa">
   <button
     class="btn small"
-    disabled={disabled || !canFix || !!busy}
-    onclick={() => void doFix()}
-    title={disabled && disabledReason ? disabledReason : unsafeFixBlockedReason ? `Unsafe fix blocked: ${unsafeFixBlockedReason}` : canFix ? 'Start an agent session that fixes this finding' : 'Only open or accepted findings can be sent for a fix'}
+    disabled={!canFix || !!busy}
+    onclick={doFix}
+    title={canFix ? 'Start an agent session that fixes this finding' : 'Only open or accepted findings can be sent for a fix'}
   >
     <Icon name="zap" size={12} />
-    {busy === 'ask agent to fix' ? 'Starting…' : unsafeFixBlockedReason ? 'Fix blocked (override…)' : 'Ask agent to fix'}
+    {busy === 'ask agent to fix' ? 'Starting…' : 'Ask agent to fix'}
   </button>
   <button
     class="btn small"
-    disabled={disabled || !canVerify || !!busy}
+    disabled={!canVerify || !!busy}
     onclick={doVerify}
-    title={disabled && disabledReason ? disabledReason : canVerify ? 'Check the evidence that this finding is resolved' : 'Accept or fix the finding first'}
+    title={canVerify ? 'Check the evidence that this finding is resolved' : 'Accept or fix the finding first'}
   >
     <Icon name="check" size={12} />
     {busy === 'verify' ? 'Verifying…' : 'Verify resolved'}
@@ -508,14 +385,13 @@
   {/if}
   <button
     class="icon-btn fa-overflow"
-    disabled={disabled}
     onclick={openOverflow}
     aria-label="More actions for this finding"
-    title={disabled && disabledReason ? disabledReason : 'More actions for this finding'}
+    title="More actions for this finding"
   ><Icon name="more" size={14} /></button>
 </div>
 
-{#if jiraOpen && !disabled}
+{#if jiraOpen}
   <div class="fa-jira">
     <input dir="auto"
       class="fa-jira-input"
@@ -528,7 +404,7 @@
       }}
     />
     <button class="btn small ghost" disabled={!!busy} onclick={cancelJira}>Cancel</button>
-    <button class="btn small primary" disabled={disabled || !!busy || !jiraKey.trim()} onclick={() => void submitJira()}>
+    <button class="btn small primary" disabled={!!busy || !jiraKey.trim()} onclick={() => void submitJira()}>
       {busy === 'convert to Jira' ? 'Creating…' : 'Create issue…'}
     </button>
   </div>
@@ -560,18 +436,6 @@
     flex: 1 1 220px;
     min-width: 0;
     font-size: var(--fs-s);
-  }
-  .fa-unsafe-block {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    margin-block-start: 8px;
-    padding: 6px 10px;
-    border: 1px solid color-mix(in srgb, var(--danger) 45%, var(--border));
-    border-radius: var(--radius-s);
-    background: var(--danger-soft);
-    color: var(--text);
-    font-size: var(--fs-xs);
   }
   .fa-busy {
     font-size: var(--fs-xs);

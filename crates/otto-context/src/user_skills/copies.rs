@@ -21,7 +21,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// `<library>/provider-skills-backup/`: where replaced or removed hand-edited
 /// provider copies are kept.
@@ -35,7 +35,7 @@ const HASHES_FILE: &str = ".otto-managed-hashes.json";
 
 /// A hand-edited provider copy Otto moved aside before replacing or removing
 /// it. Paths are display strings: this is what the UI tells the person.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct KeptCopy {
     /// The provider copy that was replaced or removed (`~/.claude/skills/<name>`).
     pub copy: String,

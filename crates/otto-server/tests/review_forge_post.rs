@@ -8,12 +8,8 @@
 //!   second approve sends nothing (the posted 0→1 claim);
 //! - a 500 leaves it unposted (never "posted" on a failed call), releases the
 //!   claim, and a later approve posts it;
-//! - a rejected inline anchor (GitLab 400 on the positioned discussion) requires
-//!   explicit confirmation (`allow_general_fallback: true`) before falling back
-//!   to ONE general note that cites `a.rs:3`;
-//! - previewing and posting a deletion (`old`) and addition (`new`) on the same
-//!   file preserves `side` and reviewed `commit_id`, and `PATCH {line}` re-anchors
-//!   an outdated draft.
+//! - a rejected inline anchor (GitLab 400 on the positioned discussion) falls
+//!   back to ONE general note that cites `a.rs:3`.
 use otto_core::domain::{CommentSeverity, GitProviderKind, ReviewComment};
 use otto_server::ServerCtx;
 use otto_state::{DbPool, NewGitAccount, NewRepo};
@@ -67,22 +63,6 @@ impl Forge {
                 self.origin, comment.id
             ))
             .bearer_auth(&self.token)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), 200);
-        resp.json().await.unwrap()
-    }
-
-    async fn approve_with(&self, comment: &ReviewComment, body: Value) -> Value {
-        let resp = self
-            .http
-            .post(format!(
-                "{}/pr-review-comments/{}/approve",
-                self.origin, comment.id
-            ))
-            .bearer_auth(&self.token)
-            .json(&body)
             .send()
             .await
             .unwrap();
@@ -270,7 +250,7 @@ async fn a_rejected_anchor_falls_back_to_a_general_note_citing_the_line() {
             ResponseTemplate::new(400)
                 .set_body_json(json!({"message": "400 Bad request - line_code is invalid"})),
         )
-        .expect(2)
+        .expect(1)
         .mount(&f.gitlab)
         .await;
     Mock::given(method("POST"))
@@ -282,155 +262,23 @@ async fn a_rejected_anchor_falls_back_to_a_general_note_citing_the_line() {
         .await;
     let c = f.comment(Some("a.rs"), Some(3)).await;
 
-    // 1. Without explicit confirmation: never silently degrades to a general note.
-    let unconfirmed = f.approve(&c).await;
-    assert_eq!(unconfirmed["posted"], false);
-    assert_eq!(unconfirmed["state"], "draft");
-    assert_eq!(unconfirmed["needs_fallback_confirmation"], true);
-    assert_eq!(
-        f.posts().await.len(),
-        1,
-        "only the rejected inline discussion; zero general notes before confirmation"
-    );
-
-    // 2. With explicit confirmation (`allow_general_fallback: true`): posts ONE general note citing a.rs:3.
-    let posted = f
-        .approve_with(&c, json!({ "allow_general_fallback": true }))
-        .await;
+    let posted = f.approve(&c).await;
     assert_eq!(
         posted["posted"], true,
-        "confirmed general-comment fallback posts the finding"
+        "an approved finding is not silently dropped"
     );
-    assert_eq!(posted["posted_as_general_fallback"], true);
     let posts = f.posts().await;
     assert_eq!(
         posts.len(),
-        3,
-        "two positioned attempts, then one confirmed general note"
+        2,
+        "the positioned discussion, then one general note"
     );
     assert!(posts[0].url.path().ends_with("/discussions"));
-    assert!(posts[1].url.path().ends_with("/discussions"));
-    assert!(posts[2].url.path().ends_with("/notes"));
-    let body: Value = serde_json::from_slice(&posts[2].body).unwrap();
+    assert!(posts[1].url.path().ends_with("/notes"));
+    let body: Value = serde_json::from_slice(&posts[1].body).unwrap();
     assert!(
         body["body"].as_str().unwrap().contains("a.rs:3"),
         "the fallback cites the location: {body}"
     );
     f.gitlab.verify().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn http_preview_and_approve_preserve_deletion_and_addition_sides_and_reanchor() {
-    let f = boot().await;
-    let sha_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    let diff = "\
-diff --git a/src/auth.rs b/src/auth.rs
---- a/src/auth.rs
-+++ b/src/auth.rs
-@@ -10,3 +10,3 @@
- fn check() {
--    allow_all();
-+    require_token();
- }
-";
-    f.ctx
-        .reviews_store
-        .set_diff(&f.review_id, diff)
-        .await
-        .unwrap();
-    f.ctx
-        .reviews_store
-        .set_run_context(
-            &f.review_id,
-            &otto_state::ReviewRunContext {
-                source_branch: Some("feat".into()),
-                cwd: None,
-                head_sha: Some(sha_b.into()),
-            },
-        )
-        .await
-        .unwrap();
-    Mock::given(method("GET"))
-        .and(path(MR))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "iid": 7,
-            "title": "PR",
-            "state": "opened",
-            "source_branch": "feat",
-            "target_branch": "main",
-            "updated_at": "2026-12-20T00:00:00Z",
-            "web_url": "https://gitlab.example/team/app/-/merge_requests/7",
-            "diff_refs": {"base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "start_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "head_sha": sha_b}
-        })))
-        .mount(&f.gitlab)
-        .await;
-    Mock::given(method("GET"))
-        .and(path(format!("{MR}/discussions")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
-        .mount(&f.gitlab)
-        .await;
-    Mock::given(method("GET"))
-        .and(path(format!("{MR}/approvals")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
-        .mount(&f.gitlab)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/api/v4/user"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 1})))
-        .mount(&f.gitlab)
-        .await;
-    Mock::given(method("POST"))
-        .and(path(format!("{MR}/discussions")))
-        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
-            "id": "d-11",
-            "notes": [{"id": 77, "body": "ok", "author": {"name": "owner"}, "created_at": "2026-12-20T00:00:00Z"}]
-        })))
-        .mount(&f.gitlab)
-        .await;
-
-    let c_del = f.comment(Some("src/auth.rs"), Some(11)).await;
-    let c_add = f.comment(Some("src/auth.rs"), Some(99)).await;
-
-    // Preview deletion (side=old) → ready, preserves commit_id & side=old, sends 0 POSTs.
-    let prev_del = f
-        .approve_with(&c_del, json!({ "side": "old", "preview": true }))
-        .await;
-    assert_eq!(prev_del["posted"], false);
-    assert_eq!(prev_del["anchor"]["side"], "old");
-    assert_eq!(prev_del["anchor"]["commit_id"], sha_b);
-    assert!(f.posts().await.is_empty());
-
-    // Preview outdated addition line 99 → flagged outdated_needs_reanchor.
-    let prev_out = f
-        .approve_with(&c_add, json!({ "side": "new", "preview": true }))
-        .await;
-    assert_eq!(prev_out["outdated_needs_reanchor"], true);
-
-    // Re-anchor c_add to line 11 via PATCH, then post both deletion + addition.
-    let reanchored: Value = f
-        .http
-        .patch(format!("{}/pr-review-comments/{}", f.origin, c_add.id))
-        .bearer_auth(&f.token)
-        .json(&json!({ "line": 11 }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(reanchored["line"], 11);
-
-    let p_del = f.approve_with(&c_del, json!({ "side": "old" })).await;
-    let p_add = f.approve_with(&c_add, json!({ "side": "new" })).await;
-    assert_eq!(p_del["posted"], true);
-    assert_eq!(p_add["posted"], true);
-
-    let posts = f.posts().await;
-    assert_eq!(posts.len(), 2);
-    let b0: Value = serde_json::from_slice(&posts[0].body).unwrap();
-    let b1: Value = serde_json::from_slice(&posts[1].body).unwrap();
-    assert_eq!(b0["position"]["old_line"], 11);
-    assert!(b0["position"].get("new_line").is_none());
-    assert_eq!(b1["position"]["new_line"], 11);
-    assert!(b1["position"].get("old_line").is_none());
 }

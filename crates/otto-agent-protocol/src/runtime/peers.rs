@@ -11,9 +11,7 @@ use otto_core::agent_runtime::{
 };
 use otto_core::{Error, Id, Result};
 
-use super::{
-    children, delegation, inherit_embedded_origin, is_busy, worktree_writers, AgentRuntime,
-};
+use super::{children, delegation, inherit_embedded_origin, is_busy, AgentRuntime};
 
 impl AgentRuntime {
     /// Resolve a custom provider slug (e.g. `"claudework"`) via the host's
@@ -162,11 +160,8 @@ impl AgentRuntime {
 
         let only_slug_meta = req.meta.as_ref().is_none_or(|m| {
             m.as_object().is_some_and(|o| {
-                o.keys().all(|k| {
-                    k == otto_core::agent_runtime::PROVIDER_SLUG_META_KEY
-                        || k == worktree_writers::WORKTREE_ISOLATION_META_KEY
-                        || k == worktree_writers::COMPETING_WRITER_POLICY_META_KEY
-                })
+                o.keys()
+                    .all(|k| k == otto_core::agent_runtime::PROVIDER_SLUG_META_KEY)
             })
         });
         let flow_worker = req
@@ -194,9 +189,9 @@ impl AgentRuntime {
     /// HTTP entry point for `POST /runtime-sessions/{id}/peers`: when called
     /// with an agent session credential (`!by_person`), confines `req.cwd` via
     /// [`crate::RuntimeHost::check_agent_cwd`] and restricts `req.meta` to
-    /// `provider_slug` (and safe worktree-isolation flags) so an agent cannot
-    /// escape its sandbox/workspace CWD or smuggle privileged session metadata
-    /// (`personal_agent`, `network_profile_id`, `account_id`, etc.).
+    /// `provider_slug` so an agent cannot escape its sandbox/workspace CWD or
+    /// smuggle privileged session metadata (`personal_agent`,
+    /// `network_profile_id`, `account_id`, etc.).
     pub async fn open_peer_by(
         &self,
         caller: &Id,
@@ -224,21 +219,6 @@ impl AgentRuntime {
         req: OpenPeerReq,
         framed: bool,
     ) -> Result<RuntimeSession> {
-        self.open_linked_with_policy(caller, req, framed, None)
-            .await
-            .map(|(s, _)| s)
-    }
-
-    /// [`Self::open_linked`] with an optional explicit
-    /// [`worktree_writers::CompetingWriterPolicy`], returning both the created
-    /// session and the competing-writer / worktree-isolation resolution.
-    pub(super) async fn open_linked_with_policy(
-        &self,
-        caller: &Id,
-        req: OpenPeerReq,
-        framed: bool,
-        policy: Option<worktree_writers::CompetingWriterPolicy>,
-    ) -> Result<(RuntimeSession, worktree_writers::ResolvedDelegationTarget)> {
         let c = self.get(caller).await?;
         if c.status == RuntimeSessionStatus::Closed {
             return Err(Error::Conflict("the session is closed".into()));
@@ -284,42 +264,16 @@ impl AgentRuntime {
                 .map(str::trim)
                 .filter(|e| !e.is_empty())
             {
-                if let Err(err) = self
-                    .check_codex_selection(
-                        &c.created_by,
-                        meta.as_ref(),
-                        req.model.as_deref(),
-                        e,
-                        false,
-                    )
-                    .await
-                {
-                    if admitted {
-                        self.refund_agent_prompt(&c);
-                    }
-                    return Err(err);
-                }
+                self.check_codex_selection(
+                    &c.created_by,
+                    meta.as_ref(),
+                    req.model.as_deref(),
+                    e,
+                    false,
+                )
+                .await?;
             }
         }
-        let effective_cwd = req.cwd.unwrap_or_else(|| c.cwd.clone());
-        let child_read_only = c.meta_flag("read_only")
-            || meta
-                .as_ref()
-                .and_then(|m| m.get("read_only"))
-                .and_then(serde_json::Value::as_bool)
-                == Some(true);
-        let resolved = match self
-            .resolve_delegated_target(&c, effective_cwd, child_read_only, &mut meta, policy)
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                if admitted {
-                    self.refund_agent_prompt(&c);
-                }
-                return Err(e);
-            }
-        };
         let created = match self
             .create_linked(
                 &c.created_by,
@@ -327,7 +281,7 @@ impl AgentRuntime {
                 CreateRuntimeSessionReq {
                     title_auto: false,
                     provider: Some(provider),
-                    cwd: Some(resolved.cwd.clone()),
+                    cwd: Some(req.cwd.unwrap_or_else(|| c.cwd.clone())),
                     title: req.title,
                     model: req.model,
                     access_mode: Some(c.access_mode),
@@ -342,24 +296,13 @@ impl AgentRuntime {
                 if admitted {
                     self.refund_agent_prompt(&c);
                 }
-                if let Some(ref wt) = resolved.worktree {
-                    self.rollback_worktree_via_host(wt).await;
-                }
                 return Err(e);
             }
         };
         let effort = req.effort.filter(|e| !e.trim().is_empty());
         if let Some(p) = req.prompt.filter(|p| !p.trim().is_empty()) {
             let text = if framed {
-                if let Some(ref wt) = resolved.worktree {
-                    format!(
-                        "{}\n{}\n\n{p}",
-                        delegation::task_header(&c),
-                        worktree_writers::delegated_worktree_task_context(wt)
-                    )
-                } else {
-                    format!("{}\n\n{p}", delegation::task_header(&c))
-                }
+                format!("{}\n\n{p}", delegation::task_header(&c))
             } else {
                 p
             };
@@ -371,38 +314,16 @@ impl AgentRuntime {
                     self.refund_agent_prompt(&c);
                 }
                 let _ = self.delete(&created.id).await;
-                if let Some(ref wt) = resolved.worktree {
-                    self.rollback_worktree_via_host(wt).await;
-                }
                 return Err(e);
             }
         } else if let Some(e) = effort.as_deref() {
             // No opening prompt: the thread keeps the pick for its first turn.
             if let Err(err) = self.set_effort(&created.id, Some(e)).await {
                 let _ = self.delete(&created.id).await;
-                if let Some(ref wt) = resolved.worktree {
-                    self.rollback_worktree_via_host(wt).await;
-                }
                 return Err(err);
             }
         }
-        let session = self.get(&created.id).await?;
-        if let Some(ref wt) = resolved.worktree {
-            let notice = worktree_writers::delegated_worktree_notice(&session, wt);
-            if let Err(e) = self.notice(caller, &notice).await {
-                tracing::debug!(session = %caller, "isolated worktree notice skipped: {e}");
-            }
-        } else if let Some(ref reason) = resolved.fallback_reason {
-            let notice = worktree_writers::competing_writers_notice(
-                &session,
-                &resolved.competing,
-                Some(reason),
-            );
-            if let Err(e) = self.notice(caller, &notice).await {
-                tracing::debug!(session = %caller, "worktree fallback notice skipped: {e}");
-            }
-        }
-        Ok((session, resolved))
+        self.get(&created.id).await
     }
 
     /// The providers, models and efforts `caller`'s agent may delegate to.
@@ -483,12 +404,6 @@ impl AgentRuntime {
     /// `remove` also deletes it — only a subagent `caller`'s own agent
     /// opened, once it has answered: its answer has reached `caller` and a
     /// compact record of it stays on `caller` (`meta.removed_children`).
-    ///
-    /// When the closed peer ran in a retained isolated worktree
-    /// (`meta.delegated_worktree`), inspects the retained worktree against its
-    /// `base_sha` (including untracked additions) and records a bounded review
-    /// notice on `caller` so the parent thread / reviewer sees the branch,
-    /// base, untracked files, and bounded patch immediately.
     pub async fn close_peer(&self, caller: &Id, peer: &Id, remove: bool) -> Result<RuntimeSession> {
         let c = self.get(caller).await?;
         if remove {
@@ -500,48 +415,7 @@ impl AgentRuntime {
                 "that is the group's lead thread — only a person closes it".into(),
             ));
         }
-        let wt = worktree_writers::DelegatedWorktreeRecord::from_session_meta(p.meta.as_ref());
-        let closed = self.close(&p.id).await?;
-        if let Some(record) = wt {
-            if let Ok(review) = inspect_retained_worktree_review(&record, 16 * 1024).await {
-                let notice = format_retained_worktree_review_notice(&closed, &review);
-                if let Err(e) = self.notice(caller, &notice).await {
-                    tracing::debug!(
-                        session = %caller,
-                        peer = %closed.id,
-                        "retained worktree review notice skipped: {e}"
-                    );
-                }
-            }
-        }
-        Ok(closed)
-    }
-
-    /// Inspect a linked peer's retained isolated worktree (base SHA, branch,
-    /// untracked additions, diff stat, and bounded unified patch) through the
-    /// session review path.
-    pub async fn inspect_peer_worktree(
-        &self,
-        caller: &Id,
-        peer: &Id,
-        max_diff_bytes: usize,
-    ) -> Result<Option<RetainedWorktreeReview>> {
-        let c = self.get(caller).await?;
-        let p = self.get(peer).await?;
-        let caller_root = c.parent_id.clone().unwrap_or_else(|| c.id.clone());
-        let peer_root = p.parent_id.clone().unwrap_or_else(|| p.id.clone());
-        if peer_root != caller_root || p.created_by != c.created_by {
-            return Err(Error::NotFound(format!(
-                "no linked thread '{peer}' (list them with otto_thread_list)"
-            )));
-        }
-        let Some(record) =
-            worktree_writers::DelegatedWorktreeRecord::from_session_meta(p.meta.as_ref())
-        else {
-            return Ok(None);
-        };
-        let review = inspect_retained_worktree_review(&record, max_diff_bytes).await?;
-        Ok(Some(review))
+        self.close(&p.id).await
     }
 
     /// [`Self::close_peer`] with `remove`. The child may already be closed.
@@ -612,29 +486,12 @@ impl AgentRuntime {
     }
 
     /// Linked thread `peer`'s latest reply: waits up to `wait` for its
-    /// running turn to settle, then returns that turn's assistant text
-    /// (plus a bounded diff review section when `peer` owns an isolated
-    /// worktree with changes against its recorded base).
+    /// running turn to settle, then returns that turn's assistant text.
     pub async fn peer_reply(&self, caller: &Id, peer: &Id, wait: Duration) -> Result<PeerReply> {
         let c = self.get(caller).await?;
         let p = self.group_member(&c, peer).await?;
         let mut reply = self.latest_reply(&p.id, wait).await?;
         reply.peer.is_self = false;
-        if !reply.busy {
-            if let Some(record) =
-                worktree_writers::DelegatedWorktreeRecord::from_session_meta(p.meta.as_ref())
-            {
-                if let Ok(review) = inspect_retained_worktree_review(&record, 16 * 1024).await {
-                    if review.has_changes() {
-                        let summary = format_retained_worktree_review_notice(&p, &review);
-                        if !reply.text.is_empty() {
-                            reply.text.push_str("\n\n");
-                        }
-                        reply.text.push_str(&summary);
-                    }
-                }
-            }
-        }
         Ok(reply)
     }
 
@@ -706,201 +563,6 @@ impl AgentRuntime {
     }
 }
 
-/// Bounded review snapshot of a retained delegated peer's isolated worktree
-/// against its recorded `base_sha`, including untracked file additions.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct RetainedWorktreeReview {
-    pub worktree_path: String,
-    pub branch: String,
-    pub base_sha: String,
-    pub current_head: Option<String>,
-    pub exists: bool,
-    pub untracked_files: Vec<String>,
-    pub diff_stat: String,
-    pub diff_patch: String,
-    pub diff_truncated: bool,
-}
-
-impl RetainedWorktreeReview {
-    pub fn has_changes(&self) -> bool {
-        !self.diff_patch.trim().is_empty()
-            || !self.untracked_files.is_empty()
-            || self.current_head.as_deref() != Some(self.base_sha.as_str())
-    }
-}
-
-fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> (&str, bool) {
-    if s.len() <= max_bytes {
-        return (s, false);
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    (&s[..end], true)
-}
-
-async fn run_git_read(dir: &std::path::Path, args: &[&str]) -> Option<String> {
-    let out = otto_git_cmd::hardened_command()
-        .current_dir(dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args(args)
-        .output()
-        .await
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-/// Inspect a retained delegated worktree against `record.base_sha`, returning
-/// its diff stat, explicit untracked additions, and bounded unified patch.
-pub async fn inspect_retained_worktree_review(
-    record: &worktree_writers::DelegatedWorktreeRecord,
-    max_diff_bytes: usize,
-) -> Result<RetainedWorktreeReview> {
-    let wt_path = std::path::PathBuf::from(&record.worktree_path);
-    let exists = tokio::fs::metadata(&wt_path)
-        .await
-        .is_ok_and(|m| m.is_dir());
-    if !exists {
-        return Ok(RetainedWorktreeReview {
-            worktree_path: record.worktree_path.clone(),
-            branch: record.branch.clone(),
-            base_sha: record.base_sha.clone(),
-            current_head: None,
-            exists: false,
-            untracked_files: Vec::new(),
-            diff_stat: String::new(),
-            diff_patch: String::new(),
-            diff_truncated: false,
-        });
-    }
-
-    let current_head = run_git_read(&wt_path, &["rev-parse", "HEAD"])
-        .await
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let mut diff_stat = run_git_read(&wt_path, &["diff", "--stat", &record.base_sha])
-        .await
-        .unwrap_or_default()
-        .trim_end()
-        .to_string();
-    let mut raw_patch = run_git_read(&wt_path, &["diff", &record.base_sha])
-        .await
-        .unwrap_or_default();
-
-    let untracked_raw = run_git_read(
-        &wt_path,
-        &["ls-files", "--others", "--exclude-standard", "-z"],
-    )
-    .await
-    .unwrap_or_default();
-    let untracked_files: Vec<String> = untracked_raw
-        .split('\0')
-        .filter(|p| !p.is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
-
-    if !untracked_files.is_empty() {
-        let mut untracked_stats = Vec::new();
-        for rel in &untracked_files {
-            let full = wt_path.join(rel);
-            let Ok(bytes) = tokio::fs::read(&full).await else {
-                untracked_stats.push(format!(" {rel} | (untracked, unreadable)"));
-                continue;
-            };
-            if !raw_patch.is_empty() && !raw_patch.ends_with('\n') {
-                raw_patch.push('\n');
-            }
-            if bytes.contains(&0) {
-                untracked_stats.push(format!(
-                    " {rel} | Bin 0 -> {} bytes (untracked)",
-                    bytes.len()
-                ));
-                raw_patch.push_str(&format!(
-                    "diff --git a/{rel} b/{rel}\nnew file mode 100644\nBinary files /dev/null and b/{rel} differ\n"
-                ));
-            } else {
-                let text = String::from_utf8_lossy(&bytes);
-                let lines: Vec<&str> = text.lines().collect();
-                let count = lines.len();
-                untracked_stats.push(format!(" {rel} | {count} + (untracked)"));
-                raw_patch.push_str(&format!(
-                    "diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n"
-                ));
-                if count > 0 {
-                    raw_patch.push_str(&format!("@@ -0,0 +1,{count} @@\n"));
-                    for line in lines {
-                        raw_patch.push('+');
-                        raw_patch.push_str(line);
-                        raw_patch.push('\n');
-                    }
-                }
-            }
-            if raw_patch.len() > max_diff_bytes.saturating_add(4096) {
-                break;
-            }
-        }
-        if !untracked_stats.is_empty() {
-            if !diff_stat.is_empty() {
-                diff_stat.push('\n');
-            }
-            diff_stat.push_str(&untracked_stats.join("\n"));
-        }
-    }
-
-    let (patch_slice, diff_truncated) = truncate_utf8_bytes(&raw_patch, max_diff_bytes);
-    Ok(RetainedWorktreeReview {
-        worktree_path: record.worktree_path.clone(),
-        branch: record.branch.clone(),
-        base_sha: record.base_sha.clone(),
-        current_head,
-        exists: true,
-        untracked_files,
-        diff_stat,
-        diff_patch: patch_slice.to_string(),
-        diff_truncated,
-    })
-}
-
-/// Format a parent-visible review summary for a retained peer worktree.
-pub fn format_retained_worktree_review_notice(
-    peer: &RuntimeSession,
-    review: &RetainedWorktreeReview,
-) -> String {
-    let base_short = &review.base_sha[..review.base_sha.len().min(8)];
-    let mut out = format!(
-        "Retained worktree review for \"{}\" ({}): branch `{}` from base `{}` (`{}`)",
-        peer.title, peer.id, review.branch, base_short, review.worktree_path
-    );
-    if !review.untracked_files.is_empty() {
-        out.push_str(&format!(
-            "\nUntracked additions ({}): {}",
-            review.untracked_files.len(),
-            review.untracked_files.join(", ")
-        ));
-    }
-    if !review.diff_stat.is_empty() {
-        out.push_str(&format!("\n\nDiff stat:\n{}", review.diff_stat));
-    }
-    if !review.diff_patch.is_empty() {
-        let trunc = if review.diff_truncated {
-            " (truncated)"
-        } else {
-            ""
-        };
-        out.push_str(&format!(
-            "\n\nBounded patch{trunc}:\n```diff\n{}\n```",
-            review.diff_patch.trim_end()
-        ));
-    } else if review.untracked_files.is_empty() {
-        out.push_str("\n\nNo tracked or untracked changes relative to base.");
-    }
-    out
-}
-
 /// `meta` key on a parent: the subagents its agent removed (newest last).
 pub(super) const REMOVED_CHILDREN_META_KEY: &str = "removed_children";
 /// How many of them the parent keeps.
@@ -935,42 +597,18 @@ fn removed_record(s: &RuntimeSession, turns: &[ProviderTurn]) -> serde_json::Val
 }
 
 /// Allowlist metadata keys an agent credential may supply when opening a peer
-/// thread via HTTP: only `provider_slug` (as a string) and safe worktree
-/// isolation directives (`worktree_isolation`, `competing_writer_policy`)
-/// survive, ensuring `open_peer` always stamps `child_meta` and preventing
-/// privilege/sandbox metadata injection.
+/// thread via HTTP: only `provider_slug` (as a string) survives, ensuring
+/// `open_peer` always stamps `child_meta` and preventing privilege/sandbox
+/// metadata injection.
 fn sanitize_agent_peer_meta(meta: Option<serde_json::Value>) -> Option<serde_json::Value> {
-    let obj = meta.as_ref()?.as_object()?;
-    let mut out = serde_json::Map::new();
-    let slug_key = otto_core::agent_runtime::PROVIDER_SLUG_META_KEY;
-    if let Some(slug) = obj
-        .get(slug_key)
+    let key = otto_core::agent_runtime::PROVIDER_SLUG_META_KEY;
+    let slug = meta
+        .as_ref()
+        .and_then(|m| m.get(key))
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        out.insert(slug_key.into(), serde_json::Value::String(slug.to_string()));
-    }
-    if let Some(iso) = obj
-        .get(worktree_writers::WORKTREE_ISOLATION_META_KEY)
-        .and_then(serde_json::Value::as_bool)
-    {
-        out.insert(
-            worktree_writers::WORKTREE_ISOLATION_META_KEY.into(),
-            serde_json::Value::Bool(iso),
-        );
-    }
-    if let Some(policy) = obj
-        .get(worktree_writers::COMPETING_WRITER_POLICY_META_KEY)
-        .and_then(serde_json::Value::as_str)
-        .and_then(worktree_writers::CompetingWriterPolicy::parse)
-    {
-        out.insert(
-            worktree_writers::COMPETING_WRITER_POLICY_META_KEY.into(),
-            serde_json::Value::String(policy.as_str().to_string()),
-        );
-    }
-    (!out.is_empty()).then_some(serde_json::Value::Object(out))
+        .filter(|s| !s.is_empty())?;
+    Some(serde_json::json!({ key: slug }))
 }
 
 #[cfg(test)]
@@ -1029,118 +667,6 @@ mod tests {
         assert_eq!(
             sanitize_agent_peer_meta(Some(serde_json::json!({ "personal_agent": "ops" }))),
             None
-        );
-    }
-
-    #[test]
-    fn agent_peer_meta_allows_safe_worktree_isolation_directives() {
-        let raw = serde_json::json!({
-            "provider_slug": "claudework",
-            "worktree_isolation": true,
-            "competing_writer_policy": "isolate_or_refuse",
-            "personal_agent": "ops",
-            "read_only": false,
-        });
-        let clean = sanitize_agent_peer_meta(Some(raw)).unwrap();
-        assert_eq!(
-            clean,
-            serde_json::json!({
-                "provider_slug": "claudework",
-                "worktree_isolation": true,
-                "competing_writer_policy": "isolate_or_refuse",
-            })
-        );
-        // Invalid policy strings are dropped.
-        assert_eq!(
-            sanitize_agent_peer_meta(Some(serde_json::json!({
-                "competing_writer_policy": "allow_anything",
-            }))),
-            None
-        );
-    }
-
-    #[tokio::test]
-    async fn retained_worktree_review_exposes_base_tracked_and_untracked_patch_while_parent_keeps_staged_and_unstaged_edits(
-    ) {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let repo = root.join("repo");
-        let wt_dir = root.join("wt-child");
-        std::fs::create_dir_all(&repo).unwrap();
-
-        use worktree_writers::run_test_git as run_git;
-
-        run_git(&repo, &["init", "-q", "-b", "main"]).await;
-        run_git(&repo, &["config", "user.email", "otto@test.local"]).await;
-        run_git(&repo, &["config", "user.name", "Otto Test"]).await;
-        run_git(&repo, &["config", "commit.gpgsign", "false"]).await;
-        std::fs::write(repo.join("shared.txt"), "base line\n").unwrap();
-        std::fs::write(repo.join("parent.txt"), "parent base\n").unwrap();
-        run_git(&repo, &["add", "."]).await;
-        run_git(&repo, &["commit", "-qm", "initial"]).await;
-        let base_sha = run_git(&repo, &["rev-parse", "HEAD"])
-            .await
-            .trim()
-            .to_string();
-
-        // Parent writer leaves BOTH staged and unstaged edits in main checkout.
-        std::fs::write(repo.join("parent.txt"), "parent staged\n").unwrap();
-        run_git(&repo, &["add", "parent.txt"]).await;
-        std::fs::write(repo.join("parent.txt"), "parent unstaged on top\n").unwrap();
-
-        // Provision isolated child worktree at base_sha.
-        run_git(
-            &repo,
-            &[
-                "worktree",
-                "add",
-                "-b",
-                "otto/subagent/child-1",
-                wt_dir.to_str().unwrap(),
-                &base_sha,
-            ],
-        )
-        .await;
-        // Child edits tracked file and adds a brand-new untracked file, then stops.
-        std::fs::write(wt_dir.join("shared.txt"), "child tracked change\n").unwrap();
-        std::fs::write(wt_dir.join("added.txt"), "brand new untracked line\n").unwrap();
-
-        let record = worktree_writers::DelegatedWorktreeRecord {
-            worktree_path: wt_dir.to_string_lossy().into_owned(),
-            branch: "otto/subagent/child-1".into(),
-            base_sha: base_sha.clone(),
-            base_branch: Some("main".into()),
-            parent_repo: repo.to_string_lossy().into_owned(),
-            relative_cwd: None,
-            child_cwd: wt_dir.to_string_lossy().into_owned(),
-            created_at: Utc::now().to_rfc3339(),
-            prepared_copied: 0,
-            prepared_cloned: Vec::new(),
-            prepared_linked: Vec::new(),
-            prepared_skipped: Vec::new(),
-        };
-
-        let review = inspect_retained_worktree_review(&record, 8192)
-            .await
-            .unwrap();
-        assert!(review.exists);
-        assert_eq!(review.base_sha, base_sha);
-        assert_eq!(review.branch, "otto/subagent/child-1");
-        assert_eq!(review.untracked_files, vec!["added.txt".to_string()]);
-        assert!(review.diff_patch.contains("-base line"));
-        assert!(review.diff_patch.contains("+child tracked change"));
-        assert!(review.diff_patch.contains("+++ b/added.txt"));
-        assert!(review.diff_patch.contains("+brand new untracked line"));
-        assert!(!review.diff_truncated);
-
-        // Parent's staged & unstaged edits are completely untouched.
-        assert_eq!(
-            run_git(&repo, &["show", ":parent.txt"]).await,
-            "parent staged\n"
-        );
-        assert_eq!(
-            std::fs::read_to_string(repo.join("parent.txt")).unwrap(),
-            "parent unstaged on top\n"
         );
     }
 }

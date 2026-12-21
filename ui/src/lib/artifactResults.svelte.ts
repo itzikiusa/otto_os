@@ -49,7 +49,7 @@ export class ArtifactResults {
     const queries = this.includeQueries ? this.queries?.() : undefined;
     const candidates = extras.length || queries?.length ? commands.concat(extras, queries ?? []) : commands;
     return rankedArtifacts(candidates, this.read.threads(), this.query,
-      loadFrecency(auth.me?.id), Date.now(), this.read.pageSize + this.extra);
+      loadFrecency(), Date.now(), this.read.pageSize + this.extra);
   });
   rows = $derived(this.local.visible);
   more = $derived(this.local.more);

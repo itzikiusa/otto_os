@@ -336,10 +336,7 @@ export interface PersonalAgentMemoryItem {
   raw: string;
 }
 
-/** room_id queries return only facts explicitly shared from human context.
- * Their line numbers point to context. They are read-only on this surface. */
 export interface PersonalAgentMemories {
-  next_line?: number | null;
   version: string;
   exists: boolean;
   path: string | null;

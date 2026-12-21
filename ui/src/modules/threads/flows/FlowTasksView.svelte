@@ -11,7 +11,6 @@
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import FlowBadge from './FlowBadge.svelte';
-  import FlowGraphInsights from './FlowGraphInsights.svelte';
   import FlowThreadLink from './FlowThreadLink.svelte';
   import { taskProgress } from './flowCapacity';
   import { BET, TASK_STATUS, betLedger, betOutcome, compactNumber, taskMeta, taskCheckState, timesLabel } from './flowModel';
@@ -46,7 +45,6 @@
 {#if snap.tasks.length === 0}
   <EmptyState icon="listCheck" title="No tasks yet" body="Tasks appear here as soon as the plan is split into work." />
 {:else}
-  <FlowGraphInsights {snap} />
   <div class="ftv-filter">
     <label>
       <span>Status</span>

@@ -113,16 +113,6 @@ pub fn valid_proxy_jump(jump: &str) -> bool {
 /// `identity` a single hop goes through a `ProxyCommand` that uses that key
 /// too. A multi-hop chain keeps `-J`.
 pub fn jump_args(jump: &str, identity: Option<&str>) -> Vec<String> {
-    proxy_args(jump, identity, false)
-}
-
-/// For explicit host-key inspection, do not enroll a new key via Otto's
-/// generated ProxyCommand. Standard -J chains retain OpenSSH's own policy.
-pub fn inspection_jump_args(jump: &str, identity: Option<&str>) -> Vec<String> {
-    proxy_args(jump, identity, true)
-}
-
-fn proxy_args(jump: &str, identity: Option<&str>, strict: bool) -> Vec<String> {
     let Some(identity) = identity.filter(|i| !i.is_empty() && !jump.contains(',')) else {
         return vec!["-J".into(), jump.into()];
     };
@@ -150,14 +140,10 @@ fn proxy_args(jump: &str, identity: Option<&str>, strict: bool) -> Vec<String> {
     let mut cmd = String::with_capacity(220 + identity.len() + dest.len());
     cmd.push_str("ProxyCommand=ssh -i ");
     push_quoted(&mut cmd, identity, false);
-    cmd.push_str(" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=");
-    cmd.push_str(if strict {
-        "yes -o UpdateHostKeys=no"
-    } else {
-        "accept-new"
-    });
     cmd.push_str(
-        " -o ConnectTimeout=10 -o GSSAPIAuthentication=no \
+        " -o IdentitiesOnly=yes -o BatchMode=yes \
+         -o StrictHostKeyChecking=accept-new \
+         -o ConnectTimeout=10 -o GSSAPIAuthentication=no \
          -o ControlMaster=no -o ControlPath=none",
     );
     if let Some(port) = port {
@@ -292,22 +278,6 @@ impl SshTunnel {
         let launch =
             Self::open_local_via_pool(mux::MuxPool::global(), cfg, remote_host, remote_port, "ssh");
         otto_telemetry::context::measure_result("ssh.tunnel.open", launch).await
-    }
-
-    /// Launch an explicitly pinned session forward. Never switch to another
-    /// port on collision: a client could then reach somebody else's listener.
-    pub async fn open_on_port(
-        cfg: &SshTunnelConfig,
-        remote_host: &str,
-        remote_port: u16,
-        local_port: u16,
-    ) -> Result<SshTunnel> {
-        cfg.validate()?;
-        if !valid_ssh_host(remote_host) || remote_port == 0 || local_port < 1024 {
-            return Err(Error::Invalid("invalid SSH port forward".into()));
-        }
-        let args = local_forward_args(cfg, local_port, remote_host, remote_port);
-        Self::launch_program("ssh", args, local_port).await
     }
 
     async fn open_local_via_pool(
@@ -847,23 +817,6 @@ mod tests {
         assert!(!serde_json::to_string(&cfg())
             .unwrap()
             .contains("proxy_jump"));
-    }
-
-    #[tokio::test]
-    async fn fixed_forward_rejects_invalid_routes_before_spawn() {
-        // The fixed-port entry point must not silently allocate a new port
-        // or attempt a standalone or direct connection on validation failure.
-        for (host, remote, local) in [
-            ("db.internal", 5432, 0),
-            ("db.internal", 5432, 1023),
-            ("db.internal", 0, 15432),
-            ("-invalid", 5432, 15432),
-        ] {
-            assert!(matches!(
-                SshTunnel::open_on_port(&cfg(), host, remote, local).await,
-                Err(Error::Invalid(_))
-            ));
-        }
     }
 
     #[test]

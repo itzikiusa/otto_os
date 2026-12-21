@@ -618,8 +618,6 @@ async fn holder_checkpoint_throttles_streaming_deltas_and_flushes_immediately_on
             origin: otto_core::agent_runtime::TurnOrigin::User,
             interrupting: false,
             stalled_after: None,
-            started_at: std::time::Instant::now(),
-            first_useful_recorded: false,
         });
         st.proc = Some(super::Proc {
             epoch: 1,
@@ -1276,8 +1274,6 @@ async fn the_sweep_keeps_threads_still_in_use() {
                 origin: TurnOrigin::User,
                 interrupting: false,
                 stalled_after: None,
-                started_at: std::time::Instant::now(),
-                first_useful_recorded: false,
             });
         }),
         ("a starting turn", |st| st.starting = 1),
@@ -1320,8 +1316,6 @@ async fn the_sweep_keeps_threads_still_in_use() {
                 req: Arc::new(RuntimePromptReq::of("later")),
                 wake: None,
                 error: None,
-                depends_on: Vec::new(),
-                submission_id: None,
             });
         }),
     ];
@@ -1826,8 +1820,6 @@ async fn queued_attachments_above_the_event_backlog_cap_are_durable() {
             created_at: Utc::now(),
             error: None,
             wake: None,
-            depends_on: Vec::new(),
-            submission_id: None,
         });
         super::emit_queue(&rt.inner, &live, &mut st);
     }
@@ -1853,8 +1845,6 @@ async fn queue_recovery_holds_an_uncertain_dispatch_until_explicit_retry() {
                     created_at: Utc::now(),
                     error: None,
                     wake: None,
-                    depends_on: Vec::new(),
-                    submission_id: None,
                 });
             }
             super::emit_queue(&rt.inner, &live, &mut st);
@@ -1892,116 +1882,5 @@ async fn queue_recovery_holds_an_uncertain_dispatch_until_explicit_retry() {
         .unwrap();
     wait_terminals(&host, 3).await;
     assert!(recovered.lock().proj.queue.is_empty());
-    reboot.shutdown().await;
-}
-
-#[tokio::test]
-async fn spend_policy_rechecks_dormant_prompts_before_respawning() {
-    let (_dir, _host, rt, session) = dormant_thread().await;
-    rt.set_spend_check(Arc::new(|workspace, provider| {
-        assert_eq!((workspace, provider), ("w1", "claude"));
-        Box::pin(async { Err(otto_core::Error::Invalid("spend cap".into())) })
-    }));
-    let result = rt.prompt(&session.id, "new work").await;
-    assert!(matches!(result, Err(otto_core::Error::Invalid(m)) if m == "spend cap"));
-    assert_eq!(rt.turn_ordinal(&session.id).await.unwrap(), 1);
-}
-
-#[tokio::test]
-async fn queue_dependencies_hold_verify_across_failure_and_restart_while_independent_question_runs()
-{
-    use otto_core::agent_runtime::PromptDelivery;
-    let (_dir, host, rt, s) = dormant_thread().await;
-    let live = rt.live(&s.id).await.unwrap();
-    {
-        let _prompt = live.prompt_lock.lock().await;
-        {
-            let mut st = live.lock();
-            st.proj.queue.push(super::QueuedRecord {
-                id: "create".into(),
-                req: Arc::new(RuntimePromptReq::of("create")),
-                created_at: Utc::now(),
-                error: None,
-                wake: None,
-                depends_on: Vec::new(),
-                submission_id: Some("sub-create".into()),
-            });
-            st.proj.queue.push(super::QueuedRecord {
-                id: "verify".into(),
-                req: Arc::new(RuntimePromptReq::of("verify")),
-                created_at: Utc::now(),
-                error: None,
-                wake: None,
-                depends_on: vec!["create".into()],
-                submission_id: Some("sub-verify".into()),
-            });
-            st.proj.queue.push(super::QueuedRecord {
-                id: "question".into(),
-                req: Arc::new(RuntimePromptReq::of("question")),
-                created_at: Utc::now(),
-                error: None,
-                wake: None,
-                depends_on: Vec::new(),
-                submission_id: Some("sub-question".into()),
-            });
-            super::emit_queue(&rt.inner, &live, &mut st);
-        }
-        // Claim `create` so simulating a crash/disconnect marks `create` failed on reboot.
-        super::drain::claim(&live, "create").await.unwrap();
-    }
-
-    // Simulate disconnect / daemon restart: `create` is recovered in failed state,
-    // `question` (independent) drains and runs, while `verify` (depends_on: ["create"])
-    // MUST stay held in the queue!
-    let reboot = AgentRuntime::new(
-        rt.inner.repo.clone(),
-        Arc::clone(&rt.inner.host),
-        Arc::clone(&rt.inner.drivers),
-        rt.inner.config.clone(),
-    );
-    drop(live);
-    drop(rt);
-    reboot.recover().await.unwrap();
-    wait_terminals(&host, 2).await;
-
-    let recovered = reboot.live(&s.id).await.unwrap();
-    {
-        let st = recovered.lock();
-        let ids: Vec<&str> = st.proj.queue.iter().map(|q| q.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            vec!["create", "verify"],
-            "independent question must run while verify stays held behind failed create"
-        );
-        assert!(st.proj.queue[0].error.is_some());
-        assert_eq!(st.proj.queue[1].depends_on, vec!["create".to_string()]);
-    }
-
-    // Direct delivery of `verify` is refused while `create` has not succeeded.
-    assert!(reboot
-        .deliver_queued(&s.id, "verify", PromptDelivery::Queue)
-        .await
-        .is_err());
-
-    // Authoritative submission_status reports queued for verify and not_found for unknown.
-    let v_status = reboot.submission_status(&s.id, "sub-verify").await.unwrap();
-    assert_eq!(v_status.status, "queued");
-    assert_eq!(v_status.queued_id.as_deref(), Some("verify"));
-    let missing = reboot
-        .submission_status(&s.id, "sub-missing")
-        .await
-        .unwrap();
-    assert_eq!(missing.status, "not_found");
-
-    // Retrying `create` lets `create` succeed, which unblocks `verify` to drain next!
-    reboot
-        .deliver_queued(&s.id, "create", PromptDelivery::Queue)
-        .await
-        .unwrap();
-    wait_terminals(&host, 4).await;
-    assert!(
-        recovered.lock().proj.queue.is_empty(),
-        "once create succeeds, verify drains cleanly"
-    );
     reboot.shutdown().await;
 }

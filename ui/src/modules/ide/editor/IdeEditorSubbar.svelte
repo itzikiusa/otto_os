@@ -23,7 +23,6 @@
   import type { Session } from '../../../lib/api/types';
   import { ws as wsStore } from '../../../lib/stores/workspace.svelte';
   import { toasts } from '../../../lib/toast.svelte';
-  import { getRepoGoBuildTags } from '../store/ideRepoTestAndBuildTags';
   import { ide, type IdeFsEntry, type IdeFsTreeResp, type IdeOpenTab, type IdeSymbolNode } from '../ideStore.svelte';
   import { ideAgent } from '../store/ideAgentController.svelte';
   import { ideLayout } from '../shell/ideLayout.svelte';
@@ -85,7 +84,7 @@
   const crumbs = $derived(collapseIdeCrumbs(pathSegments));
   const symbolChain = $derived(ideSymbolChainAt(effectiveSymbols, ide.cursorInfo.line).slice(-3));
   const isGoTab = $derived(activeTab.language === 'go' || activeTab.path.toLowerCase().endsWith('.go'));
-  const repoGoTags = $derived(isGoTab ? getRepoGoBuildTags(ide, activeTab.path) : []);
+  const repoGoTags = $derived(isGoTab ? ide.getRepoGoBuildTags(activeTab.path) : []);
   const repoGoTagSet = $derived(new Set(repoGoTags));
   // Slice only the header before `package ` so body keystrokes never re-parse Go build tags.
   const goTagHeader = $derived.by(() => {

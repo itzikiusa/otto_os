@@ -6,25 +6,27 @@
 <script lang="ts">
   // The selected window owns the headline. The calendar month projection
   // and subscription balances each follow their own time range.
-  import type { Snippet } from 'svelte';
+  import { onMount, type Snippet } from 'svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
-  import { basisText, displayPrice, priceRows } from './pricing';
   import { formatCount, formatUsd } from '../../lib/metric-format';
   import { pluralNoun } from '../../lib/plural';
   import { usage } from '../../lib/api/usage.svelte';
   import { usageUi } from './usageUiState.svelte';
   import { ws, SCRATCH_WORKSPACE_ID } from '../../lib/stores/workspace.svelte';
+  import { limits } from '../../lib/stores/usageLimits.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import type WhereItWent from './WhereItWent.svelte';
   import { breakdownTitle, summaryParts, tokenSegs } from './tokenParts';
   import { scrollFocus } from './scrollFocus';
   import { outageTime } from './usageHealth';
-  import { budgetHeadsUp, budgetMode, monthOutlook } from './usageOutlook';
+  import { budgetHeadsUp, monthOutlook } from './usageOutlook';
 
   // Only a successful nonempty summary needs the chart and its keyboard helpers.
+  // Start the provider read immediately, in parallel with the renderer.
+  onMount(() => limits.mount());
   const RemainingLimits = lazyComponent(() => import('./RemainingLimits.svelte'));
   const Breakdown = lazyComponent(() => import('./WhereItWent.svelte'));
   const DailyChart = lazyComponent(() => import('./DailyChart.svelte'));
@@ -63,14 +65,10 @@
   const parts = $derived(summary ? tokenSegs(summaryParts(summary)) : []);
   const sessions = $derived(summary?.session_count ?? summary?.sessions?.length ?? 0);
   const activeDays = $derived(summary?.daily.filter(d => d.total_tokens > 0 || d.cost_usd > 0).length ?? 0);
-  const outlook = $derived(summary && !usage.summaryError
-    ? monthOutlook(summary.daily, summary.days, new Date(usage.summaryAt ?? Date.now())) : null);
+  const outlook = $derived(summary ? monthOutlook(summary.daily, summary.days, new Date()) : null);
   const wsName = (id: string): string => ws.workspaceById.get(id)?.name ?? (id === SCRATCH_WORKSPACE_ID ? (ws.scratch?.name ?? 'Scratch') : id);
-  const headsUp = $derived(admin && usage.budgets && !usage.budgetsError && !usage.budgets.spend_unavailable ? budgetHeadsUp(
-    usage.budgets.rows, (r) => r.label ?? (r.scope === 'workspace' ? wsName(r.key) : r.key), budgetMode(usage.budgets.config),
-  ) : []);
-  const priceBases = $derived(summary?.providers.flatMap(p => p.price_bases ?? []));
-  const paceText = $derived(summary && summary.days > 0 ? displayPrice(summary.total_cost_usd / summary.days, priceBases, formatUsd) : '');
+  const headsUp = $derived(admin && usage.budgets && !usage.budgetsError && !usage.budgets.spend_unavailable ? budgetHeadsUp(usage.budgets.rows, (r) => (r.scope === 'workspace' ? wsName(r.key) : (r.label ?? r.key))) : []);
+  const paceText = $derived(summary && summary.days > 0 ? formatUsd(summary.total_cost_usd / summary.days) : '');
 </script>
 
 {#snippet scopeLine(days: number)}
@@ -126,8 +124,8 @@
           {#if hasUsage}
             <div class="activity">
               <h3>
-                <strong title={OV_INT_FMT.format(summary.total_tokens) + ' tokens'}>{cost ? displayPrice(summary.total_cost_usd, priceBases, formatUsd) : formatCount(summary.total_tokens)}</strong>
-                {cost ? 'usage value' : 'tokens'}
+                <strong title={OV_INT_FMT.format(summary.total_tokens) + ' tokens'}>{cost ? '≈ ' + formatUsd(summary.total_cost_usd) : formatCount(summary.total_tokens)}</strong>
+                {cost ? 'estimated' : 'tokens'}
               </h3>
               <span>{cost ? paceText : formatCount(summary.total_tokens / Math.max(summary.days, 1))} per day</span>
               <span>{activeDays} active {pluralNoun(activeDays, 'day', 'days')}</span>
@@ -141,19 +139,9 @@
         </div>
         {#if hasUsage}
         {#if cost}
-          <p class="sub">{basisText(priceRows(summary.models ?? []), formatUsd)}. Subscription charges may differ.</p>
+          <p class="sub">API estimate{usage.status?.priced_as_of ? ' at ' + usage.status.priced_as_of + ' rates' : ''}. Subscription charges may differ.</p>
           {#if outlook}
-            <p class="outlook" data-testid="usage-month-outlook">
-              {#if outlook.completeDays === 7}
-                This month ≈ {formatUsd(outlook.monthToDate)} · on track for {formatUsd(outlook.projected)}
-              {:else}
-                Recorded this month ≈ {formatUsd(outlook.monthToDate)} · Forecast paused
-              {/if}
-              <span class="sub"> · {outlook.completeDays} of 7 complete days{outlook.completeDays < 7 ? ' · Missing dates or prices' : ''}</span>
-              {#if outlook.monthDays < outlook.elapsedDays}
-                <span class="sub"> · {outlook.monthDays} of {outlook.elapsedDays} dates with prices this month</span>
-              {/if}
-            </p>
+            <p class="outlook">This month ≈ {formatUsd(outlook.monthToDate)} <span>· on track for {formatUsd(outlook.projected)}</span></p>
           {/if}
         {:else}
           <div class="composition" title={breakdownTitle(summaryParts(summary))} aria-hidden="true">
@@ -187,7 +175,7 @@
             <Icon name="chevronDown" size={12} />
           </button>
         {/if}
-        {#each headsUp as h}
+        {#each headsUp as h (h.text)}
           <p class="heads-up" class:over={h.over}><Icon name="warning" size={14} /> {h.text}</p>
         {/each}
       </section>
@@ -298,9 +286,6 @@
       padding-inline-start: var(--sp-7);
       border-inline-start: 1px solid var(--separator);
     }
-    /* Sticky creates a stacking context. Raise it only while it hosts a
-       sheet so later chart and breakdown rows cannot intercept its controls. */
-    .ov-rail:has(:global([role="dialog"][aria-modal="true"])) { z-index: var(--z-modal); }
     .ov-rail > * { min-inline-size: 0; }
   }
   .scope { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-3); }
@@ -369,7 +354,6 @@
     font-variant-numeric: tabular-nums;
   }
   .heads-up {
-    overflow-wrap: anywhere;
     display: flex;
     align-items: center;
     gap: var(--sp-3);

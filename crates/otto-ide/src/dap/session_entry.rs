@@ -470,8 +470,6 @@ pub(super) struct SessionEntry {
     source_revision: AtomicU64,
     /// Per-session bounded cache of source bodies for inline ghost values.
     source_cache: Mutex<SourceCache>,
-    /// Build-artifact / source-revision binding state for stale breakpoint & frame detection (OT-17.02).
-    pub(super) source_binding: RwLock<super::source_binding::SessionSourceBindingState>,
     /// A Debug All run's remaining plan and live step (`None` for one process).
     pub(super) steps: Mutex<Option<super::session_steps::StepRun>>,
     /// js-debug's child targets (one per debugged process) and which is in focus.
@@ -550,14 +548,6 @@ impl SessionEntry {
             targets: Vec::new(),
         };
         let initial_break_exc = req.break_on_exceptions;
-        let is_attach = req.launch.attach_pid.is_some()
-            || req.launch.attach_port.is_some()
-            || req.launch.attach_process_name.is_some();
-        let initial_fingerprint = super::source_binding::initial_fingerprint_for_target(
-            &req.target,
-            &req.launch.program,
-            is_attach,
-        );
         Arc::new_cyclic(|weak| Self {
             self_weak: weak.clone(),
             created_seq,
@@ -588,13 +578,6 @@ impl SessionEntry {
             output_seq: AtomicU64::new(last_seq),
             source_revision: AtomicU64::new(1),
             source_cache: Mutex::new(SourceCache::default()),
-            source_binding: RwLock::new(super::source_binding::SessionSourceBindingState {
-                fingerprint: initial_fingerprint,
-                latest_report: None,
-                verified_at_stop_seq: None,
-                acknowledged_at_stop_seq: None,
-                last_warned_files: Vec::new(),
-            }),
             steps: Mutex::new(None),
             targets: Default::default(),
         })
@@ -631,23 +614,6 @@ impl SessionEntry {
         if let Ok(mut cache) = self.source_cache.lock() {
             cache.entries.clear();
             cache.total_bytes = 0;
-        }
-        if let Ok(mut binding) = self.source_binding.write() {
-            let req = self.orig_req.read().unwrap_or_else(|e| e.into_inner());
-            let is_attach = req.launch.attach_pid.is_some()
-                || req.launch.attach_port.is_some()
-                || req.launch.attach_process_name.is_some();
-            if let Some(refreshed) = super::source_binding::initial_fingerprint_for_target(
-                &req.target,
-                &req.launch.program,
-                is_attach,
-            ) {
-                binding.fingerprint = Some(refreshed);
-            }
-            binding.latest_report = None;
-            binding.verified_at_stop_seq = None;
-            binding.acknowledged_at_stop_seq = None;
-            binding.last_warned_files.clear();
         }
         rev
     }

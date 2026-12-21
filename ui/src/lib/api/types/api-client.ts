@@ -13,9 +13,6 @@ export interface ApiKeyVal {
   key: string;
   value: string;
   enabled?: boolean;
-  /** Query only. Preserve pasted spelling until that component is edited.
-   * An explicit format also distinguishes an empty key from a blank editor row. */
-  query_format?: { bare?: boolean; key?: string; value?: string };
 }
 
 /** A Keychain-backed secret placeholder: the stored row (and any export)
@@ -57,7 +54,6 @@ export type ApiAuth =
  * settings / GraphQL variables / transport). The UI owns this shape; the
  * daemon validates only that it is an object within the size cap. */
 export interface ApiRequestExtras {
-  auth_override?: { collection: string; request: string };
   /** Saved runnable unary/server-streaming gRPC schema and selected method. */
   grpc?: {proto: string; method: string};
   v: number;
@@ -159,8 +155,6 @@ export interface ApiOverviewRequest {
   /** `auth.type`; never an auth value. */
   auth_type: string;
   has_ssh: boolean;
-  /** Opaque SSH profile reference for route-change previews. */
-  ssh_connection_id?: Id;
   /** True when the request was created or edited through an agent session. */
   agent_authored: boolean;
   updated_at: string;
@@ -287,22 +281,6 @@ export interface UpsertApiEnvironmentReq {
 }
 
 /** gRPC workspace resolution options; omitted environment selects the active one. */
-export interface GrpcDescribeReq {
-  proto: string;
-  validation?: { method: string; body: string };
-}
-export interface GrpcMethod {
-  name: string;
-  full: string;
-  input_type: string;
-  output_type: string;
-  input_schema: string;
-  client_streaming: boolean;
-  server_streaming: boolean;
-}
-export interface GrpcService { name: string; methods: GrpcMethod[]; }
-export interface GrpcDescribeResp { services: GrpcService[]; revision?: string; validated?: boolean; }
-
 export interface GrpcReflectReq {
   url: string;
   headers?: ApiKeyVal[];
@@ -366,8 +344,6 @@ export interface ApiResponse {
   trace: TraceStep[];
 }
 
-/** A timing with a (reported) suffix comes from Server-Timing. Local DNS
- * and connection setup are absent on reuse. HTTPS setup includes TLS. */
 export interface TraceStep {
   label: string;
   detail: string;
@@ -403,8 +379,6 @@ export interface ApiAssertion {
 }
 
 export interface ApiExtract {
-  /** Restrict subsequent steps to the producing origin and hide response evidence. */
-  protected?: boolean;
   /** JSON path into the response body, `header:<name>` for a response
    *  header, or `status`. A miss fails the step ("Save {{var}} from …: not
    *  found"). */
@@ -414,8 +388,6 @@ export interface ApiExtract {
 }
 
 export interface ApiAutomationStep {
-  /** Positive step-local override of the saved HTTP timeout. */
-  timeout_ms?: number;
   request_id: Id;
   assertions: ApiAssertion[];
   extract: ApiExtract[];
@@ -443,7 +415,7 @@ export interface ApiRunStepResult {
   /** `desc` is worded with the actual value ("Status code is less than 400:
    *  got 500"); `actual` is that value (null when missing). Extraction misses
    *  and script tests appear here too. */
-  assertions: { desc: string; passed: boolean; skipped?: boolean; actual?: unknown }[];
+  assertions: { desc: string; passed: boolean; actual?: unknown }[];
   error: string | null;
 }
 

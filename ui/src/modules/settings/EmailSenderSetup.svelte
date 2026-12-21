@@ -121,7 +121,7 @@
   // before a navigation drops them.
   $effect(() =>
     guardUnsaved(() => !saving && !savingBaseUrl && (fPassword.trim() !== '' || baseUrlDirty), {
-      what: 'the sharing settings', saving: () => saving || savingBaseUrl,
+      what: 'the sharing settings',
     }),
   );
   function domain(value: string): URL | null {

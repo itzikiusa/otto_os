@@ -5,11 +5,11 @@ impl McpService {
     pub(super) async fn authorize_before_send(
         &self,
         original: &McpServerDetail,
-        original_tool: &McpTool,
+        tool_name: &str,
         ctx: &InvokeCtx,
         (approved, previewed): (bool, bool),
     ) -> std::result::Result<(), String> {
-        self.check_before_send(original, original_tool, ctx, approved, previewed)
+        self.check_before_send(original, tool_name, ctx, approved, previewed)
             .await
             .map_err(|error| redact_text(&error.to_string()).value)
     }
@@ -17,7 +17,7 @@ impl McpService {
     async fn check_before_send(
         &self,
         original: &McpServerDetail,
-        original_tool: &McpTool,
+        tool_name: &str,
         ctx: &InvokeCtx,
         approved: bool,
         previewed: bool,
@@ -29,14 +29,17 @@ impl McpService {
         }
         // A changed endpoint or credential configuration needs a new client
         // and a new governed request, never an old queued transport.
-        if binding::endpoint(&server) != binding::endpoint(original) {
+        if server.updated_at != original.updated_at
+            || server.transport != original.transport
+            || server.command != original.command
+            || server.args != original.args
+            || server.env != original.env
+            || server.headers != original.headers
+            || server.url != original.url
+        {
             return Err(deny("server configuration changed; retry the tool call"));
         }
-        let tool_name = original_tool.name.as_str();
         let tool = self.tools().get_by_name(&server.id, tool_name).await?;
-        if binding::contract(&tool) != binding::contract(original_tool) {
-            return Err(deny("tool contract changed; retry the tool call"));
-        }
         if !tool.enabled {
             return Err(deny("tool disabled before execution"));
         }
@@ -75,27 +78,8 @@ impl McpService {
             }
             _ => {}
         }
-        let cap_changed = {
-            let cached = self
-                .cap_diffs_cache
-                .lock()
-                .ok()
-                .is_some_and(|m| m.get(&server.id).is_some_and(|d| d.contains_key(tool_name)));
-            if cached {
-                true
-            } else if tool.changed_since_review {
-                self.capability_diff_for_tool(&server.id, tool_name)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some()
-            } else {
-                false
-            }
-        };
         let approval_required = tool.require_approval
             || tool.changed_since_review
-            || cap_changed
             || matches!(effect, Effect::RequireApproval(_))
             || (tool.risk_label == "dangerous" && self.require_approval_dangerous().await);
         if approval_required && !approved {

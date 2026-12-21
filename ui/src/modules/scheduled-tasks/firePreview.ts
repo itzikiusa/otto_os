@@ -25,7 +25,7 @@ function fireFmtFor(tz: string): Intl.DateTimeFormat | null {
   if (fireFmtByTz.has(tz)) return fireFmtByTz.get(tz)!;
   let fmt: Intl.DateTimeFormat | null = null;
   try {
-    fmt = getDateTimeFormat(undefined, { timeZone: tz, timeZoneName: 'shortOffset', weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    fmt = getDateTimeFormat(undefined, { timeZone: tz, weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
   } catch {
     fmt = null;
   }

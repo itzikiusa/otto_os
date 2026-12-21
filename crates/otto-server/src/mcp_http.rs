@@ -10,7 +10,6 @@
 
 use async_trait::async_trait;
 use axum::extract::{Query, State};
-use axum::http::HeaderMap;
 use axum::response::Response;
 use otto_core::auth::AuthContext;
 use otto_core::Error;
@@ -43,23 +42,11 @@ pub async fn mcp_http_get() -> Response {
     jsonrpc::get_response()
 }
 
-// The JSON-RPC dispatcher ignores notifications. They cannot renew a stale
-// session as a fresh connection, even in a batch.
-fn initializes_connection(body: &Value) -> bool {
-    let request =
-        |message: &Value| message.get("id").is_some() && message["method"] == "initialize";
-    match body.as_array() {
-        Some(batch) => batch.iter().any(request),
-        None => request(body),
-    }
-}
-
 /// `POST /api/v1/mcp/http` — one JSON-RPC message or a batch. The caller is
 /// already authenticated (`auth_middleware`) and confined (`feature_guard`).
 pub async fn mcp_http_post(
     State(ctx): State<ServerCtx>,
     CurrentAuthContext(auth): CurrentAuthContext,
-    headers: HeaderMap,
     untimed: Option<axum::Extension<crate::telemetry::UntimedMark>>,
     Query(q): Query<std::collections::HashMap<String, String>>,
     raw: axum::body::Bytes,
@@ -77,11 +64,7 @@ pub async fn mcp_http_post(
             mark.mark();
         }
     }
-    let register = || {
-        ctx.mcp
-            .register_http_client(&headers, &auth, &body, initializes_connection(&body))
-    };
-    let resp = if q.get("mode").is_some_and(|m| m == "code") {
+    if q.get("mode").is_some_and(|m| m == "code") {
         if body.as_array().is_some_and(|batch| batch.len() > 16) {
             return axum::response::IntoResponse::into_response(axum::Json(serde_json::json!({
                 "jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Maximum 16 Code Mode messages per batch"}
@@ -91,47 +74,30 @@ pub async fn mcp_http_post(
         if let Err(e) = otto_mcp::profiles::resolve_param_strict(&ctx.pool, profile).await {
             return axum::response::IntoResponse::into_response(crate::error::ApiError(e));
         }
-        let client_identity = register().await;
-        jsonrpc::post_response_tracked(
+        return jsonrpc::post_response(
             &CodeTools { ctx: &ctx, profile },
             &auth,
             &body,
             &ctx.version,
-            Some(ctx.mcp.client_verifier()),
-            Some(&client_identity),
         )
-        .await
-    } else {
-        // `?profile=<id>[,<id>]`: this connection's MCP profile narrows tools/list
-        // and refuses calls outside it; absent ⇒ every enabled tool, as before.
-        let filter = match otto_mcp::profiles::resolve_param(
-            &ctx.pool,
-            q.get("profile").map(String::as_str),
-        )
-        .await
+        .await;
+    }
+    // `?profile=<id>[,<id>]`: this connection's MCP profile narrows tools/list
+    // and refuses calls outside it; absent ⇒ every enabled tool, as before.
+    let filter =
+        match otto_mcp::profiles::resolve_param(&ctx.pool, q.get("profile").map(String::as_str))
+            .await
         {
             Ok(f) => f,
             Err(e) => {
                 return axum::response::IntoResponse::into_response(crate::error::ApiError(e))
             }
         };
-        let tools = otto_mcp::profiles::ProfiledTools {
-            inner: &ServerTools(&ctx),
-            filter,
-        };
-        let client_identity = register().await;
-        jsonrpc::post_response_tracked(
-            &tools,
-            &auth,
-            &body,
-            &ctx.version,
-            Some(ctx.mcp.client_verifier()),
-            Some(&client_identity),
-        )
-        .await
+    let tools = otto_mcp::profiles::ProfiledTools {
+        inner: &ServerTools(&ctx),
+        filter,
     };
-    let _ = ctx.mcp.persist_client_verifications().await;
-    resp
+    jsonrpc::post_response(&tools, &auth, &body, &ctx.version).await
 }
 
 struct CodeTools<'a> {
@@ -206,22 +172,5 @@ impl otto_mcp::code_mode::Host for Caller<'_> {
             .await
             .map_err(|e| json!({"error":e.0.to_string()}))?;
         otto_mcp::code_mode::unpack(env)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn only_initialize_requests_renew_the_connection_revision() {
-        let init = json!({"id": 1, "method": "initialize"});
-        let list = json!({"id": 2, "method": "tools/list"});
-        let notify = json!({"method": "initialize"});
-        assert!(initializes_connection(&init));
-        assert!(initializes_connection(&json!([list, init])));
-        assert!(!initializes_connection(&json!([notify, list])));
-        assert!(!initializes_connection(&list));
     }
 }

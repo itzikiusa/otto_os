@@ -2,7 +2,6 @@
   // Modal form to create and start a Docker container (`POST /containers/run`).
   // Validates image, port mappings and KEY=VALUE environment lines inline.
   import { onDestroy, untrack } from 'svelte';
-  import { architectureHint, exposure } from './engine-review';
   import Modal from '../../lib/components/Modal.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { containersApi } from '../../lib/api/containers';
@@ -21,12 +20,11 @@
 
   interface Props {
     contextKey: string;
-    engineArch?: string | null;
     initialImage?: string;
     onclose: () => void;
     oncreated: (resp: RunContainerResp) => void;
   }
-  let { contextKey, engineArch, initialImage = '', onclose, oncreated }: Props = $props();
+  let { contextKey, initialImage = '', onclose, oncreated }: Props = $props();
   let alive = true;
   onDestroy(() => { alive = false; });
 
@@ -44,10 +42,6 @@
   let pullIfMissing = $state(true);
   let submitting = $state(false);
   let fieldErrors = $state.raw<Record<string, string>>({});
-  let localImage = $state.raw<import('../../lib/api/types/containers').ImageInspectResp | null>(null);
-  const overrides = $derived(parseEnvLines(envText).env.map((entry) => entry.split('=')[0]));
-  const exposed = $derived(parsePortSpecs(portsText).ports.filter((p) =>
-    exposure({ ip: p.host_ip, public_port: p.host_port || 1, private_port: p.container_port, protocol: p.protocol || 'tcp' }) !== 'Loopback'));
   let suggestion = $state.raw<RunSuggestion | null>(null);
   const canUse = $derived(
     !!suggestion &&
@@ -62,16 +56,12 @@
     const ref = image.trim();
     const hit = ref ? lookupImageHint(ref) : null;
     suggestion = hit;
-    localImage = null;
-    if (!ref) return;
+    if (!ref || hit) return;
     const ctl = new AbortController();
     const timer = setTimeout(
       () => {
-        containersApi.inspectImage(ref, ctl.signal, contextKey).then(
+        containersApi.inspectImage(ref, ctl.signal).then(
           (r) => {
-            if (ctl.signal.aborted) return;
-            localImage = r;
-            if (hit) return;
             const ports = portsFromExposed(r.exposed_ports);
             if (ports.length) suggestion = { name: imageRepoPath(ref), ports };
           },
@@ -152,7 +142,7 @@
       // Another window can change the daemon-wide context while the form is open.
       const target = await containersApi.status(undefined, true);
       if (!alive) return;
-      if (!target.available || contextKey !== (target.target || `${target.active_context}::${target.socket_path}`)) {
+      if (!target.available || contextKey !== `${target.active_context}::${target.socket_path}`) {
         toasts.warn('Container not started', 'The original Docker engine is unavailable or changed. Switch back and try again.');
         return;
       }
@@ -167,7 +157,7 @@
         restart_policy: autoRemove ? 'no' : restartPolicy,
         auto_remove: autoRemove,
         pull_if_missing: pullIfMissing,
-      }, contextKey);
+      });
       toasts.success('Container started', trimmedName || resp.short_id);
       if (resp.warnings.length > 0) {
         toasts.warn('Container started with warnings', resp.warnings.join(' · '));
@@ -203,7 +193,6 @@
         aria-describedby={fieldErrors.image ? 'ct-run-image-err' : suggestion ? 'ct-run-suggest' : undefined}
         disabled={submitting}
       />
-      {#if image.trim()}<span class="hint">{architectureHint(engineArch, localImage?.architecture)}</span>{/if}
       {#if fieldErrors.image}
         <p class="ct-field-err" id="ct-run-image-err">{fieldErrors.image}</p>
       {:else if suggestion}
@@ -259,8 +248,7 @@
           aria-describedby={fieldErrors.ports ? 'ct-run-ports-err' : undefined}
           disabled={submitting}
         />
-        {#if exposed.length}<p class="hint">Ports may be reachable beyond loopback. Use 127.0.0.1 for local access.</p>{/if}
-      {#if fieldErrors.ports}
+        {#if fieldErrors.ports}
           <p class="ct-field-err" id="ct-run-ports-err">{fieldErrors.ports}</p>
         {:else}
           <span class="hint">Comma-separated host:container mappings.</span>
@@ -300,9 +288,6 @@
         aria-describedby={fieldErrors.env ? 'ct-run-env-err' : undefined}
         disabled={submitting}
       ></textarea>
-      {#each overrides as key}
-        <span class="hint" dir="ltr">{key}=•••• · {localImage?.env_keys?.includes(key) ? 'Overrides image default' : localImage ? 'Added' : 'Default unknown'}</span>
-      {/each}
       {#if fieldErrors.env}
         <p class="ct-field-err" id="ct-run-env-err">{fieldErrors.env}</p>
       {:else}

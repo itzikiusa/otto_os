@@ -18,7 +18,7 @@ import { confirmer } from '../../../lib/confirm.svelte';
 import { toasts } from '../../../lib/toast.svelte';
 import type { Workflow } from '../../../lib/api/types';
 import {
-  ALLOWLIST, DRAFT_VERSION, actionOf, appendAction, buildOpenOf, draftKey, navigateOf, receiptActionOf, storedOf, within,
+  ALLOWLIST, DRAFT_VERSION, appendAction, buildOpenOf, draftKey, navigateOf, receiptActionOf, storedOf, within,
   type RecordedAction, type StoredRecording,
 } from './recordingModel';
 
@@ -268,19 +268,10 @@ class Recorder {
       // can miss a brief visit or a selection immediately followed by Stop.
       $effect(() => this.sampleBuild());
     });
-    const onApiRead = (e: Event) => {
-      const data = (e as CustomEvent).detail;
-      if (this.outOfScope() || data?.workspace !== this.workspace) return;
-      const action = actionOf({ kind: 'api.read', request: data.request, at: data.at });
-      // Ignore sends started before this recording or across a pause.
-      if (action && action.at >= (this.windows.at(-1)?.[0] ?? Infinity)) this.add(action);
-    };
-    window.addEventListener('otto:saved-api-read', onApiRead);
     const onReceipts = () => void this.readReceipts();
     window.addEventListener(RECEIPTS_CHANGED, onReceipts);
     this.detachFn = () => {
       stopEffects();
-      window.removeEventListener('otto:saved-api-read', onApiRead);
       window.removeEventListener(RECEIPTS_CHANGED, onReceipts);
     };
   }

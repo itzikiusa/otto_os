@@ -41,7 +41,7 @@ export function taskPatch(before: ScheduledTaskInput, next: ScheduledTaskInput):
 export function taskDefinition(task: ScheduledTask): string {
   return JSON.stringify([task.kind, task.prompt, task.skill, task.provider, task.model, task.cwd, task.schedule,
     task.timezone, task.workflow_id, task.destination, task.enabled, task.sandbox, task.max_retries,
-    task.notify_on_change, task.keep_background_jobs, task.created_by, task.pending_owner_id], (_k, v: unknown) => {
+    task.notify_on_change, task.keep_background_jobs], (_k, v: unknown) => {
     if (!v || typeof v !== 'object' || Array.isArray(v)) return v;
     return Object.fromEntries(Object.entries(v).sort(([a], [b]) => compareTaskKeys(a, b)));
   });

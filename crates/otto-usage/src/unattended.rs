@@ -84,7 +84,6 @@ fn readings(accounts: Vec<AccountLimits>) -> Vec<Reading> {
                 continue;
             }
             rows.push(Reading {
-                pace: w.pace,
                 login: a.key.clone(),
                 window: w.id,
                 label: format!("{} · {} · {}", a.provider, a.label, w.name),
@@ -132,16 +131,6 @@ fn allow_until(
     }
     if left <= f64::from(c.reserve_percent) {
         return Err("The selected subscription window has reached its reserve.");
-    }
-    // A work interval is a proxy for the next step. Include spend since
-    // observation and stop projecting at reset. One reading still supports
-    // the original reserve rule, but never implies a zero consumption rate.
-    if let (Some(pace), Some(reset)) = (&row.pace, row.resets_at) {
-        let horizon = (now + s.interval).min(reset);
-        let hours = (horizon - observed).num_milliseconds() as f64 / 3_600_000.;
-        if left - pace.fast * hours <= f64::from(c.reserve_percent) {
-            return Err("Recent use could reach the reserve during the next interval.");
-        }
     }
     let boundary = if now < s.stop {
         s.stop

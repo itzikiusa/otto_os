@@ -20,7 +20,6 @@
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
-  import { compactionBudget } from './storageView';
   import { RUN_HISTORY_CHOICES, runHistoryDays, runHistoryLabel, withRunHistoryDays } from './runHistory';
 
   let stats = $state<DbStatsResp | null>(null);
@@ -211,10 +210,9 @@
   {#if !stats}
     <LoadState what="the database size" {loading} error={loadError} empty={true} onretry={load} />
   {:else}
-    {@const headroom = compactionBudget(stats.size_bytes, stats.free_bytes)}
     <dl class="facts">
       <div><dt>Size</dt><dd>{formatBytes(stats.size_bytes)}</dd></div>
-      <div><dt>Reusable pages</dt><dd>{formatBytes(stats.free_bytes)}</dd></div>
+      <div><dt>Reclaimable</dt><dd>{formatBytes(stats.free_bytes)}</dd></div>
       <div>
         <dt>Compaction</dt>
         <dd>
@@ -226,9 +224,6 @@
         </dd>
       </div>
     </dl>
-    <p class="dim">For the temporary copy, budget about {formatBytes(headroom.restart)} free at restart
-      (live data plus 20% margin) or up to {formatBytes(headroom.now)} for compaction now.
-      Allow extra room for writes. Reusable pages are already inside the database.</p>
     <div class="controls">
       {#if stats.compaction_scheduled}
         <button class="btn" disabled={scheduling} onclick={() => schedule('cancel')}>Cancel scheduled compaction</button>

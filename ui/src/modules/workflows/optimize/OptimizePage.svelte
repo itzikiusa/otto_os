@@ -29,7 +29,6 @@
   import ListDetail from '../../../lib/components/side/ListDetail.svelte';
   import ListPane from '../../../lib/components/side/ListPane.svelte';
   import SideSection from '../../../lib/components/side/SideSection.svelte';
-  import { formatSeconds } from '../../../lib/metric-format';
   import { clockTime } from '../runs/runWords';
   import { afterMarks, canApply, estimateLines, groupChanges, initialSelection, isPreviewSynced, listingRemovedText, savingText, selectionKey } from './optimizeView';
 
@@ -238,9 +237,6 @@
               {/if}
               {#if est?.none}<p class="dim">{est.none}</p>
               {:else if est}<p class="big">Expected: {est.typical}</p><p class="dim">{[est.slow, est.basis].filter(Boolean).join(' · ')}</p>{/if}
-              {#if first.changes.some(c => c.excess_ms != null)}
-                <p class="dim">Each group ranks steps by total time above their median for the same version, path and repository count. Savings are estimates.</p>
-              {/if}
               {#if !est?.none && draft.estimate.note}<p class="dim">{draft.estimate.note}</p>{/if}
             </section>
             <p class="checks" data-testid="wf-opt-checks">
@@ -267,9 +263,6 @@
                     <span class="side-row-text">
                       <span class="side-row-title" dir="auto">{c.title}</span>
                       <span class="why" dir="auto">{c.why}</span>
-                      {#if c.excess_ms != null && c.comparable_runs}
-                        <span class="why">{formatSeconds(c.excess_ms / 1000)} above median across {c.comparable_runs} comparable runs</span>
-                      {/if}
                       <span class="chips">
                         {#each c.nodes as id (id)}
                           {#if phone}<Badge label={names.get(id) ?? id} />

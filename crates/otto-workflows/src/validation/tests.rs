@@ -19,31 +19,6 @@ fn classes(g: &WorkflowGraph) -> Vec<(String, IssueClass)> {
 }
 
 #[test]
-fn bare_edge_fields_warn_without_rewriting_or_changing_condition_input_scope() {
-    let mut link = edge("ab", "a", "b");
-    link["condition"] = json!("result == true || run.input.active");
-    let mut g = graph(
-        json!({"nodes":[{"id":"a","kind":"condition","params":{"expr":"result == true"}},{"id":"b","kind":"log"}],"edges":[link]}),
-    );
-    let issues = validate(&g);
-    let warning = issues
-        .iter()
-        .find(|i| i.edge_id.as_deref() == Some("ab"))
-        .unwrap();
-    assert_eq!(warning.class, IssueClass::Warning);
-    assert!(warning.message.contains("output.result"));
-    assert_eq!(
-        g.edges[0].condition.as_deref(),
-        Some("result == true || run.input.active")
-    );
-    g.edges[0].condition =
-        Some(r#"output.result == true && lower(run.input.name) != "result""#.into());
-    assert!(!validate(&g)
-        .iter()
-        .any(|i| i.edge_id.is_some() || i.field == "expr"));
-}
-
-#[test]
 fn rejects_missing_nodes_cycles_parameters_and_bad_expressions() {
     let graph = graph(
         json!({"nodes":[{"id":"a","kind":"http_request"},{"id":"b","kind":"condition","params":{"expr":"input.x =="}}],"edges":[edge("ab", "a", "b"),edge("ba", "b", "a"),edge("missing", "a", "no")]}),

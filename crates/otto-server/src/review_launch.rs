@@ -147,9 +147,6 @@ async fn start_review_for_branch(
     }
     // Adopting completed work consumes no review budget.
     review_budget_gate(ctx, &repo.workspace_id).await?;
-    if let (Some((run, checkpoint)), Some(cfg)) = (&workflow, &cfg_override) {
-        crate::budget::runner::review_support(ctx, run, &checkpoint.node_id, cfg).await?;
-    }
     let review = ctx.reviews_store.create_review(repo_id, pr_number).await?;
     let review_id = review.id.clone();
     let no_changes = diff_text.trim().is_empty();

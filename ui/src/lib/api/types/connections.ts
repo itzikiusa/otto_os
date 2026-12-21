@@ -28,7 +28,7 @@ export interface Connection {
   section_id: Id | null;
   /** Deployment environment (defaults to 'dev'). */
   environment: Environment;
-  /** When true, query writes, schema changes and SFTP writes are refused even with confirmation. */
+  /** When true, writes/DDL are refused without an explicit confirmation. */
   read_only: boolean;
   created_by: Id;
   created_at: string;
@@ -70,18 +70,6 @@ export interface UpsertConnectionReq {
 }
 
 export interface TestConnectionResp {
-  /** Only from explicit owner-only SSH checks. */
-  inspection?: {
-    endpoint: string;
-    hops: string[];
-    port: number;
-    dns: string;
-    transport: string;
-    identity: string;
-    authentication: string;
-    observed: string | null;
-    saved: string[];
-  };
   ok: boolean;
   latency_ms: number | null;
   message: string;
@@ -107,11 +95,6 @@ export interface TestUnsavedConnectionReq {
   workspace_id: string;
   kind: 'ssh';
   params: Record<string, unknown>;
-}
-
-/** Explicit ?inspect=api_tunnel. The server uses only the authorized saved profile. */
-export interface RecoverApiTunnelReq extends TestUnsavedConnectionReq {
-  params: { ssh_connection_id: Id; expected: Record<string, unknown> };
 }
 
 // ---------------------------------------------------------------------------
@@ -237,35 +220,16 @@ export interface SftpDownloadResp {
   bytes: number;
 }
 
-/** The selected saved profile for SFTP review and verified transfers. */
-export type SftpTarget = Pick<Connection, 'id' | 'params' | 'environment'>;
-export interface SftpFileInfo {
-  size: number; mode: number; uid: number; gid: number; modified: number;
-}
-export interface SftpReviewFile {
-  local_path: string; remote_path: string; local: SftpFileInfo;
-  remote: SftpFileInfo | null; local_hash: string | null; remote_hash: string | null;
-}
-export interface SftpPreview {
-  atomic: boolean; available: number | null; files: SftpReviewFile[]; excluded: number;
-}
-export interface SftpPreviewReq {
-  target: SftpTarget; local_path: string; remote_dir: string; folder: boolean;
-  checksum: boolean; kib_per_second?: number;
-}
+/** `POST /api/v1/connections/{id}/sftp/upload`. */
 export interface SftpTransferReq {
-  resume_id?: string;
-  verify?: { target: SftpTarget; reviewed?: SftpReviewFile; preserve_time?: boolean; kib_per_second?: number };
   direction: 'download' | 'upload'; local_path: string; remote_path: string; timeout_secs?: number;
 }
 export interface SftpTransfer {
-  verified?: boolean; resumable?: boolean; phase?: string | null;
   id: string; direction: 'download' | 'upload'; local_path: string; remote_path: string;
   status: 'running' | 'finalizing' | 'completed' | 'cancelled' | 'failed' | 'timed_out' | 'outcome_unknown';
   bytes: number; total_bytes: number | null; elapsed_secs: number; error: string | null;
 }
 
-/** `POST /api/v1/connections/{id}/sftp/upload`. */
 export interface SftpUploadReq {
   /** Local source (leading `~` expands to daemon home). */
   local_path: string;

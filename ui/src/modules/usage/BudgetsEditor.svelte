@@ -17,7 +17,6 @@
   type WsBudgetRow = UsageBudgetConfig['workspaces'][number] & { _uid: number };
   type ProviderBudgetRow = UsageBudgetConfig['providers'][number] & { _uid: number };
   interface LocalBudgetConfig {
-    task?: UsageBudgetConfig['task'];
     enforce: boolean;
     block_on_exceed: boolean;
     window_days: number;
@@ -30,7 +29,6 @@
       ? structuredClone($state.snapshot(usage.budgets.config))
       : { enforce: false, block_on_exceed: false, window_days: 30, workspaces: [], providers: [] };
     return {
-      task: base.task,
       enforce: base.enforce,
       block_on_exceed: base.block_on_exceed,
       window_days: base.window_days,
@@ -79,16 +77,9 @@
     if (budgetWindowInvalid) return 'Choose a whole number of days from 1 to 3650.';
     if ([...budgetCfg.workspaces, ...budgetCfg.providers].some((b) => b.monthly_usd != null && (!Number.isFinite(b.monthly_usd) || b.monthly_usd < 0)))
       return 'Caps must be zero or a positive amount in US dollars.';
-    const task = budgetCfg.task;
-    if (task && (![task.cap_usd, task.reserve_usd].every(n => Number.isFinite(n) && n >= 0.01 && n <= 1_000_000_000)
-      || task.reserve_usd > task.cap_usd)) return 'Set a positive cap and a reservation between $0.01 and the cap.';
     if (duplicateError) return duplicateError;
     return '';
   });
-  const hasIncompleteRows = $derived(
-    budgetCfg.workspaces.some(w => !w.workspace_id || !(w.monthly_usd > 0))
-      || budgetCfg.providers.some(p => !p.provider || !(p.monthly_usd > 0)),
-  );
   const showValidation = $derived(Boolean(budgetValidation) && (budgetValidated || Boolean(duplicateError)));
 
   // Workspace name for a budget row's id; the hidden scratch workspace is not
@@ -137,7 +128,6 @@
   async function saveBudgets(): Promise<void> {
     if (usage.savingBudgets || budgetValidation || (typeof confirming === 'boolean' && confirming) || (typeof destroyed === 'boolean' && destroyed)) return;
     const strip = (c: LocalBudgetConfig): UsageBudgetConfig => ({
-      ...(c.task ? { task: { ...c.task } } : {}),
       enforce: c.enforce,
       block_on_exceed: c.block_on_exceed,
       window_days: c.window_days,
@@ -154,8 +144,7 @@
     };
     const prevBlocking = Boolean(usage.budgets?.config.enforce && usage.budgets?.config.block_on_exceed);
     const nextBlocking = Boolean(cfg.enforce && cfg.block_on_exceed);
-    const changedTask = cfg.task && JSON.stringify(cfg.task) !== JSON.stringify(usage.budgets?.config.task);
-    if (nextBlocking && (!prevBlocking || changedTask)) {
+    if (nextBlocking && !prevBlocking) {
       const prevRows = usage.budgets?.rows ?? [];
       const sameWindow = usage.budgets?.config.window_days === cfg.window_days;
       const summarySameWindow = usage.summary?.days === cfg.window_days;
@@ -163,8 +152,7 @@
       for (const w of cfg.workspaces) {
         const existing = sameWindow ? prevRows.find((r) => r.scope === 'workspace' && r.key === w.workspace_id) : undefined;
         if (existing && (typeof existing.spent_usd === 'number' ? existing.spent_usd >= w.monthly_usd : existing.exceeded)) {
-          const name = wsName(w.workspace_id);
-          over.push(name === w.workspace_id ? existing.label?.trim() || name : name);
+          over.push(wsName(w.workspace_id));
         }
       }
       for (const p of cfg.providers) {
@@ -183,10 +171,7 @@
       if (typeof confirming === 'boolean') confirming = true;
       let ok = false;
       try {
-        const taskDetail = cfg.task
-          ? ` Each workflow, goal or Thread Flow run shares a $${cfg.task.cap_usd} cap. Each worker reserves $${cfg.task.reserve_usd}. Steps without a known model price will pause.`
-          : '';
-        ok = await confirmer.ask(detail + taskDetail, { title: 'Enable hard budget blocking?', confirmLabel: 'Enable blocking', danger: true });
+        ok = await confirmer.ask(detail, { title: 'Enable hard budget blocking?', confirmLabel: 'Enable blocking', danger: true });
       } finally {
         if (typeof confirming === 'boolean') confirming = false;
       }
@@ -201,7 +186,7 @@
 </script>
 
 <Modal title="Budgets" width={560} onclose={() => void close()}>
-  <p class="dim small">Choose when Otto warns about spending or blocks new work.</p>
+  <p class="dim small">Spend caps per workspace or provider. They only warn until you turn on enforcement.</p>
       <div class="budget-editor" id="usage-budget-editor">
   <label class="checkbox-row">
     <input type="checkbox" bind:checked={budgetCfg.enforce} onchange={() => (budgetsDirty = true)} />
@@ -320,32 +305,9 @@
     {/each}
   </div>
 
-  <div class="editor-section">
-    <label class="checkbox-row">
-      <input type="checkbox" checked={!!budgetCfg.task} onchange={e => {
-        budgetCfg.task = e.currentTarget.checked ? { cap_usd: 10, reserve_usd: 1 } : undefined;
-        budgetsDirty = true;
-      }} />
-      <span>Share a cap across workers and retries in each run</span>
-    </label>
-    {#if budgetCfg.task}
-      <div class="task-amounts">
-        <label>Run cap ($)
-          <input class="input num-in" type="number" min="0.01" step="0.01" aria-describedby={showValidation ? 'budget-validation' : undefined} bind:value={budgetCfg.task.cap_usd}
-            onblur={() => (budgetValidated = true)} oninput={() => (budgetsDirty = true)} />
-        </label>
-        <label>Reserve per step ($)
-          <input class="input num-in" type="number" min="0.01" step="0.01" aria-describedby={showValidation ? 'budget-validation' : undefined} bind:value={budgetCfg.task.reserve_usd}
-            onblur={() => (budgetValidated = true)} oninput={() => (budgetsDirty = true)} />
-        </label>
-      </div>
-      <p class="dim small">Applies to workflow, goal and Thread Flow runs when blocking is on. Each step needs a priced model and structured usage. Its actual or estimated cost replaces the reservation. Running steps can spend more than reserved.</p>
-    {/if}
-  </div>
-
   {#if showValidation}<p id="budget-validation" use:announceShown={{ text: budgetValidation, assertive: true }}>{budgetValidation}</p>{/if}
   <div class="editor-actions">
-    {#if hasIncompleteRows}<span class="dim small">Only rows with a scope and a positive cap are saved.</span>{/if}
+    <span class="dim small">Rows without a scope or a cap above $0 are dropped on save.</span>
     <button class="btn" onclick={close}>{budgetsDirty ? 'Discard changes' : 'Cancel'}</button>
     <button
       class="btn primary"
@@ -372,8 +334,6 @@
   .checkbox-row.disabled {
     opacity: var(--disabled-opacity);
   }
-  .task-amounts { display: flex; flex-wrap: wrap; gap: 12px; }
-  .task-amounts label { display: grid; gap: 4px; font-size: var(--fs-s); }
   .window-row {
     display: flex;
     align-items: center;
@@ -415,7 +375,6 @@
     color: var(--danger);
     background: var(--danger-soft);
   }
-  .editor-actions .dim { flex-basis: 100%; }
   .editor-actions {
     display: flex;
     align-items: center;

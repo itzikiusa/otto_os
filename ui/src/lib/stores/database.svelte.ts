@@ -13,7 +13,6 @@
 // connection switch snapshots and restores it whole) and re-exports every
 // part, so importers keep using `lib/stores/database.svelte`.
 
-import { CompletionRevisions } from './database/completion-revision';
 import { api, isAbortError } from '../api/client';
 import { resourceAccess, type ResourceAccessChange } from './resource-access.svelte';
 import type {
@@ -864,8 +863,8 @@ export class DatabaseStore {
   clearFilters(): void { this.chips.clearFilters(); }
   setStatementFromCellFilter(statement: string): void { this.chips.setStatementFromCellFilter(statement); }
 
-  readonly completions = new CompletionRevisions();
-  /** Per-connection backoff deadline (epoch ms) after a failed request. */
+  /** Until when (epoch ms) completion stays quiet after a failed request, per
+   *  connection — a broken connection must not be re-asked on every word. */
   private completionBackoff = new Map<Id, number>();
 
   /**
@@ -918,9 +917,9 @@ export class DatabaseStore {
   async refreshCompletions(id: Id | null = this.selectedConnId): Promise<void> {
     if (!id) return;
     try {
-      await this.completions.refresh(id, () => api.post(`/connections/${id}/db/completion/refresh`, {}));
+      await api.post(`/connections/${id}/db/completion/refresh`, {});
     } catch {
-      if (id === this.selectedConnId) toasts.warn('Suggestions paused', 'Refresh the schema again to load current suggestions.');
+      // Best-effort — a failed cache clear must never break the refresh flow.
     }
   }
 

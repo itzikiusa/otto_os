@@ -159,18 +159,3 @@ export function migrationPatches(
   return [...out];
 }
 
-export {
-  buildFileRenameIndex,
-  defaultInboxSortPrefs,
-  findConversationsByFileName,
-  sanitizeInboxSortPrefs,
-  sortActiveConversations,
-  sortInboxPartition,
-  sortPinnedConversations,
-  type ActiveSortMode,
-  type FileRenameMatch,
-  type InboxSortPreferences,
-  type PinnedSortMode,
-  type SortableConversation,
-  type ThreadFileChangeHistory,
-} from './threadInboxSort.ts';

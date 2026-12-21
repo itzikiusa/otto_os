@@ -151,18 +151,10 @@ export async function runAppAction(conn: ArgoCdConnection, ref: ArgoAppRef, id: 
 }
 
 /** Roll back to one history entry, after the confirmation. */
-export async function runRollback(conn: ArgoCdConnection, ref: ArgoAppRef, entry: ArgoCdHistoryEntry, sequence?: string, current?: ArgoCdHistoryEntry): Promise<ArgoCdActionResult | null> {
-  const review = sequence ? ` Reviewed order (for reference only) · ${sequence}` : '';
-  const what = `Deploy history entry #${entry.id} (revision ${shortRev(entry.revision)}) again. Argo CD applies that revision’s manifests; auto-sync stays off.${review}`;
+export async function runRollback(conn: ArgoCdConnection, ref: ArgoAppRef, entry: ArgoCdHistoryEntry): Promise<ArgoCdActionResult | null> {
+  const what = `Deploy history entry #${entry.id} (revision ${shortRev(entry.revision)}) again. Argo CD applies that revision’s manifests; auto-sync stays off.`;
   if (!(await confirmProd(confirmFor(conn, ref.app, { id: 'rollback', verb: 'Roll back', what, danger: true })))) return null;
   try {
-    if (current) {
-      const latest = await argocdApi.app(ref);
-      if (latest.auto_sync || latest.history[0]?.id !== current.id || latest.history[0].revision !== current.revision ||
-          !latest.history.some(h => h.id === entry.id && h.revision === entry.revision)) {
-        throw new Error('Deployment history changed. Review the rollback again.');
-      }
-    }
     return done('Rollback started', conn, ref.app, await argocdApi.rollback(ref, { confirm_name: ref.app, id: entry.id }));
   } catch (e) {
     toastError(`Couldn’t roll back ${ref.app}`, e);
@@ -171,10 +163,10 @@ export async function runRollback(conn: ArgoCdConnection, ref: ArgoAppRef, entry
 }
 
 /** One of Argo CD's resource actions on a resource of the application. */
-export async function runResourceAction(conn: ArgoCdConnection, ref: ArgoAppRef, action: string, target: ArgoTarget, weights = ''): Promise<ArgoCdActionResult | null> {
+export async function runResourceAction(conn: ArgoCdConnection, ref: ArgoAppRef, action: string, target: ArgoTarget): Promise<ArgoCdActionResult | null> {
   const spec = RESOURCE_ACTIONS[action];
   const verb = resourceActionLabel(action);
-  const ok = await confirmProd(confirmFor(conn, ref.app, { id: action, verb, what: [spec?.about ?? `Run Argo CD’s ${action} action.`, weights].filter(Boolean).join(' '), danger: spec?.danger, target }));
+  const ok = await confirmProd(confirmFor(conn, ref.app, { id: action, verb, what: spec?.about ?? `Run Argo CD’s ${action} action.`, danger: spec?.danger, target }));
   if (!ok) return null;
   try {
     const r = await argocdApi.resourceAction(ref, { confirm_name: ref.app, action, ...target });

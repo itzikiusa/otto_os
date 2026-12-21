@@ -61,21 +61,3 @@ export function hostRequests(room: import('../../lib/api/room-types').RoomSnapsh
   const parts = [waiting && `${waiting} waiting`, control && plural(control, 'control request'), present && plural(present, 'presentation request')].filter(Boolean);
   return {waiting, control, present, total: waiting + control + present, summary: parts.join(' · '), items};
 }
-
-import type { RoomSnapshot } from '../../lib/api/room-types';
-
-export function latestMention(room: RoomSnapshot, read: number): number | null {
-  const self = room.members?.find(m => m.id === room.member_id);
-  if (!self?.name) return null;
-  const name = self.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const mention = new RegExp(`(?:^|[^\\p{L}\\p{N}_])@${name}(?=$|[^\\p{L}\\p{N}_])`, 'iu');
-  return room.messages?.findLast(m => m.seq > read && m.member_id !== self.id && mention.test(m.text))?.seq ?? null;
-}
-
-export function inputOwner(room: RoomSnapshot | null, connected: boolean): string {
-  if (!room || room.admission !== 'admitted') return '';
-  if (!connected) return 'Terminal input paused · checking control';
-  const driver = room.members?.find(m => m.id === room.driver_member_id);
-  if (!driver?.connected) return 'Input reserved for the session owner';
-  return `${driver.name}${driver.id === room.member_id ? ' (you)' : ''} controls the terminal`;
-}

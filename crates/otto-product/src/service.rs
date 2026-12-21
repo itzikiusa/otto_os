@@ -664,86 +664,40 @@ impl ProductService {
         version_id: &Id,
         by: &Id,
     ) -> Result<(String, String)> {
-        self.publish_version_with_options(
-            version_id,
-            by,
-            &crate::types::PublishVersionReq::default(),
-        )
-        .await
-    }
-
-    /// Publish a suggested version (or an explicitly reviewed/restored body
-    /// derived from it without mutating the original suggested row) to the
-    /// issue tracker (OT-32.02, OT-32.20).
-    pub async fn publish_version_with_options(
-        self: &Arc<Self>,
-        version_id: &Id,
-        by: &Id,
-        req: &crate::types::PublishVersionReq,
-    ) -> Result<(String, String)> {
-        let (this, version_id, by, req) = (
-            Arc::clone(self),
-            version_id.clone(),
-            by.clone(),
-            req.clone(),
-        );
+        let (this, version_id, by) = (Arc::clone(self), version_id.clone(), by.clone());
         run_detached("publish_version", async move {
             let story_id = this.repo.get_version(&version_id).await?.story_id;
             let _publishing = PUBLISH_LOCKS.lock(&story_id).await;
-            this.publish_version_locked(&version_id, &by, &req).await
+            this.publish_version_locked(&version_id, &by).await
         })
         .await
     }
 
-    /// [`Self::publish_version_with_options`] under the story's publish lock,
-    /// on a task that outlives the request.
-    async fn publish_version_locked(
-        &self,
-        version_id: &Id,
-        by: &Id,
-        req: &crate::types::PublishVersionReq,
-    ) -> Result<(String, String)> {
-        // 1. Load version and its story. Never mutate the original suggested version.
+    /// [`Self::publish_version`] under the story's publish lock, on a task
+    /// that outlives the request.
+    async fn publish_version_locked(&self, version_id: &Id, by: &Id) -> Result<(String, String)> {
+        // 1. Load version and its story.
         let version = self.repo.get_version(version_id).await?;
         let story = self.repo.get_story(&version.story_id).await?;
         let account = self.issues.get_account(&story.account_id).await?;
         let token = self.account_token(&account).await?;
 
-        // 2. Push to the issue tracker using the reviewed body override when
-        //    present (restored terminology or conflict-resolved text), else the
-        //    stored suggested version body.
-        let candidate_body = req.body_md.as_deref().unwrap_or(&version.body_md);
-        let mut body_to_publish = candidate_body.to_string();
+        // 2. Push to the issue tracker.
         let published_raw: Option<String> = match story.source_kind.as_str() {
             "jira" => {
                 let client = Tracker::for_account(&account, &token);
-                if let Some(reviewed_remote) = req.reviewed_remote_body_md.as_deref() {
-                    // Conflict-resolved / preview-verified publish (OT-32.02):
-                    // verify live Jira still matches the reviewed remote revision
-                    // so subsequent drift is rejected with 409 Conflict, and send
-                    // the exact confirmed body bytes verbatim.
+                // Same optimistic concurrency as Confluence below, keyed on
+                // the description itself (see `publish_guard`).
+                if let Some(base) = self.synced_jira_description(&story.id).await? {
                     let live = client.get_issue(&story.source_key).await?;
-                    if let Some(err) = crate::publish_guard::jira_reviewed_remote_drift(
-                        reviewed_remote,
-                        &live.description,
-                    ) {
-                        return Err(err);
+                    if let Some(conflict) =
+                        crate::publish_guard::jira_publish_conflict(&base, &live.description)
+                    {
+                        return Err(conflict);
                     }
-                    body_to_publish = candidate_body.to_string();
-                } else if let Some(base) = self.synced_jira_description(&story.id).await? {
-                    // Structured 3-way merge against the last synced description
-                    // (see `publish_guard`): disjoint section edits auto-merge
-                    // cleanly, while overlapping edits return 409 Conflict.
-                    let live = client.get_issue(&story.source_key).await?;
-                    let merged = crate::publish_guard::jira_publish_merge(
-                        &base,
-                        candidate_body,
-                        &live.description,
-                    )?;
-                    body_to_publish = merged.merged_md;
                 }
                 client
-                    .update_description(&story.source_key, &body_to_publish)
+                    .update_description(&story.source_key, &version.body_md)
                     .await?;
                 // What Jira now holds (its ADF round-trip of our Markdown) is
                 // the NEXT publish's base. A failed re-read leaves no base, and
@@ -762,17 +716,10 @@ impl ProductService {
             "confluence" => {
                 let client = ConfluenceClient::for_account(&account, &token)?;
                 let page = client.get_page(&story.source_key).await?;
-                // Optimistic concurrency: verify against the reviewed remote
-                // page version (OT-32.02) or the last synced page version.
-                if let Some(reviewed_ver) = req.reviewed_remote_version {
-                    if page.version != reviewed_ver {
-                        return Err(Error::Conflict(format!(
-                            "the Confluence page changed since your merge review (version {reviewed_ver} → {}); \
-                             refresh the story, review the changes, then publish again",
-                            page.version
-                        )));
-                    }
-                } else if let Some(base) = self.synced_page_version(&story.id).await? {
+                // Optimistic concurrency: the edit was made against the page
+                // version Otto last synced. Writing on top of whatever is current
+                // silently discarded a human's edit made in the meantime.
+                if let Some(base) = self.synced_page_version(&story.id).await? {
                     if page.version != base {
                         return Err(Error::Conflict(format!(
                             "the Confluence page changed since Otto last synced it (version {base} → {}); \
@@ -795,7 +742,7 @@ impl ProductService {
                     .update_page(
                         &story.source_key,
                         &page.title,
-                        &markdown_to_storage(&body_to_publish)?,
+                        &markdown_to_storage(&version.body_md)?,
                         page.version,
                     )
                     .await?;
@@ -819,7 +766,7 @@ impl ProductService {
                 story_id: story.id.clone(),
                 kind: "published".into(),
                 title: version.title.clone(),
-                body_md: body_to_publish,
+                body_md: version.body_md.clone(),
                 raw_json: published_raw,
                 change_notes: version.change_notes.clone(),
                 created_by: by.clone(),
@@ -842,86 +789,6 @@ impl ProductService {
             .await?;
 
         Ok((story.url.clone(), story.source_key.clone()))
-    }
-
-    /// Preview a structured 3-way merge of a local story version against its
-    /// saved base and the live remote Jira/Confluence issue (OT-32.02).
-    /// Strictly read-only: never writes to Jira/Confluence or mutates local versions.
-    pub async fn preview_publish_merge(
-        &self,
-        version_id: &Id,
-    ) -> Result<crate::publish_guard::StoryMergeResult> {
-        self.preview_publish_merge_with_body(version_id, None).await
-    }
-
-    /// Preview a structured 3-way merge of a local story version (or an inline
-    /// restored body override) against its saved base and live remote
-    /// Jira/Confluence issue (OT-32.02, OT-32.20). Strictly read-only.
-    pub async fn preview_publish_merge_with_body(
-        &self,
-        version_id: &Id,
-        body_md_override: Option<&str>,
-    ) -> Result<crate::publish_guard::StoryMergeResult> {
-        let version = self.repo.get_version(version_id).await?;
-        let story = self.repo.get_story(&version.story_id).await?;
-        if !matches!(story.source_kind.as_str(), "jira" | "confluence") {
-            return Err(Error::Invalid(format!(
-                "preview_publish_merge: unsupported source_kind: {}",
-                story.source_kind
-            )));
-        }
-        let account = self.issues.get_account(&story.account_id).await?;
-        let source = self
-            .repo
-            .latest_version_of_kind(&story.id, "source")
-            .await?;
-        let published = self
-            .repo
-            .latest_version_of_kind(&story.id, "published")
-            .await?;
-        let newest = crate::publish_guard::newest_synced(source, published);
-
-        let base_body = if story.source_kind == "jira" {
-            crate::publish_guard::jira_publish_base(newest.as_ref())?
-                .or_else(|| newest.as_ref().map(|v| v.body_md.clone()))
-                .unwrap_or_default()
-        } else {
-            newest
-                .as_ref()
-                .map(|v| v.body_md.clone())
-                .unwrap_or_default()
-        };
-        let base_title = newest
-            .as_ref()
-            .map(|v| v.title.clone())
-            .unwrap_or_else(|| story.title.clone());
-
-        let remote_src = self
-            .fetch_source(&account, &story.source_kind, &story.source_key)
-            .await?;
-        let remote_version = raw_page_version(remote_src.raw_json.as_deref());
-
-        let base = crate::publish_guard::StorySnapshotFields {
-            title: base_title,
-            body_md: base_body,
-            tags: None,
-        };
-        let local = crate::publish_guard::StorySnapshotFields {
-            title: version.title,
-            body_md: body_md_override
-                .map(str::to_string)
-                .unwrap_or(version.body_md),
-            tags: None,
-        };
-        let remote = crate::publish_guard::StorySnapshotFields {
-            title: remote_src.title,
-            body_md: remote_src.body_md.clone(),
-            tags: None,
-        };
-        let mut res = crate::publish_guard::merge_story_snapshots(&base, &local, &remote);
-        res.remote_body_md = Some(remote_src.body_md);
-        res.remote_version = remote_version;
-        Ok(res)
     }
 
     /// Render a list of (pre-filtered, approved) test cases as Markdown.
@@ -4167,391 +4034,6 @@ mod tests {
             Some("As a user I want to reset my password.")
         );
         svc.publish_version(&vid, &user).await.expect("publish");
-    }
-
-    #[tokio::test]
-    async fn jira_publish_auto_merges_disjoint_sections_and_preview_highlights_conflicts() {
-        let server = MockServer::start().await;
-        // Live Jira has two paragraphs: Overview unchanged from base, Notes updated remotely.
-        Mock::given(method("GET"))
-            .and(path("/rest/api/3/issue/PROJ-2"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "key": "PROJ-2",
-                "fields": {
-                    "summary": "Reset password",
-                    "status": { "name": "To Do" },
-                    "issuetype": { "name": "Story" },
-                    "description": {
-                        "type": "doc",
-                        "version": 1,
-                        "content": [
-                            {
-                                "type": "paragraph",
-                                "content": [{ "type": "text", "text": "Base overview paragraph." }]
-                            },
-                            {
-                                "type": "paragraph",
-                                "content": [{ "type": "text", "text": "Remote teammate updated notes." }]
-                            }
-                        ]
-                    }
-                }
-            })))
-            .mount(&server)
-            .await;
-        Mock::given(method("PUT"))
-            .and(path("/rest/api/3/issue/PROJ-2"))
-            .respond_with(ResponseTemplate::new(204))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let pool = mem_pool().await;
-        let user_id = seed_user(&pool).await;
-        let ws_id = seed_workspace(&pool).await;
-        let account = seed_issue_account(&pool, &user_id, &server.uri()).await;
-        let repo = ProductRepo::new(pool.clone());
-        let secrets: Arc<dyn SecretStore> = Arc::new(FixedSecret("t".into()));
-        let svc = Arc::new(ProductService::new(
-            repo.clone(),
-            IssuesRepo::new(pool.clone()),
-            secrets,
-        ));
-        let base_body = "Base overview paragraph.\n\nBase notes paragraph.";
-        let req = ImportStoryReq {
-            source_kind: "jira".into(),
-            account_id: account.id.clone(),
-            source_key: "PROJ-2".into(),
-            cwd: None,
-            watch_enabled: None,
-        };
-        let src = FetchedSource {
-            title: "Reset password".into(),
-            url: format!("{}/browse/PROJ-2", server.uri()),
-            body_md: base_body.into(),
-            raw_json: Some(serde_json::json!({ "description": base_body }).to_string()),
-            issue_type: Some("Story".into()),
-        };
-        let detail = svc
-            .record_import(&ws_id, &req, &user_id, src)
-            .await
-            .unwrap();
-
-        // 1. Disjoint offline edit (Overview only) cleanly auto-merges with remote Notes edit.
-        let disjoint = repo
-            .add_version(NewVersion {
-                story_id: detail.story.id.clone(),
-                kind: "suggested".into(),
-                title: "Reset password offline title".into(),
-                body_md: "Local offline overview edit.\n\nBase notes paragraph.".into(),
-                raw_json: None,
-                change_notes: None,
-                created_by: user_id.clone(),
-            })
-            .await
-            .unwrap();
-
-        let preview = svc.preview_publish_merge(&disjoint.id).await.unwrap();
-        assert_eq!(
-            preview.status,
-            crate::publish_guard::MergeStatus::AutoMerged
-        );
-        assert!(!preview.has_conflicts);
-        assert!(preview.can_auto_publish);
-        assert_eq!(preview.merged.title, "Reset password offline title");
-        assert!(preview
-            .merged
-            .body_md
-            .contains("Local offline overview edit."));
-        assert!(preview
-            .merged
-            .body_md
-            .contains("Remote teammate updated notes."));
-
-        // Publish succeeds cleanly and persists the merged body.
-        svc.publish_version(&disjoint.id, &user_id)
-            .await
-            .expect("disjoint 3-way merge should publish");
-        let published = repo
-            .latest_version_of_kind(&detail.story.id, "published")
-            .await
-            .unwrap()
-            .expect("published version");
-        assert!(published.body_md.contains("Local offline overview edit."));
-        assert!(published.body_md.contains("Remote teammate updated notes."));
-
-        // 2. Now reset the base to the original two paragraphs and edit Notes locally too -> conflict!
-        repo.add_version(NewVersion {
-            story_id: detail.story.id.clone(),
-            kind: "source".into(),
-            title: "Reset password".into(),
-            body_md: base_body.into(),
-            raw_json: Some(serde_json::json!({ "description": base_body }).to_string()),
-            change_notes: None,
-            created_by: user_id.clone(),
-        })
-        .await
-        .unwrap();
-        let conflicting = repo
-            .add_version(NewVersion {
-                story_id: detail.story.id.clone(),
-                kind: "suggested".into(),
-                title: "Reset password".into(),
-                body_md: "Base overview paragraph.\n\nLocal conflicting notes edit.".into(),
-                raw_json: None,
-                change_notes: None,
-                created_by: user_id.clone(),
-            })
-            .await
-            .unwrap();
-
-        let conflict_preview = svc.preview_publish_merge(&conflicting.id).await.unwrap();
-        assert_eq!(
-            conflict_preview.status,
-            crate::publish_guard::MergeStatus::ConflictsRequireReview
-        );
-        assert!(conflict_preview.has_conflicts);
-        assert!(conflict_preview.requires_review);
-        assert!(!conflict_preview.can_auto_publish);
-        assert_eq!(conflict_preview.body_merge.conflicts.len(), 1);
-
-        let err = svc
-            .publish_version(&conflicting.id, &user_id)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(err, Error::Conflict(ref m) if m.starts_with(crate::publish_guard::JIRA_CHANGED)),
-            "expected Conflict, got {err:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn ot32_02_and_ot32_20_publish_reviewed_resolution_and_restored_terminology_and_reject_drift(
-    ) {
-        let server = MockServer::start().await;
-        // Initial Jira state: remote edited Notes paragraph causing a conflict with local.
-        let jira_desc = Arc::new(std::sync::Mutex::new(
-            "Base overview paragraph.\n\nRemote teammate updated notes.".to_string(),
-        ));
-        let last_put_body = Arc::new(std::sync::Mutex::new(String::new()));
-
-        let desc_for_get = Arc::clone(&jira_desc);
-        Mock::given(method("GET"))
-            .and(path("/rest/api/3/issue/PROJ-32"))
-            .respond_with(move |_req: &wiremock::Request| {
-                let text = desc_for_get.lock().unwrap().clone();
-                let paragraphs: Vec<serde_json::Value> = text
-                    .split("\n\n")
-                    .map(|p| {
-                        serde_json::json!({
-                            "type": "paragraph",
-                            "content": [{ "type": "text", "text": p }]
-                        })
-                    })
-                    .collect();
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "key": "PROJ-32",
-                    "fields": {
-                        "summary": "Checkout",
-                        "status": { "name": "To Do" },
-                        "issuetype": { "name": "Story" },
-                        "description": {
-                            "type": "doc",
-                            "version": 1,
-                            "content": paragraphs
-                        }
-                    }
-                }))
-            })
-            .mount(&server)
-            .await;
-
-        let put_capture = Arc::clone(&last_put_body);
-        let desc_for_put = Arc::clone(&jira_desc);
-        Mock::given(method("PUT"))
-            .and(path("/rest/api/3/issue/PROJ-32"))
-            .respond_with(move |req: &wiremock::Request| {
-                let raw = String::from_utf8_lossy(&req.body).to_string();
-                *put_capture.lock().unwrap() = raw.clone();
-                // Extract plain text from ADF paragraphs to simulate Jira round-trip.
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    if let Some(content) = v
-                        .pointer("/fields/description/content")
-                        .and_then(|c| c.as_array())
-                    {
-                        let rebuilt: Vec<String> = content
-                            .iter()
-                            .filter_map(|node| {
-                                node.get("content").and_then(|c| c.as_array()).map(|parts| {
-                                    parts
-                                        .iter()
-                                        .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
-                                        .collect::<String>()
-                                })
-                            })
-                            .collect();
-                        if !rebuilt.is_empty() {
-                            *desc_for_put.lock().unwrap() = rebuilt.join("\n\n");
-                        }
-                    }
-                }
-                ResponseTemplate::new(204)
-            })
-            .mount(&server)
-            .await;
-
-        let pool = mem_pool().await;
-        let user_id = seed_user(&pool).await;
-        let ws_id = seed_workspace(&pool).await;
-        let account = seed_issue_account(&pool, &user_id, &server.uri()).await;
-        let repo = ProductRepo::new(pool.clone());
-        let secrets: Arc<dyn SecretStore> = Arc::new(FixedSecret("t".into()));
-        let svc = Arc::new(ProductService::new(
-            repo.clone(),
-            IssuesRepo::new(pool.clone()),
-            secrets,
-        ));
-        let base_body = "Base overview paragraph.\n\nBase notes paragraph.";
-        let req = ImportStoryReq {
-            source_kind: "jira".into(),
-            account_id: account.id.clone(),
-            source_key: "PROJ-32".into(),
-            cwd: None,
-            watch_enabled: None,
-        };
-        let src = FetchedSource {
-            title: "Checkout".into(),
-            url: format!("{}/browse/PROJ-32", server.uri()),
-            body_md: base_body.into(),
-            raw_json: Some(serde_json::json!({ "description": base_body }).to_string()),
-            issue_type: Some("Story".into()),
-        };
-        let detail = svc
-            .record_import(&ws_id, &req, &user_id, src)
-            .await
-            .unwrap();
-
-        // OT-32.02: Conflicting suggested version + explicit reviewed resolution.
-        let conflicting = repo
-            .add_version(NewVersion {
-                story_id: detail.story.id.clone(),
-                kind: "suggested".into(),
-                title: "Checkout".into(),
-                body_md: "Base overview paragraph.\n\nLocal conflicting notes edit.".into(),
-                raw_json: None,
-                change_notes: None,
-                created_by: user_id.clone(),
-            })
-            .await
-            .unwrap();
-
-        let preview = svc.preview_publish_merge(&conflicting.id).await.unwrap();
-        assert!(preview.has_conflicts);
-        let reviewed_remote = preview
-            .remote_body_md
-            .clone()
-            .expect("preview must expose exact reviewed remote body");
-
-        let resolved_body =
-            "Base overview paragraph.\n\nLocal conflicting notes edit.\n\nRemote teammate updated notes.";
-        svc.publish_version_with_options(
-            &conflicting.id,
-            &user_id,
-            &crate::types::PublishVersionReq {
-                body_md: Some(resolved_body.into()),
-                reviewed_remote_body_md: Some(reviewed_remote.clone()),
-                reviewed_remote_version: None,
-            },
-        )
-        .await
-        .expect("conflict-resolved publish against matching remote must succeed");
-
-        let sent_json = last_put_body.lock().unwrap().clone();
-        assert!(
-            sent_json.contains("Local conflicting notes edit.")
-                && sent_json.contains("Remote teammate updated notes."),
-            "exact confirmed resolved bytes must reach Jira, got: {sent_json}"
-        );
-        // Original suggested version stays intact!
-        let orig = repo.get_version(&conflicting.id).await.unwrap();
-        assert_eq!(
-            orig.body_md,
-            "Base overview paragraph.\n\nLocal conflicting notes edit."
-        );
-
-        // Subsequent remote drift after review MUST be rejected with 409 Conflict!
-        *jira_desc.lock().unwrap() =
-            "Base overview paragraph.\n\nThird teammate drifted after review.".into();
-        let drift_err = svc
-            .publish_version_with_options(
-                &conflicting.id,
-                &user_id,
-                &crate::types::PublishVersionReq {
-                    body_md: Some(resolved_body.into()),
-                    reviewed_remote_body_md: Some(reviewed_remote),
-                    reviewed_remote_version: None,
-                },
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(drift_err, Error::Conflict(ref m) if m.contains("after your merge review")),
-            "expected post-review drift conflict, got {drift_err:?}"
-        );
-
-        // OT-32.20: Restore "Workspace Member" in place of "Team User" with unchanged remote.
-        let current_remote = jira_desc.lock().unwrap().clone();
-        repo.add_version(NewVersion {
-            story_id: detail.story.id.clone(),
-            kind: "source".into(),
-            title: "Checkout".into(),
-            body_md: current_remote.clone(),
-            raw_json: Some(serde_json::json!({ "description": current_remote }).to_string()),
-            change_notes: None,
-            created_by: user_id.clone(),
-        })
-        .await
-        .unwrap();
-        let renamed_draft = repo
-            .add_version(NewVersion {
-                story_id: detail.story.id.clone(),
-                kind: "suggested".into(),
-                title: "Checkout".into(),
-                body_md: "A Team User approves payouts.".into(),
-                raw_json: None,
-                change_notes: None,
-                created_by: user_id.clone(),
-            })
-            .await
-            .unwrap();
-
-        let restored_body = "A Workspace Member approves payouts.";
-        svc.publish_version_with_options(
-            &renamed_draft.id,
-            &user_id,
-            &crate::types::PublishVersionReq {
-                body_md: Some(restored_body.into()),
-                reviewed_remote_body_md: None,
-                reviewed_remote_version: None,
-            },
-        )
-        .await
-        .expect("restored terminology publish must succeed");
-
-        let sent_restored = last_put_body.lock().unwrap().clone();
-        assert!(
-            sent_restored.contains("Workspace Member") && !sent_restored.contains("Team User"),
-            "sent text must match confirmed restoration, got: {sent_restored}"
-        );
-        // Original suggested draft remains intact ("Team User"), while published row records restored text.
-        let orig_renamed = repo.get_version(&renamed_draft.id).await.unwrap();
-        assert_eq!(orig_renamed.body_md, "A Team User approves payouts.");
-        let latest_pub = repo
-            .latest_version_of_kind(&detail.story.id, "published")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(latest_pub.body_md, restored_body);
     }
 
     #[tokio::test]

@@ -6,9 +6,6 @@
   // (Containers · Images · Volumes · Networks), one `.primary` Run… action,
   // and secondary actions (Switch Context, Pull image, System Prune) in `⋯`.
   import { untrack } from 'svelte';
-  import { pollWhileVisible } from '../../lib/poll';
-  import Modal from '../../lib/components/Modal.svelte';
-  import { announceShown } from '../../lib/announce.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   import Badge from '../../lib/components/Badge.svelte';
@@ -34,7 +31,6 @@
 
   // Loaded on first open / tab selection so `page:containers` ships only the
   // default Containers view in its initial bundle (A03).
-  const EngineCapacityModal = lazyComponent(() => import('./EngineCapacityModal.svelte'));
   const RunContainerModal = lazyComponent(() => import('./RunContainerModal.svelte'));
   const ImagesTab = lazyComponent(() => import('./ImagesTab.svelte'));
   const VolumesTab = lazyComponent(() => import('./VolumesTab.svelte'));
@@ -44,7 +40,6 @@
   const isPageActive = usePageActive();
 
   let runContextKey = $state('');
-  let capacityOpen = $state(false);
   let runModalOpen = $state(false);
   let runInitialImage = $state('');
 
@@ -145,7 +140,6 @@
     if (ctrl.status?.available) {
       if (items.length > 0) items.push({ separator: true });
       items.push(
-        { label: 'Engine capacity…', icon: 'gauge', action: () => capacityOpen = true },
         { label: 'Pull image…', icon: 'download', action: () => void ctrl.pullImagePrompt() },
         { separator: true },
         { label: 'System prune…', icon: 'trash', danger: true, action: () => void ctrl.handleSystemPrune() },
@@ -185,21 +179,6 @@
         restartRuntime: () => void ctrl.restartRuntime(),
       }),
     );
-  });
-
-  const eventTarget = $derived(ctrl.status?.available ? ctrl.status.target : null);
-  $effect(() => {
-    if (!isPageActive() || !eventTarget || ctrl.activeTab !== 'containers') return;
-    let since = Math.floor(Date.now() / 1000) - 2;
-    let refreshed = Date.now();
-    const poller = pollWhileVisible(async (signal) => {
-      const next = await ctrl.updateLifecycle(since, refreshed, signal);
-      if (!next) return false;
-      since = next.since;
-      refreshed = next.refreshed;
-      return true;
-    }, { ms: 3500, immediate: false });
-    return () => poller.stop();
   });
 
   const engineLabel = $derived(ctrl.status ? engineKindLabel(ctrl.status.engine_kind) : 'Docker');
@@ -441,7 +420,6 @@
               {#key ctrl.activeContextKey}
                 <ContainerDetail
                   container={selectedContainer}
-                  inventory={ctrl.containers}
                   contextKey={ctrl.activeContextKey}
                   tab={ctrl.detailTab}
                   busy={ctrl.busyIds.has(selectedContainer.id)}
@@ -472,7 +450,6 @@
               contextKey: ctrl.activeContextKey,
               contextLabel: ctrl.activeContextLabel,
               onrefresh: () => void ctrl.loadImages(),
-              onreview: () => ctrl.handleSystemPrune('images'),
               onpull: () => void ctrl.pullImagePrompt(),
               oncancelpull: () => ctrl.cancelImagePull(),
               onretrypull: (ref: string) => void ctrl.startImagePull(ref),
@@ -492,7 +469,6 @@
               contextKey: ctrl.activeContextKey,
               contextLabel: ctrl.activeContextLabel,
               onrefresh: () => void ctrl.loadVolumes(),
-              onreview: () => ctrl.handleSystemPrune('volumes'),
             }}
           />
         {:else if ctrl.activeTab === 'networks'}
@@ -507,7 +483,6 @@
               contextKey: ctrl.activeContextKey,
               contextLabel: ctrl.activeContextLabel,
               onrefresh: () => void ctrl.loadNetworks(),
-              onreview: () => ctrl.handleSystemPrune('networks'),
             }}
           />
         {/if}
@@ -516,51 +491,17 @@
   {/if}
 </div>
 
-{#if capacityOpen && ctrl.status?.available}
-  <LazyMount
-    lazy={EngineCapacityModal}
-    what="engine capacity"
-    quiet
-    onerror={() => capacityOpen = false}
-    props={{ st: ctrl.status, contextLabel: ctrl.activeContextLabel, onclose: () => capacityOpen = false }}
-  />
-{/if}
-
-{#if ctrl.recovery}
-  {@const recovery = ctrl.recovery}
-  <Modal title={`Restore ${recovery.project}`} width={600} dismissable={!!recovery.failed} onclose={() => (ctrl.recovery = null)}>
-    <p use:announceShown={{ text: recovery.stage, assertive: recovery.failed }}>{recovery.stage}</p>
-    {#if recovery.failed}
-      <h3>Before startup</h3>
-      {#each Object.entries(recovery.logs) as [id, text]}
-        <details>
-          <summary>{ctrl.containers.find((c) => c.id === id)?.name || id}</summary>
-          <pre class="ct-snapshot" dir="ltr">{text || 'No log output.'}</pre>
-        </details>
-      {/each}
-    {/if}
-    {#snippet footer()}
-      {#if recovery.failed}
-        <button type="button" class="btn" onclick={() => ctrl.recovery = null}>Close</button>
-      {:else}
-        <button type="button" class="btn" onclick={() => ctrl.cancelRecovery(recovery.project)}>Stop waiting</button>
-      {/if}
-    {/snippet}
-  </Modal>
-{/if}
-
 {#if runModalOpen}
   <LazyMount
     lazy={RunContainerModal}
     what="the Run dialog"
     quiet
     onerror={closeRunModal}
-    props={{ contextKey: runContextKey, engineArch: ctrl.status?.arch, initialImage: runInitialImage, onclose: closeRunModal, oncreated: onRunCreated }}
+    props={{ contextKey: runContextKey, initialImage: runInitialImage, onclose: closeRunModal, oncreated: onRunCreated }}
   />
 {/if}
 
 <style>
-  .ct-snapshot { overflow: auto; max-block-size: 36vh; font-size: var(--fs-s); }
   .ct-page {
     block-size: 100%;
     min-block-size: 0;

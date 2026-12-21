@@ -16,7 +16,6 @@
   import { workflowRuns } from '../../../lib/stores/workflowRuns.svelte';
   import type { Workflow } from '../../../lib/api/types';
   import type { HomeBox } from '../home.svelte';
-  import { refreshWidget } from './widgetQueue';
   import { freshness, livePoll, type Poller } from './poll';
   import { automationCounts, DEFAULT_BOX_ROW_LIMIT, summarizeAutomations } from './homeBoxesData';
 
@@ -68,7 +67,7 @@
   }
 
   let poller: Poller | null = null;
-  const fresh = freshness(signal => refreshWidget(() => load(signal), signal));
+  const fresh = freshness(load);
   let lastWs: string | null | undefined;
   $effect(() => {
     const wsKey = ws.listSettled ? `ws:${ws.currentId ?? ''}` : 'pending';

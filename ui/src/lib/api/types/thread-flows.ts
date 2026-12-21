@@ -255,7 +255,6 @@ export interface ReviewScore {
 }
 
 export interface FlowPullRequest {
-  task_ids?: Id[];
   /** The repository's folder in a run over several repositories; absent when the flow folder is inside the repository. */
   repo?: string;
   repo_id: Id;
@@ -268,8 +267,6 @@ export interface FlowPullRequest {
 
 /** `POST /thread-flows/{run_id}/pull-request`: preview with `dry_run`, else create. */
 export interface FlowPullRequestReq {
-  task_ids?: Id[];
-  recheck_command?: string;
   dry_run?: boolean;
   title?: string;
   description?: string;
@@ -281,26 +278,8 @@ export interface FlowPullRequestReq {
   repo?: string;
 }
 
-export interface MissingTaskDependency {
-  task_id: string;
-  task_title: string;
-  missing_dep_id: string;
-  missing_dep_title: string;
-  reason: string;
-}
-
-export interface FlowPrSubsetFields {
-  selected_task_ids?: string[];
-  excluded_task_ids?: string[];
-  missing_dependencies?: MissingTaskDependency[];
-  subset_error?: string | null;
-  stale_claims?: string[];
-  proven_claims?: string[];
-  derived_recheck_commands?: string[];
-}
-
 /** What a run's pull request would hold; nothing is sent for it. */
-export interface FlowPullRequestPreview extends FlowPrSubsetFields {
+export interface FlowPullRequestPreview {
   /** The repository's folder (`""` when the flow folder is inside it) and every repository the run wrote to. */
   repo?: string;
   repos?: string[];
@@ -351,8 +330,6 @@ export interface SkillCheckResult {
 }
 
 export interface ThreadFlowTask {
-  /** Prerequisite task IDs that must integrate before this task starts. */
-  depends_on?: Id[];
   id: Id;
   run_id: Id;
   seq: number;
@@ -398,21 +375,7 @@ export interface FlowCheckMetric {
   best: number | null;
 }
 
-export interface ReplayBaselineFingerprint {
-  manifest_digest: string;
-  baseline_revision: string;
-  cases_digest?: string;
-}
-
-export interface EvidenceBinding {
-  revision?: string;
-  inputs_digest: string;
-  replay_baseline?: ReplayBaselineFingerprint;
-}
-
 export interface FlowCheckEvidence {
-  /** Verification inputs and integrated revision used to detect stale results. */
-  binding?: EvidenceBinding;
   /** 0 on an agent-verified check: its task's own verification before integration. */
   round: number;
   kind: FlowEvidenceKind;
@@ -517,11 +480,7 @@ export interface ThreadFlowFinding {
   updated_at: string;
   /** Security triage: confirmed / questionable / dismissed (absent on other runs). */
   verdict?: SecurityVerdict | null;
-  meta?: SecurityFindingMeta & {
-    reproduced?: boolean;
-    repro_command?: string;
-    repro_exit_code?: number;
-  };
+  meta?: SecurityFindingMeta;
 }
 
 export interface ThreadFlowAgent {

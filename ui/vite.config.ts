@@ -1,4 +1,3 @@
-import { knownImports } from './scripts/preloadGraph.ts'
 import { defineConfig, type Plugin } from 'vite'
 import { cpSync, createReadStream, existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, normalize, resolve, sep } from 'node:path'
@@ -29,7 +28,7 @@ function d2WorkerReady(): Plugin {
 }
 
 // Help's guide index (modules/help/sectionsIndex.ts): every guide's frontmatter
-// (title, group, route, summary) and its "Keyboard shortcuts" first column, without
+// (title, group, route, summary) and its "Keyboard shortcuts" table, without
 // the guide text — the rail and ⌘K need only that; the full text is one lazy
 // chunk (modules/help/sections.ts) loaded when Help opens.
 const HELP_SECTIONS = fileURLToPath(new URL('./src/modules/help/sections', import.meta.url))
@@ -50,12 +49,9 @@ function helpGuideIndex(): Plugin {
         const raw = readFileSync(path, 'utf8').replace(/\r\n?/g, '\n')
         const fm = /^\uFEFF?---\n[\s\S]*?\n---\n/.exec(raw)?.[0] ?? ''
         const keys = /^## Keyboard shortcuts\n[\s\S]*?(?=^## |(?![\s\S]))/m.exec(raw)?.[0] ?? ''
-        // The command palette consumes only the shortcut column. The action
-        // descriptions load once, with the searchable full guides.
-        const rows = keys.split('\n').flatMap(line => {
-          const cell = /^\s*\|([^|]*?)\|/.exec(line)?.[1]
-          return cell?.includes('`') ? ['|' + cell + '|'] : []
-        })
+        // Keep shortcut rows (including their action names) available while
+        // the full guides load. Explanatory prose belongs to the lazy chunk.
+        const rows = keys.split('\n').filter(line => /^\s*\|/.test(line))
         out['./sections/' + name] = rows.length ? fm + '## Keyboard shortcuts\n' + rows.join('\n') : fm
       }
       return 'export default ' + JSON.stringify(out)
@@ -124,46 +120,16 @@ function excalidrawFonts(): Plugin {
   }
 }
 
-// When a route is evaluated the browser already has its static imports
-// and the modules that brought it here. Omit those redundant JS preload
-// hints, preserving actual imports, styles and the HTML bootstrap.
-let loaded = new Map<string, Set<string>>()
-const preloadGraph: Plugin = {
-  name: 'otto-preload-graph',
-  apply: 'build',
-  generateBundle: {
-    order: 'pre',
-    handler(_, bundle) {
-      loaded = knownImports(bundle)
-    },
-  },
-}
-
 // https://vite.dev/config/
-// Bake the release into this bundle. A cached UI must retain its original
-// version across a daemon upgrade. UI-only checkouts still send the API version.
-const daemonManifest = new URL('../crates/ottod/Cargo.toml', import.meta.url)
-const bundledVersion = existsSync(daemonManifest)
-  ? readFileSync(daemonManifest, 'utf8').match(/^version\s*=\s*"([^"]+)"/m)?.[1]
-  : ''
-if (bundledVersion === undefined) throw new Error('Missing package version in crates/ottod/Cargo.toml')
-
 export default defineConfig({
-  define: { __OTTO_BUNDLED_VERSION__: JSON.stringify(bundledVersion) },
-  plugins: [preloadGraph, d2WorkerReady(), excalidrawFonts(), helpGuideIndex(), svelte()],
+  plugins: [d2WorkerReady(), excalidrawFonts(), helpGuideIndex(), svelte()],
   // dist/.vite/manifest.json feeds scripts/bundle-budget.mjs (the CI byte
   // budget walks each entry's static-import closure from it).
   build: {
     manifest: true,
     cssCodeSplit: true,
     minify: true,
-    modulePreload: {
-      polyfill: false,
-      resolveDependencies(_filename, deps, { hostType, hostId }) {
-        const known = hostType === 'js' && loaded.get(hostId)
-        return known ? deps.filter(dep => !known.has(dep)) : deps
-      },
-    },
+    modulePreload: { polyfill: false },
     // Coalesce tiny fragmented boot/shell utility chunks cleanly while keeping
     // heavy lazy dependencies (CodeMirror, xterm, D2, Mermaid, Three, PDF)
     // strictly out of entry/shell (`tags: ['$initial']` only captures modules
@@ -192,12 +158,11 @@ export default defineConfig({
             },
             {
               // App loads the event feed and both projections together.
-              // The client constructs the coalescer during import. Keep its class in
-              // this chunk so a cold page preload cannot observe it mid-cycle.
+              // Share one request without pulling additional modules into it.
               name: 'shell-events',
               priority: 6,
               includeDependenciesRecursively: false,
-              test: /src[\\/]lib[\\/]((events|stores[\\/](notifications|activity))\.svelte|events[\\/]coalesce)\.ts$/,
+              test: /src[\\/]lib[\\/](events|stores[\\/](notifications|activity))\.svelte\.ts$/,
             },
             {
               name: 'shell-shared',

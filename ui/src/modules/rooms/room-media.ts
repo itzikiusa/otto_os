@@ -1,9 +1,8 @@
 import type { RoomAction, RoomEvent, RoomMember, RoomPresentation, RoomSnapshot, RoomSubscriptionTier } from '../../lib/api/room-types';
-import { allocateVideoBudget, protectVoice, voiceProgress, audioContributors, CaptureGeometry, CaptureSlot, highestTier } from './room-media-policy.ts';
+import { allocateVideoBudget, audioContributors, CaptureGeometry, CaptureSlot, highestTier } from './room-media-policy.ts';
 
 export interface RoomMediaState {
   audioJoined: boolean; muted: boolean; presenting: boolean; error: string | null;
-  audioProgress?: string;
   connection: 'idle' | 'connecting' | 'connected' | 'failed'; relayConfigured: boolean;
 }
 export interface RoomMediaEnvironment {
@@ -64,7 +63,6 @@ interface VideoSlot { sender: RTCRtpSender; stream: MediaStream }
 interface Outgoing extends VideoSlot { source: RoomPresentation }
 interface Incoming { stream: MediaStream; generation: number }
 interface Peer {
-  capacity?: number; sampling?: boolean;
   id: string; generation: number; pc: RTCPeerConnection; makingOffer: boolean; ignoreOffer: boolean; settingAnswer: boolean;
   pendingIce: (RTCIceCandidateInit | null)[]; signals: Promise<void>; pendingSignals: number; bindings: Binding[];
   unbound: Map<string, MediaStream>; outgoing: Map<string, Outgoing>; incoming: Map<string, Incoming>;
@@ -103,16 +101,13 @@ export class RoomMediaClient {
   private constraintKey = '';
   private joinEpoch = 0;
   private mediaRev = 0;
-  private networkTimer: ReturnType<typeof setInterval> | null = null;
   private lastMediaKey = '';
 
   constructor(options: RoomMediaOptions) {
     this.options = options;
     this.env = {
       getUserMedia: c => globalThis.navigator?.mediaDevices?.getUserMedia(c) ?? Promise.reject(new Error('Microphone capture unavailable')),
-      // Only PresentationPreview may open the browser's picker. Test hosts can
-      // inject a synthetic capture source through the environment below.
-      getDisplayMedia: () => Promise.reject(new Error('Preview a region before sharing.')),
+      getDisplayMedia: c => globalThis.navigator?.mediaDevices?.getDisplayMedia?.(c) ?? Promise.reject(new Error('Screen sharing unavailable')),
       createPeer: c => new RTCPeerConnection(c), createAudioContext: () => new AudioContext(),
       createStream: tracks => new MediaStream(tracks), ...options.environment,
     };
@@ -120,23 +115,13 @@ export class RoomMediaClient {
     this.state.relayConfigured = (options.iceServers ?? []).some(s => (Array.isArray(s.urls) ? s.urls : [s.urls]).some(url => /^turns?:/.test(url)));
     this.emit();
   }
-  private emit(): void {
-    const audioProgress = this.state.audioJoined
-      ? voiceProgress(this.snapshot?.members ?? [], this.options.memberId, this.snapshot?.host_member_id, member => {
-        const peer = this.peers.get(member.id);
-        if (peer?.generation !== member.generation || peer.pc.connectionState !== 'connected') return false;
-        const mix = this.isHost ? peer.audioSender?.track : peer.audio;
-        return mix?.readyState === 'live';
-      })
-      : undefined;
-    this.options.onState?.({ ...this.state, audioProgress });
-  }
+  private emit(): void { this.options.onState?.({ ...this.state }); }
   private error(message: string): void { this.state.error = message; this.emit(); }
   private send(action: RoomAction): void { if (!this.disposed && this.snapshot?.admission === 'admitted') this.options.send(action); }
   private self(): RoomMember | undefined { return this.snapshot?.members?.find(m => m.id === this.options.memberId); }
   private get isHost(): boolean { return this.snapshot?.host_member_id === this.options.memberId; }
   private source(id: string): RoomPresentation | undefined { return this.snapshot?.presentations?.find(p => p.id === id); }
-  private canPresent(): boolean { const m = this.self(); return !this.disposed && !!m?.connected && (this.isHost || m.presenter_allowed); }
+  private canPresent(): boolean { const m = this.self(); return !this.disposed && !!m?.connected && (m.role === 'host' || m.presenter_allowed); }
 
   /** Host-only raw sources for separately consented recap processing. Callers
    * must re-check this view on every room/media change and never stop its tracks.
@@ -164,7 +149,7 @@ export class RoomMediaClient {
     const self = this.self(), host = snapshot.members?.find(m => m.id === snapshot.host_member_id);
     if (snapshot.admission !== 'admitted' || !self?.connected || !host?.connected) { this.disconnect(); return; }
     if (previousSelf && (previousSelf.generation !== self.generation || previousHost?.id !== host.id || previousHost.generation !== host.generation)) this.reset();
-    if (!previousSelf || previousSelf.generation !== self.generation || previousHost?.id !== host.id || previousHost.generation !== host.generation) this.send({ type: 'request_ice' });
+    if (!previousSelf || previousSelf.generation !== self.generation) this.send({ type: 'request_ice' });
     if (self.room_muted && (!previousSelf?.room_muted || !this.state.muted || this.mic.value)) this.mute();
     if (previousSelf?.audio_joined && !self.audio_joined && this.state.audioJoined) this.leaveAudio();
     if (!this.isHost && !host.audio_joined && (this.state.audioJoined || previousHost?.audio_joined)) this.leaveAudio();
@@ -234,11 +219,11 @@ export class RoomMediaClient {
       () => !this.disposed && this.state.audioJoined && !this.self()?.room_muted && this.self()?.generation === gen);
       if (!stream) return;
       const track = stream.getAudioTracks()[0];
-      if (!track) { this.mic.stop(); this.send({type:'microphone_error', failed:true}); this.error('No microphone track was available. Choose another microphone.'); return; }
-      track.addEventListener('ended', () => { if (this.mic.value === stream) {this.mute(); this.send({type:'microphone_error', failed:true}); this.error('Microphone disconnected. Choose an available device.');} }, { once: true });
+      if (!track) { this.mic.stop(); this.error('No microphone track was available. Choose another microphone.'); return; }
+      track.addEventListener('ended', () => { if (this.mic.value === stream) this.mute(); }, { once: true });
       this.state.muted = false; this.state.error = null;
       this.send({ type: 'audio', joined: true, muted: false }); this.mediaRev++; this.emit(); this.schedule();
-    } catch { if (!this.disposed && this.state.audioJoined && this.self()?.generation === gen) {if (this.state.muted) this.send({type:'microphone_error', failed:true}); this.error('Microphone unavailable. Check permission and the selected device, then try again.');} }
+    } catch { if (!this.disposed && this.state.audioJoined) this.error('Microphone access was not granted. Check Otto microphone permission in System Settings, then select Unmute.'); }
   }
   mute(): void {
     this.mic.stop(); this.state.muted = true; this.rebuildGraph();
@@ -254,11 +239,11 @@ export class RoomMediaClient {
     if (joined) this.send({ type: 'audio', joined: false, muted: true });
     this.mediaRev++; this.emit(); this.schedule();
   }
-  async startPresentation(approved?: MediaStream): Promise<void> {
+  async startPresentation(): Promise<void> {
     if (!this.canPresent()) { this.error('Ask the host for permission to present first.'); return; }
     const gen = this.self()?.generation;
     try {
-      const stream = await this.screen.acquire(() => approved ? Promise.resolve(approved) : this.env.getDisplayMedia({ video: { width: { ideal: 1920 },
+      const stream = await this.screen.acquire(() => this.env.getDisplayMedia({ video: { width: { ideal: 1920 },
         height: { ideal: 1080 }, frameRate: { ideal: 15, max: 15 } }, audio: false }), () => this.canPresent() && this.self()?.generation === gen);
       if (!stream) return;
       const track = stream.getVideoTracks()[0];
@@ -278,7 +263,7 @@ export class RoomMediaClient {
       this.geometryTimer = setInterval(() => {
         if (typeof document === 'undefined' || !document.hidden) this.checkGeometry();
       }, 500);
-      this.send({ type: 'start_present', title: 'Shared region', width: Math.min(8192, settings.width ?? 1920), height: Math.min(8192, settings.height ?? 1080) });
+      this.send({ type: 'start_present', title: track.label?.slice(0, 120) || 'Shared screen', width: Math.min(8192, settings.width ?? 1920), height: Math.min(8192, settings.height ?? 1080) });
       if (this.captureDeadline) clearTimeout(this.captureDeadline);
       this.captureDeadline = setTimeout(() => { if (!this.ownSource && this.screen.value) {
         this.stopPresentation(); this.error('The room did not accept the presentation. Ask for permission and try again.');
@@ -364,7 +349,6 @@ export class RoomMediaClient {
         pendingIce: [], signals: Promise.resolve(), pendingSignals: 0, bindings: [], unbound: new Map(), outgoing: new Map(), incoming: new Map(),
         videoSlots: [], audioWork: Promise.resolve(), audio: null, audioStream: null, audioSender: null, mix: null, deadline: null, demandKey: '', bindingKey: '' };
       this.peers.set(member.id, peer);
-      if (!this.networkTimer) this.networkTimer = setInterval(() => this.pollNetwork(), 2500);
       pc.onicecandidate = e => this.signal(peer, { version: 1, kind: 'ice', candidate: e.candidate?.toJSON() ?? null });
       pc.onnegotiationneeded = async () => {
         try {
@@ -533,7 +517,6 @@ export class RoomMediaClient {
       if (!wantAudio && !wanted.length && !needIncoming) this.closePeer(peer.id);
     }
     this.refreshGraph();
-    if (this.state.audioJoined) this.emit();
     const outgoing = [...this.peers.values()].flatMap(peer => [...peer.outgoing.values()].map(video => ({ peer, video })));
     const budgets = allocateVideoBudget(outgoing.map(({ peer, video }) => {
       const settings = video.sender.track?.getSettings();
@@ -545,8 +528,7 @@ export class RoomMediaClient {
         width: settings?.width ?? Math.floor(video.source.width / divisor), height: settings?.height ?? Math.floor(video.source.height / divisor) };
     }));
     for (let i = 0; i < outgoing.length; i++) {
-      const { peer, video } = outgoing[i], sender = video.sender, parameters = sender.getParameters();
-      const b = protectVoice(budgets[i], peer.capacity, peer.outgoing.size);
+      const { peer, video } = outgoing[i], sender = video.sender, b = budgets[i], parameters = sender.getParameters();
       // A newly added sender can expose encodings before it has negotiated
       // codecs. Chromium can leave setParameters pending indefinitely there,
       // blocking every later source in this client's update queue. The remote
@@ -701,30 +683,13 @@ export class RoomMediaClient {
       this.lastStreams = streams; this.options.onStreams?.(new Map(streams));
     }
   }
-  private pollNetwork(): void {
-    for (const peer of this.peers.values()) {
-      if (peer.sampling || !peer.outgoing.size || !peer.pc.getStats) continue;
-      peer.sampling = true;
-      void peer.pc.getStats().then(report => {
-        if (this.peers.get(peer.id) !== peer) return;
-        let capacity: number | undefined;
-        report.forEach(stat => {
-          if (stat.type === 'candidate-pair' && stat.nominated && stat.state === 'succeeded'
-            && Number.isFinite(stat.availableOutgoingBitrate)) capacity = Math.floor(stat.availableOutgoingBitrate / 32000) * 32000;
-        });
-        if (capacity !== peer.capacity) {peer.capacity = capacity; this.mediaRev++; this.schedule();}
-      }).catch(() => {}).finally(() => {peer.sampling = false;});
-    }
-  }
   private updateConnection(): void {
     const peers = [...this.peers.values()];
     this.state.connection = !peers.length ? 'idle' : peers.every(p => p.pc.connectionState === 'connected') ? 'connected' : 'connecting'; this.emit();
   }
   private closePeer(id: string): void {
     const peer = this.peers.get(id); if (!peer) return;
-    this.peers.delete(id);
-    if (!this.peers.size && this.networkTimer) {clearInterval(this.networkTimer); this.networkTimer = null;}
-    if (peer.deadline) clearTimeout(peer.deadline);
+    this.peers.delete(id); if (peer.deadline) clearTimeout(peer.deadline);
     peer.pc.ontrack = null; peer.pc.onicecandidate = null; peer.pc.onnegotiationneeded = null; peer.pc.onconnectionstatechange = null;
     this.removeAudio(peer); for (const receiver of peer.pc.getReceivers()) receiver.track.stop();
     peer.pc.close(); peer.pendingIce = []; peer.unbound.clear(); peer.incoming.clear(); peer.outgoing.clear();

@@ -21,7 +21,6 @@ import {
   swapLeaves,
   moveLeaf,
   setFrac as setFracOf,
-  replaceLeafRef,
   replaceSession as replaceSessionIn,
   retain as retainIn,
   applyPreset as buildPreset,
@@ -29,9 +28,6 @@ import {
   storeTree,
   reorderIds,
   neighbour,
-  pickerRef,
-  isPickerRef,
-  pickerSourceId,
   type Axis,
   type Leaf,
   type LayoutNode,
@@ -39,7 +35,6 @@ import {
   type Preset,
   type Rect,
   type Side,
-  type SplitMode,
 } from './splitLayout';
 
 /** Restore a persisted split-gutter fraction (0.2–0.8), else the 50/50 default.
@@ -221,39 +216,14 @@ class SplitLayoutStore {
     this.persist();
   }
 
-  /** ws.split(axis, mode, targetKey?): by default (`mode = 'fresh'`) opens a fresh split
-   *  picker beside the target (or focused) pane so the user chooses an independent session
-   *  or explicitly mirrors the current one (OT-05.33). `mode = 'mirror'` opens
-   *  a mirrored view of the target/focused session directly. False when empty or at MAX_PANES. */
-  splitFocused(axis: Axis, mode: SplitMode = 'fresh', targetKey?: string): boolean {
-    const all = leavesOf(this.tree);
-    const cur = (targetKey ? findLeaf(this.tree, targetKey) : null)
-      ?? (this.focusedKey ? findLeaf(this.tree, this.focusedKey) : null)
-      ?? all[0]
-      ?? null;
-    if (!this.tree || !cur || all.length >= MAX_PANES) return false;
-    const nextRef =
-      mode === 'mirror' && !isPickerRef(cur.ref)
-        ? cur.ref
-        : pickerRef(isPickerRef(cur.ref) ? (pickerSourceId(cur.ref) ?? '') : cur.ref.id);
-    const created = leaf(nextRef);
-    this.tree = insertBeside(this.tree, cur.key, created, axis === 'col' ? 'right' : 'down');
-    this.focusedKey = created.key;
-    this.persist();
-    return true;
-  }
-
-  /** Explicitly open a mirrored view of the focused session beside it. */
-  mirrorFocused(axis: Axis): boolean {
-    return this.splitFocused(axis, 'mirror');
-  }
-
-  /** Replace a specific pane leaf (e.g. resolving a split picker into a fresh
-   *  independent session or an explicit mirrored view of an existing session). */
-  resolveLeaf(key: string, ref: PaneRef): boolean {
-    if (!this.tree || !findLeaf(this.tree, key)) return false;
-    this.tree = replaceLeafRef(this.tree, key, ref);
-    this.focusedKey = key;
+  /** ws.split(axis): clone the focused session into a new leaf beside it
+   *  (right for col, below for row). False when empty or at MAX_PANES. */
+  splitFocused(axis: Axis): boolean {
+    const cur = this.focusedLeaf;
+    if (!this.tree || !cur || this.leaves.length >= MAX_PANES) return false;
+    const dup = leaf(cur.ref);
+    this.tree = insertBeside(this.tree, cur.key, dup, axis === 'col' ? 'right' : 'down');
+    this.focusedKey = dup.key;
     this.persist();
     return true;
   }

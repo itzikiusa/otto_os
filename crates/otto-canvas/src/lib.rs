@@ -17,7 +17,6 @@
 
 pub mod assist;
 pub mod assist_ctx;
-pub mod canvas_ops;
 pub mod http;
 pub mod types;
 

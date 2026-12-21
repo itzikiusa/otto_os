@@ -5,30 +5,17 @@
 
 use super::*;
 
-pub(super) async fn workflow_retry_config(
-    ctx: &ServerCtx,
-    review_id: &Id,
-) -> Result<Option<(ReviewConfig, String)>> {
-    let workflows = otto_state::WorkflowsRepo::new(ctx.pool.clone());
-    let Some((id, checkpoint)) = workflows.review_checkpoint_launch(review_id).await? else {
-        return Ok(None);
-    };
-    let (mut cfg, context) =
-        otto_review::engine::checkpoint_review_config(&checkpoint.input).map_err(Error::Invalid)?;
-    let run = workflows.get_run(&id).await?;
-    cfg.thread_meta = otto_review::thread_run::run_meta(&run, &checkpoint.node_id);
-    crate::budget::runner::review_support(ctx, &id, &checkpoint.node_id, &cfg).await?;
-    Ok(Some((cfg, context)))
-}
-
 pub(super) async fn load_resumed_review_config(
     ctx: &ServerCtx,
     review_id: &Id,
     repo_id: &Id,
     agents: &[otto_core::domain::ReviewAgentState],
 ) -> Result<(ReviewConfig, String)> {
-    if let Some(frozen) = workflow_retry_config(ctx, review_id).await? {
-        return Ok(frozen);
+    if let Some(input) = otto_state::WorkflowsRepo::new(ctx.pool.clone())
+        .review_checkpoint_input(review_id)
+        .await?
+    {
+        return otto_review::engine::checkpoint_review_config(&input).map_err(Error::Invalid);
     }
     let mut cfg = load_review_config_for_repo(ctx, repo_id).await;
     otto_review::engine::apply_summarizer_row(&mut cfg, agents);

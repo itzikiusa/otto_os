@@ -14,18 +14,11 @@ use serde_json::{json, Value};
 /// (`pending_grant`, `no_ui_client`, `cancelled_by_user`, `invalid_args`,
 /// `not_found`, `forbidden`, `timeout`, `failed`) and repeated inside
 /// `content` so a client that only surfaces `content` still sees it.
-/// A selection or reclaim refusal also precedes any UI handler action.
+/// `executed` is false when nothing reached a window.
 pub fn ui_error_envelope(code: &str, message: &str) -> Value {
     let executed = !matches!(
         code,
-        "pending_grant"
-            | "no_ui_client"
-            | "invalid_args"
-            | "forbidden"
-            | "not_found"
-            | "suspended_human_selection"
-            | "reclaimed_by_user"
-            | "refused_policy"
+        "pending_grant" | "no_ui_client" | "invalid_args" | "forbidden" | "not_found"
     );
     json!({"decision":"error","executed":executed,"is_error":true,"code":code,
            "reason":message,"content":{"error":message,"code":code}})
@@ -783,7 +776,6 @@ fn slack_route(tool: &str, args: &Value) -> Option<Result<SelfCall, Error>> {
                         "channel",
                         "text",
                         "thread_ts",
-                        "slack_audience",
                         "slack_member_id",
                     ]),
                 )
@@ -799,7 +791,6 @@ fn slack_route(tool: &str, args: &Value) -> Option<Result<SelfCall, Error>> {
                         "path",
                         "thread_ts",
                         "initial_comment",
-                        "slack_audience",
                         "slack_member_id",
                         "sha256",
                     ]),

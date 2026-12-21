@@ -3,8 +3,6 @@
 
 use super::super::*;
 use super::NodeCall;
-use otto_state::workflows::pr_operation::Operation;
-use otto_workflows::pr_operation::{create_or_recover, recover};
 
 pub(in crate::workflow_engine) async fn execute(
     call: NodeCall<'_>,
@@ -160,20 +158,6 @@ pub(in crate::workflow_engine) async fn execute(
         } else {
             worktree.clone()
         };
-        let auth = otto_core::auth::AuthUser(user.clone());
-        if open {
-            if let Some(prior) = Operation::prior(&ctx.pool, &env.run_id, &node.id, repo_id).await?
-            {
-                let (provider, remote) = otto_git::http::provider_ctx(ctx, &auth, &repo).await?;
-                prs.push(recover(&prior, &ctx.pool, provider.as_ref(), &remote, &repo).await?);
-                logs.push(format!(
-                    "git_pr: reused PR operation {} on {}",
-                    prior.id, repo.name
-                ));
-                opened_n += 1;
-                continue;
-            }
-        }
         // FIRST check before any PR: agents are told to commit, but a
         // stalled/stuck one leaves its work uncommitted — the branch then
         // has no commits ahead of base and the provider rejects the PR
@@ -310,7 +294,6 @@ pub(in crate::workflow_engine) async fn execute(
             ));
             continue;
         }
-        let head = wt_git.rev_parse("HEAD").await?;
         match wt_git
             .push_with(push_token, Some(&draft.source_branch), false)
             .await
@@ -327,34 +310,46 @@ pub(in crate::workflow_engine) async fn execute(
                 continue;
             }
         }
-        let operation = Operation::new(&draft.source_branch, &draft.target_branch, head);
-        let (provider, remote) = otto_git::http::provider_ctx(ctx, &auth, &repo).await?;
         let req = otto_core::api::CreatePrReq {
             title: draft.title.clone(),
-            description: format!("{}\n\n{}", draft.description, operation.marker()),
+            description: draft.description.clone(),
             source_branch: draft.source_branch.clone(),
             target_branch: draft.target_branch.clone(),
             draft: None,
             reviewers: None,
         };
-        operation
-            .claim(&ctx.pool, &env.run_id, &node.id, repo_id)
-            .await?;
-        let receipt = create_or_recover(
-            &operation,
-            &ctx.pool,
-            provider.as_ref(),
-            &remote,
-            &repo,
-            &req,
-        )
-        .await?;
-        logs.push(format!(
-            "git_pr: opened PR #{} on {} ({} → {}), operation {}",
-            receipt["number"], repo.name, draft.source_branch, draft.target_branch, operation.id
-        ));
-        prs.push(receipt);
-        opened_n += 1;
+        let auth = otto_core::auth::AuthUser(user.clone());
+        match otto_git::http::create_pr_for_repo(ctx, &auth, &repo, &req).await {
+            Ok(summary) => {
+                opened_n += 1;
+                prs.push(json!({
+                    "repo_id": repo_id, "repo": repo.name, "title": draft.title,
+                    "source_branch": draft.source_branch, "target_branch": draft.target_branch,
+                    "opened": true, "number": summary.number, "url": summary.url,
+                }));
+                logs.push(format!(
+                    "git_pr: opened PR #{} '{}' on {} ({} → {})",
+                    summary.number,
+                    draft.title,
+                    repo.name,
+                    draft.source_branch,
+                    draft.target_branch
+                ));
+            }
+            Err(e) => {
+                notes.push(format!("{}: open failed: {e}", repo.name));
+                // R15: keep the agent-drafted title/description on the failure
+                // entry too — so the user sees what the pull-request skill
+                // prepared (and the node output isn't flagged "missing
+                // title/description"). Otto still owns opening the PR.
+                prs.push(json!({
+                    "repo_id": repo_id, "repo": repo.name, "opened": false,
+                    "error": e.to_string(),
+                    "title": draft.title, "description": draft.description,
+                    "source_branch": draft.source_branch, "target_branch": draft.target_branch,
+                }));
+            }
+        }
     }
     if prs.is_empty() {
         return Err(otto_core::Error::Upstream(format!(

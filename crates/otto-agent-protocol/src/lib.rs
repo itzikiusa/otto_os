@@ -65,62 +65,8 @@ pub use driver::{
 pub use host::{RuntimeHost, SessionManagerHost};
 pub use http::drafts::validate_attachment_bytes;
 pub use runtime::{
-    answer_secret_request, apply_in_place_ack, apply_reasoning_acknowledgement,
-    attribute_native_login_failure, build_handoff_with_options, builtin_fixtures_for,
-    compare_account_quotas, compare_subagent_tool_availability,
-    compare_time_to_first_useful_response, competing_writers_notice, confirm_effort_mapping,
-    delegated_worktree_notice, delegated_worktree_task_context, destination_allowance,
-    detect_competing_writers, detect_removed_scheduled_model, diff_native_profile_overrides,
-    estimate_tokens, estimate_tokens_for_destination, estimate_tokens_with_bpe_or_fallback,
-    estimate_tokens_with_tokenizer, evaluate_account_health_probes, evaluate_fallback_billing,
-    evaluate_provider_switch_controls, evaluate_workspace_account_pin, export_conversation_history,
-    extract_control_requirements, identify_affected_jobs, is_writable_session,
-    known_adapter_profiles, mark_reasoning_unacknowledged, migrate_jobs_and_retire_account,
-    model_context_window, model_supports_vision, pending_secret_requests,
-    pinned_decisions_from_meta, preview_account_handoff, propose_effort_mapping,
-    record_quota_probe, record_reasoning_request, rename_account_display_name,
-    report_adapter_executable, report_all_adapter_executables,
-    report_configured_adapter_executable, request_in_place_change, resolve_account_by_alias,
-    resolve_destination_tokenizer, resolve_worktree_identity, settle_archived_entity_json,
-    suggest_equivalent_models, trace_account_lineage, validate_question_payload, AccountBoundJob,
-    AccountGovernanceState, AccountGovernanceStore, AccountHandoffPreview,
-    AccountHandoffPreviewRequest, AccountHealthComposite, AccountHistorySegment, AccountHop,
-    AccountHopKind, AccountIdentity, AccountLifecycleStatus, AccountLineageTrace,
-    AccountPinVerdict, AccountProbeReport, AccountProfileEntry, AccountQuotaComparisonRow,
-    AccountQuotaSnapshot, AccountRetirementError, AccountRetirementReceipt, ActiveAdapterRecord,
-    AdapterActivationGate, AdapterCandidate, AdapterExecutableReport, Adopted, AffectedJobEntry,
-    AgentRuntime, AliasRenameResult, BillingArrangement, BillingBoundarySeverity,
-    BlockedImageReattach, BpeVocabulary, CapabilityId, CatalogModelDescriptor, CatalogProbeResult,
-    CatalogProbeStatus, CompetingWriter, CompetingWriterPolicy, CompetingWritersReport,
-    ConfiguredAdapterEntry, ConfiguredProviderSlot, ContractMismatch, ControlKind,
-    ControlRequirement, ControlSupport, DelegatedPeerOutcome, DelegatedWorktreeProvisionResult,
-    DelegatedWorktreeProvisioner, DelegatedWorktreeRecord, DelegatedWorktreeRequest,
-    DestinationAllowance, DestinationTarget, DestinationTokenizer, DisqualifiedModelCandidate,
-    DriverBuilder, EffortMappingDirection, EffortMappingOutcome, EffortMappingProposal, Ended,
-    EquivalentModelReport, EquivalentModelSuggestion, EventExpectation, ExecutableResolutionSource,
-    ExportedAccountLabel, ExportedConversationHistory, ExportedTurnRecord, FallbackBillingFlag,
-    FallbackBillingProfile, FirstUsefulResponseSample, FixtureLaunch, FixtureResult, FixtureStep,
-    HandoffBudgetReport, HandoffOptions, HandoffPlan, InPlaceAdapterAck, InPlaceChangeOutcome,
-    InPlaceChangeRequest, InPlaceSessionState, JobImpactSeverity, JobKind, JobMigrationRecord,
-    JsonFieldExpectation, LoginFailureCategory, McpDeliverySupport, MismatchKind, ModelModality,
-    ModelTier, NativeLoginFailureRecord, OmittedPinnedDecision, OmittedTurnPreview,
-    PendingInPlaceChange, PinnedDecision, PinnedOverflowPolicy, PreservedConversationState,
-    ProfileChangeAction, ProfileChangeImpactReport, ProfileNonSecretSettings,
-    ProfileOverrideReport, ProfileSettingOverride, ProviderAccountAliasRecord,
-    ProviderCapabilities, ProviderInteractionFixture, ProviderLatencySummary, ProviderSwitchCheck,
-    ProviderSwitchConflict, ProviderSwitchOutcome, ProviderToolSurface, QuestionWireContract,
-    QuestionWireFormat, QuotaFreshness, ReasoningAckRecord, ReasoningAckStatus, ReattachedImageRef,
-    RehearsalOutcome, RehearsalReceipt, RehearsalReport, ResponseSampleOutcome, RuntimeConfig,
-    ScheduledModelBinding, ScheduledModelLaunchCheck, ScheduledModelStatus, SettledTurn,
-    SignInProbeResult, SignInProbeStatus, StagedTurnContext, SubagentToolCandidateReport,
-    SubagentToolComparisonReport, SubagentToolRequirements, SwitchPreviewReq, SwitchPreviewResp,
-    SwitchTransferOptions, TokenizerEstimate, TurnContextHook, TurnImageRef, TurnOpts,
-    UnmetControl, UpgradeRehearsalRunner, WorkspaceAccountDecision, WorkspaceAccountPinPolicy,
-    WorktreeIdentity, WorktreeProvisionFallbackCode, AUTO_TURN_GRACE, BACKGROUND_LIMIT,
-    COMPETING_WRITERS_META_KEY, COMPETING_WRITER_POLICY_META_KEY, DEFAULT_CONTEXT_WINDOW_TOKENS,
-    DEFAULT_HANDOFF_BUDGET_TOKENS, DELEGATED_BRANCH_PREFIX, DELEGATED_WORKTREE_META_KEY,
-    HANDOFF_WINDOW_DIVISOR, MAX_HANDOFF_TOKENS, MAX_OUTPUT_HEADROOM_TOKENS, MIN_HANDOFF_TOKENS,
-    PROVIDER_SWITCH_CONFLICT_CODE, REQUIRED_CONTROLS_META_KEY, WORKTREE_ISOLATION_META_KEY,
+    answer_secret_request, pending_secret_requests, settle_archived_entity_json, Adopted,
+    AgentRuntime, Ended, RuntimeConfig, SettledTurn, TurnOpts, AUTO_TURN_GRACE, BACKGROUND_LIMIT,
 };
 
 /// The daemon surface the `/runtime-sessions` router runs against
@@ -182,7 +128,7 @@ pub fn daemon_runtime(
     publish: impl Fn(otto_core::event::Event) + Send + Sync + 'static,
 ) -> AgentRuntime {
     let publish: attention::Publish = Arc::new(publish);
-    let inner = SessionManagerHost {
+    let host = SessionManagerHost {
         manager,
         workspaces: otto_state::WorkspacesRepo::new(pool.clone()),
         publish: Box::new({
@@ -194,16 +140,10 @@ pub fn daemon_runtime(
             publish,
         ),
     };
-    let host = host::DaemonHost {
-        inner,
-        pool: pool.clone(),
-        data_dir: data_dir.to_path_buf(),
-    };
-    let gate = Arc::new(AdapterActivationGate::with_defaults());
-    AgentRuntime::with_activation_gate(
+    AgentRuntime::new(
         otto_state::AgentRuntimeRepo::new(pool),
         Arc::new(host),
-        gate,
+        default_drivers(),
         RuntimeConfig {
             attachments_dir: data_dir.join("runtime-attachments"),
             holders_dir: Some(data_dir.join("runtime-holders")),

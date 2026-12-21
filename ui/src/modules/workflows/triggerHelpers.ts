@@ -1,7 +1,7 @@
 import { cadenceLabel } from '../../lib/cadence.ts';
 import type { IconName } from '../../lib/components/Icon.svelte';
 import type { TriggerKind, WorkflowTrigger } from '../../lib/api/types';
-import { EVENT_KINDS, type TriggerFieldErrors } from './triggerForm.ts';
+import type { TriggerFieldErrors } from './triggerForm';
 
 export const CRON_PRESETS = [
   { label: 'Every 15m', expr: '*/15 * * * *' },
@@ -65,12 +65,7 @@ export function describeTriggerSpec(t: WorkflowTrigger): string {
     const tok = s.token as string | undefined;
     return tok ? `token: ${tok.slice(0, 8)}…` : 'token pending';
   }
-  if (t.kind === 'event') {
-    const label = EVENT_KINDS.find(([kind]) => kind === s.event_kind)?.[1] ?? 'Unknown event';
-    const status = (s.filter_json as Record<string, unknown> | null)?.status;
-    const filtered = typeof status === 'string' ? ` · ${status}` : '';
-    return label + filtered + (s.queue_if_busy === true ? ' · Inbox on' : '');
-  }
+  if (t.kind === 'event') return `on ${s.event_kind ?? 'event'}`;
   if (t.kind === 'chat') {
     const ch = (s.channel as string | undefined) ?? '?';
     const chat = (s.chat as string | undefined) ?? '?';

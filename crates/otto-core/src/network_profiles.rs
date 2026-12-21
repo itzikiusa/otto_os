@@ -9,9 +9,6 @@ pub struct NetworkEndpoint {
     pub name: String,
     pub remote_host: String,
     pub remote_port: u16,
-    /// None allocates a temporary loopback port for each launch.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_port: Option<u16>,
     #[serde(default)]
     pub host_env: Option<String>,
     #[serde(default)]
@@ -51,10 +48,6 @@ pub struct SessionNetworkStatus {
     pub profile_id: Option<Id>,
     pub profile_name: Option<String>,
     pub profile_version: Option<i64>,
-    #[serde(default)]
-    pub forwards_started_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub forwards_ended_at: Option<DateTime<Utc>>,
     /// connected, error, stopped, or disabled; never a claim of DB reachability.
     pub status: String,
     pub error: Option<String>,
@@ -66,8 +59,6 @@ impl Default for SessionNetworkStatus {
             profile_id: None,
             profile_name: None,
             profile_version: None,
-            forwards_started_at: None,
-            forwards_ended_at: None,
             status: "disabled".into(),
             error: None,
             endpoints: vec![],
@@ -119,15 +110,9 @@ impl NetworkProfileInput {
         }
         let mut names = HashSet::new();
         let mut envs = HashSet::new();
-        let mut ports = HashSet::new();
         for endpoint in &self.endpoints {
             if !identifier(&endpoint.name) || !names.insert(endpoint.name.to_ascii_uppercase()) {
                 return bad("endpoint names must be unique identifiers of 1–32 characters");
-            }
-            if let Some(port) = endpoint.local_port {
-                if port < 1024 || !ports.insert(port) {
-                    return bad("choose unique local ports in 1024–65535 or use temporary ports");
-                }
             }
             if !valid_host(&endpoint.remote_host) || endpoint.remote_port == 0 {
                 return bad("endpoint needs a valid DNS/IP host and nonzero port");
@@ -162,23 +147,6 @@ mod tests {
         profile.endpoints[0].remote_host = "db:5432:other".into();
         assert!(profile.validate().is_err());
         profile.endpoints[0].remote_host = "[2001:db8::1]".into();
-        assert!(profile.validate().is_ok());
-    }
-    #[test]
-    fn temporary_ports_and_fixed_port_conflicts() {
-        let mut profile = input();
-        assert_eq!(profile.endpoints[0].local_port, None);
-        profile.endpoints[0].local_port = Some(22);
-        assert!(profile.validate().is_err());
-        profile.endpoints[0].local_port = Some(15432);
-        assert!(profile.validate().is_ok());
-        let mut other = profile.endpoints[0].clone();
-        other.name = "second".into();
-        other.host_env = None;
-        other.port_env = None;
-        profile.endpoints.push(other);
-        assert!(profile.validate().is_err());
-        profile.endpoints[1].local_port = None;
         assert!(profile.validate().is_ok());
     }
     #[test]

@@ -45,21 +45,6 @@ export function publishLocal(id: string, version?: string): Promise<DesignSiteLo
   return api.post<DesignSiteLocalResp>(`/design/artifacts/${enc(id)}/export`, body);
 }
 
-export interface SitePreflightResp {
-  version_id: string;
-  seq: number;
-  pinned: DesignPinnedRef[];
-  warnings: string[];
-  missing_count: number;
-}
-
-/** Resolve all linked assets & brand references for the CURRENT export version
- *  before ZIP or local preview export (`GET …/export/preflight`). */
-export function siteExportPreflight(id: string, version?: string): Promise<SitePreflightResp> {
-  const q = design.qs({ version });
-  return api.get<SitePreflightResp>(`/design/artifacts/${enc(id)}/export/preflight${q}`);
-}
-
 export function listPublishes(id: string): Promise<DesignPublish[]> {
   return api.get<DesignPublish[]>(`/design/artifacts/${enc(id)}/publishes`);
 }
@@ -105,7 +90,7 @@ export function brandLabel(b: BrandResolution): string | null {
  * document's `brand` reference, else a `uses_tokens` link — at its approved
  * version (else head). No kit → the default palette.
  */
-export async function resolveBrand(opts: { projectKitId: string | null; docBrand: string | undefined; artifactId: string; siteDoc?: unknown }): Promise<BrandResolution> {
+export async function resolveBrand(opts: { projectKitId: string | null; docBrand: string | undefined; artifactId: string }): Promise<BrandResolution> {
   let kitId = opts.projectKitId;
   let pinned: number | null = null;
   let latest = false;
@@ -125,7 +110,7 @@ export async function resolveBrand(opts: { projectKitId: string | null; docBrand
       /* no links → defaults */
     }
   }
-  if (!kitId) return { theme: buildTheme(null, null, opts.siteDoc), kit: null, seq: null, note: 'No brand kit linked — using the default palette.', error: null };
+  if (!kitId) return { theme: buildTheme(null), kit: null, seq: null, note: 'No brand kit linked — using the default palette.', error: null };
   try {
     const head = await design.getArtifact(kitId);
     const version = pinned != null ? `v${pinned}` : ((latest ? head.artifact.head_version_id : head.artifact.approved_version_id ?? head.artifact.head_version_id) ?? undefined);
@@ -140,7 +125,7 @@ export async function resolveBrand(opts: { projectKitId: string | null; docBrand
       parsed = null;
     }
     const seq = pinned ?? ((latest ? head.head?.seq : head.approved?.seq ?? head.head?.seq) ?? null);
-    return { theme: buildTheme(parsed, d.artifact.title, opts.siteDoc), kit: d.artifact, seq, note: parsed ? null : 'The brand kit isn’t valid JSON — using the default palette.', error: null };
+    return { theme: buildTheme(parsed, d.artifact.title), kit: d.artifact, seq, note: parsed ? null : 'The brand kit isn’t valid JSON — using the default palette.', error: null };
   } catch (e) {
     return { theme: buildTheme(null), kit: null, seq: null, note: null, error: loadErrorText(e) };
   }

@@ -13,27 +13,6 @@
 use std::sync::atomic::Ordering;
 
 use super::{ch_string, is_valid_ymd, mark_dates_dirty, UsageEngine};
-use crate::UsageEvent;
-
-/// Keep event_id, session_id, day, amounts and provenance immutable. Never
-/// copy the whole UsageEvent (a relink has no cost or counter information).
-fn identity_columns(target: &UsageEvent) -> impl Iterator<Item = (&'static str, &str)> {
-    [
-        ("workspace_id", target.workspace_id.as_str()),
-        ("repo_id", target.repo_id.as_str()),
-        ("branch", target.branch.as_str()),
-        ("pr_number", target.pr_number.as_str()),
-        ("story_id", target.story_id.as_str()),
-        ("swarm_task_id", target.swarm_task_id.as_str()),
-        ("workflow_id", target.workflow_id.as_str()),
-        ("channel", target.channel.as_str()),
-        ("review_id", target.review_id.as_str()),
-        ("origin", target.origin.as_str()),
-        ("account_id", target.account_id.as_str()),
-    ]
-    .into_iter()
-    .filter(|(_, value)| !value.is_empty())
-}
 
 impl UsageEngine {
     /// If ClickHouse currently holds any `workspace_id = 'external'` rows for
@@ -47,36 +26,14 @@ impl UsageEngine {
     pub(crate) async fn reattribute_external_workspace(
         &self,
         raw_session_id: &str,
-        target: &UsageEvent,
+        workspace_id: &str,
     ) -> Option<usize> {
-        let workspace_id = target.workspace_id.as_str();
         if raw_session_id.is_empty()
             || workspace_id.is_empty()
             || workspace_id == crate::EXTERNAL_WORKSPACE
         {
             return Some(0);
         }
-        // Serialize with dispatch so no old payload can land after the
-        // mutation. The journal still accepts links during storage outages.
-        let delivery = self.ingestion_delivery.lock().await;
-        if let Some(journal) = self.ingestion.get() {
-            let patch: serde_json::Map<_, _> = identity_columns(target)
-                .map(|(k, v)| (k.to_owned(), serde_json::Value::from(v)))
-                .collect();
-            if let Err(e) = journal
-                .relink(
-                    raw_session_id,
-                    &target.provider,
-                    &target.account_id,
-                    &serde_json::Value::Object(patch),
-                )
-                .await
-            {
-                tracing::warn!("usage relink journal unavailable: {e}");
-                return None;
-            }
-        }
-        drop(delivery);
         let ch = self.ch()?;
         // Avoid waking a parked ClickHouse server for speculative checks; if it
         // is already running, re-attribute right away.
@@ -84,21 +41,15 @@ impl UsageEngine {
             return None;
         }
         let sid_esc = ch_string(raw_session_id);
-        let updates = identity_columns(target)
-            .map(|(key, value)| format!("{key} = '{}'", ch_string(value)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let provider = ch_string(&target.provider);
-        let account = ch_string(&target.account_id);
+        let ws_esc = ch_string(workspace_id);
         let ext_esc = ch_string(crate::EXTERNAL_WORKSPACE);
-        let predicate = format!("workspace_id = '{ext_esc}' AND session_id = '{sid_esc}' AND provider = '{provider}' AND account_id IN ('', '{account}')");
         // Query raw tables directly without `usage_accounted` (`FINAL` + `SELECT *`),
         // reading only the `event_date` column.
         let check_sql = format!(
             "SELECT DISTINCT toString(event_date) AS d FROM (\
-             SELECT event_date FROM usage_events WHERE {predicate} \
+             SELECT event_date FROM usage_events WHERE workspace_id = '{ext_esc}' AND session_id = '{sid_esc}' \
              UNION ALL \
-             SELECT event_date FROM usage_events_durable WHERE {predicate}\
+             SELECT event_date FROM usage_events_durable WHERE workspace_id = '{ext_esc}' AND session_id = '{sid_esc}'\
              )"
         );
         let rows = match ch.query_rows_background(&check_sql, false).await {
@@ -116,13 +67,13 @@ impl UsageEngine {
         }
         let updated_days = dates.len();
         let upd_legacy = format!(
-            "ALTER TABLE usage_events UPDATE {updates} \
-             WHERE {predicate} \
+            "ALTER TABLE usage_events UPDATE workspace_id = '{ws_esc}' \
+             WHERE workspace_id = '{ext_esc}' AND session_id = '{sid_esc}' \
              SETTINGS mutations_sync = 1"
         );
         let upd_durable = format!(
-            "ALTER TABLE usage_events_durable UPDATE {updates} \
-             WHERE {predicate} \
+            "ALTER TABLE usage_events_durable UPDATE workspace_id = '{ws_esc}' \
+             WHERE workspace_id = '{ext_esc}' AND session_id = '{sid_esc}' \
              SETTINGS mutations_sync = 1"
         );
         if !run_reattribute_updates(

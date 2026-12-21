@@ -1954,34 +1954,6 @@ pub fn scan_roots_blocking(
         }
     }
 
-    let active_rules: Vec<String> = [
-        "otto-secret-anthropic-key",
-        "otto-secret-aws-access-key",
-        "otto-secret-aws-secret-key",
-        "otto-secret-db-uri",
-        "otto-secret-digitalocean-token",
-        "otto-secret-generic-high-entropy",
-        "otto-secret-github-token",
-        "otto-secret-gitlab-token",
-        "otto-secret-google-api-key",
-        "otto-secret-huggingface-token",
-        "otto-secret-jwt-hardcoded",
-        "otto-secret-jwt-token",
-        "otto-secret-npm-token",
-        "otto-secret-openai-key",
-        "otto-secret-private-key-pem",
-        "otto-secret-pypi-token",
-        "otto-secret-sendgrid-key",
-        "otto-secret-shopify-token",
-        "otto-secret-slack-token",
-        "otto-secret-square-token",
-        "otto-secret-stripe-key",
-        "otto-secret-twilio-key",
-        "otto-secret-vault-token",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect();
     let now = crate::store::now();
     let run = EngineRun {
         name: ENGINE_NAME.into(),
@@ -1996,12 +1968,6 @@ pub fn scan_roots_blocking(
             peak_rss_bytes: 0,
         },
         mode: ScanMode::Full,
-        provenance: Some(crate::EngineProvenance {
-            rule_pack_revision: Some(format!("{ENGINE_NAME}@{ENGINE_VERSION}")),
-            active_rules,
-            active_rules_recorded: true,
-            ..Default::default()
-        }),
     };
 
     Ok((run, findings))

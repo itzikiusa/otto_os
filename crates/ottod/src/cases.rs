@@ -361,7 +361,6 @@ fn replay(a: &Args, out: &mut String, run_case: &mut CaseRunner<'_>) -> Result<u
         .map(|c| expand(&c.cmd, subject, &dir))
         .collect();
     let mut problems = Vec::new();
-    let mut candidate_warmup = 0.0;
     for ((case, cmd), (stdout, stderr)) in stable.iter().zip(&cmds).zip(&expected) {
         let run = run_case(
             cmd,
@@ -369,7 +368,6 @@ fn replay(a: &Args, out: &mut String, run_case: &mut CaseRunner<'_>) -> Result<u
             case.timeout_secs,
             Path::new("."),
         )?;
-        candidate_warmup += run.ms;
         if let Some(d) = differs(
             case.exit_code,
             stdout,
@@ -405,7 +403,6 @@ fn replay(a: &Args, out: &mut String, run_case: &mut CaseRunner<'_>) -> Result<u
         .map(|c| expand(&c.cmd, manifest.subject.as_deref(), &dir))
         .collect();
     let (mut base, mut now) = (Vec::new(), Vec::new());
-    let mut baseline_warmup = None;
     for r in 0..=runs {
         if let Some(checkout) = checkout {
             let (ms, mismatch) = round(&stable, &base_cmds, checkout, Some(&expected), run_case)?;
@@ -413,9 +410,7 @@ fn replay(a: &Args, out: &mut String, run_case: &mut CaseRunner<'_>) -> Result<u
                 let _ = writeln!(out, "the baseline no longer matches the recording: {name}");
                 return Ok(1);
             }
-            if r == 0 {
-                baseline_warmup = Some(ms);
-            } else {
+            if r > 0 {
                 base.push(ms);
             }
         }
@@ -433,18 +428,6 @@ fn replay(a: &Args, out: &mut String, run_case: &mut CaseRunner<'_>) -> Result<u
             .collect();
         format!("median of {} recorded runs", base.len())
     };
-    // Use the match pass as the candidate warm-up. Do not execute user
-    // commands again for diagnostics. Leave mixed recordings to the flow
-    // collector since their unstable cases are absent from the match pass.
-    if let Some(cold) = baseline_warmup.filter(|_| stable.len() == manifest.cases.len()) {
-        let samples = serde_json::json!({
-            "baseline_ms": std::iter::once(cold).chain(base.iter().copied()).collect::<Vec<_>>(),
-            "candidate_ms": std::iter::once(candidate_warmup).chain(now.iter().copied()).collect::<Vec<_>>(),
-            "excluded": [[0, "Warm-up round before the timed comparison"]],
-            "target_speedup": a.min_speedup,
-        });
-        let _ = writeln!(out, "OTTO_REPLAY_EXCLUSIONS={samples}");
-    }
     let (baseline, after) = (median(&base), median(&now));
     let noise_pct = spread_pct(&base).max(spread_pct(&now));
     let speedup = (baseline / after.max(0.001) * 100.0).round() / 100.0;
@@ -1480,7 +1463,6 @@ mod tests {
         assert_eq!(code, 0, "{out}");
         assert!(out.contains("passed: 3.00x"), "{out}");
         assert!(out.contains("OTTO_METRIC noise_pct=0.0"), "{out}");
-        assert!(!out.contains("OTTO_REPLAY_EXCLUSIONS="));
         // A cold baseline checkout is warmed by one discarded round.
         let (code, out) = bench(
             &["--baseline", &checkout],
@@ -1489,14 +1471,6 @@ mod tests {
         assert_eq!(code, 0, "{out}");
         assert!(out.contains("passed: 3.00x"), "{out}");
         assert!(out.contains("OTTO_METRIC noise_pct=0.0"), "{out}");
-        let data = out
-            .lines()
-            .find_map(|line| line.strip_prefix("OTTO_REPLAY_EXCLUSIONS="))
-            .unwrap();
-        let samples: serde_json::Value = serde_json::from_str(data).unwrap();
-        assert_eq!(samples["baseline_ms"], json!([1800.0, 300.0, 300.0, 300.0]));
-        assert_eq!(samples["candidate_ms"], json!([100.0, 100.0, 100.0, 100.0]));
-        assert_eq!(samples["excluded"][0][0], 0);
     }
 
     #[test]

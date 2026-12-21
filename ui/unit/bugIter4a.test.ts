@@ -153,10 +153,6 @@ test('FullBackup exportArchive stays independent from import generation and reje
   let fetchCalls = 0;
   const c = componentFunctions(src('modules/settings/FullBackup.svelte'), ['exportArchive'], {
     exporting: false,
-    busy: false,
-    cancel: null,
-    progress: '',
-    AbortController,
     exportSeq: 0,
     generation: 0,
     destroyed: false,

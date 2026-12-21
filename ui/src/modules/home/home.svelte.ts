@@ -79,7 +79,8 @@ function clamp(n: number, lo: number, hi: number): number {
 
 /** Parse + sanitize a persisted layout; anything malformed is dropped rather
  *  than crashing the page (a stale kind from an older build, hand-edited JSON…). */
-function loadViews(raw = lsGet(LS.views)): HomeView[] {
+function loadViews(): HomeView[] {
+  const raw = lsGet(LS.views);
   if (!raw) return [];
   try {
     const parsed = safeJsonParseArray<unknown>(raw, []);
@@ -163,53 +164,6 @@ class HomeStore {
   }
 
   retrySeed = $state<(() => void) | null>(null);
-
-  private removed = $state.raw<{ view: string; box: HomeBox; index: number } | null>(null);
-
-  get restorable() {
-    const removed = this.removed;
-    return removed && this.views.some(v => v.id === removed.view && v.boxes.length < MAX_BOXES) ? removed : null;
-  }
-
-  restoreWidget() {
-    const old = this.restorable;
-    if (!old || this.views.some(v => v.boxes.some(b => b.id === old.box.id))) return;
-    this.patchView(old.view, view => {
-      const boxes = [...view.boxes];
-      boxes.splice(old.index, 0, old.box);
-      return { ...view, boxes };
-    });
-    this.removed = null;
-    this.goTo(this.views.findIndex(v => v.id === old.view));
-  }
-
-  bookmark(size: string) {
-    const key = 'otto.home.layout.' + size;
-    const raw = JSON.stringify(this.views);
-    lsSet(key, raw);
-    return lsGet(key) === raw;
-  }
-
-  hasBookmark(size: string) { return !!lsGet('otto.home.layout.' + size); }
-
-  restoreBookmark(size: string) {
-    const restored = loadViews(lsGet('otto.home.layout.' + size));
-    if (!restored.length) return false;
-    this.removed = null;
-    this.zoomedId = null;
-    this.views = restored;
-    this.activeIndex = 0;
-    this.persist();
-    return true;
-  }
-
-  compare(viewId: string, days: 1 | 7) {
-    this.patchView(viewId, view => ({ ...view, boxes: view.boxes.map(box => {
-      if (box.kind === 'usage') return { ...box, config: { ...box.config, days } };
-      if (box.kind === 'k8s') return { ...box, config: { ...box.config, window: days === 1 ? '24h' : '7d' } };
-      return box;
-    }) }));
-  }
 
   private persist(): void {
     this.retrySeed = null;
@@ -334,10 +288,6 @@ class HomeStore {
   }
 
   removeBox(viewId: string, boxId: string): void {
-    const view = this.views.find(v => v.id === viewId);
-    const index = view?.boxes.findIndex(b => b.id === boxId) ?? -1;
-    if (!view || index < 0) return;
-    this.removed = { view: view.id, box: view.boxes[index], index };
     if (this.zoomedId === boxId) this.zoomedId = null;
     this.patchView(viewId, (x) => ({ ...x, boxes: x.boxes.filter((b) => b.id !== boxId) }));
   }

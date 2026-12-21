@@ -37,8 +37,6 @@
     item: TurnItem;
     /** Live `command_output.delta` text (command items). */
     output?: string;
-    /** Paired approval item ID when an approval was folded onto this tool row. */
-    approvalId?: string | null;
     /** The pending approval gating this call (answered inline). */
     pending?: PendingApproval;
     /** What became of its approval ("Withdrawn by Claude", "Denied"). */
@@ -53,7 +51,7 @@
     /** Open the thread's Changes surface on a modified file. */
     onopendiff?: (path: string) => void;
   }
-  let { sessionId = '', item, output = '', approvalId = null, pending, note = null, onrespond, agentId = null, cwd = null, startOpen = false, onopendiff }: Props = $props();
+  let { sessionId = '', item, output = '', pending, note = null, onrespond, agentId = null, cwd = null, startOpen = false, onopendiff }: Props = $props();
   const runNotice = $derived(item.type === 'system_notice' ? runNoticeOf(item.message) : null);
   /** Threads opened from this one: their live cards / "finished" line. */
   const childNotice = $derived(item.type === 'system_notice' ? threadNoticeOf(item.message) : null);
@@ -237,7 +235,7 @@
 {:else if childNotice}
   <RuntimeChildNotice notice={childNotice} />
 {:else}
-<div class="rw" class:failed class:stopped={stopped && !note} data-item-type={item.type} data-rt-item={item.id} data-rt-approval={approvalId ?? (item.type === 'approval_request' ? item.id : undefined)} data-testid="runtime-item-{item.id}">
+<div class="rw" class:failed class:stopped={stopped && !note} data-item-type={item.type} data-testid="runtime-item-{item.id}">
   {#if hasDetail}
     <button type="button" class="rw-line" aria-expanded={open} onclick={toggle}>
       <Icon name={icon} size={13} />

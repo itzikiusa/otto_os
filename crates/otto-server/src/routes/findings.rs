@@ -17,6 +17,8 @@
 //! - `POST /findings/{id}/repo-rule`            — generalize into a repo rule    (repo_rules pass)
 //! - `POST /findings/{id}/fix|verify|regression-test` — agent-backed            (finding_agent pass)
 
+use std::time::Duration;
+
 use axum::extract::{Path, State};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -25,10 +27,6 @@ use otto_core::domain::{User, WorkspaceRole};
 use otto_core::event::Event;
 use otto_core::finding::{Finding, FindingActionResp, FindingDetail, FindingStatus, RepoRule};
 use otto_core::{Error, Id};
-use otto_review::findings::{
-    self, fix_prompt, jira_description_md, regression_prompt, FindingActions, JiraCreateClaim,
-    VerifyFindingResp,
-};
 use otto_state::repo_rules::NewRepoRule;
 use otto_state::FindingPatch;
 
@@ -51,8 +49,6 @@ pub fn routes() -> Router<ServerCtx> {
         .route("/findings/{id}/fix", post(fix))
         .route("/findings/{id}/verify", post(verify))
         .route("/findings/{id}/regression-test", post(regression_test))
-        .route("/findings/{id}/link-test", post(link_test))
-        .route("/findings/{id}/reopen", post(reopen))
         // E2E-only seed (handler 404s unless OTTO_E2E; policy-exempt).
         .route("/workspaces/{ws}/__e2e/review", post(e2e_seed_review))
         .route("/workspaces/{ws}/__e2e/findings", post(e2e_seed))
@@ -102,17 +98,14 @@ pub(crate) async fn load_for_role(
     Ok(f)
 }
 
-fn finding_actions(ctx: &ServerCtx) -> FindingActions {
-    FindingActions {
-        findings: ctx.findings_store.clone(),
-        events: ctx.finding_events_store.clone(),
-        bus: ctx.events.clone(),
-    }
-}
-
 /// Broadcast a `finding_updated` so the board refetches live.
 pub(crate) fn emit_updated(ctx: &ServerCtx, f: &Finding) {
-    findings::emit_updated(&ctx.events, f);
+    let _ = ctx.events.send(Event::FindingUpdated {
+        workspace_id: f.workspace_id.clone(),
+        review_id: f.review_id.clone(),
+        finding_id: f.id.clone(),
+        status: f.status.as_str().to_string(),
+    });
 }
 
 /// Append one audit-trail event (best-effort log on failure).
@@ -125,7 +118,13 @@ pub(crate) async fn audit(
     to: Option<&str>,
     detail: serde_json::Value,
 ) {
-    findings::audit(&ctx.finding_events_store, f, kind, actor, from, to, detail).await;
+    if let Err(e) = ctx
+        .finding_events_store
+        .append(&f.id, &f.workspace_id, kind, actor, from, to, detail)
+        .await
+    {
+        tracing::warn!("finding audit append ({kind}): {e}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -357,8 +356,56 @@ struct JiraReq {
     account_id: Option<String>,
 }
 
+/// Build the Jira issue description (Atlassian wiki markup) from a finding.
+fn jira_description_md(f: &Finding) -> String {
+    let range = match (&f.path, f.line, f.line_end) {
+        (Some(p), Some(a), Some(b)) if b != a => format!("{p}:{a}-{b}"),
+        (Some(p), Some(a), _) => format!("{p}:{a}"),
+        (Some(p), _, _) => p.clone(),
+        _ => "(no location)".to_string(),
+    };
+    format!(
+        "*Otto code-review finding* (`{}`)\n\n*Severity:* {}\n*Location:* {{{{{}}}}}\n\n*Evidence:*\n{{code}}\n{}\n{{code}}\n\n*Reasoning:* {}\n\n*Suggested fix:* {}",
+        f.id,
+        f.severity.as_str(),
+        range,
+        f.evidence.trim(),
+        f.agent_reasoning_summary.trim(),
+        f.suggested_fix.clone().unwrap_or_else(|| "(none)".to_string()).trim(),
+    )
+}
+
 /// `POST /findings/{id}/jira` — file the finding as a Jira issue. Idempotent: if
 /// already filed, returns the finding unchanged. 400 if no Jira account exists.
+/// Process-wide set of findings with a Jira create in flight; the claim is
+/// released on drop (success, error or a dropped request alike).
+struct JiraCreateClaim(String);
+
+impl JiraCreateClaim {
+    fn inflight() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+        static SET: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+            std::sync::OnceLock::new();
+        SET.get_or_init(Default::default)
+    }
+
+    fn take(finding_id: &str) -> Option<Self> {
+        let mut set = Self::inflight()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        set.insert(finding_id.to_string())
+            .then(|| Self(finding_id.to_string()))
+    }
+}
+
+impl Drop for JiraCreateClaim {
+    fn drop(&mut self) {
+        let mut set = Self::inflight()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        set.remove(&self.0);
+    }
+}
+
 async fn to_jira(
     Path(id): Path<String>,
     State(ctx): State<ServerCtx>,
@@ -397,12 +444,12 @@ async fn to_jira(
                 (None, _) => {
                     return Err(ApiError(Error::Invalid(
                         "no Jira account configured".to_string(),
-                    )));
+                    )))
                 }
                 (Some(_), Some(_)) => {
                     return Err(ApiError(Error::Invalid(
                         "several Jira accounts are connected: pass account_id".to_string(),
-                    )));
+                    )))
                 }
             }
         }
@@ -537,6 +584,143 @@ async fn to_repo_rule(
 // Agent-backed actions (fix / verify / regression-test)
 // ---------------------------------------------------------------------------
 
+fn fix_prompt(f: &Finding) -> String {
+    format!(
+        "You are fixing a code-review finding in this repository.\n\nTitle: {}\nSeverity: {}\nLocation: {}\n\nEvidence:\n{}\n\nWhy it's a problem: {}\n\nSuggested fix: {}\n\nMake the MINIMAL change that resolves it, then commit it with a clear message. Do not change unrelated code.",
+        f.title,
+        f.severity.as_str(),
+        f.path.clone().unwrap_or_default(),
+        f.evidence,
+        f.agent_reasoning_summary,
+        f.suggested_fix.clone().unwrap_or_default(),
+    )
+}
+
+fn verify_prompt(f: &Finding) -> String {
+    format!(
+        "Verify whether this code-review finding is resolved at the current HEAD.\n\nTitle: {}\nLocation: {}\nOriginal evidence:\n{}\n\nInspect the code and state clearly whether the issue is resolved.",
+        f.title,
+        f.path.clone().unwrap_or_default(),
+        f.evidence,
+    )
+}
+
+fn regression_prompt(f: &Finding) -> String {
+    format!(
+        "Write a regression test that FAILS on the bug described below and PASSES once it is fixed. Add it to this repo's test suite and commit it.\n\nTitle: {}\nLocation: {}\nEvidence:\n{}\n\nReasoning: {}",
+        f.title,
+        f.path.clone().unwrap_or_default(),
+        f.evidence,
+        f.agent_reasoning_summary,
+    )
+}
+
+/// Background watcher: when the fix agent's worktree HEAD advances, stamp
+/// `linked_commit` + transition `accepted → fixed` (respecting the approval gate).
+fn spawn_fix_watcher(ctx: ServerCtx, finding_id: String, worktree: String, base_head: String) {
+    otto_core::supervise::spawn_boxed(async move {
+        let dir = std::path::PathBuf::from(&worktree);
+        let mut waited = 0u64;
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            waited += 5;
+            if let Some(sha) =
+                finding_agent::stamp_fix_async(Some(base_head.clone()), dir.clone()).await
+            {
+                if let Ok(f) = ctx.findings_store.get_full(&finding_id).await {
+                    // Gate: never auto-advance a finding awaiting human approval.
+                    if f.requires_human_approval && f.approved_at.is_none() {
+                        break;
+                    }
+                    let _ = ctx
+                        .findings_store
+                        .set_fields(
+                            &finding_id,
+                            &FindingPatch {
+                                linked_commit: Some(sha.clone()),
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                    if matches!(f.status, FindingStatus::Accepted | FindingStatus::Open) {
+                        if let Ok(f2) = ctx
+                            .findings_store
+                            .set_status(&finding_id, FindingStatus::Fixed, "fix-agent")
+                            .await
+                        {
+                            audit(
+                                &ctx,
+                                &f2,
+                                "fix_applied",
+                                "fix-agent",
+                                Some(f.status.as_str()),
+                                Some("fixed"),
+                                serde_json::json!({ "commit": sha }),
+                            )
+                            .await;
+                            emit_updated(&ctx, &f2);
+                        }
+                    }
+                }
+                break;
+            }
+            if waited >= 360 {
+                break; // ~6 min — give up watching
+            }
+        }
+    });
+}
+
+/// Background watcher: when the regression agent adds a new test file, set
+/// `linked_test` + append the `regression_test_added` event.
+fn spawn_regression_watcher(
+    ctx: ServerCtx,
+    finding_id: String,
+    worktree: String,
+    before: std::collections::HashSet<String>,
+) {
+    let before = std::sync::Arc::new(before);
+    otto_core::supervise::spawn_boxed(async move {
+        let dir = std::path::PathBuf::from(&worktree);
+        let mut waited = 0u64;
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            waited += 5;
+            if let Some(test) =
+                finding_agent::detect_new_test_async(before.clone(), dir.clone()).await
+            {
+                let _ = ctx
+                    .findings_store
+                    .set_fields(
+                        &finding_id,
+                        &FindingPatch {
+                            linked_test: Some(test.clone()),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                if let Ok(f) = ctx.findings_store.get_full(&finding_id).await {
+                    audit(
+                        &ctx,
+                        &f,
+                        "regression_test_added",
+                        "test-agent",
+                        None,
+                        None,
+                        serde_json::json!({ "test": test }),
+                    )
+                    .await;
+                    emit_updated(&ctx, &f);
+                }
+                break;
+            }
+            if waited >= 360 {
+                break;
+            }
+        }
+    });
+}
+
 /// Fix and Regression test share the finding's worktree and the fix watcher counts
 /// any commit there as the fix: neither starts while the fix agent is live (G-440).
 fn refuse_while_fixing(fix_session: Option<&Id>, is_live: impl Fn(&Id) -> bool) -> ApiResult<()> {
@@ -546,21 +730,9 @@ fn refuse_while_fixing(fix_session: Option<&Id>, is_live: impl Fn(&Id) -> bool) 
     Ok(())
 }
 
-/// Resolve `(pr_number, reviewed_head_sha)` for a finding from its review row
-/// (`review_run_context.head_sha`, falling back to `scope_plan.head_sha`).
-/// Only PR reviews (`pr_number > 0`) pin a reviewed commit `B`; local reviews
-/// (`pr_number == 0`) continue to branch from local `HEAD`.
-pub(crate) async fn resolve_finding_reviewed_head(
-    ctx: &ServerCtx,
-    f: &Finding,
-) -> (Option<u64>, Option<String>) {
-    findings::resolve_finding_reviewed_head(&ctx.reviews_store, f).await
-}
-
 /// `POST /findings/{id}/fix` — accept the finding + spawn a fix agent in an
-/// isolated worktree starting from the PR's reviewed commit `B` (reopening
-/// preserves any dirty WIP). Returns immediately with the session id; the
-/// watcher stamps `fixed` + `linked_commit` when the agent commits.
+/// isolated worktree. Returns immediately with the session id; the watcher stamps
+/// `fixed` + `linked_commit` when the agent commits.
 async fn fix(
     Path(id): Path<String>,
     State(ctx): State<ServerCtx>,
@@ -569,35 +741,6 @@ async fn fix(
     let cur = load_for_role(&ctx, &user, &id, WorkspaceRole::Editor).await?;
     refuse_while_fixing(cur.fix_session_id.as_ref(), |s| ctx.manager.is_live(s))?;
     let who = actor_label(&user);
-    let repo = ctx
-        .git_store
-        .get_repo(&cur.repo_id)
-        .await
-        .map_err(ApiError)?;
-    let (pr_number, reviewed_head_sha) = resolve_finding_reviewed_head(&ctx, &cur).await;
-    let transport_credential =
-        crate::modules::review::service::repo_transport_credential(&ctx, &repo).await;
-    let provisioned = finding_agent::provision_worktree_at(
-        &ctx.data_dir,
-        &repo.path,
-        &cur.id,
-        finding_agent::FixWorktreeTarget {
-            pr_number,
-            reviewed_head_sha: reviewed_head_sha.as_deref(),
-            transport_credential,
-        },
-    )
-    .await;
-    // Fail closed when a PR finding has a recorded reviewed commit B that is
-    // unavailable locally and could not be fetched — never start from local A.
-    let (worktree_info, provision_err) = match provisioned {
-        Ok(pair) => (Some(pair), None),
-        Err(e) if reviewed_head_sha.is_some() => return Err(ApiError(e)),
-        Err(e) => {
-            tracing::warn!("fix worktree provision failed: {e}");
-            (None, Some(e.to_string()))
-        }
-    };
     // Accept it (we've decided it's a real issue to fix).
     let f = if matches!(cur.status, FindingStatus::Open | FindingStatus::Accepted) {
         ctx.findings_store
@@ -607,9 +750,11 @@ async fn fix(
     } else {
         cur.clone()
     };
+    let repo = ctx.git_store.get_repo(&f.repo_id).await.map_err(ApiError)?;
     let provider = finding_agent_provider(&ctx, &f.workspace_id).await;
-    let (session_id, base_commit) = match worktree_info {
-        Some((wt, base)) => {
+    let session_id = match finding_agent::provision_worktree(&ctx.data_dir, &repo.path, &f.id).await
+    {
+        Ok((wt, base)) => {
             let sid = finding_agent::spawn_session(
                 &ctx,
                 &f.workspace_id,
@@ -632,11 +777,14 @@ async fn fix(
                         },
                     )
                     .await;
-                finding_actions(&ctx).spawn_fix_watcher(id.clone(), wt, base.clone());
+                spawn_fix_watcher(ctx.clone(), id.clone(), wt, base);
             }
-            (sid, Some(base))
+            sid
         }
-        None => (None, None),
+        Err(e) => {
+            tracing::warn!("fix worktree provision failed: {e}");
+            None
+        }
     };
     audit(
         &ctx,
@@ -645,11 +793,7 @@ async fn fix(
         &who,
         Some(cur.status.as_str()),
         Some(f.status.as_str()),
-        serde_json::json!({
-            "session_id": session_id,
-            "base_commit": base_commit,
-            "reviewed_head_sha": reviewed_head_sha,
-        }),
+        serde_json::json!({ "session_id": session_id }),
     )
     .await;
     let _ = ctx.events.send(Event::FindingActionStarted {
@@ -664,22 +808,18 @@ async fn fix(
     Ok(Json(FindingActionResp {
         finding,
         session_id,
-        note: provision_err,
+        note: None,
     }))
 }
 
-/// `POST /findings/{id}/verify` — verify the finding is resolved against its
-/// resulting fix commit. On pass → `verified` + `linked_commit` stamped to the
-/// verified commit. Unsupported runners, missing fix commits, and zero-test
-/// runs are explicitly recorded as **unverified** (never `verified`) and do
-/// NOT launch an orphan verify agent session. Blocked by the approval gate.
+/// `POST /findings/{id}/verify` — verify the finding is resolved. On pass →
+/// `verified` + `linked_commit = HEAD`. Blocked by the approval gate.
 async fn verify(
     Path(id): Path<String>,
     State(ctx): State<ServerCtx>,
     CurrentUser(user): CurrentUser,
-) -> ApiResult<Json<VerifyFindingResp>> {
+) -> ApiResult<Json<FindingActionResp>> {
     let cur = load_for_role(&ctx, &user, &id, WorkspaceRole::Editor).await?;
-    refuse_while_fixing(cur.fix_session_id.as_ref(), |s| ctx.manager.is_live(s))?;
     let who = actor_label(&user);
     if cur.requires_human_approval && cur.approved_at.is_none() {
         return Err(ApiError(Error::Invalid(
@@ -700,12 +840,47 @@ async fn verify(
         .get_repo(&cur.repo_id)
         .await
         .map_err(ApiError)?;
+    let provider = finding_agent_provider(&ctx, &cur.workspace_id).await;
+    // Spawn an openable verify agent (best-effort) for the user to watch. The
+    // worktree is the finding's fix branch — where the linked test must run.
+    let (session_id, worktree) =
+        match finding_agent::provision_worktree(&ctx.data_dir, &repo.path, &cur.id).await {
+            Ok((wt, _)) => {
+                let sid = finding_agent::spawn_session(
+                    &ctx,
+                    &cur.workspace_id,
+                    &user.id,
+                    &provider,
+                    &wt,
+                    &cur.id,
+                    "verify",
+                    verify_prompt(&cur),
+                )
+                .await;
+                (sid, Some(wt))
+            }
+            Err(e) => {
+                tracing::warn!("verify worktree provision failed: {e}");
+                (None, None)
+            }
+        };
+    let _ = ctx.events.send(Event::FindingActionStarted {
+        workspace_id: cur.workspace_id.clone(),
+        review_id: cur.review_id.clone(),
+        finding_id: cur.id.clone(),
+        action: "verify".to_string(),
+        session_id: session_id.clone(),
+    });
 
-    // Deterministic hermetic E2E path (review-findings.spec.ts).
-    if e2e_enabled() {
+    // Evidence-based: no linked test, a test that ran zero tests, or no fix
+    // worktree to run it in is NOT a pass (see `judge_verify`).
+    let verdict =
+        finding_agent::judge_verify(&cur, worktree.as_deref().map(std::path::Path::new)).await;
+    let finding = if let Ok(evidence) = &verdict {
         if cur.linked_commit.is_none() {
+            let head_dir = worktree.as_deref().unwrap_or(repo.path.as_str());
             if let Some(head) =
-                finding_agent::head_of_async(std::path::PathBuf::from(&repo.path)).await
+                finding_agent::head_of_async(std::path::PathBuf::from(head_dir)).await
             {
                 let _ = ctx
                     .findings_store
@@ -731,146 +906,36 @@ async fn verify(
             &who,
             Some(cur.status.as_str()),
             Some("verified"),
-            serde_json::json!({
-                "commit": f.linked_commit,
-                "evidence": "e2e",
-                "outcome": "verified",
-                "fixed_exit_code": 0,
-                "fixed_summary": "e2e pass",
-            }),
+            serde_json::json!({ "commit": f.linked_commit, "evidence": evidence }),
         )
         .await;
         emit_updated(&ctx, &f);
-        return Ok(Json(VerifyFindingResp::isolated(f)));
-    }
-
-    let (pr_number, reviewed_head_sha) = resolve_finding_reviewed_head(&ctx, &cur).await;
-    let transport_credential =
-        crate::modules::review::service::repo_transport_credential(&ctx, &repo).await;
-    let resp = finding_actions(&ctx)
-        .verify(
-            &ctx.data_dir,
-            &repo.path,
-            &cur,
-            &who,
-            finding_agent::FixWorktreeTarget {
-                pr_number,
-                reviewed_head_sha: reviewed_head_sha.as_deref(),
-                transport_credential,
-            },
-        )
-        .await
-        .map_err(ApiError)?;
-    Ok(Json(resp))
-}
-
-#[derive(Deserialize)]
-struct LinkTestReq {
-    linked_test: String,
-    #[serde(default)]
-    command: Option<String>,
-    #[serde(default)]
-    snippet: Option<String>,
-    #[serde(default)]
-    fails_on_revision: Option<String>,
-}
-
-/// `POST /findings/{id}/link-test` — attach a concrete regression test
-/// reference onto the finding so `POST /findings/{id}/verify` executes it
-/// against the fix revision (OT-15.08).
-async fn link_test(
-    Path(id): Path<String>,
-    State(ctx): State<ServerCtx>,
-    CurrentUser(user): CurrentUser,
-    Json(body): Json<LinkTestReq>,
-) -> ApiResult<Json<Finding>> {
-    let cur = load_for_role(&ctx, &user, &id, WorkspaceRole::Editor).await?;
-    let linked = body.linked_test.trim().to_string();
-    if linked.is_empty() {
-        return Err(ApiError(Error::Invalid(
-            "linked_test must not be empty".to_string(),
-        )));
-    }
-    let who = actor_label(&user);
-    let updated = ctx
-        .findings_store
-        .set_fields(
-            &id,
-            &FindingPatch {
-                linked_test: Some(linked.clone()),
-                ..Default::default()
-            },
-        )
-        .await
-        .map_err(ApiError)?;
-    audit(
-        &ctx,
-        &updated,
-        "regression_test_linked",
-        &who,
-        Some(cur.status.as_str()),
-        Some(updated.status.as_str()),
-        serde_json::json!({
-            "test": linked,
-            "command": body.command,
-            "snippet": body.snippet,
-            "fails_on_revision": body.fails_on_revision,
-        }),
-    )
-    .await;
-    emit_updated(&ctx, &updated);
-    Ok(Json(updated))
-}
-
-#[derive(Deserialize, Default)]
-struct ReopenReq {
-    #[serde(default)]
-    reason: Option<String>,
-    #[serde(default)]
-    review_date: Option<String>,
-}
-
-/// `POST /findings/{id}/reopen` — transition a waived/accepted/dismissed/fixed/
-/// verified finding back to `open` (e.g., when an accepted risk expires on its
-/// recorded review date — OT-15.12 — or when a split cluster member is
-/// independently reopened — OT-15.22).
-async fn reopen(
-    Path(id): Path<String>,
-    State(ctx): State<ServerCtx>,
-    CurrentUser(user): CurrentUser,
-    body: Option<Json<ReopenReq>>,
-) -> ApiResult<Json<Finding>> {
-    let cur = load_for_role(&ctx, &user, &id, WorkspaceRole::Editor).await?;
-    let req = body.map(|b| b.0).unwrap_or_default();
-    let who = actor_label(&user);
-    if cur.status == FindingStatus::Open {
-        return Ok(Json(cur));
-    }
-    let updated = ctx
-        .findings_store
-        .set_status(&id, FindingStatus::Open, &who)
-        .await
-        .map_err(ApiError)?;
-    let kind = if req.review_date.is_some() {
-        "risk_expired_reopened"
+        f
     } else {
-        "reopened"
+        let f = ctx.findings_store.get_full(&id).await.map_err(ApiError)?;
+        let reason = verdict.as_ref().err().cloned().unwrap_or_default();
+        audit(
+            &ctx,
+            &f,
+            "verify_failed",
+            &who,
+            None,
+            None,
+            serde_json::json!({ "reason": reason }),
+        )
+        .await;
+        emit_updated(&ctx, &f);
+        f
     };
-    audit(
-        &ctx,
-        &updated,
-        kind,
-        &who,
-        Some(cur.status.as_str()),
-        Some("open"),
-        serde_json::json!({
-            "reason": req.reason,
-            "review_date": req.review_date,
-        }),
-    )
-    .await;
-    emit_updated(&ctx, &updated);
-    Ok(Json(updated))
+    let note = Some(match verdict {
+        Ok(evidence) => evidence,
+        Err(reason) => reason,
+    });
+    Ok(Json(FindingActionResp {
+        finding,
+        session_id,
+        note,
+    }))
 }
 
 /// `POST /findings/{id}/regression-test` — spawn an agent to add a guard test;
@@ -888,22 +953,10 @@ async fn regression_test(
         .get_repo(&cur.repo_id)
         .await
         .map_err(ApiError)?;
-    let (pr_number, reviewed_head_sha) = resolve_finding_reviewed_head(&ctx, &cur).await;
-    let transport_credential =
-        crate::modules::review::service::repo_transport_credential(&ctx, &repo).await;
     let provider = finding_agent_provider(&ctx, &cur.workspace_id).await;
-    let provisioned = finding_agent::provision_worktree_at(
-        &ctx.data_dir,
-        &repo.path,
-        &cur.id,
-        finding_agent::FixWorktreeTarget {
-            pr_number,
-            reviewed_head_sha: reviewed_head_sha.as_deref(),
-            transport_credential,
-        },
-    )
-    .await;
-    let session_id = match provisioned {
+    let session_id = match finding_agent::provision_worktree(&ctx.data_dir, &repo.path, &cur.id)
+        .await
+    {
         Ok((wt, _)) => {
             let before = finding_agent::list_test_files_async(std::path::PathBuf::from(&wt)).await;
             let sid = finding_agent::spawn_session(
@@ -918,11 +971,10 @@ async fn regression_test(
             )
             .await;
             if sid.is_some() {
-                finding_actions(&ctx).spawn_regression_watcher(id.clone(), wt, before);
+                spawn_regression_watcher(ctx.clone(), id.clone(), wt, before);
             }
             sid
         }
-        Err(e) if reviewed_head_sha.is_some() => return Err(ApiError(e)),
         Err(_) => None,
     };
     let _ = ctx.events.send(Event::FindingActionStarted {
@@ -1006,9 +1058,6 @@ struct SeedReviewReq {
     /// review to exercise per-agent retry, which refuses a mid-run review.
     #[serde(default)]
     status: Option<String>,
-    /// Optional reviewed head SHA recorded into `review_run_context`.
-    #[serde(default)]
-    head_sha: Option<String>,
 }
 
 /// `POST /workspaces/{ws}/__e2e/review` — create a real review row so the
@@ -1028,24 +1077,6 @@ async fn e2e_seed_review(
         .create_review(&b.repo_id, b.pr_number.unwrap_or(0))
         .await
         .map_err(ApiError)?;
-    if let Some(head_sha) = b
-        .head_sha
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        ctx.reviews_store
-            .set_run_context(
-                &review.id,
-                &otto_state::ReviewRunContext {
-                    source_branch: None,
-                    cwd: None,
-                    head_sha: Some(head_sha.to_string()),
-                },
-            )
-            .await
-            .map_err(ApiError)?;
-    }
     if let Some(agents) = &b.agents {
         ctx.reviews_store
             .set_agents(&review.id, agents)
@@ -1233,329 +1264,5 @@ mod tests {
         assert!(JiraCreateClaim::take("f-claim-other").is_some());
         drop(first);
         assert!(JiraCreateClaim::take("f-claim-test").is_some());
-    }
-
-    #[tokio::test]
-    async fn resolve_finding_reviewed_head_uses_run_context_and_scope_plan_for_prs() {
-        let tmp = tempfile::tempdir().unwrap();
-        let pool = otto_state::db::test_pool().await;
-        let ctx = crate::state::ServerCtx::for_tests(&pool, tmp.path().join("data")).await;
-        let user = otto_state::UsersRepo::new(pool.clone())
-            .create("owner", "unused", "Owner", true)
-            .await
-            .unwrap();
-        let ws = ctx
-            .workspaces
-            .create("Findings", tmp.path().to_str().unwrap(), &user.id)
-            .await
-            .unwrap();
-        let repo = ctx
-            .git_store
-            .create_repo(otto_state::NewRepo {
-                workspace_id: ws.id.clone(),
-                name: "app".into(),
-                path: tmp.path().to_string_lossy().into_owned(),
-                remote_url: None,
-                provider: None,
-                git_account_id: None,
-            })
-            .await
-            .unwrap();
-
-        // PR review with review_run_context.head_sha
-        let pr_rev = ctx.reviews_store.create_review(&repo.id, 42).await.unwrap();
-        let sha_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        ctx.reviews_store
-            .set_run_context(
-                &pr_rev.id,
-                &otto_state::ReviewRunContext {
-                    source_branch: Some("pr-42".into()),
-                    cwd: None,
-                    head_sha: Some(sha_b.into()),
-                },
-            )
-            .await
-            .unwrap();
-        let (f_pr, _) = ctx
-            .findings_store
-            .upsert(&otto_state::NewFinding {
-                review_id: &pr_rev.id,
-                workspace_id: &ws.id,
-                repo_id: &repo.id,
-                pr_number: Some(42),
-                path: Some("src/lib.rs"),
-                line: Some(10),
-                line_end: None,
-                severity: "high",
-                category: Some("bug"),
-                title: "t",
-                body: "b",
-                evidence: "e",
-                agent_reasoning_summary: "r",
-                suggested_fix: None,
-                produced_by_agent: Some("test"),
-                reviewer: "owner",
-                fingerprint: "fp-pr-42",
-                run_id: &pr_rev.id,
-            })
-            .await
-            .unwrap();
-        let (pr, head) = super::resolve_finding_reviewed_head(&ctx, &f_pr).await;
-        assert_eq!(pr, Some(42));
-        assert_eq!(head.as_deref(), Some(sha_b));
-
-        // PR review falling back to scope_plan.head_sha when run_context is absent
-        let pr_rev2 = ctx.reviews_store.create_review(&repo.id, 43).await.unwrap();
-        let sha_scope = "cccccccccccccccccccccccccccccccccccccccc";
-        let plan: otto_core::domain::ReviewScopePlan = serde_json::from_value(serde_json::json!({
-            "head_sha": sha_scope,
-            "summary": "s",
-            "related_modules": [],
-            "risks": [],
-            "lenses": [],
-            "prior_findings": [],
-            "verification_notes": [],
-            "source": "review"
-        }))
-        .unwrap();
-        ctx.reviews_store
-            .set_scope_plan(&pr_rev2.id, &plan)
-            .await
-            .unwrap();
-        let (f_scope, _) = ctx
-            .findings_store
-            .upsert(&otto_state::NewFinding {
-                review_id: &pr_rev2.id,
-                workspace_id: &ws.id,
-                repo_id: &repo.id,
-                pr_number: None,
-                path: Some("src/lib.rs"),
-                line: Some(10),
-                line_end: None,
-                severity: "high",
-                category: Some("bug"),
-                title: "t2",
-                body: "b2",
-                evidence: "e2",
-                agent_reasoning_summary: "r2",
-                suggested_fix: None,
-                produced_by_agent: Some("test"),
-                reviewer: "owner",
-                fingerprint: "fp-pr-43",
-                run_id: &pr_rev2.id,
-            })
-            .await
-            .unwrap();
-        let (pr2, head2) = super::resolve_finding_reviewed_head(&ctx, &f_scope).await;
-        assert_eq!(pr2, Some(43));
-        assert_eq!(head2.as_deref(), Some(sha_scope));
-
-        // Local review (pr_number == 0) returns (None, None)
-        let local_rev = ctx.reviews_store.create_review(&repo.id, 0).await.unwrap();
-        let (f_local, _) = ctx
-            .findings_store
-            .upsert(&otto_state::NewFinding {
-                review_id: &local_rev.id,
-                workspace_id: &ws.id,
-                repo_id: &repo.id,
-                pr_number: None,
-                path: Some("src/lib.rs"),
-                line: Some(10),
-                line_end: None,
-                severity: "high",
-                category: Some("bug"),
-                title: "t3",
-                body: "b3",
-                evidence: "e3",
-                agent_reasoning_summary: "r3",
-                suggested_fix: None,
-                produced_by_agent: Some("test"),
-                reviewer: "owner",
-                fingerprint: "fp-local",
-                run_id: &local_rev.id,
-            })
-            .await
-            .unwrap();
-        let (pr_l, head_l) = super::resolve_finding_reviewed_head(&ctx, &f_local).await;
-        assert_eq!(pr_l, None);
-        assert_eq!(head_l, None);
-    }
-
-    /// OT-15.28 major + OT-15.08 + OT-15.12: re-verifying a previously verified
-    /// finding with an unsupported test returns explicit `outcome == "unverified"`
-    /// separate from historical `finding.status == Verified`; `link_test` persists
-    /// `linked_test` onto the finding; `reopen` transitions a waived risk to `open`.
-    #[tokio::test]
-    async fn reverify_separates_latest_outcome_and_link_test_and_reopen_persist() {
-        let tmp = tempfile::tempdir().unwrap();
-        let repo_dir = tmp.path().join("repo");
-        std::fs::create_dir_all(&repo_dir).unwrap();
-        let git = async |args: &[&str]| {
-            let out = tokio::process::Command::new("git")
-                .arg("-C")
-                .arg(&repo_dir)
-                .args(args)
-                .output()
-                .await
-                .unwrap();
-            assert!(out.status.success(), "git {args:?} failed");
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        };
-        git(&["init", "-q"]).await;
-        git(&["config", "user.email", "t@t.io"]).await;
-        git(&["config", "user.name", "t"]).await;
-        std::fs::write(repo_dir.join("app.txt"), "v1\n").unwrap();
-        git(&["add", "."]).await;
-        git(&["commit", "-qm", "init"]).await;
-        let sha_c = git(&["rev-parse", "HEAD"]).await;
-
-        let pool = otto_state::db::test_pool().await;
-        let ctx = crate::state::ServerCtx::for_tests(&pool, tmp.path().join("data")).await;
-        let user = otto_state::UsersRepo::new(pool.clone())
-            .create("owner", "unused", "Owner", true)
-            .await
-            .unwrap();
-        let ws = ctx
-            .workspaces
-            .create("VerifyWS", repo_dir.to_str().unwrap(), &user.id)
-            .await
-            .unwrap();
-        let repo = ctx
-            .git_store
-            .create_repo(otto_state::NewRepo {
-                workspace_id: ws.id.clone(),
-                name: "app".into(),
-                path: repo_dir.to_string_lossy().into_owned(),
-                remote_url: None,
-                provider: None,
-                git_account_id: None,
-            })
-            .await
-            .unwrap();
-        let rev = ctx.reviews_store.create_review(&repo.id, 0).await.unwrap();
-        let (f, _) = ctx
-            .findings_store
-            .upsert(&otto_state::NewFinding {
-                review_id: &rev.id,
-                workspace_id: &ws.id,
-                repo_id: &repo.id,
-                pr_number: None,
-                path: Some("app.txt"),
-                line: Some(1),
-                line_end: None,
-                severity: "high",
-                category: Some("bug"),
-                title: "Null guard",
-                body: "Missing null guard",
-                evidence: "app.txt:1",
-                agent_reasoning_summary: "panics on empty",
-                suggested_fix: None,
-                produced_by_agent: Some("claude"),
-                reviewer: "claude",
-                fingerprint: "fp-reverify-1",
-                run_id: &rev.id,
-            })
-            .await
-            .unwrap();
-
-        // 1. Persist linked_test via link_test handler (OT-15.08).
-        let linked = super::link_test(
-            axum::extract::Path(f.id.clone()),
-            axum::extract::State(ctx.clone()),
-            crate::auth::CurrentUser(user.clone()),
-            axum::Json(super::LinkTestReq {
-                linked_test: "tests/unsupported.py".into(),
-                command: Some("pytest tests/unsupported.py".into()),
-                snippet: Some("def test_guard(): assert False".into()),
-                fails_on_revision: Some(sha_c.clone()),
-            }),
-        )
-        .await
-        .unwrap()
-        .0;
-        assert_eq!(linked.linked_test.as_deref(), Some("tests/unsupported.py"));
-
-        // Drive to Verified with linked_commit = sha_c (simulating prior pass).
-        ctx.findings_store
-            .set_fields(
-                &f.id,
-                &otto_state::FindingPatch {
-                    linked_commit: Some(sha_c.clone()),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        ctx.findings_store
-            .set_status(&f.id, otto_core::finding::FindingStatus::Accepted, "Owner")
-            .await
-            .unwrap();
-        ctx.findings_store
-            .set_status(&f.id, otto_core::finding::FindingStatus::Verified, "Owner")
-            .await
-            .unwrap();
-
-        // 2. Re-verify: linked_test is now unsupported -> outcome MUST be
-        //    "unverified" even though historical finding.status remains Verified.
-        let resp = super::verify(
-            axum::extract::Path(f.id.clone()),
-            axum::extract::State(ctx.clone()),
-            crate::auth::CurrentUser(user.clone()),
-        )
-        .await
-        .unwrap()
-        .0;
-        let wire = serde_json::to_value(&resp).unwrap();
-        assert_eq!(wire["outcome"], "unverified");
-        assert_eq!(
-            wire["finding"]["status"],
-            serde_json::json!(otto_core::finding::FindingStatus::Verified)
-        );
-        assert!(wire["note"]
-            .as_str()
-            .is_some_and(|n| n.starts_with("unverified:")));
-
-        // 3. Waive a second finding and reopen it via /reopen (OT-15.12).
-        let (f2, _) = ctx
-            .findings_store
-            .upsert(&otto_state::NewFinding {
-                review_id: &rev.id,
-                workspace_id: &ws.id,
-                repo_id: &repo.id,
-                pr_number: None,
-                path: Some("app.txt"),
-                line: Some(1),
-                line_end: None,
-                severity: "medium",
-                category: Some("risk"),
-                title: "Accepted risk",
-                body: "Temporary waiver",
-                evidence: "app.txt:1",
-                agent_reasoning_summary: "waived",
-                suggested_fix: None,
-                produced_by_agent: Some("codex"),
-                reviewer: "codex",
-                fingerprint: "fp-waive-reopen",
-                run_id: &rev.id,
-            })
-            .await
-            .unwrap();
-        ctx.findings_store
-            .set_status(&f2.id, otto_core::finding::FindingStatus::Waived, "Owner")
-            .await
-            .unwrap();
-        let reopened = super::reopen(
-            axum::extract::Path(f2.id.clone()),
-            axum::extract::State(ctx.clone()),
-            crate::auth::CurrentUser(user.clone()),
-            Some(axum::Json(super::ReopenReq {
-                reason: Some("accepted_risk_expired".into()),
-                review_date: Some("2026-12-20".into()),
-            })),
-        )
-        .await
-        .unwrap()
-        .0;
-        assert_eq!(reopened.status, otto_core::finding::FindingStatus::Open);
     }
 }

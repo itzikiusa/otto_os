@@ -800,7 +800,7 @@ pub fn label_findings_with_lens(
 }
 
 /// A draft review comment as emitted by the summarizer.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Deserialize)]
 pub struct DraftComment {
     /// Daemon-assigned raw claims accounted for by this verdict. One cohesive
     /// fix may cover several claims; new verifier discoveries may leave empty.
@@ -832,33 +832,6 @@ pub struct DraftComment {
     pub reasoning: Option<String>,
     #[serde(default)]
     pub suggested_fix: Option<String>,
-    /// Originating reviewer identity preserved from raw claims (OT-15.06 / OT-15.15).
-    #[serde(default)]
-    pub produced_by_agent: Option<String>,
-    /// Originating review lens preserved from raw claims (OT-15.06 / OT-15.15).
-    #[serde(default)]
-    pub source_lens: Option<String>,
-    /// Original report order index for deterministic first-finder attribution (OT-15.06).
-    #[serde(default)]
-    pub report_order: Option<u32>,
-    /// Actual ingestion/report timestamp (RFC-3339) recorded before promotion (OT-15.06).
-    #[serde(default)]
-    pub reported_at: Option<String>,
-    /// Diff side of the changed line (`"old"` | `"new"`) preserved across recovery (OT-15.21 / OT-15.24).
-    #[serde(default)]
-    pub diff_side: Option<String>,
-    /// Reviewed revision SHA anchored on this draft (OT-15.21 / OT-15.24).
-    #[serde(default)]
-    pub reviewed_revision: Option<String>,
-    /// Normalized or explicit triggering condition separate from title (OT-15.05).
-    #[serde(default)]
-    pub trigger_condition: Option<String>,
-    /// Structured reproducible evidence for blocker promotion gating (OT-15.03).
-    #[serde(default)]
-    pub reproducible_evidence: Option<crate::evidence_gate::ReproducibleEvidence>,
-    /// Structured counter-evidence for contradiction resolution (OT-15.03).
-    #[serde(default)]
-    pub counter_evidence: Option<crate::evidence_gate::CounterEvidence>,
 }
 
 /// The dispositions the verifier may give a claim it does NOT publish. The
@@ -898,15 +871,6 @@ impl DraftComment {
             evidence: None,
             reasoning: None,
             suggested_fix: None,
-            produced_by_agent: None,
-            source_lens: None,
-            report_order: None,
-            reported_at: None,
-            diff_side: None,
-            reviewed_revision: None,
-            trigger_condition: None,
-            reproducible_evidence: None,
-            counter_evidence: None,
         }
     }
 }

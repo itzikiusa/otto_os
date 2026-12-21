@@ -53,26 +53,3 @@ export class CaptureUploadQueue {
   async drain(): Promise<void> { while (this.active || this.waiting.length) await this.work; }
   dispose(): void { this.reset(-1); }
 }
-
-/** Mixed tracks cannot be reliably attributed. Fail closed even if just one
- * participant has not opted in, or a stale peer still has their audio. */
-export function approvedAudioSources<T extends {memberId: string; generation: number; stream: MediaStream}>(
-  room: import('../../lib/api/room-types').RoomSnapshot, sources: ReadonlyMap<string, T>, onMixed?: () => void,
-): Map<string, T> {
-  const result = new Map<string, T>();
-  const tracks = new Set<MediaStreamTrack | string>();
-  if (!room.recap || room.recap.state !== 'capturing' || room.member_id !== room.host_member_id) return result;
-  for (const [id, source] of sources) {
-    const audio = source.stream.getAudioTracks();
-    const track = audio[0]?.id || audio[0];
-    if (audio.length !== 1 || tracks.has(track) || source.memberId !== id) {
-      onMixed?.();
-      return new Map();
-    }
-    tracks.add(track);
-    const member = room.members?.find(m => m.id === id);
-    if (room.recap.consented_member_ids.includes(id) && member?.connected && member.generation === source.generation
-      && member.admission === 'admitted' && member.audio_joined && !member.muted && !member.room_muted) result.set(id, source);
-  }
-  return result;
-}

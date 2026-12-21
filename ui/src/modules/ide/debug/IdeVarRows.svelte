@@ -25,13 +25,11 @@
     openPaths: Readonly<Record<string, boolean>>;
     onsetopen: (path: string, open: boolean) => void;
     changed?: (path: string, value: string) => boolean;
-    /** Prior-stop value for `path` so changed variables show `prev → current` (OT-17.11). */
-    previousValue?: (path: string) => string | undefined;
     filter?: string;
     depth?: number;
   }
 
-  let { vars, root, parentRef = 0, chain = [], openPaths, onsetopen, changed, previousValue, filter = '', depth = 0 }: Props = $props();
+  let { vars, root, parentRef = 0, chain = [], openPaths, onsetopen, changed, filter = '', depth = 0 }: Props = $props();
 
   const VAR_CAP = 100;
   let loadingRefs = $state<Record<number, boolean>>({});
@@ -132,7 +130,6 @@
     {@const expanded = expandable && Boolean(openPaths[path])}
     {@const children = ide.expandedVariables[v.variables_reference] ?? []}
     {@const isChanged = Boolean(changed?.(path, v.value))}
-    {@const prevVal = isChanged ? previousValue?.(path) : undefined}
     <div
       class="side-row has-acts dbg-var-row reveal-host"
       class:has-twisty={expandable}
@@ -177,7 +174,7 @@
           class="side-row-main"
           data-side-row
           aria-expanded={expandable ? expanded : undefined}
-          title={isChanged ? (prevVal !== undefined ? `${prevVal} → ${v.value} (changed)` : `${v.value} (changed)`) : canSetIn(containerRef) ? `${v.value} (double-click to edit)` : v.value}
+          title={isChanged ? `${v.value} (changed)` : canSetIn(containerRef) ? `${v.value} (double-click to edit)` : v.value}
           onclick={() => void toggle(path, v)}
           ondblclick={() => startInlineEdit(path, v, containerRef)}
           oncontextmenu={(e) => openMenu(e, v, ancestors, containerRef)}
@@ -185,9 +182,6 @@
         >
           <span class="dbg-var-name mono" dir="ltr">{v.name}</span>
           <span class="dbg-var-eq dim">=</span>
-          {#if isChanged && prevVal !== undefined}
-            <span class="dbg-var-prev mono" dir="ltr" data-testid="ide-debug-var-prev">{prevVal} →</span>
-          {/if}
           <span class="dbg-var-val mono ellipsis" dir="ltr">{v.value}</span>
           {#if v.var_type}<span class="side-row-trailing mono dbg-var-type" dir="ltr" title={v.var_type}>{v.var_type}</span>{/if}
         </button>
@@ -246,7 +240,6 @@
   .dbg-var-name { color: var(--accent-text); font-size: var(--fs-s); flex-shrink: 0; }
   .dbg-var-eq { font-size: var(--fs-s); flex-shrink: 0; }
   .dbg-var-val { flex: 1; min-inline-size: 0; color: var(--text); font-size: var(--fs-s); }
-  .dbg-var-prev { color: var(--text-dim); font-size: var(--fs-xs); text-decoration: line-through; flex-shrink: 0; max-inline-size: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .dbg-var-row.is-changed .dbg-var-val { color: var(--accent-text); font-weight: 600; }
   .dbg-var-type { max-inline-size: 110px; overflow: hidden; text-overflow: ellipsis; }
   .dbg-var-empty { display: flex; align-items: center; gap: 6px; padding-block: 4px; font-size: var(--fs-xs); }

@@ -58,10 +58,6 @@ pub fn start(ctx: impl AutomationCtx) -> CancelSignal {
 
 fn start_erased(ctx: Arc<dyn AutomationCtx>) -> CancelSignal {
     let cancel = CancelSignal::new();
-    tokio::spawn(crate::scheduled_delivery::drain(
-        ctx.clone(),
-        cancel.clone(),
-    ));
     tokio::spawn(supervise_security_scans(ctx.clone(), cancel.clone()));
     tokio::spawn(supervise(ctx, cancel.clone()));
     cancel
@@ -78,9 +74,6 @@ fn start_erased(ctx: Arc<dyn AutomationCtx>) -> CancelSignal {
 /// this stays a pair of DB statements on the boot path) and the run records
 /// the workflow's real outcome (S3-303).
 pub async fn reap_interrupted(ctx: &dyn AutomationCtx) {
-    if let Err(e) = ctx.scheduled_tasks().interrupt_deliveries().await {
-        tracing::warn!("recover delivery claims: {e}");
-    }
     match ctx.scheduled_tasks().reap_running().await {
         Ok(n) if n > 0 => info!("scheduled tasks: reaped {n} interrupted run(s) on startup"),
         Ok(_) => {}

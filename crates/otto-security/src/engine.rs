@@ -228,31 +228,11 @@ impl Engine {
         .await?;
         tokio::fs::create_dir_all(&cache).await.map_err(io_error)?;
         let program = self.binary(&version.version)?;
-        let provenance = match self.kind {
-            EngineKind::Trivy => {
-                let db_record: Option<Database> = read_json(&self.dir.join("database.json")).await;
-                let db_meta: Option<TrivyDbMetadata> =
-                    read_json(&cache.join("db/metadata.json")).await;
-                resolve_trivy_db_provenance(db_meta.as_ref(), db_record.as_ref())
-            }
-            EngineKind::Opengrep => rules.as_ref().map(|r| crate::EngineProvenance {
-                rule_pack_revision: Some(format!(
-                    "{}:{}",
-                    r.digest,
-                    crate::verifier::VERIFIER_VERSION
-                )),
-                active_rules: r.rule_ids(),
-                active_rules_recorded: true,
-                ..Default::default()
-            }),
-            _ => None,
-        };
         let mut engine_run = crate::EngineRun {
             name: self.kind.name().into(),
             version: version.clone(),
             metrics: ScanMetrics::default(),
             mode: crate::ScanMode::Cached,
-            provenance,
         };
         let key = crate::store::encode(&(
             "6",
@@ -734,40 +714,6 @@ struct Asset {
 struct Database {
     digest: String,
     checked_at: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct TrivyDbMetadata {
-    #[serde(default)]
-    updated_at: Option<String>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    downloaded_at: Option<String>,
-}
-
-/// Build Trivy's advisory DB provenance strictly from the advisory database's
-/// own `UpdatedAt` snapshot timestamp. Never substitutes local download time
-/// (`DownloadedAt`) or local check time (`database.json:checked_at`), which
-/// refresh even when the cached database has not changed (OT-18.15).
-fn resolve_trivy_db_provenance(
-    db_meta: Option<&TrivyDbMetadata>,
-    db_record: Option<&Database>,
-) -> Option<crate::EngineProvenance> {
-    let db_updated_at = db_meta
-        .and_then(|m| m.updated_at.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let db_digest = db_record
-        .map(|d| d.digest.trim())
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    (db_updated_at.is_some() || db_digest.is_some()).then_some(crate::EngineProvenance {
-        db_updated_at,
-        db_digest,
-        ..Default::default()
-    })
 }
 
 fn version_valid(version: &str) -> bool {
@@ -1318,47 +1264,6 @@ mod tests {
                 );
             })
             .await;
-    }
-
-    #[test]
-    fn trivy_db_provenance_keeps_snapshot_date_separate_from_download_and_check_times() {
-        let db_record = Database {
-            digest: "sha256:old-snapshot".into(),
-            checked_at: "2026-12-20T18:00:00Z".into(),
-        };
-
-        // Present UpdatedAt: uses the advisory snapshot date, not DownloadedAt or checked_at.
-        let with_updated = TrivyDbMetadata {
-            updated_at: Some("2026-11-01T00:00:00Z".into()),
-            downloaded_at: Some("2026-12-20T17:00:00Z".into()),
-        };
-        let prov = resolve_trivy_db_provenance(Some(&with_updated), Some(&db_record)).unwrap();
-        assert_eq!(prov.db_updated_at.as_deref(), Some("2026-11-01T00:00:00Z"));
-        assert_eq!(prov.db_digest.as_deref(), Some("sha256:old-snapshot"));
-
-        // Absent UpdatedAt (only DownloadedAt + refreshed checked_at): snapshot date is None (unavailable).
-        let missing_updated = TrivyDbMetadata {
-            updated_at: None,
-            downloaded_at: Some("2026-12-20T17:00:00Z".into()),
-        };
-        let prov_missing =
-            resolve_trivy_db_provenance(Some(&missing_updated), Some(&db_record)).unwrap();
-        assert_eq!(
-            prov_missing.db_updated_at, None,
-            "missing advisory UpdatedAt must never fall back to DownloadedAt or checked_at"
-        );
-        assert_eq!(
-            prov_missing.db_digest.as_deref(),
-            Some("sha256:old-snapshot")
-        );
-
-        // Missing metadata.json entirely with refreshed database.json checked_at: still None.
-        let prov_no_meta = resolve_trivy_db_provenance(None, Some(&db_record)).unwrap();
-        assert_eq!(prov_no_meta.db_updated_at, None);
-        assert_eq!(
-            prov_no_meta.db_digest.as_deref(),
-            Some("sha256:old-snapshot")
-        );
     }
 
     #[test]

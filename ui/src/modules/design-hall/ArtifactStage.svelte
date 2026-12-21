@@ -43,7 +43,6 @@
   import { router } from '../../lib/router.svelte';
   import { brandColors, contrastRatio, renderKind } from './model';
   import { canvasEditorRoute } from './nav';
-  import { estimateHtmlDocumentHeight } from './review/reviewTools';
   import { modelScope } from './studio3d/sources';
 
   interface Props {
@@ -63,12 +62,6 @@
     selectedId?: string | null;
     /** A compact render for Compare panes (no source pane, no chrome). */
     compact?: boolean;
-    /** Optional per-pane target viewport width in pixels (e.g. 390 for Phone, 1280 for Desktop). */
-    viewportWidthPx?: number | null;
-    /** Expand sandboxed HTML previews to full intrinsic document height so the
-     *  host scroll container (e.g. CompareModal pane) drives synchronized scroll
-     *  while keeping `sandbox=""` strictly isolated. */
-    hostScroll?: boolean;
     /** The editor holds unsaved edits (the site publish sheet warns). */
     dirty?: boolean;
     onchange?: (source: string) => void;
@@ -84,19 +77,16 @@
     device = 'none',
     selectedId = $bindable<string | null>(null),
     compact = false,
-    viewportWidthPx = null,
-    hostScroll = false,
     onchange,
   }: Props = $props();
 
   const kind = $derived(renderKind(artifact.format));
 
-  // "Fit" HTML: target viewport scaled down (never up) to the pane.
+  // "Fit" HTML: a fixed desktop viewport scaled down (never up) to the pane.
   const FIT_W = 1280;
   let fitW = $state(0);
   let fitH = $state(0);
-  const targetFitW = $derived(viewportWidthPx && viewportWidthPx > 0 ? viewportWidthPx : FIT_W);
-  const fitScale = $derived(fitW > 0 ? Math.min(1, fitW / targetFitW) : 1);
+  const fitScale = $derived(fitW > 0 ? Math.min(1, fitW / FIT_W) : 1);
   const editable = $derived(!readonly && !!onchange);
 
   // ── otto-canvas (an imported Canvas scene): {type, format, source} ─────────
@@ -150,9 +140,6 @@
   });
   /** What the (non-interactive) previews render: iframe, SVG, diagrams. */
   const shown = $derived<Inner>(preview === source ? inner : innerOf(previewDoc, preview));
-  const hostDocHeight = $derived(
-    hostScroll ? estimateHtmlDocumentHeight(shown.src, targetFitW, Math.max(420, Math.ceil((fitH || 420) / fitScale))) : 0,
-  );
 
   /** Emit an edit of the inner source, re-wrapped for canvas docs. */
   function emitInner(next: string): void {
@@ -271,27 +258,19 @@
       </LazyMount>
     {:else if kind === 'html' || inner.kind === 'html'}
       {#if compact || device === 'none'}
-        <!-- Fit: render at target viewport width (per-pane breakpoint or 1280px desktop)
-             and scale into the pane. In hostScroll mode (CompareModal), the iframe
-             expands to its intrinsic height while keeping sandbox="" isolated so the
-             outer compare pane drives synchronized scrolling. -->
-        <div
-          class="fit"
-          class:host-scroll={hostScroll}
-          bind:clientWidth={fitW}
-          bind:clientHeight={fitH}
-          style:min-height={hostScroll ? `${Math.ceil(hostDocHeight * fitScale)}px` : undefined}
-        >
+        <!-- Fit: render at a 1280px desktop viewport and scale it into the pane,
+             so a page reads as a page (not reflowed to the pane’s width). -->
+        <div class="fit" bind:clientWidth={fitW} bind:clientHeight={fitH}>
           <iframe
             class="doc scaled"
             title={artifact.title}
             sandbox=""
             srcdoc={shown.src}
-            style:width={`${targetFitW}px`}
-            style:height={`${hostScroll ? hostDocHeight : Math.ceil(fitH / fitScale)}px`}
+            style:width={`${FIT_W}px`}
+            style:height={`${Math.ceil(fitH / fitScale)}px`}
             style:transform={`scale(${fitScale})`}
           ></iframe>
-          {#if !compact}<span class="fit-label">Desktop · {targetFitW} px · {Math.round(fitScale * 100)}%</span>{/if}
+          {#if !compact}<span class="fit-label">Desktop · {FIT_W} px · {Math.round(fitScale * 100)}%</span>{/if}
         </div>
       {:else}
         <DeviceFrame {device}>
@@ -456,9 +435,6 @@
     flex: 1;
     min-height: 0;
     overflow: hidden;
-  }
-  .fit.host-scroll {
-    overflow: visible;
   }
   .doc.scaled {
     position: absolute;

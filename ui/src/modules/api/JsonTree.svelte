@@ -14,10 +14,8 @@
   interface Props {
     value: unknown;
     query?: string;
-    selected?: ReadonlySet<string>;
-    onselectpath?: (path: string) => void;
   }
-  let { value, query = '', selected, onselectpath }: Props = $props();
+  let { value, query = '' }: Props = $props();
 
   const PAGE = JSON_TREE_BRANCH_PAGE;
   const BUDGET_STEP = JSON_TREE_ROW_BUDGET;
@@ -63,29 +61,21 @@
   }
 </script>
 
-{#snippet selector(path: string)}
-  {#if onselectpath && selected}
-    <input type="checkbox" aria-label={`Select ${path}`} checked={selected.has(path)} onchange={() => onselectpath?.(path)} />
-  {/if}
-{/snippet}
-
 <div class="jtree mono" dir="ltr">
   {#each flattened.rows as r (r.id)}
     {#if r.kind === 'container'}
       <div class="jt-row" class:hit={r.hit} style:padding-inline-start="{r.depth * 16}px">
-        {@render selector(r.path)}
         <button use:rowMenu class="tog" onclick={() => toggle(r.path, r.depth)} oncontextmenu={(e) => menu(e, r.path, r.value)} aria-expanded={r.open} title={r.path}>
           <Icon name={r.open ? 'chevronDown' : 'chevronRight'} size={12} />
-          {#if r.key !== null}<span class="k">{typeof r.key === 'number' ? r.key : JSON.stringify(r.key)}</span><span class="p">:</span>{/if}
+          {#if r.key !== null}<span class="k">{typeof r.key === 'number' ? r.key : `"${r.key}"`}</span><span class="p">:</span>{/if}
           <span class="p">{r.isArray ? '[' : '{'}</span>
           {#if !r.open}<span class="pv">{r.previewText}</span><span class="p">{r.isArray ? ']' : '}'}</span>{/if}
         </button>
       </div>
     {:else if r.kind === 'leaf'}
       <div class="jt-row" class:hit={r.hit} style:padding-inline-start="{r.depth * 16}px">
-        {@render selector(r.path)}
         <button use:rowMenu class="leaf" oncontextmenu={(e) => menu(e, r.path, r.value)} onkeydown={(e) => { if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) menu(e, r.path, r.value); }} title={r.path}>
-          {#if r.key !== null}<span class="k">{typeof r.key === 'number' ? r.key : JSON.stringify(r.key)}</span><span class="p">:</span>{/if}
+          {#if r.key !== null}<span class="k">{typeof r.key === 'number' ? r.key : `"${r.key}"`}</span><span class="p">:</span>{/if}
           <span class="v {r.valueKind}">{r.displayValue}</span>
         </button>
       </div>
@@ -118,9 +108,6 @@
     align-items: center;
     min-height: 20px;
     border-radius: var(--radius-s);
-  }
-  @media (max-width: 640px), (pointer: coarse) {
-    .jt-row input { inline-size: 20px; block-size: 20px; margin: 8px; flex-shrink: 0; }
   }
   .jt-row.hit {
     background: var(--warning-soft);

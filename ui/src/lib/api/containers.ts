@@ -6,12 +6,6 @@ import { api } from './client';
 import type { Session } from './types';
 import type {
   ContainerActionResp,
-  ContainerInsights,
-  DiskUsage,
-  EngineEvents,
-  LayerSharing,
-  PrunePlan,
-  PruneScope,
   ContainerDetail,
   ContainerExecReq,
   ContainerLogsResp,
@@ -68,59 +62,58 @@ export const containersApi = {
     api.post<ContainersContextsResp>('/containers/contexts/select', body),
 
   // --- containers ----------------------------------------------------------
-  list: (opts: { all?: boolean } = {}, signal?: AbortSignal, target?: string) =>
-    api.get<ContainersListResp>(`/containers${qs({ target, all: opts.all })}`, signal),
-  inspect: (id: string, signal?: AbortSignal, target?: string) =>
-    api.get<ContainerDetail>(`/containers/${enc(id)}${qs({ target })}`, signal),
-  revealSecrets: (id: string, target?: string) =>
-    api.post<ContainerDetail>(`/containers/${enc(id)}/secrets/reveal${qs({ target })}`, {}),
-  run: (body: RunContainerReq, target?: string) => api.post<RunContainerResp>(`/containers/run${qs({ target })}`, body),
-  start: (id: string, target?: string) => api.post<ContainerActionResp>(`/containers/${enc(id)}/start${qs({ target })}`, {}),
-  stop: (id: string, opts: { timeoutSecs?: number } = {}, target?: string) =>
-    api.post<ContainerActionResp>(`/containers/${enc(id)}/stop${qs({ target, t: opts.timeoutSecs })}`, {}),
-  restart: (id: string, opts: { timeoutSecs?: number } = {}, target?: string) =>
-    api.post<ContainerActionResp>(`/containers/${enc(id)}/restart${qs({ target, t: opts.timeoutSecs })}`, {}),
-  pause: (id: string, target?: string) => api.post<ContainerActionResp>(`/containers/${enc(id)}/pause${qs({ target })}`, {}),
-  unpause: (id: string, target?: string) => api.post<ContainerActionResp>(`/containers/${enc(id)}/unpause${qs({ target })}`, {}),
-  kill: (id: string, opts: { signal?: string } = {}, target?: string) =>
-    api.post<ContainerActionResp>(`/containers/${enc(id)}/kill${qs({ target, signal: opts.signal })}`, {}),
-  remove: (id: string, opts: { force?: boolean; volumes?: boolean } = {}, target?: string) =>
+  list: (opts: { all?: boolean } = {}, signal?: AbortSignal) =>
+    api.get<ContainersListResp>(`/containers${qs({ all: opts.all })}`, signal),
+  inspect: (id: string, signal?: AbortSignal) =>
+    api.get<ContainerDetail>(`/containers/${enc(id)}`, signal),
+  revealSecrets: (id: string) =>
+    api.post<ContainerDetail>(`/containers/${enc(id)}/secrets/reveal`, {}),
+  run: (body: RunContainerReq) => api.post<RunContainerResp>('/containers/run', body),
+  start: (id: string) => api.post<ContainerActionResp>(`/containers/${enc(id)}/start`, {}),
+  stop: (id: string, opts: { timeoutSecs?: number } = {}) =>
+    api.post<ContainerActionResp>(`/containers/${enc(id)}/stop${qs({ t: opts.timeoutSecs })}`, {}),
+  restart: (id: string, opts: { timeoutSecs?: number } = {}) =>
+    api.post<ContainerActionResp>(`/containers/${enc(id)}/restart${qs({ t: opts.timeoutSecs })}`, {}),
+  pause: (id: string) => api.post<ContainerActionResp>(`/containers/${enc(id)}/pause`, {}),
+  unpause: (id: string) => api.post<ContainerActionResp>(`/containers/${enc(id)}/unpause`, {}),
+  kill: (id: string, opts: { signal?: string } = {}) =>
+    api.post<ContainerActionResp>(`/containers/${enc(id)}/kill${qs({ signal: opts.signal })}`, {}),
+  remove: (id: string, opts: { force?: boolean; volumes?: boolean } = {}) =>
     api.del<ContainerActionResp>(
-      `/containers/${enc(id)}${qs({ target, force: opts.force || undefined, v: opts.volumes || undefined })}`,
+      `/containers/${enc(id)}${qs({ force: opts.force || undefined, v: opts.volumes || undefined })}`,
     ),
 
   // --- compose stacks ------------------------------------------------------
-  stackStart: (project: string, target?: string) =>
-    api.post<StackActionResp>(`/containers/stacks/${enc(project)}/start${qs({ target })}`, {}),
-  stackStop: (project: string, target?: string) =>
-    api.post<StackActionResp>(`/containers/stacks/${enc(project)}/stop${qs({ target })}`, {}),
-  stackRestart: (project: string, target?: string) =>
-    api.post<StackActionResp>(`/containers/stacks/${enc(project)}/restart${qs({ target })}`, {}),
+  stackStart: (project: string) =>
+    api.post<StackActionResp>(`/containers/stacks/${enc(project)}/start`, {}),
+  stackStop: (project: string) =>
+    api.post<StackActionResp>(`/containers/stacks/${enc(project)}/stop`, {}),
+  stackRestart: (project: string) =>
+    api.post<StackActionResp>(`/containers/stacks/${enc(project)}/restart`, {}),
 
   // --- logs, stats & PTY exec ----------------------------------------------
-  logs: (id: string, opts: ContainerLogsOpts = {}, signal?: AbortSignal, target?: string) =>
+  logs: (id: string, opts: ContainerLogsOpts = {}, signal?: AbortSignal) =>
     api.get<ContainerLogsResp>(
       `/containers/${enc(id)}/logs${qs({
-        target,
         tail: opts.tail,
         since: opts.since,
         timestamps: opts.timestamps,
       })}`,
       signal,
     ),
-  stats: (id: string, signal?: AbortSignal, target?: string) =>
-    api.get<ContainerStatsResp>(`/containers/${enc(id)}/stats${qs({ target })}`, signal),
-  exec: (id: string, body: ContainerExecReq, target?: string) =>
-    api.post<Session>(`/containers/${enc(id)}/exec${qs({ target })}`, body),
+  stats: (id: string, signal?: AbortSignal) =>
+    api.get<ContainerStatsResp>(`/containers/${enc(id)}/stats`, signal),
+  exec: (id: string, body: ContainerExecReq) =>
+    api.post<Session>(`/containers/${enc(id)}/exec`, body),
 
   // --- images --------------------------------------------------------------
-  listImages: (signal?: AbortSignal, target?: string) => api.get<ImagesListResp>(`/containers/images${qs({ target })}`, signal),
-  inspectImage: (ref: string, signal?: AbortSignal, target?: string) =>
-    api.get<ImageInspectResp>(`/containers/images/${enc(ref)}${qs({ target })}`, signal),
-  pullImage: (body: PullImageReq, target?: string) => api.post<PullImageResp>(`/containers/images/pull${qs({ target })}`, body),
-  removeImage: (id: string, opts: { force?: boolean } = {}, target?: string) =>
+  listImages: (signal?: AbortSignal) => api.get<ImagesListResp>('/containers/images', signal),
+  inspectImage: (ref: string, signal?: AbortSignal) =>
+    api.get<ImageInspectResp>(`/containers/images/${enc(ref)}`, signal),
+  pullImage: (body: PullImageReq) => api.post<PullImageResp>('/containers/images/pull', body),
+  removeImage: (id: string, opts: { force?: boolean } = {}) =>
     api.del<ContainerActionResp>(
-      `/containers/images/${enc(id)}${qs({ target, force: opts.force || undefined })}`,
+      `/containers/images/${enc(id)}${qs({ force: opts.force || undefined })}`,
     ),
   pruneImages: (opts: { danglingOnly?: boolean } = {}) =>
     api.post<PruneResp>(
@@ -129,30 +122,17 @@ export const containersApi = {
     ),
 
   // --- volumes -------------------------------------------------------------
-  listVolumes: (signal?: AbortSignal, target?: string) => api.get<VolumesListResp>(`/containers/volumes${qs({ target })}`, signal),
-  removeVolume: (name: string, opts: { force?: boolean } = {}, target?: string) =>
+  listVolumes: (signal?: AbortSignal) => api.get<VolumesListResp>('/containers/volumes', signal),
+  removeVolume: (name: string, opts: { force?: boolean } = {}) =>
     api.del<ContainerActionResp>(
-      `/containers/volumes/${enc(name)}${qs({ target, force: opts.force || undefined })}`,
+      `/containers/volumes/${enc(name)}${qs({ force: opts.force || undefined })}`,
     ),
   pruneVolumes: () => api.post<PruneResp>('/containers/volumes/prune', {}),
 
   // --- networks ------------------------------------------------------------
-  listNetworks: (signal?: AbortSignal, target?: string) => api.get<NetworksListResp>(`/containers/networks${qs({ target })}`, signal),
-  removeNetwork: (id: string, target?: string) => api.del<ContainerActionResp>(`/containers/networks/${enc(id)}${qs({ target })}`),
+  listNetworks: (signal?: AbortSignal) => api.get<NetworksListResp>('/containers/networks', signal),
+  removeNetwork: (id: string) => api.del<ContainerActionResp>(`/containers/networks/${enc(id)}`),
   pruneNetworks: () => api.post<PruneResp>('/containers/networks/prune', {}),
-
-  insights: (id: string, target: string, signal: AbortSignal) =>
-    api.get<ContainerInsights>(`/containers/${enc(id)}/insights${qs({ target })}`, signal),
-  sharing: (id: string, target: string) =>
-    api.get<LayerSharing>(`/containers/images/${enc(id)}/sharing${qs({ target })}`),
-  disk: (target: string, signal: AbortSignal) =>
-    api.get<DiskUsage>(`/containers/disk${qs({ target })}`, signal, { noDedupe: true }),
-  events: (target: string, since: number, signal: AbortSignal) =>
-    api.get<EngineEvents>(`/containers/events${qs({ target, since })}`, signal),
-  preview: (scope: PruneScope, target: string) =>
-    api.get<PrunePlan>(`/containers/system/preview${qs({ scope, target })}`, undefined, { noDedupe: true }),
-  apply: (scope: PruneScope, fingerprint: string, target: string) =>
-    api.post<SystemPruneResp>(`/containers/system/apply${qs({ target })}`, { scope, fingerprint }),
 
   // --- system prune --------------------------------------------------------
   systemPrune: (body: SystemPruneReq = {}) =>

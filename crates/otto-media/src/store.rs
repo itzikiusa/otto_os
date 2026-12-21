@@ -602,29 +602,13 @@ impl MediaStore {
         self.require_3d_job(id).await
     }
 
-    /// Persist intermediate checkpoint metadata onto `media_3d_jobs.manifest_json`
-    /// while a multi-stage job is still running (or during provider reconciliation)
-    /// so completed stages survive interruption or daemon restart.
-    pub async fn update_3d_job_manifest(&self, id: &str, manifest: &Value) -> Result<()> {
-        let manifest_json = serde_json::to_string(manifest)
-            .map_err(|e| Error::Internal(format!("serialize manifest: {e}")))?;
-        sqlx::query("UPDATE media_3d_jobs SET manifest_json = ?, updated_at = ? WHERE id = ?")
-            .bind(&manifest_json)
-            .bind(stamp(Utc::now()))
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .map_err(dberr("media.3d_jobs.manifest"))?;
-        Ok(())
-    }
-
     /// Boot recovery: a job's runner dies with the daemon, so a row a previous
     /// life left queued or running fails as interrupted. Returns how many.
     pub async fn fail_interrupted_3d_jobs(&self) -> Result<u64> {
         let now = stamp(Utc::now());
         let res = sqlx::query(
             "UPDATE media_3d_jobs SET status = 'failed', stage = 'Interrupted',
-                error = 'Interrupted by a daemon restart — resume the job to reuse verified stage checkpoints.',
+                error = 'Interrupted by a daemon restart — start the job again.',
                 updated_at = ?, finished_at = ?
              WHERE status IN ('queued', 'running')",
         )

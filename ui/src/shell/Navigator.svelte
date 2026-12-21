@@ -1,7 +1,8 @@
 <script lang="ts">
   import { rowMenu } from '../lib/rowMenu';
-  import { workingRevealRowMenuItems } from '../modules/agents/workingRevealMenu';
   import { newScratchSession } from './workspaceActions';
+  // Expanded 240px navigator: workspace switcher, quick jump, pinned Now block,
+  // foldable macOS source-list sections, and one footer row.
   import { navBadge, type NavBadge } from '../lib/navBadge';
   import Badge from '../lib/components/Badge.svelte';
   import NavWorkspace from './NavWorkspace.svelte';
@@ -684,7 +685,7 @@
   {#if b}
     <span class="sr-only">{b.spoken}</span>
     {#if b.tone === 'needs'}
-      <span class="bd needs" aria-hidden="true" title={b.title}>! {b.count}</span>
+      <span class="bd needs" aria-hidden="true" title={b.title}>{b.count}</span>
     {:else}
       <span class="bd run" aria-hidden="true" title={b.title}><span class="spinner nav-ring"></span>{b.count}</span>
     {/if}
@@ -716,7 +717,6 @@
       title={rowTitle(m, b)}
       onclick={(e) => navClick(e, 'agents', m.label)}
       oncontextmenu={(e) => ctxMenu.show(e, [
-        ...workingRevealRowMenuItems(ws, ws.workingCount, false),
         { label: 'New session…', icon: 'plus', action: () => (ui.newSessionOpen = true) },
         { label: 'New session (no workspace)…', icon: 'home', action: newScratchSession },
         { label: 'Add workspace…', icon: 'folder', action: () => (ui.newWorkspaceOpen = true) },

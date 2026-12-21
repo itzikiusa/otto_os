@@ -69,7 +69,7 @@ async fn run(ctx: ServerCtx, shared: SharedRoom, member: String, mut socket: Web
         let rx = room.signal.subscribe();
         room.changed();
         let room_id = room.id.clone();
-        let host_owner = (member == room.owner_member).then(|| room.owner.clone());
+        let host_owner = (member == room.host).then(|| room.owner.clone());
         let initial = match room.snapshot(&member) {
             Ok(snap) => snap,
             Err(_) => {

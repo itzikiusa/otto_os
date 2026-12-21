@@ -75,16 +75,8 @@ async fn cached_public_resource_burst_does_not_fail_before_workers_are_polled() 
 }
 
 pub(crate) fn process_fixture(conn: Arc<CdpConn>, cache: VerdictCache) -> Arc<ChromeProcess> {
-    process_fixture_scoped(conn, ProcessKey::ephemeral("w1", "u1", false), cache)
-}
-
-pub(crate) fn process_fixture_scoped(
-    conn: Arc<CdpConn>,
-    key: ProcessKey,
-    cache: VerdictCache,
-) -> Arc<ChromeProcess> {
     Arc::new(ChromeProcess {
-        key,
+        key: ProcessKey::Ephemeral,
         build: ChromeBuild::Chrome,
         version: "burst-fixture".into(),
         headed: false,

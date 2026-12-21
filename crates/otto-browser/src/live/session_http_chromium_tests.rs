@@ -68,14 +68,13 @@ async fn real_chromium_positive_http_bursts_preserve_bodies_input_and_frames() {
             }
         }
     });
-    let key = ProcessKey::ephemeral("fixture", "fixture", false);
     let proc = ChromeProcess::start(
-        key.clone(),
+        ProcessKey::Ephemeral,
         LaunchSpec {
             binary,
             build: ChromeBuild::Chrome,
             headed: false,
-            user_data_dir: key.user_data_dir(data.path()),
+            user_data_dir: ProcessKey::Ephemeral.user_data_dir(data.path()),
             viewport: Viewport::default(),
             extra_args: proxy.chrome_args(),
             log_path: data.path().join("chrome.log"),

@@ -155,7 +155,7 @@ function loadLspModule(apiImpl: Record<string, unknown>) {
     {
       svelte: { tick: async () => {} },
       '../../../lib/api/client': { api: apiImpl, ApiError, getToken: () => '', laneFetch: async () => new Response('{}') },
-      '../../../lib/components/cm-ide-drafts': { readIdeUndoDraft: () => null, removeIdeUndoDraft: () => {}, writeIdeUndoDraftImmediate: () => {}, ideWebStorage: () => null },
+      '../../../lib/components/cm-ide-drafts': { readIdeUndoDraft: () => null, removeIdeUndoDraft: () => {}, writeIdeUndoDraftImmediate: () => {} },
       '../../../lib/components/cm-ide-prefs': { readIdePreferences: () => ({ autoSave: false }) },
       '../../../lib/confirm.svelte': { confirmer: { ask: async () => true, choose: async () => ({ value: null }) } },
       '../../../lib/toast.svelte': { toasts: { success() {}, error() {}, info() {} } },
@@ -345,7 +345,7 @@ test('S-38 #5c: IdeBufferPerfController.enqueuePathOp serializes format & save p
     {
       svelte: { tick: async () => {} },
       '../../../lib/api/client': { api: {}, ApiError, getToken: () => '', laneFetch: async () => new Response('{}') },
-      '../../../lib/components/cm-ide-drafts': { readIdeUndoDraft: () => null, removeIdeUndoDraft: () => {}, writeIdeUndoDraftImmediate: () => {}, ideWebStorage: () => null },
+      '../../../lib/components/cm-ide-drafts': { readIdeUndoDraft: () => null, removeIdeUndoDraft: () => {}, writeIdeUndoDraftImmediate: () => {} },
       '../../../lib/components/cm-ide-prefs': { readIdePreferences: () => ({ autoSave: false }) },
       '../../../lib/confirm.svelte': { confirmer: { ask: async () => true, choose: async () => ({ value: null }) } },
       '../../../lib/toast.svelte': { toasts: { success() {}, error() {}, info() {} } },

@@ -315,7 +315,6 @@ impl AgentRuntime {
                             started_at: Some(now),
                             completed_at: None,
                             turn_token_usage: None,
-                            context_used_tokens: None,
                             origin: t_snap.origin,
                             model: st.session.model.clone(),
                             effort: st.session.effort.clone(),
@@ -337,8 +336,6 @@ impl AgentRuntime {
                         // A holder records that we sent Stop, but the elapsed
                         // time was on the previous daemon's monotonic clock.
                         stalled_after: t_snap.stalled.then_some(Duration::ZERO),
-                        started_at: std::time::Instant::now(),
-                        first_useful_recorded: false,
                     });
                 }
             }

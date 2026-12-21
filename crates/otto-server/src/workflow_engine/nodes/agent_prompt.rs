@@ -6,20 +6,16 @@ use super::NodeCall;
 
 pub(in crate::workflow_engine) async fn execute(
     call: NodeCall<'_>,
-    lookup: &otto_workflows::bindings::Lookup<'_>,
 ) -> Result<(Value, Vec<String>)> {
-    // Resolve before hashing dependencies or opening a thread. A missing
-    // reference cannot accidentally reuse a reply for another record.
-    let prompt = otto_workflows::bindings::prompt(
+    let context_instructions = prepend_skills(
+        call.ctx,
+        &call.node.params,
         call.node
             .params
             .get("prompt")
             .and_then(Value::as_str)
             .unwrap_or(""),
-        &call.env.run_input,
-        lookup,
-    )?;
-    let context_instructions = prepend_skills(call.ctx, &call.node.params, &prompt);
+    );
     let (context_key, cached) = otto_workflows::review_context::recover(
         &call.ctx.pool,
         &otto_workflows::review_context::ContextInput {
@@ -53,6 +49,11 @@ pub(in crate::workflow_engine) async fn execute(
     } = call;
     let run_cwd: &str = env.run_cwd.as_str();
     let p = &node.params;
+    let prompt = p
+        .get("prompt")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     if prompt.trim().is_empty() {
         return Err(otto_core::Error::Invalid("agent node: empty prompt".into()));
     }
@@ -96,6 +97,7 @@ pub(in crate::workflow_engine) async fn execute(
     let (reply, sid, reused) = if let Some(reply) = cached {
         (reply, None, true)
     } else {
+        crate::budget::unattended::admit(ctx).await?;
         let steering = env
             .files
             .dir_str()

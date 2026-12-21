@@ -4,7 +4,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
-import * as cmIdeHoverFast from '../src/lib/components/cm-ide-hover-fast.ts';
 import { dayLabel, groupByDay, title as clipTitle } from '../src/modules/clipboard/clipboardList.ts';
 import { acknowledgeDraft } from '../src/lib/stores/runtimeDraftPersistence.ts';
 import { landing as ghaLanding } from '../src/modules/ci/github/ghaModel.ts';
@@ -236,7 +235,6 @@ test('cm-ide-hover: extractCleanSymbolHoverFromSource caches RegExps across repe
       '@codemirror/view': { EditorView: { baseTheme: () => ({}) }, hoverTooltip: () => ({}) },
       './cm-ide-quickfix.ts': { applyConcreteEditsToView: () => false, computeDeterministicQuickFixes: () => [] },
       './cm-ide-drafts.ts': { isSecretIdePath: () => false },
-      './cm-ide-hover-fast.ts': cmIdeHoverFast,
       './cm-ide-semantic.ts': { applyClientQuickFix: () => false, classifySemanticTokens: () => [], detectSemanticLang: () => 'go', getIdeQuickFixesAtLine: () => [] },
       './cm-ide-semantic-model.ts': { CONTROL_KW: new Set(), GENERAL_KW: new Set() },
       './cm-ide-theme.ts': { readIdeEditorPreferences: () => ({}) },

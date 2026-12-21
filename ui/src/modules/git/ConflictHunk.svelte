@@ -9,10 +9,8 @@
   // reported up as the array of resolved lines via `onresolve` (null while the
   // user hasn't touched the conflict yet).
   import Icon from '../../lib/components/Icon.svelte';
-  import Badge from '../../lib/components/Badge.svelte';
   import CodeEditor from '../../lib/components/CodeEditor.svelte';
   import { editLines, editSeed, isCrlfBlock } from './conflictEdit';
-  import { analyzeConflictWhitespace, explainConflictAncestor } from './gitWorktreeRecoveryInsights';
 
   interface Props {
     ours: string[];
@@ -24,14 +22,6 @@
     path?: string;
     /** Work-tree root for the CodeEditor (LSP/context); optional. */
     root?: string;
-    /** Active git operation (merge / rebase / cherry_pick / revert / null). */
-    operation?: string | null;
-    /** True when Git's index holds a stage-1 common ancestor for this file
-     *  (distinct from 2-way conflict markers omitting inline diff3 base text). */
-    hasBaseStage?: boolean;
-    ancestorSha?: string | null;
-    ancestorSubject?: string | null;
-    isCrissCross?: boolean;
     /** Side labels — the checked-out branch vs the merge source. */
     oursLabel?: string;
     theirsLabel?: string;
@@ -53,11 +43,6 @@
     index,
     path = '',
     root = '',
-    operation = null,
-    hasBaseStage,
-    ancestorSha = null,
-    ancestorSubject = null,
-    isCrissCross = false,
     oursLabel = 'OURS',
     theirsLabel = 'THEIRS',
     oursName = 'Ours',
@@ -141,21 +126,6 @@
 
   // True when the parser populated a merge base (diff3 conflict style).
   const hasBase = $derived(base.length > 0);
-  // OT-13.17 & OT-13.18: whitespace-only conflict detection & ancestor explanation
-  // using actual operation and stage-1/ancestor evidence.
-  const wsInfo = $derived(analyzeConflictWhitespace(ours, theirs));
-  const ancestorNote = $derived(
-    explainConflictAncestor({
-      operation,
-      oursLabel,
-      theirsLabel,
-      baseLines: base,
-      hasBaseStage: hasBaseStage ?? hasBase,
-      ancestorSha,
-      ancestorSubject,
-      isCrissCross,
-    }),
-  );
 
   const oursPicked = $derived(oursSel.filter(Boolean).length);
   const theirsPicked = $derived(theirsSel.filter(Boolean).length);
@@ -279,9 +249,6 @@
       <Icon name="merge" size={12} />
       Conflict {index}
     </span>
-    {#if wsInfo.whitespaceOnly}
-      <Badge tone="info" variant="outline" label={wsInfo.badgeLabel} title={wsInfo.summary} testid="conflict-ws-only" />
-    {/if}
     {#if resolved !== null}
       <span class="resolved-badge"><Icon name="check" size={12} /> resolved</span>
     {/if}
@@ -345,22 +312,23 @@
       </div>
     </div>
   {:else}
-    <div class="base-block">
-      <button
-        class="base-toggle"
-        aria-expanded={showBase}
-        onclick={() => (showBase = !showBase)}
-        title={ancestorNote.explanation}
-      >
-        <Icon name={showBase ? 'chevronDown' : 'chevronRight'} size={12} />
-        <span class="base-label">BASE</span>
-        <span class="base-hint dim">{ancestorNote.title}{hasBase ? ` — ${plural(base.length, 'line')}` : ''}</span>
-      </button>
-      {#if showBase}
-        <p class="base-explain dim">{ancestorNote.explanation}</p>
-        {#if hasBase}<pre class="base-code mono">{base.join('\n')}</pre>{/if}
-      {/if}
-    </div>
+    {#if hasBase}
+      <div class="base-block">
+        <button
+          class="base-toggle"
+          aria-expanded={showBase}
+          onclick={() => (showBase = !showBase)}
+          title="What both sides diverged from (merge base)"
+        >
+          <Icon name={showBase ? 'chevronDown' : 'chevronRight'} size={12} />
+          <span class="base-label">BASE</span>
+          <span class="base-hint dim">original — {plural(base.length, 'line')}</span>
+        </button>
+        {#if showBase}
+          <pre class="base-code mono">{base.join('\n')}</pre>
+        {/if}
+      </div>
+    {/if}
 
     <!-- A / B: each side's take-it-all header over its pickable lines. Side
          by side while the card has room; a narrow card (container query)
@@ -688,12 +656,6 @@
     font-weight: 500;
     letter-spacing: 0;
     text-transform: none;
-  }
-  .base-explain {
-    margin: 0;
-    padding: 2px 10px 4px;
-    padding-inline-start: 24px;
-    font-size: var(--fs-xs);
   }
   .base-code {
     margin: 0;

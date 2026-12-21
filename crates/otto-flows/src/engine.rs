@@ -14,7 +14,6 @@ use crate::types::*;
 mod agents;
 mod directions;
 mod discovery;
-pub(crate) mod integration;
 mod moonshot;
 mod pentest;
 mod record;
@@ -23,15 +22,8 @@ mod scheduling;
 mod tasks;
 mod verify;
 
-pub(crate) use integration::{INTEGRATION_JOURNAL, SEMANTIC_CONFLICTS_KEY};
-pub(crate) use record::{
-    HELD_OUT_BASELINE_KEY, HELD_OUT_SUBDIR, RECORD_STEP, REPLAY_BASELINE_KEY,
-    verify_recording_dir_against_fingerprint,
-};
-pub(crate) use tasks::validate_task_graph;
-pub(crate) use verify::{
-    check_inputs_digest, evidence_type, is_replay_check, validate_evidence_binding,
-};
+pub(crate) use record::RECORD_STEP;
+pub(crate) use verify::evidence_type;
 
 fn null_as_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
 where
@@ -154,10 +146,6 @@ pub(crate) struct CheckDraft {
     #[serde(deserialize_with = "crate::types::lenient_strings")]
     pub(crate) tasks: Vec<String>,
     pub(crate) replaces: Option<Value>,
-    /// Independent behavioral check withheld from builders and executed on the
-    /// final integrated revision.
-    #[serde(default)]
-    pub(crate) held_out: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -210,13 +198,6 @@ pub(crate) struct TaskDraft {
         deserialize_with = "crate::types::lenient_strings"
     )]
     pub(crate) owned_files: Vec<String>,
-    /// Optional short planner key/id referenced by another task's `depends_on`.
-    #[serde(default, alias = "id", deserialize_with = "null_as_default")]
-    pub(crate) key: String,
-    /// Prerequisite tasks (planner `key`, 0-based task index, or exact title)
-    /// that must integrate before this task launches.
-    #[serde(default, deserialize_with = "crate::types::lenient_strings")]
-    pub(crate) depends_on: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -275,13 +256,6 @@ pub(crate) struct Verification {
     /// A Security Review's triage verdict.
     #[serde(default, deserialize_with = "crate::security::lenient_verdict")]
     pub(crate) verdict: Option<crate::security::Verdict>,
-    /// OT-06.07: True when the skeptic independently reproduced the failure
-    /// rather than only inspecting source code.
-    #[serde(default)]
-    pub(crate) reproduced: Option<bool>,
-    /// OT-06.07: Concrete command/input that reproduced the failure.
-    #[serde(default)]
-    pub(crate) repro_command: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -474,28 +448,6 @@ pub(crate) fn at(path: &Path, rel: &str) -> PathBuf {
     }
 }
 
-/// Snapshot the run's current Git trees as one stamp (`None` outside Git).
-async fn stamp_repos(service: &FlowsService, repo: &RepoCheckpoint) -> Result<Option<String>> {
-    if let Some(one) = repo.one() {
-        return Ok(Some(tree(Path::new(&one.root)).await?));
-    }
-    if repo.repos.is_empty() {
-        return Ok(None);
-    }
-    let mut roots: Vec<&str> = repo.repos.values().map(|r| r.root.as_str()).collect();
-    roots.sort_unstable();
-    let mut locks = Vec::new();
-    for root in roots {
-        locks.push(service.integrate(root).await);
-    }
-    let trees =
-        futures_util::future::try_join_all((repo.repos.values()).map(|r| tree(Path::new(&r.root))))
-            .await?;
-    Ok(Some(join_stamp(
-        (repo.repos.keys().map(String::as_str)).zip(trees.iter().map(String::as_str)),
-    )))
-}
-
 pub(crate) async fn drive(
     service: &Arc<FlowsService>,
     id: &str,
@@ -621,20 +573,9 @@ pub(crate) async fn drive(
             service.notify_root(&snap.run, &note).await;
         }
     }
-    service.clear_retry_stagger(id);
-    // Record FINAL_TREE on completion even when a flow has no Summary step
-    // (so pull-request preview/create can always inspect the recorded end tree
-    // without falling back to the live checkout).
-    let fallback_end = if !initial.run.config.read_only
-        && service.store.checkpoint(id, FINAL_TREE).await?.is_none()
-    {
-        stamp_repos(service, &repo).await?
-    } else {
-        None
-    };
     service
         .store
-        .change(id, |snap, out| {
+        .change(id, |snap, _| {
             if snap.run.status == RunStatus::Running
                 && !cancel.is_cancelled()
                 && snap
@@ -642,9 +583,6 @@ pub(crate) async fn drive(
                     .iter()
                     .all(|s| matches!(s.status, StepStatus::Completed | StepStatus::Skipped))
             {
-                if let Some(end) = &fallback_end {
-                    checkpoint(out, FINAL_TREE, end);
-                }
                 snap.run.status = RunStatus::Completed;
                 snap.run.current_step_id = None;
                 snap.run.finished_at = Some(Utc::now());
@@ -1166,7 +1104,25 @@ impl Stage<'_> {
     /// several repositories it is taken holding all their integration locks,
     /// in root order, so no integration lands between two trees.
     async fn stamp(&self) -> Result<Option<String>> {
-        stamp_repos(self.service, self.repo).await
+        if let Some(one) = self.repo.one() {
+            return Ok(Some(tree(Path::new(&one.root)).await?));
+        }
+        if self.repo.repos.is_empty() {
+            return Ok(None);
+        }
+        let mut roots: Vec<&str> = self.repo.repos.values().map(|r| r.root.as_str()).collect();
+        roots.sort_unstable();
+        let mut locks = Vec::new();
+        for root in roots {
+            locks.push(self.service.integrate(root).await);
+        }
+        let trees = futures_util::future::try_join_all(
+            (self.repo.repos.values()).map(|r| tree(Path::new(&r.root))),
+        )
+        .await?;
+        Ok(Some(join_stamp(
+            (self.repo.repos.keys().map(String::as_str)).zip(trees.iter().map(String::as_str)),
+        )))
     }
 
     /// The current stamp with repository `rel` at `tree`.
@@ -1413,116 +1369,6 @@ impl Stage<'_> {
             .change(&self.run.id, |snap, out| {
                 if self.live(snap) {
                     checkpoint(out, &key, value);
-                }
-                Ok(())
-            })
-            .await
-    }
-
-    async fn load_integration_journal(&self) -> Result<Vec<TaskIntegrationRecord>> {
-        Ok(self
-            .service
-            .store
-            .checkpoint(&self.run.id, INTEGRATION_JOURNAL)
-            .await?
-            .map(serde_json::from_value)
-            .transpose()?
-            .unwrap_or_default())
-    }
-
-    /// OT-06.03: Atomically allocate the next per-run journal sequence number
-    /// and append `record` under the run's journal lock so simultaneous
-    /// integrations across multiple repositories never overwrite each other.
-    async fn append_integration_record(
-        &self,
-        mut record: TaskIntegrationRecord,
-    ) -> Result<TaskIntegrationRecord> {
-        let _guard = self.service.journal_locks.lock(&self.run.id).await;
-        let mut journal = self.load_integration_journal().await?;
-        record.seq = journal.iter().map(|r| r.seq).max().unwrap_or(0) + 1;
-        journal.push(record.clone());
-        self.service
-            .store
-            .change(&self.run.id, |snap, out| {
-                if self.live(snap) {
-                    checkpoint(out, INTEGRATION_JOURNAL, &journal);
-                }
-                Ok(())
-            })
-            .await?;
-        Ok(record)
-    }
-
-    async fn upsert_integration_record(&self, record: TaskIntegrationRecord) -> Result<()> {
-        let _guard = self.service.journal_locks.lock(&self.run.id).await;
-        let mut journal = self.load_integration_journal().await?;
-        if let Some(slot) = journal
-            .iter_mut()
-            .find(|r| r.seq == record.seq && r.task_id == record.task_id)
-        {
-            *slot = record;
-        } else {
-            journal.push(record);
-        }
-        self.service
-            .store
-            .change(&self.run.id, |snap, out| {
-                if self.live(snap) {
-                    checkpoint(out, INTEGRATION_JOURNAL, &journal);
-                }
-                Ok(())
-            })
-            .await
-    }
-
-    async fn record_semantic_conflict_report(&self, report: SemanticConflictReport) -> Result<()> {
-        let _guard = self.service.journal_locks.lock(&self.run.id).await;
-        let mut reports: Vec<SemanticConflictReport> = self
-            .service
-            .store
-            .checkpoint(&self.run.id, SEMANTIC_CONFLICTS_KEY)
-            .await?
-            .map(serde_json::from_value)
-            .transpose()?
-            .unwrap_or_default();
-        reports.push(report);
-        self.service
-            .store
-            .change(&self.run.id, |snap, out| {
-                if self.live(snap) {
-                    checkpoint(out, SEMANTIC_CONFLICTS_KEY, &reports);
-                }
-                Ok(())
-            })
-            .await
-    }
-
-    /// OT-06.21: Record scheduler queue wait (time a ready task waited behind
-    /// active workers, excluding dependency-blocked intervals).
-    async fn record_scheduler_queue_wait(&self, task_id: &Id, queued_ms: u64) -> Result<()> {
-        if queued_ms == 0 {
-            return Ok(());
-        }
-        let _guard = self.service.journal_locks.lock(&self.run.id).await;
-        let mut queue: crate::insights::SchedulerQueueMetrics = self
-            .service
-            .store
-            .checkpoint(&self.run.id, crate::insights::SCHEDULER_QUEUE_KEY)
-            .await?
-            .map(serde_json::from_value)
-            .transpose()?
-            .unwrap_or_default();
-        queue.total_queue_wait_ms = queue.total_queue_wait_ms.saturating_add(queued_ms);
-        *queue
-            .by_step_ms
-            .entry(self.step.step_key.clone())
-            .or_insert(0) += queued_ms;
-        *queue.by_task_ms.entry(task_id.clone()).or_insert(0) += queued_ms;
-        self.service
-            .store
-            .change(&self.run.id, |snap, out| {
-                if self.live(snap) {
-                    checkpoint(out, crate::insights::SCHEDULER_QUEUE_KEY, &queue);
                 }
                 Ok(())
             })

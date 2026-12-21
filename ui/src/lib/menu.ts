@@ -93,7 +93,7 @@ export function handleMenu(id: string): void {
       ui.zoomReset();
       break;
     case 'session-restart':
-      if (sessionVerbsApply(router.module) && ws.activeSessionId) void ws.requestRestart(ws.activeSessionId);
+      if (ws.activeSessionId) void ws.requestRestart(ws.activeSessionId);
       break;
     case 'session-kill':
       // "End Session" — the same outcome as closing its tab, so it honours

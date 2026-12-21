@@ -272,7 +272,6 @@ test('homeBoxesData, connectionRows & diagnose-prompt: O(n) Date.parse sorts & h
         '../../lib/database/kindLabel.ts': { KIND_LABEL: { postgres: 'Postgres', mysql: 'MySQL' } },
         '../../lib/commandSearch.ts': { fuzzyMatch: () => true },
       },
-      {}, { relative: true },
     );
     const items = Array.from({ length: 250 }, (_, i) => ({
       id: `c-${i}`,

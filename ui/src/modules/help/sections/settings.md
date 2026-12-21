@@ -81,13 +81,10 @@ the explanation of how to switch themes.
   finished code reviews, finished swarms, ready Insights reports and exceeded
   budget caps. All are off by default.
 
-<!-- audience:desktop -->
 **Snipping** — see [Snipping tool](#/walkthroughs/snip)
 - Record, reset (default ⌘⌃⇧2) or disable the system-wide capture shortcut.
   Desktop app only.
 - **Take a snip**, plus a reminder of the in-app triggers.
-
-<!-- end-audience -->
 
 **Browser** — shown when you can view the Browser; see [Browser](#/walkthroughs/browser)
 - Where live tabs render on this device: this Mac's web view, or Otto's
@@ -150,7 +147,6 @@ the explanation of how to switch themes.
   automatically.
 - Memory: review memories before Otto keeps them, or let it save them with Undo.
 
-<!-- audience:settings -->
 **Providers** — needs Settings admin
 - **Update all CLIs** now, or daily at a set time (UTC or local), optionally
   reloading open sessions onto the new version.
@@ -160,8 +156,6 @@ the explanation of how to switch themes.
   their bypass flag; turn it off to use each CLI's own permission mode.
 - Hide any provider from every picker, refresh the models catalog, and add
   custom CLIs (command, arguments, resume arguments, update command, model flag).
-
-<!-- end-audience -->
 
 **Workspace context** — for the workspace selected in the sidebar
 - Which library skills are active, the soul (persona), goal, shared
@@ -192,14 +186,10 @@ the explanation of how to switch themes.
 - Evaluator defaults are under **Skills Lab → Evaluator**, page ⋯ →
   **Evaluator defaults…**. The old Settings links open them there.
 
-<!-- audience:settings -->
 **Context Library** — needs Settings admin
 - Edit the Otto-owned library of skills, souls and context snippets that is
   written into each workspace's CLIs, and set the global default soul.
 
-<!-- end-audience -->
-
-<!-- audience:root -->
 ### System — all need the root account
 
 **Daemon**
@@ -240,11 +230,8 @@ the explanation of how to switch themes.
   download a settings backup with a manifest, or restore one after typing
   `restore` to unlock it.
 
-<!-- end-audience -->
-
 ### People
 
-<!-- audience:users -->
 **Users** — needs Users admin
 - Create, enable and disable users, filter the list, copy a username or a user
   as JSON, and impersonate a user.
@@ -252,23 +239,15 @@ the explanation of how to switch themes.
   **Set all** for one user.
 - Feature grants: none, view, edit or admin per feature for each non-root user.
 
-<!-- end-audience -->
-
-<!-- audience:root -->
 **Groups & access** — root only
 - Create groups and manage their members.
 - Role presets: named sets of operations (and grantable operations) for a
   resource type, which you copy into a resource's access rules.
 
-<!-- end-audience -->
-
-<!-- audience:users -->
 **Sessions** — needs Users admin
 - Every session across every user, with owner, kind, status and viewer count.
 - Terminate or remove sessions one at a time or in bulk, and remove all exited
   sessions.
-
-<!-- end-audience -->
 
 ## Keyboard shortcuts
 

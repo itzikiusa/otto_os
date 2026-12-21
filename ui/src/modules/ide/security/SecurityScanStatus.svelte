@@ -1,12 +1,6 @@
-<script module lang="ts">
-  import { lazyComponent } from '../../../lib/lazy-component.svelte';
-  const ReportQualityModal = lazyComponent(() => import('./ReportQualityModal.svelte'));
-</script>
-
 <script lang="ts">
   import { formatDateTime } from '../../../lib/intlCache';
   import { announceShown } from '../../../lib/announce.svelte';
-  import LazyMount from '../../../lib/components/LazyMount.svelte';
   import SavedCoverage from './SavedCoverage.svelte';
   import Badge from '../../../lib/components/Badge.svelte';
   import type {
@@ -16,20 +10,6 @@
   } from '../../../lib/api/types';
   import type { SecurityRelevanceFilter } from './projectSecurity.svelte';
   import { goCoverageGap } from './reportEvidence';
-  import { toasts } from '../../../lib/toast.svelte';
-  import { auth } from '../../../lib/stores/auth.svelte';
-  import {
-    assessUncommittedReport,
-    createOwnerRoutedExpirySink,
-    dispatchDueExpiryNotifications,
-    enqueueOwnerNotification,
-    extractDatabaseSnapshots,
-    loadOwnershipConfig,
-    routeUnresolvedOwnership,
-    saveTrackedExpiryScan,
-    subscribeReportQualityStore,
-    type ExpiryNotification,
-  } from './reportQuality';
   import { reportedAreas } from './securityReportHistory';
   import {
     engineLabel,
@@ -44,8 +24,6 @@
 
   interface Props {
     detail: SecurityScanDetail;
-    projectId?: string;
-    base?: string;
     scannedScope: ScannedScopeSummary | null;
     summary: FindingsSummary;
     isTruncated: boolean;
@@ -65,8 +43,6 @@
 
   let {
     detail,
-    projectId = 'default',
-    base = '',
     scannedScope,
     summary,
     isTruncated,
@@ -92,82 +68,6 @@
   );
   const isLive = $derived(detail.scan.status === 'queued' || detail.scan.status === 'running');
   let scopeOpen = $state(false);
-  let qualityOpen = $state(false);
-  let qualityRev = $state(0);
-  $effect(() => subscribeReportQualityStore(() => { qualityRev += 1; }));
-  const uncommitted = $derived(assessUncommittedReport(detail));
-  const dbSnapshots = $derived(extractDatabaseSnapshots(detail));
-  const deliveredExpiryKeys = new Set<string>();
-  const ownershipCfg = $derived.by(() => {
-    void qualityRev;
-    return loadOwnershipConfig(projectId);
-  });
-  const dueExpiryNotes = $derived.by(() => {
-    if (detail.scan.status !== 'completed') return [];
-    const routed = routeUnresolvedOwnership(detail, ownershipCfg.rules, ownershipCfg.repository_maintainer);
-    const ownerMap = new Map<string, string>();
-    for (const r of routed) {
-      if (!r.routed_to_maintainer) ownerMap.set(r.trace.finding_fingerprint, r.assigned_owner);
-    }
-    const collected: ExpiryNotification[] = [];
-    dispatchDueExpiryNotifications(
-      detail,
-      { notify: (n) => { collected.push(n); } },
-      {
-        leadDays: 14,
-        ownerByFingerprint: ownerMap,
-        fallbackMaintainer: ownershipCfg.repository_maintainer,
-      },
-    );
-    return collected;
-  });
-
-  // Track expiring suppressions for background time-based checks and route
-  // due reminders to the resolved owner's notification surface; only fire a
-  // toast on the viewer's screen when the viewer IS the resolved owner (OT-18.06).
-  $effect(() => {
-    if (detail.scan.status !== 'completed') return;
-    saveTrackedExpiryScan(projectId, detail);
-    const routed = routeUnresolvedOwnership(detail, ownershipCfg.rules, ownershipCfg.repository_maintainer);
-    const ownerMap = new Map<string, string>();
-    for (const r of routed) {
-      if (!r.routed_to_maintainer) ownerMap.set(r.trace.finding_fingerprint, r.assigned_owner);
-    }
-    const viewerIdentity = auth.me?.username || auth.me?.id || null;
-    const sink = createOwnerRoutedExpirySink({
-      viewerIdentity,
-      onOwnerDispatch: (recipient, note) => {
-        enqueueOwnerNotification({
-          id: `${note.trace.report_id}:${note.trace.finding_fingerprint}:${note.expires_at}:${note.urgency}`,
-          recipient,
-          viewer: viewerIdentity,
-          channel: 'owner_inbox',
-          delivered_at: new Date().toISOString(),
-          report_id: note.trace.report_id,
-          finding_fingerprint: note.trace.finding_fingerprint,
-          rule: note.trace.rule,
-          expires_at: note.expires_at,
-          urgency: note.urgency,
-          message: note.message,
-          acknowledged: false,
-        });
-      },
-      onViewerToast: (note) => {
-        if (note.urgency === 'expired' || note.urgency === 'critical_24h') {
-          toasts.warn(
-            `Exception ${note.urgency === 'expired' ? 'expired' : 'expiring soon'} · ${note.recipient}`,
-            note.message,
-          );
-        }
-      },
-    });
-    dispatchDueExpiryNotifications(detail, sink, {
-      leadDays: 14,
-      ownerByFingerprint: ownerMap,
-      fallbackMaintainer: ownershipCfg.repository_maintainer,
-      deliveredKeys: deliveredExpiryKeys,
-    });
-  });
   function recordedTime(label: 'Updated' | 'Checked', value?: string) {
     const ms = value ? Date.parse(value) : NaN;
     if (!Number.isFinite(ms) || ms <= 0) return label === 'Updated' ? 'Update time unavailable' : 'Check time unavailable';
@@ -334,20 +234,7 @@
                 <span class="sec-muted">No scanner version recorded.</span>
               {/if}
             {/each}
-            {#if dbSnapshots.any_snapshot_recorded}
-              {#each dbSnapshots.engines as snap (snap.engine)}
-                <div class="sec-muted" data-testid="db-snapshot-date">
-                  {engineLabel(snap.engine)} advisory DB snapshot:
-                  {#if snap.db_snapshot_date}
-                    {recordedTime('Updated', snap.db_snapshot_date)}{#if snap.stale} · Stale{/if}
-                  {:else}
-                    Unavailable
-                  {/if}
-                </div>
-              {/each}
-            {:else}
-              <span class="sec-muted" data-testid="db-snapshot-unavailable">Advisory database snapshot unavailable. Engine update dates above reflect scanner installation, not advisory DB refresh time.</span>
-            {/if}
+            <span class="sec-muted">Rule package and advisory revisions unavailable. The report doesn’t record their source, last refresh or offline status.</span>
           </section>
         {/if}
         {#if scopeOpen && detail.scan.status === 'completed'}
@@ -408,16 +295,6 @@
       {#if isTruncated}
         <Badge tone="warn" label="Truncated" title="Only part of the report is available. Counts may be incomplete." />
       {/if}
-      {#if uncommitted.has_uncommitted_changes}
-        <Badge tone="warn" label="Uncommitted changes" title={uncommitted.banner_detail} testid="uncommitted-report-badge" />
-      {:else if uncommitted.working_tree_status === 'unavailable' && uncommitted.has_vcs_provenance}
-        <Badge tone="neutral" label="Git status unavailable" title={uncommitted.banner_detail} testid="unavailable-git-status-badge" />
-      {/if}
-      {#if detail.scan.status === 'completed'}
-        <button type="button" class="btn ghost small" onclick={() => { qualityOpen = true; }}>
-          Report quality…
-        </button>
-      {/if}
       {#if summary.mitigatedCount > 0}
         <button type="button" class="btn ghost small" aria-label={`${summary.mitigatedCount} mitigated by runtime`} aria-pressed={relevanceFilter === 'runtime_mitigated'} onclick={onToggleMitigated}>
           {summary.mitigatedCount} mitigated<span class="preview">{' by runtime'}</span>
@@ -428,25 +305,6 @@
 {/if}
 
 {#if detail.scan.status === 'completed'}
-  {#if uncommitted.has_uncommitted_changes}
-    <div class="coverage-gap" data-testid="uncommitted-report-note">
-      <strong>{uncommitted.banner_title}</strong>
-      <p>{uncommitted.banner_detail}</p>
-    </div>
-  {:else if uncommitted.working_tree_status === 'unavailable' && uncommitted.has_vcs_provenance}
-    <div class="coverage-gap" data-testid="unavailable-git-status-note">
-      <strong>{uncommitted.banner_title}</strong>
-      <p>{uncommitted.banner_detail}</p>
-    </div>
-  {/if}
-  {#if dueExpiryNotes.length > 0}
-    <div class="coverage-gap" data-testid="expiry-reminders-banner">
-      <strong>Temporary exception reminders ({dueExpiryNotes.length})</strong>
-      {#each dueExpiryNotes.slice(0, 3) as note (note.trace.finding_fingerprint + note.expires_at)}
-        <p>{note.message}</p>
-      {/each}
-    </div>
-  {/if}
   {#if importedReport}
     <div class="coverage-gap" data-testid="imported-report-identity-note">
       <strong>Imported report · No stable occurrence keys</strong>
@@ -526,10 +384,6 @@
       </div>
     {/if}
   </section>
-{/if}
-
-{#if qualityOpen}
-  <LazyMount lazy={ReportQualityModal} what="report quality" quiet onerror={() => { qualityOpen = false; }} props={{ detail, projectId, base, onclose: () => { qualityOpen = false; } }} />
 {/if}
 
 <style>

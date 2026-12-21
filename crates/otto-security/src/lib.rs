@@ -1,6 +1,5 @@
 //! Security scans for named local IDE projects.
 
-pub mod accuracy_eval;
 pub mod active_grant;
 pub mod cloudflare;
 pub mod consensus;
@@ -17,12 +16,9 @@ pub mod passive;
 pub mod policy_ignore;
 pub mod preferences;
 mod reachability;
-pub mod release_compare;
 pub mod relevance;
-pub mod remediation_proof;
 mod report;
 pub mod report_export;
-pub mod report_quality;
 pub mod review;
 pub mod routes_discovery;
 pub mod sarif;

@@ -3,45 +3,16 @@
   import Modal from '../../lib/components/Modal.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { plural } from '../../lib/plural';
-  import { formatPreflightBytes, hasPreflightIssues, type PushPreflightConfirmOpts, type PushPreflightReq, type PushPreflightResp } from './pushPreflight';
-  import { buildFirstPushTrackingPreview } from './gitWorktreeSubmoduleWorktree';
+  import { formatPreflightBytes, type PushPreflightConfirmOpts, type PushPreflightReq, type PushPreflightResp } from './pushPreflight';
 
-  let {
-    resp,
-    req,
-    opts,
-    localBranch,
-    existingUpstream = null,
-    remoteBranchExists = null,
-    targetRemoteBranch = null,
-    onfinish,
-  }: {
+  let { resp, req, opts, onfinish }: {
     resp: PushPreflightResp;
     req: PushPreflightReq;
     opts: PushPreflightConfirmOpts;
-    localBranch?: string;
-    existingUpstream?: string | null;
-    remoteBranchExists?: boolean | null;
-    targetRemoteBranch?: string | null;
     onfinish: (accepted: boolean) => void;
   } = $props();
 
-  const resolvedLocal = $derived((localBranch || req.expected_target?.branch || req.branch || '').trim());
-  const resolvedDest = $derived((targetRemoteBranch || req.branch || resolvedLocal).trim());
-  const target = $derived([req.remote, resolvedDest].filter(Boolean).join('/') || 'the remote');
-  const hasIssues = $derived(hasPreflightIssues(resp));
-  const trackingPreview = $derived(
-    resolvedLocal
-      ? buildFirstPushTrackingPreview({
-          localBranch: resolvedLocal,
-          existingUpstream,
-          targetRemote: req.remote || 'origin',
-          targetRemoteBranch: resolvedDest,
-          remoteBranchExists,
-          commitsAhead: resp.commits_ahead ?? 0,
-        })
-      : null,
-  );
+  const target = $derived([req.remote, req.branch].filter(Boolean).join('/') || 'the remote');
   const groups = $derived([
     { title: 'Potential secrets', items: resp.secrets ?? [] },
     { title: 'Sensitive control paths', items: resp.control_paths ?? [] },
@@ -62,16 +33,7 @@
         <strong dir="ltr">{target}</strong>
       </div>
     </div>
-    {#if trackingPreview}
-      <div class="tracking-preview" data-testid={trackingPreview.isFirstPush ? 'first-push-tracking-preview' : 'existing-upstream-tracking'}>
-        <Icon name="branch" size={14} />
-        <div>
-          <div>{trackingPreview.summary}</div>
-          <code dir="ltr">{trackingPreview.gitCommand}</code>
-        </div>
-      </div>
-    {/if}
-    {#if resp.incomplete || (hasIssues && !total)}
+    {#if resp.incomplete || !total}
       <div class="notice">
         <Icon name="warning" size={16} />
         <div>
@@ -127,9 +89,6 @@
   .target :global(svg), .notice :global(svg) { flex: none; }
   .target strong { color: var(--text); }
   .notice { color: var(--warning); background: var(--warning-soft); border-radius: var(--radius-s); padding: 8px; }
-  .tracking-preview { display: flex; align-items: flex-start; gap: 8px; color: var(--accent-text); background: var(--accent-soft); border-radius: var(--radius-s); padding: 8px; }
-  .tracking-preview :global(svg) { flex: none; margin-block-start: 2px; }
-  .tracking-preview code { display: block; margin-block-start: 4px; font-size: var(--fs-xs); color: var(--text); }
   h3 { display: flex; align-items: center; gap: 6px; margin: 0 0 6px; color: var(--text); font-size: var(--fs-s); }
   h3 span { font-size: var(--fs-xs); color: var(--text-dim); font-variant-numeric: tabular-nums; }
   ul { list-style: none; background: var(--surface); border: 1px solid var(--separator); border-radius: var(--radius-m); padding: 0; margin: 0; }

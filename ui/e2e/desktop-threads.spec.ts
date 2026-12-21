@@ -224,7 +224,7 @@ test('custom sidebar auto-discovers Threads, stage pickers + slash menu work, an
   // the used-lately list lands after first paint and may move Threads under
   // More, so re-check until the row is on screen.
   const work = page.getByTestId('sidebar-group-work').getByRole('button', { name: 'Threads', exact: true });
-  const more = page.locator('.navigator').getByRole('button', { name: /^More \(\d+\)$/, expanded: false });
+  const more = page.locator('.navigator').getByRole('button', { name: /^Show \d+ more modules$/ });
   await expect(work.or(more).first()).toBeVisible();
   const threadsNav = page.locator('.navigator').getByRole('button', { name: 'Threads', exact: true });
   await expect(async () => {

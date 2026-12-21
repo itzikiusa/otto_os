@@ -495,12 +495,7 @@ test('CreatePr.draftWithAgent tracks draftTick and clears it via clearDraftTick 
     Date,
     setInterval: () => ++nextId,
     clearInterval: (id: number) => { cleared.push(id); },
-    draftingProvider: 'claude',
-    localRefs: [],
-    api: {
-      bg: { get: async () => ({ local: [{ name: 'feat', sha: 'abc1234' }] }) },
-      post: () => req.promise,
-    },
+    api: { post: () => req.promise },
     toasts: { warn() {}, info() {} },
     toastError() {},
     confirmer: { ask: async () => true },

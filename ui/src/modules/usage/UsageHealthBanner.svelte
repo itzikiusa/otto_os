@@ -5,20 +5,10 @@
   import Icon from '../../lib/components/Icon.svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import type { UsageStatus } from '../../lib/api/usage.svelte';
-  import { scanState } from './reconciliation';
-  import { pollWhileVisible } from '../../lib/poll';
-  import { formatSeconds } from '../../lib/metric-format';
-  import { usageHealthLines, outageTime } from './usageHealth';
+  import { usageHealthLines } from './usageHealth';
 
   let { status }: { status: UsageStatus | null | undefined } = $props();
   const lines = $derived(usageHealthLines(status));
-  const scan = $derived(status?.scan);
-  let now = $state(Date.now());
-  $effect(() => {
-    if (!scan || status?.tailer?.state !== 'running') return;
-    const clock = pollWhileVisible(() => { now = Date.now(); }, { ms: 30_000 });
-    return () => clock.stop();
-  });
 </script>
 
 {#each lines as line (line.key)}
@@ -28,20 +18,7 @@
   </div>
 {/each}
 
-{#if scan && status?.tailer?.state === 'running'}
-  <p class="scan" class:delayed={scan.failed || scan.pending_seconds != null || (scan.last_full != null && now / 1000 - scan.last_full > 660)}>
-    All accounts · {scanState(scan, now / 1000)}
-    {#if scan.last_pass} · Last check {outageTime(new Date(scan.last_pass * 1000).toISOString())}{/if}
-    {#if scan.last_full} · Full scan {outageTime(new Date(scan.last_full * 1000).toISOString())}{/if}
-    {#if scan.held} · {scan.held} still streaming{/if}
-    {#if scan.awaiting_owner} · {scan.awaiting_owner} awaiting attribution{/if}
-    {#if scan.pending_seconds != null} · Journal waiting {formatSeconds(scan.pending_seconds)}{/if}
-  </p>
-{/if}
-
 <style>
-  .scan { margin-block: 0 8px; color: var(--text-dim); font-size: var(--fs-s); }
-  .delayed { color: var(--warning); }
   .health-banner {
     display: flex;
     align-items: center;

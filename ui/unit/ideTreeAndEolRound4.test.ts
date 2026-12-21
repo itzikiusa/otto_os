@@ -41,7 +41,6 @@ test('G19: the delete prompt names open files with unsaved changes', () => {
     '../../../lib/clipboard': { copyWithToast: () => {} },
     '../../../lib/confirm.svelte': { confirmer: {} },
     '../../../lib/contextmenu.svelte': {},
-    '../shell/ideScratches.svelte': { isScratchesRoot: () => false, onScratches: () => false },
     '../git/ideGitQuickMenu': { buildGitSubmenuItems: () => [], captureMenuAnchor: () => null, showIdeMenu: () => {} },
     '../../../lib/components/cm-ide-prefs': { readIdePreferences: () => ({}) },
     '../ideStore.svelte': { ide: {}, ideBasename: (p: string) => p },
@@ -50,6 +49,7 @@ test('G19: the delete prompt names open files with unsaved changes', () => {
     './ideComparisonLoader': { promptPutLocalHistoryLabel: async () => false },
     './ideManifestActions': { buildManifestMenuItems: () => [] },
     '../mockups/openMockup': { scratchMockupPath: () => '', showMockups() {} },
+    '../shell/ideScratches.svelte': { onScratches: () => false },
     '../../../lib/stores/auth.svelte': { auth: { can: () => false } },
   }, {}, { relative: false });
   assert.equal(menus.deleteConfirmText('src', 'disk', []), 'Permanently delete “src” from disk?');

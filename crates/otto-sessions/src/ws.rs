@@ -29,7 +29,7 @@ use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use bytes::Bytes;
-use futures_util::{stream::SplitStream, SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt};
 use otto_core::api::Problem;
 use otto_core::auth::{session_owner_or_admin, AuthUser, TokenAuthenticator};
 use otto_core::domain::WorkspaceRole;
@@ -38,9 +38,8 @@ use otto_pty::PtyHandle;
 use serde::Deserialize;
 use tokio::sync::{broadcast, mpsc, watch, Semaphore};
 
-use crate::grid::{grid_frame_with_label, next_grid, take_grid_frame_with_label};
+use crate::grid::{grid_frame, next_grid, take_grid_frame};
 use crate::manager::ViewerGrid;
-use crate::session_p5::{InputOrigin, ReattachOffer, WriterLeaseInfo};
 use crate::share_throttle;
 
 use crate::http::SessionsCtx;
@@ -253,27 +252,11 @@ fn user_input_default() -> bool {
 struct AttachQuery {
     #[serde(default)]
     view: Option<String>,
-    #[serde(default)]
-    label: Option<String>,
 }
 
 impl AttachQuery {
     fn view_only(&self) -> bool {
         matches!(self.view.as_deref(), Some("1" | "true"))
-    }
-
-    fn sanitized_label(&self) -> Option<String> {
-        let raw = self.label.as_deref()?.trim();
-        if raw.is_empty() {
-            return None;
-        }
-        let clean: String = raw.chars().filter(|c| !c.is_control()).take(48).collect();
-        let trimmed = clean.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_string())
-        }
     }
 }
 
@@ -291,7 +274,6 @@ struct WakeInputItem {
     bytes: Vec<u8>,
     user: bool,
     size: Option<(u16, u16)>,
-    seq: Option<u64>,
 }
 
 /// Bounded FIFO buffer for early keystrokes typed while `ensure_live()` is
@@ -303,28 +285,12 @@ struct WakeInputBuffer {
 }
 
 impl WakeInputBuffer {
-    #[cfg(test)]
     fn push(&mut self, bytes: Vec<u8>, user: bool, size: Option<(u16, u16)>) -> bool {
-        self.push_with_seq(bytes, user, size, None)
-    }
-
-    fn push_with_seq(
-        &mut self,
-        bytes: Vec<u8>,
-        user: bool,
-        size: Option<(u16, u16)>,
-        seq: Option<u64>,
-    ) -> bool {
         if bytes.is_empty() || self.bytes.saturating_add(bytes.len()) > WAKE_INPUT_CAP {
             return false;
         }
         self.bytes += bytes.len();
-        self.items.push_back(WakeInputItem {
-            bytes,
-            user,
-            size,
-            seq,
-        });
+        self.items.push_back(WakeInputItem { bytes, user, size });
         true
     }
 
@@ -380,14 +346,7 @@ enum ClientFrame {
         rows: Option<u16>,
         #[serde(default = "user_input_default")]
         user: bool,
-        /// Optional monotonic input sequence id; echoed back in `input_ack`
-        /// once the PTY write succeeds (OT-05.01).
-        #[serde(default)]
-        seq: Option<u64>,
     },
-    /// Explicitly request write control after reattaching read-only while
-    /// another client is writing (OT-05.17). Refused for read-only viewers.
-    TakeWrite,
     Resize {
         cols: u16,
         rows: u16,
@@ -586,19 +545,7 @@ enum Snap {
         data: Bytes,
         epoch: u64,
         grid: Option<SnapshotGrid>,
-        overflow_gap: Option<otto_pty::ring::RingOverflowGap>,
     },
-}
-
-fn overflow_gap_field(gap: Option<otto_pty::ring::RingOverflowGap>) -> String {
-    gap.filter(|g| g.dropped_bytes > 0)
-        .map(|g| {
-            format!(
-                r#","overflow_gap":{{"dropped_bytes":{},"retained_bytes":{},"overflow_count":{}}}"#,
-                g.dropped_bytes, g.retained_bytes, g.overflow_count
-            )
-        })
-        .unwrap_or_default()
 }
 
 impl Snap {
@@ -609,29 +556,17 @@ impl Snap {
     }
 
     fn build_at(data: Vec<u8>, epoch: u64, binary: bool, grid: Option<SnapshotGrid>) -> Self {
-        Self::build_bytes_at_gap(Bytes::from(data), epoch, binary, grid, None)
+        Self::build_bytes_at(Bytes::from(data), epoch, binary, grid)
     }
 
-    fn build_bytes_at_gap(
-        data: Bytes,
-        epoch: u64,
-        binary: bool,
-        grid: Option<SnapshotGrid>,
-        overflow_gap: Option<otto_pty::ring::RingOverflowGap>,
-    ) -> Self {
+    fn build_bytes_at(data: Bytes, epoch: u64, binary: bool, grid: Option<SnapshotGrid>) -> Self {
         if binary && !data.is_empty() {
-            Snap::Binary {
-                data,
-                epoch,
-                grid,
-                overflow_gap,
-            }
+            Snap::Binary { data, epoch, grid }
         } else {
             Snap::Json(format!(
-                r#"{{"type":"scrollback","data":"{}","epoch":{epoch}{}{}}}"#,
+                r#"{{"type":"scrollback","data":"{}","epoch":{epoch}{}}}"#,
                 B64.encode(data),
-                SnapshotGrid::fields(grid),
-                overflow_gap_field(overflow_gap),
+                SnapshotGrid::fields(grid)
             ))
         }
     }
@@ -640,16 +575,10 @@ impl Snap {
     /// The very next frame on the socket is the binary payload of `len` bytes;
     /// the client must not count it against the credit window (it never went
     /// through the [`CreditGate`]).
-    fn header(
-        len: usize,
-        epoch: u64,
-        grid: Option<SnapshotGrid>,
-        overflow_gap: Option<otto_pty::ring::RingOverflowGap>,
-    ) -> String {
+    fn header(len: usize, epoch: u64, grid: Option<SnapshotGrid>) -> String {
         format!(
-            r#"{{"type":"scrollback","epoch":{epoch},"binary":true,"len":{len}{}{}}}"#,
-            SnapshotGrid::fields(grid),
-            overflow_gap_field(overflow_gap),
+            r#"{{"type":"scrollback","epoch":{epoch},"binary":true,"len":{len}{}}}"#,
+            SnapshotGrid::fields(grid)
         )
     }
 
@@ -661,13 +590,8 @@ impl Snap {
     {
         match self {
             Snap::Json(frame) => send_sink(sink, Message::Text(frame.into())).await,
-            Snap::Binary {
-                data,
-                epoch,
-                grid,
-                overflow_gap,
-            } => {
-                let header = Self::header(data.len(), epoch, grid, overflow_gap);
+            Snap::Binary { data, epoch, grid } => {
+                let header = Self::header(data.len(), epoch, grid);
                 if send_sink(sink, Message::Text(header.into())).await.is_err() {
                     return Err(());
                 }
@@ -1324,18 +1248,8 @@ async fn ws_auth_gate(
         Ok(allowed) => allowed,
         Err(e) => return problem(StatusCode::FORBIDDEN, &e),
     };
-    // Carry only authenticated, non-impersonated phone identity into the
-    // attached-viewer guard. Admin access to another user's session does
-    // not put that session in the phone owner's revoke preview.
-    let viewer_device_id = auth.device_id.clone().filter(|_| {
-        auth.is_human()
-            && auth.real_user.id == auth.effective_user.id
-            && session.created_by == auth.real_user.id
-    });
     // Authorize attach against the effective user (== real for a normal token);
     // the owner-or-admin gate below runs on the effective identity.
-    let device_id = auth.device_id.clone();
-    let managed_session_id = auth.managed_session_id.clone();
     let user = auth.effective_user;
 
     // 3. Authorize the attach + decide write capability. Two disjoint paths:
@@ -1416,10 +1330,7 @@ async fn ws_auth_gate(
     // lookup or auth checks that just succeeded before the upgrade.
     req.extensions_mut().insert(LiveTerminalAuth {
         user: user.clone(),
-        viewer_device_id,
         scoped,
-        device_id,
-        managed_session_id,
         token,
         auth: st.auth.clone(),
     });
@@ -1476,10 +1387,7 @@ struct LoadedSession(otto_core::domain::Session);
 
 #[derive(Clone)]
 struct LiveTerminalAuth {
-    viewer_device_id: Option<Id>,
     scoped: bool,
-    device_id: Option<Id>,
-    managed_session_id: Option<Id>,
     user: otto_core::domain::User,
     token: String,
     auth: Arc<dyn TokenAuthenticator>,
@@ -1528,21 +1436,13 @@ async fn term_ws(
     Query(attach): Query<AttachQuery>,
 ) -> Response {
     let view_only = attach.view_only();
-    let client_label = attach.sanitized_label();
     // Auth, owner-gate, and session lookup were already enforced by ws_auth_gate.
     // Echo `otto-bearer` (the only way a token arrives — Task 1.10 /
     // S11-312) so the browser completes the handshake.
     ws.protocols([BEARER_SUBPROTOCOL])
         .on_upgrade(move |socket| async move {
             serve_terminal(
-                socket,
-                st.ctx,
-                session_id,
-                session,
-                can_input,
-                view_only,
-                client_label,
-                live_auth,
+                socket, st.ctx, session_id, session, can_input, view_only, live_auth,
             )
             .await;
         })
@@ -1934,27 +1834,6 @@ struct InputJob {
     user: bool,
     cost: u32,
     prev_owner: Option<u64>,
-    ack_seq: Option<u64>,
-    /// Set on non-final chunks of a payload split across `INPUT_COALESCE_BYTES`
-    /// so an earlier chunk failure prevents falsely acking the trailing chunk.
-    split_seq: Option<u64>,
-}
-
-/// Confirmed exact sequence IDs delivered by one PTY write flush (OT-05.01).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct InputAckPayload {
-    seq: u64,
-    seqs: Vec<u64>,
-    bytes: usize,
-}
-
-/// Outcome of one input writer flush: confirmed exact `seqs` + byte count when
-/// the client tagged its input with `seq` (OT-05.01), or an error carrying any
-/// failed `seqs` so the client keeps them recoverable across later acks.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum InputWriteOutcome {
-    Ok(Option<InputAckPayload>),
-    Err { message: String, seqs: Vec<u64> },
 }
 
 /// Per-connection input queue (perf 01 F10 + N7): `input` frames are written
@@ -1987,19 +1866,12 @@ impl InputQueue {
     }
 
     /// A job for one `input` frame, holding no budget yet.
-    fn job_with_seq(
-        bytes: Vec<u8>,
-        user: bool,
-        prev_owner: Option<u64>,
-        ack_seq: Option<u64>,
-    ) -> InputJob {
+    fn job(bytes: Vec<u8>, user: bool, prev_owner: Option<u64>) -> InputJob {
         InputJob {
             cost: Self::cost(bytes.len()),
             bytes,
             user,
             prev_owner,
-            ack_seq,
-            split_seq: None,
         }
     }
 
@@ -2012,7 +1884,7 @@ impl InputQueue {
         user: bool,
         prev_owner: Option<u64>,
     ) -> Result<(), InputJob> {
-        self.try_queue(Self::job_with_seq(bytes, user, prev_owner, None))
+        self.try_queue(Self::job(bytes, user, prev_owner))
     }
 
     /// [`InputQueue::try_push`] for a job that is already built.
@@ -2071,42 +1943,17 @@ impl DeferredInput {
     /// deferred, so order is kept — or defer it when the budget is full.
     /// Empty frames are ignored so 0-byte frames cannot grow `jobs` unboundedly
     /// without incrementing `self.bytes`.
-    #[cfg(test)]
     fn push(&mut self, q: &InputQueue, bytes: Vec<u8>, user: bool, prev_owner: Option<u64>) {
-        self.push_with_seq(q, bytes, user, prev_owner, None);
-    }
-
-    fn push_with_seq(
-        &mut self,
-        q: &InputQueue,
-        bytes: Vec<u8>,
-        user: bool,
-        prev_owner: Option<u64>,
-        ack_seq: Option<u64>,
-    ) {
         if bytes.is_empty() {
             return;
         }
         if bytes.len() <= INPUT_COALESCE_BYTES {
-            self.push_job(
-                q,
-                InputQueue::job_with_seq(bytes, user, prev_owner, ack_seq),
-            );
+            self.push_job(q, InputQueue::job(bytes, user, prev_owner));
             return;
         }
-        let chunks: Vec<&[u8]> = bytes.chunks(INPUT_COALESCE_BYTES).collect();
-        let last_idx = chunks.len().saturating_sub(1);
-        for (idx, chunk) in chunks.into_iter().enumerate() {
+        for (idx, chunk) in bytes.chunks(INPUT_COALESCE_BYTES).enumerate() {
             let owner = if idx == 0 { prev_owner } else { None };
-            // Emit the ack_seq only once the final chunk of this payload is written,
-            // and tag earlier sub-chunks with `split_seq` so a partial failure
-            // never produces a false confirmation for `ack_seq`.
-            let seq = if idx == last_idx { ack_seq } else { None };
-            let mut job = InputQueue::job_with_seq(chunk.to_vec(), user, owner, seq);
-            if idx < last_idx {
-                job.split_seq = ack_seq;
-            }
-            self.push_job(q, job);
+            self.push_job(q, InputQueue::job(chunk.to_vec(), user, owner));
         }
     }
 
@@ -2147,7 +1994,6 @@ impl DeferredInput {
 /// coalesced) chunk; `revert` undoes a failed chunk's optimistic size claim.
 /// Each outcome is reported on the returned receiver (`Err` = the message for
 /// the one-per-stretch `input_failed` notice). Ends when the queue is dropped.
-#[cfg(test)]
 fn spawn_input_queue<W, Fut, R>(
     write: W,
     revert: R,
@@ -2155,31 +2001,6 @@ fn spawn_input_queue<W, Fut, R>(
     InputQueue,
     tokio::sync::mpsc::Receiver<std::result::Result<(), String>>,
 )
-where
-    W: Fn(Vec<u8>, bool) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = std::result::Result<(), String>> + Send,
-    R: Fn(Option<u64>) + Send + 'static,
-{
-    let (q, mut inner_rx) = spawn_input_queue_with_ack(write, revert);
-    let (tx, rx) = tokio::sync::mpsc::channel(64);
-    tokio::spawn(async move {
-        while let Some(res) = inner_rx.recv().await {
-            let mapped = match res {
-                InputWriteOutcome::Ok(_) => Ok(()),
-                InputWriteOutcome::Err { message, .. } => Err(message),
-            };
-            if tx.send(mapped).await.is_err() {
-                break;
-            }
-        }
-    });
-    (q, rx)
-}
-
-fn spawn_input_queue_with_ack<W, Fut, R>(
-    write: W,
-    revert: R,
-) -> (InputQueue, tokio::sync::mpsc::Receiver<InputWriteOutcome>)
 where
     W: Fn(Vec<u8>, bool) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = std::result::Result<(), String>> + Send,
@@ -2193,8 +2014,6 @@ where
     let task_allowed = allowed.clone();
     tokio::spawn(async move {
         let mut carry: Option<InputJob> = None;
-        let mut failed_split_seqs: std::collections::HashSet<u64> =
-            std::collections::HashSet::new();
         loop {
             let first = match carry.take() {
                 Some(job) => job,
@@ -2210,24 +2029,10 @@ where
             let user = first.user;
             let prev_owner = first.prev_owner;
             let mut cost = first.cost;
-            let mut batch_seqs: Vec<(u64, usize)> = Vec::new();
-            let mut batch_split_seqs: Vec<u64> = Vec::new();
-            if let Some(s) = first.ack_seq {
-                batch_seqs.push((s, first.bytes.len()));
-            }
-            if let Some(s) = first.split_seq {
-                batch_split_seqs.push(s);
-            }
             let mut bytes = first.bytes;
             while bytes.len() < INPUT_COALESCE_BYTES {
                 match rx.try_recv() {
                     Ok(job) if job.user == user => {
-                        if let Some(s) = job.ack_seq {
-                            batch_seqs.push((s, job.bytes.len()));
-                        }
-                        if let Some(s) = job.split_seq {
-                            batch_split_seqs.push(s);
-                        }
                         bytes.extend_from_slice(&job.bytes);
                         cost += job.cost;
                     }
@@ -2246,43 +2051,11 @@ where
             }
             let res = write(bytes, user).await;
             task_budget.add_permits(cost as usize);
-            match res {
-                Ok(()) => {
-                    let mut ack_seqs = Vec::new();
-                    let mut ack_bytes = 0usize;
-                    let mut split_failed = Vec::new();
-                    for (s, len) in batch_seqs {
-                        if failed_split_seqs.remove(&s) {
-                            split_failed.push(s);
-                        } else {
-                            ack_seqs.push(s);
-                            ack_bytes = ack_bytes.saturating_add(len);
-                        }
-                    }
-                    if !split_failed.is_empty() {
-                        let _ = res_tx.try_send(InputWriteOutcome::Err {
-                            message: "partial input write failed".to_string(),
-                            seqs: split_failed,
-                        });
-                    }
-                    let ack = ack_seqs.last().copied().map(|seq| InputAckPayload {
-                        seq,
-                        seqs: ack_seqs,
-                        bytes: ack_bytes,
-                    });
-                    let _ = res_tx.try_send(InputWriteOutcome::Ok(ack));
-                }
-                Err(message) => {
-                    if user {
-                        revert(prev_owner);
-                    }
-                    for s in batch_split_seqs {
-                        failed_split_seqs.insert(s);
-                    }
-                    let seqs: Vec<u64> = batch_seqs.into_iter().map(|(s, _)| s).collect();
-                    let _ = res_tx.try_send(InputWriteOutcome::Err { message, seqs });
-                }
+            if res.is_err() && user {
+                revert(prev_owner);
             }
+            // Outcomes only drive a notice: never block on a busy loop.
+            let _ = res_tx.try_send(res);
         }
     });
     (
@@ -2295,24 +2068,24 @@ where
     )
 }
 
-/// [`spawn_input_queue_with_ack`] wired to the session manager for one connection.
+/// [`spawn_input_queue`] wired to the session manager for one connection.
 fn spawn_input_writer(
     ctx: Arc<dyn SessionsCtx>,
     session_id: Id,
     user: Id,
     scoped: bool,
     conn_id: u64,
-    input_origin: InputOrigin,
-    device_label: Option<String>,
-) -> (InputQueue, tokio::sync::mpsc::Receiver<InputWriteOutcome>) {
+) -> (
+    InputQueue,
+    tokio::sync::mpsc::Receiver<std::result::Result<(), String>>,
+) {
     let revert_ctx = ctx.clone();
     let revert_id = session_id.clone();
-    spawn_input_queue_with_ack(
+    spawn_input_queue(
         move |bytes: Vec<u8>, user_input: bool| {
             let ctx = ctx.clone();
             let session_id = session_id.clone();
             let user = user.clone();
-            let device_label = device_label.clone();
             async move {
                 let started = std::time::Instant::now();
                 let res = ctx
@@ -2326,14 +2099,6 @@ fn spawn_input_writer(
                         elapsed_ms = elapsed.as_millis() as u64,
                         bytes = bytes.len(),
                         "terminal ws: slow PTY write (child not draining its tty?)"
-                    );
-                }
-                if res.is_ok() && user_input {
-                    ctx.manager().record_input_trail(
-                        &session_id,
-                        input_origin,
-                        device_label,
-                        &bytes,
                     );
                 }
                 res.map_err(|e| e.to_string())
@@ -2363,18 +2128,8 @@ struct TerminalConn {
     session_id: Id,
     /// This connection's id for the size-authority policy.
     conn_id: u64,
-    /// Human-readable label for this connection (OT-05.08, OT-05.17).
-    conn_label: String,
     can_input: bool,
-    /// Read-only hold enforced when another active writer already owns this
-    /// session on reattach; lifted only by explicit `take_write` or writer
-    /// departure (OT-05.17).
-    writer_read_only: bool,
     view_only: bool,
-    /// Coalesces rapid resize bursts while guaranteeing final valid dims (OT-05.26).
-    resize_coalescer: otto_pty::resize_coalesce::ResizeCoalescer,
-    resize_flush_at: Option<tokio::time::Instant>,
-    attached_at: tokio::time::Instant,
     handle: Option<Arc<PtyHandle>>,
     out_rx: Option<broadcast::Receiver<Bytes>>,
     exit_rx: Option<watch::Receiver<Option<i32>>>,
@@ -2475,7 +2230,6 @@ impl TerminalConn {
                 // Read the revision before cloning. A resize on either side
                 // of the copy invalidates this whole subscription boundary.
                 let revision = source.grid_revision();
-                let overflow_gap = source.overflow_gap();
                 let (screen, output) = if lines <= otto_pty::SHALLOW_MIRROR_SCROLLBACK {
                     source.capture_mirror_and_subscribe()
                 } else {
@@ -2488,13 +2242,7 @@ impl TerminalConn {
                     revision,
                 };
                 let data = screen.into_formatted_bytes(lines);
-                let snap = Snap::build_bytes_at_gap(
-                    data,
-                    source.spawn_seq(),
-                    binary,
-                    Some(grid),
-                    overflow_gap,
-                );
+                let snap = Snap::build_bytes_at(data, source.spawn_seq(), binary, Some(grid));
                 (snap, output, grid)
             })
             .await;
@@ -2534,11 +2282,7 @@ impl TerminalConn {
         // between validation and this watch read, pairing a newer grid
         // with an older replay. A resize after validation is instead a
         // separate, still-pending watch event.
-        let mgr = self.ctx.manager();
-        let grid =
-            take_grid_frame_with_label(&mut self.grid_rx, self.conn_id, built.grid_force, |o| {
-                mgr.conn_label(o)
-            });
+        let grid = take_grid_frame(&mut self.grid_rx, self.conn_id, built.grid_force);
         if let (Some(h), Some(captured)) = (self.handle.as_ref().cloned(), built.captured) {
             if h.grid_revision() != captured.revision {
                 if built.lines > otto_pty::SHALLOW_MIRROR_SCROLLBACK {
@@ -2562,12 +2306,8 @@ impl TerminalConn {
                     let (screen, fresh_output) = h.capture_mirror_and_subscribe();
                     let repaint = screen.into_formatted_bytes(0);
                     self.out_rx = Some(fresh_output);
-                    let mgr = self.ctx.manager();
                     if let Some(fresh_grid) =
-                        take_grid_frame_with_label(&mut self.grid_rx, self.conn_id, true, |o| {
-                            mgr.conn_label(o)
-                        })
-                        .or(grid)
+                        take_grid_frame(&mut self.grid_rx, self.conn_id, true).or(grid)
                     {
                         self.send_text(fresh_grid).await?;
                     }
@@ -2681,28 +2421,14 @@ impl TerminalConn {
                 user,
                 cols,
                 rows,
-                seq,
-            } => self.on_input(data, user, cols.zip(rows), seq).await,
-            ClientFrame::TakeWrite => self.on_take_write().await,
+            } => self.on_input(data, user, cols.zip(rows)).await,
             ClientFrame::Resize { cols, rows } => {
-                let now_ms = self.attached_at.elapsed().as_millis() as u64;
-                if let Some((c, r)) = self.resize_coalescer.submit(cols, rows, now_ms) {
-                    self.resize_flush_at = None;
-                    self.resize_if_owner(Some(c), Some(r)).await;
-                } else if self.resize_coalescer.pending().is_some() {
-                    self.resize_flush_at =
-                        Some(tokio::time::Instant::now() + Duration::from_millis(60));
-                }
+                self.resize_if_owner(Some(cols), Some(rows)).await;
                 Ok(())
             }
             ClientFrame::Claim { cols, rows } => {
                 if self.can_input {
                     let size = cols.zip(rows);
-                    if let Some((c, r)) = size {
-                        let now_ms = self.attached_at.elapsed().as_millis() as u64;
-                        self.resize_coalescer.record_applied(c, r, now_ms);
-                        self.resize_flush_at = None;
-                    }
                     let action = if size.is_some() {
                         ViewerGrid::Take
                     } else {
@@ -2768,27 +2494,11 @@ impl TerminalConn {
         }
     }
 
-    async fn on_take_write(&mut self) -> std::result::Result<(), ()> {
-        if !self.can_input {
-            let err = r#"{"type":"error","code":"forbidden","message":"viewers cannot take write control"}"#;
-            return self.send_text(err.to_string()).await;
-        }
-        let info = self.ctx.manager().claim_active_writer(
-            &self.session_id,
-            self.conn_id,
-            self.conn_label.clone(),
-        );
-        self.writer_read_only = false;
-        let frame = writer_authority_frame(&ReattachOffer::ReadWrite, Some(&info));
-        self.send_text(frame).await
-    }
-
     async fn on_input(
         &mut self,
         data: String,
         user: bool,
         size: Option<(u16, u16)>,
-        seq: Option<u64>,
     ) -> std::result::Result<(), ()> {
         if !self.can_input {
             if !self.warned_forbidden {
@@ -2799,23 +2509,11 @@ impl TerminalConn {
             }
             return Ok(());
         }
-        if self.writer_read_only && user {
-            let err = r#"{"type":"error","code":"read_only_reattach","message":"attached read-only while another client is writing; take write control first"}"#;
-            self.send_text(err.to_string()).await?;
-            return Ok(());
-        }
         let Ok(bytes) = B64.decode(data.as_bytes()) else {
             return Ok(());
         };
         if bytes.is_empty() {
             return Ok(());
-        }
-        if user {
-            self.ctx.manager().claim_active_writer(
-                &self.session_id,
-                self.conn_id,
-                self.conn_label.clone(),
-            );
         }
         // The process this viewer shows is gone: never type blind into
         // whatever replaced it. Swap onto the respawn first (the user then
@@ -2829,7 +2527,7 @@ impl TerminalConn {
         // replay them once the PTY attaches instead of dropping or failing.
         if self.wake_task.is_some() && self.exit_rx.is_none() {
             if user {
-                self.wake_buf.push_with_seq(bytes, user, size, seq);
+                self.wake_buf.push(bytes, user, size);
             }
             return Ok(());
         }
@@ -2837,13 +2535,13 @@ impl TerminalConn {
         // keystroke, announce `status:"starting"`, and wake asynchronously so
         // the WS loop stays live and buffers any follow-up keystrokes too.
         if wakes_on_input(self.view_only, user, self.exit_rx.is_some()) {
-            self.wake_buf.push_with_seq(bytes, user, size, seq);
+            self.wake_buf.push(bytes, user, size);
             self.send_text(r#"{"type":"status","status":"starting"}"#.to_string())
                 .await?;
             self.start_wake();
             return Ok(());
         }
-        self.deliver_input(bytes, user, size, seq).await;
+        self.deliver_input(bytes, user, size).await;
         Ok(())
     }
 
@@ -2856,13 +2554,7 @@ impl TerminalConn {
         self.wake_task = Some(tokio::spawn(async move { mgr.ensure_live(&sid).await }));
     }
 
-    async fn deliver_input(
-        &mut self,
-        bytes: Vec<u8>,
-        user: bool,
-        size: Option<(u16, u16)>,
-        seq: Option<u64>,
-    ) {
+    async fn deliver_input(&mut self, bytes: Vec<u8>, user: bool, size: Option<(u16, u16)>) {
         // Typed while more than a window behind (^C mid-flood): the held
         // backlog becomes one snapshot.
         if let Some(c) = self.credit.as_mut() {
@@ -2893,8 +2585,7 @@ impl TerminalConn {
         // Never dropped (N7): a frame that does not fit the byte budget (or
         // arrives behind one that did not) is deferred in order until the
         // writer frees room.
-        self.deferred
-            .push_with_seq(&self.input_q, bytes, user, prev_owner, seq);
+        self.deferred.push(&self.input_q, bytes, user, prev_owner);
     }
 
     async fn flush_wake_buf(&mut self) {
@@ -2903,8 +2594,7 @@ impl TerminalConn {
             return;
         }
         for item in self.wake_buf.drain() {
-            self.deliver_input(item.bytes, item.user, item.size, item.seq)
-                .await;
+            self.deliver_input(item.bytes, item.user, item.size).await;
         }
     }
 
@@ -2973,15 +2663,8 @@ impl TerminalConn {
         self.flow.resume();
         if let Some(h) = self.handle.as_ref().cloned() {
             self.start_snapshot_with_handle(h, resync_lines, false, None);
-        } else {
-            let mgr = self.ctx.manager();
-            if let Some(grid) =
-                take_grid_frame_with_label(&mut self.grid_rx, self.conn_id, false, |o| {
-                    mgr.conn_label(o)
-                })
-            {
-                self.send_text(grid).await?;
-            }
+        } else if let Some(grid) = take_grid_frame(&mut self.grid_rx, self.conn_id, false) {
+            self.send_text(grid).await?;
         }
         Ok(())
     }
@@ -3002,10 +2685,7 @@ impl TerminalConn {
             self.start_snapshot_with_handle(h, want, false, None);
         } else {
             self.snap_gen = self.snap_gen.wrapping_add(1);
-            let mgr = self.ctx.manager();
-            let grid = take_grid_frame_with_label(&mut self.grid_rx, self.conn_id, false, |o| {
-                mgr.conn_label(o)
-            });
+            let grid = take_grid_frame(&mut self.grid_rx, self.conn_id, false);
             self.send_ctrl(WriterItem::Snapshot {
                 gen: self.snap_gen,
                 status: None,
@@ -3058,50 +2738,6 @@ impl TerminalConn {
     }
 }
 
-fn writer_authority_frame(offer: &ReattachOffer, self_writer: Option<&WriterLeaseInfo>) -> String {
-    match offer {
-        ReattachOffer::OfferReadOnly {
-            active_writer,
-            allow_explicit_takeover,
-        } => serde_json::json!({
-            "type": "writer_authority",
-            "mode": "offer_read_only",
-            "active_writer": active_writer,
-            "allow_explicit_takeover": allow_explicit_takeover,
-        })
-        .to_string(),
-        ReattachOffer::ReadWrite => serde_json::json!({
-            "type": "writer_authority",
-            "mode": "read_write",
-            "active_writer": self_writer,
-            "allow_explicit_takeover": false,
-        })
-        .to_string(),
-    }
-}
-
-async fn next_writer_change(
-    rx: &mut watch::Receiver<Option<(u64, WriterLeaseInfo)>>,
-) -> Option<Option<(u64, WriterLeaseInfo)>> {
-    match rx.changed().await {
-        Ok(()) => Some(rx.borrow_and_update().clone()),
-        Err(_) => None,
-    }
-}
-
-async fn next_trail_entry(
-    rx: &mut broadcast::Receiver<crate::session_p5::InputTrailEntry>,
-) -> Option<crate::session_p5::InputTrailEntry> {
-    loop {
-        match rx.recv().await {
-            Ok(entry) => return Some(entry),
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(broadcast::error::RecvError::Closed) => return None,
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 async fn serve_terminal(
     socket: WebSocket,
     ctx: Arc<dyn SessionsCtx>,
@@ -3109,7 +2745,6 @@ async fn serve_terminal(
     session: otto_core::domain::Session,
     mut can_input: bool,
     view_only: bool,
-    client_label: Option<String>,
     live_auth: LiveTerminalAuth,
 ) {
     // Track this viewer for the whole connection. The guard decrements the
@@ -3117,34 +2752,10 @@ async fn serve_terminal(
     // send error, recv end, drop), so the idle-suspend sweep never frees the
     // PTY of a session someone is actively watching.
     let _attach = ctx.manager().attach(&session_id);
-    if let Some(device_id) = &live_auth.viewer_device_id {
-        _attach.bind_device(&live_auth.user.id, device_id);
-    }
     // This connection's id for the size-authority policy: typing claims the
     // session's PTY size; resizes from passive viewers (tiles, previews, an
     // idle phone tab) are ignored while a typing owner is attached.
     let conn_id = _attach.conn_id();
-    let input_origin = if live_auth.device_id.is_some() {
-        InputOrigin::Phone
-    } else if live_auth.managed_session_id.is_some() {
-        InputOrigin::Agent
-    } else if live_auth.scoped {
-        InputOrigin::Room
-    } else {
-        InputOrigin::Desktop
-    };
-    let conn_label = if live_auth.device_id.is_some() {
-        client_label.unwrap_or_else(|| "Phone".to_string())
-    } else {
-        client_label.unwrap_or_else(|| format!("Terminal #{conn_id}"))
-    };
-    let device_label = if input_origin == InputOrigin::Phone {
-        Some(conn_label.clone())
-    } else {
-        None
-    };
-    ctx.manager()
-        .register_conn_label(conn_id, conn_label.clone());
 
     let (sink, mut stream) = socket.split();
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<WriterItem>(WS_CTRL_QUEUE_CAP);
@@ -3180,50 +2791,9 @@ async fn serve_terminal(
     // The PTY grid + who sizes it (`grid` frames): sent now and on every
     // change, so this viewer knows when it is drawing another grid's output.
     let mut grid_rx = Some(ctx.manager().grid_watch(&session_id));
-    if let Some(grid) =
-        take_grid_frame_with_label(&mut grid_rx, conn_id, true, |o| ctx.manager().conn_label(o))
-    {
+    if let Some(grid) = take_grid_frame(&mut grid_rx, conn_id, true) {
         if ctrl_tx
             .send(WriterItem::Frame(Message::Text(grid.into())))
-            .await
-            .is_err()
-        {
-            return;
-        }
-    }
-
-    // Single-writer reattach check (OT-05.17): ALWAYS send the current writer
-    // authority frame on every attach — both occupied (`offer_read_only`) AND
-    // free (`read_write`) — so a client reconnecting after the previous writer
-    // departed immediately clears any stale read-only hold.
-    let initial_offer = ctx
-        .manager()
-        .evaluate_writer_reattach(&session_id, conn_id, can_input);
-    let writer_read_only = matches!(initial_offer, ReattachOffer::OfferReadOnly { .. });
-    {
-        let frame = writer_authority_frame(&initial_offer, None);
-        if ctrl_tx
-            .send(WriterItem::Frame(Message::Text(frame.into())))
-            .await
-            .is_err()
-        {
-            return;
-        }
-    }
-    let mut writer_rx = ctx.manager().writer_watch(&session_id);
-    writer_rx.borrow_and_update();
-
-    // Input activity trail subscription + reconnect replay (OT-05.14).
-    let trail_rx = ctx.manager().subscribe_input_trail(&session_id);
-    let existing_trail = ctx.manager().input_trail_entries(&session_id);
-    if !existing_trail.is_empty() {
-        let frame = serde_json::json!({
-            "type": "input_trail",
-            "entries": existing_trail,
-        })
-        .to_string();
-        if ctrl_tx
-            .send(WriterItem::Frame(Message::Text(frame.into())))
             .await
             .is_err()
         {
@@ -3242,12 +2812,12 @@ async fn serve_terminal(
     // Forced-disconnect signal: admin terminate / share-link revoke fire this
     // (via SessionManager::evict) to immediately kick attached viewers, even
     // before the PTY broadcast closes.
-    let evict_rx = Some(ctx.manager().evict_signal(&session_id));
+    let mut evict_rx = Some(ctx.manager().evict_signal(&session_id));
     let mut ping = tokio::time::interval(PING_INTERVAL);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     ping.reset(); // skip the immediate first tick
-    let last_inbound = std::time::Instant::now();
-    let last_output_sent: Option<std::time::Instant> = None;
+    let mut last_inbound = std::time::Instant::now();
+    let mut last_output_sent: Option<std::time::Instant> = None;
 
     // Re-authorization runs OFF this loop (investigation H2): every arm here
     // must stay free of SQLite, or a slow statement elsewhere in the daemon
@@ -3261,14 +2831,12 @@ async fn serve_terminal(
     };
     let input_user = live_auth.user.id.clone();
     let input_scoped = live_auth.scoped;
-    let (input_q, input_res_rx) = spawn_input_writer(
+    let (input_q, mut input_res_rx) = spawn_input_writer(
         ctx.clone(),
         session_id.clone(),
         input_user.clone(),
         input_scoped,
         conn_id,
-        input_origin,
-        device_label,
     );
     let mut can_rx = shared_reauth(&ctx, &session_id, live_auth, reauth_period);
     // Joining a pass that already narrowed: apply its latest verdict now.
@@ -3283,13 +2851,8 @@ async fn serve_terminal(
         ctx,
         session_id,
         conn_id,
-        conn_label,
         can_input,
-        writer_read_only,
         view_only,
-        resize_coalescer: otto_pty::resize_coalesce::ResizeCoalescer::new(60),
-        resize_flush_at: None,
-        attached_at: tokio::time::Instant::now(),
         handle,
         out_rx,
         exit_rx,
@@ -3313,48 +2876,13 @@ async fn serve_terminal(
         conn.start_wake();
     }
 
-    let mut events = TerminalEvents {
-        can_rx,
-        input_res_rx,
-        writer_rx,
-        trail_rx,
-        spawn_rx,
-        evict_rx,
-        ping,
-        last_inbound,
-        last_output_sent,
-    };
-    run_terminal_loop(&mut conn, &mut stream, &mut events).await;
-    drop(conn);
-    let _ = tokio::time::timeout(Duration::from_secs(1), writer).await;
-}
-
-/// Per-socket subscriptions and deadlines that survive PTY replacement.
-/// Keep them alive until the outgoing writer has drained.
-struct TerminalEvents {
-    can_rx: watch::Receiver<bool>,
-    input_res_rx: mpsc::Receiver<InputWriteOutcome>,
-    writer_rx: watch::Receiver<Option<(u64, WriterLeaseInfo)>>,
-    trail_rx: broadcast::Receiver<crate::session_p5::InputTrailEntry>,
-    spawn_rx: watch::Receiver<u64>,
-    evict_rx: Option<broadcast::Receiver<()>>,
-    ping: tokio::time::Interval,
-    last_inbound: std::time::Instant,
-    last_output_sent: Option<std::time::Instant>,
-}
-
-async fn run_terminal_loop(
-    conn: &mut TerminalConn,
-    stream: &mut SplitStream<WebSocket>,
-    events: &mut TerminalEvents,
-) {
     loop {
         let writer_full = conn.out_tx.capacity() == 0;
         tokio::select! {
             // Capability / revocation verdict from the re-auth task. `None` =
             // the task returned: access was revoked (or the session row is
             // gone) → tell the client and drop the socket.
-            update = next_can_input(&mut events.can_rx) => {
+            update = next_can_input(&mut can_rx) => {
                 match update {
                     Some(allowed) => {
                         conn.can_input &= allowed;
@@ -3372,92 +2900,24 @@ async fn run_terminal_loop(
                 }
             }
 
-            // Outcome of a keystroke delivered by the input task: emit an
-            // explicit `input_ack` carrying the exact delivered `seqs`
-            // (OT-05.01), or an `input_failed` error carrying any failed `seqs`
-            // so gaps in daemon delivery stay recoverable.
-            Some(res) = events.input_res_rx.recv() => {
+            // Outcome of a keystroke delivered by the input task: one visible
+            // notice per stretch of failing input (reset on success).
+            Some(res) = input_res_rx.recv() => {
                 match res {
-                    InputWriteOutcome::Ok(ack) => {
-                        conn.warned_input = false;
-                        if let Some(ack) = ack {
-                            let frame = serde_json::json!({
-                                "type": "input_ack",
-                                "seq": ack.seq,
-                                "seqs": ack.seqs,
-                                "bytes": ack.bytes,
-                            })
-                            .to_string();
-                            if conn.send_text(frame).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    InputWriteOutcome::Err { message, seqs } => {
-                        let already_warned = conn.warned_input;
-                        if !already_warned || !seqs.is_empty() {
-                            conn.warned_input = true;
-                            let mut payload = serde_json::json!({
-                                "type": "error",
-                                "code": "input_failed",
-                                "message": message,
-                            });
-                            if !seqs.is_empty() {
-                                payload["seqs"] = serde_json::json!(seqs);
-                                if already_warned {
-                                    payload["silent"] = serde_json::json!(true);
-                                }
-                            }
-                            if conn.send_text(payload.to_string()).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Coalesced trailing resize flush (OT-05.26): guarantees the final
-            // settled valid dimensions are always applied to the PTY.
-            _ = flow_deadline(conn.resize_flush_at), if conn.resize_flush_at.is_some() => {
-                conn.resize_flush_at = None;
-                let now_ms = conn.attached_at.elapsed().as_millis() as u64;
-                if let Some((c, r)) = conn.resize_coalescer.flush_final(now_ms) {
-                    conn.resize_if_owner(Some(c), Some(r)).await;
-                }
-            }
-
-            // Active writer lease updates across attached viewers (OT-05.17).
-            Some(writer_update) = next_writer_change(&mut events.writer_rx) => {
-                match writer_update {
-                    Some((owner_conn, info)) if owner_conn != conn.conn_id => {
-                        conn.writer_read_only = true;
-                        let offer = ReattachOffer::OfferReadOnly {
-                            active_writer: info,
-                            allow_explicit_takeover: conn.can_input,
-                        };
-                        if conn.send_text(writer_authority_frame(&offer, None)).await.is_err() {
+                    Ok(()) => conn.warned_input = false,
+                    Err(message) if !conn.warned_input => {
+                        conn.warned_input = true;
+                        let frame = serde_json::json!({
+                            "type": "error",
+                            "code": "input_failed",
+                            "message": message,
+                        })
+                        .to_string();
+                        if conn.send_text(frame).await.is_err() {
                             break;
                         }
                     }
-                    None if conn.writer_read_only => {
-                        conn.writer_read_only = false;
-                        if conn.send_text(writer_authority_frame(&ReattachOffer::ReadWrite, None)).await.is_err() {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            // Live input origin trail entries (e.g. phone input attributed in desktop view, OT-05.14).
-            Some(entry) = next_trail_entry(&mut events.trail_rx) => {
-                let frame = serde_json::json!({
-                    "type": "input_origin",
-                    "entry": entry,
-                })
-                .to_string();
-                if conn.send_text(frame).await.is_err() {
-                    break;
+                    Err(_) => {}
                 }
             }
 
@@ -3513,20 +2973,20 @@ async fn run_terminal_loop(
             chunk = next_output(&mut conn.out_rx), if !conn.flow.is_paused() && conn.snap_task.is_none() && !writer_full => {
                 match chunk {
                     Ok(first) => {
-                        let idle_before = events.last_output_sent
+                        let idle_before = last_output_sent
                             .is_none_or(|t| t.elapsed() >= COALESCE_IDLE_GAP);
                         let coalesced = match conn.out_rx.as_mut() {
                             Some(rx) => coalesce_burst_adaptive(first, rx, idle_before).await,
                             None => Ok(first),
                         };
-                        events.last_output_sent = Some(std::time::Instant::now());
+                        last_output_sent = Some(std::time::Instant::now());
                         match coalesced {
                             Ok(out) => {
                                 let step = match conn.credit.as_mut() {
                                     Some(c) => c.push(out, tokio::time::Instant::now()),
                                     None => CreditStep::Send(out),
                                 };
-                                if apply_credit_step(step, conn).await.is_err() {
+                                if apply_credit_step(step, &mut conn).await.is_err() {
                                     break;
                                 }
                             }
@@ -3562,33 +3022,24 @@ async fn run_terminal_loop(
             // The PTY grid or its owner changed (a resize, a claim, the
             // owner leaving, a respawn) → one `grid` frame.
             changed = next_grid(&mut conn.grid_rx) => match changed {
-                Some(g) => {
-                    let label = g.owner.and_then(|o| conn.ctx.manager().conn_label(o));
-                    let frame = grid_frame_with_label(g, conn.conn_id, label.as_deref());
-                    if conn.send_text(frame).await.is_err() {
-                        break;
-                    }
-                }
+                Some(g) if conn.send_text(grid_frame(g, conn.conn_id)).await.is_err() => break,
+                Some(_) => {}
                 None => conn.grid_rx = None,
             },
             // Child exit → {"type":"exit","code":N}; socket stays open.
-            // Also release any build-scoped stay-awake hold (OT-05.15).
             code = next_exit(&mut conn.exit_rx) => {
                 conn.exit_rx = None;
-                conn.ctx
-                    .manager()
-                    .release_stay_awake_on_build_exit(&conn.session_id, None, code);
                 let frame = format!(r#"{{"type":"exit","code":{code}}}"#);
                 if conn.send_text(frame).await.is_err() {
                     break;
                 }
             }
-            _ = events.ping.tick() => {
+            _ = ping.tick() => {
                 // While reading is paused (deferred input past its cap) the
                 // client's frames — Pongs included — sit unread: no verdict.
                 if !conn.deferred.reading() {
-                    events.last_inbound = std::time::Instant::now();
-                } else if inbound_expired(events.last_inbound.elapsed()) {
+                    last_inbound = std::time::Instant::now();
+                } else if inbound_expired(last_inbound.elapsed()) {
                     tracing::debug!(session = %conn.session_id, "terminal ws: no client frame within the liveness deadline — closing");
                     break;
                 }
@@ -3598,7 +3049,7 @@ async fn run_terminal_loop(
             }
             // Revival: woken by `spawn_watch` whenever a live process is
             // registered for this session (zero 1 s polling across dead tiles).
-            _ = next_spawn(&mut events.spawn_rx), if conn.exit_rx.is_none() || conn.out_rx.is_none() => {
+            _ = next_spawn(&mut spawn_rx), if conn.exit_rx.is_none() || conn.out_rx.is_none() => {
                 if conn.revive() {
                     conn.flush_wake_buf().await;
                 }
@@ -3614,7 +3065,7 @@ async fn run_terminal_loop(
             // share-link revoke). Tell the client and close cleanly. `Lagged`
             // also resolves here (signal was sent) → evict; only `Closed`
             // (handled in next_evict) is a non-event that stops this branch.
-            _ = next_evict(&mut events.evict_rx) => {
+            _ = next_evict(&mut evict_rx) => {
                 conn.input_q.revoke();
                 let frame = r#"{"type":"terminated"}"#;
                 let _ = conn.ctrl_tx.try_send(WriterItem::Frame(Message::Text(frame.into())));
@@ -3643,7 +3094,7 @@ async fn run_terminal_loop(
             msg = stream.next(), if conn.deferred.reading() => {
                 let Some(Ok(msg)) = msg else { break };
                 // Any frame (a Pong too) proves the peer is alive.
-                events.last_inbound = std::time::Instant::now();
+                last_inbound = std::time::Instant::now();
                 let Message::Text(text) = msg else {
                     if matches!(msg, Message::Close(_)) { break; }
                     continue;
@@ -3657,6 +3108,8 @@ async fn run_terminal_loop(
             }
         }
     }
+    drop(conn);
+    let _ = tokio::time::timeout(Duration::from_secs(1), writer).await;
 }
 
 #[cfg(test)]
@@ -4284,10 +3737,7 @@ mod tests {
             .expect("share token authenticates")
             .effective_user;
         let live_auth = LiveTerminalAuth {
-            viewer_device_id: None,
             scoped: true,
-            device_id: None,
-            managed_session_id: None,
             user,
             token: token.clone(),
             auth: st.auth.clone(),
@@ -4360,10 +3810,7 @@ mod tests {
             .expect("share token authenticates")
             .effective_user;
         let live_auth = LiveTerminalAuth {
-            viewer_device_id: None,
             scoped: true,
-            device_id: None,
-            managed_session_id: None,
             user,
             token: token.clone(),
             auth: st.auth.clone(),
@@ -5357,13 +4804,8 @@ mod tests {
             ctx: state.ctx,
             session_id: "s1".into(),
             conn_id: 1,
-            conn_label: "Terminal #1".into(),
             can_input: true,
-            writer_read_only: false,
             view_only: false,
-            resize_coalescer: otto_pty::resize_coalesce::ResizeCoalescer::new(60),
-            resize_flush_at: None,
-            attached_at: tokio::time::Instant::now(),
             handle: Some(Arc::clone(&handle)),
             out_rx: None,
             exit_rx: None,
@@ -5423,267 +4865,6 @@ mod tests {
         );
         let _ = handle.kill();
     }
-
-    /// OT-05.01: When PTY write for seq 1 fails and seq 2 succeeds in a later
-    /// flush, the input writer emits `Err { seqs: [1] }` and then
-    /// `Ok(Some(InputAckPayload { seq: 2, seqs: [2], bytes: 5 }))` — NEVER
-    /// including seq 1 in seq 2's ack. Also verifies a partial split-write
-    /// failure prevents false confirmation on the trailing sub-chunk.
-    #[tokio::test]
-    async fn ot_05_01_failed_seq1_then_succeeded_seq2_reports_exact_seqs() {
-        let attempt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let attempt_c = Arc::clone(&attempt);
-        let (q, mut res_rx) = spawn_input_queue_with_ack(
-            move |_bytes, _user| {
-                let n = attempt_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                async move {
-                    if n == 0 {
-                        Err("pty write failed for seq 1".to_string())
-                    } else {
-                        Ok(())
-                    }
-                }
-            },
-            |_| {},
-        );
-        let mut deferred = DeferredInput::default();
-        deferred.push_with_seq(&q, b"cmd1\n".to_vec(), true, None, Some(1));
-        let first = res_rx.recv().await.expect("seq 1 outcome");
-        assert_eq!(
-            first,
-            InputWriteOutcome::Err {
-                message: "pty write failed for seq 1".to_string(),
-                seqs: vec![1],
-            }
-        );
-
-        deferred.push_with_seq(&q, b"cmd2\n".to_vec(), true, None, Some(2));
-        let second = res_rx.recv().await.expect("seq 2 outcome");
-        assert_eq!(
-            second,
-            InputWriteOutcome::Ok(Some(InputAckPayload {
-                seq: 2,
-                seqs: vec![2],
-                bytes: 5,
-            }))
-        );
-
-        // Partial split-chunk failure (>64 KiB payload): sub-chunk 0 fails,
-        // sub-chunk 1 succeeds -> seq 3 must NOT be acknowledged as Ok.
-        let split_attempt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let split_c = Arc::clone(&split_attempt);
-        let (q2, mut res_rx2) = spawn_input_queue_with_ack(
-            move |_bytes, _user| {
-                let n = split_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                async move {
-                    if n == 0 {
-                        Err("first half failed".to_string())
-                    } else {
-                        Ok(())
-                    }
-                }
-            },
-            |_| {},
-        );
-        let mut deferred2 = DeferredInput::default();
-        let big = vec![b'z'; INPUT_COALESCE_BYTES + 128];
-        deferred2.push_with_seq(&q2, big, true, None, Some(3));
-        let mut outcomes = Vec::new();
-        while let Ok(Some(o)) =
-            tokio::time::timeout(Duration::from_millis(200), res_rx2.recv()).await
-        {
-            outcomes.push(o);
-            if !deferred2.jobs.is_empty() {
-                deferred2.release(&q2);
-            }
-            if outcomes.len() >= 3 {
-                break;
-            }
-        }
-        assert!(
-            outcomes
-                .iter()
-                .any(|o| matches!(o, InputWriteOutcome::Err { seqs, .. } if seqs.contains(&3))),
-            "split payload with failed first chunk must report seq 3 failed: {outcomes:?}"
-        );
-        assert!(
-            !outcomes
-                .iter()
-                .any(|o| matches!(o, InputWriteOutcome::Ok(Some(ack)) if ack.seqs.contains(&3))),
-            "split payload with failed first chunk must NEVER ack seq 3: {outcomes:?}"
-        );
-    }
-
-    /// OT-05.17: Attach B read-only while A writes; disconnect B; let A leave;
-    /// reconnect B -> B's initial attach authority MUST be `read_write` (emitted
-    /// unconditionally on every attach) so B's client clears its stale read-only hold.
-    #[tokio::test]
-    async fn ot_05_17_owner_departure_during_second_client_outage_sends_read_write_on_reconnect() {
-        let pool = mem_pool().await;
-        let state = build(&pool).await;
-        let mgr = state.ctx.manager();
-        let sid: Id = "sess-ot0517".into();
-
-        // Client A attaches and claims write authority.
-        let guard_a = mgr.attach(&sid);
-        mgr.claim_active_writer(&sid, guard_a.conn_id(), "Desktop A".to_string());
-
-        // Client B attaches while A is active -> receives `offer_read_only`.
-        let guard_b = mgr.attach(&sid);
-        let offer_b1 = mgr.evaluate_writer_reattach(&sid, guard_b.conn_id(), true);
-        assert!(matches!(offer_b1, ReattachOffer::OfferReadOnly { .. }));
-        let frame_b1: serde_json::Value =
-            serde_json::from_str(&writer_authority_frame(&offer_b1, None)).unwrap();
-        assert_eq!(frame_b1["type"], "writer_authority");
-        assert_eq!(frame_b1["mode"], "offer_read_only");
-        assert_eq!(frame_b1["active_writer"]["label"], "Desktop A");
-
-        // B disconnects; while B is offline, A leaves.
-        drop(guard_b);
-        drop(guard_a);
-        assert!(mgr.active_writer(&sid).is_none());
-
-        // B reconnects to the now-free session -> attach unconditionally emits
-        // `writer_authority` with `mode: "read_write"`.
-        let guard_b2 = mgr.attach(&sid);
-        let offer_b2 = mgr.evaluate_writer_reattach(&sid, guard_b2.conn_id(), true);
-        assert!(matches!(offer_b2, ReattachOffer::ReadWrite));
-        let frame_b2: serde_json::Value =
-            serde_json::from_str(&writer_authority_frame(&offer_b2, None)).unwrap();
-        assert_eq!(frame_b2["type"], "writer_authority");
-        assert_eq!(frame_b2["mode"], "read_write");
-        assert!(frame_b2["active_writer"].is_null());
-        drop(guard_b2);
-    }
-
-    /// OT-05.26: Rapid resize burst + collapsed 0x0 frame routed through
-    /// `TerminalConn::on_client_frame` + trailing `flush_final` applies bounded
-    /// intermediate resizes and the exact final PTY dimensions on Pane A while
-    /// leaving sibling Pane B's PTY dimensions completely unaffected.
-    #[tokio::test]
-    async fn ot_05_26_wired_resize_burst_and_collapse_applies_final_pty_size_per_pane() {
-        let pool = mem_pool().await;
-        let state = build(&pool).await;
-        let mgr = state.ctx.manager();
-
-        let make_pty = |cols: u16, rows: u16| {
-            Arc::new(
-                PtyHandle::spawn_sized(
-                    &otto_pty::CommandSpec {
-                        program: "/bin/sh".into(),
-                        args: vec!["-c".into(), "exec cat".into()],
-                        cwd: None,
-                        env: vec![],
-                    },
-                    cols,
-                    rows,
-                )
-                .expect("spawn pty"),
-            )
-        };
-
-        let handle_a = make_pty(80, 24);
-        let handle_b = make_pty(100, 30);
-        let sid_a: Id = "sess-ot0526-a".into();
-        let sid_b: Id = "sess-ot0526-b".into();
-        mgr.register_test_handle(&sid_a, Arc::clone(&handle_a));
-        mgr.register_test_handle(&sid_b, Arc::clone(&handle_b));
-
-        let guard_a = mgr.attach(&sid_a);
-        let guard_b = mgr.attach(&sid_b);
-        mgr.claim_input_authority(&sid_a, guard_a.conn_id());
-        mgr.claim_input_authority(&sid_b, guard_b.conn_id());
-
-        let (ctrl_tx, _ctrl_rx) = mpsc::channel::<WriterItem>(16);
-        let (out_tx, _out_rx) = mpsc::channel::<OutFrame>(16);
-        let (input_q, _input_res_rx) = spawn_input_queue(|_, _| async { Ok(()) }, |_| {});
-        let mut conn_a = TerminalConn {
-            ctrl_tx,
-            out_tx,
-            refund: Arc::new(CreditRefund::default()),
-            snap_gen: 0,
-            snap_task: None,
-            ctx: Arc::clone(&state.ctx),
-            session_id: sid_a.clone(),
-            conn_id: guard_a.conn_id(),
-            conn_label: "Pane A".into(),
-            can_input: true,
-            writer_read_only: false,
-            view_only: false,
-            resize_coalescer: otto_pty::resize_coalesce::ResizeCoalescer::new(60),
-            resize_flush_at: None,
-            attached_at: tokio::time::Instant::now(),
-            handle: Some(Arc::clone(&handle_a)),
-            out_rx: None,
-            exit_rx: None,
-            grid_rx: None,
-            warned_forbidden: false,
-            warned_input: false,
-            flow: FlowGate::default(),
-            credit: None,
-            binary_snapshots: false,
-            history: DEFAULT_ATTACH_HISTORY_LINES,
-            has_sent_snapshot: true,
-            input_user: "u1".into(),
-            input_scoped: false,
-            input_q,
-            deferred: DeferredInput::default(),
-            search_task: None,
-            wake_task: None,
-            wake_buf: WakeInputBuffer::default(),
-        };
-
-        // Rapid burst of 15 resizes + collapsed 0x0 frame via real WS frame handler.
-        let mut immediate_applies = 0usize;
-        for i in 1..=15u16 {
-            let before = handle_a.size();
-            conn_a
-                .on_client_frame(ClientFrame::Resize {
-                    cols: 80 + i,
-                    rows: 24 + (i % 4),
-                })
-                .await
-                .unwrap();
-            if handle_a.size() != before {
-                immediate_applies += 1;
-            }
-        }
-        // Collapsed 0x0 frame must be ignored without clobbering pending final (95x27).
-        conn_a
-            .on_client_frame(ClientFrame::Resize { cols: 0, rows: 0 })
-            .await
-            .unwrap();
-        assert!(
-            immediate_applies <= 2,
-            "rapid 15-frame resize burst must coalesce intermediate PTY resizes (got {immediate_applies})"
-        );
-        assert!(
-            conn_a.resize_flush_at.is_some(),
-            "trailing flush deadline must be armed for final settled size"
-        );
-
-        // Execute trailing flush as the select! loop does once settle window elapses.
-        let now_ms = conn_a.attached_at.elapsed().as_millis() as u64 + 65;
-        let final_dims = conn_a.resize_coalescer.flush_final(now_ms);
-        assert_eq!(final_dims, Some((95, 27)));
-        if let Some((c, r)) = final_dims {
-            conn_a.resize_if_owner(Some(c), Some(r)).await;
-        }
-        assert_eq!(
-            handle_a.size(),
-            (95, 27),
-            "final settled dimensions must be applied to Pane A's real PTY"
-        );
-        assert_eq!(
-            handle_b.size(),
-            (100, 30),
-            "sibling Pane B's real PTY must remain completely unaffected"
-        );
-        let _ = handle_a.kill();
-        let _ = handle_b.kill();
-        drop(guard_a);
-        drop(guard_b);
-    }
 }
 
 #[cfg(test)]
@@ -5706,12 +4887,7 @@ mod snapshot_encoding_tests {
         for binary in [true, false] {
             let json = match Snap::build_at(b"marker".to_vec(), 7, binary, grid) {
                 Snap::Json(s) => s,
-                Snap::Binary {
-                    data,
-                    epoch,
-                    grid,
-                    overflow_gap,
-                } => Snap::header(data.len(), epoch, grid, overflow_gap),
+                Snap::Binary { data, epoch, grid } => Snap::header(data.len(), epoch, grid),
             };
             let v: serde_json::Value = serde_json::from_str(&json).unwrap();
             assert_eq!(v["cols"], 60);
@@ -5728,7 +4904,6 @@ mod snapshot_encoding_tests {
             data: raw,
             epoch,
             grid,
-            overflow_gap,
         } = Snap::build(data.clone(), 7, true)
         else {
             panic!("binary form expected");
@@ -5736,7 +4911,7 @@ mod snapshot_encoding_tests {
         assert_eq!(&raw[..], &data[..], "bytes travel unencoded");
         assert_eq!(epoch, 7);
         let v: serde_json::Value =
-            serde_json::from_str(&Snap::header(raw.len(), epoch, grid, overflow_gap)).unwrap();
+            serde_json::from_str(&Snap::header(raw.len(), epoch, grid)).unwrap();
         assert_eq!(v["type"], "scrollback");
         assert_eq!(v["binary"], true);
         assert_eq!(v["len"], data.len());
@@ -5765,12 +4940,11 @@ mod snapshot_encoding_tests {
             data: raw,
             epoch,
             grid,
-            overflow_gap,
         } = Snap::build(data, 1, true)
         else {
             panic!("binary form expected");
         };
-        let binary = raw.len() + Snap::header(raw.len(), epoch, grid, overflow_gap).len();
+        let binary = raw.len() + Snap::header(raw.len(), epoch, grid).len();
         let ratio = json as f64 / binary as f64;
         assert!(
             ratio > 1.33,

@@ -59,33 +59,15 @@ fn xml(s: &str) -> String {
 /// The one-shot agent: RunAtLoad, no KeepAlive, a pinned PATH, everything
 /// the script needs in its environment.
 pub fn plist(job: &Job, script: &Path, log: &Path) -> String {
-    let health_url = job
-        .meta_url
-        .strip_suffix("/api/v1/meta")
-        .map(|base| format!("{base}/health"))
-        .unwrap_or_default();
     let env = [
         ("OTTO_APP", job.app.to_string_lossy().into_owned()),
         ("OTTO_SLOT", job.slot.to_string_lossy().into_owned()),
         ("OTTO_PREVIOUS", job.previous.to_string_lossy().into_owned()),
         ("OTTO_UPDATES", job.updates.to_string_lossy().into_owned()),
-        (
-            "OTTO_DATA_DIR",
-            job.updates
-                .parent()
-                .unwrap_or(job.updates)
-                .to_string_lossy()
-                .into_owned(),
-        ),
         ("OTTO_FROM", job.from.to_string()),
         ("OTTO_TO", job.to.to_string()),
         ("OTTO_APP_PID", job.app_pid.to_string()),
         ("OTTO_META_URL", job.meta_url.to_string()),
-        ("OTTO_HEALTH_URL", health_url),
-        (
-            "OTTO_EXPECTED_API_VERSION",
-            crate::updater::verify::EXPECTED_API_VERSION.to_string(),
-        ),
         // The real app: LaunchServices opens it, and its executable is what
         // the finisher waits for. Tests run the script with stubs for both.
         ("OTTO_OPEN", "/usr/bin/open".to_string()),
@@ -899,139 +881,5 @@ mod tests {
         );
         assert!(!left.contains(&"finish-20260102-000000.log".to_string()));
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn an_incompatible_ui_api_version_rolls_back_with_state_intact() {
-        let run = Run::with_meta("bad-api", r#"{"version":"1.0.1","api_version":2}"#, true);
-        let code = run.finish_with(quitting_app(), 4, &[("OTTO_EXPECTED_API_VERSION", "1")]);
-        assert_eq!(code, 1, "incompatible API must fail and roll back");
-        assert_eq!(
-            bundle_version(&run.app).unwrap(),
-            "1.0.0",
-            "previous usable build restored"
-        );
-        assert!(!run.slot.exists(), "failed incompatible copy removed");
-        let r = run.result();
-        assert!(!r.ok && r.skip, "{r:?}");
-        assert!(
-            r.reason.contains("incompatible UI API version") && r.reason.contains("undone"),
-            "{}",
-            r.reason
-        );
-    }
-
-    #[test]
-    fn missing_api_version_rolls_back_and_preserves_saved_checkpoint_tasks() {
-        let run = Run::with_meta("missing-api", r#"{"version":"1.0.1"}"#, true);
-        let manifest = crate::updater::readiness::CheckpointManifest {
-            from_version: "1.0.0".into(),
-            to_version: "1.0.1".into(),
-            captured_at: 1_700_000_000,
-            forced: false,
-            items: vec![crate::updater::readiness::ActiveWorkItem {
-                id: "draft-1".into(),
-                kind: crate::updater::readiness::WorkKind::UnsavedDraft,
-                label: "unsaved draft: plan.md".into(),
-                disposition: crate::updater::readiness::WorkDisposition::UncheckpointedWrite,
-                checkpointed: true,
-                detail: None,
-            }],
-            detached_panes: vec!["main".into()],
-            windows_flushed: true,
-        };
-        crate::updater::readiness::save_checkpoint(&run.updates, &manifest).unwrap();
-
-        let code = run.finish_with(quitting_app(), 4, &[("OTTO_EXPECTED_API_VERSION", "1")]);
-        assert_eq!(code, 1, "missing api_version must fail and roll back");
-        assert_eq!(bundle_version(&run.app).unwrap(), "1.0.0");
-        assert!(
-            !run.prev.exists(),
-            "slot must never commit on failed verification"
-        );
-        let r = run.result();
-        assert!(!r.ok && r.skip, "{r:?}");
-        assert!(
-            r.reason.contains("missing or incompatible UI API version"),
-            "{}",
-            r.reason
-        );
-        let survived = crate::updater::readiness::read_checkpoint(&run.updates)
-            .expect("saved checkpoint tasks must survive rollback");
-        assert_eq!(survived, manifest);
-    }
-
-    #[test]
-    fn failed_health_probe_rolls_back_before_committing_slot() {
-        let run = Run::with_meta("bad-health", r#"{"version":"1.0.1","api_version":1}"#, true);
-        let code = run.finish_with(
-            quitting_app(),
-            4,
-            &[
-                ("OTTO_EXPECTED_API_VERSION", "1"),
-                ("OTTO_HEALTH_URL", "http://127.0.0.1:1/health"),
-            ],
-        );
-        assert_eq!(code, 1, "failed health check must roll back before commit");
-        assert_eq!(bundle_version(&run.app).unwrap(), "1.0.0");
-        assert!(
-            !run.prev.exists(),
-            "slot must not be committed when health check fails"
-        );
-        let r = run.result();
-        assert!(!r.ok && r.skip, "{r:?}");
-        assert!(
-            r.reason.contains("health check did not pass"),
-            "{}",
-            r.reason
-        );
-    }
-
-    #[test]
-    fn corrupt_windows_registry_rolls_back_before_committing_slot_ot38_02() {
-        let run = Run::with_meta(
-            "corrupt-win",
-            r#"{"version":"1.0.1","api_version":1}"#,
-            true,
-        );
-        let data_dir = run.updates.parent().unwrap();
-        // Write an intact pre-update checkpoint AND a corrupt windows.json.
-        let manifest = crate::updater::readiness::CheckpointManifest {
-            from_version: "1.0.0".into(),
-            to_version: "1.0.1".into(),
-            captured_at: 1_700_000_000,
-            forced: false,
-            items: vec![],
-            detached_panes: vec![],
-            windows_flushed: true,
-        };
-        crate::updater::readiness::save_checkpoint(&run.updates, &manifest).unwrap();
-        fs::write(data_dir.join("windows.json"), "{corrupt-json").unwrap();
-
-        let code = run.finish_with(
-            quitting_app(),
-            4,
-            &[
-                ("OTTO_EXPECTED_API_VERSION", "1"),
-                ("OTTO_DATA_DIR", data_dir.to_str().unwrap()),
-            ],
-        );
-        assert_eq!(code, 1, "corrupt windows.json must roll back before commit");
-        assert_eq!(
-            bundle_version(&run.app).unwrap(),
-            "1.0.0",
-            "previous usable build restored"
-        );
-        assert!(
-            !run.prev.exists(),
-            "slot must never commit when windows.json is corrupt"
-        );
-        let r = run.result();
-        assert!(!r.ok && r.skip, "{r:?}");
-        assert!(
-            r.reason.contains("windows.json") && r.reason.contains("undone"),
-            "{}",
-            r.reason
-        );
     }
 }

@@ -167,7 +167,7 @@ fn tail_slice(text: &str, cap: usize) -> &str {
 
 /// Join the trailing `cap` Unicode characters across `parts` in O(cap) without
 /// copying or draining earlier parts.
-pub(crate) fn join_tail(parts: &[String], cap: usize) -> String {
+fn join_tail(parts: &[String], cap: usize) -> String {
     let mut remaining = cap;
     let mut slices: Vec<&str> = Vec::with_capacity(parts.len().min(16));
     let mut total_bytes = 0usize;

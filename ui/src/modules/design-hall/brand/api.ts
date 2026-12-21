@@ -7,14 +7,10 @@ import { api, authedResponse } from '../../../lib/api/client';
 import type {
   BrandDoc,
   BrandExportFormat,
+  BrandImpactResp,
   DesignLearnedResp,
   Id,
 } from '../../../lib/api/types';
-import type {
-  ApprovedBrandException,
-  BrandPropagateResp,
-  ExtendedBrandImpactResp,
-} from './propagation';
 
 const enc = encodeURIComponent;
 
@@ -22,45 +18,9 @@ const enc = encodeURIComponent;
  * Which artifacts use this kit, and what `content` (the proposed kit) would
  * change for them. Omit `content` for a plain "used in" listing.
  */
-export function brandImpact(id: Id, content?: BrandDoc, signal?: AbortSignal): Promise<ExtendedBrandImpactResp> {
+export function brandImpact(id: Id, content?: BrandDoc, signal?: AbortSignal): Promise<BrandImpactResp> {
   const body = content ? { content } : {};
-  return api.post<ExtendedBrandImpactResp>(`/design/artifacts/${enc(id)}/brand/impact`, body, signal);
-}
-
-/** List persisted per-artifact `approved_exception` entries on this brand kit. */
-export function listBrandExceptions(kitId: Id): Promise<ApprovedBrandException[]> {
-  return api.get<ApprovedBrandException[]>(`/design/artifacts/${enc(kitId)}/brand/exceptions`);
-}
-
-/** Persist an explicit `approved_exception` so an intentional override is preserved. */
-export function setBrandException(
-  kitId: Id,
-  artifactId: Id,
-  req: { tokens: string[]; override_values?: Record<string, string>; reason: string },
-): Promise<ApprovedBrandException> {
-  return api.put<ApprovedBrandException>(
-    `/design/artifacts/${enc(kitId)}/brand/exceptions/${enc(artifactId)}`,
-    req,
-  );
-}
-
-/** Remove a persisted `approved_exception` for a dependent artifact. */
-export function deleteBrandException(kitId: Id, artifactId: Id): Promise<void> {
-  return api.del<void>(`/design/artifacts/${enc(kitId)}/brand/exceptions/${enc(artifactId)}`);
-}
-
-/** Preview (`apply: false`) or apply (`apply: true`) brand token propagation. */
-export function propagateBrandChanges(
-  kitId: Id,
-  req: {
-    content?: BrandDoc;
-    base_version_id?: Id;
-    apply: boolean;
-    commit_message?: string;
-    artifact_ids?: Id[];
-  },
-): Promise<BrandPropagateResp> {
-  return api.post<BrandPropagateResp>(`/design/artifacts/${enc(kitId)}/brand/propagate`, req);
+  return api.post<BrandImpactResp>(`/design/artifacts/${enc(id)}/brand/impact`, body, signal);
 }
 
 export interface BrandExport {

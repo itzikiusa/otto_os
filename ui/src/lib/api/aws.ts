@@ -47,7 +47,6 @@ import type {
   S3UploadResp,
   Session,
   SqsMessage,
-  SqsMove,
   SqsPeekReq,
   SqsQueue,
   SqsQueueAttributesResp,
@@ -95,8 +94,6 @@ export const awsApi = {
   test: (id: string) => api.post<AwsTestResp>(`${acct(id)}/test`, {}),
   permissions: (id: string, refresh = false, signal?: AbortSignal) =>
     api.get<AwsPermissions>(`${acct(id)}/permissions${qs({ refresh: refresh ? 'true' : '' })}`, signal),
-  permissionsIn: (id: string, region: string) =>
-    api.get<AwsPermissions>(`${acct(id)}/permissions${qs({ region })}`),
   /** Spawn `aws sso login` in a PTY session (profile accounts only). */
   login: (id: string, workspaceId: string) =>
     api.post<Session>(`${acct(id)}/login`, { workspace_id: workspaceId }),
@@ -125,23 +122,23 @@ export const awsApi = {
     ),
   /** Handler-relative path of the streamed download (feed to `awsDownloadBlob`).
    *  `inline` = in-app image/PDF preview (served inline, capped at 25 MB). */
-  s3DownloadPath: (id: string, bucket: string, key: string, inline = false, target_revision?: string) =>
-    `${acct(id)}/s3/buckets/${encodeURIComponent(bucket)}/download${qs({ key, inline: inline ? 'true' : '', target_revision })}`,
+  s3DownloadPath: (id: string, bucket: string, key: string, inline = false) =>
+    `${acct(id)}/s3/buckets/${encodeURIComponent(bucket)}/download${qs({ key, inline: inline ? 'true' : '' })}`,
   /** Presigned GET link (`expiresIn` seconds, ≤ 7 days). Audited. */
-  s3Presign: (id: string, bucket: string, key: string, expiresIn?: number, target_revision?: string) =>
-    api.post<S3PresignResp>(`${acct(id)}/s3/buckets/${encodeURIComponent(bucket)}/presign${qs({ target_revision })}`, {
+  s3Presign: (id: string, bucket: string, key: string, expiresIn?: number) =>
+    api.post<S3PresignResp>(`${acct(id)}/s3/buckets/${encodeURIComponent(bucket)}/presign`, {
       key,
       expires_in: expiresIn,
     }),
   /** Delete one object (Edit). Prod accounts need `confirm` === key. */
-  s3Delete: (id: string, bucket: string, key: string, confirm?: string, target_revision?: string) =>
+  s3Delete: (id: string, bucket: string, key: string, confirm?: string) =>
     api.del<void>(
-      `${acct(id)}/s3/buckets/${encodeURIComponent(bucket)}/object${qs({ key, confirm, target_revision })}`,
+      `${acct(id)}/s3/buckets/${encodeURIComponent(bucket)}/object${qs({ key, confirm })}`,
     ),
   /** Large objects: the daemon writes the object into `localDir` (a directory
    *  on the daemon host) — nothing is buffered in the webview. Poll the job. */
-  s3DownloadTo: (id: string, bucket: string, key: string, localDir: string, target_revision?: string) =>
-    api.post<S3DownloadJob>(`${acct(id)}/s3/buckets/${encodeURIComponent(bucket)}/download-to${qs({ target_revision })}`, {
+  s3DownloadTo: (id: string, bucket: string, key: string, localDir: string) =>
+    api.post<S3DownloadJob>(`${acct(id)}/s3/buckets/${encodeURIComponent(bucket)}/download-to`, {
       key,
       local_dir: localDir,
     }),
@@ -155,28 +152,21 @@ export const awsApi = {
     api.get<{ queues: SqsQueue[] }>(`${acct(id)}/sqs/queues${qs({ prefix, region })}`, signal),
   sqsAttributes: (id: string, url: string, region?: string, signal?: AbortSignal) =>
     api.get<SqsQueueAttributesResp>(`${acct(id)}/sqs/queues/attributes${qs({ url, region })}`, signal),
-  sqsPeek: (id: string, body: SqsPeekReq, region?: string, target_revision?: string) =>
-    api.post<{ messages: SqsMessage[] }>(`${acct(id)}/sqs/queues/peek${qs({ region, target_revision })}`, body),
-  sqsSend: (id: string, body: SqsSendReq, region?: string, target_revision?: string) =>
-    api.post<{ message_id: string }>(`${acct(id)}/sqs/queues/send${qs({ region, target_revision })}`, body),
+  sqsPeek: (id: string, body: SqsPeekReq, region?: string) =>
+    api.post<{ messages: SqsMessage[] }>(`${acct(id)}/sqs/queues/peek${qs({ region })}`, body),
+  sqsSend: (id: string, body: SqsSendReq, region?: string) =>
+    api.post<{ message_id: string }>(`${acct(id)}/sqs/queues/send${qs({ region })}`, body),
   /** `confirm_name` (the queue name) is required on a prod account. */
-  sqsDeleteMessage: (id: string, url: string, receipt_handle: string, region?: string, confirm_name?: string, target_revision?: string) =>
-    api.post<void>(`${acct(id)}/sqs/queues/delete-message${qs({ region, target_revision })}`, {
+  sqsDeleteMessage: (id: string, url: string, receipt_handle: string, region?: string, confirm_name?: string) =>
+    api.post<void>(`${acct(id)}/sqs/queues/delete-message${qs({ region })}`, {
       url,
       receipt_handle,
       confirm_name,
     }),
-  sqsPurge: (id: string, url: string, confirm_name: string, region?: string, target_revision?: string) =>
-    api.post<void>(`${acct(id)}/sqs/queues/purge${qs({ region, target_revision })}`, { url, confirm_name }),
-  sqsRedrive: (id: string, body: SqsRedriveReq, region?: string, target_revision?: string) =>
-    api.post<{ task_handle: string }>(`${acct(id)}/sqs/queues/redrive${qs({ region, target_revision })}`, body),
-
-  sqsMoves: (id: string, source_arn: string, region: string, signal?: AbortSignal) =>
-    api.get<SqsMove[]>(`${acct(id)}/sqs/queues/redrive${qs({ region, source_arn })}`, signal),
-  sqsStop: (id: string, source_arn: string, task_handle: string, region: string, target_revision?: string) =>
-    api.post<number | null>(`${acct(id)}/sqs/queues/redrive/cancel${qs({ region, target_revision })}`, {
-      source_arn, task_handle, confirm_name: source_arn.split(':').pop(),
-    }),
+  sqsPurge: (id: string, url: string, confirm_name: string, region?: string) =>
+    api.post<void>(`${acct(id)}/sqs/queues/purge${qs({ region })}`, { url, confirm_name }),
+  sqsRedrive: (id: string, body: SqsRedriveReq, region?: string) =>
+    api.post<{ task_handle: string }>(`${acct(id)}/sqs/queues/redrive${qs({ region })}`, body),
 
   // --- EC2 ---
   /** `region = ALL_REGIONS` fans out over every enabled region (rows carry
@@ -189,10 +179,10 @@ export const awsApi = {
     api.get<Ec2InstanceDetail>(
       `${acct(id)}/ec2/instances/${encodeURIComponent(instanceId)}${qs({ region })}`,
     ),
-  ec2Action: (id: string, instanceId: string, action: Ec2Action, region?: string, target_revision?: string) =>
+  ec2Action: (id: string, instanceId: string, action: Ec2Action, region?: string) =>
     api.post<Ec2ActionResp>(
       `${acct(id)}/ec2/instances/${encodeURIComponent(instanceId)}/${action}${qs({ region })}`,
-      { confirm_id: instanceId, target_revision },
+      { confirm_id: instanceId },
     ),
 
   // --- Athena ---
@@ -208,15 +198,15 @@ export const awsApi = {
     api.get<{ executions: AthenaExecution[] }>(
       `${acct(id)}/athena/history${qs({ workgroup, max, region })}`,
     ),
-  athenaQuery: (id: string, body: AthenaQueryReq, region?: string, target_revision?: string) =>
-    api.post<{ query_execution_id: string }>(`${acct(id)}/athena/query${qs({ region, target_revision })}`, body),
+  athenaQuery: (id: string, body: AthenaQueryReq, region?: string) =>
+    api.post<{ query_execution_id: string }>(`${acct(id)}/athena/query${qs({ region })}`, body),
   athenaStatus: (id: string, qid: string, token?: string | null, max?: number, region?: string) =>
     api.get<AthenaQueryStatus>(
       `${acct(id)}/athena/query/${encodeURIComponent(qid)}${qs({ token, max, region })}`,
     ),
-  athenaCancel: (id: string, qid: string, region?: string, target_revision?: string) =>
+  athenaCancel: (id: string, qid: string, region?: string) =>
     api.post<void>(
-      `${acct(id)}/athena/query/${encodeURIComponent(qid)}/cancel${qs({ region, target_revision })}`,
+      `${acct(id)}/athena/query/${encodeURIComponent(qid)}/cancel${qs({ region })}`,
       {},
     ),
 
@@ -229,9 +219,9 @@ export const awsApi = {
     api.get<EksClusterDetail>(
       `${acct(id)}/eks/clusters/${encodeURIComponent(name)}${qs({ region })}`,
     ),
-  eksImport: (id: string, name: string, body: EksImportReq, region?: string, target_revision?: string) =>
+  eksImport: (id: string, name: string, body: EksImportReq, region?: string) =>
     api.post<EksImportResp>(
-      `${acct(id)}/eks/clusters/${encodeURIComponent(name)}/import-kubeconfig${qs({ region, target_revision })}`,
+      `${acct(id)}/eks/clusters/${encodeURIComponent(name)}/import-kubeconfig${qs({ region })}`,
       body,
     ),
 
@@ -289,14 +279,14 @@ export const awsApi = {
       })}`,
       signal,
     ),
-  logsInsightsStart: (id: string, body: AwsLogsInsightsReq, region?: string, target_revision?: string) =>
-    api.post<{ query_id: string }>(`${acct(id)}/logs/insights${qs({ region, target_revision })}`, body),
+  logsInsightsStart: (id: string, body: AwsLogsInsightsReq, region?: string) =>
+    api.post<{ query_id: string }>(`${acct(id)}/logs/insights${qs({ region })}`, body),
   logsInsightsResults: (id: string, qid: string, region?: string) =>
     api.get<AwsLogsInsightsResults>(
       `${acct(id)}/logs/insights/${encodeURIComponent(qid)}${qs({ region })}`,
     ),
-  logsInsightsStop: (id: string, qid: string, region?: string, target_revision?: string) =>
-    api.post<void>(`${acct(id)}/logs/insights/${encodeURIComponent(qid)}/stop${qs({ region, target_revision })}`, {}),
+  logsInsightsStop: (id: string, qid: string, region?: string) =>
+    api.post<void>(`${acct(id)}/logs/insights/${encodeURIComponent(qid)}/stop${qs({ region })}`, {}),
 };
 
 /** Upload a File to `s3://bucket/key` (raw body PUT, Edit-gated). `overwrite`
@@ -306,7 +296,7 @@ export async function awsS3Upload(
   bucket: string,
   key: string,
   file: Blob,
-  opts: { target_revision?: string; overwrite?: boolean; region?: string; signal?: AbortSignal } = {},
+  opts: { overwrite?: boolean; region?: string; signal?: AbortSignal } = {},
 ): Promise<S3UploadResp> {
   const token = getToken();
   const headers: Record<string, string> = {
@@ -315,7 +305,6 @@ export async function awsS3Upload(
   if (token) headers.Authorization = `Bearer ${token}`;
   const path = `${acct(id)}/s3/buckets/${encodeURIComponent(bucket)}/object${qs({
     key,
-    target_revision: opts.target_revision,
     overwrite: opts.overwrite ? 'true' : '',
     region: opts.region,
   })}`;

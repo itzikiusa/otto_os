@@ -2,7 +2,6 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   briefingStorageKey,
-  compactBriefing,
   composeBriefing,
   defaultBriefingPrefs,
   isInQuietHours,
@@ -364,18 +363,4 @@ test('X9: 7+ sampled repositories or 10-PR truncation marks reviews partial and 
   assert.equal(truncSrc?.status, 'partial');
   assert.match(truncSrc?.detail ?? '', /hit the 10-PR limit/);
   assert.equal(truncated.cleanSlate, false);
-});
-
-test('compact sign-out digest excludes old changes but never hides failed source coverage', () => {
-  const sinceAt = Date.parse('2026-12-14T06:00:00Z');
-  const approvals = ['05', '07'].map(hour => ({
-    id: hour, title: 'Review ' + hour, workspace_id: 'ws-a', status: 'pending',
-    created_at: '2026-12-14T' + hour + ':00:00Z',
-  } as McpApproval));
-  const input = baseInput({ sinceAt, approvals: { status: 'ok', data: approvals } });
-  const digest = compactBriefing(composeBriefing(input));
-  assert.equal(digest.hideSources, true);
-  assert.deepEqual(digest.changes.filter(i => i.category === 'approval').map(i => i.title), ['Review 07']);
-  input.reviews.status = 'error';
-  assert.equal(compactBriefing(composeBriefing(input)).hideSources, false);
 });

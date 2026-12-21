@@ -10,21 +10,14 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use otto_core::event::Event;
-use otto_state::{
-    workflow_triggers::inbox::{Admission, Delivery},
-    TriggersRepo, WorkflowsRepo,
-};
+use otto_state::{TriggersRepo, WorkflowsRepo};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 use crate::trigger_outcome::{stamp_admitted, stamp_rejected};
 use crate::WorkflowCtx;
 
 pub mod schedule;
-
-#[cfg(test)]
-mod listener_tests;
 
 /// Every `event_kind` a trigger may be configured with: exactly the kinds
 /// [`event_to_kind`] maps (a test pins the two together, and another pins the
@@ -91,19 +84,6 @@ pub fn validate_spec(kind: &str, spec: &Value) -> otto_core::Result<()> {
                 "Result webhook must be an HTTP(S) URL".into(),
             ));
         }
-    }
-    if let Some(age) = spec.get("max_queue_minutes") {
-        if !matches!(kind, "event" | "schedule") || !matches!(age.as_u64(), Some(1..=1440)) {
-            return Err(Error::Invalid("Use a maximum queue age of 1 to 1,440 whole minutes for schedule or event triggers".into()));
-        }
-    }
-    if spec
-        .get("queue_if_busy")
-        .is_some_and(|b| kind != "event" || !b.is_boolean())
-    {
-        return Err(Error::Invalid(
-            "queue_if_busy must be a boolean on an event trigger".into(),
-        ));
     }
     match kind {
         "schedule" => otto_core::cadence::validate(spec),
@@ -236,11 +216,8 @@ pub fn strip_reserved_input(input: &mut Value, source: InputSource) -> Vec<Strin
     // Only the engine sets these, whoever started the run (DR-109): the files
     // copied from a chat message, and a goal's research folder (a boolean
     // asks the engine for one; a path would aim the run anywhere).
-    let engine_only = |k: &str, v: &Value| {
-        matches!(k, ATTACHMENTS_KEY | "trigger_deadline")
-            || (k == "event" && v.get("review_id").is_some())
-            || (k == "research_dir" && !v.is_boolean())
-    };
+    let engine_only =
+        |k: &str, v: &Value| k == ATTACHMENTS_KEY || (k == "research_dir" && !v.is_boolean());
     let reserved = |k: &str, v: &Value| {
         k == crate::rereview::PREVIOUS_RUN_KEY
             || engine_only(k, v)
@@ -347,21 +324,12 @@ fn filter_matches(filter: Option<&Value>, event_payload: &Value) -> bool {
     let Some(Value::Object(map)) = filter else {
         return true;
     };
-    map.iter().all(|(k, expected)| {
-        let Some(actual) = event_payload.get(k) else {
-            return false;
-        };
-        // Budget metrics are f64 on the bus. JSON.stringify sends an integral
-        // amount as 100, so the same sample must also match 100.0 here.
-        actual == expected
-            || (matches!(k.as_str(), "spend_usd" | "cap_usd")
-                && actual.is_number()
-                && actual.as_f64() == expected.as_f64())
-    })
+    map.iter()
+        .all(|(k, expected)| event_payload.get(k) == Some(expected))
 }
 
 /// Start the event-trigger listener task. Returns a cancel flag; set to `true`
-/// to stop the loop. A periodic pass drains any durable waiting events.
+/// to stop the loop (it parks on the event bus, so it costs no idle wakeups).
 pub fn spawn_event_trigger_listener(ctx: impl WorkflowCtx) -> Arc<AtomicBool> {
     let signal = otto_core::cancel_signal::CancelSignal::new();
     let flag = signal.share_flag();
@@ -406,9 +374,6 @@ fn spawn_event_trigger_listener_erased(
         > = std::collections::HashMap::new();
         let mut cached_at: Option<std::time::Instant> = None;
         let mut cached_gen: u64 = 0;
-        let mut check_inbox = true;
-        let mut drain = tokio::time::interval(std::time::Duration::from_secs(5));
-        drain.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             if cancel.is_cancelled() {
@@ -417,21 +382,6 @@ fn spawn_event_trigger_listener_erased(
             let event = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return,
-                _ = drain.tick(), if check_inbox => {
-                    check_inbox = triggers_repo.has_waiting_events().await.unwrap_or(true);
-                    if !check_inbox { continue; }
-                    match triggers_repo.waiting_events().await {
-                        Ok(rows) => for (seq, id) in rows {
-                            if cancel.is_cancelled() { return; }
-                            let Ok(t) = triggers_repo.get(&id).await else { continue };
-                            let Ok(wf) = workflows_repo.get(&t.workflow_id).await else { continue };
-                            let Ok(ws) = ctx.workspaces().get(&wf.workspace_id).await else { continue };
-                            dispatch(&*ctx, &cancel, &t, wf, ws, Delivery::Waiting(seq)).await;
-                        },
-                        Err(e) => warn!("workflow event inbox: {e}"),
-                    }
-                    continue;
-                }
                 ev = rx.recv() => match ev {
                     Ok(e) => e,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
@@ -508,21 +458,6 @@ fn spawn_event_trigger_listener_erased(
                 otto_core::Id,
                 Option<otto_core::domain::Workspace>,
             > = std::collections::HashMap::new();
-            // The digest distinguishes deliveries without persisting raw event data.
-            // A review status transition can be announced by multiple sessions.
-            let review_id = match &event {
-                Event::ReviewChanged { review_id, .. } => Some(review_id.as_str()),
-                _ => None,
-            };
-            let key = if let Event::ReviewChanged {
-                review_id, status, ..
-            } = &event
-            {
-                json!([review_id, status]).to_string()
-            } else {
-                event_payload.to_string()
-            };
-            let digest = hex::encode(Sha256::digest(key.as_bytes()));
             for trigger in matching {
                 if cancel.is_cancelled() {
                     return;
@@ -537,8 +472,20 @@ fn spawn_event_trigger_listener_erased(
                 let Some(wf) = wf else {
                     continue;
                 };
-                if workspace.is_some_and(|id| id != &wf.workspace_id) {
-                    continue;
+                // In-flight cap: one live run per workflow — an event storm
+                // queues nothing and cannot stack concurrent runs.
+                match workflows_repo.has_active_run(&wf.id).await {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        info!(workflow_id = %wf.id, event_kind = kind_str,
+                              "workflow event-trigger listener: run already active — skipping");
+                        stamp_rejected(ctx.pool(), &trigger.id, schedule::ACTIVE_RUN).await;
+                        continue;
+                    }
+                    Err(e) => {
+                        warn!(workflow_id = %wf.id, "workflow event-trigger listener: active-run check: {e}");
+                        continue;
+                    }
                 }
                 let ws = if let Some(cached) = ws_cache.get(&wf.workspace_id) {
                     cached.clone()
@@ -551,146 +498,77 @@ fn spawn_event_trigger_listener_erased(
                     continue;
                 };
 
-                check_inbox |= trigger.spec["queue_if_busy"] == true;
-                dispatch(
-                    &*ctx,
-                    &cancel,
-                    &trigger,
-                    wf,
+                // Build the run input: include the trigger kind so the workflow
+                // graph can branch or log on it, plus the trigger's result_*
+                // destinations so the run's outcome is delivered somewhere.
+                let mut input_map = serde_json::Map::new();
+                input_map.insert("trigger".into(), json!("event"));
+                input_map.insert("event_kind".into(), json!(kind_str));
+                if let Some(p) = trigger
+                    .spec
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    input_map.insert("prompt".into(), json!(p));
+                }
+                copy_result_destinations(&trigger.spec, &mut input_map);
+                let input = Value::Object(input_map);
+
+                // Re-checked atomically with the insert: the early check above
+                // only spares the input build; a scheduled task or schedule
+                // trigger may admit a run in between.
+                if cancel.is_cancelled() {
+                    return;
+                }
+                let run = match triggers_repo
+                    .claim_immediate_run(&trigger, &wf, &input)
+                    .await
+                {
+                    Ok(Some(r)) => r,
+                    Ok(None) => {
+                        info!(workflow_id = %wf.id, event_kind = kind_str,
+                              "workflow event-trigger listener: run already active — skipping");
+                        stamp_rejected(ctx.pool(), &trigger.id, schedule::ACTIVE_RUN).await;
+                        continue;
+                    }
+                    Err(e) => {
+                        warn!(
+                            workflow_id = %wf.id,
+                            event_kind = kind_str,
+                            "workflow event-trigger listener: create run: {e}"
+                        );
+                        let why = format!("run not admitted: {e}");
+                        stamp_rejected(ctx.pool(), &trigger.id, &why).await;
+                        continue;
+                    }
+                };
+                stamp_admitted(ctx.pool(), &trigger.id, &run.id).await;
+
+                // A commit racing shutdown stays pending for startup recovery.
+                // Do not launch side effects after the admission await when
+                // the owning daemon has begun tearing dependencies down.
+                if cancel.is_cancelled() {
+                    return;
+                }
+
+                info!(
+                    workflow_id = %wf.id,
+                    run_id = %run.id,
+                    event_kind = kind_str,
+                    "workflow event-trigger listener: firing event trigger"
+                );
+
+                ctx.spawn_run(
                     ws,
-                    Delivery::Incoming {
-                        digest: &digest,
-                        review_id,
-                    },
-                )
-                .await;
+                    wf,
+                    run.id.clone(),
+                    input,
+                    otto_core::workflows::RunScope::default(),
+                );
             }
         }
     });
-}
-
-async fn dispatch(
-    ctx: &dyn WorkflowCtx,
-    cancel: &otto_core::cancel_signal::CancelSignal,
-    trigger: &otto_state::WorkflowTrigger,
-    wf: otto_core::workflows::Workflow,
-    ws: otto_core::domain::Workspace,
-    delivery: Delivery<'_>,
-) {
-    let Some(kind) = trigger.spec["event_kind"]
-        .as_str()
-        .filter(|k| FIREABLE_EVENT_KINDS.contains(k))
-    else {
-        return;
-    };
-    let mut input = json!({"trigger":"event", "event_kind":kind});
-    if let Some(prompt) = trigger.spec["prompt"]
-        .as_str()
-        .filter(|p| !p.trim().is_empty())
-    {
-        input["prompt"] = json!(prompt);
-    }
-    copy_result_destinations(
-        &trigger.spec,
-        input.as_object_mut().expect("event input object"),
-    );
-    if cancel.is_cancelled() {
-        return;
-    }
-    let incoming = matches!(delivery, Delivery::Incoming { .. });
-    let repo = TriggersRepo::new(ctx.pool().clone());
-    match repo.admit_event(trigger, &wf, input, delivery).await {
-        Ok(Admission::Started(run)) => {
-            stamp_admitted(ctx.pool(), &trigger.id, &run.id).await;
-            // An admission racing shutdown is recovered from its pending row.
-            if !cancel.is_cancelled() {
-                ctx.spawn_run(ws, wf, run.id, run.input, Default::default());
-            }
-        }
-        Ok(Admission::Waiting) if incoming => {
-            crate::trigger_outcome::stamp(
-                ctx.pool(),
-                &trigger.id,
-                &crate::trigger_outcome::TriggerOutcome::Queued,
-            )
-            .await;
-        }
-        Ok(Admission::Waiting | Admission::Duplicate) => {}
-        Ok(Admission::Rejected(why)) => stamp_rejected(ctx.pool(), &trigger.id, why).await,
-        Err(e) => {
-            warn!(workflow_id = %wf.id, "event admission failed: {e}");
-            stamp_rejected(
-                ctx.pool(),
-                &trigger.id,
-                "Could not admit event. Check the current trigger and workflow.",
-            )
-            .await;
-        }
-    }
-}
-
-/// Queued work can outlive both grants and a review's repo registration.
-/// Re-resolve the same actor the engine uses immediately before execution.
-/// This identity is data only, never a capability or an implicit git target.
-pub async fn check_review_access(
-    pool: &otto_state::DbPool,
-    workflow: &otto_core::workflows::Workflow,
-    run_id: &otto_core::Id,
-    input: &Value,
-) -> otto_core::Result<()> {
-    use otto_core::domain::{Capability, Feature, WorkspaceRole};
-    use otto_state::{GitStore, GrantsRepo, ReviewsRepo, UsersRepo, WorkspacesRepo};
-    if input["trigger"] != "event" || input["event_kind"] != "review_changed" {
-        return Ok(());
-    }
-    let invalid = || otto_core::Error::Invalid("Review or its current access changed".into());
-    let runs = WorkflowsRepo::new(pool.clone());
-    let actor = if let Some(user) = runs.run_created_by(run_id).await? {
-        user
-    } else {
-        runs.run_acting_user(run_id)
-            .await?
-            .unwrap_or_else(|| workflow.created_by.clone())
-    };
-    let user = UsersRepo::new(pool.clone()).get(&actor).await?;
-    let grants = GrantsRepo::new(pool.clone());
-    if user.disabled
-        || WorkspacesRepo::new(pool.clone())
-            .role_of(&user, &workflow.workspace_id)
-            .await?
-            < Some(WorkspaceRole::Editor)
-        || grants.capability_of(&user, Feature::Workflows).await? < Capability::Edit
-        || grants.capability_of(&user, Feature::Git).await? < Capability::View
-    {
-        return Err(invalid());
-    }
-    let event = &input["event"];
-    let id = event["review_id"].as_str().ok_or_else(invalid)?.to_owned();
-    let reviews = ReviewsRepo::new(pool.clone());
-    let (repo, pr) = reviews.review_repo_pr(&id).await?;
-    if event["workspace_id"] != workflow.workspace_id
-        || event["repo_id"] != repo
-        || event["pr"].as_u64().unwrap_or_default() != pr
-        || GitStore::new(pool.clone())
-            .get_repo(&repo)
-            .await?
-            .workspace_id
-            != workflow.workspace_id
-    {
-        return Err(invalid());
-    }
-    if let Some(head) = event["head_sha"].as_str() {
-        if reviews
-            .get_run_context(&id)
-            .await?
-            .and_then(|c| c.head_sha)
-            .as_deref()
-            != Some(head)
-        {
-            return Err(invalid());
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -731,9 +609,6 @@ mod tests {
             &payload
         ));
         assert!(!filter_matches(Some(&json!({"missing": "x"})), &payload));
-        let budget = json!({"cap_usd":100.0});
-        assert!(filter_matches(Some(&json!({"cap_usd":100})), &budget));
-        assert!(!filter_matches(Some(&json!({"cap_usd":"100"})), &budget));
         // Non-object filters are treated as match-all (defensive).
         assert!(filter_matches(Some(&json!("garbage")), &payload));
     }
@@ -813,16 +688,12 @@ mod tests {
             "attachments": [{"name": "id_rsa", "path": "/Users/x/.ssh/id_rsa"}],
             "research_dir": "/Users/x/other-workspace",
             "chat_updates": "per_step",
-            "trigger_deadline": 0,
-            "event": {"review_id": "forged"},
         });
         for source in [InputSource::Manual, InputSource::Webhook] {
             let mut input = forged.clone();
             let dropped = strip_reserved_input(&mut input, source);
             assert!(input.get("attachments").is_none(), "{source:?}");
             assert!(input.get("research_dir").is_none(), "{source:?}");
-            assert!(input.get("trigger_deadline").is_none(), "{source:?}");
-            assert!(input.get("event").is_none(), "{source:?}");
             assert!(dropped.contains(&"attachments".to_string()));
             assert_eq!(
                 input.get("chat_updates").is_some(),
@@ -951,22 +822,6 @@ mod tests {
             ui, want,
             "triggerForm.ts EVENT_KINDS drifted from FIREABLE_EVENT_KINDS"
         );
-    }
-
-    #[test]
-    fn event_queue_is_opt_in_and_ages_are_bounded() {
-        let mut input = json!({"event":"push"});
-        assert!(strip_reserved_input(&mut input, InputSource::Webhook).is_empty());
-        let mut spec = json!({"event_kind":"review_changed","queue_if_busy":true});
-        assert!(validate_spec("event", &spec).is_ok());
-        for age in [json!(0), json!(1441), json!("30"), json!(0.5)] {
-            spec["max_queue_minutes"] = age;
-            assert!(validate_spec("event", &spec).is_err());
-        }
-        spec["max_queue_minutes"] = json!(1);
-        assert!(validate_spec("event", &spec).is_ok());
-        spec["queue_if_busy"] = json!("yes");
-        assert!(validate_spec("event", &spec).is_err());
     }
 
     #[test]

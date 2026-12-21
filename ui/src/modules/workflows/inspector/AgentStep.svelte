@@ -13,8 +13,7 @@
   import { paramBool, paramNum, paramStr, type SetParam } from './util';
   import { providerName } from '../editor/nodeSummary';
   import { continueChoices, stepProvider } from '../editor/stepRules';
-  import VariablePreview from './VariablePreview.svelte';
-  import { choices as variableChoices } from './variables';
+  import { startFields } from '../runs/startForm';
 
   interface Props {
     node: WorkflowNode;
@@ -23,10 +22,9 @@
     onedit: (mutate: (n: WorkflowNode) => void) => void;
     pickers: InspectorOptions;
     defaultProvider: string;
-    onsource?: (id: string) => void;
     onzoom: (field: string, label: string) => void;
   }
-  let { node, graph, set, onedit, pickers, defaultProvider, onzoom, onsource }: Props = $props();
+  let { node, graph, set, onedit, pickers, defaultProvider, onzoom }: Props = $props();
   const ids = $props.id();
 
   const provider = $derived(stepProvider(node, defaultProvider));
@@ -38,7 +36,38 @@
   const minutes = $derived(paramNum(node, 'timeout_s', 0) / 60);
   let promptEl = $state<HTMLTextAreaElement | null>(null);
 
-  const variables = $derived(variableChoices(graph, node));
+  const inputVars = $derived(
+    startFields(graph.nodes.find((n) => n.kind === 'manual_trigger')?.params).map((f) => ({
+      token: `{input.${f.key}}`,
+      label: `input.${f.key}`,
+      hint: f.label,
+    })),
+  );
+  const upstreamVars = $derived.by(() => {
+    // Walk incoming edges backwards so true upstream steps appear first.
+    const parents = new Map<string, string[]>();
+    for (const e of graph.edges) {
+      let bucket = parents.get(e.target);
+      if (!bucket) { bucket = []; parents.set(e.target, bucket); }
+      bucket.push(e.source);
+    }
+    const seen = new Set<string>();
+    const queue = [...(parents.get(node.id) ?? [])];
+    for (let head = 0; head < queue.length; head++) {
+      const id = queue[head];
+      if (seen.has(id) || id === node.id) continue;
+      seen.add(id);
+      for (const p of parents.get(id) ?? []) queue.push(p);
+    }
+    const candidates = seen.size > 0
+      ? graph.nodes.filter((n) => seen.has(n.id) && n.kind !== 'manual_trigger')
+      : graph.nodes.filter((n) => n.id !== node.id && n.kind !== 'manual_trigger');
+    return candidates.map((n) => ({
+      token: `{steps.${n.id}.output}`,
+      label: `steps.${n.id}.output`,
+      hint: n.name || n.kind,
+    }));
+  });
 
   let insertRaf = 0;
   $effect(() => () => { if (insertRaf) { cancelAnimationFrame(insertRaf); insertRaf = 0; } });
@@ -64,9 +93,11 @@
   }
 
   function openVarMenu(e: MouseEvent): void {
-    const items: MenuItem[] = variables.map(v => ({
-      label: v.path, hint: v.hint, action: () => insertVar('{' + v.path + '}'),
-    }));
+    const items: MenuItem[] = [
+      ...inputVars.map((v): MenuItem => ({ label: v.label, hint: v.hint, action: () => insertVar(v.token) })),
+      ...(inputVars.length && upstreamVars.length ? [{ separator: true } satisfies MenuItem] : []),
+      ...upstreamVars.map((v): MenuItem => ({ label: v.label, hint: v.hint, action: () => insertVar(v.token) })),
+    ];
     if (!items.length) items.push({ label: 'No variables available', disabled: true });
     ctxMenu.showAt(e.currentTarget as HTMLElement, items, { filter: items.length > 8, filterPlaceholder: 'Filter variables…', align: 'end' });
   }
@@ -90,8 +121,7 @@
   </div>
 </div>
 <textarea bind:this={promptEl} dir="auto" id="{ids}-prompt" class="np-prompt np-prompt-lg" rows="10" value={paramStr(node, 'prompt')} oninput={(e) => set('prompt', e.currentTarget.value)}></textarea>
-<p class="node-hint">Run inputs and earlier replies are required when inserted. Use {'\\{input.id}'} for literal text.</p>
-<VariablePreview {node} {graph} {onsource} />
+<p class="node-hint">Insert run data with {'{input.…}'} and {'{steps.…}'}.</p>
 
 <span class="np-label np-sec">Agent</span>
 <StepModel

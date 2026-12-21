@@ -34,14 +34,6 @@
   import Icon from '../../lib/components/Icon.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { openMemoryReview } from './memoryReview/openMemoryReview';
-  import ContextDiagnostics from './ContextDiagnostics.svelte';
-  import {
-    DEFAULT_CONTEXT_WINDOW_TOKENS,
-    DEFAULT_MIN_USER_REQUEST_TOKENS,
-    DEFAULT_RESPONSE_HEADROOM_TOKENS,
-    type ContextProvider,
-  } from '../../lib/contextMemory';
-  import { contextMemoryApi } from '../../lib/contextMemoryApi';
 
   // ---------------------------------------------------------------------------
   // State
@@ -123,13 +115,6 @@
     agentProviders().filter((p) => (MATERIALIZE_PROVIDERS as readonly string[]).includes(p)),
   );
 
-  // Server-backed diagnostics & request-budget state (OT-07.04, 05, 06, 10, 13, 17).
-  let compareWithProvider = $state<ContextProvider>('codex');
-  let contextWindowTokens = $state<number>(DEFAULT_CONTEXT_WINDOW_TOKENS);
-  let minUserRequestTokens = $state<number>(DEFAULT_MIN_USER_REQUEST_TOKENS);
-  let responseHeadroomTokens = $state<number>(DEFAULT_RESPONSE_HEADROOM_TOKENS);
-  let diagRefreshSeq = $state(0);
-
   // ---------------------------------------------------------------------------
   // Load on workspace change
   // ---------------------------------------------------------------------------
@@ -155,7 +140,6 @@
       include_memory: !!c.include_memory,
       include_repo_map: !!c.include_repo_map,
       thread_context_providers: [...(c.thread_context_providers ?? [])].sort(),
-      min_user_request_tokens: Math.max(0, Number(minUserRequestTokens) || 0),
     });
   }
   let savedKey = $state('');
@@ -213,37 +197,15 @@
     skillsLoading = false; soulsLoading = false; skills = []; souls = [];
     materializing = null;
     try {
-      const hasBudgetApi =
-        typeof contextMemoryApi !== 'undefined' &&
-        typeof contextMemoryApi.getRequestBudget === 'function';
-      const budgetPromise = hasBudgetApi
-        ? contextMemoryApi.getRequestBudget(id)
-        : Promise.resolve({ request_budget: null });
-      const [cfgRes, skillsRes, soulsRes, budgetRes] = await Promise.allSettled([
-        contextApi.getWorkspaceContext(id),
-        contextApi.listSkills(),
-        contextApi.listSouls(),
-        budgetPromise,
+      const [cfgRes, skillsRes, soulsRes] = await Promise.allSettled([
+        contextApi.getWorkspaceContext(id), contextApi.listSkills(), contextApi.listSouls(),
       ]);
       if (request !== generation || wsId !== id) return;
       if (cfgRes.status === 'rejected') {
         loadError = loadErrorText(cfgRes.reason);
         return;
       }
-      if (hasBudgetApi) {
-        if (budgetRes.status === 'fulfilled' && budgetRes.value?.request_budget) {
-          const b = budgetRes.value.request_budget;
-          contextWindowTokens = b.context_window_tokens;
-          minUserRequestTokens = b.min_user_request_tokens;
-          responseHeadroomTokens = b.response_headroom_tokens;
-        } else {
-          contextWindowTokens = DEFAULT_CONTEXT_WINDOW_TOKENS;
-          minUserRequestTokens = DEFAULT_MIN_USER_REQUEST_TOKENS;
-          responseHeadroomTokens = DEFAULT_RESPONSE_HEADROOM_TOKENS;
-        }
-      }
       accept(cfgRes.value);
-      if (typeof diagRefreshSeq === 'number') diagRefreshSeq += 1;
       if (skillsRes.status === 'fulfilled') skills = skillsRes.value;
       else skillsError = loadErrorText(skillsRes.reason);
       if (soulsRes.status === 'fulfilled') souls = soulsRes.value;
@@ -293,25 +255,7 @@
       };
       const saved = await contextApi.updateWorkspaceContext(id, body);
       if (request !== generation || wsId !== id) return;
-      if (
-        typeof contextMemoryApi !== 'undefined' &&
-        typeof contextMemoryApi.putRequestBudget === 'function'
-      ) {
-        const reserve = Math.max(0, Number(minUserRequestTokens) || 0);
-        const savedBudget = await contextMemoryApi.putRequestBudget(id, {
-          context_window_tokens: contextWindowTokens,
-          min_user_request_tokens: reserve,
-          response_headroom_tokens: responseHeadroomTokens,
-        });
-        if (request !== generation || wsId !== id) return;
-        if (savedBudget?.request_budget) {
-          contextWindowTokens = savedBudget.request_budget.context_window_tokens;
-          minUserRequestTokens = savedBudget.request_budget.min_user_request_tokens;
-          responseHeadroomTokens = savedBudget.request_budget.response_headroom_tokens;
-        }
-      }
       accept(saved);
-      diagRefreshSeq += 1;
       toasts.success('Workspace context saved', 'Used when agent sessions start or restart.');
     } catch (e) {
       if (request === generation && wsId === id) {
@@ -607,19 +551,6 @@
         {/snippet}
       </SettingsGroup>
     {/if}
-
-    <ContextDiagnostics
-      wsId={wsId}
-      {editing}
-      {previewProvider}
-      {providers}
-      materializeProviders={MATERIALIZE_PROVIDERS}
-      {contextWindowTokens}
-      {responseHeadroomTokens}
-      refreshSeq={diagRefreshSeq}
-      bind:compareWithProvider
-      bind:minUserRequestTokens
-    />
   {/if}
   </PageBody>
 </div>

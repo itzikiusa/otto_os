@@ -3,9 +3,7 @@
   // selected stage, line, folds and cursor, without invoking a job action.
   import { onDestroy, onMount, untrack } from 'svelte';
   import { api } from '../../../lib/api/client';
-  import { gitApi } from '../../../lib/api/git';
-  import { copyWithToast } from '../../../lib/clipboard';
-  import type { CommitDetail, DiffResp, PrListResp, Repo, RepoFileAtRevResp } from '../../../lib/api/types';
+  import type { CommitDetail, DiffResp, PrListResp, Repo } from '../../../lib/api/types';
   import { auth } from '../../../lib/stores/auth.svelte';
   import { ws } from '../../../lib/stores/workspace.svelte';
   import { openExternal, safeHttpUrl } from '../../../lib/external';
@@ -28,22 +26,8 @@
   const repo = $derived(list.find(r => r.id === selected));
   let commit = $state.raw<CommitDetail | null>(null);
   let diff = $state.raw<DiffResp | null>(null);
-  let assertionFile = $state.raw<RepoFileAtRevResp | null>(null);
-  let assertionError = $state('');
   const compact = $derived(diff && diff.files.length === 1 && !diff.files[0].hunks_omitted &&
     !diff.truncated && (diff.total_added ?? 100) + (diff.total_deleted ?? 100) < 6);
-  const assertionSnippet = $derived.by(() => {
-    if (!ref.assertion || !assertionFile?.exists || assertionFile.binary || !assertionFile.content) return [];
-    const lines = assertionFile.content.split('\n');
-    const target = Math.max(1, Math.min(lines.length, ref.assertion.line));
-    const from = Math.max(1, target - 8);
-    const to = Math.min(lines.length, target + 8);
-    return lines.slice(from - 1, to).map((text, idx) => ({
-      no: from + idx,
-      text,
-      hit: from + idx === target,
-    }));
-  });
   let loading = $state(false);
   let error = $state('');
   let prs = $state.raw<PrListResp | null>(null);
@@ -62,8 +46,8 @@
     selected = choice;
     loading = true;
     looking = false;
-    error = prError = assertionError = '';
-    commit = prs = diff = assertionFile = null;
+    error = prError = '';
+    commit = prs = diff = null;
     if (!sha || !allowed || !scope) { loading = false; return; }
     let failure = 'Couldn’t verify the selected build. Check your Jenkins access.';
     try {
@@ -89,18 +73,6 @@
       if (signal.aborted || !allowed) return;
       diff = change;
       commit = data;
-      // OT-25.07: load the exact assertion file at the pinned revision even if unchanged in this commit.
-      if (ref.assertion) {
-        try {
-          const f = await gitApi.fileAtRev(target.id, ref.assertion.path, sha, signal);
-          if (!signal.aborted && allowed) {
-            assertionFile = f;
-            if (!f.exists) assertionError = `${ref.assertion.path} was not found at ${sha.slice(0, 12)}.`;
-          }
-        } catch {
-          if (!signal.aborted) assertionError = `Couldn’t read ${ref.assertion.path} at ${sha.slice(0, 12)}.`;
-        }
-      }
     } catch {
       if (!signal.aborted) error = failure;
     } finally {
@@ -170,35 +142,6 @@
               <button class="btn small ghost" onclick={findPrs}>Check open pull requests</button>
             {/if}
           {/if}
-          {#if ref.assertion}
-            <div class="assertion-source" data-testid="jk-assertion-source">
-              <div class="assertion-head">
-                <strong class="mono" dir="ltr">{ref.assertion.path}:{ref.assertion.line} @ {sha.slice(0, 12)}</strong>
-                <button
-                  type="button"
-                  class="btn small ghost"
-                  onclick={() => void copyWithToast(`git show ${sha}:${ref.assertion!.path}`, 'git show command')}
-                >
-                  Copy git show
-                </button>
-              </div>
-              {#if ref.assertion.message}
-                <div class="failure mono">{ref.assertion.message}</div>
-              {/if}
-              {#if assertionError}
-                <div class="dim">{assertionError}</div>
-              {:else if assertionSnippet.length > 0}
-                <div class="code-box mono" dir="ltr">
-                  {#each assertionSnippet as ln (ln.no)}
-                    <div class="code-line" class:hit={ln.hit}>
-                      <span class="lno">{ln.no}</span>
-                      <span class="ltxt">{ln.text}</span>
-                    </div>
-                  {/each}
-                </div>
-              {/if}
-            </div>
-          {/if}
           {#if diff?.files.length}
             <div class="diff" class:compact={!!compact}><DiffViewer {diff} loadFile={repoDiffFileLoader(repo.id, `commit:${sha}`)} stateKey="ci:{repo.id}:{sha}" /></div>
           {:else}
@@ -223,46 +166,4 @@
   .diff.compact { block-size: clamp(220px, 32vh, 320px); }
   .related { max-block-size: 18vh; overflow: auto; }
   .related button { max-inline-size: 100%; white-space: normal; text-align: start; block-size: auto; }
-  .assertion-source {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding-block: 8px;
-    padding-inline: 10px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
-  }
-  .assertion-head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-  .code-box {
-    max-block-size: 240px;
-    overflow: auto;
-    border: 1px solid var(--separator);
-    border-radius: var(--radius-s);
-    background: var(--bg);
-    font-size: var(--fs-xs);
-    line-height: 1.5;
-  }
-  .code-line {
-    display: grid;
-    grid-template-columns: 4em minmax(0, 1fr);
-    padding-inline: 6px;
-    white-space: pre;
-  }
-  .code-line.hit {
-    background: var(--danger-soft);
-    font-weight: 600;
-  }
-  .lno {
-    color: var(--text-dim);
-    text-align: end;
-    padding-inline-end: 8px;
-    user-select: none;
-  }
 </style>

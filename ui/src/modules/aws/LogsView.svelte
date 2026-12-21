@@ -473,11 +473,11 @@
       const r = await awsApi.logsInsightsStart(
         acctId,
         { groups: ranGroups, query, start: end - rangeMs(), end },
-        started, account.target_revision,
+        started,
       );
       if (disposed || seq !== insightsSeq) {
         // Left the view or superseded while starting: cancel the billing query.
-        void awsApi.logsInsightsStop(acctId, r.query_id, started, account.target_revision).catch(() => {});
+        void awsApi.logsInsightsStop(acctId, r.query_id, started).catch(() => {});
         return;
       }
       iRegion = started;
@@ -507,7 +507,7 @@
     insightsSeq++; // A failed stop resumes with a fresh poll for the same ID.
     stopPolling();
     try {
-      await awsApi.logsInsightsStop(account.id, id, iRegion, account.target_revision);
+      await awsApi.logsInsightsStop(account.id, id, iRegion);
       if (disposed || qid !== id) return;
       qid = null;
       iRunning = false;
@@ -559,7 +559,7 @@
     insightsSeq++;
     // Leaving the view stops a still-running Insights query (it would keep
     // scanning — and billing — with nobody polling it).
-    if (iRunning && qid) void awsApi.logsInsightsStop(account.id, qid, iRegion, account.target_revision).catch(() => {});
+    if (iRunning && qid) void awsApi.logsInsightsStop(account.id, qid, iRegion).catch(() => {});
     stopPolling();
     eventsAbort?.abort();
     groupSeq++;
@@ -716,7 +716,7 @@
               />
             {:else}
               <table class="tbl">
-                <thead><tr><th class="ts">Time (UTC)</th><th class="hide-sm">Stream</th><th>Message</th></tr></thead>
+                <thead><tr><th class="ts">Time</th><th class="hide-sm">Stream</th><th>Message</th></tr></thead>
                 <tbody>
                   {#if win.top}<tr class="tw-spacer" aria-hidden="true"><td colspan="3" style="height:{win.top}px"></td></tr>{/if}
                   {#each events.slice(win.start, win.end) as e (e.id)}
@@ -741,7 +741,7 @@
             {@const p = formatLogMessage(detail.message)}
             <div class="detail" aria-label="Event detail">
               <div class="d-head">
-                <span class="mono dim">{fmtLogTimestamp(detail.timestamp)} UTC · {region}</span>
+                <span class="mono dim">{fmtLogTimestamp(detail.timestamp)}</span>
                 <span class="mono dim d-stream" title={detail.stream}>{detail.stream}</span>
                 <span class="spacer"></span>
                 {#if ws.current}

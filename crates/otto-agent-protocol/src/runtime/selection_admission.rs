@@ -124,7 +124,6 @@ impl Drop for Admission<'_> {
         st.session.access_mode = old.access;
         st.session.capabilities = old.capabilities;
         st.switch_from = None;
-        st.pending_model_switch = None;
         // The outer fresh-context rollback restores the old provider and
         // native identity before publishing its own stopped snapshot.
         if !st.fresh_starting {

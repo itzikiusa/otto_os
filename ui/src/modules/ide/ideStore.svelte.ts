@@ -4,11 +4,9 @@
 export * from './store/ideTypes';
 
 import { api, ApiError } from '../../lib/api/client';
-import { pathToFileUri } from '../../lib/fileUri';
-import { resolveTargetPath, targetPayload, targetQuery } from './ideTargetRequest';
+import { fileUriToPath } from '../../lib/fileUri';
 import { idePreferences } from '../../lib/idePreferences.svelte';
 import { ideWorkspacePort } from '../../lib/ideWorkspacePort.svelte';
-import { appLive } from '../../lib/live';
 import { type Poller } from '../../lib/poll';
 import { lsGet, lsSet } from '../../lib/storage';
 import { SCRATCH_WORKSPACE_ID, ws } from '../../lib/stores/workspace.svelte';
@@ -35,19 +33,19 @@ import { ideFindInPath } from './search/ideFindInPathState.svelte';
 import { setParkedRunReopener } from './store/ideParkedRuns';
 import { restartRun as restartRunFlow, showIdeRun, stopIdeRun } from './store/ideRunStop';
 import { debugEnvLoaded, lspRequested, loadCollabMod, loadDebugEnvMod, loadLspMod, loadProjMod, loadRepoActionsMod } from './store/ideLazyModules';
-import type { RepoTestExecutionMode } from './store/ideRepoTestAndBuildTags';
+import { resolveRepoGoBuildTags, resolveRepoRootForPath, type RepoTestExecutionMode } from './store/ideRepoTestAndBuildTags';
 import type * as DebugEnvMod from './store/ideDebugAndEnvController';
 import { prepareLaunch } from './store/ideLaunchGuard';
 import { IdeDebugHub } from './store/ideDebugHub';
 import type {
   IdeBottomTab, IdeBreakpoint, IdeCodeAction, IdeCollabRole, IdeCollabRoom, IdeDebugSessionSnapshot,
-  IdeDiagnostic, IdeEditorHandle, IdeEditorSelectionRange, IdeEnvVar, IdeFileReadResp, IdeFsEntry, IdeGutterItem,
+  IdeDiagnostic, IdeEditorHandle, IdeEditorSelectionRange, IdeEnvVar, IdeFsEntry, IdeGutterItem,
   IdeInstalledSdk, IdeInstallJob, IdeKeymapPreset, IdeNamedProject, IdeNavLocation, IdeOpenTab,
   IdeProjectEnvironment, IdeProjectRoot, IdeQuickFix, IdeReferenceLocation, IdeRenameEdit, IdeReplaceResp,
   IdeRunConfig, IdeRunState, IdeSearchItem, IdeSearchMode, IdeShellEnvResp, IdeSymbolNode, IdeTargetSpec,
   IdeTextEdit, IdeVariable,
 } from './store/ideTypes';
-import { attachIdeAgentWriteProvenance, reconcileAgentWriteWithDisk, resolveConflictOriginForFile } from './store/ideAgentWriteProvenance';
+
 import { newPickerDraft } from './shell/pickerDraft';
 
 const DOCK_OPEN_KEY = 'otto.ide.dockOpen';
@@ -71,7 +69,6 @@ class IdeStore {
       : null;
   }
   targetOs = $state('');
-  localTreeReady?: Promise<void>;
   targetArch = $state('');
   treeRootEntries = $state.raw<IdeFsEntry[]>([]);
   childrenByDir = $state.raw<Record<string, IdeFsEntry[]>>({});
@@ -130,7 +127,9 @@ class IdeStore {
   keepTestcontainersAlive = $state(false);
   pendingTerminalCwd = $state<{ cwd: string; seq: number } | null>(null);
   bottomDockOpen = $state(lsGet(DOCK_OPEN_KEY) === '1');
-  activeBottomTab = $state<IdeBottomTab>(((['debug', 'run', 'services', 'git', 'problems', 'usages', 'find', 'terminal', 'dbwatch', 'console', 'goopt'].includes(lsGet(DOCK_TAB_KEY) ?? '') ? lsGet(DOCK_TAB_KEY) : 'run') as IdeBottomTab));
+  activeBottomTab = $state<IdeBottomTab>(
+    (['debug', 'run', 'services', 'git', 'problems', 'usages', 'find', 'terminal', 'dbwatch', 'console', 'goopt'].includes(lsGet(DOCK_TAB_KEY) ?? '') ? lsGet(DOCK_TAB_KEY) : 'run') as IdeBottomTab,
+  );
 
   // Delegated sub-store accessors (single source of truth on `envState` / `debugState` / `collabState`)
   get toolchains() { return this.envState.toolchains; } set toolchains(v) { this.envState.toolchains = v; }
@@ -231,23 +230,37 @@ class IdeStore {
   constructor() {
     onIdeTargetReset(() => { void lspRequested()?.then((m) => m.cancelLspAndSearch()); });
     onIdeTargetReset(() => this.debugHub.dropAll());
-    attachIdeAgentWriteProvenance(appLive, () => ({
-      target: this.target, sessions: ws.sessions, resolvePath: (p) => this.resolvePath(p),
-      readDiskFile: async (p) => this.target.root ? api.bg.get<IdeFileReadResp>(`/ide/fs/file?${this.targetQuery({ path: p })}`).catch(() => null) : null,
-    }));
     setParkedRunReopener((t) => {
       void (t.project_id && this.namedProjects.some((p) => p.id === t.project_id) ? this.activateProject(t.project_id) : t.kind === 'ssh' && t.connection_id ? this.setSshTarget(t.connection_id, t.root, t.connection_name ?? null) : this.setLocalTarget(t.root, t.workspace_id ?? null));
     });
-    if (typeof window !== 'undefined') window.addEventListener('otto:ide-storage-cleared', () => { this.namedProjects = []; this.activeProjectId = null; this.closedTabPaths = []; this.recentPaths = []; this.tabs = []; this.hasClosedAllTabs = false; this.clearTarget(); });
+    if (typeof window !== 'undefined') {
+      window.addEventListener('otto:ide-storage-cleared', () => {
+        this.namedProjects = []; this.activeProjectId = null; this.closedTabPaths = []; this.recentPaths = []; this.tabs = []; this.hasClosedAllTabs = false; this.clearTarget(); // nothing written back
+      });
+    }
   }
 
   private lspTabsMod: typeof import('../../lib/components/cm-ide-lsp') | null = null;
-  private syncOpenTabsToLsp(): void { this.lspTabsMod?.setIdeOpenTabPaths(this.target.root, this.tabs.map((t) => t.path)); }
+  private syncOpenTabsToLsp(): void {
+    const root = this.target.root;
+    const paths = this.tabs.map((t) => t.path);
+    if (this.lspTabsMod) {
+      this.lspTabsMod.setIdeOpenTabPaths(root, paths);
+    }
+  }
   private preloadEditorChunksForFile(filePath: string): void {
     if (typeof window === 'undefined' || !filePath) return;
-    void Promise.all([import('../../lib/components/cm-langs'), import('../../lib/components/langForPath')]).then(([l, k]) => l.loadCmLang(k.langKeyFor(filePath))).catch(() => {});
+    void Promise.all([
+      import('../../lib/components/cm-langs'),
+      import('../../lib/components/langForPath'),
+    ]).then(([l, k]) => l.loadCmLang(k.langKeyFor(filePath))).catch(() => {});
     void import('../../lib/components/cm-editor-ondemand').then((m) => m.preloadIdeLspChunks()).catch(() => {});
-    if (!this.lspTabsMod) void import('../../lib/components/cm-ide-lsp').then((m) => { this.lspTabsMod = m; this.syncOpenTabsToLsp(); }).catch(() => {});
+    if (!this.lspTabsMod) {
+      void import('../../lib/components/cm-ide-lsp').then((m) => {
+        this.lspTabsMod = m;
+        this.syncOpenTabsToLsp();
+      }).catch(() => {});
+    }
   }
 
   syncWorkspacePort(): void {
@@ -278,7 +291,6 @@ class IdeStore {
     if (next && !this.collabIsGuest) {
       const tab = this.tabs.find((t) => t.path === next); // a restored tab not read yet is read now:
       if (tab?.deferred) void this.openFile(next, { background: true }); else if (tab && !tab.loading && !tab.error) {
-        if (tab.pendingCursor) { const pc = tab.pendingCursor; tab.pendingCursor = null; this.jumpTo(next, pc.line, pc.col); }
         if (this.gutterByPath[next] === undefined) void this.loadGutter(next, this.getBuffer(next), true);
         if (this.symbolsByPath[next] === undefined) void this.loadSymbols(next, this.getBuffer(next), true);
       }
@@ -287,15 +299,30 @@ class IdeStore {
   }
 
   get targetPayload(): IdeTargetSpec {
-    return targetPayload(this.target, this.additionalRoots, this.projectRoots);
+    return {
+      kind: this.target.kind, workspace_id: this.target.workspace_id ?? null, root: this.target.root,
+      connection_id: this.target.kind === 'ssh' ? (this.target.connection_id ?? null) : null,
+      additional_roots: this.additionalRoots.length > 0 ? this.additionalRoots : undefined,
+      project_folders: this.projectRoots.map((r) => r.path),
+    };
   }
   targetQuery(extra: Record<string, string | boolean | null | undefined> = {}): string {
-    return targetQuery(this.target, extra);
+    const q = new URLSearchParams({ kind: this.target.kind, root: this.target.root });
+    if (this.target.kind === 'ssh' && this.target.connection_id) q.set('connection_id', this.target.connection_id);
+    if (this.target.workspace_id) q.set('workspace_id', this.target.workspace_id);
+    for (const [k, v] of Object.entries(extra)) if (v !== undefined && v !== null && v !== '') q.set(k, String(v));
+    return q.toString();
   }
   resolvePath(p: string): string {
     if (!p) return this.target.root;
     if (/^(?:jdt|jar):/i.test(p)) return p;
-    const resolved = resolveTargetPath(this.target.root, p);
+    let resolved = p;
+    if (/^file:/i.test(p)) {
+      resolved = fileUriToPath(p);
+    } else if (!p.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(p)) {
+      const base = this.target.root.replace(/\/+$/, '');
+      resolved = base ? `${base}/${p.replace(/^\/+/, '')}` : p;
+    }
     return this.target.kind === 'local' ? canonicalizeLocalProjectPath(resolved, this.projectRoots) : resolved;
   }
   relativePath(p: string): string { return formatRelativeToRoots(p, this.target.root, this.projectRoots); }
@@ -329,7 +356,6 @@ class IdeStore {
     if (opts.skipAutoOpen) this.hasClosedAllTabs = true;
     void this.loadEnvironments({ mode: 'fast' });
     const treePromise = fetchIdeWorkspaceTree(this, undefined, () => void loadProjMod().then((m) => m.probeWorkspaceBuildTool(this)), { deferTabRestore: true });
-    this.localTreeReady = treePromise;
     const hasUrlOverride = typeof window !== 'undefined' && /[?&](file|collab)=/.test(window.location.hash);
     const savedTabs = !opts.skipAutoOpen && !this.collabIsGuest && !hasUrlOverride ? loadWorkspaceOpenTabs(clean) : null;
     if (savedTabs && savedTabs.paths.length > 0) {
@@ -346,16 +372,12 @@ class IdeStore {
   }
 
   async setSshTarget(connectionId: string, root: string, connectionName: string | null = null): Promise<boolean> {
-    const clean = normalizeRootPath(root) || '~';
-    if (this.target.kind === 'ssh' && this.target.connection_id === connectionId && normalizeRootPath(this.target.root) === clean) {
-      if (connectionName !== null && this.target.connection_name !== connectionName) this.target = { ...this.target, connection_name: connectionName };
-      void this.loadEnvironments({ mode: 'fast' }); await this.loadTree();
-      return true;
-    }
     if (!(await this.confirmDiscardUnsaved())) return false;
+    const clean = normalizeRootPath(root) || '~';
     (await loadProjMod()).leaveProjectForSsh(this, { connection_id: connectionId, root: clean, connection_name: connectionName });
     this.resetTargetState({ kind: 'ssh', workspace_id: null, root: clean, connection_id: connectionId, connection_name: connectionName });
-    void this.loadEnvironments({ mode: 'fast' }); await this.loadTree();
+    void this.loadEnvironments({ mode: 'fast' });
+    await this.loadTree();
     return true;
   }
 
@@ -439,24 +461,13 @@ class IdeStore {
     this.revealSeq += 1; return revealPathInTree(this, target, this.revealSeq).then(() => persistIdeTreeExpansion(this));
   }
 
-  async mutateFs(op: 'mkdir' | 'create_file' | 'rename' | 'delete' | 'duplicate', path: string, destPath?: string, expectedSha?: string): Promise<boolean> {
+  async mutateFs(op: 'mkdir' | 'create_file' | 'rename' | 'delete' | 'duplicate', path: string, destPath?: string): Promise<boolean> {
     const ok = await (await loadProjMod()).performMutateFs(
       this, (p) => this.bufPerf.flush(this, p), (ps, cp) => this.evictClosedMetadata(ps, cp),
-      (p) => { this._activePath = p; }, op, path, destPath, expectedSha,
+      (p) => { this._activePath = p; }, op, path, destPath,
     );
-    if (ok) {
-      if (op === 'rename' && destPath) { const o = this.resolvePath(path), n = this.resolvePath(destPath); void import('./editor/ideEditingInsightsState.svelte').then((m) => m.ideEditingInsights.rebindSelectionsOnRename(o, n)).catch(() => {}); }
-      this.syncWorkspacePort();
-    }
+    if (ok) this.syncWorkspacePort();
     return ok;
-  }
-
-  /** Allow or keep read-only editing for a symlink whose destination escapes the project root (OT-16.17). */
-  async resolveSymlinkDisclosure(path: string, action: 'allow_edit' | 'keep_read_only'): Promise<void> {
-    const tab = this.tabs.find((t) => t.path === this.resolvePath(path)), disc = tab?.symlinkDisclosure;
-    if (!tab || !disc) return;
-    const bridge = await import('./store/ideBufferInsightsBridge');
-    if (this.tabs.includes(tab) && tab.symlinkDisclosure === disc) bridge.applySymlinkDisclosureChoice(this.target.root, tab, action);
   }
   private evictClosedMetadata(paths: string[], clearProblems = true): void {
     if (paths.length === 0) return;
@@ -473,13 +484,6 @@ class IdeStore {
     await performOpenFile(this, this.bufPerf, this.isNavigatingHistory, rawPath, opts);
     saveWorkspaceOpenTabs(this);
     this.syncWorkspacePort();
-  }
-  /** Open a historical source revision in a read-only virtual tab (OT-17.02). */
-  async openReadOnlyRevision(opts: { filePath: string; revision: string; content: string; line?: number; language?: string }): Promise<IdeOpenTab> {
-    const { openReadOnlyRevisionTab } = await import('./debug/ideSourceRevisionView');
-    const tab = openReadOnlyRevisionTab(this, { ...opts, lastAccessedAt: nextTabAccessStamp() });
-    this.syncWorkspacePort();
-    return tab;
   }
   pushNavLocation(path: string, line: number, col = 1): void {
     const res = pushNavigationHistory(this.navHistory, this.navIndex, { path, line, col });
@@ -500,7 +504,7 @@ class IdeStore {
     this.bufPerf.flushAll(this); const tab = this.tabs.find((t) => t.path === path);
     if (tab) tab.lastAccessedAt = nextTabAccessStamp();
     if (!this._activePath || !this.tabs.some((t) => t.path === this._activePath)) { this._activePath = path; this.focusedPane = 'primary'; saveWorkspaceOpenTabs(this); return; }
-    this.splitPath = path; this.splitDirection = dir; this.focusedPane = 'split'; saveWorkspaceOpenTabs(this); if (tab?.deferred && !this.collabIsGuest) void this.openFile(path, { background: true }); else if (tab?.pendingCursor) { const pc = tab.pendingCursor; tab.pendingCursor = null; this.jumpTo(path, pc.line, pc.col); }
+    this.splitPath = path; this.splitDirection = dir; this.focusedPane = 'split'; saveWorkspaceOpenTabs(this); if (tab?.deferred && !this.collabIsGuest) void this.openFile(path, { background: true });
   }
   closeSplit(): void { this.bufPerf.flushAll(this); this.splitPath = null; this.splitDirection = null; this.focusedPane = 'primary'; saveWorkspaceOpenTabs(this); this.bufPerf.cancelHiddenLoads(this); }
   setFocusedPane(pane: IdeEditorPane): void { this.focusedPane = pane === 'split' && this.splitPath ? 'split' : 'primary'; }
@@ -553,16 +557,15 @@ class IdeStore {
 
   updateCursor(path: string, info: { line: number; col: number; cursors: number; selections: { anchor: number; head: number }[] }): void {
     this.cursorInfo = info;
-    const tab = this.tabs.find((t) => t.path === this.resolvePath(path));
-    if (tab) { tab.cursor = { line: Math.max(1, Math.trunc(info.line || 1)), col: Math.max(1, Math.trunc(info.col || 1)) }; if (tab.pendingCursor && (info.line > 1 || info.col > 1)) tab.pendingCursor = null; }
     if (this.collabRoom && this.collabPeerId && this.collabPeerSecret) {
       if (this.cursorSendTimer) clearTimeout(this.cursorSendTimer);
       this.cursorSendTimer = setTimeout(() => void this.sendCursorUpdate(path, info.selections, info.line), 90);
     }
   }
-  describeConflictOrigin(path: string, diskSha256?: string | null) { return resolveConflictOriginForFile({ target: this.target, path: this.resolvePath(path), revisionSha256: diskSha256, sessions: ws.sessions }); }
-  reconcileDiskWriteProvenance(path: string, diskContent: string, diskSha256: string, baseContent: string): void { reconcileAgentWriteWithDisk({ target: this.target, path: this.resolvePath(path), diskContent, diskSha256, baseContent, sessions: ws.sessions }); }
-  async saveFile(path?: string, forceOverwrite = false, opts: { silent?: boolean } = {}): Promise<boolean> { return saveEditorFile(this, this.bufPerf, path, forceOverwrite, opts); }
+
+  async saveFile(path?: string, forceOverwrite = false, opts: { silent?: boolean } = {}): Promise<boolean> {
+    return saveEditorFile(this, this.bufPerf, path, forceOverwrite, opts);
+  }
 
   async saveAll(): Promise<boolean> {
     this.bufPerf.flushAll(this);
@@ -625,18 +628,25 @@ class IdeStore {
   switchHeaderSource(path?: string): Promise<boolean> { return import('./editor/ideHeaderSwitchAction').then((m) => m.runSwitchHeaderSource(this, path)); }
   fetchCodeActions(path: string, line: number, column: number): Promise<IdeCodeAction[]> { const owner = this.target; return loadLspMod().then((m) => owner === this.target ? m.runFetchCodeActions(this, this.bufPerf, path, line, column) : []); }
   applyCodeAction(path: string, action: IdeCodeAction | IdeQuickFix): Promise<boolean> { const owner = this.target; return loadLspMod().then((m) => owner === this.target ? m.runApplyCodeAction(this, this.bufPerf, path, action) : false); }
-  lspDocumentVersion(path: string): number | null { const resolved = this.resolvePath(path); return this.lspTabsMod?.pooledLspDocumentVersionFor(resolved.includes('://') ? resolved : pathToFileUri(resolved)) ?? null; }
-  applyWorkspaceEdit(plan: import('../../lib/components/cm-ide-lsp-workspace-edit').ParsedLspWorkspaceEdit, title?: string): Promise<boolean> { const owner = this.target; return loadLspMod().then((m) => owner === this.target ? m.runApplyWorkspaceEdit(this, this.bufPerf, plan, title) : false); }
   applyQuickFixEdits(edits: IdeTextEdit[], title?: string): Promise<boolean> { const owner = this.target; return loadLspMod().then((m) => owner === this.target ? m.runApplyQuickFixEdits(this, this.bufPerf, edits, title) : false); }
-  searchWorkspace(query: string, mode: IdeSearchMode = 'all', opts: { caseSensitive?: boolean; wholeWord?: boolean; regex?: boolean; fileGlob?: string; scopePath?: string | null; limit?: number; excludeDependencyTreesOnce?: boolean; selectedKey?: string | null; onWarmHits?: (items: IdeSearchItem[]) => void; onSearchMeta?: (meta: { activeSelectionKey: string | null; excludedCount: number }) => void } = {}): Promise<void> { const target = this.target; return loadLspMod().then((m) => target === this.target ? m.runSearchWorkspace(this, query, mode, opts) : undefined); }
+  searchWorkspace(query: string, mode: IdeSearchMode = 'all', opts: { caseSensitive?: boolean; wholeWord?: boolean; regex?: boolean; fileGlob?: string; scopePath?: string | null; limit?: number } = {}): Promise<void> {
+    const target = this.target; return loadLspMod().then((m) => target === this.target ? m.runSearchWorkspace(this, query, mode, opts) : undefined);
+  }
   replaceInWorkspace(query: string, replacement: string, dryRun: boolean, opts: { caseSensitive?: boolean; wholeWord?: boolean; regex?: boolean; fileGlob?: string; scopePath?: string | null; paths?: string[] } = {}): Promise<IdeReplaceResp | null> { const owner = this.target; return loadLspMod().then((m) => owner === this.target ? m.runReplaceInWorkspace(this, this.bufPerf, query, replacement, dryRun, opts) : null); }
-  async loadToolchains(opts: { includeCatalog?: boolean } = {}): Promise<void> { if (!this.collabIsGuest) await (await loadDebugEnvMod()).fetchToolchains(this, () => this.ensureJobsPoller(), opts); }
+
+  async loadToolchains(opts: { includeCatalog?: boolean } = {}): Promise<void> {
+    if (!this.collabIsGuest) await (await loadDebugEnvMod()).fetchToolchains(this, () => this.ensureJobsPoller(), opts);
+  }
   private ensureJobsPoller(): void { void loadDebugEnvMod().then((m) => { this.jobsPoller = m.startJobsPoller(this, this.jobsPoller, () => void this.loadToolchains({ includeCatalog: this.toolchainsOpen })); }); }
   addLocalToolchain(ecosystem: string, sdkPath: string): Promise<IdeInstalledSdk | null> { return loadDebugEnvMod().then((m) => m.registerLocalToolchain(this, ecosystem, sdkPath)); }
   async loadShellEnv(reload = false): Promise<IdeShellEnvResp | null> { return this.collabIsGuest ? null : (await loadDebugEnvMod()).fetchShellEnv(this, reload); }
   reloadShellEnv(): Promise<IdeShellEnvResp | null> { return this.loadShellEnv(true); }
   async loadEnvironments(opts: { mode?: 'fast' | 'full' } = {}): Promise<void> { if (!this.collabIsGuest) await (await loadDebugEnvMod()).fetchEnvironments(this, opts); }
   saveEnvironment(patch: Partial<IdeProjectEnvironment> & { env_vars?: IdeEnvVar[]; confirm_prod_targets?: boolean }): Promise<boolean> { const target = this.target; return loadDebugEnvMod().then((m) => target === this.target && m.persistEnvironment(this, patch)); }
+  getRepoGoBuildTags(pathOrRoot?: string | null): string[] {
+    const repo = resolveRepoRootForPath(this.target.root, this.projectRoots, pathOrRoot ?? this._activePath);
+    return resolveRepoGoBuildTags(this.projectEnv, this.target.root, repo.path);
+  }
   setRepoGoBuildTags(pathOrRoot: string, tags: readonly string[] | string): Promise<boolean> { return loadRepoActionsMod().then((m) => m.performSetRepoGoBuildTags(this, pathOrRoot, tags)); }
   runRepoTests(pathOrRoot?: string | null, mode: RepoTestExecutionMode = 'run'): Promise<void> { return loadRepoActionsMod().then((m) => m.performRunRepoTests(this, pathOrRoot, mode)); }
   saveRunConfig(cfg: Partial<IdeRunConfig> & { name: string; runner: string }): Promise<IdeRunConfig | null> { const target = this.target; return loadDebugEnvMod().then((m) => target === this.target ? m.upsertRunConfig(this, cfg) : null); }
@@ -686,9 +696,22 @@ class IdeStore {
     if (this.activeRun?.status === 'running') await this.stopRun(undefined, Boolean(this.activeRun.stopping));
     if (this.activeDebug && this.activeDebug.state !== 'terminated') await this.stopDebug();
   }
-  toggleBreakpoint(rawPath: string, rawLine: number): void { const line = Math.max(1, Math.floor(rawLine)); mutatePathBreakpoints(this, rawPath, (path, list) => list.some((b) => b.line === line) ? list.filter((b) => b.line !== line) : [...list, { path, line, enabled: true }]); }
-  updateBreakpoint(rawPath: string, rawLine: number, patch: Partial<IdeBreakpoint>): void { const line = Math.max(1, Math.floor(rawLine)); mutatePathBreakpoints(this, rawPath, (path, list) => list.some((b) => b.line === line) ? list.map((b) => (b.line === line ? { ...b, ...patch } : b)) : [...list, { path, line, enabled: true, ...patch }]); }
-  removeBreakpoint(rawPath: string, rawLine: number): void { const line = Math.max(1, Math.floor(rawLine)); mutatePathBreakpoints(this, rawPath, (_path, list) => list.filter((b) => b.line !== line)); }
+  toggleBreakpoint(rawPath: string, rawLine: number): void {
+    const line = Math.max(1, Math.floor(rawLine));
+    mutatePathBreakpoints(this, rawPath, (path, list) =>
+      list.some((b) => b.line === line) ? list.filter((b) => b.line !== line) : [...list, { path, line, enabled: true }],
+    );
+  }
+  updateBreakpoint(rawPath: string, rawLine: number, patch: Partial<IdeBreakpoint>): void {
+    const line = Math.max(1, Math.floor(rawLine));
+    mutatePathBreakpoints(this, rawPath, (path, list) =>
+      list.some((b) => b.line === line) ? list.map((b) => (b.line === line ? { ...b, ...patch } : b)) : [...list, { path, line, enabled: true, ...patch }],
+    );
+  }
+  removeBreakpoint(rawPath: string, rawLine: number): void {
+    const line = Math.max(1, Math.floor(rawLine));
+    mutatePathBreakpoints(this, rawPath, (_path, list) => list.filter((b) => b.line !== line));
+  }
   toggleMuteBreakpoints(): void { this.breakpointsMuted = !this.breakpointsMuted; void this.syncBreakpointsToSession(); }
   async syncBreakpointsToSession(): Promise<void> { await this.debugHub.syncBreakpoints(); }
   async startDebug(opts: { configId?: string; language?: string; skipProdConfirm?: boolean; launch?: IdeDebugLaunchMemo['launch'] } = {}): Promise<void> {

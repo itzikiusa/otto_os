@@ -24,8 +24,6 @@
   import { runStatus } from '../../lib/status';
   import { toasts } from '../../lib/toast.svelte';
   import { loadErrorText } from '../../lib/loadError';
-  import { objectiveGroups } from './channelReview';
-  import PersonaPreview from './PersonaPreview.svelte';
   import AgentAvatar from './AgentAvatar.svelte';
   import AgentEditSheet from './AgentEditSheet.svelte';
   import AgentAutonomy from './AgentAutonomy.svelte';
@@ -94,10 +92,6 @@
   const agent = $derived(personalAgents.agent(agentId));
   const schedules = $derived(personalAgents.schedulesByAgent[agentId] ?? []);
   const runs = $derived(personalAgents.runsByAgent[agentId] ?? []);
-  let groupByObjective = $state(false);
-  const groups = $derived(objectiveGroups(runs, agentId));
-  const history = $derived(groupByObjective ? [...groups.values()].flat() : runs);
-  const groupStarts = $derived(new Map([...groups.values()].map(group => [group[0].id, group.length])));
 
   // The agent may not be cached yet (deep link) — the list load fills it in.
   // Once per (workspace, agent): the lookup is untracked, so a list that comes
@@ -136,15 +130,13 @@
   async function resetAgent(): Promise<void> {
     if (!agent) return;
     const name = agent.name;
-    const target = agent.id;
     const typed = await confirmer.promptText(
-      `Reset “${name}”? It forgets everything it learned (memory), its chat is closed, and its routines and run history are deleted. No learned notes survive. Background context, including facts shared with channels, stays along with its persona, rules, goals and model. Type the agent’s name to confirm.`,
+      `Reset “${name}”? It forgets everything it learned (memory), its chat is closed, and its routines and run history are deleted. Its persona, rules, goals and model stay. Type the agent’s name to confirm.`,
       { title: 'Reset agent', confirmLabel: 'Reset agent', placeholder: name, mustMatch: name.trim(), danger: true },
     );
-    if (typed === null || agentId !== target) return;
+    if (typed === null) return;
     try {
-      await personalAgentsApi.reset(target, typed);
-      if (agentId !== target) return;
+      await personalAgentsApi.reset(agentId, typed);
       memoryReload += 1;
       void personalAgents.loadSchedules(agentId);
       void personalAgents.loadRuns(agentId);
@@ -504,11 +496,6 @@
           <textarea id="pa-soul-{agent.id}" class="input soul-edit" rows={Math.min(14, Math.max(5, soulDraft.split('\n').length + 1))} dir="auto"
             placeholder="Who it is and how it works — or just tell {agent.name} in chat."
             bind:value={soulDraft} oninput={() => { soulDirty = true; if (soulSave === 'saved') soulSave = ''; }} onblur={() => void saveSoul()}></textarea>
-          {#if agent.chat_session_id}
-            {#key agent.chat_session_id}
-              <PersonaPreview {agent} onapply={(text) => { soulDraft = text; soulDirty = true; void saveSoul(); }} />
-            {/key}
-          {/if}
         {:else if agent.soul_md.trim()}
           <pre class="soul" class:clamped={!soulOpen}>{agent.soul_md}</pre>
           {#if agent.soul_md.split('\n').length > 6}<button class="link" onclick={() => (soulOpen = !soulOpen)}>{soulOpen ? 'Show less' : 'Show all'}</button>{/if}
@@ -581,18 +568,11 @@
             : 'Each routine run and Run now shows here with its result. Resume the agent to let its routines run.'}
         />
       {/snippet}
-      {#if groups.size > 1}
-        <label class="group-toggle"><input type="checkbox" bind:checked={groupByObjective} /> Group runs by objective</label>
-      {/if}
       <ul class="rows">
-        {#each history as r (r.id)}
+        {#each runs as r (r.id)}
           {@const sum = (r.summary ? leadLine(r.summary) : firstLine(r.error ?? '')) || 'No summary'}
           {@const name = runNames.get(r.id) ?? ''}
-          {#if groupByObjective && groupStarts.has(r.id)}
-            <li class="group-header">{r.goal_id ? name : (routineOf(r) || (r.schedule_id ? 'Deleted routine' : 'Manual check-ins'))} · {groupStarts.get(r.id)}</li>
-          {/if}
           <li class="run" data-run-id={r.id}>
-            {#if groupByObjective}<span class="meta">{r.trigger === 'schedule' ? 'Scheduled' : r.trigger === 'manual' ? 'Manual' : 'Proactive'}</span>{/if}
             <StatusBadge status={runStatus(r.status)} variant="text" />
             <span class="run-when"><RelTime iso={r.started_at} /></span>
             <Badge label={name} title={name} />
@@ -664,8 +644,6 @@
   .pa-more > summary { cursor: pointer; font-size: var(--fs-m); font-weight: 600; color: var(--text); padding: 6px 0; }
   .pa-more > summary:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; }
   .pa-stack { display: flex; flex-direction: column; gap: 16px; }
-  .group-toggle { display: flex; align-items: center; gap: 6px; font-size: var(--fs-s); }
-  .group-header { font-weight: 600; padding-block: 12px 4px; overflow-wrap: anywhere; }
   .mono { font-family: var(--font-mono); }
   .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .tab-picker { display: none; }

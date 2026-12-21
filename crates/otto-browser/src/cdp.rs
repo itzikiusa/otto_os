@@ -16,325 +16,9 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::diagnostics::FailedResource;
 use crate::engine::{
-    BrowserEngine, EngineError, MatchedNode, Page, PageRenderMeta, PAGE_BYTE_CAP, PAGE_TIMEOUT_SECS,
+    BrowserEngine, EngineError, MatchedNode, Page, PAGE_BYTE_CAP, PAGE_TIMEOUT_SECS,
 };
-use crate::live::types::safe_segment;
-
-/// Identity boundary for browser contexts, cookies, snapshots, and storage
-/// (OT-23.02): every authenticated or workspace-scoped browser operation is
-/// partitioned strictly by `(workspace_id, user_id)`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct BrowserIdentityScope {
-    pub workspace_id: String,
-    pub user_id: String,
-}
-
-impl BrowserIdentityScope {
-    pub fn new(workspace_id: impl Into<String>, user_id: impl Into<String>) -> Self {
-        Self {
-            workspace_id: workspace_id.into(),
-            user_id: user_id.into(),
-        }
-    }
-
-    /// Canonical, delimiter-safe cache/storage partition key. Uses ASCII unit
-    /// separator (`\x1f`) plus sanitized segments so no workspace or user id
-    /// can collide with another scope.
-    pub fn scope_key(&self) -> String {
-        format!(
-            "ws:{}\x1fuser:{}",
-            safe_segment(&self.workspace_id),
-            safe_segment(&self.user_id)
-        )
-    }
-
-    pub fn matches(&self, workspace_id: &str, user_id: &str) -> bool {
-        self.workspace_id == workspace_id && self.user_id == user_id
-    }
-}
-
-const MAX_RECORDED_FAILURES: usize = 64;
-
-/// One `Document` response seen during a navigation, tagged with CDP
-/// `frameId` and `loaderId` so child iframe documents never overwrite the main
-/// frame's pre-render baseline or HTTP status (OT-23.05).
-struct DocResponseCandidate {
-    req_id: String,
-    frame_id: Option<String>,
-    loader_id: Option<String>,
-    status: Option<u16>,
-    url: String,
-}
-
-/// Per-navigation network observations collected during a single CDP load
-/// (OT-23.05 pre-render baseline, OT-23.11 failed subresources, OT-23.17 HTTP status).
-#[derive(Default)]
-struct NavTelemetry {
-    requests: HashMap<String, (String, String, Option<String>, Option<String>)>,
-    main_frame_id: Option<String>,
-    main_loader_id: Option<String>,
-    doc_responses: Vec<DocResponseCandidate>,
-    doc_request_id: Option<String>,
-    http_status: Option<u16>,
-    failed_resources: Vec<FailedResource>,
-}
-
-impl NavTelemetry {
-    fn set_nav_target(&mut self, frame_id: Option<String>, loader_id: Option<String>) {
-        if frame_id.is_some() {
-            self.main_frame_id = frame_id;
-        }
-        if loader_id.is_some() {
-            self.main_loader_id = loader_id;
-        }
-        self.recompute_main_doc();
-    }
-
-    fn record_frame_navigated(&mut self, params: &Value) {
-        let Some(frame) = params.get("frame") else {
-            return;
-        };
-        // Only top-level frames lack `parentId`.
-        let is_child = frame
-            .get("parentId")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty());
-        if is_child {
-            return;
-        }
-        if let Some(fid) = frame
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            self.main_frame_id = Some(fid.to_string());
-        }
-        if let Some(lid) = frame
-            .get("loaderId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            self.main_loader_id = Some(lid.to_string());
-        }
-        self.recompute_main_doc();
-    }
-
-    fn record_request(&mut self, params: &Value) {
-        let Some(req_id) = params.get("requestId").and_then(Value::as_str) else {
-            return;
-        };
-        let url = params
-            .pointer("/request/url")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let rtype = params
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("other")
-            .to_ascii_lowercase();
-        let frame_id = params
-            .get("frameId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let loader_id = params
-            .get("loaderId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        if rtype == "document" {
-            if self.main_frame_id.is_none() && frame_id.is_some() {
-                self.main_frame_id = frame_id.clone();
-            }
-            if self.main_loader_id.is_none() && loader_id.is_some() {
-                self.main_loader_id = loader_id.clone();
-            }
-        }
-        if self.requests.len() < 512 {
-            self.requests
-                .insert(req_id.to_string(), (url, rtype, frame_id, loader_id));
-        }
-    }
-
-    fn record_response(&mut self, params: &Value) {
-        let req_id = params
-            .get("requestId")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let recorded = self.requests.get(req_id);
-        let rtype = params
-            .get("type")
-            .and_then(Value::as_str)
-            .or_else(|| recorded.map(|(_, t, _, _)| t.as_str()))
-            .unwrap_or("other")
-            .to_ascii_lowercase();
-        let status = params
-            .pointer("/response/status")
-            .and_then(Value::as_u64)
-            .and_then(|s| u16::try_from(s).ok());
-        let url = params
-            .pointer("/response/url")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .or_else(|| recorded.map(|(u, _, _, _)| u.clone()))
-            .unwrap_or_default();
-        let frame_id = params
-            .get("frameId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| recorded.and_then(|(_, _, f, _)| f.clone()));
-        let loader_id = params
-            .get("loaderId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| recorded.and_then(|(_, _, _, l)| l.clone()));
-
-        if rtype == "document" && !req_id.is_empty() {
-            if self.main_frame_id.is_none() && frame_id.is_some() {
-                self.main_frame_id = frame_id.clone();
-            }
-            if self.main_loader_id.is_none() && loader_id.is_some() {
-                self.main_loader_id = loader_id.clone();
-            }
-            self.doc_responses.push(DocResponseCandidate {
-                req_id: req_id.to_string(),
-                frame_id,
-                loader_id,
-                status,
-                url: url.clone(),
-            });
-            self.recompute_main_doc();
-        }
-
-        if let Some(code) = status.filter(|&c| c >= 400) {
-            if self.failed_resources.len() < MAX_RECORDED_FAILURES && !url.is_empty() {
-                let status_text = params
-                    .pointer("/response/statusText")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
-                let reason = if status_text.is_empty() {
-                    format!("HTTP {code}")
-                } else {
-                    format!("HTTP {code} {status_text}")
-                };
-                self.failed_resources.push(FailedResource {
-                    source_url: String::new(),
-                    url,
-                    resource_type: rtype,
-                    status: Some(code),
-                    reason,
-                });
-            }
-        }
-    }
-
-    fn recompute_main_doc(&mut self) {
-        self.recompute_main_doc_for_url(None);
-    }
-
-    /// Select ONLY the main frame/loader's document response (taking the final
-    /// hop on the main frame if it redirected, and ignoring child iframe
-    /// documents even when they finish last — OT-23.05).
-    fn recompute_main_doc_for_url(&mut self, final_url: Option<&str>) {
-        let mut chosen: Option<&DocResponseCandidate> = None;
-
-        if self.main_frame_id.is_some() || self.main_loader_id.is_some() {
-            for cand in &self.doc_responses {
-                let frame_ok = match (&self.main_frame_id, &cand.frame_id) {
-                    (Some(mf), Some(cf)) => mf == cf,
-                    (Some(_), None) => true,
-                    (None, _) => true,
-                };
-                let loader_ok = match (&self.main_loader_id, &cand.loader_id) {
-                    (Some(ml), Some(cl)) => ml == cl,
-                    (Some(_), None) => true,
-                    (None, _) => true,
-                };
-                if frame_ok && loader_ok {
-                    chosen = Some(cand);
-                }
-            }
-        }
-
-        if chosen.is_none() {
-            if let Some(target_url) = final_url.filter(|u| !u.is_empty()) {
-                chosen = self
-                    .doc_responses
-                    .iter()
-                    .rev()
-                    .find(|c| c.url == target_url);
-            }
-        }
-
-        if chosen.is_none() {
-            // Minimal engines without frameId/loaderId: keep the first non-3xx
-            // main document response rather than letting a late iframe overwrite it.
-            chosen = self
-                .doc_responses
-                .iter()
-                .find(|c| c.status.is_none_or(|s| !(300..400).contains(&s)))
-                .or_else(|| self.doc_responses.first());
-        }
-
-        if let Some(c) = chosen {
-            self.doc_request_id = Some(c.req_id.clone());
-            self.http_status = c.status;
-        }
-    }
-
-    fn record_loading_failed(&mut self, params: &Value) {
-        if self.failed_resources.len() >= MAX_RECORDED_FAILURES {
-            return;
-        }
-        let req_id = params
-            .get("requestId")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let (url, recorded_type) = self
-            .requests
-            .get(req_id)
-            .map(|(u, t, _, _)| (u.clone(), t.clone()))
-            .unwrap_or_else(|| (String::new(), "other".to_string()));
-        let rtype = params
-            .get("type")
-            .and_then(Value::as_str)
-            .map(str::to_ascii_lowercase)
-            .unwrap_or(recorded_type);
-        let error_text = params
-            .get("errorText")
-            .and_then(Value::as_str)
-            .unwrap_or("Network load failed")
-            .trim()
-            .to_string();
-        if !url.is_empty() {
-            self.failed_resources.push(FailedResource {
-                source_url: String::new(),
-                url,
-                resource_type: rtype,
-                status: None,
-                reason: error_text,
-            });
-        }
-    }
-
-    fn into_meta(mut self, final_url: &str, pre_render_markdown: Option<String>) -> PageRenderMeta {
-        for r in &mut self.failed_resources {
-            r.source_url = final_url.to_string();
-        }
-        PageRenderMeta {
-            pre_render_markdown,
-            failed_resources: self.failed_resources,
-            http_status: self.http_status,
-            cookie_expires_at_epoch_secs: None,
-        }
-    }
-}
 
 #[derive(Debug, thiserror::Error)]
 pub enum CdpError {
@@ -514,14 +198,10 @@ impl CdpClient {
                     }
                 } else if let Some(method) = v.get("method").and_then(Value::as_str) {
                     let method = method.to_string();
-                    // Consume navigation, interception, and network diagnostic events.
+                    // Only navigation/interception events are consumed.
                     if matches!(
                         method.as_str(),
-                        "Fetch.requestPaused"
-                            | "Page.loadEventFired"
-                            | "Network.requestWillBeSent"
-                            | "Network.responseReceived"
-                            | "Network.loadingFailed"
+                        "Fetch.requestPaused" | "Page.loadEventFired"
                     ) && events_tx.try_send((method, v["params"].take())).is_err()
                     {
                         break;
@@ -632,65 +312,10 @@ impl CdpClient {
         Ok(())
     }
 
-    /// Best-effort `Network.enable` for collecting same-navigation HTTP status,
-    /// pre-render document HTML, and subresource failures (OT-23.05/11/17).
-    pub async fn enable_network(&self, session_id: &str) -> Result<(), CdpError> {
-        self.call("Network.enable", json!({}), Some(session_id))
-            .await?;
-        Ok(())
-    }
-
-    /// Best-effort `Network.getResponseBody` for the document's pre-JS initial
-    /// HTML payload (OT-23.05). Returns `None` if unsupported or base64-only.
-    pub async fn get_response_body(&self, session_id: &str, request_id: &str) -> Option<String> {
-        let val = self
-            .call(
-                "Network.getResponseBody",
-                json!({"requestId": request_id}),
-                Some(session_id),
-            )
-            .await
-            .ok()?;
-        if val
-            .get("base64Encoded")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            return None;
-        }
-        let body = val.get("body").and_then(Value::as_str)?;
-        if body.len() > PAGE_BYTE_CAP {
-            return None;
-        }
-        Some(body.to_string())
-    }
-
     pub async fn navigate(&self, session_id: &str, url: &str) -> Result<(), CdpError> {
-        let _ = self.navigate_with_ids(session_id, url).await?;
-        Ok(())
-    }
-
-    /// Navigate `session_id` to `url` and return the main `(frameId, loaderId)`
-    /// reported by `Page.navigate` so document telemetry ignores child iframes.
-    async fn navigate_with_ids(
-        &self,
-        session_id: &str,
-        url: &str,
-    ) -> Result<(Option<String>, Option<String>), CdpError> {
-        let val = self
-            .call("Page.navigate", json!({"url": url}), Some(session_id))
+        self.call("Page.navigate", json!({"url": url}), Some(session_id))
             .await?;
-        let frame_id = val
-            .get("frameId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let loader_id = val
-            .get("loaderId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        Ok((frame_id, loader_id))
+        Ok(())
     }
 
     /// Turn on CDP request interception (`Fetch.enable`, request stage, every
@@ -709,55 +334,33 @@ impl CdpClient {
     }
 
     /// Drain events until `Page.loadEventFired` arrives, or `timeout` elapses,
-    /// answering every `Fetch.requestPaused` event while waiting and recording
-    /// same-navigation network telemetry (document request id, HTTP status,
-    /// subresource failures) for OT-23.05 / OT-23.11 / OT-23.17.
+    /// answering every `Fetch.requestPaused` event while waiting: when `guard` is set the
+    /// request's URL is vetted through `otto-netguard` (see
+    /// [`request_allowed`]) and continued or failed (`BlockedByClient`); a
+    /// refused *document* request (the navigation itself or a redirect hop)
+    /// ends the wait with [`CdpError::Blocked`]. With `guard` off paused
+    /// requests are simply continued.
     pub async fn pump_until_load(
         &self,
         session_id: &str,
         timeout: Duration,
         guard: bool,
     ) -> Result<(), CdpError> {
-        let _ = self
-            .pump_until_load_with_telemetry(session_id, timeout, guard)
-            .await?;
-        Ok(())
-    }
-
-    async fn pump_until_load_with_telemetry(
-        &self,
-        session_id: &str,
-        timeout: Duration,
-        guard: bool,
-    ) -> Result<NavTelemetry, CdpError> {
         let deadline = tokio::time::Instant::now() + timeout;
         let mut events = self.events.lock().await;
         // Per-navigation verdict cache keyed by scheme://host:port, so a page
         // with 100 subresources on one CDN costs one DNS vetting, not 100.
         let mut verdicts: HashMap<String, bool> = HashMap::new();
-        let mut telemetry = NavTelemetry::default();
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 return Err(CdpError::Timeout("Page.loadEventFired".into()));
             }
             match tokio::time::timeout(remaining, events.recv()).await {
-                Ok(Some((method, _))) if method == "Page.loadEventFired" => return Ok(telemetry),
+                Ok(Some((method, _))) if method == "Page.loadEventFired" => return Ok(()),
                 Ok(Some((method, params))) if method == "Fetch.requestPaused" => {
                     self.answer_paused(session_id, &params, guard, &mut verdicts)
                         .await?;
-                }
-                Ok(Some((method, params))) if method == "Page.frameNavigated" => {
-                    telemetry.record_frame_navigated(&params);
-                }
-                Ok(Some((method, params))) if method == "Network.requestWillBeSent" => {
-                    telemetry.record_request(&params);
-                }
-                Ok(Some((method, params))) if method == "Network.responseReceived" => {
-                    telemetry.record_response(&params);
-                }
-                Ok(Some((method, params))) if method == "Network.loadingFailed" => {
-                    telemetry.record_loading_failed(&params);
                 }
                 Ok(Some(_)) => continue,
                 Ok(None) => return Err(CdpError::Closed),
@@ -1041,18 +644,6 @@ impl LightpandaEngine {
         session_id: &str,
         url: &str,
     ) -> Result<String, EngineError> {
-        let (href, _) = self
-            .navigate_guarded_with_telemetry(client, session_id, url)
-            .await?;
-        Ok(href)
-    }
-
-    async fn navigate_guarded_with_telemetry(
-        &self,
-        client: &CdpClient,
-        session_id: &str,
-        url: &str,
-    ) -> Result<(String, NavTelemetry), EngineError> {
         if self.guard {
             if !self.interception_ok() {
                 return Err(unsupported_interception());
@@ -1072,27 +663,24 @@ impl LightpandaEngine {
                 Err(e) => return Err(cdp_err(e)),
             }
         }
-        let nav = client.navigate_with_ids(session_id, url);
-        let load = client.pump_until_load_with_telemetry(
+        let nav = client.navigate(session_id, url);
+        let load = client.pump_until_load(
             session_id,
             Duration::from_secs(PAGE_TIMEOUT_SECS),
             self.guard,
         );
         tokio::pin!(nav);
         tokio::pin!(load);
-        let (mut telemetry, (nav_frame_id, nav_loader_id)) = tokio::select! {
+        tokio::select! {
             r = &mut load => {
-                let t = r.map_err(cdp_err)?;
-                let ids = nav.await.map_err(cdp_err)?;
-                (t, ids)
+                r.map_err(cdp_err)?;
+                nav.await.map_err(cdp_err)?;
             }
             r = &mut nav => {
-                let ids = r.map_err(cdp_err)?;
-                let t = load.await.map_err(cdp_err)?;
-                (t, ids)
+                r.map_err(cdp_err)?;
+                load.await.map_err(cdp_err)?;
             }
-        };
-        telemetry.set_nav_target(nav_frame_id, nav_loader_id);
+        }
         let href = client
             .evaluate(session_id, "location.href")
             .await
@@ -1101,84 +689,7 @@ impl LightpandaEngine {
         if self.guard && !request_allowed(href).await {
             return Err(cdp_err(CdpError::Blocked(host_for_error(href))));
         }
-        telemetry.recompute_main_doc_for_url(Some(href));
-        Ok((href.to_string(), telemetry))
-    }
-
-    /// Navigate and snapshot `url` inside a STRICTLY isolated CDP browser
-    /// context bound to `scope = (workspace_id, user_id)`. Unlike the
-    /// legacy unscoped `fetch_page`, this fails closed if the engine cannot
-    /// create an isolated context so cookies/storage can never leak across
-    /// workspace or user boundaries.
-    pub async fn fetch_page_scoped(
-        &self,
-        scope: &BrowserIdentityScope,
-        url: &str,
-    ) -> Result<Page, EngineError> {
-        let (page, _) = self.fetch_page_scoped_with_meta(scope, url).await?;
-        Ok(page)
-    }
-
-    /// Scoped CDP fetch returning both the settled [`Page`] and same-navigation
-    /// [`PageRenderMeta`] (pre-render baseline, failed resources, HTTP status).
-    pub async fn fetch_page_scoped_with_meta(
-        &self,
-        scope: &BrowserIdentityScope,
-        url: &str,
-    ) -> Result<(Page, PageRenderMeta), EngineError> {
-        let (final_url, html, meta) = tokio::time::timeout(
-            Duration::from_secs(PAGE_TIMEOUT_SECS),
-            self.navigate_and_snapshot_scoped_inner(scope, url),
-        )
-        .await
-        .unwrap_or(Err(EngineError::Timeout(PAGE_TIMEOUT_SECS)))?;
-        let page = crate::build_page(&final_url, html, false, self.name()).await?;
-        Ok((page, meta))
-    }
-
-    async fn navigate_and_snapshot_scoped_inner(
-        &self,
-        scope: &BrowserIdentityScope,
-        url: &str,
-    ) -> Result<(String, String, PageRenderMeta), EngineError> {
-        let client = Arc::new(CdpClient::connect(&self.cdp_url).await.map_err(cdp_err)?);
-        let mut guard = CdpCleanupGuard::new(client.clone());
-        let ctx = match client.create_browser_context().await {
-            Ok(id) => {
-                guard.set_ctx(id.clone());
-                id
-            }
-            Err(e) => {
-                guard.cleanup().await;
-                return Err(EngineError::Unavailable(format!(
-                    "browser engine cannot create an isolated context for scope {}: {e}",
-                    scope.scope_key()
-                )));
-            }
-        };
-        let result = self
-            .drive_in_with_meta(&client, url, Some(&ctx), &mut guard)
-            .await;
-        guard.cleanup().await;
-        let (final_url, html, meta) = result?;
-        if html.len() > PAGE_BYTE_CAP {
-            return Err(EngineError::TooLarge(PAGE_BYTE_CAP));
-        }
-        Ok((final_url, html, meta))
-    }
-
-    /// Scoped sign-in bound to `(workspace_id, user_id)`. Enforces an isolated
-    /// browser context (never the default context) and disposes it immediately
-    /// after completing the login check.
-    pub async fn login_scoped(
-        &self,
-        scope: &BrowserIdentityScope,
-        url: &str,
-        username: &str,
-        password: &str,
-    ) -> Result<bool, EngineError> {
-        let _scope_key = scope.scope_key();
-        self.login_flow(url, username, password).await
+        Ok(href.to_string())
     }
 
     /// Caller must netguard-check `url` first — see crate docs.
@@ -1251,17 +762,6 @@ impl LightpandaEngine {
         ctx: Option<&str>,
         guard: &mut CdpCleanupGuard,
     ) -> Result<(String, String), EngineError> {
-        let (final_url, html, _) = self.drive_in_with_meta(client, url, ctx, guard).await?;
-        Ok((final_url, html))
-    }
-
-    async fn drive_in_with_meta(
-        &self,
-        client: &CdpClient,
-        url: &str,
-        ctx: Option<&str>,
-        guard: &mut CdpCleanupGuard,
-    ) -> Result<(String, String, PageRenderMeta), EngineError> {
         let target_id = client
             .create_target_in("about:blank", ctx)
             .await
@@ -1269,25 +769,12 @@ impl LightpandaEngine {
         guard.set_target(target_id.clone());
         let session_id = client.attach_to_target(&target_id).await.map_err(cdp_err)?;
         client.enable_page(&session_id).await.map_err(cdp_err)?;
-        // Best-effort network observation for pre-render baseline, HTTP status,
-        // and failed subresource collection (OT-23.05, OT-23.11, OT-23.17).
-        let _ = client.enable_network(&session_id).await;
-        let (final_url, telemetry) = self
-            .navigate_guarded_with_telemetry(client, &session_id, url)
-            .await?;
+        let url = self.navigate_guarded(client, &session_id, url).await?;
         let html = client
             .evaluate_outer_html(&session_id)
             .await
             .map_err(cdp_err)?;
-        let pre_render_markdown = match telemetry.doc_request_id.as_deref() {
-            Some(req_id) => client
-                .get_response_body(&session_id, req_id)
-                .await
-                .map(|raw_html| crate::extract::page_markdown(&raw_html, &final_url)),
-            None => None,
-        };
-        let meta = telemetry.into_meta(&final_url, pre_render_markdown);
-        Ok((final_url, html, meta))
+        Ok((url, html))
     }
 
     /// Caller must netguard-check `url` first — see crate docs.
@@ -1545,26 +1032,6 @@ impl BrowserEngine for LightpandaEngine {
     async fn fetch_page(&self, url: &str) -> Result<Page, EngineError> {
         let (url, html) = self.navigate_and_snapshot(url).await?;
         crate::build_page(&url, html, false, self.name()).await
-    }
-
-    /// Identity-scoped fetch: enforces an isolated CDP browser context and
-    /// refuses to fall back to the shared default context (OT-23.02).
-    async fn fetch_page_scoped(
-        &self,
-        scope: &BrowserIdentityScope,
-        url: &str,
-    ) -> Result<Page, EngineError> {
-        LightpandaEngine::fetch_page_scoped(self, scope, url).await
-    }
-
-    /// Identity-scoped fetch with same-navigation render telemetry
-    /// (OT-23.02, OT-23.05, OT-23.11, OT-23.17).
-    async fn fetch_page_scoped_with_meta(
-        &self,
-        scope: &BrowserIdentityScope,
-        url: &str,
-    ) -> Result<(Page, PageRenderMeta), EngineError> {
-        LightpandaEngine::fetch_page_scoped_with_meta(self, scope, url).await
     }
 
     /// Caller must netguard-check `url` first — see crate docs.
@@ -1915,424 +1382,6 @@ mod tests {
         assert!(
             matches!(err, EngineError::TooLarge(PAGE_BYTE_CAP)),
             "{err:?}"
-        );
-    }
-
-    #[test]
-    fn identity_scope_keys_partition_workspaces_and_users() {
-        let a1 = BrowserIdentityScope::new("ws-1", "alice");
-        let b1 = BrowserIdentityScope::new("ws-1", "bob");
-        let a2 = BrowserIdentityScope::new("ws-2", "alice");
-        assert_ne!(a1.scope_key(), b1.scope_key());
-        assert_ne!(a1.scope_key(), a2.scope_key());
-        assert_ne!(b1.scope_key(), a2.scope_key());
-        assert!(a1.matches("ws-1", "alice"));
-        assert!(!a1.matches("ws-1", "bob"));
-        assert!(!a1.matches("ws-2", "alice"));
-    }
-
-    #[tokio::test]
-    async fn scoped_fetch_requires_isolated_context_and_disposes_per_identity() {
-        // Without context isolation, scoped fetch fails closed (never falls back to shared default).
-        let (url_no_ctx, _log) = fake_lightpanda(false).await;
-        let engine_no_ctx = LightpandaEngine::new(url_no_ctx);
-        let scope_a = BrowserIdentityScope::new("ws-1", "alice");
-        let err = engine_no_ctx
-            .fetch_page_scoped(&scope_a, "https://8.8.8.8/")
-            .await
-            .unwrap_err();
-        assert!(matches!(err, EngineError::Unavailable(_)), "{err:?}");
-
-        // With context isolation, two identities each create and dispose their own browser context.
-        let (url_ctx, log) = fake_lightpanda(true).await;
-        let engine = LightpandaEngine::new(url_ctx);
-        let scope_b = BrowserIdentityScope::new("ws-2", "bob");
-        assert!(engine
-            .fetch_page_scoped(&scope_a, "https://8.8.8.8/")
-            .await
-            .is_ok());
-        assert!(engine
-            .fetch_page_scoped(&scope_b, "https://8.8.8.8/")
-            .await
-            .is_ok());
-        let events = log.lock().unwrap().clone();
-        let created = events
-            .iter()
-            .filter(|(m, _)| m == "Target.createBrowserContext")
-            .count();
-        let disposed = events
-            .iter()
-            .filter(|(m, _)| m == "Target.disposeBrowserContext")
-            .count();
-        assert_eq!(created, 2);
-        assert_eq!(disposed, 2);
-    }
-
-    #[tokio::test]
-    async fn service_identity_reads_queries_and_refresh_degrade_to_stateless_when_cdp_refuses_isolation(
-    ) {
-        let (url_no_ctx, log) = fake_lightpanda(false).await;
-        let engine = LightpandaEngine::new(url_no_ctx);
-        let fallback = crate::FallbackEngine::from_static(
-            "<html><head><title>Stateless</title></head><body><p id=\"sla\">99.95%</p></body></html>",
-        );
-        let svc = crate::BrowserService::with_engines(Arc::new(engine), fallback);
-
-        let (pa, _prova) = svc
-            .page_for_identity("ws-1", "alice", "https://8.8.8.8/app", false)
-            .await
-            .unwrap();
-        assert_eq!(pa.engine, "fallback");
-        assert!(pa.degraded);
-
-        let (pb, _provb) = svc
-            .page_for_identity("ws-1", "bob", "https://8.8.8.8/app", false)
-            .await
-            .unwrap();
-        assert_eq!(pb.engine, "fallback");
-
-        // Explicit one-off refresh (`preserve_cache: true`) also uses isolated path.
-        let (pref, _provr, from_cache) = svc
-            .page_for_identity_detailed("ws-1", "alice", "https://8.8.8.8/app", true, true)
-            .await
-            .unwrap();
-        assert!(!from_cache);
-        assert_eq!(pref.engine, "fallback");
-
-        // Selector query for identity also routes through isolated path.
-        let matches = svc
-            .query_for_identity("ws-1", "bob", "https://8.8.8.8/app", "#sla", true)
-            .await
-            .unwrap();
-        assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0].text, "99.95%");
-
-        // Crucial OT-23.02 invariant: Target.createTarget was NEVER called on the
-        // default browser context for any of alice's or bob's reads/queries/refreshes.
-        let events = log.lock().unwrap().clone();
-        assert!(
-            events
-                .iter()
-                .any(|(m, _)| m == "Target.createBrowserContext"),
-            "must attempt isolated browser context first"
-        );
-        assert!(
-            !events.iter().any(|(m, _)| m == "Target.createTarget"),
-            "must never open a target in the shared default context when isolation is refused: {events:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn scoped_cdp_fetch_captures_prerender_baseline_failed_resources_and_isolates_second_page(
-    ) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
-                tokio::spawn(async move {
-                    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-                    let mut current_url = String::new();
-                    while let Some(Ok(Message::Text(t))) = ws.next().await {
-                        let v: Value = serde_json::from_str(&t).unwrap();
-                        let method = v["method"].as_str().unwrap_or("").to_string();
-                        let id = v["id"].clone();
-                        let reply = match method.as_str() {
-                            "Target.createBrowserContext" => {
-                                json!({"id": id, "result": {"browserContextId": "CTX_NET"}})
-                            }
-                            "Target.createTarget" => {
-                                json!({"id": id, "result": {"targetId": "T_NET"}})
-                            }
-                            "Target.attachToTarget" => {
-                                json!({"id": id, "result": {"sessionId": "S_NET"}})
-                            }
-                            "Page.navigate" => {
-                                current_url = v["params"]["url"].as_str().unwrap_or("").to_string();
-                                json!({"id": id, "result": {}})
-                            }
-                            "Runtime.evaluate" => {
-                                let expr = v["params"]["expression"].as_str().unwrap_or("");
-                                let value = if expr == "location.href" {
-                                    json!(current_url)
-                                } else if current_url.ends_with("/alpha") {
-                                    json!("<html><head><title>Alpha</title></head><body><div id=\"sla\">SLA: 99.95%</div></body></html>")
-                                } else {
-                                    json!("<html><head><title>Beta</title></head><body><p>Clean Beta</p></body></html>")
-                                };
-                                json!({"id": id, "result": {"result": {"value": value}}})
-                            }
-                            "Network.getResponseBody" => {
-                                let body = if current_url.ends_with("/alpha") {
-                                    "<html><head><title>Alpha</title></head><body><div id=\"sla\">Loading SLA placeholder...</div></body></html>"
-                                } else {
-                                    "<html><head><title>Beta</title></head><body><p>Clean Beta</p></body></html>"
-                                };
-                                json!({"id": id, "result": {"body": body, "base64Encoded": false}})
-                            }
-                            _ => json!({"id": id, "result": {}}),
-                        };
-                        ws.send(Message::Text(reply.to_string().into()))
-                            .await
-                            .unwrap();
-                        if method == "Page.navigate" {
-                            // Emit document responseReceived + failures on /alpha only.
-                            let doc_resp = json!({
-                                "method": "Network.responseReceived",
-                                "sessionId": "S_NET",
-                                "params": {
-                                    "requestId": "req-doc",
-                                    "type": "Document",
-                                    "response": {"url": current_url, "status": 200, "statusText": "OK"}
-                                }
-                            });
-                            ws.send(Message::Text(doc_resp.to_string().into()))
-                                .await
-                                .unwrap();
-                            if current_url.ends_with("/alpha") {
-                                let img_404 = json!({
-                                    "method": "Network.responseReceived",
-                                    "sessionId": "S_NET",
-                                    "params": {
-                                        "requestId": "req-img",
-                                        "type": "Image",
-                                        "response": {
-                                            "url": "https://8.8.8.8/missing.png",
-                                            "status": 404,
-                                            "statusText": "Not Found"
-                                        }
-                                    }
-                                });
-                                let xhr_req = json!({
-                                    "method": "Network.requestWillBeSent",
-                                    "sessionId": "S_NET",
-                                    "params": {
-                                        "requestId": "req-api",
-                                        "type": "Fetch",
-                                        "request": {"url": "https://8.8.8.8/api/metrics"}
-                                    }
-                                });
-                                let xhr_fail = json!({
-                                    "method": "Network.loadingFailed",
-                                    "sessionId": "S_NET",
-                                    "params": {
-                                        "requestId": "req-api",
-                                        "type": "Fetch",
-                                        "errorText": "net::ERR_CONNECTION_REFUSED"
-                                    }
-                                });
-                                ws.send(Message::Text(img_404.to_string().into()))
-                                    .await
-                                    .unwrap();
-                                ws.send(Message::Text(xhr_req.to_string().into()))
-                                    .await
-                                    .unwrap();
-                                ws.send(Message::Text(xhr_fail.to_string().into()))
-                                    .await
-                                    .unwrap();
-                            }
-                            let load_ev = json!({"method": "Page.loadEventFired", "sessionId": "S_NET", "params": {}});
-                            ws.send(Message::Text(load_ev.to_string().into()))
-                                .await
-                                .unwrap();
-                        }
-                    }
-                });
-            }
-        });
-
-        let engine = LightpandaEngine::new(format!("ws://127.0.0.1:{port}"));
-        let svc = crate::BrowserService::with_engines(
-            Arc::new(engine),
-            crate::FallbackEngine::from_static(""),
-        );
-
-        let (page_a, _pa, _cached_a, meta_a) = svc
-            .page_for_identity_with_meta("ws-1", "alice", "https://8.8.8.8/alpha", false, false)
-            .await
-            .unwrap();
-        assert_eq!(meta_a.http_status, Some(200));
-        let diag_a = crate::build_page_diagnostics(
-            "https://8.8.8.8/alpha",
-            &page_a.url,
-            &page_a.html,
-            &page_a.markdown,
-            page_a.degraded,
-            meta_a.pre_render_markdown.as_deref(),
-            &meta_a.failed_resources,
-        );
-        assert!(diag_a.js_render_diff.baseline_available);
-        assert!(diag_a.js_render_diff.changed);
-        assert!(diag_a
-            .js_render_diff
-            .sample_additions
-            .iter()
-            .any(|l| l.contains("99.95%")));
-        assert!(diag_a
-            .js_render_diff
-            .sample_removals
-            .iter()
-            .any(|l| l.contains("Loading SLA placeholder")));
-        assert!(diag_a.partial_load.partial);
-        assert_eq!(diag_a.partial_load.failed_count, 2);
-        assert!(diag_a
-            .partial_load
-            .resources
-            .iter()
-            .all(|r| r.source_url == "https://8.8.8.8/alpha"));
-
-        // Second page must not inherit Alpha's failures.
-        let (page_b, _pb, _cached_b, meta_b) = svc
-            .page_for_identity_with_meta("ws-1", "alice", "https://8.8.8.8/beta", false, false)
-            .await
-            .unwrap();
-        let diag_b = crate::build_page_diagnostics(
-            "https://8.8.8.8/beta",
-            &page_b.url,
-            &page_b.html,
-            &page_b.markdown,
-            page_b.degraded,
-            meta_b.pre_render_markdown.as_deref(),
-            &meta_b.failed_resources,
-        );
-        assert!(!diag_b.partial_load.partial);
-        assert_eq!(diag_b.partial_load.failed_count, 0);
-        assert!(!diag_b.js_render_diff.changed);
-        assert!(diag_b.js_render_diff.baseline_available);
-    }
-
-    #[tokio::test]
-    async fn ot23_05_child_iframe_document_finishing_last_does_not_overwrite_main_baseline_or_status(
-    ) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-                    while let Some(Ok(Message::Text(raw))) = ws.next().await {
-                        let req: Value = serde_json::from_str(&raw).unwrap();
-                        let id = req["id"].as_u64().unwrap();
-                        let method = req["method"].as_str().unwrap();
-                        let result = match method {
-                            "Target.createBrowserContext" => json!({"browserContextId": "C_IFR"}),
-                            "Target.createTarget" => json!({"targetId": "T_IFR"}),
-                            "Target.attachToTarget" => json!({"sessionId": "S_IFR"}),
-                            "Page.navigate" => json!({
-                                "frameId": "frame-main",
-                                "loaderId": "loader-main"
-                            }),
-                            "Network.getResponseBody" => {
-                                let req_id = req["params"]["requestId"].as_str().unwrap_or("");
-                                if req_id == "req-main-doc" {
-                                    json!({
-                                        "body": "<html><body><main><h1>Static Article</h1><p>Parent body text stays unchanged.</p></main></body></html>",
-                                        "base64Encoded": false
-                                    })
-                                } else {
-                                    json!({
-                                        "body": "<html><body><div>Completely different child iframe ad</div></body></html>",
-                                        "base64Encoded": false
-                                    })
-                                }
-                            }
-                            "Runtime.evaluate" => {
-                                let expr = req["params"]["expression"].as_str().unwrap_or("");
-                                if expr == "location.href" {
-                                    json!({"result": {"value": "https://8.8.8.8/static-with-iframe"}})
-                                } else {
-                                    json!({"result": {"value": "<html><body><main><h1>Static Article</h1><p>Parent body text stays unchanged.</p></main></body></html>"}})
-                                }
-                            }
-                            _ => json!({}),
-                        };
-                        let reply = json!({"id": id, "result": result});
-                        ws.send(Message::Text(reply.to_string().into()))
-                            .await
-                            .unwrap();
-                        if method == "Page.navigate" {
-                            // Main document responds first (200 OK).
-                            let main_resp = json!({
-                                "method": "Network.responseReceived",
-                                "sessionId": "S_IFR",
-                                "params": {
-                                    "requestId": "req-main-doc",
-                                    "frameId": "frame-main",
-                                    "loaderId": "loader-main",
-                                    "type": "Document",
-                                    "response": {
-                                        "url": "https://8.8.8.8/static-with-iframe",
-                                        "status": 200
-                                    }
-                                }
-                            });
-                            // Child iframe document responds AFTER parent with different frame/loader and 401!
-                            let child_resp = json!({
-                                "method": "Network.responseReceived",
-                                "sessionId": "S_IFR",
-                                "params": {
-                                    "requestId": "req-child-iframe",
-                                    "frameId": "frame-child-1",
-                                    "loaderId": "loader-child-1",
-                                    "type": "Document",
-                                    "response": {
-                                        "url": "https://8.8.8.8/embed/widget",
-                                        "status": 401,
-                                        "statusText": "Unauthorized"
-                                    }
-                                }
-                            });
-                            let load_ev = json!({"method": "Page.loadEventFired", "sessionId": "S_IFR", "params": {}});
-                            ws.send(Message::Text(main_resp.to_string().into()))
-                                .await
-                                .unwrap();
-                            ws.send(Message::Text(child_resp.to_string().into()))
-                                .await
-                                .unwrap();
-                            ws.send(Message::Text(load_ev.to_string().into()))
-                                .await
-                                .unwrap();
-                        }
-                    }
-                });
-            }
-        });
-
-        let engine = LightpandaEngine::new(format!("ws://127.0.0.1:{port}"));
-        let svc = crate::BrowserService::with_engines(
-            Arc::new(engine),
-            crate::FallbackEngine::from_static(""),
-        );
-        let (page, _prov, _cached, meta) = svc
-            .page_for_identity_with_meta(
-                "ws-1",
-                "alice",
-                "https://8.8.8.8/static-with-iframe",
-                false,
-                false,
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            meta.http_status,
-            Some(200),
-            "child iframe 401 must not overwrite main document 200 status"
-        );
-        let diag = crate::build_page_diagnostics(
-            "https://8.8.8.8/static-with-iframe",
-            &page.url,
-            &page.html,
-            &page.markdown,
-            page.degraded,
-            meta.pre_render_markdown.as_deref(),
-            &meta.failed_resources,
-        );
-        assert!(diag.js_render_diff.baseline_available);
-        assert!(
-            !diag.js_render_diff.changed,
-            "static parent document must not be misattributed to JS when child iframe finishes last"
         );
     }
 }

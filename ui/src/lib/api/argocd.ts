@@ -48,12 +48,10 @@ export const argocdApi = {
   apps: (id: string, signal?: AbortSignal) => api.get<ArgoCdApp[]>(`${con(id)}/apps`, signal),
   app: (r: ArgoAppRef, signal?: AbortSignal) => api.get<ArgoCdAppDetail>(app(r), signal),
   tree: (r: ArgoAppRef, signal?: AbortSignal) => api.get<ArgoCdTree>(app(r, '/tree'), signal),
-  windows: (r: ArgoAppRef) => api.get<ArgoCdAppDetail>(app(r, '', {windows:true})),
-  inspect: (r: ArgoAppRef, signal?: AbortSignal) => api.long.get<ArgoCdTree>(app(r, '/tree', { inspect: true }), signal),
   rollouts: (r: ArgoAppRef, signal?: AbortSignal) => api.get<ArgoCdRollout[]>(app(r, '/rollouts'), signal),
   events: (r: ArgoAppRef) => api.get<ArgoCdEvent[]>(app(r, '/events')),
   diff: (r: ArgoAppRef) => api.get<ArgoCdDiffItem[]>(app(r, '/diff')),
-  manifests: (r: ArgoAppRef, revision?: string) => api.get<ArgoCdManifests>(app(r, '/manifests', { revision })),
+  manifests: (r: ArgoAppRef) => api.get<ArgoCdManifests>(app(r, '/manifests')),
   logs: (r: ArgoAppRef, pod: string, namespace?: string, container?: string) =>
     api.get<ArgoCdLogs>(app(r, '/logs', { pod, namespace, container })),
 

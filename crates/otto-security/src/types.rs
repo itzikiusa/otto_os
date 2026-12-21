@@ -374,102 +374,12 @@ pub enum ScanMode {
     Full,
 }
 
-/// Explicit Git working-tree and index cleanliness status recorded at scan time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkingTreeStatus {
-    Clean,
-    Dirty,
-    Unavailable,
-}
-
-/// Sanitized version-control provenance recorded for a scanned repository root.
-/// Never stores embedded credentials or workstation-local absolute paths.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VcsProvenance {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repository_uri: Option<String>,
-    /// Full 40-char SHA-1 or 64-char SHA-256 Git commit identifier (lowercase hex).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub branch: Option<String>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub dirty: bool,
-    /// Explicit working-tree/index status so unavailable git status is never
-    /// conflated with a certified clean checkout (OT-18.19).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dirty_status: Option<WorkingTreeStatus>,
-}
-
-impl VcsProvenance {
-    /// Effective working-tree status, honoring legacy saved rows without
-    /// `dirty_status` while preserving explicit `Unavailable`.
-    pub fn effective_working_tree_status(&self) -> WorkingTreeStatus {
-        if let Some(status) = self.dirty_status {
-            return status;
-        }
-        if self.dirty {
-            WorkingTreeStatus::Dirty
-        } else {
-            WorkingTreeStatus::Clean
-        }
-    }
-}
-
-/// Scanner rule-pack, advisory database, and active-rule coverage provenance
-/// captured for one engine execution so release comparisons distinguish code
-/// changes from scanner, rule-pack, or vulnerability database changes.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EngineProvenance {
-    /// Content hash or version identifier of the rule pack executed by this engine.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rule_pack_revision: Option<String>,
-    /// RFC 3339 timestamp of the advisory database snapshot (e.g. Trivy DB `UpdatedAt`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub db_updated_at: Option<String>,
-    /// Immutable digest of the advisory database artifact (e.g. `sha256:...`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub db_digest: Option<String>,
-    /// Sorted, deduplicated active rule IDs evaluated during this engine run,
-    /// allowing comparisons to detect dropped rules and report lost coverage.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub active_rules: Vec<String>,
-    /// True when `active_rules` was explicitly recorded (even if empty `[]`),
-    /// separating known zero-rule coverage from unknown/unrecorded rule sets.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub active_rules_recorded: bool,
-    /// Sanitized Git VCS provenance captured alongside this scan run (hoisted
-    /// onto `ScanSummary.vcs_provenance` when loaded from storage).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub vcs_provenance: Vec<VcsProvenance>,
-    /// Independently recorded workspace dependency-graph digest captured at
-    /// scan time so remediation proof verification binds to the intended graph
-    /// (OT-18.02).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_graph_digest: Option<String>,
-    /// Workspace manifest/lockfile completeness health recorded at scan time
-    /// (OT-18.14).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub manifest_health: Vec<crate::report_quality::ManifestHealthInput>,
-    /// Monorepo workspace definitions discovered from workspace manifests and
-    /// CODEOWNERS at scan time (OT-18.09, OT-18.10, OT-18.12).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub workspaces: Vec<crate::report_quality::WorkspaceDefinition>,
-    /// Sorted unique installed package inventory recorded from workspace
-    /// lockfiles/manifests at scan time (`None` when unrecorded; OT-18.07).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub installed_packages: Option<Vec<String>>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineRun {
     pub name: String,
     pub version: EngineVersion,
     pub metrics: ScanMetrics,
     pub mode: ScanMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provenance: Option<EngineProvenance>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -522,22 +432,6 @@ pub struct ScanSummary {
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<ScanProgress>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub vcs_provenance: Vec<VcsProvenance>,
-    /// Independently recorded workspace dependency-graph digest captured at
-    /// scan time (OT-18.02).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_graph_digest: Option<String>,
-    /// Workspace manifest/lockfile completeness health recorded at scan time
-    /// (OT-18.14).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub manifest_health: Vec<crate::report_quality::ManifestHealthInput>,
-    /// Monorepo workspace definitions recorded at scan time (OT-18.09/10/12).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub workspaces: Vec<crate::report_quality::WorkspaceDefinition>,
-    /// Installed package inventory recorded at scan time (OT-18.07).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub installed_packages: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -553,10 +447,6 @@ pub struct ScanDetail {
     pub by_severity: Option<SeverityCounts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finding_count: Option<u32>,
-    /// Baseline-linked dependency remediation verification proofs computed
-    /// against the scan's independently recorded graph digest (OT-18.02).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub remediation_proofs: Vec<crate::remediation_proof::RemediationProof>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

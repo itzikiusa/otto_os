@@ -10,13 +10,11 @@ import { listRange, type ListRange } from '../../../lib/listWindow.svelte';
 import { gitDensity } from '../gitDensity.svelte';
 import { viewport } from '../../../lib/stores/viewport.svelte';
 import { LANE_W, MAX_GUTTER_W, layoutLanes, type LaneMemo, type LaneRow } from '../graph-lanes';
-import { computeCenteredScrollTopForExpandedHistory } from '../gitWorktreeGraphWipInsights';
 
 export interface GraphViewportHost {
   readonly commits: CommitInfo[];
   readonly laneNames: Map<string, string>;
   readonly headSha?: string | null;
-  readonly selectedSha?: string | null;
   readonly loadingMore: boolean;
   readonly hasMore: boolean;
   loadMore(): void;
@@ -74,7 +72,6 @@ export function createGraphViewport(h: GraphViewportHost) {
   // Measure before the DOM switches pitch and apply the anchor after its
   // spacers update. This covers both pane resizes and the user's toggle.
   let previous: { panel: HTMLElement | null; height: number } | undefined;
-  let previousCommits: CommitInfo[] = [];
   $effect.pre(() => {
     const panel = panelEl;
     const height = rowH;
@@ -88,33 +85,6 @@ export function createGraphViewport(h: GraphViewportHost) {
         viewTop = panel.scrollTop;
       }
     });
-  });
-
-  // OT-13.14: Keep the selected commit centered when history expands (prepended
-  // fetch updates or paged older history).
-  $effect(() => {
-    const nextCommits = h.commits;
-    const prev = previousCommits;
-    previousCommits = nextCommits;
-    const el = panelEl;
-    const selectedSha = h.selectedSha ?? null;
-    if (!el || !selectedSha || prev.length === 0 || nextCommits.length <= prev.length) return;
-    const rowsTop = topSpacerEl
-      ? topSpacerEl.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop
-      : 0;
-    const adj = computeCenteredScrollTopForExpandedHistory({
-      selectedSha,
-      previousCommits: prev,
-      nextCommits,
-      rowHeight: rowH,
-      viewportHeight: el.clientHeight,
-      topOffset: rowsTop,
-      currentScrollTop: el.scrollTop,
-    });
-    if (adj.shouldAdjust) {
-      el.scrollTop = adj.nextScrollTop;
-      viewTop = el.scrollTop;
-    }
   });
 
   let scrollRestored = false;

@@ -55,11 +55,11 @@ pub async fn table_bytes(ctx: &dyn StorageCtx, wake: bool) -> (Vec<(String, u64)
 fn old_partitions_sql(days: u32) -> String {
     format!(
         "SELECT database, table, partition_id, any(partition) AS partition, sum(rows) AS rows, \
-         sum(bytes_on_disk) AS bytes, min(greatest(min_date, toDate(min_time))) AS oldest, \
-         (max(greatest(max_date, toDate(max_time))) < today() - {days}) AS eligible \
+         sum(bytes_on_disk) AS bytes \
          FROM system.parts WHERE active \
          GROUP BY database, table, partition_id \
          HAVING max(greatest(max_date, toDate(max_time))) > toDate('1970-01-01') \
+            AND max(greatest(max_date, toDate(max_time))) < today() - {days} \
          ORDER BY database, table, partition_id"
     )
 }
@@ -151,7 +151,7 @@ pub async fn partitions(
     prefixes: Vec<&'static str>,
     days: u32,
     apply: bool,
-) -> Result<(Vec<Gone>, Option<String>)> {
+) -> Result<Vec<Gone>> {
     let ch = ctx
         .clickhouse()
         .ok_or_else(|| Error::Conflict("the usage store is not running".into()))?;
@@ -159,7 +159,7 @@ pub async fn partitions(
         .query_rows_background(&old_partitions_sql(days), true)
         .await?
         .unwrap_or_default();
-    let (parts, oldest) = partition_plan(rows, &prefixes);
+    let parts = select(&rows, &prefixes);
     let mut out = Vec::with_capacity(parts.len());
     for p in parts {
         if apply {
@@ -172,25 +172,5 @@ pub async fn partitions(
             bytes: p.bytes,
         });
     }
-    Ok((out, oldest))
-}
-
-/// Preview and apply share one plan. Age is based on the newest row for
-/// deletion, but on the oldest retained row for the survival estimate.
-pub(super) fn partition_plan(
-    rows: Vec<Value>,
-    prefixes: &[&str],
-) -> (Vec<OldPartition>, Option<String>) {
-    let (old, kept): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| {
-        json_u64(&row["eligible"]) == Some(1) || row["eligible"].as_bool() == Some(true)
-    });
-    let oldest = kept
-        .iter()
-        .filter(|row| !select(std::slice::from_ref(*row), prefixes).is_empty())
-        .filter_map(|row| row["oldest"].as_str())
-        .filter(|stamp| *stamp > "1970-01-01")
-        .min()
-        .map(str::to_owned);
-    let parts = select(&old, prefixes);
-    (parts, oldest)
+    Ok(out)
 }

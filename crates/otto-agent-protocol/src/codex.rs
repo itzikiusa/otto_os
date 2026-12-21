@@ -417,13 +417,7 @@ impl CodexDriver {
     /// the atomic turn options. Apply them once, whichever arrives first.
     fn confirm_selection(&mut self, step: &mut DriverStep) {
         if let Some(model) = self.pending_model.take() {
-            self.thread_model = Some(model.clone());
-            if let Some(turn_id) = &self.turn_id {
-                step.push(DriverEvent::ModelApplied {
-                    turn_id: turn_id.clone(),
-                    model,
-                });
-            }
+            self.thread_model = Some(model);
         }
         if let Some(level) = self.pending_effort.take() {
             self.effort = Some(level.clone());
@@ -1587,10 +1581,6 @@ impl StructuredDriver for CodexDriver {
     }
 
     fn confirms_effort(&self) -> bool {
-        true
-    }
-
-    fn confirms_model(&self) -> bool {
         true
     }
 

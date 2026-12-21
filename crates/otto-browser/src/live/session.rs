@@ -11,16 +11,11 @@ use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Bytes;
-
-use crate::recovery::{
-    is_safe_restore_url, redact_action_target, NavigationSafety, PendingFormState, RecoveryStore,
-    ScrollPosition, TabRecoverySnapshot,
-};
 
 use super::conn::CdpEvent;
 use super::control::{ControlError, ControlLock};
@@ -98,14 +93,6 @@ struct Inner {
     dialog_seq: u64,
     pending_dialog: Option<ServerMsg>,
     guard_spa_mutations: bool,
-    /// Explicit human override (`Some(false)` opts out of auto-guard on agent acquire).
-    guard_spa_override: Option<bool>,
-    /// Last known safe read-only (`GET`) URL for crash recovery.
-    last_safe_url: String,
-    /// Last observed viewport scroll offset (from screencast metadata).
-    last_scroll: ScrollPosition,
-    /// Active/in-flight mutating form submission (never auto-resubmitted on crash).
-    pending_form: Option<PendingFormState>,
 }
 
 /// What opening a session needs.
@@ -169,34 +156,6 @@ pub struct PageText {
     pub url: String,
     pub title: String,
     pub text: String,
-    #[serde(default)]
-    pub selected_text: String,
-}
-
-/// Active selection + document identity snapshot from a remote live tab (OT-03.31).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PageSelection {
-    pub url: String,
-    pub title: String,
-    pub text: String,
-}
-
-/// Pure JS expression reading the live page's selection without exposing password inputs.
-pub fn page_selection_expr() -> &'static str {
-    r#"(() => {
-        const e = document.activeElement;
-        let selected = "";
-        if (!(e instanceof HTMLInputElement && e.type === "password")) {
-            selected = e && typeof e.selectionStart === "number" && typeof e.selectionEnd === "number"
-                ? e.value.slice(e.selectionStart, e.selectionEnd)
-                : String(window.getSelection() ?? "");
-        }
-        return {
-            url: location.href,
-            title: document.title.slice(0, 1024),
-            text: selected.trim().slice(0, 30000).toWellFormed(),
-        };
-    })()"#
 }
 
 /// A clip rectangle in CSS px.
@@ -250,7 +209,6 @@ pub struct LiveSession {
     downloads_dir: PathBuf,
     data_dir: PathBuf,
     hooks: Arc<dyn LiveHooks>,
-    recovery: Option<Arc<RecoveryStore>>,
     inner: StdMutex<Inner>,
     emulation_lock: AsyncMutex<()>,
     devtools_lock: AsyncMutex<()>,
@@ -278,23 +236,6 @@ impl LiveSession {
         data_dir: PathBuf,
         hooks: Arc<dyn LiveHooks>,
     ) -> Result<Arc<Self>, LiveError> {
-        Self::create_with_recovery(proc, p, data_dir, hooks, None).await
-    }
-
-    /// Create a live session bound to an optional `(workspace_id, owner_id)`-scoped
-    /// [`RecoveryStore`] and verify strict process-scope containment (OT-23.02 / OT-23.03).
-    pub async fn create_with_recovery(
-        proc: Arc<ChromeProcess>,
-        p: OpenParams,
-        data_dir: PathBuf,
-        hooks: Arc<dyn LiveHooks>,
-        recovery: Option<Arc<RecoveryStore>>,
-    ) -> Result<Arc<Self>, LiveError> {
-        if !proc.key.matches_scope(&p.workspace_id, &p.owner_id) {
-            return Err(LiveError::Conflict(
-                "browser process belongs to a different workspace or identity".into(),
-            ));
-        }
         let conn = proc.conn.clone();
         let vp = p.viewport.clamped();
         let ephemeral = proc.key.is_ephemeral();
@@ -355,7 +296,6 @@ impl LiveSession {
             downloads_dir,
             data_dir,
             hooks,
-            recovery,
             inner: StdMutex::new(Inner {
                 state: SessionState::Starting,
                 url: "about:blank".into(),
@@ -381,15 +321,6 @@ impl LiveSession {
                 dialog_seq: 0,
                 pending_dialog: None,
                 guard_spa_mutations: false,
-                guard_spa_override: None,
-                last_safe_url: p
-                    .url
-                    .as_deref()
-                    .filter(|u| is_safe_restore_url(u))
-                    .unwrap_or_default()
-                    .to_string(),
-                last_scroll: ScrollPosition::default(),
-                pending_form: None,
             }),
             emulation_lock: AsyncMutex::new(()),
             devtools_lock: AsyncMutex::new(()),
@@ -573,31 +504,8 @@ impl LiveSession {
             .unwrap_or(false)
     }
 
-    /// Effective SPA mutation guard for request interception: enabled whenever
-    /// configured on OR when an agent drives the session and the user has not
-    /// explicitly opted out (OT-23.02).
-    pub fn effective_guard_spa_mutations(&self) -> bool {
-        self.inner
-            .lock()
-            .map(|i| {
-                i.guard_spa_mutations
-                    || (i.control.agent_drives() && i.guard_spa_override != Some(false))
-            })
-            .unwrap_or(false)
-    }
-
-    /// Initialize default SPA mutation guard from runtime settings without
-    /// recording an explicit per-session human opt-out.
-    pub(super) fn init_guard_spa_mutations(&self, enabled: bool) {
-        if let Ok(mut i) = self.inner.lock() {
-            i.guard_spa_mutations = enabled;
-        }
-    }
-
-    /// Toggle the SPA (`Fetch`/`XHR`) outward mutation guard live for this
-    /// session and broadcast updated state to viewers. Records an explicit
-    /// user preference so `set_guard_spa_mutations(false)` is honoured even
-    /// while an agent drives.
+    /// Toggle the opt-in SPA (`Fetch`/`XHR`) outward mutation guard live for
+    /// this session and broadcast updated state to viewers.
     pub fn set_guard_spa_mutations(&self, enabled: bool) -> bool {
         let changed = self
             .inner
@@ -605,7 +513,6 @@ impl LiveSession {
             .map(|mut i| {
                 let prev = i.guard_spa_mutations;
                 i.guard_spa_mutations = enabled;
-                i.guard_spa_override = Some(enabled);
                 prev != enabled
             })
             .unwrap_or(false);
@@ -619,83 +526,6 @@ impl LiveSession {
             );
         }
         changed
-    }
-
-    /// Record a safe read-only (`GET`) top-level document navigation for crash
-    /// recovery (OT-23.03). Clears any previously completed pending form state.
-    pub fn record_safe_document_nav(&self, url: &str) {
-        if !is_safe_restore_url(url) {
-            return;
-        }
-        if let Ok(mut i) = self.inner.lock() {
-            i.last_safe_url = url.to_string();
-            i.pending_form = None;
-        }
-        let _ = self.persist_recovery_snapshot(false);
-    }
-
-    /// Record an active/in-flight mutating document form submission (`POST`/
-    /// `PUT`/`PATCH`/`DELETE`) so crash recovery refuses to blindly resubmit
-    /// it and instead restores the safe pre-submit page (OT-23.03).
-    pub fn record_pending_form(&self, action_url: &str, method: &str) {
-        if let Ok(mut i) = self.inner.lock() {
-            let safe_origin = if is_safe_restore_url(&i.last_safe_url) {
-                i.last_safe_url.clone()
-            } else if is_safe_restore_url(&i.url) {
-                i.url.clone()
-            } else {
-                String::new()
-            };
-            i.pending_form = Some(PendingFormState {
-                form_page_url: safe_origin,
-                action_target: redact_action_target(action_url),
-                method: method.to_ascii_uppercase(),
-                dirty_field_count: 0,
-                recorded_at: now_rfc3339(),
-            });
-        }
-        let _ = self.persist_recovery_snapshot(false);
-    }
-
-    /// Build the current recovery snapshot for this tab.
-    pub fn recovery_snapshot(&self, crashed: bool) -> TabRecoverySnapshot {
-        let i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let safe_url = if is_safe_restore_url(&i.last_safe_url) {
-            i.last_safe_url.clone()
-        } else if is_safe_restore_url(&i.url) {
-            i.url.clone()
-        } else {
-            String::new()
-        };
-        let safety = if i.pending_form.is_some() {
-            NavigationSafety::PendingFormSubmission
-        } else {
-            NavigationSafety::SafeReadOnly
-        };
-        TabRecoverySnapshot {
-            tab_id: self.tab_id.clone(),
-            workspace_id: self.workspace_id.clone(),
-            owner_id: self.owner_id.clone(),
-            safe_url,
-            title: i.title.clone(),
-            method: "GET".into(),
-            scroll: i.last_scroll.sanitized(),
-            annotation_ids: Vec::new(),
-            safety,
-            pending_form: i.pending_form.clone(),
-            crashed,
-            updated_at: now_rfc3339(),
-        }
-    }
-
-    fn persist_recovery_snapshot(&self, crashed: bool) -> TabRecoverySnapshot {
-        let snap = self.recovery_snapshot(crashed);
-        if let Some(store) = &self.recovery {
-            if !snap.safe_url.is_empty() || snap.pending_form.is_some() || crashed {
-                store.upsert(snap.clone());
-            }
-        }
-        snap
     }
 
     pub fn downloads_dir(&self) -> PathBuf {
@@ -714,7 +544,7 @@ impl LiveSession {
         self.proc.headed
     }
 
-    /// Snapshot the visible document, active selection, and identity in the same evaluation.
+    /// Snapshot the visible document and its identity in the same evaluation.
     pub async fn page_text(&self) -> Result<PageText, LiveError> {
         let reply = self
             .proc
@@ -722,21 +552,8 @@ impl LiveSession {
             .call_with_timeout(
                 "Runtime.evaluate",
                 json!({
-                    "expression": r#"(() => {
-                        const e = document.activeElement;
-                        let selected = "";
-                        if (!(e instanceof HTMLInputElement && e.type === "password")) {
-                            selected = e && typeof e.selectionStart === "number" && typeof e.selectionEnd === "number"
-                                ? e.value.slice(e.selectionStart, e.selectionEnd)
-                                : String(window.getSelection() ?? "");
-                        }
-                        return {
-                            url: location.href,
-                            title: document.title.slice(0, 1024),
-                            text: (document.body?.innerText ?? "").slice(0, 30000).toWellFormed(),
-                            selected_text: selected.trim().slice(0, 30000).toWellFormed(),
-                        };
-                    })()"#,
+                    "expression": r#"({url: location.href, title: document.title.slice(0, 1024),
+                       text: (document.body?.innerText ?? "").slice(0, 30000).toWellFormed()})"#,
                     "returnByValue": true,
                 }),
                 Some(&self.sid),
@@ -750,30 +567,6 @@ impl LiveSession {
             return Err(LiveError::NotFound);
         }
         Ok(page)
-    }
-
-    /// Snapshot the live document's current text selection and active URL in one evaluation (OT-03.31).
-    pub async fn page_selection(&self) -> Result<PageSelection, LiveError> {
-        let reply = self
-            .proc
-            .conn
-            .call_with_timeout(
-                "Runtime.evaluate",
-                json!({
-                    "expression": page_selection_expr(),
-                    "returnByValue": true,
-                }),
-                Some(&self.sid),
-                INPUT_TIMEOUT,
-            )
-            .await
-            .map_err(cdp_live)?;
-        let sel: PageSelection = serde_json::from_value(reply["result"]["value"].clone())
-            .map_err(|_| LiveError::Engine("could not read the live page selection".into()))?;
-        if !sel.url.starts_with("http://") && !sel.url.starts_with("https://") {
-            return Err(LiveError::NotFound);
-        }
-        Ok(sel)
     }
 
     /// Idle time — `None` while a viewer is attached.
@@ -1169,11 +962,6 @@ impl LiveSession {
                 return;
             }
             inner.latest_frame = Some((seq, frame.clone()));
-            inner.last_scroll = ScrollPosition {
-                x: header.scroll_x,
-                y: header.scroll_y,
-            }
-            .sanitized();
             for (id, v) in vs.iter_mut().filter(|(_, v)| v.visible) {
                 if let Some(fr) = v.flow.offer(seq, frame.clone(), now) {
                     if v.tx.try_send(ViewerOut::Frame(fr)).is_err() {
@@ -1380,7 +1168,7 @@ impl LiveSession {
 
     /// Read the target's selection before a cut can remove it. Never read
     /// the host clipboard or expose a password field.
-    pub async fn selected_text(&self) -> Option<String> {
+    async fn selected_text(&self) -> Option<String> {
         let reply = self
             .proc
             .conn
@@ -2040,21 +1828,9 @@ impl LiveSession {
     // ------------------------------------------------------------------ agent
 
     /// The agent wants to drive. Refused (paused) while a human drives.
-    /// Safely enables `guard_spa_mutations` unless the user explicitly opted
-    /// out for this session (OT-23.02).
     pub fn agent_acquire(&self) -> Result<(), LiveError> {
         let r = match self.inner.lock() {
-            Ok(mut i) => match i.control.agent_acquire() {
-                Ok(changed) => {
-                    let mut guard_changed = false;
-                    if !i.guard_spa_mutations && i.guard_spa_override != Some(false) {
-                        i.guard_spa_mutations = true;
-                        guard_changed = true;
-                    }
-                    Ok(changed || guard_changed)
-                }
-                Err(e) => Err(e),
-            },
+            Ok(mut i) => i.control.agent_acquire(),
             Err(_) => return Err(LiveError::NotFound),
         };
         match r {
@@ -2288,12 +2064,6 @@ impl LiveSession {
         if !first {
             return;
         }
-        if crashed {
-            let snap = self.persist_recovery_snapshot(true);
-            self.broadcast_msg(ServerMsg::RecoveryAvailable {
-                snapshot: Box::new(snap),
-            });
-        }
         self.broadcast_state();
         self.broadcast_msg(ServerMsg::Closed {
             reason: if crashed { "crashed" } else { "closed" },
@@ -2326,11 +2096,7 @@ impl LiveSession {
                     .and_then(|i| i.control.human_user().map(str::to_string));
                 if let Ok(mut i) = self.inner.lock() {
                     i.url = url.clone();
-                    if is_safe_restore_url(&url) && i.pending_form.is_none() {
-                        i.last_safe_url = url.clone();
-                    }
                 }
-                let _ = self.persist_recovery_snapshot(false);
                 self.broadcast_state();
                 if url.starts_with("http://") || url.starts_with("https://") {
                     self.audit(
@@ -2804,7 +2570,6 @@ mod tests {
             downloads_dir: PathBuf::new(),
             data_dir: PathBuf::new(),
             hooks: Arc::new(super::super::hooks::NoopHooks),
-            recovery: None,
             inner: StdMutex::new(Inner {
                 state: SessionState::Ready,
                 url: "https://example.test/".into(),
@@ -2830,10 +2595,6 @@ mod tests {
                 dialog_seq: 0,
                 pending_dialog: None,
                 guard_spa_mutations: false,
-                guard_spa_override: None,
-                last_safe_url: "https://example.test/".into(),
-                last_scroll: ScrollPosition::default(),
-                pending_form: None,
             }),
             emulation_lock: AsyncMutex::new(()),
             devtools_lock: AsyncMutex::new(()),
@@ -3396,133 +3157,6 @@ mod tests {
         // Idempotent second call does not re-broadcast.
         assert!(!session.set_guard_spa_mutations(true));
         assert!(latest_state_msg(&mut viewer).is_none());
-    }
-
-    #[tokio::test]
-    async fn agent_acquire_enables_spa_mutation_guard_safely_and_respects_explicit_opt_out() {
-        let (session, _browser) = test_session();
-        let mut viewer = session.attach("alice", true).unwrap();
-        let _ = latest_state_msg(&mut viewer);
-
-        assert!(!session.guard_spa_mutations());
-        assert!(!session.effective_guard_spa_mutations());
-
-        // Acquiring agent control automatically turns on SPA mutation guarding.
-        session.agent_acquire().unwrap();
-        assert!(session.guard_spa_mutations());
-        assert!(session.effective_guard_spa_mutations());
-        let state = latest_state_msg(&mut viewer).expect("viewer notified of agent + guard");
-        assert_eq!(state["session"]["guard_spa_mutations"], true);
-
-        // Explicit human opt-out is respected even while an agent drives.
-        assert!(session.set_guard_spa_mutations(false));
-        assert!(!session.guard_spa_mutations());
-        assert!(!session.effective_guard_spa_mutations());
-    }
-
-    #[tokio::test]
-    async fn create_rejects_mismatched_workspace_or_owner_process() {
-        let (ours, _browser) = tokio::io::duplex(4096);
-        let (read, write) = tokio::io::split(ours);
-        let (conn, _events) = super::super::conn::CdpConn::start(read, write);
-        // `for_test_with_conn` is scoped to ("ws-1", "alice").
-        let proc = ChromeProcess::for_test_with_conn(conn);
-        let err = LiveSession::create(
-            proc.clone(),
-            OpenParams {
-                tab_id: "tab-x".into(),
-                workspace_id: "ws-2".into(),
-                owner_id: "alice".into(),
-                profile: "ephemeral".into(),
-                viewport: Viewport::default(),
-                url: None,
-            },
-            PathBuf::new(),
-            Arc::new(super::super::hooks::NoopHooks),
-        )
-        .await
-        .err()
-        .expect("cross-workspace process must be refused");
-        assert!(matches!(err, LiveError::Conflict(_)));
-
-        let err2 = LiveSession::create(
-            proc,
-            OpenParams {
-                tab_id: "tab-y".into(),
-                workspace_id: "ws-1".into(),
-                owner_id: "bob".into(),
-                profile: "ephemeral".into(),
-                viewport: Viewport::default(),
-                url: None,
-            },
-            PathBuf::new(),
-            Arc::new(super::super::hooks::NoopHooks),
-        )
-        .await
-        .err()
-        .expect("cross-identity process must be refused");
-        assert!(matches!(err2, LiveError::Conflict(_)));
-    }
-
-    #[tokio::test]
-    async fn crash_records_recovery_snapshot_and_blocks_pending_form_resubmit() {
-        let (session, _browser) = test_session();
-        let mut viewer = session.attach("alice", true).unwrap();
-        let _ = latest_state_msg(&mut viewer);
-
-        session.record_safe_document_nav("https://research.example/paper");
-        session.record_pending_form("https://research.example/submit?token=secret", "POST");
-        session.on_target_gone(true);
-
-        let mut saw_recovery = None;
-        let mut saw_closed = false;
-        while let Ok(Some(msg)) =
-            tokio::time::timeout(Duration::from_millis(200), viewer.recv()).await
-        {
-            if let ViewerOut::Text(raw) = msg {
-                let v: Value = serde_json::from_str(&raw).unwrap();
-                match v["type"].as_str() {
-                    Some("recovery_available") => saw_recovery = Some(v["snapshot"].clone()),
-                    Some("closed") if v["reason"] == "crashed" => saw_closed = true,
-                    _ => {}
-                }
-            }
-        }
-        assert!(saw_closed, "expected closed(crashed) frame");
-        let snap: TabRecoverySnapshot =
-            serde_json::from_value(saw_recovery.expect("expected recovery_available frame"))
-                .unwrap();
-        assert_eq!(snap.safe_url, "https://research.example/paper");
-        assert_eq!(snap.safety, NavigationSafety::PendingFormSubmission);
-        let decision = crate::recovery::plan_tab_recovery(&snap);
-        assert!(decision.resubmit_blocked);
-        assert_eq!(
-            decision.action,
-            crate::recovery::TabRestoreAction::RestoreSafeHoldForm
-        );
-        assert_eq!(
-            decision.restore_url.as_deref(),
-            Some("https://research.example/paper")
-        );
-        let pf = decision.pending_form.unwrap();
-        assert_eq!(pf.method, "POST");
-        assert_eq!(pf.action_target, "https://research.example/submit");
-    }
-
-    #[test]
-    fn page_selection_expr_reads_selection_and_guards_passwords() {
-        let expr = page_selection_expr();
-        assert!(expr.contains("window.getSelection()"));
-        assert!(expr.contains("location.href"));
-        assert!(expr.contains("password"));
-        let sel: PageSelection = serde_json::from_value(json!({
-            "url": "https://docs.example.com/auth#mid",
-            "title": "Auth Guide",
-            "text": "MID_PAGE_EXCERPT: rotate tokens every 90s"
-        }))
-        .unwrap();
-        assert_eq!(sel.url, "https://docs.example.com/auth#mid");
-        assert_eq!(sel.text, "MID_PAGE_EXCERPT: rotate tokens every 90s");
     }
 }
 

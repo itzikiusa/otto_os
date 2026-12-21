@@ -8,13 +8,6 @@
   import { ws } from '../../lib/stores/workspace.svelte';
   import type { WorkNotice } from '../../lib/workAttention';
 
-  import { today } from './today.svelte';
-  import { router } from '../../lib/router.svelte';
-  import { incidents, scheduledFor } from './attention';
-  import BuildPicker from './BuildPicker.svelte';
-  import FirstFailure from './FirstFailure.svelte';
-  const tasks = $derived(new Map(today.scheduled.map(task => [task.id, task])));
-  const groups = $derived(incidents(workAttention.updates, tasks));
   let busy = $state('');
   let retry = $state('');
   let failed = $state('');
@@ -44,30 +37,6 @@
   }
 </script>
 
-{#snippet notice(row: WorkNotice)}
-  {@const task = scheduledFor(row, tasks)}
-  <div class="update">
-    <button class="open-update" title={row.notice.title} onclick={() => notifications.runAction(row.notice)}>
-      <span>{row.label}</span>
-      <strong class="ellipsis" dir="auto">{row.notice.title}</strong>
-    </button>
-    <div class="options">
-      <button class="btn small ghost" disabled={!!busy} aria-label={'Snooze ' + row.notice.title + ' for 15 minutes'}
-        onclick={() => snooze(row)}>Snooze 15 min</button>
-      <BuildPicker id={row.revision} />
-      {#if row.label === 'Failed' && task && row.run}
-        <FirstFailure task={task.id} run={row.run} title={row.notice.title} />
-      {/if}
-      {#if retry === row.revision}
-        <LoadState variant="compact" what="notification status" errorTitle="Action didn’t complete"
-          error={failed} empty onretry={() => read(row)} />
-      {:else}
-        <button class="btn small" disabled={!!busy} onclick={() => read(row)}>Mark read</button>
-      {/if}
-    </div>
-  </div>
-{/snippet}
-
 {#if workAttention.updates.length || busy || notifications.error}
   <section bind:this={area} aria-labelledby="work-updates">
     <h3 id="work-updates">Work updates ({workAttention.updates.length})</h3>
@@ -77,22 +46,27 @@
       {/if}
       {#if busy}<p use:announceShown={'Marking as read…'}>Marking as read…</p>{/if}
       {#if failed && !retry}<p class="failure" use:announceShown={failed}>{failed}</p>{/if}
-      {#each groups.slice(0, expanded ? undefined : 5) as group (group[0].revision)}
-        {#if group.length > 1}
-          <details>
-            <summary>{scheduledFor(group[0], tasks)?.provider} · Check sign-in · {group.length} affected jobs</summary>
-            <button class="btn small" onclick={() => router.go('settings/agent-accounts')}>Check agent accounts</button>
-            {#each group as row (row.revision)}
-              {@render notice(row)}
-            {/each}
-          </details>
-        {:else}
-          {@render notice(group[0])}
-        {/if}
+      {#each workAttention.updates.slice(0, expanded ? undefined : 5) as row (row.revision)}
+        <div class="update">
+          <button class="open-update" title={row.notice.title} onclick={() => notifications.runAction(row.notice)}>
+            <span>{row.label}</span>
+            <strong class="ellipsis" dir="auto">{row.notice.title}</strong>
+          </button>
+          <div class="options">
+            <button class="btn small ghost" disabled={!!busy} aria-label={'Snooze ' + row.notice.title + ' for 15 minutes'}
+              onclick={() => snooze(row)}>Snooze 15 min</button>
+            {#if retry === row.revision}
+              <LoadState variant="compact" what="notification status" errorTitle="Action didn’t complete"
+                error={failed} empty onretry={() => read(row)} />
+            {:else}
+              <button class="btn small" disabled={!!busy} onclick={() => read(row)}>Mark read</button>
+            {/if}
+          </div>
+        </div>
       {/each}
-      {#if groups.length > 5}
+      {#if workAttention.updates.length > 5}
         <button class="btn small ghost" aria-expanded={expanded} onclick={() => expanded = !expanded}>
-          {expanded ? 'Show less' : groups.length - 5 + ' more'}
+          {expanded ? 'Show less' : workAttention.updates.length - 5 + ' more'}
         </button>
       {/if}
     </div>
@@ -100,7 +74,6 @@
 {/if}
 
 <style>
-  summary { cursor: pointer; padding: var(--sp-3); overflow-wrap: anywhere; font-weight: 600; }
   h3 { font-size: var(--fs-m); margin: 0; margin-block-end: var(--sp-3); }
   .updates { padding: var(--sp-3); border-radius: var(--radius-l); background: var(--surface); box-shadow: var(--shadow-card); }
   .update, .options { display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap; }

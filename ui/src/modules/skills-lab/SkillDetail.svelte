@@ -22,7 +22,6 @@
   import Tabs from '../../lib/components/Tabs.svelte';
   import type { SkillFileEntry } from '../../lib/api/types';
   import { skillLabApi } from '../../lib/api/skillLab';
-  import { createSkillDraftGuard } from './skillDraftGuard.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { toasts } from '../../lib/toast.svelte';
@@ -38,8 +37,6 @@
 
   // The editor (CodeMirror), the diff and the sync dialog load when opened.
   const ActivityLazy = lazyComponent(() => import('./SkillActivity.svelte'));
-  const BackupsLazy = lazyComponent(() => import('./SkillBackupsPanel.svelte'));
-  const GovernanceLazy = lazyComponent(() => import('./SkillGovernancePanel.svelte'));
   const EditorLazy = lazyComponent(() => import('./SkillEditor.svelte'));
   const DiffLazy = lazyComponent(() => import('../../lib/components/DiffView.svelte'));
   const SyncLazy = lazyComponent(() => import('./SyncProvidersModal.svelte'));
@@ -70,7 +67,19 @@
   let { group, source, tab, wsId, libraryBody, bodyOf, onsource, ontab, onchanged, ondeleted, onbody, onreview, onevaluate, ondirty, onopenrun, onopenreview }: Props = $props();
   const driftedSet = $derived(new Set(group.driftedSources));
 
-  const { setDirty, confirmDiscard } = createSkillDraftGuard(() => group.name, (dirty) => ondirty?.(dirty));
+  // Unsaved edits in the Edit tab: leaving the tab (or the copy) unmounts the
+  // editor, so ask first instead of silently dropping the draft.
+  let editorDirty = $state(false);
+  function setDirty(d: boolean): void {
+    editorDirty = d;
+    ondirty?.(d);
+  }
+  async function confirmDiscard(): Promise<boolean> {
+    if (!editorDirty) return true;
+    const ok = await confirmer.ask(`You have unsaved changes to ${group.name}. Leaving the editor discards them.`, { title: 'Discard unsaved changes?', danger: true, confirmLabel: 'Discard', cancelLabel: 'Keep editing' });
+    if (ok) setDirty(false);
+    return ok;
+  }
   async function goTab(t: DetailTab): Promise<void> {
     if (t === tab) return;
     if (tab === 'edit' && !(await confirmDiscard())) return;
@@ -432,32 +441,6 @@
                 {/each}
               </ul>
             </div>
-            {#if variant.source === 'library'}
-              <LazyMount
-                lazy={BackupsLazy}
-                what="skill backups"
-                variant="compact"
-                props={{
-                  skillName: group.name,
-                  onrestored: () => {
-                    void load(group.name, 'library');
-                    onchanged({ name: group.name, source: 'library' });
-                  },
-                }}
-              />
-            {/if}
-            <LazyMount
-              lazy={GovernanceLazy}
-              what="safety & trigger checks"
-              variant="compact"
-              props={{
-                skillName: group.name,
-                body,
-                files,
-                isLibrary: variant.source === 'library',
-                hasBundled: !!bundled,
-              }}
-            />
           </aside>
           <article class="md-body skill-md" data-testid="skill-preview">
             {#if fm.body.trim()}

@@ -245,10 +245,7 @@ fn session_manager(
 
     // The context provisioner is the single PreSpawnHook every session flows
     // through.
-    let mut provisioner = otto_context::Provisioner::new(context_library.clone());
-    if let Some(repo) = ServerCtx::context_memories(pool) {
-        provisioner = provisioner.with_memories(repo);
-    }
+    let provisioner = Arc::new(otto_context::Provisioner::new(context_library.clone()));
     let manager = Arc::new(
         SessionManager::new(SessionsRepo::new(pool.clone()), events.clone(), providers)
             // Runtime-configurable idle-suspend grace + per-session keep-alive pin.
@@ -262,7 +259,7 @@ fn session_manager(
             .with_data_dir(cfg.data_dir.clone())
             // Auto-name new agent sessions from the creating user's active theme.
             .with_name_themes_repo(otto_state::NameThemesRepo::new(pool.clone()))
-            .with_pre_spawn_hook(Arc::new(provisioner))
+            .with_pre_spawn_hook(provisioner.clone())
             .with_output_scanner(scanner)
             // User-configured MCP servers merged into `.mcp.json` on agent spawn
             // (Keychain-backed secret env values resolved at merge time).
@@ -338,27 +335,14 @@ fn improve_engine(
     })
 }
 
-fn remote_memory_url() -> Option<String> {
-    std::env::var("OTTO_MEMORY_REMOTE_URL")
-        .ok()
-        .filter(|url| !url.trim().is_empty())
-}
-
-impl ServerCtx {
-    /// The context assembler uses SQLite. A remote-backed installation must
-    /// never silently recall stale notes from a previously used local store.
-    pub(crate) fn context_memories(pool: &DbPool) -> Option<otto_state::MemoriesRepo> {
-        remote_memory_url()
-            .is_none()
-            .then(|| otto_state::MemoriesRepo::new(pool.clone()))
-    }
-}
-
 /// Memory backend: local SQLite by default, or a shared host Otto when
 /// OTTO_MEMORY_REMOTE_URL is set (so a team shares one memory across
 /// machines); optionally with an Obsidian-vault write-through.
 fn memory_service(pool: &DbPool) -> Arc<otto_memory::MemoryService> {
-    if let Some(url) = remote_memory_url() {
+    if let Some(url) = std::env::var("OTTO_MEMORY_REMOTE_URL")
+        .ok()
+        .filter(|u| !u.trim().is_empty())
+    {
         let token = std::env::var("OTTO_MEMORY_REMOTE_TOKEN").unwrap_or_default();
         let safe = otto_netguard::redact_url_for_log(&url);
         tracing::info!("memory: shared remote backend at {safe}");

@@ -45,7 +45,7 @@
       <li class="context-chip" title={item.label}>
         <button type="button" class="btn ghost context-open" aria-label="View context {item.label}" title="View context"
           onclick={() => (selectedId = item.id)}>
-          <Icon name={item.id.startsWith('dir:') ? 'folder' : item.id.startsWith('terminal:') ? 'terminal' : item.id.startsWith('browser:') ? 'globe' : /^(recovery|thread):/.test(item.id) ? 'threads' : item.kind === 'diff' ? 'file' : 'comment'} size={12} />
+          <Icon name={item.id.startsWith('dir:') ? 'folder' : item.id.startsWith('terminal:') ? 'terminal' : /^(recovery|thread):/.test(item.id) ? 'threads' : item.kind === 'diff' ? 'file' : 'comment'} size={12} />
           <span class="ellipsis">{item.label}</span>
         </button>
         <button type="button" class="icon-btn context-remove" aria-label="Remove {item.label}" title="Remove context"
@@ -63,7 +63,6 @@
 {#if selected}
   <Modal title="Message context" width={640} onclose={() => (selectedId = null)}>
     <p class="context-label" dir="auto">{selected.label}</p>
-    {#if selected.url}<p class="context-url mono" dir="ltr">{selected.url}</p>{/if}
     <pre class="context-preview" dir="auto">{selected.text}</pre>
   </Modal>
 {/if}
@@ -73,8 +72,7 @@
   .context-chip { display: flex; align-items: center; gap: 2px; max-inline-size: 100%; border: 1px solid var(--border); border-radius: var(--radius-m); font-size: var(--fs-s); color: var(--text-dim); }
   .context-chip .ellipsis { min-inline-size: 0; }
   .context-open { min-inline-size: 0; max-inline-size: 100%; }
-  .context-label { margin-block: 0 8px; font-size: var(--fs-s); color: var(--text-dim); overflow-wrap: anywhere; }
-  .context-url { margin-block: 0 12px; font-size: var(--fs-xs); color: var(--accent-text); overflow-wrap: anywhere; }
+  .context-label { margin-block: 0 12px; font-size: var(--fs-s); color: var(--text-dim); overflow-wrap: anywhere; }
   .context-preview { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: var(--fs-s); line-height: 1.6; }
   @media (pointer: coarse) { .context-open, .context-remove { min-block-size: 44px; } }
 </style>

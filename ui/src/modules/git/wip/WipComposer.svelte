@@ -21,7 +21,6 @@
   const isPageActive = usePageActive();
   import { copyText } from '../../../lib/clipboard';
   import { announce, announceShown } from '../../../lib/announce.svelte';
-  import { buildEffectiveSigningIdentity } from '../gitWorktreeGraphWipInsights';
 
   interface Props {
     reading: boolean;
@@ -127,43 +126,6 @@
   /** An identity saved from ⋯ here, newer than the panel's `signCfg`. */
   let identity = $state.raw<CommitConfig | null>(null);
   const who = $derived(identity ?? signCfg);
-
-  // OT-13.24: Fetch effective commit identity from the real Git context
-  // (honoring GIT_AUTHOR_* env overrides and amend author preservation, and
-  // distinguishing author from committer/signer when they differ).
-  interface DaemonCommitIdentity {
-    author_name: string;
-    author_email: string;
-    author_source: string;
-    committer_name: string;
-    committer_email: string;
-    signing_enabled: boolean;
-    signing_format: string;
-    signing_key?: string | null;
-    warnings: string[];
-  }
-  let liveIdentity = $state.raw<DaemonCommitIdentity | null>(null);
-  $effect(() => {
-    const id = repoId;
-    const isAmend = amend;
-    void identity;
-    const ctl = new AbortController();
-    api
-      .get<DaemonCommitIdentity>(
-        `/repos/${encodeURIComponent(id)}/commit-identity?amend=${isAmend}`,
-        ctl.signal,
-      )
-      .then((res) => {
-        if (!ctl.signal.aborted && id === repoId) liveIdentity = res;
-      })
-      .catch(() => {
-        if (!ctl.signal.aborted && id === repoId) liveIdentity = null;
-      });
-    return () => ctl.abort();
-  });
-
-  /** OT-13.24: Effective author & signing identity surfaced before committing/signing. */
-  const effectiveIdentity = $derived(buildEffectiveSigningIdentity(who, signOn, undefined, liveIdentity));
   // G-143: an empty composer starts from the repository's commit.template.
   $effect(() => {
     const id = repoId;
@@ -332,17 +294,6 @@
     <div class="amend-warn" role="note">
       <Icon name="warning" size={12} />
       <span>This commit is already on {amendPublished}. Amending rewrites it — the next push will need a force push with lease.</span>
-    </div>
-  {/if}
-  {#if signOn || effectiveIdentity.authorDiffersFromSigner || (amend && liveIdentity)}
-    <div class="wc-sign-id" role="note" data-testid="commit-signing-identity" class:warn={effectiveIdentity.warnings.length > 0}>
-      <Icon name={effectiveIdentity.warnings.length > 0 ? 'warning' : 'lock'} size={12} />
-      <div class="wc-sign-id-copy">
-        <span dir="auto">{effectiveIdentity.detailLine}</span>
-        {#each effectiveIdentity.warnings as w (w)}
-          <span class="wc-sign-warn">{w}</span>
-        {/each}
-      </div>
     </div>
   {/if}
   {@render signError?.()}
@@ -539,40 +490,6 @@
   .amend-warn :global(svg) {
     flex-shrink: 0;
     margin-block-start: 2px;
-    color: var(--warning);
-  }
-  .wc-sign-id {
-    display: flex;
-    align-items: flex-start;
-    gap: 6px;
-    padding: 6px 8px;
-    border-radius: var(--radius-s);
-    background: var(--surface-2);
-    border: 1px solid var(--separator);
-    color: var(--text-dim);
-    font-size: var(--fs-xs);
-  }
-  .wc-sign-id.warn {
-    background: var(--warning-soft);
-    border-color: color-mix(in srgb, var(--warning) 35%, var(--separator));
-    color: var(--text);
-  }
-  .wc-sign-id :global(svg) {
-    flex-shrink: 0;
-    margin-block-start: 2px;
-    color: var(--accent-text);
-  }
-  .wc-sign-id.warn :global(svg) {
-    color: var(--warning);
-  }
-  .wc-sign-id-copy {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-inline-size: 0;
-    overflow-wrap: anywhere;
-  }
-  .wc-sign-warn {
     color: var(--warning);
   }
   .wc-fail {

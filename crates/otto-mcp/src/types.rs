@@ -86,10 +86,6 @@ pub struct PatchToolReq {
     /// it becomes the baseline (clears `unreviewed` / `changed_since_review`).
     #[serde(default)]
     pub acknowledge: Option<bool>,
-    /// Required when approving a pending capability diff: binds approval to the
-    /// exact reviewed capability hash so an intervening discovery is rejected (OT-24.02).
-    #[serde(default)]
-    pub expected_capability_hash: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -164,9 +160,6 @@ pub struct InvokeReq {
     pub dry_run: bool,
     #[serde(default)]
     pub workspace_id: Option<String>,
-    /// Optional incoming client transport (`local_stdio` | `direct_http` | `paired_remote`, OT-24.20).
-    #[serde(default)]
-    pub client_transport: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -174,34 +167,6 @@ pub struct DecideReq {
     pub approved: bool,
     #[serde(default)]
     pub note: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub struct VerifyClientReq {
-    #[serde(default)]
-    pub client_name: Option<String>,
-    #[serde(default)]
-    pub client_version: Option<String>,
-    #[serde(default)]
-    pub transport: Option<String>,
-    #[serde(default)]
-    pub peer_label: Option<String>,
-    #[serde(default)]
-    pub handshake_ok: Option<bool>,
-    #[serde(default)]
-    pub protocol_version: Option<String>,
-    #[serde(default)]
-    pub catalog_ok: Option<bool>,
-    #[serde(default)]
-    pub catalog_tool_count: Option<usize>,
-    #[serde(default)]
-    pub read_ok: Option<bool>,
-    #[serde(default)]
-    pub read_tool_name: Option<String>,
-    #[serde(default)]
-    pub latency_ms: Option<u64>,
-    #[serde(default)]
-    pub error: Option<String>,
 }
 
 /// The result of a governed invoke, returned to the UI tester / gateway / otto-tools.

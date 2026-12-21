@@ -8,7 +8,6 @@
 // `track()` wires the effects to the page: call it once while the page
 // initialises (a `$effect` needs the component's context).
 
-import type { ApprovalRequest } from './approvalPolicy';
 import { untrack } from 'svelte';
 import { api, ApiError } from '../../lib/api/client';
 import { browseRunContext, readRunContext, workflowCheckpointDetail, workflowCheckpointPage, workflowNodeDetail, workflowProgress } from '../../lib/api/workflows';
@@ -113,7 +112,6 @@ export class RunSync {
 
   // Product approval previews are full node bodies; progress polling carries
   // only summaries. Load exactly this pending gate/version before approving.
-  approvalRequest = $state<ApprovalRequest | null>(null);
   approvalPreview = $state<ProductPublicationPreview | null>(null);
   approvalPreviewLoading = $state(false);
   approvalPreviewError = $state('');
@@ -172,7 +170,7 @@ export class RunSync {
       const id = run?.id, waiting = run?.waiting_approval, node = this.approvalNode;
       void node?.detail_version;
       if (id && waiting && node && this.approvalNeedsPreview) untrack(() => void this.loadApprovalPreview(id, node));
-      else untrack(() => { this.approvalRequest = null; this.approvalPreview = null; this.approvalPreviewReady = false; this.approvalPreviewVersion = null; this.approvalPreviewError = ''; this.approvalPreviewLoading = false; });
+      else untrack(() => { this.approvalPreview = null; this.approvalPreviewReady = false; this.approvalPreviewVersion = null; this.approvalPreviewError = ''; this.approvalPreviewLoading = false; });
       return () => { this.approvalPreviewAbort?.abort(); };
     });
 
@@ -514,16 +512,15 @@ export class RunSync {
     const sequence = ++this.approvalPreviewSequence;
     this.approvalPreviewAbort?.abort();
     const ctl = new AbortController(); this.approvalPreviewAbort = ctl;
-    this.approvalRequest = null; this.approvalPreview = null; this.approvalPreviewError = ''; this.approvalPreviewReady = false; this.approvalPreviewVersion = null; this.approvalPreviewLoading = true;
+    this.approvalPreview = null; this.approvalPreviewError = ''; this.approvalPreviewReady = false; this.approvalPreviewVersion = null; this.approvalPreviewLoading = true;
     const current = () => !ctl.signal.aborted && sequence === this.approvalPreviewSequence && this.run?.id === runId && this.run.waiting_approval && this.run.approval_node_id === node.node_id;
     try {
       const result = await workflowNodeDetail(runId, node.node_id, ctl.signal);
       if (!current()) return;
       if (node.detail_version && result.detail_version !== node.detail_version) throw new Error('The approval preview changed. Retry to load the current review.');
-      const output = result.body.output as { publication_preview?: ProductPublicationPreview; approval_request?: ApprovalRequest } | null;
+      const output = result.body.output as { publication_preview?: ProductPublicationPreview } | null;
       const preview = output?.publication_preview;
       if (preview && ((preview.kind !== 'jira' && preview.kind !== 'rfc') || typeof preview.body_md !== 'string' || !preview.request?.reviewed_content)) throw new Error('The publication preview is incomplete. Run a new preview before approving.');
-      this.approvalRequest = output?.approval_request ?? null;
       this.approvalPreview = preview ?? null; this.approvalPreviewVersion = result.detail_version; this.approvalPreviewReady = true;
     } catch (error) {
       if (current()) this.approvalPreviewError = loadErrorText(error);
@@ -547,7 +544,6 @@ export class RunSync {
     if (this.approvalBlocked) return;
     const runId = run.id, nodeId = run.approval_node_id;
     const reviewedVersion = this.approvalNeedsPreview ? this.approvalPreviewVersion : null;
-    const routeDenial = this.approvalRequest?.route_rejection;
     this.approving = true;
     this.approvingKind = approved ? 'approve' : 'deny';
     try {
@@ -557,12 +553,12 @@ export class RunSync {
         approved,
         ...(note ? { note } : {}),
       });
-      toasts.success(approved ? 'Approved — run resuming' : routeDenial ? 'Denied — following the denial branch' : 'Denied — the run will stop');
+      toasts.success(approved ? 'Approved — run resuming' : 'Denied — the run will stop with an error');
     } catch (e) {
       // The same gate may have been decided on another device while the
       // request was in flight. Keep validation, access and preview failures
       // on their existing error paths. Never retry the decision.
-      if (this.run?.id === runId && e instanceof ApiError && (
+      if (!reviewedVersion && this.run?.id === runId && e instanceof ApiError && (
         (e.status === 400 && e.message === 'invalid: run is not currently waiting for approval') ||
         (e.status === 409 && e.message === 'conflict: only a running run can be approved or rejected')
       )) {
@@ -572,7 +568,7 @@ export class RunSync {
       }
       if (reviewedVersion && this.run?.id === runId && this.run.approval_node_id === nodeId && (e as {status?: number})?.status === 409) {
         this.approvalPreviewReady = false; this.approvalPreviewVersion = null;
-        this.approvalPreviewError = 'This request changed or expired. Reload and review it before deciding.';
+        this.approvalPreviewError = 'The publication preview changed. Select Retry and review it again before deciding.';
         void this.refetchRun(runId);
       }
       toastError('Couldn’t record the approval', e);

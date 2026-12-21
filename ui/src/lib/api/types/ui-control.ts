@@ -141,7 +141,7 @@ export type UiServerFrame = UiHelloAckFrame | UiCommandFrame | UiCommandCancelFr
 export type UiClientFrame = UiHelloFrame | UiPresenceFrame;
 
 /** Error codes a UI handler reports back (`POST /ui/commands/{id}/result`). */
-export type UiCommandErrorCode = 'suspended_human_selection' | 'cancelled_by_user' | 'invalid_args' | 'not_found' | 'forbidden' | 'failed';
+export type UiCommandErrorCode = 'cancelled_by_user' | 'invalid_args' | 'not_found' | 'forbidden' | 'failed';
 
 /** Body for `POST /ui/commands/{id}/result` (header `X-Otto-Ui-Conn: <conn_id>`). */
 export type UiCommandResultReq =

@@ -6,8 +6,9 @@
 //! and additionally guarded by `OTTO_DBV_E2E`. Run with:
 //!   OTTO_DBV_E2E=1 cargo test -p otto-dbviewer --test postgres_e2e -- --ignored --nocapture
 
-#[path = "postgres_e2e/workspace.rs"]
-mod workspace;
+use std::sync::Arc;
+use std::time::Duration;
+
 use otto_dbviewer::driver::Driver;
 use otto_dbviewer::drivers::postgres::PostgresDriver;
 use otto_dbviewer::types::{
@@ -15,7 +16,6 @@ use otto_dbviewer::types::{
     ResolvedConfig, TlsConfig,
 };
 use serde_json::json;
-use std::{sync::Arc, time::Duration};
 
 fn cfg() -> ResolvedConfig {
     ResolvedConfig {

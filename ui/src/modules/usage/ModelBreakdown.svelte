@@ -7,8 +7,6 @@
   // "Where it went › Model": a per-day stacked chart by model, then one
   // two-line row per (provider, model), biggest cost first. Data comes
   // straight from UsageSummary.models / daily_models.
-  import ModelPricing from './ModelPricing.svelte';
-  import { priceRows, basisText, displayPrice } from './pricing';
   import CostRow from './CostRow.svelte';
   import { usageUi } from './usageUiState.svelte';
   import { costRows } from './usageOutlook';
@@ -74,14 +72,14 @@
     return out;
   });
 
-  type Day = { day: string; total: number; cost: number; bases: Set<string>; parts: Map<string, number> };
+  type Day = { day: string; total: number; cost: number; parts: Map<string, number> };
   const byDay = $derived.by(() => {
     const keys = new Set(series.map((s) => s.key));
     const map = new Map<string, Day>();
     for (const d of shownDaily) {
       let e = map.get(d.day);
       if (!e) {
-        e = { day: d.day, total: 0, cost: 0, bases: new Set<string>(), parts: new Map() };
+        e = { day: d.day, total: 0, cost: 0, parts: new Map() };
         map.set(d.day, e);
       }
       const id = modelKey(d);
@@ -89,10 +87,9 @@
       e.parts.set(key, (e.parts.get(key) ?? 0) + value(d));
       e.total += d.total_tokens;
       e.cost += d.cost_usd;
-      for (const basis of d.price_bases ?? []) e.bases.add(basis);
     }
     const dates = calendarDayRange(days, [...map.keys()]);
-    return dates.map((day) => map.get(day) ?? { day, total: 0, cost: 0, bases: new Set<string>(), parts: new Map() });
+    return dates.map((day) => map.get(day) ?? { day, total: 0, cost: 0, parts: new Map() });
   });
   const amount = (day: Day) => cost ? day.cost : day.total;
   const maxDay = $derived(Math.max(0, ...byDay.map(amount)));
@@ -118,13 +115,13 @@
 
   function dayDetail(d: Day): string {
     if (d.total === 0 && d.cost === 0) {
-      return d.parts.size ? 'Recorded zero' : 'No observation';
+      return 'No usage';
     }
     const parts = series
       .map((s) => [s.name, d.parts.get(s.key) ?? 0] as const)
       .filter(([, v]) => v > 0)
       .map(([n, v]) => `${n} ${formatValue(v)}`);
-    return `${MODEL_INT_FMT.format(d.total)} tokens${usageUi.chartMetric === 'cost' ? ' (' + displayPrice(d.cost, [...d.bases], formatUsd) + ' · ' + ([...d.bases].join(' + ') || 'unknown') + ')' : ''}${parts.length ? `\n${parts.join('\n')}` : ''}`;
+    return `${MODEL_INT_FMT.format(d.total)} tokens${usageUi.chartMetric === 'cost' ? ' (≈ ' + formatUsd(d.cost) + ')' : ''}${parts.length ? `\n${parts.join('\n')}` : ''}`;
   }
 
   interface ModelBar {
@@ -249,13 +246,12 @@
       {/if}
     {/if}
 
-    <ModelPricing models={shown} calendar={dayKeys} />
     <div class="rows">
       <p class="dim small">{visibleRows.length} of {rows.length} models · shares of {query.trim() ? 'matching' : 'selected'} {cost ? 'cost' : 'tokens'}</p>
       {#each visibleRows as r (r.key)}
         {@const m = r.item}
-        <CostRow label={m.model || 'unknown'} tokens={m.total_tokens} cost={m.cost_usd} bases={m.pricing?.map(p => p.price_basis)} share={r.percent} title={breakdownTitle(m)}
-          sub="{usageProviderLabel(m.provider)} · {cost ? basisText(priceRows([m]), formatUsd) + ' · ' : ''}input {formatCount(m.input_tokens)} · output {formatCount(m.output_tokens)} · cache read {formatCount(m.cache_read_tokens)} · cache write {formatCount(m.cache_write_tokens)}" />
+        <CostRow label={m.model || 'unknown'} tokens={m.total_tokens} cost={m.cost_usd} share={r.percent} title={breakdownTitle(m)}
+          sub="{usageProviderLabel(m.provider)} · input {formatCount(m.input_tokens)} · output {formatCount(m.output_tokens)} · cache read {formatCount(m.cache_read_tokens)} · cache write {formatCount(m.cache_write_tokens)}" />
       {/each}
       {#if hidden.length > 0}
         <p class="dim small" data-testid="usage-models-more">{formatCount(hidden.length)} smaller models{#if usageUi.chartMetric === 'cost'} ≈ {formatUsd(hiddenCost)}{/if} · Export saves all matching models</p>

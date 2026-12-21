@@ -89,7 +89,6 @@ test('clearing a reviewed handover never requests a new automatic summary', asyn
     mode: 'new', provider: 'codex', brief: '  ', focus: '', reviewBrief: true, phase: 'review',
     canSubmit: true, busy: false, archiveSource: false, includeGit: true, fast: false, sessionId: 's',
     ws: { addSession() {} }, api: { post: async (_: string, req: any) => { requests.push(req); return {}; } },
-    takeoverAccountability: { capture() {} },
     toastError: assert.fail, toasts: { success() {} }, onclose() {},
   });
   await s.primary();

@@ -19,7 +19,6 @@
   import Icon from '../../lib/components/Icon.svelte';
   import InboxRow from '../../lib/components/InboxRow.svelte';
   import ActionReceipts from './ActionReceipts.svelte';
-  import FirstFailure from './FirstFailure.svelte';
   import WorkUpdates from './WorkUpdates.svelte';
   import SnoozedWork from './SnoozedWork.svelte';
   import { today } from './today.svelte';
@@ -172,10 +171,7 @@
               </InboxRow>
             </div>
           {/if}
-          {#if !reason && row.kindName === 'Finished' && (row.link?.kind === 'agents' || row.link?.kind === 'threads')}
-            <FirstFailure session={row.link.id} title={row.title} />
-          {/if}
-          <button class="icon-btn" title="Remove from Recent"  aria-label={'Remove ' + label + ' from Recent'}
+          <button class="icon-btn" title="Remove from Recent" aria-label={'Remove ' + label + ' from Recent'}
             disabled={!!busy} onclick={() => refresh(removeRecent(scope, row.ids, row.keys, row.at))}><Icon name="x" size={13} /></button>
         </div>
       {/each}
@@ -192,13 +188,12 @@
 
 <style>
   .recent-head, .recent-line { display: flex; align-items: center; gap: var(--sp-3); }
-  .recent-line { flex-wrap: wrap; }
   .recent-head { margin-block-end: var(--sp-3); }
   h3 { margin: 0; margin-inline-end: auto; font-size: var(--fs-m); font-weight: 600; color: var(--text); white-space: nowrap; }
   h3 span { margin-inline-start: var(--sp-3); font-weight: 500; }
   .resume { min-width: 0; max-width: 60%; }
   .recent-card { padding: var(--sp-2); background: var(--surface); box-shadow: var(--shadow-card); border: 1px solid var(--border); border-radius: var(--radius-l); }
-  .recent-item, .blocked { flex: 1 1 160px; min-width: 0; }
+  .recent-item, .blocked { flex: 1; min-width: 0; }
   .blocked, p { overflow-wrap: anywhere; padding: var(--sp-3); color: var(--text-dim); font-size: var(--fs-s); }
   p { color: var(--danger); }
   @media (max-width: 640px), (pointer: coarse) {

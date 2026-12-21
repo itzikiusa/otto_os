@@ -63,13 +63,6 @@ pub struct MemoryQuery {
     pub mode: SearchMode,
     pub include_inactive: bool,
     pub recency_half_life_days: Option<f32>,
-    /// Optional programming language filter for recalled examples (OT-07.12).
-    pub language: Option<String>,
-    /// Optional repository filter for recalled examples (OT-07.12).
-    pub repository: Option<String>,
-    /// When `false` (default), private scratch notes marked excluded from
-    /// injection are omitted from search/recall (OT-07.11).
-    pub include_scratch: bool,
     /// Set server-side from the authenticated user (never from the client). When
     /// present, results exclude other users' `private` memories.
     #[serde(skip)]

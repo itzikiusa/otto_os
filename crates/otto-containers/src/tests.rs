@@ -1403,8 +1403,7 @@ async fn images_volumes_networks_and_system_prune() {
         r.method == "POST" && r.uri == "/v1.47/images/create?fromImage=alpine&tag=3.20"
     }));
     assert!(recorded.iter().any(|r| {
-        r.method == "DELETE"
-            && r.uri == "/v1.47/images/sha256%3Aimg-dangling?force=true&noprune=true"
+        r.method == "DELETE" && r.uri == "/v1.47/images/sha256%3Aimg-dangling?force=true"
     }));
     assert!(recorded.iter().any(|r| {
         r.method == "POST"
@@ -2662,75 +2661,4 @@ async fn cancelled_pull_stream_closes_upstream_request_without_waiting_for_next_
         .expect("pull task must finish promptly after cancel")
         .unwrap();
     srv.abort();
-}
-
-#[tokio::test]
-async fn prune_preview_checks_owner_membership_and_rejects_redirected_deletions() {
-    let a = TempDir::new().unwrap();
-    let b = TempDir::new().unwrap();
-    let first = MockDockerServer::start(a.path()).await;
-    let other = MockDockerServer::start(b.path()).await;
-    first.state.lock().unwrap().volumes_without_usage = true;
-    let app_for = |dir: &Path, mock: &MockDockerServer| {
-        api_router(Arc::new(TestCtxWrapper::new(
-            dir.join("data"),
-            Some(dir.join("home")),
-            Some(mock.socket_path.clone()),
-        )))
-    };
-    let app = app_for(a.path(), &first);
-    let other_app = app_for(b.path(), &other);
-    let (_, status) = send_json(app.clone(), Method::GET, "/containers/status", None).await;
-    let target = status["target"].as_str().unwrap();
-    let path = format!("/containers/system/preview?scope=system&target={target}");
-    let (s, body) = send_json(app.clone(), Method::GET, &path, None).await;
-    assert_eq!(s, StatusCode::OK, "{body}");
-    let plan: crate::PrunePlan = serde_json::from_value(body).unwrap();
-    assert!(plan
-        .rows
-        .iter()
-        .any(|r| r.name == "db-stopped" && r.owner == "myapp" && r.keep.is_some()));
-    assert!(plan
-        .rows
-        .iter()
-        .any(|r| r.name == "pg_data" && r.owner.contains("myapp") && r.keep.is_some()));
-    assert!(plan
-        .rows
-        .iter()
-        .any(|r| r.name == "orphan_vol" && r.keep.is_some()));
-    let delete = format!("/containers/volumes/pg_data?target={target}");
-    let (s, _) = send_json(other_app, Method::DELETE, &delete, None).await;
-    assert_eq!(s, StatusCode::CONFLICT);
-    assert!(!other.recorded().iter().any(|r| r.method == "DELETE"));
-    first.state.lock().unwrap().volumes_without_usage = false;
-    let apply = format!("/containers/system/apply?target={target}");
-    let (s, _) = send_json(
-        app.clone(),
-        Method::POST,
-        &apply,
-        Some(json!({"scope":"system","fingerprint":plan.fingerprint})),
-    )
-    .await;
-    assert_eq!(s, StatusCode::CONFLICT);
-    assert!(!first.recorded().iter().any(|r| r.method == "DELETE"));
-    let (_, next) = send_json(app.clone(), Method::GET, &path, None).await;
-    let (s, body) = send_json(
-        app,
-        Method::POST,
-        &apply,
-        Some(json!({"scope":"system","fingerprint":next["fingerprint"]})),
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK, "{body}");
-    assert!(first.recorded().iter().any(|r| {
-        r.method == "DELETE"
-            && r.uri == "/v1.47/images/sha256%3Aimg-dangling?force=false&noprune=true"
-    }));
-    assert!(
-        !first
-            .recorded()
-            .iter()
-            .any(|r| r.uri.contains("/prune")
-                || (r.method == "DELETE" && r.uri.contains("/volumes/")))
-    );
 }

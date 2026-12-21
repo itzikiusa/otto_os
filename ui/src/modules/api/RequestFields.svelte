@@ -1,7 +1,4 @@
 <script lang="ts">
-  import { editQueryRow, queryWarnings } from '../../lib/api/urlParams.ts';
-  import { apiClient } from '../../lib/stores/apiClient.svelte';
-  import { variableSources } from './requestReview';
   import { tick } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { focusAfterRowRemoval } from '../../lib/rowFocus';
@@ -17,18 +14,15 @@
   const uid = $props.id();
   const header = $derived(which === 'headers');
   const noun = $derived(header ? 'Header' : 'Parameter');
-  const empty: ApiKeyVal = { enabled: true, key: '', value: '' };
+  const empty = { enabled: true, key: '', value: '' };
   // Until typing starts, the first line is only a visual affordance. It
   // must never dirty the tab, participate in a send, or enter persistence.
   const shown = $derived(rows.length ? rows : [empty]);
   let focusedKey = $state('');
-  let selected = $state(0);
-  const current = $derived(header ? rows[selected] : undefined);
-  const sources = $derived(current && variableSources([current.key, current.value], apiClient.runtimeVars, apiClient.activeEnv));
   let list: HTMLDivElement;
 
   function edit(i: number, patch: Partial<ApiKeyVal>): void {
-    onchange(shown.map((row, index) => index === i ? editQueryRow(row, patch) : row));
+    onchange(shown.map((row, index) => index === i ? { ...row, ...patch } : row));
   }
   function remove(i: number): void {
     onchange(rows.filter((_, index) => index !== i));
@@ -55,41 +49,23 @@
         <input type="checkbox" disabled={preview} checked={!preview && row.enabled !== false}
           aria-label="Send {row.key || 'this row'}" onchange={e => edit(i, { enabled: e.currentTarget.checked })} />
       </label>
-      <input dir="ltr" class="kv-key mono" placeholder={header ? 'Accept' : row.query_format && !row.key ? 'Empty key' : 'page'} aria-label="{noun} name" value={row.key}
+      <input dir="ltr" class="kv-key mono" placeholder={header ? 'Accept' : 'page'} aria-label="{noun} name" value={row.key}
         list={header ? uid + '-keys' : undefined} autocomplete="off" spellcheck="false"
-        onfocus={() => selected = i}
         oninput={e => edit(i, { key: e.currentTarget.value })} />
-      <input dir="ltr" class="kv-val mono" placeholder={header ? 'application/json' : row.query_format?.bare ? 'Flag (no =)' : preview ? '2' : 'Empty value'} aria-label="Value" value={row.value}
+      <input dir="ltr" class="kv-val mono" placeholder={header ? 'application/json' : '2'} aria-label="Value" value={row.value}
         list={header ? uid + '-values' : undefined} autocomplete="off" spellcheck="false"
-        onfocus={() => { if (header) { selected = i; focusedKey = row.key; } }}
+        onfocus={() => { if (header) focusedKey = row.key; }}
         oninput={e => edit(i, { value: e.currentTarget.value })} />
       {#if !preview}
         {@const label = 'Remove ' + noun.toLowerCase() + ' ' + (row.key || i + 1)}
         <button class="icon-btn" data-remove-row title={label} aria-label={label} onclick={() => remove(i)}><Icon name="x" size={13} /></button>
       {/if}
     </div>
-    {#if !header && row.query_format}
-      {#each queryWarnings(row) as warning (warning)}
-        <p class="encoding-warning">{warning}</p>
-      {/each}
-    {/if}
   {/each}
 </div>
-{#if current && sources?.length}
-  <div class="sources">
-    <strong>{current.key || 'Header'} · {current.enabled === false ? 'Excluded' : 'Resolution order'}</strong>
-    {#each sources as source (source.name)}
-      <div><code>{'{{' + source.name + '}}'}</code> · {source.sources.join(' → ')}</div>
-    {/each}
-    <span>First available source wins. Session, then environment, then built-in.</span>
-  </div>
-{/if}
 <button class="btn small ghost add-row" onclick={add}><Icon name="plus" size={12} />Add {header ? 'header' : 'param'}</button>
 
 <style>
-  .sources { display: grid; gap: 4px; overflow-wrap: anywhere; font-size: var(--fs-s); }
-  .sources span { color: var(--text-dim); }
-  .encoding-warning { margin: 0; padding: 4px 8px; font-size: var(--fs-s); color: var(--text); background: var(--warning-soft); }
   .kv-list { --control: 32px; border: 1px solid var(--border); border-radius: var(--radius-m); overflow: hidden; }
   .kv-head, .kv-row { display: grid; grid-template-columns: var(--control) minmax(0, 2fr) minmax(0, 3fr) var(--control); align-items: center; }
   .kv-head { background: var(--surface-2); font-size: var(--fs-s); font-weight: 500; color: var(--text-dim); padding-block: var(--sp-2); }

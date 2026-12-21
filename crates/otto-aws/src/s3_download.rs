@@ -62,8 +62,6 @@ pub struct DownloadJob {
     pub state: JobState,
     pub bytes: u64,
     pub total: u64,
-    pub resumed_ranges: u64,
-    pub version_pinned: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -259,39 +257,24 @@ pub async fn start(
         otto_core::new_id().chars().take(8).collect::<String>()
     ));
     let permit = crate::cli::acquire_transfer_permit(crate::cli::TRANSFER_ACQUIRE_TIMEOUT).await?;
-    let pinned = if let Some(version) = head
-        .version_id
-        .filter(|v| !v.is_empty() && v != "null" && head.size > 0)
-    {
-        svc.native_target(a, req.region.as_deref())
-            .await?
-            .map(|t| (t, version, bucket.to_owned(), req.key.clone()))
-    } else {
-        None
-    };
-    let cli = if pinned.is_none() {
-        let (bin, env) = svc.bin_and_env(a, req.region.as_deref()).await?;
-        let uri = format!("s3://{bucket}/{}", req.key);
-        let mut child = otto_core::aws_env::apply_aws_env(
-            tokio::process::Command::new(&bin).args(["s3", "cp", &uri, "-", "--no-progress"]),
-            env.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-        )
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| Error::Internal(format!("spawn aws s3 cp: {e}")))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| Error::Internal("no stdout on aws s3 cp".into()))?;
-        let stderr = child.stderr.take();
+    let (bin, env) = svc.bin_and_env(a, req.region.as_deref()).await?;
+    let uri = format!("s3://{bucket}/{}", req.key);
+    let mut child = otto_core::aws_env::apply_aws_env(
+        tokio::process::Command::new(&bin).args(["s3", "cp", &uri, "-", "--no-progress"]),
+        env.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+    )
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true)
+    .spawn()
+    .map_err(|e| Error::Internal(format!("spawn aws s3 cp: {e}")))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::Internal("no stdout on aws s3 cp".into()))?;
+    let stderr = child.stderr.take();
 
-        Some((child, stdout, stderr))
-    } else {
-        None
-    };
     let id = otto_core::new_id();
     let job = Arc::new(Mutex::new(DownloadJob {
         id: id.clone(),
@@ -301,8 +284,6 @@ pub async fn start(
         state: JobState::Running,
         bytes: 0,
         total: head.size,
-        resumed_ranges: 0,
-        version_pinned: pinned.is_some(),
         error: None,
     }));
     let bytes = Arc::new(AtomicU64::new(0));
@@ -326,61 +307,7 @@ pub async fn start(
         let id = id.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let outcome = match (pinned, cli) {
-                (Some((target, version, bucket, key)), _) => {
-                    let mut offset = 0;
-                    let transfer = async {
-                        use tokio::io::AsyncWriteExt;
-                        let mut f = tokio::fs::OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .open(&part)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        while offset < head.size {
-                            let mut retries = 0;
-                            let chunk = loop {
-                                match crate::native::version_chunk(
-                                    &target, &bucket, &key, &version, offset, head.size,
-                                )
-                                .await
-                                {
-                                    Ok(chunk) => break chunk,
-                                    Err(Error::Upstream(_)) if retries < 2 => {
-                                        retries += 1;
-                                        tokio::time::sleep(std::time::Duration::from_millis(
-                                            500 * retries,
-                                        ))
-                                        .await;
-                                    }
-                                    Err(e) => return Err(e.public_message()),
-                                }
-                            };
-                            f.write_all(&chunk).await.map_err(|e| e.to_string())?;
-                            offset += chunk.len() as u64;
-                            bytes.store(offset, Ordering::Relaxed);
-                            if retries > 0 {
-                                job.lock().unwrap_or_else(|p| p.into_inner()).resumed_ranges += 1;
-                            }
-                        }
-                        f.sync_all().await.map_err(|e| e.to_string())
-                    };
-                    tokio::time::timeout(crate::cli::DOWNLOAD_TIMEOUT, transfer)
-                        .await
-                        .unwrap_or_else(|_| Err("Download timed out.".into()))
-                }
-                (_, Some((child, stdout, stderr))) => {
-                    copy_to_file(child, stdout, stderr, &part, &bytes).await
-                }
-                _ => Err("Missing S3 download target".into()),
-            };
-            let outcome = outcome.and_then(|_| {
-                if bytes.load(Ordering::Relaxed) == head.size {
-                    Ok(())
-                } else {
-                    Err("S3 object length changed during transfer.".into())
-                }
-            });
+            let outcome = copy_to_file(child, stdout, stderr, &part, &bytes).await;
             let outcome = match outcome {
                 Ok(()) => {
                     let (part, dest, dir, name) =

@@ -88,18 +88,6 @@ pub fn api_router(ctx: Arc<dyn GhaCtx>) -> Router {
         .route("/gha/connections/{id}/workflows", get(workflows))
         .route("/gha/connections/{id}/runs", get(list_runs))
         .route("/gha/connections/{id}/run", get(run))
-        .route(
-            "/gha/connections/{id}/diagnose",
-            get(crate::diagnose::handler),
-        )
-        .route(
-            "/gha/connections/{id}/run/analysis",
-            get(crate::analysis::analysis_handler),
-        )
-        .route(
-            "/gha/connections/{id}/run/provenance",
-            get(crate::analysis::provenance_handler),
-        )
         .route("/gha/connections/{id}/run/annotations", get(annotations))
         .route("/gha/connections/{id}/run/artifacts", get(artifacts))
         .route("/gha/connections/{id}/run/changes", get(changes))
@@ -258,24 +246,15 @@ impl Q {
 }
 
 /// The caller's connection, a client, and the asked repository (one it shows).
-pub(crate) async fn open_repo(
-    ctx: &dyn GhaCtx,
-    user: &User,
-    id: &Id,
-    repo: Option<&str>,
-) -> Result<(GhaConnection, Gh, String)> {
-    let (c, gh) = conns::open(ctx, &user.id, id).await?;
-    let repo = conns::repo_of(&c, repo.unwrap_or(""))?.to_string();
-    Ok((c, gh, repo))
-}
-
 async fn open(
     ctx: &dyn GhaCtx,
     user: &User,
     id: &Id,
     q: &Q,
 ) -> Result<(GhaConnection, Gh, String)> {
-    open_repo(ctx, user, id, q.repo.as_deref()).await
+    let (c, gh) = conns::open(ctx, &user.id, id).await?;
+    let repo = conns::repo_of(&c, q.repo.as_deref().unwrap_or(""))?.to_string();
+    Ok((c, gh, repo))
 }
 
 fn arr<'a>(v: &'a Value, k: &str) -> &'a [Value] {
@@ -286,7 +265,7 @@ fn arr<'a>(v: &'a Value, k: &str) -> &'a [Value] {
 
 /// Lists with no paging controls in the UI. Fetch each advertised page,
 /// keeping first-seen order when a new item shifts a page boundary.
-pub(crate) async fn collection(gh: &Gh, path: &str, field: &str) -> Result<Vec<Value>> {
+async fn collection(gh: &Gh, path: &str, field: &str) -> Result<Vec<Value>> {
     let mut rows = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for page in 1..=20 {
@@ -390,7 +369,7 @@ async fn workflows(
     Ok(Json(rows))
 }
 
-pub(crate) fn runs_path(repo: &str, workflow: Option<i64>) -> String {
+fn runs_path(repo: &str, workflow: Option<i64>) -> String {
     match workflow {
         Some(w) => format!("repos/{repo}/actions/workflows/{w}/runs"),
         None => format!("repos/{repo}/actions/runs"),
@@ -431,7 +410,7 @@ async fn list_runs(
 }
 
 /// The jobs of one attempt (all pages, ≤ 500 jobs).
-pub(crate) async fn jobs_of(gh: &Gh, repo: &str, run_id: i64, attempt: i64) -> Result<Vec<Job>> {
+async fn jobs_of(gh: &Gh, repo: &str, run_id: i64, attempt: i64) -> Result<Vec<Job>> {
     let mut jobs = Vec::new();
     for page in 1..=5 {
         let v = gh
@@ -493,7 +472,7 @@ async fn file_at(
 static FILES: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Mutex::default);
 const FILES_MAX: usize = 64;
 
-pub(crate) async fn file_at_commit(
+async fn file_at_commit(
     gh: &Gh,
     conn: &Id,
     repo: &str,
@@ -518,7 +497,7 @@ pub(crate) async fn file_at_commit(
     Ok(f)
 }
 
-pub(crate) fn resolve_run_attempt(latest: &Value, requested: Option<i64>) -> (i64, i64) {
+fn resolve_run_attempt(latest: &Value, requested: Option<i64>) -> (i64, i64) {
     let attempts = latest
         .get("run_attempt")
         .and_then(Value::as_i64)

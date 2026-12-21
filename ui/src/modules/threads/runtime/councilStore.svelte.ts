@@ -2,21 +2,23 @@
 import { api } from '../../../lib/api/client';
 import { copyWithToast } from '../../../lib/clipboard';
 import { loadErrorText } from '../../../lib/loadError';
+import type { MenuItem } from '../../../lib/contextmenu.svelte';
 import { withQuote } from '../../../lib/quote/quote';
+import { agentProviders, harnessLabel, providerReadiness, sessionProviderSlug } from '../../../lib/providers';
 import { auth } from '../../../lib/stores/auth.svelte';
 import { toasts } from '../../../lib/toast.svelte';
 import { toastError } from '../../../lib/toastError';
 import type { RuntimeProviderOrSlug, RuntimeSession } from '../../../lib/api/types';
 import { messageThread } from '../relatedMessage';
-import { fanOut } from '../threadRelay';
+import { fanOut, relayTargets } from '../threadRelay';
 import { threads } from '../threadsStore.svelte';
 import { answerOf } from './childThreads';
 import { councilMembers } from './council';
 import { paneMessage } from './paneMessage.svelte';
 import { askSeatsText, councilErrorText, sideBySideIds } from './paneStrip';
 import { paneSeatLabel, seatNamer } from './paneSeatLabel';
-export { paneSeatLabel, seatNamer, sideBySideIds };
-import { asThreadSession, runtimeThreads } from './runtimeThreads.svelte';
+export { paneSeatLabel, seatNamer };
+import { asThreadSession, isRuntimeProvider, runtimeThreads } from './runtimeThreads.svelte';
 import { runtimeViews } from './runtimeView.svelte';
 import { stopThreadWork } from './taskStops.svelte';
 
@@ -36,6 +38,13 @@ export async function askEverySeat(id: string): Promise<void> {
     placeholder: 'Follow-up question',
   });
   if (text) await fanOut(seats.map(asThreadSession), text, null, 'seat');
+}
+
+/** The agents that may judge `id`'s council: seat 1's first. */
+export function judgeChoices(id: string): string[] {
+  const c = membersOf(id);
+  const first = c?.seats[0] ? sessionProviderSlug(c.seats[0]) : 'claude';
+  return [first, ...agentProviders().filter((p) => p !== first && isRuntimeProvider(p, auth.meta))];
 }
 
 /** Synthesize with `provider`: the judge opens beside the seats (with four
@@ -96,7 +105,7 @@ export async function continueWithAnswer(id: string): Promise<void> {
 
 /** "Send to a thread ▸ <thread>": the shared Message sheet opens with the
  *  answer quoted (the person edits it and presses Send). */
-export async function sendAnswer(id: string, target: string): Promise<void> {
+async function sendAnswer(id: string, target: string): Promise<void> {
   const { text, error } = await answerFor(id);
   if (error) {
     toasts.error('Couldn’t load the answer', error);
@@ -128,4 +137,50 @@ export function keepSeat(id: string): void {
   const label = paneSeatLabel(id) ?? runtimeThreads.get(id)?.title ?? 'seat';
   threads.openGroup([id]);
   toasts.info('Kept this seat', label);
+}
+
+/** A seat's or the synthesis's result actions (its chip menu, its ⋯). */
+export function answerItems(id: string): MenuItem[] {
+  const own = new Set([id, ...(membersOf(id)?.seats ?? []).map((s) => s.id)]);
+  const targets = relayTargets(id).filter((t) => !own.has(t.id)).slice(0, 12);
+  return [
+    { label: 'Copy answer', icon: 'copy', action: () => void copyAnswer(id) },
+    { label: 'Keep this seat', icon: 'check', action: () => keepSeat(id) },
+    { label: 'Continue with this answer', icon: 'edit', action: () => void continueWithAnswer(id) },
+    {
+      label: 'Send to a thread',
+      icon: 'send',
+      disabled: targets.length === 0,
+      title: targets.length ? undefined : 'No other open threads',
+      children: targets.map((t) => ({ label: t.title, action: () => void sendAnswer(id, t.id) })),
+    },
+  ];
+}
+
+/** The council items of a council thread's ⋯ (none for any other thread). */
+export function councilMenuItems(id: string): MenuItem[] {
+  const c = membersOf(id);
+  if (!c) return [];
+  const ids = sideBySideIds(c.seats, c.synthesis);
+  const busy = (s: RuntimeSession) => s.status === 'working' || s.status === 'starting' || s.status === 'awaiting_permission';
+  const waiting = c.seats.filter(busy).length;
+  const why = c.synthesis && busy(c.synthesis)
+    ? 'Waiting for the last comparison'
+    : waiting === 1 ? 'One model is still working' : waiting ? `${waiting} models are still working` : undefined;
+  return [
+    { label: 'Open side by side', icon: 'grid', action: () => threads.openGroup(ids) },
+    { label: 'Ask every model…', icon: 'send', action: () => void askEverySeat(id) },
+    {
+      label: 'Compare answers with',
+      icon: 'sparkle',
+      disabled: !!why,
+      title: why,
+      children: judgeChoices(id).map((p) => ({
+        label: harnessLabel(p),
+        disabled: !providerReadiness(p).available,
+        action: () => void synthesizeWith(id, p as RuntimeProviderOrSlug),
+      })),
+    },
+    ...answerItems(id),
+  ];
 }

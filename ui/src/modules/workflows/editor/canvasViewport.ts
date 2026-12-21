@@ -102,47 +102,25 @@ export function panToRevealBox(
   return { tx: nextTx, ty: nextTy };
 }
 
-/** Edges have a named output scope. A missing or malformed verdict must
- *  leave both successors inactive, including the negative branch. */
+/** "yes" / "no" for a condition/check's `== true` / `== false` edge, else the expression's start. */
+/** A branching step's Yes / No conditions: a condition returns `result`; a
+ *  check returns `verdict` ("achieved" only when every criterion is met and
+ *  any final review passed). */
 export const BRANCH_CONDITIONS: Record<string, readonly [yes: string, no: string]> = {
-  condition: ['output.result == true', 'output.result == false'],
-  check: ['output.verdict == "achieved"', 'output.verdict == "continue" || output.verdict == "blocked"'],
+  condition: ['result == true', 'result == false'],
+  check: ['verdict == "achieved"', 'verdict != "achieved"'],
 };
 
+/** "yes" / "no" when `c` is `kind`'s branch condition (an `output.` prefix allowed), else null. */
 export function branchSide(kind: string | undefined, c: string): 'yes' | 'no' | null {
   const pair = kind ? BRANCH_CONDITIONS[kind] : undefined;
-  const t = c.replace(/\s+/g, ' ').trim();
+  const t = c.replace(/\s+/g, ' ').trim().replace(/^output\./, '');
   return !pair ? null : t === pair[0] ? 'yes' : t === pair[1] ? 'no' : null;
-}
-
-/** The editor used to insert these expressions. Never migrate a saved rule
- *  automatically — the author must confirm which scope they meant. */
-export function needsEdgeReview(c: string): boolean {
-  return /^\s*(?:result|verdict|all_met|exit_code|outcome|blocking\.length|approved)\s*(?:==|!=|$)/.test(c)
-    || /^\s*output\.verdict\s*!=\s*["']achieved["']\s*$/.test(c);
-}
-
-export function edgeSuggestions(kind?: string, routeRejection = false): string[] {
-  switch (kind) {
-    case 'condition': return [];
-    case 'check': return ['output.all_met == true'];
-    case 'script': return ['output.exit_code == 0', 'has(output.exit_code) && output.exit_code != 0'];
-    case 'review_run': return ['output.outcome == "passed"', 'output.outcome == "failed"', 'output.blocking == 0'];
-    case 'human_approval': return routeRejection ? ['output.approved == true', 'output.approved == false'] : ['output.approved == true'];
-    case 'api_run': return ['output.status == 200', 'output.truncated == false'];
-    default: return ['output.ok == true', 'output.status == "done"', 'output.result == true'];
-  }
 }
 
 export function edgeConditionPill(source: WorkflowNode | undefined, c: string): string {
   const t = c.replace(/\s+/g, ' ').trim();
-  if (needsEdgeReview(t)) return 'Review';
-  if (source?.kind === 'human_approval') {
-    if (/^output\.approved\s*==\s*true$/.test(t)) return 'Approved';
-    if (/^output\.approved\s*==\s*false$/.test(t)) return 'Denied';
-  }
-  // Fan-out midpoints sit just 116 px apart (half a card plus half a gap).
-  return branchSide(source?.kind, t) ?? (t.length > 13 ? `${t.slice(0, 12)}…` : t);
+  return branchSide(source?.kind, t) ?? (t.length > 24 ? `${t.slice(0, 23)}…` : t);
 }
 
 /** Precompute every target node that `fromId` cannot connect to (self, trigger, duplicate, or cycle ancestor). */

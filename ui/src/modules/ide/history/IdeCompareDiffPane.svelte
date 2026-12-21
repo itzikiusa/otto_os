@@ -16,7 +16,6 @@
     applyLeftHunkToRight,
     computeSideBySideComparison,
   } from './ideCompareEngine';
-  import { threeWayMergeLines } from '../store/ideConflictMerge';
   import { buildLocalHistoryDiff } from './ideLocalHistoryDiff';
 
   interface Props {
@@ -25,8 +24,6 @@
     rightLabel: string;
     leftText: string;
     rightText: string;
-    baseText?: string | null;
-    baseLabel?: string | null;
     rightExists?: boolean;
     canEditRight?: boolean;
     onApplyRight?: (nextText: string, reason: string, destPath: string) => boolean | void | Promise<boolean | void>;
@@ -41,20 +38,12 @@
     rightLabel,
     leftText,
     rightText,
-    baseText = null,
-    baseLabel = null,
     rightExists = true,
     canEditRight = true,
     onApplyRight,
     onUnsavedChange,
     unifiedOnly = false,
   }: Props = $props();
-
-  let basePanelOverride = $state<boolean | null>(null);
-  const showBasePanel = $derived(basePanelOverride ?? (baseText != null && rightText !== baseText));
-  const threeWay = $derived(
-    baseText != null ? threeWayMergeLines(baseText, rightText, leftText, leftLabel) : null,
-  );
 
   let chosenMode = $state<'split' | 'unified'>('split');
   const viewMode = $derived<'split' | 'unified'>(unifiedOnly ? 'unified' : chosenMode);
@@ -143,9 +132,7 @@
   $effect(() => {
     void leftText;
     void rightText;
-    void baseText;
     dismissedIdentical = false;
-    basePanelOverride = null;
   });
 
   $effect(() => {
@@ -534,41 +521,6 @@
     </button>
   </header>
 
-  {#if baseText != null && threeWay}
-    <div class="cmp-base-bar" data-testid="ide-compare-base-section">
-      <Icon name="branch" size={12} />
-      <span class="cmp-base-title">{baseLabel || 'Last shared revision (base)'}</span>
-      <span class="cmp-base-summary">
-        {#if threeWay.kind === 'conflict'}
-          {plural(threeWay.conflicts.length, 'overlapping conflict')} against base
-        {:else}
-          Edits don’t overlap base
-        {/if}
-      </span>
-      <span class="grow"></span>
-      {#if threeWay.kind === 'clean' && canWriteRight && onApplyRight}
-        <button type="button" class="btn small primary cmp-bar-btn" onclick={() => void onApplyRight(threeWay.mergedText, 'Merged non-overlapping edits', filePath)} data-testid="ide-compare-apply-merge">Apply 3-way merge</button>
-      {/if}
-      <button type="button" class="btn small ghost cmp-bar-btn" aria-expanded={showBasePanel} onclick={() => (basePanelOverride = !showBasePanel)} data-testid="ide-compare-toggle-base">
-        {showBasePanel ? 'Hide base' : 'Show base'}
-      </button>
-    </div>
-    {#if showBasePanel}
-      <div class="cmp-base-panel" data-testid="ide-compare-base-content">
-        {#if threeWay.conflicts.length > 0}
-          {#each threeWay.conflicts as hunk, idx (idx)}
-            <div class="cmp-base-hunk">
-              <div class="cmp-base-hunk-head mono">Base · {hunk.baseStartLine === hunk.baseEndLine ? `line ${hunk.baseStartLine}` : `lines ${hunk.baseStartLine}–${hunk.baseEndLine}`}</div>
-              <pre class="cmp-base-pre mono" dir="ltr">{hunk.baseLines.length ? hunk.baseLines.join('\n') : '(empty in base)'}</pre>
-            </div>
-          {/each}
-        {:else}
-          <pre class="cmp-base-pre mono" dir="ltr">{baseText}</pre>
-        {/if}
-      </div>
-    {/if}
-  {/if}
-
   {#if cmp.identical && rightExists && !dismissedIdentical}
     <div class="cmp-identical-banner" data-testid="ide-compare-identical-banner">
       <Icon name="info" size={13} />
@@ -763,24 +715,4 @@
     background: var(--surface); color: var(--text);
   }
   .cmp-live-editor:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--accent-text); }
-  .cmp-base-bar {
-    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
-    min-block-size: 28px; padding-block: 4px; padding-inline: 10px;
-    background: var(--surface-2); border-block-end: 1px solid var(--border);
-    font-size: var(--fs-xs); color: var(--text); flex-shrink: 0;
-  }
-  .cmp-base-title { font-weight: 600; }
-  .cmp-base-summary { color: var(--text-dim); }
-  .cmp-base-panel {
-    max-block-size: 150px; overflow: auto; flex-shrink: 0;
-    padding-block: 6px; padding-inline: 10px;
-    background: var(--surface-2); border-block-end: 1px solid var(--border);
-  }
-  .cmp-base-hunk + .cmp-base-hunk { margin-block-start: 6px; }
-  .cmp-base-hunk-head { font-size: var(--fs-xs); color: var(--text-dim); margin-block-end: 2px; }
-  .cmp-base-pre {
-    margin: 0; padding-block: 4px; padding-inline: 8px;
-    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-s);
-    font-size: var(--fs-xs); line-height: 1.45; white-space: pre-wrap; color: var(--text);
-  }
 </style>

@@ -11,8 +11,6 @@
 //! [`announce_dequeued`] closes that gap, ONLY for a run that actually waited:
 //! a run that started at once already said "🚀 Started".
 
-pub mod wait;
-
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -136,8 +134,6 @@ pub struct QueuedPlace {
 pub struct QueueView {
     pub max_parallel_runs: usize,
     pub max_long_runs: usize,
-    pub busy_parallel_runs: usize,
-    pub busy_long_runs: usize,
     pub queued: Vec<QueuedPlace>,
 }
 
@@ -185,8 +181,6 @@ pub async fn queue_view(
     Ok(QueueView {
         max_parallel_runs: max_parallel_runs(),
         max_long_runs: max_long_runs(),
-        busy_parallel_runs: max_parallel_runs().saturating_sub(run_gate().available_permits()),
-        busy_long_runs: max_long_runs().saturating_sub(gate_for(Some("long")).available_permits()),
         queued,
     })
 }

@@ -1,4 +1,3 @@
-import { capturePhoneRoute } from '../src/lib/phoneRoute.ts';
 // S13-09: a native traversal (mouse back, swipe, browser Back) moves the
 // in-app stack pointer instead of truncating + pushing, and a refused one is
 // undone with history.go — never by overwriting the back-target entry.
@@ -51,8 +50,7 @@ function browser(initial = '#/home') {
     './sidebar': { activeNavId },
     './routeKeys': routeKeys,
     './shareTokenStore': { dropShareToken: () => {}, storeShareToken: () => {}, storedShareToken: () => null },
-    './phoneRoute': { capturePhoneRoute },
-    './phone/pairState': { savePairState: () => {} },
+    './phonePair': { parsePairRoute: () => null, savePairState: () => {} },
   }, { window, history });
   return { router, history, entries: () => entries.map((e) => e.hash), at: () => at, loc };
 }
@@ -269,8 +267,7 @@ test('declined guarded direct navigation leaves Otto Back working instead of stu
     './sidebar': { activeNavId },
     './routeKeys': routeKeys,
     './shareTokenStore': { dropShareToken: () => {}, storeShareToken: () => {}, storedShareToken: () => null },
-    './phoneRoute': { capturePhoneRoute },
-    './phone/pairState': { savePairState: () => {} },
+    './phonePair': { parsePairRoute: () => null, savePairState: () => {} },
   }, { window: win, history });
 
   router.go('git'); await flush();
@@ -304,22 +301,4 @@ test('approved guarded direct navigation reuses the pushed entry without leaving
   assert.equal(b.router.module, 'git');
   b.router.back(); await flush();
   assert.equal(b.router.module, 'home');
-});
-
-test('Back and Forward skip a partner-owned deep link without losing either end', async () => {
-  const b = browser('#/settings/appearance');
-  b.router.go('git/test-repo'); await flush();
-  b.router.go('vault/test-note'); await flush();
-  b.router.setDelegate({ claims: (route: string) => route.startsWith('git/'), deliver: () => assert.fail('claimed history should be skipped') });
-  b.router.back(); await flush();
-  assert.equal(b.loc.hash, '#/settings/appearance');
-  assert.equal(b.router.canGoForward, true);
-  b.router.forward(); await flush();
-  assert.equal(b.loc.hash, '#/vault/test-note');
-  assert.equal(b.router.canGoForward, false);
-  b.router.back(); await flush();
-  b.router.setDelegate({ claims: () => true, deliver: () => {} });
-  assert.equal(b.router.canGoForward, false);
-  b.router.forward(); await flush();
-  assert.equal(b.loc.hash, '#/settings/appearance');
 });

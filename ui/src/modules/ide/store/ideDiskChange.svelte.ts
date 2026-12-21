@@ -10,7 +10,7 @@ import { pollWhileVisible } from '../../../lib/poll';
 import { findContainingRoot } from '../shell/ideProjectHelpers';
 import { detectTextEol, diskEolsOf, normalizeEditorLf, type IdeFileReadResp, type IdeFsEntry, type IdeFsTreeResp, type IdeOpenTab, type IdeProjectRoot } from './ideTypes';
 
-export interface IdeDiskNotice { diskContent: string; diskSha: string; raw: string; baseContent?: string }
+export interface IdeDiskNotice { diskContent: string; diskSha: string; raw: string }
 
 export type IdeDiskVerdict =
   | { kind: 'unchanged' } // disk is still what the buffer was based on
@@ -25,7 +25,7 @@ export function classifyDiskRead(tab: Pick<IdeOpenTab, 'sha256' | 'savedContent'
   const complete = !fresh.binary && !fresh.truncated && !fresh.read_only;
   if (complete && !tab.sha256 && lf === tab.savedContent) return { kind: 'unchanged' };
   if (complete && lf === buffer) return { kind: 'matches-buffer' };
-  return { kind: 'changed', notice: { diskContent: lf, diskSha: fresh.sha256, raw: fresh.content, baseContent: tab.savedContent } };
+  return { kind: 'changed', notice: { diskContent: lf, diskSha: fresh.sha256, raw: fresh.content } };
 }
 
 export interface IdeDiskWatchHost {
@@ -35,7 +35,6 @@ export interface IdeDiskWatchHost {
   readonly collabIsGuest: boolean;
   getBuffer(path?: string): string;
   targetQuery(extra?: Record<string, string | boolean | null | undefined>): string;
-  reconcileDiskWriteProvenance?(path: string, diskContent: string, diskSha256: string, baseContent: string): void;
 }
 
 /** Autosave and the save-conflict path share this set with the buffer controller. */
@@ -123,10 +122,8 @@ export class IdeDiskChangeWatch {
           if (!host.tabs.includes(tab) || tab.sha256 !== baseSha || tab.loading || tab.error || host.getBuffer(tab.path) === tab.savedContent) continue;
           if (meta?.mtime) this.metaByPath.set(tab.path, { sha: fresh.sha256, size: meta.size ?? fresh.size ?? 0, mtime: meta.mtime });
           const v = classifyDiskRead(tab, host.getBuffer(tab.path), fresh);
-          if (v.kind === 'changed') {
-            host.reconcileDiskWriteProvenance?.(tab.path, fresh.content, fresh.sha256, tab.savedContent);
-            this.set(tab.path, v.notice, conflicts);
-          } else {
+          if (v.kind === 'changed') this.set(tab.path, v.notice, conflicts);
+          else {
             if (v.kind === 'matches-buffer') tab.sha256 = fresh.sha256;
             this.set(tab.path, null, conflicts);
           }

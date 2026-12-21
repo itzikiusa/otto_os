@@ -28,7 +28,6 @@ use crate::RuntimeCtx;
 
 mod browse;
 pub(crate) mod drafts;
-mod provider_governance;
 mod tasks;
 
 pub(crate) struct ApiErr(pub Error);
@@ -63,7 +62,7 @@ impl IntoResponse for ApiErr {
     }
 }
 
-pub(super) type ApiResult<T> = std::result::Result<T, ApiErr>;
+type ApiResult<T> = std::result::Result<T, ApiErr>;
 
 /// REST routes; the server nests this under `/api/v1` and supplies the state.
 pub fn api_router(ctx: Arc<dyn RuntimeCtx>) -> Router {
@@ -105,18 +104,6 @@ pub fn api_router(ctx: Arc<dyn RuntimeCtx>) -> Router {
         .route(
             "/runtime-sessions/{id}/queue/{queued_id}",
             post(deliver_queued).delete(unqueue),
-        )
-        .route(
-            "/runtime-sessions/{id}/queue/dependencies",
-            get(queue_dependencies),
-        )
-        .route(
-            "/runtime-sessions/{id}/queue/{queued_id}/dependencies",
-            post(set_queue_dependencies),
-        )
-        .route(
-            "/runtime-sessions/{id}/submissions/{submission_id}",
-            get(submission_status),
         )
         .route("/runtime-sessions/{id}/events", get(events))
         .route("/runtime-sessions/{id}/items/{item_id}", get(get_item))
@@ -164,18 +151,7 @@ pub fn api_router(ctx: Arc<dyn RuntimeCtx>) -> Router {
             "/runtime-sessions/{id}/children",
             post(ask_children).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
         )
-        .merge(provider_governance::routes())
         .with_state(ctx)
-}
-
-#[derive(Deserialize)]
-struct AskChildHttpReq {
-    #[serde(flatten)]
-    req: AskChildReq,
-    #[serde(default)]
-    account_ids: Vec<Option<String>>,
-    #[serde(default)]
-    required_tools: Option<crate::runtime::SubagentToolRequirements>,
 }
 
 /// POST /runtime-sessions/{id}/children — a PERSON sends one message to 1–4
@@ -185,7 +161,7 @@ async fn ask_children(
     Extension(AuthUser(user)): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<Id>,
-    Json(body): Json<AskChildHttpReq>,
+    Json(req): Json<AskChildReq>,
 ) -> ApiResult<(StatusCode, Json<AskChildResp>)> {
     require_human(&ctx, &auth)?;
     let s = authorized(&ctx, &user, &id).await?;
@@ -193,15 +169,7 @@ async fn ask_children(
         .check(&user, &s.workspace_id, WorkspaceRole::Editor)
         .await?;
     ctx.agent_runtime().person_prompted(&id).await;
-    let children = ctx
-        .agent_runtime()
-        .ask_children_with_options(
-            &id,
-            body.req,
-            &body.account_ids,
-            body.required_tools.as_ref(),
-        )
-        .await?;
+    let children = ctx.agent_runtime().ask_children(&id, req).await?;
     Ok((StatusCode::CREATED, Json(AskChildResp { children })))
 }
 
@@ -386,7 +354,7 @@ async fn peer_reply(
     ))
 }
 
-pub(super) fn require_human(ctx: &dyn RuntimeCtx, auth: &AuthContext) -> ApiResult<()> {
+fn require_human(ctx: &dyn RuntimeCtx, auth: &AuthContext) -> ApiResult<()> {
     if ctx.is_human(auth) {
         Ok(())
     } else {
@@ -408,11 +376,7 @@ async fn is_ws_admin(ctx: &dyn RuntimeCtx, user: &User, ws: &Id) -> bool {
 }
 
 /// The session, if `user` may see it: workspace viewer+, then owner / admin / root.
-pub(super) async fn authorized(
-    ctx: &dyn RuntimeCtx,
-    user: &User,
-    id: &Id,
-) -> ApiResult<RuntimeSession> {
+async fn authorized(ctx: &dyn RuntimeCtx, user: &User, id: &Id) -> ApiResult<RuntimeSession> {
     let s = ctx.agent_runtime().get(id).await?;
     ctx.roles()
         .check(user, &s.workspace_id, WorkspaceRole::Viewer)
@@ -595,51 +559,18 @@ async fn get_one(
     Ok(Json(authorized(&ctx, &user, &id).await?))
 }
 
-#[derive(Deserialize)]
-struct PromptHttpReq {
-    #[serde(flatten)]
-    req: RuntimePromptReq,
-    #[serde(default)]
-    depends_on: Vec<Id>,
-    #[serde(default)]
-    submission_id: Option<String>,
-    #[serde(default)]
-    excluded_turn_numbers: Vec<u32>,
-    #[serde(default)]
-    excluded_turn_ids: Vec<String>,
-    #[serde(default)]
-    reattach_image_ids: Vec<String>,
-    #[serde(default)]
-    confirmed_effort: Option<String>,
-}
-
 async fn prompt(
     State(ctx): State<Arc<dyn RuntimeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<Id>,
-    Json(body): Json<PromptHttpReq>,
+    Json(req): Json<RuntimePromptReq>,
 ) -> ApiResult<(StatusCode, Json<RuntimePromptResp>)> {
     require_human(&ctx, &auth)?;
     authorized_edit(&ctx, &user, &id).await?;
     ctx.agent_runtime().person_prompted(&id).await;
-    let transfer = crate::runtime::SwitchTransferOptions {
-        excluded_turn_numbers: body.excluded_turn_numbers,
-        excluded_turn_ids: body.excluded_turn_ids,
-        reattach_image_ids: body.reattach_image_ids,
-        confirmed_effort: body.confirmed_effort,
-    };
     // Runs to its end even if the client goes away mid-handshake.
-    let r = ctx
-        .agent_runtime()
-        .prompt_owned_to_end_with_switch_options(
-            &id,
-            body.req,
-            body.depends_on,
-            body.submission_id,
-            transfer,
-        )
-        .await?;
+    let r = ctx.agent_runtime().prompt_owned_to_end(&id, req).await?;
     Ok((StatusCode::ACCEPTED, Json(r)))
 }
 
@@ -834,59 +765,6 @@ async fn deliver_queued(
         .deliver_queued(&id, &queued_id, req.delivery)
         .await?;
     Ok((StatusCode::ACCEPTED, Json(r)))
-}
-
-#[derive(Deserialize)]
-struct SetQueueDependenciesReq {
-    #[serde(default)]
-    depends_on: Vec<Id>,
-}
-
-#[derive(serde::Serialize)]
-struct SetQueueDependenciesResp {
-    ok: bool,
-    sequence: u64,
-}
-
-/// GET /runtime-sessions/{id}/queue/dependencies — persisted prerequisite IDs per queued item.
-async fn queue_dependencies(
-    State(ctx): State<Arc<dyn RuntimeCtx>>,
-    Extension(AuthUser(user)): Extension<AuthUser>,
-    Path(id): Path<Id>,
-) -> ApiResult<Json<std::collections::HashMap<Id, Vec<Id>>>> {
-    authorized(&ctx, &user, &id).await?;
-    Ok(Json(ctx.agent_runtime().queue_dependencies(&id).await?))
-}
-
-/// POST /runtime-sessions/{id}/queue/{queued_id}/dependencies — rebind or clear prerequisite IDs.
-async fn set_queue_dependencies(
-    State(ctx): State<Arc<dyn RuntimeCtx>>,
-    Extension(AuthUser(user)): Extension<AuthUser>,
-    Extension(auth): Extension<AuthContext>,
-    Path((id, queued_id)): Path<(Id, String)>,
-    Json(req): Json<SetQueueDependenciesReq>,
-) -> ApiResult<Json<SetQueueDependenciesResp>> {
-    require_human(&ctx, &auth)?;
-    authorized_edit(&ctx, &user, &id).await?;
-    let sequence = ctx
-        .agent_runtime()
-        .set_queue_dependencies(&id, &queued_id, req.depends_on)
-        .await?;
-    Ok(Json(SetQueueDependenciesResp { ok: true, sequence }))
-}
-
-/// GET /runtime-sessions/{id}/submissions/{submission_id} — authoritative delivery status check.
-async fn submission_status(
-    State(ctx): State<Arc<dyn RuntimeCtx>>,
-    Extension(AuthUser(user)): Extension<AuthUser>,
-    Path((id, submission_id)): Path<(Id, String)>,
-) -> ApiResult<Json<crate::runtime::PromptSubmissionStatus>> {
-    authorized(&ctx, &user, &id).await?;
-    Ok(Json(
-        ctx.agent_runtime()
-            .submission_status(&id, &submission_id)
-            .await?,
-    ))
 }
 
 /// DELETE /runtime-sessions/{id}/queue/{queued_id} — drop a queued message
@@ -1292,21 +1170,6 @@ mod tests {
         };
 
         (dir, pool, host, ctx, s, owner, other)
-    }
-
-    // Share the isolated runtime and real session fixture with the export handlers.
-    pub(super) async fn lease_fixture(
-        roles: Arc<dyn RoleChecker>,
-    ) -> (
-        tempfile::TempDir,
-        Arc<dyn RuntimeCtx>,
-        RuntimeSession,
-        User,
-        User,
-    ) {
-        let (dir, _pool, _host, mut ctx, thread, owner, other) = owner_fixture().await;
-        ctx.roles = roles;
-        (dir, Arc::new(ctx), thread, owner, other)
     }
 
     #[tokio::test]

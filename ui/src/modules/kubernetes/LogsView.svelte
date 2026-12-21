@@ -20,7 +20,6 @@
   import Icon from '../../lib/components/Icon.svelte';
   import ContextPacketDialog from '../../lib/components/ContextPacketDialog.svelte';
   import { downloadText } from '../../lib/components/exporters';
-  import { gapNotice, logTimestamp } from './investigation';
   import { followLogs } from '../../lib/api/k8s';
   import { k8s } from '../../lib/stores/k8s.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
@@ -124,26 +123,10 @@
     return lineMatches(l, qq, multi, pf);
   }
 
-  let previousRange = new Map<string, number>();
-  let currentRange = new Map<string, number>();
-  let rotation = $state<string[]>([]);
-  let readKey = '';
   function flush(): void {
     flushRaf = null;
     const { added, trimmed } = ring.flush();
     if (!added.length && !trimmed.length) return;
-    if (timestamps) {
-      for (const line of added) {
-        const stamp = logTimestamp(lineText(line));
-        if (stamp == null) continue;
-        const source = [line.pod || pod, line.ctr || container].filter(Boolean).join('/');
-        if (!currentRange.has(source)) {
-          const gap = gapNotice(previousRange.get(source), stamp, source);
-          if (gap && rotation.length < 8) rotation.push(gap);
-        }
-        currentRange.set(source, Math.max(stamp, currentRange.get(source) ?? 0));
-      }
-    }
     const filtered = shown !== lines;
     if (multi) {
       let grew = false;
@@ -194,11 +177,6 @@
     abort?.abort();
     const ac = new AbortController();
     abort = ac;
-    const key = JSON.stringify([clusterId, ns, selector, pod, container, previous, since, tail, timestamps]);
-    previousRange = key === readKey ? currentRange : new Map();
-    currentRange = new Map();
-    readKey = key;
-    rotation = [];
     ring.reset();
     lines = ring.lines;
     // Unfiltered, the view IS the ring (one array); filtered, its own.
@@ -437,7 +415,7 @@
     <button class="pill-toggle" class:on={follow} onclick={() => (follow = !follow)} aria-pressed={follow} title="Stream new lines (kubectl logs -f)">
       <Icon name="play" size={12} /> Follow
     </button>
-    <button class="pill-toggle" class:on={timestamps} onclick={() => (timestamps = !timestamps)} aria-pressed={timestamps} title="Include timestamps and check for log gaps on refresh">
+    <button class="pill-toggle" class:on={timestamps} onclick={() => (timestamps = !timestamps)} aria-pressed={timestamps}>
       <Icon name="clock" size={12} /> Timestamps
     </button>
 
@@ -459,7 +437,6 @@
     <button class="icon-btn" onclick={download} title={`Download ${plural(shownCount, 'line')}`} aria-label="Download logs" aria-describedby="log-export-count" disabled={!shownCount || filtering}><Icon name="arrowDown" size={13} /></button>
   </div>
 
-  {#each rotation as gap (gap)}<div class="omit-bar" use:announceShown={gap}>{gap}</div>{/each}
   {#if instanceNote}
     <div class="omit-bar" data-testid="k8s-logs-instance-note">{instanceNote}</div>
   {/if}

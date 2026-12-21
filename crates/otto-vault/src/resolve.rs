@@ -12,22 +12,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use crate::parse::{is_otto_uri_prefix, parse_otto_uri};
-use crate::types::{OttoUri, OttoUriKind};
-
-/// Resolution outcome for an `otto://...` cross-module or cross-vault URI.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ResolvedOttoTarget {
-    /// Resolves to a note/asset inside the current vault.
-    LocalNote {
-        path: String,
-        fragment: Option<String>,
-    },
-    /// Valid cross-module or cross-vault `otto://` reference (Design Hall,
-    /// Memory, Product Story, Canvas, or another Vault).
-    External(OttoUri),
-}
-
 #[inline]
 fn to_lower_cow(s: &str) -> Cow<'_, str> {
     if s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
@@ -159,42 +143,7 @@ impl ResolveIndex {
 
     /// Resolve `raw` as linked from `src_path` (a vault-relative note path).
     pub fn resolve(&self, src_path: &str, raw: &str) -> Option<String> {
-        self.resolve_inner(None, None, src_path, raw)
-    }
-
-    /// Resolve `raw` knowing the current `vault_id`, so same-vault
-    /// `otto://vault/<vault_id>/<path>` URIs resolve directly to `dst_path`.
-    pub fn resolve_for_vault(&self, vault_id: i64, src_path: &str, raw: &str) -> Option<String> {
-        self.resolve_inner(Some(vault_id), None, src_path, raw)
-    }
-
-    /// Resolve an `otto://` URI either to a local note in `current_vault_id`
-    /// or to a validated external `OttoUri` (Memory, Design, Story, Canvas, or
-    /// another Vault). Returns `None` for malformed URIs or broken local
-    /// `otto://vault/...` paths.
-    pub fn resolve_otto_uri(
-        &self,
-        src_path: &str,
-        raw: &str,
-        current_vault_id: Option<i64>,
-    ) -> Option<ResolvedOttoTarget> {
-        let uri = parse_otto_uri(raw)?;
-        if uri.kind == OttoUriKind::Vault {
-            let same_vault = match (uri.vault_id, current_vault_id) {
-                (None, _) => true,
-                (Some(target_vid), Some(cur_vid)) => target_vid == cur_vid,
-                (Some(_), None) => false,
-            };
-            if same_vault {
-                let rel = uri.path.as_deref()?;
-                let resolved = self.resolve_inner(current_vault_id, None, src_path, rel)?;
-                return Some(ResolvedOttoTarget::LocalNote {
-                    path: resolved,
-                    fragment: uri.fragment,
-                });
-            }
-        }
-        Some(ResolvedOttoTarget::External(uri))
+        self.resolve_inner(None, src_path, raw)
     }
 
     /// Resolve `raw` as if `extra_path` had been inserted into `self`, without
@@ -211,28 +160,6 @@ impl ResolveIndex {
             .next()
             .unwrap_or(extra_lower.as_ref());
         self.resolve_inner(
-            None,
-            Some((extra_path, extra_lower.as_ref(), extra_base)),
-            src_path,
-            raw,
-        )
-    }
-
-    /// Resolve `raw` for `vault_id` as if `extra_path` had been inserted.
-    pub fn resolve_for_vault_with_overlay(
-        &self,
-        vault_id: i64,
-        extra_path: &str,
-        src_path: &str,
-        raw: &str,
-    ) -> Option<String> {
-        let extra_lower = to_lower_cow(extra_path);
-        let extra_base = extra_lower
-            .rsplit('/')
-            .next()
-            .unwrap_or(extra_lower.as_ref());
-        self.resolve_inner(
-            Some(vault_id),
             Some((extra_path, extra_lower.as_ref(), extra_base)),
             src_path,
             raw,
@@ -241,7 +168,6 @@ impl ResolveIndex {
 
     fn resolve_inner(
         &self,
-        current_vault_id: Option<i64>,
         extra: Option<(&str, &str, &str)>,
         src_path: &str,
         raw: &str,
@@ -250,25 +176,6 @@ impl ResolveIndex {
         if raw.is_empty() {
             return None;
         }
-        let owned_vault_target: String;
-        let raw = if is_otto_uri_prefix(raw) {
-            let uri = parse_otto_uri(raw)?;
-            if uri.kind != OttoUriKind::Vault {
-                return None;
-            }
-            let same_vault = match (uri.vault_id, current_vault_id) {
-                (None, _) => true,
-                (Some(target_vid), Some(cur_vid)) => target_vid == cur_vid,
-                (Some(_), None) => false,
-            };
-            if !same_vault {
-                return None;
-            }
-            owned_vault_target = uri.path?;
-            owned_vault_target.as_str()
-        } else {
-            raw
-        };
         // A dot does not make an extension: `[[Release 1.2]]` names
         // `Release 1.2.md`. Only an explicit `.md` skips the implied suffix;
         // other dotted names try the exact file first (attachments), then
@@ -320,142 +227,6 @@ impl ResolveIndex {
             }
         }
         None
-    }
-
-    /// Return all candidate paths matching an unqualified (or partial) wikilink
-    /// basename when resolution is ambiguous (≥ 2 matches).
-    pub fn ambiguous_candidates(&self, raw: &str) -> Vec<String> {
-        let raw = raw.trim().split('#').next().unwrap_or("").trim();
-        if raw.is_empty() || raw.contains('/') {
-            return Vec::new();
-        }
-        let key = if crate::scan::is_markdown_path(raw) {
-            raw.to_lowercase()
-        } else {
-            format!("{}.md", raw.to_lowercase())
-        };
-        let mut out = self.by_basename.get(&key).cloned().unwrap_or_default();
-        if out.len() <= 1 && raw.contains('.') && !crate::scan::is_markdown_path(raw) {
-            out = self
-                .by_basename
-                .get(&raw.to_lowercase())
-                .cloned()
-                .unwrap_or_default();
-        }
-        if out.len() <= 1 {
-            return Vec::new();
-        }
-        out.sort();
-        out.dedup();
-        out
-    }
-
-    /// Rank ambiguous wikilink candidates by project affinity relative to
-    /// `src_path` (OT-31.05): same folder > same project/service metadata >
-    /// same top-level project folder + shared path prefix > shorter path.
-    pub fn rank_ambiguous_candidates(
-        &self,
-        src_path: &str,
-        raw: &str,
-        note_projects: &HashMap<String, String>,
-    ) -> Vec<crate::types::AmbiguousCandidate> {
-        let candidates = self.ambiguous_candidates(raw);
-        if candidates.len() < 2 {
-            return Vec::new();
-        }
-        let src_dir = src_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-        let src_top = src_path
-            .split_once('/')
-            .map(|(top, _)| top)
-            .unwrap_or("")
-            .to_lowercase();
-        let src_project = note_projects
-            .get(src_path)
-            .map(|p| p.trim().to_lowercase())
-            .filter(|p| !p.is_empty())
-            .unwrap_or_else(|| src_top.clone());
-        let src_segs: Vec<&str> = src_dir.split('/').filter(|s| !s.is_empty()).collect();
-
-        let mut ranked: Vec<crate::types::AmbiguousCandidate> = candidates
-            .into_iter()
-            .map(|cand| {
-                let cand_dir = cand.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-                let cand_top = cand
-                    .split_once('/')
-                    .map(|(top, _)| top)
-                    .unwrap_or("")
-                    .to_lowercase();
-                let cand_project = note_projects
-                    .get(&cand)
-                    .map(|p| p.trim().to_string())
-                    .filter(|p| !p.is_empty())
-                    .unwrap_or_else(|| {
-                        if cand_top.is_empty() {
-                            "root".into()
-                        } else {
-                            cand.split_once('/')
-                                .map(|(t, _)| t)
-                                .unwrap_or("root")
-                                .into()
-                        }
-                    });
-                let cand_segs: Vec<&str> = cand_dir.split('/').filter(|s| !s.is_empty()).collect();
-                let shared_prefix = src_segs
-                    .iter()
-                    .zip(cand_segs.iter())
-                    .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
-                    .count();
-
-                let mut score: i32 = 0;
-                let mut reasons: Vec<String> = Vec::new();
-                if !src_dir.is_empty() && cand_dir.eq_ignore_ascii_case(src_dir) {
-                    score += 100;
-                    reasons.push("same folder".into());
-                }
-                if !src_project.is_empty() && cand_project.to_lowercase() == src_project {
-                    score += 75;
-                    reasons.push(format!("same project ({cand_project})"));
-                } else if !src_top.is_empty() && cand_top == src_top {
-                    score += 60;
-                    reasons.push(format!("same top-level folder ({cand_top})"));
-                }
-                if shared_prefix > 0 {
-                    score += (shared_prefix as i32) * 15;
-                    reasons.push(format!("{shared_prefix} shared folder level(s)"));
-                }
-                // Mild preference for shallower paths when all else is equal.
-                score -= cand_segs.len() as i32;
-                let stem = cand
-                    .strip_suffix(".md")
-                    .or_else(|| cand.strip_suffix(".MD"))
-                    .unwrap_or(&cand);
-                let base_label = raw.trim().strip_suffix(".md").unwrap_or(raw.trim());
-                let qualified_wikilink = if !cand.contains('/') {
-                    format!("[[/{stem}|{base_label}]]")
-                } else if stem.eq_ignore_ascii_case(base_label) {
-                    format!("[[{stem}]]")
-                } else {
-                    format!("[[{stem}|{base_label}]]")
-                };
-                crate::types::AmbiguousCandidate {
-                    path: cand,
-                    project: cand_project,
-                    qualified_wikilink,
-                    rank_score: score,
-                    reason: if reasons.is_empty() {
-                        "other project".into()
-                    } else {
-                        reasons.join(", ")
-                    },
-                }
-            })
-            .collect();
-        ranked.sort_by(|a, b| {
-            b.rank_score
-                .cmp(&a.rank_score)
-                .then_with(|| a.path.cmp(&b.path))
-        });
-        ranked
     }
 }
 
@@ -614,61 +385,6 @@ mod tests {
             t0.elapsed() < std::time::Duration::from_millis(500),
             "5k resolves took {:?}",
             t0.elapsed()
-        );
-    }
-
-    #[test]
-    fn otto_uri_resolution_handles_local_vault_and_external_sources() {
-        let index = ix();
-        // Same-vault without explicit vault id resolves directly to the local note.
-        assert_eq!(
-            index.resolve("index.md", "otto://vault/services/auth-api.md"),
-            Some("services/auth-api.md".into())
-        );
-        // Same-vault with matching vault id resolves via resolve_for_vault & resolve_otto_uri.
-        assert_eq!(
-            index.resolve_for_vault(5, "index.md", "otto://vault/5/services/auth-api.md"),
-            Some("services/auth-api.md".into())
-        );
-        assert_eq!(
-            index.resolve_otto_uri(
-                "index.md",
-                "otto://vault/5/services/auth-api.md#Tokens",
-                Some(5)
-            ),
-            Some(ResolvedOttoTarget::LocalNote {
-                path: "services/auth-api.md".into(),
-                fragment: Some("Tokens".into()),
-            })
-        );
-        // Cross-vault URI stays external rather than resolving into this vault.
-        assert_eq!(
-            index.resolve_for_vault(5, "index.md", "otto://vault/9/services/auth-api.md"),
-            None
-        );
-        assert!(matches!(
-            index.resolve_otto_uri("index.md", "otto://vault/9/services/auth-api.md", Some(5)),
-            Some(ResolvedOttoTarget::External(u)) if u.kind == OttoUriKind::Vault && u.vault_id == Some(9)
-        ));
-        // Memory and Design URIs resolve as valid external targets.
-        assert!(matches!(
-            index.resolve_otto_uri("index.md", "otto://memory/mem-42", Some(5)),
-            Some(ResolvedOttoTarget::External(u)) if u.kind == OttoUriKind::Memory && u.id == "mem-42"
-        ));
-        assert!(matches!(
-            index.resolve_otto_uri("index.md", "otto://design/art-7@approved#hero", Some(5)),
-            Some(ResolvedOttoTarget::External(u))
-                if u.kind == OttoUriKind::Design && u.selector.as_deref() == Some("approved")
-        ));
-        // Broken local vault target returns None.
-        assert_eq!(
-            index.resolve_otto_uri("index.md", "otto://vault/5/missing.md", Some(5)),
-            None
-        );
-        // Malformed design selector returns None.
-        assert_eq!(
-            index.resolve_otto_uri("index.md", "otto://design/art-7@bogus", Some(5)),
-            None
         );
     }
 }

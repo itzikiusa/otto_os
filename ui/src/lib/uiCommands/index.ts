@@ -2,7 +2,7 @@
 // this once per document, before the events socket sends its `hello`, so
 // `capabilities` lists them all.
 //
-// Only the cross-window state hook loads eagerly. Every module is
+// Only the shell's own handlers (`./nav`) load eagerly. Every other module is
 // registered by NAME here and its handler file — which pulls in that module's
 // store — is imported on the first command or `ui_state` read (perf F2: the
 // shell no longer evaluates the database / apiClient / k8s / … stores before
@@ -10,26 +10,10 @@
 // unit/uiCommands.test.ts fails when a file's registered names and its entry
 // below disagree, and on catalog drift.
 
-import { describeDocument, ensureUiModuleState, localModuleState, registerLazyUiCommands } from '../uiCommands';
+import { describeDocument, ensureUiModuleState, registerLazyUiCommands } from '../uiCommands';
 
 // ── Shell: state / open / focus (Agent 3) ──
-/** Same-origin hook: the main document reads its side pane's state through it
- *  (the pane is another document with its own stores). */
-type StateHook = () => { document: ReturnType<typeof describeDocument>; view: unknown };
-declare global {
-  interface Window {
-    __ottoUiState?: StateHook;
-  }
-}
-if (typeof window !== 'undefined') {
-  window.__ottoUiState = () => ({ document: describeDocument(), view: localModuleState() });
-}
-
-registerLazyUiCommands(
-  'shell',
-  ['state', 'open', 'focus'],
-  () => import('./nav'),
-);
+import './nav';
 
 // ── Database Explorer (Agent 4) ──
 registerLazyUiCommands(

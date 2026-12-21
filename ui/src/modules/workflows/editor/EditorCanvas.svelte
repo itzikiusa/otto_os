@@ -12,7 +12,7 @@
   import type { Connection, NodeTypeSpec, WorkflowGraph, WorkflowNode, WorkflowTrigger } from '../../../lib/api/types';
   import { nodeSideEffect } from '../sideEffects';
   import { autoLayout, openZoom, CARD_H, CARD_W } from './autoLayout';
-  import { computeForbiddenTargets as calcForbiddenTargets, edgeConditionPill, needsEdgeReview, edgeWorldBounds, isBoxInBounds, isNodeInBounds, panToRevealBox, worldViewportBounds, type WorldBounds } from './canvasViewport';
+  import { computeForbiddenTargets as calcForbiddenTargets, edgeConditionPill, edgeWorldBounds, isBoxInBounds, isNodeInBounds, panToRevealBox, worldViewportBounds, type WorldBounds } from './canvasViewport';
   import EditorMinimap from './EditorMinimap.svelte';
   import StepFinder from './StepFinder.svelte';
   import { nodeIcon, nodeSummary } from './nodeSummary';
@@ -543,7 +543,7 @@
           onpointerleave={() => { if (hoveredEdgeId === e.id) hoveredEdgeId = null; }}
           onpointerdown={(ev) => { ev.stopPropagation(); onselect(null); onedgeselect(e.id); }} onkeydown={(ev) => onEdgeKey(ev, e.id)} />
         {#if e.condition && e.pillText}
-          <g class="ec-pill" class:review={needsEdgeReview(e.condition)} pointer-events="none">
+          <g class="ec-pill" pointer-events="none">
             <title>{e.condition}</title>
             <rect x={e.mid.x - (e.pillText.length * 3.4 + 10)} y={e.mid.y - 9} width={e.pillText.length * 6.8 + 20} height="18" rx="9" />
             <text x={e.mid.x} y={e.mid.y + 4} text-anchor="middle">{e.pillText}</text>
@@ -660,8 +660,6 @@
   .ec-hit:focus-visible { stroke: var(--accent-text); stroke-width: 4; outline: none; }
   .ec-pill rect { fill: var(--surface); stroke: var(--border); }
   .ec-pill text { font-size: var(--fs-xs); fill: var(--text-dim); }
-  .ec-pill.review rect { stroke: var(--warning); }
-  .ec-pill.review text { fill: var(--warning); }
   .ec-edge-add {
     position: absolute;
     display: grid;

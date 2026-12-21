@@ -92,7 +92,7 @@ test('aws.ts downloadS3Object and importers.ts exportPostman survive malformed p
   ) => Promise<{ filename: string | null }>)('/aws/s3/download');
   assert.equal(res.filename, 'report_100%.csv');
 
-  const importersMod = loadSource(src('lib/api/importers.ts'), { './types': {} }, { URLSearchParams }, { relative: true });
+  const importersMod = loadSource(src('lib/api/importers.ts'), { './types': {} });
   const collectionToPostman = importersMod.collectionToPostman as (
     rootId: string,
     c: unknown[],
@@ -543,10 +543,6 @@ test('FindingsBulkBar, PrReviewersEdit, and FindingsBoard prevent post-confirm d
     where: 'repo',
     providerName: 'GitHub',
     edit: { add: ['alice'], remove: [] },
-    headSha: null,
-    initialHeadSha: null,
-    forgeCaps: { reviewRequestsAvailable: true },
-    recipientsPreview: { summary: 'alice' },
     busy: false,
     destroyed: false,
     error: null,

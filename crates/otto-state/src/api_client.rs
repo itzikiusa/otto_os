@@ -481,7 +481,7 @@ impl ApiClientRepo {
             "SELECT id, name, method, url, collection_id, \
                     COALESCE(CASE WHEN json_valid(auth_json) \
                                   THEN json_extract(auth_json, '$.type') END, 'none') AS auth_type, \
-                    ssh_connection_id, ssh_connection_id IS NOT NULL AS has_ssh, \
+                    ssh_connection_id IS NOT NULL AS has_ssh, \
                     (CASE WHEN json_valid(extras_json) \
                           THEN json_type(extras_json, '$.agent') END) IS 'object' AS agent_authored, \
                     updated_at, position \
@@ -511,7 +511,6 @@ impl ApiClientRepo {
                         .flatten()
                         .unwrap_or_else(|| "none".into()),
                     has_ssh: r.get::<bool, _>("has_ssh"),
-                    ssh_connection_id: r.get("ssh_connection_id"),
                     agent_authored: r.get::<bool, _>("agent_authored"),
                     updated_at: ts(&r.get::<String, _>("updated_at"))?,
                     position: r.get("position"),

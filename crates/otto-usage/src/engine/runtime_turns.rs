@@ -81,7 +81,12 @@ pub fn runtime_turn_event(turn: &RuntimeTurnUsage) -> Option<(String, UsageEvent
         .output_tokens
         .saturating_add(u.reasoning_tokens.unwrap_or(0));
     let reported = u.cost_usd.filter(|c| c.is_finite() && *c >= 0.0);
-    if input == 0 && output == 0 && cache_read == 0 && cache_write == 0 && reported.is_none() {
+    if input == 0
+        && output == 0
+        && cache_read == 0
+        && cache_write == 0
+        && reported.unwrap_or(0.0) == 0.0
+    {
         return None;
     }
     // The agent's own figure wins. Otherwise estimate only a model on the
@@ -95,24 +100,25 @@ pub fn runtime_turn_event(turn: &RuntimeTurnUsage) -> Option<(String, UsageEvent
         }
     });
     let id = format!("runtime-turn:{}:{}", turn.session_id, turn.turn_id);
-    let mut event = UsageEvent {
-        ts: (!turn.settled_at.is_empty()).then(|| turn.settled_at.clone()),
-        workspace_id: turn.workspace_id.clone(),
-        session_id: turn.session_id.clone(),
-        provider: turn.provider.clone(),
-        model: turn.model.clone(),
-        kind: "completion".into(),
-        input_tokens: input,
-        output_tokens: output,
-        cache_read_tokens: cache_read,
-        cache_write_tokens: cache_write,
-        cost_usd,
-        duration_ms: turn.duration_ms,
-        origin: RUNTIME_TURN_ORIGIN.into(),
-        ..Default::default()
-    };
-    event.stamp_price(reported, crate::is_priced(&turn.model));
-    Some((id, event))
+    Some((
+        id,
+        UsageEvent {
+            ts: (!turn.settled_at.is_empty()).then(|| turn.settled_at.clone()),
+            workspace_id: turn.workspace_id.clone(),
+            session_id: turn.session_id.clone(),
+            provider: turn.provider.clone(),
+            model: turn.model.clone(),
+            kind: "completion".into(),
+            input_tokens: input,
+            output_tokens: output,
+            cache_read_tokens: cache_read,
+            cache_write_tokens: cache_write,
+            cost_usd,
+            duration_ms: turn.duration_ms,
+            origin: RUNTIME_TURN_ORIGIN.into(),
+            ..Default::default()
+        },
+    ))
 }
 
 impl UsageEngine {
@@ -134,22 +140,9 @@ impl UsageEngine {
     /// lock): nothing for a tailed provider or an empty turn, else one durable
     /// row keyed by session + turn (see the module docs).
     pub fn record_runtime_turn(self: &Arc<Self>, turn: &RuntimeTurnUsage) {
-        self.record_runtime_turn_with_meta(turn, None);
-    }
-
-    /// Copy approved dimensions before the asynchronous handover. No session
-    /// metadata or message text crosses the journal boundary.
-    pub fn record_runtime_turn_with_meta(
-        self: &Arc<Self>,
-        turn: &RuntimeTurnUsage,
-        meta: Option<&serde_json::Value>,
-    ) {
-        let Some((id, mut event)) = runtime_turn_event(turn) else {
+        let Some((id, event)) = runtime_turn_event(turn) else {
             return;
         };
-        if let Some(meta) = meta {
-            event.apply_identity(meta);
-        }
         if !self.config().enabled {
             return;
         }
@@ -258,9 +251,6 @@ mod tests {
         let mut empty = turn("pi");
         empty.usage = TurnTokenUsage::default();
         assert!(runtime_turn_event(&empty).is_none());
-        empty.usage.cost_usd = Some(0.0);
-        let (_, measured_zero) = runtime_turn_event(&empty).unwrap();
-        assert_eq!(measured_zero.price_basis, "recorded");
         // A cost-only turn (an ACP `usage_update` without a `usage` object)
         // is still spend.
         empty.usage.cost_usd = Some(0.25);

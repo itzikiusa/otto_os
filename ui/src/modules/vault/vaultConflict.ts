@@ -11,24 +11,3 @@ export function vaultConflictKind(e: unknown): 'disk' | 'busy' | null {
   if (/busy|refreshing|retry/i.test(e.message)) return 'busy';
   return null;
 }
-
-export interface VaultConflictQueueItem {
-  id: string;
-  path: string;
-  author: string;
-  conflicting_sections: string[];
-  merged_independent_sections: string[];
-  resolved: boolean;
-}
-
-/** Human-readable summary of a queued bulk-edit conflict preserving both
- *  external editor and agent revisions. */
-export function describeBulkConflict(item: VaultConflictQueueItem): string {
-  const sections = item.conflicting_sections.length
-    ? item.conflicting_sections.join(', ')
-    : 'document';
-  const suffix = item.merged_independent_sections.length
-    ? ` (${item.merged_independent_sections.length} independent ${item.merged_independent_sections.length === 1 ? 'section' : 'sections'} ready to merge)`
-    : '';
-  return `${item.path}: conflict in ${sections} with ${item.author}${suffix}`;
-}

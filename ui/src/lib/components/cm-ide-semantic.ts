@@ -1,7 +1,6 @@
 // Viewport-only (<1ms) CodeMirror 6 Semantic Classifier, Rainbow Brackets,
 // Inlay Hints, CodeVision & Import Folding backed by `cm-ide-semantic-model.ts`.
 
-import { classifyDocComment } from './cm-ide-doc-comment.ts';
 import { foldEffect, foldService, foldedRanges, unfoldEffect } from '@codemirror/language';
 import { setDiagnostics, type Action as LintAction, type Diagnostic } from '@codemirror/lint';
 import { EditorState, StateEffect, StateField, type Extension, type Range } from '@codemirror/state';
@@ -53,6 +52,19 @@ function isGoQualifiedTypeContext(docText: string, dotPos: number, afterWordPos:
     if (!CONTROL_KW.has(w) && !GENERAL_KW.has(w)) return true;
   }
   return /\)\s*(?:\(\s*(?:[^()]*,\s*)?)?$/.test(lineBeforePkg);
+}
+
+function classifyDocComment(text: string, baseFrom: number, out: SemanticTokenSpan[]): void {
+  out.push({ from: baseFrom, to: baseFrom + text.length, role: 'doc-comment', text });
+  const tagRe = /(@(?:param|return|returns|throws|exception|see|since|deprecated|author))\b(?:\s+([A-Za-z_$][\w$]*))?/g;
+  for (let m: RegExpExecArray | null; (m = tagRe.exec(text)) !== null; ) {
+    const tFrom = baseFrom + m.index;
+    out.push({ from: tFrom, to: tFrom + m[1].length, role: 'doc-tag', text: m[1] });
+    if (m[2] && m[1] === '@param') {
+      const pIdx = m[0].lastIndexOf(m[2]);
+      out.push({ from: tFrom + pIdx, to: tFrom + pIdx + m[2].length, role: 'doc-param', text: m[2] });
+    }
+  }
 }
 
 export function classifySemanticTokensWithModel(
@@ -591,7 +603,6 @@ export function createIdeSemanticExtensions(opts: CreateIdeSemanticOptions): Ext
           this.abort = ctrl;
           try {
             const { api } = await import('../api/client.ts');
-            const diagStartMs = typeof performance !== 'undefined' ? performance.now() : 0;
             type RawFix = { title: string; line: number; end_line?: number; replacement?: string; delete_line?: boolean; edits?: ClientDiagQuickFix['edits'] };
             type RawDiag = { line: number; col?: number; column?: number; end_line?: number; end_col?: number; severity?: string; code?: string; source?: string; message: string; quick_fixes?: RawFix[] };
             const resp = await api.post<{ diagnostics?: RawDiag[] }>(
@@ -605,9 +616,6 @@ export function createIdeSemanticExtensions(opts: CreateIdeSemanticOptions): Ext
               },
               ctrl.signal,
             );
-            if (diagStartMs > 0 && typeof performance !== 'undefined' && typeof window !== 'undefined') {
-              window.dispatchEvent(new CustomEvent('otto:ide-analysis-sample', { detail: { op: 'diagnostics', durationMs: Math.max(0, performance.now() - diagStartMs), path: opts.filePath } }));
-            }
             const liveAfter = hasLiveLspDiagnosticsForFile(opts.root, opts.filePath);
             for (const sd of resp.diagnostics ?? []) {
               const rw = lang === 'go' ? rewriteGoBuildTagDiagnostic(sd.message, sd.code, docText) : null;

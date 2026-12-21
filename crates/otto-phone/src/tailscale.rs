@@ -15,7 +15,6 @@
 //!   shadows Tailscale's resolver) the HTTPS entry is removed again and Otto
 //!   falls back to `--http=80`, which Tailscale's WireGuard still encrypts.
 
-use std::ffi::OsStr;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,16 +29,12 @@ use serde_json::Value;
 /// page + pairing create) don't re-spawn `tailscale` every request.
 const STATUS_CACHE_TTL: Duration = Duration::from_secs(5);
 
-/// Well-known Tailscale CLI locations checked first (Homebrew / standalone shim,
-/// App Store / standalone app bundle, MacPorts, system package). When none of
-/// these exist, [`SystemCli`] falls back to `~/Applications/Tailscale.app` and
-/// executable `tailscale` binaries in absolute directories on `$PATH`.
+/// Where the Tailscale CLI lives on macOS (the Homebrew/standalone shim, the
+/// App Store / standalone app bundle). Fixed paths — `$PATH` is not searched.
 pub const CLI_CANDIDATES: &[&str] = &[
     "/usr/local/bin/tailscale",
     "/opt/homebrew/bin/tailscale",
     "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-    "/opt/local/bin/tailscale",
-    "/usr/bin/tailscale",
 ];
 
 /// One CLI invocation's result.
@@ -98,70 +93,14 @@ pub struct SystemCli {
 /// or changes the real tailnet. Set but not a file → "not installed".
 pub const CLI_ENV: &str = "OTTO_TAILSCALE_CLI";
 
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
-/// Discover the Tailscale CLI using an explicit override, fixed candidate paths,
-/// the user's `~/Applications` bundle, and absolute directories in `$PATH`.
-///
-/// An explicit `over` (`OTTO_TAILSCALE_CLI`) never falls back to fixed paths or
-/// `$PATH`, so isolated daemons stay strictly sandboxed. Relative `$PATH`
-/// entries (such as `.`) and non-executable files are skipped.
-pub fn detect_candidate_with_env(
-    over: Option<&Path>,
-    home: Option<&Path>,
-    path_env: Option<&OsStr>,
-    fixed_candidates: &[&str],
-) -> Option<PathBuf> {
-    if let Some(p) = over {
-        return Some(p.to_path_buf()).filter(|p| p.is_file());
-    }
-    if let Some(found) = fixed_candidates
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.is_file())
-    {
-        return Some(found);
-    }
-    if let Some(home_dir) = home.filter(|h| h.is_absolute()) {
-        let user_bundle = home_dir.join("Applications/Tailscale.app/Contents/MacOS/Tailscale");
-        if user_bundle.is_file() {
-            return Some(user_bundle);
-        }
-    }
-    if let Some(raw_path) = path_env {
-        for dir in std::env::split_paths(raw_path) {
-            if !dir.is_absolute() {
-                continue;
-            }
-            let candidate = dir.join("tailscale");
-            if is_executable_file(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
 fn detect_candidate(over: Option<&Path>) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let path_env = std::env::var_os("PATH");
-    detect_candidate_with_env(over, home.as_deref(), path_env.as_deref(), CLI_CANDIDATES)
+    match over {
+        Some(p) => Some(p.to_path_buf()).filter(|p| p.is_file()),
+        None => CLI_CANDIDATES
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file()),
+    }
 }
 
 impl SystemCli {
@@ -451,96 +390,6 @@ fn parse_serve_status_value(v: &Value, daemon_port: u16) -> ServeView {
     view.foreign_ports.sort_unstable();
     view.foreign_ports.dedup();
     view
-}
-
-/// Peer presence parsed from `tailscale status --json` to distinguish asleep vs
-/// unreachable Macs (OT-36.05) without changing `otto-core` DTOs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PeerPresence {
-    pub name: String,
-    pub dns_name: String,
-    pub os: String,
-    pub online: bool,
-    pub active: bool,
-    pub in_network_map: bool,
-    pub last_seen: Option<String>,
-}
-
-/// Extract `Self` and `Peer` presence records from `tailscale status --json`.
-pub fn parse_peer_presence(json: &str) -> Vec<PeerPresence> {
-    let Ok(v) = serde_json::from_str::<Value>(json) else {
-        return Vec::new();
-    };
-    let s = |val: &Value, k: &str| val.get(k).and_then(Value::as_str).map(str::to_string);
-    let dns = |val: &Value| s(val, "DNSName").map(|d| d.trim_end_matches('.').to_string());
-    let logged_in = v
-        .get("BackendState")
-        .and_then(Value::as_str)
-        .is_some_and(|st| st == "Running");
-    let parse_one = |p: &Value, is_self: bool| -> PeerPresence {
-        let dns_name = dns(p).unwrap_or_default();
-        let name = (!dns_name.is_empty())
-            .then(|| dns_name.split('.').next().unwrap_or("").to_string())
-            .filter(|n| !n.is_empty())
-            .or_else(|| s(p, "HostName"))
-            .unwrap_or_else(|| "Mac".into());
-        let last_seen = s(p, "LastSeen").filter(|t| !t.is_empty() && !t.starts_with("0001-01-01"));
-        PeerPresence {
-            name,
-            dns_name,
-            os: s(p, "OS").unwrap_or_default(),
-            online: p
-                .get("Online")
-                .and_then(Value::as_bool)
-                .unwrap_or(is_self && logged_in),
-            active: p
-                .get("Active")
-                .and_then(Value::as_bool)
-                .unwrap_or(is_self && logged_in),
-            in_network_map: p
-                .get("InNetworkMap")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
-            last_seen,
-        }
-    };
-    let mut out = Vec::new();
-    if let Some(me) = v.get("Self") {
-        out.push(parse_one(me, true));
-    }
-    if let Some(peers) = v.get("Peer").and_then(Value::as_object) {
-        for p in peers.values() {
-            out.push(parse_one(p, false));
-        }
-    }
-    out
-}
-
-/// Query peer presence from the Tailscale CLI for reachability classification.
-pub async fn peer_presence(cli: &dyn TailscaleCli) -> (bool, Vec<PeerPresence>, Option<String>) {
-    if cli.path().is_none() {
-        return (false, Vec::new(), Some("Tailscale is not installed".into()));
-    }
-    match cli.run(args(&["status", "--json"])).await {
-        Ok(o) if o.success && !o.stdout.trim().is_empty() => {
-            let logged_in = serde_json::from_str::<Value>(&o.stdout)
-                .ok()
-                .and_then(|v| {
-                    v.get("BackendState")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
-                .as_deref()
-                == Some("Running");
-            (logged_in, parse_peer_presence(&o.stdout), None)
-        }
-        Ok(o) => (
-            false,
-            Vec::new(),
-            Some(first_line(&o.stderr, "tailscale is not running")),
-        ),
-        Err(e) => (false, Vec::new(), Some(e)),
-    }
 }
 
 /// Fill the tailnet half of the status from `tailscale status --json`.
@@ -1101,89 +950,5 @@ mod tests {
         let serving = serving_only(&cli).await.unwrap().unwrap();
         assert_eq!(serving.url, "http://mac.tail1.ts.net");
         assert_eq!(cli.calls(), vec![vec!["serve", "status", "--json"]]);
-    }
-
-    #[tokio::test]
-    async fn path_discovery_finds_executable_tailscale_and_skips_unsafe_entries() {
-        let root = std::env::temp_dir().join(format!(
-            "otto-ts-path-{}-{}",
-            std::process::id(),
-            otto_core::new_id()
-        ));
-        let non_exec_dir = root.join("nonexec");
-        let exec_dir = root.join("bin");
-        let dir_named_ts = root.join("dir_clash");
-        std::fs::create_dir_all(&non_exec_dir).unwrap();
-        std::fs::create_dir_all(&exec_dir).unwrap();
-        std::fs::create_dir_all(dir_named_ts.join("tailscale")).unwrap();
-
-        let non_exec = non_exec_dir.join("tailscale");
-        std::fs::write(&non_exec, "#!/bin/sh\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
-        }
-
-        let exec_bin = exec_dir.join("tailscale");
-        std::fs::write(&exec_bin, "#!/bin/sh\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&exec_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-
-        let path_val = std::env::join_paths([
-            PathBuf::from("."),
-            PathBuf::from("relative/bin"),
-            dir_named_ts.clone(),
-            non_exec_dir.clone(),
-            exec_dir.clone(),
-        ])
-        .unwrap();
-
-        let found = detect_candidate_with_env(None, None, Some(path_val.as_os_str()), &[]);
-        assert_eq!(found.as_deref(), Some(exec_bin.as_path()));
-
-        // Explicit missing override never falls back to $PATH.
-        let missing = root.join("nope");
-        assert_eq!(
-            detect_candidate_with_env(
-                Some(missing.as_path()),
-                None,
-                Some(path_val.as_os_str()),
-                &[]
-            ),
-            None
-        );
-
-        let _ = tokio::fs::remove_dir_all(&root).await;
-    }
-
-    #[tokio::test]
-    async fn home_applications_bundle_is_discovered_before_path() {
-        let root = std::env::temp_dir().join(format!(
-            "otto-ts-home-{}-{}",
-            std::process::id(),
-            otto_core::new_id()
-        ));
-        let home = root.join("home");
-        let app_bin = home.join("Applications/Tailscale.app/Contents/MacOS/Tailscale");
-        let path_dir = root.join("bin");
-        let path_bin = path_dir.join("tailscale");
-        std::fs::create_dir_all(app_bin.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(&path_dir).unwrap();
-        std::fs::write(&app_bin, "#!/bin/sh\n").unwrap();
-        std::fs::write(&path_bin, "#!/bin/sh\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let path_val = std::env::join_paths([path_dir]).unwrap();
-        let found =
-            detect_candidate_with_env(None, Some(home.as_path()), Some(path_val.as_os_str()), &[]);
-        assert_eq!(found.as_deref(), Some(app_bin.as_path()));
-        let _ = tokio::fs::remove_dir_all(&root).await;
     }
 }

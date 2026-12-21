@@ -242,8 +242,6 @@ pub struct ClusterOverview {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BrokerNode {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tunnel_dial: Option<&'static str>,
     pub id: i32,
     pub host: String,
     pub port: i32,
@@ -437,9 +435,6 @@ pub struct PartitionStart {
 /// are unchanged).
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ConsumeOpts {
-    /// Borrow only the Kafka headers and record metadata, skipping payload copies.
-    #[serde(default)]
-    pub headers_only: bool,
     /// List mode: cap each value's text at 2 KiB and drop `raw_base64` for
     /// payloads bigger than that (`DecodedPayload::truncated`). Default false.
     #[serde(default)]
@@ -501,7 +496,6 @@ pub struct KafkaMessage {
     pub partition: i32,
     pub offset: i64,
     pub timestamp_ms: Option<i64>,
-    pub timestamp_type: &'static str,
     pub key: Option<DecodedPayload>,
     pub value: Option<DecodedPayload>,
     pub headers: Vec<MessageHeader>,
@@ -551,24 +545,9 @@ pub struct ProduceReq {
     /// Interpret `value` as base64-encoded bytes.
     #[serde(default)]
     pub value_base64: bool,
-    /// Explicit confirmation for production clusters.
+    /// Explicit confirm for guarded (prod / read-only) clusters.
     #[serde(default)]
     pub confirm: bool,
-    /// A checked send repeats validation against the current topic-value schema.
-    #[serde(default)]
-    pub schema_pin: Option<SchemaPin>,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SchemaPin {
-    pub id: i32,
-    pub version: i32,
-}
-
-#[derive(Debug, Serialize)]
-pub struct RecordCheck {
-    pub pin: SchemaPin,
-    pub issue: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -657,7 +636,6 @@ pub struct GroupOffset {
     pub partition: i32,
     pub current_offset: i64,
     pub high_watermark: i64,
-    pub low_watermark: i64,
     pub lag: i64,
 }
 
@@ -779,12 +757,6 @@ pub struct SchemaVersionDetail {
 /// Request body to check compatibility of a new schema against an existing subject.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CompatCheckReq {
-    /// For a sampled Avro writer, check the candidate as a reader locally.
-    #[serde(default)]
-    pub avro_writer_id: Option<i32>,
-    /// Explicit historical version, or latest when omitted.
-    #[serde(default)]
-    pub version: Option<u32>,
     /// The candidate schema document (JSON string).
     pub schema: String,
     /// Optional schema type override (default: AVRO).
@@ -795,9 +767,6 @@ pub struct CompatCheckReq {
 /// Response from a compatibility check.
 #[derive(Debug, Clone, Serialize)]
 pub struct CompatCheckResp {
-    /// Missing means the registry only evaluated its configured policy.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reader: Option<&'static str>,
     pub compatible: bool,
     pub messages: Vec<String>,
 }

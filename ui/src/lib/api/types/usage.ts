@@ -2,7 +2,6 @@
 import type { Id } from './core';
 
 export interface ProviderUsage {
-  price_bases?: PriceBasis[];
   provider: string;
   events: number;
   input_tokens: number;
@@ -14,7 +13,6 @@ export interface ProviderUsage {
 }
 
 export interface DailyUsage {
-  price_bases?: PriceBasis[];
   day: string;
   events: number;
   input_tokens: number;
@@ -26,7 +24,6 @@ export interface DailyUsage {
 }
 
 export interface SessionUsage {
-  price_bases?: PriceBasis[];
   session_id: string;
   workspace_id: string;
   provider: string;
@@ -65,7 +62,6 @@ export interface SessionUsage {
  *  (review / product / channel / agent / connection / external …) rather than by
  *  provider. Built server-side by classifying each session. */
 export interface FeatureUsage {
-  price_bases?: PriceBasis[];
   /** "review" | "product" | "channel" | "agent" | "connection" | "external" | … */
   feature: string;
   events: number;
@@ -118,34 +114,8 @@ export interface UsageSummary {
   scope?: 'all' | 'own';
 }
 
-export type PriceBasis = 'recorded' | 'estimated' | 'fallback' | 'unknown';
-export interface PriceSlice {
-  day: string;
-  account_id: string;
-  billing_mode: string;
-  price_basis: PriceBasis;
-  priced_as_of: string;
-  events: number;
-  input_tokens: number;
-  output_tokens: number;
-  cache_read_tokens: number;
-  cache_write_tokens: number;
-  cache_write_1h_tokens: number;
-  long_prompt: boolean;
-  cost_usd: number;
-}
-export interface RateCard {
-  date: string;
-  fallback: boolean;
-  /** USD per million input, output, read, 5m write and 1h write tokens. */
-  rates: [number, number, number, number, number];
-  long_rates: RateCard['rates'] | null;
-}
-
 /** Token rollup for one (provider, model) pair. */
 export interface ModelUsage {
-  pricing?: PriceSlice[];
-  rate_cards?: RateCard[];
   provider: string;
   model: string;
   events: number;
@@ -159,7 +129,6 @@ export interface ModelUsage {
 
 /** Token rollup for one (day, provider, model) triple. */
 export interface DailyModelUsage {
-  price_bases?: PriceBasis[];
   day: string;
   provider: string;
   model: string;
@@ -193,55 +162,8 @@ export interface TokenTotals {
   cost_usd: number;
 }
 
-interface UsageActivityTurn {
-  context_used_tokens?: number | null;
-  ordinal: number;
-  input: number | null;
-  exact: boolean;
-  failed_repeats: number;
-  /** Per-file successful reads. Null means no matching settled read call. */
-  file_reads?: (number | null)[];
-  workers: number;
-  timed_workers: number;
-  elapsed_ms: number;
-  worker_ms: number;
-  prompts: number;
-  prompt_bytes: number;
-  repeated_bytes: number;
-  attachments: number;
-}
-
-export interface UsageActivity {
-  day: string;
-  provider: string;
-  account_id: string;
-  model: string;
-  session_id: string;
-  task: string;
-  run_id?: string;
-  attempt?: number;
-  surface: string;
-  category: string;
-  price_basis: string;
-  priced_as_of: string;
-  billing_mode: string;
-  tokens: number;
-  events: number;
-  usd: number;
-  turns?: UsageActivityTurn[];
-}
-
-export interface ReportBreakdown {
-  today: string;
-  rows: UsageActivity[];
-  runtime_available: boolean;
-  truncated: boolean;
-  resources: { day: string; samples: number; cpu_pct: number; peak_rss_mb: number }[] | null;
-}
-
 /** `GET /usage/report?days=N&otto_only=B` — ccusage-style report tables. */
 export interface UsageReport {
-  breakdown?: ReportBreakdown;
   days: number;
   generated_at: string;
   priced_as_of: string;
@@ -275,9 +197,10 @@ export interface CcusageDayRow {
   theirs: TokenTotals;
 }
 
-/** `POST /usage/ccusage-check {days?}` runs pinned local ccusage in the
- *  macOS sandbox (root only). `command` includes the version and requested
- *  arguments. `ran=false` + `error` leaves the normal report available. */
+/** `POST /usage/ccusage-check {days?}` (root) — runs `npx ccusage` on demand
+ *  and compares it with Otto's numbers over the same dates (all sessions,
+ *  external included). `ran=false` + `error` when npx is missing, ccusage
+ *  failed / timed out, or its output didn't parse. */
 export interface CcusageCheck {
   ran: boolean;
   command: string;
@@ -310,15 +233,6 @@ export interface UsageStatus {
   /** The transcript tailer's ingestion state (PC-2). Absent until the daemon
    *  starts one; `retrying` / `stopped` mean new usage isn't being recorded. */
   tailer?: { state: 'running' | 'retrying' | 'stopped'; cause?: string | null };
-  /** Machine-wide transcript ingestion, root only. Timestamps are Unix seconds. */
-  scan?: {
-    last_pass: number | null;
-    last_full: number | null;
-    failed: boolean;
-    held: number;
-    awaiting_owner: number;
-    pending_seconds: number | null;
-  };
   /** When the usage database went down (RFC 3339); absent while it is up.
    *  The daemon retries in the background. */
   outage_since?: string | null;
@@ -349,7 +263,6 @@ export interface ProviderBudget {
 }
 
 export interface UsageBudgetConfig {
-  task?: { cap_usd: number; reserve_usd: number };
   /** Master opt-in; false = budgets are informational only (default). */
   enforce: boolean;
   /** When enforcing, true = hard block on exceed; false = warn only (default). */
@@ -369,10 +282,6 @@ export interface BudgetStatusRow {
   label: string | null;
   limit_usd: number;
   spent_usd: number;
-  /** Observed workspace dates only. Absence does not establish zero spend. */
-  daily?: { workspace_id: string; day: string; cost_usd: number; price_bases?: PriceBasis[] }[];
-  today_usd?: number;
-  historical_crossing?: boolean;
   /** spent / limit (0 when no limit). */
   used_fraction: number;
   /** Spend crossed the 80% warn line. */
@@ -385,8 +294,6 @@ export interface UsageBudgetStatus {
   config: UsageBudgetConfig;
   window_days: number;
   rows: BudgetStatusRow[];
-  /** Last local calendar date in the daemon's window. */
-  as_of?: string;
   /** The usage engine couldn't report spend (error-handling-5-07): rows are
    *  not a zero-spend reading. Absent/false on a normal answer. */
   spend_unavailable?: boolean;
@@ -406,7 +313,6 @@ export interface UnattendedBudget {
 export type UnattendedUpdate = { action: 'enable'; config: UnattendedBudget } | { action: 'disable' };
 
 export interface UnattendedWindow {
-  pace?: import('./usage-limits').QuotaPace;
   login: string;
   window: string;
   label: string;

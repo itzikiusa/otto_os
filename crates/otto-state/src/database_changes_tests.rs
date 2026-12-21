@@ -121,11 +121,6 @@ async fn duplicate_and_competing_claims_are_atomic_and_unknown_keeps_lock() {
         .await
         .is_err());
     assert_eq!(repo.get(&second.id).await.unwrap().status, "approved");
-    assert!(repo.target_locked(&second).await.unwrap());
-    assert_eq!(
-        repo.queue_peers(&second, "", false).await.unwrap()[0].id,
-        first.id
-    );
     repo.start_attempt(&attempts[0].id).await.unwrap();
     repo.finish_attempt(&attempts[0].id, false).await.unwrap();
     let unknown = repo
@@ -149,7 +144,6 @@ async fn duplicate_and_competing_claims_are_atomic_and_unknown_keeps_lock() {
         .await
         .unwrap();
     assert_eq!(reconciled.status, "failed");
-    assert!(!repo.target_locked(&second).await.unwrap());
     assert!(repo
         .claim(&second, &snapshots(), "executor", "executor")
         .await
@@ -289,91 +283,4 @@ async fn uncertain_single_target_can_be_reconciled_as_partially_applied() {
         .await
         .unwrap();
     assert_eq!(partial.status, "partially_applied");
-}
-
-#[tokio::test]
-async fn reviewed_rows_and_windows_reject_stale_dispatch_without_attempts() {
-    let (_dir, repo) = fixture().await;
-    let mut draft = input();
-    draft.script = "UPDATE orders SET active=1 WHERE active=0".into();
-    let mut c = repo.create(&draft, "author", "author").await.unwrap();
-    c.validation["observed"] = json!([{"matched":"10"}]);
-    let c = repo
-        .validate(&c, "executor", &snapshots(), "author", "author")
-        .await
-        .unwrap();
-    let c = repo
-        .transition(&c, "awaiting_review", "author", "author", "")
-        .await
-        .unwrap();
-    let c = repo
-        .transition(&c, "approved", "reviewer", "reviewer", "")
-        .await
-        .unwrap();
-    let mut drift = c.clone();
-    drift.validation["observed"][0]["matched"] = json!("10000");
-    assert!(repo
-        .claim(&drift, &snapshots(), "executor", "executor")
-        .await
-        .is_err());
-    let future = chrono::Utc::now().timestamp_millis() + 60_000;
-    let window = repo
-        .review_event(
-            &c,
-            "window",
-            json!({"start":future,"end":future+60_000}),
-            "reviewer",
-            "reviewer",
-        )
-        .await
-        .unwrap();
-    assert!(repo
-        .claim(&c, &snapshots(), "executor", "executor")
-        .await
-        .is_err());
-    assert!(repo
-        .claim(&window, &snapshots(), "executor", "executor")
-        .await
-        .is_err());
-    repo.invalidate_drift(&window).await.unwrap();
-    let next = repo.get(&c.id).await.unwrap();
-    assert_eq!(next.status, "draft");
-    assert_eq!(next.revision, 2);
-    assert!(next.approval_hash.is_none());
-    assert!(repo.attempts(&c.id).await.unwrap().is_empty());
-    assert!(repo
-        .review_event(&window, "window", json!({}), "reviewer", "reviewer")
-        .await
-        .is_err());
-    assert!(repo
-        .claim(&window, &snapshots(), "executor", "executor")
-        .await
-        .is_err());
-}
-
-#[tokio::test]
-async fn queue_pages_by_target_pair_outside_the_recent_list() {
-    let (_dir, repo) = fixture().await;
-    let source = approved(&repo).await;
-    for _ in 0..33 {
-        repo.create(&input(), "author", "author").await.unwrap();
-    }
-    let mut unrelated = input();
-    unrelated.targets[0].node = "db:other".into();
-    for _ in 0..70 {
-        repo.create(&unrelated, "author", "author").await.unwrap();
-    }
-    let first = repo.queue_peers(&source, "", true).await.unwrap();
-    assert_eq!(first.len(), 32);
-    let second = repo
-        .queue_peers(&source, &first[31].id, true)
-        .await
-        .unwrap();
-    assert_eq!(second.len(), 1);
-    assert_eq!(second[0].targets, source.targets);
-    assert!(repo
-        .queue_peers(&source, "", false)
-        .await
-        .unwrap()
-        .is_empty());
 }

@@ -13,13 +13,9 @@ pub mod cancel_signal;
 mod command_output;
 mod ctx;
 pub mod goal_loop_history;
-pub mod recovery;
 pub mod report_delivery;
-pub mod scheduled_delivery;
 pub mod scheduled_tasks_engine;
 pub mod scheduled_tasks_scheduler;
 pub mod verify_command;
 
 pub use ctx::{box_fut, AttemptFn, AutomationCtx, BoxFut, WatchStatusFn};
-
-pub mod skill_scoring;

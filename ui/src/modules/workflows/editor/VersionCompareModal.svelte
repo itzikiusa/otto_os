@@ -6,7 +6,7 @@
   import { api } from '../../../lib/api/client';
   import { loadErrorText } from '../../../lib/loadError';
   import type { Workflow, WorkflowGraph, WorkflowVersion } from '../../../lib/api/types';
-  import { behaviorChanges, formatWorkflowText } from './versionCompare';
+  import { formatWorkflowText } from './versionCompare';
 
   interface Props {
     workflowId: string;
@@ -46,32 +46,18 @@
   });
 
   const target = $derived(theirs ?? loaded);
-  const changes = $derived(target ? behaviorChanges(target, {
-    graph: currentGraph, instructions: currentInstructions, on_restart: currentOnRestart,
-  }) : []);
-  let json = $state(false);
   const oldText = $derived(target ? formatWorkflowText(target.graph, target.instructions ?? '', target.on_restart ?? 'resume') : '');
   const newText = $derived(formatWorkflowText(currentGraph, currentInstructions, currentOnRestart ?? 'resume'));
 </script>
 
 <Modal title={theirs ? `Compare saved v${theirs.version ?? version} with your unsaved draft` : `Compare version ${version} with current (v${currentVersion})`} width={920} {onclose}>
   <LoadState what="version {version}" variant="compact" loading={!target && !error} {error} empty={!target} onretry={() => retry++}>
-    <details class="vc-changes" open>
-      <summary>Behavior changes ({changes.length})</summary>
-      {#if changes.length}
-        <ul>{#each changes as change}<li>{change}</li>{/each}</ul>
-      {:else}
-        <p>No step settings or paths changed.</p>
-      {/if}
-    </details>
-    <label class="vc-toggle"><input type="checkbox" bind:checked={json} /> Show graph JSON</label>
     <div class="vc-legend">
       <span>{theirs ? `Theirs (v${theirs.version ?? version})` : `Version ${version}`}</span>
       <span>{theirs ? 'Your unsaved draft' : `Current (v${currentVersion})`}</span>
     </div>
     <div class="vc-diff">
-      <DiffView before={json ? JSON.stringify(target?.graph, null, 2) : oldText}
-        after={json ? JSON.stringify(currentGraph, null, 2) : newText} mode="split" />
+      <DiffView before={oldText} after={newText} mode="split" />
     </div>
   </LoadState>
   {#snippet footer()}
@@ -83,11 +69,6 @@
 </Modal>
 
 <style>
-  .vc-changes { font-size: var(--fs-s); overflow-wrap: anywhere; }
-  .vc-changes summary { cursor: pointer; font-weight: 600; }
-  .vc-changes ul { padding-inline-start: var(--sp-5); max-block-size: 22dvh; overflow: auto; }
-  .vc-changes li { margin-block-end: var(--sp-1); }
-  .vc-toggle { display: flex; align-items: center; gap: var(--sp-1); font-size: var(--fs-s); margin-block: var(--sp-2); }
   .vc-legend {
     display: flex;
     justify-content: space-between;

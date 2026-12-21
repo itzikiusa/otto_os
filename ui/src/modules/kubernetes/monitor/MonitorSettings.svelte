@@ -69,9 +69,6 @@
   let testResult = $state.raw<K8sMonitorTestResp | null>(null);
   let testError = $state('');
   let testPod = $state('');
-  let testNamespace = $state('');
-  let repeat = $state(false);
-  let trials = $state.raw<K8sMonitorTestResp[]>([]);
 
   const FORMATS: K8sProbeFormat[] = ['json', 'prometheus', 'health'];
   const UNITS: K8sUnit[] = ['number', 'bytes', 'bytes_human', 'duration_human', 'percent'];
@@ -214,8 +211,6 @@
     testBusy = true;
     testError = '';
     testResult = null;
-    trials = [];
-    const count = repeat ? 3 : 1;
     try {
       // Test what is on screen: save first so the daemon sees the same probes.
       if (cfg) {
@@ -226,15 +221,8 @@
         status = r.status;
         onsaved?.(r.config, r.status);
       }
-      for (let i = 0; i < count && testOpen; i++) {
-        const result = await k8sApi.monitorTest(id, {
-          ns: trials[0]?.namespace || testNamespace.trim() || undefined,
-          pod: trials[0]?.pod || testPod.trim() || undefined,
-        });
-        if (id !== cluster.id || generation !== loadGeneration || !testOpen) return;
-        testResult = result;
-        trials = [...trials, result];
-      }
+      const result = await k8sApi.monitorTest(id, { pod: testPod.trim() || undefined });
+      if (id === cluster.id && generation === loadGeneration) testResult = result;
     } catch (e) {
       if (id === cluster.id && generation === loadGeneration) testError = loadErrorText(e);
     } finally {
@@ -472,11 +460,9 @@
   <Modal title="Test probes" width={720} onclose={() => (testOpen = false)}>
     <div class="test">
       <div class="row">
-        <input dir="ltr" aria-label="Test namespace" class="input mono" placeholder="Namespace" disabled={testBusy} bind:value={testNamespace} />
-        <input dir="ltr" disabled={testBusy} aria-label="Test pod name" class="input mono" placeholder="pod name (blank = first running pod)" bind:value={testPod} />
+        <input dir="ltr" aria-label="Test pod name" class="input mono" placeholder="pod name (blank = first running pod)" bind:value={testPod} />
         <button class="btn primary" onclick={() => void runTest()} disabled={testBusy || saving || toggling}>{testBusy ? 'Testing…' : 'Save & test'}</button>
       </div>
-      <label><input type="checkbox" disabled={testBusy} bind:checked={repeat} /> Compare three consecutive samples on the same pod</label>
       <p class="dim help">Saves the current form, then fetches every probe from one pod and shows what parsed. Nothing is written to the metrics store.</p>
       {#if testError}<div class="error">{testError}</div>{/if}
       {#if testResult}
@@ -490,12 +476,6 @@
               <span><b>{pr.name}</b> {#if pr.port}<span class="dim">:{pr.port}</span>{/if}</span>
               <span class="dim small">{pr.ok ? `HTTP ${pr.status} · ${pr.ms} ms · ${plural(pr.sample_count ?? 0, 'sample')}` : (pr.error ?? `HTTP ${pr.status}`)}{#if pr.parse_errors}{' '}· {plural(pr.parse_errors, 'parse error')}{/if}{#if pr.capped}{' '}· capped{/if}</span>
             </div>
-            {#each trials as trial, index (index)}
-              {@const sample = trial.probes.find(p => p.name === pr.name)}
-              <div class="dim small">Sample {index + 1} · {sample?.ok ? 'OK' : 'Request failed'} · {sample?.bytes ?? '—'} bytes · {sample?.ms ?? '—'} ms
-                {#if sample?.failed_fields?.length} · Missing or invalid fields · {sample.failed_fields.join(', ')}{:else if sample?.parse_errors} · {sample.parse_errors} parse errors{/if}
-              </div>
-            {/each}
             {#if pr.labels && Object.keys(pr.labels).length}
               <div class="row wrap">{#each Object.entries(pr.labels) as [k, v] (k)}<Badge tone="accent" label="{k}={v}" />{/each}</div>
             {/if}

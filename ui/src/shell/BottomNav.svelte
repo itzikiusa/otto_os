@@ -110,7 +110,7 @@
       <span class="bn-icon">
         <Icon name={m.icon} size={20} />
         {#if b}
-          <span class="bn-badge" aria-hidden="true" class:needs={b.tone === 'needs'} title={b.title}>{b.tone === 'needs' ? '!' : ''}{b.count}</span>
+          <span class="bn-badge" aria-hidden="true" class:needs={b.tone === 'needs'} title={b.title}>{b.count}</span>
         {/if}
       </span>
       <span class="bn-label">{m.label}</span>
@@ -124,7 +124,7 @@
   <button class="bn-btn" class:bn-compact={light} class:active={menuActive} aria-haspopup="dialog" aria-expanded={ui.navDrawerOpen} title={menuTitle} data-testid="bottomnav-menu" onclick={() => (ui.navDrawerOpen = true)}>
     <span class="bn-icon">
       <Icon name="sidebar" size={20} />
-      {#if moreBadge && moreBadge.waiting > 0}<span class="bn-badge needs" aria-hidden="true">!{moreBadge.waiting}</span>
+      {#if moreBadge && moreBadge.waiting > 0}<span class="bn-badge needs" aria-hidden="true">{moreBadge.waiting}</span>
       {:else if moreBadge && moreBadge.running > 0}<span class="bn-badge" aria-hidden="true">{moreBadge.running}</span>
       {:else if unread + pending > 0}<span class="bn-dot" aria-hidden="true"></span>{/if}
     </span>

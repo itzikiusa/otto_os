@@ -7,18 +7,6 @@
 // Batching all reads before all writes inside one requestAnimationFrame keeps
 // layout count bounded regardless of pane count.
 
-import { ResizeCoalescer, type ResizeGrid } from './termRuntimeGuards.ts';
-
-export { ResizeCoalescer, type ResizeGrid };
-
-/** Create a per-pane resize coalescer bound to desktop settle cadence (OT-05.26). */
-export function createPaneResizeCoalescer(
-  onApply: (grid: ResizeGrid) => void,
-  windowMs = 60,
-): ResizeCoalescer {
-  return new ResizeCoalescer({ windowMs, onApply });
-}
-
 export interface FitBatchEntry {
   /** Phase 1 (DOM read only): return true if this pane still needs a write pass. */
   read(): boolean;

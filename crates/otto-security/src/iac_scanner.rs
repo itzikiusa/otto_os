@@ -1930,30 +1930,6 @@ pub fn scan_roots_blocking(
         return Ok(None);
     }
 
-    let active_rules: Vec<String> = [
-        "otto-iac-dockerfile-add-remote-url",
-        "otto-iac-dockerfile-curl-pipe-sh",
-        "otto-iac-dockerfile-expose-ssh",
-        "otto-iac-dockerfile-hardcoded-secret",
-        "otto-iac-dockerfile-root-user",
-        "otto-iac-dockerfile-unpinned-image",
-        "otto-iac-k8s-dangerous-capabilities",
-        "otto-iac-k8s-host-namespace",
-        "otto-iac-k8s-missing-resource-limits",
-        "otto-iac-k8s-privilege-escalation",
-        "otto-iac-k8s-privileged",
-        "otto-iac-k8s-run-as-root",
-        "otto-iac-k8s-unpinned-image",
-        "otto-iac-k8s-writable-root-fs",
-        "otto-iac-tf-public-db",
-        "otto-iac-tf-public-s3-acl",
-        "otto-iac-tf-unencrypted-storage",
-        "otto-iac-tf-unrestricted-ingress",
-        "otto-iac-tf-wildcard-iam",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect();
     let now = crate::store::now();
     let run = EngineRun {
         name: ENGINE_NAME.into(),
@@ -1968,12 +1944,6 @@ pub fn scan_roots_blocking(
             peak_rss_bytes: 0,
         },
         mode: ScanMode::Full,
-        provenance: Some(crate::EngineProvenance {
-            rule_pack_revision: Some(format!("{ENGINE_NAME}@{ENGINE_VERSION}")),
-            active_rules,
-            active_rules_recorded: true,
-            ..Default::default()
-        }),
     };
     Ok(Some((run, findings)))
 }

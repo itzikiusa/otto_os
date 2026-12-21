@@ -133,17 +133,6 @@ export function initialCodeEditorLsp(mod: typeof CmIdeMod, opts: LspTarget) {
   }
 }
 
-/** True when a warm pooled LSP client already serves this file (including ESLint-capable files). */
-export function hasWarmCodeEditorLsp(mod: typeof CmIdeMod, opts: LspTarget): boolean {
-  try {
-    const target = resolveLspTarget(opts);
-    if (!target || !shouldAttachIdeLsp(opts.filePath, target.lspLang, opts.rootPath)) return false;
-    return mod.hasWarmPooledLspClient(target.serverLang, target.resolvedRoot, opts.connId, target.absFile);
-  } catch {
-    return false;
-  }
-}
-
 let eslintMod: typeof import('./cm-ide-eslint') | null = null;
 const packageJsonReads = new Map<string, { at: number; text: Promise<string | null> }>();
 

@@ -9,9 +9,7 @@
   // Status bar: working agents · event stream · current branch ·
   // machine load · network listener · clock · Side panel toggle.
   import Icon from '../lib/components/Icon.svelte';
-  import Modal from '../lib/components/Modal.svelte';
-  import { rowMenu } from '../lib/rowMenu';
-  import { copyText, copyWithToast } from '../lib/clipboard';
+  import { copyText } from '../lib/clipboard';
   import { announceShown } from '../lib/announce.svelte';
   import { ctxMenu, type MenuItem } from '../lib/contextmenu.svelte';
   import { toasts } from '../lib/toast.svelte';
@@ -35,7 +33,7 @@
   import { triage } from './triage.svelte';
   import './sidePanelBadges.svelte'; // registers the Side panel's live badges (sidePanelChrome.badges)
 
-  let { restart, onprobe, details = $bindable(false) }: { details?: boolean; restart?: 'pending' | 'failed'; onprobe?: () => void } = $props();
+  let { restart, onprobe }: { restart?: 'pending' | 'failed'; onprobe?: () => void } = $props();
   const live = $derived(!restart && events.state === 'connected');
 
   $effect(() => {
@@ -87,18 +85,11 @@
     }
   }
 
-  // Keep an open sheet independent of the desktop status bar's breakpoint.
-  // The selected repository must still be the one being inspected.
-  let inspected = $state('');
-  $effect(() => {
-    if (details && inspected !== git.primary?.id) details = false;
-  });
   function onBranchMenu(e: MouseEvent): void {
     const branch = git.primaryStatus?.branch;
     if (!branch) return;
     const repoName = git.primary?.name;
     ctxMenu.show(e, [
-      { label: 'Repository details…', disabled: !git.primary, action: () => { if (git.primary) { inspected = git.primary.id; details = true; } } },
       {
         label: 'Copy branch',
         icon: 'copy',
@@ -119,7 +110,7 @@
 </script>
 
 <!-- A page may trim the bar (Threads); a lost connection always shows it. -->
-{#if (!viewport.navDrawer && !pageChrome.hideStatusBar) || !live}
+{#if !pageChrome.hideStatusBar || !live}
 <footer class="statusbar chrome-material">
   <div class="sb-group sb-left" class:recovering={!!restart}>
     <button
@@ -131,7 +122,7 @@
       <span class="working-dot" class:on={totalWorking > 0} class:stale={!live} aria-hidden="true"></span>
       All activity · {totalWorking} working
     </button>
-    <span class="sr-only">
+    <span class="sr-only" role="status" aria-live="polite">
       {triage.items.length > 0 ? `${triage.items.length} ${triage.items.length === 1 ? 'needs' : 'need'} you` : ''}
     </span>
     {#if restart === 'failed'}
@@ -180,16 +171,14 @@
         type="button"
         class="sb-item sb-btn sb-branch"
         onclick={openPrimaryRepo}
-        use:rowMenu
-        aria-keyshortcuts="Shift+F10"
         oncontextmenu={onBranchMenu}
         title={repoName
           ? `${repoName} (${git.primaryStatus.branch}) — click to open in Git, right-click for actions`
           : `Current branch: ${git.primaryStatus.branch} — click to open Git, right-click for actions`}
       >
         <Icon name="branch" size={12} />
-        {#if repoName}<bdi class="sb-repo-name">{repoName}</bdi><span class="dim sb-sep" aria-hidden="true">/</span>{/if}
-        <bdi class="sb-branch-name" dir="ltr">{git.primaryStatus.branch}</bdi>
+        {#if repoName}<span class="sb-repo-name">{repoName}</span><span class="dim sb-sep" aria-hidden="true">/</span>{/if}
+        <span class="sb-branch-name">{git.primaryStatus.branch}</span>
         {#if git.primaryStatus.ahead > 0}<span class="dim">↑{git.primaryStatus.ahead}</span>{/if}
         {#if git.primaryStatus.behind > 0}<span class="dim">↓{git.primaryStatus.behind}</span>{/if}
       </button>
@@ -242,24 +231,7 @@
 </footer>
 {/if}
 
-{#if details && git.primary && inspected === git.primary.id}
-  {@const repo = git.primary}
-  <Modal title="Repository details" onclose={() => { details = false; }}>
-    <div class="repo-info">
-      <strong><bdi>{repo.name}</bdi></strong>
-      <code dir="ltr">{repo.path}</code>
-      {#if git.primaryStatus}<span>Branch · <bdi dir="ltr">{git.primaryStatus.branch}</bdi></span>{/if}
-    </div>
-    {#snippet footer()}
-      <button class="btn" onclick={() => void copyWithToast(repo.path, 'the repository path')}>Copy path</button>
-      <button class="btn" onclick={() => { details = false; }}>Done</button>
-    {/snippet}
-  </Modal>
-{/if}
-
 <style>
-  .repo-info { display: grid; gap: 10px; overflow-wrap: anywhere; }
-  .repo-info code { unicode-bidi: isolate; user-select: text; white-space: pre-wrap; }
   .statusbar {
     block-size: 24px;
     display: flex;

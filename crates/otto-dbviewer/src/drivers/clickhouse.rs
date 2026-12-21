@@ -3269,7 +3269,7 @@ impl Driver for ClickhouseDriver {
         if let Ok(resp) = self
             .query_rows_db_timeout(
                 cfg,
-                &format!("EXPLAIN json = 1, indexes = 1 {stmt}"),
+                &format!("EXPLAIN json = 1 {stmt}"),
                 active_db,
                 None,
                 None,

@@ -9,7 +9,6 @@
   // collapse state they share with these cards.
   import { rightPanel } from '../../lib/stores/rightPanel.svelte';
   import Icon from '../../lib/components/Icon.svelte';
-  import JiraTransitionRequirements from './JiraTransitionRequirements.svelte';
   import { openStoryLinks } from './storyLinks/openStoryLinks';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -122,12 +121,6 @@
             </button>
           </div>
         </div>
-        {#if jira.transitionPreflight && !jira.transitionPreflight.ready_to_submit}
-          <JiraTransitionRequirements
-            report={jira.transitionPreflight}
-            ondismiss={() => jira.clearTransitionPreflight()}
-          />
-        {/if}
       </div>
 
       <!-- ── Assignee ─────────────────────────────────────── -->

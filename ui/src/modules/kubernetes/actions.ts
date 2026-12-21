@@ -12,7 +12,7 @@ import { toasts } from '../../lib/toast.svelte';
 import { k8s } from '../../lib/stores/k8s.svelte';
 import { clusterLabel, kindDef } from './k8s-util';
 import { toastError } from '../../lib/toastError';
-import { availability, type ActionDef } from '../../lib/k8s/actions';
+import type { ActionDef } from '../../lib/k8s/actions';
 
 export { ACTIONS, actionsFor, typedConfirm, type ActionDef } from '../../lib/k8s/actions';
 
@@ -94,26 +94,17 @@ export async function runAction(
     // "Delete pod Pod “x”" read twice — drop the kind when the label already has it,
     // and say what a scale actually does when it's the destructive 0.
     const noun = verb.toLowerCase().includes(singular.toLowerCase()) ? '' : ` ${singular}`;
-    let what =
+    const what =
       def.id === 'scale'
         ? `Scale${noun} “${row.name}” to ${Number(merged.replicas)} replicas`
         : def.id === 'argocd_sync'
           ? `Sync${noun} “${row.name}”${typeof merged.revision === 'string' && merged.revision.trim() ? ` to revision ${merged.revision.trim()}` : ''}${merged.prune === true ? ' (with prune — deletes resources removed from git)' : ''}`
           : `${verb}${noun} “${row.name}”`;
-    const preview = def.id === 'restart' || def.id === 'scale';
-    if (preview) {
-      let estimate = 'Availability unknown. Check readiness and disruption budgets before continuing.';
-      try {
-        const detail = await k8sApi.availability(clusterId, kind, row.namespace, row.name);
-        estimate = availability(detail, def.id === 'scale' ? Number(merged.replicas) : undefined);
-      } catch { /* denied or offline, never infer a safe disruption */ }
-      what = `${what}\n${estimate}`;
-    }
     if (destructive) {
       const ok = await confirmProd({ env: cl?.environment, where, verb, what, typed: row.name, danger: true });
       if (!ok) return null;
       merged.confirm_name = row.name;
-    } else if (preview || def.danger || (prod && isMutating(def, merged))) {
+    } else if (def.danger || (prod && isMutating(def, merged))) {
       // Danger-flagged entries without a typed confirm (rollout abort, ArgoCD
       // terminate operation) were one click from the red menu item — ask once.
       // On a PRODUCTION cluster every mutating action asks too (restart, promote,

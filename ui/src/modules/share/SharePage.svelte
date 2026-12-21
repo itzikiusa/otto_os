@@ -6,7 +6,7 @@
   // The share token was captured from the URL fragment by the router (Task 3.1)
   // and stored in-memory (mirrored into this tab's sessionStorage so a reload
   // keeps access); we read it here via getShareToken(sessionId).
-  // Guest session requests use the scoped token. Phone actions require separate sign-in.
+  // All API calls use the scoped token directly (not the owner login token).
   //
   // Task 7.5: Email-OTP gate. When the session load returns a 403 with the
   // "email-OTP verification" signal, we show an OTP entry screen before attaching.
@@ -18,22 +18,6 @@
   import { pollWhileVisible } from '../../lib/poll';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { PRIMARY_SCROLLBACK } from '../../lib/components/termFlow';
-  import {
-    loadLowDataScrollbackPref,
-    loadLowPowerAutoPref,
-    observePowerSignals,
-    resolvePowerAwareProfile,
-    saveLowDataScrollbackPref,
-    type PowerSignalsSnapshot,
-  } from '../../lib/phonePair';
-  import {
-    SHARE_LOW_DATA_SCROLLBACK,
-    captureShareScrollRatio,
-    restoreShareScrollTop,
-    shareRecheckIntervalMs,
-  } from './shareHelpers';
-  import SharePhoneTools from './SharePhoneTools.svelte';
-  import ShareOtpCard from './ShareOtpCard.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { getSharedSession, getShareWhoami, verifyShareOtp, extendShare } from '../../lib/api/share';
@@ -248,28 +232,6 @@
   // a revoked/expired link must say so — not leave a terminal that silently
   // stopped updating.
   let termView = $state<{ reconnect: () => void } | null>(null);
-  let termHostEl = $state<HTMLElement | null>(null);
-  let lowDataScrollback = $state(loadLowDataScrollbackPref());
-  let pendingRotationScrollRatio: number | null = null;
-  let powerSignals = $state<PowerSignalsSnapshot>({
-    batteryLevel: null,
-    charging: null,
-    reducedMotion: false,
-    saveData: false,
-  });
-  const lowPower = $derived(
-    loadLowPowerAutoPref()
-      && resolvePowerAwareProfile({
-        batteryLevel: powerSignals.batteryLevel,
-        charging: powerSignals.charging,
-        reducedMotion: powerSignals.reducedMotion,
-        saveData: powerSignals.saveData,
-      }).lowPower,
-  );
-  function toggleLowDataScrollback(): void {
-    lowDataScrollback = !lowDataScrollback;
-    saveLowDataScrollbackPref(lowDataScrollback);
-  }
   async function recheckAccess(signal?: AbortSignal): Promise<void> {
     const t = token;
     if (!t || viewState !== 'ok' || signal?.aborted) return;
@@ -279,9 +241,7 @@
       // The link answers again: a terminal whose reconnects gave up during
       // a long daemon restart picks back up on its own (S14-303).
       await withDeadline(getSharedSession(id, t), RECHECK_TIMEOUT_MS, signal);
-      if (!signal?.aborted && isCurrent(seq, id, t) && viewState === 'ok') {
-        termView?.reconnect();
-      }
+      if (!signal?.aborted && isCurrent(seq, id, t) && viewState === 'ok') termView?.reconnect();
     } catch (e: unknown) {
       if (signal?.aborted || !isCurrent(seq, id, t) || viewState !== 'ok') return;
       if (e instanceof ApiError && e.status === 403 && isOtpPending(e)) {
@@ -303,40 +263,17 @@
     }
   }
   $effect(() => {
-    const stopPower = observePowerSignals((snap) => {
-      powerSignals = snap;
-    });
-    return stopPower;
-  });
-  $effect(() => {
     if (viewState !== 'ok') return;
-    // Pause background rechecks while the tab is hidden; stretch interval in low-power mode.
+    // Pause background rechecks while the tab is hidden; run one catch-up check on return.
     const poller = pollWhileVisible(
       (signal) => recheckAccess(signal),
-      { ms: shareRecheckIntervalMs(lowPower), immediate: false },
+      { ms: 60_000, immediate: false },
     );
     const onFocus = (): void => poller.now({ background: true });
-    const onOrient = (): void => {
-      const vp = termHostEl?.querySelector<HTMLElement>('.xterm-viewport') ?? termHostEl;
-      if (vp) pendingRotationScrollRatio = captureShareScrollRatio(vp.scrollTop, vp.scrollHeight, vp.clientHeight);
-    };
-    const onResize = (): void => {
-      // OT-36.11: consume the rotation snapshot ONCE after reflow so later
-      // keyboard or browser resizes preserve the user's new reading position.
-      if (pendingRotationScrollRatio === null) return;
-      const ratio = pendingRotationScrollRatio;
-      pendingRotationScrollRatio = null;
-      const vp = termHostEl?.querySelector<HTMLElement>('.xterm-viewport') ?? termHostEl;
-      if (vp) vp.scrollTop = restoreShareScrollTop(ratio, vp.scrollHeight, vp.clientHeight);
-    };
     window.addEventListener('focus', onFocus);
-    window.addEventListener('orientationchange', onOrient);
-    window.addEventListener('resize', onResize);
     return () => {
       poller.stop();
       window.removeEventListener('focus', onFocus);
-      window.removeEventListener('orientationchange', onOrient);
-      window.removeEventListener('resize', onResize);
     };
   });
 
@@ -469,18 +406,47 @@
 <!-- ── OTP entry screen ──────────────────────────────────────────────── -->
 {:else if viewState === 'otp'}
   <div class="share-error" style={`zoom:${ui.zoom}`}>
-    <ShareOtpCard
-      {otpReason}
-      {extendSent}
-      bind:otpInput
-      bind:otpInputEl
-      {otpError}
-      {otpBusy}
-      {extendBusy}
-      onKeydown={onOtpKeydown}
-      onSubmit={submitOtp}
-      onExtend={requestExtend}
-    />
+    <div class="error-card otp-card">
+      <div class="otp-icon"><Icon name="mail" size={26} /></div>
+      <h2>{otpReason === 'lapsed' ? 'Your access window ended' : 'Enter your access code'}</h2>
+      <p>
+        {#if otpReason === 'lapsed'}
+          Re-send a code to the email this link was shared with, then enter it here to keep watching.
+        {:else}
+          A 6-digit code was emailed to you. Enter it below to open the shared session.
+        {/if}
+        {#if extendSent}
+          <br /><strong>A fresh code has been sent.</strong>
+        {/if}
+      </p>
+      <div class="otp-input-row">
+        <input dir="ltr"
+          class="otp-input"
+          type="text"
+          inputmode="numeric"
+          pattern="[0-9]*"
+          maxlength="6"
+          placeholder="000000"
+          autocomplete="one-time-code"
+          bind:this={otpInputEl}
+          bind:value={otpInput}
+          onkeydown={onOtpKeydown}
+          aria-label="One-time access code"
+        />
+        <button class="btn primary" disabled={otpBusy || extendBusy} onclick={submitOtp}>
+          {otpBusy ? 'Verifying…' : 'Verify'}
+        </button>
+      </div>
+      {#if otpError}
+        <p class="otp-error" use:announceShown={{ text: otpError, assertive: true }}>{otpError}</p>
+      {/if}
+      <div class="otp-extend-row">
+        <span class="dim">Code expired or not received?</span>
+        <button class="otp-link" disabled={extendBusy || otpBusy} onclick={requestExtend}>
+          {extendBusy ? 'Sending…' : 'Re-send code'}
+        </button>
+      </div>
+    </div>
   </div>
 
 <!-- ── Error (irrecoverable) ─────────────────────────────────────────── -->
@@ -501,37 +467,35 @@
 <!-- ── Main guest view: header + terminal (+ optional Extend overlay) ── -->
 {:else}
   <div class="share-root" style={`zoom:${ui.zoom}`}>
-    {#key sessionId}
-      <SharePhoneTools {session} {sessionId} {isViewer} {lowDataScrollback} {lowPower} onToggleLowData={toggleLowDataScrollback}>
-        <span class="session-title" title={session?.title ?? ''}>{session?.title ?? 'Loading session…'}</span>
-        <span class="header-spacer"></span>
-        {#if session}
-          <span class="status-badge status-{status}" title="Session status">
-            <span class="status-dot" aria-hidden="true"></span>{statusLabel[status] ?? status}
-          </span>
-        {/if}
-        <!-- Read-only is shown once, by the Terminal's own chip (it sits on the
-             surface it applies to). An Editor link says the opposite, up here:
-             what they type runs on the host. -->
-        {#if session && roleState === 'verifying'}
-          <span class="role-status">Verifying access…</span>
-        {:else if session && roleState === 'error'}
-          <span class="role-status warn" use:announceShown={'Couldn’t verify edit access. Viewing read-only.'}>
-            Verifying access failed
-            <button class="role-retry" type="button" onclick={() => void verifyRole()}>Check access</button>
-          </span>
-        {:else if session && !isViewer}
-          <span class="role-chip" title="This link lets you type into the shared terminal. What you type runs on the host.">
-            <Icon name="edit" size={12} /> You can type
-          </span>
-        {/if}
-        {#if termEnded}
-          <button class="btn small primary" onclick={() => void loadSession()}>
-            <Icon name="refresh" size={12} /> Reconnect
-          </button>
-        {/if}
-      </SharePhoneTools>
-    {/key}
+    <header class="share-header">
+      <span class="session-title" title={session?.title ?? ''}>{session?.title ?? 'Loading session…'}</span>
+      <span class="header-spacer"></span>
+      {#if session}
+        <span class="status-badge status-{status}" title="Session status">
+          <span class="status-dot" aria-hidden="true"></span>{statusLabel[status] ?? status}
+        </span>
+      {/if}
+      <!-- Read-only is shown once, by the Terminal's own chip (it sits on the
+           surface it applies to). An Editor link says the opposite, up here:
+           what they type runs on the host. -->
+      {#if session && roleState === 'verifying'}
+        <span class="role-status">Verifying access…</span>
+      {:else if session && roleState === 'error'}
+        <span class="role-status warn" use:announceShown={'Couldn’t verify edit access. Viewing read-only.'}>
+          Verifying access failed
+          <button class="role-retry" type="button" onclick={() => void verifyRole()}>Check access</button>
+        </span>
+      {:else if session && !isViewer}
+        <span class="role-chip" title="This link lets you type into the shared terminal. What you type runs on the host.">
+          <Icon name="edit" size={12} /> You can type
+        </span>
+      {/if}
+      {#if termEnded}
+        <button class="btn small primary" onclick={() => void loadSession()}>
+          <Icon name="refresh" size={12} /> Reconnect
+        </button>
+      {/if}
+    </header>
 
     <!-- Codex UX #132: ended-session notice lives in a non-blocking header strip
          so the final terminal scrollback remains readable and selectable. -->
@@ -542,7 +506,7 @@
       </div>
     {/if}
 
-    <div class="terminal-fill" bind:this={termHostEl}>
+    <div class="terminal-fill">
       {#if session}
         {#if TerminalLazy.component}
           {@const T = TerminalLazy.component}
@@ -556,7 +520,7 @@
             preferDom
             shareToken={token}
             onstatus={onTermStatus}
-            scrollback={lowDataScrollback ? SHARE_LOW_DATA_SCROLLBACK : PRIMARY_SCROLLBACK}
+            scrollback={PRIMARY_SCROLLBACK}
           />
         {:else}
           <LoadState
@@ -607,11 +571,22 @@
       padding: 16px 20px;
       gap: 8px;
     }
+    .otp-input {
+      padding: 6px 10px;
+    }
+  }
+  .otp-card {
+    max-width: 400px;
   }
   .error-icon {
     display: flex;
     justify-content: center;
     color: var(--danger);
+  }
+  .otp-icon {
+    display: flex;
+    justify-content: center;
+    color: var(--accent-text);
   }
   .error-card h2 {
     font-size: var(--fs-l);
@@ -629,6 +604,58 @@
     color: var(--text-dim);
   }
 
+  /* ── OTP input ── */
+  .otp-input-row {
+    display: flex;
+    gap: 8px;
+    width: 100%;
+    justify-content: center;
+  }
+  .otp-input {
+    width: 140px;
+    text-align: center;
+    font-size: var(--fs-2xl);
+    font-family: var(--font-mono);
+    letter-spacing: 0.18em; /* ui-guards: allow — one-time-code digits spaced for reading back */
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-m);
+    background: var(--surface-2);
+    color: var(--text);
+    transition: border-color var(--dur-fast);
+  }
+  .otp-input:focus {
+    outline: none;
+    border-color: var(--accent-text);
+    box-shadow: 0 0 0 3px var(--accent-soft-strong);
+  }
+  .otp-error {
+    font-size: var(--fs-s);
+    color: var(--danger);
+    margin: 0;
+  }
+  .otp-extend-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: var(--fs-s);
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+  .otp-link {
+    border: none;
+    background: transparent;
+    color: var(--accent-text);
+    font-size: var(--fs-s);
+    cursor: pointer;
+    padding: 2px 4px;
+    text-decoration: underline;
+  }
+  .otp-link:disabled {
+    opacity: var(--disabled-opacity);
+    cursor: not-allowed;
+  }
+
 
   /* ---- main guest shell ---- */
   .share-root {
@@ -638,6 +665,17 @@
     background: var(--bg);
   }
 
+  /* Slim header — intentionally minimal for mobile. */
+  .share-header {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    min-height: 36px;
+  }
   .session-title {
     min-width: 0;
     font-size: var(--fs-m);

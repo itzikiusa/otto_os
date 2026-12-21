@@ -1,20 +1,18 @@
 <script lang="ts">
   import { isImeComposing } from '../../lib/safeNum';
-  import { formatDateTime, formatNumber } from '../../lib/intlCache';
+  import { formatDateTime } from '../../lib/intlCache';
   import { scrollBehavior } from '../../lib/motion';
-  import { plural, pluralNoun } from '../../lib/plural';
+  import { plural } from '../../lib/plural';
   // One automation, edited in the main area: an ordered list of saved requests
   // ("steps"). Each step can CHECK its response (assertions) and SAVE values
   // from it into variables that later steps use as {{name}}. Edits are a
   // working copy until Save; Run saves first, then runs in the daemon and
   // polls the saved report.
   import { toastError } from '../../lib/toastError';
-  import AutomationDataset from './AutomationDataset.svelte';
-  import { automationSources } from './automationSources.svelte';
-  import { orderConflicts, parseBatch, retryRows, suggestedTimeout, timeoutHints, type DatasetFormat, type RetryRow } from './automationBatch';
+  import { loadErrorText } from '../../lib/loadError';
+  import { safeJsonParseResult } from '../../lib/safeJson';
   import { router } from '../../lib/router.svelte';
   import { editableAssertion, editableExtract, editableSteps, findPartialExtractions, movedArrow, rowKey, savedSteps, type EditableStep } from './automationInput';
-  import { assertionCounts, requestDefinitionHref } from './responseChecks';
   import { KIND_LABEL, NO_VALUE_OPS, OP_LABEL, RUN_STATUS } from './automationLabels';
   import { focusAfterRowRemoval, rowListOf } from '../../lib/rowFocus';
   import { announce, announceShown } from '../../lib/announce.svelte';
@@ -28,10 +26,10 @@
   import { ui } from '../../lib/stores/ui.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { confirmProd } from '../../lib/confirmProd';
-  import { extractUrlHost, isProdApiEnv, isProdApiUrl, NO_ENV_SENTINEL, resolveTemplateUrl } from './prodGuard';
+  import { isProdApiEnv, isProdApiUrl, NO_ENV_SENTINEL, resolveTemplateUrl } from './prodGuard';
   import { toasts } from '../../lib/toast.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
-  import { nowMinute, rel } from '../../lib/stores/now.svelte';
+  import { rel } from '../../lib/stores/now.svelte';
   import { formatSeconds } from '../../lib/metric-format';
   import type { ApiAutomationRun, ApiAssertion, ApiAutomation, ApiExtract, Id } from '../../lib/api/types';
 
@@ -52,9 +50,6 @@
   let environmentId = $state('');
   let stopOnFailure = $state(false);
   let datasetText = $state('');
-  let datasetFormat = $state<DatasetFormat>('json');
-  let fileState = $state('');
-  const batch = $derived(parseBatch(datasetText, datasetFormat, steps.length));
   let historyRun = $state.raw<ApiAutomationRun | null>(null);
   let loadedFor = $state<string | null>(null);
   let noMoreOlderRuns = $state(false);
@@ -97,8 +92,6 @@
     dirty = false;
     historyRun = null;
     datasetText = '';
-    datasetFormat = 'json';
-    fileState = '';
     extractError = '';
     noMoreOlderRuns = false;
     olderRunsError = null;
@@ -233,27 +226,35 @@
     return !!saved && !dirty;
   }
 
-  const sources = automationSources(() => steps, id => req(id)?.updated_at, id => apiClient.ensureRequest(id));
-  const selectedEnvironment = $derived(environmentId === NO_ENV_SENTINEL ? null
-    : environmentId ? apiClient.environments.find(e => e.id === environmentId) ?? null : apiClient.activeEnv);
-  const conflicts = $derived(orderConflicts(steps, sources.inputs, selectedEnvironment, batch.dataset));
-  const blocked = $derived(!!(fileState || batch.error || sources.loading || sources.error || conflicts.size));
+  let datasetError = $state('');
   let preparing = $state(false);
   let disposed = false;
   onDestroy(() => { disposed = true; });
-  async function run(retry?: RetryRow): Promise<void> {
-    if (!canEdit || blocked || preparing || apiClient.running || disposed) return;
+  async function run(): Promise<void> {
+    if (preparing || apiClient.running || disposed) return;
     preparing = true;
-    try { await startRun(retry); }
+    try { await startRun(); }
     finally { preparing = false; }
   }
-  async function startRun(retry?: RetryRow): Promise<void> {
-    if (!automation || blocked || !validateExtractions() || (retry && dirty)) return;
-    const plan = batch;
-    const dataset = plan.dataset;
-    const autoId = automation.id;
-    if (dirty && !(await save())) return;
-    if (disposed || !automation || automation.id !== autoId || apiClient.running || blocked || plan !== batch) return;
+  async function startRun(): Promise<void> {
+    if (!automation) return;
+    if (!validateExtractions()) return;
+    if (dirty && !(await save())) return; // never run a different persisted definition
+    if (disposed || !automation || apiClient.running) return;
+    let dataset: Record<string, unknown>[] = [];
+    datasetError = '';
+    if (datasetText.trim()) {
+      const parsed = safeJsonParseResult<Record<string, unknown>[]>(datasetText);
+      if (!parsed.ok) {
+        datasetError = `Dataset rows aren’t valid: ${loadErrorText(parsed.error)}`;
+        return;
+      }
+      if (!Array.isArray(parsed.value) || parsed.value.some((r) => !r || Array.isArray(r) || typeof r !== 'object')) {
+        datasetError = 'Dataset rows aren’t valid: Use a JSON array of objects.';
+        return;
+      }
+      dataset = parsed.value;
+    }
     const explicitNone = environmentId === NO_ENV_SENTINEL;
     const targetEnv = explicitNone
       ? null
@@ -264,48 +265,32 @@
       toasts.error('Environment unavailable', 'The selected environment no longer exists. Pick another environment.');
       return;
     }
-    if (retry && retry.environment !== (targetEnv?.id ?? null)) {
-      toasts.error('Select the original environment before resuming.');
-      return;
-    }
-    const rows = retry ? [dataset?.[retry.row] ?? {}] : dataset ?? [{}];
-    const urls = steps.slice(retry?.step ?? 0).map(s => req(s.request_id)?.url ?? '');
-    const productionHosts = new Set<string>();
-    for (const row of rows) {
-      const overlay = Object.fromEntries(Object.entries(row).filter((pair): pair is [string, string] => typeof pair[1] === 'string'));
-      const vars = {...targetEnv?.variables, ...overlay};
-      for (const url of urls) {
-        const target = resolveTemplateUrl(url, vars);
-        if (isProdApiUrl(target)) productionHosts.add(extractUrlHost(target));
-      }
-    }
-    if (retry && !(await confirmer.ask(
-      `Resume row ${retry.row + 1} at step ${retry.step + 1} using ${targetEnv?.name ?? 'no environment'}? This sends up to ${plural(retry.count, 'request')} to the configured servers. The failed request may already have changed data. Earlier steps will be skipped.`,
-      {title: 'Resume failed row?', confirmLabel: 'Resume row', danger: true},
-    ))) return;
-    if (isProdApiEnv(targetEnv?.name) || productionHosts.size) {
+    const envVars = targetEnv?.variables ?? {};
+    const prodStepUrl = steps
+      .map((s) => req(s.request_id)?.url ?? '')
+      .map((u) => resolveTemplateUrl(u, envVars))
+      .find((u) => isProdApiUrl(u));
+    if (isProdApiEnv(targetEnv?.name) || prodStepUrl) {
       const where = targetEnv && isProdApiEnv(targetEnv.name)
         ? `Environment “${targetEnv.name}”`
-        : `Production · ${[...productionHosts].join(', ')}`;
+        : `Production target ${prodStepUrl}`;
       const ok = await confirmProd({
         env: 'prod',
         verb: 'Run automation',
         title: 'Run automation on production?',
         where,
-        what: `Automation “${automation.name}” · ${plural(retry?.count ?? plan.count, 'request')}`,
+        what: `Automation “${automation.name}” (${plural(steps.length, 'step')}${dataset.length ? ` × ${plural(dataset.length, 'dataset row')}` : ''})`,
         danger: true,
       });
-      if (!ok) return;
+      if (!ok || disposed || !automation || automation.id !== automationId || apiClient.running || dirty) return;
     }
-    if (disposed || !automation || automation.id !== autoId || apiClient.running || dirty || blocked || batch !== plan) return;
     historyRunGen++;
     historyRun = null;
     // Always submit the exact confirmed environment ID (or the explicit
     // no-environment sentinel) so active-env changes between confirmation and
     // dispatch can never redirect the run to a different environment.
     const confirmedEnvId = targetEnv ? targetEnv.id : NO_ENV_SENTINEL;
-    await apiClient.runAutomation(automation.id, { environment_id: confirmedEnvId, stop_on_failure: retry ? true : stopOnFailure,
-      ...(dataset ? {dataset} : {}), ...(retry ? {resume_result_id: retry.id} : {}) });
+    await apiClient.runAutomation(automation.id, { environment_id: confirmedEnvId, stop_on_failure: stopOnFailure, dataset });
     if (!disposed) showReport();
   }
 
@@ -369,8 +354,6 @@
   const lastRun = $derived(historyRun?.report ?? apiClient.lastRun);
   const runDetails = $derived(historyRun ?? apiClient.currentRun);
   const showRun = $derived(lastRun && lastRun.automation_id === automationId ? lastRun : null);
-  const retries = $derived(retryRows(runDetails?.automation_id === automationId ? runDetails : null, nowMinute()));
-  const hints = $derived(timeoutHints(runDetails?.automation_id === automationId ? runDetails : null, selectedEnvironment?.id ?? null));
   const passedCount = $derived(showRun ? showRun.steps.reduce((n, s) => n + (s.ok ? 1 : 0), 0) : 0);
   const runs = $derived(apiClient.automationRuns.filter((r) => r.automation_id === automationId));
   const canLoadOlderRuns = $derived(runs.length >= 50 && runs.length % 50 === 0 && !noMoreOlderRuns);
@@ -461,7 +444,7 @@
         {#if liveRunActive && liveRun}
           <button class="btn small" onclick={() => void stopRun(liveRun.id)} disabled={stopping} data-testid="automation-stop" title="Stop the active run — steps already sent stay sent"><Icon name="stop" size={12} />{stopping ? 'Stopping…' : 'Stop run'}</button>
         {/if}
-        <button class="btn small primary" onclick={() => void run()} disabled={!canEdit || steps.length === 0 || blocked || preparing || apiClient.running} title={steps.length === 0 ? 'Add a step first' : 'Save and run every step (⌘↵)'}>
+        <button class="btn small primary" onclick={run} disabled={!canEdit || steps.length === 0 || preparing || apiClient.running} title={steps.length === 0 ? 'Add a step first' : 'Save and run every step (⌘↵)'}>
           <Icon name="play" size={12} />{apiClient.running ? 'Running…' : 'Run'}
         </button>
         <button class="icon-btn" onclick={menu} aria-label="Automation options" title="Automation options"><Icon name="more" size={14} /></button>
@@ -470,35 +453,31 @@
 
     <div class="auto-intro">
       <p>Runs saved requests in order. Each step can <strong>check</strong> the response and <strong>save values</strong> from it (like a token or an id) as <code>{'{{variables}}'}</code> for the steps after it. Saved values only live for the run; environments aren’t changed.</p>
-      <p><strong>{formatNumber(batch.count)} {pluralNoun(batch.count, 'request')}</strong> · {plural(steps.length, 'step')} × {batch.dataset ? plural(batch.dataset.length, 'row') : '1 run'} · {selectedEnvLabel}. Calls can change data on the destination servers.</p>
-      <span class="sr-only" role="status">{plural(batch.count, 'request')}. {fileState || batch.error}</span>
+      <p>Run sends {steps.length} saved {steps.length === 1 ? 'request' : 'requests'} per dataset row to their configured URLs, using <strong>{selectedEnvLabel}</strong>. These calls leave this Mac and can change data on the destination servers.</p>
     </div>
 
     <div class="run-opts">
       <label class="opt">
         <span>Environment</span>
-        <select class="input" bind:value={environmentId} disabled={preparing || apiClient.running}>
+        <select class="input" bind:value={environmentId} disabled={apiClient.running}>
           <option value="">Active environment ({apiClient.activeEnv ? apiClient.activeEnv.name : 'none'})</option>
           <option value={NO_ENV_SENTINEL}>No environment</option>
           {#each apiClient.environments as environment (environment.id)}<option value={environment.id}>{environment.name}</option>{/each}
         </select>
       </label>
-      <label class="checkbox-row"><input type="checkbox" bind:checked={stopOnFailure} disabled={preparing || apiClient.running} /> Stop at the first failed step</label>
+      <label class="checkbox-row"><input type="checkbox" bind:checked={stopOnFailure} disabled={apiClient.running} /> Stop at the first failed step</label>
     </div>
 
-    {#if fileState || batch.error}<p class="err">{fileState || batch.error}</p>{/if}
-    {#key automationId}
-      <AutomationDataset bind:text={datasetText} bind:format={datasetFormat} bind:fileState {batch} disabled={preparing || apiClient.running} />
-    {/key}
-    {#if sources.error || sources.loading}
-      <LoadState what="variable sources" variant="compact" error={sources.error} loading={sources.loading} empty={true} onretry={sources.retry} />
-    {/if}
+    <details class="disclosure">
+      <summary>Run once per data row (advanced)</summary>
+      <p class="hint">A JSON array of objects. Each object runs every step once, with its keys available as <code>{'{{variables}}'}</code> on top of the environment. Values stay in memory. Up to 1 MiB and 1,000 requests per run.</p>
+      <textarea dir="ltr" class="input mono" aria-label="Dataset rows" rows="4" bind:value={datasetText} placeholder={'[{"customer_id":"cus_1"},{"customer_id":"cus_2"}]'} disabled={apiClient.running}></textarea>
+      {#if datasetError}<p class="err" use:announceShown={{ text: datasetError, assertive: true }}>{datasetError}</p>{/if}
+    </details>
 
     <ol class="steps" bind:this={stepsEl}>
       {#each steps as step, i (step.key)}
         {@const r = req(step.request_id)}
-        {@const missing = conflicts.get(i)}
-        {@const slow = hints.get(step.request_id)}
         <li class="step" data-step-key={step.key}>
           <div class="step-top">
             <span class="step-idx" aria-hidden="true">{i + 1}</span>
@@ -519,9 +498,6 @@
             <div class="sub-title">Check that</div>
             {#if step.assertions.length === 0}
               <p class="sub-empty">No checks, so the step passes on any 2xx response.</p>
-            {/if}
-            {#if step.assertions.some(a => a.kind === 'json_path' || a.kind === 'body_text')}
-              <p class="hint">Otto retains up to 512 KiB of response text. If the body is truncated, Otto skips body checks and fails this step.</p>
             {/if}
             {#each step.assertions as as, ai (as.key)}
               <div class="rule">
@@ -553,21 +529,6 @@
             {#if canEdit}<button class="btn ghost small add" onclick={() => addAssertion(i)}><Icon name="plus" size={12} />Add check</button>{/if}
           </div>
 
-          {#if missing}
-            {@const message = `Step ${i+1} (${r?.name ?? 'Deleted request'}) needs ${missing.map(key => '{{' + key + '}}').join(', ')}. Move its extraction earlier or supply a value in the environment or every row.`}
-            <p class="err" use:announceShown={{text:message,assertive:true}}>{message}</p>
-          {/if}
-          {#if step.timeout_ms || slow}
-            <div class="rule">
-              {#if step.timeout_ms}
-                <span class="hint">Step timeout · {formatSeconds(step.timeout_ms / 1000)}</span>
-                <button class="btn ghost small" disabled={!canEdit} onclick={() => patchStep(i, {timeout_ms: undefined})}>Use request default</button>
-              {:else if slow}
-                <span class="hint">Observed duration or timeout · {formatSeconds(slow / 1000)}. Suggested limit includes a 50% margin.</span>
-                <button class="btn ghost small" disabled={!canEdit} onclick={() => patchStep(i, {timeout_ms: suggestedTimeout(slow)})}>Set {formatSeconds(suggestedTimeout(slow) / 1000)} timeout</button>
-              {/if}
-            </div>
-          {/if}
           <div class="sub">
             <div class="sub-title">Save for later steps</div>
             {#each step.extract as ex, ei (ex.key)}
@@ -583,16 +544,11 @@
                     oninput={(e) => updateExtract(i, ei, { var: (e.currentTarget as HTMLInputElement).value })} />
                   <span class="brace" aria-hidden="true">{'}}'}</span>
                 </span>
-                <label class="checkbox-row"><input type="checkbox" checked={ex.protected === true} disabled={!canEdit}
-                  onchange={e => updateExtract(i, ei, {protected: e.currentTarget.checked})} /> Protect value</label>
                 {#if canEdit}
                   <button class="icon-btn" title="Remove" aria-label="Remove saved value {ex.var || ex.path || ei + 1} in step {i + 1}" data-remove-row onclick={(e) => removeExtract(e, i, ei)}><Icon name="x" size={12} /></button>
                 {/if}
               </div>
             {/each}
-            {#if step.extract.some(ex => ex.protected)}
-              <p class="hint">From this step on, requests must stay on this origin. Scripts and redirects are disabled. Response values are hidden.</p>
-            {/if}
             {#if canEdit}<button class="btn ghost small add" onclick={() => addExtract(i)}><Icon name="plus" size={12} />Save a value</button>{/if}
           </div>
         </li>
@@ -608,7 +564,6 @@
     {/if}
 
     {#if showRun}
-      {@const counts = assertionCounts(showRun.steps)}
       <section class="report" aria-label="Last run" bind:this={reportEl}>
         {#if historyRun && liveRun}
           <div class="past-run-bar">
@@ -637,42 +592,20 @@
             Run <span class="mono" title="Run id">{runDetails.id}</span> · {RUN_STATUS[runDetails.status]} · {rel(runDetails.created_at)}{#if runDetails.dataset_rows}{' '}· {plural(runDetails.dataset_rows, 'data row')}{/if}
           </p>
           {#if runDetails.error}<p class="err">{runDetails.error}</p>{/if}
-          {#if retries.length}
-            <p class="hint">Use the original dataset and environment within 15 minutes. Otto verifies the saved requests before resuming. Each checkpoint can be used once.</p>
-            {#each retries as retry (retry.id)}
-              <div class="rule">
-                <button class="btn small" disabled={!canEdit || blocked || preparing || apiClient.running || dirty}
-                  onclick={() => void run(retry)}>Resume row {retry.row + 1} at step {retry.step + 1}…</button>
-                <span class="hint">Restore {retry.names.join(', ')} · {plural(retry.count, 'request')}</span>
-              </div>
-            {/each}
-          {/if}
-        {/if}
-        {#if counts.passed || counts.failed || counts.skipped}
-          <p class="run-meta">Checks · {counts.passed} passed · {counts.failed} failed · {counts.skipped} skipped</p>
         {/if}
         {#each showRun.steps.length > reportLimit ? showRun.steps.slice(0, reportLimit) : showRun.steps as r, ri (ri)}<!-- ui-guards: allow (read-only run report; never reordered) -->
           <div class="r-step" class:ok={r.ok} class:fail={!r.ok}>
             <div class="r-top">
               <Icon name={r.ok ? 'check' : 'x'} size={12} />
-              <span class="r-idx">{runDetails && runDetails.result_rows[ri] != null && (runDetails.dataset_rows > 1 || runDetails.result_rows[ri] > 0) ? `Row ${runDetails.result_rows[ri] + 1}` : ri + 1}</span>
+              <span class="r-idx">{ri + 1}</span>
               <span class="r-name">{r.name}</span>
               <StatusChip status={r.status} small />
               <span class="r-dur">{formatSeconds(r.duration_ms / 1000)}</span>
             </div>
-            {#if r.error && !r.assertions.some(a => !a.passed && a.desc === r.error)}<div class="r-error mono">{r.error}</div>{/if}
-            {#if !r.ok}
-              {@const definition = req(r.request_id)}
-              {#if definition}
-                <a class="btn small ghost" href={requestDefinitionHref(r.request_id)}
-                  title={reqLabel(definition)}>Open request · {definition.name}</a>
-              {:else}
-                <p class="run-meta">Request unavailable. See the saved version below.</p>
-              {/if}
-            {/if}
+            {#if r.error}<div class="r-error mono">{r.error}</div>{/if}
             {#each r.assertions as a, ax (ax)}<!-- ui-guards: allow (read-only run report) -->
-              <div class="r-assert" class:ok={a.passed && !a.skipped} class:fail={!a.passed && !a.skipped}>
-                <span class="r-word">{a.skipped ? 'Skipped' : a.passed ? 'Passed' : 'Failed'}</span><span class="r-desc">{a.desc}</span>
+              <div class="r-assert" class:ok={a.passed} class:fail={!a.passed}>
+                <span class="r-word">{a.passed ? 'Passed' : 'Failed'}</span><span class="r-desc">{a.desc}</span>
               </div>
             {/each}
           </div>
@@ -728,15 +661,16 @@
   h2 { margin: 0; font-size: var(--fs-m); font-weight: 600; min-inline-size: 0; overflow-wrap: anywhere; }
   .unsaved { font-weight: 400; color: var(--text-dim); font-size: var(--fs-s); }
   .auto-intro { display: grid; gap: 4px; }
-  .auto-intro p, .hint { overflow-wrap: anywhere; margin: 0; max-width: 760px; font-size: var(--fs-s); line-height: 1.5; color: var(--text-dim); }
+  .auto-intro p, .hint { margin: 0; max-width: 760px; font-size: var(--fs-s); line-height: 1.5; color: var(--text-dim); }
   .vh-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
   code { font-family: var(--font-mono); font-size: var(--fs-s); color: var(--text); }
   .result { cursor: pointer; }
   .run-opts { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
-  .opt { min-inline-size: 0; max-inline-size: 100%; display: flex; align-items: center; gap: 8px; font-size: var(--fs-s); color: var(--text-dim); }
-  .opt select { min-inline-size: 0; max-inline-size: min(320px, 100%); }
+  .opt { display: flex; align-items: center; gap: 8px; font-size: var(--fs-s); color: var(--text-dim); }
+  .opt select { max-width: 320px; }
   .disclosure > summary { cursor: pointer; font-size: var(--fs-s); color: var(--text-dim); user-select: none; }
   .disclosure[open] > summary { margin-bottom: 8px; }
+  .disclosure textarea { width: 100%; margin-top: 6px; font-size: var(--fs-s); }
   .steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
   .step { border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); padding: 10px 12px; display: flex; flex-direction: column; gap: 10px; }
   .step-top { display: flex; align-items: center; gap: 8px; }
@@ -784,7 +718,7 @@
   .r-assert.fail .r-word { color: var(--danger); }
   .r-desc { color: var(--text); min-width: 0; overflow-wrap: anywhere; }
   .snap { max-height: 240px; overflow: auto; margin: 0; padding: 8px; background: var(--surface-2); border-radius: var(--radius-s); }
-  .err { overflow-wrap: anywhere; margin: 0; font-size: var(--fs-s); color: var(--danger); }
+  .err { margin: 0; font-size: var(--fs-s); color: var(--danger); }
   .runs { display: flex; flex-direction: column; gap: 2px; }
   .run-row { text-align: start; height: 28px; padding: 0 8px; border: none; border-radius: var(--radius-s); background: transparent; color: var(--text); font-size: var(--fs-s); cursor: pointer; }
   .run-row:hover { background: var(--hover); }

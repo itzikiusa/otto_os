@@ -505,9 +505,6 @@ fn is_human_edit(event: &serde_json::Value) -> bool {
 /// original post (which used to swallow every edit), yet each specific edit
 /// is still delivered at most once (Socket Mode redelivers).
 fn dedup_ts(event: &serde_json::Value) -> String {
-    if let Some((source, _, _)) = deleted_source(event) {
-        return format!("{source}#deleted");
-    }
     let original = event["message"]["ts"]
         .as_str()
         .or_else(|| event["ts"].as_str())
@@ -516,26 +513,6 @@ fn dedup_ts(event: &serde_json::Value) -> String {
         Some(edit) if is_human_edit(event) => format!("{original}#edit:{edit}"),
         _ => original.to_string(),
     }
-}
-
-fn deleted_source(event: &serde_json::Value) -> Option<(&str, &str, &str)> {
-    let previous = &event["previous_message"];
-    if event["type"] != "message"
-        || event["subtype"] != "message_deleted"
-        || previous["bot_id"].is_string()
-    {
-        return None;
-    }
-    let source = event["deleted_ts"].as_str()?;
-    let user = previous["user"].as_str()?;
-    if source.is_empty() || user.is_empty() || previous["ts"] != source {
-        return None;
-    }
-    Some((
-        source,
-        previous["thread_ts"].as_str().unwrap_or(source),
-        user,
-    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -646,10 +623,6 @@ impl SlackAdapter {
 
 #[async_trait::async_trait]
 impl Adapter for SlackAdapter {
-    fn source_message_id(&self) -> Option<&str> {
-        self.message_ts.as_deref()
-    }
-
     async fn thread_history(
         &self,
         chat: &str,
@@ -1238,22 +1211,6 @@ pub async fn run(
                     };
                     if let Some(why) = skipped {
                         debug!("slack: {why}; acknowledged without admission");
-                        if let Some((source, thread, user)) = deleted_source(event) {
-                            if !chat.is_empty() && crate::bridge::integration_admits(&integ, user) {
-                                // A local, bounded annotation only. Never re-dispatch the deleted text.
-                                let _ = tokio::time::timeout(
-                                    Duration::from_millis(75),
-                                    bridge.mark_slack_change(
-                                        &integ.workspace_id,
-                                        chat,
-                                        thread,
-                                        source,
-                                        true,
-                                    ),
-                                )
-                                .await;
-                            }
-                        }
                         seen.lock().await.insert(dedup_key.clone(), DEDUP_CAP);
                     }
                     // Check `integration_admits` BEFORE consuming an admission
@@ -1667,15 +1624,6 @@ async fn handle_event(
 
     if !verified_sender(event, bot_token, api_base).await {
         return;
-    }
-    if inbound.edited {
-        if let (Some(source), Some(thread)) =
-            (adapter.source_message_id(), inbound.thread.as_deref())
-        {
-            bridge
-                .mark_slack_change(&inbound.workspace_id, &inbound.chat, thread, source, false)
-                .await;
-        }
     }
     let Some(inbound) = with_attachments(event, inbound, bot_token).await else {
         info!(event_type, "slack: no text or attachments, skipping");
@@ -2265,20 +2213,6 @@ mod tests {
     /// everything `handle_event` would (bot posts and feed edits, deletions,
     /// joins, unfurl rewrites, non-message events) and keeps user messages,
     /// human edits and unknown subtypes.
-    #[test]
-    fn deletion_annotation_binds_exact_human_reply_and_thread() {
-        let mut event = serde_json::json!({"type":"message","subtype":"message_deleted","deleted_ts":"2",
-            "previous_message":{"ts":"2","thread_ts":"1","user":"U1"}});
-        assert_eq!(deleted_source(&event), Some(("2", "1", "U1")));
-        assert_eq!(dedup_ts(&event), "2#deleted");
-        assert!(drop_reason(&event, "U1").is_some());
-        event["previous_message"]["ts"] = "3".into();
-        assert_eq!(deleted_source(&event), None);
-        event["previous_message"]["ts"] = "2".into();
-        event["previous_message"]["bot_id"] = "B1".into();
-        assert_eq!(deleted_source(&event), None);
-    }
-
     #[test]
     fn drop_reason_skips_non_user_events_before_admission() {
         use serde_json::json;

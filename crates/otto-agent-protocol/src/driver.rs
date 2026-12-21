@@ -146,11 +146,6 @@ pub enum DriverEvent {
         level: String,
         latest: bool,
     },
-    /// The agent acknowledged a live in-place model change RPC (OT-04.26).
-    ModelApplied {
-        turn_id: String,
-        model: String,
-    },
     /// The provider refused a turn carrying a provisional model change.
     /// Keep the provider's original failure code on the terminal event.
     ModelNotApplied,
@@ -661,12 +656,6 @@ pub(crate) fn restore_keeping_program<T: serde::de::DeserializeOwned>(
 pub trait StructuredDriver: Send + 'static {
     /// This driver reports the effective effort only after an RPC reply.
     fn confirms_effort(&self) -> bool {
-        false
-    }
-
-    /// This driver reports an in-place live model change only after the
-    /// adapter acknowledges it on the wire (OT-04.26).
-    fn confirms_model(&self) -> bool {
         false
     }
 

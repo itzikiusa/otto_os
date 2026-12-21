@@ -23,7 +23,7 @@
   import { events } from '../../lib/events.svelte';
   import { sessionState } from '../../lib/status';
   import { inboxClass, sessionWord } from '../../lib/statusWords';
-  import { delegatedParentId, hasPausedFilter, hiddenWorkingCount, isForeground } from '../../lib/stores/sessionBuckets';
+  import { delegatedParentId, isForeground } from '../../lib/stores/sessionBuckets';
   import { inboxOrder } from '../threads/threadFamilies'; // ui-guards: allow — shared session family ordering
   import { auth } from '../../lib/stores/auth.svelte';
   import { git } from '../../lib/stores/git.svelte';
@@ -43,8 +43,6 @@
   import { announceShown } from '../../lib/announce.svelte';
   import AgentsInboxWorkspace from './AgentsInboxWorkspace.svelte';
   import AgentsInboxRow from './AgentsInboxRow.svelte';
-  import AgentsWorkingRevealBar from './AgentsWorkingRevealBar.svelte';
-  import { pausedFilterDescription, workingRevealRowMenuItems, workingRevealSortMenuItems } from './workingRevealMenu';
   import {
     buildRepoPathMap, byRecent, filterInboxGroups, groupAgentSessions, sessionMatcher, sessionOverview, sessionBranch, sessionListStatus,
     visibleInboxThreads, SESSION_GROUPING_LABELS, SESSION_LIST_STATUS_LABELS, type InboxGroup, type SessionGrouping,
@@ -106,15 +104,11 @@
   });
   const collapsed = $derived(new Set(preferences.collapsed));
   function isFiltering(): boolean {
-    return query.trim() !== '' || ws.needsYouFilter || !!ws.workingReveal;
+    return query.trim() !== '' || ws.needsYouFilter;
   }
   function isCollapsed(group: InboxGroup): boolean {
     return group.kind === 'workspace' && collapsed.has(group.key) && !isFiltering();
   }
-  $effect(() => {
-    const mod = router.module;
-    if (mod !== '' && mod !== 'agents' && ws.workingReveal) untrack(() => ws.restoreWorkingReveal());
-  });
   function toggleWorkspace(id: string): void {
     const next = new Set(collapsed);
     if (!next.delete(id)) next.add(id);
@@ -177,7 +171,7 @@
     sessionBranch(s, repoByPath, (id) => git.statusById[id]?.branch ?? null);
   const matchesText = $derived(sessionMatcher(query, wsName, branchOf));
   const matches = (s: Session): boolean =>
-    ws.workingReveal ? ws.workingSessionIds.has(s.id) : (!ws.needsYouFilter || classOf(s) === 'needs') && matchesText(s);
+    (!ws.needsYouFilter || classOf(s) === 'needs') && matchesText(s);
 
   // Use last-known state for ordering. Reconnecting changes the row's display
   // hint, not its position or group.
@@ -206,9 +200,6 @@
     return inboxOrder(sessions, (s) => position.get(s.id) ?? 0, delegatedParentId);
   }
   const orderedInbox = $derived(inbox.map((group) => ({ ...group, rows: orderRows(group.sessions) })));
-  const visibleInboxIds = $derived(new Set(orderedInbox.flatMap((g) => (isCollapsed(g) ? [] : g.rows.map(({ session }) => session.id)))));
-  const hiddenWorking = $derived(hiddenWorkingCount(ws.workingSessions, visibleInboxIds));
-  const pausedFilterHint = $derived(pausedFilterDescription(ws.workingReveal));
   // Short-circuit historyRows while History fold is closed so long archived lists cost zero per delta.
   const allHistoryRows = $derived.by(() => {
     if (!agentsInboxState.historyOpen) return [] as Session[];
@@ -300,7 +291,7 @@
 
   // ── Manual order: drag rows (pointer only; the menu has "Move to top"). The
   // first drag implies Manual, seeded from the order as shown. ──────────────
-  const dragOn = $derived(!multiWorkspace && !query.trim() && !sel.active && !ws.needsYouFilter && !ws.workingReveal && !viewport.isPhone);
+  const dragOn = $derived(!multiWorkspace && !query.trim() && !sel.active && !ws.needsYouFilter && !viewport.isPhone);
   const shownOwn = (): string[] =>
     (manualSort || tokensSort ? ownPtyRows : byRecent(ownPtyRows)).map((x) => x.id);
   let dragId = $state<string | null>(null);
@@ -360,12 +351,10 @@
   }
   function rowMenu(e: MouseEvent, s: Session): void {
     e.preventDefault();
-    const revealItems = workingRevealRowMenuItems(ws, hiddenWorking, isFiltering());
     if (isThread(s)) {
       const other = !!s.workspace_id && s.workspace_id !== ws.currentId && s.workspace_id !== SCRATCH_WORKSPACE_ID;
       // Here first (open beside the terminals), then Threads; the rest is the thread's own menu.
       const here: MenuItem[] = [
-        ...revealItems,
         ...(other ? [] : [{ label: 'Open beside', icon: 'split' as const, action: () => void ws.openInSplit(s.id, 'thread') }]),
         { label: 'Open in Threads', icon: 'threads' as const, action: () => router.go(`threads/${s.id}`) },
         { separator: true },
@@ -378,38 +367,35 @@
     const edit = ws.canEditSession(s);
     const other = s.workspace_id !== ws.currentId && s.workspace_id !== SCRATCH_WORKSPACE_ID;
     const status = ws.statusMap[s.id] ?? s.status;
-    const items: MenuItem[] = [
-      ...revealItems,
-      ...(s.archived
-        ? edit
-          ? [
-              { label: 'Unarchive', icon: 'refresh' as const, action: () => void ws.unarchiveSession(s.id) },
-              { label: 'Delete…', icon: 'trash' as const, danger: true as const, action: () => void ws.requestDeleteSession(s.id) },
-            ]
-          : []
-        : [
-            // Session · Share · Danger — the tab and pane menus' order.
-            ...(edit ? [{ label: 'Rename…', icon: 'edit' as const, action: () => void rename(s) }] : []),
-            ...(other ? [] : [{ label: 'Open beside', icon: 'split' as const, action: () => void ws.openInSplit(s.id) }]),
-            ...(s.cwd ? [{ label: 'Copy folder path', icon: 'copy' as const, action: () => void copyWithToast(s.cwd!, 'folder path') }] : []),
-            ...(manualSort && ownIds.has(s.id)
-              ? [{ label: 'Move to top', icon: 'arrowUp' as const, action: () => { const ids = shownOwn(); sessionOrder.dragTo(ids, s.id, ids[0]); } }]
-              : []),
-            { separator: true as const },
-            ...(other ? [] : [{ label: 'Share…', icon: 'share' as const, action: () => (shareId = s.id) }]),
-            ...(other ? [] : popoutItems(`agents/${s.id}`, s.title)),
-            ...(edit
-              ? [
-                  { separator: true as const },
-                  ...(s.kind === 'agent' && (status === 'running' || status === 'working')
-                    ? [{ label: 'Restart session', icon: 'refresh' as const, action: () => void ws.requestRestart(s.id) }]
-                    : []),
-                  { label: 'Archive', icon: 'archive' as const, action: () => void ws.requestArchive(s.id).catch((err: unknown) => toastError('Couldn’t archive the session', err)) },
-                  { label: 'Delete…', icon: 'trash' as const, danger: true as const, action: () => void ws.requestDeleteSession(s.id) },
-                ]
-              : []),
-          ]),
-    ];
+    const items: MenuItem[] = s.archived
+      ? edit
+        ? [
+            { label: 'Unarchive', icon: 'refresh', action: () => void ws.unarchiveSession(s.id) },
+            { label: 'Delete…', icon: 'trash', danger: true, action: () => void ws.requestDeleteSession(s.id) },
+          ]
+        : []
+      : [
+          // Session · Share · Danger — the tab and pane menus' order.
+          ...(edit ? [{ label: 'Rename…', icon: 'edit' as const, action: () => void rename(s) }] : []),
+          ...(other ? [] : [{ label: 'Open beside', icon: 'split' as const, action: () => void ws.openInSplit(s.id) }]),
+          ...(s.cwd ? [{ label: 'Copy folder path', icon: 'copy' as const, action: () => void copyWithToast(s.cwd!, 'folder path') }] : []),
+          ...(manualSort && ownIds.has(s.id)
+            ? [{ label: 'Move to top', icon: 'arrowUp' as const, action: () => { const ids = shownOwn(); sessionOrder.dragTo(ids, s.id, ids[0]); } }]
+            : []),
+          { separator: true },
+          ...(other ? [] : [{ label: 'Share…', icon: 'share' as const, action: () => (shareId = s.id) }]),
+          ...(other ? [] : popoutItems(`agents/${s.id}`, s.title)),
+          ...(edit
+            ? [
+                { separator: true },
+                ...(s.kind === 'agent' && (status === 'running' || status === 'working')
+                  ? [{ label: 'Restart session', icon: 'refresh' as const, action: () => void ws.requestRestart(s.id) }]
+                  : []),
+                { label: 'Archive', icon: 'archive' as const, action: () => void ws.requestArchive(s.id).catch((err: unknown) => toastError('Couldn’t archive the session', err)) },
+                { label: 'Delete…', icon: 'trash' as const, danger: true as const, action: () => void ws.requestDeleteSession(s.id) },
+              ]
+            : []),
+        ];
     const home = s.workspace_id && s.workspace_id !== SCRATCH_WORKSPACE_ID ? s.workspace_id : ws.currentId;
     items.push(
       { separator: true },
@@ -435,12 +421,10 @@
           ...(canUsage ? [{ label: 'Sort: Tokens (most first, 30 days)', checked: sessionOrder.mode === 'tokens', action: () => sessionOrder.setMode('tokens') }] : []),
           { label: 'Reset to recent', icon: 'refresh', disabled: sessionOrder.mode === 'recent', action: () => sessionOrder.reset() },
         ];
-    const revealSortItems = typeof workingRevealSortMenuItems === 'function' ? workingRevealSortMenuItems(ws) : [];
     ctxMenu.showAt(e.currentTarget as HTMLElement, [
-      ...revealSortItems,
       { label: 'This workspace', checked: !ws.allWorkspaces, action: () => ws.setAllWorkspaces(false) },
       { label: 'All workspaces', checked: ws.allWorkspaces, action: () => ws.setAllWorkspaces(true) },
-      { label: 'Only what needs you', checked: ws.needsYouFilter, action: () => { if (ws.workingReveal) ws.dismissWorkingReveal(); ws.needsYouFilter = !ws.needsYouFilter; } },
+      { label: 'Only what needs you', checked: ws.needsYouFilter, action: () => (ws.needsYouFilter = !ws.needsYouFilter) },
       { label: 'Hide threads', checked: hideThreads, title: 'Show only terminal sessions in Agents', action: () => agentsInboxState.setHideThreads(!hideThreads) },
       { separator: true },
       ...order,
@@ -454,7 +438,6 @@
     if (e.key === 'Escape') {
       e.preventDefault();
       if (query) agentsInboxState.query = '';
-      else if (ws.workingReveal) ws.restoreWorkingReveal();
       else searchEl?.blur();
     } else if (e.key === 'ArrowDown') {
       e.preventDefault();
@@ -487,7 +470,6 @@
     searchEl?.focus();
   }
   function clearFilters(): void {
-    if (ws.workingReveal) { ws.restoreWorkingReveal(); return; }
     ws.needsYouFilter = false;
     clearSearch();
   }
@@ -621,7 +603,7 @@
   {#snippet searchRow()}
     <div class="side-search ai-search" data-preserve-focus={browsing || undefined} onfocusin={() => (browsing = true)}>
       <Icon name="search" size={14} />
-      <input bind:this={searchEl} type="search" dir="auto" bind:value={agentsInboxState.query} oninput={() => { if (ws.workingReveal && agentsInboxState.query) ws.dismissWorkingReveal(); }} placeholder={ws.workingReveal && pausedFilterHint ? `Filter paused (${pausedFilterHint})…` : 'Filter sessions…'} aria-label="Search sessions, branches, workspaces" data-testid="agents-search" onkeydown={onSearchKeydown} />
+      <input bind:this={searchEl} type="search" dir="auto" bind:value={agentsInboxState.query} placeholder="Filter sessions…" aria-label="Search sessions, branches, workspaces" data-testid="agents-search" onkeydown={onSearchKeydown} />
       {#if query}
         <button type="button" class="icon-btn ai-tool" aria-label="Clear search" title="Clear search" onclick={clearSearch}><Icon name="x" size={12} /></button>
       {/if}
@@ -630,7 +612,7 @@
           <Icon name={sel.active ? 'check' : 'square'} size={14} />
         </button>
       {/if}
-      <button type="button" class="icon-btn ai-tool" class:on={ws.allWorkspaces || sessionOrder.mode !== 'recent' || ws.needsYouFilter || hideThreads || !!ws.workingReveal} aria-haspopup="menu" aria-label="Show and sort sessions" title="Showing {ws.allWorkspaces ? 'all workspaces' : 'this workspace'} · {sortLabel}" data-testid="agents-sort-toggle" onclick={sortMenu}>
+      <button type="button" class="icon-btn ai-tool" class:on={ws.allWorkspaces || sessionOrder.mode !== 'recent' || ws.needsYouFilter || hideThreads} aria-haspopup="menu" aria-label="Show and sort sessions" title="Showing {ws.allWorkspaces ? 'all workspaces' : 'this workspace'} · {sortLabel}" data-testid="agents-sort-toggle" onclick={sortMenu}>
         <Icon name="filter" size={14} />
       </button>
     </div>
@@ -656,9 +638,7 @@
           error="Retry applies only to checked sessions that failed." empty onretry={retryBulkFailed} />
       </div>
     {/if}
-    {#if ws.workingReveal}
-      <AgentsWorkingRevealBar reveal={ws.workingReveal} count={matchedCount} onrestore={(opts) => void ws.restoreWorkingReveal(opts)} />
-    {:else if isFiltering()}
+    {#if isFiltering()}
       {@const summary = `${ws.needsYouFilter ? 'Only what needs you · ' : ''}${matchedCount} of ${plural(ptyRows.length + threadRows.length, 'session')}`}
       <div class="ai-filter-note">
         <span use:announceShown={summary} data-testid="agents-match-count">{summary}</span>
@@ -702,12 +682,7 @@
           <WindowedRows items={group.rows} keyOf={(r) => r.session.id} rowSel="[data-session-id]" min={40} rowH={50} overscan={8}>{#snippet render({ session: s, child })}<div data-session-id={s.id}>{@render row(s, true, child)}</div>{/snippet}</WindowedRows>
         {/if}
       {:else}
-        {#if ws.workingReveal}
-          <div class="ai-empty">
-            <p>No agents working right now</p>
-            <button type="button" class="btn small ghost" onclick={() => ws.restoreWorkingReveal()}>{hasPausedFilter(ws.workingReveal) ? 'Restore filter' : 'Show all sessions'}</button>
-          </div>
-        {:else if isFiltering()}
+        {#if isFiltering()}
           <div class="ai-empty">
             <p>No sessions match</p>
             <button type="button" class="btn small ghost" onclick={clearFilters}>Clear filter</button>
@@ -771,11 +746,25 @@
 
 <style>
   :global([data-testid='agents-inbox'] .sph-title) { font-size: var(--fs-m); font-weight: 600; }
-  .ai-tool { flex: none; }
-  .on { background: var(--sel-fill); color: var(--text); }
-  .ai-selection { flex: 1; min-inline-size: 0; display: flex; }
+  /* The pane's one search row (as Threads'): the field, Select and Show / sort at its end. */
+  .ai-tool {
+    flex: none;
+  }
+  .on {
+    background: var(--sel-fill);
+    color: var(--text);
+  }
+  .ai-selection {
+    flex: 1;
+    min-inline-size: 0;
+    display: flex;
+  }
   .ai-selection :global(.sel-count .ellipsis) { white-space: normal; line-height: 1.15; }
-  .ai-lists { display: flex; flex-direction: column; gap: var(--sp-4); }
+  .ai-lists {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-4);
+  }
   .ai-filter-note { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 8px; border-radius: var(--radius-s); background: var(--sel-fill); color: var(--text); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
   .ai-history-note { gap: var(--sp-2); padding: 0 var(--sp-2); border-block-end: 1px solid var(--separator); border-radius: 0; background: transparent; color: var(--text-dim); }
   .ai-history-note button { flex: none; padding-inline: var(--sp-2); font-size: inherit; }
@@ -783,12 +772,18 @@
   .ai-ws-group { position: relative; }
   .ai-ws-new { position: absolute; inset-block-start: 2px; inset-inline-end: 24px; z-index: var(--z-sticky); width: 22px; height: 22px; }
   @media (pointer: coarse), (max-width: 640px) {
-    .ai-ws-group :global(.if-fold.folder), .ai-ws-group :global(.if-head) { min-block-size: 44px; padding-inline-end: 52px; }
+    .ai-ws-group :global(.if-fold.folder), .ai-ws-group :global(.if-head) {
+      min-block-size: 44px;
+      padding-inline-end: 52px;
+    }
     .ai-ws-new { inset-block-start: 0; inset-inline-end: 0; inline-size: 44px; block-size: 44px; opacity: 1; }
   }
   .ai-list { display: flex; flex-direction: column; gap: 2px; }
   .ai-empty { margin: 0; padding: 20px 8px; text-align: start; font-size: var(--fs-s); color: var(--text-dim); display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
   .ai-empty p { margin: 0; }
   .ai-more { margin: 6px 8px; }
-  @media (pointer: coarse) { .ai-tool { inline-size: 44px; block-size: 44px; } }
+  /* Touch: finger-sized Select / Show-sort / Clear (44 px, design review H8). */
+  @media (pointer: coarse) {
+    .ai-tool { inline-size: 44px; block-size: 44px; }
+  }
 </style>

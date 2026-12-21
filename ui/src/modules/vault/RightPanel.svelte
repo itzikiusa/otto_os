@@ -11,7 +11,6 @@
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   const PropertiesLazy = lazyComponent(() => import('./PropertiesEditor.svelte'));
-  const KnowledgeOpsLazy = lazyComponent(() => import('./KnowledgeOpsPanel.svelte'));
   import KnowledgeMetadata from './KnowledgeMetadata.svelte';
   import { resolverFrom, slugifyHeading } from '../../lib/render/markdown';
   import Icon from '../../lib/components/Icon.svelte';
@@ -21,8 +20,8 @@
   import { backlinksRemaining } from './backlinkPaging';
 
   const SECTIONS_KEY = 'otto_vault_right_sections';
-  type SectionMap = { backlinks: boolean; outgoing: boolean; outline: boolean; props: boolean; okf: boolean; knowledge: boolean };
-  const DEFAULT_OPEN: SectionMap = { backlinks: true, outgoing: true, outline: true, props: false, okf: false, knowledge: false };
+  type SectionMap = { backlinks: boolean; outgoing: boolean; outline: boolean; props: boolean; okf: boolean };
+  const DEFAULT_OPEN: SectionMap = { backlinks: true, outgoing: true, outline: true, props: false, okf: false };
   function loadSections(): SectionMap {
     try {
       const raw = safeJsonParse<unknown>(lsGet(SECTIONS_KEY), null);
@@ -373,16 +372,6 @@
       {/if}
     </section>
   {/if}
-
-  <section>
-    <button type="button" class="hdr" aria-expanded={open.knowledge} onclick={() => toggleSection('knowledge')}>
-      <span class="tri" class:open={open.knowledge}><Icon name="chevronRight" noflip size={12} /></span>
-      Knowledge tools
-    </button>
-    {#if open.knowledge}
-      <LazyMount lazy={KnowledgeOpsLazy} what="knowledge tools" variant="compact" />
-    {/if}
-  </section>
 </div>
 
 <style>

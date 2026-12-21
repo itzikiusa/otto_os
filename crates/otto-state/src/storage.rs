@@ -8,8 +8,10 @@
 //! Safety, enforced in the steps themselves:
 //! - only terminal rows (a review `done` / `error` / `cancelled`, a flow run
 //!   `completed` / `failed` / `cancelled`) older than the cutoff;
-//! - a review linked to a finding or observation keeps all evidence,
-//!   including retry data, even when the run itself has finished;
+//! - a review that a finding still points at (first seen, last seen or
+//!   current) keeps its row, comments and proof packs — only its retry
+//!   artifacts (prompts, diffs, run context) go, which the hourly retention
+//!   already prunes after `review_retry_days`;
 //! - children are deleted explicitly before their parent, so nothing depends
 //!   on `ON DELETE CASCADE` being enabled, and nothing outside the listed
 //!   tables is touched.
@@ -123,102 +125,38 @@ async fn share_bytes(pool: &DbPool, table: &str, rows: i64) -> Result<u64> {
     Ok((bytes.max(0) as u128 * rows.max(0) as u128 / total.max(1) as u128) as u64)
 }
 
-/// Also used by the independent hourly retry-artifact cleaner. A finding can
-/// have observations from reviews other than the first, last or current one.
-pub(crate) const REVIEW_LINKS: &str =
-    "SELECT review_id FROM review_findings WHERE review_id IS NOT NULL
-    UNION SELECT first_seen_review_id FROM review_findings WHERE first_seen_review_id IS NOT NULL
-    UNION SELECT last_seen_review_id FROM review_findings WHERE last_seen_review_id IS NOT NULL
-    UNION SELECT review_id FROM review_occurrences";
+/// Finished reviews created before `?1` (RFC 3339 cutoff; `julianday` also
+/// reads the older `YYYY-MM-DD HH:MM:SS` form).
+const OLD_REVIEWS: &str = "SELECT id FROM pr_reviews WHERE status IN ('done','error','cancelled') \
+     AND julianday(created_at) < julianday(?1)";
 
-fn eligible_reviews() -> String {
-    format!(
-        "SELECT id FROM pr_reviews WHERE status IN ('done','error','cancelled')
-      AND julianday(created_at) < julianday(?1) AND id NOT IN ({REVIEW_LINKS})"
-    )
-}
-
+/// Code reviews older than the cutoff: every finished review's retry
+/// artifacts, then — for the ones no finding points at — the review itself
+/// with its comments and proof packs.
 pub fn review_steps() -> Vec<RowStep> {
-    let unreferenced = eligible_reviews();
-    [
-        "review_agent_prompts",
-        "review_diffs",
-        "review_run_context",
-        "review_prior_evidence",
-        "review_proof_packs",
-        "pr_review_comments",
-    ]
-    .into_iter()
-    .map(|table| RowStep {
+    let unreferenced = format!(
+        "{OLD_REVIEWS} \
+         AND id NOT IN (SELECT review_id FROM review_findings WHERE review_id IS NOT NULL) \
+         AND id NOT IN (SELECT first_seen_review_id FROM review_findings WHERE first_seen_review_id IS NOT NULL) \
+         AND id NOT IN (SELECT last_seen_review_id FROM review_findings WHERE last_seen_review_id IS NOT NULL)"
+    );
+    let artifacts =
+        ["review_agent_prompts", "review_diffs", "review_run_context"].map(|table| RowStep {
+            table,
+            filter: format!("review_id IN ({OLD_REVIEWS})"),
+        });
+    let whole = ["review_proof_packs", "pr_review_comments"].map(|table| RowStep {
         table,
         filter: format!("review_id IN ({unreferenced})"),
-    })
-    .chain([RowStep {
-        table: "pr_reviews",
-        filter: format!("id IN ({unreferenced})"),
-    }])
-    .collect()
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct Hold {
-    pub id: String,
-    pub owner: String,
-    pub reason: String,
-    /// Evidence holds are condition-based, without a calendar deadline.
-    pub until: String,
-}
-
-#[derive(Clone, Debug, Serialize, Default)]
-pub struct Survivors {
-    pub oldest: Option<String>,
-    pub exceptions: Vec<Hold>,
-    pub exceptions_total: usize,
-}
-
-/// Inspect the same ids the preview keeps, including old finished flows
-/// held by their worktree. Cap display rows while retaining an exact count.
-pub async fn survivors(pool: &DbPool, cutoff: &str, flow_ids: Option<&str>) -> Result<Survivors> {
-    let (query, bind) = if let Some(ids) = flow_ids {
-        ("SELECT f.id, COALESCE(u.username,f.created_by), COALESCE(f.finished_at,f.updated_at) AS stamp,
-          CASE WHEN f.status IN ('completed','failed','cancelled') THEN 'Worktree retained' ELSE f.status END,
-          CASE WHEN f.status IN ('completed','failed','cancelled') THEN 'Worktree removed' ELSE 'Run finished and worktree removed' END
-          FROM thread_flow_runs f LEFT JOIN users u ON u.id=f.created_by
-          WHERE f.id NOT IN (SELECT value FROM json_each(?2))".to_owned(),ids)
-    } else {
-        (format!("SELECT r.id, COALESCE(p.name,r.repo_id), r.created_at AS stamp,
-            CASE WHEN r.status IN ('done','error','cancelled') THEN 'Linked finding or observation' ELSE r.status END,
-            CASE WHEN r.status IN ('done','error','cancelled') THEN 'Finding references cleared' ELSE 'Review finished and unlinked' END
-            FROM pr_reviews r LEFT JOIN repos p ON p.id=r.repo_id
-            WHERE r.id NOT IN ({})", eligible_reviews()),cutoff)
-    };
-    let sql = format!("SELECT *, SUM(julianday(stamp)<julianday(?1)) OVER (), julianday(stamp)<julianday(?1) FROM ({query})
-       WHERE julianday(stamp) IS NOT NULL ORDER BY julianday(stamp) LIMIT 100");
-    let mut q = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(cutoff);
-    if flow_ids.is_some() {
-        q = q.bind(bind);
-    }
-    let rows = q
-        .fetch_all(pool)
-        .await
-        .map_err(dberr("storage: retained evidence"))?;
-    use sqlx::Row;
-    let mut result = Survivors {
-        oldest: rows.first().map(|row| row.get(2)),
-        ..Default::default()
-    };
-    for row in rows {
-        result.exceptions_total = row.get::<i64, _>(5) as usize;
-        if row.get::<bool, _>(6) {
-            result.exceptions.push(Hold {
-                id: row.get(0),
-                owner: row.get(1),
-                reason: row.get(3),
-                until: row.get(4),
-            });
-        }
-    }
-    Ok(result)
+    });
+    artifacts
+        .into_iter()
+        .chain(whole)
+        .chain([RowStep {
+            table: "pr_reviews",
+            filter: format!("id IN ({unreferenced})"),
+        }])
+        .collect()
 }
 
 /// Ids of Thread Flow runs that finished (or last changed) before `cutoff`.

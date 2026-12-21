@@ -401,7 +401,6 @@ pub struct CancelOutcome {
 mod export_ops;
 mod finished;
 mod import_ops;
-mod pg_workspace;
 use finished::{ensure_finished_janitor, FinishedStore};
 #[cfg(test)]
 use finished::{FINISHED_MAX, FINISHED_MAX_BYTES, FINISHED_TTL};
@@ -2534,10 +2533,11 @@ impl DbViewerService {
         Ok(result)
     }
 
-    /// Read-only profiles refuse writes and DDL even after confirmation.
-    /// Writable production profiles require a person to confirm a write.
-    /// Classification is conservative (unknown counts as a write). A 409
-    /// tagged with [`WRITE_BLOCKED_PREFIX`] prompts typed confirmation in the UI.
+    /// Production / read-only guardrail. When a connection is `Prod` or
+    /// `read_only`, a statement classified as a write/DDL is refused unless the
+    /// request carries `confirm_write`. Classification is conservative (unknown
+    /// counts as a write). The error is a 409 with a [`WRITE_BLOCKED_PREFIX`]-tagged
+    /// message so the UI can detect it and ask for a typed confirmation.
     ///
     /// `req.explain` does NOT exempt a statement: the SQL drivers ignore the flag
     /// and execute by statement text, so `{statement:"DELETE …", explain:true}`

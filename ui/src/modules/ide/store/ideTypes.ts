@@ -5,8 +5,6 @@ import { safeJsonParseObject } from '../../../lib/safeJson.ts';
 import { getToken, laneFetch } from '../../../lib/api/client';
 import { LANG_KEYS, langKeyFor, sniffLangKey } from '../../../lib/components/langForPath';
 import type { PooledLspAction } from '../../../lib/components/cm-ide-lsp-actions';
-import type { ParsedLspWorkspaceEdit } from '../../../lib/components/cm-ide-lsp-completion';
-import type { FileDiffPreview } from '../shell/ideTextEdits';
 import type {
   IdeBridgedServiceSummary,
   IdeDebugLaunch,
@@ -125,24 +123,9 @@ export interface IdeOpenTab {
   historyKey?: string;
   path: string; name: string; content: string; savedContent: string; dirty?: boolean;
   eol?: '\r\n' | '\n';
-  /** Original disk EOL observed when the file was last read or saved (OT-16.16). */
-  savedEol?: '\r\n' | '\n';
   /** Per-line terminators of the file as last read/written, kept only when it MIXES
    *  styles (CRLF + LF, lone CR): saving then keeps each untouched line's ending. */
   diskEols?: string[];
-  /** Original mixed per-line terminators as last read or saved (OT-16.16). */
-  savedDiskEols?: string[];
-  /** Outside-project symlink destination disclosure before enabling editing (OT-16.17). */
-  symlinkDisclosure?: {
-    linkPath: string;
-    resolvedTargetPath: string;
-    escapesProject: boolean;
-    baseReadOnly: boolean;
-    hopCount: number;
-    readOnly: boolean;
-    allowedByUser: boolean;
-    warning: string | null;
-  } | null;
   sha256?: string; language: string; readOnly: boolean; truncated: boolean;
   /** The read found NUL bytes or invalid UTF-8: shown read-only, maybe blank or garbled. */
   binary?: boolean;
@@ -153,10 +136,6 @@ export interface IdeOpenTab {
   lastAccessedAt?: number;
   /** Restored into the tab strip but not read yet: activating (or opening) it reads it. */
   deferred?: boolean;
-  /** Last known 1-based cursor location for this tab (preserved when backgrounded). */
-  cursor?: { line: number; col: number } | null;
-  /** Saved task cursor to reveal when a background/deferred tab receives focus. */
-  pendingCursor?: { line: number; col: number } | null;
   /** Persisted unsaved draft that diverged from a newer disk version on open. */
   crashRecovery?: IdeCrashRecoveryNotice | null;
 }
@@ -244,13 +223,7 @@ export interface IdeSearchItem {
 }
 
 export interface IdeReplacePreviewItem { path: string; count: number; sample_before: string; sample_after: string }
-export interface IdeReplaceResp {
-  files_changed: number;
-  replacements: number;
-  previews: IdeReplacePreviewItem[];
-  /** Expanded per-match regex capture preview across all matched files (OT-16.21). */
-  capturePlan?: import('../shell/ideSearchEnhanced').MultiFileCaptureReplacePlan | null;
-}
+export interface IdeReplaceResp { files_changed: number; replacements: number; previews: IdeReplacePreviewItem[] }
 
 export interface IdeQuickRunSpec {
   runner?: string; command?: string | null; args?: string[]; cwd?: string | null;
@@ -293,8 +266,6 @@ export interface IdeCodeAction {
   closedSource?: { path: string; content: string };
   /** A live language server's refactor or source action (edits resolved, or its command run, on apply). */
   lsp?: PooledLspAction;
-  /** Full ordered workspace edit (create / edit with revision / rename) when provided by a live LSP. */
-  workspaceEdit?: ParsedLspWorkspaceEdit;
 }
 
 /** Problems › Quick fixes lists fixes only, not the server's refactors and source actions ⌥⏎ adds. */
@@ -307,20 +278,11 @@ export interface IdeDiagnostic {
   severity: 'error' | 'warning' | 'info' | 'hint'; message: string; source?: string | null; code?: string | null;
   /** The rule's "why" page (an LSP diagnostic's `codeDescription.href`). */
   href?: string | null;
-  /** Related file paths from LSP `relatedInformation` (used to detect inherited generated diagnostics, OT-16.08). */
-  related_paths?: string[];
-  relatedPaths?: string[];
   quick_fixes?: (IdeQuickFix | IdeCodeAction)[];
 }
 
 export interface IdeReferenceLocation { path: string; line: number; column: number; preview: string }
-export interface IdeRenameEdit {
-  path: string;
-  occurrences: number;
-  preview_lines: { line: number; before: string; after: string }[];
-  /** Structured per-region diff preview (when produced client-side before Apply). */
-  diff?: FileDiffPreview;
-}
+export interface IdeRenameEdit { path: string; occurrences: number; preview_lines: { line: number; before: string; after: string }[] }
 export interface IdeInstalledSdk {
   id: string; version: string; path: string; source: 'system' | 'otto' | 'local' | string;
   active: boolean; valid?: boolean; broken?: boolean; label?: string;
@@ -507,7 +469,7 @@ export interface IdeEditorHandle {
   lspRenameEdits?: (line: number, column: number, newName: string) => Promise<IdeTextEdit[] | null>;
   /** The live language server's answers; `null` when none owns the file. */
   lspReferences?: (line: number, column: number) => Promise<Array<{ path: string; line: number; column: number }> | null>;
-  lspQuickFixes?: (line: number) => Promise<Array<{ title: string; isPreferred: boolean; edits: IdeTextEdit[]; workspaceEdit?: ParsedLspWorkspaceEdit }> | null>;
+  lspQuickFixes?: (line: number) => Promise<Array<{ title: string; isPreferred: boolean; edits: IdeTextEdit[] }> | null>;
   lspSwitchSourceHeader?: () => Promise<string | null>;
 }
 

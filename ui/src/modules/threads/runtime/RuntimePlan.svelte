@@ -6,17 +6,8 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import type { PlanArtifact } from '../../../lib/api/types';
   import { viewport } from '../../../lib/stores/viewport.svelte';
-  import type { PlanStepSupersession } from './planSupersession';
 
-  let {
-    plan,
-    supersededByStep,
-    onjumpsupersession,
-  }: {
-    plan: PlanArtifact;
-    supersededByStep?: ReadonlyMap<string, PlanStepSupersession>;
-    onjumpsupersession?: (s: PlanStepSupersession) => void;
-  } = $props();
+  let { plan }: { plan: PlanArtifact } = $props();
   const done = $derived(plan.steps.filter((s) => s.status === 'completed').length);
   const current = $derived(plan.steps.find((s) => s.status === 'running') ?? plan.steps.find((s) => s.status === 'pending'));
   // Mobile starts collapsed; desktop starts open and can also be collapsed.
@@ -50,22 +41,7 @@
     </button>
     <ol bind:this={steps} class="rt-plan-steps" aria-label="Plan">
       {#each plan.steps as s (s.id)}
-        {@const sup = supersededByStep?.get(s.id)}
-        <li class="step-{s.status}" class:step-superseded={!!sup} dir="auto" aria-current={s.id === active ? 'step' : undefined}>
-          <Icon name={s.status === 'completed' ? 'check' : 'dot'} size={12} />
-          <span class="rt-plan-text">{s.text}</span>
-          {#if sup}
-            <button
-              type="button"
-              class="rt-plan-sup"
-              title={`${sup.badgeText} — ${sup.editSummary}`}
-              data-testid="runtime-plan-superseded"
-              onclick={() => onjumpsupersession?.(sup)}
-            >
-              {sup.badgeText}
-            </button>
-          {/if}
-        </li>
+        <li class="step-{s.status}" dir="auto" aria-current={s.id === active ? 'step' : undefined}><Icon name={s.status === 'completed' ? 'check' : 'dot'} size={12} />{s.text}</li>
       {/each}
     </ol>
   </div>
@@ -97,26 +73,6 @@
   }
   .rt-plan .step-completed {
     color: var(--success);
-  }
-  .rt-plan .step-superseded .rt-plan-text {
-    text-decoration: line-through;
-    color: var(--text-dim);
-  }
-  .rt-plan-text {
-    flex: 1;
-    min-inline-size: 0;
-  }
-  .rt-plan-sup {
-    padding-block: 1px;
-    padding-inline: 6px;
-    border: 1px solid color-mix(in srgb, var(--warning) 40%, var(--border));
-    border-radius: var(--radius-s);
-    background: var(--warning-soft);
-    color: var(--warning);
-    font: inherit;
-    font-size: var(--fs-xs);
-    cursor: pointer;
-    flex-shrink: 0;
   }
   .rt-plan-line {
     flex-direction: row;

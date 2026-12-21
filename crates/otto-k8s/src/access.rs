@@ -418,7 +418,6 @@ mod namespace_scope_tests {
                 children: Some(vec!["namespace:shop".into()]),
                 grantable_operations: vec![],
                 credential_connection_id: None,
-                metadata: None,
             }],
         };
         let names = vec!["shop".to_string(), "payments".into(), "Bad_Name".into()];

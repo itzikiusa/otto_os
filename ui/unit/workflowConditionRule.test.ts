@@ -29,5 +29,5 @@ test('a free expression stays free', () => {
 });
 
 test('fields: repositories, each start input, the previous step', () => {
-  assert.deepEqual(ruleFields(['pr']).map((f) => f.field), ['len(run.repos)', 'run.input.pr', 'result']);
+  assert.deepEqual(ruleFields(['pr']).map((f) => f.field), ['len(run.repos)', 'run.input.pr', 'output.result']);
 });

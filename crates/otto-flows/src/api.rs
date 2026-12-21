@@ -152,29 +152,6 @@ pub fn api_router(ctx: Arc<dyn FlowsCtx>) -> Router {
             "/thread-flows/{run_id}/findings/{fid}",
             patch(update_finding),
         )
-        .route("/thread-flows/{run_id}/insights", get(run_insights))
-        .route("/thread-flows/{run_id}/replan", post(scoped_replan))
-        .route(
-            "/thread-flows/{run_id}/direction-change/preview",
-            post(direction_change_preview),
-        )
-        .route(
-            "/thread-flows/{run_id}/contest-verdict",
-            post(contest_verdict),
-        )
-        .route(
-            "/thread-flows/{run_id}/checks/{cid}/defer",
-            post(defer_check),
-        )
-        .route(
-            "/thread-flows/{run_id}/checks/{cid}/repro",
-            post(save_minimal_repro),
-        )
-        .route(
-            "/thread-flows/{run_id}/line-attribution",
-            get(line_attribution),
-        )
-        .route("/thread-flows/{run_id}/compact-report", get(compact_report))
         .route("/thread-flows/heavy-lock/acquire", post(acquire))
         .route("/thread-flows/heavy-lock/release", post(release))
         .route("/thread-flows/heavy-lock/status", get(heavy_status))
@@ -811,188 +788,6 @@ async fn update_finding(
     Ok(Json(ctx.flows().update_finding(&run, &finding, req).await?))
 }
 
-#[derive(Default, Deserialize)]
-struct LineAttributionQuery {
-    workspace_id: Option<Id>,
-    file: Option<String>,
-    line: Option<u32>,
-}
-
-#[derive(Default, Deserialize)]
-struct SaveReproReq {
-    round: Option<u32>,
-}
-
-async fn run_insights(
-    State(ctx): State<Arc<dyn FlowsCtx>>,
-    Extension(AuthUser(user)): Extension<AuthUser>,
-    auth: Option<Extension<AuthContext>>,
-    Path(run): Path<Id>,
-    Query(scope): Query<WorkspaceQuery>,
-) -> ApiResult<Json<crate::insights::FlowInsightsReport>> {
-    scoped_run_access(
-        &*ctx,
-        &user,
-        auth.as_deref(),
-        &run,
-        WorkspaceRole::Viewer,
-        scope.workspace_id.as_ref(),
-    )
-    .await?;
-    Ok(Json(ctx.flows().insights(&run).await?))
-}
-
-async fn scoped_replan(
-    State(ctx): State<Arc<dyn FlowsCtx>>,
-    Extension(AuthUser(user)): Extension<AuthUser>,
-    auth: Option<Extension<AuthContext>>,
-    Path(run): Path<Id>,
-    Query(scope): Query<WorkspaceQuery>,
-    Json(req): Json<crate::insights::ScopedReplanReq>,
-) -> ApiResult<Json<crate::insights::ScopedReplanResult>> {
-    scoped_run_access(
-        &*ctx,
-        &user,
-        auth.as_deref(),
-        &run,
-        WorkspaceRole::Editor,
-        scope.workspace_id.as_ref(),
-    )
-    .await?;
-    Ok(Json(ctx.flows().scoped_replan(&run, req).await?))
-}
-
-async fn direction_change_preview(
-    State(ctx): State<Arc<dyn FlowsCtx>>,
-    Extension(AuthUser(user)): Extension<AuthUser>,
-    auth: Option<Extension<AuthContext>>,
-    Path(run): Path<Id>,
-    Query(scope): Query<WorkspaceQuery>,
-    Json(req): Json<crate::insights::DirectionChangePreviewReq>,
-) -> ApiResult<Json<crate::insights::DirectionChangePreview>> {
-    scoped_run_access(
-        &*ctx,
-        &user,
-        auth.as_deref(),
-        &run,
-        WorkspaceRole::Viewer,
-        scope.workspace_id.as_ref(),
-    )
-    .await?;
-    Ok(Json(ctx.flows().preview_direction_change(&run, req).await?))
-}
-
-async fn contest_verdict(
-    State(ctx): State<Arc<dyn FlowsCtx>>,
-    Extension(AuthUser(user)): Extension<AuthUser>,
-    auth: Option<Extension<AuthContext>>,
-    Path(run): Path<Id>,
-    Query(scope): Query<WorkspaceQuery>,
-    Json(req): Json<crate::insights::ContestVerdictReq>,
-) -> ApiResult<Json<crate::insights::VerdictContestation>> {
-    scoped_run_access(
-        &*ctx,
-        &user,
-        auth.as_deref(),
-        &run,
-        WorkspaceRole::Editor,
-        scope.workspace_id.as_ref(),
-    )
-    .await?;
-    Ok(Json(
-        ctx.flows().contest_verdict(&run, &user.id, req).await?,
-    ))
-}
-
-async fn defer_check(
-    State(ctx): State<Arc<dyn FlowsCtx>>,
-    Extension(AuthUser(user)): Extension<AuthUser>,
-    auth: Option<Extension<AuthContext>>,
-    Path((run, check)): Path<(Id, Id)>,
-    Query(scope): Query<WorkspaceQuery>,
-    Json(req): Json<crate::insights::DeferCheckReq>,
-) -> ApiResult<Json<crate::insights::CriterionDeferral>> {
-    scoped_run_access(
-        &*ctx,
-        &user,
-        auth.as_deref(),
-        &run,
-        WorkspaceRole::Editor,
-        scope.workspace_id.as_ref(),
-    )
-    .await?;
-    Ok(Json(
-        ctx.flows().defer_check(&run, &check, &user.id, req).await?,
-    ))
-}
-
-async fn save_minimal_repro(
-    State(ctx): State<Arc<dyn FlowsCtx>>,
-    Extension(AuthUser(user)): Extension<AuthUser>,
-    auth: Option<Extension<AuthContext>>,
-    Path((run, check)): Path<(Id, Id)>,
-    Query(scope): Query<WorkspaceQuery>,
-    body: Option<Json<SaveReproReq>>,
-) -> ApiResult<Json<crate::insights::MinimalReproBundle>> {
-    scoped_run_access(
-        &*ctx,
-        &user,
-        auth.as_deref(),
-        &run,
-        WorkspaceRole::Editor,
-        scope.workspace_id.as_ref(),
-    )
-    .await?;
-    let round = body.and_then(|Json(r)| r.round);
-    Ok(Json(
-        ctx.flows()
-            .save_minimal_reproduction(&run, &check, round)
-            .await?,
-    ))
-}
-
-async fn line_attribution(
-    State(ctx): State<Arc<dyn FlowsCtx>>,
-    Extension(AuthUser(user)): Extension<AuthUser>,
-    auth: Option<Extension<AuthContext>>,
-    Path(run): Path<Id>,
-    Query(q): Query<LineAttributionQuery>,
-) -> ApiResult<Json<Vec<crate::insights::LineAttribution>>> {
-    scoped_run_access(
-        &*ctx,
-        &user,
-        auth.as_deref(),
-        &run,
-        WorkspaceRole::Viewer,
-        q.workspace_id.as_ref(),
-    )
-    .await?;
-    Ok(Json(
-        ctx.flows()
-            .line_attribution(&run, q.file.as_deref(), q.line)
-            .await?,
-    ))
-}
-
-async fn compact_report(
-    State(ctx): State<Arc<dyn FlowsCtx>>,
-    Extension(AuthUser(user)): Extension<AuthUser>,
-    auth: Option<Extension<AuthContext>>,
-    Path(run): Path<Id>,
-    Query(scope): Query<WorkspaceQuery>,
-) -> ApiResult<Json<crate::insights::SanitizedCompactReport>> {
-    scoped_run_access(
-        &*ctx,
-        &user,
-        auth.as_deref(),
-        &run,
-        WorkspaceRole::Viewer,
-        scope.workspace_id.as_ref(),
-    )
-    .await?;
-    Ok(Json(ctx.flows().sanitized_compact_report(&run).await?))
-}
-
 async fn acquire(
     State(ctx): State<Arc<dyn FlowsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
@@ -1019,9 +814,8 @@ async fn release(
     let service = ctx.flows();
     let holder = service
         .heavy_status()
-        .holders
-        .into_iter()
-        .find(|h| h.lease_id == req.lease_id)
+        .holder
+        .filter(|h| h.lease_id == req.lease_id)
         .ok_or_else(|| Error::NotFound("heavy lock lease".into()))?;
     run_access(
         &*ctx,
@@ -1042,7 +836,7 @@ async fn heavy_status(
 ) -> ApiResult<Json<HeavyLockStatus>> {
     let mut status = ctx.flows().heavy_status();
     let ids: std::collections::HashSet<_> = status
-        .holders
+        .holder
         .iter()
         .map(|holder| &holder.run_id)
         .chain(status.waiting.iter().map(|waiter| &waiter.run_id))
@@ -1069,9 +863,7 @@ async fn heavy_status(
                 pin.is_none_or(|pin| pin == wid) && (user.is_root || visible.contains(wid))
             })
     };
-    status.holders.retain(|holder| allowed(&holder.run_id));
-    status.holder = status.holders.first().cloned();
-    status.used_slots = status.holders.iter().map(|h| h.slots.max(1)).sum();
+    status.holder = status.holder.filter(|holder| allowed(&holder.run_id));
     status.waiting.retain(|waiter| allowed(&waiter.run_id));
     status.queue_depth = status.waiting.len();
     Ok(Json(status))

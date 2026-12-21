@@ -16,7 +16,6 @@
   import { defaultAgentProvider } from '../../../lib/providers';
   import { router } from '../../../lib/router.svelte';
   import { toasts } from '../../../lib/toast.svelte';
-  import FlowReplay from './FlowReplay.svelte';
   import StepModel from '../inspector/StepModel.svelte';
   import { runRoutePath } from '../runRoute';
   import {
@@ -174,9 +173,7 @@
             <button type="button" class="icon-btn" aria-label="Move criterion {i + 1} down" title="Move down" disabled={i === f.criteria.length - 1} onclick={() => (f.criteria = moveCriterion(f.criteria, i, 1))}><Icon name="arrowDown" size={12} /></button>
             <button type="button" class="icon-btn" aria-label="Remove criterion {i + 1}" title="Remove" onclick={() => (f.criteria = f.criteria.filter((_, k) => k !== i))}><Icon name="trash" size={12} /></button>
           </div>
-          <label class="radio"><input type="checkbox" checked={!!c.advisory} disabled={c.verify === 'human'}
-            onchange={(e) => patch(i, { advisory: e.currentTarget.checked })} />Advisory only</label>
-          <select class="input gf-in" aria-label="How criterion {i + 1} is checked" value={c.verify} onchange={(e) => patch(i, { verify: e.currentTarget.value as FormVerify, advisory: e.currentTarget.value !== 'human' && c.advisory })}>
+          <select class="input gf-in" aria-label="How criterion {i + 1} is checked" value={c.verify} onchange={(e) => patch(i, { verify: e.currentTarget.value as FormVerify })}>
             {#each Object.entries(VERIFY_LABEL) as [v, label] (v)}<option value={v}>{label}</option>{/each}
           </select>
           {#if c.verify === 'command'}
@@ -190,9 +187,6 @@
       {/each}
     </ul>
 
-    {#if f.work === 'repo'}
-      {#key workspaceId}<FlowReplay {workspaceId} bind:criteria={f.criteria} />{/key}
-    {/if}
     <span class="lbl">Work in</span>
     {#if f.continueLoop}
       <p class="fixed" data-testid="wf-goal-field-work">This loop’s kept work (<code>{f.continueLoop.path}</code>)</p>
@@ -218,11 +212,6 @@
       </div>
     {/if}
 
-    {#if f.work === 'research' || f.continueLoop?.research}
-      <label class="field">Source files or URLs, one per line
-        <textarea class="input gf-in" rows="2" dir="ltr" bind:value={f.sources} placeholder="docs/findings.md"></textarea>
-      </label>
-    {/if}
     <span class="lbl">Budget</span>
     <div class="budget" data-testid="wf-goal-field-budget">
       <label class="inline">Up to
@@ -236,7 +225,6 @@
     <p class="hint">Paused and waiting time is not counted.</p>
 
     <span class="lbl">Models</span>
-    <p class="hint">Checks read working files that the worker can change. Keep an independent copy of important evidence.</p>
     <div class="models" data-testid="wf-goal-field-models">
       <span class="ml">Work</span><StepModel value={f.worker} {defaultProvider} label="Work" onchange={(v) => (f.worker = v)} />
       <span class="ml">Check</span><StepModel value={f.checker} {defaultProvider} label="Check" onchange={(v) => (f.checker = v)} />

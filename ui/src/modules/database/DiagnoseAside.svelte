@@ -9,7 +9,6 @@
   // consent dialog offers to run the checks again in it. The user never
   // leaves the page; Detach moves the thread to Threads.
   // State + rules: diagnose.svelte.ts, diagnose-prompt.ts.
-  import { announceShown } from '../../lib/announce.svelte';
   import { onDestroy } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
@@ -20,12 +19,10 @@
   import { loadErrorText } from '../../lib/loadError';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { loadRuntimeThreadView, openInThreads, type RuntimeEmbedDraft, type RuntimeHostCommands } from '../../lib/runtimeThreadPort';
-  import { formatDateTime } from '../../lib/intlCache';
-  import { connectionList } from '../../lib/stores/connectionList.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import type { Connection, RuntimeAccessMode, TestConnectionResp } from '../../lib/api/types';
   import { connDiagnose } from './diagnose.svelte';
-  import { DIAGNOSE_SOURCE, diagnoseChecks, diagnoseConsent, originLabel } from './diagnose-prompt';
+  import { DIAGNOSE_SOURCE, diagnoseChecks, diagnoseConsent, diagnosePrompt, originLabel } from './diagnose-prompt';
 
   interface Props {
     /** The page's edit permission rule: a handler when the viewer may edit. */
@@ -35,9 +32,7 @@
 
   const ThreadView = lazyComponent(loadRuntimeThreadView);
   const a = $derived(connDiagnose.active);
-  const outdated = $derived(connDiagnose.outdated);
-  const consent = $derived(!outdated && connDiagnose.consent);
-  const selected = $derived(a && ws.currentId === a.workspaceId ? connectionList.rows.find(c => c.id === a?.conn.id) : undefined);
+  const consent = $derived(connDiagnose.consent);
   const onedit = $derived(a ? editFor?.(a.conn) : undefined);
 
   // "Test again" after the agent finished: the connection's own Test probe.
@@ -47,8 +42,7 @@
   let destroyed = false;
   onDestroy(() => { destroyed = true; ++retestSeq; });
   $effect(() => {
-    void a?.generation;
-    void outdated;
+    void a?.conn.id;
     void a?.sessionId;
     ++retestSeq;
     retest = null;
@@ -56,24 +50,16 @@
   });
   async function testAgain(): Promise<void> {
     if (!a || retesting) return;
-    if (!selected) return;
-    const target = selected;
-    const current = connectionList.captureRevision(target);
-    const connId = target.id;
-    const generation = a.generation;
+    const connId = a.conn.id;
     const sessionId = a.sessionId;
     const seq = ++retestSeq;
     retesting = true;
     try {
       const r = await api.post<TestConnectionResp>(`/connections/${encodeURIComponent(connId)}/test`, {});
-      if (destroyed || !current() || seq !== retestSeq || a?.generation !== generation || a?.sessionId !== sessionId) return;
-      if (outdated && !r.ok) {
-        connDiagnose.request(target, r);
-        return;
-      }
+      if (destroyed || seq !== retestSeq || a?.conn.id !== connId || a?.sessionId !== sessionId) return;
       retest = { ok: r.ok, text: r.ok ? `Connected${r.latency_ms != null ? ` (${r.latency_ms} ms)` : ''}` : r.message };
     } catch (e) {
-      if (destroyed || !current() || seq !== retestSeq || a?.generation !== generation || a?.sessionId !== sessionId) return;
+      if (destroyed || seq !== retestSeq || a?.conn.id !== connId || a?.sessionId !== sessionId) return;
       retest = { ok: false, text: loadErrorText(e) };
     } finally {
       if (!destroyed && seq === retestSeq) retesting = false;
@@ -95,9 +81,8 @@
 
   // No thread yet: what the start composer starts (approval-required by default).
   const draft = $derived.by((): RuntimeEmbedDraft | undefined => {
-    if (!a || a.sessionId || outdated) return undefined;
-    const snapshot = a;
-    const { conn } = snapshot;
+    if (!a || a.sessionId) return undefined;
+    const { conn, probe } = a;
     return {
       workspaceId: a.workspaceId,
       cwd: ws.workspaces.find((w) => w.id === a.workspaceId)?.root_path ?? null,
@@ -106,11 +91,11 @@
       origin: { kind: 'connection', id: conn.id, label: originLabel(conn.name) },
       defaultAccess: 'approval-required',
       confirmAccess,
-      suggestions: [{ label: 'Start the diagnosis', prompt: () => connDiagnose.prompt(snapshot) }],
+      suggestions: [{ label: 'Start the diagnosis', prompt: () => diagnosePrompt(conn, probe) }],
       placeholder: 'Or describe what you see…',
       lead: consentLead,
-      transformFirstPrompt: (text) => `${connDiagnose.prompt(snapshot)}\n\nWhat I see: ${text}`,
-      onstarted: (s) => connDiagnose.started(s, snapshot.generation),
+      transformFirstPrompt: (text) => `${diagnosePrompt(conn, probe)}\n\nWhat I see: ${text}`,
+      onstarted: (s) => connDiagnose.started(s),
     };
   });
 
@@ -136,7 +121,6 @@
   <Modal title="Diagnose {consent.conn.name} again" width={560} onclose={() => connDiagnose.cancel()}>
     <div class="consent" data-testid="diagnose-again">
       <p>{diagnoseConsent(consent.conn)}</p>
-      {#if a?.changes.length}<p>{formatDateTime(a.at)} · Earlier evidence is outdated. Changed settings — {a.changes.join(', ')}.</p>{/if}
       <p class="again">The checks run in this connection’s diagnosis thread, beside what it found before.</p>
       <details>
         <summary>Show the checks</summary>
@@ -175,7 +159,7 @@
   open={!!a && connDiagnose.shown}
   onclose={() => connDiagnose.close()}
   bind:maximized={connDiagnose.maximized}
-  footer={!outdated && a?.phase === 'finished' ? diagFoot : undefined}
+  footer={a?.phase === 'finished' ? diagFoot : undefined}
   testid="diagnose-aside"
 >
   {#snippet action()}
@@ -183,15 +167,7 @@
   {/snippet}
   {#if a}
     <div class="diag-body">
-      {#if outdated}
-        <div class="consent">
-          <p>Evidence from {formatDateTime(a.at)} is outdated. The saved connection has changed or is unavailable.</p>
-          {#if selected}
-            <button class="btn small" onclick={() => void testAgain()} disabled={retesting}>{retesting ? 'Testing…' : 'Test current settings'}</button>
-            {#if retest}<p use:announceShown={retest.text}>{retest.text}</p>{/if}
-          {/if}
-        </div>
-      {:else if a.phase === 'failed'}
+      {#if a.phase === 'failed'}
         <LoadState what="the diagnosis" errorTitle="Couldn’t run the diagnosis" error={a.error ?? 'Unknown error'} empty onretry={() => void connDiagnose.retry()} variant="panel" />
       {:else if a.phase === 'looking'}
         <LoadState what="the diagnosis thread" loading empty variant="panel" />

@@ -290,7 +290,7 @@ test('ideProjectHelpers: createTemplatedFile sends exclusive create_file before 
   assert.equal(closeHost.tabs.length, 0);
 });
 
-for (const merge of [false, true]) test(`ideBufferPerf: crash recovery preserves draft on SHA change, split establishes primary, and 409 compare retries (${merge ? 'merge' : 'fallback'})`, async () => {
+test('ideBufferPerf: crash recovery preserves draft on SHA change, split establishes primary, and 409 compare retries', async () => {
   const drafts = new Map<string, { path: string; savedSha: string; savedContent: string; draftContent: string; savedAt: number }>();
   drafts.set('/repo/main.ts', {
     path: '/repo/main.ts',
@@ -300,19 +300,11 @@ for (const merge of [false, true]) test(`ideBufferPerf: crash recovery preserves
     savedAt: Date.now(),
   });
   let filePutCount = 0;
-  const diskTypes = loadSource(srcUrl('src/modules/ide/store/ideTypes.ts'), {
-    '../../../lib/components/langForPath': {},
-    '../../../lib/api/client': {},
-  });
   let compareReads = 0;
   let chooserCalls = 0;
 
-  // Exercise the save fallback as before, plus the real conflict module when available.
-  function loadBuffer(imports: Record<string, unknown>, globals: Record<string, unknown>) {
-    const save = loadSource(srcUrl('src/modules/ide/store/ideBufferSave.ts'), imports, globals, { relative: merge });
-    return loadSource(srcUrl('src/modules/ide/store/ideBufferPerf.ts'), { ...imports, './ideBufferSave': save }, globals);
-  }
-  const mod = loadBuffer(
+  const mod = loadSource(
+    srcUrl('src/modules/ide/store/ideBufferPerf.ts'),
     {
       svelte: { tick: async () => {} },
       '../../../lib/api/client': {
@@ -321,8 +313,7 @@ for (const merge of [false, true]) test(`ideBufferPerf: crash recovery preserves
           get: async (url: string) => {
             if (url.includes('/ide/fs/file')) {
               compareReads += 1;
-              // After the opening read, fail the merge preflight (if any) and Compare itself.
-              if (compareReads === 2 || (merge && compareReads === 3)) throw new ApiError(500, 'Disk read hiccup');
+              if (compareReads === 2) throw new ApiError(500, 'Disk read hiccup');
               return {
                 path: '/repo/main.ts',
                 content: 'const x = 99; // disk updated\n',
@@ -334,8 +325,7 @@ for (const merge of [false, true]) test(`ideBufferPerf: crash recovery preserves
             }
             return {};
           },
-          put: async (_url: string, body: { content: string }) => {
-            assert.equal(body.content, 'const x = 100;\n');
+          put: async () => {
             filePutCount += 1;
             if (filePutCount === 1) throw new ApiError(409, 'Conflict');
             return { sha256: 'saved-sha', size: 40, mtime_unix: 101 };
@@ -366,13 +356,13 @@ for (const merge of [false, true]) test(`ideBufferPerf: crash recovery preserves
       },
       './ideTypes': {
         detectIdeLanguage: () => 'typescript',
-        detectTextEol: diskTypes.detectTextEol,
-        diskEolsOf: diskTypes.diskEolsOf,
+        detectTextEol: () => 'lf',
+        diskEolsOf: (s: string) => s,
         ideBasename: (p: string) => p.split('/').pop() ?? p,
         ideTabLanguage: () => 'typescript',
         isReadOnlySdkOrCachePath: () => false,
-        normalizeEditorLf: diskTypes.normalizeEditorLf,
-        serializeTabDiskContent: diskTypes.serializeTabDiskContent,
+        normalizeEditorLf: (s: string) => s,
+        serializeTabDiskContent: (s: string) => s,
         sha256HexOfText: async () => 'disk-sha',
       },
     },
@@ -458,10 +448,7 @@ for (const merge of [false, true]) test(`ideBufferPerf: crash recovery preserves
   (tab as Record<string, unknown>).content = 'const x = 100;\n';
   (tab as Record<string, unknown>).sha256 = 'stale';
   const saved = await mod.performSaveFile(host, perf, '/repo/main.ts', false, {});
-  assert.equal(compareReads, merge ? 3 : 2);
   assert.equal(chooserCalls, 2);
-  assert.equal(filePutCount, 2);
-  assert.equal(drafts.get('/repo/main.ts')?.draftContent, 'const x = 42; // unsaved crash draft\n');
   assert.equal(saved, true);
 });
 
@@ -616,13 +603,7 @@ test('ideDebugSnapshotSync: refreshWatchValues deduplicates repeated paused snap
         ideTargetKey: () => 'local:/repo',
         streamIdeSse: async () => {},
       },
-      '../../../lib/storage.ts': {
-        lsGet: () => null,
-        lsSet: () => {},
-      },
     },
-    {},
-    { relative: true },
   ) as {
     refreshWatchValues: (host: Record<string, unknown>) => Promise<void>;
     mergeRunStreamEvent: (base: Record<string, unknown>, runId: string, parsed: Record<string, unknown>) => Record<string, unknown> | null;

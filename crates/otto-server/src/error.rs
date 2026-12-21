@@ -31,7 +31,6 @@ impl IntoResponse for ApiError {
             E::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             E::UnsupportedMedia(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             E::Upstream(_) => StatusCode::BAD_GATEWAY,
-            E::Internal(_) if self.0.is_credential_store_locked() => StatusCode::BAD_GATEWAY,
             E::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         if status == StatusCode::INTERNAL_SERVER_ERROR {
@@ -61,37 +60,6 @@ mod tests {
         assert_eq!(body["code"], "internal");
         assert_eq!(body["message"], "internal server error");
         assert!(!body.to_string().contains("/Users/alice"));
-    }
-
-    #[tokio::test]
-    async fn credential_lock_response_redacts_direct_and_wrapped_keychain_errors() {
-        use otto_core::Error;
-        for error in [
-            Error::Internal("keychain get 'private-ref': -25308".into()),
-            Error::Internal(
-                "secret store: internal: keychain master-key read: User interaction is not allowed."
-                    .into(),
-            ),
-            Error::Upstream("secret store locked: the macOS Keychain did not answer".into()),
-        ] {
-            let response = ApiError(error).into_response();
-            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-            let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
-            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(body["code"], "credential_store_locked");
-            assert!(body["message"].as_str().unwrap().contains("Unlock Keychain"));
-            assert!(!body.to_string().contains("private-ref"));
-            assert!(!body.to_string().contains("-25308"));
-        }
-        for detail in [
-            "keychain get 'locked': not found",
-            "database is locked",
-            "keychain get 'item': unrelated failure",
-        ] {
-            let error = Error::Internal(detail.into());
-            assert_eq!(error.code(), "internal");
-            assert_eq!(error.public_message(), "internal server error");
-        }
     }
 
     #[tokio::test]

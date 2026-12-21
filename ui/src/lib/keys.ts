@@ -282,8 +282,6 @@ export function installKeyMap(dispatch: KeyDispatcher): () => void {
     if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key !== 'Backspace' && e.key !== 'Escape' && e.key !== '?') {
       return;
     }
-    // Recording must never also invoke the command being changed.
-    if (e.defaultPrevented || e.isComposing || (e.target as HTMLElement | null)?.hasAttribute?.('data-shortcut-recorder')) return;
     // Ask the DOM too: a Terminal that focuses itself on mount does so before
     // its focus listener exists, so the flag alone can miss a focused xterm.
     const term =

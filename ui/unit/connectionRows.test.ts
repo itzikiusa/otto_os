@@ -34,9 +34,9 @@ test('rowWord: no check is "Not checked"; a fresh success is quiet Reachable wit
   assert.equal(stale.tip, `Last checked at ${now - CHECK_FRESH_MS - 1}`);
 });
 
-test('rowWord: a failure is Can’t connect with a short reason; an auth failure is Needs sign-in while fresh', () => {
+test('rowWord: a failure is Can’t connect with a short reason; an auth failure is Needs sign-in — whatever its age', () => {
   const now = 10_000_000;
-  const err = rowWord({ ok: false, message: 'dial tcp 10.0.0.4:3306: connect: connection refused', at: now - CHECK_FRESH_MS }, now, ago);
+  const err = rowWord({ ok: false, message: 'dial tcp 10.0.0.4:3306: connect: connection refused', at: now - 5 * 86_400_000 }, now, ago);
   assert.equal(err.word, 'Can’t connect');
   assert.equal(err.tone, 'danger');
   assert.ok(err.reason && err.reason.length <= 60);

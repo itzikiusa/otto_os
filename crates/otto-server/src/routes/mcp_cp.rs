@@ -156,20 +156,6 @@ pub async fn set_session_attach(
     }
     settings.put_many(&changes).await?;
     let status = session_attach_status(&settings, &wid).await?;
-    if req.code_mode.is_some() || req.inherit_code_mode {
-        let msg = format!("Changed Code Mode setting for workspace '{wid}'");
-        ctx.mcp
-            .config_revisions()
-            .record_config_change("code_mode_default", msg.clone());
-        let _ = ctx.mcp.mark_external_clients_needing_update(&msg).await;
-    }
-    if req.enabled.is_some() {
-        let msg = format!("Changed MCP session attach setting for workspace '{wid}'");
-        ctx.mcp
-            .config_revisions()
-            .record_config_change("session_attach", msg.clone());
-        let _ = ctx.mcp.mark_external_clients_needing_update(&msg).await;
-    }
     ctx.audit(NewAuditEntry {
         user_id: Some(user.id.clone()),
         action: "mcp.session_attach.toggle".into(),

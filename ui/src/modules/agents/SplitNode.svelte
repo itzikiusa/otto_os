@@ -15,7 +15,6 @@
   // makes the split purely proportional; panes clip/scroll their own content.
   import Self from './SplitNode.svelte';
   import SessionView from './SessionView.svelte';
-  import SplitPickerPane from './SplitPickerPane.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   // A thread pane is its own chunk: a split of terminals only never loads it.
@@ -37,10 +36,6 @@
     layout,
     presetItems,
     MIN_PANE_PX,
-    canClosePaneWithoutEndingSession,
-    isPickerRef,
-    mirrorInfoForLeaf,
-    pickerSourceId,
     type LayoutNode,
     type Side,
   } from '../../lib/stores/splitLayout.svelte';
@@ -147,15 +142,6 @@
   // ── leaf: index-based workspace calls + the C3a drop veil ─────────────────
   const idx = $derived(node.kind === 'leaf' ? layout.leaves.findIndex((l) => l.key === node.key) : -1);
   const paneCount = $derived(ws.panes.length);
-  const leafMirror = $derived(node.kind === 'leaf' ? mirrorInfoForLeaf(layout.tree, node.key) : null);
-  const closePaneOnly = $derived(node.kind === 'leaf' && canClosePaneWithoutEndingSession(layout.tree, node.key));
-  function closeLeafPane(key: string, id: string, paneOnly: boolean): void {
-    if (paneOnly) {
-      ws.closeSplitLeaf(key);
-      return;
-    }
-    void ws.requestCloseTab(id);
-  }
 
   /** Drop zone under the cursor: the outer quarter on each side moves the pane
    *  there, the middle swaps the two sessions. */
@@ -316,14 +302,6 @@
           {/key}
         {/if}
       </div>
-    {:else if isPickerRef(node.ref)}
-      <SplitPickerPane
-        paneKey={node.key}
-        sourceId={pickerSourceId(node.ref)}
-        focused={ws.focusedPane === idx && paneCount > 1}
-        onfocus={() => ws.focusPane(idx)}
-        onclose={() => closeLeafPane(node.key, node.ref.id, true)}
-      />
     {:else if node.ref.kind === 'thread'}
       {@const id = node.ref.id}
       <!-- Keyed: another thread in this pane is a fresh pane (its own read, its own "seen"). -->
@@ -336,7 +314,7 @@
         dragKey: node.key,
         ondragpane: (phase: 'start' | 'end') => (layout.dragKey = phase === 'start' ? node.key : null),
         onfocus: () => ws.focusPane(idx),
-        onclose: () => (closePaneOnly ? closeLeafPane(node.key, id, true) : ws.closeTab(id)),
+        onclose: () => ws.closeTab(id),
       }} />{/key}
     {:else if sessionMounted}
       <SessionView
@@ -346,11 +324,10 @@
         showZoom={paneCount > 1}
         showGrip={paneCount > 1}
         dragKey={node.key}
-        mirrorInfo={leafMirror?.isMirrored ? { paneIndex: leafMirror.paneIndex, totalMirrors: leafMirror.totalMirrors } : null}
         ondragpane={(phase) => (layout.dragKey = phase === 'start' ? node.key : null)}
         onfocus={() => ws.focusPane(idx)}
-        closeTitle={closePaneOnly ? 'Close mirrored view (keeps shared session open)' : ws.closeTabTitle(node.ref.id, 'session')}
-        onclosepane={() => closeLeafPane(node.key, node.ref.id, closePaneOnly)}
+        closeTitle={ws.closeTabTitle(node.ref.id, 'session')}
+        onclosepane={() => void ws.requestCloseTab(node.ref.id)}
       />
     {:else}
       {@const pendingSession = ws.getSession(node.ref.id)}

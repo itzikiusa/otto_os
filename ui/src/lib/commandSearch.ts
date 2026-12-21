@@ -143,7 +143,6 @@ function cachedHaystack(cmd: Rankable): CachedHaystack {
 // so browser keystrokes do zero synchronous `localStorage.getItem` reads. In
 // non-window environments (unit tests without a `storage` event), fall back to
 // string-equality memoization so external storage writes are still observed.
-let activeKey = '';
 let frecencyCache: FrecencyMap | null = null;
 let frecencyMemo: { raw: string; map: FrecencyMap; ls: unknown } | null = null;
 let frecencyStorageRef: unknown = null;
@@ -153,26 +152,20 @@ function ensureStorageSync(): void {
   if (storageSyncWired || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
   storageSyncWired = true;
   window.addEventListener('storage', (e: StorageEvent) => {
-    if (!e.key || e.key === activeKey) {
+    if (!e.key || e.key === FRECENCY_KEY) {
       frecencyCache = null;
       frecencyMemo = null;
     }
   });
 }
 
-export function loadFrecency(user?: string): FrecencyMap {
-  if (!user) return {};
-  const key = FRECENCY_KEY + '.' + user;
-  if (key !== activeKey) {
-    activeKey = key;
-    frecencyCache = frecencyMemo = null;
-  }
+export function loadFrecency(): FrecencyMap {
   ensureStorageSync();
   const ls = typeof localStorage !== 'undefined' ? localStorage : null;
   if (!ls) return {};
   if (storageSyncWired && frecencyCache !== null && frecencyStorageRef === ls) return frecencyCache;
   try {
-    const raw = ls.getItem(activeKey) ?? '{}';
+    const raw = ls.getItem(FRECENCY_KEY) ?? '{}';
     if (frecencyMemo?.ls === ls && frecencyMemo.raw === raw) return frecencyMemo.map;
     const parsed = safeJsonParse<unknown>(raw, null);
     const map = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as FrecencyMap) : {};
@@ -190,11 +183,10 @@ export function loadFrecency(user?: string): FrecencyMap {
   }
 }
 
-export function recordUsage(id: string, now = Date.now(), user?: string): void {
-  if (!user) return;
+export function recordUsage(id: string, now = Date.now()): void {
   const ls = typeof localStorage !== 'undefined' ? localStorage : null;
   // Copy: the cached map is shared with every caller of loadFrecency().
-  const m = { ...loadFrecency(user) };
+  const m = { ...loadFrecency() };
   const prev = m[id] ?? { count: 0, lastUsed: 0 };
   m[id] = { count: prev.count + 1, lastUsed: now };
   const raw = JSON.stringify(m);
@@ -204,7 +196,7 @@ export function recordUsage(id: string, now = Date.now(), user?: string): void {
     frecencyMemo = { raw, map: m, ls };
   }
   try {
-    ls?.setItem(activeKey, raw);
+    ls?.setItem(FRECENCY_KEY, raw);
   } catch {
     /* quota / blocked storage — ranking is a convenience */
   }

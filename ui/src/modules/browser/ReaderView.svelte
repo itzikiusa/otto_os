@@ -20,67 +20,23 @@
   // selector against the live DOM — a selector that no longer matches (page
   // content changed) is silently skipped rather than erroring.
 
-  import { tick, untrack } from 'svelte';
+  import { tick } from 'svelte';
   import { toastError } from '../../lib/toastError';
   import { renderNote } from '../../lib/render/markdown';
   import { browser } from '../../lib/stores/browser.svelte';
   import Notice from '../../lib/components/Notice.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
-  import ReaderDiagnosticsBar from './ReaderDiagnosticsBar.svelte';
   import { buildSelector } from './selector';
   import { readerLinkAction } from './readerLinks';
-  import {
-    buildExcerptProvenance,
-    readAnnotationProvenance,
-    readPageProvenance,
-    saveImmutableProvenance,
-  } from './provenance';
-  import {
-    compareReaderToLiveDom,
-    evaluateSelectorMultiMatch,
-    reanchorAnnotation,
-    selectHighlightSelector,
-    type BlockCandidate,
-    type ReaderLiveComparison,
-    type ReanchorResult,
-    type SelectorMultiMatchReport,
-  } from './annotationTools';
-  import {
-    captureReadingPositionAnchor,
-    computeRestoredScrollTop,
-    loadSavedReaderScale,
-    measureArticleBlocks,
-    saveReaderScale,
-  } from './readerScale';
   import { announce } from '../../lib/announce.svelte';
   import { scrollBehavior } from '../../lib/motion';
-  import type { BrowserAnnotation, BrowserPage } from '../../lib/api/types';
-
-  export interface ReaderMarkResolution {
-    reanchor: ReanchorResult;
-    multiMatch: SelectorMultiMatchReport;
-    liveComparison: ReaderLiveComparison;
-  }
-
-  export interface LiveDomQueryMatch {
-    url: string;
-    text: string | null;
-    tag: string | null;
-    matchCount: number;
-    unavailable?: boolean;
-  }
+  import type { BrowserPage } from '../../lib/api/types';
 
   let {
     page,
     loading,
     error,
-    requestedUrl = '',
-    fromLocalCache = false,
-    annotations,
-    onmarkcreated,
-    onresolutionschange,
-    queryLiveDom,
     onretry,
     onopenurl,
     onfocusmarktoggle,
@@ -89,14 +45,6 @@
     page: BrowserPage | null;
     loading: boolean;
     error: string;
-    requestedUrl?: string;
-    fromLocalCache?: boolean;
-    /** Optional override annotation list (used when a redirect final URL differs from `activeTab.url`). */
-    annotations?: readonly BrowserAnnotation[];
-    onmarkcreated?: (ann: BrowserAnnotation) => void;
-    onresolutionschange?: (url: string, res: Record<string, ReaderMarkResolution>) => void;
-    /** Async live-DOM reader validating tab + URL after the read (OT-23.06). */
-    queryLiveDom?: (selector: string, expectedUrl: string) => Promise<LiveDomQueryMatch | null>;
     onretry?: () => void;
     /** Empty state's next step: focus the address bar (⌘L). */
     onopenurl?: () => void;
@@ -149,39 +97,12 @@
   const longArticle = $derived((page?.markdown.length ?? 0) >= LONG_ARTICLE);
 
   let markMode = $state(false);
-  let readerEl: HTMLDivElement | null = $state(null);
   let articleEl: HTMLElement | null = $state(null);
   let composerEl: HTMLTextAreaElement | null = $state(null);
   let pending: { selector: string; excerpt: string; text: string } | null = $state.raw(null);
   let noteText = $state('');
   let saving = $state(false);
   let pendingTarget: HTMLElement | null = null;
-  let readerScale = $state(loadSavedReaderScale());
-  let markResolutions = $state.raw<Record<string, ReaderMarkResolution>>({});
-  let announcedAmbiguous = new Set<string>();
-
-  /** Change reader text scale while keeping the exact visible reading paragraph anchored (OT-23.22). */
-  function changeScale(nextPercent: number): void {
-    const container = readerEl;
-    const article = articleEl;
-    const activeUrl = page?.url ?? '';
-    const anchor =
-      container && article && activeUrl
-        ? captureReadingPositionAnchor(measureArticleBlocks(container, article), container.scrollTop, activeUrl)
-        : null;
-    readerScale = saveReaderScale(nextPercent);
-    if (!anchor || !container || !article) return;
-    requestAnimationFrame(() => {
-      if (!readerEl || !articleEl || page?.url !== anchor.sourceUrl) return;
-      const afterBlocks = measureArticleBlocks(readerEl, articleEl);
-      readerEl.scrollTop = computeRestoredScrollTop(afterBlocks, anchor, anchor.sourceUrl, readerEl.scrollTop);
-    });
-  }
-
-  /** Return live re-anchor, multi-match, and live-DOM comparison diagnostics for marks on the active page. */
-  export function getMarkResolutions(): Record<string, ReaderMarkResolution> {
-    return markResolutions;
-  }
 
   /** Scroll the rendered page to a marked element by its selector. */
   export function scrollToMark(selector: string): void {
@@ -195,19 +116,6 @@
     }
     if (el instanceof HTMLElement) {
       el.scrollIntoView({ block: 'center', behavior: scrollBehavior() });
-    }
-  }
-
-  /** Read the current rendered text of `selector` for provenance drift diffing (OT-23.01). */
-  export function currentSelectorText(selector: string): string | null {
-    const root = articleEl;
-    if (!root || !selector) return null;
-    try {
-      const el = root.querySelector(selector);
-      const txt = el?.textContent?.trim() ?? '';
-      return txt || null;
-    } catch {
-      return null;
     }
   }
 
@@ -320,39 +228,14 @@
     saving = true;
     const selection = pending;
     const sourcePage = page;
-    const pageProv = readPageProvenance(sourcePage);
-    const excerptProv = pageProv
-      ? buildExcerptProvenance({
-          url: sourcePage.url,
-          title: sourcePage.title || sourcePage.url,
-          fetchedAt: pageProv.fetched_at,
-          contentSha256: pageProv.content_sha256,
-          selector: selection.selector,
-          exactText: selection.text || selection.excerpt,
-          pageText: sourcePage.markdown,
-        })
-      : null;
     try {
-      const payload = {
-        url: sourcePage.url,
-        selector: selection.selector,
-        excerpt: selection.excerpt,
-        text: selection.text,
+      await browser.createAnnotation({
+        url: page.url,
+        selector: pending.selector,
+        excerpt: pending.excerpt,
+        text: pending.text,
         comment: noteText.trim(),
-        ...(excerptProv
-          ? {
-              title: excerptProv.title,
-              fetched_at: excerptProv.fetched_at,
-              content_sha256: excerptProv.content_sha256,
-              quote_anchor: excerptProv.quote_anchor,
-            }
-          : {}),
-      };
-      const created = await browser.createAnnotation(payload as Parameters<typeof browser.createAnnotation>[0]);
-      if (excerptProv && created) {
-        saveImmutableProvenance(created.workspace_id, created.id, excerptProv);
-      }
-      if (created) onmarkcreated?.(created);
+      });
       if (page !== sourcePage || pending !== selection) return;
       pending = null;
       noteText = '';
@@ -370,162 +253,29 @@
     }
   }
 
-  // Live DOM comparison cache keyed by `${docGen}\u001f${page.url}\u001f${selector}` (OT-23.06).
-  // Bumping `docGen` whenever `page` is replaced (including a refresh at the SAME
-  // URL) invalidates stale comparisons and discards responses from older renders.
-  let liveDomCache = $state.raw<Record<string, LiveDomQueryMatch>>({});
-  let liveDomProbeSeq = 0;
-  let lastLiveDomPageRef: BrowserPage | null = null;
-  let liveDomDocGen = 0;
-
   // Re-highlight existing marks for this page whenever the rendered HTML or
-  // the annotation list changes — detecting multi-match selectors (OT-23.26)
-  // and re-anchoring via surrounding text after layout changes (OT-23.07).
+  // the annotation list changes.
   $effect(() => {
     void html;
-    const currentPage = page;
-    const anns = annotations ?? browser.annotations;
+    const anns = browser.annotations;
     const root = articleEl;
-    const activeUrl = currentPage?.url ?? '';
-    if (!root || !activeUrl) {
-      markResolutions = {};
-      return;
-    }
-
-    // Invalidate live DOM comparison cache per document generation (OT-23.06).
-    if (currentPage !== lastLiveDomPageRef) {
-      lastLiveDomPageRef = currentPage;
-      liveDomDocGen++;
-      liveDomProbeSeq++;
-      untrack(() => {
-        if (Object.keys(liveDomCache).length > 0) liveDomCache = {};
-      });
-    }
-    const curGen = liveDomDocGen;
-
+    if (!root) return;
     root.querySelectorAll('[data-mark-id]').forEach((el) => {
       el.removeAttribute('data-mark-id');
       el.classList.remove('marked');
     });
-
-    const blocks = Array.from(root.querySelectorAll<HTMLElement>('p, li, h1, h2, h3, h4, h5, h6, blockquote, td, th, pre'));
-    const blockCandidates: BlockCandidate[] = blocks.map((el) => ({
-      selector: buildSelector(el, root),
-      text: (el.textContent ?? '').trim(),
-    }));
-    const nextRes: Record<string, ReaderMarkResolution> = {};
-    const newlyAmbiguous: string[] = [];
-    const selectorsToProbe: string[] = [];
-
     for (const a of anns) {
-      if (a.url !== activeUrl) continue;
-      let matchedEls: Element[] = [];
+      if (page && a.url !== page.url) continue;
+      let el: Element | null = null;
       try {
-        matchedEls = Array.from(root.querySelectorAll(a.selector));
+        el = root.querySelector(a.selector);
       } catch {
-        matchedEls = [];
+        el = null;
       }
-      const matchedTexts = matchedEls.map((el) => (el.textContent ?? '').trim());
-      const multiMatch = evaluateSelectorMultiMatch({
-        sourceUrl: a.url,
-        activePageUrl: activeUrl,
-        selector: a.selector,
-        matchedTexts,
-      });
-      if (multiMatch.ambiguousMultiMatch) {
-        const key = `${activeUrl}\u001f${a.id}:${multiMatch.matchCount}`;
-        if (!announcedAmbiguous.has(key)) {
-          announcedAmbiguous.add(key);
-          if (multiMatch.notification) newlyAmbiguous.push(multiMatch.notification);
-        }
+      if (el) {
+        el.setAttribute('data-mark-id', a.id);
+        el.classList.add('marked');
       }
-
-      const prov = readAnnotationProvenance(a);
-      const reanchor = reanchorAnnotation({
-        sourceUrl: a.url,
-        activePageUrl: activeUrl,
-        originalSelector: a.selector,
-        anchor: prov.quote_anchor ?? { exact: a.text || a.excerpt },
-        selectorMatches: matchedEls.map((el) => ({
-          selector: a.selector,
-          text: (el.textContent ?? '').trim(),
-        })),
-        candidates: blockCandidates,
-      });
-
-      // OT-23.07: Use the resolved selector when re-anchored and NEVER highlight
-      // an unrelated `matchedEls[0]` when a layout shift moved the quote or left
-      // the match ambiguous/unresolved.
-      const highlightSel = selectHighlightSelector(reanchor);
-      let targetEl: Element | null = null;
-      if (highlightSel) {
-        try {
-          targetEl = root.querySelector(highlightSel);
-        } catch {
-          targetEl = null;
-        }
-      }
-      if (targetEl) {
-        targetEl.setAttribute('data-mark-id', a.id);
-        targetEl.classList.add('marked');
-      }
-
-      // OT-23.06: Compare Reader text against the ACTUAL live document element
-      // (never against Reader's own sanitized article!), showing `unavailable`
-      // when live DOM cannot be read or when the query redirected.
-      const effectiveSel = highlightSel || a.selector;
-      const cacheKey = `${curGen}\u001f${activeUrl}\u001f${effectiveSel}`;
-      const liveHit = liveDomCache[cacheKey];
-      if (!liveHit && queryLiveDom) {
-        selectorsToProbe.push(effectiveSel);
-      }
-      const liveComparison = liveHit
-        ? compareReaderToLiveDom({
-            sourceUrl: a.url,
-            activePageUrl: activeUrl,
-            selector: effectiveSel,
-            readerText: a.text || a.excerpt,
-            liveText: liveHit.text,
-            liveTag: liveHit.tag,
-            matchCount: liveHit.matchCount,
-            unavailable: liveHit.unavailable,
-          })
-        : compareReaderToLiveDom({
-            sourceUrl: a.url,
-            activePageUrl: activeUrl,
-            selector: effectiveSel,
-            readerText: a.text || a.excerpt,
-            liveText: null,
-            unavailable: true,
-          });
-
-      nextRes[a.id] = { reanchor, multiMatch, liveComparison };
-    }
-    markResolutions = nextRes;
-    untrack(() => onresolutionschange?.(activeUrl, nextRes));
-    if (newlyAmbiguous.length > 0) {
-      announce(newlyAmbiguous[0]);
-    }
-    if (queryLiveDom && selectorsToProbe.length > 0) {
-      const seq = ++liveDomProbeSeq;
-      const uniqueSels = [...new Set(selectorsToProbe)];
-      void Promise.all(
-        uniqueSels.map(async (sel) => {
-          const hit = await queryLiveDom(sel, activeUrl).catch(() => null);
-          return [sel, hit] as const;
-        }),
-      ).then((results) => {
-        if (seq !== liveDomProbeSeq || curGen !== liveDomDocGen || page !== currentPage || page?.url !== activeUrl) return;
-        const updates: Record<string, LiveDomQueryMatch> = {};
-        for (const [sel, hit] of results) {
-          const key = `${curGen}\u001f${activeUrl}\u001f${sel}`;
-          updates[key] =
-            hit && hit.url === activeUrl
-              ? hit
-              : { url: activeUrl, text: null, tag: null, matchCount: 0, unavailable: true };
-        }
-        liveDomCache = { ...liveDomCache, ...updates };
-      });
     }
   });
   /** Attach delegated click/key listeners via action so `<article>` needs no
@@ -546,19 +296,7 @@
   <Notice tone="warn" title="Some content may be missing">This page was fetched without running JavaScript.</Notice>
 {/if}
 
-{#if page && !loading && !error && !rendering}
-  <div class="reader-bar-host">
-    <ReaderDiagnosticsBar
-      {page}
-      {requestedUrl}
-      {fromLocalCache}
-      {readerScale}
-      onscalechange={changeScale}
-    />
-  </div>
-{/if}
-
-<div class="reader" bind:this={readerEl}>
+<div class="reader">
   {#if loading || error || rendering}
     <!-- Loading → skeleton; a failed fetch → inline cause + Retry (never a
          dead end, never a raw toast). -->
@@ -581,7 +319,6 @@
       class="page md-body"
       class:mark-armed={markMode}
       class:long={longArticle}
-      style:--reader-scale={readerScale / 100}
       bind:this={articleEl}
       use:articleInteraction
     >
@@ -618,14 +355,6 @@
 <svelte:window onkeydown={(e) => { if (e.key === 'Escape' && markMode && !pending) { markMode = false; onfocusmarktoggle?.(); } }} />
 
 <style>
-  .reader-bar-host {
-    flex-shrink: 0;
-    padding-block-start: 8px;
-    padding-inline: clamp(14px, 4vw, 40px);
-    background: var(--bg);
-    border-block-end: 1px solid var(--separator);
-    z-index: 2;
-  }
   .reader {
     flex: 1;
     min-width: 0;
@@ -633,14 +362,12 @@
     padding: clamp(16px, 3vw, 32px) clamp(14px, 4vw, 40px) 48px;
     position: relative;
   }
-  /* The reading surface (patterns.md §10): --fs-l at 1.6 in the 760 px column,
-     scaled smoothly via --reader-scale while preserving anchor scroll position. */
+  /* The reading surface (patterns.md §10): --fs-l at 1.6 in the 760 px column. */
   .page {
-    --reader-scale: 1;
     max-inline-size: var(--read-col);
     margin: 0 auto;
     color: var(--text);
-    font-size: calc(var(--fs-l) * var(--reader-scale));
+    font-size: var(--fs-l);
     line-height: 1.6;
     overflow-wrap: anywhere;
   }

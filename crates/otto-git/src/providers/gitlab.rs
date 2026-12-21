@@ -238,34 +238,30 @@ impl Gitlab {
             Ok(None) => return CiStatus::none(),
             Err(_) => return CiStatus::unknown(),
         };
-        ci_from_pipeline(&latest)
-    }
-}
-
-fn ci_from_pipeline(latest: &Value) -> CiStatus {
-    let gl_status = vstr(latest, &["status"]);
-    let url = vstr_opt(latest, &["web_url"]);
-    // GitLab pipeline statuses: created, waiting_for_resource, preparing,
-    // pending, running, success, failed, canceled, skipped, manual, scheduled.
-    let (state, passed, failed) = match gl_status.as_str() {
-        "success" => ("success", 1u32, 0u32),
-        "failed" | "canceled" => ("failure", 0, 1),
-        "skipped" => ("success", 1, 0), // skipped counts as passing
-        "created"
-        | "pending"
-        | "running"
-        | "waiting_for_resource"
-        | "preparing"
-        | "manual"
-        | "scheduled" => ("pending", 0, 0),
-        _ => ("none", 0, 0),
-    };
-    CiStatus {
-        state: state.to_string(),
-        total: 1,
-        passed,
-        failed,
-        url,
+        let gl_status = vstr(&latest, &["status"]);
+        let url = vstr_opt(&latest, &["web_url"]);
+        // GitLab pipeline statuses: created, waiting_for_resource, preparing,
+        // pending, running, success, failed, canceled, skipped, manual, scheduled.
+        let (state, passed, failed) = match gl_status.as_str() {
+            "success" => ("success", 1u32, 0u32),
+            "failed" | "canceled" => ("failure", 0, 1),
+            "skipped" => ("success", 1, 0), // skipped counts as passing
+            "created"
+            | "pending"
+            | "running"
+            | "waiting_for_resource"
+            | "preparing"
+            | "manual"
+            | "scheduled" => ("pending", 0, 0),
+            _ => ("none", 0, 0),
+        };
+        CiStatus {
+            state: state.to_string(),
+            total: 1,
+            passed,
+            failed,
+            url,
+        }
     }
 }
 
@@ -1285,23 +1281,6 @@ impl super::GitProvider for Gitlab {
         }
     }
 
-    async fn pr_diff_meta(&self, r: &RemoteRef, number: u64) -> Result<super::PrDiffMeta> {
-        let mr = self
-            .http
-            .get_cached_json(self.req(
-                reqwest::Method::GET,
-                &Self::mr_path(r, &format!("/{number}")),
-            ))
-            .await?;
-        Ok(super::PrDiffMeta {
-            head_sha: vstr_opt(&mr, &["diff_refs", "head_sha"]).or_else(|| vstr_opt(&mr, &["sha"])),
-            base_sha: vstr_opt(&mr, &["diff_refs", "base_sha"]),
-            total_files: mr
-                .get("changes_count")
-                .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse::<u64>().ok())),
-        })
-    }
-
     async fn ci_status(&self, r: &RemoteRef, number: u64) -> CiStatus {
         self.fetch_ci_status(r, number).await
     }
@@ -1333,62 +1312,6 @@ impl super::GitProvider for Gitlab {
         // A failing job on page 2 used to read green.
         let (jobs, bridges) = tokio::try_join!(rows("jobs"), rows("bridges"))?;
         Ok(checks_from_jobs(&Value::Array([jobs, bridges].concat())))
-    }
-
-    /// Coherent single-head snapshot of GitLab MR pipeline jobs, aggregate CI,
-    /// live head/base/merge-result SHAs, and merge requirements (OT-14.18 / OT-14.19).
-    async fn pr_checks_snapshot(
-        &self,
-        r: &RemoteRef,
-        number: u64,
-    ) -> Result<super::PrChecksSnapshot> {
-        let mr = self
-            .http
-            .json(self.req(
-                reqwest::Method::GET,
-                &Self::mr_path(r, &format!("/{number}")),
-            ))
-            .await?;
-        let head_sha =
-            vstr_opt(&mr, &["diff_refs", "head_sha"]).or_else(|| vstr_opt(&mr, &["sha"]));
-        let base_sha = vstr_opt(&mr, &["diff_refs", "base_sha"]);
-        let merge_commit_sha = vstr_opt(&mr, &["merge_commit_sha"]);
-        let merge_checks = merge_checks_from(&mr);
-        let pipeline = self.head_pipeline(r, number, false).await?;
-        let (checks, ci, tested_sha, ci_ref) = if let Some(p) = pipeline {
-            let pid = vu64(&p, &["id"]);
-            let p_sha = vstr_opt(&p, &["sha"]).or_else(|| head_sha.clone());
-            let p_ref = vstr_opt(&p, &["ref"]);
-            let rows = if pid > 0 {
-                let fetch = |kind: &str| {
-                    let path = format!("/projects/{}/pipelines/{pid}/{kind}", Self::project_id(r));
-                    self.http.paginate_json(
-                        self.req(reqwest::Method::GET, &path)
-                            .query(&[("per_page", "100")]),
-                        self.http.client(),
-                        self.auth_header(),
-                    )
-                };
-                let (jobs, bridges) = tokio::try_join!(fetch("jobs"), fetch("bridges"))?;
-                checks_from_jobs(&Value::Array([jobs, bridges].concat()))
-            } else {
-                Vec::new()
-            };
-            let ci = ci_from_pipeline(&p);
-            (rows, ci, p_sha, p_ref)
-        } else {
-            (Vec::new(), CiStatus::none(), head_sha.clone(), None)
-        };
-        Ok(super::PrChecksSnapshot {
-            ci,
-            checks,
-            head_sha,
-            base_sha,
-            tested_sha,
-            ci_ref,
-            merge_commit_sha,
-            merge_checks,
-        })
     }
 
     /// GitLab exposes the current PAT via `GET /personal_access_tokens/self`,
@@ -1526,7 +1449,6 @@ pub(crate) fn checks_from_jobs(v: &Value) -> Vec<PrCheck> {
                 url: vstr_opt(job, &["web_url"]),
                 started_at: vstr_opt(job, &["started_at"]),
                 completed_at: vstr_opt(job, &["finished_at"]),
-                target_sha: None,
             }
         })
         .collect()
@@ -1755,64 +1677,5 @@ mod tests {
         let b = super::merge_body(MergeStrategy::Merge, false);
         assert_eq!(b["squash"], false);
         assert_eq!(b["should_remove_source_branch"], false);
-    }
-
-    #[test]
-    fn text_position_preserves_deletion_addition_context_and_old_path() {
-        use super::text_position;
-        use otto_core::api::{NewPrCommentReq, PrCommentSide};
-        use serde_json::json;
-        let mr = json!({
-            "diff_refs": {
-                "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "start_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            }
-        });
-        let del = NewPrCommentReq {
-            body: "removed guard".into(),
-            path: Some("src/auth.rs".into()),
-            line: Some(11),
-            in_reply_to: None,
-            side: Some(PrCommentSide::Old),
-            old_line: Some(11),
-            commit_id: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
-            old_path: Some("src/old_auth.rs".into()),
-        };
-        let add = NewPrCommentReq {
-            body: "added branch".into(),
-            path: Some("src/auth.rs".into()),
-            line: Some(11),
-            in_reply_to: None,
-            side: Some(PrCommentSide::New),
-            old_line: None,
-            commit_id: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
-            old_path: Some("src/old_auth.rs".into()),
-        };
-        let ctx = NewPrCommentReq {
-            body: "context line".into(),
-            path: Some("src/auth.rs".into()),
-            line: Some(12),
-            in_reply_to: None,
-            side: Some(PrCommentSide::New),
-            old_line: Some(10),
-            commit_id: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
-            old_path: None,
-        };
-        let p_del = text_position(&del, "src/auth.rs", 11, &mr);
-        assert_eq!(p_del["old_path"], "src/old_auth.rs");
-        assert_eq!(p_del["new_path"], "src/auth.rs");
-        assert_eq!(p_del["old_line"], 11);
-        assert!(p_del.get("new_line").is_none());
-
-        let p_add = text_position(&add, "src/auth.rs", 11, &mr);
-        assert_eq!(p_add["old_path"], "src/old_auth.rs");
-        assert_eq!(p_add["new_path"], "src/auth.rs");
-        assert_eq!(p_add["new_line"], 11);
-        assert!(p_add.get("old_line").is_none());
-
-        let p_ctx = text_position(&ctx, "src/auth.rs", 12, &mr);
-        assert_eq!(p_ctx["new_line"], 12);
-        assert_eq!(p_ctx["old_line"], 10);
     }
 }
