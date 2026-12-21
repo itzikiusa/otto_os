@@ -712,6 +712,64 @@ fn cluster_events(rx: &mut broadcast::Receiver<Event>) -> Vec<(String, bool)> {
     out
 }
 
+/// Two replaces of one cluster's kubeconfig at once: they run one after the
+/// other, so the stored file is always the one the saved row came from —
+/// never a rollback to the original over the other's saved file.
+#[tokio::test]
+async fn concurrent_kubeconfig_replaces_keep_the_file_and_row_in_step() {
+    let (ctx, user) = TestCtx::new().await;
+    let (st, c, t) = call(
+        &ctx,
+        &user,
+        "POST",
+        "/k8s/clusters/import",
+        Some(
+            serde_json::json!({"name": "race", "kubeconfig_yaml": pasted_kubeconfig("orig-0000")}),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{t}");
+    let id = c["id"].as_str().unwrap().to_string();
+    let path = PathBuf::from(c["kubeconfig_path"].as_str().unwrap());
+    for round in 0..8 {
+        let (_, cur, _) = call(&ctx, &user, "GET", &format!("/k8s/clusters/{id}"), None).await;
+        let (a, b) = (
+            pasted_kubeconfig(&format!("a-{round}")),
+            pasted_kubeconfig(&format!("b-{round}")),
+        );
+        let uri = format!("/k8s/clusters/{id}");
+        let patch = |y: &str| {
+            Some(
+                serde_json::json!({"kubeconfig_yaml": y, "expected_updated_at": cur["updated_at"]}),
+            )
+        };
+        let ((sa, _, ta), (sb, _, tb)) = tokio::join!(
+            call(&ctx, &user, "PATCH", &uri, patch(&a)),
+            call(&ctx, &user, "PATCH", &uri, patch(&b)),
+        );
+        let ok: Vec<&str> = [(sa, a.as_str()), (sb, b.as_str())]
+            .into_iter()
+            .filter(|(s, _)| *s == StatusCode::OK)
+            .map(|(_, y)| y)
+            .collect();
+        assert_eq!(
+            ok.len(),
+            1,
+            "exactly one replace wins: {sa} {ta} / {sb} {tb}"
+        );
+        assert!(
+            [sa, sb].contains(&StatusCode::CONFLICT),
+            "the loser is told the cluster changed: {sa} {ta} / {sb} {tb}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap().trim(),
+            ok[0].trim(),
+            "the file is the winner's"
+        );
+        assert_eq!(kube_dir_entries(&ctx), vec![format!("{id}.yaml")]);
+    }
+}
+
 #[tokio::test]
 async fn replace_kubeconfig_keeps_the_id_and_swaps_the_file() {
     let (ctx, user) = TestCtx::new().await;

@@ -26,6 +26,21 @@ use otto_state::{
     DbPool, K8sCluster, K8sClusterPatch, K8sClusterSource, K8sClustersRepo, NewK8sCluster,
 };
 use serde::{Deserialize, Serialize};
+
+/// The per-cluster lock [`Clusters::update`] holds (one small entry
+/// per cluster ever updated in this process).
+fn update_lock(id: &Id) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<Id, Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(id.clone())
+        .or_default()
+        .clone()
+}
 use serde_json::{json, Value};
 use sqlx::Row;
 
@@ -686,8 +701,23 @@ impl<'a> Clusters<'a> {
         }
     }
 
-    /// `PATCH /k8s/clusters/{id}`.
+    /// `PATCH /k8s/clusters/{id}`. One update per cluster at a time: a
+    /// kubeconfig replace swaps the file, writes the row and — if the row
+    /// write loses — puts back the file it replaced. Two replaces running
+    /// together could otherwise roll back to the ORIGINAL file over the
+    /// other's saved one, leaving the row and the file out of step.
     pub async fn update(
+        &self,
+        id: &Id,
+        user: &User,
+        req: PatchK8sClusterReq,
+    ) -> Result<K8sCluster> {
+        let lock = update_lock(id);
+        let _held = lock.lock().await;
+        self.update_locked(id, user, req).await
+    }
+
+    async fn update_locked(
         &self,
         id: &Id,
         user: &User,
