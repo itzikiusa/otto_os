@@ -876,10 +876,8 @@ fn git_repo_contains_commit(root: &Path, revision_id: &str) -> bool {
         return false;
     }
     let spec = format!("{revision_id}^{{commit}}");
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "Git object check runs in the scan blocking pool or a synchronous test"
-    )]
+    // Git object check runs in the scan blocking pool or a synchronous test
+    #[allow(clippy::disallowed_methods)]
     std::process::Command::new("git")
         .arg("--no-optional-locks")
         .arg("-C")
@@ -1056,10 +1054,8 @@ fn read_git_provenance_for_root(root: &Path) -> Option<VcsProvenance> {
 /// Returns [`WorkingTreeStatus::Unavailable`] when git status cannot be
 /// verified so unknown cleanliness is never certified as clean.
 fn read_git_working_tree_status(root: &Path) -> WorkingTreeStatus {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "Git status runs in the scan blocking pool or a synchronous test"
-    )]
+    // Git status runs in the scan blocking pool or a synchronous test
+    #[allow(clippy::disallowed_methods)]
     let output = otto_git_cmd::hardened_std_command()
         .arg("--no-optional-locks")
         .arg("-c")
@@ -1909,7 +1905,8 @@ mod tests {
     fn collect_git_provenance_records_actual_clean_and_dirty_working_tree_status() {
         let dir = tempfile::tempdir().unwrap();
         let run_git = |args: &[&str]| {
-            #[expect(clippy::disallowed_methods, reason = "synchronous test fixture setup")]
+            // synchronous test fixture setup
+            #[allow(clippy::disallowed_methods)]
             let status = otto_git_cmd::hardened_std_command()
                 .arg("-C")
                 .arg(dir.path())
@@ -1956,7 +1953,8 @@ mod tests {
         let clean_git = tempfile::tempdir().unwrap();
         let non_git = tempfile::tempdir().unwrap();
         let run_git = |args: &[&str]| {
-            #[expect(clippy::disallowed_methods, reason = "synchronous test fixture setup")]
+            // synchronous test fixture setup
+            #[allow(clippy::disallowed_methods)]
             let status = std::process::Command::new("git")
                 .arg("-C")
                 .arg(clean_git.path())
@@ -2000,7 +1998,8 @@ mod tests {
         let unrelated = tempfile::tempdir().unwrap();
         let init_repo = |dir: &Path, remote: &str, file: &str| {
             let run = |args: &[&str]| {
-                #[expect(clippy::disallowed_methods, reason = "synchronous test fixture setup")]
+                // synchronous test fixture setup
+                #[allow(clippy::disallowed_methods)]
                 let status = std::process::Command::new("git")
                     .arg("-C")
                     .arg(dir)
@@ -2027,7 +2026,8 @@ mod tests {
             "u.rs",
         );
         // Clone old_b into new_b so new_b has the verified repository identity and commit.
-        #[expect(clippy::disallowed_methods, reason = "synchronous test fixture setup")]
+        // synchronous test fixture setup
+        #[allow(clippy::disallowed_methods)]
         let cloned = std::process::Command::new("git")
             .args([
                 "clone",
@@ -2037,7 +2037,8 @@ mod tests {
             .status()
             .unwrap();
         assert!(cloned.success());
-        #[expect(clippy::disallowed_methods, reason = "synchronous test fixture setup")]
+        // synchronous test fixture setup
+        #[allow(clippy::disallowed_methods)]
         let set_url = std::process::Command::new("git")
             .arg("-C")
             .arg(new_b.path())

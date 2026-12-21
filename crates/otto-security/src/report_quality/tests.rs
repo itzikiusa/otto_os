@@ -1506,7 +1506,8 @@ async fn ot_18_21_post_r2_service_detail_resolves_verified_repo_replacement_befo
     let new_b = tempfile::tempdir().unwrap();
     let init_repo = |dir: &std::path::Path, remote: &str, file: &str| {
         let run = |args: &[&str]| {
-            #[expect(clippy::disallowed_methods, reason = "synchronous test fixture setup")]
+            // synchronous test fixture setup
+            #[allow(clippy::disallowed_methods)]
             let status = std::process::Command::new("git")
                 .arg("-C")
                 .arg(dir)
@@ -1527,7 +1528,8 @@ async fn ot_18_21_post_r2_service_detail_resolves_verified_repo_replacement_befo
     };
     init_repo(repo_a.path(), "https://github.com/acme/repo-a.git", "a.rs");
     init_repo(old_b.path(), "https://github.com/acme/repo-b.git", "b.rs");
-    #[expect(clippy::disallowed_methods, reason = "synchronous test fixture setup")]
+    // synchronous test fixture setup
+    #[allow(clippy::disallowed_methods)]
     let cloned = std::process::Command::new("git")
         .args([
             "clone",
@@ -1537,7 +1539,8 @@ async fn ot_18_21_post_r2_service_detail_resolves_verified_repo_replacement_befo
         .status()
         .unwrap();
     assert!(cloned.success());
-    #[expect(clippy::disallowed_methods, reason = "synchronous test fixture setup")]
+    // synchronous test fixture setup
+    #[allow(clippy::disallowed_methods)]
     let set_url = std::process::Command::new("git")
         .arg("-C")
         .arg(new_b.path())

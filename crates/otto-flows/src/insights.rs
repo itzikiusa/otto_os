@@ -272,10 +272,8 @@ pub fn measure_repo_working_bytes(root: &Path) -> u64 {
     let mut visited: usize = 0;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "checkout and estimate_disk_before_worktrees both offload the walk with spawn_blocking"
-        )]
+        // checkout and estimate_disk_before_worktrees both offload the walk with spawn_blocking
+        #[allow(clippy::disallowed_methods)]
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
