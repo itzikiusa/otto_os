@@ -1016,6 +1016,7 @@ impl BrokersService {
         if self.group_denied.contains_key(id) {
             return Err(Error::Forbidden(crate::kafka::GROUP_ACL_DENIED.to_string()));
         }
+        req.validate()?;
         let (client, _) = self.client_for(id).await?;
         let g = group.to_string();
         let mode = req.mode.clone();
@@ -1181,6 +1182,7 @@ impl BrokersService {
         if self.group_denied.contains_key(id) {
             return Err(Error::Forbidden(crate::kafka::GROUP_ACL_DENIED.to_string()));
         }
+        req.validate()?;
         let (client, _) = self.client_for(id).await?;
         let g = group.to_string();
         let mode = req.mode.clone();
