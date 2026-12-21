@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { keyAt, uniqueBy } from '../../lib/eachKeys';
   import { onDestroy, tick, untrack } from 'svelte';
   import { placeAnchored, type AnchorPlacement } from '../../lib/anchorPlace';
   import { createRafCoalescer } from '../../lib/rafCoalesce';
@@ -65,7 +66,7 @@
     try {
       const r = await awsApi.logStreams(accountId, targetGroup, q, more ? nextToken : null, targetRegion);
       if (req !== seq || group !== targetGroup || region !== targetRegion) return;
-      streams = more ? [...streams, ...r.streams] : r.streams;
+      streams = more ? uniqueBy([...streams, ...r.streams], (s) => s.name) : r.streams;
       nextToken = r.next_token ?? null;
       error = '';
     } catch (e) {
@@ -191,7 +192,7 @@
           aria-selected={value === ''}
           onclick={() => pick('')}
         >All streams</button>
-        {#each streams as s (s.name)}
+        {#each streams as s, si (keyAt(s.name, si))}
           <button
             type="button"
             class="sp-opt mono"

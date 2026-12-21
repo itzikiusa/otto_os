@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { keyAt } from '../../../lib/eachKeys';
   // "Change something" for one made thing, with the same box as everywhere:
   // say what should be different, tap the model to pin notes on places, then
   // "Here's what I'll change" in one sentence (with the notes) and "Make the
@@ -131,7 +132,7 @@
   <h1 class="cr-h1">Here’s what I’ll change</h1>
   <div class="cv-say" data-testid="create-revision">
     <p>I’ll make your {what} again with these changes:</p>
-    <ol>{#each allNotes as n (n)}<li>{n}</li>{/each}</ol>
+    <ol>{#each allNotes as n, ni (keyAt(n, ni))}<li>{n}</li>{/each}</ol>
   </div>
   <p class="cr-sub">It can come out a bit different. {timeText(estimateSecs(kind, false))}. Your old one stays safe.</p>
   {#if fromPicture}

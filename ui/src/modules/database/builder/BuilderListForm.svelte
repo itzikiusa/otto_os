@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { keyAt } from '../../../lib/eachKeys';
   // The builder on a phone (visual-builder.md section 11): no canvas, the same
   // model as a list. Each table row opens a sheet with its columns and its
   // join type; joins come from the FK suggestions or Add join…; the clause
@@ -76,7 +77,7 @@
       </label>
     {/if}
     <ul class="lf-cols" aria-label="Columns of {open.alias}">
-      {#each open.columns ?? [] as c (c.name)}
+      {#each open.columns ?? [] as c, ci (keyAt(c.name, ci))}
         <li><label><input type="checkbox" checked={isSelected(open.alias, c.name)} onchange={() => ontoggle(open.alias, c.name)} /> <span class="mono">{c.name}</span> <span class="lf-ty mono">{c.type}</span></label></li>
       {/each}
     </ul>

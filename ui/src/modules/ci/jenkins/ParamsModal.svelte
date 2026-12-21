@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { keyAt } from '../../../lib/eachKeys';
   // The Build form for a parameterized job (design §3: "Build" opens it).
   // Fields follow Jenkins' parameter kinds; a password left empty is not sent
   // (Jenkins uses its default), nor is a kind Otto cannot fill (File, Run,
@@ -71,7 +72,7 @@
           <label for={id} class="mono">{p.name}</label>
           {#if p.kind === 'choice'}
             <select {id} class="input" disabled={busy} bind:value={values[p.name]} data-param={p.name}>
-              {#each p.choices ?? [] as c (c)}<option value={c}>{c}</option>{/each}
+              {#each p.choices ?? [] as c, ci (keyAt(c, ci))}<option value={c}>{c}</option>{/each}
             </select>
           {:else if p.kind === 'text'}
             <textarea {id} class="input mono jk-ta" rows="4" dir="auto" disabled={busy} bind:value={values[p.name]} data-param={p.name}></textarea>

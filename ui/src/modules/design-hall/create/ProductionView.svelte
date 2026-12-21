@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { keyAt } from '../../../lib/eachKeys';
   // One Smart production, whatever state it is in: thinking about the idea →
   // the plan (a short picture list; changed by saying so) → making, piece by
   // piece → the finished scene, changed the same way. A change comes back as
@@ -234,7 +235,7 @@
     <p>{revision.summary}</p>
     {#if notes.length}
       <p class="pv-notes-h">Your notes:</p>
-      <ol>{#each notes as n (n)}<li>{n}</li>{/each}</ol>
+      <ol>{#each notes as n, ni (keyAt(n, ni))}<li>{n}</li>{/each}</ol>
     {/if}
   </div>
   <p class="cr-sub">{timeText(changeSecs)}. Everything else stays as it is.</p>
@@ -252,7 +253,7 @@
   {#if plan.notYet.length}
     <div class="cr-note pv-notyet" data-testid="create-not-yet">
       <Icon name="info" size={16} />
-      <div><b>Not yet</b><ul>{#each plan.notYet as n (n)}<li>{n}</li>{/each}</ul></div>
+      <div><b>Not yet</b><ul>{#each plan.notYet as n, ni (keyAt(n, ni))}<li>{n}</li>{/each}</ul></div>
     </div>
   {/if}
   <!-- The time and the button come first, so both show without scrolling. -->

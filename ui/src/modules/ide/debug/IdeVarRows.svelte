@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { keyAt } from '../../../lib/eachKeys';
   // Variable rows for the debugger: the Variables tree and expandable evaluate
   // results share them. Open state is keyed by PATH (owned by the caller, so it
   // survives a step — I2-08), a value that changed since the previous stop is
@@ -124,7 +125,7 @@
 {#snippet rows(list: readonly IdeVariable[], level: number, parent: string, ancestors: readonly IdeVariable[], containerRef: number)}
   {@const capKey = parent}
   {@const capped = !showAll[capKey] && list.length > VAR_CAP ? list.slice(0, VAR_CAP) : list}
-  {#each capped as v (`${v.name}:${v.variables_reference}`)}
+  {#each capped as v, vi (keyAt(`${v.name}:${v.variables_reference}`, vi))}
     {@const path = varPath(parent, v.name)}
     {@const expandable = v.variables_reference > 0}
     {@const expanded = expandable && Boolean(openPaths[path])}

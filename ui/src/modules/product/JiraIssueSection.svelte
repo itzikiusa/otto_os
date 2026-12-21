@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { keyAt, uniqueBy } from '../../lib/eachKeys';
   import { getDateTimeFormat } from '../../lib/intlCache';
   // The Jira Details sidebar of a Jira story's Overview (architecture-5-04):
   // status + transition, assignee, the editmeta-driven fields (each with its
@@ -319,7 +320,7 @@
           </button>
           {#if !collapsed.links}
             <div class="links-list">
-              {#each issueFull.links as lnk (lnk.key)}
+              {#each uniqueBy(issueFull.links, (l) => `${l.rel}\u0000${l.key}`) as lnk, li (keyAt(lnk.key, li))}
                 <div class="link-row">
                   <span class="link-rel">{lnk.rel}</span>
                   <span class="link-key mono-sm">{lnk.key}</span>

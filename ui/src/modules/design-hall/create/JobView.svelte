@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { keyAt } from '../../../lib/eachKeys';
   // One thing being made: the real job's progress read as plain steps
   // ("Building the shape", "Adding a skeleton"…), a first look as soon as
   // there is one, an honest time left and a clear Stop. The job runs in the
@@ -116,7 +117,7 @@
     </div>
     <div class="cr-card">
       <ol class="jv-steps" data-testid="create-steps">
-        {#each steps as s, k (s)}
+        {#each steps as s, k (keyAt(s, k))}
           <li class:done={k < at} class:now={k === at} aria-current={k === at ? 'step' : undefined}>
             <span class="jv-dot" aria-hidden="true">{#if k < at}<Icon name="check" size={14} />{:else}{k + 1}{/if}</span>
             {STEP_LABEL[s]}
