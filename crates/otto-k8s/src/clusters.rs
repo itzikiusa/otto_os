@@ -27,20 +27,9 @@ use otto_state::{
 };
 use serde::{Deserialize, Serialize};
 
-/// The per-cluster lock [`Clusters::update`] holds (one small entry
-/// per cluster ever updated in this process).
-fn update_lock(id: &Id) -> Arc<tokio::sync::Mutex<()>> {
-    static LOCKS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<Id, Arc<tokio::sync::Mutex<()>>>>,
-    > = std::sync::OnceLock::new();
-    LOCKS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .entry(id.clone())
-        .or_default()
-        .clone()
-}
+/// The per-cluster lock [`Clusters::update`] holds.
+static UPDATE_LOCKS: otto_core::keyed_lock::KeyedLocks<Id> =
+    otto_core::keyed_lock::KeyedLocks::new();
 use serde_json::{json, Value};
 use sqlx::Row;
 
@@ -712,8 +701,7 @@ impl<'a> Clusters<'a> {
         user: &User,
         req: PatchK8sClusterReq,
     ) -> Result<K8sCluster> {
-        let lock = update_lock(id);
-        let _held = lock.lock().await;
+        let _held = UPDATE_LOCKS.lock(id).await;
         self.update_locked(id, user, req).await
     }
 
