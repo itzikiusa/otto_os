@@ -1,9 +1,11 @@
 // Answering a step's question from the run page ("Needs you"), without
 // opening its conversation: the question itself (its prompts and options)
 // is read from the step thread's replay — the same read the embedded
-// conversation makes — and answered through the thread's request route,
-// `POST /runtime-sessions/{thread}/requests/{request}` `{answers}`, the one
-// the conversation's own question card calls.
+// conversation makes. An answer that is one text or one choice goes through
+// the run's own route, `POST /workflow-runs/{id}/attention/{request}/answer`
+// (recorded on the step, a repeat is harmless); anything richer through the
+// thread's request route, `POST /runtime-sessions/{thread}/requests/{request}`
+// `{answers}`, the one the conversation's own question card calls.
 import { api } from '../../../lib/api/client';
 import type { QuestionAnswer, RuntimeQuestion, RuntimeReplay, RuntimeRequest } from '../../../lib/api/types';
 

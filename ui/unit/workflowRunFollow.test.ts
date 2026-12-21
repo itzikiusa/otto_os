@@ -72,3 +72,26 @@ test('Needs you lists every wait oldest first, the failure on top', () => {
   assert.deepEqual(waits.map((w) => [w.kind, w.nodeId]), [['failure', 'f'], ['question', 'q'], ['approval', 'p']]);
   assert.deepEqual(runWaits(run, 'needs_you', (id) => id).map((w) => w.kind), ['question', 'approval']);
 });
+
+test('Now leaves out a step that waits on the person; its threads still at work stay', () => {
+  const asks = node('a', 'running', 8, null, { phase: 'needs_you', attention: { kind: 'question', text: 'Which DB?' } as NodeRunState['attention'], children: [{ id: 'c1', label: 'Lens', provider: 'codex', status: 'running', started_at: at(9) }, { id: 'c2', label: 'Ask', provider: 'codex', status: 'needs_you', started_at: at(9) }] });
+  const b = node('b', 'running', 9, null, { phase: 'working' });
+  const rows = nowAgents([item(asks), item(b)], NOW);
+  assert.deepEqual(rows.map((r) => r.key), ['a:c:c1', 'b']);
+  assert.ok(rows.every((r) => !r.needsYou));
+  assert.deepEqual(nowAgents([item(node('x', 'running', 8, null, { phase: 'needs_you' }))], NOW), []);
+});
+
+test('a pause names the steps the daemon says restart, else every step at work', () => {
+  const a = node('a', 'running', 8, null, { phase: 'working' });
+  const b = node('b', 'running', 9, null, { phase: 'working' });
+  assert.deepEqual(inFlightSteps([item(a, 'Build'), item(b, 'Test')], ['b']), ['Test']);
+  assert.deepEqual(inFlightSteps([item(a, 'Build'), item(b, 'Test')], []), []);
+  assert.deepEqual(inFlightSteps([item(a, 'Build'), item(b, 'Test')], null), ['Build', 'Test']);
+});
+
+test('a running step reads against its usual time when it has no limit', () => {
+  assert.equal(stepRowTiming(node('a', 'running', 8, null), NOW, null, 10 * 60_000), '4m of ~10m');
+  assert.equal(stepRowTiming(node('a', 'running', 8, null), NOW, 600, 20 * 60_000), '4m of 10m');
+  assert.equal(stepRowTiming(node('a', 'success', 8, 5000), NOW, null, 10 * 60_000), '5.0s');
+});

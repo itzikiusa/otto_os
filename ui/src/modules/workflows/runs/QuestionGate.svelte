@@ -4,20 +4,25 @@
   // and the answer goes to the same request route as the conversation's own
   // card. A question that cannot be answered from here (an MCP ask, a thread
   // that no longer takes the answer, a read that failed) keeps the way into
-  // the conversation.
+  // the conversation. With the wait's request id the answer goes through the
+  // run's answer route (questionAnswer.ts); a question whose
+  // options could not be read can still be answered there in words.
   import { announce, announceShown } from '../../../lib/announce.svelte';
   import { loadErrorText } from '../../../lib/loadError';
   import type { RuntimeQuestion, RuntimeRequest } from '../../../lib/api/types';
   import GateCard from './GateCard.svelte';
+  import { answerWorkflowAttention } from '../../../lib/api/workflows';
   import { answerable, draftAnswers, loadPendingRequest, missingAnswer, sendAnswers } from './questionRequest';
+  import { oneAnswer } from './questionAnswer';
   import type { RunWait } from './runWaits';
 
   interface Props {
+    runId: string;
     wait: RunWait;
     aside?: string;
     onopenstep: (nodeId: string, tab?: string) => void;
   }
-  let { wait, aside = '', onopenstep }: Props = $props();
+  let { runId, wait, aside = '', onopenstep }: Props = $props();
 
   const threadId = $derived(wait.ref?.via !== 'mcp' ? (wait.ref?.thread_id ?? '') : '');
   const requestId = $derived(wait.ref?.request_id ?? '');
@@ -27,6 +32,8 @@
   let text = $state<Record<string, string>>({});
   let busy = $state(false);
   let error = $state<string | null>(null);
+  let words = $state('');
+  const byRun = $derived(!!runId && !!requestId && wait.ref?.via !== 'mcp');
 
   $effect(() => {
     const tid = threadId, rid = requestId;
@@ -63,10 +70,30 @@
     if (error) return;
     busy = true;
     try {
-      await sendAnswers(threadId, form.id, answers);
+      const one = byRun ? oneAnswer(questions, answers) : null;
+      if (one != null) await answerWorkflowAttention(runId, requestId, { answer: one });
+      else await sendAnswers(threadId, form.id, answers);
       announce('Answer sent');
     } catch (err) {
       error = `Couldn’t send the answer. ${loadErrorText(err)} Try again.`;
+    } finally {
+      busy = false;
+    }
+  }
+
+  /** A question whose options could not be read here: answered in words. */
+  async function sendWords(e: SubmitEvent): Promise<void> {
+    e.preventDefault();
+    const answer = words.trim();
+    if (!answer || busy) return;
+    busy = true;
+    error = null;
+    try {
+      await answerWorkflowAttention(runId, requestId, { answer });
+      words = '';
+      announce('Answer sent');
+    } catch (err) {
+      error = `Couldn’t send the answer. ${loadErrorText(err)} Try again, or answer in the conversation.`;
     } finally {
       busy = false;
     }
@@ -102,10 +129,21 @@
     </form>
   {:else}
     <p class="g-body" dir="auto">{wait.ref?.text.split('\n')[0]}</p>
-    {#if loaded}<p class="g-meta">This question is answered in the step’s conversation.</p>{/if}
-    <div class="g-actions">
-      {#if wait.nodeId}{@const id = wait.nodeId}<button type="button" class="btn primary" onclick={() => onopenstep(id, 'conversation')}>Answer in the conversation</button>{/if}
-    </div>
+    {#if loaded && byRun}
+      <form class="qform" onsubmit={sendWords} data-testid="wf-question-words">
+        <textarea class="input" rows="2" dir="auto" aria-label="Your answer" placeholder="Your answer (an option’s name, or your words)" disabled={busy} bind:value={words}></textarea>
+        {#if error}<p class="g-meta err" use:announceShown={{ text: error, assertive: true }}>{error}</p>{/if}
+        <div class="g-actions">
+          {#if wait.nodeId}{@const id = wait.nodeId}<button type="button" class="btn ghost" onclick={() => onopenstep(id, 'conversation')}>Open conversation</button>{/if}
+          <button type="submit" class="btn primary" data-testid="wf-question-send" disabled={busy || !words.trim()}>{busy ? 'Sending…' : 'Send answer'}</button>
+        </div>
+      </form>
+    {:else}
+      {#if loaded}<p class="g-meta">This question is answered in the step’s conversation.</p>{/if}
+      <div class="g-actions">
+        {#if wait.nodeId}{@const id = wait.nodeId}<button type="button" class="btn primary" onclick={() => onopenstep(id, 'conversation')}>Answer in the conversation</button>{/if}
+      </div>
+    {/if}
   {/if}
 </GateCard>
 

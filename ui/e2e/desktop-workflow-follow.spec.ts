@@ -130,8 +130,9 @@ test('Needs you lists every wait and answers a question in place', async ({ page
     questions: [{ id: 'env', header: 'Environment', prompt: 'Which environment?', kind: 'single', required: true, allow_free_text: false, options: [{ value: 'staging', label: 'Staging' }, { value: 'prod', label: 'Production' }] }],
   };
   await page.route('**/api/v1/runtime-sessions/mock-q/events**', (r) => r.fulfill({ json: { kind: 'snapshot', snapshot_sequence: 4, snapshot: { provider_session: null, provider_thread: null, turns: [], turn_items: [], runtime_requests: [request], plans: [] } } }));
+  // One choice goes through the run's own answer route, by the wait's request id.
   let answered: unknown = null;
-  await page.route('**/api/v1/runtime-sessions/mock-q/requests/rq1', (r) => { answered = r.request().postDataJSON(); return r.fulfill({ status: 204, body: '' }); });
+  await page.route(`**/api/v1/workflow-runs/${run.id}/attention/rq1/answer`, (r) => { answered = r.request().postDataJSON(); return r.fulfill({ json: { node_id: 'a', already: false } }); });
   await page.goto(`/#/workflows/${wf}/runs/${run.id}`);
   const stack = page.getByTestId('wf-needs-you');
   await expect(stack.getByTestId('wf-run-card')).toHaveCount(2, { timeout: 20_000 });
@@ -145,7 +146,9 @@ test('Needs you lists every wait and answers a question in place', async ({ page
   await shots(page, 'needs-you');
   await form.getByText('Staging').click();
   await form.getByTestId('wf-question-send').click();
-  await expect.poll(() => answered).toEqual({ answers: [{ question_id: 'env', type: 'single', value: 'staging' }] });
+  await expect.poll(() => answered).toEqual({ answer: 'staging' });
+  // Both steps wait on the person: the Now strip lists neither (they are in the stack).
+  await expect(page.getByTestId('wf-now').getByTestId('wf-now-agent')).toHaveCount(0);
   await expectNoHorizontalOverflow(page);
 });
 

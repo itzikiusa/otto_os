@@ -72,12 +72,14 @@ export function runMetrics(run: Pick<WorkflowRun, 'started_at' | 'finished_at' |
 
 /** A row's time: the measured duration once settled; while running the
  *  elapsed time, against the step's limit when it has one ("4m of 10m"). */
-export function stepRowTiming(node: NodeRunState, now: number, limitS?: number | null): string {
+export function stepRowTiming(node: NodeRunState, now: number, limitS?: number | null, typicalMs?: number | null): string {
   if (node.duration_ms != null) return preciseDuration(node.duration_ms);
   if (!node.started_at || node.status !== 'running') return '';
   const ms = now - Date.parse(node.started_at);
   if (!Number.isFinite(ms)) return '';
-  return limitS && limitS > 0 ? `${elapsed(ms)} of ${elapsed(limitS * 1000)}` : preciseDuration(ms);
+  if (limitS && limitS > 0) return `${elapsed(ms)} of ${elapsed(limitS * 1000)}`;
+  // The step's usual time (the median of the workflow's recent successful runs).
+  return typicalMs && typicalMs > 0 ? `${elapsed(ms)} of ~${elapsed(typicalMs)}` : preciseDuration(ms);
 }
 
 /** The ring centre's accessible/hover time label and the small word under the

@@ -1,7 +1,8 @@
 <script lang="ts">
   // "Needs you" (the top of the run page and of the inbox preview): every
   // wait of the run, each actionable where it is shown — the failure first
-  // (its cause, Retry step, Edit & re-run…, Copy error), then approvals,
+  // (its cause, Jump to the step, Edit & re-run…, Copy error; Retry is the
+  // header's one primary action), then approvals,
   // questions answered in place, checks to record and usage limits with the
   // time Otto continues, oldest first (runWaits.ts).
   import Icon from '../../../lib/components/Icon.svelte';
@@ -13,7 +14,6 @@
   import GateCard from './GateCard.svelte';
   import QuestionGate from './QuestionGate.svelte';
   import VerifyGate from './VerifyGate.svelte';
-  import { retryStep } from './runActions';
   import { clockTime, errorParts } from './runWords';
   import { runWaits } from './runWaits';
 
@@ -64,14 +64,13 @@
               {@const id = w.nodeId}
               <button type="button" class="btn small" onclick={() => onopenstep(id, 'conversation')}><Icon name="chevronRight" size={12} />Jump to failed step</button>
               {#if onrunagain}<button type="button" class="btn small" data-testid="wf-failure-rerun" onclick={() => onrunagain(run)}><Icon name="edit" size={12} />Edit &amp; re-run…</button>{/if}
-              <button type="button" class="btn small" data-testid="wf-failure-retry" onclick={() => void retryStep(run.id, id, true, { stepName: w.name, canRetryOnly: true })}><Icon name="refresh" size={12} />Re-run from “{w.name}”…</button>
             {/if}
           </div>
         </GateCard>
       {:else if w.kind === 'approval'}
         <ApprovalGate {run} wait={w} {sync} aside={waited(w.since)} {onopenstep} />
       {:else if w.kind === 'question'}
-        <QuestionGate wait={w} aside={waited(w.since)} {onopenstep} />
+        <QuestionGate runId={run.id} wait={w} aside={waited(w.since)} {onopenstep} />
       {:else if w.kind === 'verify'}
         <VerifyGate {run} wait={w} aside={waited(w.since)} />
       {:else}

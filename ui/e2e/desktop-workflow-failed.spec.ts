@@ -37,6 +37,8 @@ for (const size of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) 
   expect(box.y + box.height, 'the error card fits the first screen').toBeLessThanOrEqual(vh);
   await expect(page.getByTestId('wf-run-primary')).toHaveAttribute('data-action', 'retry');
   await expect(stepRow(page, 'b')).toHaveAttribute('data-status', 'error');
-  await expect(card.getByTestId('wf-failure-retry')).toBeVisible();
+  // Retry is the header's one primary; the card does not repeat it.
+  await expect(card.getByTestId('wf-failure-retry')).toHaveCount(0);
+  await expect(card.getByRole('button', { name: 'Jump to failed step' })).toBeVisible();
   if (process.env.OTTO_E2E_SHOTS) for (const colorScheme of ['light', 'dark'] as const) { await page.emulateMedia({ colorScheme }); await page.screenshot({ animations: 'disabled', path: `${process.env.OTTO_E2E_SHOTS}/failed-${size.width}-${colorScheme}.png` }); }
 });

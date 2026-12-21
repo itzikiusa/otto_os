@@ -497,7 +497,7 @@
       </LoadState>
     {/if}
   </div>
-  {#if liveConversation && !child && node?.status === 'running'}<StepSteer runId={run.id} nodeId={node.node_id} step={step?.name ?? node.node_id} />{/if}
+  {#if liveConversation && !child && node?.status === 'running' && run.overview?.can_steer?.includes(node.node_id)}<StepSteer runId={run.id} nodeId={node.node_id} step={step?.name ?? node.node_id} />{/if}
 </section>
 
 <style>

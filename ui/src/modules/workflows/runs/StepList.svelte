@@ -67,6 +67,8 @@
     checkpoints?: readonly WorkflowCheckpoint[];
     goal?: GoalProgress | null;
     limits?: RunLimits | null;
+    /** Per step id: its usual duration (`overview.steps_typical_ms`). */
+    typicalMs?: Readonly<Record<string, number>> | null;
   }
   let {
     entries,
@@ -82,6 +84,7 @@
     checkpoints = [],
     goal = null,
     limits = null,
+    typicalMs = null,
   }: Props = $props();
 
   let foldOpen = $state(false);
@@ -400,7 +403,7 @@
 
 {#snippet stepRow(s: StepItem)}
   {@const w = stepWord(s.node, { now, run: runState, kind: s.kind, showDuration: false })}
-  {@const timing = stepRowTiming(s.node, now, s.node.status === 'running' ? stepLimitS(graph, s.id) : null)}
+  {@const timing = stepRowTiming(s.node, now, s.node.status === 'running' ? stepLimitS(graph, s.id) : null, typicalMs?.[s.id])}
   {@const quiet = s.node.status === 'running' && s.node.phase !== 'needs_you' ? quietMs(s.node.activity, now) : null}
   {@const phaseWord = w.glyph === 'clock' ? stepWord(s.node, { now, run: runState, kind: s.kind }).word : undefined}
   {@const meta = stepMetaById.get(s.id)}

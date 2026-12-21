@@ -60,28 +60,31 @@ const liveChild = (s: string) => s === 'running' || s === 'needs_you';
 
 /** Every agent working right now, in the steps' order: a running step, then
  *  the threads it opened and its sub-agents. Steps still waiting for a slot
- *  or queued are not at work and are left out. */
+ *  or queued are not at work and are left out, and so is what waits on the
+ *  person (the Needs-you stack shows it). */
 export function nowAgents(steps: readonly StepItem[], now: number, graph?: WorkflowGraph | null): NowAgent[] {
   const out: NowAgent[] = [];
   for (const s of steps) {
     const n = s.node;
     if (n.status !== 'running' || n.phase === 'queued' || n.phase === 'waiting') continue;
     const provider = n.thread?.provider ?? null;
-    out.push({
+    // A step waiting on the person is in the Needs-you stack, not at work
+    // (its threads and sub-agents still at work are listed below).
+    if (n.phase !== 'needs_you' && !n.attention) out.push({
       key: s.id,
       nodeId: s.id,
       childId: null,
       label: s.name,
       stepName: null,
       provider,
-      activity: n.phase === 'needs_you' ? (n.attention?.text ?? '') : liveActivity(n.activity),
+      activity: liveActivity(n.activity),
       time: stepRowTiming(n, now, stepLimitS(graph, s.id)),
-      quietMs: n.phase === 'needs_you' ? null : quietMs(n.activity, now),
+      quietMs: quietMs(n.activity, now),
       holdReason: n.activity?.hold_reason?.trim() || null,
-      needsYou: n.phase === 'needs_you' || !!n.attention,
+      needsYou: false,
     });
     for (const c of n.children ?? []) {
-      if (!liveChild(c.status)) continue;
+      if (!liveChild(c.status) || c.status === 'needs_you') continue;
       out.push({
         key: `${s.id}:c:${c.id}`,
         nodeId: s.id,
@@ -89,11 +92,11 @@ export function nowAgents(steps: readonly StepItem[], now: number, graph?: Workf
         label: c.label,
         stepName: s.name,
         provider: c.provider || null,
-        activity: c.status === 'needs_you' ? 'Needs you' : (c.note ?? ''),
+        activity: c.note ?? '',
         time: c.started_at ? elapsed(now - t(c.started_at)) : '',
         quietMs: null,
         holdReason: null,
-        needsYou: c.status === 'needs_you',
+        needsYou: false,
       });
     }
     for (const a of n.activity?.subagents ?? []) {
@@ -143,7 +146,10 @@ export function holdFollow(o: { lastInputAt: number; now: number; selecting: boo
   return o.selecting || (o.lastInputAt > 0 && o.now - o.lastInputAt < HOLD_AFTER_INPUT_MS);
 }
 
-/** The steps a pause stops (and that start over on Resume), by name. */
-export function inFlightSteps(steps: readonly StepItem[]): string[] {
+/** The steps a pause stops (and that start over on Resume), by name: the
+ *  daemon's `pause_restarts` (step ids with work in flight) when it sends
+ *  them, else every running step that is not queued or waiting. */
+export function inFlightSteps(steps: readonly StepItem[], pauseRestarts?: readonly string[] | null): string[] {
+  if (pauseRestarts) return pauseRestarts.map((id) => steps.find((s) => s.id === id)?.name ?? id);
   return steps.filter((s) => s.node.status === 'running' && s.node.phase !== 'queued' && s.node.phase !== 'waiting').map((s) => s.name);
 }

@@ -85,7 +85,10 @@ export function humanLine(h: HumanEntry, step = ''): string {
   switch (h.kind) {
     case 'answer': return `${who} answered${on}${h.text ? `: ${quote(h.text)}` : ''}`;
     case 'verify': return `${who} checked${on}: ${h.met === false ? 'not met' : 'met'}${h.text ? ` — ${quote(h.text)}` : ''}`;
-    case 'steer': return `${who} left a note${step ? ` for ${step}` : ''}: ${quote(h.text)}`;
+    case 'steer':
+      // A live message to the running step, else a note for the next step.
+      if (h.delivered) return `${who} messaged${on}: ${quote(h.text)}${h.delivered === 'queued' ? ' (queued for its next turn)' : ''}`;
+      return `${who} left a note${step ? ` for ${step}` : ''}: ${quote(h.text)}`;
     default: return `${who}${step ? ` on ${step}` : ''}: ${quote(h.text)}`;
   }
 }

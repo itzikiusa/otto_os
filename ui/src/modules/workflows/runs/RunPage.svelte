@@ -469,7 +469,7 @@
     }
     if (runState === 'succeeded' && graph.nodes.some((n) => n.kind === 'review_run')) items.push({ label: 'Re-review', icon: 'refresh', action: () => void rereview(r.id) });
     if (runState === 'running' || runState === 'waiting') {
-      items.push({ label: 'Pause…', icon: 'pause', action: () => void pauseRun(r.id, inFlightSteps(steps)) });
+      items.push({ label: 'Pause…', icon: 'pause', action: () => void pauseRun(r.id, inFlightSteps(steps, r.overview?.pause_restarts)) });
       items.push({ label: 'Note for the next step…', icon: 'note', action: () => void steerRun(r.id) });
     }
     items.push(
@@ -503,6 +503,7 @@
       {checkpoints}
       goal={run.overview?.goal}
       limits={run.limits}
+      typicalMs={run.overview?.steps_typical_ms}
     />
   </div>
 {/snippet}

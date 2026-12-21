@@ -1,5 +1,6 @@
 <script lang="ts">
-  // What people told a step (its `human_log`: answers, checks, notes), under
+  // What people told a step (its `human_log`: answers, checks, notes, live
+  // messages), under
   // the step's name — newest last, the last three shown, the rest one click.
   import Icon from '../../../lib/components/Icon.svelte';
   import type { HumanEntry } from '../../../lib/api/types';
@@ -9,7 +10,7 @@
   let { entries }: { entries: readonly HumanEntry[] } = $props();
   let all = $state(false);
   const shown = $derived(all ? entries : entries.slice(-3));
-  const icon = (k: HumanEntry['kind']) => (k === 'answer' ? 'comment' : k === 'verify' ? 'userCheck' : 'note');
+  const icon = (h: HumanEntry) => (h.kind === 'answer' || (h.kind === 'steer' && h.delivered) ? 'comment' : h.kind === 'verify' ? 'userCheck' : 'note');
 </script>
 
 {#if entries.length}
@@ -18,7 +19,7 @@
       <li><button type="button" class="more" onclick={() => (all = true)}>{entries.length - shown.length} earlier</button></li>
     {/if}
     {#each shown as h, i (`${h.at}:${i}`)}
-      <li><Icon name={icon(h.kind)} size={12} /><span class="txt" dir="auto">{humanLine(h)}</span><span class="at">{clockTime(h.at)}</span></li>
+      <li><Icon name={icon(h)} size={12} /><span class="txt" dir="auto">{humanLine(h)}</span><span class="at">{clockTime(h.at)}</span></li>
     {/each}
   </ul>
 {/if}
