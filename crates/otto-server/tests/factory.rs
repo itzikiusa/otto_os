@@ -80,6 +80,29 @@ async fn factory_items_follow_their_run_and_stay_in_their_workspace() {
         .unwrap();
     let repo_dir = temp.path().join("app");
     std::fs::create_dir_all(&repo_dir).unwrap();
+    // A real repository: the item's run cuts its own branch there.
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &[
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "base",
+        ][..],
+    ] {
+        let ok = std::process::Command::new("git")
+            .current_dir(&repo_dir)
+            .args(args)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    }
     let ws = ctx
         .workspaces
         .create("Factory", temp.path().to_str().unwrap(), &owner.id)
@@ -204,6 +227,8 @@ async fn factory_items_follow_their_run_and_stay_in_their_workspace() {
     })
     .await;
     assert_eq!(detail["state"], "needs_you");
+    // The run works on the item's own branch, named after its key.
+    assert_eq!(detail["branch"], "factory/F-1", "{detail}");
     let gate = detail["gates"][0]["id"].as_str().unwrap().to_string();
     let url = format!("{base}/factory/items/{id}/gates/{gate}");
     let resolved = post(

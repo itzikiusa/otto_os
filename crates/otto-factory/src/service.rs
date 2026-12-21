@@ -49,6 +49,12 @@ pub fn default_title(request: &str) -> String {
     crate::honest::clip(line, 80)
 }
 
+/// The branch an item's run works on: `factory/F-12`. Flows adds a suffix
+/// when it is taken; a read-only run ignores it.
+pub fn run_branch(key: &str) -> String {
+    format!("factory/{key}")
+}
+
 impl Factory {
     pub fn new(ctx: Arc<dyn FactoryCtx>) -> Arc<Self> {
         let store = Store::new(ctx.pool());
@@ -169,6 +175,8 @@ impl Factory {
             instructions: String::new(),
             config_override: Some(config),
             attachments: Vec::new(),
+            branch: Some(run_branch(&item.key())),
+            base: None,
         };
         let flows = self.flows().clone();
         match flows
@@ -366,5 +374,13 @@ impl Factory {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod branch_tests {
+    #[test]
+    fn an_items_run_branch_is_named_after_its_key() {
+        assert_eq!(super::run_branch("F-12"), "factory/F-12");
     }
 }

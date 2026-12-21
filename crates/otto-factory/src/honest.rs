@@ -1,35 +1,61 @@
-//! The mapping points otto-flows does not carry yet. Each is ONE function
-//! returning today's honest fallback, so switching to the real field when
-//! otto-flows gains it is a one-line change here:
+//! The mapping points from otto-flows' records to Factory's words. Each is
+//! ONE small function so the source of every field is visible here:
 //!
-//! * a check's `run_by` — always `"agent"` today: every command in a flow
-//!   run is run by an agent; the daemon runs none itself;
-//! * a check's `duration_secs` — `None`: the evidence records no duration;
-//! * an agent's `last_message` — `None`: the agent row keeps no reply;
+//! * a check's `run_by` — the latest evidence's runner (`"otto"` when the
+//!   daemon ran the command itself, else `"agent"`);
+//! * a check's `duration_secs` — the latest evidence's measured duration;
+//! * an agent's `last_message` — the live line's last reply (≤ 400 chars);
+//! * an agent's `quiet_secs` — since its last activity (else heartbeat);
 //! * an agent's `activity` — `ThreadFlowAgent.activity`;
-//! * an item's `branch` — `None`: a run works in the person's checkout;
+//! * an item's `branch` — the run's own branch; `None` = the person's
+//!   checkout (a read-only run, or one from before own branches);
 //! * a finding's `excerpt` — read from the repository (path-confined).
 
 use std::path::{Component, Path};
 
-use otto_flows::types::{CheckEvidence, ThreadFlowAgent, ThreadFlowCheck, ThreadFlowRun};
+use chrono::{DateTime, Utc};
+use otto_flows::types::{CheckEvidence, CheckRunBy, ThreadFlowAgent, ThreadFlowRun};
 
 use crate::types::Excerpt;
 
-/// Who ran a check's latest evidence: `"agent"`, or `"otto"` once the
-/// daemon runs commands itself.
-pub fn check_run_by(_check: &ThreadFlowCheck, last: Option<&CheckEvidence>) -> Option<String> {
-    last.map(|_| "agent".to_string())
+/// Who ran a check's latest evidence: `"otto"` (the daemon) or `"agent"`.
+pub fn check_run_by(last: Option<&CheckEvidence>) -> Option<String> {
+    last.map(|e| match e.run_by {
+        CheckRunBy::Otto => "otto".to_string(),
+        CheckRunBy::Agent => "agent".to_string(),
+    })
 }
 
-/// How long the check's latest command took; otto-flows does not record it.
-pub fn check_duration_secs(_last: Option<&CheckEvidence>) -> Option<u64> {
-    None
+/// How long the check's latest command took, in whole seconds (rounded up,
+/// so a sub-second run reads 1 s, not 0); `None` when it was not measured.
+pub fn check_duration_secs(last: Option<&CheckEvidence>) -> Option<u64> {
+    last.and_then(|e| e.duration_secs)
+        .filter(|d| d.is_finite() && *d >= 0.0)
+        .map(|d| d.ceil() as u64)
 }
 
-/// The last thing the agent said (≤ 400 chars); not kept by otto-flows yet.
-pub fn agent_last_message(_agent: &ThreadFlowAgent) -> Option<String> {
-    None
+/// The last thing the agent said (≤ 400 chars), from its live line.
+pub fn agent_last_message(agent: &ThreadFlowAgent) -> Option<String> {
+    last_message(agent.last_message.as_deref())
+}
+
+fn last_message(message: Option<&str>) -> Option<String> {
+    let line = message?.trim();
+    (!line.is_empty()).then(|| clip(line, 400))
+}
+
+/// Seconds since the agent last did something (its live line's activity),
+/// falling back to its heartbeat when it has reported none yet.
+pub fn agent_quiet_secs(agent: &ThreadFlowAgent, now: DateTime<Utc>) -> u64 {
+    quiet_secs(agent.last_activity_at, agent.last_heartbeat_at, now)
+}
+
+fn quiet_secs(
+    activity: Option<DateTime<Utc>>,
+    heartbeat: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> u64 {
+    (now - activity.unwrap_or(heartbeat)).num_seconds().max(0) as u64
 }
 
 /// The agent's live line ("editing …", "running …").
@@ -39,8 +65,8 @@ pub fn agent_activity(agent: &ThreadFlowAgent) -> Option<String> {
 }
 
 /// The branch the item's changes live on; `None` = the person's checkout.
-pub fn item_branch(_run: Option<&ThreadFlowRun>) -> Option<String> {
-    None
+pub fn item_branch(run: Option<&ThreadFlowRun>) -> Option<String> {
+    run.and_then(|r| r.branch.clone())
 }
 
 /// Lines of context on each side of a finding's line.
@@ -99,6 +125,52 @@ pub fn clip(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn evidence(run_by: &str, duration: Option<f64>) -> CheckEvidence {
+        serde_json::from_value(serde_json::json!({
+            "round": 1, "kind": "command", "passed": true, "summary": "ok",
+            "command": "cargo test", "exit_code": 0, "output_tail": "",
+            "value": null, "files": [], "session_id": null,
+            "at": "2026-12-21T10:00:00Z", "run_by": run_by, "duration_secs": duration,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_checks_runner_and_duration_come_from_its_latest_evidence() {
+        let otto = evidence("otto", Some(2.2));
+        assert_eq!(check_run_by(Some(&otto)).as_deref(), Some("otto"));
+        assert_eq!(check_duration_secs(Some(&otto)), Some(3));
+        let agent = evidence("agent", None);
+        assert_eq!(check_run_by(Some(&agent)).as_deref(), Some("agent"));
+        assert_eq!(check_duration_secs(Some(&agent)), None);
+        assert_eq!(
+            check_duration_secs(Some(&evidence("otto", Some(0.2)))),
+            Some(1)
+        );
+        assert_eq!(check_run_by(None), None);
+    }
+
+    #[test]
+    fn an_agents_last_message_and_quiet_time_come_from_its_live_line() {
+        assert_eq!(
+            last_message(Some("  done with A  ")).as_deref(),
+            Some("done with A")
+        );
+        assert_eq!(last_message(Some("   ")), None);
+        assert_eq!(last_message(None), None);
+        assert_eq!(
+            last_message(Some(&"x".repeat(500)))
+                .unwrap()
+                .chars()
+                .count(),
+            400
+        );
+        let at = |s: i64| DateTime::<Utc>::from_timestamp(s, 0).unwrap();
+        assert_eq!(quiet_secs(Some(at(90)), at(100), at(130)), 40);
+        assert_eq!(quiet_secs(None, at(100), at(130)), 30);
+        assert_eq!(quiet_secs(Some(at(200)), at(100), at(130)), 0);
+    }
 
     #[tokio::test]
     async fn an_excerpt_is_the_line_with_three_either_side() {

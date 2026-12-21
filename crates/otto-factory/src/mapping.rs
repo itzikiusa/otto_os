@@ -123,7 +123,7 @@ pub fn checks(snap: &FlowRunSnapshot) -> Vec<FactoryCheck> {
                     .clone()
                     .or_else(|| last.and_then(|e| e.command.clone())),
                 status: check_status(c.status).into(),
-                run_by: honest::check_run_by(c, last),
+                run_by: honest::check_run_by(last),
                 exit_code: last.and_then(|e| e.exit_code),
                 duration_secs: honest::check_duration_secs(last),
                 output_tail: last
@@ -257,7 +257,7 @@ fn agent_stage(a: &ThreadFlowAgent) -> FactoryStage {
     }
 }
 
-/// Seconds without a heartbeat before a working agent shows as quiet.
+/// Seconds without activity before a working agent shows as quiet.
 const QUIET_SECS: u64 = 120;
 
 pub fn agents(snap: &FlowRunSnapshot, now: DateTime<Utc>) -> Vec<FactoryAgent> {
@@ -265,7 +265,7 @@ pub fn agents(snap: &FlowRunSnapshot, now: DateTime<Utc>) -> Vec<FactoryAgent> {
         .map(|a| {
             let live = a.finished_at.is_none();
             let quiet_secs = if live {
-                (now - a.last_heartbeat_at).num_seconds().max(0) as u64
+                honest::agent_quiet_secs(a, now)
             } else {
                 0
             };

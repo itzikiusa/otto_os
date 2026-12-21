@@ -59,6 +59,13 @@ pub(crate) fn snap(status: RunStatus) -> FlowRunSnapshot {
             pull_requests: Vec::new(),
             review_scores: Vec::new(),
             attachments: Vec::new(),
+            outcome: None,
+            branch: None,
+            base_branch: None,
+            base_sha: None,
+            worktree_path: None,
+            branches: Vec::new(),
+            branch_notice: None,
         },
         steps,
         tasks: Vec::new(),
@@ -97,6 +104,8 @@ fn question(id: &str, text: &str, blocking: bool) -> ThreadFlowQuestion {
         blocking,
         created_at: Utc::now(),
         answered_at: None,
+        auto_answer_at: None,
+        recommended: None,
     }
 }
 
