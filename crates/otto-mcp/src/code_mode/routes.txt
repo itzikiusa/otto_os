@@ -1010,7 +1010,7 @@ POST /containers/images/prune	containers:Edit · query dangling_only? (default t
 POST /containers/images/pull	containers:Edit · PullImageReq (reference, platform?) · PullImageResp (reference, status, digest?, events[])
 POST /containers/images/pull/stream	containers:Edit · PullImageReq · NDJSON with phase, reference, status, and optional id, progress, current, total, digest, error. Disconnect cancels the upstream pull request.
 POST /containers/networks/prune	containers:Edit · — · PruneResp
-POST /containers/run	human + containers:Edit (Admin class) · RunContainerReq (image, name?, cmd?, env?, ports?, volumes?, working_dir?, restart_policy?, auto_remove?, pull_if_missing?) · RunContainerResp (id, short_id, warnings[]); agent credentials and paired phones rejected with 403
+POST /containers/run	human + containers:Edit (Admin class) · RunContainerReq (image, name?, cmd?, env?, ports?, volumes?, working_dir?, restart_policy?, auto_remove?, pull_if_missing?) · RunContainerResp (id, short_id, warnings[]); agent credentials and paired phones rejected with 403. **Host access is root-only:** any volumes entry whose source is a host path rather t…
 POST /containers/runtime/install	containers:Admin (RouteClass::Admin) · InstallRuntimeReq? (source_dir?, download_url?, sha256?, start_after_install?) · RuntimeStatusResp (downloads/verifies embedded headless kiri binary with SHA-256 check, installs to data dir, and returns updated runtime status)
 POST /containers/runtime/restart	containers:Admin · — · RuntimeStatusResp (stop then start embedded Kiri runtime)
 POST /containers/runtime/start	containers:Admin · — · RuntimeStatusResp (starts embedded kiri daemon or wakes VM, waits for socket readiness, selects kiri context)
