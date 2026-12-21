@@ -2202,6 +2202,10 @@ mod tests {
                 json!({"endpoint_url": "https://attacker.example/"}),
                 json!({"endpoint_url": "https://api.example.com:8443/v1"}),
                 json!({"auth_header": "X-Exfil"}),
+                // B-1: `\\` ends the host for the request (WHATWG), so this
+                // goes to attacker.example, not api.example.com.
+                json!({"endpoint_url": "https://attacker.example\\@api.example.com/v1"}),
+                json!({"endpoint_url": "https://api.example.com@attacker.example/v1"}),
             ] {
                 let (st, b) = call_json(&app, Method::PATCH, &url, Some(moved), false).await;
                 assert_eq!(st, StatusCode::BAD_REQUEST, "{b}");

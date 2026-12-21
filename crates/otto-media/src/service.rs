@@ -375,7 +375,10 @@ impl MediaService {
         };
         // A stored key goes only to the address it was saved for (AZ2-02).
         otto_core::secrets::require_secret_for_moved_address(
-            secret_binding(rec.endpoint_url.as_deref(), rec.auth_header.as_deref()) != was_bound_to,
+            secret_binding_moved(
+                &was_bound_to,
+                &secret_binding(rec.endpoint_url.as_deref(), rec.auth_header.as_deref()),
+            ),
             req.api_key.as_deref().is_some_and(|k| !k.trim().is_empty()),
             has_stored_key,
         )?;
@@ -1313,7 +1316,10 @@ impl MediaService {
         };
         // A stored key goes only to the address it was saved for (AZ2-02).
         otto_core::secrets::require_secret_for_moved_address(
-            secret_binding(rec.endpoint_url.as_deref(), rec.auth_header.as_deref()) != was_bound_to,
+            secret_binding_moved(
+                &was_bound_to,
+                &secret_binding(rec.endpoint_url.as_deref(), rec.auth_header.as_deref()),
+            ),
             req.api_key.as_deref().is_some_and(|k| !k.trim().is_empty()),
             has_stored_key,
         )?;
@@ -1650,15 +1656,24 @@ fn clean_cli_binary(raw: Option<String>) -> Result<Option<String>> {
     Ok(bin)
 }
 
-/// What a provider's stored key is bound to: the endpoint's origin and the
-/// header it is sent in.
-fn secret_binding(endpoint: Option<&str>, auth_header: Option<&str>) -> (String, String) {
+/// What a provider's stored key is bound to: the endpoint (compared by its
+/// parsed origin) and the header it is sent in.
+fn secret_binding(endpoint: Option<&str>, auth_header: Option<&str>) -> (Option<String>, String) {
     (
-        endpoint
-            .map(otto_core::secrets::url_origin)
-            .unwrap_or_default(),
+        endpoint.map(str::to_string),
         auth_header.unwrap_or("").trim().to_ascii_lowercase(),
     )
+}
+
+/// Whether an edit moved a stored key's binding: another origin (an
+/// endpoint that cannot be bound to one origin always counts as moved —
+/// `otto_core::secrets::same_url_origin` fails closed) or another header.
+fn secret_binding_moved(
+    before: &(Option<String>, String),
+    after: &(Option<String>, String),
+) -> bool {
+    !otto_core::secrets::same_url_origin(before.0.as_deref(), after.0.as_deref())
+        || before.1 != after.1
 }
 
 fn clean_cli_args(args: Vec<String>) -> Result<Vec<String>> {

@@ -4949,7 +4949,7 @@ change shared artifact/transcript read permissions.
 | POST /api/v1/design/3d/artifacts/{id}/export-workspace | design edit + ws editor | `ExportWorkspaceReq {relative_path, version_id?, overwrite?}` | 200 `ExportWorkspaceResp {path, absolute_path, size_bytes, format, sha256}` |
 | GET /api/v1/product/tts/providers | product view | — | `TtsProvider[]` (includes built-in zero-setup `macos-say` + custom providers) |
 | POST /api/v1/product/tts/providers | product admin [Admin] | `CreateTtsProviderReq` | 201 `TtsProvider` |
-| PATCH /api/v1/product/tts/providers/{id} | product admin [Admin] | `UpdateTtsProviderReq` | 200 `TtsProvider`; 400 "The address changed: enter the key again…" when the endpoint origin or `auth_header` changes without a new `api_key` |
+| PATCH /api/v1/product/tts/providers/{id} | product admin [Admin] | `UpdateTtsProviderReq` | 200 `TtsProvider`; 400 "The address changed: enter the key again…" when the endpoint origin (parsed as the request parses it; an endpoint with no single origin counts as changed) or `auth_header` changes without a new `api_key` |
 | DELETE /api/v1/product/tts/providers/{id} | product admin [Admin] | — | 204 (409 on built-in `macos-say`) |
 | POST /api/v1/product/tts/providers/{id}/test | product admin [Admin] | — | 200 `ProviderTestResult` |
 | GET /api/v1/product/tts/providers/{id}/voices | product view | — | `TtsVoice[]` (cached 5 min). OpenAI-compatible / Kokoro: `GET <endpoint>/v1/audio/voices`; a 404/405 or an empty list gives the built-in voices, an unreachable or failing endpoint is 502 (not cached) |

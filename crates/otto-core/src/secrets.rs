@@ -87,21 +87,41 @@ pub fn require_secret_for_moved_address(
     Ok(())
 }
 
-/// `scheme://host[:port]` of a URL, lower-cased — what a secret is bound to.
-/// Path, query, fragment and userinfo are ignored; an unparseable value is
-/// returned trimmed and lower-cased as-is (so any change still counts).
-pub fn url_origin(url: &str) -> String {
-    let s = url.trim().to_ascii_lowercase();
-    let Some((scheme, rest)) = s.split_once("://") else {
-        return s;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = match (scheme, host.strip_suffix(":443"), host.strip_suffix(":80")) {
-        ("https", Some(h), _) | ("http", _, Some(h)) => h,
-        _ => host,
-    };
-    format!("{scheme}://{host}")
+/// `scheme://host[:port]` of a URL — what a secret is bound to — derived by
+/// the WHATWG parser the request itself uses (reqwest is built on `url`), so
+/// the host compared here is the host the secret would be sent to: `\\` is a
+/// path separator in http(s), userinfo is dropped, case and a default port
+/// are normalised, an IDN host is compared in punycode. Path, query and
+/// fragment are ignored.
+///
+/// `None` when the value cannot be bound to one origin: it does not parse,
+/// it has an opaque origin (a non-special scheme such as `foo:` or `data:`,
+/// whose origins would all serialise as `"null"`), or it carries whitespace
+/// or a control character inside (the parser silently drops a tab or
+/// newline — refuse to guess). Compare with [`same_url_origin`], which treats
+/// `None` as a change.
+pub fn url_origin(url: &str) -> Option<String> {
+    let s = url.trim();
+    if s.is_empty() || s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let origin = url::Url::parse(s).ok()?.origin();
+    origin.is_tuple().then(|| origin.ascii_serialization())
+}
+
+/// Whether two addresses are the same origin for a stored secret. Fails
+/// closed: if either side has no origin ([`url_origin`] is `None`), the
+/// address counts as changed. Two absent addresses (`None`, no URL at all)
+/// are the same.
+pub fn same_url_origin(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => matches!(
+            (url_origin(a), url_origin(b)),
+            (Some(x), Some(y)) if x == y
+        ),
+        _ => false,
+    }
 }
 
 /// Replace an entity's secret without ever leaving the row and the Keychain
@@ -258,15 +278,74 @@ mod tests {
         assert!(require_secret_for_moved_address(true, false, false).is_ok());
         assert!(require_secret_for_moved_address(false, false, true).is_ok());
         assert_eq!(
-            url_origin("HTTPS://Api.X.com:443/v1?q"),
-            "https://api.x.com"
+            url_origin("HTTPS://Api.X.com:443/v1?q").as_deref(),
+            Some("https://api.x.com")
         );
-        assert_eq!(url_origin("https://u:p@a.com/x"), "https://a.com");
-        assert_ne!(
-            url_origin("https://a.com"),
-            url_origin("https://a.com:8443")
+        assert_eq!(
+            url_origin("https://u:p@a.com/x").as_deref(),
+            Some("https://a.com")
         );
-        assert_ne!(url_origin("https://a.com"), url_origin("https://evil.com"));
+        assert!(!same_url_origin(
+            Some("https://a.com"),
+            Some("https://a.com:8443")
+        ));
+        assert!(!same_url_origin(
+            Some("https://a.com"),
+            Some("https://evil.com")
+        ));
+    }
+
+    /// B-1: the origin is the one the request goes to (WHATWG parsing, as
+    /// reqwest does), and anything that cannot be bound to one origin counts
+    /// as a changed address.
+    #[test]
+    fn the_secret_origin_is_the_host_the_request_reaches() {
+        let same = |a: &str, b: &str| same_url_origin(Some(a), Some(b));
+        // `\` is a path separator for http(s): the host is evil.com.
+        assert_eq!(
+            url_origin("https://evil.com\\@api.x.com").as_deref(),
+            Some("https://evil.com")
+        );
+        assert!(!same("https://evil.com\\@api.x.com", "https://api.x.com"));
+        // Userinfo is not the host.
+        assert!(!same("https://api.x.com@evil.com", "https://api.x.com"));
+        assert!(same("https://user:pw@api.x.com/v1", "https://api.x.com"));
+        // Case and the default port are normalised; another port is not.
+        assert!(same("HTTPS://API.X.COM/v1", "https://api.x.com"));
+        assert!(same("https://api.x.com:443", "https://api.x.com"));
+        assert!(same("http://api.x.com:80/", "http://api.x.com"));
+        assert!(!same("https://api.x.com:8443", "https://api.x.com"));
+        assert!(!same("http://api.x.com", "https://api.x.com"));
+        // A trailing dot is another host name to the parser: changed.
+        assert!(!same("https://api.x.com.", "https://api.x.com"));
+        // IDN hosts compare in punycode.
+        assert!(same(
+            "https://bücher.example",
+            "https://xn--bcher-kva.example"
+        ));
+        assert!(!same("https://bucher.example", "https://bücher.example"));
+        // Surrounding whitespace is trimmed; whitespace or a control inside
+        // (which the parser would silently drop) is refused.
+        assert!(same("  https://api.x.com/ \n", "https://api.x.com"));
+        for bad in [
+            "https://api.x\t.com",
+            "https://api.x\n.com",
+            "https://api .x.com",
+            "https://api.x.com/\u{0}",
+        ] {
+            assert_eq!(url_origin(bad), None, "{bad:?}");
+            assert!(!same(bad, "https://api.x.com"), "{bad:?}");
+            assert!(!same(bad, bad), "{bad:?}");
+        }
+        // Unparsable or opaque: no origin, so always changed — even
+        // against itself.
+        for bad in ["api.x.com", "not a url", "", "data:text/plain,x", "foo:bar"] {
+            assert_eq!(url_origin(bad), None, "{bad:?}");
+            assert!(!same(bad, bad), "{bad:?}");
+        }
+        // No address on either side is no move.
+        assert!(same_url_origin(None, None));
+        assert!(!same_url_origin(None, Some("https://api.x.com")));
     }
 
     #[tokio::test]
