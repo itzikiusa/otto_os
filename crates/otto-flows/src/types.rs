@@ -361,6 +361,9 @@ pub struct FlowPresetConfig {
     /// A Security Review's set-up (the `security-audit` preset); `None` is
     /// the static source review.
     pub security: Option<crate::security::SecurityRunConfig>,
+    /// Otto runs command checks itself, sandboxed like an agent session,
+    /// instead of asking a verifier agent to run them (default on).
+    pub checks_run_by_daemon: bool,
 }
 
 /// A preset's standing check: the fields a person adds to a run by hand.
@@ -466,6 +469,7 @@ impl Default for FlowPresetConfig {
             explore_rounds: 4,
             checks: Vec::new(),
             security: None,
+            checks_run_by_daemon: true,
         }
     }
 }
@@ -820,6 +824,33 @@ pub struct CheckEvidence {
     /// The daemon's own API client run of an `api` check with requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api: Option<ApiCheckRun>,
+    /// Who ran the command: Otto itself (`engine/check_runner.rs`) or an
+    /// agent's turn, observed from its runtime. Rows from before the daemon
+    /// runner read as `agent`.
+    #[serde(default)]
+    pub run_by: CheckRunBy,
+    /// Wall-clock seconds of Otto's own run (lock wait excluded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<f64>,
+    /// Seconds Otto's run waited for the heavy-command lock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_wait_secs: Option<f64>,
+    /// Otto's run hit its timeout and its process group was killed.
+    #[serde(default)]
+    pub timed_out: bool,
+    /// Why Otto's sandboxed run could not decide the check ("needs a running
+    /// service"); it then waits for the person instead of a fixer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
+}
+
+/// Who ran a check's command.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckRunBy {
+    #[default]
+    Agent,
+    Otto,
 }
 
 /// A planned request of an `api` check, in the API client's step shape.

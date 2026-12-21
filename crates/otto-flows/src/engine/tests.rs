@@ -170,6 +170,7 @@ impl FlowAgentExecutor for MockFlowExecutor {
 }
 
 mod capacity;
+mod check_runner;
 mod factory;
 mod live;
 mod multirepo;
@@ -5214,6 +5215,11 @@ async fn checks_and_new_run_and_task_fields_round_trip_through_the_store() {
         session_id: Some("verifier-1".into()),
         at: now,
         api: None,
+        run_by: CheckRunBy::Agent,
+        duration_secs: None,
+        lock_wait_secs: None,
+        timed_out: false,
+        blocked: None,
     }];
     check.triage = Some(CheckTriage {
         why: "a synchronous read".into(),

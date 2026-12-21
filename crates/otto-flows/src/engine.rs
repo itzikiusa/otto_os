@@ -12,6 +12,7 @@ use crate::token_opt::{blobs, build_context_digest, clip, git_root, is_owned, tr
 use crate::types::*;
 
 mod agents;
+mod check_runner;
 mod directions;
 mod discovery;
 mod moonshot;
@@ -21,6 +22,8 @@ mod review;
 mod scheduling;
 mod tasks;
 mod verify;
+
+pub use check_runner::CheckHost;
 
 pub(crate) use record::RECORD_STEP;
 pub(crate) use verify::evidence_type;

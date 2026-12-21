@@ -87,6 +87,8 @@ export interface FlowPresetConfig {
   checks: FlowPresetCheck[];
   /** Security Review with live targets (the `security-audit` preset); absent = static review. */
   security?: SecurityRunConfig | null;
+  /** Otto runs command checks itself, sandboxed like a session (default true). */
+  checks_run_by_daemon?: boolean;
 }
 
 /** A preset's standing check: the fields a person adds to a run by hand. */
@@ -383,7 +385,7 @@ export interface FlowCheckEvidence {
   summary: string;
   command: string | null;
   exit_code: number | null;
-  /** At most 2 KiB. */
+  /** At most 2 KiB from an agent's run; 8 KiB (head and tail, redacted) from Otto's. */
   output_tail: string;
   value: number | null;
   /** Names in the evidence store; round 0 (a task's own verification) names them `folder/name`. */
@@ -392,7 +394,19 @@ export interface FlowCheckEvidence {
   at: string;
   /** An `api` check with requests: the daemon's run (absent otherwise). */
   api?: FlowApiCheckRun;
+  /** Who ran the command; rows from before Otto's runner read `agent`. */
+  run_by?: FlowCheckRunBy;
+  /** Otto's run: wall-clock seconds, lock wait excluded. */
+  duration_secs?: number | null;
+  /** Otto's run: seconds waited for the heavy-command lock. */
+  lock_wait_secs?: number | null;
+  /** Otto's run hit its time limit and was killed. */
+  timed_out?: boolean;
+  /** What Otto's sandboxed run lacked ("network access"); the person decides. */
+  blocked?: string | null;
 }
+
+export type FlowCheckRunBy = 'otto' | 'agent';
 
 export interface FlowCheckTriage {
   why: string;

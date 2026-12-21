@@ -8614,7 +8614,8 @@ the preceding Git source checkpoint.
 `instructions`, `discovery_passes` (1..=10, default 1), `finding_target`
 (0..=500, default 0), `speedup_target` (null or a multiplier greater than 1
 up to 10000), `verify_fix_rounds` (0..=20, default 3),
-`pause_after_planning` (default false), `explore_on_miss` and
+`pause_after_planning` (default false), `checks_run_by_daemon` (default
+true: the daemon runs command checks itself), `explore_on_miss` and
 `keep_only_measured_wins` (default false), `min_gain_pct` (0..=1000, default
 5), `explore_rounds` (0..=20, default 4) and `checks` (default `[]`, at
 most 100): a preset's standing checks, each `{title, detail?, kind, priority,
@@ -8779,7 +8780,11 @@ recording; the blueprint may link but never drop or edit them). `attempts` count
 `rounds_allowed` starts at `verify_fix_rounds`. `preexisting` marks a check
 that failed on the untouched baseline. `evidence` keeps the last three rounds
 of `{round, kind, passed, summary, command, exit_code, output_tail, value,
-files, session_id, at, api?}` (kind `command`, `http`, `image`, `metric` or
+files, session_id, at, api?, run_by, duration_secs?, lock_wait_secs?,
+timed_out, blocked?}` (`run_by` `otto` when the daemon ran the command
+itself, else `agent` — the default for rows stored before it; Otto's runs
+add `duration_secs`, `lock_wait_secs`, `timed_out`, and `blocked` with what
+the sandboxed run lacked, which sends the check to the person; kind `command`, `http`, `image`, `metric` or
 `note`). Round `0` on an agent-verified check is the verification of the
 task it is linked to alone, on that task's copy before integration (no
 attempt counted; kept beside the last three rounds; the Verify stage verifies

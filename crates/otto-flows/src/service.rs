@@ -77,6 +77,9 @@ pub struct FlowsService {
     resource_notices: std::sync::Mutex<HashSet<Id>>,
     /// The daemon side of a Security Review (targets, the checks, cases).
     security: std::sync::OnceLock<Arc<dyn crate::security::SecurityHost>>,
+    /// The sandbox and login `PATH` Otto runs command checks with; without
+    /// it every check goes to the verifier agent.
+    checks: std::sync::OnceLock<Arc<dyn crate::engine::CheckHost>>,
 }
 
 impl FlowsService {
@@ -100,6 +103,7 @@ impl FlowsService {
             integration: otto_core::keyed_lock::KeyedLocks::new(),
             resource_notices: std::sync::Mutex::default(),
             security: std::sync::OnceLock::new(),
+            checks: std::sync::OnceLock::new(),
         });
         service.watch_lock();
         service
@@ -1371,6 +1375,11 @@ impl FlowsService {
                         session_id: None,
                         at: now,
                         api: None,
+                        run_by: CheckRunBy::Agent,
+                        duration_secs: None,
+                        lock_wait_secs: None,
+                        timed_out: false,
+                        blocked: None,
                     };
                     match decision {
                         CheckDecisionKind::Passed | CheckDecisionKind::Fails if !human => {
@@ -2213,4 +2222,15 @@ pub(crate) fn checkpoint(
     value: impl serde::Serialize,
 ) {
     out.push(("checkpoint", json!({"key": key, "value": value})));
+}
+
+impl FlowsService {
+    /// Let Otto run command checks itself (`engine/check_runner.rs`).
+    pub fn set_check_host(&self, host: Arc<dyn crate::engine::CheckHost>) {
+        let _ = self.checks.set(host);
+    }
+
+    pub(crate) fn check_host(&self) -> Option<&Arc<dyn crate::engine::CheckHost>> {
+        self.checks.get()
+    }
 }

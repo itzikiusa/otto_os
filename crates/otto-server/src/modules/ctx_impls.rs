@@ -1209,3 +1209,27 @@ impl Spawner for PtySpawner {
 // ---------------------------------------------------------------------------
 // Orchestrator routes (contract #23, #24)
 // ---------------------------------------------------------------------------
+
+/// Otto's own Thread Flow command checks: a session's sandbox decision and
+/// profile for the provider and folder, and the cached login-shell `PATH`.
+pub struct FlowCheckHost {
+    pub manager: Arc<otto_sessions::SessionManager>,
+    pub ide: Arc<otto_ide::IdeEngine>,
+}
+
+#[async_trait::async_trait]
+impl otto_flows::CheckHost for FlowCheckHost {
+    async fn sandbox(
+        &self,
+        provider: &str,
+        cwd: &std::path::Path,
+    ) -> Option<otto_sandbox::SandboxPolicy> {
+        self.manager.process_sandbox_policy(provider, cwd).await
+    }
+    fn login_path(&self) -> Option<String> {
+        self.ide
+            .environments
+            .cached_shell_env_snapshot()
+            .remove("PATH")
+    }
+}

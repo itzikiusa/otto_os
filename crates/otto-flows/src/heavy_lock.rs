@@ -267,9 +267,103 @@ impl Ticket {
     }
 }
 
+/// A heavy check command Otto runs itself holds the lock through this: the
+/// same FIFO queue agents wait in, so a daemon-run `cargo test --workspace`
+/// never builds beside an agent's. Dropping it releases the lock.
+pub(crate) struct CommandLease {
+    lock: Arc<HeavyLockManager>,
+    holder: Id,
+    /// How long the command waited in the queue.
+    pub(crate) waited: Duration,
+}
+
+impl Drop for CommandLease {
+    fn drop(&mut self) {
+        self.lock.remove_agent(&self.holder);
+    }
+}
+
+impl HeavyLockManager {
+    /// Queue command `label` of run `run_id` (shown as holder `holder`) and
+    /// wait for the lock. `None` when `cancel` resolved first; the place in
+    /// the queue is given up then.
+    pub(crate) async fn hold_for_command(
+        self: &Arc<Self>,
+        run_id: &str,
+        holder: Id,
+        label: &str,
+        cancel: impl std::future::Future<Output = ()>,
+    ) -> Result<Option<CommandLease>> {
+        let label = label.trim();
+        let end = label.floor_char_boundary(300);
+        let mut ticket = self.enqueue(AcquireHeavyLockReq {
+            run_id: run_id.into(),
+            agent_id: holder.clone(),
+            command_label: if label.is_empty() {
+                "check".into()
+            } else {
+                label[..end].into()
+            },
+            timeout_secs: None,
+        })?;
+        let started = Instant::now();
+        tokio::select! {
+            biased;
+            () = cancel => Ok(None),
+            granted = ticket.acquire(None) => {
+                granted?;
+                ticket.deliver();
+                Ok(Some(CommandLease {
+                    lock: self.clone(),
+                    holder,
+                    waited: started.elapsed(),
+                }))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_daemon_command_waits_in_the_agents_queue_and_releases_on_drop() {
+        let lock = Arc::new(HeavyLockManager::default());
+        let mut agent = queue(&lock, "builder");
+        agent.acquire(None).await.unwrap();
+        agent.deliver();
+        let waiter = {
+            let lock = lock.clone();
+            tokio::spawn(async move {
+                lock.hold_for_command(
+                    "run",
+                    "otto-check-1".into(),
+                    "cargo test",
+                    std::future::pending(),
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(lock.status().waiting[0].command_label, "cargo test");
+        lock.remove_agent("builder");
+        let lease = waiter.await.unwrap().unwrap().unwrap();
+        assert!(lease.waited >= Duration::from_millis(40));
+        assert_eq!(lock.status().holder.unwrap().agent_id, "otto-check-1");
+        drop(lease);
+        assert!(lock.status().holder.is_none());
+        // A cancelled wait leaves the queue.
+        let mut busy = queue(&lock, "busy");
+        busy.acquire(None).await.unwrap();
+        busy.deliver();
+        let cancelled = lock
+            .hold_for_command("run", "otto-check-2".into(), "x", async {})
+            .await
+            .unwrap();
+        assert!(cancelled.is_none());
+        assert_eq!(lock.status().queue_depth, 0);
+    }
 
     fn queue(lock: &Arc<HeavyLockManager>, agent: &str) -> Ticket {
         lock.enqueue(AcquireHeavyLockReq {

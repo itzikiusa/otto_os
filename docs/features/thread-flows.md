@@ -198,6 +198,41 @@ Selecting another evidence file opens a preview inside Otto. Text logs
 show up to the first 128 KiB as plain text. Use **Download** for the full
 file or to open binary evidence in a compatible app.
 
+### Run by Otto
+
+Command checks are run by Otto itself, not by a verifier agent (the
+preset's `checks_run_by_daemon`, on by default). A pass then costs seconds
+of machine time and no agent turn; the evidence says **Run by Otto · 6s**
+(an agent-run check says **Run by the agent**).
+
+- **Same confinement as a session.** The command runs as `/bin/sh -c` with
+  the Seatbelt profile a session of the verifier's provider would get in that
+  folder (Settings → process sandbox). With the sandbox off for sessions it
+  runs unconfined, as an agent would — never with more than an agent's
+  privileges. The daemon's environment is scrubbed; `PATH` is the cached
+  login shell's, so `cargo` and `npm` resolve.
+- **Where.** In the round's checkout of the tree being verified, else the
+  run's folder.
+- **Limits.** 10 minutes per command, 30 for a heavy one (a workspace build,
+  a benchmark), which also waits its turn at the heavy-command lock agents
+  use. At most two light commands run at once. A timeout, a pause or a
+  cancel kills the command's whole process group. Identical commands across
+  checks run once.
+- **Output.** The first 1 KiB and the end, at most 8 KiB, with secrets
+  redacted as in transcripts.
+- **Failures.** A failure goes to the builder or a fixer with the command,
+  exit code and output; afterwards Otto runs only the failed checks again
+  (plus passes whose tasks' files a fix changed). A failing check is also
+  run once on the starting tree: if it fails there too it is marked
+  pre-existing, not charged to the change.
+- **Blocked.** When the command could not start (not installed), the sandbox
+  denied it, or it needs network, a running service or a variable — and no
+  test runner judged it — the check shows **Blocked: needs …** and waits for
+  your decision instead of looping through fixes.
+
+Checks that are not commands (screenshots, API runs, inspections, judgement)
+keep the verifier agent.
+
 ### When a check keeps failing
 
 A failing check goes back to the agents as a fix task with its evidence. Each
