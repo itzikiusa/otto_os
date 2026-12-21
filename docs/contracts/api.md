@@ -108,7 +108,7 @@ connection library unusable for every non-root account.)
 | 31 | GET /api/v1/git/accounts | member | — | `GitAccount[]` (own accounts only; token never present) |
 | 32 | POST /api/v1/git/accounts | member | CreateGitAccountReq | GitAccount — `api_base_url` (here, on PATCH when changed, and on `/git/accounts/test`) must be an `https` URL with no credentials, query or fragment, whose host is not loopback / link-local (cloud metadata) / unspecified, literally or by DNS — `400` otherwise. Private ranges are allowed (self-hosted forges); plain `http` only when the daemon runs with `OTTO_GIT_ALLOW_HTTP_API=1` |
 | 33 | DELETE /api/v1/git/accounts/{id} | member (owner) | — | 204 |
-| 33a | PATCH /api/v1/git/accounts/{id} | member (owner) | `UpdateGitAccountReq {label?, username?, namespace?, api_base_url?, token?}` — `namespace`/`api_base_url` `""` clears; a non-empty `token` rotates the Keychain secret (the old secret is deleted only after the row points at the new one), empty/absent keeps it | GitAccount |
+| 33a | PATCH /api/v1/git/accounts/{id} | member (owner) | `UpdateGitAccountReq {label?, username?, namespace?, api_base_url?, token?, token_expires_at?}` — `namespace`/`api_base_url` `""` clears; `token_expires_at` is tri-state: absent keeps, `null` clears, an ISO timestamp sets; a non-empty `token` rotates the Keychain secret (the old secret is deleted only after the row points at the new one), empty/absent keeps it | GitAccount |
 | 34 | GET /api/v1/workspaces/{id}/repos | ws viewer | — | `Repo[]` |
 | 35 | POST /api/v1/workspaces/{id}/repos | ws editor | AddRepoReq | Repo (clone runs async; Notice events report progress/done) |
 | 36 | DELETE /api/v1/repos/{id} | ws editor | — | 204 (unregisters; never deletes files) |
@@ -4461,7 +4461,9 @@ Notes:
 - `ClusterOverview` now includes optional `under_replicated_partitions` (ISR < replicas)
   and `leadership_imbalance` (coefficient of variation of leader counts per broker, 0=balanced).
 - `GroupResetReq` body: `{mode: 'earliest'|'latest'|'offset'|'timestamp', offset?: number,
-  timestamp_ms?: number, topic?: string, confirm?: boolean}`. Mutations on guarded clusters
+  timestamp_ms?: number, topic?: string, confirm?: boolean}`. `timestamp_ms` (epoch ms, ≥ 0) is
+  **required** when `mode = 'timestamp'` — without it the reset and its `?dry_run` answer **400**
+  `"timestamp mode needs timestamp_ms (epoch milliseconds)"`. Mutations on guarded clusters
   (production / read-only) require `confirm: true`. Writes an audit row to `broker_write_audit`.
 - `ProduceReq` now honors `headers: MessageHeader[]`, `key_base64: bool`, `value_base64: bool`
   (already in the DTO). A tombstone is produced by sending an empty string `value` with
@@ -8487,14 +8489,14 @@ Local container console backed by any Docker Engine API v1.47 Unix socket (Docke
 | POST /containers/images/pull/stream | containers:Edit | `PullImageReq` | NDJSON with `phase`, `reference`, `status`, and optional `id`, `progress`, `current`, `total`, `digest`, `error`. Disconnect cancels the upstream pull request. |
 | POST /containers/images/prune | containers:Edit | query `dangling_only?` (default `true`) | `PruneResp` |
 | GET /containers/images/{id} | containers:View | — (`id` is an image ID or URL-encoded reference such as `mongo%3A8`) | `ImageInspectResp` (`id`, `exposed_ports[]` — the image's `Config.ExposedPorts` keys such as `27017/tcp`, sorted by port; never its `Env`); 404 when the image is not local |
-| DELETE /containers/images/{id} | containers:Edit | query `force?` | `ContainerActionResp` |
+| DELETE /containers/images/{id} | containers:Edit | query `force?`, `expected_engine?` | `ContainerActionResp`. `expected_engine?` = `<active_context>::<socket_path>` from `GET /containers/status` (the engine the person confirmed); **409** `context_changed: …` when another engine is active, nothing is removed. Absent = no check |
 | GET /containers/volumes | containers:View | — | `VolumesListResp` (`volumes[]`); each volume can carry `usage_unknown`. |
-| POST /containers/volumes/prune | containers:Edit | — | `PruneResp` |
-| DELETE /containers/volumes/{name} | containers:Edit | query `force?` | `ContainerActionResp` |
+| POST /containers/volumes/prune | containers:Edit | query `expected_engine?` | `PruneResp`. `expected_engine?` = `<active_context>::<socket_path>` from `GET /containers/status` (the engine the person confirmed); **409** `context_changed: …` when another engine is active, nothing is removed. Absent = no check |
+| DELETE /containers/volumes/{name} | containers:Edit | query `force?`, `expected_engine?` | `ContainerActionResp`. `expected_engine?` = `<active_context>::<socket_path>` from `GET /containers/status` (the engine the person confirmed); **409** `context_changed: …` when another engine is active, nothing is removed. Absent = no check |
 | GET /containers/networks | containers:View | — | `NetworksListResp` (`networks[]`) |
 | POST /containers/networks/prune | containers:Edit | — | `PruneResp` |
 | DELETE /containers/networks/{id} | containers:Edit | — | `ContainerActionResp` |
-| POST /containers/system/prune | containers:Edit | `SystemPruneReq?` (`include_volumes?`, `all_unused_images?`) | `SystemPruneResp`. `errors: [{phase, error}]` describes failed phases alongside successful results. |
+| POST /containers/system/prune | containers:Edit | query `expected_engine?`; `SystemPruneReq?` (`include_volumes?`, `all_unused_images?`) | `SystemPruneResp`. `expected_engine?` = `<active_context>::<socket_path>` from `GET /containers/status` (the engine the person confirmed); **409** `context_changed: …` when another engine is active, nothing is removed. Absent = no check. `errors: [{phase, error}]` describes failed phases alongside successful results. |
 
 ## Thread Flows
 
