@@ -460,7 +460,7 @@ pub(crate) async fn confined_checkout(root: &std::path::Path, cwd: &str) -> Resu
         })
     {
         return Err(Error::Forbidden(
-            "flow checkout must be within the workspace".into(),
+            "this repository is outside the workspace folder; a run can only work in a repository inside it".into(),
         ));
     }
     cwd.into_os_string()

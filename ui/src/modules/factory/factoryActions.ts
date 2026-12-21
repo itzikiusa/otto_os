@@ -21,7 +21,7 @@ const CONTROL_VERB: Record<FactoryControlAction, string> = { pause: 'pause', res
 const CONTROL_DONE: Record<FactoryControlAction, string> = { pause: 'Paused', resume: 'Resumed', stop: 'Stopped', retry: 'Retrying' };
 
 /** Pause / resume / stop / retry. Stop asks first. Resolves true when it went through. */
-export async function controlItem(d: Pick<FactoryItemDetail, 'id' | 'key' | 'title'>, action: FactoryControlAction): Promise<boolean> {
+export async function controlItem(d: Pick<FactoryItemDetail, 'id' | 'key' | 'title'>, action: FactoryControlAction, done: string = CONTROL_DONE[action]): Promise<boolean> {
   if (action === 'stop') {
     const ok = await confirmer.ask(`Agents stop working on ${d.key} “${d.title}”. The branch and any pull request stay as they are; a stopped item can’t be resumed.`, {
       title: `Stop ${d.key}?`,
@@ -32,7 +32,7 @@ export async function controlItem(d: Pick<FactoryItemDetail, 'id' | 'key' | 'tit
   }
   try {
     factory.put(await factoryApi.controlFactoryItem(d.id, { action }));
-    toasts.success(`${CONTROL_DONE[action]} ${d.key}`);
+    toasts.success(`${done} ${d.key}`);
     return true;
   } catch (e) {
     toastError(`Couldn’t ${CONTROL_VERB[action]} ${d.key}`, e);

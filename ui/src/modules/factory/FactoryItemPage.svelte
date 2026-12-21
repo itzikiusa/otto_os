@@ -10,6 +10,7 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import Badge from '../../lib/components/Badge.svelte';
+  import Icon from '../../lib/components/Icon.svelte';
   import StageRail from '../../lib/components/run/StageRail.svelte';
   import GateCard from '../../lib/components/run/GateCard.svelte';
   import ResultSummary from '../../lib/components/run/ResultSummary.svelte';
@@ -114,7 +115,9 @@
     const finished = isFinished(d.state);
     return [
       ...(d.state === 'paused' ? [{ label: 'Resume', icon: 'play', action: () => void controlItem(d, 'resume') }] : []),
-      ...(!finished && d.state !== 'paused' ? [{ label: 'Pause', icon: 'pause', action: () => void controlItem(d, 'pause') }] : []),
+      // A queued item has no run yet: the daemon starts it on `resume` and refuses a pause.
+      ...(d.state === 'queued' ? [{ label: 'Start', icon: 'play', action: () => void controlItem(d, 'resume', 'Started') }] : []),
+      ...(!finished && d.state !== 'paused' && d.state !== 'queued' ? [{ label: 'Pause', icon: 'pause', action: () => void controlItem(d, 'pause') }] : []),
       ...(!finished ? [{ label: 'Stop…', icon: 'stop', danger: true, action: () => void controlItem(d, 'stop') }] : []),
       { separator: true },
       { label: 'Rename…', icon: 'edit', action: () => void renameItem(d) },
@@ -135,6 +138,9 @@
 <PageHeader title={d ? d.title : 'Work item'} subtitle={d ? `${d.key}${d.repo_name ? ` · ${d.repo_name}` : ''}` : undefined} {crumbs} {more}>
   {#snippet badge()}
     {#if word}<Badge tone={word.tone === 'danger' ? 'bad' : word.tone === 'warning' ? 'warn' : word.tone === 'success' ? 'ok' : 'neutral'} label={word.word} testid="item-state" />{/if}
+  {/snippet}
+  {#snippet actions()}
+    {#if d && d.state === 'queued'}<button type="button" class="btn small primary" data-testid="item-start" onclick={() => void controlItem(d, 'resume', 'Started')}><Icon name="play" size={12} /> Start</button>{/if}
   {/snippet}
 </PageHeader>
 
