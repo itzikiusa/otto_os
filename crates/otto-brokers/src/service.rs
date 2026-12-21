@@ -311,22 +311,34 @@ impl BrokersService {
         let row = self.repo.get(id).await?;
 
         // Secret handling: absent password = keep; non-empty = set; empty = clear.
-        let secret_ref = self
+        // A new password goes under a FRESH key; the superseded / cleared key is
+        // deleted only after the row update succeeds, and the fresh keys are
+        // deleted if it fails (R8) — the row and its passwords never disagree.
+        let mut change = SecretChanges::default();
+        let secret_ref = match self
             .secret_change(
-                id,
                 &secret_ref_for(id),
                 row.secret_ref.clone(),
                 req.sasl_password,
+                &mut change,
             )
-            .await?;
-        let sr_secret_ref = self
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return Err(change.rollback(&self.secrets, e).await),
+        };
+        let sr_secret_ref = match self
             .secret_change(
-                id,
                 &sr_secret_ref_for(id),
                 row.sr_secret_ref.clone(),
                 req.schema_registry_password,
+                &mut change,
             )
-            .await?;
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return Err(change.rollback(&self.secrets, e).await),
+        };
 
         let u = UpdateBrokerCluster {
             name: req.name,
@@ -349,7 +361,13 @@ impl BrokersService {
             environment: req.environment.map(|e| e.as_str().to_string()),
             read_only: req.read_only,
         };
-        let updated = self.repo.update(id, u).await?;
+        let updated = match self.repo.update(id, u).await {
+            Ok(u) => u,
+            Err(e) => return Err(change.rollback(&self.secrets, e).await),
+        };
+        for old in change.retire {
+            let _ = otto_core::secrets::delete_async(&self.secrets, &old).await;
+        }
         self.evict(id);
         Ok(row_to_cluster(updated))
     }
@@ -372,27 +390,30 @@ impl BrokersService {
         Ok(())
     }
 
-    /// Apply a secret change and return the repo three-state ref update.
+    /// Stage a secret change and return the repo three-state ref update. A
+    /// new value is written under a fresh key (recorded in `change.written`);
+    /// the key it supersedes, or a cleared one, goes to `change.retire` for
+    /// deletion once the row update has succeeded.
     async fn secret_change(
         &self,
-        id: &Id,
-        key: &str,
+        base_key: &str,
         existing: Option<String>,
         provided: Option<String>,
+        change: &mut SecretChanges,
     ) -> Result<Option<Option<String>>> {
         match provided {
             None => Ok(None), // keep
             Some(pw) if pw.is_empty() => {
                 // explicit clear
-                if let Some(r) = &existing {
-                    let _ = otto_core::secrets::delete_async(&self.secrets, r).await;
-                }
+                change.retire.extend(existing);
                 Ok(Some(None))
             }
             Some(pw) => {
-                let _ = id;
-                otto_core::secrets::put_async(&self.secrets, key, &pw).await?;
-                Ok(Some(Some(key.to_string())))
+                let key = format!("{base_key}-{}", otto_core::new_id());
+                otto_core::secrets::put_async(&self.secrets, &key, &pw).await?;
+                change.written.push(key.clone());
+                change.retire.extend(existing);
+                Ok(Some(Some(key)))
             }
         }
     }
@@ -2123,6 +2144,28 @@ fn selector_to_consume_req(sel: &ReplaySelector) -> Result<ConsumeReq> {
 
 /// Upper bound on the groups one alert evaluation describes, and on its time.
 const LAG_ALERT_MAX_GROUPS: usize = 20;
+/// The Keychain side of one cluster edit (see `update_cluster`).
+#[derive(Default)]
+struct SecretChanges {
+    /// Fresh keys written for this edit — deleted if the update fails.
+    written: Vec<String>,
+    /// Keys the edit supersedes or clears — deleted once it succeeded.
+    retire: Vec<String>,
+}
+
+impl SecretChanges {
+    async fn rollback(
+        self,
+        secrets: &Arc<dyn otto_core::secrets::SecretStore>,
+        e: otto_core::Error,
+    ) -> otto_core::Error {
+        for k in self.written {
+            let _ = otto_core::secrets::delete_async(secrets, &k).await;
+        }
+        e
+    }
+}
+
 const LAG_ALERT_EVAL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A described group's lag summed per topic, keyed `"{group}:{topic}"` (the
@@ -2913,5 +2956,90 @@ mod lag_alert_eval_tests {
         assert!(m.prometheus_available);
         assert_eq!(m.brokers.len(), 1);
         assert_eq!(m.brokers[0].memory_used_bytes, Some(2048.0));
+    }
+}
+
+#[cfg(test)]
+mod secret_swap_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Mem(Mutex<HashMap<String, String>>);
+    impl SecretStore for Mem {
+        fn get(&self, k: &str) -> Result<Option<String>> {
+            Ok(self.0.lock().unwrap().get(k).cloned())
+        }
+        fn put(&self, k: &str, v: &str) -> Result<()> {
+            self.0.lock().unwrap().insert(k.into(), v.into());
+            Ok(())
+        }
+        fn delete(&self, k: &str) -> Result<()> {
+            self.0.lock().unwrap().remove(k);
+            Ok(())
+        }
+    }
+
+    /// R8: a failed row update after a new password leaves the old password
+    /// paired with the old servers; a good one retires the superseded key.
+    #[tokio::test]
+    async fn a_failed_edit_keeps_the_old_password_with_the_old_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = otto_state::open(&dir.path().join("brokers.db"))
+            .await
+            .unwrap();
+        let user = otto_core::new_id();
+        sqlx::query("INSERT INTO users(id,username,password_hash,display_name,is_root,disabled,created_at) VALUES(?,?, 'hash','Fixture',1,0,strftime('%Y-%m-%dT%H:%M:%fZ','now'))")
+            .bind(&user).bind(&user).execute(&pool).await.unwrap();
+        let mem = Arc::new(Mem::default());
+        let svc = BrokersService::new(BrokerClustersRepo::new(pool.clone()), mem.clone(), None);
+        let req = |servers: &str, pw: &str| -> UpsertClusterReq {
+            serde_json::from_value(serde_json::json!({
+                "name": "k", "bootstrap_servers": servers, "security_protocol": "sasl_plaintext",
+                "sasl_mechanism": "scram_sha_256", "sasl_username": "u", "sasl_password": pw
+            }))
+            .unwrap()
+        };
+        let c = svc
+            .create_cluster(None, user, req("a:9092", "old-pw"))
+            .await
+            .unwrap();
+        let snapshot = mem.0.lock().unwrap().clone();
+        sqlx::query("CREATE TRIGGER fail_upd BEFORE UPDATE ON broker_clusters BEGIN SELECT RAISE(ABORT, 'boom'); END")
+            .execute(&pool).await.unwrap();
+        svc.update_cluster(&c.id, req("b:9092", "new-pw"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            *mem.0.lock().unwrap(),
+            snapshot,
+            "a failed edit touched the Keychain"
+        );
+        let row = svc.repo.get(&c.id).await.unwrap();
+        assert_eq!(row.bootstrap_servers, "a:9092");
+        assert_eq!(
+            mem.0
+                .lock()
+                .unwrap()
+                .get(row.secret_ref.as_deref().unwrap())
+                .map(String::as_str),
+            Some("old-pw")
+        );
+        sqlx::query("DROP TRIGGER fail_upd")
+            .execute(&pool)
+            .await
+            .unwrap();
+        svc.update_cluster(&c.id, req("b:9092", "new-pw"))
+            .await
+            .unwrap();
+        let row = svc.repo.get(&c.id).await.unwrap();
+        let all = mem.0.lock().unwrap().clone();
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert_eq!(
+            all.get(row.secret_ref.as_deref().unwrap())
+                .map(String::as_str),
+            Some("new-pw")
+        );
     }
 }

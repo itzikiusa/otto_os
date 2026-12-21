@@ -736,6 +736,39 @@ async fn connections_keep_the_token_to_its_address() {
     .await
     .unwrap_err();
     assert!(e.to_string().contains("paste the API token again"), "{e}");
+    // R8: a failed UPDATE after a new token leaves the stored token and the
+    // row's pointer as they were.
+    let sref = || async {
+        sqlx::query_scalar::<_, String>("SELECT secret_ref FROM argocd_connections WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap()
+    };
+    let before = sref().await;
+    sqlx::query(
+        "CREATE TRIGGER fail_upd BEFORE UPDATE ON argocd_connections BEGIN SELECT RAISE(ABORT, 'boom'); END",
+    )
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    connections::update(
+        &ctx,
+        &id,
+        PatchConnectionReq {
+            url: Some("https://cd.other.example/".into()),
+            token: Some("tok-2".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(sref().await, before);
+    assert_eq!(ctx.secrets.get(&before).unwrap().as_deref(), Some("tok-1"));
+    sqlx::query("DROP TRIGGER fail_upd")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
     let c = connections::update(
         &ctx,
         &id,

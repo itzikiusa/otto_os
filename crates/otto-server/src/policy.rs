@@ -1161,7 +1161,8 @@ pub fn route_class(method: &Method, matched_path: &str) -> Option<RouteClass> {
                     | "/simulators/devices/{id}"
                     | "/simulators/devices/{id}/apps/install"
                     // 3D generation + TTS provider registration/modification/testing
-                    // (can register local CLI binaries, HTTP endpoints, and Keychain keys).
+                    // (HTTP endpoints and Keychain keys; a local CLI binary/argv is
+                    // additionally ROOT-only in otto-media's handlers — AZ2-01).
                     | "/design/3d/providers"
                     | "/design/3d/providers/{id}"
                     | "/design/3d/providers/{id}/test"

@@ -157,6 +157,11 @@ create/update via `validate_params`, which simply tries to build the command.
 | `custom` | `command_template` | any `{placeholder}` keys + `{secret}` | parsed from template | `{secret}` substitution |
 
 Notes:
+- **Editing the address:** a stored password is sent only to the address it
+  was saved for. Changing `host`, `port`, `jump`, `conn_string`,
+  `identity_file` or the SSH tunnel on a connection that has a password needs
+  the password again ("The address changed: enter the key again…"), and only
+  root may set or change an `identity_file` (a key file on this Mac).
 - **SSH:** built as `ssh [-i identity] [-p port] [-J jump] user@host`. With no
   `host`, you get a login shell. With an identity and a single-hop jump, the
   hop is reached through `-o ProxyCommand=ssh -i <identity> -o

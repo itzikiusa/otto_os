@@ -857,6 +857,13 @@ The provider interface is `studio3d/providers.ts` (availability rules are
 unit-tested). A cloud provider needs, before it can be enabled: a Keychain
 key, its host on the netguard allow-list, and a daemon route — none exist yet.
 
+Provider settings (`/design/3d/providers`, `/product/tts/providers`): a
+provider that runs a program on this Mac (`local_cli` transport, `custom_cli`
+kind, a changed command) can be added or changed only by **root** — `design:
+admin` alone gets 403. A stored API key goes only to the address it was saved
+for: changing the endpoint's origin or the auth header without entering the
+key again is refused ("The address changed: enter the key again…").
+
 ### 10.4 Export and Optimize for web
 
 Export ▾: **GLB** (three `GLTFExporter` from the live scene), **USDZ** (three
