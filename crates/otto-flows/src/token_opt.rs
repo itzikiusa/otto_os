@@ -880,7 +880,16 @@ pub(crate) async fn remove_worktree(root: &Path, target: &Path) -> Result<()> {
 /// Whether tracked files in `cwd` differ from `tree`. Untracked files (build
 /// output, caches) are ignored.
 pub(crate) async fn tracked_changed(cwd: &Path, tree: &str) -> Result<bool> {
-    let out = output(command(cwd).args(["diff", "--quiet", "--no-ext-diff", tree, "--"])).await?;
+    let out = output(command(cwd).args([
+        "diff",
+        "--quiet",
+        "--no-ext-diff",
+        // Never run an agent-planted submodule's filters (otto-git DIFF_FORMAT).
+        "--ignore-submodules=dirty",
+        tree,
+        "--",
+    ]))
+    .await?;
     match out.status.code() {
         Some(0) => Ok(false),
         Some(1) => Ok(true),

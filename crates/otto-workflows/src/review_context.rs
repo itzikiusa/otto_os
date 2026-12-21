@@ -105,7 +105,13 @@ async fn tracked_dependencies(entries: &[RepoEntry], paths: &[&str]) -> Option<V
         let git = otto_git::LocalGit::new(entry.worktree.as_ref()?);
         if entry.error.is_some()
             || !git
-                .run(&["status", "--porcelain", "--untracked-files=normal"])
+                .run(&[
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=normal",
+                    // Never run an agent-planted submodule's filters (otto-git DIFF_FORMAT).
+                    "--ignore-submodules=dirty",
+                ])
                 .await
                 .ok()?
                 .trim()

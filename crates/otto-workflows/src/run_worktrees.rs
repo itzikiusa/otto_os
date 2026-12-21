@@ -169,7 +169,7 @@ pub async fn provision(
                 if !matches!(head.len(), 40 | 64)
                     || !head.bytes().all(|b| b.is_ascii_hexdigit())
                     || !linked
-                        .run(&["status", "--porcelain"])
+                        .run(&["status", "--porcelain", "--ignore-submodules=dirty"])
                         .await
                         .is_ok_and(|s| s.trim().is_empty())
                 {

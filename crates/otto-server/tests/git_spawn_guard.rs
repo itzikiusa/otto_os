@@ -69,3 +69,58 @@ fn no_bare_git_spawns() {
         hits.join("\n")
     );
 }
+
+/// Sibling guard (08-02/08-03): every daemon `git status` carries
+/// `--ignore-submodules=dirty`. Without it git runs `status` INSIDE each
+/// gitlink's work tree with THAT repo's config, so an agent-planted embedded
+/// repo's `filter.<x>.clean` program runs in the unsandboxed daemon (see
+/// `otto-git` `DIFF_FORMAT`). A git `status` argv is a `"status"` literal
+/// opening an array whose next few lines carry `--porcelain` / `--short` /
+/// `--untracked-files`. `otto-git` is exempt (it uses
+/// `STATUS_IGNORE_SUBMODULES`), as are test files/modules. Work-tree
+/// `git diff` can't be told from a tree-to-tree diff by a line scan, so it
+/// is not covered here — add the flag by hand (`otto-git` `DIFF_FORMAT`).
+#[test]
+fn daemon_git_status_ignores_submodule_dirt() {
+    // Known gaps owned by other in-flight work; remove when fixed.
+    const ALLOW: &[&str] = &["otto-flows/src/token_opt.rs"];
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut files = Vec::new();
+    for c in std::fs::read_dir(crates).unwrap().flatten() {
+        if c.file_name() == "otto-git" || c.file_name() == "otto-git-cmd" {
+            continue;
+        }
+        rust_files(&c.path().join("src"), &mut files);
+    }
+    assert!(files.len() > 50, "scanned too few files: {}", files.len());
+    let mut hits = Vec::new();
+    for f in files {
+        let shown = f.display().to_string();
+        if shown.ends_with("tests.rs")
+            || shown.contains("/tests/")
+            || ALLOW.iter().any(|a| shown.ends_with(a))
+        {
+            continue;
+        }
+        let text = std::fs::read_to_string(&f).unwrap();
+        let lines = production_lines(&text);
+        for (i, line) in lines.iter().enumerate() {
+            let t = line.trim();
+            if !(line.contains("[\"status\"") || t == "\"status\",") {
+                continue;
+            }
+            let window = lines[i..(i + 8).min(lines.len())].join("\n");
+            let is_git_status = ["--porcelain", "--short", "--untracked-files"]
+                .iter()
+                .any(|m| window.contains(m));
+            if is_git_status && !window.contains("--ignore-submodules") {
+                hits.push(format!("{shown}:{}", i + 1));
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "daemon `git status` without --ignore-submodules=dirty (an agent-planted submodule's filter would run unsandboxed):\n{}",
+        hits.join("\n")
+    );
+}
