@@ -111,9 +111,12 @@ export const containersApi = {
   inspectImage: (ref: string, signal?: AbortSignal) =>
     api.get<ImageInspectResp>(`/containers/images/${enc(ref)}`, signal),
   pullImage: (body: PullImageReq) => api.post<PullImageResp>('/containers/images/pull', body),
-  removeImage: (id: string, opts: { force?: boolean } = {}) =>
+  // Destructive calls carry `expectedEngine` — the `activeContextKey`
+  // (`<active_context>::<socket_path>`) the person confirmed. The daemon
+  // answers 409 `context_changed` when another engine is active by then.
+  removeImage: (id: string, opts: { force?: boolean; expectedEngine?: string } = {}) =>
     api.del<ContainerActionResp>(
-      `/containers/images/${enc(id)}${qs({ force: opts.force || undefined })}`,
+      `/containers/images/${enc(id)}${qs({ force: opts.force || undefined, expected_engine: opts.expectedEngine || undefined })}`,
     ),
   pruneImages: (opts: { danglingOnly?: boolean } = {}) =>
     api.post<PruneResp>(
@@ -123,11 +126,12 @@ export const containersApi = {
 
   // --- volumes -------------------------------------------------------------
   listVolumes: (signal?: AbortSignal) => api.get<VolumesListResp>('/containers/volumes', signal),
-  removeVolume: (name: string, opts: { force?: boolean } = {}) =>
+  removeVolume: (name: string, opts: { force?: boolean; expectedEngine?: string } = {}) =>
     api.del<ContainerActionResp>(
-      `/containers/volumes/${enc(name)}${qs({ force: opts.force || undefined })}`,
+      `/containers/volumes/${enc(name)}${qs({ force: opts.force || undefined, expected_engine: opts.expectedEngine || undefined })}`,
     ),
-  pruneVolumes: () => api.post<PruneResp>('/containers/volumes/prune', {}),
+  pruneVolumes: (opts: { expectedEngine?: string } = {}) =>
+    api.post<PruneResp>(`/containers/volumes/prune${qs({ expected_engine: opts.expectedEngine || undefined })}`, {}),
 
   // --- networks ------------------------------------------------------------
   listNetworks: (signal?: AbortSignal) => api.get<NetworksListResp>('/containers/networks', signal),
@@ -135,6 +139,6 @@ export const containersApi = {
   pruneNetworks: () => api.post<PruneResp>('/containers/networks/prune', {}),
 
   // --- system prune --------------------------------------------------------
-  systemPrune: (body: SystemPruneReq = {}) =>
-    api.post<SystemPruneResp>('/containers/system/prune', body),
+  systemPrune: (body: SystemPruneReq = {}, opts: { expectedEngine?: string } = {}) =>
+    api.post<SystemPruneResp>(`/containers/system/prune${qs({ expected_engine: opts.expectedEngine || undefined })}`, body),
 };

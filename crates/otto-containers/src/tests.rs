@@ -2781,3 +2781,58 @@ async fn run_refuses_host_binds_for_non_root_and_device_tokens() {
         assert_eq!(s, StatusCode::OK, "{vol}: {b}");
     }
 }
+
+#[tokio::test]
+async fn destructive_requests_refuse_an_engine_other_than_the_confirmed_one() {
+    let tmp = TempDir::new().unwrap();
+    let mock = MockDockerServer::start(tmp.path()).await;
+    let ctx = TestCtxWrapper::new(
+        tmp.path().join("data"),
+        Some(tmp.path().join("home")),
+        Some(mock.socket_path.clone()),
+    );
+    let app = api_router(Arc::new(ctx));
+    let (s, b) = send_json(app.clone(), Method::GET, "/containers/status", None).await;
+    assert_eq!(s, StatusCode::OK);
+    let confirmed = format!(
+        "{}::{}",
+        b["active_context"].as_str().unwrap(),
+        b["socket_path"].as_str().unwrap()
+    );
+    let other = "colima::/Users/x/.colima/default/docker.sock";
+
+    // Another engine is active than the one named in the confirm → 409, nothing runs.
+    for (method, path) in [
+        (
+            Method::DELETE,
+            "/containers/volumes/pg_data?force=false&expected_engine=",
+        ),
+        (Method::POST, "/containers/volumes/prune?expected_engine="),
+        (Method::POST, "/containers/system/prune?expected_engine="),
+        (
+            Method::DELETE,
+            "/containers/images/sha256:img-dangling?expected_engine=",
+        ),
+    ] {
+        let (s, b) = send_json(app.clone(), method, &format!("{path}{other}"), None).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{path}: {b}");
+        assert!(b.to_string().contains("context_changed"), "{b}");
+    }
+    // The confirmed engine is still the active one → the delete runs.
+    let (s, _) = send_json(
+        app.clone(),
+        Method::DELETE,
+        &format!("/containers/volumes/pg_data?force=false&expected_engine={confirmed}"),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = send_json(
+        app,
+        Method::POST,
+        &format!("/containers/volumes/prune?expected_engine={confirmed}"),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+}

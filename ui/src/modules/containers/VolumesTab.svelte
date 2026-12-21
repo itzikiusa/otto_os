@@ -137,7 +137,7 @@
     if (!ok || contextKey !== startContext || (typeof destroyed === 'boolean' && destroyed) || busyName || pruning) return;
     busyName = vol.name;
     try {
-      await containersApi.removeVolume(vol.name);
+      await containersApi.removeVolume(vol.name, { expectedEngine: startContext });
       if (contextKey !== startContext || (typeof destroyed === 'boolean' && destroyed)) return;
       toasts.success('Volume deleted', vol.name);
       onrefresh();
@@ -168,7 +168,7 @@
     if (!ok || contextKey !== startContext || (typeof destroyed === 'boolean' && destroyed) || busyName || pruning) return;
     pruning = true;
     try {
-      const res = await containersApi.pruneVolumes();
+      const res = await containersApi.pruneVolumes({ expectedEngine: startContext });
       if (contextKey !== startContext || (typeof destroyed === 'boolean' && destroyed)) return;
       const count = res.deleted.length;
       toasts.success(

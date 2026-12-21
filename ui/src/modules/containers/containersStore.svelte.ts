@@ -644,6 +644,7 @@ export class ContainersController {
   async handleSystemPrune(): Promise<void> {
     const epoch = this.contextEpoch;
     const ctxLabel = this.activeContextLabel;
+    const engineKey = this.activeContextKey;
     const ok = await confirmer.ask(
       `Remove all stopped containers, unused networks, and dangling images on ${ctxLabel}? Running containers and named volumes are kept.`,
       {
@@ -654,7 +655,7 @@ export class ContainersController {
     );
     if (!ok || epoch !== this.contextEpoch) return;
     try {
-      const res = await containersApi.systemPrune({ include_volumes: false, all_unused_images: false });
+      const res = await containersApi.systemPrune({ include_volumes: false, all_unused_images: false }, { expectedEngine: engineKey });
       if (epoch !== this.contextEpoch) return;
       const total =
         res.containers_deleted.length +
