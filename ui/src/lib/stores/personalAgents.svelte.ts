@@ -456,6 +456,7 @@ class PersonalAgentsStore {
     }
   }
 
+  /** Re-read a loaded room list (`resource_changed` `agent_room`, events/routes/personalAgents.ts). */ refreshRooms(): Promise<void> | void { if (this.roomsWs) return this.loadRooms(this.roomsWs); }
   async createRoom(workspaceId: string, name: string): Promise<string> {
     const room = await personalAgentsApi.createRoom(workspaceId, name);
     // A late write must not switch the active list back to its originating workspace.

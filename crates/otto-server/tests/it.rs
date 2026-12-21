@@ -58,6 +58,8 @@ mod jenkins_agent_tools;
 mod k8s_backfill_budget;
 #[path = "k8s_monitor_clickhouse.rs"]
 mod k8s_monitor_clickhouse;
+#[path = "live_resources.rs"]
+mod live_resources;
 #[path = "mcp_auto_approve.rs"]
 mod mcp_auto_approve;
 #[path = "mcp_db_execute.rs"]

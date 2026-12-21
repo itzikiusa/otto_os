@@ -6,6 +6,7 @@ import { mcpCpApi } from '../api/mcp';
 import { loadErrorText } from '../loadError';
 import type { McpProfile, McpToolGroup } from '../api/types';
 import { selectionLabel } from '../mcpProfiles';
+import { syncResource } from '../resourceSync';
 
 class McpProfilesStore {
   profiles = $state.raw<McpProfile[]>([]);
@@ -55,3 +56,10 @@ class McpProfilesStore {
 }
 
 export const mcpProfiles = new McpProfilesStore();
+
+// A profile created, edited, removed or made default from another window or
+// device (`resource_changed` kind `mcp_profile`). Only a store someone loaded
+// re-reads; one never loaded has nothing stale.
+if (typeof window !== 'undefined') {
+  syncResource({ kinds: ['mcp_profile'], refetch: () => (mcpProfiles.loaded ? mcpProfiles.load(true) : undefined) });
+}

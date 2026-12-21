@@ -6,7 +6,7 @@
   import Switch from '../../lib/components/Switch.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { api, ApiError, baseUrl } from '../../lib/api/client';
-  import { liveQuery, type LiveEvent } from '../../lib/live';
+  import { liveQuery, type LiveEvent } from '../../lib/live'; import { useResourceSync } from '../../lib/resourceSync.svelte';
   import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
   const isPageActive = usePageActive();
   import { ws } from '../../lib/stores/workspace.svelte';
@@ -273,7 +273,7 @@
     }
   }
 
-  const KIND_LABEL = TRIGGER_KIND_LABEL;
+  const KIND_LABEL = TRIGGER_KIND_LABEL; useResourceSync({ kinds: ['workflow_trigger'], ignoreOwn: true, refetch: () => (workflowId && !loading ? load() : undefined) }); // added/edited/removed elsewhere
 
   $effect(() => {
     if (workflowId) void load();

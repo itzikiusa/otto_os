@@ -21,6 +21,7 @@ function setup() {
     '../api/client': { api },
     './workspace.svelte': { ws },
     '../loadError': { loadErrorText },
+    '../resourceSync': { syncResource() { return { stop() {}, resume() {} }; } },
   });
   const settle = async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); };
   const answer = async (url: string, value: unknown) => {

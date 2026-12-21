@@ -10,6 +10,7 @@ import { toasts } from '../../toast.svelte';
 import { toastError } from '../../toastError';
 import { loadErrorText } from '../../loadError';
 import { obviousWriteVerb } from '../../database/sql-dialect';
+import { syncResource } from '../../resourceSync';
 
 /** What the dashboards store reads from its DatabaseStore host. */
 export interface DashboardsHost {
@@ -34,7 +35,25 @@ export class DbDashboardsStore {
   private readonly host: DashboardsHost;
   constructor(host: DashboardsHost) {
     this.host = host;
+    // Dashboards / widgets changed on another window or device: re-read what
+    // this store already loaded (its own writes it applies itself). An open
+    // dashboard deleted there falls back to the first one with a calm note.
+    if (typeof window !== 'undefined') syncResource({
+      kinds: ['db_dashboard'],
+      ignoreOwn: true,
+      workspaceId: () => /^\/workspaces\/([^/]+)\//.exec(this.host.wsBase() ?? '')?.[1] ?? null,
+      refetch: async () => {
+        if (this.dashboardsScope === null || this.dashboardsScope !== this.host.wsBase()) return;
+        const open = this.selectedDashboard;
+        await this.loadDashboards();
+        if (open && !this.dashboards.some((d) => d.id === open.id)) this.removedDashboardName = open.name;
+      },
+    });
   }
+
+  /** Name of the open dashboard another client deleted (Dashboards.svelte
+   *  shows it as an inline notice until dismissed). */
+  removedDashboardName: string | null = $state(null);
 
   dashboards: DbDashboard[] = $state.raw([]);
   widgets: DbWidget[] = $state.raw([]);

@@ -5,6 +5,9 @@ All DTO names refer to types in `crates/otto-core/src/api.rs` (Rust) mirrored in
 import from the barrel, edit the area file). JSON: snake_case fields, RFC3339 timestamps, ULID ids.
 Auth: `Authorization: Bearer <token>` unless marked public. Errors: HTTP status per
 `otto_core::Error` variant + body `Problem{code,message}`.
+Writes may carry `X-Otto-Origin: <opaque window token>` (≤ 64 `[A-Za-z0-9_-]`;
+the UI sends it on every non-GET call): a 2xx write to a listed resource emits
+the WS `resource_changed` cue (ws.md), which echoes it as `origin`.
 
 **Session collaboration:** [Session rooms](./rooms.md) defines owner management,
 invitation admission, room-only credentials, chat/media/annotation actions and

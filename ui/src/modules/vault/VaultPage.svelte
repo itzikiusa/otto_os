@@ -35,6 +35,7 @@
   import { router } from '../../lib/router.svelte';
   import { registry } from '../../lib/commands.svelte';
   import { usePageActive } from '../../lib/pageActive.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import FileTree from './FileTree.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
@@ -393,6 +394,17 @@
     const id = ws.current?.id ?? '';
     if (id && id !== lastWs) { lastWs = id; void vault.load(); }
   });
+  // A vault added, renamed or removed on another client: re-read the list
+  // (`load(true)` keeps the open view; a removed open vault moves to another
+  // and says so — the note's local draft is the store's to keep).
+  let goneVault = $state('');
+  useResourceSync({
+    kinds: ['vault'],
+    workspaceId: () => ws.current?.id,
+    refetch: () => (lastWs ? vault.load(true) : undefined),
+    openId: () => (vault.current ? String(vault.current.id) : null),
+    onOpenDeleted: () => { goneVault = vault.current?.name ?? ''; },
+  });
   $effect(() => {
     const parts = router.parts;
     if (vault.vaults.length && parseVaultDeepLink(parts)) untrack(() => {
@@ -452,6 +464,9 @@
     {/snippet}
   </PageHeader>
 
+  {#if goneVault}
+    <Notice title={`“${goneVault}” was removed`} testid="vault-removed" ondismiss={() => (goneVault = '')} dismissLabel="Dismiss the removed-vault notice">It was removed from Otto on another device. Its files on disk are unchanged.</Notice>
+  {/if}
   {#if !vault.current && vault.loadError}
     <LoadState what="vaults" variant="page" loading={vault.loading} error={vault.loadError} empty onretry={() => void vault.load()} />
   {:else if !vault.current && vault.loading}

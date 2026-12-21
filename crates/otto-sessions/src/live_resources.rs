@@ -1,0 +1,516 @@
+//! `resource_changed` — the generic "a listed object changed, refetch your
+//! list" cue (ws.md § `resource_changed`), derived from successful HTTP writes.
+//!
+//! One route-keyed table ([`RESOURCE_RULES`]) names, per resource kind, the
+//! exact route templates whose successful (2xx) non-GET call creates, edits,
+//! reorders or deletes an object a list shows. [`notify_resource_changes`]
+//! runs as a `route_layer` on the protected API router, so it sees axum's
+//! `MatchedPath` (the `{param}` template) and the authenticated user; a new
+//! route added to a listed resource's table emits without its handler doing
+//! anything. `otto-server/tests/live_resources.rs` fails the build when a
+//! mutating route is neither in this table nor explicitly classified as
+//! "not a listed-resource write" there, and when a kind has no UI subscriber.
+//!
+//! The event carries ids only — never names, contents or secrets:
+//! - a route under `/workspaces/{ws}/…` is workspace-scoped (that
+//!   workspace's viewers, root) and names the object id when the route has one;
+//! - a route without a workspace in its path goes to every authenticated
+//!   client WITHOUT an id (the list refetch applies visibility, exactly like
+//!   `connections_changed`), unless its rule is per-user, in which case it
+//!   reaches only the acting user's own windows and devices.
+
+use axum::extract::{MatchedPath, Request, State};
+use axum::http::Method;
+use axum::middleware::Next;
+use axum::response::Response;
+use otto_core::auth::AuthUser;
+use otto_core::event::{Event, ResourceOp};
+use tokio::sync::broadcast;
+
+/// Who a rule's events reach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleScope {
+    /// The workspace in the path (viewers+); every client, id-less, when the
+    /// route has no workspace segment.
+    Path,
+    /// Every client, id-less — the workspace list itself (a deleted or
+    /// left workspace has no members to scope to).
+    Global,
+    /// Only the acting user's windows/devices (their own tokens, devices…).
+    Actor,
+}
+
+/// One listed resource: its kind and the routes that change its list.
+pub struct ResourceRule {
+    /// Wire `kind` (snake_case). Mirrored by `LIVE_RESOURCE_KINDS` in
+    /// `ui/src/lib/api/types/events.ts`.
+    pub kind: &'static str,
+    /// Route templates without the `/api/v1` prefix; `{…}` matches any param.
+    /// Every non-GET method registered on the template emits.
+    pub routes: &'static [&'static str],
+    pub scope: RuleScope,
+}
+
+use RuleScope::{Actor, Global, Path};
+
+/// The table. Keep each kind's routes to writes that change what its list or
+/// open view shows — not runs, tests, previews or remote side effects.
+pub static RESOURCE_RULES: &[ResourceRule] = &[
+    ResourceRule {
+        kind: "workspace",
+        routes: &[
+            "/workspaces",
+            "/workspaces/{}",
+            "/workspaces/scratch",
+            "/workspaces/{}/members",
+        ],
+        scope: Global,
+    },
+    ResourceRule {
+        kind: "repo",
+        routes: &["/workspaces/{}/repos", "/repos/{}"],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "git_account",
+        routes: &["/git/accounts", "/git/accounts/{}"],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "issue_account",
+        routes: &["/issue/accounts", "/issue/accounts/{}"],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "broker_cluster",
+        routes: &["/workspaces/{}/brokers/clusters", "/brokers/clusters/{}"],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "jenkins_controller",
+        routes: &[
+            "/jenkins/controllers",
+            "/jenkins/controllers/{}",
+            "/jenkins/controllers/{}/env-link",
+            "/jenkins/controllers/{}/env-presets",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "argocd_connection",
+        routes: &["/argocd/connections", "/argocd/connections/{}"],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "gha_connection",
+        routes: &[
+            "/gha/connections",
+            "/gha/connections/{}",
+            "/gha/connections/{}/pins",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "mcp_server",
+        routes: &[
+            "/workspaces/{}/mcp/servers",
+            "/mcp/servers/{}",
+            "/mcp/servers/{}/oauth",
+            "/mcp/tools/{}",
+            "/workspaces/{}/mcp-servers",
+            "/mcp-servers/{}",
+            "/workspaces/{}/mcp/allowlist",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "mcp_profile",
+        routes: &[
+            "/mcp/profiles",
+            "/mcp/profiles/{}",
+            "/mcp/profiles/{}/default",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "mcp_policy",
+        routes: &["/mcp/policies", "/mcp/policies/import", "/mcp/policies/{}"],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "mcp_auto_approve",
+        routes: &["/mcp/auto-approve", "/mcp/auto-approve/{}"],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "mcp_token",
+        routes: &["/mcp/tokens", "/mcp/tokens/{}", "/mcp/tokens/{}/rotate"],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "workflow",
+        routes: &[
+            "/workspaces/{}/workflows",
+            "/workspaces/{}/workflows/from-template",
+            "/workflows/{}",
+            "/workflows/{}/optimize/apply",
+            "/workflows/{}/versions/{}/restore",
+            "/scheduled-tasks/{}/convert-to-workflow",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "workflow_trigger",
+        routes: &["/workflows/{}/triggers", "/workflow-triggers/{}"],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "scheduled_task",
+        routes: &[
+            "/workspaces/{}/scheduled-tasks",
+            "/scheduled-tasks/{}",
+            "/scheduled-tasks/{}/convert-to-workflow",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "agent_room",
+        routes: &[
+            "/workspaces/{}/agent-rooms",
+            "/agent-rooms/{}",
+            "/agent-rooms/{}/members",
+            "/agent-rooms/{}/members/{}",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "skill",
+        routes: &[
+            "/library/skills",
+            "/library/skills/import",
+            "/library/skills/{}",
+            "/library/skills/{}/file",
+            "/library/bundled/install-all",
+            "/library/bundled/{}/install",
+            "/library/context/{}",
+            "/library/souls/{}",
+            "/library/default-soul",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "vault",
+        routes: &[
+            "/workspaces/{}/vault/vaults",
+            "/workspaces/{}/vault/vaults/{}",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "thread_flow_preset",
+        routes: &["/thread-flows/presets", "/thread-flows/presets/{}"],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "plugin",
+        routes: &[
+            "/plugin-admin/install",
+            "/plugin-admin/{}",
+            "/plugin-admin/{}/enable",
+            "/plugin-admin/{}/disable",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "user",
+        routes: &["/users", "/users/{}"],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "api_token",
+        routes: &["/auth/tokens", "/auth/tokens/{}"],
+        scope: Actor,
+    },
+    ResourceRule {
+        kind: "settings",
+        routes: &[
+            "/settings",
+            "/settings/import",
+            "/settings/pr-review",
+            "/settings/pr-review/presets",
+            "/settings/skill-eval",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "db_saved_query",
+        routes: &["/workspaces/{}/db/saved-queries", "/db/saved-queries/{}"],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "db_dashboard",
+        routes: &[
+            "/workspaces/{}/db/dashboards",
+            "/db/dashboards/{}",
+            "/workspaces/{}/db/widgets",
+            "/db/widgets/{}",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "network_profile",
+        routes: &["/workspaces/{}/network-profiles", "/network-profiles/{}"],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "name_theme",
+        routes: &["/name-themes", "/name-themes/active", "/name-themes/{}"],
+        scope: Actor,
+    },
+];
+
+fn is_param(seg: &str) -> bool {
+    seg.starts_with('{')
+}
+
+/// Does `template` (no prefix, `{name}` params) match `rule` (`{}` params)?
+fn template_matches(rule: &str, template: &str) -> bool {
+    let mut r = rule.split('/');
+    let mut t = template.split('/');
+    loop {
+        match (r.next(), t.next()) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if a == b || (is_param(a) && is_param(b)) => {}
+            _ => return false,
+        }
+    }
+}
+
+/// The rules a `(method, template)` write belongs to (a few routes change two
+/// lists — converting a task makes a workflow). Empty for reads.
+pub fn rules_for<'a>(
+    method: &Method,
+    template: &'a str,
+) -> impl Iterator<Item = &'static ResourceRule> + 'a {
+    let write = !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
+    let template = template.strip_prefix("/api/v1").unwrap_or(template);
+    RESOURCE_RULES
+        .iter()
+        .filter(move |r| write && r.routes.iter().any(|p| template_matches(p, template)))
+}
+
+/// What one successful write tells clients (before scoping by the actor).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResourceChange {
+    pub kind: &'static str,
+    pub op: ResourceOp,
+    pub workspace_id: Option<String>,
+    pub id: Option<String>,
+    pub scope: RuleScope,
+}
+
+/// Classify a write. `template` and `path` are the matched route template and
+/// the request path (both may carry `/api/v1`); their segments line up.
+pub fn changes_for(method: &Method, template: &str, path: &str) -> Vec<ResourceChange> {
+    let rules: Vec<_> = rules_for(method, template).collect();
+    if rules.is_empty() {
+        return Vec::new();
+    }
+    let t: Vec<&str> = template
+        .strip_prefix("/api/v1")
+        .unwrap_or(template)
+        .split('/')
+        .collect();
+    let p: Vec<&str> = path
+        .strip_prefix("/api/v1")
+        .unwrap_or(path)
+        .trim_end_matches('/')
+        .split('/')
+        .collect();
+    // The workspace is the param right after a literal `workspaces` segment.
+    let ws_at = t
+        .windows(2)
+        .position(|w| w[0] == "workspaces" && is_param(w[1]))
+        .map(|i| i + 1);
+    let workspace_id = ws_at.and_then(|i| p.get(i)).map(|s| s.to_string());
+    // The object id: the first other param.
+    let id = t
+        .iter()
+        .enumerate()
+        .find(|(i, s)| is_param(s) && Some(*i) != ws_at)
+        .and_then(|(i, _)| p.get(i))
+        .map(|s| s.to_string());
+    let op = if *method == Method::DELETE {
+        ResourceOp::Deleted
+    } else if *method == Method::POST && id.is_none() {
+        ResourceOp::Created
+    } else {
+        ResourceOp::Updated
+    };
+    rules
+        .into_iter()
+        .map(|r| {
+            let (workspace_id, id) = match r.scope {
+                Global => (None, None),
+                // Workspace-less: it reaches every client, so no id.
+                Path if workspace_id.is_none() => (None, None),
+                Path | Actor => (workspace_id.clone(), id.clone()),
+            };
+            ResourceChange {
+                kind: r.kind,
+                op,
+                workspace_id,
+                id,
+                scope: r.scope,
+            }
+        })
+        .collect()
+}
+
+/// Header a client sets on its writes (`X-Otto-Origin`, an opaque per-window
+/// token) so its own copy of the event can be told apart. Echoed as `origin`.
+pub const ORIGIN_HEADER: &str = "x-otto-origin";
+
+fn origin_of(req: &Request) -> Option<String> {
+    let v = req.headers().get(ORIGIN_HEADER)?.to_str().ok()?;
+    (!v.is_empty()
+        && v.len() <= 64
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    .then(|| v.to_string())
+}
+
+/// `route_layer` middleware: after a 2xx write on a listed resource's route,
+/// send one `resource_changed` per matching rule.
+pub async fn notify_resource_changes(
+    State(tx): State<broadcast::Sender<Event>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
+        return next.run(req).await;
+    }
+    let changes = match req.extensions().get::<MatchedPath>() {
+        Some(m) => changes_for(req.method(), m.as_str(), req.uri().path()),
+        None => Vec::new(),
+    };
+    if changes.is_empty() {
+        return next.run(req).await;
+    }
+    let origin = origin_of(&req);
+    let actor = req.extensions().get::<AuthUser>().map(|u| u.0.id.clone());
+    let resp = next.run(req).await;
+    if resp.status().is_success() {
+        for c in changes {
+            let user_id = match c.scope {
+                Actor => match &actor {
+                    Some(a) => Some(a.clone()),
+                    None => continue, // no actor → nobody to tell
+                },
+                _ => None,
+            };
+            let _ = tx.send(Event::ResourceChanged {
+                kind: c.kind.to_string(),
+                op: c.op,
+                workspace_id: c.workspace_id,
+                id: c.id,
+                user_id,
+                origin: origin.clone(),
+            });
+        }
+    }
+    resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn one(m: Method, template: &str, path: &str) -> ResourceChange {
+        let mut v = changes_for(&m, template, path);
+        assert_eq!(v.len(), 1, "{m} {template}: {v:?}");
+        v.remove(0)
+    }
+
+    #[test]
+    fn workspace_scoped_writes_carry_workspace_and_id() {
+        let c = one(
+            Method::POST,
+            "/api/v1/workspaces/{wid}/brokers/clusters",
+            "/api/v1/workspaces/w1/brokers/clusters",
+        );
+        assert_eq!(
+            (c.kind, c.op, c.workspace_id.as_deref(), c.id.as_deref()),
+            ("broker_cluster", ResourceOp::Created, Some("w1"), None)
+        );
+        let c = one(
+            Method::DELETE,
+            "/workspaces/{ws}/vault/vaults/{id}",
+            "/workspaces/w2/vault/vaults/v9",
+        );
+        assert_eq!(
+            (c.op, c.workspace_id.as_deref(), c.id.as_deref()),
+            (ResourceOp::Deleted, Some("w2"), Some("v9"))
+        );
+    }
+
+    #[test]
+    fn workspace_less_writes_are_id_less_cues() {
+        let c = one(
+            Method::PATCH,
+            "/api/v1/jenkins/controllers/{id}",
+            "/jenkins/controllers/c1",
+        );
+        assert_eq!(c.kind, "jenkins_controller");
+        assert_eq!(c.op, ResourceOp::Updated);
+        assert_eq!((c.workspace_id, c.id), (None, None));
+        // The workspace list itself never scopes to the (maybe gone) workspace.
+        let c = one(Method::DELETE, "/workspaces/{id}", "/workspaces/w1");
+        assert_eq!((c.kind, c.workspace_id, c.id), ("workspace", None, None));
+    }
+
+    #[test]
+    fn per_user_rules_keep_their_id() {
+        let c = one(Method::DELETE, "/auth/tokens/{id}", "/auth/tokens/t1");
+        assert_eq!((c.scope, c.id.as_deref()), (Actor, Some("t1")));
+    }
+
+    #[test]
+    fn reads_actions_and_unknown_routes_emit_nothing() {
+        for (m, t) in [
+            (Method::GET, "/jenkins/controllers/{id}"),
+            (Method::POST, "/jenkins/controllers/{id}/build"),
+            (Method::POST, "/workflows/{id}/run"),
+            (Method::POST, "/brokers/clusters/{id}/topics/{t}/produce"),
+            (Method::POST, "/git/accounts/{id}/test"),
+        ] {
+            assert!(changes_for(&m, t, t).is_empty(), "{m} {t}");
+        }
+    }
+
+    #[test]
+    fn a_route_two_lists_show_emits_twice() {
+        let kinds: Vec<_> = changes_for(
+            &Method::POST,
+            "/scheduled-tasks/{id}/convert-to-workflow",
+            "/scheduled-tasks/s1/convert-to-workflow",
+        )
+        .into_iter()
+        .map(|c| c.kind)
+        .collect();
+        assert_eq!(kinds, ["workflow", "scheduled_task"]);
+    }
+
+    #[test]
+    fn origin_header_is_validated() {
+        let req = |v: &str| {
+            Request::builder()
+                .header(ORIGIN_HEADER, v)
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        assert_eq!(origin_of(&req("ab12-_x")).as_deref(), Some("ab12-_x"));
+        assert_eq!(origin_of(&req("bad value")), None);
+        assert_eq!(origin_of(&req(&"a".repeat(65))), None);
+    }
+}

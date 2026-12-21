@@ -67,6 +67,7 @@ function setup() {
       if (path.endsWith('/id')) return id;
       if (path.endsWith('/db-result-budget')) return resultBudget;
       if (path.endsWith('/grid-tab-state')) return { parkedEditCount: () => 0 };
+      if (path.endsWith('/resourceSync')) return { syncResource: () => ({ stop() {}, resume() {} }) };
       if (path.endsWith('/sql-dialect')) return { obviousWriteVerb: (s: string) => (/^\s*update\b/i.test(s) ? 'UPDATE' : null), tableRefFromNodeId() {}, useMysqlNoBackslash() {} };
       return strictRequire(['/api/types', '/components/exporters', '/mongo-format', '/sql-util', '/bson', '/filter-chips', '/error-normalize',
         '/clipboard', '/poll', '/editor-history', '/readIssue', '/confirm.svelte'].map((p) => [p, unused(p)] as const))(path);

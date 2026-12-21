@@ -700,6 +700,7 @@ test('$state.raw stores keep 5,000-row payloads completely unproxied', () => {
     {
       '../api/client': { api: { get: async () => [] }, isAbortError: () => false },
       './workspace.svelte': { ws: { currentId: 'w1' } },
+      '../resourceSync': { syncResource() { return { stop() {}, resume() {} }; } },
     },
     { $state: trackingState },
   );

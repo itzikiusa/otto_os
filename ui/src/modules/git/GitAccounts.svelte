@@ -27,6 +27,7 @@
   import Modal from '../../lib/components/Modal.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
 
   let disposed = false;
   let loadSeq = 0;
@@ -178,10 +179,13 @@
   $effect(() => {
     void load();
   });
+  // An account added, edited or removed on another client (ws.md §
+  // `resource_changed`): re-read in place, without the page spinner.
+  useResourceSync({ kinds: ['git_account'], refetch: () => load(true) });
 
-  async function load(): Promise<void> {
+  async function load(quiet = false): Promise<void> {
     const seq = ++loadSeq;
-    loading = true;
+    loading = !(quiet && accounts.length > 0);
     loadError = '';
     try {
       const next = await api.get<GitAccount[]>('/git/accounts');

@@ -21,7 +21,7 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
-  import { loadErrorText } from '../../lib/loadError';
+  import { loadErrorText } from '../../lib/loadError'; import { useResourceSync } from '../../lib/resourceSync.svelte';
 
   let users: User[] = $state.raw([]);
   let loading = $state(true);
@@ -208,9 +208,9 @@
   /** The non-root users available to manage grants for. */
   const nonRootUsers = $derived(users.filter((u) => !u.is_root));
 
-  $effect(() => {
-    void loadUsers();
-  });
+  $effect(() => { void loadUsers(); });
+  // Users added/changed/removed elsewhere; a picked user removed elsewhere falls back to the first one.
+  useResourceSync({ kinds: ['user'], refetch: loadUsers, openId: () => grantUserId || memberUserId, has: (id) => users.some((u) => u.id === id), onOpenDeleted: () => { grantUserId = ''; memberUserId = ''; } });
 
   $effect(() => {
     if (matrixWs === '' && ws.workspaces.length > 0) matrixWs = ws.workspaces[0].id;

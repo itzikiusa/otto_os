@@ -622,6 +622,19 @@ export type OttoEvent =
       type: 'connections_changed';
     }
   | {
+      /** A listed object changed (`kind`: one of `LIVE_RESOURCE_KINDS`) — a cue
+       *  only, refetch that kind's list (`lib/resourceSync.ts`). `workspace_id`
+       *  + `id` only for a workspace-scoped write or a per-user resource;
+       *  `origin` echoes the writer window's `X-Otto-Origin`. */
+      type: 'resource_changed';
+      kind: string;
+      op: ResourceOp;
+      workspace_id?: Id;
+      id?: Id;
+      user_id?: Id;
+      origin?: string;
+    }
+  | {
       /** The caller's notice list changed without a new notice (read,
        *  read-all, dismiss, clear; one per bulk read / dismiss batch) —
        *  owner-only; refetch `/notifications`. */
@@ -682,3 +695,42 @@ export type OttoEvent =
       error: string | null;
       ts: string;
     };
+
+/** What a `resource_changed` write did. */
+export type ResourceOp = 'created' | 'updated' | 'deleted';
+
+/** Every `resource_changed` kind the daemon emits — mirrors `RESOURCE_RULES`
+ *  in crates/otto-sessions/src/live_resources.rs (the otto-server
+ *  `live_resources` test compares them; `unit/resourceSync.test.ts` fails on
+ *  a kind no UI code subscribes to). */
+export const LIVE_RESOURCE_KINDS = [
+  'workspace',
+  'repo',
+  'git_account',
+  'issue_account',
+  'broker_cluster',
+  'jenkins_controller',
+  'argocd_connection',
+  'gha_connection',
+  'mcp_server',
+  'mcp_profile',
+  'mcp_policy',
+  'mcp_auto_approve',
+  'mcp_token',
+  'workflow',
+  'workflow_trigger',
+  'scheduled_task',
+  'agent_room',
+  'skill',
+  'vault',
+  'thread_flow_preset',
+  'plugin',
+  'user',
+  'api_token',
+  'settings',
+  'db_saved_query',
+  'db_dashboard',
+  'network_profile',
+  'name_theme',
+] as const;
+export type LiveResourceKind = (typeof LIVE_RESOURCE_KINDS)[number];

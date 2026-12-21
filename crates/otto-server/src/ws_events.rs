@@ -658,6 +658,18 @@ fn scope_of(event: &Event) -> Scope<'_> {
             workspace_id: Some(workspace_id),
             ..
         } => Scope::Workspace(workspace_id),
+        // `resource_changed` (otto-sessions `live_resources.rs`): a per-user
+        // resource reaches its actor only; one under `/workspaces/{id}/…` that
+        // workspace's viewers; any other is an id-less cue for everyone.
+        Event::ResourceChanged {
+            user_id: Some(user_id),
+            ..
+        } => Scope::Owner(user_id),
+        Event::ResourceChanged {
+            workspace_id: Some(workspace_id),
+            ..
+        } => Scope::Workspace(workspace_id),
+        Event::ResourceChanged { .. } => Scope::Everyone,
         Event::McpApprovalChanged {
             workspace_id: None, ..
         }

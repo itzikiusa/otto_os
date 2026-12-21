@@ -149,6 +149,12 @@
     !!expandedId && !creating && !editId && listSettledWs === ws.currentId && !scheduledTasks.loadingList && !scheduledTasks.listError && !list.some((t) => t.id === expandedId),
   );
 
+  // The task open in the form was deleted on another client (the store
+  // re-reads the list on `resource_changed`): say so, keep the typed edits.
+  const editingGone = $derived(
+    !!editId && listSettledWs === ws.currentId && !scheduledTasks.loadingList && !scheduledTasks.listError && !list.some((t) => t.id === editId),
+  );
+
   // ⌘K: create, plus Run / Pause / Edit for the expanded task (or the only one)
   // while the form is closed. One register() owns the set, so closing the
   // form or losing the task drops the row verbs.
@@ -466,6 +472,9 @@
   {/snippet}
   {#if (creating || editId) && !ws.currentId}
     {@render addWorkspace(false)}
+  {/if}
+  {#if editingGone}
+    <Notice title="This task was deleted" testid="task-deleted-elsewhere">It was deleted on another device, so saving can’t update it. Your edits stay in the form until you close it.</Notice>
   {/if}
   <TaskForm bind:this={taskForm} bind:creating bind:editId bind:busy={formBusy} />
   {#if !(creating || editId)}

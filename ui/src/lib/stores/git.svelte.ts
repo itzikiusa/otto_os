@@ -53,6 +53,8 @@ class GitStore {
    *  Retry and the app retries on window focus. Null when loaded. */
   reposError: string | null = $state(null);
   private loadedFor: Id | null = null;
+  /** The workspace `repos` was loaded for (null = not loaded). */
+  get reposLoadedFor(): Id | null { return this.loadedFor; }
   private detectedCwd: string | null = null;
   /** The repo the last successful {@link detectFor} made primary — a
    *  `loadRepos` that lands after it must not replace it with `repos[0]`. */

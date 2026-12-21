@@ -9,6 +9,8 @@
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
+  import Notice from '../../lib/components/Notice.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import { plural } from '../../lib/plural';
   import { loadErrorText } from '../../lib/loadError';
   import { safeJsonParseResult } from '../../lib/safeJson';
@@ -61,6 +63,18 @@
   $effect(() => {
     void wsId;
     void load();
+  });
+
+  // Rules written from another window or device (`mcp_policy`): re-read. A
+  // rule being edited here that was deleted there closes with a notice.
+  let removedNotice = $state(false);
+  useResourceSync({
+    kinds: ['mcp_policy'],
+    workspaceId: () => wsId,
+    refetch: () => load(),
+    openId: () => (formOpen ? editing?.id : null),
+    has: (id) => policies.some((p) => p.id === id),
+    onOpenDeleted: () => { formOpen = false; editing = null; removedNotice = true; },
   });
 
   function openNew(): void {
@@ -286,6 +300,9 @@
     {/if}
   </div>
 
+  {#if removedNotice}
+    <Notice title="Rule deleted" ondismiss={() => (removedNotice = false)}>The rule you were editing was deleted elsewhere.</Notice>
+  {/if}
   <LoadState what="policies" {loading} error={loadError} empty={policies.length === 0} onretry={() => void load()}>
     {#snippet emptyView()}
       <EmptyState icon="split" title="No policy rules yet" body="Without rules, calls fall through to allowlists and per-tool permission." actionLabel="Create a rule" onaction={openNew} />

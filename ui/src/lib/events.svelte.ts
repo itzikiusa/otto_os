@@ -25,9 +25,11 @@ import {
   databaseStore,
   personalAgentsStore,
   resyncAutomation,
+  resyncCloud,
   type EventRoutes,
 } from './events/routes';
 import { EventBurstCoalescer } from './events/coalesce';
+import { startShellResourceSync } from './resourceSyncShell';
 import {
   handleUiFrame,
   helloFrame,
@@ -501,6 +503,7 @@ class EventsClient {
 
   start(): void {
     this.stopped = false;
+    startShellResourceSync();
     this.wireAuth();
     this.connect();
   }
@@ -579,6 +582,7 @@ class EventsClient {
       void notifications.load();
       personalAgentsStore.peek()?.resyncRooms();
       resyncAutomation(ws.currentId);
+      resyncCloud();
     };
     if (immediateBg) resyncBackground();
     else {

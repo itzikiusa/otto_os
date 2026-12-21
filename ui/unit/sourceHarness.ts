@@ -111,6 +111,10 @@ export function loadSource(
       if (!(name in imports) && (name === '../latest' || name === './latest' || name === '../../lib/latest')) {
         return loadSource(new URL('../src/lib/latest.ts', import.meta.url), {}, globals);
       }
+      // The API client's write-origin token (lib/api/origin.ts) is pure TS.
+      if (!(name in imports) && name === './origin' && path.pathname.endsWith('/lib/api/client.ts')) {
+        return loadSource(new URL('../src/lib/api/origin.ts', import.meta.url), {}, globals);
+      }
       // The "needs you" raise/lower rules (lib/attention.ts) are pure TS too.
       if (!(name in imports) && name === '../attention') {
         return loadSource(new URL('../src/lib/attention.ts', import.meta.url), {}, globals);
@@ -132,6 +136,12 @@ export function loadSource(
         const key = file && srcKey(file);
         if (key && key in imports) return imports[key];
         if (file) return loadSource(file, imports, globals, options, cache);
+      }
+      // Cross-client list sync (lib/resourceSync.ts) registers at module load:
+      // a store under test gets an inert registration unless a test stubs it.
+      if (!(name in imports) && /(?:^|\/)resourceSync(?:\.svelte)?$/.test(name)) {
+        const inert = () => ({ stop() {}, resume() {} });
+        return { syncResource: inert, useResourceSync: inert, cueMatches: () => false, LONG_HIDDEN_MS: 300_000 };
       }
       if (!(name in imports) && name === 'svelte') {
         return { untrack: <T>(fn: () => T) => fn(), tick: () => Promise.resolve() };

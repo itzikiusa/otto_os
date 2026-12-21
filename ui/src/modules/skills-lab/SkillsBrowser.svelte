@@ -32,6 +32,7 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import SkillDetail, { type DetailTab } from './SkillDetail.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
@@ -160,6 +161,9 @@
     started = true;
     void loadAll();
   });
+
+  // The library changed on another client: re-read it (this window's own writes reload above).
+  useResourceSync({ kinds: ['skill'], ignoreOwn: true, refetch: () => (started ? loadAll(['library', 'bundled']) : undefined) });
 
   const groups = $derived(groupSkills(library, bundled, providerSkills, bodies));
 

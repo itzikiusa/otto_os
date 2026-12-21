@@ -20,6 +20,7 @@
   import SettingToggle from './SettingToggle.svelte';
   import SettingsGroup from './SettingsGroup.svelte';
   import { guardUnsaved } from '../../lib/leaveGuard';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import { DEFAULT_MANUAL_GRACE_SECS, formatGrace, policyFromSettings } from '../../lib/idleSuspend';
   import { idleSuspend } from '../../lib/stores/idleSuspend.svelte';
   import {
@@ -148,6 +149,8 @@
   });
   // An un-Saved listener/sandbox change would be dropped silently on leave.
   $effect(() => guardUnsaved(() => dirty, { what: 'the daemon settings' }));
+  // Saved from another window or device: re-read quietly — never over un-Saved edits.
+  useResourceSync({ kinds: ['settings'], refetch: () => { if (!dirty && !saving) return load(true); } });
 
   let loadSeq = 0;
   let confirming = false;
@@ -157,10 +160,10 @@
     loadSeq++;
   });
 
-  async function load(): Promise<void> {
+  async function load(quiet = false): Promise<void> {
     const seq = typeof loadSeq === 'number' ? ++loadSeq : 0;
     const stale = () => (typeof destroyed === 'boolean' && destroyed) || (typeof loadSeq === 'number' && seq !== loadSeq);
-    loading = true;
+    if (!quiet) loading = true;
     loadError = '';
     try {
       const next = await api.get<Record<string, unknown>>('/settings');

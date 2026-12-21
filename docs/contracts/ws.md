@@ -755,7 +755,9 @@ every member with `viewer`+ on the event's `workspace_id` (root receives all);
 **owner-scoped events** (`ui_control_requested`, `secret_request_updated`,
 `notifications_changed`, `ide_fs_changed`, `ide_db_watch_checkpoint`) reach only the user named by their `user_id` (not root);
 **broadcast events** (`Notice`, `resource_access_changed`, `connections_changed`, a workspace-less
-`mcp_approval_changed`) reach every authenticated client. The sections below
+`mcp_approval_changed`, an id-less `resource_changed`) reach every authenticated client;
+`resource_changed` is workspace-scoped when it carries `workspace_id` and owner-scoped when
+it carries `user_id` (§ `resource_changed`). The sections below
 cover every variant (`Event::type_name()` in
 `crates/otto-core/src/event.rs` is the authoritative list; each `## …`/`### …`
 heading is one feature family). `ui/unit/eventContract.test.ts` checks every variant's tag is
@@ -2122,6 +2124,67 @@ each says "the list you cached changed — refetch it"; none carries the data.
 Clients keep a slow safety poll (Otto: 5 min, `ui/src/lib/live.ts` `liveQuery`)
 and refetch after a reconnect / `resync`; while the socket is down they fall
 back to their old poll cadence.
+
+### `resource_changed`
+
+The generic "a listed object changed — refetch your list" cue, so a create,
+edit, reorder or delete made by one client (another window, a phone, a second
+computer) shows in every other client without a reload.
+
+```json
+{"type":"resource_changed","kind":"db_dashboard","op":"created","workspace_id":"01J…","origin":"9f2c…"}
+{"type":"resource_changed","kind":"vault","op":"deleted","workspace_id":"01J…","id":"01J…"}
+{"type":"resource_changed","kind":"jenkins_controller","op":"updated"}
+{"type":"resource_changed","kind":"api_token","op":"deleted","id":"01J…","user_id":"01J…"}
+```
+
+- **Emitted** by one `route_layer` on the protected API router
+  (`crates/otto-sessions/src/live_resources.rs` `notify_resource_changes`)
+  after a **2xx** non-GET call whose matched route template is listed for a
+  kind in `RESOURCE_RULES` — handlers do nothing. A failed write sends
+  nothing. A route two lists show emits once per kind
+  (`POST /scheduled-tasks/{id}/convert-to-workflow` → `workflow` +
+  `scheduled_task`).
+- `op`: `deleted` for DELETE; `created` for a POST to a collection route (no
+  object id in the path); otherwise `updated`.
+- **Ids only** — never names, contents or secrets. `origin` echoes the
+  writer's `X-Otto-Origin` request header (an opaque per-window token, ≤ 64
+  `[A-Za-z0-9_-]`; the UI sends it on every write) so a store that already
+  applied its own write can skip its own echo.
+- **Scope:**
+  - a route under `/workspaces/{id}/…` → `workspace_id` (+ `id` when the path
+    has one), delivered to that workspace's viewers+ (root receives all);
+  - a per-user kind (`api_token`, `name_theme`) → `user_id` = the actor
+    (+ `id`), delivered to that user's own windows and devices only;
+  - any other route → no `workspace_id`, no `id`: every authenticated client
+    gets the bare cue and the list refetch applies visibility (as
+    `connections_changed` does). The `workspace` kind is always this shape (a
+    deleted or left workspace has no members to scope to).
+- **Kinds** (`LIVE_RESOURCE_KINDS` in `ui/src/lib/api/types/events.ts` mirrors the
+  table): `workspace` (create/rename/archive/members), `repo`, `git_account`,
+  `issue_account`, `broker_cluster`, `jenkins_controller` (incl. env links and
+  presets), `argocd_connection`, `gha_connection` (incl. pins), `mcp_server`
+  (control-plane and legacy workspace servers, tool toggles, allowlist),
+  `mcp_profile`, `mcp_policy`, `mcp_auto_approve`, `mcp_token`, `workflow`,
+  `workflow_trigger`, `scheduled_task`, `agent_room` (rooms and their
+  members), `skill` (the `/library` skills, souls,
+  context), `vault`, `thread_flow_preset`, `plugin`, `user`, `api_token`,
+  `settings` (`/settings`, import, PR-review, skill-eval), `db_saved_query`,
+  `db_dashboard` (dashboards and widgets), `network_profile`, `name_theme`.
+- **Consumers** follow it through `syncResource` / `useResourceSync`
+  (`ui/src/lib/resourceSync.ts`): one trailing-debounced refetch per burst,
+  only for their workspace (or a workspace-less cue), nothing while the window
+  or kept-alive page is hidden (one read when shown), a refetch after a
+  reconnect / lag `resync` and after the window was hidden ≥ 5 min, and a
+  deleted open object returns its view to the list with an inline notice.
+- **Guards:** `crates/otto-server/tests/live_resources.rs` fails when a
+  registered mutating route is neither in `RESOURCE_RULES` nor classified as
+  "not a list write" (with its reason), when a rule names no registered route,
+  or when the kinds drift from the TS list or this section;
+  `ui/unit/resourceSync.test.ts` fails on a kind no UI code subscribes to.
+- Resources with their own specific event keep it (`connections_changed`,
+  `aws_account_updated`, `k8s_cluster_updated`, `personal_agent_changed`,
+  `api_client_changed`, `design_*`, `product_changed`, …).
 
 ### Tool result image previews
 

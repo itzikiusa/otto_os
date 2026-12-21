@@ -12,6 +12,7 @@ pub mod host_util;
 pub mod http;
 pub mod lifecycle;
 pub mod live_events;
+pub mod live_resources;
 pub mod machine_load;
 pub mod manager;
 pub mod mcp;

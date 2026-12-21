@@ -9,6 +9,7 @@ import { apiComponent, clientSpanName, startMeasurement, type SpanParent } from 
 import { daemonReads } from '../daemonReads';
 import { serviceHealth } from '../stores/serviceHealth.svelte';
 import { inheritedLane, type Lane } from './lane';
+import { withOrigin } from './origin';
 import { lsGet, lsRemove, lsSet, ssGet, ssRemove, ssSet } from '../storage';
 import { safeJsonParseObject, safeJsonParseResult } from '../safeJson.ts';
 
@@ -246,7 +247,7 @@ const isTimeoutReason = (s?: AbortSignal | null): boolean => s?.reason instanceo
 /** `fetch(<lane base>/api/v1<path>)` with fail-soft alias fallback on network
  *  errors (GET/HEAD only) and OTel client span tracking. */
 export function laneFetch(lane: Lane, path: string, init: RequestInit = {}, spanCtx?: SpanCtx): Promise<Response> {
-  if (!/^(get|head)$/i.test(init.method ?? 'GET')) return laneFetchOnce(lane, path, init, spanCtx);
+  if (!/^(get|head)$/i.test(init.method ?? 'GET')) return laneFetchOnce(lane, path, withOrigin(init), spanCtx);
   const token = getToken(), origin = baseUrl();
   return daemonReads.read(path, init.signal, () => token === getToken() && origin === baseUrl(), () => laneFetchOnce(lane, path, init, spanCtx));
 }

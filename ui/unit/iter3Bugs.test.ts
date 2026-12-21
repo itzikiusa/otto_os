@@ -598,6 +598,7 @@ test('B3-UI-09: IdeJenkins.syncCatalog uses catalogSeq so slow call cannot clobb
       '../../../lib/router.svelte': { router: { go() {} } },
       '../../../lib/stores/auth.svelte': { auth: { isRoot: true } },
       '../../../lib/toast.svelte': { toasts: { error() {}, success() {} } },
+      '../../../lib/resourceSync': { syncResource() { return { stop() {}, resume() {} }; } },
       '../ideStore.svelte': { ide: { projectEnv: { env_vars: {} }, getBuffer: () => '' } },
       '../security/projectSecurity.svelte': { projectSecurity: { setExternalDiagnostics() {} } },
       '../store/ideBufferPerf': { subscribeIdeFileSaved: () => () => {} },

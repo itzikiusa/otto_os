@@ -15,3 +15,10 @@ export const cloudRoutes: EventRoutes = {
   aws_account_updated: (parsed) => awsStore.peek()?.applyEvent(parsed),
   aws_install_updated: (parsed) => awsStore.peek()?.applyEvent(parsed),
 };
+
+/** Reconnect / lag resync: `aws_account_updated` cues sent while the socket
+ *  was down are lost, so a loaded AWS account list re-reads (k8s: its own). */
+export function resyncCloud(): void {
+  const store = awsStore.peek();
+  if (store?.accountsLoaded) void store.loadAccounts();
+}

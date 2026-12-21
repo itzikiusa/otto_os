@@ -22,6 +22,7 @@
   import Modal from '../../lib/components/Modal.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
 
   let accounts: IssueAccount[] = $state.raw([]);
   let loading = $state(true);
@@ -135,9 +136,12 @@
       : `Couldn’t connect: ${r.error}`;
   }
 
-  async function load(): Promise<void> {
+  // Changed on another client: re-read in place (shares the store's request).
+  useResourceSync({ kinds: ['issue_account'], ignoreOwn: true, refetch: () => load(true) });
+
+  async function load(quiet = false): Promise<void> {
     const seq = typeof loadSeq === 'number' ? ++loadSeq : 0;
-    loading = true;
+    loading = !(quiet && accounts.length > 0);
     loadError = '';
     try {
       const next = await issueAccounts.load(true);

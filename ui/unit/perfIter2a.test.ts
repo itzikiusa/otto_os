@@ -258,6 +258,7 @@ test('$state.raw Slice A stores stay unproxied (issueAccounts, plugins + O(1) ge
       '../api/issues': { listIssueAccounts: async () => rawAccounts },
       '../loadError': { loadErrorText: String },
       './auth.svelte': { auth: { me: { id: 'u1' } } },
+      '../resourceSync': { syncResource() { return { stop() {}, resume() {} }; } },
     },
     { $state: trackingState },
   );

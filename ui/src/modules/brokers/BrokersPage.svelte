@@ -13,6 +13,7 @@
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
+  import Notice from '../../lib/components/Notice.svelte';
   import { recallSelection, rememberSelection } from '../../lib/lastSelection';
   import { api } from '../../lib/api/client';
   import { brokers } from '../../lib/stores/brokers.svelte';
@@ -394,6 +395,7 @@
     {/snippet}
 
     <main class="cluster-main">
+      {#if brokers.goneNotice}<Notice title="Cluster deleted" ondismiss={() => (brokers.goneNotice = false)}>The cluster you had open was deleted on another device.</Notice>{/if}
       {#if brokers.openClusters.length > 1}
         <div class="tabstrip">
           <Tabs
