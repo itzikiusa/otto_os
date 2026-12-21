@@ -26,6 +26,7 @@
   import type { Snippet } from 'svelte';
   import StatusGlyph from '../StatusGlyph.svelte';
   import RelTime from '../RelTime.svelte';
+  import { keyAt } from '../../eachKeys';
 
   interface Props {
     result: RunResult;
@@ -61,7 +62,7 @@
   {/if}
   <p class="rs-summary" dir="auto">{result.summary}</p>
   <dl class="rs-stats">
-    {#each stats as s (s.label)}
+    {#each stats as s, i (keyAt(s.label, i))}
       <div class="rs-stat"><dt>{s.label}</dt><dd class:bad={s.bad}>{s.value}</dd></div>
     {/each}
   </dl>
