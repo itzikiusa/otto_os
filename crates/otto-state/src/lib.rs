@@ -202,6 +202,7 @@ pub use workspaces::{Member, WorkspacesRepo};
 pub mod api_runs;
 
 pub mod workflow_progress;
+pub mod workflow_typical;
 
 pub mod network_profiles;
 pub mod pool;

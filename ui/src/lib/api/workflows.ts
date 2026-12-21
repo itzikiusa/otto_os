@@ -3,7 +3,7 @@
 // They mirror crates/otto-server/src/routes/workflows.rs.
 
 import { api } from './client';
-import type { ActiveWorkflowRun, FsBrowse, FsRead, UpdateWorkflowReq, Workflow, WorkflowRun, WorkflowVersionSummary } from './types';
+import type { ActiveWorkflowRun, AnswerWorkflowAttentionResp, SteerWorkflowStepResp, FsBrowse, FsRead, UpdateWorkflowReq, Workflow, WorkflowRun, WorkflowVersionSummary } from './types';
 
 /** Partial update (`PATCH /workflows/{id}`): only the fields present change; an unknown
  *  `on_restart` value answers 400. Returns the saved workflow. */
@@ -87,4 +87,35 @@ export function readRunContext(runId: string, path: string, signal?: AbortSignal
 /** New review iteration; preserves the previous report and refreshes PR refs. */
 export function rereviewWorkflowRun(runId: string): Promise<WorkflowRun> {
   return api.post(`/workflow-runs/${encodeURIComponent(runId)}/re-review`, {});
+}
+
+/** Live steer of a RUNNING step (`POST /workflow-runs/{id}/nodes/{node_id}/steer`): the
+ *  message joins the step's running turn (`now`) or waits for the same step's next turn
+ *  boundary (`queued`). 409 when the step is not running or has no conversation to steer
+ *  (a terminal-runner or non-agent step) — use the run's "note for the next step" then. */
+export function steerWorkflowStep(
+  runId: string,
+  nodeId: string,
+  body: { message: string },
+): Promise<SteerWorkflowStepResp> {
+  return api.post<SteerWorkflowStepResp>(
+    `/workflow-runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/steer`,
+    body,
+  );
+}
+
+/** Answer a step's question from outside its conversation
+ *  (`POST /workflow-runs/{id}/attention/{attention_id}/answer`; `attentionId` is the
+ *  attention's `request_id`). A choice takes the option its value or label names. A repeat
+ *  of the same answer is `{already: true}`; 409 when it got another answer or the wait is
+ *  not a question; 400 when the answer fits no option. */
+export function answerWorkflowAttention(
+  runId: string,
+  attentionId: string,
+  body: { answer: string },
+): Promise<AnswerWorkflowAttentionResp> {
+  return api.post<AnswerWorkflowAttentionResp>(
+    `/workflow-runs/${encodeURIComponent(runId)}/attention/${encodeURIComponent(attentionId)}/answer`,
+    body,
+  );
 }

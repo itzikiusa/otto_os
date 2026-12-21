@@ -128,6 +128,8 @@ mod wf_compat;
 mod wf_goal;
 #[path = "wf_lifecycle.rs"]
 mod wf_lifecycle;
+#[path = "wf_reach.rs"]
+mod wf_reach;
 #[path = "wf_restart.rs"]
 mod wf_restart;
 #[path = "wf_retry.rs"]

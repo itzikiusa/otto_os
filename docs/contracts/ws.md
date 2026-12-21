@@ -1076,7 +1076,8 @@ non-terminal so the view converges even with no WS connection.
   UTF-8 JSON bytes: `now.node_ids` ≤ 8, `attention` ≤ 8, `deliverables` ≤ 12,
   `goal.awaiting` ≤ 8, `goal.criteria` projected via `ws_projected` to at most
   the last 3 history points per criterion with `progress.values` omitted, then
-  remaining contributors clipped/trimmed in priority order to stay ≤ 4 KiB;
+  remaining contributors clipped/trimmed in priority order to stay ≤ 4 KiB —
+  `steps_typical_ms` is the first dropped, `can_steer` is kept;
   omitted if even the minimal bounded representation cannot fit; full 50-round
   history, `progress.values`, and unclipped names stay on HTTP detail reads), so
   attention, queue, phase and wait show without a GET.

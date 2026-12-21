@@ -232,21 +232,41 @@ pub(super) async fn run(
     let note = |n: StepNote| {
         let _ = session_tx.send(AgentAssociation::Step(n));
     };
+    // A person's live message reaches this thread while the step runs.
+    let tx = session_tx.clone();
+    let reach = otto_workflows::reach::open(
+        run_id,
+        &node.id,
+        std::sync::Arc::new(move |e| {
+            let _ = tx.send(AgentAssociation::Step(StepNote::Human(e)));
+        }),
+    );
     let forward = |e: StepEvent| match e {
         StepEvent::Waiting(w) => note(StepNote::Phase(StepPhase::Waiting, Some(w))),
         StepEvent::Started {
             thread_id,
             start_ordinal,
-        } => note(StepNote::Thread {
-            thread_id,
-            start_ordinal,
-            provider: provider.to_string(),
-            continued_from: continued_from.clone(),
-            label: otto_workflows::step_util::iteration_label(&node.id, label),
-        }),
+        } => {
+            otto_workflows::reach::started(&reach, &thread_id);
+            note(StepNote::Thread {
+                thread_id,
+                start_ordinal,
+                provider: provider.to_string(),
+                continued_from: continued_from.clone(),
+                label: otto_workflows::step_util::iteration_label(&node.id, label),
+            })
+        }
         StepEvent::Working => note(StepNote::Phase(StepPhase::Working, None)),
         StepEvent::NeedsYou(a) => note(StepNote::NeedsYou(a)),
-        StepEvent::Resumed { answer, by, .. } => note(StepNote::Resumed { answer, by }),
+        StepEvent::Resumed {
+            answer,
+            by,
+            request_id,
+        } => note(StepNote::Resumed {
+            answer,
+            by,
+            request_id,
+        }),
         StepEvent::Finishing => note(StepNote::Phase(StepPhase::Finishing, None)),
         StepEvent::Activity(a) => {
             let _ = activity_tx.send(a);

@@ -149,6 +149,8 @@ fn entries(notes: &[Note]) -> Vec<otto_core::workflows::HumanEntry> {
             iteration: None,
             by: n.by.clone(),
             at: chrono::Utc::now(),
+            request_id: None,
+            delivered: None,
         })
         .collect()
 }

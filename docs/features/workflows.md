@@ -2069,10 +2069,14 @@ would let the steps after the gate run unapproved.
 - **Pause** (a running run's ⋯) stops the running steps and holds the run:
   its word is **Paused**, the reason "Paused by <you>", and its primary is
   **Resume**. The run's worktrees stay. **Resume** re-enters the run: finished steps and finished loop iterations are kept,
-  the steps that were in flight start again.
+  the steps that were in flight start again
+  (`overview.pause_restarts` names them, so the confirmation can). A soft pause that lets
+  them finish first is not built.
 - **Blocked** and **Out of budget** are a goal's holds ([Goals](./goal-loops.md)):
   **Resume** (after **Add a note first**, if you want to tell it something),
   or **Extend and resume…** with new totals.
+- **A message to the running step** (`…/nodes/{node_id}/steer`) joins the step's running turn, or waits for the same step's next turn boundary when the agent cannot take it mid-turn; it is kept on the step. A question can be answered from the card by its attention id (`…/attention/{id}/answer`).
+- **Typical times**: `overview.typical_ms` (the run) and `overview.steps_typical_ms` (per step) are medians over the workflow's last 20 successful runs (3 at least), cached 5 minutes; `overview.usage` sums tokens in/out, cached reads and cache writes.
 - **Add a note for the next step…** (a running run's ⋯; **Add a note first**
   on a held one) queues a note — up to 4,000 characters, at most 20 waiting.
   The next agent step that starts reads every waiting note as a `[steering]`
@@ -2157,6 +2161,8 @@ build on.
 | `GET /workflow-runs/{id}/context/read?path=` | ws viewer (the run's workspace) | `FsRead` of one context file (~400 KiB bound); the deliverable is `?path=final-output.md` |
 | `POST /workflow-runs/{id}/cancel` | ws editor | cancel a run; on a held run it drops the hold |
 | `POST /workflow-runs/{id}/retry-node` | ws editor | `{node_id, include_downstream?}` — re-enter a finished run in place (§3) |
+| `POST /workflow-runs/{id}/nodes/{node_id}/steer` | ws editor, a person's credential | `{message}` → `{delivered: "now"\|"queued"}` — a message to the running step's own thread, kept on its `human_log`; `overview.can_steer` lists the steps that take one; 409 when it is not running or has no open thread |
+| `POST /workflow-runs/{id}/attention/{attention_id}/answer` | ws editor, a person's credential | `{answer}` → `{node_id, already}` — answer a step's question by its attention id; a repeat is `already: true`, another answer 409 |
 | `POST /workflow-runs/{id}/nodes/{node_id}/skip` | ws editor | skip that one running step; 409 when it is not running or is the approval gate |
 | `POST /workflow-runs/{id}/pause` · `…/resume` | ws editor | hold a run / re-enter a held one (`{extend?: {iterations?, active_s?}}` = a goal's new totals) |
 | `POST /workflow-runs/{id}/steer` | ws editor, a person's credential | `{note}` — queue a note for the next agent step |

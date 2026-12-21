@@ -71,6 +71,7 @@ export * from './types/worktree-ready';
 export * from './types/vault';
 export * from './types/workflows';
 export * from './types/live-line';
+export * from './types/workflow-reach';
 
 /** Optional params on steps that launch a new workflow agent thread. */
 export interface WorkflowThreadOptions {

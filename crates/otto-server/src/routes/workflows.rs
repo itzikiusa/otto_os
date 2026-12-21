@@ -1037,13 +1037,15 @@ pub(crate) async fn recompute_overview(
     } else {
         None
     };
-    Some(otto_workflows::overview::run_overview(
+    let mut ov = otto_workflows::overview::run_overview(
         with_cps.as_ref().unwrap_or(run),
         &wf.graph,
         None,
         None,
         chrono::Utc::now(),
-    ))
+    );
+    otto_workflows::reach::fill_typical(&ctx.pool, &run.workflow_id, &mut ov).await;
+    Some(ov)
 }
 
 /// `GET /workflow-runs/{id}`

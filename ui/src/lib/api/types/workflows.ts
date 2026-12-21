@@ -1,9 +1,8 @@
 // Contract mirror: workflows. Part of lib/api/types (see ../types.ts, the barrel).
 // Mirrors docs/contracts/api.md + ws.md — change them together.
 
-import type {
-  Id,
-} from './core';
+import type { Id } from './core';
+import type { HumanEntryReach, RunOverviewReach } from './workflow-reach';
 import type {
   ReviewMode,
 } from './review';
@@ -193,7 +192,7 @@ export interface Deliverable {
 }
 
 /** What a person said to a step; kept on the node (≤ 20). */
-export interface HumanEntry {
+export interface HumanEntry extends HumanEntryReach {
   kind: 'answer' | 'verify' | 'steer';
   ask?: string;
   /** ≤ 2 KiB. */
@@ -345,7 +344,7 @@ export interface RunLimits {
 }
 
 /** The run's one computed summary (never `summary`, which is the `/progress` marker). */
-export interface RunOverview {
+export interface RunOverview extends RunOverviewReach {
   rev: number;
   state: RunState;
   /** One sentence, ≤ 160 chars. */
