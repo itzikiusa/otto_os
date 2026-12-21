@@ -1,3 +1,5 @@
+import { tick } from 'svelte';
+
 import type { SecurityScanSummary } from '../../../lib/api/types';
 import type { SecurityComparisonFilter, SecurityFindingGroupModel } from './securityViewModel';
 
@@ -34,6 +36,15 @@ export function focusCollapsedControl(phone: boolean): (() => void) | undefined 
     header.querySelector<HTMLButtonElement>(selector)?.focus({ preventScroll: true });
   });
   return () => cancelAnimationFrame(frame);
+}
+
+// The header stays put while the report scrolls, so a panel opened from it
+// mounts above the findings on screen. Bring it to the reader. Call this only
+// for the user's own click, never for a panel restored with the page: that
+// would fight the scroll position ReportReturn restores.
+export async function revealPanel(page: HTMLElement | undefined, panel: 'settings' | 'routes'): Promise<void> {
+  await tick();
+  page?.querySelector(`[data-security-panel="${panel}"]`)?.scrollIntoView({ block: 'start' });
 }
 
 export class ReportReturn {

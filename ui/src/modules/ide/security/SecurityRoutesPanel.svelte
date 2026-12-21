@@ -139,7 +139,7 @@
   }
 </script>
 
-<section class="sec-routes-card" data-testid="security-routes-panel" aria-label="Discovered API routes and OpenAPI">
+<section class="sec-routes-card" data-testid="security-routes-panel" data-security-panel="routes" aria-label="Discovered API routes and OpenAPI">
   <header class="sec-routes-head">
     <div class="sec-routes-title">
       <h3>Discovered API Surface &amp; OpenAPI</h3>
@@ -293,6 +293,8 @@
 
 <style>
   .sec-routes-card {
+    /* Opened from the fixed header: land clear of the scroll edge. */
+    scroll-margin-block-start: var(--sp-6);
     display: grid;
     gap: var(--sp-4);
     border: 1px solid var(--border);
