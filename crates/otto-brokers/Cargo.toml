@@ -24,6 +24,8 @@ base64 = { workspace = true }
 hex = { workspace = true }
 rdkafka = { workspace = true }
 apache-avro = { workspace = true }
+protox = { workspace = true }
+prost-reflect = { workspace = true }
 # SSH-tunnel Kafka proxy: SOCKS5 dial to brokers + broker-side TLS termination.
 tokio-socks = "0.5.3"
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12"] }

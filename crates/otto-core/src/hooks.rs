@@ -12,6 +12,10 @@ use crate::domain::Workspace;
 /// Resolved by the session manager, never accepted as an arbitrary client path.
 #[derive(Debug, Clone, Default)]
 pub struct SessionSpawnContext {
+    /// Required to resolve the same bundle on resume, without a Workspace.
+    pub workspace_id: String,
+    /// Persisted session owner. None restricts automatic recall to shared notes.
+    pub viewer: Option<String>,
     pub namespace: String,
     pub provider_home: Option<std::path::PathBuf>,
     pub extra_context_md: String,
@@ -30,10 +34,21 @@ pub struct SpawnInjection {
 
 /// Called by `SessionManager` just before spawning an agent CLI session.
 ///
-/// **Best-effort:** implementations MUST handle their own errors (log, never
-/// panic) and return an empty [`SpawnInjection`] on failure. A hook failure must
-/// never block a session from spawning.
+/// Materialization is best-effort. Log ordinary failures and return an empty
+/// [`SpawnInjection`]. The checked hook can explicitly refuse a launch.
 pub trait PreSpawnHook: Send + Sync {
+    /// Return [`crate::Error::Conflict`] for unresolved blocking instructions.
+    /// The message crosses the API boundary, so omit private text and paths.
+    fn try_before_spawn_session(
+        &self,
+        ws: &Workspace,
+        cwd: &str,
+        provider: &str,
+        context: &SessionSpawnContext,
+    ) -> crate::Result<SpawnInjection> {
+        Ok(self.before_spawn_session(ws, cwd, provider, context))
+    }
+
     fn before_spawn_session(
         &self,
         ws: &Workspace,

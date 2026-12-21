@@ -34,6 +34,10 @@
   import ProviderIcon from '../../lib/components/ProviderIcon.svelte';
   import { sha256Hex } from './sha256';
   import { sourceLabel, type SkillGroup } from './skillGroups';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
+
+  const ImprovementReviewLazy = lazyComponent(() => import('./ImprovementReviewPanel.svelte'));
 
   interface Props {
     group: SkillGroup;
@@ -322,6 +326,14 @@
     </div>
     <p class="dim note"><Icon name="info" size={12} /> Otto doesn’t record when an agent loads a skill during a session, so there’s no "last used by an agent" yet — these counts are Otto’s own reviews and evaluations of it.</p>
   </section>
+  {#if wsId}
+    <LazyMount
+      lazy={ImprovementReviewLazy}
+      what="self-improvement review"
+      variant="compact"
+      props={{ wsId, skillName: group.name }}
+    />
+  {/if}
 {/if}
 
 <style>

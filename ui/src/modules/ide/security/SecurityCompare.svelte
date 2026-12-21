@@ -7,6 +7,8 @@
   import { announceShown } from '../../../lib/announce.svelte';
   import type { ReportComparison, ReportReference, ReportSide, AmbiguityReason } from './compareReports.mjs';
   import type { Compared } from './compareReports.worker';
+  import type { SarifReleaseComparison } from './releaseComparison';
+  import type { SeverityDivergenceExplanation } from './reportQualityWaivers';
 
   import { confirmer } from '../../../lib/confirm.svelte';
   import { downloadJson } from '../../../lib/components/exporters';
@@ -78,6 +80,8 @@
   let busy = $state(false);
   let error = $state('');
   let report = $state.raw<ReportComparison>();
+  let releaseComparison = $state.raw<SarifReleaseComparison | null>(null);
+  let severityDivergences = $state.raw<SeverityDivergenceExplanation[]>([]);
   let worker: Worker | undefined;
   let request: AbortController | undefined;
   const explanations: Record<AmbiguityReason, string> = {
@@ -122,6 +126,8 @@
     cancel();
     const current = request = new AbortController();
     report = undefined;
+    releaseComparison = null;
+    severityDivergences = [];
     offsets.clear();
     error = '';
     busy = true;
@@ -145,6 +151,8 @@
         if ('error' in data) return finish(data.error);
         pair = data.pair;
         report = data.result;
+        releaseComparison = data.releaseComparison ?? null;
+        severityDivergences = data.severityDivergences ?? [];
         section = sections.find(([key]) => report?.details?.[key].length)?.[0] ?? 'leftOnly';
         finish();
       };
@@ -236,6 +244,53 @@
             or occurrence count ({counts.multiplicityDifferences}).</p>
         {/if}
       </div>
+      {#if releaseComparison}
+        <section class="release-card" aria-label="Release and coverage attribution" data-testid="release-comparison-summary">
+          <strong>
+            Release attribution · {releaseComparison.identicalCode === true
+              ? 'Identical commit'
+              : releaseComparison.identicalCode === false
+                ? 'Code or working tree changed'
+                : 'Revision unverified'}
+          </strong>
+          <p class="dim">
+            Persisted {releaseComparison.summary.persisted}
+            · Fixed {releaseComparison.summary.fixed}
+            · Lost coverage {releaseComparison.summary.lostCoverage}
+            {#if releaseComparison.summary.disappearedOnToolOrDbChange}
+              · Disappeared on tool/DB change {releaseComparison.summary.disappearedOnToolOrDbChange}
+            {/if}
+            · Introduced (code {releaseComparison.summary.introducedCodeChange}, tool/rule {releaseComparison.summary.introducedScannerOrRuleChange}, DB {releaseComparison.summary.introducedDbUpdate}{#if releaseComparison.summary.introducedMixed}, mixed {releaseComparison.summary.introducedMixed}{/if})
+          </p>
+          {#if releaseComparison.summary.lostCoverage > 0}
+            <p class="caution" data-testid="release-lost-coverage">
+              Lost coverage ({releaseComparison.summary.lostCoverage}) is separated from verified fixes and never counted as fixed:
+              {#each releaseComparison.lostCoverageFindings.slice(0, 5) as lost (lost.fingerprint)}
+                <span class="lost-item" dir="ltr">{lost.rule} ({lost.engine} · {lost.path})</span>
+              {/each}
+            </p>
+          {/if}
+          {#each releaseComparison.coverageChanges.filter((c) => c.droppedRules.length > 0 || c.engineMissingOrFailed) as cov (cov.engine)}
+            <p class="caution">
+              {cov.engine}:
+              {#if cov.engineMissingOrFailed}engine missing or failed in target{/if}
+              {#if cov.droppedRules.length > 0}dropped rules ({cov.droppedRules.join(', ')}){/if}
+            </p>
+          {/each}
+        </section>
+      {/if}
+      {#if severityDivergences.length > 0}
+        <section class="release-card" aria-label="Severity differences across sources" data-testid="compare-severity-divergences">
+          <strong>Severity differences across reporting sources ({severityDivergences.length})</strong>
+          <ul class="div-list">
+            {#each severityDivergences as div (div.trace.finding_fingerprint)}
+              <li>
+                <span dir="ltr">{div.trace.rule} ({div.trace.disposition})</span>: {div.summary}
+              </li>
+            {/each}
+          </ul>
+        </section>
+      {/if}
       <div class="pick" role="group" aria-label="Comparison results">
         {#each sections as [key, label] (key)}
           <button type="button" class="btn small" aria-pressed={section === key} onclick={() => { section = key; page = 0; }}>
@@ -302,6 +357,10 @@
   .pick span, small, .ref > span { color: var(--text-dim); font-size: var(--fs-s); }
   .pick button[aria-pressed=true] { background: var(--accent-soft); color: var(--accent-text); }
   .caution { color: var(--warning); }
+  .dim { color: var(--text-dim); }
+  .release-card { display: grid; gap: var(--sp-2); padding: var(--sp-3); border: 1px solid var(--separator); border-radius: var(--radius-s); background: var(--surface-2); }
+  .lost-item { display: inline-block; margin-inline-start: var(--sp-2); font-family: var(--font-mono); }
+  .div-list { margin: 0; padding-inline-start: var(--sp-5); display: grid; gap: var(--sp-1); color: var(--text-dim); }
   p, ol { margin: 0; padding: 0; }
   li { padding-block: var(--sp-4); border-block-start: 1px solid var(--border); }
   .ref { display: grid; grid-template-columns: 52px minmax(0, 1fr); gap: var(--sp-3); }

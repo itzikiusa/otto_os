@@ -38,14 +38,31 @@ fn approval_gate(p: &str) -> bool {
 
 /// `Err(reason)` when a device token may not use `(method, template)`.
 pub fn device_gate(
-    _method: &Method,
+    method: &Method,
     template: &str,
     class: Sensitivity,
 ) -> Result<(), &'static str> {
     let p = template.strip_prefix("/api/v1").unwrap_or(template);
-    // Phone access itself: only "who am I" / "unpair me" from a phone.
+    // Phone access itself: paired phones may check their own identity,
+    // verify machine identity, sync desktop↔phone handoffs, and fetch
+    // bounded triage bundles — never manage Phone access, pairings, or devices.
     if exempt(p) {
-        return if p == "/phone/device/me" {
+        return if p == "/phone/device/me"
+            || p == "/phone/identity"
+            || p == "/phone/reachability"
+            || p == "/phone/hostname-change"
+            || p == "/phone/handoffs"
+            || p.starts_with("/phone/handoffs/")
+            || p == "/phone/triage"
+            || p.starts_with("/phone/triage/")
+            || p == "/phone/scrollback/trim"
+            || p == "/phone/approvals/excerpt"
+            || p == "/phone/open-on-mac"
+            || p == "/phone/uploads"
+            || p.starts_with("/phone/uploads/")
+            || p == "/phone/notification-policy"
+            || (method == Method::POST && p == "/phone/notification-preview")
+        {
             Ok(())
         } else {
             Err("a paired phone cannot manage Phone access — use Otto on your Mac")
@@ -128,6 +145,72 @@ mod tests {
             Sensitivity::Normal
         )
         .is_ok());
+        assert!(device_gate(&Method::GET, "/api/v1/phone/identity", Sensitivity::Normal).is_ok());
+        assert!(device_gate(
+            &Method::POST,
+            "/api/v1/phone/handoffs/{id}/draft",
+            Sensitivity::Normal
+        )
+        .is_ok());
+        assert!(device_gate(
+            &Method::POST,
+            "/api/v1/phone/handoffs/{id}/answer",
+            Sensitivity::Normal
+        )
+        .is_ok());
+        assert!(device_gate(&Method::GET, "/api/v1/phone/triage", Sensitivity::Normal).is_ok());
+        assert!(device_gate(
+            &Method::GET,
+            "/api/v1/phone/reachability",
+            Sensitivity::Normal
+        )
+        .is_ok());
+        assert!(device_gate(
+            &Method::GET,
+            "/api/v1/phone/hostname-change",
+            Sensitivity::Normal
+        )
+        .is_ok());
+        assert!(device_gate(
+            &Method::POST,
+            "/api/v1/phone/open-on-mac",
+            Sensitivity::Normal
+        )
+        .is_ok());
+        assert!(device_gate(&Method::POST, "/api/v1/phone/uploads", Sensitivity::Normal).is_ok());
+        assert!(device_gate(
+            &Method::PUT,
+            "/api/v1/phone/notification-policy",
+            Sensitivity::Normal
+        )
+        .is_ok());
+        assert!(device_gate(
+            &Method::GET,
+            "/api/v1/phone/devices/verified",
+            Sensitivity::Normal
+        )
+        .is_err());
+        assert!(device_gate(
+            &Method::GET,
+            "/api/v1/phone/devices/{id}/revoke-preview",
+            Sensitivity::Normal
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn notification_preview_only_allows_the_format_operation() {
+        let preview = "/api/v1/phone/notification-preview";
+        assert!(device_gate(&Method::POST, preview, Sensitivity::Normal).is_ok());
+        for method in [Method::GET, Method::PUT, Method::DELETE] {
+            assert!(device_gate(&method, preview, Sensitivity::Normal).is_err());
+        }
+        assert!(device_gate(
+            &Method::POST,
+            "/phone/notification-preview/save",
+            Sensitivity::Normal
+        )
+        .is_err());
     }
 
     #[test]

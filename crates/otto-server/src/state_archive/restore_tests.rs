@@ -362,6 +362,7 @@ fn archive_inert_settles_runtime_netbridge_and_rejects_plugin_state_spoofing() {
         started_at: Some(chrono::Utc::now()),
         completed_at: None,
         turn_token_usage: None,
+        context_used_tokens: None,
         origin: otto_core::agent_runtime::TurnOrigin::User,
         model: None,
         effort: None,

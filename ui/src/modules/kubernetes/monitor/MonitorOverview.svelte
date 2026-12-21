@@ -150,6 +150,9 @@
               <button class="btn small primary" onclick={() => open(r, 'settings')}>Enable monitoring</button>
             </div>
           {:else}
+            {#if r.coverage}
+              <span class="note" class:bad={r.coverage.failed_probes > 0}>Metrics server {r.coverage.metrics_server}/{r.pods.total} · memory {r.coverage.memory}/{r.pods.total} pods · probes {r.coverage.probes}/{r.pods.total} pods · {r.coverage.failed_probes} failed probes</span>
+            {/if}
             <div class="stats">
               <div class="stat">
                 <span class="k">Pods</span>
@@ -168,8 +171,8 @@
                 <span class="note">{plural(r.churn, 'planned replacement')}</span>
               </div>
               <div class="stat">
-                <span class="k">Memory</span>
-                <span class="v mono">{formatBytes(r.mem.used)}{#if r.mem.limit > 0}<span class="dim">{' / '}{formatBytes(r.mem.limit)}</span>{/if}</span>
+                <span class="k">Memory with limits</span>
+                <span class="v mono">{r.mem.limit ? formatBytes(r.mem.used) : '—'}{#if r.mem.limit > 0}<span class="dim">{' / '}{formatBytes(r.mem.limit)}</span>{/if}</span>
                 {#if r.mem.limit > 0}
                   <div class="bar" title="{fmtPct(r.mem.pct)} of limits"><div class="fill" class:warn={r.mem.pct >= 85} style="width: {Math.min(100, r.mem.pct)}%"></div></div>
                 {/if}

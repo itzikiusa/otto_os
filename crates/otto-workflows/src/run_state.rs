@@ -85,7 +85,15 @@ impl RunState {
                 // A step that succeeded with a JSON null output (a Start of a
                 // run with no input) is stored without one; it still produced
                 // it — without it the next step is "skipped (branch not taken)".
-                if ps.output.is_some() || ps.status == NodeStatus::Success {
+                // An interrupted approval keeps the request (and its original
+                // deadline) for re-entry. A pending preview is not a decision
+                // to replay when reconstructing its outgoing edges.
+                let pending_gate = interrupted
+                    && ps
+                        .output
+                        .as_ref()
+                        .is_some_and(|out| out.get("approval_request").is_some());
+                if !pending_gate && (ps.output.is_some() || ps.status == NodeStatus::Success) {
                     let output = ps.output.clone().unwrap_or(Value::Null);
                     self.outputs.insert(ps.node_id.clone(), output);
                 }

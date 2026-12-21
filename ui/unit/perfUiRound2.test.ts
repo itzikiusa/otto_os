@@ -16,9 +16,10 @@ import {
 } from '../src/lib/components/termPark.ts';
 import { stabilizeAutoFontSize } from '../src/lib/components/termFitBatch.ts';
 import * as termGrid from '../src/lib/components/termGrid.ts';
+import * as termRuntimeGuards from '../src/lib/components/termRuntimeGuards.ts';
 const { DESKTOP_RESIZE_SETTLE_MS, shouldDeferLocalResize } = loadSource(
   new URL('../src/lib/components/termGridSync.ts', import.meta.url),
-  { './termGrid': termGrid },
+  { './termGrid': termGrid, './termRuntimeGuards': termRuntimeGuards },
   { document: { visibilityState: 'visible' } },
 );
 import {

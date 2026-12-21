@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chordFromKey, prettyChord } from '../src/lib/chords.ts';
+import { shortcutConflict } from '../src/lib/shortcutConflicts.ts';
 import { componentFunctions } from './componentFunctions.ts';
 
 test('shifted punctuation stays one parseable physical key in a desktop shortcut', () => {
@@ -61,10 +62,10 @@ test('keyboard recording returns focus once Change is enabled, unless the user m
       }
       const c = componentFunctions(new URL('../src/modules/settings/' + component + '.svelte', import.meta.url),
         ['onRecordKey', 'stopRecording', 'restoreFocus'], {
-          recording: true, chordFromKey, save, setChord: save, queueMicrotask, document, tick: async () => {},
+          recording: true, chordFromKey, saveError: '', shortcutConflict, save, setChord: save, queueMicrotask, document, tick: async () => {},
           changeBtn: { focus() { if (!disabled) focused = true; } },
         });
-      c.onRecordKey({ key: 'j', code: 'KeyJ', metaKey: true, preventDefault() {}, stopPropagation() {} });
+      c.onRecordKey({ key: 'F9', code: 'F9', metaKey: true, ctrlKey: true, preventDefault() {}, stopPropagation() {} });
       await new Promise<void>(resolve => setImmediate(resolve));
       if (move) document.activeElement = {};
       finish();

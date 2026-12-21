@@ -7,10 +7,15 @@
   // checkpoints (every debugger stop, a run's end); the store arms the watch
   // and refetches, so this panel only reads and steers (ideDbWatchState).
   import { tick, untrack } from 'svelte';
+  import Badge from '../../../lib/components/Badge.svelte';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import EnvBadge from '../../../lib/components/EnvBadge.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
+  import {
+    DbWatchSnapshotVisibilityTracker,
+    deriveDbWatchTxContext,
+  } from '../debug/ideDebugRuntimeChecks';
   import { copyWithToast } from '../../../lib/clipboard';
   import { confirmer } from '../../../lib/confirm.svelte';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
@@ -52,6 +57,14 @@
   const quietItems = $derived(items.filter((i) => !i.error && i.added_count + i.modified_count + i.removed_count === 0));
   const waiting = $derived(Boolean(read && read.from_seq === null));
   const prod = $derived(isProdTarget(w?.target));
+  const snapshotTxTracker = new DbWatchSnapshotVisibilityTracker();
+  const txVisibility = $derived.by(() => {
+    const ctx = deriveDbWatchTxContext(w, ide.activeDebug, ide.expandedVariables);
+    const snapKey = w?.latest
+      ? `${w.id}:${w.latest.seq}:${w.latest.captured_at_ms}`
+      : null;
+    return snapshotTxTracker.observe(snapKey, ctx);
+  });
   /** "Show current rows" per table. */
   let currentRows = $state<Record<string, IdeDbWatchSnapshotItem | null>>({});
   let bodyEl: HTMLElement | undefined = $state();
@@ -297,6 +310,15 @@
       {#if ideDbWatch.refreshing || w?.busy}<span class="spinner dbw-spin" aria-hidden="true"></span>{/if}
       {caption}
     </span>
+    {#if txVisibility}
+      <Badge
+        tone={txVisibility.warning ? 'warn' : 'ok'}
+        variant="outline"
+        label={txVisibility.badgeLabel}
+        title={txVisibility.warning ?? txVisibility.detail}
+        testid="ide-dbw-tx-visibility"
+      />
+    {/if}
     {#if canCompareStart(w)}
       <div class="segmented dbw-seg" role="group" aria-label="Compare with">
         <button type="button" class:active={ideDbWatch.compare === 'previous_stop'} aria-pressed={ideDbWatch.compare === 'previous_stop'} onclick={() => void ideDbWatch.setCompare('previous_stop')} data-testid="ide-dbw-since-last">Since last stop</button>

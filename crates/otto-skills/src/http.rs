@@ -26,6 +26,13 @@ use otto_core::auth::AuthUser;
 use otto_core::Error;
 use serde::{Deserialize, Serialize};
 
+use crate::governance::{
+    compare_library_vs_bundled, detect_obsolete_examples, diff_tool_permissions,
+    explain_skill_selection, preview_trigger_collisions, verify_referenced_scripts,
+    ObsoleteExamplesReport, ScriptVerificationReport, SkillDescriptor, SkillSelectionExplanation,
+    TriggerCollisionReport, UpgradePermissionsDiff, UpstreamCustomizationReport,
+};
+use crate::rollback::{list_skill_backups, record_skill_backup, SkillBackupsResp};
 use crate::{
     bundled_body, bundled_file, bundled_files, install_into, install_state, install_state_fresh,
     list_bundled, InstallState,
@@ -177,7 +184,7 @@ fn default_true() -> bool {
 // Router
 // ---------------------------------------------------------------------------
 
-/// Build the bundled-skills router. Paths are relative to the `/api/v1` mount.
+/// Build the bundled-skills + revision-backups + governance router. Paths are relative to the `/api/v1` mount.
 pub fn router(ctx: Arc<dyn ContextCtx>) -> Router {
     Router::new()
         .route("/library/bundled", get(list_bundled_skills))
@@ -187,7 +194,214 @@ pub fn router(ctx: Arc<dyn ContextCtx>) -> Router {
             post(install_bundled_skill),
         )
         .route("/library/bundled/{name}", get(get_bundled_skill))
+        .route("/library/skills/{name}/backups", get(get_skill_backups))
+        .route(
+            "/library/skills/preview-collisions",
+            post(post_preview_collisions),
+        )
+        .route(
+            "/library/skills/explain-selection",
+            post(post_explain_selection),
+        )
+        .route(
+            "/library/skills/{name}/verify-scripts",
+            get(get_verify_scripts),
+        )
+        .route(
+            "/library/skills/{name}/upgrade-preview",
+            get(get_upgrade_preview),
+        )
+        .route(
+            "/library/skills/{name}/upstream-diff",
+            get(get_upstream_diff),
+        )
+        .route(
+            "/library/skills/{name}/obsolete-examples",
+            get(get_obsolete_examples),
+        )
         .with_state(ctx)
+}
+
+#[derive(Debug, Deserialize)]
+struct PreviewCollisionsReq {
+    name: String,
+    #[serde(default)]
+    revision_id: String,
+    #[serde(default)]
+    category: String,
+    body: String,
+    #[serde(default)]
+    sample_prompt: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExplainSelectionReq {
+    #[serde(default = "default_input_id")]
+    input_id: String,
+    task_prompt: String,
+    #[serde(default)]
+    candidates: Vec<SkillDescriptor>,
+}
+
+fn default_input_id() -> String {
+    "task-input".to_string()
+}
+
+fn library_descriptors(library: &Library) -> Vec<SkillDescriptor> {
+    library
+        .list_skills()
+        .into_iter()
+        .map(|s| SkillDescriptor {
+            name: s.name,
+            revision_id: crate::rollback::frontmatter_semver(&s.body),
+            category: s.category,
+            body: s.body,
+        })
+        .collect()
+}
+
+async fn post_preview_collisions(
+    State(s): State<Arc<dyn ContextCtx>>,
+    Extension(_user): Extension<AuthUser>,
+    Json(req): Json<PreviewCollisionsReq>,
+) -> ApiResult<Json<TriggerCollisionReport>> {
+    let library = s.library().clone();
+    let report = tokio::task::spawn_blocking(move || {
+        let installed = library_descriptors(&library);
+        let candidate = SkillDescriptor {
+            name: req.name,
+            revision_id: req.revision_id,
+            category: req.category,
+            body: req.body,
+        };
+        preview_trigger_collisions(&candidate, &installed, req.sample_prompt.as_deref())
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("preview collisions task: {e}")))?;
+    Ok(Json(report))
+}
+
+async fn post_explain_selection(
+    State(s): State<Arc<dyn ContextCtx>>,
+    Extension(_user): Extension<AuthUser>,
+    Json(req): Json<ExplainSelectionReq>,
+) -> ApiResult<Json<SkillSelectionExplanation>> {
+    let library = s.library().clone();
+    let report = tokio::task::spawn_blocking(move || {
+        let candidates = if req.candidates.is_empty() {
+            library_descriptors(&library)
+        } else {
+            req.candidates
+        };
+        explain_skill_selection(&req.input_id, &req.task_prompt, &candidates)
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("explain selection task: {e}")))?;
+    Ok(Json(report))
+}
+
+async fn get_verify_scripts(
+    State(s): State<Arc<dyn ContextCtx>>,
+    Extension(_user): Extension<AuthUser>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<ScriptVerificationReport>> {
+    let library = s.library().clone();
+    let report = tokio::task::spawn_blocking(move || {
+        let safe = otto_core::paths::safe_component(&name)
+            .ok_or_else(|| Error::Invalid("unsafe skill name".into()))?;
+        let dir = library.root.join("skills").join(safe);
+        let md = dir.join("SKILL.md");
+        if !md.is_file() {
+            return Err(Error::NotFound(format!("library skill '{safe}' not found")));
+        }
+        let body = crate::source::read_skill_file_capped(&md)?;
+        let rev = crate::rollback::frontmatter_semver(&body);
+        Ok::<_, Error>(verify_referenced_scripts(
+            &dir, safe, &rev, "library", &body,
+        ))
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("verify scripts task: {e}")))??;
+    Ok(Json(report))
+}
+
+async fn get_upgrade_preview(
+    State(s): State<Arc<dyn ContextCtx>>,
+    Extension(_user): Extension<AuthUser>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<UpgradePermissionsDiff>> {
+    let library = s.library().clone();
+    let report = tokio::task::spawn_blocking(move || {
+        let safe = otto_core::paths::safe_component(&name)
+            .ok_or_else(|| Error::Invalid("unsafe skill name".into()))?;
+        let bundled = bundled_body(safe)
+            .ok_or_else(|| Error::NotFound(format!("bundled skill '{safe}' not found")))?;
+        let installed_md = library.root.join("skills").join(safe).join("SKILL.md");
+        let installed = if installed_md.is_file() {
+            crate::source::read_skill_file_capped(&installed_md)?
+        } else {
+            String::new()
+        };
+        let from_rev = if installed.is_empty() {
+            "not-installed".to_string()
+        } else {
+            crate::rollback::frontmatter_semver(&installed)
+        };
+        let to_rev = crate::rollback::frontmatter_semver(&bundled);
+        Ok::<_, Error>(diff_tool_permissions(
+            safe, &from_rev, &installed, &to_rev, &bundled,
+        ))
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("upgrade preview task: {e}")))??;
+    Ok(Json(report))
+}
+
+async fn get_upstream_diff(
+    State(s): State<Arc<dyn ContextCtx>>,
+    Extension(_user): Extension<AuthUser>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<UpstreamCustomizationReport>> {
+    let library = s.library().clone();
+    let report = tokio::task::spawn_blocking(move || compare_library_vs_bundled(&library, &name))
+        .await
+        .map_err(|e| Error::Internal(format!("upstream diff task: {e}")))??;
+    Ok(Json(report))
+}
+
+async fn get_obsolete_examples(
+    State(s): State<Arc<dyn ContextCtx>>,
+    Extension(_user): Extension<AuthUser>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<ObsoleteExamplesReport>> {
+    let library = s.library().clone();
+    let report = tokio::task::spawn_blocking(move || {
+        let safe = otto_core::paths::safe_component(&name)
+            .ok_or_else(|| Error::Invalid("unsafe skill name".into()))?;
+        let dir = library.root.join("skills").join(safe);
+        let md = dir.join("SKILL.md");
+        if !md.is_file() {
+            return Err(Error::NotFound(format!("library skill '{safe}' not found")));
+        }
+        let body = crate::source::read_skill_file_capped(&md)?;
+        let rev = crate::rollback::frontmatter_semver(&body);
+        Ok::<_, Error>(detect_obsolete_examples(&dir, safe, &rev, &body, &[]))
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("obsolete examples task: {e}")))??;
+    Ok(Json(report))
+}
+
+async fn get_skill_backups(
+    State(s): State<Arc<dyn ContextCtx>>,
+    Extension(_user): Extension<AuthUser>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<SkillBackupsResp>> {
+    let library = s.library().clone();
+    let resp = tokio::task::spawn_blocking(move || list_skill_backups(&library, &name))
+        .await
+        .map_err(|e| Error::Internal(format!("list backups task: {e}")))??;
+    Ok(Json(resp))
 }
 
 // ---------------------------------------------------------------------------
@@ -456,16 +670,22 @@ fn install_one_into_dirs(
         );
 
     if backup && installed_dir.exists() {
-        let dest = backup_dir(&library.root, name)
-            .map_err(|e| Error::Internal(format!("reserve backup directory: {e}")))?;
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| Error::Internal(format!("create backup dir: {e}")))?;
+        if let Some((_, dest)) = record_skill_backup(library, name, "bundled_update", true, None)
+            .map_err(|e| Error::Internal(format!("back up skill '{name}': {e}")))?
+        {
+            backup_path = Some(dest.to_string_lossy().into_owned());
+        } else {
+            let dest = backup_dir(&library.root, name)
+                .map_err(|e| Error::Internal(format!("reserve backup directory: {e}")))?;
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| Error::Internal(format!("create backup dir: {e}")))?;
+            }
+            copy_tree(&installed_dir, &dest)
+                .map_err(|e| Error::Internal(format!("back up skill '{name}': {e}")))?;
+            backup_path = Some(dest.to_string_lossy().into_owned());
+            prune_backups(&library.root, name, SKILL_BACKUPS_KEPT);
         }
-        copy_tree(&installed_dir, &dest)
-            .map_err(|e| Error::Internal(format!("back up skill '{name}': {e}")))?;
-        backup_path = Some(dest.to_string_lossy().into_owned());
-        prune_backups(&library.root, name, SKILL_BACKUPS_KEPT);
     }
 
     let installed = install_into(library, name)

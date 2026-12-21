@@ -9,6 +9,7 @@ import type { EditorState, Extension } from '@codemirror/state';
 import { EditorView, hoverTooltip } from '@codemirror/view';
 import { applyConcreteEditsToView, computeDeterministicQuickFixes } from './cm-ide-quickfix.ts';
 import { isSecretIdePath } from './cm-ide-drafts.ts';
+import { createLazyDocReader, isHoverStillCurrent, isSelectorTokenOnLine, resolveIdeHoverPipeline } from './cm-ide-hover-fast.ts';
 import { applyClientQuickFix, classifySemanticTokens, detectSemanticLang, getIdeQuickFixesAtLine, type SemanticLangKind } from './cm-ide-semantic.ts';
 import { CONTROL_KW, GENERAL_KW } from './cm-ide-semantic-model.ts';
 import { readIdeEditorPreferences, type IdeEditorPreferences } from './cm-ide-theme.ts';
@@ -608,95 +609,73 @@ export function createIdeHoverExtension(opts: CreateIdeHoverOptions): Extension 
   const lang = detectSemanticLang(opts.filePath, opts.language);
   const tip = hoverTooltip(async (view, pos) => {
     if (isDepManifestPath(opts.filePath)) return null;
+    const initialDoc = view.state.doc;
+    const isCurrent = () => isHoverStillCurrent(view, initialDoc);
     const isCompact = (opts.getPreferences ? opts.getPreferences() : readIdeEditorPreferences()).compactHover !== false;
     const [lspMod, { queryPooledLspCodeActions }] = await Promise.all([
       import('./cm-ide-lsp.ts'),
       import('./cm-ide-lsp-requests.ts'),
     ]);
+    if (!isCurrent()) return null;
     const {
-      hasWarmPooledLspClient,
-      normalizeIdeLspLanguage,
-      queryPooledLspDefinitionOnly,
-      queryPooledLspHoverOnly,
-      resolveIdeLspModuleRoot,
-      toAbsoluteIdeFilePath,
-      tokenSpanAtPos,
+      hasWarmPooledLspClient, normalizeIdeLspLanguage, queryPooledLspDefinitionOnly,
+      queryPooledLspHoverOnly, resolveIdeLspModuleRoot, toAbsoluteIdeFilePath, tokenSpanAtPos,
     } = lspMod;
-    const ln = view.state.doc.lineAt(pos), lineNo = ln.number, char0 = pos - ln.from, docText = view.state.doc.toString();
+    const ln = initialDoc.lineAt(pos), lineNo = ln.number, char0 = pos - ln.from;
+    const docReader = createLazyDocReader(initialDoc);
     const span = tokenSpanAtPos(view.state, pos);
     const word = span && !span.isStringPath && span.word && !/^\d+$/.test(span.word) ? span.word : '';
-    const access: MemberAccessContext = span
-      ? inspectMemberAccessAtOffset(docText, span.from, lang)
-      : { isSelector: false, qualifierChain: null, enclosingReceiverIdent: null, enclosingReceiverType: null, enclosingFuncDeclLine: null, inferredTargetType: null };
-    const hoverWord = word && !access.isSelector && (CONTROL_KW.has(word) || GENERAL_KW.has(word)) ? '' : word;
+    const isSelector = span ? isSelectorTokenOnLine(ln.text, span.from - ln.from) : false;
+    const hoverWord = word && !isSelector && (CONTROL_KW.has(word) || GENERAL_KW.has(word)) ? '' : word;
     const serverLang = normalizeIdeLspLanguage(opts.language || lang) ?? (opts.language || lang);
     const resolvedLspRoot = opts.root ? resolveIdeLspModuleRoot(opts.root, opts.filePath, opts.projectFolders) : '';
     const warmLsp = Boolean(resolvedLspRoot && serverLang && hasWarmPooledLspClient(serverLang, resolvedLspRoot, opts.connectionId, toAbsoluteIdeFilePath(resolvedLspRoot, opts.filePath)));
     const lineFixes = getIdeQuickFixesAtLine(view.state, lineNo);
     const hasLineDiag = hasLintDiagnosticAtLine(view.state, lineNo);
-    // Start hover, definition, and (only when diagnostics overlap the line) code actions concurrently.
+    // Start hover, definition, and (only when diagnostics overlap the line) code actions concurrently without flattening the doc rope.
     const pooledHoverPromise = hoverWord ? queryPooledLspHoverOnly(view, pos) : null;
     const pooledDefPromise = hoverWord && warmLsp ? queryPooledLspDefinitionOnly(view, pos) : null;
     const lspFixesPromise = (hasLineDiag || lineFixes.length > 0) && warmLsp
-      ? queryPooledLspCodeActions(view, lineNo).then((r) => (r ?? []).filter((f) => f.edits.every((e) => e.path === f.edits[0].path))).catch(() => [])
+      ? queryPooledLspCodeActions(view, lineNo)
+        .then((r) => (r ?? []).filter((f) =>
+          f.edits.length > 0 && !f.workspaceEdit?.error
+          && (!f.workspaceEdit || f.workspaceEdit.operations.every((op) => op.kind === 'edit'))
+          && f.edits.every((e) => e.path === f.edits[0].path)))
+        .catch(() => [])
       : null;
-    const detFixes = computeDeterministicQuickFixes(docText, opts.filePath, opts.language, lineNo, word || undefined);
     const primaryLineFix = lineFixes[0] ?? null;
-    const primaryDetFix = detFixes.find((f) => f.isPreferred) ?? null; // Otto's heuristic only when preferred (never "Prefix with _")
+    const primaryDetFix = !warmLsp ? (computeDeterministicQuickFixes(docReader.read(), opts.filePath, opts.language, lineNo, word || undefined).find((f) => f.isPreferred) ?? null) : null;
 
-    let parsed: ParsedQuickDoc | null = null, authoritativeDef: { path: string; line: number } | null = null;
-    if (hoverWord && pooledHoverPromise) {
-      const hoverMd = await pooledHoverPromise;
-      if (hoverMd) {
-        parsed = sanitizeAndSplitHoverDoc({ symbol: hoverWord, rawDoc: hoverMd, definedIn: null, compact: isCompact });
-      }
-    }
-    if (!parsed && hoverWord && !warmLsp) {
-      const hoverPayload = buildIdeHoverRequest({ root: opts.root, filePath: opts.filePath, content: docText, line: lineNo, character: char0, connectionId: opts.connectionId, projectFolders: opts.projectFolders });
-      if (hoverPayload) {
+    const { parsed: resolvedDoc, stale } = await resolveIdeHoverPipeline<ParsedQuickDoc>({
+      hoverWord, warmLsp, filePath: opts.filePath, isCurrent,
+      queryPooledHover: () => pooledHoverPromise,
+      queryPooledDef: () => pooledDefPromise,
+      parsePooledMarkdown: (hoverMd) => sanitizeAndSplitHoverDoc({ symbol: hoverWord, rawDoc: hoverMd, definedIn: null, compact: isCompact }),
+      getDocText: () => docReader.read(),
+      queryColdHttpHover: async (docText) => {
+        const hoverPayload = buildIdeHoverRequest({ root: opts.root, filePath: opts.filePath, content: docText, line: lineNo, character: char0, connectionId: opts.connectionId, projectFolders: opts.projectFolders });
+        if (!hoverPayload) return null;
         try {
           const { api } = await import('../api/client.ts');
+          const hoverStartMs = typeof performance !== 'undefined' ? performance.now() : 0;
           const sig = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(5000) : undefined;
           const resp = await api.post<{ found?: boolean; symbol?: string; kind?: string; package_name?: string | null; signature?: string; summary?: string; full_doc?: string | null; defined_in?: { path: string; line: number } | null }>('/ide/lsp/hover', hoverPayload, sig);
-          if (resp?.found && (resp.signature || resp.summary || resp.full_doc)) {
-            const respSameFile = resp.defined_in?.path === opts.filePath;
-            const mGoRecv = resp.signature ? /^func\s*\(\s*(?:[A-Za-z_]\w*\s+)?\*?([A-Za-z_]\w*)/.exec(resp.signature.trim()) : null;
-            const mismatchedSameFile =
-              respSameFile &&
-              access.isSelector &&
-              !canSelectorMatchSameFileDecl(
-                access,
-                lang,
-                resp.kind || (mGoRecv ? 'method' : 'symbol'),
-                mGoRecv?.[1] ?? null,
-                resp.defined_in?.line ?? null,
-              );
-            if (!mismatchedSameFile) {
-              parsed = sanitizeAndSplitHoverDoc({
-                symbol: resp.symbol || hoverWord,
-                kind: resp.kind,
-                packageName: resp.package_name,
-                signature: resp.signature,
-                rawDoc: resp.summary,
-                fullDoc: resp.full_doc,
-                definedIn: resp.defined_in,
-                compact: isCompact,
-              });
-            }
+          if (hoverStartMs > 0 && typeof performance !== 'undefined' && typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('otto:ide-analysis-sample', { detail: { op: 'hover', durationMs: Math.max(0, performance.now() - hoverStartMs), path: opts.filePath } }));
           }
-        } catch { /* fall through */ }
-      }
-    }
-    if (!parsed && hoverWord) {
-      // Only await definition before local AST fallback if hover itself returned nothing.
-      if (pooledDefPromise) {
-        const d = await pooledDefPromise;
-        if (d) authoritativeDef = { path: d.path, line: d.line };
-      }
-      if (!authoritativeDef || authoritativeDef.path === opts.filePath) {
-        parsed = extractCleanSymbolHoverFromSource(docText, hoverWord, lang, isCompact, span?.from);
-      }
-    }
+          if (!isCurrent() || !resp?.found || !(resp.signature || resp.summary || resp.full_doc)) return null;
+          const respSameFile = resp.defined_in?.path === opts.filePath;
+          const mGoRecv = resp.signature ? /^func\s*\(\s*(?:[A-Za-z_]\w*\s+)?\*?([A-Za-z_]\w*)/.exec(resp.signature.trim()) : null;
+          const access = span ? inspectMemberAccessAtOffset(docText, span.from, lang) : { isSelector: false, qualifierChain: null, enclosingReceiverIdent: null, enclosingReceiverType: null, enclosingFuncDeclLine: null, inferredTargetType: null };
+          const mismatchedSameFile = respSameFile && access.isSelector && !canSelectorMatchSameFileDecl(access, lang, resp.kind || (mGoRecv ? 'method' : 'symbol'), mGoRecv?.[1] ?? null, resp.defined_in?.line ?? null);
+          if (mismatchedSameFile) return null;
+          return sanitizeAndSplitHoverDoc({ symbol: resp.symbol || hoverWord, kind: resp.kind, packageName: resp.package_name, signature: resp.signature, rawDoc: resp.summary, fullDoc: resp.full_doc, definedIn: resp.defined_in, compact: isCompact });
+        } catch { return null; }
+      },
+      extractLocalSourceFallback: (docText) => extractCleanSymbolHoverFromSource(docText, hoverWord, lang, isCompact, span?.from),
+    });
+    if (stale) return null;
+    let parsed: ParsedQuickDoc | null = resolvedDoc;
     if (
       shouldShowInspectionHoverFallback({
         hasParsedDoc: Boolean(parsed),
@@ -801,12 +780,12 @@ export function createIdeHoverExtension(opts: CreateIdeHoverOptions): Extension 
         // Hydrate definition location & LSP code actions asynchronously after immediate paint.
         if (pooledDefPromise) {
           void pooledDefPromise.then((d) => {
-            if (d && dom.isConnected) liveDefinedIn = { path: d.path, line: d.line };
+            if (d && dom.isConnected && isCurrent()) liveDefinedIn = { path: d.path, line: d.line };
           });
         }
         if (lspFixesPromise) {
           void lspFixesPromise.then((fixes) => {
-            if (!dom.isConnected || !fixes.length) return;
+            if (!dom.isConnected || !isCurrent()) return;
             const preferred = fixes.find((f) => f.isPreferred) ?? fixes[0] ?? null;
             if (preferred) renderQuickFixButtons(preferred);
           });

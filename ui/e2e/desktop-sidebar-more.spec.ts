@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { apiCtx } from './seed';
 
 // "Show what he uses" (lib/sidebarMore.ts): the sidebar lists pinned modules,
 // the ones used lately (cached from GET /telemetry/navigation) — or, before any
@@ -8,13 +9,23 @@ import { test, expect, type Page } from '@playwright/test';
 // start from a clean profile instead.
 
 async function boot(page: Page, route: string, used: string[] | null = null): Promise<void> {
-  await page.addInitScript((u) => {
+  const { ctx, base } = await apiCtx();
+  const owner: string = (await (await ctx.get(base + '/api/v1/auth/me')).json()).user.id;
+  await ctx.dispose();
+  expect(owner).toBeTruthy();
+  await page.route('**/telemetry/navigation?*', r => r.fulfill({ json: [] }));
+  await page.addInitScript(({ u, owner }) => {
     if (sessionStorage.getItem('kit-more-seeded')) return; // a reload keeps what the test did
     sessionStorage.setItem('kit-more-seeded', '1');
     for (const k of ['otto_sidebar_used', 'otto_sidebar_more_open', 'otto_sidebar_favorites', 'otto_sidebar_hidden', 'otto_sidebar_order']) localStorage.removeItem(k);
-    if (u) localStorage.setItem('otto_sidebar_used', JSON.stringify(u));
+    const key = 'otto_sidebar_used.' + owner;
+    localStorage.removeItem(key);
+    if (u) {
+      localStorage.setItem(key, JSON.stringify(u.map(id => [id, Date.now() - 1000])));
+      localStorage.setItem('otto_sidebar_used.other', JSON.stringify([['aws', Date.now() - 1000]]));
+    }
     localStorage.setItem('otto_rail_expanded', '1');
-  }, used);
+  }, { u: used, owner });
   await page.goto(`/#/${route}`);
   await expect(page.locator('.navigator')).toBeVisible({ timeout: 30_000 });
 }
@@ -29,9 +40,13 @@ test('no usage yet: the defaults show, the rest folds under one More row that is
   for (const id of ['vault', 'kubernetes', 'workflows', 'aws']) await expect(navRow(page, id), id).toHaveCount(0);
   await expect(more(page)).toHaveAttribute('aria-expanded', 'false');
   await expect(more(page)).toContainText('More');
+  const moreName = (await more(page).innerText()).trim().replace(/\s+/g, ' ');
+  expect(moreName).toMatch(/^More \(\d+\)$/);
+  await expect(more(page)).toHaveAccessibleName(moreName);
 
   await more(page).click();
   await expect(more(page)).toHaveAttribute('aria-expanded', 'true');
+  await expect(more(page)).toHaveAccessibleName(moreName);
   await expect(navRow(page, 'vault')).toBeVisible();
   await page.reload();
   await expect(page.locator('.navigator')).toBeVisible();
@@ -53,6 +68,10 @@ const inMore = (page: Page, id: string) => page.getByTestId('sidebar-more').firs
 test('opening a module from More moves nothing: it stays in More, selected, and More stays open', async ({ page }) => {
   await boot(page, 'home');
   await more(page).click();
+  // Measure after the target is fully visible, independent of the scroll
+  // needed to reveal the last rows in a short viewport.
+  await inMore(page, 'vault').evaluate(el => el.scrollIntoView({ block: 'center' }));
+  await expect(inMore(page, 'vault')).toBeInViewport({ ratio: 1 });
   const before = await layout(page);
   const vault = before.find((r) => r.id === 'vault');
   expect(vault?.in).toBe('more');
@@ -73,10 +92,11 @@ test('a deep link to a module under More opens More and shows it selected there'
   expect((await layout(page)).filter((r) => r.in !== 'more').map((r) => r.id)).not.toContain('vault');
 });
 
-test('used lately replaces the defaults; a favorite from More moves up; Customize lists everything', async ({ page }) => {
+test('offline history extends the defaults for one account; a favorite from More moves up; Customize lists everything', async ({ page }) => {
   await boot(page, 'agents', ['agents', 'kubernetes']);
   await expect(navRow(page, 'kubernetes')).toBeVisible();
-  await expect(navRow(page, 'git')).toHaveCount(0);
+  await expect(navRow(page, 'git')).toBeVisible();
+  await expect(navRow(page, 'aws')).toHaveCount(0);
 
   await more(page).click();
   await navRow(page, 'vault').click({ button: 'right' });
@@ -86,7 +106,9 @@ test('used lately replaces the defaults; a favorite from More moves up; Customiz
 
   await page.getByTestId('sidebar-edit-toggle').click();
   await expect(page.getByTestId('sidebar-edit-row-workflows')).toBeVisible();
-  await expect(page.getByTestId('sidebar-more')).toHaveCount(0);
+  // The inactive rail stays mounted in a hidden, inert slot.
+  await expect(nav(page).getByTestId('sidebar-more')).toHaveCount(0);
+  await expect(page.locator('.rail').getByTestId('sidebar-more')).toBeHidden();
 });
 
 test('the collapsed rail follows the same rule', async ({ page }) => {
@@ -96,14 +118,18 @@ test('the collapsed rail follows the same rule', async ({ page }) => {
   await expect(rail.getByTestId('rail-git')).toBeVisible();
   await expect(rail.getByTestId('rail-vault')).toHaveCount(0);
   await rail.getByTestId('sidebar-more-toggle').click();
-  await expect(rail.getByTestId('rail-vault')).toBeVisible();
+  const vault = page.getByRole('menuitemcheckbox', { name: 'Vault', exact: true });
+  await expect(vault).toBeVisible();
+  await expect(vault).toHaveAttribute('aria-checked', 'false');
 
   // Opening it from More moves nothing on the rail either.
   const tops = () => rail.locator('.rail-modules').evaluate((el) => [...el.querySelectorAll<HTMLElement>('[data-testid^="rail-"]')].map((b) => [b.dataset.testid, Math.round(b.getBoundingClientRect().top)]));
   const before = await tops();
-  await rail.getByTestId('rail-vault').click();
+  await vault.click();
   await expect.poll(() => page.evaluate(() => location.hash)).toBe('#/vault');
-  await expect(rail.getByTestId('rail-vault')).toHaveClass(/active/);
-  await expect(rail.getByTestId('sidebar-more').locator('[data-testid="rail-vault"]')).toBeVisible();
+  await expect(rail.getByTestId('sidebar-more-toggle')).toHaveClass(/active/);
+  await expect(rail.getByTestId('rail-vault')).toHaveCount(0);
+  await rail.getByTestId('sidebar-more-toggle').click();
+  await expect(vault).toHaveAttribute('aria-checked', 'true');
   expect(await tops()).toEqual(before);
 });

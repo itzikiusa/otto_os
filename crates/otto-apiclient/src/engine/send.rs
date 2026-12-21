@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[path = "query.rs"]
+mod query;
+
 /// Shared HTTP request preparation for long-lived transports, returning the
 /// leased SOCKS5 tunnel alongside the builder so long-lived SSE streams keep
 /// their SSH tunnel alive past the 10-minute idle TTL.
@@ -177,11 +180,8 @@ pub async fn prepare_request_with(
     let method = reqwest::Method::from_bytes(req.method.to_uppercase().as_bytes())
         .map_err(|_| format!("invalid HTTP method '{}'", req.method))?;
 
-    // --- query params (enabled only) ---
-    let mut query: Vec<(String, String)> = Vec::new();
-    for (k, v) in enabled_kv(&req.query) {
-        query.push((substitute(&k, vars), substitute(&v, vars)));
-    }
+    // API-key auth appends after the user's ordered query rows.
+    let mut query = Vec::new();
 
     // --- headers (enabled only) ---
     let mut headers = HeaderMap::new();
@@ -209,7 +209,8 @@ pub async fn prepare_request_with(
         Some(custom) => custom,
         None => http_client(wid, allow_local)?,
     };
-    let mut builder = client.request(method, &url);
+    let target = query::target(&url, &req.query, vars)?;
+    let mut builder = client.request(method, target);
     if whole_body_timeout {
         builder = builder.timeout(effective_timeout(req.timeout_ms));
     }
@@ -375,12 +376,12 @@ pub async fn build_and_send_captured(
 
     let timeout = effective_timeout(req.timeout_ms);
     let started = Instant::now();
-    let resp = builder
-        .send()
+    let (resp, timings) = timing::send(builder)
         .await
         .map_err(|e| describe_reqwest_error(&e, timeout))?;
     let ttfb_ms = started.elapsed().as_millis() as i64;
     let final_url = resp.url().to_string();
+    timings.append(&mut trace, &resp);
     trace.push(trace_step(
         "Waiting (TTFB)",
         "time to first response byte (includes connect + TLS)",

@@ -282,7 +282,7 @@ test('ExecView.open aborts and deletes orphaned session on pod switch without cl
   const deleted: string[] = [];
   let calls = 0;
   const s = componentFunctions(src('modules/kubernetes/ExecView.svelte'), ['open'], {
-    canExec: true,
+    execKey: 'w1/c', attachedScope: null, canExec: true,
     opening: false,
     openSeq: 0,
     isProd: false,
@@ -665,12 +665,13 @@ test('RecapSettingsModal, AgentAccounts, and SessionNames drop stale reads and e
 test('workflowActions encodes workspace and workflow IDs in API paths', async () => {
   const calls: string[] = [];
   const mod = loadSource(src('modules/workflows/list/workflowActions.ts'), {
+    './credentialBindings': loadSource(src('modules/workflows/list/credentialBindings.ts'), {}),
     '../../../lib/api/client': {
       api: {
         post: async (u: string) => { calls.push(`POST ${u}`); return { id: 'wf2' }; },
         get: async (u: string) => {
           calls.push(`GET ${u}`);
-          return u.includes('/runs') ? [] : { id: 'wf/1', name: 'N', description: '', graph: {} };
+          return u.includes('/runs') ? [] : { id: 'wf/1', name: 'N', description: '', graph: { nodes: [], edges: [] } };
         },
         del: async (u: string) => { calls.push(`DEL ${u}`); },
       },

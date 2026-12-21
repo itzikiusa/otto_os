@@ -529,6 +529,72 @@ pub(super) fn read_local_file_sync(
     )
 }
 
+const MAX_FILE_RANGE_LINES: usize = 200;
+const MAX_FILE_RANGE_LINE_BYTES: usize = 8 * 1024;
+
+/// Stream ONLY a bounded `[start_line..=end_line]` (1-based inclusive) slice from a
+/// local file without loading the entire file into memory (OT-16.18).
+#[allow(clippy::disallowed_methods)]
+pub(super) fn read_local_file_line_range_sync(
+    canonical: &Path,
+    raw_start_line: usize,
+    raw_end_line: usize,
+) -> Result<crate::types::IdeFileRangeResp> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(canonical).map_err(|e| map_io_err("open file", canonical, e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| map_io_err("stat file", canonical, e))?;
+    if !meta.is_file() {
+        return Err(Error::Invalid(format!(
+            "'{}' is not a regular file",
+            canonical.display()
+        )));
+    }
+    let total_bytes = meta.len();
+    let start_line = raw_start_line.max(1);
+    let end_line = raw_end_line
+        .max(start_line)
+        .min(start_line.saturating_add(MAX_FILE_RANGE_LINES - 1));
+
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut buf = Vec::with_capacity(1024);
+    let mut line_no = 0usize;
+    let mut lines = Vec::with_capacity(end_line.saturating_sub(start_line) + 1);
+    loop {
+        buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|e| map_io_err("read file range", canonical, e))?;
+        if n == 0 {
+            break;
+        }
+        line_no += 1;
+        if line_no >= start_line && line_no <= end_line {
+            while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                buf.pop();
+            }
+            if buf.len() > MAX_FILE_RANGE_LINE_BYTES {
+                buf.truncate(MAX_FILE_RANGE_LINE_BYTES);
+            }
+            lines.push(String::from_utf8_lossy(&buf).into_owned());
+        }
+    }
+    let actual_end = if lines.is_empty() {
+        start_line.saturating_sub(1)
+    } else {
+        start_line + lines.len() - 1
+    };
+    Ok(crate::types::IdeFileRangeResp {
+        path: canonical.to_string_lossy().into_owned(),
+        start_line,
+        end_line: actual_end,
+        total_lines: line_no,
+        total_bytes,
+        lines,
+    })
+}
+
 #[inline]
 fn count_lines_fast(content: &str) -> usize {
     if content.is_empty() {

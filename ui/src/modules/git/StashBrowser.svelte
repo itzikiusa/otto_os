@@ -49,15 +49,21 @@
   import { latestOnly } from '../../lib/latest';
   import { api } from '../../lib/api/client';
   import { gitBridge } from '../../lib/diff/gitBridge.svelte';
-  import type { RepoStatusResp, StashDetail, StashInfo } from '../../lib/api/types';
+  import type { RefsResp, RepoStatusResp, StashDetail, StashInfo } from '../../lib/api/types';
   import { confirmer } from '../../lib/confirm.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { toastError } from '../../lib/toastError';
   import { loadErrorText } from '../../lib/loadError';
   import { copyWithToast } from '../../lib/clipboard';
   import Icon from '../../lib/components/Icon.svelte';
+  import Badge from '../../lib/components/Badge.svelte';
+  import { git } from '../../lib/stores/git.svelte';
   import { plural } from '../../lib/plural';
   import { relativeAge, splitPatch, stashTitle } from './gitopsPlan';
+  import {
+    buildStashDualComparison,
+    detectStashRemovedPaths,
+  } from './gitWorktreeRecoveryInsights';
 
   interface Props {
     repoId: string;
@@ -101,14 +107,95 @@
     const next = filteredStashes[0]?.sha ?? null;
     if (next !== selected) untrack(() => void select(next));
   });
-  const fileDiffs = $derived(detail ? splitPatch(detail.patch) : []);
+  interface DaemonStashAnalysis {
+    removed?: {
+      stash_sha: string;
+      removed_in_head: string[];
+      removed_in_worktree: string[];
+      surviving_paths: string[];
+      has_removed_paths: boolean;
+      summary: string;
+    } | null;
+    dual: {
+      stash_sha: string;
+      original_base_sha: string;
+      current_head_sha: string;
+      current_branch: string;
+      same_base: boolean;
+      drifting_paths: string[];
+      clean_apply_likely: boolean;
+      summary: string;
+    };
+    base_patch: string;
+    current_patch: string;
+    truncated: boolean;
+  }
+
+  let analysis = $state.raw<DaemonStashAnalysis | null>(null);
+  /** OT-13.20 & OT-13.21: Dual comparison (original base vs current branch) & removed-path check. */
+  let compareMode = $state<'base' | 'current'>('base');
+  let headSha = $state<string | null>(null);
+  const repoStatus = $derived(git.statusById[repoId]);
+  const activePatchText = $derived.by(() => {
+    if (compareMode === 'current' && analysis) {
+      return analysis.current_patch;
+    }
+    if (compareMode === 'base' && analysis?.base_patch) {
+      return analysis.base_patch;
+    }
+    return detail?.patch ?? '';
+  });
+  const fileDiffs = $derived(activePatchText ? splitPatch(activePatchText) : []);
   const visibleDiffs = $derived(
     openFile === null ? fileDiffs : fileDiffs.filter((d) => d.path === openFile),
   );
+  const dualComparison = $derived.by(() => {
+    if (!current || !detail) return null;
+    if (analysis?.dual) {
+      return buildStashDualComparison({
+        stash: {
+          sha: current.sha,
+          parents: [analysis.dual.original_base_sha, ...current.parents.slice(1)],
+          branch: current.branch,
+        },
+        stashFiles: detail.files,
+        currentHeadSha: analysis.dual.current_head_sha,
+        currentBranch: analysis.dual.current_branch,
+        changedSinceBasePaths: analysis.dual.drifting_paths,
+      });
+    }
+    return buildStashDualComparison({
+      stash: current,
+      stashFiles: detail.files,
+      currentHeadSha: headSha,
+      currentBranch: repoStatus?.branch ?? null,
+      changedSinceBasePaths: [],
+    });
+  });
+  const removedPathsInfo = $derived.by(() => {
+    if (!current || !detail) return null;
+    if (analysis?.removed) {
+      const removedSet = new Set([
+        ...analysis.removed.removed_in_head,
+        ...analysis.removed.removed_in_worktree,
+      ]);
+      const existing = new Set(
+        detail.files.map((f) => f.path).filter((p) => !removedSet.has(p)),
+      );
+      return detectStashRemovedPaths(current.sha, detail.files, existing);
+    }
+    const deletedPaths = new Set(
+      (repoStatus?.changes ?? []).filter((c) => c.kind === 'deleted').map((c) => c.path),
+    );
+    const existing = new Set(
+      detail.files.map((f) => f.path).filter((p) => !deletedPaths.has(p)),
+    );
+    return detectStashRemovedPaths(current.sha, detail.files, existing);
+  });
 
   function copyPatch(): void {
     if (!detail) return;
-    const text = openFile === null ? detail.patch : visibleDiffs.map((d) => d.text).join('\n');
+    const text = openFile === null ? activePatchText : visibleDiffs.map((d) => d.text).join('\n');
     if (!text) return;
     void copyWithToast(text, openFile ? `patch for ${openFile}` : 'stash patch');
   }
@@ -129,6 +216,14 @@
       const rows = await api.get<StashInfo[]>(`/repos/${encodeURIComponent(targetRepo)}/stashes`, ticket.signal);
       if (destroyed || !ticket.current || repoId !== targetRepo) return;
       stashes = rows;
+      void api
+        .get<RefsResp>(`/repos/${encodeURIComponent(targetRepo)}/refs`, ticket.signal)
+        .then((r) => {
+          if (!destroyed && repoId === targetRepo && Array.isArray(r?.local)) {
+            headSha = r.local.find((b) => b.is_current)?.sha ?? null;
+          }
+        })
+        .catch(() => { /* best-effort head SHA for dual comparison */ });
       gitBridge.stashCount[targetRepo] = stashes.length; // the header's Pop follows a pop/drop here
       const want = keep ?? selected ?? initialSha;
       const next = filteredStashes.find((s) => s.sha === want)?.sha ?? filteredStashes[0]?.sha ?? null;
@@ -147,6 +242,7 @@
     const targetRepo = repoId;
     selected = sha;
     detail = null;
+    analysis = null;
     openFile = null;
     detailError = null;
     const mine = ++seq;
@@ -156,9 +252,15 @@
       return;
     }
     try {
-      const d = await api.get<StashDetail>(`/repos/${encodeURIComponent(targetRepo)}/stashes/${encodeURIComponent(sha)}`);
+      const [d, anal] = await Promise.all([
+        api.get<StashDetail>(`/repos/${encodeURIComponent(targetRepo)}/stashes/${encodeURIComponent(sha)}`),
+        api
+          .get<DaemonStashAnalysis>(`/repos/${encodeURIComponent(targetRepo)}/stashes/${encodeURIComponent(sha)}/analysis`)
+          .catch(() => null),
+      ]);
       if (!destroyed && mine === seq && repoId === targetRepo) {
         detail = d;
+        analysis = anal;
         openFile = d.files[0]?.path ?? null;
       }
     } catch (e) {
@@ -301,6 +403,22 @@
         </div>
         <LoadState what="the stash" loading={detailLoading} error={detailError} onretry={() => select(current.sha)} variant="compact" rows={6}>
           {#if detail}
+            {#if dualComparison}
+              <div class="stash-compare-bar" data-testid="stash-dual-compare">
+                <div class="stash-compare-modes" role="group" aria-label="Compare stash against">
+                  <button type="button" class="btn small ghost" aria-pressed={compareMode === 'base'} onclick={() => (compareMode = 'base')}>
+                    vs Original base{dualComparison.originalBaseSha ? ` (${dualComparison.originalBaseSha.slice(0, 7)})` : ''}
+                  </button>
+                  <button type="button" class="btn small ghost" aria-pressed={compareMode === 'current'} onclick={() => (compareMode = 'current')}>
+                    vs Current ({dualComparison.currentBranch || 'HEAD'})
+                  </button>
+                </div>
+                <span class="stash-compare-note dim">{dualComparison.summary}</span>
+                {#if removedPathsInfo?.hasRemovedPaths}
+                  <Badge tone="warn" variant="outline" label={plural(removedPathsInfo.removedPaths.length, 'removed path')} title={removedPathsInfo.summary} testid="stash-removed-paths" />
+                {/if}
+              </div>
+            {/if}
             <div class="files" aria-label="Files in this stash">
               {#if detail.files.length > 1}
                 <button
@@ -357,6 +475,25 @@
   /* A phone: one column — the list, or the picked stash. */
   .browser.phone {
     grid-template-columns: 1fr;
+  }
+  .stash-compare-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    border-block-end: 1px solid var(--separator);
+    background: var(--surface-2);
+    font-size: var(--fs-xs);
+  }
+  .stash-compare-modes {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .stash-compare-note {
+    flex: 1;
+    min-inline-size: 160px;
   }
   .browser.phone.open .list,
   .browser.phone:not(.open) .detail {

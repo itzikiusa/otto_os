@@ -93,6 +93,27 @@ pub fn page_items(md: &str, from_line: usize) -> (Vec<MemoryItem>, Option<usize>
     (out, None)
 }
 
+/// Only the human-maintained context document can opt a fact into a room.
+/// Never parse a grant from agent-writable notes, copy the enclosing heading,
+/// or return unrelated private text when a source changes.
+pub fn room_items(context: &str, room_id: &str) -> Vec<MemoryItem> {
+    let prefix = format!("- [room:{room_id}] ");
+    context
+        .lines()
+        .enumerate()
+        .filter_map(|(line, raw)| {
+            let text = raw.strip_prefix(&prefix)?.trim();
+            (!text.is_empty()).then(|| MemoryItem {
+                line,
+                text: text.to_owned(),
+                source: "user".into(),
+                section: "Owner context".into(),
+                raw: raw.into(),
+            })
+        })
+        .collect()
+}
+
 /// Replace (`Some`) or forget (`None`) the item at `line`, which must still be
 /// exactly `expected_raw` and a bullet. Keeps the item's source tag on edit
 /// unless the new text brings its own. Returns the new document.
@@ -153,6 +174,18 @@ reviews, edits and deletes these items in the Memory inspector.";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn room_recall_requires_owner_source_and_exact_audience() {
+        let doc = "# Private heading\n- [chat] Private fact\n- [room:r2] Other room\n- [room:r1] Public fact\n  - Private continuation";
+        let facts = room_items(doc, "r1");
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].text, "Public fact");
+        assert_eq!(facts[0].line, 3);
+        assert_eq!(facts[0].source, "user");
+        assert!(room_items(doc, "r").is_empty());
+        assert!(!serde_json::to_string(&facts).unwrap().contains("Private"));
+    }
 
     const DOC: &str = "# Scout — memory\n\nIntro paragraph.\n\n## People\n- [slack] Dana owns billing\n- Prefers short summaries\n  - nested detail\n* [run] CI flaky on mac\n- [bogus] tag kept as text\n";
 

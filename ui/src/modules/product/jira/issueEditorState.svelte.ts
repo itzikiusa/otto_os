@@ -16,7 +16,9 @@ import { loadErrorText } from '../../../lib/loadError';
 import { refocusEditTrigger } from '../../../lib/inlineEdit';
 import { toastError } from '../../../lib/toastError';
 import { toasts } from '../../../lib/toast.svelte';
-import type { EditableField, IssueFull, JiraTransition, JiraUser } from '../types';
+import type { EditableField, IssueFull, JiraUser } from '../types';
+import { checkTransitionRequiredFields, issueFieldValues } from '../intelligence/issuePreflight';
+import type { TransitionDescriptor, TransitionPreflightResult } from '../intelligence/types';
 
 /** The issue a host shows: enough to address it and to word the confirms. */
 export interface EditedIssue {
@@ -97,10 +99,12 @@ export function buildFieldValue(ef: EditableField, draft: unknown): unknown {
 
 export class JiraIssueEditor {
   // Status transition
-  transitions = $state.raw<JiraTransition[]>([]);
+  transitions = $state.raw<TransitionDescriptor[]>([]);
   transitionsLoading = $state(false);
   transitionsLoaded = $state(false);
   transitionWorking = $state(false);
+  /** Read-only preflight of required transition fields before confirmation (OT-32.11). */
+  transitionPreflight = $state<TransitionPreflightResult | null>(null);
 
   // Assignee
   assignables = $state.raw<JiraUser[]>([]);
@@ -137,6 +141,7 @@ export class JiraIssueEditor {
     this.transitionsLoaded = false;
     this.transitionsLoading = false;
     this.transitionWorking = false;
+    this.transitionPreflight = null;
     this.assignables = [];
     this.assignablesLoaded = false;
     this.assignablesLoading = false;
@@ -193,25 +198,105 @@ export class JiraIssueEditor {
     menuUnder(el, items);
   }
 
-  async applyTransition(t: JiraTransition): Promise<void> {
+  /** Build a flat map of current live Jira field values from `IssueFull`. */
+  currentFieldMap(): Record<string, unknown> {
+    return issueFieldValues(this.host.full());
+  }
+
+  /** Build a map of any currently staged field edit not yet submitted. */
+  stagedFieldMap(extra: Record<string, unknown> = {}): Record<string, unknown> {
+    const staged: Record<string, unknown> = { ...extra };
+    if (this.editingField && this.editmeta) {
+      const ef = this.editmeta.find((f) => f.key === this.editingField);
+      if (ef) staged[ef.key] = buildFieldValue(ef, this.fieldDraft);
+    }
+    return staged;
+  }
+
+  /** Read-only required-field preflight for a Jira transition (OT-32.11).
+   *  Never submits an issue update. */
+  previewTransition(
+    t: TransitionDescriptor,
+    pendingOverrides: Record<string, unknown> = {},
+  ): TransitionPreflightResult {
+    const result = checkTransitionRequiredFields(
+      t,
+      this.currentFieldMap(),
+      this.stagedFieldMap(pendingOverrides),
+    );
+    this.transitionPreflight = result;
+    return result;
+  }
+
+  clearTransitionPreflight(): void {
+    this.transitionPreflight = null;
+  }
+
+  async applyTransition(t: TransitionDescriptor): Promise<void> {
     const s = this.host.issue();
     if (!s || this.transitionWorking) return;
     const key = s.source_key;
+    const currentFields = this.currentFieldMap();
+    const stagedFields = this.stagedFieldMap();
+    const preflight = checkTransitionRequiredFields(t, currentFields, stagedFields);
+    this.transitionPreflight = preflight;
+    if (!preflight.ready_to_submit) {
+      const issuesSummary = [...preflight.missing_fields, ...preflight.invalid_fields]
+        .map((f) => f.name)
+        .join(', ');
+      toasts.warn(
+        `Missing required fields for “${t.name}”`,
+        `Fill in ${issuesSummary} before moving ${key} to ${t.to_status}.`,
+      );
+      return;
+    }
+
+    // Collect any unsaved staged required fields that satisfy this transition so
+    // they are explicitly confirmed and persisted via `updateFields` BEFORE
+    // posting `transition_id` (OT-32.11).
+    const stagedToSubmit: Record<string, unknown> = {};
+    const stagedLabels: string[] = [];
+    for (const reqField of preflight.required_fields) {
+      if (Object.prototype.hasOwnProperty.call(stagedFields, reqField.key)) {
+        const val = stagedFields[reqField.key];
+        stagedToSubmit[reqField.key] = val;
+        stagedLabels.push(`${reqField.name}: ${String(val)}`);
+      }
+    }
+
     this.transitionWorking = true;
     try {
+      const stagedNote =
+        stagedLabels.length > 0
+          ? `\nWill save staged field(s) first: ${stagedLabels.join(', ')}.`
+          : '';
+      const reqNote =
+        preflight.required_fields.length > 0
+          ? `\nRequired transition fields satisfied: ${preflight.required_fields.map((f) => f.name).join(', ')}.`
+          : '';
       const ok = await confirmOutward({
         verb: `Move to ${t.to_status}`,
         title: `Move ${key} to ${t.to_status}?`,
         where: this.where(),
-        what: `Status: ${this.host.full()?.status ?? 'current'} → ${t.to_status}${t.name !== t.to_status ? ` (transition “${t.name}”)` : ''}`,
+        what: `Status: ${this.host.full()?.status ?? 'current'} → ${t.to_status}${t.name !== t.to_status ? ` (transition “${t.name}”)` : ''}${stagedNote}${reqNote}`,
         who: `Everyone with access to ${key} sees the change; watchers are notified and Jira workflow rules may run.`,
       });
       if (!ok || !this.host.isCurrent(s)) return;
+      if (Object.keys(stagedToSubmit).length > 0) {
+        const updated = await issues.updateFields(s.account_id, s.source_key, stagedToSubmit);
+        if (!this.host.isCurrent(s)) return;
+        if (updated) this.host.setFull(updated);
+        if (this.editingField && Object.prototype.hasOwnProperty.call(stagedToSubmit, this.editingField)) {
+          this.editingField = null;
+          this.fieldDraft = null;
+        }
+      }
       await issues.applyTransition(s.account_id, s.source_key, t.id);
       if (!this.host.isCurrent(s)) return;
       // Available transitions depend on the status — refetch on next open, or
       // the menu (and its confirm's "from → to") offers the old status's moves.
       this.transitionsLoaded = false;
+      this.transitionPreflight = null;
       toasts.info('Status updated');
       await this.host.reload();
       if (!this.host.isCurrent(s)) return;

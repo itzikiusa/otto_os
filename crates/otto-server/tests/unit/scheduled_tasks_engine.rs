@@ -594,3 +594,276 @@ async fn quality_malformed_handoff_does_not_consume_or_deliver_edited_task() {
 async fn quality_recovered_failed_handoff_report_is_owned_by_its_run() {
     recovered_handoff(false, false, "error", true).await;
 }
+
+/// Never invoke an adapter. A queued report must stay pending overnight,
+/// then expire from its saved finish timestamp before a sender is selected.
+#[tokio::test]
+async fn delayed_report_expires_during_quiet_hours_after_restart() {
+    use crate::routes::browser::tests::test_ctx;
+    let (tmp, ctx, task) = admission_fixture().await;
+    let repo = &ctx.scheduled_tasks;
+    let task = repo
+        .update(
+            &task.id,
+            otto_state::ScheduledTaskPatch {
+                timezone: Some("America/New_York".into()),
+                destination: Some(
+                    json!({"type":"offline_fixture","quiet":["22:00","07:00"],"max_age_min":60}),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let run = repo.admit_run(&task, "schedule").await.unwrap();
+    repo.finish_with_deliveries(
+        &run.id,
+        FinishRun {
+            status: "ok".into(),
+            ..Default::default()
+        },
+        Some(("digest", 1, &task)),
+        0,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE scheduled_task_runs SET finished_at='2026-11-01T03:00:00Z' WHERE id=?")
+        .bind(&run.id)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    otto_automation::scheduled_delivery::send_at(
+        &ctx,
+        &run.id,
+        0,
+        false,
+        "2026-11-01T03:15:00Z".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let receipt = &repo.receipts(&run.id).await.unwrap()[0];
+    assert_eq!(receipt["state"], "pending");
+    assert_eq!(receipt["attempts"], 0);
+    let pool = ctx.pool.clone();
+    drop(ctx);
+    let fresh = test_ctx(&pool, tmp.path().to_path_buf()).await;
+    otto_automation::scheduled_delivery::send_at(
+        &fresh,
+        &run.id,
+        0,
+        false,
+        "2026-11-01T04:00:00Z".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fresh.scheduled_tasks.receipts(&run.id).await.unwrap()[0]["state"],
+        "expired"
+    );
+    assert_eq!(
+        fresh
+            .scheduled_tasks
+            .list_runs(&task.id, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(fresh
+        .scheduled_tasks
+        .pending_deliveries()
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+/// An offline adapter tag fails only after the immutable bytes have been
+/// recovered and dispatched. No socket or account is touched by this test.
+#[tokio::test]
+async fn quiet_window_releases_saved_report_and_expiry_fences_manual_retry() {
+    use crate::routes::browser::tests::test_ctx;
+    use otto_automation::scheduled_delivery::{digest, send_at};
+    let (tmp, ctx, task) = admission_fixture().await;
+    let repo = &ctx.scheduled_tasks;
+    let task = repo
+        .update(
+            &task.id,
+            otto_state::ScheduledTaskPatch {
+                timezone: Some("America/New_York".into()),
+                destination: Some(
+                    json!({"type":"offline_fixture","quiet":["22:00","07:00"],"max_age_min":600}),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let run = repo.admit_run(&task, "schedule").await.unwrap();
+    let root = ctx.data_dir.join("scheduled");
+    tokio::fs::create_dir_all(&root).await.unwrap();
+    tokio::fs::write(root.join("report.md"), "saved report")
+        .await
+        .unwrap();
+    repo.finish_with_deliveries(
+        &run.id,
+        FinishRun {
+            status: "ok".into(),
+            report_rel: Some("report.md".into()),
+            ..Default::default()
+        },
+        Some((&digest("saved report"), 1, &task)),
+        0,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE scheduled_task_runs SET finished_at='2026-11-01T03:00:00Z' WHERE id=?")
+        .bind(&run.id)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    for instant in [
+        "2026-11-01T05:30:00Z",
+        "2026-11-01T06:30:00Z",
+        "2026-11-01T11:59:59Z",
+    ] {
+        send_at(&ctx, &run.id, 0, false, instant.parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(repo.receipts(&run.id).await.unwrap()[0]["attempts"], 0);
+    }
+    let pool = ctx.pool.clone();
+    drop(ctx);
+    let fresh = test_ctx(&pool, tmp.path().to_path_buf()).await;
+    send_at(
+        &fresh,
+        &run.id,
+        0,
+        false,
+        "2026-11-01T12:00:00Z".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let receipt = &fresh.scheduled_tasks.receipts(&run.id).await.unwrap()[0];
+    assert_eq!(
+        receipt["state"], "failed",
+        "the offline adapter ran at 07:00"
+    );
+    assert_eq!(receipt["attempts"], 1);
+    let err = send_at(
+        &fresh,
+        &run.id,
+        0,
+        true,
+        "2026-11-01T13:00:00Z".parse().unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("expired"));
+    assert_eq!(
+        fresh.scheduled_tasks.receipts(&run.id).await.unwrap()[0]["state"],
+        "expired"
+    );
+    assert_eq!(
+        fresh
+            .scheduled_tasks
+            .list_runs(&task.id, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// Exercise the shell and complete_run_with together. The quiet window keeps
+/// the queue local and lets the test acknowledge exactly one heartbeat.
+#[tokio::test]
+async fn scheduled_heartbeat_bundles_silent_shell_across_restart() {
+    use crate::routes::browser::tests::test_ctx;
+    use crate::scheduled_tasks_engine::run_task;
+    let (tmp, mut ctx, captured) = admission_fixture().await;
+    let now = Utc::now();
+    let quiet = [-2, 2].map(|h| {
+        (now + chrono::Duration::hours(h))
+            .format("%H:%M")
+            .to_string()
+    });
+    let mut source =
+        otto_state::NewScheduledTask::defaults(captured.workspace_id, "heartbeat".into());
+    source.schedule = json!({"cadence":"interval","every_min":60});
+    source.destination =
+        json!({"type":"email","to":"first@example.org","heartbeat":3,"quiet":quiet});
+    source.provider = "shell".into();
+    source.cwd = tmp.path().to_string_lossy().into_owned();
+    source.prompt = ":".into();
+    let id = ctx.scheduled_tasks.create(source).await.unwrap().id;
+    let cases = [
+        // trigger, command, durable bundle count, queued messages
+        ("schedule", ":", 1, 0),
+        ("manual", ":", 1, 1),
+        ("schedule", ":", 2, 0),
+        ("schedule", ":", 0, 1),
+        ("schedule", ":", 1, 0),
+        ("schedule", "printf finding", 0, 1),
+        ("schedule", ":", 1, 0),
+        ("schedule", "exit 1", 0, 0),
+        ("schedule", ":", 1, 0),
+        ("schedule", ":", 1, 0), // new recipient starts a new bundle
+    ];
+    for (i, (trigger, command, expected, deliveries)) in cases.into_iter().enumerate() {
+        if i == 3 {
+            let pool = ctx.pool.clone();
+            drop(ctx);
+            ctx = test_ctx(&pool, tmp.path().to_path_buf()).await;
+        }
+        let repo = &ctx.scheduled_tasks;
+        let mut task = repo.get(&id).await.unwrap();
+        if task.prompt != command || i == 9 {
+            let mut dest = task.destination.clone();
+            if i == 9 {
+                dest["to"] = json!("second@example.org");
+            }
+            task = repo
+                .update(
+                    &id,
+                    otto_state::ScheduledTaskPatch {
+                        prompt: Some(command.into()),
+                        destination: Some(dest),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let run_id = run_task(&ctx, &task, trigger).await.unwrap();
+        let run = repo.get_run(&run_id).await.unwrap();
+        assert_eq!(
+            run.status,
+            if command == "exit 1" { "error" } else { "ok" },
+            "{run:?}"
+        );
+        assert_eq!(
+            repo.previous_heartbeat(&task).await.unwrap(),
+            expected,
+            "run {i}"
+        );
+        assert_eq!(
+            repo.receipts(&run_id).await.unwrap().len(),
+            deliveries,
+            "run {i}"
+        );
+        let path = ctx.data_dir.join("scheduled").join(run.report_rel.unwrap());
+        let report = tokio::fs::read_to_string(path).await.unwrap();
+        assert!(!report.contains("NO_FINDINGS"));
+        if trigger == "manual" {
+            assert!(report.contains("Shell command exited with status `0`"));
+        } else if i == 3 {
+            assert!(report.contains("Heartbeat · 3 consecutive runs"));
+            repo.claim_delivery(&run_id, 0, false).await.unwrap();
+            repo.settle_delivery(&run_id, 0, "sent").await.unwrap();
+            assert!(repo.get_run(&run_id).await.unwrap().delivered);
+        } else if command == ":" {
+            assert!(report.contains("No findings"));
+        }
+        assert_eq!(repo.list_runs(&id, 20).await.unwrap().len(), i + 1);
+    }
+}

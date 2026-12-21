@@ -23,6 +23,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use otto_core::agent_runtime::{
+    ProviderTurnStatus, RuntimeEventBody, RuntimeSession, TurnTerminalStatus,
+};
 use otto_core::api::SelfImprovementConfig;
 use otto_core::domain::{Session, SessionKind, SessionStatus};
 use otto_core::event::Event;
@@ -30,7 +33,7 @@ use otto_core::Id;
 use otto_state::improvements::is_run_in_progress;
 #[cfg(test)]
 use otto_state::ImprovementsRepo;
-use otto_state::{SessionsRepo, WorkspacesRepo};
+use otto_state::{AgentRuntimeRepo, SessionsRepo, WorkspacesRepo};
 use tokio::sync::{broadcast, Mutex, Notify};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -121,38 +124,75 @@ impl LiveEvolver {
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => return,
             };
-            let Event::SessionStatus {
-                session_id,
-                workspace_id,
-                status,
-            } = evt
-            else {
-                continue;
-            };
-
-            match status {
-                // Activity (re)started — invalidate any pending fire.
-                SessionStatus::Working | SessionStatus::Running => {
-                    let mut map = episodes.lock().await;
-                    map.entry(session_id).or_default().generation += 1;
-                }
-                // Interaction paused — arm a debounced evolve if watched.
-                SessionStatus::Idle => {
-                    if !self.is_watched(&workspace_id, &session_id).await {
-                        continue;
-                    }
-                    let gen = {
+            match evt {
+                Event::SessionStatus {
+                    session_id,
+                    workspace_id,
+                    status,
+                } => match status {
+                    // Activity (re)started — invalidate any pending fire.
+                    SessionStatus::Working | SessionStatus::Running => {
                         let mut map = episodes.lock().await;
-                        let e = map.entry(session_id.clone()).or_default();
-                        e.generation += 1;
-                        e.generation
-                    };
-                    self.arm_fire(session_id, gen, Arc::clone(&episodes), Arc::clone(&cancel));
+                        map.entry(session_id).or_default().generation += 1;
+                    }
+                    // Interaction paused — arm a debounced evolve if watched.
+                    SessionStatus::Idle => {
+                        if !self.is_watched(&workspace_id, &session_id).await {
+                            continue;
+                        }
+                        let gen = {
+                            let mut map = episodes.lock().await;
+                            let e = map.entry(session_id.clone()).or_default();
+                            e.generation += 1;
+                            e.generation
+                        };
+                        self.arm_fire(session_id, gen, Arc::clone(&episodes), Arc::clone(&cancel));
+                    }
+                    // Exited / Reconnectable — drop tracking.
+                    _ => {
+                        episodes.lock().await.remove(&session_id);
+                    }
+                },
+                Event::AgentRuntimeEvent { event, .. } => {
+                    let thread_id = event.session_id.clone();
+                    let episode_key = format!("thread:{thread_id}");
+                    match &event.body {
+                        RuntimeEventBody::ProviderTurnUpdated { provider_turn }
+                            if matches!(
+                                provider_turn.status,
+                                ProviderTurnStatus::Pending | ProviderTurnStatus::Running
+                            ) =>
+                        {
+                            let mut map = episodes.lock().await;
+                            map.entry(episode_key).or_default().generation += 1;
+                        }
+                        RuntimeEventBody::TurnTerminal {
+                            status: TurnTerminalStatus::Completed,
+                            ..
+                        } => {
+                            if !self.is_watched_thread(&thread_id).await {
+                                continue;
+                            }
+                            let gen = {
+                                let mut map = episodes.lock().await;
+                                let e = map.entry(episode_key).or_default();
+                                e.generation += 1;
+                                e.generation
+                            };
+                            self.arm_thread_fire(
+                                thread_id,
+                                gen,
+                                Arc::clone(&episodes),
+                                Arc::clone(&cancel),
+                            );
+                        }
+                        RuntimeEventBody::SessionClosed | RuntimeEventBody::SessionDeleted => {
+                            episodes.lock().await.remove(&episode_key);
+                        }
+                        _ => {}
+                    }
                 }
-                // Exited / Reconnectable — drop tracking.
-                _ => {
-                    episodes.lock().await.remove(&session_id);
-                }
+                _ => continue,
             }
         }
     }
@@ -261,6 +301,140 @@ impl LiveEvolver {
             Err(_) => false,
         }
     }
+
+    async fn is_watched_thread(&self, thread_id: &Id) -> bool {
+        let runtime = AgentRuntimeRepo::new(self.sessions.pool());
+        match runtime.get(thread_id).await {
+            Ok(record) if !record.closed => {
+                watched_thread_workspace(&self.workspaces, &record.session)
+                    .await
+                    .is_some()
+            }
+            _ => false,
+        }
+    }
+
+    /// Spawn a debounced task that evolves an opted-in structured Thread
+    /// (`agent_runtime_sessions`) if no new turn started while waiting.
+    fn arm_thread_fire(
+        &self,
+        thread_id: Id,
+        mut gen: u64,
+        episodes: Episodes,
+        cancel: Arc<AtomicBool>,
+    ) {
+        let engine = Arc::clone(&self.engine);
+        let sessions = self.sessions.clone();
+        let workspaces = self.workspaces.clone();
+        let episode_key = format!("thread:{thread_id}");
+        tokio::spawn(async move {
+            let runtime = AgentRuntimeRepo::new(sessions.pool());
+            loop {
+                tokio::time::sleep(IDLE_DEBOUNCE).await;
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let Ok(record) = runtime.get(&thread_id).await else {
+                    return;
+                };
+                if record.closed {
+                    return;
+                }
+                let Some((ws, _cfg)) = watched_thread_workspace(&workspaces, &record.session).await
+                else {
+                    return;
+                };
+                {
+                    let mut map = episodes.lock().await;
+                    let Some(e) = map.get_mut(&episode_key) else {
+                        return;
+                    };
+                    if e.generation != gen || e.in_flight {
+                        return;
+                    }
+                    e.in_flight = true;
+                }
+                let source = format!("thread:{thread_id}");
+                let outcome = match engine.improvements.claim_evidence(&source).await {
+                    Ok(None) => None,
+                    Err(e) => Some(Err(e)),
+                    Ok(Some(claim)) => {
+                        match crate::evidence::collect_runtime_thread(
+                            &record.session,
+                            &runtime,
+                            &claim.checkpoint,
+                            None,
+                        )
+                        .await
+                        {
+                            Ok(batch) => match engine
+                                .evolve_runtime_thread_with_evidence(&thread_id, &ws, claim, batch)
+                                .await
+                            {
+                                Ok(Some(run_id)) => Some(Ok(run_id)),
+                                Ok(None) => None,
+                                Err(e) => Some(Err(e)),
+                            },
+                            Err(e) => {
+                                let _ = engine
+                                    .improvements
+                                    .finish_evidence(&source, &claim.token, None)
+                                    .await;
+                                Some(Err(e))
+                            }
+                        }
+                    }
+                };
+                match outcome {
+                    None => {
+                        debug!(thread = %thread_id, "live evolve thread skipped: no new evidence")
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) if is_run_in_progress(&e) => {
+                        debug!(thread = %thread_id, "live evolve thread skipped: {e}");
+                    }
+                    Some(Err(e)) => warn!(thread = %thread_id, "live evolve thread failed: {e}"),
+                }
+                let mut map = episodes.lock().await;
+                let Some(e) = map.get_mut(&episode_key) else {
+                    return;
+                };
+                e.in_flight = false;
+                if e.generation == gen {
+                    return;
+                }
+                gen = e.generation;
+            }
+        });
+    }
+}
+
+async fn watched_thread_workspace(
+    workspaces: &WorkspacesRepo,
+    thread: &RuntimeSession,
+) -> Option<(otto_core::domain::Workspace, SelfImprovementConfig)> {
+    if !crate::evidence::is_runtime_thread_eligible(thread) {
+        return None;
+    }
+    let ws = workspaces.get(&thread.workspace_id).await.ok()?;
+    let privacy = crate::governance::effective_privacy_config(&ws.settings);
+    if crate::governance::is_project_excluded(&privacy, &ws.id, &ws.name, &ws.root_path)
+        || crate::governance::is_project_excluded(&privacy, &ws.id, &ws.name, &thread.cwd)
+    {
+        return None;
+    }
+    if !crate::governance::is_runtime_thread_opted_in_for_workspace(thread, &ws.settings) {
+        return None;
+    }
+    let cfg = effective_config(&ws.settings);
+    cfg.enabled.then_some((ws, cfg))
+}
+
+/// Whether a structured Thread is watched under its workspace's `cfg`.
+/// Requires BOTH workspace self-improvement `enabled` AND explicit thread opt-in.
+#[cfg(test)]
+fn watch_thread_decision(thread: &RuntimeSession, cfg: &SelfImprovementConfig) -> bool {
+    cfg.enabled && crate::evidence::is_runtime_thread_opted_in(thread)
 }
 
 async fn watched_workspace(
@@ -272,6 +446,12 @@ async fn watched_workspace(
         return None;
     }
     let ws = workspaces.get(&session.workspace_id).await.ok()?;
+    let privacy = crate::governance::effective_privacy_config(&ws.settings);
+    if crate::governance::is_project_excluded(&privacy, &ws.id, &ws.name, &ws.root_path)
+        || crate::governance::is_project_excluded(&privacy, &ws.id, &ws.name, &session.cwd)
+    {
+        return None;
+    }
     let cfg = effective_config(&ws.settings);
     watch_decision(session, &cfg).then_some((ws, cfg))
 }
@@ -477,5 +657,45 @@ mod tests {
             Some(ImprovementTrigger::Live)
         );
         assert_eq!(ImprovementTrigger::Live.as_str(), "live");
+    }
+
+    #[test]
+    fn live_evolve_thread_requires_enabled_and_opt_in() {
+        use otto_core::agent_runtime::{
+            RuntimeAccessMode, RuntimeCapabilities, RuntimeProvider, RuntimeSessionStatus,
+        };
+        let mk = |meta: Option<serde_json::Value>| super::RuntimeSession {
+            id: "t1".into(),
+            workspace_id: "w1".into(),
+            provider: RuntimeProvider::Claude,
+            title: "t".into(),
+            cwd: "/tmp".into(),
+            model: None,
+            effort: None,
+            native_thread_id: None,
+            status: RuntimeSessionStatus::Idle,
+            access_mode: RuntimeAccessMode::default(),
+            created_by: "u".into(),
+            created_at: chrono::Utc::now(),
+            last_active_at: chrono::Utc::now(),
+            last_sequence: 0,
+            parent_id: None,
+            ui_control: None,
+            background_tasks: vec![],
+            capabilities: RuntimeCapabilities::default(),
+            title_auto: false,
+            meta,
+            last_turn_status: None,
+            last_error_class: None,
+        };
+        let opted = mk(Some(serde_json::json!({ "evolve": true })));
+        let private = mk(Some(serde_json::json!({ "private": true, "evolve": true })));
+        let plain = mk(None);
+
+        assert!(!super::watch_thread_decision(&opted, &cfg(false, true)));
+        assert!(super::watch_thread_decision(&opted, &cfg(true, false)));
+        assert!(super::watch_thread_decision(&opted, &cfg(true, true)));
+        assert!(!super::watch_thread_decision(&private, &cfg(true, true)));
+        assert!(!super::watch_thread_decision(&plain, &cfg(true, true)));
     }
 }

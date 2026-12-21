@@ -25,3 +25,4 @@ export const MinimapView = lazyComponent(() => import('./runtime/RuntimeMinimap.
 export const QuestionCardView = lazyComponent(() => import('./runtime/RuntimeQuestionCard.svelte'));
 export const NewThreadStageView = lazyComponent(() => import('./NewThreadStage.svelte'));
 export const ProjectGroupsView = lazyComponent(() => import('./ThreadProjectGroups.svelte'));
+export const HistoryBrowserView = lazyComponent(() => import('./ThreadHistoryBrowser.svelte'));

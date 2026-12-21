@@ -103,7 +103,9 @@ impl Assist {
         };
         let offset = p.offset_of_lsp(at("line"), at("character"));
         match method {
-            "textDocument/completion" => items_json(self.complete(p, offset)),
+            "textDocument/completion" => {
+                items_json_for_origin(self.complete(p, offset), &self.catalog.origin)
+            }
             "textDocument/hover" => self.hover(p, offset).map_or(
                 Value::Null,
                 |md| json!({ "contents": { "kind": "markdown", "value": md } }),
@@ -929,18 +931,106 @@ fn param_hover(p: &Parsed, name: &str) -> Option<String> {
         })
 }
 
-/// LSP `CompletionItem`s.
+/// Supplying-controller attribution attached to a Jenkinsfile LSP completion (OT-25.25).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionSource {
+    /// `controller`, `baseline`, `library`, `file`, or `syntax`.
+    pub kind: String,
+    pub controller_name: String,
+    pub controller_url: String,
+    pub jenkins_version: String,
+    pub badge: String,
+}
+
+/// Infer the exact supplying controller / source attribution for one completion item
+/// using its `detail` text and the active catalogue [`catalog::Origin`] (OT-25.25).
+pub fn completion_source_for(detail: &str, origin: &catalog::Origin) -> CompletionSource {
+    if detail.contains("project library") {
+        return CompletionSource {
+            kind: "library".into(),
+            controller_name: "project library".into(),
+            controller_url: String::new(),
+            jenkins_version: String::new(),
+            badge: "project library".into(),
+        };
+    }
+    if detail.contains("Declarative syntax") {
+        return CompletionSource {
+            kind: "syntax".into(),
+            controller_name: "Declarative syntax".into(),
+            controller_url: String::new(),
+            jenkins_version: String::new(),
+            badge: "Declarative syntax".into(),
+        };
+    }
+    if detail.contains("this file") || detail.contains(" · line ") {
+        return CompletionSource {
+            kind: "file".into(),
+            controller_name: "Jenkinsfile".into(),
+            controller_url: String::new(),
+            jenkins_version: String::new(),
+            badge: "this file".into(),
+        };
+    }
+    if origin.kind == "controller" && !origin.name.is_empty() {
+        return CompletionSource {
+            kind: "controller".into(),
+            controller_name: origin.name.clone(),
+            controller_url: origin.url.clone(),
+            jenkins_version: origin.jenkins.clone(),
+            badge: format!("controller: {}", origin.name),
+        };
+    }
+    let ver = if origin.jenkins.is_empty() {
+        "baseline".to_string()
+    } else {
+        format!("baseline ({})", origin.jenkins)
+    };
+    CompletionSource {
+        kind: "baseline".into(),
+        controller_name: if origin.name.is_empty() {
+            "bundled baseline".into()
+        } else {
+            origin.name.clone()
+        },
+        controller_url: origin.url.clone(),
+        jenkins_version: origin.jenkins.clone(),
+        badge: ver,
+    }
+}
+
+/// LSP `CompletionItem`s (using bundled baseline origin metadata).
 pub fn items_json(items: Vec<Item>) -> Value {
+    items_json_for_origin(items, &catalog::baseline().origin)
+}
+
+/// LSP `CompletionItem`s carrying LSP 3.17 `labelDetails.description` and
+/// structured `data.sourceController` showing the exact controller that supplied
+/// each completion (OT-25.25).
+pub fn items_json_for_origin(items: Vec<Item>, origin: &catalog::Origin) -> Value {
     Value::Array(
         items
             .into_iter()
             .enumerate()
             .map(|(i, it)| {
+                let src = completion_source_for(&it.detail, origin);
                 let mut v = json!({
                     "label": it.label,
+                    "labelDetails": {
+                        "description": src.badge,
+                    },
                     "kind": it.kind,
                     "detail": it.detail,
                     "sortText": format!("{}{i:04}", if it.late { "1" } else { "0" }),
+                    "data": {
+                        "sourceController": {
+                            "kind": src.kind,
+                            "name": src.controller_name,
+                            "url": src.controller_url,
+                            "jenkinsVersion": src.jenkins_version,
+                            "badge": src.badge,
+                        }
+                    },
                 });
                 if let Some(ins) = it.insert {
                     v["insertText"] = json!(ins);

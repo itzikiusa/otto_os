@@ -29,11 +29,18 @@
   import AgentAvatar from './AgentAvatar.svelte';
   import type { AgentRoomMessage, AgentRoomWithMembers } from '../../lib/api/types';
 
+  import ChannelTranslation from './ChannelTranslation.svelte';
+  import RoomFacts from './RoomFacts.svelte';
+  import { channelReview, addressedText } from './channelReview';
+
   let selectedId = $state<string | null>(null);
   /** Phone: the open channel is pushed over the list ("‹ Channels"). */
   let phoneOpen = $state(false);
   // Drafts and send results belong to a room, even while a request is pending.
   let drafts = $state<Record<string, string>>({});
+  let recipients = $state<Record<string, string>>({});
+  let notes = $state<Record<string, string>>({});
+  let reviewing = $state(false);
   let sending = $state<Record<string, boolean>>({});
   let sendErrors = $state<Record<string, string>>({});
   const draft = $derived(selectedId ? (drafts[selectedId] ?? '') : '');
@@ -61,6 +68,9 @@
     renderCount = RENDER_STEP;
   });
   const shown = $derived(messages.length > renderCount ? messages.slice(messages.length - renderCount) : messages);
+  const review = $derived(channelReview(selectedId ?? '', messages));
+  const pendingCount = $derived(review.requests.size - review.replies.size);
+  const displayName = (id: string) => personalAgents.agent(id)?.name ?? 'Removed agent';
   const hiddenHeld = $derived(messages.length - shown.length);
   const hasOlder = $derived(hiddenHeld > 0 || (selectedId ? !!personalAgents.olderByRoom[selectedId] : false));
   async function showEarlier(): Promise<void> {
@@ -234,15 +244,22 @@
   async function send(): Promise<void> {
     const roomId = selectedId;
     const submitted = draft;
-    const text = submitted.trim();
-    if (!text || !roomId || sending[roomId]) return;
+    if (!submitted.trim() || !roomId || !selected || sending[roomId]) return;
+    const members = [...selected.members];
+    const recipient = recipients[roomId] ?? '';
+    if (recipient && !members.includes(recipient)) {
+      sendErrors[roomId] = 'That agent left the channel. Choose a current member.';
+      return;
+    }
+    const text = addressedText(recipient, submitted);
     sending[roomId] = true;
     sendErrors[roomId] = '';
     try {
-      await personalAgents.postMessage(roomId, text);
+      await personalAgents.postMessage(roomId, text, members);
       // Keep anything typed after Send, including a draft in another room.
-      if (drafts[roomId] === submitted) drafts[roomId] = '';
+      if (drafts[roomId] === submitted && (recipients[roomId] ?? '') === recipient) drafts[roomId] = '';
     } catch (e) {
+      if (selectedId === roomId) reloadRooms();
       sendErrors[roomId] = `Couldn’t post the message. ${loadErrorText(e)}`;
     } finally {
       sending[roomId] = false;
@@ -336,11 +353,49 @@
           {/if}
         </div>
         {#if selected.members.length > 0}
-          <p class="meta how">
-            Members find this channel in their instructions from their next run or new chat, then read
-            and post here with the channel tools.
-          </p>
+          {#if review.chain.length && !detached}
+            <p class="meta how" class:paused={review.chain.length === 6} use:announceShown={{ text: `${review.chain.length} of 6 agent posts` }}>
+              {review.chain.map(displayName).join(' → ')} · {review.chain.length}/6 agent posts
+              {#if review.chain.length === 6} · Paused until a person posts{/if}
+            </p>
+          {/if}
         {/if}
+
+        {#key selected.room.id}
+          <details class="review" ontoggle={(e) => (reviewing = e.currentTarget.open)}>
+            <summary>Channel review · {pendingCount} unanswered · {plural(review.replies.size, 'result')}</summary>
+            {#if reviewing}
+              {#if hasOlder || detached}<p class="meta">Counts cover loaded history. Load more messages to include earlier requests.</p>{/if}
+              <div class="review-columns">
+              <section>
+              {#each [...review.pending] as [recipient, requests] (recipient)}
+                <strong>Waiting on {displayName(recipient)}</strong>
+                {#each requests as request (request.message.id)}
+                  <p dir="auto">{authorName(request.message)} · {request.task}</p>
+                {/each}
+              {/each}
+              {#if review.replies.size}
+                <strong>Combined report</strong>
+                {#each [...review.replies.values()] as request (request.message.id)}
+                  {#if request.result}
+                    <p><strong>{authorName(request.result.message)}</strong> → {authorName(request.message)} · {request.result.status} · <span class="meta" dir="auto">{request.task}</span></p>
+                    <p class="msg-text" dir="auto">{request.result.text}</p>
+                  {/if}
+                {/each}
+              {/if}
+              {#if !review.requests.size}<p class="meta">Choose an agent in the composer to request a result. Open requests and answers appear here.</p>{/if}
+              </section>
+              <section>
+              <ChannelTranslation {messages} author={authorName} />
+              <RoomFacts roomId={selected.room.id} members={selected.members} />
+              <label>Internal note · only on this screen, never posted
+                <textarea class="input" dir="auto" rows="2" value={notes[selected.room.id] ?? ''} oninput={(e) => { if (selectedId) notes[selectedId] = e.currentTarget.value; }}></textarea>
+              </label>
+              </section>
+              </div>
+            {/if}
+          </details>
+        {/key}
 
         <div class="feed-wrap">
         <div class="feed" bind:this={feedEl} onscroll={onFeedScroll} role="log" aria-label="Channel messages" aria-live="polite" aria-relevant="additions" tabindex="-1"
@@ -372,7 +427,17 @@
                   {#if agentMsg}<AgentChip />{/if}
                   <span class="meta"><RelTime iso={m.created_at} /></span>
                 </div>
-                <p class="msg-text">{m.text}</p>
+                {#if review.requests.has(m.id)}
+                  {@const request = review.requests.get(m.id)!}
+                  <span class="meta">For {displayName(request.recipient)} · {request.result?.status ?? 'Waiting for a result'}</span>
+                  <p class="msg-text" dir="auto">{request.task}</p>
+                {:else if review.replies.has(m.id)}
+                  {@const request = review.replies.get(m.id)!}
+                  <span class="meta">For {authorName(request.message)} · {request.result?.status}</span>
+                  <p class="msg-text" dir="auto">{request.result?.text}</p>
+                {:else}
+                  <p class="msg-text" dir="auto">{m.text}</p>
+                {/if}
               </div>
             </div>
           {/each}
@@ -388,6 +453,16 @@
 
         {#if error}<div class="err" use:announceShown={{ text: error, assertive: true }}>{error}</div>{/if}
         {#if canEdit}
+        <div class="address">
+          <span>Post as you · visible to the whole workspace</span>
+          <select class="input" aria-label="Request a result from" value={recipients[selected.room.id] ?? ''}
+            onchange={(e) => { if (selectedId) recipients[selectedId] = e.currentTarget.value; }}>
+            <option value="">General message</option>
+            {#each selected.members as id (id)}
+              <option value={id}>Ask {displayName(id)} for a result</option>
+            {/each}
+          </select>
+        </div>
         <div class="composer">
           <textarea dir="auto"
             value={draft}
@@ -454,7 +529,18 @@
   .msg-head { display: flex; gap: 8px; align-items: center; font-size: var(--fs-s); color: var(--text); }
   .msg-text { margin: 2px 0 0; font-size: var(--fs-m); color: var(--text); white-space: pre-wrap; word-break: break-word; }
   .meta { color: var(--text-dim); font-size: var(--fs-s); }
-  .how { margin: 0; }
+  .how { margin: 0; overflow-wrap: anywhere; }
+  .paused { color: var(--warning); }
+  .address { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; justify-content: space-between; color: var(--text-dim); font-size: var(--fs-s); }
+  .address select { max-inline-size: 100%; }
+  .review { font-size: var(--fs-s); color: var(--text); max-block-size: 38%; overflow: auto; overflow-wrap: anywhere; }
+  .review summary { cursor: pointer; padding-block: 4px; }
+  .review-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); gap: 12px; padding: 10px; background: var(--surface-2); border-radius: var(--radius-m); }
+  .review-columns section { min-inline-size: 0; }
+  .review p { margin-block: 4px 8px; }
+  .review label { display: grid; gap: 4px; margin-block-start: 8px; }
+  .review textarea, .composer textarea { min-inline-size: 0; }
+  .members { max-block-size: 20%; overflow-y: auto; }
   .pad { padding: 8px; }
   .composer { display: flex; gap: 8px; align-items: flex-end; }
   .composer textarea {

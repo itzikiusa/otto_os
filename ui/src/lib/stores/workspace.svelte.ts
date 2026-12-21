@@ -16,9 +16,10 @@ import { MAX_PANES, LS_PANES, keepPane, parseTabRefs, sessionRef, storeTabs, typ
 import { isEmbedded } from '../desktop';
 import { SCRATCH_WORKSPACE_ID, sessionVerbsApply } from './sessionScope';
 import type { WorkspaceBootPrefetch } from './workspaceBootPrefetch';
+import type { WorkspaceTakeoverSummary } from './takeoverAccountability';
 import { runtimeFlagged } from './runtimeAttention.svelte';
 import { applyStatusPatches, canDropExited, mergeWorkspaceDiscovery, patchSessionIn, recordSessionChange, replaySessionChanges, staleStatusIds, type SessionChange, type SessionUpdates, type StatusPatch } from './sessionPatch';
-import { BUCKET_COLLATOR, bucketSessions, hiddenFromAgents, idChunks, inThreadsScope, isForeground, isShownKind, isThreadSurfaceSession, partitionSessionsForWorkspace, sessionRoute, shownListQuery, visibleWorkingCount } from './sessionBuckets';
+import { BUCKET_COLLATOR, bucketSessions, hiddenFromAgents, idChunks, inThreadsScope, isForeground, isShownKind, isThreadSurfaceSession, partitionSessionsForWorkspace, sessionRoute, shownListQuery, visibleNeedsYouCount, visibleWorkingCount } from './sessionBuckets';
 import { whenIdle } from '../lazy-component.svelte';
 import { toastError } from '../toastError';
 import { loadErrorText } from '../loadError';
@@ -418,69 +419,61 @@ class WorkspaceStore {
    *  Newest first (RFC3339 last_active_at sorts chronologically) so the
    *  sidebar's "most recent N" cap keeps the freshest tickets visible. */
   telegramSessions: Session[] = $derived(this.buckets.telegram);
-
-  /** Agent sessions opened from a Slack chat — sidebar "Slack" group.
-   *  Newest first, like {@link telegramSessions}. */
   slackSessions: Session[] = $derived(this.buckets.slack);
-
-  /** Agent sessions started locally (not by an engine) — sidebar "Agents"
-   *  group. Background sessions (workflow steps, review agents, vault docs
-   *  writers, PR drafts, …) run embedded in their own panels and are still
-   *  openable from there via `openSession`, which reads `this.sessions`.
-   *  `BACKGROUND_SOURCES` mirrors `BACKGROUND_SESSION_SOURCES` in
-   *  crates/otto-core/src/domain.rs — the daemon exempts exactly the
-   *  foreground complement from auto-pruning, so what the Agents tab shows is
-   *  what retention protects. */
   plainAgentSessions: Session[] = $derived(this.buckets.plainAgent);
-
-  /** Archived sessions — the collapsible "Archived" section. Loaded LAZILY,
-   *  {@link ARCHIVED_PAGE} at a time, the first time the section opens
-   *  ({@link loadArchived}); newest first. The main list never carries them. */
   archivedSessions: Session[] = $state.raw([]);
   archivedAgentSessions: Session[] = $derived(this.archivedSessions.filter((s) => !isThreadSurfaceSession(s) && !hiddenFromAgents(s)));
-  /** At least one page was loaded for the current selection. */
   archivedLoaded = $state(false);
   archivedPages = $state(0);
   archivedError = $state<string | null>(null);
   archivedLoading = $state(false);
-  /** Older archived rows exist beyond what is loaded ("Load more"). */
   archivedHasMore = $state(false);
-  /** The current workspace (or scratch) has archived rows at all — a 1-row
-   *  probe on every list load, so the folded header shows without paging. */
   hasArchived = $state(false);
-  /** The probe (or an archive from here) already found archived rows for this
-   *  selection (perf G7): they don't go away on their own, so later refreshes
-   *  skip the 1–2 probe requests. Only a positive answer is kept — "none yet"
-   *  is re-asked, so an archive from another client still shows the header.
-   *  Cleared on a workspace switch and on an unarchive. */
   private archivedKnown = false;
-  /** Per-scope paging cursor: the oldest loaded `created_at`, or null once
-   *  that scope is exhausted. */
   private archivedCursor: Record<Id, string | null> = {};
   private archivedGeneration = 0;
 
-  // "Working" count for the Agents badge, over the inbox's terminal scope
-  // before search and workspace folds are applied.
+  // "Working" count for the Agents badge, over the inbox's terminal scope.
   workingCount: number = $derived(
     visibleWorkingCount([this.buckets.plainAgent, this.buckets.scratch, this.multiWorkspaceScope ? this.otherAgentSessions : []], this.statusMap, this.needsYou),
   );
-
-  /** Foreground agent sessions currently flagged "needs you" — the sidebar
-   *  "Needs you" badge/count. */
-  needsYouCount: number = $derived(
-    this.buckets.foregroundActive.filter((s) => this.needsYou[s.id] === true).length,
-  );
+  needsYouCount: number = $derived(visibleNeedsYouCount([this.buckets.plainAgent, this.buckets.scratch, this.multiWorkspaceScope ? this.otherAgentSessions : []], this.needsYou));
   threadsWorkingCount: number = $derived(this.buckets.threads.filter((s) => this.statusMap[s.id] === 'working').length);
   threadsNeedsYouCount: number = $derived(this.buckets.threads.filter((s) => this.needsYou[s.id] === true).length + runtimeFlagged(this.needsYou));
-
-  /** Foreground live sessions (the scope of the badge counts) — exported for
-   *  the Home "waiting" box so it doesn't re-filter the whole list. */
-  get foregroundActive(): Session[] {
-    return this.buckets.foregroundActive;
+  workingReveal: { savedNeedsYouFilter: boolean; savedQuery: string; returnRoute: string | null } | null = $state.raw(null);
+  private agentsFilterBridge: { getQuery: () => string; setQuery: (q: string) => void } | null = null;
+  get workingSessions(): Session[] {
+    const out: Session[] = [], seen = new Set<Id>();
+    for (const rows of [this.buckets.plainAgent, this.buckets.scratch, this.multiWorkspaceScope ? this.otherAgentSessions : []])
+      for (const s of rows) if (!seen.has(s.id)) { seen.add(s.id); if ((this.statusMap[s.id] ?? s.status) === 'working' && this.needsYou[s.id] !== true) out.push(s); }
+    return out;
   }
-
-  /** Is the operator looking at `id` right now (Agents or Threads page, focused
-   *  pane, window in front)? A raise while watching is seen at once. */
+  get workingSessionIds(): ReadonlySet<Id> { return new Set(this.workingSessions.map((s) => s.id)); }
+  registerAgentsFilterBridge(b: { getQuery: () => string; setQuery: (q: string) => void }): void { this.agentsFilterBridge = b; }
+  openWorkingSessions(opts: { returnRoute?: string | null; focusFirst?: boolean } = {}): boolean {
+    const working = this.workingSessions;
+    if (!working.length) return false;
+    const onAgents = router.module === '' || router.module === 'agents';
+    const returnRoute = opts.returnRoute !== undefined ? opts.returnRoute : (!onAgents ? (router.parts.join('/') || 'home') : null);
+    this.workingReveal ??= { savedNeedsYouFilter: this.needsYouFilter, savedQuery: this.agentsFilterBridge?.getQuery() ?? '', returnRoute };
+    this.needsYouFilter = false;
+    this.agentsFilterBridge?.setQuery('');
+    const target = !onAgents || opts.focusFirst ? (working.find((s) => s.id === this.activeSessionId) ?? working[0]) : null;
+    if (target) target.workspace_id !== this.currentId && target.workspace_id !== SCRATCH_WORKSPACE_ID ? void this.openInWorkspace(target.workspace_id, target.id) : this.navigateToSession(target.id);
+    else if (!onAgents) router.go('agents');
+    return true;
+  }
+  restoreWorkingReveal(opts: { navigateBack?: boolean } = {}): boolean {
+    const snap = this.workingReveal;
+    if (!snap) return false;
+    this.workingReveal = null;
+    this.needsYouFilter = snap.savedNeedsYouFilter;
+    this.agentsFilterBridge?.setQuery(snap.savedQuery);
+    if (opts.navigateBack && snap.returnRoute) router.go(snap.returnRoute);
+    return true;
+  }
+  dismissWorkingReveal(): void { this.workingReveal = null; }
+  get foregroundActive(): Session[] { return this.buckets.foregroundActive; }
   private watching(id: Id): boolean {
     if (!this.operatorPresent) return false;
     return router.module === 'threads' ? id === this.activeThreadId || router.parts[1] === id : id === this.activeSessionId && (router.module === '' || router.module === 'agents');
@@ -527,6 +520,7 @@ class WorkspaceStore {
       this.pendingDeletes.clear();
       this.pendingEdits.clear();
       this.statusMap = {};
+      this.workingReveal = null;
       ++this.selectionGeneration;
       this.removedWorkspaces.clear();
       this.tabsHydrated = true; // discard pending gestures on an identity change
@@ -911,7 +905,7 @@ class WorkspaceStore {
    *  agent being watched) — so a refresh never drops what is on screen. */
   private pinnedIds(): Id[] {
     const ids = new Set<Id>();
-    for (const t of [...parseTabRefs(lsGet(winKey(LS_TABS + this.tabsKey))), ...this.tabRefs, ...this.pendingTabs, ...layout.panes.map(sessionRef)]) if (t.kind === 'session' && !this.threadPanesSet.has(t.id)) ids.add(t.id);
+    for (const t of [...parseTabRefs(lsGet(winKey(LS_TABS + this.tabsKey))), ...this.tabRefs, ...this.pendingTabs, ...layout.panes.map(sessionRef)]) if (t.kind === 'session' && !t.id.startsWith('__split_picker__:') && !this.threadPanesSet.has(t.id)) ids.add(t.id);
     const live = this.sessions
       .filter(
         (s) =>
@@ -1082,7 +1076,7 @@ class WorkspaceStore {
 
   /** Persist the split layout per workspace, so an arrangement of up to
    *  MAX_PANES (15) panes survives reloads (restored in {@link select}). */
-  private persistPanes(): void {
+  persistPanes(): void {
     layout.persist();
   }
 
@@ -1542,9 +1536,9 @@ class WorkspaceStore {
     if (target) this.navigateToSession(target);
   }
 
-  split(axis: SplitAxis): void {
+  split(axis: SplitAxis, mode: 'fresh' | 'mirror' = 'fresh', targetKey?: string): void {
     if (!sessionVerbsApply(router.module)) return;
-    if (layout.splitFocused(axis)) this.persistPanes();
+    if (layout.splitFocused(axis, mode, targetKey)) this.persistPanes();
   }
 
   /** Focus or add a pane beside the focused one. At MAX_PANES the focused
@@ -1565,10 +1559,9 @@ class WorkspaceStore {
     return ok;
   }
 
-  closePane(idx: number): void {
-    layout.removeAt(idx);
-    this.persistPanes();
-  }
+  closePane(idx: number): void { layout.removeAt(idx); this.persistPanes(); }
+  closeSplitLeaf(paneKey: string): void { layout.removeKey(paneKey); this.persistPanes(); this.focusPane(layout.focusedIndex); }
+  resolveSplitLeaf(paneKey: string, id: Id): void { if (!layout.resolveLeaf(paneKey, sessionRef(id))) return; if (!this.openTabsSet.has(id)) { this.tabRefs = [...this.tabRefs, sessionRef(id)]; this.persistTabs(); } this.persistPanes(); this.navigateToSession(id); }
 
   focusPane(idx: number): void {
     if (idx < 0 || idx >= this.panes.length) return;
@@ -1578,7 +1571,7 @@ class WorkspaceStore {
     // activeSessionId untracked, so this never clobbers; router.go dedupes a
     // same-hash navigation, so re-focusing the current pane is a no-op.
     const id = this.panes[idx];
-    if (id) this.navigateToSession(id);
+    if (id && !id.startsWith('__split_picker__:')) this.navigateToSession(id);
   }
 
   setViewMode(mode: 'tabs' | 'tiled'): void {
@@ -1659,6 +1652,7 @@ class WorkspaceStore {
     delete this.statusMap[id];
     this.forgetAttention(id);
     delete this.unread[id];
+    this.clearTakeover(id);
     this.dropArchived(id);
     // By id, whatever workspace the event names: a tab or pane never outlives its session.
     this.sessions = this.sessions.filter((s) => s.id !== id);
@@ -1815,15 +1809,20 @@ class WorkspaceStore {
     // "Always archive" covers the user's own sessions (archive is resumable);
     // a session a workflow / engine run owns still asks — that run loses it.
     const remembered = ui.closeTabPref === 'archive' && !hint?.engine;
-    if (!remembered && this.isAgentMidTurn(id, hint)) {
+    const working = this.isAgentMidTurn(id, hint);
+    const takeover = this.takeovers[id];
+    if (!remembered && (working || takeover)) {
       const name = this.getAnySession(id)?.title?.trim() || hint?.title?.trim() || 'this session';
-      const engine = hint?.engine
-        ? ` It is a running ${hint.engine} session, not one you started: the ${hint.engine} run that owns it loses it and may fail.`
-        : '';
-      const ok = await confirmer.ask(
-        `“${name}” is working right now and will stop mid-turn. Archiving stops the agent; you can restore the session from the Archived list, but its current turn is lost.${engine}`,
-        { title: 'Archive working session?', confirmLabel: 'Archive session', danger: true },
-      );
+      const cur = this.statusMap[id] ?? this.getAnySession(id)?.status ?? null;
+      const engine = hint?.engine ? ` It is a running ${hint.engine} session, not one you started: the ${hint.engine} run that owns it loses it and may fail.` : '';
+      const unfinished = !takeover ? '' : takeover.evidenceAvailable === false
+        ? ` Unfinished takeover recorded by ${takeover.actor} (history unavailable — modified and unapplied counts unknown; ${(takeover.evidenceUnavailableReason?.trim() || 'session history has not loaded yet').replace(/\.$/, '')}) — interrupted commands are not restarted automatically.`
+        : ` Unfinished work recorded by ${takeover.actor} (${takeover.outstandingCount} pending, ${takeover.modifiedCount} modified, ${takeover.unappliedCount} unapplied) — interrupted commands are not restarted automatically.`;
+      const statusPhrase = cur === 'idle' ? 'is currently idle' : cur === 'exited' ? 'has exited' : cur === 'reconnectable' ? 'is suspended' : 'is not currently working';
+      const body = working
+        ? `“${name}” is working right now and will stop mid-turn. Archiving stops the agent; you can restore the session from the Archived list, but its current turn is lost.${unfinished}${engine}`
+        : `“${name}” ${statusPhrase} with an unresolved takeover record. Archiving stops and hides the session; you can restore it later from the Archived list.${unfinished}${engine}`;
+      const ok = await confirmer.ask(body, { title: working ? 'Archive working session?' : 'Archive taken-over session?', confirmLabel: 'Archive session', danger: true });
       if (!ok) return false;
     }
     await this.archiveSession(id);
@@ -1837,8 +1836,10 @@ class WorkspaceStore {
     return s;
   }
 
-  /** Bumped on every restart path so Terminal drops its exited overlay
-   *  and reconnects even though the PTY's session id stays unchanged. */
+  /** Human-takeover accountability summaries (OT-05.28): preserved across status drops until resolved. */
+  takeovers: Record<Id, WorkspaceTakeoverSummary> = $state.raw({});
+  recordTakeover(id: Id, rec: WorkspaceTakeoverSummary): void { this.takeovers = { ...this.takeovers, [id]: rec }; }
+  clearTakeover(id: Id): void { if (id in this.takeovers) { const n = { ...this.takeovers }; delete n[id]; this.takeovers = n; } }
   restartNonces: Record<Id, number> = $state({});
 
   private async resumeProcess(id: Id, action: 'restart' | 'resume'): Promise<Session> {
@@ -1867,13 +1868,10 @@ class WorkspaceStore {
    *  in-flight turn, so that one case asks first (idle/exited don't). Only
    *  the pane header used to ask; the other paths restarted silently.
    *  Failures surface as a toast. */
-  async requestRestart(id: Id): Promise<void> {
-    if (!(await this.confirmRestart(id))) return;
-    try {
-      await this.restartSession(id);
-    } catch (e) {
-      toastError('Couldn’t restart', e);
-    }
+  async requestRestart(id: Id): Promise<boolean> {
+    if (!(await this.confirmRestart(id))) return false;
+    try { await this.restartSession(id); return true; }
+    catch (e) { toastError('Couldn’t restart', e); return false; }
   }
 
   /** The restart working-guard on its own, for callers that restart as part
@@ -2003,6 +2001,7 @@ class WorkspaceStore {
         if (
           prevStatus === 'working' &&
           (ev.status === 'idle' || ev.status === 'exited') &&
+          !(ev.session_id in this.takeovers) &&
           !this.watching(ev.session_id) &&
           (this.openTabs.includes(ev.session_id) || Boolean(this.sessionById.get(ev.session_id) && inThreadsScope(this.sessionById.get(ev.session_id)!, this.sessionById)))
         ) {

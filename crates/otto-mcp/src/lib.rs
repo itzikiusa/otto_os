@@ -18,8 +18,12 @@
 
 pub mod approval_wait;
 pub mod auto_approve;
+pub mod capability_review;
+pub mod catalog_ops;
 pub mod client;
+pub mod client_verify;
 pub mod code_mode;
+pub mod diagnostics;
 pub mod governance;
 pub mod http;
 pub mod oauth;
@@ -28,12 +32,42 @@ pub mod policy;
 pub mod profiles;
 pub mod risk;
 pub mod service;
+pub mod session_control;
 mod sse_transport;
 pub mod types;
+pub mod ui_control_guard;
 
+pub use capability_review::{
+    CapabilityChange, CapabilityChangeSeverity, CapabilityDiff, ToolCapabilitySnapshot,
+};
+pub use catalog_ops::{
+    AliasConflictReport, CatalogMigrationComparison, CatalogRefreshQueue,
+    CatalogRefreshQueueSnapshot, SavedArgsValidationReport, ServerHandshakeProvenance,
+    ServerSchemaProvenanceState, ToolSchemaProvenance, WorkspaceVisibilityExplanation,
+};
+pub use client::{ServerIsolationConfig, ServerIsolationSnapshot};
+pub use client_verify::{
+    ClientIdentity, ClientProbeOutcome, ClientRepair, ClientTransport, ClientUpgradeSummary,
+    ClientVerificationRecord, ClientVerificationStatus, ClientVerificationTracker,
+};
+pub use diagnostics::{
+    AuthzFailureSummary, CallLatencyBreakdown, DiscoveryVsInvocationCostSummary,
+    DryRunBoundaryReport, ScrubbedSupportExport, ToolTailLatencyRow,
+};
 pub use http::{api_router, outcome_to_resp, McpCtx};
 pub use policy::PolicyTraceStep;
 pub use service::run_mode::RunMode;
 pub use service::{
     canonical_hash, CallerAccess, InvokeCtx, InvokeOutcome, McpService, PendingAuditRow,
 };
+pub use session_control::{
+    CertRotationImpactPreview, ConfigRevisionTracker, ConnectivityDiagnosis,
+    ControlPlaneSettingSpec, ExternalClientEntry, ExternalClientInventory, SettingReloadScope,
+    StaleSessionReport, TransportHealthBucket,
+};
+pub use ui_control_guard::{
+    AgentUiActionRecord, AgentUiActivityGroup, DrivenPaneEntry, HumanSelectionState,
+    PaneFocusIntent, ReclaimAllResult, UiControlGuard,
+};
+
+mod outward_clients;

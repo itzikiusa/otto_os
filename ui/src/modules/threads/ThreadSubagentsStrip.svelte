@@ -12,6 +12,7 @@
   import { subagentWord } from './threadInbox';
   import { threadClass, threadRowState } from './threadNav.svelte';
   import ThreadParentChip from './runtime/ThreadParentChip.svelte';
+  import { childLifecycle } from './runtime/childLifecycleStore.svelte';
   import { runtimeThreads } from './runtime/runtimeThreads.svelte';
   import { runtimeViews } from './runtime/runtimeView.svelte';
   import { activityOf } from './runtime/childThreads';
@@ -30,6 +31,14 @@
     .filter(({ child }) => !runtimeThreads.get(child.id)?.meta?.council)
     .map((entry) => ({ ...entry, word: status(entry.child) })));
   const count = $derived(native.tasks.length + kids.length);
+  // Observe live child status transitions for this parent to build the stop/restart lineage timeline (OT-03.20).
+  $effect(() => {
+    const rtKids = runtimeThreads.allChildrenOf(session.id);
+    untrack(() => {
+      for (const k of rtKids) childLifecycle.observeSession(k);
+    });
+  });
+  const lifecycle = $derived(childLifecycle.timelineFor(session.id));
   const rollup = $derived.by(() => {
     const words = [...kids.map(({ word }) => word), ...native.tasks.map(({ word }) => word)];
     const totals = new Map<string, number>();
@@ -125,6 +134,25 @@
         </li>
       {/each}
     </ul>
+    {#if lifecycle.entries.length > 0}
+      <details class="tsd-lifecycle" data-testid="child-lifecycle-timeline">
+        <summary class="tsd-lifecycle-sum">
+          <Icon name="clock" size={12} />
+          <span>Child lifecycle · {lifecycle.summaryText}</span>
+        </summary>
+        <ol class="tsd-lifecycle-list">
+          {#each lifecycle.entries as ev (ev.id)}
+            <li class="tsd-lifecycle-row" data-action={ev.action}>
+              <span class="tsd-lc-title ellipsis" dir="auto">{ev.childTitle}</span>
+              <span class="tsd-lc-badge">{ev.badgeText}</span>
+              {#if ev.durationSincePrevMs != null && ev.durationSincePrevMs >= 1000}
+                <span class="tsd-lc-dur">+{Math.round(ev.durationSincePrevMs / 1000)}s</span>
+              {/if}
+            </li>
+          {/each}
+        </ol>
+      </details>
+    {/if}
   </section>
 {/if}
 
@@ -157,6 +185,13 @@
   .tsd-rollup { font-weight: 400; color: var(--text-dim); font-variant-numeric: tabular-nums; }
   .tsd-control:hover, .tsd-open:hover { background: var(--hover); color: var(--text); }
   .tsd-count { color: var(--text-dim); font-variant-numeric: tabular-nums; }
+  .tsd-lifecycle { padding-block: 4px 6px; border-block-start: 1px solid var(--separator); font-size: var(--fs-xs); color: var(--text-dim); }
+  .tsd-lifecycle-sum { display: flex; align-items: center; gap: 6px; cursor: pointer; padding-inline: var(--sp-2); }
+  .tsd-lifecycle-list { list-style: none; margin: 4px 0 0; padding: 0 var(--sp-2); display: flex; flex-direction: column; gap: 4px; }
+  .tsd-lifecycle-row { display: flex; align-items: center; gap: 6px; min-inline-size: 0; }
+  .tsd-lc-title { font-weight: 500; color: var(--text); min-inline-size: 0; flex: 1; }
+  .tsd-lc-badge { padding: 2px 6px; border-radius: 999px; background: var(--surface-2); color: var(--text-dim); flex-shrink: 0; }
+  .tsd-lc-dur { font-variant-numeric: tabular-nums; flex-shrink: 0; }
   .tsd-list {
     max-block-size: min(calc(128px + var(--sp-2)), 22dvh);
     margin: 0;

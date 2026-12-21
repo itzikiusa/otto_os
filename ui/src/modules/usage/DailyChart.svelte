@@ -10,8 +10,10 @@
   // chartKeys.ts) and a Day picker that says the selected day in words — the
   // same details on a phone, where there is no hover.
   import Icon from '../../lib/components/Icon.svelte';
+  import { displayPrice } from './pricing';
   import { formatCount, formatUsd } from '../../lib/metric-format';
   import type { DailyUsage, DailyModelUsage } from '../../lib/api/usage.svelte';
+  import { hasPrice } from './budgetForecast';
   import { chartTicks } from './chartTicks';
   import { handleBarChartKey } from './chartKeys';
   import { calendarDayRange } from './calendarDays';
@@ -23,8 +25,9 @@
 
   let { daily, models = [], days }: { daily: DailyUsage[]; models?: DailyModelUsage[]; days: number } = $props();
 
-  // Fill intervening zero-use dates across the requested window so bars stay
-  // on a true calendar scale and the Day picker can inspect zero-spend dates.
+  // Keep empty slots on the calendar axis. Only real observations can be
+  // compared, shown as zero or included in a breakdown.
+  const observed = $derived(new Set(daily.map(d => d.day)));
   const calendarDaily = $derived.by((): DailyUsage[] => {
     if (daily.length === 0) return [];
     const byDay = new Map<string, DailyUsage>();
@@ -61,11 +64,13 @@
   );
   const dayKeys = $derived(calendarDaily.map((d) => d.day));
   const selectedIndex = $derived(dayKeys.indexOf(selected?.day ?? ''));
-  const peakDay = $derived(calendarDaily.find(d => (cost ? d.cost_usd : d.total_tokens) === peak));
+  const peakDay = $derived(daily.find(d => (cost ? d.cost_usd : d.total_tokens) === peak));
   const value = (d: DailyUsage | DailyModelUsage) => cost ? d.cost_usd : d.total_tokens;
   const previous = $derived(calendarDaily[selectedIndex - 1]);
   const comparison = $derived.by(() => {
-    if (!selected || !previous) return '';
+    if (!selected || !previous || !observed.has(selected.day)) return '';
+    if (!observed.has(previous.day)) return 'No reading for ' + shortDay(previous.day);
+    if (cost && (!hasPrice(selected) || !hasPrice(previous))) return 'Cost comparison unavailable';
     const diff = value(selected) - value(previous);
     if (!diff) return 'Same as ' + shortDay(previous.day);
     return fmt(Math.abs(diff)) + (diff > 0 ? ' more than ' : ' less than ') + shortDay(previous.day);
@@ -107,7 +112,9 @@
   function showX(i: number, n: number): boolean {
     return i % Math.max(1, Math.ceil((64 * n) / Math.max(1, SVG_W - AXIS_L))) === 0;
   }
-  const dayText = (d: DailyUsage): string => `${shortDay(d.day)} · ${DAILY_INT_FMT.format(d.total_tokens)} tokens${cost ? ' · ≈ ' + formatUsd(d.cost_usd) : ''}`;
+  const dayText = (d: DailyUsage): string => !observed.has(d.day)
+    ? `${shortDay(d.day)} · No reading`
+    : `${shortDay(d.day)} · ${DAILY_INT_FMT.format(d.total_tokens)} tokens${cost ? ' · ' + displayPrice(d.cost_usd, d.price_bases, formatUsd) + ' · ' + (d.price_bases?.join(' + ') || 'unknown') : ''}`;
 
   interface DailyBar {
     d: DailyUsage;
@@ -153,7 +160,7 @@
         barH,
         segs,
         ariaLabel,
-        tooltip: `${ariaLabel} · ${breakdown}`,
+        tooltip: observed.has(d.day) ? `${ariaLabel} · ${breakdown}` : ariaLabel,
         showX: showX(i, n) && cx <= SVG_W - 24,
         shortLabel: shortDay(d.day),
       };
@@ -173,7 +180,7 @@
     {/if}
   </div>
   {#if daily.length === 0 || peak === 0}
-    <p class="dim small" data-testid="daily-cost-empty">{cost && daily.some(d => d.total_tokens > 0) ? 'Tokens were recorded, but no cost was reported. Switch to Tokens to inspect daily activity.' : 'Nothing recorded in this window.'}</p>
+    <p class="dim small" data-testid="daily-cost-empty">{cost && daily.some(d => d.total_tokens > 0) ? 'No positive cost in this window. Switch to Tokens to inspect daily activity.' : 'Nothing recorded in this window.'}</p>
   {:else}
     <div class="usage-chart" bind:clientWidth={width}>
       <svg class="daily-svg" viewBox="0 0 {SVG_W} {SVG_H}" direction="ltr" role="group" aria-label="{cost ? 'Cost' : 'Tokens'} per day over the last {days} days, peak {fmt(peak)}">
@@ -217,9 +224,15 @@
           <button class="icon-btn step-day" title="Next day" aria-label="Next day" disabled={selectedIndex >= dayKeys.length - 1} onclick={() => step(1)}><Icon name="chevronRight" size={14} /></button>
         </div>
         <p role="status">
-          <span class="sr-only">{selected.day} · </span>{DAILY_INT_FMT.format(selected.total_tokens)} tokens{#if cost} · ≈ {formatUsd(selected.cost_usd)}{/if}
-          {#if comparison}<span class="comparison">{comparison}</span>{/if}
+          <span class="sr-only">{selected.day} · </span>
+          {#if observed.has(selected.day)}
+            {DAILY_INT_FMT.format(selected.total_tokens)} tokens{#if cost} · {displayPrice(selected.cost_usd, selected.price_bases, formatUsd)} · {selected.price_bases?.join(' + ') || 'unknown'}{/if}
+            {#if comparison}<span class="comparison">{comparison}</span>{/if}
+          {:else}
+            No reading for {shortDay(selected.day)}
+          {/if}
         </p>
+        {#if observed.has(selected.day)}
         {#if models.length}
           <button class="btn small inspect" aria-expanded={expanded}
             onclick={() => { expanded = !expanded; modelFilter = ''; }}>
@@ -243,7 +256,7 @@
                   <li>
                     <bdi>{m.model || 'Unknown model'}</bdi>
                     <span>{usageProviderLabel(m.provider)}</span>
-                    <strong>{cost ? '≈ ' + formatUsd(m.cost_usd) : formatCount(m.total_tokens) + ' tokens'}</strong>
+                    <strong>{cost ? displayPrice(m.cost_usd, m.price_bases, formatUsd) + ' · ' + (m.price_bases?.join(' + ') || 'unknown') : formatCount(m.total_tokens) + ' tokens'}</strong>
                   </li>
                 {:else}
                   <li>{contributors.length ? 'No matching models.' : 'No model data for this day.'}</li>
@@ -252,6 +265,7 @@
             </div>
             {#if matches.length > 50}<p>Showing 50 of {matches.length} models. Narrow the search to see others.</p>{/if}
           </div>
+        {/if}
         {/if}
       </div>
     {/if}

@@ -32,6 +32,7 @@ fn allow(id: &str, subject: &Id, credential: Option<Id>) -> AccessRule {
         children: None,
         grantable_operations: vec![],
         credential_connection_id: credential,
+        metadata: None,
     }
 }
 

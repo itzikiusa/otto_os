@@ -178,6 +178,29 @@ pub(super) fn accept_effort(inner: &Inner, live: &Live, st: &mut State, req: &Ru
 }
 
 pub(super) fn rollback_model(inner: &Inner, live: &Live, st: &mut State) {
+    // OT-04.26: If a live model switch was staged pending adapter acknowledgement,
+    // `st.session.model` was never mutated — reject the pending change and leave
+    // the old committed model intact and persisted.
+    if let Some(pending) = st.pending_model_switch.take() {
+        let refused = pending.requested_model.clone();
+        let prev = st.session.model.clone();
+        let ack = provider_negotiation::InPlaceAdapterAck::Rejected {
+            request_id: pending.request_id.clone(),
+            reason: "model switch refused".into(),
+        };
+        if let Some(in_place) = st.in_place_state.as_mut() {
+            let _ = provider_negotiation::apply_in_place_ack(in_place, ack);
+        }
+        let message = format!(
+            "Model: {} was refused — still on {}",
+            refused.as_deref().unwrap_or("default"),
+            prev.as_deref().unwrap_or("default")
+        );
+        note(inner, live, st, "Model", message);
+        let (status, last_error) = current_status(st);
+        set_session_status(inner, live, st, status, last_error);
+        return;
+    }
     if let Some((prev, reported)) = st.switch_from.take() {
         let refused = std::mem::replace(&mut st.session.model, prev.clone());
         st.model_from_provider = reported;
@@ -207,6 +230,54 @@ pub(super) fn rollback_model(inner: &Inner, live: &Live, st: &mut State) {
         let (status, last_error) = current_status(st);
         set_session_status(inner, live, st, status, last_error);
     }
+}
+
+/// Commit a staged in-place live model switch ONLY once the adapter
+/// acknowledges it on the wire, preserving process and native thread (OT-04.26).
+pub(super) fn confirm_model(
+    inner: &Inner,
+    live: &Live,
+    st: &mut State,
+    turn_id: &Id,
+    model: String,
+) {
+    let pending = st.pending_model_switch.take();
+    if let (Some(p), Some(in_place)) = (pending.as_ref(), st.in_place_state.as_mut()) {
+        let ack = provider_negotiation::InPlaceAdapterAck::Accepted {
+            request_id: p.request_id.clone(),
+            applied_model: Some(model.clone()),
+            applied_effort: None,
+        };
+        let _ = provider_negotiation::apply_in_place_ack(in_place, ack);
+    }
+    let from = pinned(st).cloned();
+    if st.session.model.as_deref() != Some(model.as_str()) || st.model_from_provider {
+        st.session.model = Some(model.clone());
+        st.model_from_provider = false;
+        let _ = live.persist.send(PersistOp::Model(Some(model.clone())));
+        if from.as_deref() != Some(model.as_str()) {
+            note_change(inner, live, st, "Model", from.as_deref(), Some(&model));
+        }
+    }
+    if let Some(mut turn) = st
+        .proj
+        .turns
+        .get(turn_id)
+        .filter(|t| t.model.as_deref() != Some(model.as_str()))
+        .cloned()
+    {
+        turn.model = Some(model);
+        emit(
+            inner,
+            live,
+            st,
+            RuntimeEventBody::ProviderTurnUpdated {
+                provider_turn: turn,
+            },
+        );
+    }
+    let (status, last_error) = current_status(st);
+    set_session_status(inner, live, st, status, last_error);
 }
 
 /// A driver error. A refused live model switch rolls the thread back to the
@@ -352,8 +423,63 @@ impl AgentRuntime {
                         (new_model.is_none() || p.driver.switches_model_live())
                             && mode.is_none_or(|m| p.driver.switches_access_live(m))
                     });
+                let confirms_model = st.proc.as_ref().is_some_and(|p| p.driver.confirms_model());
                 if let Some(m) = new_model.clone() {
-                    set_model(&self.inner, live, &mut st, m, live_switch);
+                    if live_switch && confirms_model && m.is_some() {
+                        // OT-04.26: Keep the committed selection intact & persisted
+                        // until the adapter acknowledges the live model switch on
+                        // the wire (preserving process and native thread).
+                        let req_id = new_id();
+                        let session_id = st.session.id.clone();
+                        let provider_slug = st.session.provider_slug().to_string();
+                        let account_id = st.session.account_id().map(str::to_string);
+                        let native_thread_id = st.session.native_thread_id.clone();
+                        let supported_efforts = st.session.capabilities.efforts.clone();
+                        let cur_model = st.session.model.clone();
+                        let cur_effort = st.session.effort.clone();
+                        let cur_epoch = st.epoch as u32;
+                        let state = st.in_place_state.get_or_insert_with(|| {
+                            provider_negotiation::InPlaceSessionState {
+                                session_id,
+                                provider: provider_slug,
+                                account_id,
+                                native_thread_id: native_thread_id.clone(),
+                                provider_available: true,
+                                supports_live_model_switch: true,
+                                supports_live_effort_switch: true,
+                                supported_models: Vec::new(),
+                                supported_efforts,
+                                active_model: cur_model.clone(),
+                                active_effort: cur_effort.clone(),
+                                process_generation: cur_epoch,
+                                pending_change: None,
+                            }
+                        });
+                        state.active_model = cur_model.clone();
+                        state.active_effort = cur_effort.clone();
+                        state.native_thread_id = native_thread_id;
+                        state.process_generation = cur_epoch;
+                        state.pending_change = None;
+                        let change_req = provider_negotiation::InPlaceChangeRequest {
+                            target_model: m.clone(),
+                            target_effort: None,
+                        };
+                        let _ = provider_negotiation::request_in_place_change(
+                            state,
+                            req_id.clone(),
+                            &change_req,
+                        );
+                        st.pending_model_switch =
+                            Some(provider_negotiation::PendingInPlaceChange {
+                                request_id: req_id,
+                                previous_model: cur_model,
+                                previous_effort: cur_effort,
+                                requested_model: m,
+                                requested_effort: None,
+                            });
+                    } else {
+                        set_model(&self.inner, live, &mut st, m, live_switch);
+                    }
                 }
                 if clear_effort {
                     set_effort(&self.inner, live, &mut st, None);
@@ -478,6 +604,14 @@ pub(super) fn confirm_effort(
     level: String,
     latest: bool,
 ) {
+    // OT-04.11: record adapter reasoning acknowledgement (acknowledged vs overridden).
+    if let Some(rec) = st.reasoning_acks.get_mut(turn_id) {
+        provider_negotiation::apply_reasoning_acknowledgement(
+            rec,
+            &level,
+            Utc::now().timestamp_millis(),
+        );
+    }
     if let Some(mut turn) = st
         .proj
         .turns

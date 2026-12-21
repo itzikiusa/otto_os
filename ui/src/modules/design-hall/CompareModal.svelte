@@ -26,6 +26,15 @@
   import { listVersionsPage } from './versionList.svelte';
   import ArtifactStage from './ArtifactStage.svelte';
   import { isJsonFormat, isTextFormat, versionAuthor } from './model';
+  import {
+    RESPONSIVE_BREAKPOINTS,
+    SAMPLE_CONTENT_PACKS,
+    applySampleContentToSource,
+    extractHtmlScrollAnchors,
+    syncResponsiveScroll,
+    type ResponsiveBreakpoint,
+    type SampleContentPack,
+  } from './review/reviewTools';
 
   interface Props {
     left: CompareSide;
@@ -47,6 +56,60 @@
   let right = $state<CompareSide>(untrack(() => initialRight));
   let mode = $state<'side' | 'changes'>('side');
   let innerH = $state(800);
+  // OT-34.05: synchronized responsive scroll across independent left/right breakpoints.
+  let syncScroll = $state(true);
+  let leftBreakpointId = $state<ResponsiveBreakpoint['id']>('full');
+  let rightBreakpointId = $state<ResponsiveBreakpoint['id']>('full');
+  let paneLeftEl = $state<HTMLDivElement | null>(null);
+  let paneRightEl = $state<HTMLDivElement | null>(null);
+  let scrollLock = false;
+  // OT-34.12: consistent sample content normalization for fair variant comparison.
+  let samplePackId = $state<'none' | SampleContentPack['id']>('none');
+  const leftBreakpoint = $derived(RESPONSIVE_BREAKPOINTS.find((b) => b.id === leftBreakpointId) ?? RESPONSIVE_BREAKPOINTS[0]);
+  const rightBreakpoint = $derived(RESPONSIVE_BREAKPOINTS.find((b) => b.id === rightBreakpointId) ?? RESPONSIVE_BREAKPOINTS[0]);
+  const activeSamplePack = $derived(samplePackId === 'none' ? null : (SAMPLE_CONTENT_PACKS.find((p) => p.id === samplePackId) ?? null));
+
+  function handlePaneScroll(which: 'left' | 'right'): void {
+    if (!syncScroll || scrollLock) return;
+    const src = which === 'left' ? paneLeftEl : paneRightEl;
+    const dst = which === 'left' ? paneRightEl : paneLeftEl;
+    if (!src || !dst) return;
+    const srcBp = which === 'left' ? leftBreakpoint : rightBreakpoint;
+    const dstBp = which === 'left' ? rightBreakpoint : leftBreakpoint;
+    const srcText = displayTextFor((which === 'left' ? curL : curR)?.text ?? null);
+    const dstText = displayTextFor((which === 'left' ? curR : curL)?.text ?? null);
+    const srcW = srcBp.widthPx ?? src.clientWidth;
+    const dstW = dstBp.widthPx ?? dst.clientWidth;
+    const mapped = syncResponsiveScroll(
+      {
+        label: which,
+        versionSeq: (which === 'left' ? seqOf(left, curL) : seqOf(right, curR)) ?? 1,
+        viewportWidth: srcW,
+        viewportHeight: src.clientHeight,
+        contentHeight: src.scrollHeight,
+        anchors: extractHtmlScrollAnchors(srcText, srcW, src.scrollHeight),
+      },
+      {
+        label: which === 'left' ? 'right' : 'left',
+        versionSeq: (which === 'left' ? seqOf(right, curR) : seqOf(left, curL)) ?? 2,
+        viewportWidth: dstW,
+        viewportHeight: dst.clientHeight,
+        contentHeight: dst.scrollHeight,
+        anchors: extractHtmlScrollAnchors(dstText, dstW, dst.scrollHeight),
+      },
+      src.scrollTop,
+    );
+    scrollLock = true;
+    dst.scrollTop = mapped.targetScrollTop;
+    requestAnimationFrame(() => {
+      scrollLock = false;
+    });
+  }
+
+  function displayTextFor(text: string | null): string | null {
+    if (text == null || !activeSamplePack) return text;
+    return applySampleContentToSource(text, activeSamplePack).text;
+  }
 
   // Version lists per artifact (for the pickers), paged with independent error
   // state + retry (Codex UX #91 & #92) and a direct seq fallback for old versions.
@@ -205,6 +268,33 @@
       <button class="btn small ghost swap-btn" onclick={swapSides} aria-label="Swap left and right versions" title="Swap left and right versions" data-testid="design-compare-swap">
         <Icon name="swap" size={12} /> Swap
       </button>
+      {#if mode === 'side' || !textBoth}
+        <label class="ctrl" title="Responsive width for left pane">
+          <span class="dim">Left</span>
+          <select class="input xs" bind:value={leftBreakpointId} aria-label="Left responsive width" data-testid="design-compare-breakpoint-left">
+            {#each RESPONSIVE_BREAKPOINTS as bp (bp.id)}<option value={bp.id}>{bp.label}</option>{/each}
+          </select>
+        </label>
+        <label class="ctrl" title="Responsive width for right pane">
+          <span class="dim">Right</span>
+          <select class="input xs" bind:value={rightBreakpointId} aria-label="Right responsive width" data-testid="design-compare-breakpoint-right">
+            {#each RESPONSIVE_BREAKPOINTS as bp (bp.id)}<option value={bp.id}>{bp.label}</option>{/each}
+          </select>
+        </label>
+        <label class="ctrl sync-toggle" title="Synchronize scroll position between left and right variants">
+          <input type="checkbox" bind:checked={syncScroll} data-testid="design-compare-sync-scroll" />
+          <span>Sync scroll</span>
+        </label>
+      {/if}
+      {#if textBoth}
+        <label class="ctrl" title="Normalize variable copy slots across both variants">
+          <span class="dim">Sample copy</span>
+          <select class="input xs" bind:value={samplePackId} aria-label="Consistent sample content preset" data-testid="design-compare-sample-pack">
+            <option value="none">Original</option>
+            {#each SAMPLE_CONTENT_PACKS as pk (pk.id)}<option value={pk.id}>{pk.label}</option>{/each}
+          </select>
+        </label>
+      {/if}
     </div>
     <div class="pickers">
       {#each [{ s: left, l: curL, set: (v: string) => (left = { ...left, versionId: v }), n: 'Left' }, { s: right, l: curR, set: (v: string) => (right = { ...right, versionId: v }), n: 'Right' }] as p (p.n)}
@@ -244,18 +334,36 @@
     </div>
     {#if mode === 'side' || !textBoth}
       <div class="panes" style:height={`${paneH}px`}>
-        {#each [{ s: left, l: curL }, { s: right, l: curR }] as p, i (i)}
-          <div class="pane">
-            {#if !p.l}
-              <Skeleton rows={6} height={16} label="this version" />
-            {:else if p.l.error}
-              <div class="msg"><LoadState what="this version" variant="compact" error={p.l.error} empty onretry={() => retry++} /></div>
-            {:else}
-              {#key p.l.key}
-                <ArtifactStage artifact={p.s.artifact} source={p.l.text} blobUrl={p.l.blobUrl} readonly compact />
-              {/key}
-            {/if}
-          </div>
+        {#each [{ s: left, l: curL, which: 'left' as const }, { s: right, l: curR, which: 'right' as const }] as p (p.which)}
+          {#if p.which === 'left'}
+            <div class="pane" bind:this={paneLeftEl} onscroll={() => handlePaneScroll('left')}>
+              {#if !p.l}
+                <Skeleton rows={6} height={16} label="this version" />
+              {:else if p.l.error}
+                <div class="msg"><LoadState what="this version" variant="compact" error={p.l.error} empty onretry={() => retry++} /></div>
+              {:else}
+                <div class="vp-wrap" style:max-inline-size={leftBreakpoint.widthPx ? `${leftBreakpoint.widthPx}px` : undefined}>
+                  {#key `${p.l.key}:${samplePackId}:${leftBreakpointId}`}
+                    <ArtifactStage artifact={p.s.artifact} source={displayTextFor(p.l.text)} blobUrl={p.l.blobUrl} viewportWidthPx={leftBreakpoint.widthPx} hostScroll readonly compact />
+                  {/key}
+                </div>
+              {/if}
+            </div>
+          {:else}
+            <div class="pane" bind:this={paneRightEl} onscroll={() => handlePaneScroll('right')}>
+              {#if !p.l}
+                <Skeleton rows={6} height={16} label="this version" />
+              {:else if p.l.error}
+                <div class="msg"><LoadState what="this version" variant="compact" error={p.l.error} empty onretry={() => retry++} /></div>
+              {:else}
+                <div class="vp-wrap" style:max-inline-size={rightBreakpoint.widthPx ? `${rightBreakpoint.widthPx}px` : undefined}>
+                  {#key `${p.l.key}:${samplePackId}:${rightBreakpointId}`}
+                    <ArtifactStage artifact={p.s.artifact} source={displayTextFor(p.l.text)} blobUrl={p.l.blobUrl} viewportWidthPx={rightBreakpoint.widthPx} hostScroll readonly compact />
+                  {/key}
+                </div>
+              {/if}
+            </div>
+          {/if}
         {/each}
       </div>
     {:else}
@@ -263,7 +371,7 @@
         {#if loadFailed}
           <div class="msg" data-testid="design-compare-error"><LoadState what="a version to compare" variant="compact" error={loadFailed} empty onretry={() => retry++} /></div>
         {:else if curL && curR}
-          <DiffView before={pretty(left.artifact.format, curL.text)} after={pretty(right.artifact.format, curR.text)} mode="split" contextLines={4} />
+          <DiffView before={pretty(left.artifact.format, displayTextFor(curL.text))} after={pretty(right.artifact.format, displayTextFor(curR.text))} mode="split" contextLines={4} />
         {:else}
           <Skeleton rows={8} height={16} label="the versions" />
         {/if}
@@ -295,7 +403,26 @@
     display: flex;
     align-items: center;
     justify-content: center;
+    flex-wrap: wrap;
     gap: 10px;
+  }
+  .ctrl {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--fs-xs);
+    color: var(--text);
+  }
+  .ctrl .dim {
+    color: var(--text-dim);
+  }
+  .sync-toggle {
+    cursor: pointer;
+  }
+  .vp-wrap {
+    margin-inline: auto;
+    inline-size: 100%;
+    min-block-size: 100%;
   }
   .pickers {
     display: grid;

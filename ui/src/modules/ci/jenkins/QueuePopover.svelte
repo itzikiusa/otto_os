@@ -10,32 +10,113 @@
   import { ui } from '../../../lib/stores/ui.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
-  import type { JenkinsStatusExt } from '../../../lib/api/types';
-  import { computePopoverPlacement } from './jenkinsModel';
+  import { api } from '../../../lib/api/client';
+  import { confirmProd, isProdEnv } from '../../../lib/confirmProd';
+  import { jobLabel } from '../../../lib/jenkins/replayModel';
+  import { toastError } from '../../../lib/toastError';
+  import { toasts } from '../../../lib/toast.svelte';
+  import { now } from '../../../lib/stores/now.svelte';
+  import type { Environment, JenkinsStatusExt } from '../../../lib/api/types';
+  import { computePopoverPlacement, durationText } from './jenkinsModel';
+  import {
+    computeQueueWaitByLabel,
+    describeQueueCancelOutcome,
+    queueInputsFromJenkinsQueue,
+    type QueueCancelOutcome,
+  } from '../p5InsightsModel';
   import { plural } from '../../../lib/plural';
 
   interface Props {
     status: JenkinsStatusExt | null;
+    controller?: string;
+    controllerName?: string;
+    controllerEnv?: Environment;
     loading?: boolean;
     error?: string;
     onretry?: () => void;
     onmorequeue?: () => void;
     onmoreagents?: () => void;
+    onopenbuild?: (job: string, number: number) => void;
+    oncancelled?: () => void;
     loadingMore?: boolean;
     anchor: HTMLElement;
     onclose: () => void;
   }
   let {
     status,
+    controller,
+    controllerName,
+    controllerEnv,
     loading = false,
     error = '',
     onretry,
     onmorequeue,
     onmoreagents,
+    onopenbuild,
+    oncancelled,
     loadingMore = false,
     anchor,
     onclose,
   }: Props = $props();
+
+  let cancelingId = $state<number | null>(null);
+  let cancelNotice = $state<{
+    tone: 'ok' | 'warn' | 'neutral';
+    headline: string;
+    nextStep?: string;
+    startedJob?: string;
+    startedNumber?: number;
+  } | null>(null);
+
+  const labelWaits = $derived.by(() => {
+    if (!status || status.queue.length === 0) return [];
+    const binding = {
+      buildId: controller ?? 'jenkins-queue',
+      revision: 'queue',
+      attempt: 1,
+      provider: 'jenkins' as const,
+    };
+    const inputs = queueInputsFromJenkinsQueue(binding, status.queue, now());
+    return computeQueueWaitByLabel(binding, inputs).labels;
+  });
+
+  async function cancelQueueItem(queueId: number, task: string): Promise<void> {
+    if (!controller || cancelingId !== null) return;
+    const isProd = controllerEnv ? isProdEnv(controllerEnv) : false;
+    if (isProd && controllerEnv) {
+      const ok = await confirmProd({
+        env: controllerEnv,
+        where: `${jobLabel(task)} (queue #${queueId}) on ${controllerName ?? controller}`,
+        verb: 'Cancel queued item',
+        what: `queued item #${queueId} for ${jobLabel(task)}`,
+        typed: jobLabel(task),
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    cancelingId = queueId;
+    cancelNotice = null;
+    try {
+      const outcome = await api.post<QueueCancelOutcome>(
+        `/jenkins/controllers/${encodeURIComponent(controller)}/queue/${queueId}/cancel`,
+        { job: task, confirm_name: task },
+      );
+      const desc = describeQueueCancelOutcome(outcome);
+      cancelNotice = {
+        ...desc,
+        startedJob: outcome.status === 'already_started' ? outcome.task : undefined,
+        startedNumber: outcome.status === 'already_started' ? outcome.build_number : undefined,
+      };
+      if (outcome.status === 'cancelled') {
+        toasts.info('Queued item canceled', desc.headline);
+      }
+      oncancelled?.();
+    } catch (e) {
+      toastError('Couldn’t cancel queued item', e);
+    } finally {
+      cancelingId = null;
+    }
+  }
 
   const W = 340;
   let el = $state<HTMLDivElement | null>(null);
@@ -111,13 +192,51 @@
       <LoadState variant="compact" what="queue and agents" loading empty rows={3} />
     </div>
   {:else if detailsReady && status}
+    {#if cancelNotice}
+      <div class="cancel-notice" class:warn={cancelNotice.tone === 'warn'} data-testid="jk-queue-cancel-notice">
+        <span>{cancelNotice.headline}</span>
+        {#if cancelNotice.nextStep}<span class="why">{cancelNotice.nextStep}</span>{/if}
+        {#if cancelNotice.startedJob && cancelNotice.startedNumber && onopenbuild}
+          <button
+            type="button"
+            class="btn link small"
+            onclick={() => {
+              onopenbuild(cancelNotice!.startedJob!, cancelNotice!.startedNumber!);
+              onclose();
+            }}
+          >
+            Open #{cancelNotice.startedNumber}
+          </button>
+        {/if}
+      </div>
+    {/if}
     {#if status.queue.length === 0}
       <p class="none">Nothing is waiting.</p>
     {:else}
+      {#if labelWaits.length > 0}
+        <div class="wait-by-label" data-testid="jk-queue-wait-labels">
+          {#each labelWaits as lw (lw.label)}
+            <span class="why">{lw.label}: max {durationText(lw.maxWaitMs)} ({lw.waitingCount})</span>
+          {/each}
+        </div>
+      {/if}
       <ul>
         {#each status.queue as q (q.id)}
           <li>
-            <span class="name">{q.task}</span>
+            <div class="q-row">
+              <span class="name">{q.task}</span>
+              {#if controller}
+                <button
+                  type="button"
+                  class="btn link small"
+                  disabled={cancelingId === q.id}
+                  onclick={() => void cancelQueueItem(q.id, q.task)}
+                  data-testid="jk-queue-cancel-{q.id}"
+                >
+                  {cancelingId === q.id ? 'Canceling…' : 'Cancel'}
+                </button>
+              {/if}
+            </div>
             <span class="why">{q.why ?? 'Waiting'}{q.stuck ? ' · stuck' : q.blocked ? ' · blocked' : ''}</span>
           </li>
         {/each}
@@ -216,5 +335,32 @@
   .more-btn {
     margin-top: 4px;
     padding-inline: 0;
+  }
+  .q-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .wait-by-label {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 4px;
+  }
+  .cancel-notice {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-block: 6px;
+    padding-block: 6px;
+    padding-inline: 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    font-size: var(--fs-xs);
+  }
+  .cancel-notice.warn {
+    border-color: var(--warning);
+    color: var(--warning);
   }
 </style>

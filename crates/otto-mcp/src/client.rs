@@ -32,8 +32,11 @@
 //! of results happens in the service layer.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -65,20 +68,313 @@ const MAX_BODY_BYTES: usize = 1024 * 1024;
 const SESSION_SLOTS: usize = 2;
 /// How long an op waits for a busy parked session before opening another.
 const BUSY_WAIT: Duration = Duration::from_millis(250);
+/// Default maximum callers waiting behind a server's in-flight slots before
+/// excess burst traffic is visibly rejected (OT-24.26).
+const DEFAULT_MAX_QUEUE_DEPTH: usize = 8;
+/// Default deadline a queued caller waits for a server slot before expiring
+/// visibly (shorter than `OP_TIMEOUT` so callers fail fast on a stalled server).
+const DEFAULT_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default consecutive transport timeouts/failures before opening a server's
+/// isolated circuit breaker.
+const DEFAULT_CIRCUIT_FAILURE_THRESHOLD: u32 = 3;
+/// Default cooldown before a tripped server circuit allows a half-open probe.
+const DEFAULT_CIRCUIT_OPEN_DURATION: Duration = Duration::from_secs(15);
+
+/// Per-server queue, concurrency, timeout, and circuit-breaker configuration
+/// (OT-24.26). Each [`McpClient`] owns its own instance so a slow or hung
+/// server cannot starve any other server.
+#[derive(Debug, Clone, Copy)]
+pub struct ServerIsolationConfig {
+    /// Maximum concurrent in-flight operations on this server (1..=SESSION_SLOTS).
+    pub max_concurrent: usize,
+    /// Maximum callers permitted to wait in this server's bounded queue.
+    pub max_queue_depth: usize,
+    /// Maximum time a caller may wait in the queue before expiring visibly.
+    pub queue_timeout: Duration,
+    /// Maximum time a single in-flight operation may run before timing out.
+    pub op_timeout: Duration,
+    /// Consecutive transport stalls/timeouts that open this server's circuit.
+    pub circuit_failure_threshold: u32,
+    /// How long the circuit stays open before permitting a half-open probe.
+    pub circuit_open_duration: Duration,
+}
+
+impl Default for ServerIsolationConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent: SESSION_SLOTS,
+            max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
+            queue_timeout: DEFAULT_QUEUE_TIMEOUT,
+            op_timeout: OP_TIMEOUT,
+            circuit_failure_threshold: DEFAULT_CIRCUIT_FAILURE_THRESHOLD,
+            circuit_open_duration: DEFAULT_CIRCUIT_OPEN_DURATION,
+        }
+    }
+}
+
+/// Observable per-server queue and slow-tool isolation diagnostics.
+#[derive(Debug, Clone, Serialize)]
+pub struct ServerIsolationSnapshot {
+    pub max_concurrent: usize,
+    pub max_queue_depth: usize,
+    pub in_flight: usize,
+    pub queued: usize,
+    pub rejected_queue_full: u64,
+    pub expired_in_queue: u64,
+    pub timed_out_ops: u64,
+    pub circuit_state: &'static str,
+    pub consecutive_failures: u32,
+    pub circuit_rejected: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub circuit_last_error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum CircuitState {
+    Closed {
+        consecutive_failures: u32,
+    },
+    Open {
+        opened_at: Instant,
+        consecutive_failures: u32,
+        last_error: String,
+    },
+    HalfOpen {
+        consecutive_failures: u32,
+    },
+}
+
+struct ServerIsolation {
+    config: ServerIsolationConfig,
+    /// Per-server concurrency gate (bounded independently of every other server).
+    concurrency: Arc<tokio::sync::Semaphore>,
+    in_flight: AtomicUsize,
+    queued: AtomicUsize,
+    rejected_queue_full: AtomicU64,
+    expired_in_queue: AtomicU64,
+    timed_out_ops: AtomicU64,
+    circuit_rejected: AtomicU64,
+    circuit: StdMutex<CircuitState>,
+}
+
+struct CounterGuard<'a>(&'a AtomicUsize);
+impl Drop for CounterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct AdmissionPermit<'a> {
+    _sem_permit: tokio::sync::OwnedSemaphorePermit,
+    _in_flight: CounterGuard<'a>,
+}
+
+impl ServerIsolation {
+    fn new(config: ServerIsolationConfig) -> Self {
+        let max_concurrent = config.max_concurrent.clamp(1, SESSION_SLOTS);
+        let config = ServerIsolationConfig {
+            max_concurrent,
+            ..config
+        };
+        Self {
+            concurrency: Arc::new(tokio::sync::Semaphore::new(max_concurrent)),
+            config,
+            in_flight: AtomicUsize::new(0),
+            queued: AtomicUsize::new(0),
+            rejected_queue_full: AtomicU64::new(0),
+            expired_in_queue: AtomicU64::new(0),
+            timed_out_ops: AtomicU64::new(0),
+            circuit_rejected: AtomicU64::new(0),
+            circuit: StdMutex::new(CircuitState::Closed {
+                consecutive_failures: 0,
+            }),
+        }
+    }
+
+    fn check_circuit(&self) -> Result<(), String> {
+        let mut g = self.circuit.lock().unwrap_or_else(|e| e.into_inner());
+        match &*g {
+            CircuitState::Closed { .. } | CircuitState::HalfOpen { .. } => Ok(()),
+            CircuitState::Open {
+                opened_at,
+                consecutive_failures,
+                last_error,
+            } => {
+                if opened_at.elapsed() >= self.config.circuit_open_duration {
+                    let failures = *consecutive_failures;
+                    *g = CircuitState::HalfOpen {
+                        consecutive_failures: failures,
+                    };
+                    Ok(())
+                } else {
+                    let remaining = self
+                        .config
+                        .circuit_open_duration
+                        .saturating_sub(opened_at.elapsed())
+                        .as_secs()
+                        .max(1);
+                    let err = last_error.clone();
+                    self.circuit_rejected.fetch_add(1, Ordering::Relaxed);
+                    Err(format!(
+                        "MCP server isolated (circuit open for ~{remaining}s after repeated stalls: {err}); call was not sent"
+                    ))
+                }
+            }
+        }
+    }
+
+    fn record_success(&self) {
+        let mut g = self.circuit.lock().unwrap_or_else(|e| e.into_inner());
+        *g = CircuitState::Closed {
+            consecutive_failures: 0,
+        };
+    }
+
+    fn record_failure(&self, error: &str, timed_out: bool) {
+        if timed_out {
+            self.timed_out_ops.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut g = self.circuit.lock().unwrap_or_else(|e| e.into_inner());
+        let next = match &*g {
+            CircuitState::Closed {
+                consecutive_failures,
+            }
+            | CircuitState::HalfOpen {
+                consecutive_failures,
+            }
+            | CircuitState::Open {
+                consecutive_failures,
+                ..
+            } => consecutive_failures.saturating_add(1),
+        };
+        if self.config.circuit_failure_threshold > 0
+            && next >= self.config.circuit_failure_threshold
+        {
+            *g = CircuitState::Open {
+                opened_at: Instant::now(),
+                consecutive_failures: next,
+                last_error: error.to_string(),
+            };
+        } else {
+            *g = CircuitState::Closed {
+                consecutive_failures: next,
+            };
+        }
+    }
+
+    async fn admit(&self) -> Result<AdmissionPermit<'_>, String> {
+        self.check_circuit()?;
+        // Fast path: acquire an idle concurrency slot without touching the queue.
+        if let Ok(permit) = self.concurrency.clone().try_acquire_owned() {
+            self.in_flight.fetch_add(1, Ordering::AcqRel);
+            return Ok(AdmissionPermit {
+                _sem_permit: permit,
+                _in_flight: CounterGuard(&self.in_flight),
+            });
+        }
+        // Slow path: reserve a slot in this server's bounded wait queue.
+        let reserved = self
+            .queued
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if cur < self.config.max_queue_depth {
+                    Some(cur + 1)
+                } else {
+                    None
+                }
+            });
+        if reserved.is_err() {
+            self.rejected_queue_full.fetch_add(1, Ordering::Relaxed);
+            return Err(format!(
+                "MCP server queue full ({} in flight, max {} queued); excess call rejected without sending",
+                self.config.max_concurrent, self.config.max_queue_depth
+            ));
+        }
+        let _queue_guard = CounterGuard(&self.queued);
+        match tokio::time::timeout(
+            self.config.queue_timeout,
+            self.concurrency.clone().acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => {
+                drop(_queue_guard);
+                self.in_flight.fetch_add(1, Ordering::AcqRel);
+                Ok(AdmissionPermit {
+                    _sem_permit: permit,
+                    _in_flight: CounterGuard(&self.in_flight),
+                })
+            }
+            Ok(Err(_)) => Err("MCP server queue closed; call was not sent".to_string()),
+            Err(_) => {
+                self.expired_in_queue.fetch_add(1, Ordering::Relaxed);
+                Err(format!(
+                    "MCP server queue wait expired after {}ms; call was not sent",
+                    self.config.queue_timeout.as_millis()
+                ))
+            }
+        }
+    }
+
+    fn snapshot(&self) -> ServerIsolationSnapshot {
+        let g = self.circuit.lock().unwrap_or_else(|e| e.into_inner());
+        let (circuit_state, consecutive_failures, circuit_last_error) = match &*g {
+            CircuitState::Closed {
+                consecutive_failures,
+            } => ("closed", *consecutive_failures, None),
+            CircuitState::Open {
+                opened_at,
+                consecutive_failures,
+                last_error,
+            } => {
+                if opened_at.elapsed() >= self.config.circuit_open_duration {
+                    ("half_open", *consecutive_failures, Some(last_error.clone()))
+                } else {
+                    ("open", *consecutive_failures, Some(last_error.clone()))
+                }
+            }
+            CircuitState::HalfOpen {
+                consecutive_failures,
+            } => ("half_open", *consecutive_failures, None),
+        };
+        ServerIsolationSnapshot {
+            max_concurrent: self.config.max_concurrent,
+            max_queue_depth: self.config.max_queue_depth,
+            in_flight: self.in_flight.load(Ordering::Acquire),
+            queued: self.queued.load(Ordering::Acquire),
+            rejected_queue_full: self.rejected_queue_full.load(Ordering::Relaxed),
+            expired_in_queue: self.expired_in_queue.load(Ordering::Relaxed),
+            timed_out_ops: self.timed_out_ops.load(Ordering::Relaxed),
+            circuit_state,
+            consecutive_failures,
+            circuit_rejected: self.circuit_rejected.load(Ordering::Relaxed),
+            circuit_last_error,
+        }
+    }
+}
 
 type SlotGuard<'a> = tokio::sync::MutexGuard<'a, Option<Live>>;
 
 /// Result of a `tools/call`.
+#[derive(Debug)]
 pub struct CallResult {
     pub content: Value, // the raw MCP `result` object ({content, isError})
     pub is_error: bool,
     pub bytes: usize,
+    /// Time spent waiting for concurrency admission / slot checkout before send (OT-24.08).
+    pub queue_wait_ms: u64,
+    /// Time spent executing downstream after admission & authorization (OT-24.08).
+    pub execution_ms: u64,
 }
 
-/// A governed call distinguishes admission denial from a transport failure.
+/// A governed call distinguishes authorization denial, pre-dispatch isolation
+/// rejection (unsent: queue full, queue expired, open circuit), and a transport
+/// failure after dispatch (OT-24.26).
 #[derive(Debug)]
 pub enum CheckedCallError {
     Denied(String),
+    /// Call was rejected BEFORE dispatch (queue full, queue wait expired, open
+    /// circuit, or busy checkout): `executed = false`, nothing was sent.
+    Rejected(String),
     Transport(String),
 }
 impl From<String> for CheckedCallError {
@@ -89,7 +385,7 @@ impl From<String> for CheckedCallError {
 impl std::fmt::Display for CheckedCallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Denied(s) | Self::Transport(s) => f.write_str(s),
+            Self::Denied(s) | Self::Rejected(s) | Self::Transport(s) => f.write_str(s),
         }
     }
 }
@@ -244,14 +540,36 @@ enum OpError {
 pub struct McpClient {
     transport: Transport,
     live: [tokio::sync::Mutex<Option<Live>>; SESSION_SLOTS],
+    isolation: ServerIsolation,
+    last_provenance: StdMutex<Option<crate::catalog_ops::ServerHandshakeProvenance>>,
 }
 
 impl McpClient {
     pub fn new(transport: Transport) -> Self {
+        Self::new_with_isolation(transport, ServerIsolationConfig::default())
+    }
+
+    pub fn new_with_isolation(transport: Transport, config: ServerIsolationConfig) -> Self {
         Self {
             transport,
             live: std::array::from_fn(|_| tokio::sync::Mutex::new(None)),
+            isolation: ServerIsolation::new(config),
+            last_provenance: StdMutex::new(None),
         }
+    }
+
+    /// Server identity and negotiated protocol version from the most recent
+    /// `initialize` handshake (OT-24.06).
+    pub fn last_handshake_provenance(
+        &self,
+    ) -> Option<crate::catalog_ops::ServerHandshakeProvenance> {
+        self.last_provenance.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Snapshot of this server's bounded queue, active slots, expiry counters,
+    /// and isolated circuit breaker state (OT-24.26).
+    pub fn isolation_snapshot(&self) -> ServerIsolationSnapshot {
+        self.isolation.snapshot()
     }
 
     /// True while an initialized session is parked on this client (tests /
@@ -304,7 +622,7 @@ impl McpClient {
         }
         // Admission is bounded by the parked slots. Queue with a deadline;
         // never spill a burst into additional server processes.
-        tokio::time::timeout(OP_TIMEOUT, async {
+        tokio::time::timeout(self.isolation.config.queue_timeout, async {
             tokio::select! {
                 slot = self.live[0].lock() => slot,
                 slot = self.live[1].lock() => slot,
@@ -379,23 +697,65 @@ impl McpClient {
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<(), String>>,
     {
-        let result = self
-            .op_checked(
+        self.call_tool_governed(name, args, false, authorize).await
+    }
+
+    /// Governed tool call aware of whether the tool is mutating (OT-24.26).
+    /// Mutating writes are NEVER automatically retried after a stale-session,
+    /// transport failure, or timeout — the caller receives an explicit error
+    /// requiring reconciliation before retrying.
+    pub async fn call_tool_governed<F, Fut>(
+        &self,
+        name: &str,
+        args: &Value,
+        mutating: bool,
+        authorize: F,
+    ) -> Result<CallResult, CheckedCallError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<(), String>>,
+    {
+        self.call_tool_governed_timed(name, args, mutating, authorize)
+            .await
+            .0
+    }
+
+    /// Like [`Self::call_tool_governed`], also returning `(queue_wait_ms, execution_ms)`
+    /// even when the call fails or is rejected before dispatch (OT-24.08 & OT-24.26).
+    pub async fn call_tool_governed_timed<F, Fut>(
+        &self,
+        name: &str,
+        args: &Value,
+        mutating: bool,
+        authorize: F,
+    ) -> (Result<CallResult, CheckedCallError>, u64, u64)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<(), String>>,
+    {
+        let (res, queue_wait_ms, execution_ms) = self
+            .op_checked_inner_timed(
                 json!({"jsonrpc":"2.0","method":"tools/call",
             "params":{"name":name,"arguments":args}}),
+                mutating,
                 authorize,
             )
-            .await?;
-        let bytes = serde_json::to_vec(&result).map(|v| v.len()).unwrap_or(0);
-        let is_error = result
-            .get("isError")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        Ok(CallResult {
-            content: result,
-            is_error,
-            bytes,
-        })
+            .await;
+        let out = res.map(|result| {
+            let bytes = serde_json::to_vec(&result).map(|v| v.len()).unwrap_or(0);
+            let is_error = result
+                .get("isError")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            CallResult {
+                content: result,
+                is_error,
+                bytes,
+                queue_wait_ms,
+                execution_ms,
+            }
+        });
+        (out, queue_wait_ms, execution_ms)
     }
 
     /// Lightweight MCP JSON-RPC `ping` over a parked session (with a short
@@ -414,6 +774,7 @@ impl McpClient {
     /// Health probe = an `initialize` round-trip that proves the server can
     /// start, keeping the newly verified session parked in the slot for reuse.
     pub async fn health(&self) -> Result<(), String> {
+        let _admission = self.isolation.admit().await?;
         let mut slot = self
             .checkout()
             .await
@@ -421,52 +782,120 @@ impl McpClient {
         // Probe startup within the same process budget, replacing any prior
         // parked session and retaining the freshly verified session.
         *slot = None;
-        let live = self.open().await?;
-        *slot = Some(live);
-        Ok(())
+        match self.open().await {
+            Ok(live) => {
+                *slot = Some(live);
+                self.isolation.record_success();
+                Ok(())
+            }
+            Err(e) => {
+                self.isolation.record_failure(&e, e.contains("timed out"));
+                Err(e)
+            }
+        }
     }
 
     /// Run one post-initialize op, returning its `result`. Uses (and keeps) a
     /// parked session ([`Self::checkout`]); saturated callers queue with a
     /// deadline and never launch extra fallback transports.
     async fn op(&self, request: Value) -> Result<Value, String> {
-        self.op_checked(request, || async { Ok(()) })
+        self.op_checked_inner(request, false, || async { Ok(()) })
             .await
             .map_err(|e| e.to_string())
     }
 
-    async fn op_checked<F, Fut>(
+    async fn op_checked_inner<F, Fut>(
         &self,
         request: Value,
-        mut authorize: F,
+        mutating: bool,
+        authorize: F,
     ) -> Result<Value, CheckedCallError>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<(), String>>,
     {
-        let mut guard = self
-            .checkout()
+        self.op_checked_inner_timed(request, mutating, authorize)
             .await
-            .ok_or_else(|| "MCP server busy; try again".to_string())?;
-        authorize().await.map_err(CheckedCallError::Denied)?;
+            .0
+    }
+
+    async fn op_checked_inner_timed<F, Fut>(
+        &self,
+        request: Value,
+        mutating: bool,
+        mut authorize: F,
+    ) -> (Result<Value, CheckedCallError>, u64, u64)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<(), String>>,
+    {
+        // Per-server bounded queue + concurrency + circuit breaker (OT-24.26).
+        // Measure admission + slot wait separately from downstream execution (OT-24.08).
+        let queue_started = Instant::now();
+        let _admission = match self.isolation.admit().await {
+            Ok(permit) => permit,
+            Err(reason) => {
+                return (
+                    Err(CheckedCallError::Rejected(reason)),
+                    queue_started.elapsed().as_millis() as u64,
+                    0,
+                );
+            }
+        };
+        let mut guard = match self.checkout().await {
+            Some(g) => g,
+            None => {
+                return (
+                    Err(CheckedCallError::Rejected(
+                        "MCP server busy; call was not sent".to_string(),
+                    )),
+                    queue_started.elapsed().as_millis() as u64,
+                    0,
+                );
+            }
+        };
+        let queue_wait_ms = queue_started.elapsed().as_millis() as u64;
+        if let Err(reason) = authorize().await {
+            return (Err(CheckedCallError::Denied(reason)), queue_wait_ms, 0);
+        }
+        let exec_started = Instant::now();
         let reused = guard.is_some();
         // Own the transport outside the slot until success. Cancellation drops
         // it as well: unread responses must never leak into the next operation.
         let mut live = match guard.take() {
             Some(live) => live,
-            None => self.open().await?,
+            None => match self.open().await {
+                Ok(live) => live,
+                Err(err) => {
+                    self.isolation
+                        .record_failure(&err, err.contains("timed out"));
+                    return (
+                        Err(CheckedCallError::Transport(err)),
+                        queue_wait_ms,
+                        exec_started.elapsed().as_millis() as u64,
+                    );
+                }
+            },
         };
         if !reused {
-            authorize().await.map_err(CheckedCallError::Denied)?;
+            if let Err(reason) = authorize().await {
+                return (
+                    Err(CheckedCallError::Denied(reason)),
+                    queue_wait_ms,
+                    exec_started.elapsed().as_millis() as u64,
+                );
+            }
         }
+        let op_timeout = self.isolation.config.op_timeout;
         let result = tokio::time::timeout(
-            OP_TIMEOUT,
+            op_timeout,
             run_on(&mut live, &self.transport, request.clone()),
         )
         .await;
-        match result {
+        let out = match result {
             Ok(Ok(value)) => {
                 *guard = Some(live);
+                self.isolation.record_success();
                 Ok(value)
             }
             Ok(Err(OpError::ServerError(error))) => {
@@ -474,64 +903,128 @@ impl McpClient {
                 // synchronized (e.g. a legacy server rejecting `ping` with
                 // -32601 before the `tools/list` fallback), so keep it parked.
                 *guard = Some(live);
+                self.isolation.record_success();
                 Err(CheckedCallError::Transport(error))
             }
-            Ok(Err(OpError::NotDelivered(error))) if reused => {
+            Ok(Err(OpError::NotDelivered(error))) if reused && !mutating => {
                 drop(live);
-                authorize().await.map_err(CheckedCallError::Denied)?;
-                let mut fresh = self.open().await?;
-                authorize().await.map_err(CheckedCallError::Denied)?;
+                if let Err(reason) = authorize().await {
+                    return (
+                        Err(CheckedCallError::Denied(reason)),
+                        queue_wait_ms,
+                        exec_started.elapsed().as_millis() as u64,
+                    );
+                }
+                let mut fresh = match self.open().await {
+                    Ok(fresh) => fresh,
+                    Err(e) => {
+                        self.isolation.record_failure(&e, e.contains("timed out"));
+                        return (
+                            Err(CheckedCallError::Transport(e)),
+                            queue_wait_ms,
+                            exec_started.elapsed().as_millis() as u64,
+                        );
+                    }
+                };
+                if let Err(reason) = authorize().await {
+                    return (
+                        Err(CheckedCallError::Denied(reason)),
+                        queue_wait_ms,
+                        exec_started.elapsed().as_millis() as u64,
+                    );
+                }
                 let result =
-                    tokio::time::timeout(OP_TIMEOUT, run_on(&mut fresh, &self.transport, request))
-                        .await
-                        .map_err(|_| timeout_msg())?;
+                    tokio::time::timeout(op_timeout, run_on(&mut fresh, &self.transport, request))
+                        .await;
                 match result {
-                    Ok(value) => {
+                    Ok(Ok(value)) => {
                         *guard = Some(fresh);
+                        self.isolation.record_success();
                         Ok(value)
                     }
-                    Err(OpError::ServerError(e)) => {
+                    Ok(Err(OpError::ServerError(e))) => {
                         *guard = Some(fresh);
+                        self.isolation.record_success();
                         Err(CheckedCallError::Transport(format!(
                             "{e} (after stale session: {error})"
                         )))
                     }
-                    Err(OpError::NotDelivered(e) | OpError::Failed(e)) => Err(
-                        CheckedCallError::Transport(format!("{e} (after stale session: {error})")),
-                    ),
+                    Ok(Err(OpError::NotDelivered(e) | OpError::Failed(e))) => {
+                        self.isolation.record_failure(&e, false);
+                        Err(CheckedCallError::Transport(format!(
+                            "{e} (after stale session: {error})"
+                        )))
+                    }
+                    Err(_) => {
+                        let msg = timeout_msg_for(op_timeout);
+                        self.isolation.record_failure(&msg, true);
+                        Err(CheckedCallError::Transport(msg))
+                    }
                 }
             }
             Ok(Err(OpError::NotDelivered(error) | OpError::Failed(error))) => {
-                Err(CheckedCallError::Transport(error))
+                self.isolation.record_failure(&error, false);
+                let msg = if mutating {
+                    format!(
+                        "{error} (mutating write was not retried; reconcile downstream state before retrying)"
+                    )
+                } else {
+                    error
+                };
+                Err(CheckedCallError::Transport(msg))
             }
-            Err(_) => Err(CheckedCallError::Transport(timeout_msg())),
-        }
+            Err(_) => {
+                let msg = timeout_msg_for(op_timeout);
+                self.isolation.record_failure(&msg, true);
+                let msg = if mutating {
+                    format!(
+                        "{msg} (mutating write was not retried; reconcile downstream state before retrying)"
+                    )
+                } else {
+                    msg
+                };
+                Err(CheckedCallError::Transport(msg))
+            }
+        };
+        (
+            out,
+            queue_wait_ms,
+            exec_started.elapsed().as_millis() as u64,
+        )
     }
 
     /// Spawn / connect and complete the `initialize` handshake.
     async fn open(&self) -> Result<Live, String> {
-        match &self.transport {
+        let open_timeout = self.isolation.config.op_timeout;
+        let (live, prov) = match &self.transport {
             Transport::Stdio { command, args, env } => {
-                tokio::time::timeout(OP_TIMEOUT, open_stdio(command, args, env))
+                tokio::time::timeout(open_timeout, open_stdio(command, args, env))
                     .await
-                    .map_err(|_| timeout_msg())?
+                    .map_err(|_| timeout_msg_for(open_timeout))??
             }
             Transport::Http { url, headers } => {
-                tokio::time::timeout(OP_TIMEOUT, open_http(url, headers))
+                tokio::time::timeout(open_timeout, open_http(url, headers))
                     .await
-                    .map_err(|_| timeout_msg())?
+                    .map_err(|_| timeout_msg_for(open_timeout))??
             }
             Transport::Sse { url, headers } => {
-                tokio::time::timeout(OP_TIMEOUT, open_sse(url, headers))
+                tokio::time::timeout(open_timeout, open_sse(url, headers))
                     .await
-                    .map_err(|_| timeout_msg())?
+                    .map_err(|_| timeout_msg_for(open_timeout))??
             }
+        };
+        if let Ok(mut g) = self.last_provenance.lock() {
+            *g = Some(prov);
         }
+        Ok(live)
     }
 }
 
 /// SSRF-validate the URL, open the event stream and initialize over it.
-async fn open_sse(url: &str, headers: &BTreeMap<String, String>) -> Result<Live, String> {
+async fn open_sse(
+    url: &str,
+    headers: &BTreeMap<String, String>,
+) -> Result<(Live, crate::catalog_ops::ServerHandshakeProvenance), String> {
     use crate::sse_transport::{SseError, SseSession};
     let permit = transport_permit().await?;
     let client = http_client_for(url).await?;
@@ -543,23 +1036,31 @@ async fn open_sse(url: &str, headers: &BTreeMap<String, String>) -> Result<Live,
     if let Some(error) = message.get("error") {
         return Err(format!("initialize: server error: {error}"));
     }
-    validate_initialize_result(
+    let prov = validate_initialize_result(
         message
             .get("result")
             .ok_or("initialize response missing result")?,
+        "sse",
     )?;
     session
         .notify(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
         .await;
-    Ok(Live::Sse {
-        session: Box::new(session),
-        next_id: 2,
-        _permit: permit,
-    })
+    Ok((
+        Live::Sse {
+            session: Box::new(session),
+            next_id: 2,
+            _permit: permit,
+        },
+        prov,
+    ))
 }
 
-fn timeout_msg() -> String {
-    format!("op timed out after {}s", OP_TIMEOUT.as_secs())
+fn timeout_msg_for(d: Duration) -> String {
+    if d.as_secs() > 0 && d.subsec_millis() == 0 {
+        format!("op timed out after {}s", d.as_secs())
+    } else {
+        format!("op timed out after {}ms", d.as_millis())
+    }
 }
 
 fn init_request() -> Value {
@@ -642,7 +1143,7 @@ async fn open_stdio(
     command: &str,
     args: &[String],
     env: &BTreeMap<String, String>,
-) -> Result<Live, String> {
+) -> Result<(Live, crate::catalog_ops::ServerHandshakeProvenance), String> {
     let permit = transport_permit().await?;
     let mut child = Command::new(command)
         .args(args)
@@ -662,26 +1163,31 @@ async fn open_stdio(
     let handshake = async {
         write_line(&mut stdin, &init_request()).await?;
         let initialized = read_until_id(&mut reader, Some(&mut stdin), 1).await?;
-        validate_initialize_result(&initialized)?;
+        let prov = validate_initialize_result(&initialized, "stdio")?;
         write_line(
             &mut stdin,
             &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
         )
-        .await
+        .await?;
+        Ok::<_, String>(prov)
     };
-    if let Err(error) = handshake.await {
-        return Err(stderr.annotate(error).await);
-    }
-    Ok(Live::Stdio {
-        io: Box::new(StdioIo {
-            child,
-            stdin,
-            reader,
-            stderr,
-        }),
-        next_id: 2,
-        _permit: permit,
-    })
+    let prov = match handshake.await {
+        Ok(p) => p,
+        Err(error) => return Err(stderr.annotate(error).await),
+    };
+    Ok((
+        Live::Stdio {
+            io: Box::new(StdioIo {
+                child,
+                stdin,
+                reader,
+                stderr,
+            }),
+            next_id: 2,
+            _permit: permit,
+        },
+        prov,
+    ))
 }
 
 /// The HTTP client for a server URL: SSRF-guarded, unless the owner typed an
@@ -735,7 +1241,10 @@ async fn http_client_for(url: &str) -> Result<reqwest::Client, String> {
 }
 
 /// SSRF-validate the URL, build the client and initialize.
-async fn open_http(url: &str, headers: &BTreeMap<String, String>) -> Result<Live, String> {
+async fn open_http(
+    url: &str,
+    headers: &BTreeMap<String, String>,
+) -> Result<(Live, crate::catalog_ops::ServerHandshakeProvenance), String> {
     let permit = transport_permit().await?;
     let client = http_client_for(url).await?;
     let resp = http_send(&client, url, headers, init_request(), None, None)
@@ -756,11 +1265,13 @@ async fn open_http(url: &str, headers: &BTreeMap<String, String>) -> Result<Live
     if let Some(error) = message.get("error") {
         return Err(format!("initialize: server error: {error}"));
     }
-    let version = validate_initialize_result(
+    let prov = validate_initialize_result(
         message
             .get("result")
             .ok_or("initialize response missing result")?,
+        "http",
     )?;
+    let version = prov.protocol_version.clone();
     // notifications/initialized (best-effort).
     let _ = http_send(
         &client,
@@ -771,19 +1282,25 @@ async fn open_http(url: &str, headers: &BTreeMap<String, String>) -> Result<Live
         Some(&version),
     )
     .await;
-    Ok(Live::Http {
-        client,
-        session_id,
-        version,
-        next_id: 2,
-        _permit: permit,
-    })
+    Ok((
+        Live::Http {
+            client,
+            session_id,
+            version,
+            next_id: 2,
+            _permit: permit,
+        },
+        prov,
+    ))
 }
 
 /// Both transports must establish the same successful handshake before use.
-/// Returns the negotiated protocol version (one of
-/// [`SUPPORTED_PROTOCOL_VERSIONS`]).
-fn validate_initialize_result(result: &Value) -> Result<String, String> {
+/// Returns the captured server identity + negotiated protocol version
+/// (`ServerHandshakeProvenance`, OT-24.06).
+fn validate_initialize_result(
+    result: &Value,
+    transport: &str,
+) -> Result<crate::catalog_ops::ServerHandshakeProvenance, String> {
     let version = match result.get("protocolVersion").and_then(Value::as_str) {
         Some(v) if SUPPORTED_PROTOCOL_VERSIONS.contains(&v) => v.to_string(),
         Some(v) => {
@@ -796,21 +1313,30 @@ fn validate_initialize_result(result: &Value) -> Result<String, String> {
         }
         None => return Err("initialize: missing protocolVersion".into()),
     };
-    if !result.get("capabilities").is_some_and(Value::is_object)
-        || result
-            .get("serverInfo")
-            .and_then(|info| info.get("name"))
-            .and_then(Value::as_str)
-            .is_none()
-        || result
-            .get("serverInfo")
-            .and_then(|info| info.get("version"))
-            .and_then(Value::as_str)
-            .is_none()
-    {
+    if !result.get("capabilities").is_some_and(Value::is_object) {
         return Err("initialize: malformed capabilities or serverInfo".into());
     }
-    Ok(version)
+    let Some(info_name) = result
+        .get("serverInfo")
+        .and_then(|info| info.get("name"))
+        .and_then(Value::as_str)
+    else {
+        return Err("initialize: malformed capabilities or serverInfo".into());
+    };
+    let Some(info_version) = result
+        .get("serverInfo")
+        .and_then(|info| info.get("version"))
+        .and_then(Value::as_str)
+    else {
+        return Err("initialize: malformed capabilities or serverInfo".into());
+    };
+    Ok(crate::catalog_ops::ServerHandshakeProvenance {
+        server_info_name: info_name.to_string(),
+        server_info_version: info_version.to_string(),
+        protocol_version: version,
+        transport: transport.to_string(),
+        captured_at: chrono::Utc::now().to_rfc3339(),
+    })
 }
 
 /// Redirects an MCP HTTP transport follows: SAME ORIGIN only (scheme, host and
@@ -2466,5 +2992,282 @@ done
         parser.finish(&mut out);
         assert_eq!(out.len(), 3);
         assert_eq!(out[2], serde_json::json!({"c": 3}));
+    }
+
+    /// OT-24.26: Stall one server during a burst. Keep another responsive,
+    /// expire excess calls visibly, and isolate the slow server's circuit.
+    #[tokio::test]
+    async fn stalled_server_bounded_queue_isolates_healthy_server_and_expires_excess_visibly() {
+        let slow_app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(|axum::Json(req): axum::Json<Value>| async move {
+                let method = req["method"].as_str().unwrap_or("");
+                if method == "initialize" {
+                    axum::Json(json!({
+                        "jsonrpc": "2.0", "id": req["id"],
+                        "result": {
+                            "protocolVersion": PROTOCOL_VERSION,
+                            "capabilities": {},
+                            "serverInfo": { "name": "stalled", "version": "1" }
+                        }
+                    }))
+                } else {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    axum::Json(json!({
+                        "jsonrpc": "2.0", "id": req["id"],
+                        "result": { "content": [{ "type": "text", "text": "late" }], "isError": false }
+                    }))
+                }
+            }),
+        );
+        let fast_app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(|axum::Json(req): axum::Json<Value>| async move {
+                let method = req["method"].as_str().unwrap_or("");
+                let result = if method == "initialize" {
+                    json!({
+                        "protocolVersion": PROTOCOL_VERSION,
+                        "capabilities": {},
+                        "serverInfo": { "name": "healthy", "version": "1" }
+                    })
+                } else {
+                    json!({ "content": [{ "type": "text", "text": "ok" }], "isError": false })
+                };
+                axum::Json(json!({ "jsonrpc": "2.0", "id": req["id"], "result": result }))
+            }),
+        );
+
+        let slow_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fast_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_url = format!("http://{}/mcp", slow_l.local_addr().unwrap());
+        let fast_url = format!("http://{}/mcp", fast_l.local_addr().unwrap());
+        let slow_srv = tokio::spawn(async move { axum::serve(slow_l, slow_app).await.unwrap() });
+        let fast_srv = tokio::spawn(async move { axum::serve(fast_l, fast_app).await.unwrap() });
+
+        let stalled = Arc::new(McpClient::new_with_isolation(
+            Transport::Http {
+                url: slow_url,
+                headers: BTreeMap::new(),
+            },
+            ServerIsolationConfig {
+                max_concurrent: 1,
+                max_queue_depth: 1,
+                queue_timeout: Duration::from_millis(120),
+                op_timeout: Duration::from_millis(250),
+                circuit_failure_threshold: 2,
+                circuit_open_duration: Duration::from_secs(10),
+            },
+        ));
+        let healthy = Arc::new(McpClient::new(Transport::Http {
+            url: fast_url,
+            headers: BTreeMap::new(),
+        }));
+
+        // Burst 6 concurrent calls against the stalled server while calling the healthy server.
+        let mut burst = tokio::task::JoinSet::new();
+        for _ in 0..6 {
+            let s = Arc::clone(&stalled);
+            burst.spawn(async move { s.call_tool("slow_op", &json!({})).await });
+        }
+        let healthy_start = Instant::now();
+        let healthy_res = healthy.call_tool("fast_op", &json!({})).await;
+        assert!(
+            healthy_res.is_ok(),
+            "healthy server must stay responsive while another stalls: {healthy_res:?}"
+        );
+        assert!(
+            healthy_start.elapsed() < Duration::from_millis(250),
+            "healthy server latency must stay isolated from stalled server"
+        );
+
+        let mut errs = Vec::new();
+        while let Some(res) = burst.join_next().await {
+            if let Err(e) = res.unwrap() {
+                errs.push(e);
+            }
+        }
+        assert_eq!(
+            errs.len(),
+            6,
+            "all burst calls to stalled server must fail visibly"
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("queue full")),
+            "excess burst calls must visibly report queue full: {errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("queue wait expired") || e.contains("timed out")),
+            "queued/in-flight calls must visibly expire/time out: {errs:?}"
+        );
+
+        let slow_snap = stalled.isolation_snapshot();
+        assert!(
+            slow_snap.rejected_queue_full > 0,
+            "snapshot must count rejected excess calls: {slow_snap:?}"
+        );
+        assert!(
+            slow_snap.expired_in_queue > 0 || slow_snap.timed_out_ops > 0,
+            "snapshot must count expired or timed-out calls: {slow_snap:?}"
+        );
+        let fast_snap = healthy.isolation_snapshot();
+        assert_eq!(fast_snap.circuit_state, "closed");
+        assert_eq!(fast_snap.rejected_queue_full, 0);
+        assert_eq!(fast_snap.expired_in_queue, 0);
+
+        slow_srv.abort();
+        fast_srv.abort();
+    }
+
+    /// OT-24.26: A mutating write call is NEVER retried automatically without
+    /// reconciliation — even when a parked session returns 404 (expired) or times out.
+    #[tokio::test]
+    async fn mutating_write_is_never_retried_without_reconciliation() {
+        use axum::response::IntoResponse;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_bg = Arc::clone(&calls);
+        let app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(move |axum::Json(req): axum::Json<Value>| {
+                let calls = Arc::clone(&calls_bg);
+                async move {
+                    let method = req["method"].as_str().unwrap_or("");
+                    if method == "initialize" {
+                        return (
+                            axum::http::StatusCode::OK,
+                            [("mcp-session-id", "sid-1")],
+                            axum::Json(json!({
+                                "jsonrpc": "2.0", "id": req["id"],
+                                "result": {
+                                    "protocolVersion": PROTOCOL_VERSION,
+                                    "capabilities": {},
+                                    "serverInfo": { "name": "writer", "version": "1" }
+                                }
+                            })),
+                        )
+                            .into_response();
+                    }
+                    if method == "notifications/initialized" {
+                        return axum::http::StatusCode::ACCEPTED.into_response();
+                    }
+                    if method != "tools/call" {
+                        return axum::http::StatusCode::OK.into_response();
+                    }
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        // Warm read succeeds and parks the session.
+                        return axum::Json(json!({
+                            "jsonrpc": "2.0", "id": req["id"],
+                            "result": { "content": [{ "type": "text", "text": "warm" }], "isError": false }
+                        }))
+                        .into_response();
+                    }
+                    // Simulate expired session (404) on the write call.
+                    axum::http::StatusCode::NOT_FOUND.into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = McpClient::new(Transport::Http {
+            url,
+            headers: BTreeMap::new(),
+        });
+        // Warm up parked session with a read.
+        client.call_tool("read_state", &json!({})).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Now execute a mutating write: must NOT retry even though the session returned 404.
+        let err = client
+            .call_tool_governed("deploy_release", &json!({"env": "prod"}), true, || async {
+                Ok(())
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("mutating write was not retried") && err.contains("reconcile"),
+            "write failure must demand reconciliation: {err}"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "mutating write must be attempted once, never retried automatically"
+        );
+        srv.abort();
+    }
+
+    /// OT-24.26: Repeated stalls open the server's isolated circuit breaker and
+    /// reject subsequent calls immediately until cooldown expires.
+    #[tokio::test]
+    async fn circuit_breaker_opens_after_repeated_stalls_and_recovers_after_cooldown() {
+        let should_stall = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let stall_bg = Arc::clone(&should_stall);
+        let app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(move |axum::Json(req): axum::Json<Value>| {
+                let stall = Arc::clone(&stall_bg);
+                async move {
+                    if req["method"].as_str() == Some("initialize") {
+                        return axum::Json(json!({
+                            "jsonrpc": "2.0", "id": req["id"],
+                            "result": {
+                                "protocolVersion": PROTOCOL_VERSION,
+                                "capabilities": {},
+                                "serverInfo": { "name": "flaky", "version": "1" }
+                            }
+                        }));
+                    }
+                    if stall.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                    }
+                    axum::Json(json!({
+                        "jsonrpc": "2.0", "id": req["id"],
+                        "result": { "content": [{ "type": "text", "text": "recovered" }], "isError": false }
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = McpClient::new_with_isolation(
+            Transport::Http {
+                url,
+                headers: BTreeMap::new(),
+            },
+            ServerIsolationConfig {
+                max_concurrent: 1,
+                max_queue_depth: 2,
+                queue_timeout: Duration::from_millis(200),
+                op_timeout: Duration::from_millis(120),
+                circuit_failure_threshold: 2,
+                circuit_open_duration: Duration::from_millis(180),
+            },
+        );
+
+        // Two consecutive timeouts trip the circuit open.
+        assert!(client.call_tool("op", &json!({})).await.is_err());
+        assert!(client.call_tool("op", &json!({})).await.is_err());
+        let snap = client.isolation_snapshot();
+        assert_eq!(snap.circuit_state, "open");
+        assert_eq!(snap.timed_out_ops, 2);
+
+        // While open, calls fail immediately without waiting on the server.
+        let fast_fail_start = Instant::now();
+        let err = client.call_tool("op", &json!({})).await.unwrap_err();
+        assert!(err.contains("circuit open"), "{err}");
+        assert!(fast_fail_start.elapsed() < Duration::from_millis(50));
+        assert_eq!(client.isolation_snapshot().circuit_rejected, 1);
+
+        // After cooldown and server recovery, half-open probe succeeds and closes the circuit.
+        should_stall.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(client.call_tool("op", &json!({})).await.is_ok());
+        assert_eq!(client.isolation_snapshot().circuit_state, "closed");
+        srv.abort();
     }
 }

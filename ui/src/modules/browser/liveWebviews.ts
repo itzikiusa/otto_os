@@ -37,6 +37,10 @@ export const NATIVE_NAV_JS: Record<Exclude<LiveNav, 'reload'>, string> = {
 };
 
 export const liveWebviews = {
+  /** A remounted Browser host must keep listening even for hidden children. */
+  hasOpen(): boolean {
+    return shown.size > 0;
+  },
   /** `navigate` when tab `id`'s webview doesn't show `url` yet (never
    *  opened, closed, or the tab moved on); `show` when it already does. */
   action(id: string, url: string): 'navigate' | 'show' {

@@ -151,6 +151,7 @@ fn ctx(ws: &str, dry_run: bool) -> InvokeCtx {
         caller_kind: "ui".into(),
         direction: "outbound".into(),
         caller_session_id: None,
+        client_transport: None,
     }
 }
 
@@ -405,6 +406,7 @@ async fn resource_denial_blocks_even_readonly_tool_and_dry_run() {
             children: None,
             grantable_operations: vec![],
             credential_connection_id: None,
+            metadata: None,
         }],
     };
     repo.put_policy(
@@ -482,6 +484,7 @@ async fn http_filters_servers_tools_configuration_and_guessed_actions() {
                 children: Some(vec!["list_items".into()]),
                 grantable_operations: vec![],
                 credential_connection_id: None,
+                metadata: None,
             });
         }
         repo.put_policy(
@@ -579,6 +582,7 @@ async fn delegated_configure_cannot_attach_or_repoint_native_mcp_credentials() {
         children: None,
         grantable_operations: vec![],
         credential_connection_id: None,
+        metadata: None,
     }];
     repo.put_policy(
         &p,

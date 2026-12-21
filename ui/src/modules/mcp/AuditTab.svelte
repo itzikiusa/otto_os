@@ -29,6 +29,10 @@
   import type { McpCallLogRow, McpServerDetail } from '../../lib/api/types';
   import McpPill from './McpPill.svelte';
   import StatsTab from './StatsTab.svelte';
+  import { downloadJson } from '../../lib/components/exporters';
+  import { toasts } from '../../lib/toast.svelte';
+  import { mcpCpExtraApi } from './cp-api';
+  import { buildScrubbedSupportExport } from './diagnostics';
 
   interface Props {
     servers: McpServerDetail[];
@@ -179,6 +183,17 @@
     const title = ws.getSession(sid)?.title;
     return `${r.tool} — from session ${title ?? `${sid.slice(0, 8)}…`}`;
   }
+
+  /** Export a minimal scrubbed failing/refused call bundle for support (OT-24.25). */
+  async function exportScrubbedCall(r: McpCallLogRow): Promise<void> {
+    const bundle = await mcpCpExtraApi
+      .supportExportForCall(r.id)
+      .catch(() => buildScrubbedSupportExport(r));
+    const filename = `mcp-call-${r.tool.replace(/[^a-z0-9._-]+/gi, '_')}-${r.id.slice(0, 8)}.json`;
+    if (await downloadJson(bundle, filename)) {
+      toasts.success('Exported scrubbed call', `${filename} (${bundle.redaction_count} redaction(s))`);
+    }
+  }
 </script>
 
 <div class="audit" data-testid="mcp-audit">
@@ -299,6 +314,11 @@
                 {#if r.decision_reason}<dt>Decision reason</dt><dd>{r.decision_reason}</dd>{/if}
                 {#if !r.ok}<dt>Error</dt><dd>{r.error ?? 'Failed'}</dd>{/if}
               </dl>
+              {#if !r.ok || r.decision === 'denied'}
+                <button type="button" class="btn small ghost" onclick={() => void exportScrubbedCall(r)}>
+                  Export scrubbed support bundle
+                </button>
+              {/if}
             </details>
           </div>
         {/each}

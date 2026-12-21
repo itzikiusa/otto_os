@@ -128,6 +128,19 @@
   const monitorCluster = $derived(
     monitorClusterId ? (k8s.clusters.find((c) => c.id === monitorClusterId) ?? null) : null,
   );
+
+  // Revalidate the visible list on reconnect instead of waiting for the
+  // backed-off polling interval. The store rejects replies for old scopes.
+  $effect(() => {
+    if (!isPageActive() || !cluster || !k8s.autoRefresh) return;
+    const resume = () => {
+      if (!document.hidden && cluster?.id === k8s.clusterId && !k8s.k9sSessionId && !k8s.rowsLoading) {
+        void k8s.loadResources(true);
+      }
+    };
+    window.addEventListener('online', resume);
+    return () => window.removeEventListener('online', resume);
+  });
 </script>
 
 <div class="k8s-page" data-testid="k8s-page">

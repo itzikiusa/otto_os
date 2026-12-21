@@ -57,7 +57,10 @@ pub use diagnostics::diagnostics;
 pub use diagnostics_polyglot::parse_kotlinc_stderr;
 #[cfg(test)]
 pub(crate) use diagnostics_polyglot::{parse_clang_stderr, parse_zig_ast_check_stderr};
-pub use formatting::{format_builtin_fallback, format_builtin_fallback_opts};
+pub use formatting::{
+    format_builtin_fallback, format_builtin_fallback_opts, inspect_file_formatter_layers,
+    inspect_formatter_scope_conflicts, FormatterScopeConflict, FormatterScopeLayer,
+};
 use formatting::{
     formatter_candidates, organize_imports_if_requested, run_stdin_formatter,
     try_native_data_format,
@@ -833,6 +836,7 @@ pub(super) async fn collect_candidate_files(
         file_glob: None,
         scope_path: None,
         limit: Some(250),
+        exclude_dependency_trees: false,
     };
     for item in ctx.ide().targets.search(resolved, &search_req).await?.items {
         if item.kind == IdeSearchItemKind::Text && seen.insert(item.path.clone()) {

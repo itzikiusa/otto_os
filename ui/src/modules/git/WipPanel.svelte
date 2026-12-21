@@ -30,9 +30,12 @@
   import { wipRowNav } from './wip/wipRowNav';
   import { wipLineCounts } from './wip/wipLineCounts.svelte';
   import {
-    AUTO_COLLAPSE_FILES, bucketChanges, buildTree, discardConfirm, filterChanges, optimisticStage, listRows, splitCommitMessage, treeRows, wipCountInputs, wipTarget,
+    AUTO_COLLAPSE_FILES, bucketChanges, buildSemanticTree, buildTree, discardConfirm, filterChanges, optimisticStage, listRows, splitCommitMessage, treeRows, wipCountInputs, wipTarget,
     type LineCounts, type Row, type TFolder, type WipSection as Section,
   } from './wip/wipTree';
+  import { copyStagedPatch } from './copyStagedPatch';
+  import WipSubmodules from './WipSubmodules.svelte';
+  import WipUntrackedCap from './WipUntrackedCap.svelte';
   import { openWipFileMenu, openWipFolderMenu } from './wip/wipMenus';
   import WipReviewBar from './wip/WipReviewBar.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -507,15 +510,25 @@
   }
   // Separate tree construction/sorting from collapse projection so folder toggles
   // only walk visible rows instead of rebuilding and re-sorting the tree.
-  const unstagedTree = $derived(treeView ? buildTree(vUnstaged) : []);
-  const untrackedTree = $derived(treeView ? buildTree(vUntracked) : []);
-  const stagedTree = $derived(treeView ? buildTree(vStaged) : []);
+  // OT-13.15: Group manifests + lockfiles semantically alongside source files
+  // while preserving every file's actual repository path for selection/staging.
+  let semanticDeps = $state(true);
+  const unstagedTree = $derived(
+    treeView ? (semanticDeps ? buildSemanticTree(vUnstaged).nodes : buildTree(vUnstaged)) : [],
+  );
+  const untrackedTree = $derived(
+    treeView ? (semanticDeps ? buildSemanticTree(vUntracked).nodes : buildTree(vUntracked)) : [],
+  );
+  const stagedTree = $derived(
+    treeView ? (semanticDeps ? buildSemanticTree(vStaged).nodes : buildTree(vStaged)) : [],
+  );
   const unstagedList = $derived(!treeView ? listRows(vUnstaged) : []);
   const untrackedList = $derived(!treeView ? listRows(vUntracked) : []);
   const stagedList = $derived(!treeView ? listRows(vStaged) : []);
   const unstagedRows = $derived(treeView ? treeRows(unstagedTree, (n) => isCollapsed(`unstaged:${n.path}`, n)) : unstagedList);
   const untrackedRows = $derived(treeView ? treeRows(untrackedTree, (n) => isCollapsed(`untracked:${n.path}`, n)) : untrackedList);
   const stagedRows = $derived(treeView ? treeRows(stagedTree, (n) => isCollapsed(`staged:${n.path}`, n)) : stagedList);
+
   // Each section is WINDOWED against the shared `.wp-scroll` scroller: only
   // the rows in view (+ overscan) mount, between spacers sized to the rest;
   // ⌘F searches every row.
@@ -809,20 +822,13 @@
     onselect={(path) => selectFile(path, id)}
     onfilemenu={(e, c) => fileMenu(e, c, id)}
     onfoldermenu={(e, n) => folderMenu(e, n, id)}
+    oncopystagedpatch={id === 'staged' && !virtualAll ? () => void copyStagedPatch(repoId, () => status.changes) : undefined}
     footer={id === (virtualAll ? 'staged' : 'untracked') ? untrackedCap : undefined} large={status.large_files}
   />
 {/snippet}
 
 {#snippet untrackedCap()}
-  {#if hiddenUntracked > 0}
-    <p class="wp-untracked-cap" role="note">
-      <Icon name="info" size={12} />
-      <span
-        >{INT_FMT.format(hiddenUntracked)} more untracked {hiddenUntracked === 1 ? 'file' : 'files'} not shown{virtualAll ? ' and not included' : ''}. If they’re
-        build output or dependencies, add them to <code>.gitignore</code>.</span
-      >
-    </p>
-  {/if}
+  <WipUntrackedCap {hiddenUntracked} {virtualAll} />
 {/snippet}
 
 {#snippet signError()}
@@ -870,6 +876,7 @@
       {#if conflicted.length}
         <WipConflicts {conflicted} {repoId} {onstatus} {onresolve} />
       {/if}
+      <WipSubmodules {repoId} {status} />
 
       <!-- Checked = in the commit (staged); uncheck to leave a file out. -->
       {#snippet included()}
@@ -996,19 +1003,6 @@
   }
 
 
-  .wp-untracked-cap {
-    display: flex;
-    align-items: flex-start;
-    gap: 6px;
-    margin: 4px 10px 6px;
-    padding: 6px 8px;
-    border-radius: var(--radius-s);
-    background: var(--warning-soft);
-    color: var(--text);
-    font-size: var(--fs-xs);
-    line-height: 1.4;
-  }
-  .wp-untracked-cap code { font-size: var(--fs-xs); }
 
   @media (pointer: coarse) {
     .wp-head { padding-block: 0; }

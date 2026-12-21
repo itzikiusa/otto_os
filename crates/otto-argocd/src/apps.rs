@@ -66,6 +66,8 @@ pub struct ArgoCdApp {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_namespace: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub previous_names: Vec<String>,
     pub project: String,
     pub sync: String,
     pub health: String,
@@ -134,6 +136,20 @@ pub fn app_row(v: &Value) -> ArgoCdApp {
     ArgoCdApp {
         name: s(v, "/metadata/name").unwrap_or_default(),
         app_namespace: s(v, "/metadata/namespace"),
+        previous_names: s(v, "/metadata/annotations/otto.dev~1previous-names")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|name| {
+                !name.is_empty()
+                    && name.len() <= 253
+                    && name.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-'
+                    })
+            })
+            .take(12)
+            .map(str::to_owned)
+            .collect(),
         project: s(v, "/spec/project").unwrap_or_else(|| "default".into()),
         sync: s(v, "/status/sync/status").unwrap_or_else(|| "Unknown".into()),
         health: s(v, "/status/health/status").unwrap_or_else(|| "Unknown".into()),
@@ -211,6 +227,8 @@ pub struct ResourceStatus {
     pub health_message: Option<String>,
     pub hook: bool,
     pub requires_pruning: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wave: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -263,6 +281,37 @@ pub struct ArgoCdAppDetail {
     pub last_operation: Option<LastOperation>,
     pub external_urls: Vec<String>,
     pub sync_policy: SyncPolicy,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows: Option<SyncWindows>,
+    pub selective_sync: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SyncWindows {
+    can_sync: Option<bool>,
+    assigned: Vec<SyncWindow>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct SyncWindow {
+    kind: String,
+    schedule: String,
+    duration: String,
+    timezone: Option<String>,
+}
+
+pub fn sync_windows(v: &Value) -> SyncWindows {
+    SyncWindows {
+        can_sync: v.get("canSync").and_then(Value::as_bool),
+        assigned: arr(v, "/assignedWindows")
+            .iter()
+            .map(|w| SyncWindow {
+                kind: s(w, "/kind").unwrap_or_default(),
+                schedule: s(w, "/schedule").unwrap_or_default(),
+                duration: s(w, "/duration").unwrap_or_default(),
+                timezone: s(w, "/timeZone"),
+            })
+            .collect(),
+    }
 }
 
 pub fn app_detail(v: &Value) -> ArgoCdAppDetail {
@@ -330,10 +379,13 @@ pub fn app_detail(v: &Value) -> ArgoCdAppDetail {
                 health_message: s(r, "/health/message"),
                 hook: b(r, "/hook"),
                 requires_pruning: b(r, "/requiresPruning"),
+                wave: i(r, "/syncWave"),
             })
             .collect(),
         last_operation,
         external_urls: strings(v, "/status/summary/externalURLs"),
+        windows: None,
+        selective_sync: true,
         sync_policy: SyncPolicy {
             automated,
             prune: automated && b(v, "/spec/syncPolicy/automated/prune"),
@@ -378,11 +430,14 @@ pub struct Node {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ArgoCdTree {
     pub nodes: Vec<Node>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observations: Option<Vec<crate::inspection::Observation>>,
 }
 
 /// `resource-tree` without orphaned nodes.
 pub fn tree(v: &Value) -> ArgoCdTree {
     ArgoCdTree {
+        observations: None,
         nodes: arr(v, "/nodes")
             .iter()
             .map(|n| Node {
@@ -636,6 +691,12 @@ pub struct ArgoCdRollout {
     pub updated: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub available: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weight: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_weight: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub analysis: Option<String>,
     pub actions: Vec<ActionInfo>,
 }
 
@@ -669,6 +730,19 @@ pub fn rollout(node: &Node, live: &Value, actions: &Value) -> ArgoCdRollout {
         ready: i(live, "/status/readyReplicas"),
         updated: i(live, "/status/updatedReplicas"),
         available: i(live, "/status/availableReplicas"),
+        weight: i(live, "/status/canary/weights/canary/weight"),
+        next_weight: i(live, "/status/currentStepIndex")
+            .and_then(|idx| usize::try_from(idx).ok())
+            .and_then(|idx| arr(live, "/spec/strategy/canary/steps").get(idx.saturating_add(1)..))
+            .and_then(|steps| steps.iter().find_map(|step| i(step, "/setWeight"))),
+        analysis: s(live, "/status/canary/currentStepAnalysisRunStatus/name")
+            .or_else(|| {
+                s(
+                    live,
+                    "/status/canary/currentBackgroundAnalysisRunStatus/name",
+                )
+            })
+            .or_else(|| s(live, "/status/blueGreen/prePromotionAnalysisRunStatus/name")),
         actions: arr(actions, "/actions")
             .iter()
             .map(|a| ActionInfo {

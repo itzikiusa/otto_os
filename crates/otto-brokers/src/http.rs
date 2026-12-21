@@ -1,8 +1,7 @@
 //! Message Brokers REST router. Nested under `/api/v1` by the server, which
 //! supplies state via [`BrokersCtx`]. Reads require workspace `Viewer`; cluster
 //! management and mutations require `Editor` (global clusters: root only).
-//! Mutations on a guarded cluster (production / read-only) need an explicit
-//! `confirm`, mirroring the DB Explorer write-gate.
+//! Read-only blocks mutations outright. Production writes need confirmation.
 
 use std::sync::Arc;
 
@@ -106,6 +105,10 @@ pub fn api_router(ctx: Arc<dyn BrokersCtx>) -> Router {
             post(consume),
         )
         .route(
+            "/brokers/clusters/{id}/topics/{topic}/validate",
+            post(validate_record),
+        )
+        .route(
             "/brokers/clusters/{id}/topics/{topic}/produce",
             post(produce),
         )
@@ -188,21 +191,22 @@ async fn authorize(
     Ok(row)
 }
 
-/// Reject a mutation on a guarded (prod / read-only) cluster unless confirmed.
+/// Reject every read-only mutation, including confirmed requests.
 /// `confirm` is a flag the client asserts, so an agent session's own
 /// credential never gives it (S6-304, the rule the k8s/AWS confirms apply):
 /// only a person's request, or a governed tool call a person approved (it
 /// replays as that person), gets past a guarded cluster.
 fn guard(row: &BrokerClusterRow, confirmed: bool) -> Result<(), Error> {
-    let guarded = row.read_only || row.environment == "prod";
-    if !guarded {
+    if row.read_only {
+        return Err(Error::Forbidden(format!(
+            "cluster '{}' is read-only. Confirmation cannot enable writes.",
+            row.name
+        )));
+    }
+    if row.environment != "prod" {
         return Ok(());
     }
-    let why = if row.read_only {
-        "read-only"
-    } else {
-        "production"
-    };
+    let why = "production";
     if !confirmed {
         return Err(Error::Forbidden(format!(
             "cluster '{}' is {why}; set confirm=true to proceed",
@@ -466,12 +470,21 @@ async fn delete_topic(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+#[derive(Deserialize)]
+struct ConfigQuery {
+    defaults_for: Option<i32>,
+}
+
 async fn get_configs(
     State(ctx): State<Arc<dyn BrokersCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path((id, topic)): Path<(Id, String)>,
+    Query(options): Query<ConfigQuery>,
 ) -> ApiResult<Response> {
     authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Viewer).await?;
+    if let Some(broker) = options.defaults_for {
+        return Ok(Json(ctx.brokers().topic_defaults(&id, &topic, broker).await?).into_response());
+    }
     Ok(Json(ctx.brokers().topic_configs(&id, &topic).await?).into_response())
 }
 
@@ -511,6 +524,16 @@ async fn consume(
             .await?,
     )
     .into_response())
+}
+
+async fn validate_record(
+    State(ctx): State<Arc<dyn BrokersCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path((id, topic)): Path<(Id, String)>,
+    Json(req): Json<ProduceReq>,
+) -> ApiResult<Response> {
+    authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Editor).await?;
+    Ok(Json(ctx.brokers().validate_record(&id, &topic, &req).await?).into_response())
 }
 
 async fn produce(
@@ -894,6 +917,127 @@ mod lag_alert_route_tests {
         (status, String::from_utf8_lossy(&bytes).into_owned())
     }
 
+    #[tokio::test]
+    async fn headers_only_route_omits_bodies_and_rejects_payload_options() {
+        let mock = rdkafka::mocking::MockCluster::new(1).unwrap();
+        mock.create_topic("orders", 1, 1).unwrap();
+        let (_dir, pool, root) = fixture(true).await;
+        let svc = BrokersService::new(BrokerClustersRepo::new(pool), Arc::new(NoSecrets), None);
+        let id = cluster(
+            &svc,
+            &root,
+            serde_json::json!({"bootstrap_servers":mock.bootstrap_servers()}),
+        )
+        .await;
+        let req: ProduceReq = serde_json::from_value(serde_json::json!({
+            "partition":0,"key":"private-key","value":"private-value",
+            "headers":[{"key":"trace","value":"xyz"}]
+        }))
+        .unwrap();
+        svc.produce(&id, "orders", &req).await.unwrap();
+        let app = app_for(svc, root, None);
+        let url = format!("/brokers/clusters/{id}/topics/orders/consume");
+        let query = serde_json::json!({
+            "partition":0, "start":{"type":"beginning"}, "limit":1, "max_wait_ms":5000,
+            "headers_only":true, "preview":true
+        });
+        let (status, text) = call(&app, "POST", &url, Some(query.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let result: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let row = &result["messages"][0];
+        assert_eq!(row["headers"][0]["value"], "xyz");
+        assert_eq!(row.get("key"), Some(&serde_json::Value::Null));
+        assert_eq!(row.get("value"), Some(&serde_json::Value::Null));
+        assert!(!text.contains("private-"));
+        for (key, value) in [
+            ("value_filter", serde_json::json!("needle")),
+            (
+                "exact_offsets",
+                serde_json::json!([{"partition":0,"offset":0}]),
+            ),
+        ] {
+            let mut invalid = query.clone();
+            invalid[key] = value;
+            let (status, reason) = call(&app, "POST", &url, Some(invalid)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(reason.contains("Header reads"), "{reason}");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_cluster_allows_consume_but_refuses_confirmed_writes_for_people_and_agents() {
+        let mock = rdkafka::mocking::MockCluster::new(1).unwrap();
+        mock.create_topic("orders", 1, 1).unwrap();
+        let (_dir, pool, root) = fixture(true).await;
+        let svc = BrokersService::new(BrokerClustersRepo::new(pool), Arc::new(NoSecrets), None);
+        let seed = cluster(
+            &svc,
+            &root,
+            serde_json::json!({"bootstrap_servers":mock.bootstrap_servers()}),
+        )
+        .await;
+        let req: ProduceReq = serde_json::from_value(serde_json::json!({
+            "partition":0,"value":"visible","headers":[{"key":"trace","value":"xyz"}]
+        }))
+        .unwrap();
+        svc.produce(&seed, "orders", &req).await.unwrap();
+        let id = cluster(
+            &svc,
+            &root,
+            serde_json::json!({"name":"viewer","bootstrap_servers":mock.bootstrap_servers(),"read_only":true}),
+        ).await;
+        let app = app_for(svc, root, None);
+        let uri = format!("/brokers/clusters/{id}/topics/orders/consume");
+        for agent in [false, true] {
+            let read = call(
+                &app,
+                "POST",
+                &uri,
+                Some(serde_json::json!({
+                    "partition":0, "start":{"type":"beginning"}, "limit":1,
+                    "max_wait_ms":5000, "headers_only":true, "preview":true
+                })),
+            );
+            let (status, text) = if agent {
+                as_agent(read).await
+            } else {
+                as_person(read).await
+            };
+            assert_eq!(status, StatusCode::OK, "{text}");
+            let result: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(result["messages"][0]["headers"][0]["value"], "xyz");
+            for (method, uri, body) in mutations(&id, true) {
+                let write = call(&app, method, &uri, body);
+                let (status, text) = if agent {
+                    as_agent(write).await
+                } else {
+                    as_person(write).await
+                };
+                assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {text}");
+                assert!(text.contains("Confirmation cannot enable writes"), "{text}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn defaults_for_route_rejects_a_broker_outside_topic_replicas() {
+        let mock = rdkafka::mocking::MockCluster::new(1).unwrap();
+        mock.create_topic("orders", 1, 1).unwrap();
+        let (_dir, pool, root) = fixture(true).await;
+        let svc = BrokersService::new(BrokerClustersRepo::new(pool), Arc::new(NoSecrets), None);
+        let id = cluster(
+            &svc,
+            &root,
+            serde_json::json!({"bootstrap_servers":mock.bootstrap_servers()}),
+        )
+        .await;
+        let app = app_for(svc, root, None);
+        let url = format!("/brokers/clusters/{id}/topics/orders/configs?defaults_for=999");
+        let (status, reason) = call(&app, "GET", &url, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reason}");
+        assert!(reason.contains("Choose a replica"), "{reason}");
+    }
+
     /// The six mutating routes, each with a body that deserializes. The replay
     /// selector is out of range, so once past the guard it fails validation
     /// (400) before any broker connection.
@@ -958,8 +1102,16 @@ mod lag_alert_route_tests {
                 assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {text}");
                 assert!(text.contains(why), "{method} {uri} names the guard: {text}");
             }
-            // The guard honours a person's confirm: replay then fails its own
-            // validation.
+            if why == "read-only" {
+                for (method, uri, body) in mutations(&id, true) {
+                    let (status, text) = as_person(call(&app, method, &uri, body)).await;
+                    assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {text}");
+                    assert!(text.contains("read-only"));
+                    assert!(!text.contains("confirm=true"));
+                }
+                continue;
+            }
+            // A confirmed production replay reaches selector validation.
             let (method, uri, body) = mutations(&id, true).pop().unwrap();
             let (status, text) = as_person(call(&app, method, &uri, body)).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "confirmed replay: {text}");
@@ -1000,7 +1152,11 @@ mod lag_alert_route_tests {
                 assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {text}");
                 assert!(text.contains(why), "{method} {uri} names the guard: {text}");
                 assert!(
-                    text.contains("a person signed in to Otto must run it"),
+                    text.contains(if why == "read-only" {
+                        "Confirmation cannot enable writes"
+                    } else {
+                        "a person signed in to Otto must run it"
+                    }),
                     "{method} {uri} says who may: {text}"
                 );
             }

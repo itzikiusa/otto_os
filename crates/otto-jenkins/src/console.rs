@@ -79,6 +79,14 @@ pub fn router() -> Router<Arc<dyn JenkinsCtx>> {
         .route("/jenkins/controllers/{id}/jobs", get(job_tree))
         .route("/jenkins/controllers/{id}/status", get(status))
         .route("/jenkins/controllers/{id}/queue/{item}", get(queue_item))
+        .route(
+            "/jenkins/controllers/{id}/queue/{item}/cancel",
+            post(cancel_queue_item),
+        )
+        .route(
+            "/jenkins/controllers/{id}/resolve-renamed-job",
+            get(resolve_renamed_job),
+        )
         .route("/jenkins/controllers/{id}/job", get(job_view))
         .route(
             "/jenkins/controllers/{id}/build",
@@ -400,6 +408,205 @@ async fn queue_item(
     Ok(Json(nodes::queue_item(&c, item).await?))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct CancelQueueReq {
+    #[serde(default)]
+    job: Option<String>,
+    #[serde(default)]
+    confirm_name: Option<String>,
+}
+
+/// Outcome of the production queue-cancel preflight gate (OT-25.27).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ProdQueueCancelGate {
+    /// Authoritative non-empty job identity resolved and confirmed.
+    Proceed(String),
+    /// Queue item already left the queue and started executing; no cancel POST should be sent.
+    AlreadyStarted(actions::QueueCancelOutcome),
+}
+
+/// Validate production confirmation for cancelling a queued item against the
+/// authoritative job identity resolved from the queue item (OT-25.27).
+/// Never falls back to caller-supplied `req_job` on Production.
+pub(crate) fn validate_prod_queue_cancel(
+    ctl: &JenkinsController,
+    item: u64,
+    resolved_task: Option<&str>,
+    req_job: Option<&str>,
+    req_confirm_name: Option<&str>,
+) -> Result<String> {
+    if ctl.environment != Environment::Prod {
+        return Ok(resolved_task
+            .or(req_job)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string());
+    }
+    let resolved = resolved_task.map(str::trim).filter(|s| !s.is_empty());
+    let supplied_job = req_job.map(str::trim).filter(|s| !s.is_empty());
+    let confirm = req_confirm_name.map(str::trim).filter(|s| !s.is_empty());
+
+    // Fail fast on missing confirmation before accepting any cancel on Prod.
+    if confirm.is_none() {
+        let target_label = resolved
+            .or(supplied_job)
+            .map(|j| format!(" ({j})"))
+            .unwrap_or_default();
+        return Err(Error::Invalid(format!(
+            "{} is a production controller: type the job name to confirm cancelling queued item #{item}{target_label}.",
+            ctl.name
+        )));
+    }
+
+    // Production REQUIRES a resolved non-empty job identity from Jenkins;
+    // never accept caller-supplied `req_job` as authoritative.
+    let authoritative_job = resolved.ok_or_else(|| {
+        Error::Invalid(format!(
+            "{} is a production controller: could not verify the owning job for queued item #{item}; cancellation was not sent.",
+            ctl.name
+        ))
+    })?;
+
+    // Reject spoofed `job` field when the queue item resolves to a different job.
+    if let Some(sup) = supplied_job {
+        if authoritative_job != sup {
+            return Err(Error::Invalid(format!(
+                "Queue item #{item} belongs to \"{authoritative_job}\", not \"{sup}\". Confirm \"{authoritative_job}\" to cancel it on production controller {}.",
+                ctl.name
+            )));
+        }
+    }
+
+    check_confirm(ctl, authoritative_job, "cancel queued item for", confirm)?;
+    Ok(authoritative_job.to_string())
+}
+
+/// Evaluate a production queue-item lookup before posting a cancellation (OT-25.27).
+/// Lookup errors never fall back to caller fields; already-started items return
+/// `AlreadyStarted` without posting a cancel.
+pub(crate) fn evaluate_prod_queue_lookup(
+    ctl: &JenkinsController,
+    item: u64,
+    lookup: crate::client::JResult<QueueState>,
+    req_job: Option<&str>,
+    req_confirm_name: Option<&str>,
+) -> Result<ProdQueueCancelGate> {
+    let state = match lookup {
+        Ok(st) => st,
+        Err(e) => {
+            return Err(Error::Upstream(format!(
+                "{} is a production controller: queue item #{item} could not be verified before cancelling ({e}); queue identity is unavailable and no cancellation was sent.",
+                ctl.name
+            )));
+        }
+    };
+    if state.build_number.is_some() {
+        return Ok(ProdQueueCancelGate::AlreadyStarted(
+            actions::classify_queue_cancel_race(item, false, Some(&state)),
+        ));
+    }
+    let resolved_task = Some(state.item.task.trim()).filter(|t| !t.is_empty());
+    let authoritative =
+        validate_prod_queue_cancel(ctl, item, resolved_task, req_job, req_confirm_name)?;
+    Ok(ProdQueueCancelGate::Proceed(authoritative))
+}
+
+/// Execute a queue cancellation with the production lookup & confirmation gate (OT-25.27).
+pub(crate) async fn execute_queue_cancel(
+    ctl: &JenkinsController,
+    c: &JenkinsClient,
+    item: u64,
+    req_job: Option<&str>,
+    req_confirm_name: Option<&str>,
+) -> Result<actions::QueueCancelOutcome> {
+    if ctl.environment == Environment::Prod {
+        // Reject omitted confirmation immediately without contacting Jenkins.
+        if req_confirm_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            validate_prod_queue_cancel(ctl, item, None, req_job, None)?;
+        }
+        // Resolve the authoritative job identity from Jenkins; fail closed on any lookup error.
+        let lookup = nodes::queue_item(c, item).await;
+        match evaluate_prod_queue_lookup(ctl, item, lookup, req_job, req_confirm_name)? {
+            ProdQueueCancelGate::AlreadyStarted(outcome) => return Ok(outcome),
+            ProdQueueCancelGate::Proceed(_) => {}
+        }
+    }
+    actions::cancel_queue_item(c, item)
+        .await
+        .map_err(Error::from)
+}
+
+/// POST …/queue/{item}/cancel — cancel a queued Jenkins item by queue ID and
+/// gracefully report when it already started as a build (OT-25.27).
+async fn cancel_queue_item(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path((id, item)): Path<(Id, u64)>,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<actions::QueueCancelOutcome>> {
+    if otto_core::auth::request_is_agent() {
+        return Err(ApiErr(Error::Forbidden(AGENT_REFUSED.into())));
+    }
+    let (ctl, c) = open(ctx.as_ref(), &id).await?;
+    let req: CancelQueueReq = if body.is_empty() {
+        CancelQueueReq::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| ApiErr(Error::Invalid(format!("Invalid cancel request: {e}"))))?
+    };
+    let outcome = execute_queue_cancel(
+        &ctl,
+        &c,
+        item,
+        req.job.as_deref(),
+        req.confirm_name.as_deref(),
+    )
+    .await?;
+    audit(
+        ctx.as_ref(),
+        &user,
+        "queue_cancel",
+        &ctl.id,
+        json!({ "queue_id": item, "outcome": outcome }),
+    )
+    .await;
+    Ok(Json(outcome))
+}
+
+#[derive(Debug, Deserialize)]
+struct RenameResolveQ {
+    job: String,
+    #[serde(default)]
+    remote: Option<String>,
+    #[serde(default)]
+    revision: Option<String>,
+    #[serde(default)]
+    build: Option<u64>,
+}
+
+/// GET …/resolve-renamed-job?job=&remote=&revision=&build= — detect a renamed Jenkins
+/// job when a saved build link stops resolving (OT-25.24).
+async fn resolve_renamed_job(
+    State(ctx): State<Arc<dyn JenkinsCtx>>,
+    Path(id): Path<Id>,
+    Query(q): Query<RenameResolveQ>,
+) -> ApiResult<Json<jobs::RenamedJobResolution>> {
+    let (_, c) = open(ctx.as_ref(), &id).await?;
+    let res = jobs::resolve_renamed_job(
+        &c,
+        &q.job,
+        q.remote.as_deref(),
+        q.revision.as_deref(),
+        q.build,
+    )
+    .await?;
+    Ok(Json(res))
+}
+
 /// A job: its newest builds, the Build form's parameters, and whether the
 /// controller's user may build it.
 #[derive(Debug, Serialize)]
@@ -653,6 +860,9 @@ pub struct LogView {
     /// Bytes omitted from overly long lines within `text`.
     #[serde(skip_serializing_if = "is_zero")]
     pub omitted_bytes: usize,
+    /// Present when streaming resumed from a non-zero offset (OT-25.17).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_from_offset: Option<u64>,
 }
 
 async fn log(
@@ -688,6 +898,7 @@ async fn log(
         dropped_lines,
         truncated: tail_started || byte_truncated,
         omitted_bytes,
+        resume_from_offset: (q.start > 0).then_some(q.start),
     }))
 }
 
@@ -1121,5 +1332,206 @@ mod tests {
             run(agent, prod, None).await,
             Err(Error::Forbidden(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn prod_queue_cancel_enforces_confirmation_against_resolved_job_identity() {
+        let person = RequestCredential::default();
+        let prod = controller(Environment::Prod);
+        let dev = controller(Environment::Dev);
+
+        with_request_credential(person, async move {
+            // 1. Omitted body/confirmation on Prod is rejected without contacting Jenkins.
+            let omitted =
+                validate_prod_queue_cancel(&prod, 91, Some("prod/deploy"), None, None).unwrap_err();
+            assert!(
+                matches!(omitted, Error::Invalid(_))
+                    && omitted.to_string().contains("production controller"),
+                "{omitted}"
+            );
+
+            // 2. Omitted job in request still enforces confirmation against resolved queue task.
+            let ok_omitted_job = validate_prod_queue_cancel(
+                &prod,
+                91,
+                Some("prod/deploy"),
+                None,
+                Some("prod/deploy"),
+            );
+            assert_eq!(ok_omitted_job.unwrap(), "prod/deploy");
+
+            // 3. Mismatched confirm_name against resolved task is rejected.
+            let mismatch = validate_prod_queue_cancel(
+                &prod,
+                91,
+                Some("prod/deploy"),
+                Some("prod/deploy"),
+                Some("wrong/job"),
+            )
+            .unwrap_err();
+            assert!(matches!(mismatch, Error::Invalid(_)), "{mismatch}");
+
+            // 4. Spoofed `job` + matching spoofed `confirm_name` is rejected when queue resolves to another task.
+            let spoofed = validate_prod_queue_cancel(
+                &prod,
+                91,
+                Some("prod/deploy"),
+                Some("dev/harmless"),
+                Some("dev/harmless"),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(spoofed, Error::Invalid(_)) && spoofed.to_string().contains("prod/deploy"),
+                "{spoofed}"
+            );
+
+            // 5. Correct job + confirmation on Prod passes.
+            let ok = validate_prod_queue_cancel(
+                &prod,
+                91,
+                Some("prod/deploy"),
+                Some("prod/deploy"),
+                Some("prod/deploy"),
+            );
+            assert_eq!(ok.unwrap(), "prod/deploy");
+
+            // 6. Missing or empty resolved job identity on Prod is rejected even when
+            // caller-provided `job` and `confirm_name` match (OT-25.27).
+            let missing_resolved = validate_prod_queue_cancel(
+                &prod,
+                91,
+                None,
+                Some("prod/deploy"),
+                Some("prod/deploy"),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(missing_resolved, Error::Invalid(_))
+                    && missing_resolved
+                        .to_string()
+                        .contains("production controller"),
+                "{missing_resolved}"
+            );
+            let empty_resolved = validate_prod_queue_cancel(
+                &prod,
+                91,
+                Some("   "),
+                Some("prod/deploy"),
+                Some("prod/deploy"),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(empty_resolved, Error::Invalid(_)),
+                "{empty_resolved}"
+            );
+
+            // 7. Lookup failure on Prod returns unavailable (Upstream) even with matching caller fields.
+            let lookup_failed = evaluate_prod_queue_lookup(
+                &prod,
+                91,
+                Err(JenkinsError::Upstream("503 Service Unavailable".into())),
+                Some("prod/deploy"),
+                Some("prod/deploy"),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(lookup_failed, Error::Upstream(_))
+                    && lookup_failed.to_string().contains("unavailable"),
+                "{lookup_failed}"
+            );
+
+            // 8. Already-started queue item on Prod returns AlreadyStarted without posting a cancel.
+            let already_started = evaluate_prod_queue_lookup(
+                &prod,
+                91,
+                Ok(QueueState {
+                    item: QueueItem {
+                        id: 91,
+                        task: "prod/deploy".into(),
+                        why: None,
+                        blocked: false,
+                        stuck: false,
+                        in_queue_since: 1_700_000_000_000,
+                    },
+                    cancelled: false,
+                    build_number: Some(142),
+                }),
+                Some("prod/deploy"),
+                Some("prod/deploy"),
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    already_started,
+                    ProdQueueCancelGate::AlreadyStarted(
+                        actions::QueueCancelOutcome::AlreadyStarted {
+                            queue_id: 91,
+                            build_number: 142,
+                            ..
+                        }
+                    )
+                ),
+                "{already_started:?}"
+            );
+
+            // 9. Non-prod allows empty confirmation.
+            assert!(validate_prod_queue_cancel(&dev, 91, Some("dev/app"), None, None).is_ok());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn prod_queue_cancel_lookup_failure_never_posts_cancellation_even_with_matching_caller_fields(
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cancel_posts = Arc::new(AtomicUsize::new(0));
+        let posts_clone = cancel_posts.clone();
+
+        let app = axum::Router::new()
+            .route(
+                "/queue/item/{id}/api/json",
+                axum::routing::get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+            )
+            .route(
+                "/queue/cancelItem",
+                axum::routing::post(move || {
+                    let posts = posts_clone.clone();
+                    async move {
+                        posts.fetch_add(1, Ordering::SeqCst);
+                        axum::http::StatusCode::NO_CONTENT
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let prod = controller(Environment::Prod);
+        let client = JenkinsClient::new(&crate::client::Target {
+            url: format!("http://{addr}/"),
+            username: "u".into(),
+            token: "t".into(),
+            allow_private: true,
+        })
+        .unwrap();
+
+        let err = with_request_credential(RequestCredential::default(), async {
+            execute_queue_cancel(&prod, &client, 91, Some("prod/deploy"), Some("prod/deploy")).await
+        })
+        .await
+        .unwrap_err();
+
+        assert!(
+            matches!(err, Error::Upstream(_)) && err.to_string().contains("unavailable"),
+            "expected unavailable error, got {err:?}"
+        );
+        assert_eq!(
+            cancel_posts.load(Ordering::SeqCst),
+            0,
+            "POST queue/cancelItem must NEVER be sent when prod queue lookup fails"
+        );
+        server.abort();
     }
 }

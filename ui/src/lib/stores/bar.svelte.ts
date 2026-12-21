@@ -5,6 +5,7 @@
 
 import {
   SPACES_KEY,
+  MAX_THREAD,
   clampSpace,
   parseBarPref,
   parseSpaces,
@@ -67,8 +68,11 @@ class BarStore {
     return this.state.spaces[this.state.active];
   }
 
+  saveFailed = $state(false);
   private save(): void {
-    lsSet(SPACES_KEY, serializeSpaces(this.state));
+    const raw = serializeSpaces(this.state);
+    lsSet(SPACES_KEY, raw);
+    this.saveFailed = lsGet(SPACES_KEY) !== raw;
   }
 
   setActive(i: number): void {
@@ -84,6 +88,11 @@ class BarStore {
 
   addTurn(i: number, turn: BarTurn): void {
     const k = clampSpace(i);
+    // A command failure is unsolicited. It must never evict a previous turn.
+    if (!turn.q && this.state.spaces[k].thread.length >= MAX_THREAD) {
+      toasts.warn(turn.a, turn.detail);
+      return;
+    }
     this.state.spaces[k].thread = pushTurn(this.state.spaces[k].thread, turn);
     this.save();
   }

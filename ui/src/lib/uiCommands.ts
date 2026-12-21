@@ -178,6 +178,7 @@ export function registerLazyUiCommands(
       if (!real || real.handler === stub) {
         throw new UiCommandError('not_found', `“${name}” isn’t available in this window.`);
       }
+      await allowDispatch(name, module, ctx.signal);
       return real.handler(args, ctx);
     };
     // Only fill a gap: when the real file already loaded (a page imported
@@ -551,6 +552,35 @@ function makeCtx(frame: UiCommandFrame, r: Running): UiCommandCtx {
   };
 }
 
+interface UiSafety {
+  disclose(frame: UiCommandFrame): (() => void) | undefined;
+  suspended(command: string, pane: string): boolean;
+  mountGlobalAgentUiSafety(opts: { getActivePane: () => string }): () => void;
+}
+let safety: (() => Promise<UiSafety>) | undefined;
+
+export function installUiSafety(load: () => Promise<UiSafety>, getActivePane: () => string, failed: (e: unknown) => void): () => void {
+  let closed = false;
+  let dispose: (() => void) | undefined;
+  safety = load;
+  void load().then(({ mountGlobalAgentUiSafety }) => {
+    if (!closed) dispose = mountGlobalAgentUiSafety({ getActivePane });
+  }).catch((e) => { if (!closed) failed(e); });
+  return () => { closed = true; if (safety === load) safety = undefined; dispose?.(); };
+}
+
+// Check in the receiving document, even if the server missed a selection event.
+// A first-use module load can also yield while the user starts selecting text.
+async function allowDispatch(command: string, pane: string, signal: AbortSignal): Promise<UiSafety> {
+  if (!safety) throw new UiCommandError('failed', 'Agent controls are not ready in this window.');
+  const controls = await safety();
+  signal.throwIfAborted();
+  if (controls.suspended(command, pane)) {
+    throw new UiCommandError('suspended_human_selection', 'Paused ' + command + ' while text is selected.');
+  }
+  return controls;
+}
+
 async function run(frame: UiCommandFrame): Promise<void> {
   const conn = connId;
   if (!conn) return; // no hello_ack yet — the daemon won't have routed here
@@ -572,7 +602,15 @@ async function run(frame: UiCommandFrame): Promise<void> {
 
   uiControl.begin(frame.id, frame.agent, frame.command, reg.module);
   const ctx = makeCtx(frame, r);
+  let clearIntent: (() => void) | undefined;
   try {
+    const controls = await allowDispatch(frame.command, reg.module, r.controller.signal);
+    clearIntent = controls.disclose(frame);
+    if (clearIntent) {
+      // Flush the disclosure before navigation. Recheck cancellation and any
+      // selection the user made while the disclosure was being rendered.
+      await allowDispatch(frame.command, reg.module, r.controller.signal);
+    }
     const result = await untilAborted(reg.handler(frame.args, ctx), r.controller.signal);
     if (r.controller.signal.aborted) return;
     const body = encodeResult(result);
@@ -587,6 +625,7 @@ async function run(frame: UiCommandFrame): Promise<void> {
     // A cancelled command's daemon side is already gone — nothing to report.
     if (!aborted) postError(r, err ? err.code : 'failed', message || 'The command failed');
   } finally {
+    clearIntent?.();
     running.delete(frame.id);
     if (r.guard) clearTimeout(r.guard);
   }

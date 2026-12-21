@@ -1,6 +1,7 @@
 //! SSH tunnel (SOCKS5) for IP-whitelisted upstreams.
 
 use super::*;
+use futures_util::{Stream, StreamExt};
 
 // ===========================================================================
 // SSH tunnel (SOCKS5) for IP-whitelisted upstreams
@@ -45,6 +46,16 @@ impl LeasedSocksProxy {
     pub fn tunnel(&self) -> &Arc<SshTunnel> {
         &self._tunnel
     }
+}
+
+/// Attach the proxy lease to the body itself so returning from a handshake
+/// or reaping an idle cache entry cannot terminate an active stream. Dropping
+/// the body on cancellation releases the lease, even between events.
+pub fn stream_with_tunnel_lease<S: Stream, L>(body: S, lease: L) -> impl Stream<Item = S::Item> {
+    body.inspect(move |_| {
+        // Capture by value for the lifetime of the stream, without cloning.
+        let _ = &lease;
+    })
 }
 
 /// Per-bastion single-flight tunnel cache. Concurrent callers for the same
@@ -240,6 +251,31 @@ pub(crate) async fn socks_proxy_lease(cfg: &SshTunnelConfig) -> Result<LeasedSoc
     })
 }
 
+/// Check the same five fields the API client's SOCKS cache uses before
+/// warming it. Never open a new destination if the saved record changed
+/// while a user was reviewing dependent routes.
+fn same_route(saved: &Value, expected: &Value) -> bool {
+    ["host", "port", "user", "identity_file", "jump"]
+        .iter()
+        .all(|key| saved.get(*key) == expected.get(*key))
+}
+
+/// Recover a saved SSH route without constructing, loading or sending any
+/// HTTP request. As for a send, require shell access to the saved connection.
+pub async fn warm_saved_tunnel(
+    ctx: &dyn ApiClientCtx,
+    id: &Id,
+    actor: &Id,
+    expected: &Value,
+) -> Result<(), String> {
+    let conn = ctx.tunnel_connection(id, actor).await?;
+    if conn.kind != ConnectionKind::Ssh || !same_route(&conn.params, expected) {
+        return Err("SSH route changed".into());
+    }
+    let cfg = ssh_config_from_conn(&conn)?;
+    socks_proxy_lease(&cfg).await.map(|_| ())
+}
+
 /// Resolve a leased SOCKS5 proxy for a request that opts into an SSH tunnel via
 /// `ssh_connection_id`. `Ok(None)` when no tunnel is requested. The caller
 /// should hold the returned [`LeasedSocksProxy`] across the outbound send so
@@ -383,6 +419,57 @@ mod tests {
         );
         assert!(ports.iter().all(|&p| p == 40_000));
         assert_eq!(dropped.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn event_stream_survives_tunnel_rotation_until_cancelled() {
+        use futures_util::stream;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        // Expire each cache entry on the next lookup, without a wall-clock sleep.
+        let cache = SingleFlightTunnelCache::<FakeTunnel>::new(Duration::ZERO);
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let open = || async {
+            Ok(FakeTunnel {
+                port: 41_235,
+                alive: AtomicBool::new(true),
+                dropped: Arc::clone(&dropped),
+            })
+        };
+        let lease = cache.get_or_open("stream".into(), open).await.unwrap();
+        let weak = Arc::downgrade(&lease);
+        let fixture = stream::iter(1..=4)
+            .map(|n| {
+                assert!(
+                    weak.upgrade().is_some(),
+                    "SSE tunnel released before event {n}"
+                );
+                format!("id: {n}\ndata: ready\n\n")
+            })
+            .chain(stream::pending());
+        let mut body = stream_with_tunnel_lease(fixture, Some(lease));
+        for n in 1..=4 {
+            cache.get_or_open(format!("other-{n}"), open).await.unwrap();
+            assert_eq!(
+                body.next().await.unwrap(),
+                format!("id: {n}\ndata: ready\n\n")
+            );
+        }
+        cache.reap_idle();
+        assert_eq!(dropped.load(Ordering::SeqCst), 4);
+        drop(body);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(dropped.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn recovery_cannot_silently_retarget_any_part_of_the_reviewed_route() {
+        let saved = serde_json::json!({"host":"office","port":22,"user":"ops","identity_file":"stage","jump":"gateway"});
+        assert!(same_route(&saved, &saved));
+        for field in ["host", "port", "user", "identity_file", "jump"] {
+            let mut changed = saved.clone();
+            changed[field] = serde_json::json!("other");
+            assert!(!same_route(&saved, &changed));
+        }
     }
 
     #[tokio::test]

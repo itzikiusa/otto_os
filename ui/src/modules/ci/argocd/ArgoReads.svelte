@@ -13,6 +13,7 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import { loadErrorText } from '../../../lib/loadError';
   import { lazyComponent } from '../../../lib/lazy-component.svelte';
+  import { drift } from './drift';
   import { keepScroll } from './keepScroll';
 
   const DiffView = lazyComponent(() => import('../../../lib/components/DiffView.svelte'));
@@ -31,11 +32,14 @@
 
   let loading = $state(false);
   let error = $state('');
+  let exclude = $state(false);
   let diff = $state.raw<ArgoCdDiffItem[] | null>(null);
+  const compared = $derived(drift(diff ?? [], exclude));
   let events = $state.raw<ArgoCdEvent[] | null>(null);
   let logs = $state.raw<ArgoCdLogs | null>(null);
   let manifests = $state.raw<ArgoCdManifests | null>(null);
-  let open = $state<Set<number>>(new Set());
+  // Diff rows reorder when the generated-field filter changes. Only the raw manifest list uses indices.
+  let open = $state<Set<number | string>>(new Set());
 
   const podId = (n: ArgoCdNode) => `${n.namespace ?? ''}/${n.name}`;
   const logPod = $derived(pods.find((n) => podId(n) === pod) ?? pods[0] ?? null);
@@ -94,7 +98,7 @@
     const meta = o.metadata as { name?: string; namespace?: string } | undefined;
     return `${String(o.kind ?? '?')} ${meta?.namespace ? `${meta.namespace}/` : ''}${meta?.name ?? ''}`;
   }
-  const toggle = (i: number) => {
+  const toggle = (i: number | string) => {
     const next = new Set(open);
     if (!next.delete(i)) next.add(i);
     open = next;
@@ -120,7 +124,12 @@
         </select>
       </label>
     {/if}
-    {#if kind === 'diff' && diff}<span class="dim">{diff.filter((d) => d.modified).length} of {diff.length} differ</span>{/if}
+    {#if kind === 'diff' && diff}
+      <span class="dim">{compared.filter((d) => d.modified).length} of {diff.length} differ</span>
+      <label class="dim" title="Exclude status and metadata uid, generation, managedFields, resourceVersion and creationTimestamp">
+        <input type="checkbox" bind:checked={exclude} /> Ignore generated fields
+      </label>
+    {/if}
     {#if kind === 'logs' && logs?.truncated}<span class="dim">Last {logs.lines.length} lines</span>{/if}
     <span class="grow"></span>
     <button type="button" class="btn small ghost" disabled={loading} onclick={() => void load()}><Icon name="refresh" size={12} /> {loading ? 'Reading…' : 'Reload'}</button>
@@ -152,16 +161,25 @@
             </ul>
           {:else if kind === 'diff' && diff}
             <ul class="list">
-              {#each diff as d, i (`${d.kind}/${d.namespace}/${d.name}`)}
+              {#each compared as d, i (d.key)}
+                {#if !i || compared[i-1].source !== d.source}
+                  <li class="source">Source · {d.source}</li>
+                {/if}
                 <li class="item">
-                  <button type="button" class="ihead" aria-expanded={open.has(i)} onclick={() => toggle(i)}>
-                    <Icon name={open.has(i) ? 'chevronDown' : 'chevronRight'} size={12} />
+                  <button type="button" class="ihead" aria-expanded={open.has(d.key)} onclick={() => toggle(d.key)}>
+                    <Icon name={open.has(d.key) ? 'chevronDown' : 'chevronRight'} size={12} />
                     <span class="kind">{d.kind}</span>
                     <span class="mono name" dir="ltr">{d.namespace ? `${d.namespace}/` : ''}{d.name}</span>
                     <span class="grow"></span>
                     {#if !d.live}<span class="chip">only in git</span>{:else if !d.desired}<span class="chip">only in the cluster</span>{:else if d.modified}<span class="chip differs">differs</span>{:else}<span class="dim">same</span>{/if}
                   </button>
-                  {#if open.has(i)}
+                  {#if open.has(d.key)}
+                    {#if d.paths.length}
+                      <p class="source warn">Sync may overwrite live changes · {d.paths.join(', ')}{d.paths.length === 50 ? ' (first 50)' : ''}</p>
+                    {/if}
+                    {#each d.manual as path (path)}
+                      <p class="source warn">Potential manual edit · {path}</p>
+                    {/each}
                     {#if DiffView.component}
                       <div class="ibody"><DiffView.component before={pretty(d.live)} after={pretty(d.desired)} contextLines={3} /></div>
                     {:else}
@@ -197,7 +215,9 @@
     display: flex;
     flex-direction: column;
   }
+  .source { padding:8px 16px; overflow-wrap:anywhere; font-size:var(--fs-s); }
   .tools {
+    flex-wrap:wrap;
     display: flex;
     align-items: center;
     gap: 8px;

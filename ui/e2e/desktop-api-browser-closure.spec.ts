@@ -73,7 +73,8 @@ test('failed collection pull stays open and Retry closes only after success', as
   await openApiEditor(page);
   await page.getByRole('button', { name: 'Sync with Git…', exact: true }).click();
   const modal = page.getByRole('dialog', { name: 'Sync collections with Git' });
-  await modal.getByRole('button', { name: 'Pull', exact: true }).click();
+  await modal.getByRole('combobox', { name: 'Action' }).selectOption('copy');
+  await modal.getByRole('button', { name: 'Pull copies', exact: true }).click();
   await expect(modal).toBeVisible();
   await expect(modal.getByRole('button', { name: 'Retry', exact: true })).toBeVisible();
   fail = false;

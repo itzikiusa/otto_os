@@ -4,6 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
+import { effectiveReadyVersionForReminder } from '../src/lib/updateReminder.ts';
 import type * as Mod from '../src/lib/stores/updates.svelte.ts';
 
 type Call = { cmd: string; args?: Record<string, unknown> };
@@ -13,13 +14,14 @@ function load(opts: {
   confirm?: boolean;
   choose?: string | null;
   desktop?: boolean;
-} = {}) {
+} = {}, globals: Record<string, unknown> = {}) {
   const calls: Call[] = [];
   const toasts: string[] = [];
   const asks: { msg: string; opts: Record<string, unknown> }[] = [];
   const choices: { msg: string; opts: Record<string, unknown> }[] = [];
   let listener: ((e: { payload: unknown }) => void) | null = null;
   const mod = loadSource(new URL('../src/lib/stores/updates.svelte.ts', import.meta.url), {
+    '../updateReminder': { effectiveReadyVersionForReminder },
     '../desktop': { isDesktopApp: opts.desktop ?? true },
     '../api/client': { api: { get: async (p: string) => { calls.push({ cmd: `GET ${p}` }); return opts.impact ? opts.impact() : { keeps: [], ends: [] }; } } },
     '../confirm.svelte': {
@@ -32,7 +34,7 @@ function load(opts: {
     '../loadError': { loadErrorText: (e: unknown) => (e instanceof Error ? e.message : String(e)) },
     '#desktop/core': { invoke: async (cmd: string, args?: Record<string, unknown>) => { calls.push({ cmd, args }); return opts.invoke?.(cmd, args); } },
     '#desktop/event': { listen: async (_: string, cb: (e: { payload: unknown }) => void) => { listener = cb; return () => {}; } },
-  }) as typeof Mod;
+  }, globals) as typeof Mod;
   return { mod, calls, toasts, asks, choices, emit: (p: unknown) => listener?.({ payload: p }) };
 }
 
@@ -257,6 +259,59 @@ test('ready: only a staged (or restarting) release with a version installs on re
   assert.equal(r({ phase: 'staged', channel: 'source' }), null, 'a source build never offers it');
   assert.equal(mod.readyVersion(st({ phase: 'staged' })), null, 'no version, no button');
   assert.equal(mod.readyVersion(null), null);
+});
+
+test('a persisted deferral suppresses only matching reminders until the exact expiry second', () => {
+  const { mod } = load();
+  const staged = st({
+    phase: 'staged', version: '0.7.2',
+    restart_deferral: { version: '0.7.2', until_epoch_secs: 200, set_at: 100, reason: 'for_hours' },
+  });
+  assert.equal(mod.readyVersion(staged, 199), null);
+  assert.equal(mod.readyVersion(staged, 200), '0.7.2');
+  assert.equal(mod.readyVersion({ ...staged, version: '0.7.3' }, 199), '0.7.3');
+  assert.equal(mod.readyVersion({ ...staged, restart_deferral: null }, 199), '0.7.2');
+});
+
+test('expiry wakes the footer without another broadcast or replaying an install result', () => {
+  let now = 199_500;
+  let wake: (() => void) | undefined;
+  const { mod, calls } = load({}, {
+    Date: { now: () => now },
+    setTimeout(callback: () => void, delay: number) {
+      assert.equal(delay, 500);
+      wake = callback;
+      return 1;
+    },
+    clearTimeout() {},
+  });
+  const staged = st({
+    phase: 'staged', version: '0.7.2',
+    restart_deferral: { version: '0.7.2', until_epoch_secs: 200, set_at: 100, reason: 'for_hours' },
+  });
+  mod.updates.apply(staged);
+  assert.ok(wake);
+  now = 200_000;
+  wake();
+  assert.notEqual(mod.updates.state, staged, 'a new snapshot invalidates the footer’s derived version');
+  assert.equal(mod.readyVersion(mod.updates.state, now / 1000), '0.7.2');
+  assert.deepEqual(calls, []);
+});
+
+test('Settings can still request a restart during an active reminder deferral', async () => {
+  const { mod, calls } = load();
+  const now = Math.floor(Date.now() / 1000);
+  mod.updates.apply(st({
+    phase: 'staged', version: '0.7.2',
+    restart_deferral: { version: '0.7.2', until_epoch_secs: now + 3600, set_at: now, reason: 'for_hours' },
+  }));
+  try {
+    assert.equal(mod.readyVersion(mod.updates.state), null);
+    await mod.updates.restartNow();
+    assert.ok(calls.some(c => c.cmd === 'update_restart'));
+  } finally {
+    mod.updates.apply(st({ phase: 'idle' }));
+  }
 });
 
 test('restartAsk: something ends or the count failed → the danger ask; from the footer, running work is named once', () => {

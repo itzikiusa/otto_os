@@ -12,7 +12,9 @@ import { untrack } from 'svelte';
 import { slackSend } from '../lib/slackSend.svelte';
 import { registry } from '../lib/commands.svelte';
 import { focusSessionCommands, listedSession, sessionFolder, sessionFolderCommand } from '../lib/paletteSessions';
-import { BUILTIN_PAGES, activeNavId, availableModules, builtinEnabled, goToEntries, moduleLabel } from '../lib/sidebar';
+import { reading, setReading } from '../lib/reading.svelte';
+import { navigationCommands } from '../lib/navigationIntent';
+import { moduleHome, BUILTIN_PAGES, activeNavId, availableModules, builtinEnabled, goToEntries, moduleLabel } from '../lib/sidebar';
 import { availableSections, movedSections, groupLabel as settingsGroupLabel, SETTING_LINKS, SETTING_LINK_EVENT } from '../modules/settings/sections';
 import { loadConnectionCommands } from '../modules/connections/paletteCommands';
 import { repoCommands } from './paletteSources/repos';
@@ -67,9 +69,9 @@ export function installPaletteSources(deps: PaletteDeps): () => void {
         { id: 'core.update-clis', title: 'Update all CLIs', group: 'Tools', shortcut: '⌘U / ⌘⇧U', keywords: 'upgrade claude codex agy cli version', run: () => void deps.updateAllCLIs() },
         // Snip captures the HOST Mac's screen (a phone / remote browser would wait on a crosshair it can't see) and needs Agents:edit.
         ...(isDesktopApp && auth.can('agents', 'edit') ? [{ id: 'core.snip', title: 'Take a screenshot (snip)', group: 'Tools', shortcut: '⌘⇧S', keywords: 'snip screenshot capture screen region annotate clipboard grab shot', run: () => void startSnip() }] : []),
-        { id: 'core.go-settings', title: 'Go to Settings', group: 'Navigate', shortcut: '⌘,', keywords: 'preferences appearance', run: () => router.openModule('settings') },
-        { id: 'core.go-back', title: 'Go back', group: 'Navigate', shortcut: '⌘⇧←', keywords: 'previous page history return', run: () => router.back() },
-        { id: 'core.go-forward', title: 'Go forward', group: 'Navigate', shortcut: '⌘⇧→', keywords: 'next page history', run: () => router.forward() },
+        { id: 'core.go-settings', title: 'Go to Settings', group: 'Navigate', shortcut: '⌘,', keywords: 'preferences appearance', run: () => router.go(moduleHome('settings')) },
+        { id: 'core.go-back', title: 'Go back', disabled: !router.canGoBack, detail: router.canGoBack ? undefined : 'No earlier page in this window', group: 'Navigate', shortcut: '⌘⇧←', keywords: 'previous page history return', run: () => router.back() },
+        { id: 'core.go-forward', title: 'Go forward', disabled: !router.canGoForward, detail: router.canGoForward ? undefined : 'No later page in this window', group: 'Navigate', shortcut: '⌘⇧→', keywords: 'next page history', run: () => router.forward() },
         {
           id: 'core.toggle-rail',
           title: 'Toggle sidebar',
@@ -100,13 +102,18 @@ export function installPaletteSources(deps: PaletteDeps): () => void {
           id: t.id === 'git' ? 'core.git-panel' : t.id === 'notes' ? 'core.notes' : `core.panel-${t.id}`,
           title: `Open ${t.label} panel`,
           group: 'View',
-          detail: SIDE_PANEL,
+          disabled: !rightPanel.available(t.id),
+          detail: rightPanel.available(t.id) ? SIDE_PANEL : t.sessionOnly ? 'Open an agent session first' : 'Already shown on this page',
           keywords: `side session panel right ${t.id}`,
           run: () => {
             if (rightPanel.available(t.id)) ui.openRight(t.id);
             else toasts.info(`${t.label} isn’t available here`, t.sessionOnly ? 'It belongs to an agent session: open one in Agents.' : 'This page already shows it.');
           },
         })),
+        { id: 'core.pause-follow', title: reading.pause ? 'Resume automatic scrolling' : 'Pause automatic scrolling', group: 'View',
+          keywords: 'reading auto scroll replies motion', run: () => setReading('pause', !reading.pause) },
+        { id: 'core.presenting', title: reading.presenting ? 'End quiet screen sharing' : 'Start quiet screen sharing', group: 'View',
+          keywords: 'reduce motion animations presentation', run: () => { reading.presenting = !reading.presenting; } },
         { id: 'core.shortcuts', title: 'Show keyboard shortcuts', group: 'Help', shortcut: '?', keywords: 'keys cheat sheet bindings hotkeys', run: deps.openShortcuts },
         { id: 'core.logout', title: 'Sign out', group: 'Tools', keywords: 'log out logout account', run: () => auth.logout() },
       ]);
@@ -143,14 +150,7 @@ export function installPaletteSources(deps: PaletteDeps): () => void {
       // derivation shared with the floating bar (lib/sidebar.ts goToEntries).
       return registry.register(
         'nav',
-        goToEntries(mods).map((e) => ({
-          id: e.id,
-          title: e.title,
-          group: 'Navigate',
-          detail: e.detail,
-          keywords: e.keywords,
-          run: () => (e.viaModule ? router.openModule(e.route) : router.go(e.route)),
-        })),
+        navigationCommands(goToEntries(mods), ui.sidebarHidden, route => router.go(route), moduleHome),
       );
     });
 

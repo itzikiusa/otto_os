@@ -9,21 +9,44 @@
   // that request up here. The dock's height is capped to a share of its own
   // pane (a Grid pane, a phone with the keyboard up), never the window, and
   // always leaves the composer room.
-  import { announceEdge } from '../../../lib/announce.svelte';
+  import { announceEdge, announceShown } from '../../../lib/announce.svelte';
+  import { api, authedResponse, daemonOrigin } from '../../../lib/api/client';
+  import { onDestroy, untrack } from 'svelte';
+  import { currentPhoneDevice } from '../../../lib/api/phoneDevice';
+  import { auth } from '../../../lib/stores/auth.svelte';
+  import { router } from '../../../lib/router.svelte';
+  import type { HandoffBinding } from '../../../lib/phone/pairState';
+  import { phoneHandoff as handoffSheet } from '../../../lib/stores/phoneHandoff.svelte';
+  import { questionAnswerError } from './questions';
+  import {
+    desktopHandoff, dockHandoff, draftAnswers, eligibleThread, matchesHandoff,
+    mobileApprovalDecision, newlyAccepted, textAnswers,
+  } from './runtimePhoneHandoff';
+  import { phoneApi } from '../../../lib/api/phone';
+  import type { ApprovalDecision, QuestionAnswer, RuntimeRequest } from '../../../lib/api/types';
+  import type { PhoneAnswerOutcome, PhoneHandoffSnapshot } from '../../../lib/api/types/phone-operations';
   import { viewport } from '../../../lib/stores/viewport.svelte';
+  import { phoneDevice } from '../../../lib/stores/phoneDevice.svelte';
   import { isTouchFirst } from '../../../lib/enterSends';
-  import type { ApprovalDecision, RuntimeRequest } from '../../../lib/api/types';
+  import LoadState from '../../../lib/components/LoadState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { isMacPlatform } from '../../../lib/keys';
+  import { loadErrorText } from '../../../lib/loadError';
   import { rel } from '../../../lib/stores/now.svelte';
   import type { SecretRequest } from '../../../lib/stores/secretRequests.svelte';
+  import MobileApprovalCard from '../../../lib/phone/MobileApprovalCard.svelte';
+  import { trackLocalEdits } from '../../../lib/pwaEdits';
+  import { createRemoteActionGuard, machineIdentityHeaders, sameMachineIdentity, verifyReconnectIdentity, type MachineIdentity } from '../../../lib/remoteComputer';
   import {
-    attentionHeadline, currentIndex, dockKeyAction, keyDecision, stepId, type AttentionItem,
+    attentionHeadline, attentionKeyboardAnnouncement, attentionOriginCounts, attentionOriginLabel,
+    classifyAttentionOrigin, currentIndex, dockKeyAction, keyDecision, nextItemIdByOrigin, stepId,
+    type AttentionItem,
   } from './attentionDock';
   import RuntimeApprovalRow from './RuntimeApprovalRow.svelte';
   import { isMcpAsk } from './mcpAsks';
   import { QuestionCardView } from '../threadLazy.svelte';
   import RuntimeSecretCard from './RuntimeSecretCard.svelte';
+  import { runtimeThreads } from './runtimeThreads.svelte';
   import type { PendingApproval } from './timeline';
 
   interface Props {
@@ -31,6 +54,8 @@
     cwd?: string | null;
     requests: RuntimeRequest[];
     approvals: ReadonlyMap<string, PendingApproval>;
+    /** Pending child clarification questions keyed by dock composite ID (`child:<childId>:<reqId>`). */
+    childQuestions?: ReadonlyMap<string, { childId: string; childTitle: string; question: RuntimeRequest }>;
     secret: SecretRequest | null;
     /** "Claude", "Codex" — who asks. */
     agent: string;
@@ -43,16 +68,297 @@
      *  also uses it for the follow pill, the placeholder and Stop's weight). */
     items: AttentionItem[];
   }
-  let { sessionId, cwd, requests, approvals, secret, agent, onrespond, onanswered, onjump, items: list }: Props = $props();
+  let { sessionId, cwd, requests, approvals, childQuestions, secret, agent, onrespond, onanswered, onjump, items: list }: Props = $props();
   let folderFor = $state<string | null>(null);
   let picked = $state<string | null>(null);
   const idx = $derived(currentIndex(list, picked));
   const cur = $derived(idx >= 0 ? list[idx] : null);
+  const curOrigin = $derived(cur ? classifyAttentionOrigin(cur) : 'agent');
+  const originCounts = $derived(attentionOriginCounts(list));
+  const mixedOrigins = $derived((originCounts.agent > 0 ? 1 : 0) + (originCounts.child > 0 ? 1 : 0) + (originCounts.mcp > 0 ? 1 : 0) > 1);
   const approval = $derived(cur?.kind === 'approval' ? (approvals.get(cur.id) ?? null) : null);
-  const question = $derived(cur?.kind === 'question' ? (requests.find((r) => r.id === cur.id) ?? null) : null);
-  const headline = $derived(cur ? attentionHeadline(cur, agent) : '');
+  const childQuestionEntry = $derived(cur?.kind === 'question' ? (childQuestions?.get(cur.id) ?? null) : null);
+  const question = $derived(cur?.kind === 'question' ? (childQuestionEntry?.question ?? requests.find((r) => r.id === cur.id) ?? null) : null);
+  const questionSessionId = $derived(childQuestionEntry?.childId ?? sessionId);
+  const questionAgent = $derived(childQuestionEntry?.childTitle ?? agent);
+  const headline = $derived(cur ? attentionHeadline(cur, curOrigin === 'child' && cur.childTitle ? cur.childTitle : agent) : '');
   const mac = isMacPlatform();
   const hover = !isTouchFirst();
+
+  // OT-36.01/.04/.12/.13/.14: Narrow/coarse viewports or active phoneHandoff
+  // mount MobileApprovalCard with verified machine identity, draft sync, and
+  // press-and-hold confirmation aborted across reconnects.
+  const actionGuard = createRemoteActionGuard();
+  const ownerId = $derived(auth.isImpersonating ? undefined : auth.me?.id);
+  const routeTarget = $derived(router.phoneHandoff?.entityId === sessionId ? router.phoneHandoff : null);
+  const liveThread = $derived(curOrigin === 'agent' && cur?.kind !== 'secret'
+    ? eligibleThread(ownerId, runtimeThreads.get(sessionId), requests, cur?.id) : null);
+  const lookupKey = $derived(!router.phoneHandoff && liveThread && !phoneDevice.isPairedPhone
+    ? JSON.stringify([ownerId, sessionId, liveThread.workspace_id, liveThread.last_sequence, cur?.id]) : '');
+  let lookup = $state.raw<{ key: string; target: HandoffBinding | null; error?: string } | null>(null);
+  const checking = $derived(!!lookupKey && lookup?.key !== lookupKey);
+  const lookupError = $derived(lookupKey && lookup?.key === lookupKey ? lookup.error : undefined);
+  const target = $derived(routeTarget ?? (lookupKey && lookup?.key === lookupKey ? lookup.target : null));
+  const phoneHandoff = $derived(dockHandoff(target, ownerId, liveThread, requests, cur?.id));
+  const useMobileCard = $derived(!!phoneHandoff || (!!approval && (viewport.isPhone || !hover || phoneDevice.isPairedPhone)));
+  const draftKey = $derived(JSON.stringify([ownerId, sessionId, cur?.id, phoneHandoff?.handoffId, phoneHandoff?.revision]));
+  const decisionKey = $derived(phoneHandoff ? `${phoneHandoff.handoffId}:${phoneHandoff.revision}` : `${sessionId}:${cur?.id}`);
+  let verifiedMachine = $state.raw<MachineIdentity | null>(null);
+  let reconnectEpoch = $state(0);
+  let mobileDrafts = $state<Record<string, string>>({});
+  let savedMobileDrafts = $state<Record<string, string>>({});
+  let mobileDraftSaving = $state<Record<string, boolean>>({});
+  let mobileDraftNotice = $state<Record<string, string>>({});
+  let mobileDivergentNotice = $state<Record<string, string | null>>({});
+  let mobileBusy = $state(false);
+  let mobileMachineError = $state('');
+  let readyKey = $state('');
+  let retryLoad = $state(0);
+  let reselectRequested = false;
+  function retryVerification(): void {
+    reselectRequested = true;
+    retryLoad += 1;
+  }
+  let disposed = false;
+  onDestroy(() => { disposed = true; });
+
+  const isTextOnlyHandoffQuestion = $derived(
+    !!phoneHandoff && !!question?.questions?.length && question.questions.every(q => q.kind === 'text'),
+  );
+  // The QR sheet may have created a handoff while the dock stayed mounted.
+  // Re-resolve on close, without storing any private draft in the lookup state.
+  $effect(() => {
+    const key = lookupKey;
+    const sheet = handoffSheet.request?.route === `threads/${sessionId}`;
+    void retryLoad;
+    if (!key || sheet) { lookup = null; return; }
+    const thread = untrack(() => liveThread)!;
+    const controller = new AbortController();
+    const signal = controller.signal;
+    lookup = null;
+    void (async () => {
+      try {
+        await phoneDevice.ensure();
+        if (signal.aborted || phoneDevice.isPairedPhone) return;
+        const snap = await phoneApi.handoffByEntity({
+          entity_kind: 'thread', entity_id: thread.id, revision: String(thread.last_sequence),
+        }, signal);
+        if (!signal.aborted) lookup = { key, target: snap ? desktopHandoff(snap, thread) : null };
+      } catch (error) {
+        if (!signal.aborted) lookup = { key, target: null, error: loadErrorText(error) };
+      }
+    })();
+    return () => controller.abort();
+  });
+
+  $effect(() => {
+    if (!useMobileCard) return;
+    return trackLocalEdits('Mobile approval draft', () => ({
+      dirty: Object.entries(mobileDrafts).some(([id, v]) => v !== (savedMobileDrafts[id] ?? '')),
+      saving: Object.values(mobileDraftSaving).some(Boolean),
+      pending: mobileBusy,
+    }));
+  });
+
+  async function verifyMobileMachine(reselect = false): Promise<MachineIdentity> {
+    const target = phoneHandoff;
+    const epoch = reconnectEpoch;
+    const key = draftKey;
+    const current = () => !disposed && key === draftKey && epoch === reconnectEpoch && target === phoneHandoff;
+    try {
+      const machine = await verifyReconnectIdentity(actionGuard, async () => {
+        // Native shells have no web origin. Use the daemon's configured serving
+        // URL on a local desktop, never a destination supplied by a deep link.
+        const local = location.protocol === 'tauri:' || location.protocol === 'file:'
+          || (location.origin === daemonOrigin() && location.hostname === '127.0.0.1');
+        const origin = local && !phoneDevice.isPairedPhone
+          ? (await phoneApi.status()).serving?.url ?? daemonOrigin() : location.origin;
+        const verified = await phoneApi.identity(origin);
+        if (target && verified.machineId !== target.machineId) throw new Error('Reopen the request on the original Mac.');
+        if (reselect && current() && actionGuard.requiresReselection
+          && (!verifiedMachine || sameMachineIdentity(verifiedMachine, verified))) actionGuard.reselectMachine(verified);
+        return verified;
+      });
+      if (!current()) throw new Error('The request changed.');
+      verifiedMachine = machine;
+      mobileMachineError = '';
+      return machine;
+    } catch (error) {
+      if (current()) { readyKey = ''; mobileMachineError = loadErrorText(error); }
+      throw error;
+    }
+  }
+
+  $effect(() => {
+    if ((!useMobileCard && !lookupKey) || typeof window === 'undefined') return;
+    const onConnection = (): void => {
+      reconnectEpoch += 1;
+      if (lookupKey) retryLoad += 1;
+    };
+    window.addEventListener('offline', onConnection);
+    window.addEventListener('online', onConnection);
+    return () => {
+      window.removeEventListener('offline', onConnection);
+      window.removeEventListener('online', onConnection);
+    };
+  });
+
+  $effect(() => {
+    if (!useMobileCard || checking || lookupError || (routeTarget && !phoneHandoff && curOrigin === 'agent')) return;
+    const target = phoneHandoff;
+    const key = draftKey;
+    const epoch = reconnectEpoch;
+    void retryLoad;
+    mobileMachineError = '';
+    readyKey = '';
+    let canceled = false;
+    void (async () => {
+      try {
+        const retry = reselectRequested;
+        reselectRequested = false;
+        await verifyMobileMachine(retry);
+        if (canceled) return;
+        if (!target?.handoffId) { readyKey = key; return; }
+        const [snap, { device }] = await Promise.all([
+          api.bg.get<PhoneHandoffSnapshot>(`/phone/handoffs/${encodeURIComponent(target.handoffId)}`),
+          currentPhoneDevice(),
+        ]);
+        if (canceled || key !== draftKey || epoch !== reconnectEpoch) return;
+        if (!matchesHandoff(snap, target)) throw new Error('The handoff changed. Open a new link.');
+        if (snap.accepted_answer) throw new Error('This request already has an answer. Refresh the thread.');
+        const draft = device ? snap.phone_draft : snap.desktop_draft;
+        if (draft && draft.base_revision !== target.revision) throw new Error('This draft belongs to another revision.');
+        const initial = draft?.text ?? '';
+        if (mobileDrafts[key] === undefined) {
+          mobileDrafts[key] = initial;
+          savedMobileDrafts[key] = initial;
+        }
+        mobileDivergentNotice[key] = snap.has_divergent_drafts ? 'Desktop and phone drafts differ. Review before sending.' : null;
+        readyKey = key;
+      } catch (e) {
+        if (!canceled) mobileMachineError = loadErrorText(e);
+      }
+    })();
+    return () => { canceled = true; };
+  });
+
+  async function saveMobileDraft(itemId: string, note: string): Promise<void> {
+    const target = phoneHandoff;
+    const key = draftKey;
+    const epoch = reconnectEpoch;
+    if (!target?.handoffId || readyKey !== key || cur?.id !== itemId || mobileBusy || mobileDraftSaving[key]) return;
+    mobileDraftSaving[key] = true;
+    mobileDraftNotice[key] = '';
+    try {
+      const machine = await verifyMobileMachine();
+      if (disposed || key !== draftKey || epoch !== reconnectEpoch || target !== phoneHandoff) return;
+      // Leave surface selection to the server's authenticated credential.
+      await authedResponse(`/phone/handoffs/${encodeURIComponent(target.handoffId)}/draft`, {
+        method: 'POST',
+        headers: machineIdentityHeaders(machine),
+        contentType: 'application/json',
+        body: JSON.stringify({ text: note, base_revision: target.revision }),
+      });
+      savedMobileDrafts[key] = note;
+      mobileDraftNotice[key] = 'Draft saved.';
+    } catch (e) {
+      mobileDraftNotice[key] = `Draft kept on this device. ${loadErrorText(e)}`;
+    } finally {
+      mobileDraftSaving[key] = false;
+    }
+  }
+
+  async function mobileDecision(
+    requestId: string, idempotencyKey: string, text: string, submit: () => Promise<void>,
+  ): Promise<boolean> {
+    const key = draftKey;
+    const target = phoneHandoff;
+    const epoch = reconnectEpoch;
+    const current = () => !disposed && key === draftKey && cur?.id === requestId
+      && epoch === reconnectEpoch && target === phoneHandoff && useMobileCard && readyKey === key;
+    if (!current() || mobileBusy || mobileDraftSaving[key]) return false;
+    mobileBusy = true;
+    mobileDraftNotice[key] = '';
+    try {
+      const machine = await verifyMobileMachine();
+      if (!current()) return false;
+      if (target?.handoffId) {
+        const handoffId = target.handoffId;
+        const outcome = await actionGuard.dispatch(
+          { id: `dock:${idempotencyKey}`, kind: 'api', target: machine, payload: { handoffId, requestId } },
+          async ({ headers, signal }): Promise<PhoneAnswerOutcome> => {
+            const response = await authedResponse(`/phone/handoffs/${encodeURIComponent(handoffId)}/answer`, {
+              method: 'POST', headers, signal, contentType: 'application/json',
+              body: JSON.stringify({ text, expected_revision: target.revision, idempotency_key: idempotencyKey }),
+            });
+            return response.json();
+          },
+        );
+        if (!current()) return false;
+        if (!newlyAccepted(outcome, target, idempotencyKey, text)) {
+          throw new Error('This handoff could not be confirmed. Refresh the thread before answering again.');
+        }
+      }
+      await submit();
+      delete mobileDrafts[key];
+      delete savedMobileDrafts[key];
+      return true;
+    } catch (e) {
+      mobileDraftNotice[key] = loadErrorText(e);
+      return false;
+    } finally {
+      mobileBusy = false;
+    }
+  }
+
+  async function handleMobileApprove(
+    req: PendingApproval, payload: { idempotencyKey: string; note: string; decision?: string },
+  ): Promise<void> {
+    const decision = mobileApprovalDecision(req.options, payload.decision);
+    if (!decision || !req.canRespond || payload.idempotencyKey !== decisionKey) return;
+    const key = decision === 'accept' ? decisionKey : `${decision}:${decisionKey}`;
+    await mobileDecision(req.requestId, key, payload.note.trim() || (decision === 'accept' ? 'Approved on mobile' : decision),
+      () => answer(req.requestId, decision));
+  }
+
+  async function handleMobileDeny(req: PendingApproval): Promise<void> {
+    const decision = keyDecision(req.options, 'decline');
+    if (!decision || !req.canRespond) return;
+    await mobileDecision(req.requestId, `decline:${decisionKey}`, 'Declined', () => answer(req.requestId, decision));
+  }
+
+  // Choice and URL questions keep the native form, including option and URL
+  // validation. Both forms commit through the same guarded handoff receipt.
+  async function guardQuestion(
+    req: RuntimeRequest, value: QuestionAnswer[] | 'decline' | 'cancel', submit: () => Promise<void>,
+  ): Promise<boolean> {
+    if (!phoneHandoff || req !== question || !req.questions?.length) return false;
+    if (typeof value === 'string') {
+      return mobileDecision(req.id, `${value}:${decisionKey}`, value === 'decline' ? 'Declined' : 'Canceled', submit);
+    }
+    const error = questionAnswerError(req.questions, value);
+    if (error) { mobileDraftNotice[draftKey] = error; return false; }
+    const text = req.questions.length === 1 && value[0]?.type === 'text' && value[0].text.trim()
+      ? value[0].text.trim() : JSON.stringify({ answers: value });
+    return mobileDecision(req.id, decisionKey, text, submit);
+  }
+
+  async function mobileQuestion(
+    req: RuntimeRequest, payload?: { idempotencyKey: string; note: string; answers?: Record<string, string> },
+  ): Promise<void> {
+    if (!isTextOnlyHandoffQuestion || (payload && payload.idempotencyKey !== decisionKey)) return;
+    const answers = payload ? textAnswers(req.questions ?? [], payload.note, payload.answers) : null;
+    if (payload && !answers) {
+      mobileDraftNotice[draftKey] = 'Answer every required question.';
+      return;
+    }
+    const thread = questionSessionId;
+    await guardQuestion(req, answers ?? 'decline', async () => {
+      if (answers) await runtimeThreads.respondQuestion(thread, req.id, answers);
+      else await runtimeThreads.dismissQuestion(thread, req.id, 'decline');
+      onanswered();
+    });
+  }
 
   // A new request takes focus — its primary action, or a question's first
   // field — unless the person is typing in the composer or works elsewhere
@@ -69,6 +375,7 @@
   let focusedFor: string | null = null;
   $effect(() => {
     // Once its controls are drawn (the approval / question may land a tick after the item).
+    if (checking || lookupError || (useMobileCard && readyKey !== draftKey)) return;
     const id = cur && (approval || question || cur.kind === 'secret') ? cur.id : null;
     if (!id || id === focusedFor || !root) return;
     focusedFor = id;
@@ -85,18 +392,18 @@
     requestAnimationFrame(take);
   });
 
-  // Screen readers hear a new request once, assertively (it blocks the agent).
+  // Screen readers hear a new request once, assertively (it blocks the agent),
+  // explicitly distinguishing Agent, Child agent, and MCP origins (OT-03.27).
   const say = announceEdge();
   $effect(() => {
-    const first = list[0];
-    say(first ? `${attentionHeadline(first, agent)}${first.kind === 'approval' ? ' — approval needed' : ''}` : '', { assertive: true });
+    say(cur ? attentionKeyboardAnnouncement(cur, agent, idx, list.length) : '', { assertive: true });
   });
 
   let root = $state<HTMLDivElement | null>(null);
   let rowRef = $state<{ respond: (d: ApprovalDecision) => Promise<void> } | null>(null);
   let maxH = $state<number | null>(null);
 
-  // Cap: a share of the pane (60 % on touch, 45 % with a pointer), and never
+  // Cap: a share of the pane with extra space for touch controls, and never
   // more than leaves the composer and a sliver of timeline on screen.
   $effect(() => {
     const el = root;
@@ -107,7 +414,7 @@
       // A question form gets all the room above the (one-row) composer on a
       // phone, so it scrolls with the page instead of inside a box.
       const coarse = !!matchMedia?.('(pointer: coarse)').matches;
-      const share = coarse ? (cur?.kind === 'question' ? 1 : 0.6) : 0.45;
+      const share = useMobileCard && (coarse || viewport.isPhone) ? 0.76 : coarse ? (cur?.kind === 'question' ? 1 : 0.6) : 0.45;
       const h = pane.clientHeight;
       const room = h - (composer?.offsetHeight ?? 0) - 48;
       const approvalOnPhone = cur?.kind === 'approval' && (coarse || viewport.isPhone);
@@ -160,8 +467,15 @@
     e.preventDefault();
     e.stopPropagation();
     if (action === 'next' || action === 'prev') picked = stepId(list, picked, action === 'next' ? 1 : -1);
+    else if (action === 'first') picked = list[0]?.id ?? null;
+    else if (action === 'last') picked = list[list.length - 1]?.id ?? null;
+    else if (action === 'jump-agent') picked = nextItemIdByOrigin(list, picked, 'agent') ?? picked;
+    else if (action === 'jump-child') picked = nextItemIdByOrigin(list, picked, 'child') ?? picked;
+    else if (action === 'jump-mcp') picked = nextItemIdByOrigin(list, picked, 'mcp') ?? picked;
     else if (action === 'send') root?.querySelector('form')?.requestSubmit();
     else if (approval) {
+      // Mobile approval requires the deliberate hold, even with a keyboard.
+      if (checking || lookupError || useMobileCard || routeTarget) return true;
       const d = keyDecision(approval.options, action);
       if (d) void (rowRef ? rowRef.respond(d) : answer(approval.requestId, d));
     }
@@ -189,12 +503,16 @@
     aria-label="Waiting for you"
     data-testid="runtime-attention"
     data-kind={cur.kind}
+    data-origin={curOrigin}
     data-count={list.length}
     style:max-block-size={maxH ? `${maxH}px` : undefined}
     bind:this={root}
   >
     <div class="ad-head">
       <Icon name={cur.kind === 'approval' ? 'shield' : cur.kind === 'secret' ? 'lock' : 'comment'} size={13} />
+      <span class="ad-origin ad-origin-{curOrigin}" data-testid="runtime-attention-origin" title="Request source ({attentionOriginLabel(curOrigin)})">
+        {attentionOriginLabel(curOrigin)}
+      </span>
       <span class="ad-title ellipsis" dir="auto">
         <strong>{headline}</strong>{#if question}{@const q = question.question_title ?? question.questions?.[0]?.header}{#if q}<span class="ad-what"> · {q}</span>{/if}{/if}
         {#if cwd && approval?.kind === 'command'}
@@ -214,6 +532,13 @@
           <button type="button" class="icon-btn ad-nav" aria-label="Next request" title="Next request" onclick={() => (picked = stepId(list, picked, 1))}><Icon name="chevronRight" size={12} /></button>
         </span>
       {/if}
+      {#if mixedOrigins}
+        <span class="ad-origin-keys" aria-label="Jump by request origin: 1 Agent, 2 Child, 3 MCP">
+          {#if originCounts.agent > 0}<button type="button" class="ad-okey" class:active={curOrigin === 'agent'} title="Jump to Agent request (1)" onclick={() => (picked = nextItemIdByOrigin(list, picked, 'agent') ?? picked)}>1 Agent ({originCounts.agent})</button>{/if}
+          {#if originCounts.child > 0}<button type="button" class="ad-okey" class:active={curOrigin === 'child'} title="Jump to Child agent request (2)" onclick={() => (picked = nextItemIdByOrigin(list, picked, 'child') ?? picked)}>2 Child ({originCounts.child})</button>{/if}
+          {#if originCounts.mcp > 0}<button type="button" class="ad-okey" class:active={curOrigin === 'mcp'} title="Jump to MCP request (3)" onclick={() => (picked = nextItemIdByOrigin(list, picked, 'mcp') ?? picked)}>3 MCP ({originCounts.mcp})</button>{/if}
+        </span>
+      {/if}
       {#if onjump && cur.kind === 'approval' && !isMcpAsk(cur.id)}
         <button type="button" class="btn small ghost ad-jump" title="Show where the agent asked" data-testid="runtime-attention-jump" onclick={() => onjump?.(curId)}>Show</button>
       {/if}
@@ -221,12 +546,61 @@
     {#if folderFor === curId && cwd && approval?.kind === 'command'}
       <div class="ad-path" data-testid="approval-full-folder" dir="ltr">{cwd}</div>
     {/if}
-    {#key cur.id}
-      <div class="ad-body" class:ad-form={cur.kind === 'question'}>
-        {#if approval}
-          <RuntimeApprovalRow bind:this={rowRef} {approval} onrespond={answer} docked hints={hover} {mac} />
+    {#key draftKey}
+      {@const key = draftKey}
+      <div class="ad-body" class:ad-form={cur.kind === 'question'} class:ad-mobile={useMobileCard}>
+        {#if lookupError || (useMobileCard && mobileMachineError)}
+          <LoadState what="the connected computer" variant="compact" error={lookupError || mobileMachineError}
+            empty onretry={retryVerification} />
+        {:else if routeTarget && !phoneHandoff && curOrigin === 'agent' && cur.kind !== 'secret'}
+          <p use:announceShown={'This handoff no longer matches a single request.'}>This handoff no longer matches a single request. Open the thread directly to review it.</p>
+        {:else if checking || (useMobileCard && (readyKey !== key || !verifiedMachine))}
+          <p>Checking the request…</p>
+        {:else if approval}
+          <RuntimeApprovalRow
+            bind:this={rowRef}
+            {approval}
+            onrespond={answer}
+            docked
+            hints={hover}
+            {mac}
+            mobileCard={useMobileCard}
+            machine={verifiedMachine}
+            idempotencyKey={decisionKey}
+            bind:draft={() => mobileDrafts[key] ?? '', (text: string) => (mobileDrafts[key] = text)}
+            draftSaving={!!mobileDraftSaving[key]}
+            draftNotice={mobileDraftNotice[key] ?? null}
+            divergentDraftNotice={mobileDivergentNotice[key] ?? null}
+            {reconnectEpoch}
+            onSaveDraft={phoneHandoff?.handoffId ? (note) => void saveMobileDraft(approval.requestId, note) : undefined}
+            onMobileApprove={(payload) => handleMobileApprove(approval, payload)}
+            onMobileDeny={() => handleMobileDeny(approval)}
+          />
+        {:else if question && isTextOnlyHandoffQuestion && verifiedMachine}
+          {@const fields = question.questions ?? []}
+          {@const multiple = fields.length > 1}
+          <MobileApprovalCard
+            title={question.question_title ?? question.questions?.[0]?.header ?? 'Question'}
+            prompt={question.questions?.map((q) => q.prompt).filter(Boolean).join('\n') || 'Respond to this question from your phone.'}
+            diff=""
+            machine={verifiedMachine}
+            idempotencyKey={decisionKey}
+            questions={fields}
+            bind:draft={() => multiple ? '' : mobileDrafts[key] ?? '', (text: string) => { if (!multiple) mobileDrafts[key] = text; }}
+            bind:answers={() => multiple ? draftAnswers(mobileDrafts[key] ?? '', fields) : undefined,
+              (answers: Record<string, string> | undefined) => { if (multiple) mobileDrafts[key] = JSON.stringify({ answers }); }}
+            disabled={mobileBusy || !!mobileDraftSaving[key]}
+            {reconnectEpoch}
+            divergentDraftNotice={mobileDivergentNotice[key] ?? null}
+            onSaveDraft={() => void saveMobileDraft(question.id, mobileDrafts[key] ?? '')}
+            onapprove={(payload) => void mobileQuestion(question, payload)}
+            ondeny={() => void mobileQuestion(question)}
+          />
+          {#if mobileDraftNotice[key]}<p use:announceShown={mobileDraftNotice[key]}>{mobileDraftNotice[key]}</p>{/if}
         {:else if question}
-          {#if QuestionCardView.component}<QuestionCardView.component request={question} {sessionId} {agent} {onanswered} docked />{/if}
+          {#if QuestionCardView.component}<QuestionCardView.component request={question} sessionId={questionSessionId} agent={questionAgent} {onanswered}
+            guardSubmit={phoneHandoff ? guardQuestion : undefined} docked />{/if}
+          {#if phoneHandoff && mobileDraftNotice[key]}<p use:announceShown={mobileDraftNotice[key]}>{mobileDraftNotice[key]}</p>{/if}
         {:else if cur.kind === 'secret' && secret}
           <RuntimeSecretCard request={secret} docked />
         {/if}
@@ -249,6 +623,32 @@
     font-size: var(--fs-s);
     overflow: hidden;
   }
+  .ad-origin {
+    display: inline-flex;
+    align-items: center;
+    padding-block: 1px;
+    padding-inline: 6px;
+    border-radius: var(--radius-s);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+  .ad-origin-agent { background: var(--accent-soft); color: var(--accent-text); }
+  .ad-origin-child { background: var(--info-soft); color: var(--info); }
+  .ad-origin-mcp { background: var(--warning-soft); color: var(--warning); }
+  .ad-origin-keys { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  .ad-okey {
+    padding-block: 2px;
+    padding-inline: 6px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    background: var(--surface);
+    color: var(--text-dim);
+    font: inherit;
+    font-size: var(--fs-xs);
+    cursor: pointer;
+  }
+  .ad-okey.active { border-color: var(--accent-solid); color: var(--accent-text); background: var(--accent-soft); }
   .ad[data-kind='question'] {
     border-color: color-mix(in srgb, var(--accent-solid) 45%, var(--border));
     background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface));
@@ -339,6 +739,9 @@
   }
   .ad-body.ad-form {
     flex: 1 1 auto;
+  }
+  .ad-body.ad-mobile {
+    overflow-y: auto;
   }
   @media (pointer: coarse) {
     .ad-nav,

@@ -196,7 +196,7 @@ test('G8: a slow search that answers after a newer one cannot replace its result
   assert.equal(signals[0].aborted, true, 'the superseded request is cancelled');
   slow.resolve({ items: [{ path: 'fo' }], truncated: false });
   await first;
-  assert.deepEqual(h.searchResults, [{ path: 'foo_bar' }]);
+  assert.deepEqual(Array.from(h.searchResults), [{ path: 'foo_bar' }]);
   assert.equal(h.searchLoading, false);
 });
 

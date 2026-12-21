@@ -171,9 +171,9 @@
     };
   }
 </script>
-<div class="media-stage">
+<div class="media-stage" style:aspect-ratio={`${source.width} / ${source.height}`}>
   {@render children()}
-<svg class="annotation-overlay" class:can-draw={allowed} bind:this={svgEl} viewBox={`0 0 ${source.width} ${source.height}`} aria-label={`Annotations on ${source.title}`} role="img" onpointerdown={begin} onpointermove={move} onpointerup={finish} onpointercancel={cancelStroke}>
+<svg class="annotation-overlay" class:can-draw={allowed} bind:this={svgEl} preserveAspectRatio="xMidYMid meet" viewBox={`0 0 ${source.width} ${source.height}`} aria-label={`Annotations on ${source.title}`} role="img" onpointerdown={begin} onpointermove={move} onpointerup={finish} onpointercancel={cancelStroke}>
   {#each marks as mark (mark.id)}
     {#if mark.tool === 'pointer' && mark.points[0]}<circle cx={mark.points[0].x * source.width} cy={mark.points[0].y * source.height} r={Math.max(6, source.width / 100)}><title>{memberNameById.get(mark.member_id) ?? 'Participant'}’s pointer</title></circle>
     {:else if mark.tool === 'highlight' && mark.points.length === 2}<rect class="highlight" x={Math.min(mark.points[0].x, mark.points[1].x) * source.width} y={Math.min(mark.points[0].y, mark.points[1].y) * source.height} width={Math.abs(mark.points[1].x - mark.points[0].x) * source.width} height={Math.abs(mark.points[1].y - mark.points[0].y) * source.height} />{:else}<polyline points={polyline(mark.points)} />{/if}
@@ -191,6 +191,7 @@
 {/if}
 </div>
 <div class="annotation-tools">
+  {#if marks.length}<span>{[...new Set(marks.map(mark => memberNameById.get(mark.member_id) ?? 'Participant'))].join(', ')} marked {memberNameById.get(source.member_id) ?? 'a participant'}’s {source.title}</span>{/if}
   {#if allowed}<div class="tools" role="group" aria-label="Annotation tool">
     {#each ['pointer', 'highlight', 'pen'] as value}<button class="btn small" aria-pressed={tool === value} onclick={() => tool = value as RoomAnnotationTool}>{value === 'pointer' ? 'Point' : value === 'highlight' ? 'Highlight' : 'Draw'}</button>{/each}
     <button class="btn small" onclick={() => send({type: 'undo_annotation', source_id: source.id})}>Undo my mark</button>
@@ -215,7 +216,7 @@
   .annotation-overlay.can-draw { pointer-events: auto; touch-action: none; cursor: crosshair; }
   polyline { vector-effect: non-scaling-stroke; stroke-linecap: round; stroke-linejoin: round; } .highlight { stroke: var(--warning); fill: var(--warning-soft); stroke-width: 2px; } circle { fill: var(--accent-soft); }
   .annotation-tools, .tools, .requests { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-  .media-stage { position: relative; aspect-ratio: 16/9; min-height: 120px; }
+  .media-stage { position: relative; max-height: 42vh; margin-inline: auto; }
   .annotation-tools, .requests { background: var(--surface); padding: 8px; font-size: var(--fs-s); overflow-wrap: anywhere; }
   .requests:empty { display: none; }
   .requests :global(button) { height: auto; min-height: 22px; white-space: normal; text-align: start; max-width: 100%; }

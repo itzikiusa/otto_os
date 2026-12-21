@@ -43,14 +43,10 @@ export interface GroupLagDeltasResp {
 // ---- Schema registry version history & compat --------------------------------
 
 export type {
+  BrokerCompatCheckResp as CompatCheckResp,
   BrokerSchemaVersion as SchemaVersion,
   BrokerSchemaVersionDetail as SchemaVersionDetail,
 } from '../../lib/api/types';
-
-export interface CompatCheckResp {
-  compatible: boolean;
-  messages: string[];
-}
 
 // ---- DLQ / Replay ------------------------------------------------------------
 
@@ -72,6 +68,7 @@ export type { ReplayPrefill } from './messagePrefill';
 
 /** Cross-tab jump from Consumer Groups into TopicDetail at a specific partition & offset. */
 export interface TopicJumpTarget {
+  latest?: boolean;
   topic: string;
   partition: number;
   offset: number;

@@ -386,12 +386,13 @@ impl RetentionRepo {
     /// agent). Past the window, `POST /reviews/{id}/agents/{i}/retry` falls
     /// back to its existing "prompt unavailable" path.
     async fn delete_review_artifacts(&self, table: &str, cutoff: &str) -> Result<u64> {
+        let links = crate::storage::REVIEW_LINKS;
         // `table` is a compile-time constant from `prune`, never input.
         let q = format!(
             "DELETE FROM {table} WHERE rowid IN \
              (SELECT a.rowid FROM {table} a LEFT JOIN pr_reviews r ON r.id = a.review_id \
               WHERE a.created_at < ? \
-                AND (r.id IS NULL OR r.status IN ('done','error','cancelled')) \
+                AND a.review_id NOT IN ({links}) AND (r.id IS NULL OR r.status IN ('done','error','cancelled')) \
               LIMIT {BATCH})"
         );
         let mut total = 0u64;

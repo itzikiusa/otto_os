@@ -7,7 +7,7 @@ import { getCollator } from '../intlCache.ts';
 
 import type { ApiAuth, ApiCollection, ApiKeyVal } from './types';
 
-/** Built-ins the daemon generates at send time (they always win). */
+/** Built-ins the daemon generates at send time when no session or environment overrides them. */
 export const DYNAMIC_VARS: Record<string, string> = {
   $guid: 'a new random UUID for every send',
   $randomUUID: 'a new random UUID for every send',
@@ -50,10 +50,10 @@ export function varNames(...texts: (string | undefined | null)[]): string[] {
  *  Matches `crates/otto-apiclient/src/engine/vars.rs` ("USER/ENV variables win
  *  over the built-in dynamics"). */
 export function resolveVarForSend(name: string, runtime: Record<string, string>, env: VarEnv | null): VarResolution {
-  if (name in runtime) return { name, kind: 'session', value: runtime[name], detail: 'Session variable (set by hand or by a script; overrides the environment)' };
-  if (env && name in env.variables) return { name, kind: 'env', value: env.variables[name], detail: `From the “${env.name}” environment` };
+  if (Object.hasOwn(runtime, name)) return { name, kind: 'session', value: runtime[name], detail: 'Session variable (set by hand or by a script; overrides the environment)' };
+  if (env && Object.hasOwn(env.variables, name)) return { name, kind: 'env', value: env.variables[name], detail: `From the “${env.name}” environment` };
   if (env && env.secret_keys.includes(name)) return { name, kind: 'secret', detail: `Secret in “${env.name}”, stored in the macOS Keychain and filled in only when sent` };
-  if (name in DYNAMIC_VARS) return { name, kind: 'dynamic', detail: `Generated when sent: ${DYNAMIC_VARS[name]}` };
+  if (Object.hasOwn(DYNAMIC_VARS, name)) return { name, kind: 'dynamic', detail: `Generated when sent: ${DYNAMIC_VARS[name]}` };
   return {
     name,
     kind: 'missing',
@@ -63,7 +63,7 @@ export function resolveVarForSend(name: string, runtime: Record<string, string>,
 
 /** Legacy resolver kept for backwards-compatible callers; prefer {@link resolveVarForSend}. */
 export function resolveVar(name: string, runtime: Record<string, string>, env: VarEnv | null): VarResolution {
-  if (name in DYNAMIC_VARS) return { name, kind: 'dynamic', detail: `Generated when sent: ${DYNAMIC_VARS[name]}` };
+  if (Object.hasOwn(DYNAMIC_VARS, name)) return { name, kind: 'dynamic', detail: `Generated when sent: ${DYNAMIC_VARS[name]}` };
   return resolveVarForSend(name, runtime, env);
 }
 
@@ -215,6 +215,37 @@ export function fillKnownVars(s: string, runtime: Record<string, string>, env: V
   return cur;
 }
 
+/** Fallback for mixed good and bad escapes. Consume one Unicode scalar at a
+ * time so a damaged byte can't swallow an adjacent multibyte sequence. */
+function decodeSegment(text: string, onBad?: (offset: number) => void): string {
+  const input = text.replace(/\+/g, ' ');
+  if (!input.includes('%')) return input;
+  try { return decodeURIComponent(input); } catch { /* isolate the bad bytes */ }
+  let result = '';
+  for (let i = 0; i < input.length;) {
+    if (input[i] === '%') {
+      const byte = Number.parseInt(input.slice(i + 1, i + 3), 16);
+      const width = byte >= 240 ? 4 : byte >= 224 ? 3 : byte >= 192 ? 2 : 1;
+      try {
+        result += decodeURIComponent(input.slice(i, i + width * 3));
+        i += width * 3;
+        continue;
+      } catch { onBad?.(i); }
+    }
+    result += input[i++];
+  }
+  return result;
+}
+
+export function decodeDisplayPart(s: string, onBad?: (offset: number) => void): string {
+  let offset = 0;
+  return splitVars(s).map(seg => {
+    const decoded = seg.isVar ? seg.text : decodeSegment(seg.text, i => onBad?.(offset + i));
+    offset += seg.text.length;
+    return decoded;
+  }).join('');
+}
+
 /** One query component, form-encoded the way the daemon sends it (reqwest →
  *  application/x-www-form-urlencoded: space → `+`, only `*-._` and
  *  alphanumerics stay bare). A `{{var}}` left unresolved stays readable. */
@@ -242,9 +273,15 @@ export function fullRequestUrl(
   auth: ApiAuth | null = null,
 ): string {
   const base = fillKnownVars(url.trim(), runtime, env);
+  const component = (row: ApiKeyVal, part: 'key' | 'value') => {
+    const raw = row.query_format?.[part];
+    if (typeof raw === 'string' && !/[&#\s]/.test(raw) && (part !== 'key' || !raw.includes('=')) &&
+        !row[part].includes('{{') && decodeDisplayPart(raw) === row[part]) return raw;
+    return encodeQueryPart(fillKnownVars(row[part], runtime, env));
+  };
   const pairs = query
-    .filter((r) => r.enabled !== false && r.key !== '')
-    .map((r) => `${encodeQueryPart(fillKnownVars(r.key, runtime, env))}=${encodeQueryPart(fillKnownVars(r.value, runtime, env))}`);
+    .filter(r => r.enabled !== false && (r.key.trim() || r.query_format))
+    .map(r => component(r, 'key') + (r.query_format?.bare && !r.value ? '' : '=' + component(r, 'value')));
   if (auth?.type === 'api_key' && auth.in === 'query' && auth.key.trim() !== '') {
     pairs.push(`${encodeQueryPart(fillKnownVars(auth.key, runtime, env))}=${MASKED_VALUE}`);
   }

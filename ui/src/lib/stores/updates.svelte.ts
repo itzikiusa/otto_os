@@ -14,6 +14,7 @@
 // which name what keeps running before the restart. Nothing here restarts on
 // its own.
 
+import { effectiveReadyVersionForReminder, type BackgroundFailureHistory, type RestartDeferral } from '../updateReminder';
 import { isDesktopApp } from '../desktop';
 import { api } from '../api/client';
 import { confirmer } from '../confirm.svelte';
@@ -71,6 +72,8 @@ export interface UpdateState {
   /** Unix seconds of the last finished check. */
   last_check?: number | null;
   last_result?: UpdateResult | null;
+  restart_deferral?: RestartDeferral | null;
+  failure_history?: BackgroundFailureHistory | null;
   release_url?: string | null;
   /** True while checking for a release newer than the already-staged bundle. */
   checking_newer?: boolean;
@@ -96,11 +99,9 @@ export function rowLabel(s: UpdateState | null, failed: UpdateResult | null): st
   return null;
 }
 
-/** The version a downloaded, verified update installs on restart (the
- *  Navigator footer's button, Otto ▸ Restart to Update to …), else null. */
-export function readyVersion(s: UpdateState | null): string | null {
-  if (!s || s.channel !== 'release' || !s.version) return null;
-  return s.phase === 'staged' || s.phase === 'restarting' ? s.version : null;
+/** The Navigator reminder follows the shell's version-specific deferral. */
+export function readyVersion(s: UpdateState | null, nowSecs?: number): string | null {
+  return effectiveReadyVersionForReminder(s, nowSecs);
 }
 
 export type DialogKind = 'checking' | 'uptodate' | 'available' | 'downloading' | 'staged' | 'restarting' | 'error' | 'source' | 'failed';
@@ -203,6 +204,7 @@ class UpdatesStore {
   #toasts = false;
   #impactSeq = 0;
   #restartPending = false;
+  #reminderTimer: ReturnType<typeof setTimeout> | undefined;
 
   /** Read the shell's state once and follow its broadcasts (idempotent).
    *  `toasts`: this window announces how the last update went (main only). */
@@ -235,7 +237,25 @@ class UpdatesStore {
       } else this.failed = r;
     }
     this.state = s;
+    this.#scheduleReminder();
     if (s.phase !== 'staged') { this.#impactSeq++; this.impact = null; }
+  }
+
+  // Expiry alone doesn't trigger a shell broadcast. Invalidate the footer
+  // without replaying the install result or overwriting newer shell state.
+  #scheduleReminder(): void {
+    clearTimeout(this.#reminderTimer);
+    const s = this.state;
+    const deferral = s?.restart_deferral;
+    if (!deferral || s?.phase !== 'staged' || s.version !== deferral.version) return;
+    const remaining = deferral.until_epoch_secs * 1000 - Date.now();
+    if (remaining > 0) {
+      this.#reminderTimer = setTimeout(() => {
+        if (this.state !== s) return;
+        this.state = { ...s };
+        this.#scheduleReminder();
+      }, Math.min(remaining, 2_147_483_647));
+    }
   }
 
   get row(): string | null {
@@ -333,7 +353,9 @@ class UpdatesStore {
    *  running and run a bounded check for an even newer release, let the user
    *  choose when a newer version is available, else confirm once and install. */
   async restartNow(): Promise<void> {
-    if (!isDesktopApp || this.restarting || this.checkingBeforeRestart || this.state?.phase !== 'staged' || !readyVersion(this.state)) return;
+    // Deferrals hide reminders. Settings still lets the user restart explicitly.
+    if (!isDesktopApp || this.restarting || this.checkingBeforeRestart || this.state?.phase !== 'staged'
+      || this.state.channel !== 'release' || !this.state.version) return;
     this.checkingBeforeRestart = true;
     try {
       const tasks: Promise<unknown>[] = [this.loadImpact()];

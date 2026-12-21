@@ -21,9 +21,9 @@ use otto_core::workref::WorkRef;
 use otto_core::Id;
 use otto_state::SettingsRepo;
 use otto_usage::{
-    AttributionDimension, AttributionRow, CcusageCheck, CcusageCheckReq, FeatureUsage, ForecastReq,
-    ForecastResp, MetricPoint, SessionTotals, UsageConfig, UsageEvent, UsageReport, UsageScope,
-    UsageStatus, UsageSummary,
+    AttributionDimension, CcusageCheck, CcusageCheckReq, FeatureUsage, ForecastReq, ForecastResp,
+    MetricPoint, SessionTotals, UsageConfig, UsageEvent, UsageReport, UsageScope, UsageStatus,
+    UsageSummary,
 };
 use serde::Deserialize;
 
@@ -79,7 +79,8 @@ pub async fn status(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<UsageStatus>> {
     let mut st = ctx.usage.status().await;
-    if !user.is_root {
+    if !otto_core::auth::root_authority(&user) {
+        st.scan = None;
         st.binary = None;
         st.version = None;
         st.data_dir = String::new();
@@ -215,7 +216,7 @@ pub struct ReportQuery {
     /// Session leaderboard cap (default 100, max 1000 — the export's).
     pub sessions_limit: Option<u32>,
     pub sessions_offset: Option<u32>,
-    /// Comma list of opt-in tables: daily_models, unmetered_sessions.
+    /// Comma list of opt-in tables: daily_models, unmetered_sessions, breakdown.
     pub include: Option<String>,
 }
 
@@ -259,6 +260,21 @@ pub async fn report(
         .report_snapshot(days, otto_only, scope, opts, history, offset)
         .await
         .map_err(ApiError)?;
+    if q.include
+        .as_deref()
+        .is_some_and(|i| i.split(',').any(|t| t.trim() == "breakdown"))
+    {
+        // The opt-in detail scan may be unavailable on older stores. Keep
+        // the main report usable and distinguish unavailable from empty.
+        if ctx
+            .usage
+            .add_report_breakdown(&mut report, scope, &all_sessions, &ctx.pool, &user.id)
+            .await
+            .is_err()
+        {
+            tracing::warn!("usage: detailed report unavailable");
+        }
+    }
     enrich_sessions(&ctx, &user.id, &mut report.sessions, &all_sessions).await;
     if history {
         let (count, mut rows) = otto_usage::history::unmetered_history(
@@ -281,8 +297,8 @@ pub async fn report(
 }
 
 /// `POST /usage/ccusage-check {days?}` — opt-in cross-check against
-/// `npx ccusage` (root: it runs a local subprocess and reads every
-/// transcript on the machine). Problems come back as `ran: false` + `error`.
+/// sandboxed local ccusage (root only, includes external sessions).
+/// Problems come back as `ran: false` + `error`.
 pub async fn ccusage_check(
     State(ctx): State<ServerCtx>,
     CurrentUser(user): CurrentUser,
@@ -373,6 +389,7 @@ async fn enrich_sessions(
         .map(|s| (s.id.as_str(), s))
         .collect();
     for s in sessions.iter_mut() {
+        s.fallback_priced = s.price_bases.iter().any(|b| b == "fallback");
         let Some(sess) = sess_map.get(s.session_id.as_str()) else {
             s.historical = s.workspace_id != otto_usage::EXTERNAL_WORKSPACE;
             continue;
@@ -392,9 +409,6 @@ async fn enrich_sessions(
             s.title = Some(title.to_string());
         }
         s.kind = Some(session_kind_label(sess));
-        if !s.model.is_empty() && s.cost_usd > 0.0 {
-            s.fallback_priced = !otto_usage::is_priced(&s.model);
-        }
         if let Some(row) = names.remove(&s.session_id) {
             if row.provider == s.provider {
                 s.account_label = row.account_label;
@@ -643,23 +657,23 @@ pub async fn put_config(
     Ok(Json(ctx.usage.status().await))
 }
 
-/// `POST /usage/install` — install/update ClickHouse via the official
-/// installer, then activate the engine and persist the resolved path (root).
-/// The download is large, so this can take a while.
+/// `POST /usage/install` — verify the official ClickHouse release and
+/// persist its path only after successful activation (root).
 pub async fn install(
     State(ctx): State<ServerCtx>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<UsageStatus>> {
     require_root(&user)?;
-    let bin = ctx.usage.install_clickhouse().await.map_err(ApiError)?;
-
-    let mut cfg = load_config(&ctx).await;
-    cfg.enabled = true;
-    cfg.clickhouse_path = Some(bin.display().to_string());
-    save_config(&ctx, &cfg).await?;
-    *USAGE_LABELS_CACHE.lock().unwrap_or_else(|p| p.into_inner()) = None;
-    let _ = ctx.usage.set_retention(cfg.retention_days).await;
-    Ok(Json(ctx.usage.status().await))
+    let engine = Arc::clone(&ctx.usage);
+    engine
+        .install_clickhouse(move |cfg| async move {
+            save_config(&ctx, &cfg).await.map_err(|error| error.0)?;
+            *USAGE_LABELS_CACHE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            Ok(())
+        })
+        .await
+        .map_err(ApiError)?;
+    Ok(Json(engine.status().await))
 }
 
 // ---------------------------------------------------------------------------
@@ -703,7 +717,8 @@ pub async fn budgets(
     // An unreadable stored config is an error (the page shows it with Retry),
     // never an empty, editable "no budgets" form (error-handling-5-07).
     let cfg = gate.try_config().await.map_err(ApiError)?;
-    Ok(Json(gate.status(cfg).await))
+    let status = gate.status(cfg).await;
+    Ok(Json(ctx.usage.budget_view(&ctx.pool, status).await))
 }
 
 /// `PUT /usage/budgets` — replace + persist the budget config (root). Returns the
@@ -718,7 +733,8 @@ pub async fn put_budgets(
     cfg.window_days = budget::budget_window(&cfg);
     let gate = BudgetGate::new(&ctx);
     gate.save_config(&cfg).await.map_err(ApiError)?;
-    Ok(Json(gate.status(cfg).await))
+    let status = gate.status(cfg).await;
+    Ok(Json(ctx.usage.budget_view(&ctx.pool, status).await))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -736,7 +752,13 @@ pub struct IngestUsageReq {
     #[serde(default)]
     pub cache_write_tokens: u64,
     #[serde(default)]
-    pub cost_usd: f64,
+    pub cost_usd: Option<f64>,
+    #[serde(default)]
+    pub cache_write_1h_tokens: u64,
+    #[serde(default)]
+    pub account_id: String,
+    #[serde(default)]
+    pub billing_mode: String,
     #[serde(default)]
     pub duration_ms: u64,
 }
@@ -767,17 +789,27 @@ pub async fn ingest(
         return StatusCode::NO_CONTENT;
     };
 
-    let cost = if req.cost_usd > 0.0 {
-        req.cost_usd
-    } else {
-        otto_usage::estimate_cost(
+    ctx.usage.record(ingest_event(session, req));
+    StatusCode::NO_CONTENT
+}
+
+fn ingest_event(session: otto_core::domain::Session, req: IngestUsageReq) -> UsageEvent {
+    let reported = req.cost_usd.filter(|v| v.is_finite() && *v >= 0.0);
+    let measured = req.input_tokens > 0
+        || req.output_tokens > 0
+        || req.cache_read_tokens > 0
+        || req.cache_write_tokens > 0;
+    let hour = req.cache_write_1h_tokens.min(req.cache_write_tokens);
+    let cost = reported.unwrap_or_else(|| {
+        otto_usage::estimate_cost_with_1h(
             &req.model,
             req.input_tokens,
             req.output_tokens,
             req.cache_read_tokens,
             req.cache_write_tokens,
+            hour,
         )
-    };
+    });
 
     // Resolve work-graph attribution from the session's meta_json["work"]. If
     // absent or malformed the WorkRef defaults to all-None (no dims written).
@@ -805,11 +837,23 @@ pub async fn ingest(
             o
         }
     };
-    ctx.usage.record(UsageEvent {
+    UsageEvent {
         ts: None,
         workspace_id: session.workspace_id,
         session_id: session.id,
         provider: session.provider,
+        price_basis: otto_usage::price_basis(&req.model, reported, measured).into(),
+        priced_as_of: if reported.is_none() && measured {
+            otto_usage::PRICED_AS_OF.into()
+        } else {
+            String::new()
+        },
+        cache_write_1h_tokens: hour,
+        billing_mode: match req.billing_mode.as_str() {
+            "api" | "subscription" => req.billing_mode,
+            _ => String::new(),
+        },
+        account_id: req.account_id.trim().chars().take(128).collect(),
         model: req.model,
         kind: if req.kind.is_empty() {
             "completion".into()
@@ -833,16 +877,23 @@ pub async fn ingest(
         channel: dim_val("channel"),
         review_id: dim_val("review_id"),
         origin,
-    });
-    StatusCode::NO_CONTENT
+    }
 }
+
+#[cfg(test)]
+mod ingest_tests;
 
 // ---------------------------------------------------------------------------
 // Work-graph attribution + cost forecast (B1)
 // ---------------------------------------------------------------------------
 
+mod reconciliation;
+
 #[derive(Debug, Deserialize)]
 pub struct AttributionQuery {
+    pub detail: Option<String>,
+    pub key: Option<String>,
+    pub offset: Option<u32>,
     /// Include all sessions when absent for existing callers.
     pub otto_only: Option<bool>,
     /// Dimension to group by: repo|branch|pr|story|swarm_task|workflow|channel|review|origin
@@ -852,22 +903,44 @@ pub struct AttributionQuery {
 }
 
 /// `GET /usage/attribution?by=<dim>&days=N` — grouped cost/tokens by one
-/// work-graph dimension (root). Filters empty-string keys (un-attributed rows).
+/// work-graph dimension (root). The empty key selects unassigned work.
 pub async fn attribution(
     State(ctx): State<ServerCtx>,
     CurrentUser(user): CurrentUser,
     Query(q): Query<AttributionQuery>,
-) -> ApiResult<Json<Vec<AttributionRow>>> {
+) -> ApiResult<axum::response::Response> {
+    use axum::response::IntoResponse;
     require_root(&user)?;
     let by_str = q.by.as_deref().unwrap_or("origin");
     let dim = AttributionDimension::from_str(by_str).unwrap_or(AttributionDimension::Origin);
     let days = q.days.unwrap_or(30).clamp(1, 3650);
+    let otto_only = q.otto_only.unwrap_or(false);
+    if q.detail.as_deref() == Some("coverage") {
+        return Ok(Json(reconciliation::coverage(&ctx, days, otto_only).await?).into_response());
+    }
+    if q.detail.as_deref() == Some("events") {
+        let mut events = ctx
+            .usage
+            .attribution_events(
+                &dim,
+                days,
+                otto_only,
+                q.key.as_deref().unwrap_or_default(),
+                q.offset.unwrap_or_default(),
+            )
+            .await
+            .map_err(ApiError)?;
+        let more = events.len() > 100;
+        events.truncate(100);
+        reconciliation::links(&ctx, &mut events).await?;
+        return Ok(Json(serde_json::json!({"events":events,"more":more})).into_response());
+    }
     let rows = ctx
         .usage
-        .attribution_scoped(&dim, days, q.otto_only.unwrap_or(false))
+        .attribution_scoped(&dim, days, otto_only)
         .await
         .map_err(ApiError)?;
-    Ok(Json(rows))
+    Ok(Json(rows).into_response())
 }
 
 /// `POST /usage/forecast` — estimate cost before a run (root). Body:
@@ -1094,6 +1167,42 @@ mod scope_tests {
         pool.close().await;
         let err = all_sessions(&ctx).await.unwrap_err();
         assert!(err.0.public_message().contains("session ownership"));
+    }
+
+    #[tokio::test]
+    async fn report_with_breakdown_preserves_scope_when_storage_is_offline() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let pool = crate::test_support::mem_pool().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = ServerCtx::for_tests(&pool, tmp.path()).await;
+        let app = super::read_routes().with_state(ctx);
+        for is_root in [false, true] {
+            let user = otto_core::domain::User {
+                id: "reviewer".into(),
+                username: "reviewer".into(),
+                display_name: "Reviewer".into(),
+                is_root,
+                disabled: false,
+                created_at: chrono::Utc::now(),
+            };
+            let req = Request::builder()
+                .uri("/usage/report?days=7&otto_only=false&include=daily_models,breakdown")
+                .extension(otto_core::auth::AuthUser(user))
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let body: super::UsageReport = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body.days, 7);
+            assert_eq!(body.scope, if is_root { "all" } else { "own" });
+            assert_eq!(body.otto_only, !is_root);
+            assert!(body.breakdown.is_none());
+        }
     }
 
     #[test]

@@ -399,6 +399,7 @@ async fn setup_enforced_env() -> (
             children: Some(vec!["shop".into()]),
             grantable_operations: vec![],
             credential_connection_id: None,
+            metadata: None,
         }];
         policies
             .put_policy(

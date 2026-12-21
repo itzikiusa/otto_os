@@ -350,3 +350,231 @@ async fn maintenance_sweep_times_out_members_and_settles_unconfirmed_audio() {
     room.audio_pending_since = Some(Instant::now());
     assert!(!room.settle_audio());
 }
+
+#[tokio::test]
+async fn partition_and_regrant_reject_every_prior_http_driver_epoch() {
+    let ctx = Fake::new();
+    let reg = &ctx.rooms;
+    let host = reg
+        .create("s", "owner", "Host", "Session", "shell")
+        .await
+        .unwrap();
+    let invite = reg
+        .invite(&host.room_id, "owner", RoomRole::Editor)
+        .await
+        .unwrap();
+    let guest = reg.join(&host.room_id, &invite, "Guest").await.unwrap();
+    reg.admit(
+        &host.room_id,
+        &host.member_id,
+        &guest.member_id,
+        RoomRole::Editor,
+    )
+    .await
+    .unwrap();
+    let shared = reg.get(&host.room_id).await.unwrap();
+    ctx.authority.lock().unwrap().insert(
+        "s".into(),
+        Authority {
+            room_id: host.room_id.clone(),
+            driver: None,
+            epoch: 1,
+        },
+    );
+    let grant = |generation| RoomAction::GrantControl {
+        member_id: guest.member_id.clone(),
+        generation: Some(generation),
+    };
+    let old = {
+        let mut room = shared.lock().await;
+        authority::connect(&ctx, &mut room, &host.member_id)
+            .await
+            .unwrap();
+        authority::connect(&ctx, &mut room, &guest.member_id)
+            .await
+            .unwrap();
+        let effect = room.apply(&host.member_id, grant(1)).unwrap();
+        authority::effect(&ctx, &mut room, effect).await.unwrap();
+        room.grant_epoch
+    };
+    assert!(reg
+        .driver_session(&host.room_id, &guest.token, old)
+        .await
+        .is_ok());
+    authority::disconnect(&ctx, &shared, &guest.member_id, 1).await;
+    assert!(reg
+        .driver_session(&host.room_id, &guest.token, old)
+        .await
+        .is_err());
+    let new = {
+        let mut room = shared.lock().await;
+        assert_eq!(room.driver, host.member_id);
+        authority::connect(&ctx, &mut room, &guest.member_id)
+            .await
+            .unwrap();
+        let effect = room.apply(&host.member_id, grant(2)).unwrap();
+        authority::effect(&ctx, &mut room, effect).await.unwrap();
+        room.grant_epoch
+    };
+    assert!(new > old);
+    for epoch in 0..new {
+        assert!(reg
+            .driver_session(&host.room_id, &guest.token, epoch)
+            .await
+            .is_err());
+    }
+    assert!(reg
+        .driver_session(&host.room_id, &guest.token, new)
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn transcript_only_keeps_the_cursor_across_a_page_of_excluded_events() {
+    use crate::recap::{archive, service, store};
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = Fake {
+        dir: dir.path().to_path_buf(),
+        ..Fake::new()
+    };
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = chrono::Utc::now().to_rfc3339();
+    let archive = store(&ctx)
+        .await
+        .unwrap()
+        .create(RecapMetadata {
+            id: id.clone(),
+            owner_id: "owner".into(),
+            room_id: "fixture-a".into(),
+            session_id: "session".into(),
+            session_title: "Shared terminal".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            status: RecapState::Capturing,
+            capture_epoch: 1,
+            bytes_used: 0,
+            quota_bytes: archive::QUOTA,
+            last_seq: 0,
+            speech_available: true,
+            speech_error: None,
+            summary_status: RecapSummaryStatus::Idle,
+            summary_error: None,
+            summary_through_seq: None,
+        })
+        .unwrap();
+    for payload in [
+        RecapEventData::Terminal {
+            data_base64: "e".repeat(16384),
+        },
+        RecapEventData::Screen {
+            source_id: "screen".into(),
+            source_generation: 1,
+            title: "Excluded".into(),
+            image_id: "image".into(),
+            offset_ms: 0,
+            text: "Excluded".into(),
+        },
+        RecapEventData::Chat {
+            message: RoomMessage {
+                seq: 1,
+                member_id: "editor".into(),
+                name: "Jae".into(),
+                text: "Ready".into(),
+                nonce: "n".into(),
+                created_at: now,
+            },
+        },
+        RecapEventData::Speech {
+            member_id: "owner".into(),
+            member_name: "Lee".into(),
+            sequence: 1,
+            offset_ms: 100,
+            segments: vec![RecapSpeechSegment {
+                start_ms: 0,
+                end_ms: 100,
+                text: "Continue".into(),
+            }],
+        },
+        RecapEventData::Gap {
+            kind: "audio".into(),
+            member_id: None,
+            source_id: None,
+            reason: "Reconnecting".into(),
+        },
+    ] {
+        archive.append(1, payload).unwrap();
+    }
+    archive
+        .transition(&RecapCapture {
+            id: id.clone(),
+            state: RecapState::Stopped,
+            epoch: 2,
+            speech_only: false,
+            pending_jobs: 0,
+            consented_member_ids: vec![],
+            reason: None,
+            started_at: None,
+        })
+        .unwrap();
+    archive
+        .draft(
+            &RecapDraft {
+                overview: "Excluded draft".into(),
+                decisions: vec![],
+                actions: vec![],
+                open_questions: vec![],
+                coverage: vec![],
+                source_event_ids: vec![3, 4],
+            },
+            &mut archive.state.lock().unwrap(),
+        )
+        .unwrap();
+    let page = |after| service::Page {
+        after,
+        limit: 2,
+        transcript_only: true,
+    };
+    assert!(service::detail(&ctx, "editor", &id, page(0)).await.is_err());
+    let first = service::detail(&ctx, "owner", &id, page(0)).await.unwrap();
+    assert_eq!(first.metadata.status, RecapState::Stopped);
+    assert!(first.events.is_empty() && first.draft.is_none());
+    assert_eq!(first.next_cursor, Some(2));
+    let second = service::detail(&ctx, "owner", &id, page(first.next_cursor.unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(second.events.len(), 2);
+    assert!(matches!(
+        second.events[0].payload,
+        RecapEventData::Chat { .. }
+    ));
+    assert!(matches!(
+        second.events[1].payload,
+        RecapEventData::Speech { .. }
+    ));
+    let last = service::detail(&ctx, "owner", &id, page(second.next_cursor.unwrap()))
+        .await
+        .unwrap();
+    assert!(matches!(last.events[0].payload, RecapEventData::Gap { .. }));
+    assert!(matches!(
+        last.events[1].payload,
+        RecapEventData::Capture { .. }
+    ));
+    assert_eq!(last.next_cursor, None);
+    let original = service::detail(
+        &ctx,
+        "owner",
+        &id,
+        service::Page {
+            transcript_only: false,
+            ..page(0)
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(original.events.len(), 2);
+    assert!(original.draft.is_some());
+    assert!(
+        serde_json::to_vec(&first).unwrap().len()
+            < serde_json::to_vec(&original).unwrap().len() / 4
+    );
+}

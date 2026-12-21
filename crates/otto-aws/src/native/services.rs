@@ -477,8 +477,58 @@ pub async fn s3_head_object(t: &Target, bucket: &str, key: &str) -> Result<Value
     if let Some(sc) = h("x-amz-storage-class") {
         out.insert("StorageClass".into(), Value::String(sc));
     }
+    for (header, field) in [
+        ("x-amz-version-id", "VersionId"),
+        ("x-amz-restore", "Restore"),
+        ("x-amz-archive-status", "ArchiveStatus"),
+    ] {
+        if let Some(value) = h(header) {
+            out.insert(field.into(), Value::String(value));
+        }
+    }
     out.insert("Metadata".into(), Value::Object(metadata));
     Ok(Value::Object(out))
+}
+
+/// A retry is safe only if the response is exactly the immutable version
+/// and byte interval requested. A server ignoring Range must not append data.
+pub(crate) async fn version_chunk(
+    t: &Target,
+    bucket: &str,
+    key: &str,
+    version: &str,
+    offset: u64,
+    total: u64,
+) -> Result<Vec<u8>> {
+    let len = (total - offset).min(8 * 1024 * 1024);
+    let end = offset + len - 1;
+    let range = format!("bytes {offset}-{end}/{total}");
+    let (status, headers, bytes, _) = s3_bucket_request(
+        t,
+        bucket,
+        "GET",
+        key,
+        &[("versionId".into(), version.into())],
+        &[("range".into(), format!("bytes={offset}-{end}"))],
+        len as usize + 65536,
+    )
+    .await?;
+    if matches!(status, 429 | 500 | 502 | 503 | 504) {
+        return Err(otto_core::Error::Upstream(format!(
+            "Transient S3 range failure (HTTP {status})"
+        )));
+    }
+    if status != 206
+        || headers
+            .get("x-amz-version-id")
+            .and_then(|h| h.to_str().ok())
+            != Some(version)
+        || headers.get("content-range").and_then(|h| h.to_str().ok()) != Some(range.as_str())
+        || bytes.len() as u64 != len
+    {
+        return Err(otto_core::Error::Invalid(format!("S3 did not return the requested version and byte range (HTTP {status}). Download stopped.")));
+    }
+    Ok(bytes)
 }
 
 /// Native ranged `GetObject` streamed directly into memory (eliminates temp
@@ -1039,6 +1089,45 @@ mod ic5_tests {
             region: "us-east-1".into(),
             endpoint: Some(endpoint),
         }
+    }
+
+    #[tokio::test]
+    async fn versioned_range_resumes_after_disconnect_and_rejects_other_bytes() {
+        let server = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let t = test_target(format!("http://{}", server.local_addr().unwrap()));
+        let peer = tokio::spawn(async move {
+            for (status, version, range) in [
+                (0, "", ""),
+                (503, "", ""),
+                (206, "v1", "bytes 3-5/6"),
+                (206, "v2", "bytes 3-5/6"),
+                (206, "v1", "bytes 0-2/6"),
+                (200, "v1", "bytes 3-5/6"),
+            ] {
+                let (mut sock, _) = server.accept().await.unwrap();
+                let mut buf = [0u8; 16384];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.contains("?versionId=v1"));
+                assert!(req.contains("range: bytes=3-5"));
+                if status == 0 {
+                    continue;
+                }
+                let reply = format!("HTTP/1.1 {status} Test\r\nx-amz-version-id: {version}\r\ncontent-range: {range}\r\ncontent-length: 3\r\nconnection: close\r\n\r\ndef");
+                sock.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let fetch = || version_chunk(&t, "orders", "data", "v1", 3, 6);
+        for _ in 0..2 {
+            assert!(matches!(fetch().await, Err(otto_core::Error::Upstream(_))));
+        }
+        assert_eq!(fetch().await.unwrap(), b"def");
+        for _ in 0..3 {
+            assert!(matches!(fetch().await, Err(otto_core::Error::Invalid(_))));
+        }
+        peer.await.unwrap();
     }
 
     #[tokio::test]

@@ -250,6 +250,7 @@ pub fn router(ctx: Arc<dyn GitCtx>) -> Router {
         .route("/repos/{id}/conflict/resolve", post(repo_conflict_resolve))
         // PRs (#48–56)
         .route("/repos/{id}/collaborators", get(repo_collaborators))
+        .route("/repos/{id}/issues/{number}", get(repo_issue))
         .route("/repos/{id}/prs", get(pr_list).post(pr_create))
         .route("/repos/{id}/prs/{number}", get(pr_detail).patch(pr_update))
         .route("/repos/{id}/prs/{number}/diff", get(pr_diff))
@@ -3544,11 +3545,27 @@ struct PrDiffQuery {
     /// memo key, so a push is a new key rather than a stale hit — and, the
     /// content being immutable then, a longer memo lifetime.
     rev: Option<String>,
+    /// Optional pinned base SHA for revision-checked single-file reads (OT-14.26).
+    base_rev: Option<String>,
     /// Leave whitespace-only changes out: by the forge (Bitbucket), else from
     /// the local clone when it has both PR commits (GitHub, GitLab); failing
     /// both, the normal diff comes back with `whitespace_ignored: false`.
     #[serde(default)]
     ignore_whitespace: bool,
+}
+
+/// Wire wrapper attaching authoritative PR revision + total-file metadata onto
+/// PR diff responses without changing `otto_core::api::DiffResp` (OT-14.26).
+#[derive(serde::Serialize)]
+struct PrDiffWire<'a> {
+    #[serde(flatten)]
+    diff: &'a DiffResp,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    head_sha: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_sha: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total_files: Option<u64>,
 }
 
 async fn pr_diff(
@@ -3557,7 +3574,7 @@ async fn pr_diff(
     Path((id, number)): Path<(Id, u64)>,
     Query(q): Query<PrDiffQuery>,
 ) -> ApiResult<Response> {
-    use crate::diff_cache::{approx_size, pr_diffs, pr_flights};
+    use crate::diff_cache::{approx_size, pr_diff_ttl_checked, pr_diffs, pr_flights, PR_DIFF_TTL};
     let (repo, git) = repo_ctx(&s, &user, &id, WorkspaceRole::Viewer).await?;
     // Access is decided per request (role + the caller's provider credential)
     // BEFORE the shared memo is consulted.
@@ -3590,11 +3607,13 @@ async fn pr_diff(
     }
     let provider = ws_provider.unwrap_or(provider);
     let rev = q.rev.as_deref().unwrap_or("");
+    let base_rev = q.base_rev.as_deref().unwrap_or("");
     // A miss is pinned for long only when the forge agrees `rev` is the head.
     let rev_owned = rev.to_string();
+    let base_rev_owned = base_rev.to_string();
     let ttl_for = crate::diff_cache::pr_diff_ttl_for;
     let key = format!(
-        "{}\0{}\0{}\0{}\0{}\0{}/{}\0{number}\0{rev}{}",
+        "{}\0{}\0{}\0{}\0{}\0{}/{}\0{number}\0{rev}\0{base_rev}{}",
         repo.id,
         account.provider.as_str(),
         account.api_base_url.as_deref().unwrap_or(""),
@@ -3633,8 +3652,12 @@ async fn pr_diff(
                 Some(d) => Some((d, "hit")),
                 None => {
                     let (provider, remote) = (provider.clone(), remote.clone());
-                    let (path, old_path, rev) =
-                        (q.path.clone(), q.old_path.clone(), rev_owned.clone());
+                    let (path, old_path, rev, base_rev) = (
+                        q.path.clone(),
+                        q.old_path.clone(),
+                        rev_owned.clone(),
+                        base_rev_owned.clone(),
+                    );
                     crate::diff_cache::pr_narrow_flights()
                         .run(&nk, || {
                             let (nk, ttl_key) = (nk.clone(), key.clone());
@@ -3642,7 +3665,16 @@ async fn pr_diff(
                                 let got = match path.as_deref().filter(|p| !p.is_empty()) {
                                     Some(p) => {
                                         let old = old_path.as_deref();
-                                        provider.get_pr_file_diff(&remote, number, p, old).await?
+                                        let want_head =
+                                            (!rev.trim().is_empty()).then_some(rev.as_str());
+                                        let want_base = (!base_rev.trim().is_empty())
+                                            .then_some(base_rev.as_str());
+                                        provider
+                                            .get_pr_file_diff_checked(
+                                                &remote, number, p, old, want_head, want_base,
+                                            )
+                                            .await?
+                                            .map(|(d, _)| d)
                                     }
                                     None => provider.get_pr_diff_summary(&remote, number).await?,
                                 };
@@ -3672,19 +3704,28 @@ async fn pr_diff(
             }
         }
     };
-    let (diff, cache) = match (narrow, cached) {
-        (Some(n), _) => n,
-        (None, Some(d)) => (d, "hit"),
+    let (diff, cache, loaded_meta) = match (narrow, cached) {
+        (Some((d, cache)), _) => (d, cache, None),
+        (None, Some(d)) => (d, "hit", None),
         (None, None) => {
-            let d = pr_flights()
+            let (p_flight, r_flight) = (provider.clone(), remote.clone());
+            let (d, meta) = pr_flights()
                 .run(&key, || {
                     let key = key.clone();
+                    let (provider, remote) = (p_flight.clone(), r_flight.clone());
                     async move {
-                        let (d, ttl) = tokio::join!(
+                        // One concurrent head read supplies both the memo lifetime
+                        // and the wire metadata, including the summary fallback.
+                        let (d, meta) = tokio::join!(
                             provider.get_pr_diff(&remote, number),
-                            ttl_for(&*provider, &remote, number, &rev_owned, &key)
+                            provider.pr_diff_meta(&remote, number)
                         );
                         let mut d = d?;
+                        let meta = meta.unwrap_or_default();
+                        let ttl = match meta.head_sha.as_deref() {
+                            Some(head) => pr_diff_ttl_checked(&rev_owned, Some(head)),
+                            None => PR_DIFF_TTL,
+                        };
                         for f in &mut d.files {
                             crate::parse::fill_counts(f);
                         }
@@ -3694,21 +3735,34 @@ async fn pr_diff(
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .put_for(key, d.clone(), approx_size(&d), ttl);
-                        Ok(d)
+                        Ok((d, meta))
                     }
                 })
                 .await?;
-            (d, "miss")
+            (d, "miss", Some(meta))
         }
+    };
+    let diff_meta = match loaded_meta {
+        Some(meta) => meta,
+        None => provider
+            .pr_diff_meta(&remote, number)
+            .await
+            .unwrap_or_default(),
     };
     // G11: O(1) path index + bounded encoded projection cache keyed by the
     // immutable `Arc<DiffResp>` identity (`Weak::ptr_eq` prevents ABA reuse).
     let proj_key = format!(
-        "{key}\0{}\0{}\0{}\0{}\0{ignore_ws}\0{ws_applied}",
+        "{key}\0{}\0{}\0{}\0{}\0{ignore_ws}\0{ws_applied}\0{}\0{}\0{}",
         opts.path.as_deref().unwrap_or(""),
         opts.old_path.as_deref().unwrap_or(""),
         opts.summary,
         q.full.unwrap_or(false),
+        diff_meta.head_sha.as_deref().unwrap_or(""),
+        diff_meta.base_sha.as_deref().unwrap_or(""),
+        diff_meta
+            .total_files
+            .map(|n| n.to_string())
+            .unwrap_or_default(),
     );
     let diff_weak = Arc::downgrade(&diff);
     if let Some((w, cached_bytes)) = crate::pr_ws::pr_proj_cache()
@@ -3743,6 +3797,7 @@ async fn pr_diff(
         approx_size(&diff)
     };
     let diff_for_work = Arc::clone(&diff);
+    let meta_for_work = diff_meta.clone();
     let body = crate::local::off_runtime(size, move || {
         let mut view = if let Some(idxs) = path_indices {
             crate::parse::capped_view_indices(
@@ -3757,7 +3812,13 @@ async fn pr_diff(
         if ignore_ws {
             view.whitespace_ignored = Some(ws_applied);
         }
-        serde_json::to_vec(&view)
+        let wire = PrDiffWire {
+            diff: &view,
+            head_sha: meta_for_work.head_sha.as_deref(),
+            base_sha: meta_for_work.base_sha.as_deref(),
+            total_files: meta_for_work.total_files,
+        };
+        serde_json::to_vec(&wire)
     })
     .await?
     .map_err(|e| Error::Internal(format!("diff json: {e}")))?;
@@ -3768,6 +3829,16 @@ async fn pr_diff(
         .unwrap_or_else(|p| p.into_inner())
         .put(proj_key, (diff_weak, body.clone()), entry_size);
     Ok(json_body(body, cache))
+}
+
+async fn repo_issue(
+    State(s): State<Arc<dyn GitCtx>>,
+    Extension(user): Extension<AuthUser>,
+    Path((id, number)): Path<(Id, u64)>,
+) -> ApiResult<Json<otto_core::api::IssueLite>> {
+    let (repo, _) = repo_ctx(&s, &user, &id, WorkspaceRole::Viewer).await?;
+    let (provider, remote) = provider_ctx(&s, &user, &repo).await?;
+    Ok(Json(provider.get_issue(&remote, number).await?))
 }
 
 async fn pr_comment(

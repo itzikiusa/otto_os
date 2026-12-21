@@ -6,6 +6,7 @@
   // ported for the runtime timeline. The pill overlays the scroller so its
   // appearance leaves the timeline's height and visible lines in place.
   import { captureReadingAnchor, restoreReadingAnchor, revealReadingAnchor, type ReadingAnchor } from '../../../lib/readingAnchor';
+  import { reading } from '../../../lib/reading.svelte';
   import { untrack } from 'svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { didScrollUpByUser, END_BAND, layoutPosition, followAfterScroll, followPillText, unreadSince } from './follow';
@@ -72,12 +73,23 @@
     pinFrame = requestAnimationFrame(() => {
       pinFrame = 0;
       consumePendingScroll();
-      if (untrack(() => atBottom)) pin();
+      if (untrack(() => atBottom && !reading.pause)) pin();
     });
   }
   $effect(() => () => cancelAnimationFrame(pinFrame));
 
   $effect(trackScroll);
+  // Keep the rendered range and the first visible message stable while
+  // paused. An explicit Jump still moves once without restarting follow.
+  $effect(() => {
+    if (!reading.pause || !scroller || !atBottom) return;
+    const list = scroller;
+    untrack(() => {
+      releaseBottom();
+      anchor = captureReadingAnchor(list);
+      lastTop = list.scrollTop;
+    });
+  });
   function trackScroll(): (() => void) | undefined {
     const el = scroller;
     const sid = sessionId;
@@ -208,7 +220,7 @@
       lastTop = el.scrollTop;
       lastScrollHeight = el.scrollHeight;
       lastClientHeight = el.clientHeight;
-      atBottom = !hasNewer && followAfterScroll(atBottom, gap, byUser, up);
+      atBottom = !reading.pause && !hasNewer && followAfterScroll(atBottom, gap, byUser, up);
       anchor = atBottom ? null : captureReadingAnchor(el);
       if (gap < END_BAND) unseen = 0;
       if (el.scrollHeight > el.clientHeight) {

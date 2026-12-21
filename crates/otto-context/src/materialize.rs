@@ -27,6 +27,7 @@ use otto_core::keyed_lock::KeyedLocks;
 use otto_transcript::roots;
 use serde_json::{json, Value};
 
+use crate::conflicts::{self, ConflictReport, InstructionScope, InstructionSource};
 use crate::library::Library;
 use crate::merge;
 
@@ -77,7 +78,7 @@ const CODEX_SHADOW_HOME: &str = "codex-home";
 /// `cargo test` run (the commit/CI gate). This bounds ONLY Otto's injected
 /// context; a user's own in-repo `CLAUDE.md`/`AGENTS.md` stays theirs and
 /// uncapped (the CLIs still read it as project docs).
-const MAX_CONTEXT_LINES: usize = 1000;
+pub const MAX_CONTEXT_LINES: usize = 1000;
 
 /// The bundle's context-file name for `provider`. Agy keeps its native
 /// `AGENTS.md` name (the ACP driver sends it, see [`injection_for_home`]); claude/codex
@@ -87,6 +88,10 @@ fn context_file_name(provider: &str) -> &'static str {
         "agy" => "AGENTS.md",
         _ => CONTEXT_FILE,
     }
+}
+
+pub(crate) fn context_file_name_for(provider: &str) -> &'static str {
+    context_file_name(provider)
 }
 
 /// The bundle subdirectory each CLI scans for skills (verified per client):
@@ -101,14 +106,33 @@ fn skills_subdir(provider: &str) -> &'static str {
     }
 }
 
+pub(crate) fn skills_subdir_for(provider: &str) -> &'static str {
+    skills_subdir(provider)
+}
+
 /// How `build_block` should render the skills section.
-enum SkillIndex<'a> {
+pub(crate) enum SkillIndex<'a> {
     /// Omit it — the CLI auto-loads the skill files as first-class skills
     /// (claude via `--add-dir` → `.claude/skills`, agy → `.agents/skills`).
     None,
     /// Emit a compact index (name + description + absolute `SKILL.md` path under
     /// `skills_dir`) for providers that also need prompt-level discovery.
     Indexed { skills_dir: &'a Path },
+}
+
+/// One structured section produced during context block assembly so dry-run
+/// inspection, token breakdowns, request-budget reservation, and one-turn
+/// omissions share the exact same ordering and content as live spawns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextSection {
+    pub id: String,
+    pub label: String,
+    pub category: String,
+    pub origin: String,
+    pub scope: String,
+    pub optional: bool,
+    pub priority: u8,
+    pub markdown: String,
 }
 
 /// One skill artifact the plan wants on disk. Either a recursive copy of the
@@ -182,7 +206,7 @@ pub const BUNDLE_CWD_MARKER: &str = ".otto-cwd";
 /// `-c developer_instructions=...`. Above this threshold we instruct Codex to
 /// read the `CONTEXT.md` file already inside the `--add-dir` bundle directory
 /// so huge context blocks never risk `E2BIG` or leak via process listings.
-const MAX_CODEX_INLINE_BYTES: usize = 4 * 1024;
+pub(crate) const MAX_CODEX_INLINE_BYTES: usize = 4 * 1024;
 
 /// Per-bundle lock registry: serializes materialization/swaps for the SAME
 /// `(provider, cwd)` bundle while letting spawns targeting distinct bundles
@@ -239,6 +263,165 @@ pub(crate) fn bundle_dir(ctx_root: &Path, provider: &str, cwd: &str) -> PathBuf 
     ctx_root.join(provider).join(roots::encode_cwd(cwd))
 }
 
+/// Derive a user+workspace-scoped context root under `ctx_root` (OT-07.26) so
+/// two users sharing a workspace never overwrite or read each other's private
+/// memory briefs on disk.
+/// - `Some(viewer)` -> `<ctx_root>/users/<viewer>/workspaces/<workspace_id>`
+/// - `None`         -> `<ctx_root>/shared/workspaces/<workspace_id>`
+///
+/// Returns `None` if `workspace_id` or `viewer` is not a safe path component.
+pub fn scoped_context_root(
+    ctx_root: &Path,
+    workspace_id: &str,
+    viewer: Option<&str>,
+) -> Option<PathBuf> {
+    let ws = otto_core::paths::safe_component(workspace_id)?;
+    match viewer.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u) => {
+            let safe_user = otto_core::paths::safe_component(u)?;
+            Some(
+                ctx_root
+                    .join("users")
+                    .join(safe_user)
+                    .join("workspaces")
+                    .join(ws),
+            )
+        }
+        None => Some(ctx_root.join("shared").join("workspaces").join(ws)),
+    }
+}
+
+/// Collect every instruction source that will apply to a session spawn
+/// (active soul, active library skills, workspace context/decisions/memory/repo
+/// rules, in-repo `CLAUDE.md`/`AGENTS.md`/`.cursorrules`/copilot instructions,
+/// and optional session extra markdown) and trace contradictory directives back
+/// to their exact source paths and line numbers before the agent starts
+/// (OT-07.01).
+pub fn detect_instruction_conflicts(
+    library: &Library,
+    cfg: &WorkspaceContextConfig,
+    cwd: &str,
+    extra_session_md: Option<&str>,
+) -> ConflictReport {
+    let mut sources: Vec<InstructionSource> = Vec::new();
+
+    if let Some(soul_name) = active_soul_name(library, cfg) {
+        if let Some(soul) = library.get_soul(&soul_name) {
+            let path = library
+                .root
+                .join("souls")
+                .join(format!("{soul_name}.md"))
+                .to_string_lossy()
+                .into_owned();
+            sources.push(InstructionSource {
+                scope: InstructionScope::GlobalSoul,
+                label: format!("Soul `{soul_name}`"),
+                source_path: path,
+                content: soul.body,
+            });
+        }
+    }
+
+    for skill in active_skills(library, cfg) {
+        let path = library
+            .skill_dir(&skill.name)
+            .map(|d| d.join("SKILL.md"))
+            .unwrap_or_else(|| {
+                library
+                    .root
+                    .join("skills")
+                    .join(&skill.name)
+                    .join("SKILL.md")
+            })
+            .to_string_lossy()
+            .into_owned();
+        sources.push(InstructionSource {
+            scope: InstructionScope::Skill,
+            label: format!("Skill `{}`", skill.name),
+            source_path: path,
+            content: skill.body,
+        });
+    }
+
+    for (scope, label, path, text) in [
+        (
+            InstructionScope::WorkspaceExtra,
+            "Workspace instructions",
+            "workspace.settings.context.extra_context_md",
+            cfg.extra_context_md.as_str(),
+        ),
+        (
+            InstructionScope::WorkspaceGoal,
+            "Workspace goal",
+            "workspace.settings.context.goal_md",
+            cfg.goal_md.as_str(),
+        ),
+        (
+            InstructionScope::WorkspaceDecisions,
+            "Workspace decisions",
+            "workspace.settings.context.decisions_md",
+            cfg.decisions_md.as_str(),
+        ),
+        (
+            InstructionScope::WorkspaceMemory,
+            "Workspace memory",
+            "workspace.settings.context.memory_md",
+            cfg.memory_md.as_str(),
+        ),
+        (
+            InstructionScope::RepoRules,
+            "Repo rules",
+            "workspace.settings.context.repo_rules_md",
+            cfg.repo_rules_md.as_str(),
+        ),
+    ] {
+        if !text.trim().is_empty() {
+            sources.push(InstructionSource {
+                scope,
+                label: label.to_string(),
+                source_path: path.to_string(),
+                content: text.to_string(),
+            });
+        }
+    }
+
+    let cwd_path = Path::new(cwd);
+    for (rel, label) in [
+        ("CLAUDE.md", "Repo CLAUDE.md"),
+        ("AGENTS.md", "Repo AGENTS.md"),
+        (".cursorrules", "Repo .cursorrules"),
+        (
+            ".github/copilot-instructions.md",
+            "Repo copilot-instructions.md",
+        ),
+    ] {
+        let full = cwd_path.join(rel);
+        if full.is_file() {
+            if let Ok(content) = fs::read_to_string(&full) {
+                if !content.trim().is_empty() {
+                    sources.push(InstructionSource {
+                        scope: InstructionScope::RepoFile,
+                        label: label.to_string(),
+                        source_path: full.to_string_lossy().into_owned(),
+                        content,
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(extra) = extra_session_md.map(str::trim).filter(|s| !s.is_empty()) {
+        sources.push(InstructionSource {
+            scope: InstructionScope::SessionExtra,
+            label: "Session context".to_string(),
+            source_path: "session.extra_context_md".to_string(),
+            content: extra.to_string(),
+        });
+    }
+
+    conflicts::detect_conflicts(&sources)
+}
+
 /// Optional extra inputs for [`provision_with_options`] / [`preview_with_options`].
 /// Leaving fields `None` preserves the exact legacy output (strict no-op).
 #[derive(Default, Clone, Copy, Debug)]
@@ -248,6 +431,11 @@ pub struct MaterializeOptions<'a> {
     /// Pre-formatted `## Relevant Workspace Memory` section produced by
     /// [`crate::memory_brief`]. `None` or whitespace-only is a strict no-op.
     pub memory_brief_md: Option<&'a str>,
+    /// Optional background section IDs to omit for a single turn (OT-07.15).
+    pub omit_optional_sections: Option<&'a [String]>,
+    /// Optional token reservation guaranteeing minimum space for the user's
+    /// actual request (OT-07.06).
+    pub request_budget: Option<crate::inspect::RequestBudgetReservation>,
 }
 
 /// Materialize the active context for `provider` into its out-of-tree bundle
@@ -289,7 +477,7 @@ pub fn provision_with_home(
         ctx_root,
         &MaterializeOptions {
             provider_home,
-            memory_brief_md: None,
+            ..Default::default()
         },
     )
 }
@@ -304,7 +492,7 @@ pub fn provision_with_options(
     ctx_root: &Path,
     opts: &MaterializeOptions<'_>,
 ) -> (MaterializeProviderResult, SpawnInjection) {
-    let plan = plan(library, cfg, cwd, provider, ctx_root, opts.memory_brief_md);
+    let plan = plan(library, cfg, cwd, provider, ctx_root, opts);
     let bundle = plan.bundle.clone();
     let _locked = bundle.as_deref().map(lock_bundle_sync);
     let result = execute(plan);
@@ -398,7 +586,11 @@ fn injection_for_home(provider: &str, dir: &Path, provider_home: Option<&Path>) 
                 let text = text.trim();
                 if !text.is_empty() {
                     args.push("-c".to_string());
-                    if text.len() <= MAX_CODEX_INLINE_BYTES {
+                    // Workspace memory may contain private notes. Keep those
+                    // briefs out of argv even when they fit the inline limit.
+                    if text.len() <= MAX_CODEX_INLINE_BYTES
+                        && !text.contains("## Relevant Workspace Memory")
+                    {
                         args.push(format!("developer_instructions={text}"));
                     } else {
                         args.push(format!(
@@ -551,14 +743,7 @@ pub fn preview_with_options(
     ctx_root: &Path,
     opts: &MaterializeOptions<'_>,
 ) -> ContextPreviewProvider {
-    describe(plan(
-        library,
-        cfg,
-        cwd,
-        provider,
-        ctx_root,
-        opts.memory_brief_md,
-    ))
+    describe(plan(library, cfg, cwd, provider, ctx_root, opts))
 }
 
 /// Resolve every artifact `provider` would materialize for `cfg` into its bundle
@@ -570,12 +755,10 @@ fn plan(
     cwd: &str,
     provider: &str,
     ctx_root: &Path,
-    memory_brief_md: Option<&str>,
+    opts: &MaterializeOptions<'_>,
 ) -> ProviderPlan {
     match provider {
-        p if delivers_context(p) => {
-            plan_provider(library, cfg, cwd, provider, ctx_root, memory_brief_md)
-        }
+        p if delivers_context(p) => plan_provider(library, cfg, cwd, provider, ctx_root, opts),
         other => ProviderPlan {
             provider: other.to_string(),
             skipped: true,
@@ -600,6 +783,13 @@ fn active_skills(library: &Library, cfg: &WorkspaceContextConfig) -> Vec<Library
     }
 }
 
+pub(crate) fn active_skills_for(
+    library: &Library,
+    cfg: &WorkspaceContextConfig,
+) -> Vec<LibrarySkill> {
+    active_skills(library, cfg)
+}
+
 /// Resolve the active soul name: the workspace soul if set, else the global
 /// default soul, else none. (Resolved to a name; the body is fetched separately.)
 fn active_soul_name(library: &Library, cfg: &WorkspaceContextConfig) -> Option<String> {
@@ -607,6 +797,10 @@ fn active_soul_name(library: &Library, cfg: &WorkspaceContextConfig) -> Option<S
         Some(n) => Some(n.clone()),
         None => library.default_soul(),
     }
+}
+
+pub(crate) fn active_soul_for(library: &Library, cfg: &WorkspaceContextConfig) -> Option<String> {
+    active_soul_name(library, cfg)
 }
 
 /// Resolve the active soul body, given the resolved name. `None` when the soul
@@ -628,14 +822,8 @@ fn read_memory(cwd: &str) -> Option<String> {
     fs::read_to_string(path).ok()
 }
 
-/// Build the markdown context block (soul + optional skills index + context +
-/// repo rules + memory). The skills section is controlled by `index`:
-/// [`SkillIndex::None`] omits it (claude/agy auto-load the skill files), while
-/// [`SkillIndex::Indexed`] emits a compact name+description+path index. Full
-/// skill bodies are NEVER inlined here — that is what pushed Codex
-/// past its hard 150k-char instructions limit; an index scales as the library
-/// grows.
-fn build_block(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assemble_context_sections(
     library: &Library,
     cfg: &WorkspaceContextConfig,
     cwd: &str,
@@ -643,11 +831,27 @@ fn build_block(
     skills: &[LibrarySkill],
     index: SkillIndex,
     memory_brief_md: Option<&str>,
-) -> String {
-    let mut sections: Vec<String> = Vec::new();
+    omit_optional_sections: Option<&[String]>,
+) -> Vec<ContextSection> {
+    let mut sections: Vec<ContextSection> = Vec::new();
 
     if let Some(soul) = active_soul_body(library, soul_name) {
-        sections.push(format!("## Soul\n\n{}", soul.trim_end()));
+        let name = soul_name.as_deref().unwrap_or("default");
+        sections.push(ContextSection {
+            id: "soul".to_string(),
+            label: format!("Soul ({name})"),
+            category: "core".to_string(),
+            origin: library
+                .root
+                .join("souls")
+                .join(format!("{name}.md"))
+                .to_string_lossy()
+                .into_owned(),
+            scope: "global_soul".to_string(),
+            optional: false,
+            priority: 1,
+            markdown: format!("## Soul\n\n{}", soul.trim_end()),
+        });
     }
 
     if let SkillIndex::Indexed { skills_dir } = index {
@@ -669,29 +873,92 @@ fn build_block(
                 let path = skills_dir.join(&skill.name).join("SKILL.md");
                 let _ = write!(buf, "\n\nFull instructions: `{}`", path.display());
             }
-            sections.push(buf);
+            sections.push(ContextSection {
+                id: "skills_index".to_string(),
+                label: format!("Skills Index ({})", skills.len()),
+                category: "skills".to_string(),
+                origin: skills_dir.to_string_lossy().into_owned(),
+                scope: "library".to_string(),
+                optional: false,
+                priority: 2,
+                markdown: buf,
+            });
         }
     }
 
     let extra = cfg.extra_context_md.trim();
     if !extra.is_empty() {
-        sections.push(format!("## Context\n\n{extra}"));
+        sections.push(ContextSection {
+            id: "extra_context".to_string(),
+            label: "Context".to_string(),
+            category: "workspace".to_string(),
+            origin: "workspace.settings.context.extra_context_md".to_string(),
+            scope: "workspace_extra".to_string(),
+            optional: true,
+            priority: 5,
+            markdown: format!("## Context\n\n{extra}"),
+        });
     }
 
     // Workspace-owned knowledge is provider-independent. These are curated
     // strings: references never authorize filesystem reads or URL fetches.
-    for (label, text) in [
-        ("Workspace goal", &cfg.goal_md),
-        ("Workspace memory", &cfg.memory_md),
-        ("Workspace decisions", &cfg.decisions_md),
+    for (id, label, origin, scope, optional, priority, text) in [
+        (
+            "workspace_goal",
+            "Workspace goal",
+            "workspace.settings.context.goal_md",
+            "workspace_goal",
+            false,
+            3u8,
+            &cfg.goal_md,
+        ),
+        (
+            "workspace_memory",
+            "Workspace memory",
+            "workspace.settings.context.memory_md",
+            "workspace_memory",
+            true,
+            6u8,
+            &cfg.memory_md,
+        ),
+        (
+            "workspace_decisions",
+            "Workspace decisions",
+            "workspace.settings.context.decisions_md",
+            "workspace_decisions",
+            false,
+            2u8,
+            &cfg.decisions_md,
+        ),
     ] {
         if !text.trim().is_empty() {
-            sections.push(format!("## {label}\n\n{}", text.trim()));
+            sections.push(ContextSection {
+                id: id.to_string(),
+                label: label.to_string(),
+                category: "workspace".to_string(),
+                origin: origin.to_string(),
+                scope: scope.to_string(),
+                optional,
+                priority,
+                markdown: format!("## {label}\n\n{}", text.trim()),
+            });
         }
     }
-    for (label, items) in [
-        ("Workspace references", &cfg.references),
-        ("Workspace artifacts", &cfg.artifacts),
+    for (id, label, origin, priority, items) in [
+        (
+            "references",
+            "Workspace references",
+            "workspace.settings.context.references",
+            7u8,
+            &cfg.references,
+        ),
+        (
+            "artifacts",
+            "Workspace artifacts",
+            "workspace.settings.context.artifacts",
+            7u8,
+            &cfg.artifacts,
+        ),
     ] {
         if !items.is_empty() {
             let list = items
@@ -699,7 +966,16 @@ fn build_block(
                 .map(|item| format!("- {item}"))
                 .collect::<Vec<_>>()
                 .join("\n");
-            sections.push(format!("## {label}\n\n{list}"));
+            sections.push(ContextSection {
+                id: id.to_string(),
+                label: label.to_string(),
+                category: "references".to_string(),
+                origin: origin.to_string(),
+                scope: "workspace".to_string(),
+                optional: true,
+                priority,
+                markdown: format!("## {label}\n\n{list}"),
+            });
         }
     }
 
@@ -709,22 +985,50 @@ fn build_block(
     // subsequent agent run.
     let rules = cfg.repo_rules_md.trim();
     if !rules.is_empty() {
-        sections.push(format!("## Repo Rules (from code review)\n\n{rules}"));
+        sections.push(ContextSection {
+            id: "repo_rules".to_string(),
+            label: "Repo Rules (from code review)".to_string(),
+            category: "rules".to_string(),
+            origin: "workspace.settings.context.repo_rules_md".to_string(),
+            scope: "repo_rules".to_string(),
+            optional: false,
+            priority: 3,
+            markdown: format!("## Repo Rules (from code review)\n\n{rules}"),
+        });
     }
 
     if cfg.include_memory {
         if let Some(mem) = read_memory(cwd) {
             let mem = mem.trim();
             if !mem.is_empty() {
-                sections.push(format!("## Memory\n\n{mem}"));
+                sections.push(ContextSection {
+                    id: "claude_memory".to_string(),
+                    label: "Memory".to_string(),
+                    category: "memory".to_string(),
+                    origin: "MEMORY.md".to_string(),
+                    scope: "memory".to_string(),
+                    optional: true,
+                    priority: 8,
+                    markdown: format!("## Memory\n\n{mem}"),
+                });
             }
         }
         if let Some(brief) = memory_brief_md.map(str::trim).filter(|s| !s.is_empty()) {
-            if brief.starts_with("## ") {
-                sections.push(brief.to_string());
+            let markdown = if brief.starts_with("## ") {
+                brief.to_string()
             } else {
-                sections.push(format!("## Relevant Workspace Memory\n\n{brief}"));
-            }
+                format!("## Relevant Workspace Memory\n\n{brief}")
+            };
+            sections.push(ContextSection {
+                id: "memory_brief".to_string(),
+                label: "Relevant Workspace Memory".to_string(),
+                category: "memory".to_string(),
+                origin: "workspace.memories".to_string(),
+                scope: "memory".to_string(),
+                optional: true,
+                priority: 8,
+                markdown,
+            });
         }
     }
 
@@ -738,14 +1042,64 @@ fn build_block(
         if let Some(map) = crate::repomap::repo_map_cached(std::path::Path::new(cwd), &opts) {
             let map = map.trim();
             if !map.is_empty() {
-                sections.push(format!(
-                    "## Repo Map (most-referenced symbols)\n\n```\n{map}\n```"
-                ));
+                sections.push(ContextSection {
+                    id: "repo_map".to_string(),
+                    label: "Repo Map (most-referenced symbols)".to_string(),
+                    category: "background".to_string(),
+                    origin: format!("{cwd} (tree-sitter repomap)"),
+                    scope: "repo".to_string(),
+                    optional: true,
+                    priority: 9,
+                    markdown: format!("## Repo Map (most-referenced symbols)\n\n```\n{map}\n```"),
+                });
             }
         }
     }
 
-    enforce_line_budget(sections.join("\n\n"))
+    if let Some(omitted) = omit_optional_sections.filter(|s| !s.is_empty()) {
+        crate::inspect::apply_one_turn_omission(&sections, omitted).0
+    } else {
+        sections
+    }
+}
+
+/// Build the markdown context block (soul + optional skills index + context +
+/// repo rules + memory). The skills section is controlled by `index`:
+/// [`SkillIndex::None`] omits it (claude/agy auto-load the skill files), while
+/// [`SkillIndex::Indexed`] emits a compact name+description+path index. Full
+/// skill bodies are NEVER inlined here — that is what pushed Codex
+/// past its hard 150k-char instructions limit; an index scales as the library
+/// grows.
+#[allow(clippy::too_many_arguments)]
+fn build_block(
+    library: &Library,
+    cfg: &WorkspaceContextConfig,
+    cwd: &str,
+    soul_name: &Option<String>,
+    skills: &[LibrarySkill],
+    index: SkillIndex,
+    opts: &MaterializeOptions<'_>,
+) -> String {
+    let sections = assemble_context_sections(
+        library,
+        cfg,
+        cwd,
+        soul_name,
+        skills,
+        index,
+        opts.memory_brief_md,
+        opts.omit_optional_sections,
+    );
+    let block = if let Some(reservation) = opts.request_budget {
+        crate::inspect::apply_request_budget_reservation(&sections, reservation).rendered_block
+    } else {
+        sections
+            .iter()
+            .map(|s| s.markdown.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+    enforce_line_budget(block)
 }
 
 /// Enforce [`MAX_CONTEXT_LINES`] on the assembled context block. When the block
@@ -754,7 +1108,7 @@ fn build_block(
 /// single visible marker, so the cap holds no matter how large memory or the
 /// workspace context grows. Returns `block` unchanged when already within
 /// budget.
-fn enforce_line_budget(block: String) -> String {
+pub(crate) fn enforce_line_budget(block: String) -> String {
     let total = block.lines().count();
     if total <= MAX_CONTEXT_LINES {
         return block;
@@ -946,7 +1300,7 @@ fn plan_provider(
     cwd: &str,
     provider: &str,
     ctx_root: &Path,
-    memory_brief_md: Option<&str>,
+    opts: &MaterializeOptions<'_>,
 ) -> ProviderPlan {
     let skills = active_skills(library, cfg);
     let soul_name = active_soul_name(library, cfg);
@@ -963,15 +1317,7 @@ fn plan_provider(
     } else {
         SkillIndex::None
     };
-    let block = build_block(
-        library,
-        cfg,
-        cwd,
-        &soul_name,
-        &skills,
-        index,
-        memory_brief_md,
-    );
+    let block = build_block(library, cfg, cwd, &soul_name, &skills, index, opts);
     let instruction = Some(InstructionPlan {
         path: bundle.join(context_file_name(provider)),
         merged: block,
@@ -2518,5 +2864,64 @@ mod tests {
         assert!(!without_mem
             .generated_instructions
             .contains("Relevant Workspace Memory"));
+    }
+
+    #[test]
+    fn scoped_context_root_isolates_users_and_rejects_traversal() {
+        let root = Path::new("/tmp/otto-ctx");
+        let alice = scoped_context_root(root, "ws-1", Some("alice")).unwrap();
+        let bob = scoped_context_root(root, "ws-1", Some("bob")).unwrap();
+        let shared = scoped_context_root(root, "ws-1", None).unwrap();
+        assert_ne!(alice, bob);
+        assert_ne!(alice, shared);
+        assert_eq!(alice, root.join("users/alice/workspaces/ws-1"));
+        assert_eq!(bob, root.join("users/bob/workspaces/ws-1"));
+        assert_eq!(shared, root.join("shared/workspaces/ws-1"));
+        assert!(scoped_context_root(root, "../evil", Some("alice")).is_none());
+        assert!(scoped_context_root(root, "ws-1", Some("../evil")).is_none());
+    }
+
+    #[test]
+    fn detect_instruction_conflicts_traces_repo_file_and_workspace_decision_origins() {
+        let (_l, cwd, _root, lib) = setup();
+        lib.create_skill(
+            "release",
+            "ops",
+            "release skill",
+            Some("# Release\n- Always publish packages automatically on tag.\n"),
+        )
+        .unwrap();
+        let claude_md = cwd.path().join("CLAUDE.md");
+        fs::write(
+            &claude_md,
+            "# Repo Rules\n- Always publish releases automatically after CI passes.\n",
+        )
+        .unwrap();
+
+        let cfg = WorkspaceContextConfig {
+            skills: Some(vec!["release".into()]),
+            decisions_md: "- Never publish releases automatically; require manual approval.".into(),
+            ..Default::default()
+        };
+
+        let report = detect_instruction_conflicts(&lib, &cfg, &cwd.path().to_string_lossy(), None);
+        assert!(report.has_blocking(), "expected blocking publish conflict");
+        assert!(report
+            .conflicts
+            .iter()
+            .any(|c| c.origin_a.source_path.ends_with("CLAUDE.md")
+                || c.origin_b.source_path.ends_with("CLAUDE.md")));
+        assert!(report.conflicts.iter().any(|c| {
+            c.origin_a.source_path == "workspace.settings.context.decisions_md"
+                || c.origin_b.source_path == "workspace.settings.context.decisions_md"
+        }));
+        assert!(report.conflicts.iter().any(|c| c
+            .origin_a
+            .source_path
+            .ends_with("release/SKILL.md")
+            || c.origin_b.source_path.ends_with("release/SKILL.md")));
+        let owner_prompt = report.render_owner_prompt();
+        assert!(owner_prompt.contains("CLAUDE.md"));
+        assert!(owner_prompt.contains("workspace.settings.context.decisions_md"));
     }
 }

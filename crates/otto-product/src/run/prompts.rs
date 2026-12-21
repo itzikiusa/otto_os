@@ -21,7 +21,9 @@ const OUTPUT_CONTRACT: &str = r#"Investigate as needed, then respond with EXACTL
 {"summary": "...", "related_repos": ["..."], "functionalities": ["..."],
  "integration_points": ["..."], "risks": ["..."],
  "open_questions": [{"text":"...","rationale":"...","category":"scope|data|ux|edge-case|dependency|other"}],
- "suggested_learnings": [{"kind":"pattern|avoid","title":"...","body":"..."}]}"#;
+ "suggested_learnings": [{"kind":"pattern|avoid","title":"...","body":"..."}],
+ "provenance": [{"text":"...","classification":"supported_requirement|agent_assumption","mandatory":true,"source_ref":"AC-1 or null","rationale":"..."}]}
+Classify every mandatory criterion in `provenance`: use `supported_requirement` ONLY when citing a concrete `source_ref` from the story or answered questions, and `agent_assumption` whenever inferring anything ambiguous."#;
 
 /// The verbatim consolidation contract for the summarizer agent. It MUST merge,
 /// dedupe, and resolve conflicts across all lens outputs into ONE result.
@@ -31,12 +33,14 @@ const SUMMARIZER_CONTRACT: &str = r#"You are the SUMMARIZER. Several analysis le
 - Merge AND DEDUPE the open questions (collapse near-identical questions into one; keep the clearest wording).
 - RESOLVE conflicts: where lenses or providers disagree, decide the best answer and record what you reconciled in "conflict_notes".
 - Merge suggested_learnings; drop duplicates.
+- Consolidate `provenance`: separate `supported_requirement` (with concrete `source_ref`) from `agent_assumption` (requiring owner confirmation before work starts).
 
 Respond with EXACTLY ONE ```json code block (no prose before or after) matching:
 {"summary": "...",
  "questions": [{"text":"...","rationale":"...","category":"scope|data|ux|edge-case|dependency|other"}],
  "related_repos": ["..."], "functionalities": ["..."], "integration_points": ["..."], "risks": ["..."],
  "suggested_learnings": [{"kind":"pattern|avoid","title":"...","body":"..."}],
+ "provenance": [{"text":"...","classification":"supported_requirement|agent_assumption","mandatory":true,"source_ref":"AC-1 or null","rationale":"..."}],
  "conflict_notes": "..."}"#;
 
 // ---------------------------------------------------------------------------
@@ -134,6 +138,8 @@ pub struct SummaryFindings {
     pub risks: Vec<String>,
     #[serde(default)]
     pub suggested_learnings: Vec<FoundLearning>,
+    #[serde(default)]
+    pub provenance: Vec<crate::provenance::RawProvenanceEntry>,
     #[serde(default)]
     pub conflict_notes: String,
 }
@@ -263,8 +269,8 @@ pub fn build_tests_prompt(tests_skill_body: &str, context_path: &str) -> String 
 // ---------------------------------------------------------------------------
 
 const PLAN_OUTPUT_CONTRACT: &str = r#"Respond with EXACTLY ONE ```json code block (no prose) matching:
-{"plan_markdown":"..."}
-where plan_markdown is the full implementation plan as Markdown using level-3 headings of the form `### Task N: <title>`, each followed by `**Goal:** ...`, a checklist of steps as `- [ ]` items, and `**Verify:** ...`. Emit every checkbox as `- [ ]` (todo)."#;
+{"plan_markdown":"...","provenance":[{"text":"...","classification":"supported_requirement|agent_assumption","mandatory":true,"source_ref":"AC-1 or null","rationale":"..."}]}
+where plan_markdown is the full implementation plan as Markdown using level-3 headings of the form `### Task N: <title>`, each followed by `**Goal:** ...`, a checklist of steps as `- [ ]` items, and `**Verify:** ...`. Emit every checkbox as `- [ ]` (todo). List any inferred assumptions in a `## Assumptions` section and classify every mandatory criterion in `provenance` as `supported_requirement` (with `source_ref`) or `agent_assumption` (requiring owner confirmation before work starts)."#;
 
 /// Prepended to a planning prompt when the run is NON-interactive (the default).
 /// Instructs the agent to work fully autonomously and NOT ask the user anything —
@@ -283,9 +289,10 @@ const PLAN_SUMMARIZER_CONTRACT: &str = r#"You are the SUMMARIZER. Several planni
 - Keep the clearest wording and the most complete, correct steps; reconcile any disagreements, choosing the best approach.
 - Preserve good coverage (setup, implementation, tests, verification) without redundant busywork.
 - Keep the SAME Markdown structure: level-3 headings `### Task N: <title>`, each with `**Goal:** ...`, a `- [ ]` checklist of steps, and `**Verify:** ...`. Emit every checkbox as `- [ ]` (todo).
+- Separate supported requirements (with concrete `source_ref`) from agent assumptions (`## Assumptions` + `provenance`) so every mandatory criterion is traceable before work starts.
 
 Respond with EXACTLY ONE ```json code block (no prose) matching:
-{"plan_markdown":"..."}"#;
+{"plan_markdown":"...","provenance":[{"text":"...","classification":"supported_requirement|agent_assumption","mandatory":true,"source_ref":"AC-1 or null","rationale":"..."}]}"#;
 
 /// Build the plan-summarizer prompt: feed every candidate plan (labelled by
 /// provider) and instruct consolidation into one plan, same output contract.

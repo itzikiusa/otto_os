@@ -22,13 +22,15 @@
   import { auth } from '../../lib/stores/auth.svelte';
   import { registry } from '../../lib/commands.svelte';
   import { designBus } from '../../lib/events.svelte';
-  import { ApiError } from '../../lib/api/client';
+  import { ApiError, api as httpApi } from '../../lib/api/client';
   import * as api from '../../lib/api/design';
   import type {
     CommentPin3d, DesignArtifact, DesignArtifactDetail, DesignArtifactFormat,
     DesignLinksResp, DesignStatus, DesignVersion,
   } from '../../lib/api/types';
-  import { DEVICES, type DeviceKind } from '../../lib/design/DeviceFrame.svelte';
+  import ArtifactStudio from './ArtifactStudio.svelte';
+  import { mirrorSource } from './review/mirrorSource.svelte';
+  import type { DeviceKind } from '../../lib/design/DeviceFrame.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   const Studio3D = lazyComponent(() => import('./studio3d/Studio3D.svelte'));
@@ -46,10 +48,12 @@
   import ReferencesPanel from './ReferencesPanel.svelte';
   import OttoPanel from './assist/OttoPanel.svelte';
   import { CommentsTab, PinHost, commentsFor, openCount } from './comments';
+  import DesignChecksPanel from './review/DesignChecksPanel.svelte';
+  import { resolveApprovalConfirmWithReadiness, type ServerApprovalReadiness } from './review/reviewTools';
   import type { AssistSelection } from './assist/model';
   import StatusPill from './StatusPill.svelte';
   import StudioBadge from './StudioBadge.svelte';
-  import { formatLabel, isTextFormat, newerHeadAfterTypedLoad, renderKind, seqLookup, splitLinks, statusLabel, studioInfo } from './model';
+  import { isTextFormat, newerHeadAfterTypedLoad, renderKind, seqLookup, splitLinks, statusLabel } from './model';
   import { canAutosave, conflictHead, isMirrored, isMirroredError, statusPillOf } from './versionRows';
   import { VersionList } from './versionList.svelte';
   import { Autosaver } from './autosave.svelte';
@@ -112,6 +116,8 @@
   const artifact = $derived<DesignArtifact | null>(detail?.artifact ?? null);
   const kind = $derived(artifact ? renderKind(artifact.format) : 'other');
   const textual = $derived(!!artifact && isTextFormat(artifact.format));
+
+  const mirror = mirrorSource(() => textual ? artifact : null, () => versions, () => baseSource);
   const mirrored = $derived(isMirrored(artifact) || mirrorRefused);
   const canEdit = $derived(!!artifact && auth.can('design', 'edit') && artifact.status !== 'archived');
   const readonly = $derived(!canEdit || mirrored || !textual);
@@ -125,6 +131,12 @@
   const ownSeq = $derived(seqLookup(versions));
   const seqOf = $derived((vid: string): number | null => ownSeq(vid) ?? pinnedSeqs[vid] ?? null);
   const split = $derived(artifact ? splitLinks(artifact.id, links?.links ?? [], links?.artifacts ?? [], storyLabel) : { uses: [], usedIn: [] });
+  const linkedBrandKit = $derived.by(() => {
+    const u = split.uses.find((r) => r.link.rel === 'uses_tokens' && r.link.dst_kind === 'artifact' && !r.link.broken)?.link;
+    if (u) return { kitId: u.dst_id, policy: u.policy, pinnedVersionId: u.pinned_version_id ?? null };
+    const kid = artifact?.project_id ? library.projects.find((p) => p.id === artifact.project_id)?.brand_kit_id : null;
+    return kid ? { kitId: kid, policy: 'follow_approved' as const, pinnedVersionId: null } : null;
+  });
   const meId = $derived(auth.me?.id ?? null);
   const approvedSeq = $derived(detail?.approved?.seq ?? (artifact?.approved_version_id ? ownSeq(artifact.approved_version_id) : null));
   const pill = $derived(artifact ? statusPillOf(artifact, head?.id ?? null, approvedSeq) : null);
@@ -550,19 +562,29 @@
     }
   }
 
-  /** Approve `v` (default: the current version). */
+  /** Approve `v` (default: the current version). Consults the backend approval
+   *  readiness check before asking for confirmation so delayed or failed
+   *  comment loads never hide unresolved feedback (OT-34.07). */
   async function approve(v?: DesignVersion): Promise<void> {
     if (!artifact || !head) return;
-    // Approval belongs to the version the person sees in this sheet. Live
-    // content updates may move head while the confirmation is open.
     const target = id;
     const version = v ?? head;
     const followers = split.usedIn.filter((r) => r.link.policy === 'follow_approved').length;
-    const ok = await confirmer.ask(
-      `Approve v${version.seq} of “${artifact.title}”?` +
-        (followers ? ` ${plural(followers, 'design')} that follow its approved version will update to v${version.seq}.` : ''),
-      { title: 'Approve design', confirmLabel: `Approve v${version.seq}`, danger: false },
-    );
+    const { body } = await resolveApprovalConfirmWithReadiness({
+      artifactId: artifact.id,
+      title: artifact.title,
+      versionId: version.id,
+      versionSeq: version.seq,
+      followers,
+      fetchReadiness: () =>
+        httpApi.get<ServerApprovalReadiness>(
+          `/design/artifacts/${encodeURIComponent(target)}/review/approval-readiness?version_id=${encodeURIComponent(version.id)}`,
+        ),
+      localComments: comments.items,
+      localLoaded: comments.loaded,
+      localError: comments.error,
+    });
+    const ok = await confirmer.ask(body, { title: 'Approve design', confirmLabel: `Approve v${version.seq}`, danger: false });
     if (!ok) return;
     try {
       const a = await api.approveArtifact(target, version.id);
@@ -782,7 +804,16 @@
     {:else if phase === 'error' || !artifact}
       <LoadState what="this design" errorTitle="Couldn’t open this design" variant="page" error={loadError ?? 'Couldn’t reach Otto.'} empty onretry={() => void load(id)} />
     {:else}
-      <MirrorBanner {artifact} {versions} canEdit={auth.can('design', 'edit') && artifact.status !== 'archived'} refused={mirrorRefused} {adopting} onadopt={() => void adopt()} onview={(v) => void view(v)} />
+      <MirrorBanner {artifact} {versions} canEdit={auth.can('design', 'edit') && artifact.status !== 'archived'} refused={mirrorRefused} {adopting}
+        workingText={shownSource} sourceText={mirror.text()} revertLabel={mirror.revertAction().label}
+        onrevertEdit={() => {
+          const a = mirror.revertAction();
+          if (a.restoreText == null) return;
+          autosaver.cancel(); source = a.restoreText; mirror.resetRecovery(a.restoreText);
+          if (a.needsPersist) { void save('Restore pre-edit copy'); toasts.info('Original restored', 'Restored pre-edit copy over autosaved change.'); }
+          else toasts.info('Edit canceled', 'Restored previous working copy.');
+        }}
+        onadopt={() => void adopt()} onview={(v) => void view(v)} />
       {#snippet notices()}
         {#if viewing}
           <ViewingBar {viewing} {canEdit} approved={viewing.v.id === artifact.approved_version_id} onback={() => void view(null)}
@@ -805,7 +836,7 @@
           {canEdit} onview={(v) => void view(v)} oncompare={openCompare} onrestore={(v) => void restore(v.id, v.seq)} onapprove={(v) => void approve(v)} />
       {/snippet}
       {#snippet linksOnly()}
-        <LinksPanel {artifact} uses={split.uses} usedIn={split.usedIn} loading={linksLoading} error={linksError}
+        <LinksPanel {artifact} {versions} uses={split.uses} usedIn={split.usedIn} loading={linksLoading} error={linksError}
           readonly={!canEdit} {seqOf} onreload={() => void loadLinks()} oncompare={comparePinned} onmirrored={() => (mirrorRefused = true)} />
       {/snippet}
       {#snippet referencesPanel()}
@@ -821,6 +852,10 @@
       {#snippet commentsPanel3d(hooks: { onfocus3d: (pin: CommentPin3d) => void; onregenerate3d: (prompt: string) => void })}
         <CommentsTab store={comments} {versions} shownVersionId={viewing?.v.id ?? head?.id ?? null} shownVersionSeq={viewing?.v.seq ?? head?.seq ?? null} {artifact} storyId={split.uses.find((r) => r.link.dst_kind === 'story')?.link.dst_id ?? fromStory} canComment={auth.can('design', 'edit')} {meId} canDeleteAny={auth.isRoot}
           onview={(v) => void view(v)} onfocus3d={hooks.onfocus3d} onregenerate3d={hooks.onregenerate3d} />
+      {/snippet}
+      {#snippet checksTab()}
+        <DesignChecksPanel {artifact} source={shownSource} versionSeq={viewing?.v.seq ?? head?.seq ?? null}
+          brandKitId={linkedBrandKit?.kitId ?? null} brandKitPolicy={linkedBrandKit?.policy ?? null} brandKitPinnedVersionId={linkedBrandKit?.pinnedVersionId ?? null} />
       {/snippet}
       {#snippet details(design: Snippet | undefined)}
         <DetailsPanel bind:tab={rightTab} control={detailsOpen}
@@ -845,36 +880,15 @@
           </LazyMount>
         {/key}
       {:else}
-      <div class="studio">
-        <section class="center" aria-label="Design">
-          <div class="toolbar">
-            {#if kind === 'html'}
-              <div class="segmented" role="group" aria-label="Device frame">
-                {#each DEVICES as d (d.id)}
-                  <button aria-pressed={device === d.id} class:active={device === d.id} onclick={() => (device = d.id)}>{d.label}</button>
-                {/each}
-              </div>
-            {/if}
-            {#if textual}
-              <button class="btn small ghost" class:on={showSource} aria-pressed={showSource} onclick={() => (showSource = !showSource)} data-testid="design-source-toggle">
-                <Icon name="file" size={12} /> Source
-              </button>
-            {/if}
-            <span class="fmt">{formatLabel(artifact.format)} · {studioInfo(artifact.studio).name}</span>
-            <span class="grow"></span>
-            <!-- The Detail pane's toggle (⌥⌘B): what it holds, not the panel glyph. -->
-            <button class="btn small ghost" class:on={detailsShown} aria-pressed={detailsShown} aria-label={detailsShown ? 'Hide design details' : 'Show design details'} title="Design details: Otto, versions, links, comments (⌥⌘B)" onclick={() => setDetails(!detailsShown)} data-testid="design-details-toggle"><Icon name="info" size={12} /> Details</button>
-            {@render notices()}
-          </div>
-          <PinHost store={comments} versionId={viewing?.v.id ?? head?.id ?? null} canComment={auth.can('design', 'edit')} onshow={() => openTab('comments')}>
+        <ArtifactStudio {artifact} {textual} bind:showSource bind:device {detailsShown} {setDetails} {notices}>
+          <PinHost store={comments} versionId={viewing?.v.id ?? head?.id ?? null} source={shownSource} canComment={auth.can('design', 'edit')} onshow={() => openTab('comments')}>
             {#key `${artifact.id}:${viewing?.v.id ?? ''}`}
               <ArtifactStage {artifact} source={shownSource} {dirty} blobUrl={shownBlob} noVersion={!head} readonly={stageReadonly}
                 {showSource} {device} onchange={(s) => (source = s)} />
             {/key}
           </PinHost>
-        </section>
-        {@render details(undefined)}
-      </div>
+          {#snippet inspector()}{@render details(textual ? checksTab : undefined)}{/snippet}
+        </ArtifactStudio>
       {/if}
     {/if}
   </PageBody>
@@ -918,42 +932,6 @@
   }
   .pad {
     padding: 20px;
-  }
-  /* The stage and the Detail pane at the end of the row. */
-  .studio {
-    flex: 1;
-    min-height: 0;
-    display: flex;
-  }
-  .center {
-    flex: 1;
-    min-width: 0;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-    background: var(--term-bg);
-    background-image: radial-gradient(color-mix(in srgb, var(--text) 9%, transparent) 1px, transparent 1px);
-    background-size: 16px 16px;
-  }
-  .toolbar {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 8px;
-    min-height: 40px;
-    padding: 6px 12px;
-    border-block-end: 1px solid var(--border);
-    background: var(--bg);
-  }
-  .toolbar .on {
-    background: var(--accent-soft);
-  }
-  .fmt {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
-  .grow {
-    flex: 1;
   }
   .notice {
     display: inline-flex;

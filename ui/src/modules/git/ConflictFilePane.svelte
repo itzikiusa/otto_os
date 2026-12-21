@@ -5,9 +5,10 @@
   // recomposed file (context + chosen lines), with "conflict k of m" navigation
   // that scrolls the hunk list. When every conflict has a choice the file can
   // be "marked resolved" — we recompose the full file text and POST it.
+  import { conflictOutput } from './conflictOutput';
   import { untrack } from 'svelte';
   import { scrollBehavior } from '../../lib/motion';
-  import type { ConflictFile, ConflictSegment } from '../../lib/api/types';
+  import type { ConflictFile, ConflictSegment, GitOpInProgress } from '../../lib/api/types';
   import { toastError } from '../../lib/toastError';
   import { git } from '../../lib/stores/git.svelte';
   import { api } from '../../lib/api/client';
@@ -27,6 +28,8 @@
   interface Props {
     repoId: string;
     path: string;
+    /** Active git operation (merge / rebase / cherry_pick / revert / null). */
+    operation?: GitOpInProgress | null;
     /** Side labels for the A/B pickers (checked-out branch vs merge source). */
     oursLabel?: string;
     theirsLabel?: string;
@@ -43,6 +46,7 @@
   let {
     repoId,
     path,
+    operation = null,
     oursLabel = 'OURS',
     theirsLabel = 'THEIRS',
     oursName,
@@ -51,6 +55,16 @@
     onchoiceschange,
     onresolved,
   }: Props = $props();
+
+  interface DaemonConflictAncestor {
+    operation: string;
+    has_common_ancestor: boolean;
+    is_criss_cross: boolean;
+    ancestor_sha?: string | null;
+    ancestor_subject?: string | null;
+    stage1_blob_sha?: string | null;
+  }
+  let ancestorInfo = $state.raw<DaemonConflictAncestor | null>(null);
 
   // Replaced wholesale on load, never mutated: raw skips deep-proxying every
   // line of a lockfile-sized conflict.
@@ -94,8 +108,19 @@
     if (!isSameFileReload) {
       staleOnDisk = false;
       file = null;
+      ancestorInfo = null;
       choices = [];
     }
+    void api
+      .get<DaemonConflictAncestor>(
+        `/repos/${encodeURIComponent(id)}/conflicts/ancestor?path=${encodeURIComponent(p)}`,
+      )
+      .then((info) => {
+        if (mine === loadSeq) ancestorInfo = info;
+      })
+      .catch(() => {
+        if (mine === loadSeq) ancestorInfo = null;
+      });
     void git
       .getConflictFile(id, p)
       .then((f) => {
@@ -212,48 +237,7 @@
   // ── Output preview ──────────────────────────────────────────────────────────
   let outputOpen = $state(true);
 
-  type OutSeg =
-    | { kind: 'context'; text: string }
-    | { kind: 'resolved'; ord: number; text: string; deleted: boolean }
-    | { kind: 'unresolved'; ord: number };
-
-  /** The live recomposition shown in the Output pane: context verbatim, each
-   *  conflict either its chosen lines or an explicit "unresolved" marker. */
-  // Context segments are immutable per load: join each once, not on every
-  // pick (a huge file re-joined all of its context per click).
-  const joined = new WeakMap<object, string>();
-  function contextText(seg: { lines: string[] }): string {
-    let t = joined.get(seg);
-    if (t === undefined) {
-      t = seg.lines.join('\n');
-      joined.set(seg, t);
-    }
-    return t;
-  }
-  const outputSegs = $derived.by((): OutSeg[] => {
-    if (!file || !outputOpen) return [];
-    const out: OutSeg[] = [];
-    let ord = -1;
-    for (const seg of file.segments) {
-      if (seg.kind === 'context') {
-        if (seg.lines.length > 0) out.push({ kind: 'context', text: contextText(seg) });
-      } else {
-        ord++;
-        const choice = choices[ord];
-        if (choice === null || choice === undefined) {
-          out.push({ kind: 'unresolved', ord });
-        } else {
-          out.push({
-            kind: 'resolved',
-            ord,
-            text: choice.join('\n'),
-            deleted: choice.length === 0,
-          });
-        }
-      }
-    }
-    return out;
-  });
+  const outputSegs = $derived(file && outputOpen ? conflictOutput(file, choices) : []);
 
   /**
    * Recompose the full file text from the segments + the user's choices:
@@ -445,6 +429,11 @@
                 base={seg.base}
                 index={ord + 1}
                 {path}
+                operation={operation ?? ancestorInfo?.operation ?? null}
+                hasBaseStage={ancestorInfo ? ancestorInfo.has_common_ancestor : (file.stages?.base != null || seg.base.length > 0)}
+                ancestorSha={ancestorInfo?.ancestor_sha ?? null}
+                ancestorSubject={ancestorInfo?.ancestor_subject ?? null}
+                isCrissCross={ancestorInfo?.is_criss_cross ?? false}
                 {oursLabel}
                 {theirsLabel}
                 {oursName}

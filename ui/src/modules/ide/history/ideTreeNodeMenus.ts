@@ -11,6 +11,7 @@ import {
   type IdeMenuAnchor,
 } from '../git/ideGitQuickMenu';
 import { ide, ideBasename, type IdeFsEntry } from '../ideStore.svelte';
+import { isScratchesRoot } from '../shell/ideScratches.svelte';
 import { ideAgent } from '../store/ideAgentController.svelte';
 import { resolveRepoRootForPath } from '../store/ideRepoTestAndBuildTags';
 import { promptPutLocalHistoryLabel, type IdeCompareMode } from './ideComparisonLoader';
@@ -330,6 +331,15 @@ export function showTreeNodeContextMenu(
         icon: 'columns',
         action: () => cb.openCompare({ mode: 'clipboard', path: entry.path }),
       });
+      if (ide.target.kind === 'local' && isScratchesRoot(ide.target.root)) {
+        items.push({
+          label: 'Promote scratch to project…',
+          icon: 'share',
+          action: () => {
+            void import('../editor/ideEditingInsightsState.svelte').then((m) => m.ideEditingInsights.openScratchPromote(entry.path));
+          },
+        });
+      }
     } else {
       items.push({
         label: 'Restore Deleted Files…',

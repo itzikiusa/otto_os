@@ -44,6 +44,56 @@ Changing the URL to another origin needs the token again.
 The page refreshes by polling while it is visible; the Argo CD watch stream is
 not used.
 
+## Deployment checks
+
+Open **Resources → Pod versions and analysis** for an on-demand snapshot of up
+to 40 pods and AnalysisRuns. Check the revision and sample size before drawing
+conclusions. The view counts pods by runtime image digest. A shared tag alone
+leaves the build unknown. The Git comparison recognizes images pinned under
+`spec.template.spec.containers`. CI can add this example to a workload’s
+`metadata.annotations` in Git, using the actual digest, run and full source SHA.
+
+```yaml
+otto.dev/artifacts: |
+  [{"provider":"jenkins","run":"shop/31","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]
+```
+
+For `github-actions`, use `owner/repo/run-id`. For Jenkins, use
+`folder/job/build-number` or `job/build-number`. Use **Compare with CI** to
+choose a connection and check the checkout SHA and a matching Docker push
+in the sampled console logs (up to four GitHub jobs and five hits per log).
+A pull, tag or archive digest cannot verify the push. Otto does not independently attest CI signatures.
+Rollout analysis shows the latest linked measurements. Missing values and
+unsupported nonnumeric samples remain explicit.
+
+When renaming an application, put the comma-separated old names in the
+Application annotation `otto.dev/previous-names`. Jenkins environment presets
+then point out the unique declared replacement without changing the link.
+
+**Diff** groups manifests by the `otto.dev/template` or
+`config.kubernetes.io/origin` annotation. The optional generated-field filter
+ignores status and five metadata fields (uid, generation, managedFields,
+resourceVersion and creationTimestamp). Live changes can come from people
+or controllers. Treat listed paths as potential overwrites.
+
+**Sync** shows candidates for pruning, and lets you choose specific resources.
+The next window estimate supports weekly schedules in UTC or an IANA time zone with minute resolution.
+Argo CD makes the final decision. After submission the console waits for a
+new successful operation, matching revision, reconciliation and health while
+the application is open. Use **History → Copy redacted chronology** to copy
+only timestamps, entry numbers, short commit hashes and initiation modes.
+
+Before a rollback, the UI compares the two deployments' rendered manifests.
+A producer can declare `otto.dev/schema: orders` and `otto.dev/generation: "3"`.
+Use **Related applications** to include up to four synced clients or producers
+on the same connection. A deployment can carry an issue reference such as
+`otto.dev/promotion: REL-128` to identify the promotion decision in the review.
+An older client can declare `otto.dev/requires: '{"orders":[1,2]}'` for the
+inclusive supported range. The review flags this mismatch. Check the actual
+schema and dependencies, then enter the ordered recovery steps. These notes
+are local to the confirmation and do not run automatically. The review applies
+to the desktop rollback flow. Other API clients retain their existing controls.
+
 ## Actions
 
 | Action | What Argo CD does | Confirmation |

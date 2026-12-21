@@ -96,7 +96,7 @@ pub(super) fn install_fake_runner(r: std::sync::Arc<dyn StepRunner>) -> FakeRunn
 fn runner(ctx: &ServerCtx, user: Option<&User>) -> std::sync::Arc<dyn StepRunner> {
     #[cfg(test)]
     if let Some(r) = FAKE_RUNNER.with(|f| f.borrow().clone()) {
-        return r;
+        return crate::budget::runner::wrap(ctx.pool.clone(), ctx.usage.clone(), r);
     }
     let host = DaemonStepHost {
         manager: ctx.manager.clone(),
@@ -106,10 +106,11 @@ fn runner(ctx: &ServerCtx, user: Option<&User>) -> std::sync::Arc<dyn StepRunner
         )),
         resets: user.map(|u| usage_resets(ctx, u)),
     };
-    std::sync::Arc::new(ThreadStepRunner::new(
+    let runner = std::sync::Arc::new(ThreadStepRunner::new(
         ctx.agent_runtime.clone(),
         std::sync::Arc::new(host),
-    ))
+    ));
+    crate::budget::runner::wrap(ctx.pool.clone(), ctx.usage.clone(), runner)
 }
 
 type ResetsAt = dyn Fn(String, Value) -> otto_core::auth::BoxFuture<'static, Option<chrono::DateTime<chrono::Utc>>>

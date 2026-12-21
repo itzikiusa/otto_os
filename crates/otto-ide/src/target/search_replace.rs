@@ -307,6 +307,7 @@ pub(super) async fn replace_remote_ssh(
                 file_glob: req.file_glob.clone(),
                 scope_path: req.scope_path.clone(),
                 limit: Some(500),
+                exclude_dependency_trees: false,
             };
             let hits =
                 search_remote_ssh(mgr, target, root, additional_roots, &search_req, 500).await?;

@@ -384,6 +384,7 @@ fn clip_in_place(s: &mut String, max: usize) {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct MemoryQuery {
+    room_id: Option<String>,
     from_line: usize,
     version: Option<String>,
 }
@@ -391,10 +392,33 @@ struct MemoryQuery {
 async fn list_memories(
     Path(id): Path<String>,
     State(ctx): State<ServerCtx>,
-    CurrentUser(user): CurrentUser,
+    CurrentAuthContext(auth): CurrentAuthContext,
     Query(query): Query<MemoryQuery>,
 ) -> ApiResult<Json<Value>> {
-    let agent = load(&ctx, &user, &id, WorkspaceRole::Viewer).await?;
+    let user = &auth.effective_user;
+    let agent = load(&ctx, user, &id, WorkspaceRole::Viewer).await?;
+    if let Some(room_id) = query.room_id {
+        let rooms = super::rooms(&ctx);
+        let room = rooms.get(&room_id).await?;
+        if room.workspace_id != agent.workspace_id || !rooms.is_member(&room_id, &id).await? {
+            return Err(Error::Forbidden("Agent is outside this channel.".into()).into());
+        }
+        if !crate::ui_bridge::is_human(&auth) {
+            let session = crate::ui_bridge::calling_session(&auth)
+                .ok_or_else(|| Error::Forbidden("A channel member session is required.".into()))?;
+            let caller = super::resolve_session_agent(&ctx, user, session).await?;
+            if !rooms.is_member(&room_id, &caller.id).await? {
+                return Err(Error::Forbidden("You are outside this channel.".into()).into());
+            }
+        }
+        let (context, version) = agents(&ctx).context(&id).await?;
+        let items = personal_agent_memory::room_items(&context, &room_id);
+        return Ok(Json(
+            json!({"version": version, "exists": !items.is_empty(),
+            "path": null, "items": items, "next_line": null}),
+        ));
+    }
+    super::require_private_reader(&auth)?;
     let root = personal_agents_engine::agent_directory_async(&ctx, &agent).await?;
     let doc = crate::personal_agent_documents::read_memory(&root)
         .await

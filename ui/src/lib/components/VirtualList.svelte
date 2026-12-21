@@ -87,24 +87,39 @@
   // The pinned row's element as last painted (read before the DOM updates).
   let paintedPinRow: Element | null | undefined = null;
   $effect.pre(() => {
-    if (pinnedIndex < 0) return;
+    // A refresh can replace the entire keyed row at the same index, or
+    // remove the pin altogether, without changing its in-window status.
+    void version;
+    void items.length;
+    void pinnedIndex;
     void pinOut;
     const active = document.activeElement;
     pinHadFocus = !!active && !!paintedPinRow?.isConnected && paintedPinRow.contains(active);
   });
   $effect(() => {
-    if (pinnedIndex < 0) return;
+    void version;
+    const valid = pinnedIndex >= 0 && pinnedIndex < items.length;
     const out = pinOut;
     const at = pinnedIndex - start;
-    const rowEl = untrack(() => (out ? pinEl?.firstElementChild : winEl?.children[at]));
+    const rowEl = untrack(() => (!valid ? null : out ? pinEl?.firstElementChild : winEl?.children[at]));
     paintedPinRow = rowEl;
     if (!pinHadFocus) return;
     pinHadFocus = false;
     const active = document.activeElement;
     if (active && active !== document.body) return;
-    if (!(rowEl instanceof HTMLElement)) return;
-    const target = rowEl.hasAttribute('tabindex') ? rowEl : rowEl.querySelector<HTMLElement>('[tabindex="0"]');
-    target?.focus({ preventScroll: true });
+    if (rowEl instanceof HTMLElement) {
+      const selector = ':is(button,input:not([type="hidden"]),select,textarea,a[href],[tabindex="0"]):not(:disabled,[hidden],[inert],[aria-disabled="true"])';
+      const candidates = rowEl.matches(selector) || rowEl.matches('[tabindex="-1"]:not(:disabled,[hidden],[inert],[aria-disabled="true"])')
+        ? [rowEl] : rowEl.querySelectorAll<HTMLElement>(selector);
+      for (const target of candidates) {
+        target.focus({ preventScroll: true });
+        if (rowEl.contains(document.activeElement)) return;
+      }
+    }
+    if (viewport) {
+      if (!viewport.hasAttribute('tabindex')) viewport.tabIndex = -1;
+      viewport.focus({ preventScroll: true });
+    }
   });
 
   let scrollRaf = 0;
@@ -146,6 +161,7 @@
     position: relative;
     contain: layout style;
   }
+  .vlist:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
   .vlist-sizer {
     position: relative;
     width: 100%;

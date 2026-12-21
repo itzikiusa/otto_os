@@ -5,6 +5,7 @@
   // an expander with the rest of the evidence, inspected values, and a
   // command's output tail. Keyed by `(step_id, id)` so two check steps with
   // identical criterion ids never share state.
+  import { regressionRounds } from './goalEvidence';
   import Badge from '../../../lib/components/Badge.svelte';
   import {
     METHOD_WORD,
@@ -42,6 +43,8 @@
         <span class="text" dir="auto">
           {#if multiStep && r.step_name}<span class="step-label">{r.step_name}</span>{/if}
           {r.text}
+          {#if r.advisory}<Badge label="Advisory" />{/if}
+          {#if regressionRounds(r.history).length}<Badge tone="warn" label={`Regressed in ${regressionRounds(r.history).join(', ')}`} />{/if}
         </span>
         {#if ratio}<span class="ratio" data-testid="wf-criterion-ratio">{ratio}</span>{/if}
         <Badge variant="outline" label={METHOD_WORD[r.method] ?? r.method} />

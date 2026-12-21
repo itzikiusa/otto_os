@@ -62,13 +62,19 @@ pub fn trail_to_usage_with_work(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let mut cost = detail
+    let reported = detail
         .and_then(|d| d.get("cost_usd"))
         .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    if cost == 0.0 && (input > 0 || output > 0 || cache_read > 0 || cache_write > 0) {
-        cost = crate::estimate_cost(&model, input, output, cache_read, cache_write);
-    }
+        .filter(|c| c.is_finite() && *c >= 0.0);
+    let measured = input > 0 || output > 0 || cache_read > 0 || cache_write > 0;
+    let hour = num(
+        usage.and_then(|u| u.get("cache_creation")),
+        "ephemeral_1h_input_tokens",
+    )
+    .min(cache_write);
+    let cost = reported.unwrap_or_else(|| {
+        crate::estimate_cost_with_1h(&model, input, output, cache_read, cache_write, hour)
+    });
 
     // Flatten work-ref dims (empty when no work ref supplied).
     let empty = WorkRef::default();
@@ -86,6 +92,13 @@ pub fn trail_to_usage_with_work(
         workspace_id: workspace_id.clone(),
         session_id: session_id.clone(),
         provider: provider.to_string(),
+        price_basis: crate::price_basis(&model, reported, measured).into(),
+        priced_as_of: if reported.is_none() && measured {
+            crate::PRICED_AS_OF.into()
+        } else {
+            String::new()
+        },
+        cache_write_1h_tokens: hour,
         model,
         kind: kind.to_string(),
         input_tokens: input,
@@ -103,5 +116,6 @@ pub fn trail_to_usage_with_work(
         channel: dim_val("channel"),
         review_id: dim_val("review_id"),
         origin: dim_val("origin"),
+        ..Default::default()
     })
 }

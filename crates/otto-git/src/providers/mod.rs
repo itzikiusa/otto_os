@@ -4,6 +4,7 @@
 //! provider payloads into the common `otto_core::api` PR DTOs.
 
 pub mod bitbucket;
+pub mod capabilities;
 pub mod client;
 pub mod detect;
 pub mod github;
@@ -75,6 +76,9 @@ pub struct PrCheck {
     /// RFC3339 start/finish timestamps; absent for providers that don't report them.
     pub started_at: Option<String>,
     pub completed_at: Option<String>,
+    /// Commit SHA this specific check ran against (head vs synthetic merge, OT-14.19).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_sha: Option<String>,
 }
 
 /// Result of an authenticated token probe (`GitProvider::verify_token`).
@@ -104,6 +108,29 @@ pub(crate) fn write_scope_warning(kind: GitProviderKind, scopes: &[String]) -> O
         _ => None,
     }
     .map(str::to_string)
+}
+
+/// Authoritative PR revision + changed-file total metadata for diff reads (OT-14.26).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrDiffMeta {
+    pub head_sha: Option<String>,
+    pub base_sha: Option<String>,
+    /// Authoritative total changed files reported by the forge (e.g. GitHub `changed_files`).
+    pub total_files: Option<u64>,
+}
+
+/// Coherent single-head snapshot of PR checks, aggregate CI status, synthetic
+/// merge-commit evidence, and refreshed merge requirements (OT-14.18 / OT-14.19).
+#[derive(Debug, Clone, Default)]
+pub struct PrChecksSnapshot {
+    pub ci: crate::types::CiStatus,
+    pub checks: Vec<PrCheck>,
+    pub head_sha: Option<String>,
+    pub base_sha: Option<String>,
+    pub tested_sha: Option<String>,
+    pub ci_ref: Option<String>,
+    pub merge_commit_sha: Option<String>,
+    pub merge_checks: Vec<otto_core::api::MergeCheck>,
 }
 
 /// One page of a provider's PR list. `has_more` is the provider's OWN next-page
@@ -155,6 +182,24 @@ pub trait GitProvider: Send + Sync {
             "changing reviewers is not supported for this provider".into(),
         ))
     }
+    /// [`Self::set_reviewers`] guarded against head drift (OT-14.09): when
+    /// `expected_head_sha` is supplied, validates the live PR head before
+    /// sending reviewer notifications and refuses with 409 Conflict on drift.
+    async fn set_reviewers_pinned(
+        &self,
+        r: &RemoteRef,
+        number: u64,
+        add: &[String],
+        remove: &[String],
+        expected_head_sha: Option<&str>,
+    ) -> Result<()> {
+        if let Some(want) = expected_head_sha.map(str::trim).filter(|s| !s.is_empty()) {
+            self.invalidate_repo_reads(r);
+            let pr = self.get_pr_readiness(r, number).await?;
+            check_head(pr.summary.head_sha.as_deref(), want)?;
+        }
+        self.set_reviewers(r, number, add, remove).await
+    }
     async fn get_pr(&self, r: &RemoteRef, number: u64) -> Result<PrDetail>;
     /// Lightweight PR read for merge-readiness checks and review pre-flight:
     /// fetches only PR metadata, CI status, and reviews/approvals — skipping
@@ -196,6 +241,38 @@ pub trait GitProvider: Send + Sync {
         _old_path: Option<&str>,
     ) -> Result<Option<DiffResp>> {
         Ok(None)
+    }
+    /// Authoritative PR revision + changed-file total metadata for diff reads (OT-14.26).
+    async fn pr_diff_meta(&self, _r: &RemoteRef, _number: u64) -> Result<PrDiffMeta> {
+        Ok(PrDiffMeta::default())
+    }
+    /// Revision-bound single-file diff read (OT-14.26): validates the live PR
+    /// head/base against `expected_head_sha` / `expected_base_sha` before
+    /// returning so a pushed revision is never cached under an older head.
+    async fn get_pr_file_diff_checked(
+        &self,
+        r: &RemoteRef,
+        number: u64,
+        path: &str,
+        old_path: Option<&str>,
+        expected_head_sha: Option<&str>,
+        expected_base_sha: Option<&str>,
+    ) -> Result<Option<(DiffResp, PrDiffMeta)>> {
+        let meta = self.pr_diff_meta(r, number).await.unwrap_or_default();
+        if let Some(want) = expected_head_sha.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(actual) = meta.head_sha.as_deref() {
+                check_head(Some(actual), want)?;
+            }
+        }
+        if let Some(want) = expected_base_sha.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(actual) = meta.base_sha.as_deref() {
+                check_head(Some(actual), want)?;
+            }
+        }
+        let Some(diff) = self.get_pr_file_diff(r, number, path, old_path).await? else {
+            return Ok(None);
+        };
+        Ok(Some((diff, meta)))
     }
     async fn create_pr(&self, r: &RemoteRef, req: &CreatePrReq) -> Result<PrSummary>;
     async fn update_pr(&self, r: &RemoteRef, number: u64, req: &UpdatePrReq) -> Result<()>;
@@ -396,7 +473,21 @@ pub trait GitProvider: Send + Sync {
                 url: ci.url.clone(),
                 started_at: None,
                 completed_at: None,
+                target_sha: None,
             }]
+        })
+    }
+
+    /// Coherent single-head snapshot of PR checks, aggregate CI status,
+    /// synthetic merge-commit evidence, and refreshed merge requirements
+    /// (OT-14.18 / OT-14.19).
+    async fn pr_checks_snapshot(&self, r: &RemoteRef, number: u64) -> Result<PrChecksSnapshot> {
+        let ci = self.ci_status(r, number).await;
+        let checks = self.list_checks(r, number).await?;
+        Ok(PrChecksSnapshot {
+            ci,
+            checks,
+            ..Default::default()
         })
     }
 }

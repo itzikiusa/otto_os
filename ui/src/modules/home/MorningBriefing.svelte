@@ -1,6 +1,10 @@
 <script lang="ts">
   // On-demand Morning Briefing (X9/X10): lazily mounted only when opted into from Home.
   import { onDestroy, tick, untrack } from 'svelte';
+  import { lsGet, lsSet } from '../../lib/storage';
+  import { safeJsonParseObject } from '../../lib/safeJson';
+  import { repoFor, tomorrow } from './preferences';
+  import type { Repo } from '../../lib/api/types';
   import { mcpCpApi } from '../../lib/api/mcp';
   import { lightMode, lightRouteAllowed } from '../../lib/lightMode.svelte';
   import { announceShown } from '../../lib/announce.svelte';
@@ -17,6 +21,7 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import { today } from './today.svelte';
   import {
+    compactBriefing,
     composeBriefing,
     defaultBriefingPrefs,
     formatBriefingTime,
@@ -58,12 +63,42 @@
   const scopeKey = $derived(`${scope.user}:${scope.workspace}`);
 
   let prefs = $state<BriefingPrefs>(defaultBriefingPrefs());
-  let sinceAt = $state(Date.now() - 24 * 60 * 60 * 1000);
+  const muteKey = $derived('otto.home.muted.' + JSON.stringify([scope.user, scope.workspace]));
+  let muteRevision = $state(0);
+  const muted = $derived.by(() => {
+    void muteRevision;
+    const times = safeJsonParseObject<Record<string, number>>(lsGet(muteKey), {});
+    return Object.fromEntries(Object.entries(times).filter(([, at]) => typeof at === 'number' && at > nowMinute()));
+  });
+  let snap = $state(emptySnapshots());
+  const repositories = $derived(snap.reviews.data.repos.filter(r => r.workspace_id === scope.workspace));
+  const byTask = $derived(new Map(snap.scheduled.data.map(t => [t.id, t.cwd])));
+  function completionRepo(item: BriefingItem) {
+    if (item.badge !== 'Completed') return;
+    const cwd = item.id.startsWith('session:') ? ws.getSession(item.id.slice(8))?.cwd
+      : item.id.startsWith('scheduled:') ? byTask.get(item.id.slice(10)) : null;
+    return cwd && auth.can('git', 'view') ? repoFor(cwd, repositories) : undefined;
+  }
+  function mute(repo: Repo, value: boolean) {
+    const next = { ...muted };
+    if (value) next[repo.id] = tomorrow(Date.now());
+    else delete next[repo.id];
+    const raw = JSON.stringify(next);
+    lsSet(muteKey, raw);
+    muteRevision++;
+    if (lsGet(muteKey) !== raw) actionError = 'Couldn’t save muted repositories. Check device storage.';
+    else statusNotice = value ? 'Routine completions muted until tomorrow.' : 'Routine completions restored.';
+    void tick().then(() => refreshBtn?.focus({ preventScroll: true }));
+  }
+  let lastVisit = $state(0);
+  let signout = $state(0);
+  let compact = $state(false);
+  const sinceAt = $derived(compact ? signout : lastVisit);
+
   let tzDraft = $state('UTC');
   let quietEnabledDraft = $state(false);
   let quietStartDraft = $state('22:00');
   let quietEndDraft = $state('08:00');
-  let snap = $state(emptySnapshots());
 
   let runSeq = 0;
   const sourceSeq: Record<BriefingSourceId, number> = { approvals: 0, updates: 0, routines: 0, reviews: 0, builds: 0, incidents: 0, insights: 0, usage: 0 };
@@ -168,7 +203,9 @@
       snap = emptySnapshots();
       const now = Date.now();
       const loaded = readBriefingPrefs(currentScope, now);
-      sinceAt = loaded.lastOpenedAt ?? (now - 24 * 60 * 60 * 1000);
+      signout = Number(lsGet('otto.home.signout.' + currentScope.user));
+      compact = false;
+      lastVisit = loaded.lastOpenedAt ?? (now - 24 * 60 * 60 * 1000);
       const stamped: BriefingPrefs = { ...loaded, lastOpenedAt: now };
       prefs = stamped;
       tzDraft = stamped.timezone;
@@ -222,6 +259,10 @@
     insights: snap.insights,
     usage: snap.usage,
   }));
+
+  const completed = $derived(briefing.completed.filter(item => !muted[completionRepo(item)?.id ?? '']));
+
+  const digest = $derived(compactBriefing(briefing, completed));
 
   function updatePrefs(next: BriefingPrefs, announcement: string): boolean {
     if (!writeBriefingPrefs(scope, next, Date.now())) {
@@ -320,6 +361,9 @@
       </p>
     </div>
     <div class="mb-head-actions">
+      {#if signout > 0 && signout <= Date.now()}
+        <button class="btn small" aria-pressed={compact} onclick={() => compact = !compact}>Since sign-out</button>
+      {/if}
       <button bind:this={refreshBtn} type="button" class="btn small" disabled={busySource === 'all'} onclick={() => void loadAll(true)}>
         <Icon name="refresh" size={12} />{busySource === 'all' ? 'Refreshing…' : 'Refresh'}
       </button>
@@ -335,7 +379,22 @@
   {#if loading && !lastRefreshedAt}
     <LoadState what="morning briefing" variant="compact" loading empty />
   {:else}
-    <div class="mb-sources" role="region" aria-label="Briefing sources">
+    {#each repositories.filter(repo => muted[repo.id]) as repo (repo.id)}
+      <button class="btn small" onclick={() => mute(repo, false)}>Unmute {repo.name} completions</button>
+    {/each}
+    {#if compact}
+      {@const changes = digest.changes}
+      <div class="mb-block">
+        <h4 class="mb-sub">Changes since sign-out ({changes.length})</h4>
+        {#if !changes.length}<p>No changes found in checked sources.</p>{/if}
+        {#each changes as item (item.id)}
+          <div class="mb-row"><span dir="auto">{item.badge} · {item.title}</span>
+            <button class="btn small" onclick={() => void reviewItem(item)}>Inspect</button>
+          </div>
+        {/each}
+      </div>
+    {/if}
+    <div class="mb-sources" hidden={compact && digest.hideSources} role="region" aria-label="Briefing sources">
       {#each briefing.sources.filter((s) => s.status !== 'disabled') as src (src.id)}
         <div class="mb-src" data-briefing-source={src.id} data-status={src.status}>
           <span class="mb-src-name">{src.label}</span>
@@ -366,6 +425,7 @@
       {/each}
     </div>
 
+    {#if !compact}
     <div class="mb-block" data-briefing-section="actionable">
       <h4 class="mb-sub">Needs review <span class="mb-count">{briefing.actionable.length}</span></h4>
       {#if briefing.actionable.length === 0}
@@ -426,11 +486,12 @@
       </div>
     {/if}
 
-    {#if briefing.completed.length > 0}
+    {#if completed.length > 0}
       <details class="mb-fold" data-briefing-section="completed">
-        <summary>Completed &amp; resolved overnight ({briefing.completed.length})</summary>
+        <summary>Completed &amp; resolved overnight ({completed.length})</summary>
         <ul class="mb-list">
-          {#each briefing.completed as item (item.id)}
+          {#each completed as item (item.id)}
+            {@const repo = completionRepo(item)}
             <li class="mb-row" data-briefing-completed={item.id}>
               <div class="mb-row-main">
                 <div class="mb-row-top">
@@ -444,6 +505,9 @@
                 </p>
               </div>
               <div class="mb-row-actions">
+                {#if repo}
+                  <button class="btn small ghost" onclick={() => mute(repo, true)}>Mute {repo.name} until tomorrow</button>
+                {/if}
                 <button type="button" class="btn small ghost" aria-label={'Inspect ' + item.title} onclick={() => void reviewItem(item)}>Inspect</button>
               </div>
             </li>
@@ -488,6 +552,7 @@
       </details>
     {/if}
 
+    {/if}
     <details class="mb-fold mb-prefs">
       <summary>Timezone &amp; quiet hours</summary>
       <form class="mb-pref-form" onsubmit={savePreferences}>
@@ -526,8 +591,9 @@
   .mb-title-row { display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap; }
   .mb-title-row h3 { margin: 0; font-size: var(--fs-l); font-weight: 600; color: var(--text); }
   .mb-meta { margin: 0; display: flex; flex-wrap: wrap; gap: var(--sp-2); font-size: var(--fs-xs); color: var(--text-dim); }
-  .mb-head-actions { display: flex; align-items: center; gap: var(--sp-2); flex: none; }
+  .mb-head-actions { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
   .mb-error { margin: 0; font-size: var(--fs-s); color: var(--danger); overflow-wrap: anywhere; }
+  .mb-sources[hidden] { display: none; }
   .mb-sources { display: flex; flex-wrap: wrap; gap: var(--sp-2); padding: var(--sp-3); border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface-2); }
   .mb-src { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; padding: var(--sp-1) var(--sp-2); font-size: var(--fs-xs); color: var(--text); min-inline-size: 0; }
   .mb-src-name { font-weight: 500; }

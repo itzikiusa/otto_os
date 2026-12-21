@@ -444,9 +444,12 @@ test('FileHistoryPanel.loadMore drops stale page after file switch and keeps new
     moreAbort: null,
     PAGE: 30,
     AbortController,
+    renameTrace: null,
+    fileRenamesPageUrl: (id: string, p: string, lim: number, off: number) => `/repos/${id}/file-history/renames?path=${p}&limit=${lim}&offset=${off}`,
+    mergeDaemonRenameTraces: (_a: unknown, b: unknown) => b,
     logUrl: (id: string, p: string, off: number) => `/repos/${id}/log?path=${p}&offset=${off}`,
     loadErrorText: String,
-    api: { get: () => pA.promise },
+    api: { get: (u: string) => (u.includes('renames') ? Promise.resolve(null) : pA.promise) },
   });
 
   const req = s.loadMore();

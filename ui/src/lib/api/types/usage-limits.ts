@@ -10,7 +10,17 @@ export interface LimitCredits {
   balance: string | null;
 }
 
+/** Percentage points per hour for the same login and reset. */
+export interface QuotaPace {
+  since: string;
+  samples: number;
+  points_per_hour: number;
+  slow: number;
+  fast: number;
+}
+
 export interface WindowLimit {
+  pace?: QuotaPace;
   observed_at?: string;
   /** `primary` / `secondary`; `<limit_id>:<slot>` for a model-specific bucket. */
   id: string;

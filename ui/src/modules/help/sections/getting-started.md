@@ -14,16 +14,35 @@ This page covers the first run and the shape of the window. Every other section 
 
 ## Getting started
 
-To find a page, choose **More** in the sidebar or press `⌘K` and type its name.
-On a phone, start with **Menu** at the bottom of the screen.
+To find a page, choose **More** in the sidebar or **Menu** on a small screen. With a keyboard, press `⌘K` and type its name.
+<!-- audience:phone -->
+On a phone, open **Menu → Commands** at the bottom of the screen.
 
+<!-- end-audience -->
+
+<!-- audience:root -->
 1. **Set the root password.** On first launch a setup wizard asks for a root password (at least 10 characters) and an optional display name. The root account manages users, workspaces and daemon settings.
+<!-- end-audience -->
+
 2. **Create your first workspace.** Give it a name and the folder it maps to. You can skip this step and add one later (`⌘K` → **New workspace…** or **File → New Workspace…**).
+<!-- audience:editor -->
 3. **Open a project.** In [IDE](#/walkthroughs/ide), open the project switcher and choose **New project…**. On a phone the switcher is at the bottom of **Files**. Paste a path and choose **Scan**. If your folder is missing, select **All folders**. For the exact path you entered, select **Use this folder**. Choose **Create project** and open a file.
 4. **Try an agent.** In [Agents](#/walkthroughs/agents), set up a workspace and check that Otto found your agent CLI. If you just installed one, choose **Re-check**. **Start your first agent** opens a session and asks the agent to explain your project. To start without that request, choose **Dismiss** to close the setup guide, then choose **New session** or press `⌘T`. For a conversation, open [Threads](#/walkthroughs/threads) and use the composer or choose **New thread**.
+<!-- end-audience -->
+
+<!-- audience:root -->
 5. **Add a connection.** The owner can open [Connections](#/walkthroughs/connections) and choose **New connection**. With no profiles yet, choose a kind such as **MySQL** in the dialog. With existing profiles, first pick a category from the menu.
+<!-- end-audience -->
 6. **Open a saved report.** In the [IDE guide](#/walkthroughs/ide), see **Security reports**. Choose your named local project, then **Security**. Select a date under **Report** to read earlier results. Use **Scan now** only to request a new report. **Back to IDE** returns to your files. For summaries of agent activity, open [Insights](#/walkthroughs/insights). The owner can run reports there.
 7. **Find a command.** Press `⌘K` to look up a module, session, repository or saved workspace task.
+
+## Provider glossary
+
+- **CLI** means command-line interface. Claude Code uses `claude`, Codex uses `codex` and Antigravity uses `agy`.
+- **Account** selects the subscription or credentials an agent uses. **Model** chooses the engine that answers. **Effort** controls reasoning when available.
+- **Plan** asks for a proposed approach. **Supervised** requests approval for commands and changes. Neither is a read-only guarantee.
+- **Context** is what the model can consider in a turn. A **token** is a piece of input or output, often part of a word.
+- **MCP** connects the agent to tools and data. Check a tool’s permissions before approving a request.
 
 ## Shared terms
 

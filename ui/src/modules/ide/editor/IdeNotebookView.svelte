@@ -14,8 +14,6 @@
     IdeNotebookKernelStatus, IdeNotebookKernelsResp, IdeNotebookStreamEvent, IdeNotebookVariable, IdeNotebookVariablesResp,
   } from '../../../lib/api/types';
   import Badge from '../../../lib/components/Badge.svelte';
-  import EmptyState from '../../../lib/components/EmptyState.svelte';
-  import DetailPane from '../../../lib/components/side/DetailPane.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { confirmer } from '../../../lib/confirm.svelte';
@@ -32,9 +30,17 @@
     parseIpynb, pickNotebookKernel, serializeIpynb, updateNotebookCellSource, withKernelspecMetadata,
     type NotebookCellType, type NotebookDoc, type NotebookOutput, type NotebookStreamEventInput,
   } from './ideNotebookModel';
+  import IdeNotebookToolbar from './IdeNotebookToolbar.svelte';
+  import IdeNotebookVariables from './IdeNotebookVariables.svelte';
   import IdeNotebookOutputs from './IdeNotebookOutputs.svelte';
   import { executeNotebookCellGuarded } from './ideNotebookRunner';
   import { computeNotebookWindow, observeCellHeight, observeViewportHeight } from './ideNotebookWindow';
+  import IdeNotebookPreflightCard, { type NotebookReproReport } from '../notebooks/IdeNotebookPreflightCard.svelte';
+  import {
+    NotebookReproGuard,
+    type ActiveKernelOwnershipInput,
+    type NotebookOutputStripResult,
+  } from '../ideRunDebugNotebooks';
 
   interface Props {
     path: string;
@@ -64,8 +70,15 @@
   let inputValue = $state('');
   let variables = $state.raw<IdeNotebookVariable[]>([]);
   let varsOpen = $state(false);
+  let preflightOpen = $state(false);
+  let lastEditedCellIndex = $state<number | null>(null);
+  let activeKernels = $state.raw<ActiveKernelOwnershipInput[]>([]);
+  const reproGuard = new NotebookReproGuard<NotebookReproReport>();
+  let reproReport = $state.raw<NotebookReproReport | null>(null);
+  let verifyingRepro = $state(false);
   let activeSessionId = $state<string | null>(null);
   let focusedCellId = $state<string | null>(null);
+  const currentRawIpynb = $derived(serializeIpynb(doc));
   let nbScrollTop = $state(0);
   let nbViewportH = $state(600);
   let heightRev = $state(0);
@@ -99,14 +112,6 @@
     return hit;
   }
 
-  const kernelGroups = $derived.by(() => {
-    const jupyter: typeof kernels = [], builtin: typeof kernels = [];
-    for (const k of kernels) (k.kind === 'jupyter' ? jupyter : k.kind === 'builtin' ? builtin : null)?.push(k);
-    return { jupyter, builtin };
-  });
-  const jupyterKernels = $derived(kernelGroups.jupyter);
-  const builtinKernels = $derived(kernelGroups.builtin);
-
   const selected = $derived(kernels.find((k) => k.id === selectedKernelId));
   const isJupyter = $derived(selected?.kind === 'jupyter');
   const busy = $derived(runningCellId !== null || runningAll);
@@ -114,11 +119,6 @@
   const kernelDebugger = $derived(
     isJupyter && (kernelStatus?.kernel_id === selectedKernelId ? Boolean(kernelStatus?.debugger) : Boolean(selected?.debugger)),
   );
-  const chipState = $derived(kernelStatus && kernelStatus.kernel_id === selectedKernelId ? kernelStatus.state : null);
-  const chipTone = $derived(
-    chipState === 'dead' ? 'bad' : chipState === 'busy' ? 'warn' : chipState === 'idle' ? 'ok' : 'neutral',
-  );
-
   function flushPendingCommit(): void {
     if (pendingSerializeTimer !== null) {
       clearTimeout(pendingSerializeTimer);
@@ -158,6 +158,8 @@
     parseError = res.parseError;
     lastParsedPath = path;
     lastSerialized = content;
+    reproGuard.markEdited(path, serializeIpynb(res.doc));
+    reproReport = reproGuard.report;
   });
 
   // Reset only when the notebook itself changes: the props object is rebuilt on
@@ -178,8 +180,13 @@
       kernelStatus = null;
       kernelError = null;
       selectedKernelId = '';
+      lastEditedCellIndex = null;
+      reproGuard.setPath(p, serializeIpynb(doc));
+      reproReport = null;
+      verifyingRepro = false;
       if (ide.hasTarget && p) {
         void refreshKernels(p);
+        void refreshActiveKernels();
         subscribe(p);
       }
     });
@@ -224,6 +231,8 @@
     const json = serializeIpynb(next);
     lastParsedPath = targetPath;
     lastSerialized = json;
+    reproGuard.markEdited(targetPath, json);
+    reproReport = reproGuard.report;
     onchange(targetPath, json);
   }
 
@@ -232,6 +241,8 @@
   function commitDocDebounced(next: NotebookDoc, targetPath: string = path): void {
     if (disposed || targetPath !== path) return;
     doc = next;
+    reproGuard.markEdited(targetPath, serializeIpynb(next));
+    reproReport = reproGuard.report;
     pendingSerializeDoc = next;
     pendingSerializePath = targetPath;
     if (pendingSerializeTimer !== null) clearTimeout(pendingSerializeTimer);
@@ -423,9 +434,110 @@
     });
   }
 
+  async function refreshActiveKernels(): Promise<void> {
+    if (!ide.hasTarget) return;
+    try {
+      const resp = await api.post<{
+        kernels?: Array<{
+          kernel_id: string;
+          owner: string;
+          project_key: string;
+          notebook_path: string;
+          config_id: string;
+          config_name: string;
+          language: string;
+          interpreter: string;
+          state: 'starting' | 'idle' | 'busy' | 'dead';
+          pid?: number | null;
+          rss_bytes: number;
+          idle_secs: number;
+        }>;
+      }>('/ide/notebooks/active-kernels', { target: ide.target });
+      activeKernels = (resp.kernels ?? []).map((k) => ({
+        kernelId: k.kernel_id,
+        owner: k.owner,
+        projectKey: k.project_key,
+        notebookPath: k.notebook_path,
+        configId: k.config_id,
+        configName: k.config_name,
+        language: k.language,
+        interpreter: k.interpreter,
+        state: k.state,
+        pid: k.pid ?? null,
+        rssBytes: k.rss_bytes,
+        idleSecs: k.idle_secs,
+      }));
+    } catch {
+      /* active-kernels telemetry optional offline */
+    }
+  }
+
+  async function verifyCleanReplay(): Promise<void> {
+    if (!ide.hasTarget || verifyingRepro) return;
+    if (!(await ensureTrusted())) return;
+    flushPendingCommit();
+    const rawSnapshot = serializeIpynb(doc);
+    const token = reproGuard.beginVerification(path, rawSnapshot);
+    reproReport = null;
+    verifyingRepro = true;
+    preflightOpen = true;
+    kernelError = null;
+    try {
+      const report = await api.post<NotebookReproReport>('/ide/notebooks/verify-reproducibility', {
+        ...kernelBody(token.path),
+        raw_ipynb: token.rawIpynb,
+      });
+      if (disposed || !reproGuard.commitVerification(token, report)) return;
+      reproReport = reproGuard.report;
+      if (report.safe_to_share) toasts.success('Notebook replay verified clean');
+      else toasts.warn('Notebook replay failed', report.summary);
+    } catch (e) {
+      if (!disposed && reproGuard.isLatestRequest(token)) {
+        toastError('Couldn’t verify reproducibility', e);
+      }
+    } finally {
+      if (!disposed && reproGuard.isLatestRequest(token)) verifyingRepro = false;
+    }
+  }
+
+  function applyStrippedOutputs(res: NotebookOutputStripResult): void {
+    const parsed = parseIpynb(res.cleanedIpynb);
+    if (parsed.parseError) {
+      toastError('Couldn’t apply stripped outputs', new Error(parsed.parseError));
+      return;
+    }
+    commitDoc(parsed.doc);
+    toasts.success(`Stripped ${res.strippedOutputItems} output(s), saved ${res.bytesSaved} B`);
+  }
+
+  async function shutdownActiveKernel(_kernelId: string, notebookPath: string): Promise<void> {
+    if (!ide.hasTarget) return;
+    try {
+      await api.post('/ide/notebooks/shutdown', {
+        target: ide.target,
+        notebook_path: notebookPath,
+      } satisfies IdeNotebookSessionReq);
+      toasts.info('Kernel stopped');
+      await refreshActiveKernels();
+      if (notebookPath === path) await refreshKernels(path);
+    } catch (e) {
+      toastError('Couldn’t stop kernel', e);
+    }
+  }
+
+  function focusCellByIndex(cellIndex: number): void {
+    const cell = doc.cells[cellIndex];
+    if (!cell) return;
+    focusedCellId = cell.id;
+    const el = document.querySelector(`[data-testid="ide-nb-cell-${cellIndex}"]`);
+    el?.scrollIntoView({ block: 'center' });
+  }
+
   function openMore(e: MouseEvent): void {
     const items: MenuItem[] = [
       { label: 'Restart & Run All', icon: 'refresh', disabled: !canRestart, action: () => void restartKernel(true) },
+      { label: 'Verify clean replay', icon: 'check', disabled: verifyingRepro || !ide.hasTarget, action: () => void verifyCleanReplay() },
+      { label: preflightOpen ? 'Hide pre-save & hygiene' : 'Pre-save & hygiene checks', icon: 'archive', action: () => { preflightOpen = !preflightOpen; if (preflightOpen) void refreshActiveKernels(); } },
     ];
     if (selected?.kind === 'builtin') {
       items.push({ label: 'Install ipykernel…', icon: 'download', action: () => void installIpykernel() });
@@ -477,11 +589,6 @@
     return kernelDebugger ? 'Debugging Jupyter kernels isn’t available yet' : 'This kernel doesn’t support debugging';
   }
 
-  function formatAccelBadge(a: IdeMlAcceleratorInfo): string {
-    const mem = a.memory_mb ? ` · ${Math.round(a.memory_mb / 1024)} GB` : '';
-    return `${a.kind.toUpperCase()}: ${a.name}${mem}`;
-  }
-
   function handleCellKeydown(e: KeyboardEvent, index: number): void {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
       flushPendingCommit();
@@ -496,106 +603,13 @@
 </script>
 
 <div class="nb-root" data-testid="ide-notebook-view">
-  <header class="nb-bar">
-    <div class="nb-bar-group">
-      <button
-        type="button"
-        class="btn small primary"
-        disabled={readOnly || runningCellId !== null || runningAll}
-        onclick={() => void runAllCells()}
-        data-testid="ide-nb-run-all"
-      >
-        <Icon name="play" size={12} />
-        Run All
-      </button>
-      <button
-        type="button"
-        class="btn small ghost"
-        disabled={runningCellId === null && !runningAll}
-        onclick={() => void interruptKernel()}
-        title="Interrupt the running cell"
-        aria-label="Interrupt running cell"
-      >
-        <Icon name="stop" size={12} />
-        Interrupt
-      </button>
-      <button
-        type="button"
-        class="btn small ghost"
-        disabled={!canRestart}
-        onclick={() => void restartKernel()}
-        title="Restart kernel (outputs stay)"
-        aria-label="Restart kernel"
-      >
-        <Icon name="refresh" size={12} />
-        Restart
-      </button>
-      {#if !isJupyter || kernelDebugger}
-        <button
-          type="button"
-          class="btn small ghost"
-          class:is-on={varsOpen}
-          onclick={() => void toggleVariables()}
-          data-testid="ide-nb-vars-toggle"
-        >
-          Variables ({variables.length})
-        </button>
-      {/if}
-    </div>
-
-    <div class="nb-bar-group nb-bar-end">
-      {#if accelerators.length > 0}
-        <Badge tone="accent" variant="outline" label={formatAccelBadge(accelerators[0])} />
-      {/if}
-      <select
-        class="input nb-kernel-sel"
-        aria-label="Notebook kernel"
-        title={selected?.argv_preview ?? selected?.interpreter ?? 'Notebook kernel'}
-        disabled={kernelsLoading || runningCellId !== null}
-        value={selectedKernelId}
-        onchange={(e) => chooseKernel((e.currentTarget as HTMLSelectElement).value)}
-        data-testid="ide-nb-kernel-select"
-      >
-        {#if kernels.length === 0}
-          <option value="">{kernelsLoading ? 'Finding kernels…' : 'No kernel found'}</option>
-        {:else}
-          {#if jupyterKernels.length > 0}
-            <optgroup label="Jupyter kernels">
-              {#each jupyterKernels as k (k.id)}
-                <option value={k.id}>{k.display_name}</option>
-              {/each}
-            </optgroup>
-          {/if}
-          {#if builtinKernels.length > 0}
-            <optgroup label="Built-in">
-              {#each builtinKernels as k (k.id)}
-                <option value={k.id}>{k.display_name}</option>
-              {/each}
-            </optgroup>
-          {/if}
-        {/if}
-      </select>
-      {#if isJupyter && chipState}
-        <Badge tone={chipTone} variant="outline" dot label={chipState} testid="ide-nb-kernel-status" title={chipState === 'dead' && kernelStatus?.exit_code != null ? `Exit code ${kernelStatus.exit_code}` : `Kernel ${chipState}`} />
-      {/if}
-      <button
-        type="button"
-        class="icon-btn"
-        onclick={openMore}
-        aria-label="More notebook actions"
-        title="More notebook actions"
-        data-testid="ide-nb-more"
-      >
-        <Icon name="more" size={14} />
-      </button>
-    </div>
-  </header>
-
-  {#if kernels.length === 0 && !kernelsLoading && ide.hasTarget}
-    <p class="nb-note">No kernel found. Create a Python environment or install a Jupyter kernel.</p>
-  {:else if selected?.kind === 'builtin'}
-    <p class="nb-note">IPython magics and debugging need ipykernel. Install it from ⋯.</p>
-  {/if}
+  <IdeNotebookToolbar
+    {readOnly} {runningCellId} {runningAll} {canRestart} {kernelDebugger} {kernels}
+    {selectedKernelId} {kernelStatus} {kernelsLoading} {accelerators} hasTarget={ide.hasTarget}
+    {varsOpen} {preflightOpen} variableCount={variables.length}
+    {runAllCells} {interruptKernel} {restartKernel} {toggleVariables} {chooseKernel} {openMore}
+    togglePreflight={() => { preflightOpen = !preflightOpen; if (preflightOpen) void refreshActiveKernels(); }}
+  />
 
   <div class="nb-kernel-err" data-testid="ide-nb-kernel-error">
     <LoadState what="the kernel" errorTitle="The kernel couldn’t run the cell" error={kernelError} empty variant="compact" onretry={() => void restartKernel()} />
@@ -605,6 +619,22 @@
     <div class="nb-banner-err">
       <span>Couldn’t parse notebook JSON: {parseError}</span>
       <button type="button" class="btn small" onclick={switchToRawText}>Edit raw JSON</button>
+    </div>
+  {/if}
+
+  {#if preflightOpen || lastEditedCellIndex !== null || reproReport !== null}
+    <div class="nb-preflight-wrap">
+      <IdeNotebookPreflightCard
+        rawIpynb={currentRawIpynb}
+        changedCellIndex={lastEditedCellIndex}
+        {activeKernels}
+        {reproReport}
+        {verifyingRepro}
+        onverifyrepro={() => void verifyCleanReplay()}
+        onapplystripped={applyStrippedOutputs}
+        onshutdownkernel={(kid, nbPath) => void shutdownActiveKernel(kid, nbPath)}
+        onselectcell={focusCellByIndex}
+      />
     </div>
   {/if}
 
@@ -691,7 +721,7 @@
             readonly={readOnly}
             aria-label={`Cell ${idx + 1} source`}
             value={cell.source}
-            oninput={(e) => commitDocDebounced(updateNotebookCellSource(doc, idx, (e.currentTarget as HTMLTextAreaElement).value))}
+            oninput={(e) => { lastEditedCellIndex = idx; commitDocDebounced(updateNotebookCellSource(doc, idx, (e.currentTarget as HTMLTextAreaElement).value)); }}
             onblur={flushPendingCommit}
             onkeydown={(e) => handleCellKeydown(e, idx)}
           ></textarea>
@@ -723,44 +753,19 @@
       </div>
     </div>
 
-    <!-- The notebook's Detail pane (design.md §3): inline beside the cells, a
-         right sheet when there is no room, full width on a phone. -->
-    <DetailPane module="ide" pane="notebookVars" title="Kernel variables" open={varsOpen} onclose={() => (varsOpen = false)} testid="ide-nb-vars-pane">
-        {#if variables.length === 0}
-          <EmptyState headingLevel={3} icon="code" title="No variables yet" body="Run a cell to inspect live Python variables, DataFrame shapes and tensor sizes." />
-        {:else}
-          <div class="nb-vars-list">
-            {#each variables as v (v.name)}
-              <div class="nb-var-row">
-                <div class="nb-var-top">
-                  <code class="nb-var-name">{v.name}</code>
-                  <span class="nb-var-type">{v.var_type}{v.shape ? ` (${v.shape})` : ''}</span>
-                </div>
-                <code class="nb-var-prev">{v.preview}</code>
-              </div>
-            {/each}
-          </div>
-        {/if}
-    </DetailPane>
+    <IdeNotebookVariables {variables} open={varsOpen} onclose={() => (varsOpen = false)} />
   </div>
 </div>
 
 <style>
   .nb-root { display: flex; flex-direction: column; block-size: 100%; min-block-size: 0; background: var(--surface); }
-  .nb-bar {
-    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
-    padding: 6px 10px; border-block-end: 1px solid var(--border); background: var(--surface-2);
-  }
-  .nb-bar-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-  .nb-bar-end { margin-inline-start: auto; }
-  .nb-kernel-sel { max-inline-size: 280px; min-inline-size: 0; font-size: var(--fs-xs); font-family: var(--font-mono); }
-  .nb-note { margin: 0; padding: 4px 12px; font-size: var(--fs-xs); color: var(--text-dim); border-block-end: 1px solid var(--border); }
   .nb-kernel-err:empty { display: none; }
   .nb-kernel-err { padding-inline: 10px; }
   .nb-banner-err {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
     padding: 8px 12px; background: var(--danger-soft); color: var(--danger); font-size: var(--fs-xs);
   }
+  .nb-preflight-wrap { padding: 8px 12px; border-block-end: 1px solid var(--border); background: var(--surface); max-block-size: 38vh; overflow-y: auto; }
   .nb-body { display: flex; flex: 1; min-block-size: 0; overflow: hidden; }
   .nb-cells { flex: 1; min-inline-size: 0; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
   .nb-cell {
@@ -781,14 +786,4 @@
   .nb-editor.is-md { font-family: var(--font-ui); }
   .nb-editor:focus { outline: none; background: var(--surface-2); }
   .nb-add-row { display: flex; gap: 8px; justify-content: center; padding-block: 6px; }
-  .nb-vars-list { flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
-  .nb-var-row {
-    padding: 6px 8px; border-radius: var(--radius-s); border: 1px solid var(--border); background: var(--surface);
-    display: flex; flex-direction: column; gap: 4px;
-  }
-  .nb-var-top { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; }
-  .nb-var-name { font-family: var(--font-mono); font-size: var(--fs-xs); font-weight: 600; color: var(--accent-text); }
-  .nb-var-type { font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--text-dim); }
-  .nb-var-prev { font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--text); word-break: break-all; }
-  .is-on { background: var(--accent-soft); color: var(--accent-text); }
 </style>

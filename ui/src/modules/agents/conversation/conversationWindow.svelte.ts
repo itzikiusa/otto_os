@@ -1,3 +1,4 @@
+import { reading } from '../../../lib/reading.svelte';
 import { conversationScope, initialPosition } from '../../../lib/conversationPosition';
 import { tick, untrack } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
@@ -214,18 +215,30 @@ export function conversationWindow(host: {
     cancelAnimationFrame(scrollRaf);
     cancelAnimationFrame(bottomRaf);
   });
+  // While reading, freeze the mounted window as well as the scroll offset.
+  // Otherwise a long transcript can evict the first visible turn on append.
+  $effect(() => {
+    if (!reading.pause || !listEl || !mountAll || !followTail) return;
+    const list = listEl;
+    untrack(() => {
+      manualStart = winStart;
+      heldLimit = mountedLimit;
+      atBottom = followTail = false;
+      rememberReading(list);
+    });
+  });
   function handleScroll(): void {
     const el = listEl;
     if (!el?.isConnected || !el.clientHeight) return;
     const gap = bottomGap(el);
     const now = performance.now();
-    if (gap >= 48 && now < settleUntil && touchedAt < settleUntil - SETTLE_MS) {
+    if (!reading.pause && gap >= 48 && now < settleUntil && touchedAt < settleUntil - SETTLE_MS) {
       scrollToBottom();
       return;
     }
     // Even an intentional small upward swipe releases follow. Do not
     // re-arm it until the reader actually reaches the end of the message.
-    atBottom = !hasLater && gap < (atBottom && now - touchedAt >= INPUT_MS ? 48 : 1);
+    atBottom = !reading.pause && !hasLater && gap < (atBottom && now - touchedAt >= INPUT_MS ? 48 : 1);
     if (atBottom) {
       unseen = 0;
       heldLimit = null;
@@ -259,13 +272,13 @@ export function conversationWindow(host: {
     });
   }
   function scrollToBottom(): void {
-    if (!atBottom) return;
+    if (!atBottom || reading.pause) return;
     unseen = 0;
     if (bottomRaf) return;
     bottomRaf = requestAnimationFrame(() => {
       bottomRaf = 0;
       const el = listEl;
-      if (!el || !atBottom) return;
+      if (!el || !atBottom || reading.pause) return;
       if (pendingMovement(el) && bottomGap(el) >= 1) {
         atBottom = false;
         return;
@@ -356,8 +369,16 @@ export function conversationWindow(host: {
     conv.followLive();
     heldLimit = null;
     atBottom = followTail = true;
-    if (listEl) rememberReading(listEl);
-    void tick().then(scrollToBottom);
+    const list = listEl;
+    if (list) rememberReading(list);
+    void tick().then(() => {
+      if (!reading.pause) return scrollToBottom();
+      if (!list || list !== listEl) return;
+      list.scrollTop = list.scrollHeight;
+      unseen = 0;
+      lastSeenId = items[items.length - 1]?.id ?? null;
+      rememberReading(list);
+    });
   }
 
   function bindScrollTouch(node: HTMLElement): { destroy(): void } {

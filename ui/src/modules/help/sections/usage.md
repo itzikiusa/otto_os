@@ -77,6 +77,7 @@ has passed, wait for a new reading before relying on the percentage.
   at 1,000 rows. Totals include all recorded sessions in the selected scope.
   Check session titles, account labels and workspace names before sharing.
 
+<!-- audience:root -->
 **Investigate performance as root**
 
 For a slow interaction, open **Usage → Diagnostics → Recent performance**.
@@ -130,6 +131,8 @@ collector's separate data unchanged.
   A title can contain part of the first message. Turn this off to hide
   previously saved titles and stop saving titles on deletion. Usage keeps
   timestamps and counts without retaining the transcript.
+
+<!-- end-audience -->
 
 ## Keyboard shortcuts
 

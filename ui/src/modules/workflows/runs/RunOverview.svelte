@@ -6,7 +6,7 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { elapsed } from '../../../lib/statusWords';
-  import type { Criterion, RunState, WorkflowRun } from '../../../lib/api/types';
+  import type { Criterion, RunState, WorkflowGraph, WorkflowRun } from '../../../lib/api/types';
   import type { RunSync } from '../runSync.svelte';
   import { runOrigin } from '../runRoute';
   import RunOrbit from './RunOrbit.svelte';
@@ -17,10 +17,14 @@
   const web = (u: string | null | undefined): u is string => !!u && isHttpUrl(u);
   import type { StepEntry } from './stepOrder';
 
+  import RunEvidence from './RunEvidence.svelte';
+
   interface Props {
+    graph: WorkflowGraph;
     run: WorkflowRun;
     runState: RunState;
     word: string;
+    waitingOwner?: string;
     entries: readonly StepEntry[];
     sync: RunSync;
     now: number;
@@ -37,7 +41,7 @@
     defRetrying?: boolean;
     onretrydef?: () => void;
   }
-  let { run, runState, word, entries, sync, now, nodeName, criteria = [], onopenstep, staleSince = null, fellBackToCurrentDef = false, defUnavailable = false, defError = null, defRetrying = false, onretrydef }: Props = $props();
+  let { graph, run, runState, word, waitingOwner = '', entries, sync, now, nodeName, criteria = [], onopenstep, staleSince = null, fellBackToCurrentDef = false, defUnavailable = false, defError = null, defRetrying = false, onretrydef }: Props = $props();
 
   const ov = $derived(run.overview ?? null);
   const live = $derived(run.status === 'pending' || run.status === 'running');
@@ -48,6 +52,7 @@
   const text = $derived(runState === 'failed' ? (failed ? `Stopped at ${nodeName(failed)}` : 'Run failed') : headline({ overview: ov, state: runState, currentStep: null, error: run.error ?? null, durationMs: run.finished_at ? total : null }) || nodeName(run.nodes.find((n) => n.status === 'running')?.node_id ?? '') || word);
   const sub = $derived(
     staleSince != null ? `Last update ${ago(now - staleSince)}`
+    : waitingOwner ? 'The run continues when the owner decides.'
     : runState === 'failed' && run.finished_at ? `Finished ${ago(now - Date.parse(run.finished_at))}${ov?.typical_ms ? ` · usually about ${elapsed(ov.typical_ms)}` : ''}`
     : ov
       ? subLine(ov, { startedAt: run.started_at, finishedAt: run.finished_at, now, waitingSteps: run.nodes.filter((n) => n.phase === 'waiting').length })
@@ -68,12 +73,12 @@
 <div class="top">
   <RunOrbit {entries} {runState} {word} centre={span} sub={time.sub} timeLabel={time.label} />
   <div class="sentence">
-    <h2 class="headline" aria-live="polite" data-testid="wf-run-headline" dir="auto">{text}</h2>
+    <h2 class="headline" aria-live="polite" data-testid="wf-run-headline" dir="auto">{waitingOwner ? `Waiting for ${waitingOwner}` : text}</h2>
     <p class="sub" data-testid="wf-run-sub">{sub}</p>
   </div>
 </div>
 
-<StateCards {run} {runState} {sync} {nodeName} {onopenstep} {criteria} />
+<StateCards graph={fellBackToCurrentDef || defUnavailable ? undefined : graph} {run} {runState} {sync} {nodeName} {onopenstep} {criteria} />
 
 <p class="facts">
   {#if originText}
@@ -103,6 +108,9 @@
     <span class="chip" title="This run finished before Workflows moved to threads: phase timings and conversations are not available; logs and outputs are.">Older run</span>
   {/if}
 </p>
+{#key run.id}
+  <RunEvidence {run} graph={run.workflow_version && !fellBackToCurrentDef && !defUnavailable ? graph : null} {nodeName} {onopenstep} />
+{/key}
 {#if defUnavailable}
   <LoadState
     what="the workflow definition"

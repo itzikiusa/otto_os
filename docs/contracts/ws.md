@@ -704,7 +704,7 @@ it. Instead of leaving the client silently stale until its next reconnect, the
 server sends that ONE connection:
 
 ```json
-{"type":"resync","skipped":37}
+{"type":"resync","missed_events":true,"boot_id":"01J…","skipped":37,"latest_bus_seq":128}
 ```
 
 - `skipped` — how many events were dropped for this socket (informational).
@@ -713,6 +713,60 @@ server sends that ONE connection:
 - The client must refetch its event-fed state exactly as after a reconnect
   (Otto: `resyncAfterReconnect`, trailing-debounced 500 ms so a burst of lag
   frames costs one refetch). Older clients ignore the unknown `type`.
+
+### Replay after reconnect
+
+Sequenced event frames carry a positive `bus_seq` scoped to this daemon.
+The checkpoint field `seq` on `ide_db_watch_checkpoint` remains independent.
+A filtered or permission-scoped stream can skip numbers during ordinary
+delivery. A numerical gap alone does not establish data loss.
+
+The legacy spelling `since_seq` is accepted on either request.
+A client can request replay after its last processed cursor with a
+`resume` frame or include `since_bus_seq` with `subscribe`. A replay
+respects the connection's current permissions and topic filter.
+
+```json
+{"type":"resume","since_bus_seq":91}
+```
+
+Supply `boot_id` alongside `since_bus_seq` on the handshake URL or in the
+`subscribe` frame. This ID comes from the previous `subscribe_ack` or
+`resync`. When the daemon generation changes, the server sends `resync`
+even if the sequence numbers overlap. A zero `skipped` can mean the count
+is unknown across boots. Use standalone `resume` only within a known boot.
+
+If the requested range is unavailable, the server emits `resync`.
+Reconcile from a fresh snapshot without overwriting local drafts. Ignore
+repeated deliveries for a cursor already applied on this daemon. A new
+`boot_id` invalidates old cursors. The high-water mark `latest_bus_seq` in an
+acknowledgement can precede replay delivery and does not acknowledge processing.
+Clients that do not use cursors can continue refreshing on every reconnect.
+
+A replay subscription may also specify `restored_sessions` with up to 64
+nonempty session IDs of at most 128 bytes each. The optional per-socket
+timing response reports the restored IDs, elapsed milliseconds, replay count
+and whether a snapshot was necessary.
+
+```json
+{"type":"reconnect_timing","reconnect_ms":42,"restored_sessions":["session-a"],"replay_frames":2,"required_snapshot":false}
+```
+
+### Diagnostics on the current connection
+
+`{"type":"view_memory_sample","view_id":"main","route":"/threads","rss_mb":144.2}`
+records a view sample if telemetry is available. Both labels must be nonempty.
+The server accepts up to 96 bytes for `view_id`, 256 for `route` and a
+finite nonnegative number of MB. Web clients provide used JS heap in MiB when
+available and omit the sample otherwise. Send only the module path, without query data.
+
+Send `{"type":"diagnostics_snapshot"}` to receive the current daemon snapshot.
+The response has the same `type`, a `boot_id` and five measurements. CPU split
+(`cpu_split`), latency changes (`upgrade_latency`) and storage activity
+(`storage_split`) can be null. `view_memory` and `reconnect_samples` are lists.
+Only a human root session can read these daemon-wide measurements. Other callers get
+nulls and empty lists. Each socket still gets its own `reconnect_timing`.
+See `EventsDiagnosticsResponse` for all fields and units.
 
 ### Topic subscription (per connection)
 
@@ -734,7 +788,7 @@ menu-bar tray needs a handful of types and should not pay for the rest:
   everything) and the daemon's `boot_id`:
 
 ```json
-{"type":"subscribe_ack","topics":["mcp_approval_changed","notification","session_status"],"boot_id":"01J…"}
+{"type":"subscribe_ack","topics":["mcp_approval_changed","notification","session_status"],"boot_id":"01J…","latest_bus_seq":128}
 ```
 
 A socket that only subscribes (never sends `hello`) is never an agent
@@ -1198,7 +1252,11 @@ blind timer.
 ```
 
 - Emitted when a spend cap is crossed (budget enforcement must be enabled).
-- `direction` — currently `"exceeded"`; reserved for future `"recovered"` direction.
+- `direction` is `"exceeded"` on a live crossing and `"recovered"` on the first drop below the cap.
+  A workspace cap carries its `workspace_id` with empty `provider`. A provider cap does the reverse.
+  The daemon persists standing crossings across restarts. When a comparison with the previous
+  reading shows that newly recorded earlier dates caused a crossing, Usage shows the standing
+  status without a live event. Its recovery also stays quiet.
 - Scope: `Everyone` (no per-workspace delivery filter — all admins should see it).
 - `channels.notify_budget_exceeded` setting (default off) routes this to
   Slack / Telegram via `otto-channels/improve_notify.rs`.
@@ -1877,7 +1935,10 @@ published on the streaming path, never through the internal bus.
   …}` is the context window the conversation fills (Claude's last message vs
   `modelUsage.contextWindow`, Codex `thread/tokenUsage/updated`, ACP
   `usage_update {used, size}`, pi's last message usage vs the model's
-  `contextWindow`). In `provider_turn.turn_token_usage`, input includes cache
+  `contextWindow`). Optional `provider_turn.context_used_tokens` is the last
+  context occupancy measured during this turn, including zero. An absent
+  reading stays unknown on legacy or unmeasured turns. Equal observations
+  on consecutive turns are retained. In `provider_turn.turn_token_usage`, input includes cache
   reads and writes. A provider omitting required input or output totals sets the optional
   `unreported` to `input`, `output` or `both`. This includes a cost-only update.
   Numeric fields stay present for compatibility and may be partial. Show

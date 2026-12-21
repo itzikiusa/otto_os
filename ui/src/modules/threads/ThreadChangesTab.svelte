@@ -3,13 +3,41 @@
   import { threadChangesLive } from './threadChangesLive.svelte';
   import { changeCount } from '../../lib/gitNextStep';
   // Review an uncommitted change, one outgoing commit or the full outgoing range.
-  import { focusRow, focusSettled } from './changesFocus';
+  import { liveCandidates, planFocusAction } from './changesFocus';
+  import ChangesFocusPicker from './ChangesFocusPicker.svelte';
+  import ThreadChangesDiffPane, { type DiffAnchor } from './ThreadChangesDiffPane.svelte';
+  import ThreadChangesFileList, { type CommitChangeRow } from './ThreadChangesFileList.svelte';
+  import ThreadChangesScopeBar from './ThreadChangesScopeBar.svelte';
+  import ThreadCommitSheet from './ThreadCommitSheet.svelte';
+  import ThreadPrScopeModal from './ThreadPrScopeModal.svelte';
+  import AgentUndoModal from './AgentUndoModal.svelte';
+  import {
+    captureFilterAnchor,
+    dismissSuspendedFilter,
+    filterChangeRows,
+    openFocusedFile,
+    reconcileSelection,
+    restoreSuspendedFilter,
+    updateUserFilterQuery,
+    type PendingScrollRestore,
+    type SuspendedFileFilter,
+  } from './changesFilterState';
+  import {
+    analyzeChangesOwnership,
+    defaultWorkingDiffSide,
+    groupWorkingRows,
+    planDiscardAction,
+    planStageAction,
+    resolveWorkingDiffTarget,
+    type EnrichedChangeRow,
+    type WorkingDiffSide,
+  } from './changesOwnership';
+  import { collectAgentEditSources } from './threadAgentEdits';
+  import { buildLiveChildChangeContributions, findIndependentChildChangesWaitingIntegration } from './childIntegrationHighlight';
+  import { runtimeViews } from './runtime/runtimeView.svelte';
   import { tick } from 'svelte';
-  import { indexNotesByLine, kindLabel, kindTone, notesForLine, windowHunks } from './changesHelpers';
   import { api, isAbortError } from '../../lib/api/client';
-  import { copyWithToast } from '../../lib/clipboard';
   import { confirmer } from '../../lib/confirm.svelte';
-  import { ensureHljs, highlightLine, langFromPath } from '../../lib/hl';
   import { toasts } from '../../lib/toast.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -19,20 +47,16 @@
   import { plural } from '../../lib/plural';
   import { onTabKey } from '../../lib/tabKeys';
   import { git } from '../../lib/stores/git.svelte';
-  import { codeWrap } from '../../lib/stores/codeWrap.svelte';
-  import type { CommitInfo, DiffLine, DiffResp, RepoStatusResp } from '../../lib/api/types';
-  import { assembleComposerMessage, diffContext, diffHeader, type ComposerContext } from './runtime/composerContext';
+  import type { CommitInfo, DiffResp, DiscardReq, RepoStatusResp, StageHunkReq, StageHunkResp } from '../../lib/api/types';
+  import { assembleComposerMessage, type ComposerContext } from './runtime/composerContext';
   import { runtimeThreads } from './runtime/runtimeThreads.svelte';
   import { toastError } from '../../lib/toastError';
-  import Modal from '../../lib/components/Modal.svelte';
   import { newId } from '../../lib/id';
   import { viewport } from '../../lib/stores/viewport.svelte';
-  import DiffNoteCard from './DiffNoteCard.svelte';
-  import DiffNoteEditor from './DiffNoteEditor.svelte';
   import DiffReviewDrafts from './DiffReviewDrafts.svelte';
   import { ReviewDrafts } from './runtime/reviewDrafts.svelte';
   import DiffReviewBar from './DiffReviewBar.svelte';
-  import { isOutdated, noteAnchor, noteWhere, readyForReview, reviewMessage, type ReviewNote } from './runtime/reviewNotes';
+  import { readyForReview, reviewMessage, type ReviewNote } from './runtime/reviewNotes';
   import { reviewNotes } from './runtime/reviewNotes.svelte';
   import { threadRepos } from './threadRepos.svelte';
   import { threads } from './threadsStore.svelte';
@@ -47,46 +71,47 @@
   }
   let { workspaceId, sessionCwd, wsKey, threadId = null, oncontext, visible }: Props = $props();
 
-  interface ChangeRow {
-    path: string;
-    oldPath: string | null;
-    kind: string;
-    added: number | null;
-    deleted: number | null;
-  }
-
   const MAX_COMMITS = 50;
   /** Diff lines rendered (and highlighted) per step of a long file. */
   const LINE_STEP = 1000;
 
   let statusRetry = $state(0);
-
   let scope = $state<'working' | 'commits'>('working');
   let commits = $state.raw<CommitInfo[]>([]);
   let commitTarget = $state<string | null>(null);
-  let commitFiles = $state.raw<ChangeRow[]>([]);
+  let commitFiles = $state.raw<CommitChangeRow[]>([]);
   let commitsLoading = $state(false);
   let commitsError = $state<string | null>(null);
   let commitsRetry = $state(0);
 
   let selectedPath = $state<string | null>(null);
+  let ambiguousFocus = $state.raw<{ want: string; paths: string[] } | null>(null);
   let fileQuery = $state('');
+  let suspendedFilter = $state.raw<SuspendedFileFilter | null>(null);
+  let pendingAnchor = $state.raw<SuspendedFileFilter | null>(null);
+  let pendingScroll = $state.raw<PendingScrollRestore | null>(null);
+  let workingDiffSide = $state<WorkingDiffSide>('worktree');
+  let prScopeOpen = $state(false);
+  let commitSheetOpen = $state(false);
+  let agentUndoPath = $state<string | null>(null);
+  let hunkBusy = $state(false);
+
   let diffResp = $state.raw<DiffResp | null>(null);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
   let diffRetry = $state(0);
   let diffMode = $state<'unified' | 'split'>('unified');
+  let filesPaneEl = $state<HTMLDivElement | null>(null);
   let diffPaneEl = $state<HTMLDivElement | null>(null);
   let hunkCursor = $state(0);
   /** `target\0path` whose per-file cap (`too_large`) the person lifted with "Load full". */
   let fullFor = $state<string | null>(null);
   let lineBudget = $state(LINE_STEP);
-  let hlReady = $state(false);
-  $effect(() => { void ensureHljs().then(() => (hlReady = true)); });
 
   const repo = $derived(threadRepos.repoFor(sessionCwd, workspaceId));
   const lookupError = $derived(threadRepos.error(sessionCwd, workspaceId));
   let pending = $state<{ hunk: number; from: number; to: number } | null>(null);
+  let activeAnchor = $state.raw<DiffAnchor | null>(null);
   const live = threadChangesLive({
     repoId: () => repo?.id, path: () => selectedPath, retry: () => statusRetry,
     visible: () => visible, reviewing: () => pending !== null,
@@ -96,24 +121,84 @@
   const ahead = $derived(status?.upstream ? (status.ahead ?? 0) : 0);
   const allRange = $derived(status?.upstream ? `range:${status.upstream}...HEAD` : null);
   const activeScope = $derived(scope === 'commits' && ahead > 0 ? 'commits' : 'working');
-  const diffTarget = $derived(activeScope === 'commits' ? commitTarget : 'working');
 
-  const workingRows = $derived<ChangeRow[]>(
-    (status?.changes ?? []).map((c) => ({
-      path: c.path,
-      oldPath: c.orig_path,
-      kind: c.kind,
-      added: live.summary[c.path]?.added ?? null,
-      deleted: live.summary[c.path]?.deleted ?? null,
-    })),
+  const agentSources = $derived(collectAgentEditSources(repo, threadId));
+  const ownership = $derived(
+    analyzeChangesOwnership({
+      changes: status?.changes ?? [],
+      summary: live.summary,
+      repoPath: repo?.path,
+      agentSources,
+    }),
   );
-  const rows = $derived(activeScope === 'commits' ? commitFiles : workingRows);
-  const filteredRows = $derived.by(() => {
-    const q = fileQuery.trim().toLowerCase();
-    return q ? rows.filter((r) => r.path.toLowerCase().includes(q)) : rows;
+  const workingRows = $derived(ownership.rows);
+  // OT-03.25: Derive pending independent child changes waiting for parent integration
+  // from actual remaining worktree/branch differences rather than stale file_change history.
+  const integrationOverview = $derived.by(() => {
+    if (activeScope !== 'working' || !threadId) return null;
+    const children = runtimeThreads.allChildrenOf(threadId);
+    if (children.length === 0) return null;
+    const parentChangedFiles = workingRows.map((r) => r.path);
+    const childContributions = buildLiveChildChangeContributions({
+      parentThreadId: threadId,
+      parentCwd: sessionCwd,
+      parentRepoId: repo?.id ?? null,
+      parentWorkingFiles: parentChangedFiles,
+      children: children.map((child) => {
+        const proj = runtimeViews.projections[child.id];
+        const historicalEditedFiles = (proj?.items ?? [])
+          .flatMap((it) => it.type === 'file_change' && it.file_name ? [it.file_name] : []);
+        const childRepo = child.cwd && child.cwd !== sessionCwd ? threadRepos.repoFor(child.cwd, child.workspace_id) : null;
+        return {
+          id: child.id,
+          title: child.title,
+          cwd: child.cwd,
+          status: child.status,
+          last_turn_status: child.last_turn_status,
+          last_active_at: child.last_active_at,
+          meta: (child.meta as Record<string, unknown> | null | undefined) ?? null,
+          historicalEditedFiles,
+          childRepoId: childRepo?.id ?? null,
+          childRepoStatus: childRepo ? (git.statusById[childRepo.id] ?? null) : null,
+        };
+      }),
+    });
+    return findIndependentChildChangesWaitingIntegration({
+      parentThreadId: threadId,
+      parentChangedFiles,
+      childContributions,
+    });
   });
+  const rows = $derived<readonly { path: string; oldPath: string | null; kind: string; added: number | null; deleted: number | null }[]>(
+    activeScope === 'commits' ? commitFiles : workingRows,
+  );
+  const filteredWorkingRows = $derived(filterChangeRows(workingRows, fileQuery));
+  const groupedWorking = $derived(groupWorkingRows(filteredWorkingRows));
+  const filteredCommitRows = $derived(filterChangeRows(commitFiles, fileQuery));
+  const filteredRows = $derived(activeScope === 'commits' ? filteredCommitRows : groupedWorking.orderedRows);
+  const selectedWorkingRow = $derived(activeScope === 'working' && selectedPath ? (ownership.byPath.get(selectedPath) ?? null) : null);
   const selectedOldPath = $derived(rows.find((r) => r.path === selectedPath)?.oldPath ?? null);
   const selectedIdx = $derived(filteredRows.findIndex((r) => r.path === selectedPath));
+
+  let lastSideKey: string | null = null;
+  $effect(() => {
+    const row = selectedWorkingRow;
+    const key = row ? `${row.path}:${row.stageState}` : null;
+    if (key !== lastSideKey) {
+      lastSideKey = key;
+      workingDiffSide = defaultWorkingDiffSide(row);
+    }
+  });
+  const diffTarget = $derived(
+    activeScope === 'commits' ? commitTarget : resolveWorkingDiffTarget(selectedWorkingRow, workingDiffSide),
+  );
+
+  function clearPausedFilter(): void {
+    suspendedFilter = null;
+    pendingAnchor = null;
+    pendingScroll = null;
+  }
+
   function stepFile(delta: -1 | 1): void {
     if (filteredRows.length < 2) return;
     const base = selectedIdx >= 0 ? selectedIdx : 0;
@@ -121,61 +206,163 @@
     selectedPath = filteredRows[next].path;
     hunkCursor = 0;
   }
-  function stepHunk(delta: -1 | 1): void {
-    const total = activeFileDiff?.hunks.length ?? 0;
-    if (total === 0) return;
-    hunkCursor = (hunkCursor + delta + total) % total;
-    const idx = hunkCursor;
-    if (idx >= shownDiff.shown.length) lineBudget = activeFileDiff!.hunks.slice(0, idx + 1).reduce((n, h) => n + h.lines.length, 0);
-    void tick().then(() => {
-      const h = diffPaneEl?.querySelector<HTMLElement>(`[data-hunk-idx="${idx}"]`);
-      if (h && diffPaneEl) diffPaneEl.scrollTop += h.getBoundingClientRect().top - diffPaneEl.getBoundingClientRect().top;
-    });
-  }
-  async function stageFile(path: string): Promise<void> {
-    if (!repo) return;
-    try {
-      await git.stage(repo.id, [path], true);
-      toasts.info('Staged', path);
-      statusRetry++;
-    } catch (e) { toastError('Couldn’t stage file', e); }
-  }
-  async function discardFile(path: string): Promise<void> {
+
+  async function stageFile(row: EnrichedChangeRow): Promise<void> {
     const owner = repo?.id;
     if (!owner) return;
-    const ok = await confirmer.ask(`Uncommitted edits in ${path} will be lost.`, {
-      title: 'Discard changes?',
-      confirmLabel: 'Discard changes',
-      danger: true,
+    const plan = planStageAction(row);
+    if (plan.needsConfirm) {
+      const ok = await confirmer.ask(plan.message, {
+        title: plan.title,
+        confirmLabel: plan.confirmLabel,
+        danger: false,
+      });
+      if (!ok || repo?.id !== owner) return;
+    }
+    try {
+      await git.stage(owner, [row.path], plan.stage);
+      toasts.info(plan.stage ? 'Staged' : 'Unstaged', row.path);
+      statusRetry++;
+    } catch (e) { toastError(plan.stage ? 'Couldn’t stage file' : 'Couldn’t unstage file', e); }
+  }
+
+  async function discardFile(row: EnrichedChangeRow | string): Promise<void> {
+    const owner = repo?.id;
+    if (!owner) return;
+    const path = typeof row === 'string' ? row : row.path;
+    const stageState = typeof row === 'string' ? 'unstaged' : row.stageState;
+    const plan = typeof planDiscardAction === 'function' && typeof row !== 'string'
+      ? planDiscardAction(row)
+      : { title: 'Discard changes?', message: `Discard changes to ${path}?`, confirmLabel: 'Discard', danger: true, keepStaged: false };
+    const ok = await confirmer.ask(plan.message, {
+      title: plan.title,
+      confirmLabel: plan.confirmLabel,
+      danger: plan.danger,
     });
     if (!ok || repo?.id !== owner) return;
     try {
-      const next = await api.post<RepoStatusResp>(`/repos/${encodeURIComponent(owner)}/discard`, { paths: [path] });
+      const req: DiscardReq = plan.keepStaged ? { paths: [path], keep_staged: true } : { paths: [path] };
+      const next = await api.post<RepoStatusResp>(`/repos/${encodeURIComponent(owner)}/discard`, req);
       git.setStatus(owner, next);
-      toasts.info('Discarded', path);
+      toasts.info(plan.keepStaged && stageState === 'mixed' ? 'Discarded unstaged edits' : 'Discarded', path);
       statusRetry++;
     } catch (e) { toastError('Couldn’t discard file', e); }
   }
 
-  // A turn's changes card asked for a file (threads.changesFocus): show it;
-  // once THIS repo's list has loaded without it, drop the ask (stale rows
-  // from another repo never consume it).
+  async function stageHunk(hunkIdx: number, hunkHeader: string, op: 'stage' | 'unstage'): Promise<void> {
+    const owner = repo?.id;
+    const file = diffResp?.files[0];
+    if (!owner || !file?.fingerprint || hunkBusy) return;
+    hunkBusy = true;
+    try {
+      const req: StageHunkReq = { path: file.path, hunk_index: hunkIdx, hunk_header: hunkHeader, fingerprint: file.fingerprint, op };
+      const res = await api.post<StageHunkResp>(`/repos/${encodeURIComponent(owner)}/stage-hunk`, req);
+      git.setStatus(owner, res.status);
+      diffResp = res.diff;
+      toasts.info(op === 'stage' ? 'Staged hunk' : 'Unstaged hunk', file.path);
+      statusRetry++;
+    } catch (e) {
+      toastError(op === 'stage' ? 'Couldn’t stage hunk' : 'Couldn’t unstage hunk', e);
+    } finally {
+      hunkBusy = false;
+    }
+  }
+
+  const liveAmbiguous = $derived(liveCandidates(rows, ambiguousFocus));
+  function focusPath(path: string): void {
+    const next = openFocusedFile(
+      { query: fileQuery, selectedPath, suspended: suspendedFilter },
+      {
+        targetPath: path,
+        rows,
+        filesScrollTop: filesPaneEl?.scrollTop ?? 0,
+        diffScrollTop: diffPaneEl?.scrollTop ?? 0,
+        preCapturedAnchor: pendingAnchor,
+      },
+    );
+    ambiguousFocus = null;
+    pendingAnchor = null;
+    pendingScroll = null;
+    fileQuery = next.query;
+    selectedPath = next.selectedPath;
+    suspendedFilter = next.suspended;
+    hunkCursor = 0;
+  }
+
+  function restoreFilter(): void {
+    const { state: next, scroll } = restoreSuspendedFilter(
+      { query: fileQuery, selectedPath, suspended: suspendedFilter },
+      rows,
+    );
+    fileQuery = next.query;
+    selectedPath = next.selectedPath;
+    suspendedFilter = next.suspended;
+    pendingAnchor = null;
+    pendingScroll = scroll;
+    hunkCursor = 0;
+    if (scroll) {
+      const listTop = scroll.filesScrollTop;
+      void tick().then(() => { if (filesPaneEl) filesPaneEl.scrollTop = listTop; });
+    }
+  }
+
+  function dismissFilter(): void {
+    suspendedFilter = dismissSuspendedFilter({ query: fileQuery, selectedPath, suspended: suspendedFilter }).suspended;
+    pendingAnchor = null;
+    pendingScroll = null;
+  }
+
+  function onFilterInput(e: Event): void {
+    const val = (e.currentTarget as HTMLInputElement).value;
+    const next = updateUserFilterQuery({ query: fileQuery, selectedPath, suspended: suspendedFilter }, val);
+    fileQuery = next.query;
+    suspendedFilter = next.suspended;
+    pendingAnchor = null;
+    pendingScroll = null;
+  }
+
+  function dismissAmbiguous(): void {
+    ambiguousFocus = null;
+    if (pendingAnchor) {
+      const anchor = pendingAnchor;
+      pendingAnchor = null;
+      if (anchor.selectedPath && filteredRows.some((r) => r.path === anchor.selectedPath)) {
+        selectedPath = anchor.selectedPath;
+        pendingScroll = { filesScrollTop: anchor.filesScrollTop, diffScrollTop: anchor.diffScrollTop, targetPath: anchor.selectedPath };
+      }
+    }
+  }
+
+  // Resolve a turn card's requested file against this repo + thread cwd: exact
+  // matches win over suffixes, and ambiguous suffix hits ask before opening.
   $effect(() => {
     const want = threads.changesFocus;
     if (!want) return;
-    const hit = focusRow(rows, want);
-    if (hit) {
-      if (!filteredRows.some((r) => r.path === hit.path)) fileQuery = '';
-      selectedPath = hit.path;
+    const repoId = repo?.id ?? null;
+    const loading = activeScope === 'commits' ? commitsLoading : live.loading;
+    const loadedFor = activeScope === 'commits' ? (commitsLoading ? null : repoId) : live.loadedFor;
+    const act = planFocusAction({ rows, want, repoPath: repo?.path, cwd: sessionCwd, repoId, loadedFor, loading });
+    if (act.kind === 'wait') return;
+    if (act.kind === 'select') focusPath(act.row.path);
+    else if (act.kind === 'ask') {
+      pendingAnchor = captureFilterAnchor(
+        { query: fileQuery, selectedPath, suspended: suspendedFilter },
+        { filesScrollTop: filesPaneEl?.scrollTop ?? 0, diffScrollTop: diffPaneEl?.scrollTop ?? 0 },
+      );
+      ambiguousFocus = { want: act.want, paths: act.candidates.map((c) => c.path) };
+      selectedPath = null;
+    } else {
+      ambiguousFocus = null;
     }
-    const loadedFor = activeScope === 'commits' ? null : live.loadedFor;
-    if (focusSettled({ hit: !!hit, loading: live.loading, loadedFor, repoId: repo?.id ?? null })) threads.changesFocus = null;
+    threads.changesFocus = null;
   });
+
   // Keep a valid selection as the list changes (wait for refresh to finish before clearing).
   $effect(() => {
-    if (live.loading && rows.length === 0) return;
-    if (filteredRows.length === 0) selectedPath = null;
-    else if (!selectedPath || !filteredRows.some((r) => r.path === selectedPath)) selectedPath = filteredRows[0].path;
+    if (ambiguousFocus && !liveAmbiguous) ambiguousFocus = null;
+    if (liveAmbiguous || threads.changesFocus || (live.loading && rows.length === 0)) return;
+    const next = reconcileSelection(filteredRows, selectedPath);
+    if (next !== selectedPath) selectedPath = next;
   });
 
   // Local commits (HEAD's newest `ahead` — what the upstream doesn't have yet).
@@ -185,42 +372,31 @@
     const n = Math.min(ahead, MAX_COMMITS);
     void commitsRetry;
     void live.refsRevision;
-    if (activeScope !== 'commits' || !repoId || n === 0) {
-      commits = [];
-      return;
-    }
+    if (activeScope !== 'commits' || !repoId || n === 0) { commits = []; return; }
     const ctl = new AbortController();
     void api
       .get<CommitInfo[]>(`/repos/${repoId}/log?limit=${n}`, ctl.signal)
       .then((list) => {
         if (ctl.signal.aborted) return;
         commits = list.slice(0, n);
-        // A rebase can replace every SHA without changing the ahead count.
-        if (commitTarget?.startsWith('commit:') && !commits.some(c => 'commit:' + c.sha === commitTarget)) commitTarget = allRange;
+        if (commitTarget?.startsWith('commit:') && !commits.some((c) => 'commit:' + c.sha === commitTarget)) commitTarget = allRange;
       })
-      .catch(() => {
-        if (!ctl.signal.aborted) commits = [];
-      });
+      .catch(() => { if (!ctl.signal.aborted) commits = []; });
     return () => ctl.abort();
   });
 
-  // Default (and re-aim after a push/rebase) to "all local commits".
   $effect(() => {
     if (activeScope !== 'commits') return;
     if (!commitTarget || (commitTarget.startsWith('range:') && commitTarget !== allRange)) commitTarget = allRange;
   });
 
-  // Files touched by the chosen commit / range.
   $effect(() => {
     void threadId;
     const repoId = repo?.id ?? null;
     const target = activeScope === 'commits' ? commitTarget : null;
     void commitsRetry;
     void live.refsRevision;
-    if (!repoId || !target) {
-      commitFiles = [];
-      return;
-    }
+    if (!repoId || !target) { commitFiles = []; return; }
     const ctl = new AbortController();
     commitsLoading = true;
     commitsError = null;
@@ -229,11 +405,7 @@
       .then((r) => {
         if (ctl.signal.aborted) return;
         commitFiles = r.files.map((f) => ({
-          path: f.path,
-          oldPath: f.old_path,
-          kind: f.status ?? 'modified',
-          added: f.added ?? null,
-          deleted: f.deleted ?? null,
+          path: f.path, oldPath: f.old_path, kind: f.status ?? 'modified', added: f.added ?? null, deleted: f.deleted ?? null,
         }));
       })
       .catch((e) => {
@@ -241,14 +413,10 @@
         commitFiles = [];
         commitsError = loadErrorText(e);
       })
-      .finally(() => {
-        if (!ctl.signal.aborted) commitsLoading = false;
-      });
+      .finally(() => { if (!ctl.signal.aborted) commitsLoading = false; });
     return () => ctl.abort();
   });
 
-  // Don't hide the previous diff or reset the reader's budget on a live
-  // refresh of the same file. A new selection always starts empty.
   let loadedDiff: string | null = null;
   $effect(() => {
     void threadId;
@@ -259,7 +427,7 @@
     const target = diffTarget;
     const oldPath = selectedOldPath;
     const full = fullFor === `${target}\0${path}`;
-    void (target === 'working' ? live.fileRevision : live.refsRevision);
+    void (activeScope === 'working' ? live.fileRevision : live.refsRevision);
     const identity = JSON.stringify([repoId, target, path, oldPath]);
     if (loadedDiff !== identity) {
       loadedDiff = identity;
@@ -277,126 +445,42 @@
     diffLoading = true;
     diffError = null;
     const q = `target=${encodeURIComponent(target)}&path=${encodeURIComponent(path)}${
-      oldPath && oldPath !== path && target !== 'working' ? `&old_path=${encodeURIComponent(oldPath)}` : ''
+      oldPath && oldPath !== path && target !== 'working' && target !== 'worktree' ? `&old_path=${encodeURIComponent(oldPath)}` : ''
     }${full ? '&full=true' : ''}`;
     void api
       .get<DiffResp>(`/repos/${repoId}/diff?${q}`, ctl.signal)
-      .then((res) => {
-        if (!ctl.signal.aborted) diffResp = res;
-      })
+      .then((res) => { if (!ctl.signal.aborted) diffResp = res; })
       .catch((e) => {
         if (ctl.signal.aborted || isAbortError(e)) return;
         diffResp = null;
         diffError = loadErrorText(e);
       })
-      .finally(() => {
-        if (!ctl.signal.aborted) diffLoading = false;
-      });
+      .finally(() => { if (!ctl.signal.aborted) diffLoading = false; });
     return () => ctl.abort();
   });
 
-  const activeFileDiff = $derived(diffResp?.files[0] ?? null);
-  const activeLang = $derived(hlReady && activeFileDiff ? langFromPath(activeFileDiff.path) : null);
-  const shownDiff = $derived(activeFileDiff ? windowHunks(activeFileDiff.hunks, lineBudget, diffMode === 'split') : { shown: [], hidden: 0 });
+  // Restore saved diff scroll position once the previously selected file renders.
+  $effect(() => {
+    const restore = pendingScroll;
+    if (!restore) return;
+    if (selectedPath !== restore.targetPath) { pendingScroll = null; return; }
+    const rendered = diffResp?.files[0];
+    if (!diffLoading && rendered && rendered.path === restore.targetPath && diffPaneEl) {
+      const top = restore.diffScrollTop;
+      pendingScroll = null;
+      if (top !== null) void tick().then(() => { if (diffPaneEl) diffPaneEl.scrollTop = top; });
+    }
+  });
 
   const notes = $derived(reviewNotes.for(threadId));
-  const fileNotes = $derived(repo && activeFileDiff ? notes.filter((n) => n.repoId === repo.id && n.target === (diffTarget ?? 'working') && n.path === activeFileDiff.path) : []);
-  const noteIdx = $derived(indexNotesByLine(fileNotes));
   const unfinished = $derived(new ReviewDrafts(threadId));
   let userPickedMode = false;
   $effect(() => {
     if (!userPickedMode && (viewport.isPhone || viewport.isTablet) && diffMode === 'split') diffMode = 'unified';
   });
-  /** A phone (upright or on its side): the note box is a sheet, not inline. */
-  const sheet = $derived(viewport.isPhone || viewport.isShort);
-  let lastDiffScope = '';
-  $effect(() => {
-    const scope = `${threadId ?? ''}:${repo?.id ?? ''}:${diffTarget ?? ''}:${selectedPath ?? ''}`;
-    if (scope !== lastDiffScope) {
-      lastDiffScope = scope;
-      pending = null;
-    }
-  });
-  const pendingLines = $derived(pending && activeFileDiff && activeFileDiff.hunks[pending.hunk] ? activeFileDiff.hunks[pending.hunk].lines.slice(Math.min(pending.from, pending.to), Math.max(pending.from, pending.to) + 1) : []);
-  const anchor = $derived(repo && activeFileDiff && pendingLines.length ? { repoId: repo.id, target: diffTarget ?? 'working', path: activeFileDiff.path, ...noteAnchor(pendingLines) } : null);
-  const pendingWhere = $derived(anchor ? `${anchor.path} · ${noteWhere(anchor)}` : '');
-  const picked = (h: number, l: number): boolean => !!pending && pending.hunk === h && l >= Math.min(pending.from, pending.to) && l <= Math.max(pending.from, pending.to);
-  const editorAt = (h: number, l: number): boolean => !!pending && !sheet && pending.hunk === h && l === Math.max(pending.from, pending.to);
 
-  function lineClick(e: MouseEvent, hunk: number, line: number): void {
-    pending = e.shiftKey && pending && pending.hunk === hunk ? { ...pending, to: line } : { hunk, from: line, to: line };
-  }
-  function saveNote(comment: string): void {
-    if (!anchor || !threadId) return;
-    reviewNotes.add(threadId, { ...anchor, comment });
-    cancelNote();
-  }
-  function cancelNote(): void {
-    if (anchor) unfinished.remember(anchor, '');
-    pending = null;
-  }
-  function splitRowNotes(pair: { left: DiffLine | null; right: DiffLine | null }): ReviewNote[] {
-    if (!pair.left && !pair.right) return [];
-    if (!pair.left) return notesForLine(noteIdx, pair.right!);
-    // Shared context rows point left and right to the same DiffLine — deduplicate.
-    if (!pair.right || pair.left === pair.right) return notesForLine(noteIdx, pair.left);
-    const leftNotes = notesForLine(noteIdx, pair.left);
-    const rightNotes = notesForLine(noteIdx, pair.right);
-    if (leftNotes.length === 0) return rightNotes;
-    if (rightNotes.length === 0) return leftNotes;
-    const seen = new Set(leftNotes.map((n) => n.id));
-    return [...leftNotes, ...rightNotes.filter((n) => !seen.has(n.id))];
-  }
-
-  function plainLines(): void {
-    if (pending) {
-      const start = Math.min(pending.from, pending.to);
-      const end = Math.max(pending.from, pending.to);
-      if (start === end) {
-        addDiff({ hunk: pending.hunk, line: start });
-      } else {
-        addDiffRange(pending.hunk, start, end);
-      }
-    }
-    pending = null;
-  }
-
-  function addDiffRange(hunkIdx: number, start: number, end: number): void {
-    if (!repo || !activeFileDiff || !threadId || diffLoading || !oncontext) return;
-    const hunk = activeFileDiff.hunks[hunkIdx];
-    if (!hunk) return;
-    const slice = hunk.lines.slice(start, end + 1);
-    if (slice.length === 0) return;
-    const target = diffTarget ?? 'working';
-    const anchor = noteAnchor(slice);
-    const rangeTag = anchor.newLines || (anchor.oldLines ? `old ${anchor.oldLines}` : `${start + 1}–${end + 1}`);
-    const body = [
-      hunk.header,
-      ...slice.map((l) => {
-        const nums = [
-          l.old_line != null ? `old ${l.old_line}` : '',
-          l.new_line != null ? `new ${l.new_line}` : '',
-        ]
-          .filter(Boolean)
-          .join(', ');
-        return `[${nums}] ${l.origin === 'add' ? '+' : l.origin === 'del' ? '-' : ' '}${l.content.replace(/\n$/, '')}`;
-      }),
-    ].join('\n');
-    oncontext(
-      {
-        id: `diff:${repo.id}:${target}:${activeFileDiff.path}:${hunk.header}:range:${start}-${end}`,
-        kind: 'diff',
-        label: `${activeFileDiff.path}:${rangeTag}`,
-        path: activeFileDiff.path,
-        text: `${diffHeader(repo, activeFileDiff, target)}\n\n${body}`,
-      },
-      threadId,
-    );
-  }
   const notesContext = (drafts: readonly ReviewNote[]): ComposerContext => ({ id: `notes:${newId()}`, kind: 'review-comment', label: `Review · ${plural(drafts.length, 'note')}`, text: reviewMessage(drafts) });
   let sendingNotes = $state(false);
-  /** "Send to agent": one message to the thread now (queued while it works); the
-   *  notes read Sent once the daemon took it. A terminal thread gets them in its draft. */
   async function sendNotes(): Promise<void> {
     const id = threadId;
     const drafts = notes.filter(readyForReview);
@@ -406,13 +490,8 @@
     try {
       await runtimeThreads.prompt(id, { text: assembleComposerMessage('', [notesContext(drafts)]) });
       reviewNotes.submitted(id, drafts);
-    } catch (e) {
-      toastError('Couldn’t send the review', e);
-    } finally {
-      sendingNotes = false;
-    }
+    } catch (e) { toastError('Couldn’t send the review', e); } finally { sendingNotes = false; }
   }
-  /** "Add to message": the notes as one context item in the thread's draft, to add a sentence first. */
   function addNotesToDraft(): void {
     const drafts = notes.filter(readyForReview);
     if (!threadId || !drafts.length || !oncontext) return;
@@ -420,43 +499,32 @@
     if (!oncontext(context, threadId)) return;
     reviewNotes.submitted(threadId, drafts, context.id);
   }
-  // The agent changed the noted lines since: the note says Outdated (kept, never lost).
-  $effect(() => {
-    const f = activeFileDiff;
-    if (!f || !threadId || diffLoading) return;
-    for (const n of fileNotes) if (!n.outdated && n.state !== 'resolved' && isOutdated(n, f)) reviewNotes.update(threadId, n.id, { outdated: true });
-  });
-
-  function addDiff(selection?: { hunk: number; line?: number }): void {
-    if (repo && activeFileDiff && threadId && !diffLoading) {
-      oncontext?.(diffContext(repo, activeFileDiff, selection, diffTarget ?? 'working'), threadId);
-    }
-  }
 </script>
 
-{#snippet noteCard(n: ReviewNote)}
-  <DiffNoteCard
-    note={n} threadId={threadId!}
-    onedit={(comment) => threadId && reviewNotes.update(threadId, n.id, { comment, state: 'draft', chip: undefined, editing: undefined })}
-    onresolve={(r) => threadId && reviewNotes.update(threadId, n.id, { state: r ? 'resolved' : 'sent' })}
-    ondelete={() => threadId && reviewNotes.remove(threadId, n.id)}
+{#if prScopeOpen && repo && status}
+  <ThreadPrScopeModal
+    {repo}
+    {status}
+    analysis={ownership}
+    intent="inspect"
+    onclose={() => (prScopeOpen = false)}
+    oncommit={() => { prScopeOpen = false; commitSheetOpen = true; }}
+    onstaged={() => statusRetry++}
   />
-{/snippet}
+{/if}
 
-{#snippet noteEditor()}
-  {#if anchor}
-    {#key anchor}
-      <DiffNoteEditor where={pendingWhere} initial={unfinished.text(anchor)} onchange={v => anchor && unfinished.remember(anchor, v)}
-        onsave={saveNote} oncancel={cancelNote} onplain={oncontext ? plainLines : undefined} />
-    {/key}
-  {/if}
-{/snippet}
+{#if commitSheetOpen && repo}
+  <ThreadCommitSheet {repo} {threadId} onclose={() => { commitSheetOpen = false; statusRetry++; }} />
+{/if}
 
-{#if pending && sheet && pendingWhere}
-  <!-- A phone: the note box is a sheet, above the on-screen keyboard. -->
-  <Modal title="Note for the agent" onclose={() => (pending = null)}>
-    {@render noteEditor()}
-  </Modal>
+{#if agentUndoPath && repo}
+  <AgentUndoModal
+    {repo}
+    filePath={agentUndoPath}
+    {agentSources}
+    onclose={() => (agentUndoPath = null)}
+    onapplied={() => { statusRetry++; diffRetry++; }}
+  />
 {/if}
 
 <div class="tch-wrap" data-testid="inspector-changes-tab">
@@ -481,7 +549,7 @@
             onkeydown={onTabKey}
             title="Uncommitted changes in the working tree"
             data-testid="changes-scope-working"
-            onclick={() => (scope = 'working')}
+            onclick={() => { ambiguousFocus = null; clearPausedFilter(); scope = 'working'; }}
           >
             Uncommitted{status && status.changes.length > 0 ? ` ${changeCount(status)}` : ''}
           </button>
@@ -492,7 +560,7 @@
             onkeydown={onTabKey}
             title="Commits not on {status?.upstream ?? 'the upstream'} yet — what a push or PR would send"
             data-testid="changes-scope-commits"
-            onclick={() => (scope = 'commits')}
+            onclick={() => { ambiguousFocus = null; clearPausedFilter(); scope = 'commits'; }}
           >
             Unpushed {ahead}
           </button>
@@ -508,35 +576,15 @@
       {/if}
       <div class="tch-head-actions">
         <div class="segmented" role="group" aria-label="Diff layout">
-          <button
-            type="button"
-            class:active={diffMode === 'unified'}
-            aria-pressed={diffMode === 'unified'}
-            onkeydown={onTabKey}
-            onclick={() => (diffMode = 'unified')}
-          >
-            Unified
-          </button>
-          <button
-            type="button"
-            class:active={diffMode === 'split'}
-            aria-pressed={diffMode === 'split'}
-            onkeydown={onTabKey}
-            onclick={() => { userPickedMode = true; diffMode = 'split'; }}
-          >
-            Split
-          </button>
+          <button type="button" class:active={diffMode === 'unified'} aria-pressed={diffMode === 'unified'} onkeydown={onTabKey} onclick={() => (diffMode = 'unified')}>Unified</button>
+          <button type="button" class:active={diffMode === 'split'} aria-pressed={diffMode === 'split'} onkeydown={onTabKey} onclick={() => { userPickedMode = true; diffMode = 'split'; }}>Split</button>
         </div>
         <button
           type="button"
           class="icon-btn"
           aria-label="Refresh changes"
           title="Refresh changes"
-          onclick={() => {
-            pending = null;
-            statusRetry++;
-            commitsRetry++;
-          }}
+          onclick={() => { pending = null; statusRetry++; commitsRetry++; }}
         >
           <Icon name="refresh" size={12} />
         </button>
@@ -549,7 +597,7 @@
     {#if threadId}
       {#key threadId}
         {@const notesThreadId = threadId}
-        <DiffReviewDrafts drafts={unfinished} threadId={notesThreadId} active={anchor} />
+        <DiffReviewDrafts drafts={unfinished} threadId={notesThreadId} active={activeAnchor} />
         <DiffReviewBar
           {notes} threadId={notesThreadId}
           onsend={() => void sendNotes()}
@@ -571,6 +619,7 @@
           aria-label="Commit to review"
           data-testid="changes-commit-select"
           bind:value={commitTarget}
+          onchange={clearPausedFilter}
         >
           {#if allRange}
             <option value={allRange}>All {plural(ahead, 'unpushed commit')}</option>
@@ -602,179 +651,86 @@
       {/snippet}
 
       {#if rows.length > 0}
-        {#if rows.length > 8 || fileQuery}
+        {#if liveAmbiguous}
+          <ChangesFocusPicker want={liveAmbiguous.want} candidates={liveAmbiguous.candidates} {visible} onpick={focusPath} ondismiss={dismissAmbiguous} />
+        {/if}
+        <ThreadChangesScopeBar
+          {suspendedFilter}
+          analysis={activeScope === 'working' ? ownership : null}
+          working={activeScope === 'working'}
+          {integrationOverview}
+          onrestorefilter={restoreFilter}
+          ondismissfilter={dismissFilter}
+          onopenprscope={() => (prScopeOpen = true)}
+        />
+        {#if rows.length > 8 || fileQuery || suspendedFilter}
           <div class="tch-filter">
-            <input type="search" class="input tch-filter-in" dir="ltr" aria-label="Filter changed files" placeholder="Filter {rows.length} files…" bind:value={fileQuery} />
+            <input
+              type="search"
+              class="input tch-filter-in"
+              dir="ltr"
+              aria-label="Filter changed files"
+              placeholder="Filter {rows.length} files…"
+              value={fileQuery}
+              oninput={onFilterInput}
+            />
           </div>
         {/if}
-        <div class="tch-files">
-          {#each filteredRows as ch (ch.path)}
-            <div class="tch-file-row" class:selected={selectedPath === ch.path}>
-              <button
-                type="button"
-                class="tch-file-btn"
-                dir="ltr"
-                title={ch.oldPath && ch.oldPath !== ch.path ? `${ch.oldPath} → ${ch.path}` : ch.path}
-                onclick={() => (selectedPath = ch.path)}
-              >
-                <span title={kindLabel(ch.kind)}><Badge tone={kindTone(ch.kind)} variant="outline" label={ch.kind.slice(0, 1).toUpperCase()} /></span>
-                <span class="mono ellipsis">{ch.path}</span>
-                {#if ch.added || ch.deleted}
-                  <span class="tch-counts mono">
-                    {#if ch.added}<span class="tch-add">+{ch.added}</span>{/if}
-                    {#if ch.deleted}<span class="tch-del">-{ch.deleted}</span>{/if}
-                  </span>
-                {/if}
-              </button>
-              <button type="button" class="icon-btn reveal-on-hover" aria-label="Copy path {ch.path}" title="Copy path" onclick={() => void copyWithToast(ch.path, 'file path')}><Icon name="copy" size={12} /></button>
-              {#if activeScope === 'working'}
-                <button type="button" class="icon-btn reveal-on-hover" aria-label="Stage {ch.path}" title="Stage file" onclick={() => void stageFile(ch.path)}><Icon name="plus" size={12} /></button>
-                <button type="button" class="icon-btn reveal-on-hover" aria-label="Discard changes to {ch.path}" title="Discard changes…" onclick={() => void discardFile(ch.path)}><Icon name="undo" size={12} /></button>
-              {/if}
-              <button
-                type="button"
-                class="icon-btn"
-                aria-label="Open {ch.path} in Files"
-                title="Open in Files tab"
-                onclick={() => repo && threads.openFileTab(wsKey, `${repo.path.replace(/\/+$/, '')}/${ch.path}`, { pin: true })}
-              >
-                <Icon name="file" size={12} />
-              </button>
-            </div>
-          {/each}
-        </div>
-
-        <div class="tch-diff-pane" bind:this={diffPaneEl}>
-          <LoadState
-            what="file diff"
-            variant="compact"
-            loading={diffLoading}
-            error={diffError}
-            empty={!activeFileDiff || activeFileDiff.hunks.length === 0}
-            onretry={() => diffRetry++}
-          >
-            {#snippet emptyView()}
-              {#if activeFileDiff?.too_large}
-                <p class="tch-diff-empty">Too large to show.
-                  <button type="button" class="btn small" data-testid="diff-load-full" onclick={() => (fullFor = `${diffTarget}\0${selectedPath}`)}>Load full</button>
-                </p>
-              {:else}
-                <p class="tch-diff-empty">
-                  {filteredRows.length === 0 ? 'No matching files.' : activeFileDiff?.is_binary ? 'Binary file changed.' : 'No text changes in this file.'}
-                </p>
-              {/if}
-            {/snippet}
-
-            {#if activeFileDiff}
-              <div class="tch-diff-bar">
-                <button type="button" class="icon-btn" aria-label="Wrap lines" title="Wrap lines" aria-pressed={codeWrap.enabled} onclick={() => codeWrap.toggle()}><Icon name="wrap" size={14} /></button>
-                {#if filteredRows.length > 1}
-                  <button type="button" class="icon-btn" aria-label="Previous file" title="Previous file" onclick={() => stepFile(-1)}><Icon name="chevronLeft" size={12} /></button>
-                  <button type="button" class="icon-btn" aria-label="Next file" title="Next file" onclick={() => stepFile(1)}><Icon name="chevronRight" size={12} /></button>
-                {/if}
-                {#if activeFileDiff.hunks.length > 1}
-                  <button type="button" class="icon-btn" aria-label="Previous hunk" title="Previous hunk" onclick={() => stepHunk(-1)}><Icon name="chevronUp" size={12} /></button>
-                  <button type="button" class="icon-btn" aria-label="Next hunk" title="Next hunk" onclick={() => stepHunk(1)}><Icon name="chevronDown" size={12} /></button>
-                {/if}
-                {#if oncontext && threadId}
-                  <button type="button" class="btn small" data-testid="diff-file-context" onclick={() => addDiff()}>Add file diff to chat</button>
-                {/if}
-              </div>
-              <div class="tch-hunks mono hljs" class:wrap={codeWrap.enabled} dir="ltr">
-                {#each shownDiff.shown as { hunk, hIdx, lines, split } (hIdx)}
-                  <div class="tch-hunk-head" data-hunk-idx={hIdx}><span>{hunk.header}</span>
-                    {#if oncontext && threadId}<button type="button" class="btn small ghost" data-testid="diff-hunk-context-{hIdx}" onclick={() => addDiff({ hunk: hIdx })}>Add hunk to chat</button>{/if}
-                  </div>
-                  {#if !split}
-                    {#each lines as ln, lIdx (lIdx)}
-                      <div class="tch-line {ln.origin}" class:picked={picked(hIdx, lIdx)}>
-                        <span class="tch-ln">{ln.old_line ?? ''}</span>
-                        {#if oncontext && threadId}
-                          <button type="button" class="tch-ln tch-line-add" aria-label="Note on {activeFileDiff.path} {ln.origin === 'del' ? 'old' : 'new'} line {ln.new_line ?? ln.old_line}" title="Add a note (⇧-click another line for a range)" data-testid="diff-line-note" onclick={(e) => lineClick(e, hIdx, lIdx)}>{ln.new_line ?? ln.old_line ?? '+'}</button>
-                        {:else}<span class="tch-ln">{ln.new_line ?? ''}</span>{/if}
-                        <span class="tch-sig">{ln.origin === 'add' ? '+' : ln.origin === 'del' ? '-' : ' '}</span>
-                        <span class="tch-code">{@html highlightLine(ln.content || ' ', activeLang)}</span>
-                      </div>
-                      {#each notesForLine(noteIdx, ln) as n (n.id)}{@render noteCard(n)}{/each}
-                      {#if editorAt(hIdx, lIdx)}{@render noteEditor()}{/if}
-                    {/each}
-                  {:else}
-                    {#each split as pair, pIdx (pIdx)}
-                      {@const endIdx = pair.right ? pair.rightIdx : pair.leftIdx}
-                      <div class="tch-split-row" class:picked={(pair.leftIdx >= 0 && picked(hIdx, pair.leftIdx)) || (pair.rightIdx >= 0 && picked(hIdx, pair.rightIdx))}>
-                        <div class="tch-half {pair.left?.origin ?? 'empty'}">
-                          {#if oncontext && threadId && pair.left}
-                            <button type="button" class="tch-ln tch-line-add" aria-label="Note on {activeFileDiff.path} old line {pair.left.old_line}" title="Add a note (⇧-click another line for a range)" onclick={(e) => lineClick(e, hIdx, pair.leftIdx)}>{pair.left.old_line ?? '+'}</button>
-                          {:else}<span class="tch-ln">{pair.left?.old_line ?? ''}</span>{/if}
-                          <span class="tch-code">{@html pair.left ? highlightLine(pair.left.content || ' ', activeLang) : ''}</span>
-                        </div>
-                        <div class="tch-half {pair.right?.origin ?? 'empty'}">
-                          {#if oncontext && threadId && pair.right}
-                            <button type="button" class="tch-ln tch-line-add" aria-label="Note on {activeFileDiff.path} new line {pair.right.new_line}" title="Add a note (⇧-click another line for a range)" onclick={(e) => lineClick(e, hIdx, pair.rightIdx)}>{pair.right.new_line ?? '+'}</button>
-                          {:else}<span class="tch-ln">{pair.right?.new_line ?? ''}</span>{/if}
-                          <span class="tch-code">{@html pair.right ? highlightLine(pair.right.content || ' ', activeLang) : ''}</span>
-                        </div>
-                      </div>
-                      {#each splitRowNotes(pair) as n (n.id)}{@render noteCard(n)}{/each}
-                      {#if editorAt(hIdx, endIdx) || (pair.left && pair.right && editorAt(hIdx, pair.leftIdx))}{@render noteEditor()}{/if}
-                    {/each}
-                  {/if}
-                {/each}
-              </div>
-              {#if shownDiff.hidden > 0}
-                <p class="tch-diff-empty">
-                  <button type="button" class="btn small" data-testid="diff-show-more" onclick={() => (lineBudget += LINE_STEP)}>Show {Math.min(LINE_STEP, shownDiff.hidden)} more of {plural(shownDiff.hidden, 'hidden line')}</button>
-                </p>
-              {/if}
-            {/if}
-          </LoadState>
-        </div>
+        <ThreadChangesFileList
+          {activeScope}
+          workingGroups={groupedWorking.groups}
+          hasMultipleGroups={groupedWorking.hasMultipleGroups}
+          commitRows={filteredCommitRows}
+          {selectedPath}
+          bind:listEl={filesPaneEl}
+          onselect={(path) => { ambiguousFocus = null; pendingAnchor = null; selectedPath = path; }}
+          onstage={(row) => void stageFile(row)}
+          ondiscard={(row) => void discardFile(row)}
+          onopenfile={(path) => repo && threads.openFileTab(wsKey, `${repo.path.replace(/\/+$/, '')}/${path}`, { pin: true })}
+        />
+        <ThreadChangesDiffPane
+          {repo}
+          {threadId}
+          {diffTarget}
+          {selectedPath}
+          {selectedWorkingRow}
+          {activeScope}
+          {workingDiffSide}
+          onworkingdiffside={(side) => (workingDiffSide = side)}
+          {diffMode}
+          {diffResp}
+          {diffLoading}
+          {diffError}
+          liveAmbiguous={Boolean(liveAmbiguous)}
+          filteredCount={filteredRows.length}
+          {hunkBusy}
+          {unfinished}
+          lineStep={LINE_STEP}
+          bind:pending
+          bind:anchor={activeAnchor}
+          bind:lineBudget
+          bind:hunkCursor
+          bind:paneEl={diffPaneEl}
+          onretry={() => diffRetry++}
+          onloadfull={() => (fullFor = `${diffTarget}\0${selectedPath}`)}
+          onstepfile={stepFile}
+          onstagehunk={(idx, header, op) => void stageHunk(idx, header, op)}
+          onseparateundo={selectedWorkingRow && selectedWorkingRow.owners.length > 0 ? () => (agentUndoPath = selectedWorkingRow.path) : undefined}
+          {oncontext}
+        />
       {/if}
     </LoadState>
   {/if}
 </div>
 
 <style>
-  .tch-line-add { border: 0; border-radius: 0; background: transparent; font: inherit; cursor: pointer; }
-  .tch-line-add:hover { color: var(--accent-text); background: var(--hover); }
-  .tch-line.picked, .tch-split-row.picked { background: var(--accent-soft); }
-  .tch-hunk-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  @media (max-width: 640px) {
-    .tch-line-add { min-block-size: 36px; }
-    .tch-line, .tch-half { align-items: center; }
-  }
-  .tch-wrap { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
+  .tch-wrap { display: flex; flex-direction: column; flex: 1; min-inline-size: 0; min-block-size: 0; }
   .tch-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border-block-end: 1px solid var(--border); background: var(--surface); flex-shrink: 0; }
-  .tch-repo-meta { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: var(--fs-xs); font-weight: 500; }
+  .tch-repo-meta { display: flex; align-items: center; gap: 6px; min-inline-size: 0; font-size: var(--fs-xs); font-weight: 500; }
   .tch-head-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
   .tch-commit-pick { padding: 6px 8px; border-block-end: 1px solid var(--border); flex-shrink: 0; }
   .tch-commit-pick select { inline-size: 100%; font-size: var(--fs-s); }
   .tch-paused { padding: var(--sp-1) var(--sp-2); color: var(--text-dim); font-size: var(--fs-s); }
   .tch-filter { padding: 4px 6px; border-block-end: 1px solid var(--border); flex-shrink: 0; }
   .tch-filter-in { inline-size: 100%; font-size: var(--fs-xs); }
-  .tch-diff-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 4px 8px; border-block-end: 1px solid var(--border); background: var(--surface); }
-  .tch-files { max-block-size: min(34%, 192px); overflow-y: auto; padding: 4px 6px; border-block-end: 1px solid var(--border); display: flex; flex-direction: column; gap: 2px; flex-shrink: 0; }
-  .tch-file-row { display: flex; align-items: center; gap: 4px; border-radius: var(--radius-s); }
-  .tch-file-row:hover { background: var(--hover); }
-  .tch-file-row.selected { background: var(--accent-soft); }
-  .tch-file-btn { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; padding: 4px 6px; border: 0; background: transparent; color: var(--text); font: inherit; font-size: var(--fs-xs); text-align: start; cursor: pointer; }
-  .tch-counts { margin-inline-start: auto; display: inline-flex; gap: 4px; font-size: var(--fs-xs); flex-shrink: 0; }
-  .tch-add { color: var(--success); }
-  .tch-del { color: var(--danger); }
-  .tch-diff-pane { flex: 1; min-width: 0; min-height: 0; overflow: auto; background: var(--bg); }
-  .tch-diff-empty { margin: 0; padding: 16px; font-size: var(--fs-xs); color: var(--text-dim); }
-  .tch-hunks { font-size: var(--fs-xs); line-height: 1.5; }
-  .tch-hunk-head { padding: 4px 8px; background: var(--surface-2); color: var(--text-dim); border-block: 1px solid var(--border); }
-  .tch-line { display: flex; white-space: pre; min-width: max-content; }
-  .tch-line.add, .tch-half.add { background: var(--success-soft); }
-  .tch-line.del, .tch-half.del { background: var(--danger-soft); }
-  .tch-ln { inline-size: 36px; padding-inline: 4px; text-align: end; color: var(--text-dim); user-select: none; flex-shrink: 0; }
-  .tch-sig { inline-size: 16px; text-align: center; color: var(--text-dim); user-select: none; flex-shrink: 0; }
-  .tch-code { padding-inline-end: 12px; }
-  .wrap .tch-line { min-inline-size: 0; }
-  .wrap .tch-code { min-inline-size: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-  .wrap .tch-split-row { min-inline-size: 0; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .tch-split-row { display: grid; grid-template-columns: repeat(2, minmax(max-content, 1fr)); min-width: max-content; border-block-end: 1px solid var(--separator); }
-  .tch-half { display: flex; white-space: pre; }
-  .tch-half + .tch-half { border-inline-start: 1px solid var(--border); }
 </style>

@@ -158,9 +158,11 @@ pub fn artifact_hash(
     executor: &str,
     snapshots: &[TargetSnapshot],
 ) -> Result<String> {
-    Ok(hex::encode(Sha256::digest(encode(
-        &json!({"revision":change.revision,"script":change.script,"targets":snapshots,"executor":executor,"approval_policy":"independent-review-v1"}),
-    )?)))
+    let mut payload = json!({"revision":change.revision,"script":change.script,"targets":snapshots,"executor":executor,"approval_policy":"independent-review-v1"});
+    if let Some(observed) = change.validation.get("observed") {
+        payload["observed"] = observed.clone();
+    }
+    Ok(hex::encode(Sha256::digest(encode(&payload)?)))
 }
 impl DatabaseChangesRepo {
     pub fn new(pool: impl Into<DbPool>) -> Self {
@@ -242,9 +244,13 @@ impl DatabaseChangesRepo {
         real: &str,
     ) -> Result<DatabaseChange> {
         let hash = artifact_hash(old, executor, snapshots)?;
+        let mut validation = json!({"targets":snapshots,"policy":"independent-review-v1","note":"Preflight is not an execution guarantee"});
+        if let Some(observed) = old.validation.get("observed") {
+            validation["observed"] = observed.clone();
+        }
         let mut tx = self.pool.begin().await.map_err(db)?;
         let n=sqlx::query("UPDATE database_changes SET status='validated',content_hash=?,executor_id=?,validation_json=?,approved_by=NULL,approved_real_by=NULL,approval_hash=NULL,updated_at=? WHERE id=? AND revision=? AND status IN ('draft','validated','rejected')")
-            .bind(&hash).bind(executor).bind(encode(&json!({"targets":snapshots,"policy":"independent-review-v1","note":"Preflight is not an execution guarantee"}))?).bind(now()).bind(&old.id).bind(old.revision).execute(&mut *tx).await.map_err(db)?.rows_affected();
+            .bind(&hash).bind(executor).bind(encode(&validation)?).bind(now()).bind(&old.id).bind(old.revision).execute(&mut *tx).await.map_err(db)?.rows_affected();
         if n != 1 {
             return Err(conflict());
         }
@@ -309,6 +315,44 @@ impl DatabaseChangesRepo {
         tx.commit().await.map_err(db)?;
         self.get(&old.id).await
     }
+    /// Serialize review annotations against revisions, claims and other operators.
+    /// The caller supplies only validated, role-specific data.
+    pub async fn review_event(
+        &self,
+        old: &DatabaseChange,
+        action: &str,
+        mut data: Value,
+        actor: &str,
+        real: &str,
+    ) -> Result<DatabaseChange> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let n = sqlx::query("UPDATE database_changes SET updated_at=? WHERE id=? AND revision=? AND status=? AND content_hash=? AND updated_at=?")
+            .bind(now()).bind(&old.id).bind(old.revision).bind(&old.status).bind(&old.content_hash).bind(&old.updated_at)
+            .execute(&mut *tx).await.map_err(db)?.rows_affected();
+        if n != 1 {
+            return Err(conflict());
+        }
+        data["targets"] = json!(old.targets);
+        event(&mut tx, &old.id, old.revision, action, actor, real, data).await?;
+        tx.commit().await.map_err(db)?;
+        self.get(&old.id).await
+    }
+
+    /// A changed live assumption invalidates all approvals of this exact artifact,
+    /// even if the count later returns to the reviewed value.
+    pub async fn invalidate_drift(&self, old: &DatabaseChange) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let n = sqlx::query("UPDATE database_changes SET status='draft',revision=revision+1,validation_json='{}',content_hash='',executor_id=NULL,approved_by=NULL,approved_real_by=NULL,approval_hash=NULL,updated_at=? WHERE id=? AND revision=? AND status IN ('validated','awaiting_review','approved') AND content_hash=?")
+            .bind(now()).bind(&old.id).bind(old.revision).bind(&old.content_hash)
+            .execute(&mut *tx).await.map_err(db)?.rows_affected();
+        if n != 1 {
+            return Err(conflict());
+        }
+        event(&mut tx, &old.id, old.revision + 1, "drift_detected", "system", "system",
+            json!({"targets":old.targets,"script":old.script,"note":"Row count or column metadata changed. Validate and review again."})).await?;
+        tx.commit().await.map_err(db)
+    }
+
     /// Atomic claim plus one durable lock per target. Conflicting claims roll back
     /// completely; a second click cannot create another execution attempt.
     pub async fn claim(
@@ -325,10 +369,23 @@ impl DatabaseChangesRepo {
             return Err(conflict());
         }
         let mut tx = self.pool.begin().await.map_err(db)?;
-        let n=sqlx::query("UPDATE database_changes SET status='running',updated_at=? WHERE id=? AND revision=? AND status='approved' AND content_hash=? AND approval_hash=content_hash AND executor_id=?")
-            .bind(now()).bind(&old.id).bind(old.revision).bind(&old.content_hash).bind(actor).execute(&mut *tx).await.map_err(db)?.rows_affected();
+        let n=sqlx::query("UPDATE database_changes SET status='running',updated_at=? WHERE id=? AND revision=? AND status='approved' AND content_hash=? AND approval_hash=content_hash AND executor_id=? AND updated_at=?")
+            .bind(now()).bind(&old.id).bind(old.revision).bind(&old.content_hash).bind(actor).bind(&old.updated_at).execute(&mut *tx).await.map_err(db)?.rows_affected();
         if n != 1 {
             return Err(conflict());
+        }
+        let window: Option<String> = sqlx::query_scalar("SELECT data_json FROM database_change_events WHERE change_id=? AND revision=? AND action='window' ORDER BY rowid DESC LIMIT 1")
+            .bind(&old.id).bind(old.revision).fetch_optional(&mut *tx).await.map_err(db)?;
+        if let Some(data) = window {
+            let window: Value = decode(&data)?;
+            let time = chrono::Utc::now().timestamp_millis();
+            if window["start"].as_i64().is_none_or(|start| start > time)
+                || window["end"].as_i64().is_none_or(|end| end <= time)
+            {
+                return Err(Error::Conflict(
+                    "Execution is outside the approved maintenance window.".into(),
+                ));
+            }
         }
         for (i, snapshot) in snapshots.iter().enumerate() {
             let inserted=sqlx::query("INSERT INTO database_change_attempts(id,change_id,connection_id,node,script,state,executor_id,content_hash,policy_revision,connection_fingerprint,ordinal) VALUES(?,?,?,?,?,'queued',?,?,?,?,?)")
@@ -347,6 +404,31 @@ impl DatabaseChangesRepo {
         .await?;
         tx.commit().await.map_err(db)?;
         self.attempts(&old.id).await
+    }
+    /// Keyset-page the active queue independently of the recent-changes
+    /// list. Check exact canonical target pairs before reading scripts.
+    pub async fn queue_peers(
+        &self,
+        change: &DatabaseChange,
+        after: &str,
+        waiting: bool,
+    ) -> Result<Vec<DatabaseChange>> {
+        let rows=sqlx::query("SELECT c.* FROM database_changes c
+            WHERE c.id<>? AND c.id>? AND
+            ((? AND c.status IN ('draft','validated','awaiting_review','approved','rejected'))
+            OR (NOT ? AND c.status IN ('awaiting_review','approved','running','outcome_unknown')))
+            AND EXISTS (SELECT 1 FROM json_each(?) src JOIN json_each(c.targets_json) dst
+                ON json_extract(src.value,'$.connection_id')=json_extract(dst.value,'$.connection_id')
+                AND json_extract(src.value,'$.node')=json_extract(dst.value,'$.node'))
+            ORDER BY c.id LIMIT 32")
+            .bind(&change.id).bind(after).bind(waiting).bind(waiting).bind(encode(&change.targets)?)
+            .fetch_all(&self.pool).await.map_err(db)?;
+        rows.into_iter().map(from_row).collect()
+    }
+    /// Report only lock presence on the caller's already authorized target set.
+    pub async fn target_locked(&self, change: &DatabaseChange) -> Result<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM database_change_attempts a JOIN json_each(?) t ON a.connection_id=json_extract(t.value,'$.connection_id') AND COALESCE(a.node,'')=json_extract(t.value,'$.node') WHERE a.change_id<>? AND a.state IN ('queued','running','outcome_unknown'))")
+            .bind(encode(&change.targets)?).bind(&change.id).fetch_one(&self.pool).await.map_err(db)
     }
     pub async fn attempts(&self, id: &str) -> Result<Vec<ChangeAttempt>> {
         Ok(sqlx::query(
@@ -536,7 +618,7 @@ impl DatabaseChangesRepo {
         Ok(n)
     }
     pub async fn history(&self, id: &str) -> Result<Vec<ChangeEvent>> {
-        sqlx::query("SELECT id, revision, action, actor_id, real_actor_id, data_json, created_at FROM database_change_events WHERE change_id=? ORDER BY created_at,id LIMIT 500").bind(id).fetch_all(&self.pool).await.map_err(db)?.into_iter().map(|r|Ok(ChangeEvent{id:r.get("id"),revision:r.get("revision"),action:r.get("action"),actor_id:r.get("actor_id"),real_actor_id:r.get("real_actor_id"),data:decode(r.get("data_json"))?,created_at:r.get("created_at")})).collect()
+        sqlx::query("SELECT id, revision, action, actor_id, real_actor_id, data_json, created_at FROM (SELECT rowid AS seq,* FROM database_change_events WHERE change_id=? ORDER BY rowid DESC LIMIT 500) ORDER BY seq").bind(id).fetch_all(&self.pool).await.map_err(db)?.into_iter().map(|r|Ok(ChangeEvent{id:r.get("id"),revision:r.get("revision"),action:r.get("action"),actor_id:r.get("actor_id"),real_actor_id:r.get("real_actor_id"),data:decode(r.get("data_json"))?,created_at:r.get("created_at")})).collect()
     }
 }
 #[cfg(test)]

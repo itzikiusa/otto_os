@@ -501,6 +501,7 @@ func load(ctx context.Context) {
         children: None,
         grantable_operations: vec![],
         credential_connection_id: None,
+        metadata: None,
     }];
     access_repo
         .put_policy(

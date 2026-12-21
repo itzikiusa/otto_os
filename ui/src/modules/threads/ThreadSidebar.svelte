@@ -22,7 +22,6 @@
   import type { Session } from '../../lib/api/types';
   import { personalAgentName } from '../../lib/personalAgentBadges';
   import ThreadRowSlot from './ThreadRowSlot.svelte';
-  import ThreadHistoryBrowser from './ThreadHistoryBrowser.svelte';
   import ThreadSidebarRow from './ThreadSidebarRow.svelte';
   import InboxFold from '../../lib/components/InboxFold.svelte';
   import ThreadHistoryFold from './ThreadHistoryFold.svelte';
@@ -37,7 +36,9 @@
   import { openAdjacentThread, openNextNeedsYou, THREAD_KEYS, threadNav, threadNeedsYou } from './threadNav.svelte';
   import { flowPresetName, isFlowRootSession, originGroups, threadAncestors, threadOrigin, threadParentId } from './threadOrigins';
   import { inboxOrder, type FamilyRow } from './threadFamilies';
-  import { filterFolded, inboxClass, inboxScore, inboxSections, observeThreadRows, splitPinnedFamilies, threadInboxClass } from './threadInbox';
+  import { filterFolded, inboxClass, inboxScore, inboxSections, observeThreadRows, splitPinnedFamilies, threadInboxClass, type ActiveSortMode, type InboxSortPreferences, type PinnedSortMode } from './threadInbox';
+  import { buildSidebarRenameIndex, inboxSortMenuItems, loadInboxSortPrefs, matchingRenamedThreadIds, orderFamilyRowsByPartition, saveInboxSortPrefs } from './threadSidebarSortAndRename';
+  import type { RuntimeProjection } from './runtime/projection';
   import { flowRunState } from './flows/flowRunState.svelte';
   import { setContext, untrack } from 'svelte';
   import { usePageActive } from '../../lib/pageActive.svelte';
@@ -54,9 +55,8 @@
     projectNameFromCwd,
     sessionBranch,
   } from './threadsHelpers';
-  import { FilterPopover, FolderPickerModal, OriginGroupsView, ProjectGroupsView } from './threadLazy.svelte';
+  import { FilterPopover, FolderPickerModal, HistoryBrowserView, OriginGroupsView, ProjectGroupsView } from './threadLazy.svelte';
   import { threadsChrome } from './threadsChrome.svelte';
-  import { buildSidebarLegacyThreadMenu, reviveLegacyThread } from './threadMenu';
   import { pullToRefresh } from '../../lib/pullToRefresh';
   import { asThreadSession, isRuntimeThread, runtimeThreads } from './runtime/runtimeThreads.svelte';
   import { threads } from './threadsStore.svelte';
@@ -189,6 +189,26 @@
     return reveal && reveal.id === threads.focusedSessionId && reveal.filters === threadSidebarFilters() ? reveal.id : null;
   });
 
+  // OT-03.10: Independent sort preferences for pinned vs active conversation lists.
+  let sortPrefs = $state<InboxSortPreferences>(loadInboxSortPrefs());
+  const setPinnedSort = (mode: PinnedSortMode): void => { sortPrefs = { ...sortPrefs, pinnedSort: mode }; saveInboxSortPrefs(sortPrefs); };
+  const setActiveSort = (mode: ActiveSortMode): void => { sortPrefs = { ...sortPrefs, activeSort: mode }; saveInboxSortPrefs(sortPrefs); };
+  // OT-03.11: Index real file rename records per conversation for former-name search
+  // (loads runtimeView projections lazily only when searching to keep page:threads small).
+  let searchProjections = $state.raw<Readonly<Record<string, RuntimeProjection | undefined>>>({});
+  $effect(() => {
+    if (!searchQuery) return;
+    let active = true;
+    void import('./runtime/runtimeView.svelte').then(({ runtimeViews }) => {
+      if (active) searchProjections = runtimeViews.projections;
+    });
+    return () => { active = false; };
+  });
+  const renameIndex = $derived(
+    searchQuery ? buildSidebarRenameIndex(allLiveThreads, searchRepo, git.statusById, searchProjections) : [],
+  );
+  const renameMatchIds = $derived(matchingRenamedThreadIds(renameIndex, searchQuery));
+
   function matchesFilters(s: Session): boolean {
     // Without a filter every row already matches. Reading revealedId here
     // would invalidate and re-sort the entire inbox on each focus change.
@@ -202,6 +222,7 @@
     if (onlyNeedsYou && classOf(s) !== 'needs' && !threadNeedsYou(s.id)) return false;
     const q = searchQuery;
     if (!q) return true;
+    if (renameMatchIds?.has(s.id)) return true;
     if (s.title.toLowerCase().includes(q) || s.provider.toLowerCase().includes(q) || s.cwd?.toLowerCase().includes(q)) return true;
     const br = sessionBranch(s, searchRepo, git.statusById) ?? '';
     if (br.toLowerCase().includes(q)) return true;
@@ -272,10 +293,11 @@
   const workingRows = $derived(inboxSections(inboxThreads, classOf, threadParentId, undefined, cameBack, true).working);
   const workingIds = $derived(new Set(workingRows.map((r) => r.session.id)));
   const visibleFamilies = $derived(splitPinnedFamilies([...filteredLive, ...attachedArchived].filter((s) => !workingIds.has(s.id) && (!threads.isSettled(s.id) || s.archived)), pinnedThreads, threadParentId));
-  const pinnedRows = $derived(inboxOrder(visibleFamilies.pinned, () => 0, threadParentId, isFolded, cameBack));
+  const isUnread = (s: Session): boolean => threadMeta.unread(s.id, ws.unread[s.id] === true || runtimeThreads.unread[s.id] === true);
+  const pinnedRows = $derived(orderFamilyRowsByPartition(inboxOrder(visibleFamilies.pinned, () => 0, threadParentId, isFolded, cameBack), true, sortPrefs, classOf, isUnread, cameBack));
   const mainPool = $derived(visibleFamilies.main);
   const sections = $derived({
-    main: inboxOrder(mainPool, score, threadParentId, isFolded, cameBack),
+    main: orderFamilyRowsByPartition(inboxOrder(mainPool, score, threadParentId, isFolded, cameBack), false, sortPrefs, classOf, isUnread, cameBack),
     working: filterFolded(workingRows, isFolded),
   });
   const visibleWorking = $derived(workingExpanded
@@ -383,25 +405,27 @@
     e.preventDefault();
     e.stopPropagation();
     const onselectmany = canSelectThread(s) ? () => selection.sel.start(s.id) : undefined;
+    const ev = { preventDefault() {}, stopPropagation() {}, currentTarget: e.currentTarget, type: e.type, detail: e.detail, clientX: e.clientX, clientY: e.clientY } as unknown as MouseEvent;
     if (isRuntimeThread(s)) {
-      const ev = { preventDefault() {}, stopPropagation() {}, currentTarget: e.currentTarget, type: e.type, detail: e.detail, clientX: e.clientX, clientY: e.clientY } as unknown as MouseEvent;
       void import('./runtime/runtimeMenu').then(({ runtimeThreadMenu }) => {
         ctxMenu.show(ev, runtimeThreadMenu(s.id, { onselectmany }));
       });
       return;
     }
-    ctxMenu.show(
-      e,
-      buildSidebarLegacyThreadMenu(s, {
-        onreopen: (sess, beside) => {
-          if (beside) readHistory(sess, true);
-          else void reviveLegacyThread(sess).then(ok => { if (ok) onselect?.(); });
-        },
-        onstartroom,
-        onselect,
-        onselectmany,
-      }),
-    );
+    void import('./threadMenu').then(({ buildSidebarLegacyThreadMenu, reviveLegacyThread }) => {
+      ctxMenu.show(
+        ev,
+        buildSidebarLegacyThreadMenu(s, {
+          onreopen: (sess, beside) => {
+            if (beside) readHistory(sess, true);
+            else void reviveLegacyThread(sess).then(ok => { if (ok) onselect?.(); });
+          },
+          onstartroom,
+          onselect,
+          onselectmany,
+        }),
+      );
+    });
   }
 
   function handleRowClick(e: MouseEvent, s: Session): void {
@@ -473,13 +497,17 @@
     SettingsView.prefetch();
     PullRequestsView.prefetch();
     UsageView.prefetch();
+    HistoryBrowserView.prefetch();
     return [
       ...(!isThreadActionPinned('needs-you') ? [{ label: 'Only what needs you', icon: 'hand', checked: onlyNeedsYou, action: toggleNeedsYou }] : []),
       ...(!isThreadActionPinned('select-mode') && selection.visibleCount > 0 ? [{ label: 'Select threads', icon: 'square', action: selection.startFromMenu }] : []),
+      { label: 'Search all & saved history…', icon: 'search', action: () => (browsing = true) },
       { label: 'Add project…', icon: 'folder', action: () => (addingProject = true) },
       { label: 'Pull requests', icon: 'branch', action: () => { threadsChrome.stageView = 'prs'; onselect?.(); } },
       { label: 'Threads settings…', icon: 'gear', action: () => (threadsChrome.sheet = 'settings') },
       { label: 'Usage…', icon: 'chart', action: () => (threadsChrome.sheet = 'usage') },
+      { separator: true },
+      ...inboxSortMenuItems(sortPrefs, setPinnedSort, setActiveSort),
       { separator: true },
       { label: 'Expand all subagents', icon: 'chevronDown', action: () => foldAll(false) },
       { label: 'Collapse all subagents', icon: 'chevronRight', action: () => foldAll(true) },
@@ -694,7 +722,9 @@
 </ListPane>
 
 {#if browsing}
-  <ThreadHistoryBrowser onclose={() => (browsing = false)} {onselect} />
+  <LazyMount lazy={HistoryBrowserView} what="history search" quiet onerror={() => (browsing = false)} props={{
+    onclose: () => (browsing = false), onselect,
+  }} />
 {/if}
 
 {#if filterAnchor}

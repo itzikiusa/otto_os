@@ -53,6 +53,7 @@ export interface ApiDraft {
   body_mode: ApiBodyMode;
   body: string;
   auth: ApiAuth;
+  auth_override?: ApiRequestExtras['auth_override'];
   /** gRPC: the uploaded .proto source (parsed by the daemon on demand). */
   proto?: string;
   /** gRPC: selected "package.Service/Method". */
@@ -154,8 +155,8 @@ export function draftSecrets(d: ApiDraft, env: ApiEnvironment | null): string[] 
 }
 
 /** Drop empty/disabled key-vals before sending; keep enabled (default true). */
-export function liveKv(rows: ApiKeyVal[]): ApiKeyVal[] {
-  return rows.filter((r) => r.enabled !== false && r.key.trim() !== '');
+export function liveKv(rows: ApiKeyVal[], query = false): ApiKeyVal[] {
+  return rows.filter(r => r.enabled !== false && (r.key.trim() || (query && r.query_format)));
 }
 
 /** Masked rendering for exports/snippets: markers become `***`. */
@@ -168,6 +169,7 @@ export function secretMasked(v: ApiSecretable | undefined | null): string {
  * object. An explicit empty v1 object clears previously saved extras. */
 export function draftToExtras(d: ApiDraft): ApiRequestExtras {
   const extras: ApiRequestExtras = { v: 1 };
+  if (d.auth_override) extras.auth_override = d.auth_override;
   if (d.kind && d.kind !== 'http') { extras.transport = d.kind; }
   if (d.graphql_variables?.trim()) { extras.graphql_variables = d.graphql_variables; }
   if (d.docs?.trim()) { extras.docs_md = d.docs; }
@@ -191,6 +193,7 @@ export function extrasToDraft(d: ApiDraft, extras: ApiRequestExtras | null | und
   if (!extras) return d;
   const kinds: ApiRequestKind[] = ['http', 'sse', 'websocket', 'grpc'];
   const out = { ...d };
+  if (extras.auth_override) out.auth_override = extras.auth_override;
   if (extras.transport && kinds.includes(extras.transport)) out.kind = extras.transport;
   if (typeof extras.graphql_variables === 'string') out.graphql_variables = extras.graphql_variables;
   if (typeof extras.docs_md === 'string') out.docs = extras.docs_md;
@@ -303,6 +306,8 @@ export const countOr0 = (v: unknown): number => (typeof v === 'number' && Number
 
 /** One request tab's response state (see "Per-tab response slots"). */
 export interface TabResponse {
+  /** Only names and digests are retained after a multipart send. */
+  files?: SentFile[];
   resp: ApiResponse | null;
   error: string | null;
   tests: TestResult[];
@@ -367,4 +372,50 @@ export function historyResponse(h: Pick<ApiHistoryEntry, 'response' | 'status' |
       trace: Array.isArray(o.trace) ? (o.trace as ApiResponse['trace']) : [],
     },
   };
+}
+
+export interface SentFile { key: string; filename: string; digest: string; }
+
+/** Hash the stored base64 representation rather than keeping a second copy
+ * of attachment bytes. Serial reads keep temporary allocations bounded. */
+export async function snapshotFiles(
+  rows: { type?: string; key?: string; filename?: string; value?: string }[],
+): Promise<SentFile[]> {
+  const result: SentFile[] = [];
+  for (const row of rows) {
+    if (row?.type !== 'file' || !row.key?.trim() || typeof row.value !== 'string') continue;
+    const digest = await contentDigest(row.value);
+    result.push({key: row.key, filename: row.filename ?? '', digest});
+  }
+  return result;
+}
+
+async function contentDigest(text: string): Promise<string> {
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** The jar is authoritative. Match all four fields before attributing its entry. */
+export function cookieStamp(c: ApiCookie): Promise<string> {
+  return contentDigest(JSON.stringify([c.domain.toLowerCase(), c.path, c.name, c.value]));
+}
+
+export async function issuedStamps(resp: ApiResponse): Promise<string[]> {
+  const url = resp.trace.find(t => t.label === 'Redirected') ?? resp.trace.find(t => t.label === 'Request');
+  if (!url) return [];
+  const target = new URL(url.detail.replace(/^\S+\s+/, ''));
+  const stamps: Promise<string>[] = [];
+  for (const header of resp.headers) {
+    if (header.key.toLowerCase() !== 'set-cookie') continue;
+    const [pair, ...attrs] = header.value.split(';');
+    const index = pair.indexOf('=');
+    if (index <= 0) continue;
+    const value = pair.slice(index + 1).trim();
+    const name = pair.slice(0,index).trim();
+    const domain = attrs.find(a => /^\s*domain=/i.test(a))?.split('=')[1]?.trim().replace(/^\./, '') || target.hostname;
+    const path = attrs.find(a => /^\s*path=\//i.test(a))?.trim().slice(5) ||
+      target.pathname.slice(0, target.pathname.lastIndexOf('/')) || '/';
+    stamps.push(cookieStamp({ name, value, domain, path }));
+  }
+  return Promise.all(stamps);
 }

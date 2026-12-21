@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { stoppedAttachments } from './operations';
   import { announce } from '../../lib/announce.svelte';
   import { rowMenu } from '../../lib/rowMenu';
   import type { BadgeTone } from '../../lib/status';
@@ -124,6 +125,7 @@
   // Load when the region changes (and on mount); `region` is the only dep.
   $effect(() => {
     void region;
+    detail = null;
     untrack(() => {
       void aws.loadRegions();
       void load();
@@ -137,7 +139,7 @@
     if (!resourceAccess.can('aws_account', account.id, `ec2_${action}`, 'aws_ec2', 'edit')) return;
     // Approval belongs to the target shown in the sheet, even if navigation or
     // a region change occurs before it resolves.
-    const accountId = account.id;
+    const { id: accountId, target_revision: revision } = account;
     const targetRegion = rowRegion(i);
     const label = i.name ? `${i.name} (${i.instance_id})` : i.instance_id;
     const verb = action === 'start' ? 'Start' : action === 'stop' ? 'Stop' : 'Reboot';
@@ -145,7 +147,7 @@
       env: account.environment,
       verb,
       title: `${verb} instance`,
-      where: `EC2 ${label} · ${account.name} · ${targetRegion}`,
+      where: `EC2 ${label} · ${account.name}${account.identity ? ` · ${account.identity.account} · ${account.identity.arn}` : ''} · ${targetRegion}`,
       // Start is reversible; stop / reboot interrupt a running host, so type the id.
       typed: action === 'start' ? undefined : i.instance_id,
       danger: action !== 'start',
@@ -153,7 +155,7 @@
     if (!ok) return;
     busy = { ...busy, [i.instance_id]: true };
     try {
-      const r = await awsApi.ec2Action(accountId, i.instance_id, action, targetRegion);
+      const r = await awsApi.ec2Action(accountId, i.instance_id, action, targetRegion, ...(revision ? [revision] : []));
       toasts.success(`${verb} sent`, `${i.instance_id}: ${r.previous_state} → ${r.current_state}`);
       await load(false, true);
     } catch (e) {
@@ -184,7 +186,7 @@
   const drawerInst = $derived.by(() => {
     const d = detail;
     if (!d) return null;
-    return instances?.find((i) => i.instance_id === d.inst.instance_id) ?? d.inst;
+    return instances?.find((i) => i.instance_id === d.inst.instance_id && rowRegion(i) === rowRegion(d.inst)) ?? d.inst;
   });
   function stateTone(state: string): BadgeTone {
     if (state === 'running') return 'ok';
@@ -269,7 +271,7 @@
 
 <ViewToolbar
   title="EC2"
-  subtitle={instances ? `${instances.length} instances · ${counts.running ?? 0} running` : ''}
+  subtitle={instances ? `${instances.length} ${instances.length === 1 ? 'instance' : 'instances'} · ${counts.running ?? 0} running` : ''}
   bind:filter
   filterPlaceholder="Filter name, id, IP, tag…"
   {loading}
@@ -386,6 +388,27 @@
         <dl class="kv">
           <dt>Instance id</dt>
           <dd class="mono cp-dd"><span>{inst.instance_id}</span><button type="button" class="icon-btn" onclick={() => void copy(inst.instance_id, 'instance id')} aria-label="Copy instance id" title="Copy instance id"><Icon name="copy" size={12} /></button></dd>
+          <dt>Auto Scaling</dt><dd>{inst.tags?.['aws:autoscaling:groupName'] || 'No group tag'}</dd>
+          {#if d.full}
+            <dt>Termination protection</dt>
+            <dd>{d.full.termination_protection == null ? 'Unavailable' : d.full.termination_protection ? 'On' : 'Off'}</dd>
+            <dt>Status checks</dt>
+            <dd>Instance · {d.full.instance_check || 'unavailable'} · System · {d.full.system_check || 'unavailable'}
+              {#if d.full.instance_check === 'impaired' || d.full.system_check === 'impaired'}
+                <button class="btn small" onclick={() => drawerTab = 'metrics'}>View failure metrics</button>
+              {/if}
+            </dd>
+            {#if inst.state === 'stopped'}
+              {@const attached = stoppedAttachments(d.full.raw)}
+              {#if attached.length}
+                <dt>Still attached</dt>
+                <dd>{attached.join(', ')} · EBS storage and allocated public IPv4 addresses can still incur charges while stopped.</dd>
+              {/if}
+            {/if}
+          {:else}
+            <dt>Protection and checks</dt>
+            <dd><LoadState what="instance protection and checks" variant="compact" error={d.error ? awsErrorText(d.error) : null} loading={!d.error} empty onretry={() => void openDetail(inst)} /></dd>
+          {/if}
           <dt>Type</dt><dd class="mono">{inst.type}</dd>
           <dt>AZ</dt><dd class="mono">{inst.az ?? '—'}</dd>
           <dt>Private IP</dt>
@@ -526,9 +549,9 @@
     align-items: center;
     gap: 6px;
   }
-  .kv {
+  dl.kv {
     display: grid;
-    grid-template-columns: auto 1fr;
+    grid-template-columns: fit-content(42%) minmax(0, 1fr);
     gap: 4px 12px;
     margin: 0;
   }
@@ -537,7 +560,7 @@
   }
   .kv dd {
     margin: 0;
-    word-break: break-all;
+    overflow-wrap: anywhere;
   }
   h3 {
     margin: 6px 0 0;
@@ -553,7 +576,7 @@
   }
   /* key=value metadata, not a status Badge: it must truncate a long value
      (ARNs, paths) inside the drawer, which a Badge chip never does. */
-  .kv {
+  .tags .kv {
     font-size: var(--fs-s);
     padding: 2px 8px;
     border-radius: var(--radius-s);

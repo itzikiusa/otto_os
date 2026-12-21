@@ -11,9 +11,17 @@
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import Modal from '../../../lib/components/Modal.svelte';
+  import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { confirmer } from '../../../lib/confirm.svelte';
   import { plural } from '../../../lib/plural';
-  import { queuedLabel, queuedRow } from './queueRows';
+  import {
+    pausedQueueSummary, planQueueRows, queuedLabel,
+    resumeAllServerQueuedPrompts, resumeServerQueuedPrompt,
+    type PlannedQueueRow,
+  } from './queueRows';
+  import { fetchQueueDependencies, setQueueDependencies } from './queueApi';
+  import { detectSteeringConflicts } from './steeringConflict';
+  import { pausedQueue, type PausedDependentPrompt } from './pausedQueue.svelte';
   import { stopSummary } from './taskStop';
   import { taskStops } from './taskStops.svelte';
   import { loadErrorText } from '../../../lib/loadError';
@@ -40,11 +48,15 @@
     closed: boolean;
     dormant: boolean;
     reopening: boolean;
+    /** Active composer draft text when running, used to warn about steering conflicts (OT-03.05). */
+    steeringDraft?: string;
+    /** True when the host banner stack renders the steering conflict warning above the fold. */
+    hideSteeringConflict?: boolean;
     onreopen: () => void;
     /** Put a queued message (and its attachments + explicit execution settings) back in the composer. */
     onedit: (text: string, attachments: ComposerFile[], targetSessionId: string, settings?: QueuedExecutionSettings) => void;
   }
-  let { sessionId, background: all, onshowtasks, queued, running, waiting, canSteer, closed, dormant, reopening, onreopen, onedit }: Props = $props();
+  let { sessionId, background: all, onshowtasks, queued, running, waiting, canSteer, closed, dormant, reopening, steeringDraft = '', hideSteeringConflict = false, onreopen, onedit }: Props = $props();
   /** Commands and timers only: subagents are on the waiting line under the timeline. */
   const background = $derived(all.filter((b) => !isSubagentTask(b)));
   const bgText = $derived(backgroundStripText(background));
@@ -57,12 +69,65 @@
   const small = $derived(viewport.navDrawer);
   let showQueued = $state(false);
   let viewingId = $state<string | null>(null);
-  const viewingQueued = $derived(viewingId ? queued.find((q) => q.id === viewingId) : undefined);
-  const foldable = $derived(queued.length > (small ? 1 : 3));
+  const localPaused = $derived(pausedQueue.forSession(sessionId));
+  const resumedIds = $derived(pausedQueue.resumedFor(sessionId));
+  const dependenciesById = $derived(pausedQueue.dependenciesFor(sessionId));
+  let serverDepsLoaded = $state(false);
+  $effect(() => {
+    const ids = queued.map((q) => q.id);
+    pausedQueue.pruneServerResumed(sessionId, ids);
+    if (ids.length === 0) {
+      serverDepsLoaded = false;
+      return;
+    }
+    let active = true;
+    void fetchQueueDependencies(sessionId)
+      .then((deps) => {
+        if (!active) return;
+        pausedQueue.syncServerDependencies(sessionId, deps);
+        serverDepsLoaded = true;
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  });
+  const plan = $derived(
+    planQueueRows(queued, {
+      running,
+      canSteer,
+      resumedIds,
+      dependenciesById,
+      serverDependenciesLoaded: serverDepsLoaded,
+      localPaused: localPaused.map((p) => ({
+        id: p.id,
+        text: p.text,
+        attachments: p.attachments.length,
+        created_at: p.created_at,
+        dependsOn: p.dependsOn,
+      })),
+    }),
+  );
+  const pausedSummary = $derived(pausedQueueSummary(plan));
+  const steeringConflict = $derived(
+    running && canSteer && steeringDraft.trim() && queued.length > 0
+      ? detectSteeringConflicts(
+          sessionId,
+          steeringDraft,
+          queued.map((q) => ({ id: q.id, threadId: sessionId, text: q.text, error: q.error })),
+        )
+      : null,
+  );
+  const totalCount = $derived(queued.length + localPaused.length);
+  const viewingQueued = $derived(
+    viewingId
+      ? (queued.find((q) => q.id === viewingId) ?? localPaused.find((p) => p.id === viewingId))
+      : undefined,
+  );
+  const foldable = $derived(totalCount > (small ? 1 : 3));
   const foldQueued = $derived(foldable && !showQueued);
   const reason = $derived(closed || dormant ? 'Revive the agent to continue.'
     : waiting ? 'Waiting for your answer in the conversation.'
     : running ? 'Waiting for the current turn to end.' : 'Waiting for the agent.');
+  let bulkBusy = $state(false);
 
   let destroyed = false;
   $effect(() => () => { destroyed = true; });
@@ -184,6 +249,171 @@
       busyIds.delete(q.id);
     }
   }
+
+  async function resumeRow(row: PlannedQueueRow): Promise<void> {
+    if (busyIds.has(row.id)) return;
+    busyIds.add(row.id);
+    const targetSessionId = sessionId;
+    try {
+      if (row.source === 'server') {
+        if (typeof setQueueDependencies === 'function') {
+          await setQueueDependencies(targetSessionId, row.id, []);
+        }
+        await runtimeThreads.deliverQueued(targetSessionId, row.id, 'queue');
+        pausedQueue.setDependencies(targetSessionId, row.id, []);
+        pausedQueue.markServerResumed(targetSessionId, [row.id]);
+      } else {
+        await pausedQueue.resumeOne(targetSessionId, row.id, (entry) =>
+          requeueEntry(targetSessionId, entry.text, entry.attachments, entry.settings),
+        );
+      }
+    } catch (e) {
+      toastError('Couldn’t resume paused prompt', e);
+    } finally {
+      busyIds.delete(row.id);
+    }
+  }
+
+  async function rebindDependency(row: PlannedQueueRow, nextPrereqId: string): Promise<void> {
+    if (busyIds.has(row.id) || nextPrereqId === row.id) return;
+    busyIds.add(row.id);
+    const targetSessionId = sessionId;
+    try {
+      if (row.source === 'server' && typeof setQueueDependencies === 'function') {
+        await setQueueDependencies(targetSessionId, row.id, [nextPrereqId]);
+      }
+      pausedQueue.setDependencies(targetSessionId, row.id, [nextPrereqId]);
+      const target = row.rebindCandidates.find((c) => c.id === nextPrereqId);
+      toasts.info('Updated dependency', target ? `Now waiting on #${target.index}.` : 'Updated prerequisite.');
+    } catch (e) {
+      toastError('Couldn’t rebind dependency', e);
+    } finally {
+      busyIds.delete(row.id);
+    }
+  }
+
+  async function removeDependency(row: PlannedQueueRow): Promise<void> {
+    if (busyIds.has(row.id)) return;
+    busyIds.add(row.id);
+    const targetSessionId = sessionId;
+    try {
+      if (row.source === 'server' && typeof setQueueDependencies === 'function') {
+        await setQueueDependencies(targetSessionId, row.id, []);
+      }
+      pausedQueue.setDependencies(targetSessionId, row.id, []);
+      pausedQueue.markServerResumed(targetSessionId, [row.id]);
+      toasts.info('Removed dependency', 'Prompt is now independent and retained in the queue.');
+    } catch (e) {
+      toastError('Couldn’t remove dependency', e);
+    } finally {
+      busyIds.delete(row.id);
+    }
+  }
+
+  function openDependencyMenu(e: MouseEvent, row: PlannedQueueRow): void {
+    const items: MenuItem[] = [
+      ...row.rebindCandidates.map((c) => ({
+        label: `Wait for #${c.index}: ${c.label}`,
+        checked: row.dependsOn.includes(c.id),
+        action: () => void rebindDependency(row, c.id),
+      })),
+      ...(row.canRemoveDependency
+        ? [
+            { separator: true },
+            {
+              label: 'Remove dependency (run independently)',
+              action: () => void removeDependency(row),
+            },
+          ]
+        : []),
+    ];
+    ctxMenu.show(e, items);
+  }
+
+  function editPausedLocal(entry: PausedDependentPrompt): void {
+    const popped = pausedQueue.pop(sessionId, entry.id);
+    if (!popped) return;
+    onedit(popped.draftText || popped.text, popped.attachments, sessionId, popped.settings);
+  }
+
+  function discardPausedLocal(entry: PausedDependentPrompt): void {
+    const popped = pausedQueue.pop(sessionId, entry.id);
+    if (!popped) return;
+    toasts.info('Discarded paused prompt');
+  }
+
+  async function resumeAllPaused(): Promise<void> {
+    if (bulkBusy || plan.pausedCount === 0) return;
+    bulkBusy = true;
+    const targetSessionId = sessionId;
+    const serverIds = [...plan.pausedServerIds];
+    try {
+      let resumedServerCount = 0;
+      if (serverIds.length > 0) {
+        if (typeof resumeAllServerQueuedPrompts === 'function') {
+          const serverRes = await resumeAllServerQueuedPrompts({
+            sessionId: targetSessionId,
+            queuedIds: serverIds,
+            clearServerDependencies: (sid, qid) =>
+              typeof setQueueDependencies === 'function' ? setQueueDependencies(sid, qid, []) : Promise.resolve(),
+            deliverQueued: (sid, qid) => runtimeThreads.deliverQueued(sid, qid, 'queue'),
+            commitLocalResume: (sid, qid) => {
+              pausedQueue.setDependencies(sid, qid, []);
+              pausedQueue.markServerResumed(sid, [qid]);
+            },
+          });
+          resumedServerCount = serverRes.resumedIds.length;
+          if (serverRes.failedId) {
+            toastError('Couldn’t resume paused prompt — remaining rows kept held', serverRes.error);
+            return;
+          }
+        } else {
+          for (const id of serverIds) {
+            if (typeof setQueueDependencies === 'function') await setQueueDependencies(targetSessionId, id, []);
+            await runtimeThreads.deliverQueued(targetSessionId, id, 'queue');
+            pausedQueue.setDependencies(targetSessionId, id, []);
+            pausedQueue.markServerResumed(targetSessionId, [id]);
+            resumedServerCount++;
+          }
+        }
+      }
+      const res = await pausedQueue.resumeAll(targetSessionId, (entry) =>
+        requeueEntry(targetSessionId, entry.text, entry.attachments, entry.settings),
+      );
+      if (res.failed) {
+        toastError('Paused remaining prompts after a dispatch failure', res.error);
+      } else if (resumedServerCount + res.resumed > 0) {
+        toasts.info('Resumed paused prompts');
+      }
+    } catch (e) {
+      toastError('Couldn’t resume paused prompts', e);
+    } finally {
+      bulkBusy = false;
+    }
+  }
+
+  async function discardAllPaused(): Promise<void> {
+    if (bulkBusy || plan.pausedCount === 0) return;
+    bulkBusy = true;
+    const targetSessionId = sessionId;
+    const serverIds = [...plan.pausedServerIds];
+    try {
+      const droppedLocal = pausedQueue.discardAll(targetSessionId).length;
+      let droppedServer = 0;
+      for (const id of serverIds) {
+        await runtimeThreads.unqueue(targetSessionId, id);
+        droppedServer++;
+      }
+      const total = droppedLocal + droppedServer;
+      if (total > 0) {
+        toasts.info(`Discarded ${plural(total, 'paused prompt')}`);
+      }
+    } catch (e) {
+      toastError('Couldn’t discard all paused prompts', e);
+    } finally {
+      bulkBusy = false;
+    }
+  }
 </script>
 
 {#if background.length > 0 && !closed}
@@ -217,32 +447,59 @@
 {/if}
 {#if foldable}
   <button type="button" class="qb qb-fold" aria-expanded={showQueued} data-testid="runtime-queued-fold" onclick={() => (showQueued = !showQueued)}>
-    <span class="ellipsis">{queued.length} queued messages · {queued.some((q) => q.error) ? 'Delivery failed' : reason}</span>
+    <span class="ellipsis">{totalCount} queued messages · {plan.pausedCount > 0 ? `${plan.pausedCount} paused after failure` : queued.some((q) => q.error) ? 'Delivery failed' : reason}</span>
     <Icon name={showQueued ? 'chevronUp' : 'chevronDown'} size={12} />
   </button>
 {/if}
-{#if !foldQueued && queued.length}
+{#if !hideSteeringConflict && steeringConflict?.hasConflict && steeringConflict.summary}
+  <div class="qb qb-paused-banner" data-testid="runtime-steering-conflict" use:announceShown={{ text: steeringConflict.summary, assertive: false }}>
+    <Icon name="warning" size={12} />
+    <span class="ellipsis" dir="auto">{steeringConflict.summary}</span>
+  </div>
+{/if}
+{#if pausedSummary && !foldQueued}
+  <div class="qb qb-paused-banner" data-testid="runtime-queue-paused" use:announceShown={{ text: pausedSummary, assertive: false }}>
+    <Icon name="warning" size={12} />
+    <span class="ellipsis">{pausedSummary}</span>
+    <button type="button" class="btn small qb-act" disabled={bulkBusy} data-testid="runtime-queue-resume-all" title="Resume paused dependent prompts" onclick={() => void resumeAllPaused()}>Resume</button>
+    <button type="button" class="btn small ghost qb-act" disabled={bulkBusy} data-testid="runtime-queue-discard-paused" title="Discard all paused dependent prompts" onclick={() => void discardAllPaused()}>Discard paused</button>
+  </div>
+{/if}
+{#if !foldQueued && totalCount > 0}
   <div class="qb-list">
-    {#each queued as q, i (q.id)}
-      {@const busy = busyIds.has(q.id)}
-      {@const v = queuedRow(q, { running, canSteer })}
-      <div class="qb" class:qb-failed={v.error} data-testid="runtime-queued" data-failed={v.error ? 'true' : undefined}>
-        {#if queued.length > 1}<span class="qb-idx">#{i + 1}</span>{/if}
+    {#each plan.rows as v, i (v.id)}
+      {@const serverItem = v.source === 'server' ? queued.find((q) => q.id === v.id) : undefined}
+      {@const localItem = v.source === 'paused' ? localPaused.find((p) => p.id === v.id) : undefined}
+      {@const text = serverItem?.text ?? localItem?.text ?? ''}
+      {@const attCount = serverItem ? serverItem.attachments : (localItem?.attachments.length ?? 0)}
+      {@const busy = bulkBusy || busyIds.has(v.id)}
+      <div class="qb" class:qb-failed={v.error} class:qb-paused={v.paused} data-testid="runtime-queued" data-failed={v.error ? 'true' : undefined} data-paused={v.paused ? 'true' : undefined}>
+        {#if totalCount > 1}<span class="qb-idx">#{i + 1}</span>{/if}
         <span class="qb-text">
-          <button type="button" class="qb-preview ellipsis" disabled={busy} title={v.error ?? reason} onclick={() => (viewingId = q.id)}>
-            <bdi>{queuedLabel(q.text)}</bdi>{q.attachments ? ` (+${q.attachments})` : ''}
+          <button type="button" class="qb-preview ellipsis" disabled={busy} title={v.error ?? v.statusNote ?? reason} onclick={() => (viewingId = v.id)}>
+            <bdi>{queuedLabel(text)}</bdi>{attCount ? ` (+${attCount})` : ''}
           </button>
           {#if v.error}<span class="qb-error" dir="auto" use:announceShown={{ text: v.error, assertive: true }} data-testid="runtime-queued-error">{v.error}</span>{/if}
+          {#if v.paused && v.statusNote}<span class="qb-paused-note" dir="auto" data-testid="runtime-queued-paused-note">{v.statusNote}</span>{/if}
         </span>
-        <!-- Send now steers into the running turn; it never stops it (Stop does that). -->
-        {#if v.actions.includes('steer')}
-          <button type="button" class="btn small qb-act" disabled={busy} title="Send it into the running turn — the agent reads it at its next step" onclick={() => void deliver(q, 'steer')}>Send now</button>
+        <!-- Send now steers into the running turn; never offered while paused behind a failed prompt. -->
+        {#if serverItem && v.actions.includes('steer')}
+          <button type="button" class="btn small qb-act" disabled={busy} title="Send it into the running turn — the agent reads it at its next step" onclick={() => void deliver(serverItem, 'steer')}>Send now</button>
         {/if}
-        {#if v.actions.includes('retry')}
-          <button type="button" class="btn small qb-act" disabled={busy} title="Put it back in line — it is sent after the messages ahead of it" data-testid="runtime-queued-retry" onclick={() => void deliver(q, 'queue')}>Send again</button>
+        {#if serverItem && v.actions.includes('retry')}
+          <button type="button" class="btn small qb-act" disabled={busy} title="Put it back in line — it is sent after the messages ahead of it" data-testid="runtime-queued-retry" onclick={() => void deliver(serverItem, 'queue')}>Send again</button>
         {/if}
-        <button type="button" class="btn small qb-act" disabled={busy} onclick={() => void edit(q)}>Edit</button>
-        <button type="button" class="icon-btn qb-act" disabled={busy} aria-label="Remove queued message" title="Remove" onclick={() => void remove(q)}>
+        {#if v.actions.includes('resume')}
+          <button type="button" class="btn small qb-act" disabled={busy} title="Resume this paused prompt" data-testid="runtime-queued-resume" onclick={() => void resumeRow(v)}>Resume</button>
+        {/if}
+        {#if v.canRebindDependency && (v.paused || v.dependsOn.length > 0)}
+          <button type="button" class="btn small ghost qb-act" disabled={busy} aria-haspopup="menu" title="Rebind or remove prerequisite dependency while keeping this prompt" data-testid="runtime-queued-rebind" onclick={(e) => openDependencyMenu(e, v)}>Depends…</button>
+        {/if}
+        {#if v.canRemoveDependency}
+          <button type="button" class="btn small ghost qb-act" disabled={busy} title="Remove dependency so this prompt runs independently" data-testid="runtime-queued-unlink" onclick={() => void removeDependency(v)}>Unlink</button>
+        {/if}
+        <button type="button" class="btn small qb-act" disabled={busy} onclick={() => { if (serverItem) void edit(serverItem); else if (localItem) editPausedLocal(localItem); }}>Edit</button>
+        <button type="button" class="icon-btn qb-act" disabled={busy} aria-label={v.paused ? 'Discard paused prompt' : 'Remove queued message'} title={v.paused ? 'Discard' : 'Remove'} onclick={() => { if (serverItem) void remove(serverItem); else if (localItem) discardPausedLocal(localItem); }}>
           <Icon name="x" size={12} />
         </button>
       </div>
@@ -258,14 +515,17 @@
 
 {#if viewingQueued}
   {@const full = viewingQueued}
-  <Modal title="Queued message" width={520} onclose={() => (viewingId = null)}>
-    <p class="qb-reason">{full.error ?? reason}</p>
+  {@const fullLocal = 'draftText' in full ? full : undefined}
+  {@const fullServer = 'draftText' in full ? undefined : full}
+  {@const fullPlan = plan.rows.find((r) => r.id === full.id)}
+  <Modal title={fullPlan?.paused ? 'Paused prompt' : 'Queued message'} width={520} onclose={() => (viewingId = null)}>
+    <p class="qb-reason">{('error' in full && full.error) || fullPlan?.statusNote || reason}</p>
     <pre class="qb-full" dir="auto">{full.text}</pre>
     {#snippet footer()}
       <button type="button" class="btn small ghost" onclick={() => void copyWithToast(full.text, 'message')}>
         <Icon name="copy" size={12} />Copy
       </button>
-      <button type="button" class="btn small" disabled={busyIds.has(full.id)} onclick={() => { void edit(full); viewingId = null; }}>Edit in composer</button>
+      <button type="button" class="btn small" disabled={busyIds.has(full.id)} onclick={() => { if (fullServer) void edit(fullServer); else if (fullLocal) editPausedLocal(fullLocal); viewingId = null; }}>Edit in composer</button>
       <button type="button" class="btn small primary" onclick={() => (viewingId = null)}>Close</button>
     {/snippet}
   </Modal>
@@ -375,6 +635,18 @@
   }
   .qb-error {
     color: var(--danger);
+    font-size: var(--fs-xs);
+    overflow-wrap: anywhere;
+  }
+  .qb-paused-banner {
+    background: var(--warning-soft);
+    color: var(--warning);
+  }
+  .qb-paused {
+    border-inline-start: 2px solid var(--warning);
+  }
+  .qb-paused-note {
+    color: var(--warning);
     font-size: var(--fs-xs);
     overflow-wrap: anywhere;
   }

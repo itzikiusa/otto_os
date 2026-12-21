@@ -17,6 +17,7 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { confirmOutward, confirmRunAndDeliver, destWho, savedDestWhere } from '../../lib/confirmOutward';
   import { cadenceLabel } from '../../lib/cadence';
+  import { auth } from '../../lib/stores/auth.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
   import { scheduledTasks } from '../../lib/stores/scheduledTasks.svelte';
@@ -33,13 +34,19 @@
   import type { ScheduledTask, ScheduledTaskRun } from '../../lib/api/types';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { api } from '../../lib/api/client';
+  import { disconnected, competitors } from './recovery';
+  import type { Integration, EmailSenderResp } from '../../lib/api/types';
   import { taskDefinition } from './taskEdits';
   import { convertOutcome } from './convertOutcome';
   import { runReason, runSummary } from './runRow';
+  import { fireLabel } from './firePreview';
   import { destLabel, destTitle } from './destLabel';
   const FiresNextRadarLazy = lazyComponent(() => import('./FiresNextRadar.svelte'));
   import Notice from '../../lib/components/Notice.svelte';
-  import TaskForm from './TaskForm.svelte';
+  import type TaskForm from './TaskForm.svelte';
+  import { hasStarter } from '../../lib/firstRun/starter';
+  import { hasTaskDraft } from './actionDraft';
+  const TaskFormLazy = lazyComponent(() => import('./TaskForm.svelte'));
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   const TaskReportModal = lazyComponent(() => import('./TaskReportModal.svelte'));
@@ -62,6 +69,23 @@
   let formBusy = $state(false);
   let taskForm = $state<ReturnType<typeof TaskForm> | null>(null);
   let expandedId = $state<string | null>(null);
+  // Load on an explicit edit or a staged handoff. The form consumes its
+  // own drafts once mounted, including subsequent same-workspace handoffs.
+  let formRequested = $state(false);
+  let opening = $state.raw<{ workspace:string; task?:ScheduledTask } | null>(null);
+  $effect(() => {
+    const id = ws.currentId;
+    if (router.module !== 'scheduled-tasks' || !id) {
+      opening = null;
+      return;
+    }
+    if (hasStarter('scheduled-tasks') || hasTaskDraft()) formRequested = true;
+    if (!opening || !taskForm) return;
+    const request = opening;
+    opening = null;
+    if (request.workspace !== id || !canEdit || editId || creating) return;
+    untrack(() => request.task ? taskForm?.startEdit(request.task) : taskForm?.startCreate());
+  });
   // Agent UI control (lib/uiCommands/scheduled.ts) expands a task's runs.
   $effect(() => scheduledTasksPort.bind({ expand: (id) => (expandedId = id) }));
 
@@ -120,7 +144,7 @@
   /** Task ids with a "Run now" in flight — per row, so one run never freezes the list. */
   let runningIds = $state<Record<string, boolean>>({});
 
-  let report = $state<{ runId: string; taskName: string } | null>(null);
+  let report = $state<{ taskId: string; runId: string; taskName: string } | null>(null);
 
   // Set after a successful "Convert to workflow" — surfaces a link that opens
   // the new workflow (`#/workflows/<id>`).
@@ -145,6 +169,24 @@
   });
 
   const list = $derived(scheduledTasks.list);
+  const needsConnections = $derived(list.some((t) => t.destination?.type && t.destination.type !== 'none'));
+  let sender = $state.raw<{owner:string;verified:boolean} | null>(null);
+  let connected = $state.raw<Set<string> | null>(null);
+  $effect(() => {
+    const id = ws.currentId;
+    connected = null;
+    sender = null;
+    if (!id || !needsConnections) return;
+    const owner = auth.me?.id;
+    let stale = false;
+    if (owner) void api.get<EmailSenderResp>('/email-sender').then((result) => {
+      if (!stale) sender = { owner, verified: result.verified === true };
+    }).catch(() => { /* A missing reading leaves sender status unknown. */ });
+    void api.get<Integration[]>(`/workspaces/${encodeURIComponent(id)}/integrations`).then((items) => {
+      if (!stale) connected = new Set(items.filter((i) => i.enabled && i.has_bot_token).map((i) => i.channel));
+    }).catch(() => { /* An unavailable readiness check is not proof of disconnection. */ });
+    return () => { stale = true; };
+  });
   const linkedMissing = $derived(
     !!expandedId && !creating && !editId && listSettledWs === ws.currentId && !scheduledTasks.loadingList && !scheduledTasks.listError && !list.some((t) => t.id === expandedId),
   );
@@ -172,15 +214,20 @@
         commands.push(
           { id: 'scheduled-tasks.run', title: `Run ${task.name} once`, group: 'Scheduled Tasks', keywords: 'run now', run: () => void runNow(task) },
           { id: 'scheduled-tasks.toggle', title: task.enabled ? `Pause ${task.name}` : `Resume ${task.name}`, group: 'Scheduled Tasks', run: () => void toggle(task) },
-          { id: 'scheduled-tasks.edit', title: `Edit ${task.name}…`, group: 'Scheduled Tasks', run: () => taskForm?.startEdit(task) },
+          { id: 'scheduled-tasks.edit', title: `Edit ${task.name}…`, group: 'Scheduled Tasks', run: () => openForm(task) },
         );
       }
     }
     return registry.register('scheduled-tasks', commands);
   });
 
+  function openForm(task?: ScheduledTask): void {
+    if (!ws.currentId || (task && task.workspace_id !== ws.currentId)) return;
+    formRequested = true;
+    opening = {workspace:ws.currentId, task};
+  }
   function startCreate(): void {
-    taskForm?.startCreate();
+    openForm();
   }
 
   // The list only receives run events. Another window can edit the task
@@ -310,11 +357,52 @@
     }
   }
 
-  /** The row's ⋯ menu: everything past Run now / Runs (guidelines: >2 row actions → a menu). */
+  async function oneRunLocal(t: ScheduledTask): Promise<void> {
+    if (runningIds[t.id] || ws.currentId !== t.workspace_id) return;
+    const previous = expandedId;
+    runningIds = { ...runningIds, [t.id]: true };
+    try {
+      const ok = await confirmer.ask(`Run “${t.name}” once with report delivery off? The task itself runs as configured. Future runs keep their destinations.`,
+        { title: 'Store this report in Otto', confirmLabel: 'Run once' });
+      if (!ok || !await taskCurrent(t) || ws.currentId !== t.workspace_id) return;
+      await scheduledTasksApi.runLocal(t.id);
+      if (ws.currentId !== t.workspace_id) return;
+      if (expandedId === previous) expandedId = t.id;
+      await scheduledTasks.loadRuns(t.id);
+    } catch (e) {
+      toastError('Couldn’t start this run', e);
+    } finally {
+      const { [t.id]: _done, ...rest } = runningIds;
+      runningIds = rest;
+    }
+  }
+
+  async function stewardship(t: ScheduledTask, action: 'accept' | 'offer' | 'cancel'): Promise<void> {
+    const username = action === 'offer' ? (await confirmer.promptText('Enter the username of another editor in this workspace.', {title:'Offer ownership',confirmLabel:'Review transfer'}))?.trim() : undefined;
+    if (action === 'offer' && !username) return;
+    const message = action === 'offer'
+      ? `Pause “${t.name}” and offer it to ${username}? They must accept before ownership changes. Acceptance removes the previous delivery settings. Editing or resuming cancels the offer.`
+      : action === 'cancel' ? 'Withdraw this offer and keep the task paused?'
+      : `The task stays paused and removes its delivery settings. Review the instructions before accepting. Future runs will use your identity.\n\n${t.provider} · ${t.cwd || 'Task folder'}\n${t.workflow_id ?? t.prompt}`;
+    if (!await confirmer.ask(message, { title: t.name, confirmLabel: action === 'offer' ? 'Pause and offer' : action === 'accept' ? 'Accept ownership' : 'Withdraw offer' }) || ws.currentId !== t.workspace_id) return;
+    try {
+      const saved = await scheduledTasksApi.stewardship(t, action, username);
+      if (ws.currentId !== t.workspace_id) return;
+      await scheduledTasks.loadList(t.workspace_id);
+      if (action === 'accept' && ws.currentId === t.workspace_id) openForm(saved);
+    } catch (e) { toastError('Couldn’t update ownership',e); }
+  }
+
   function rowMenu(e: MouseEvent, t: ScheduledTask): void {
     const items: MenuItem[] = [
-      { label: 'Edit…', icon: 'edit', action: () => taskForm?.startEdit(t) },
+      { label: 'Edit…', icon: 'edit', action: () => openForm(t) },
     ];
+    if (t.destination?.type && t.destination.type !== 'none') items.push({label:'Run without report delivery…',action:()=>void oneRunLocal(t)});
+    if (auth.me?.id && t.pending_owner_id === auth.me.id) {
+      items.push({label:'Review transfer…',action:()=>void stewardship(t,'accept')});
+    } else if (auth.me?.id && t.created_by === auth.me.id) {
+      items.push(t.pending_owner_id ? {label:'Withdraw ownership offer…',action:()=>void stewardship(t,'cancel')} : {label:'Transfer ownership…',action:()=>void stewardship(t,'offer')});
+    }
     // Resume is the leading button while paused, so it is not repeated here.
     if (t.enabled) items.push({ label: 'Pause', icon: 'pause', action: () => void toggle(t) });
     items.push(
@@ -467,7 +555,13 @@
   {#if (creating || editId) && !ws.currentId}
     {@render addWorkspace(false)}
   {/if}
-  <TaskForm bind:this={taskForm} bind:creating bind:editId bind:busy={formBusy} />
+  {#if formRequested}
+    {#if TaskFormLazy.component}
+      <TaskFormLazy.component bind:this={taskForm} bind:creating bind:editId bind:busy={formBusy} />
+    {:else}
+      <LoadState what="task form" variant="compact" loading={!TaskFormLazy.error} error={TaskFormLazy.error} empty onretry={() => TaskFormLazy.retry()} />
+    {/if}
+  {/if}
   {#if !(creating || editId)}
     {#if !ws.currentId}
       {@render addWorkspace(true)}
@@ -503,6 +597,7 @@
                 <div class="task-info">
                   <div class="task-title">
                     <strong class="name" title={t.name}>{t.name}</strong>
+                    {#if t.pending_owner_id}<Badge label={auth.me?.id === t.pending_owner_id ? 'Ownership offered to you' : 'Transfer pending'} />{/if}
                     {#if !t.enabled}<StatusBadge tone="neutral" label="Paused" />{/if}
                     {#if live}
                       <StatusBadge status={runStatus('running')} />
@@ -514,6 +609,11 @@
                   <div class="meta">
                     <span title={(t.schedule?.cadence as string) === 'cron' ? `cron ${t.schedule?.expr as string}` : undefined}>{cadenceLabel(t.schedule, t.timezone, { cronWords: true })}</span>
                     <span aria-hidden="true">·</span>
+
+                    {#if disconnected(t, connected, sender).length}<Badge tone="warn" label={`Disconnected · ${disconnected(t, connected, sender).join(', ')}`} />{/if}
+                    {#if t.schedule.output_path && competitors(list, String(t.schedule.output_path), t.cwd, t.id).length}
+                      <Badge tone="warn" label="Shared output" title={String(t.schedule.output_path)} />
+                    {/if}
                     <span class="dest" title={destTitle(t)}>{destLabel(t)}</span>
                     {#if keepJobs}<span aria-hidden="true">·</span><span>Background jobs may continue after success</span>{/if}
                     {#if t.enabled && t.next_run_at}<span aria-hidden="true">·</span><span>Next <RelTime iso={t.next_run_at} /></span>{/if}
@@ -533,6 +633,9 @@
               {#if live && events.state !== 'connected'}<p class="reconnect">Reconnecting — this run’s status may be stale.</p>{/if}
               {#if expandedId === t.id}
                 <div class="runs" id="runs-{t.id}">
+                  {#if newest?.trigger === 'manual'}
+                    <p class="run-policy">{!t.enabled ? 'The schedule stays paused.' : t.next_run_at ? `Next scheduled run · ${fireLabel(t.next_run_at, t.timezone)}. A manual run keeps this schedule.` : 'No upcoming scheduled run.'}</p>
+                  {/if}
                   {#if keepJobs}
                     <p class="run-policy">Status covers the foreground command only. Check each background job’s own logs for its result.</p>
                   {/if}
@@ -543,16 +646,17 @@
                   {#each scheduledTasks.runsByTask[t.id] ?? [] as r (r.id)}
                     <div class="run">
                       <StatusBadge status={runStatus(r.status)} />
+                      {#if r.occurrence_at}<span class="run-when">Due <RelTime iso={r.occurrence_at} /></span>{/if}
                       <span class="run-when"><RelTime iso={r.started_at} /></span>
                       <span class="run-sum" class:none={!r.summary} title={r.summary || undefined}>{runSummary(r)}</span>
                       {#if (r.attempts ?? 1) > 1}<Badge tone="warn" label={plural(r.attempts ?? 1, 'attempt')} />{/if}
                       {#if r.delivered}<Badge tone="ok" label="Delivered" />{/if}
                       {#if r.skipped_delivery}<Badge label="No change" title="Not delivered: the report is unchanged since the last run" />{/if}
-                      {#if r.report_rel}<button class="btn small" onclick={() => (report = { runId: r.id, taskName: t.name })}>View report</button>{/if}
+                      {#if r.report_rel}<button class="btn small" onclick={() => (report = { taskId: t.id, runId: r.id, taskName: t.name })}>View report</button>{/if}
                       {#if r.session_id || r.workflow_run_id || (r.status === 'running' && canEdit)}<button class="icon-btn" onclick={(e) => runMenu(e, r, t)} aria-label="More actions for this run" title="More actions" aria-haspopup="menu"><Icon name="more" size={14} /></button>{/if}
                       {#if r.status === 'error' && r.error}<p class="run-err" role="note"><Icon name="warning" size={12} /> {runReason(r.error)}</p>
                       {:else if (r.status === 'skipped' || r.status === 'canceled') && r.error}<p class="run-err note" role="note">{runReason(r.error)}</p>{/if}
-                      {#if r.delivery_error}<p class="run-err warn" role="note">Not delivered: {r.delivery_error}</p>{/if}
+                      {#if r.delivery_error}<p class="run-err warn" role="note">Delivery issue · {r.delivery_error}</p>{/if}
                     </div>
                   {/each}
                   </LoadState>
@@ -568,7 +672,7 @@
   {#if report}
     {#key report.runId}
       <LazyMount lazy={TaskReportModal} what="the task report" variant="compact"
-        props={{ runId: report.runId, taskName: report.taskName, onclose: () => (report = null) }} />
+        props={{ taskId: report.taskId, runId: report.runId, taskName: report.taskName, onclose: () => (report = null) }} />
     {/key}
   {/if}
 </div>

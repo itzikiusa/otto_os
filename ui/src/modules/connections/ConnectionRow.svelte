@@ -2,7 +2,6 @@
   import { rowMenu } from '../../lib/rowMenu';
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
   import Icon from '../../lib/components/Icon.svelte';
-  import type { Connection } from '../../lib/api/types';
   import { connectionList } from '../../lib/stores/connectionList.svelte';
   import { engineGlyph } from '../../lib/database/engineGlyph';
   import { viewport } from '../../lib/stores/viewport.svelte';
@@ -32,7 +31,7 @@
     onwarm(item: ListItem): void;
     onprewarm(): void;
     onmenu(e: MouseEvent, item: ListItem): void;
-    ontest(c: Connection): void;
+    ontest(c: ListItem): void;
   } = $props();
 
   const check = $derived(connectionList.checks[item.id]);
@@ -78,8 +77,9 @@
         </span>
       {/if}
       <span class="environment">{#if env}<EnvBadge env={item.environment} readOnly={item.readOnly} label={env} />{/if}</span>
-      <span class="tr-status" class:bad={!!status?.reason} title={status?.tip ?? word}>
-        {#if opened || !unchecked}
+      <span class="tr-status" class:bad={!!status?.reason && !status.historical} title={status?.tip ?? word}>
+        {#if status?.historical}<span class="sr-only">{word}</span>
+        {:else if opened || !unchecked}
           <span class:live={word === 'Connected' || word === 'Reachable'}>{unchecked ? 'Open' : word}{status?.latency && !opened ? ' · ' + status.latency : ''}</span>
         {:else}<span class="sr-only">{word}</span>{/if}
         {#if current || draft}<span class="activity">{[current && 'Current', draft && 'Draft'].filter(Boolean).join(' · ')}</span>{/if}
@@ -91,12 +91,11 @@
       <button class="icon-btn row-menu" {tabindex} aria-label="Actions for {label}" title="Actions" onpointerenter={() => onwarm(item)} onfocus={() => onwarm(item)} onclick={e => onmenu(e, item)}><Icon name="more" size={16} /></button>
     </div>
   </div>
-  {#if status?.reason && item.conn}
-    {@const failedConn = item.conn}
-    <div class="conn-check-err" role={optionId ? 'gridcell' : undefined}>
-      <button class="conn-check-msg" title="View details" onclick={() => ondetails(item)}>{status.reason || 'Test couldn’t complete'}</button>
-      {#if check && !check.ok}<span>{rel(check.at)}</span>{/if}
-      <button type="button" class="btn small ghost" onclick={() => ontest(failedConn)}>Test again</button>
+  {#if status?.reason}
+    <div class="conn-check-err" class:historical={status.historical} role={optionId ? 'gridcell' : undefined}>
+      <button class="conn-check-msg" title="View details" onclick={() => ondetails(item)}>{status.historical ? word + " · " : ""}{status.reason}</button>
+      {#if !status.historical && check && !check.ok && !opened}<span>{rel(check.at)}</span>{/if}
+      <button type="button" class="btn small ghost" onclick={() => ontest(item)}>Test again</button>
     </div>
   {/if}
 </div>
@@ -128,13 +127,13 @@
   .separator { display: none; }
   .tr-status { font-size: var(--fs-xs); color: var(--text-dim); }
   .live { color: var(--success); }
-  .tr-main :global(.env-badge) { height: 19px; font-weight: 500; border: none; }
+  .tr-main :global(.env-badge) { min-block-size: 19px; block-size: auto; white-space: normal; font-weight: 500; border: none; }
   .tr-actions { inline-size: var(--directory-actions); justify-content: space-evenly; }
   .tr-actions button { min-inline-size: 32px; min-block-size: 32px; }
   .conn-check-err { display: flex; align-items: center; gap: var(--sp-4); padding-inline: var(--sp-4); padding-block-end: var(--sp-2); font-size: var(--fs-s); color: var(--text-dim); }
   .conn-check-msg { flex: 1; overflow-wrap: anywhere; padding: 0; }
   .conn-check-msg:hover { text-decoration: underline; }
-  .conn-check-msg, .bad { color: var(--danger); }
+  .conn-check-err:not(.historical) .conn-check-msg, .bad { color: var(--danger); }
   @container directory (width < 780px) {
     .tr-main { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto auto; }
     .identity { grid-area: 1 / 1; }

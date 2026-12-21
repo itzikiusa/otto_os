@@ -1360,6 +1360,10 @@ impl StructuredDriver for ClaudeDriver {
         true
     }
 
+    fn confirms_model(&self) -> bool {
+        true
+    }
+
     fn pending_dispatch(&self) -> Option<&str> {
         self.delivery
             .as_ref()
@@ -2858,9 +2862,13 @@ mod tests {
         let sent = ack(&mut d, &s);
         let steer: Value = serde_json::from_str(&sent.writes[0]).unwrap();
         assert_eq!(steer["message"]["content"][0]["text"], "use opus");
-        assert!(
-            matches!(&sent.events[0], DriverEvent::Interjection{ item_id, status:TurnItemStatus::Completed } if Some(item_id) == s.pending_steer_id.as_ref())
-        );
+        assert!(matches!(
+            sent.events.as_slice(),
+            [
+                DriverEvent::ModelApplied { turn_id, model },
+                DriverEvent::Interjection { item_id, status: TurnItemStatus::Completed },
+            ] if turn_id == "t1" && model == "opus" && Some(item_id) == s.pending_steer_id.as_ref()
+        ));
         assert_eq!(d.steer(&req).unwrap().writes.len(), 1);
     }
     #[test]

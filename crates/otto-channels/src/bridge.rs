@@ -625,6 +625,66 @@ pub struct Bridge {
 }
 
 impl Bridge {
+    /// Match delivery evidence, including a recent previous mapping after
+    /// /new or a restart. Never dispatch a turn or change the routing cache.
+    pub(crate) async fn mark_slack_change(
+        &self,
+        workspace: &str,
+        chat: &str,
+        thread: &str,
+        source_id: &str,
+        deleted: bool,
+    ) {
+        let key = (
+            workspace.to_owned(),
+            "slack".to_owned(),
+            chat.to_owned(),
+            Some(thread.to_owned()),
+        );
+        let mapped = self.sessions.lock().await.get(&key).cloned();
+        let match_receipt = |s: &Session| {
+            let receipt = &s.meta["channel_receipt"];
+            if s.workspace_id != workspace
+                || !session_in_chat(s, "slack", chat)
+                || s.meta["thread"] != thread
+                || receipt["chat"] != chat
+                || receipt["thread"] != thread
+            {
+                return None;
+            }
+            crate::relay_history::mark(&s.meta, source_id, deleted)
+        };
+        let mut target = None;
+        if let Some(sid) = mapped {
+            if let Ok(s) = self.manager.get(&sid).await {
+                target = match_receipt(&s).map(|patch| (sid, patch));
+            }
+        }
+        if target.is_none() {
+            let scope = otto_state::SessionScope {
+                workspace_id: workspace.to_owned(),
+                owner: None,
+            };
+            let filter = otto_state::SessionListFilter {
+                kind: Some("agent".into()),
+                source: Some("channel".into()),
+                limit: Some(32),
+                ..Default::default()
+            };
+            if let Ok(rows) = self.manager.list_filtered(&[scope], &filter).await {
+                target = rows
+                    .into_iter()
+                    .rev()
+                    .find_map(|s| match_receipt(&s).map(|patch| (s.id, patch)));
+            }
+        }
+        if let Some((sid, patch)) = target {
+            if let Err(error) = self.manager.update_meta(&sid, patch).await {
+                warn!(%sid, %error, "bridge: cannot annotate changed Slack source");
+            }
+        }
+    }
+
     /// Reserve normal-message order before transport preparation can suspend.
     /// Controls deliberately bypass this queue so stop/new remain responsive.
     pub(crate) async fn reserve_ingress(
@@ -808,7 +868,7 @@ impl Bridge {
             async { self.lookup_live_session(key, channel).await },
             |sid| async move {
                 self.manager
-                    .update_meta(&sid, serde_json::json!({ "channel_detached": true }))
+                    .update_meta(&sid, crate::relay_history::detach("new_conversation"))
                     .await?;
                 self.sessions.lock().await.remove(key);
                 self.mirror.cancel(&sid).await;
@@ -1253,7 +1313,7 @@ impl Bridge {
             let _conv = self.conv_locks.lock(&key).await;
             match self
                 .manager
-                .update_meta(stale, serde_json::json!({ "channel_detached": true }))
+                .update_meta(stale, crate::relay_history::detach("session_replaced"))
                 .await
             {
                 Ok(_) | Err(otto_core::Error::NotFound(_)) => {}
@@ -2201,6 +2261,64 @@ mod tests {
             drop(self);
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[tokio::test]
+    async fn delayed_edit_and_deletion_mark_only_the_exited_source_conversation() {
+        let fx = Fixture::new(SessionStatus::Exited).await;
+        let source = "100.000002";
+        let thread = "100.000001";
+        let receipt = |chat: &str| {
+            serde_json::json!({
+                "channel_receipt": {"chat":chat,"thread":thread},
+                "channel_sources": [
+                    {"source_id":"later","at":"2026-12-01T04:20:00Z","response_ms":9,"relay_ms":1,"retries":0},
+                    {"source_id":source,"at":"2026-12-01T04:10:00Z","response_ms":22,"relay_ms":451,"retries":1}
+                ]
+            })
+        };
+        fx.bridge
+            .manager
+            .update_meta(&fx.stale.id, receipt("C1"))
+            .await
+            .unwrap();
+        let mut meta = receipt("C2");
+        meta["source"] = "channel".into();
+        meta["channel"] = "slack".into();
+        meta["chat"] = "C2".into();
+        meta["thread"] = thread.into();
+        let other = fx
+            .repo
+            .create(otto_state::sessions::NewSession {
+                workspace_id: fx.ws.id.clone(),
+                kind: SessionKind::Agent,
+                provider: "codex".into(),
+                title: "Second channel".into(),
+                cwd: fx.stale.cwd.clone(),
+                provider_session_id: None,
+                connection_id: None,
+                created_by: fx.stale.created_by.clone(),
+                meta,
+            })
+            .await
+            .unwrap();
+        for deleted in [false, true] {
+            fx.bridge
+                .mark_slack_change(&fx.ws.id, "C1", thread, source, deleted)
+                .await;
+            let first = fx.repo.get(&fx.stale.id).await.unwrap();
+            let second = fx.repo.get(&other.id).await.unwrap();
+            assert_eq!(first.status, SessionStatus::Exited);
+            assert_eq!(first.meta["channel_outdated"]["deleted"], deleted);
+            assert_eq!(
+                first.meta["channel_outdated"]["reply_times"],
+                serde_json::json!(["2026-12-01T04:10:00Z"])
+            );
+            assert!(second.meta.get("channel_outdated").is_none());
+            assert_eq!(fx.sessions().await, 2);
+            assert!(fx.bridge.sessions.lock().await.is_empty());
+        }
+        fx.close();
     }
 
     #[tokio::test]

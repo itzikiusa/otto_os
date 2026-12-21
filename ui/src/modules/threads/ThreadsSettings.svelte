@@ -58,7 +58,7 @@
   );
   const capsValid = $derived(!maxLinkedParsed.error && !wfParallelParsed.error && !maxHopsParsed.error);
 
-  $effect(() => guardUnsaved(() => capsDirty && !capsSaving, { what: 'shared Threads limits' }));
+  $effect(() => guardUnsaved(() => capsDirty && !capsSaving, { what: 'shared Threads limits', saving: () => capsSaving }));
 
   let capsSeq = 0;
   let capsAbort: AbortController | null = null;

@@ -2,12 +2,16 @@
 //!
 //! Two tables: `scheduled_tasks` (the recurring definition) and
 //! `scheduled_task_runs` (one row per execution, the report history). Pure storage —
-//! the cadence/cursor logic and report I/O live in `otto_server`. `schedule` and
+//! explicit missed-run policies reserve the cursor at admission. `schedule` and
 //! `destination` are JSON columns surfaced as `serde_json::Value`. The `last_run_at`
 //! cursor is advanced by the scheduler on run completion via [`settle_generation`].
 //!
 //! [`settle_generation`]: ScheduledTasksRepo::settle_generation
 
+mod deliveries;
+mod occurrences;
+pub use occurrences::{is_holiday, next_eligible};
+mod stewardship;
 use crate::DbPool;
 use chrono::Utc;
 use otto_core::domain::{ScheduledTask, ScheduledTaskRun};
@@ -76,6 +80,7 @@ impl NewScheduledTask {
 /// Partial update — every `Some` field is written (`None` leaves it unchanged).
 #[derive(Clone, Debug, Default)]
 pub struct ScheduledTaskPatch {
+    pub expected_owner: Option<Option<String>>,
     pub name: Option<String>,
     pub prompt: Option<String>,
     pub skill: Option<Option<String>>,
@@ -137,14 +142,14 @@ macro_rules! scheduled_task_cols {
         "id, workspace_id, name, kind, prompt, skill, provider, model, \
          cwd, schedule_json, destination_json, enabled, timezone, workflow_id, sandbox, max_retries, \
          notify_on_change, keep_background_jobs, schedule_generation, admission_generation, \
-         last_run_at, last_status, next_run_at, armed_at, created_by, created_at, updated_at"
+         last_run_at, last_status, next_run_at, armed_at, created_by, created_at, updated_at, pending_owner_id"
     };
 }
 
 macro_rules! scheduled_task_run_cols {
     () => {
         "id, task_id, workspace_id, status, trigger, started_at, \
-         finished_at, summary, report_path, report_rel, delivered, delivery_error, error, session_id, \
+         finished_at, summary, report_path, report_rel, delivered, delivery_error, error, session_id, occurrence_at, \
          report_hash, attempts, skipped_delivery, workflow_run_id, created_at"
     };
 }
@@ -153,6 +158,7 @@ fn row_to_task(r: &sqlx::sqlite::SqliteRow) -> Result<ScheduledTask> {
     let sched_raw: String = r.get("schedule_json");
     let dest_raw: String = r.get("destination_json");
     Ok(ScheduledTask {
+        pending_owner_id: r.get("pending_owner_id"),
         id: r.get("id"),
         workspace_id: r.get("workspace_id"),
         name: r.get("name"),
@@ -185,6 +191,7 @@ fn row_to_task(r: &sqlx::sqlite::SqliteRow) -> Result<ScheduledTask> {
 
 fn row_to_run(r: &sqlx::sqlite::SqliteRow) -> Result<ScheduledTaskRun> {
     Ok(ScheduledTaskRun {
+        occurrence_at: r.get("occurrence_at"),
         id: r.get("id"),
         task_id: r.get("task_id"),
         workspace_id: r.get("workspace_id"),
@@ -297,6 +304,7 @@ impl ScheduledTasksRepo {
         .map_err(dberr("create scheduled task"))?;
         self.changed.notify_one();
         Ok(ScheduledTask {
+            pending_owner_id: None,
             id,
             workspace_id: t.workspace_id,
             name: t.name,
@@ -538,6 +546,14 @@ impl ScheduledTasksRepo {
         .await
         .map_err(dberr("scheduled task for edit"))?;
         let current = row_to_task(&row)?;
+        if p.expected_owner
+            .as_ref()
+            .is_some_and(|o| *o != current.created_by)
+        {
+            return Err(otto_core::Error::Conflict(
+                "The task changed owners. Refresh before editing.".into(),
+            ));
+        }
         let effective_schedule = p.schedule.as_ref().unwrap_or(&current.schedule);
         let effective_tz = p.timezone.as_deref().unwrap_or(&current.timezone);
         let timing_changed = schedule_timing_changed(
@@ -563,7 +579,7 @@ impl ScheduledTasksRepo {
         let now = fmt(Utc::now());
         sqlx::query(
             "UPDATE scheduled_tasks SET \
-               name = COALESCE(?, name), \
+               pending_owner_id = NULL, name = COALESCE(?, name), \
                prompt = COALESCE(?, prompt), \
                skill = CASE WHEN ? THEN ? ELSE skill END, \
                provider = COALESCE(?, provider), \
@@ -732,6 +748,27 @@ impl ScheduledTasksRepo {
         captured: &ScheduledTask,
         trigger: &str,
     ) -> Result<ScheduledTaskRun> {
+        self.admit_at(captured, trigger, Utc::now()).await
+    }
+
+    async fn admit_at(
+        &self,
+        captured: &ScheduledTask,
+        trigger: &str,
+        at: chrono::DateTime<Utc>,
+    ) -> Result<ScheduledTaskRun> {
+        let planned = trigger == "schedule"
+            && captured.schedule["cadence"] != "once"
+            && (captured.schedule.get("missed").is_some()
+                || captured.schedule.get("holidays").is_some());
+        let slots = if planned {
+            occurrences::plan(captured, at)
+        } else {
+            Vec::new()
+        };
+        if planned && slots.is_empty() {
+            return Err(otto_core::Error::Conflict("No occurrence is due".into()));
+        }
         let snapshot = serde_json::to_string(&AdmittedTaskSnapshot {
             version: 1,
             schedule_generation: captured.schedule_generation,
@@ -746,7 +783,7 @@ impl ScheduledTasksRepo {
             .map_err(dberr("begin scheduled task admission"))?;
         let claimed = sqlx::query(
             "UPDATE scheduled_tasks SET admission_generation=admission_generation+1 \
-             WHERE id=? AND workspace_id=? \
+             WHERE id=? AND workspace_id=? AND created_by IS ? \
              AND (? != 'schedule' OR (enabled=1 AND admission_generation=? \
                   AND schedule_generation=? AND last_run_at IS ?)) \
              AND NOT EXISTS (SELECT 1 FROM scheduled_task_runs \
@@ -754,6 +791,7 @@ impl ScheduledTasksRepo {
         )
         .bind(&captured.id)
         .bind(&captured.workspace_id)
+        .bind(&captured.created_by)
         .bind(trigger)
         .bind(captured.admission_generation)
         .bind(captured.schedule_generation)
@@ -767,24 +805,35 @@ impl ScheduledTasksRepo {
                 "task dispatch is no longer eligible or a run is already in progress".into(),
             ));
         }
-        let id = new_id();
-        let now = fmt(Utc::now());
-        let row = sqlx::query(
-            "INSERT INTO scheduled_task_runs (id, task_id, workspace_id, status, trigger, \
-             started_at, summary, delivered, created_at, admitted_task_json) \
-             VALUES (?, ?, ?, 'running', ?, ?, '', 0, ?, ?) RETURNING *",
-        )
-        .bind(&id)
-        .bind(&captured.id)
-        .bind(&captured.workspace_id)
-        .bind(trigger)
-        .bind(&now)
-        .bind(&now)
-        .bind(snapshot)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(dberr("insert admitted scheduled run"))?;
-        let run = row_to_run(&row)?;
+        let now = fmt(at);
+        if let Some(last) = slots.last() {
+            // Reserve before execution. A restart reaps a running row to error
+            // without replaying external work that may already have happened.
+            sqlx::query("UPDATE scheduled_tasks SET last_run_at=?,next_run_at=? WHERE id=?")
+                .bind(&last.at)
+                .bind(&last.next)
+                .bind(&captured.id)
+                .execute(&mut *tx)
+                .await
+                .map_err(dberr("reserve scheduled occurrence"))?;
+        }
+        let mut run = None;
+        for slot in slots.iter().map(Some).chain((!planned).then_some(None)) {
+            let skipped = slot.and_then(|o| o.skip);
+            let row = sqlx::query(
+                "INSERT INTO scheduled_task_runs (id,task_id,workspace_id,status,trigger,started_at,summary,delivered,created_at,admitted_task_json,occurrence_at,finished_at) \
+                 VALUES (?,?,?,?,?,?,?,0,?,?,?,?) RETURNING *",
+            )
+            .bind(new_id()).bind(&captured.id).bind(&captured.workspace_id)
+            .bind(if skipped.is_some() {"skipped"} else {"running"}).bind(trigger)
+            .bind(&now).bind(skipped.unwrap_or("")).bind(&now)
+            .bind(skipped.is_none().then_some(&snapshot))
+            .bind(slot.map(|s| &s.at)).bind(skipped.map(|_| &now))
+            .fetch_one(&mut *tx).await.map_err(dberr("insert admitted scheduled run"))?;
+            run = Some(row_to_run(&row)?);
+        }
+        let run =
+            run.ok_or_else(|| otto_core::Error::Conflict("No scheduled occurrence".into()))?;
         tx.commit()
             .await
             .map_err(dberr("commit scheduled task admission"))?;
@@ -883,12 +932,28 @@ impl ScheduledTasksRepo {
     /// recorded when the agent session opened — a failed run is exactly when the
     /// user needs to open that session to see why.
     pub async fn finish_run(&self, run_id: &str, f: FinishRun) -> Result<()> {
+        self.finish_with_deliveries(run_id, f, None, 0).await
+    }
+
+    /// Commit the saved report and its outstanding sends as one durable result.
+    pub async fn finish_with_deliveries(
+        &self,
+        run_id: &str,
+        f: FinishRun,
+        delivery: Option<(&str, usize, &ScheduledTask)>,
+        heartbeat_count: i64,
+    ) -> Result<()> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(dberr("begin finish"))?;
         sqlx::query(
             "UPDATE scheduled_task_runs SET status = ?, summary = ?, report_path = ?, \
              report_rel = ?, delivered = ?, delivery_error = ?, error = ?, \
              session_id = COALESCE(?, session_id), \
              report_hash = ?, attempts = ?, skipped_delivery = ?, \
-             workflow_run_id = COALESCE(?, workflow_run_id), finished_at = ? WHERE id = ?",
+             workflow_run_id = COALESCE(?, workflow_run_id), heartbeat_count=?, finished_at = ? WHERE id = ?",
         )
         .bind(&f.status)
         .bind(&f.summary)
@@ -902,12 +967,32 @@ impl ScheduledTasksRepo {
         .bind(f.attempts.max(1))
         .bind(f.skipped_delivery as i64)
         .bind(&f.workflow_run_id)
+        .bind(heartbeat_count)
         .bind(fmt(Utc::now()))
         .bind(run_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(dberr("finish scheduled task run"))?;
-        Ok(())
+        if let Some((digest, count, task)) = delivery {
+            // A validated, unchanged legacy workflow handoff has no snapshot.
+            // Freeze it before the cursor write changes the task timestamp.
+            let snapshot = serde_json::to_string(&AdmittedTaskSnapshot {
+                version: 1,
+                schedule_generation: task.schedule_generation,
+                admission_generation: task.admission_generation,
+                task: task.clone(),
+            })
+            .map_err(|e| otto_core::Error::Internal(format!("encode delivery snapshot: {e}")))?;
+            sqlx::query("UPDATE scheduled_task_runs SET admitted_task_json=? WHERE id=? AND task_id=? AND workspace_id=? AND admitted_task_json IS NULL")
+                .bind(snapshot).bind(run_id).bind(&task.id).bind(&task.workspace_id)
+                .execute(&mut *tx).await.map_err(dberr("freeze legacy delivery snapshot"))?;
+            for index in 0..count {
+                sqlx::query("INSERT INTO scheduled_deliveries(run_id,recipient,state,updated_at,digest) VALUES(?,?,'pending',?,?) ON CONFLICT(run_id,recipient) DO NOTHING")
+                    .bind(run_id).bind(index as i64).bind(fmt(Utc::now())).bind(digest)
+                    .execute(&mut *tx).await.map_err(dberr("enqueue delivery"))?;
+            }
+        }
+        tx.commit().await.map_err(dberr("commit finish"))
     }
 
     /// Persist the live session id as soon as the run's agent session is created,
@@ -1078,7 +1163,7 @@ impl ScheduledTasksRepo {
         let rows = sqlx::query(
             "SELECT id, task_id, workspace_id, status, trigger, started_at, finished_at, summary,
                     report_path, report_rel, delivered, delivery_error, error, session_id,
-                    report_hash, attempts, skipped_delivery, workflow_run_id, created_at
+                    occurrence_at, report_hash, attempts, skipped_delivery, workflow_run_id, created_at
              FROM scheduled_task_runs WHERE task_id = ? ORDER BY started_at DESC, id DESC LIMIT ?",
         )
         .bind(task_id)
@@ -1098,7 +1183,7 @@ impl ScheduledTasksRepo {
             .await
             .map_err(dberr("begin scheduled run pruning"))?;
         let rows = sqlx::query(
-            "DELETE FROM scheduled_task_runs WHERE id IN \
+            "DELETE FROM scheduled_task_runs WHERE NOT EXISTS(SELECT 1 FROM scheduled_deliveries d WHERE d.run_id=scheduled_task_runs.id AND d.state IN ('pending','sending')) AND id IN \
              (SELECT id FROM scheduled_task_runs WHERE task_id=? \
               ORDER BY started_at DESC, id DESC LIMIT -1 OFFSET ?) RETURNING report_path",
         )
@@ -2151,5 +2236,223 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(next.as_deref(), Some("2026-06-01T12:00:00+00:00"));
+    }
+
+    #[tokio::test]
+    async fn missed_decisions_survive_restart_across_dst() {
+        let pool = pool().await;
+        seed_ws(&pool, "ws").await;
+        let now = "2030-03-11T15:00:00Z".parse().unwrap();
+        for (policy, expected) in [("skip", 0), ("latest", 1), ("catch_up", 2)] {
+            let mut task = new_task("ws", policy);
+            task.timezone = "America/New_York".into();
+            task.schedule = json!({"cadence":"daily","at":"09:00","missed":policy,"catch_up":2});
+            let repo = ScheduledTasksRepo::new(pool.clone());
+            let id = repo.create(task).await.unwrap().id;
+            sqlx::query("UPDATE scheduled_tasks SET created_at='2030-03-08T14:01:00Z',armed_at='2030-03-08T14:01:00Z' WHERE id=?")
+                .bind(&id).execute(&pool).await.unwrap();
+            let first = repo.get(&id).await.unwrap();
+            repo.admit_at(&first, "schedule", now).await.unwrap();
+            let restarted = ScheduledTasksRepo::new(pool.clone());
+            restarted.reap_running().await.unwrap();
+            assert!(restarted.admit_at(&first, "schedule", now).await.is_err());
+            if expected == 2 {
+                restarted
+                    .admit_at(&restarted.get(&id).await.unwrap(), "schedule", now)
+                    .await
+                    .unwrap();
+                restarted.reap_running().await.unwrap();
+            }
+            assert!(restarted
+                .admit_at(&restarted.get(&id).await.unwrap(), "schedule", now)
+                .await
+                .is_err());
+            let rows = restarted.list_runs(&id, 10).await.unwrap();
+            assert_eq!(rows.len(), 3);
+            assert_eq!(
+                rows.iter().filter(|r| r.status == "error").count(),
+                expected
+            );
+            let mut instants: Vec<_> = rows
+                .iter()
+                .map(|r| r.occurrence_at.as_deref().unwrap())
+                .collect();
+            instants.sort();
+            assert_eq!(
+                instants,
+                [
+                    "2030-03-09T14:00:00+00:00",
+                    "2030-03-10T13:00:00+00:00",
+                    "2030-03-11T13:00:00+00:00"
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_recipient_retries_after_restart_without_recomputing() {
+        let pool = pool().await;
+        seed_ws(&pool, "ws").await;
+        let repo = ScheduledTasksRepo::new(pool.clone());
+        let task = repo.create(new_task("ws", "report")).await.unwrap();
+        let id = repo.admit_run(&task, "schedule").await.unwrap().id;
+        repo.finish_with_deliveries(
+            &id,
+            FinishRun {
+                status: "ok".into(),
+                ..Default::default()
+            },
+            Some(("digest", 3, &task)),
+            0,
+        )
+        .await
+        .unwrap();
+        for (i, state) in [(0, "sent"), (1, "failed"), (2, "sent")] {
+            assert_eq!(repo.claim_delivery(&id, i, false).await.unwrap(), "digest");
+            repo.settle_delivery(&id, i, state).await.unwrap();
+        }
+        let repo = ScheduledTasksRepo::new(pool);
+        assert!(repo.claim_delivery(&id, 0, true).await.is_err());
+        assert_eq!(repo.claim_delivery(&id, 1, true).await.unwrap(), "digest");
+        assert!(repo.claim_delivery(&id, 1, true).await.is_err());
+        repo.settle_delivery(&id, 1, "sent").await.unwrap();
+        let receipts = repo.receipts(&id).await.unwrap();
+        assert_eq!(
+            receipts
+                .iter()
+                .map(|r| r["attempts"].as_i64().unwrap())
+                .collect::<Vec<_>>(),
+            vec![1, 2, 1]
+        );
+        assert_eq!(repo.list_runs(&task.id, 10).await.unwrap().len(), 1);
+        assert!(repo.get_run(&id).await.unwrap().delivered);
+    }
+
+    #[tokio::test]
+    async fn ownership_offer_requires_consent_and_drops_the_previous_sender() {
+        let pool = pool().await;
+        seed_ws(&pool, "ws").await;
+        let repo = ScheduledTasksRepo::new(pool.clone());
+        let editor = crate::UsersRepo::new(pool.clone())
+            .create("new-owner", "hash", "Editor", false)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO workspace_members (workspace_id,user_id,role) VALUES ('ws',?,'editor')",
+        )
+        .bind(&editor.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut task = new_task("ws", "transfer");
+        task.destination = json!({"type":"email","to":"previous@example.org"});
+        let before = repo.create(task).await.unwrap();
+        assert!(repo
+            .stewardship(&before, "u1", Some("unknown"), false)
+            .await
+            .is_err());
+        let offer = repo
+            .stewardship(&before, "u1", Some("new-owner"), false)
+            .await
+            .unwrap();
+        assert!(!offer.enabled);
+        assert!(repo.stewardship(&offer, "u1", None, true).await.is_err());
+        let restarted = ScheduledTasksRepo::new(pool);
+        let saved = restarted
+            .stewardship(&offer, &editor.id, None, true)
+            .await
+            .unwrap();
+        assert_eq!(saved.created_by.as_ref(), Some(&editor.id));
+        assert_eq!(saved.destination, json!({"type":"none"}));
+        assert!(saved.pending_owner_id.is_none());
+        assert!(!saved.enabled);
+        assert!(restarted.admit_run(&before, "manual").await.is_err());
+        assert!(restarted
+            .stewardship(&offer, &editor.id, None, true)
+            .await
+            .is_err());
+    }
+    #[tokio::test]
+    async fn manual_store_only_run_preserves_heartbeat_and_schedule_on_restart() {
+        let pool = pool().await;
+        seed_ws(&pool, "ws").await;
+        let repo = ScheduledTasksRepo::new(pool.clone());
+        let mut source = new_task("ws", "heartbeat");
+        source.destination = json!({"type":"email","to":"task@example.org","heartbeat":3});
+        let task = repo.create(source).await.unwrap();
+        let run = repo.admit_run(&task, "schedule").await.unwrap();
+        repo.finish_with_deliveries(
+            &run.id,
+            FinishRun {
+                status: "ok".into(),
+                ..Default::default()
+            },
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+        let mut once = repo.get(&task.id).await.unwrap();
+        once.destination = json!({"type":"none"});
+        let run = repo.admit_run(&once, "manual").await.unwrap();
+        let restarted = ScheduledTasksRepo::new(pool);
+        restarted.reap_running().await.unwrap();
+        assert_eq!(
+            restarted
+                .get_run_task_snapshot(&run.id)
+                .await
+                .unwrap()
+                .destination,
+            once.destination
+        );
+        let current = restarted.get(&task.id).await.unwrap();
+        assert_eq!(current.destination, task.destination);
+        assert_eq!(current.next_run_at, task.next_run_at);
+        assert_eq!(restarted.previous_heartbeat(&current).await.unwrap(), 1);
+        assert_eq!(restarted.previous_heartbeat(&once).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn local_holiday_is_durable_and_does_not_count_toward_catch_up() {
+        let pool = pool().await;
+        seed_ws(&pool, "ws").await;
+        let repo = ScheduledTasksRepo::new(pool.clone());
+        let mut task = new_task("ws", "holiday");
+        task.timezone = "America/New_York".into();
+        task.schedule = json!({"cadence":"daily","at":"23:30","missed":"catch_up","catch_up":2,"holidays":["2030-03-10"]});
+        let id = repo.create(task).await.unwrap().id;
+        sqlx::query("UPDATE scheduled_tasks SET created_at='2030-03-09T05:00:00Z',armed_at='2030-03-09T05:00:00Z' WHERE id=?").bind(&id).execute(&pool).await.unwrap();
+        let now = "2030-03-12T04:00:00Z".parse().unwrap();
+        let first = repo
+            .admit_at(&repo.get(&id).await.unwrap(), "schedule", now)
+            .await
+            .unwrap();
+        assert_eq!(
+            first.occurrence_at.as_deref(),
+            Some("2030-03-10T04:30:00+00:00")
+        );
+        let restarted = ScheduledTasksRepo::new(pool);
+        restarted.reap_running().await.unwrap();
+        let second = restarted
+            .admit_at(&restarted.get(&id).await.unwrap(), "schedule", now)
+            .await
+            .unwrap();
+        assert_eq!(
+            second.occurrence_at.as_deref(),
+            Some("2030-03-12T03:30:00+00:00")
+        );
+        restarted.reap_running().await.unwrap();
+        assert!(restarted
+            .admit_at(&restarted.get(&id).await.unwrap(), "schedule", now)
+            .await
+            .is_err());
+        let history = restarted.list_runs(&id, 10).await.unwrap();
+        assert_eq!(history.len(), 3);
+        let excluded = history.iter().find(|r| r.status == "skipped").unwrap();
+        assert_eq!(
+            excluded.occurrence_at.as_deref(),
+            Some("2030-03-11T03:30:00+00:00")
+        );
+        assert_eq!(excluded.summary, "Local holiday");
     }
 }

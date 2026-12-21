@@ -72,6 +72,9 @@ pub struct ObjectsResp {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HeadResp {
+    pub restore: Option<String>,
+    pub archive_status: Option<String>,
+    pub version_id: Option<String>,
     pub key: String,
     pub size: u64,
     pub content_type: Option<String>,
@@ -299,6 +302,9 @@ pub fn normalize_head(key: &str, v: &Value) -> HeadResp {
             .cloned()
             .unwrap_or_else(|| Value::Object(Default::default())),
         storage_class: s(v, "StorageClass"),
+        restore: s(v, "Restore"),
+        archive_status: s(v, "ArchiveStatus"),
+        version_id: s(v, "VersionId"),
     }
 }
 
@@ -1694,6 +1700,21 @@ mod tests {
         let r = normalize_objects(&last, "");
         assert!(!r.is_truncated && r.next_token.is_none());
         assert_eq!(r.objects[0].key, "a.txt");
+    }
+
+    #[test]
+    fn head_keeps_archive_and_restore_metadata() {
+        let h = normalize_head(
+            "orders",
+            &serde_json::json!({
+                "StorageClass":"INTELLIGENT_TIERING", "ArchiveStatus":"ARCHIVE_ACCESS",
+                "Restore": "ongoing-request=\"true\"", "VersionId":"v1",
+            }),
+        );
+        assert_eq!(h.storage_class.as_deref(), Some("INTELLIGENT_TIERING"));
+        assert_eq!(h.restore.as_deref(), Some("ongoing-request=\"true\""));
+        assert_eq!(h.archive_status.as_deref(), Some("ARCHIVE_ACCESS"));
+        assert_eq!(h.version_id.as_deref(), Some("v1"));
     }
 
     #[test]

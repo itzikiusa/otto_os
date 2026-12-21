@@ -45,6 +45,9 @@ pub(super) fn offline_status(
 ) -> ContainersStatusResp {
     ContainersStatusResp {
         available: false,
+        target: String::new(),
+        host_cpus: None,
+        host_memory_bytes: None,
         error: Some(error),
         active_context: context_name.to_string(),
         socket_path,
@@ -195,7 +198,15 @@ struct RawContainerSummary {
         default,
         deserialize_with = "deserialize_null_default"
     )]
-    mounts: Vec<serde::de::IgnoredAny>,
+    mounts: Vec<MountRef>,
+}
+
+#[derive(Deserialize)]
+struct MountRef {
+    #[serde(rename = "Name")]
+    name: Option<String>,
+    #[serde(rename = "Type")]
+    kind: Option<String>,
 }
 
 fn convert_raw_container_summary(raw: RawContainerSummary) -> ContainerSummary {
@@ -276,6 +287,12 @@ fn convert_raw_container_summary(raw: RawContainerSummary) -> ContainerSummary {
         labels,
         networks,
         mounts_count,
+        volume_names: raw
+            .mounts
+            .into_iter()
+            .filter(|m| m.kind.as_deref() == Some("volume"))
+            .filter_map(|m| m.name)
+            .collect(),
     }
 }
 
@@ -417,6 +434,34 @@ pub(super) fn parse_container_detail(
     };
 
     ContainerDetail {
+        restart_count: u64_field(v, "RestartCount"),
+        health_checks: state_obj
+            .pointer("/Health/Log")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .rev()
+            .take(5)
+            .map(|item| crate::types::HealthCheck {
+                end: str_field(item, "End").unwrap_or_default(),
+                exit_code: item.get("ExitCode").and_then(Value::as_i64),
+            })
+            .collect(),
+        process_user: str_field(config, "User").unwrap_or_default(),
+        cpu_limit: match u64_field(host_cfg, "NanoCpus") {
+            0 => {
+                let quota = u64_field(host_cfg, "CpuQuota");
+                (quota > 0).then(|| {
+                    quota as f64
+                        / host_cfg
+                            .get("CpuPeriod")
+                            .and_then(Value::as_u64)
+                            .filter(|n| *n > 0)
+                            .unwrap_or(100_000) as f64
+                })
+            }
+            n => Some(n as f64 / 1e9),
+        },
         short_id: short_id(&id),
         id,
         name,
@@ -487,7 +532,7 @@ fn parse_inspect_ports(ports_val: Option<&Value>) -> Vec<PortMapping> {
                         .and_then(|s| s.as_str())
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
-                    if !seen.insert((private_port, host_port, proto.to_string())) {
+                    if !seen.insert((private_port, host_port, proto.to_string(), ip.clone())) {
                         continue;
                     }
                     let url = host_port
@@ -504,7 +549,7 @@ fn parse_inspect_ports(ports_val: Option<&Value>) -> Vec<PortMapping> {
                 continue;
             }
         }
-        if seen.insert((private_port, None, proto.to_string())) {
+        if seen.insert((private_port, None, proto.to_string(), None)) {
             out.push(PortMapping {
                 ip: None,
                 private_port,
@@ -539,6 +584,7 @@ fn parse_inspect_networks(nets_val: Option<&Value>) -> Vec<NetworkAttachment> {
     };
     obj.iter()
         .map(|(name, n)| NetworkAttachment {
+            aliases: string_array(n, "Aliases"),
             name: name.clone(),
             network_id: str_field(n, "NetworkID").unwrap_or_default(),
             ip_address: str_field(n, "IPAddress").unwrap_or_default(),
@@ -743,6 +789,12 @@ pub(super) fn parse_image_inspect(v: &Value) -> ImageInspectResp {
             .unwrap_or(u16::MAX)
     });
     ImageInspectResp {
+        architecture: str_field(v, "Architecture"),
+        layers: string_array(&v["RootFS"], "Layers"),
+        env_keys: string_array(&v["Config"], "Env")
+            .iter()
+            .filter_map(|s| s.split_once('=').map(|(k, _)| k.to_string()))
+            .collect(),
         id: str_field(v, "Id").unwrap_or_default(),
         exposed_ports,
     }

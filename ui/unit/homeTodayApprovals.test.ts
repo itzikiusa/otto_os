@@ -20,6 +20,7 @@ function makeToday(opts: {
   canAdmin?: boolean;
   canApproveServer?: boolean;
   decideImpl?: (id: string, body: { approved: boolean; note?: string }) => Promise<unknown>;
+  history?: () => Promise<unknown>;
   get?: (path: string) => Promise<unknown>;
 }) {
   const decidedCalls: Array<{ id: string; body: { approved: boolean; note?: string } }> = [];
@@ -32,6 +33,7 @@ function makeToday(opts: {
       '../../lib/api/design': { listArtifacts: async () => [] },
       '../../lib/api/mcp': {
         mcpCpApi: {
+          cpApprovals: opts.history,
           cpDecide: async (id: string, body: { approved: boolean; note?: string }) => {
             decidedCalls.push({ id, body: { ...body } });
             if (opts.decideImpl) return opts.decideImpl(id, body);
@@ -168,4 +170,33 @@ test('a failed poll keeps the approvals already shown (and says a source failed)
   assert.equal(await today.load(), false);
   assert.equal(today.failed, true);
   assert.deepEqual(today.approvals.map((x: StubApproval) => x.id), ['appr-5']);
+});
+
+test('wake locks decisions through a failed history read and displays the other device’s answer on retry', async () => {
+  const waiting = sampleApproval();
+  const previous = sampleApproval({ id: 'handled-elsewhere' });
+  let fail = true;
+  const { today, decidedCalls } = makeToday({
+    get: async () => [waiting],
+    history: async () => {
+      if (fail) throw new Error('HTTP 503');
+      return [{ ...previous, status: 'approved' }];
+    },
+  });
+  await today.load();
+  today.approvals = [waiting, previous];
+  today.suspend();
+  assert.equal(await today.decideApproval(previous, true), false);
+  await today.resume();
+  assert.equal(today.historyFailed, true);
+  assert.equal(today.verifying, true);
+  assert.equal(await today.decideApproval(waiting, true), false);
+  fail = false;
+  await today.resume();
+  assert.equal(today.verifying, false);
+  assert.equal(today.historyFailed, false);
+  assert.equal(today.resolved[0].id, previous.id);
+  assert.equal(today.resolved[0].status, 'approved');
+  assert.deepEqual(today.approvals.map((a: StubApproval) => a.id), [waiting.id]);
+  assert.equal(decidedCalls.length, 0);
 });

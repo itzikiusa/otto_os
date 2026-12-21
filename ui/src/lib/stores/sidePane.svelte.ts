@@ -1,3 +1,4 @@
+import { launcherFocusReturn } from '../dialogFocus';
 // Side by side — the host (main window) half: which route the side pane
 // shows, how the content column is split, and the bridge to the pane's
 // document. Pure rules live in lib/sidePane.ts; the pane's half in
@@ -90,6 +91,18 @@ class SidePaneStore {
   private frame: HTMLIFrameElement | null = null;
   private guestOverlayOpen = false;
   private focusOnReady = false;
+  commandTarget = $state('');
+  documentTitle = $state('');
+  private returnFocus: (() => void) | null = null;
+  private restoreLauncher(): void {
+    const restore = this.returnFocus;
+    if (!restore || this.detached) return;
+    requestAnimationFrame(() => {
+      if (this.detached || this.returnFocus !== restore) return;
+      this.returnFocus = null;
+      if (!ui.overlayOpen) restore();
+    });
+  }
   private readyTimer: ReturnType<typeof setTimeout> | null = null;
   private leavePending = false;
   private leaveReqSeq = 0;
@@ -310,11 +323,18 @@ class SidePaneStore {
     }
   }
 
+  private clearCommands(): void {
+    this.commands = [];
+    this.commandTarget = '';
+    this.documentTitle = '';
+  }
+
   private clearPane(): void {
+    this.restoreLauncher();
     this.guestOverlayOpen = false;
     this.route = null;
+    this.clearCommands();
     this.placement = 'trailing';
-    this.commands = [];
     this.focused = false;
     this.status = 'loading';
     this.focusOnReady = false;
@@ -381,21 +401,26 @@ class SidePaneStore {
 
   /** Rebuild a pane that failed to load. */
   retry(): void {
+    this.clearCommands();
     this.status = 'loading';
     this.generation += 1;
   }
 
   detachPane(pane: 'side' | 'primary'): void {
     if (!this.active || this.status !== 'ready') return;
-    this.transition(() => nativePane.detach(pane));
+    if (this.nativeBusy) return;
+    if (this.detached) return;
+    this.returnFocus = launcherFocusReturn();
+    this.transition(() => nativePane.detach(pane), () => { this.returnFocus = null; });
   }
 
   returnToSplit(): void { this.transition(() => nativePane.return()); }
 
-  private transition(action: () => Promise<unknown>): void {
+  private transition(action: () => Promise<unknown>, failed?: () => void): void {
     if (this.nativeBusy) return;
     this.nativeBusy = true;
     void action().catch(() => {
+      failed?.();
       toasts.error('Couldn’t change the pane window', 'Try again. Your work remains in its current pane.');
     }).finally(() => { this.nativeBusy = false; });
   }
@@ -545,6 +570,7 @@ class SidePaneStore {
       if (!msg) return;
       switch (msg.type) {
         case 'ready': {
+          this.clearCommands();
           this.status = 'ready';
           this.clearTimer();
           this.postHost();
@@ -586,6 +612,8 @@ class SidePaneStore {
           hooks.selectWorkspace(msg.id);
           break;
         case 'commands':
+          this.commandTarget = msg.target ?? '';
+          this.documentTitle = msg.title ?? '';
           this.commands = msg.list;
           break;
         case 'open-external':
@@ -599,13 +627,21 @@ class SidePaneStore {
     };
     let stopped = false;
     let unlisten: (() => void) | undefined;
-    const stopState = nativePaneAvailable ? observeNativePane((state) => {
+    // The subscription immediately publishes the current snapshot. Tracking
+    // that read would recreate this listener on every fresh native state.
+    const stopState = nativePaneAvailable ? untrack(() => observeNativePane((state) => {
+      const returning = this.detached && (!state || state.mode === 'attached');
+      if (this.nativeState && this.nativeState.child !== state?.child) {
+        this.clearCommands();
+        this.focused = false;
+      }
       this.nativeState = state;
+      if (returning) this.restoreLauncher();
       if (state?.visible && this.focusOnReady && this.status === 'ready') {
         this.focusOnReady = false;
         this.focusPane();
       }
-    }) : () => {};
+    })) : () => {};
     if (nativePaneAvailable) {
       this.transportReady = nativePane.onHost(receive).then(async (stop) => {
         if (stopped) { stop(); return; }

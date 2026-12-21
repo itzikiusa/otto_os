@@ -207,13 +207,128 @@ pub async fn apply_action(
 }
 
 // ---------------------------------------------------------------------------
+// Grounded context types (OT-32.26)
+// ---------------------------------------------------------------------------
+
+/// An explicitly approved attachment/mockup included in a Story Chat turn,
+/// carrying its deterministic version identifier for citation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroundedAttachment {
+    pub id: String,
+    pub filename: String,
+    pub mime: String,
+    pub version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    pub path: String,
+    pub inlined: bool,
+}
+
+/// Material requested or referenced for grounding that could not be accessed
+/// (missing file, out-of-bounds path, symlink, missing branch, etc.).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InaccessibleMaterial {
+    /// `"branch"` | `"repository"` | `"attachment"`
+    pub kind: String,
+    pub identifier: String,
+    pub reason: String,
+}
+
+/// Relevance-bounded story context together with structured attachment
+/// grounding metadata (approved items, excluded unapproved items, and
+/// inaccessible material flags).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GroundedContextBundle {
+    pub context_md: String,
+    pub approved_attachments: Vec<GroundedAttachment>,
+    pub inaccessible_materials: Vec<InaccessibleMaterial>,
+    pub excluded_unapproved_attachments: Vec<String>,
+}
+
+/// Deterministic version label for a story attachment / mockup, combining
+/// `meta_json.version` (when set) and the short `sha256` digest so answers can
+/// cite an exact mockup version.
+pub(crate) fn attachment_version_tag(att: &otto_state::ProductAttachment) -> String {
+    let meta_ver = att
+        .meta_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|v| {
+            v.get("version").and_then(|ver| {
+                ver.as_str()
+                    .map(str::to_string)
+                    .or_else(|| ver.as_i64().map(|n| format!("v{n}")))
+                    .or_else(|| ver.as_u64().map(|n| format!("v{n}")))
+            })
+        })
+        .filter(|s| !s.trim().is_empty());
+    let short_sha = att
+        .sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| &s[..s.len().min(12)]);
+    match (meta_ver, short_sha) {
+        (Some(v), Some(sha)) => format!("{v} (sha256:{sha})"),
+        (Some(v), None) => v,
+        (None, Some(sha)) => format!("sha256:{sha}"),
+        (None, None) => format!("rev:{}", att.updated_at.format("%Y%m%dT%H%M%SZ")),
+    }
+}
+
+/// Whether an attachment is approved for grounding in Story Chat.
+/// When `explicit_approved_ids` is `Some(ids)`, only those IDs are approved.
+/// Otherwise, attachments are approved unless `meta_json` explicitly marks
+/// `"approved": false` or `"status": "unapproved" | "rejected"`.
+pub(crate) fn is_attachment_approved(
+    att: &otto_state::ProductAttachment,
+    explicit_approved_ids: Option<&[String]>,
+) -> bool {
+    if let Some(ids) = explicit_approved_ids {
+        return ids.iter().any(|id| id == &att.id);
+    }
+    let Some(raw) = att.meta_json.as_deref() else {
+        return true;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+        return true;
+    };
+    if v.get("approved").and_then(Value::as_bool) == Some(false) {
+        return false;
+    }
+    if let Some(status) = v.get("status").and_then(Value::as_str) {
+        if matches!(
+            status.trim().to_ascii_lowercase().as_str(),
+            "unapproved" | "rejected" | "blocked"
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
 // Context assembly (DB + fs)
 // ---------------------------------------------------------------------------
 
 /// Build the relevance-bounded context string for a story. Pulls the latest
 /// relevant version, attachments (text mockups inlined), the most recent
 /// discovery report, open questions and notes. Bounded by `CTX_BUDGET`.
+#[allow(dead_code)]
 pub(crate) async fn assemble_context(ctx: &dyn ProductStudioHost, story_id: &Id) -> String {
+    assemble_grounded_context(ctx, story_id, None)
+        .await
+        .context_md
+}
+
+/// Build the relevance-bounded story context filtered strictly to approved
+/// attachments, preserving version citations and flagging missing/unreadable
+/// or out-of-bounds attachments.
+pub(crate) async fn assemble_grounded_context(
+    ctx: &dyn ProductStudioHost,
+    story_id: &Id,
+    approved_attachment_ids: Option<&[String]>,
+) -> GroundedContextBundle {
     let body_fut = async {
         for kind in ["suggested", "draft", "source"] {
             if let Ok(Some(v)) = ctx
@@ -237,7 +352,7 @@ pub(crate) async fn assemble_context(ctx: &dyn ProductStudioHost, story_id: &Id)
     );
     let story = match story_res {
         Ok(s) => s,
-        Err(_) => return String::new(),
+        Err(_) => return GroundedContextBundle::default(),
     };
 
     if body.trim().is_empty() {
@@ -247,20 +362,79 @@ pub(crate) async fn assemble_context(ctx: &dyn ProductStudioHost, story_id: &Id)
         body = otto_orchestrator::fence_untrusted("the external story body", &body);
     }
 
-    // Attachments — inline text mockups (strictly confined under ATTACH_ROOT
-    // and byte-capped before loading into RAM); list raster images by path.
+    // Attachments — enforce approval filter, confine strictly under
+    // ATTACH_ROOT, inline text mockups (byte-capped), and record exact
+    // version citations + inaccessible/unapproved flags.
     let mut attachments: Vec<(String, String, String, Option<String>)> = Vec::new();
-    if let Ok(atts) = atts_res {
-        for a in atts {
-            let Some(path) = confine_attachment_path(ctx.data_dir(), &a.storage_path) else {
-                continue;
-            };
-            let inlined = if is_text_mockup(&a.mime, &a.filename) {
-                read_inline_mockup_capped(&path, ATTACH_INLINE_CAP).await
-            } else {
-                None
-            };
-            attachments.push((a.filename, a.mime, path.display().to_string(), inlined));
+    let mut approved_attachments: Vec<GroundedAttachment> = Vec::new();
+    let mut inaccessible_materials: Vec<InaccessibleMaterial> = Vec::new();
+    let mut excluded_unapproved_attachments: Vec<String> = Vec::new();
+
+    match atts_res {
+        Ok(atts) => {
+            if let Some(requested_ids) = approved_attachment_ids {
+                for req_id in requested_ids {
+                    if !atts.iter().any(|a| &a.id == req_id) {
+                        inaccessible_materials.push(InaccessibleMaterial {
+                            kind: "attachment".into(),
+                            identifier: req_id.clone(),
+                            reason: "requested attachment was not found on this story".into(),
+                        });
+                    }
+                }
+            }
+            for a in atts {
+                if !is_attachment_approved(&a, approved_attachment_ids) {
+                    excluded_unapproved_attachments.push(format!("{} ({})", a.filename, a.id));
+                    continue;
+                }
+                let version = attachment_version_tag(&a);
+                let Some(path) = confine_attachment_path(ctx.data_dir(), &a.storage_path) else {
+                    inaccessible_materials.push(InaccessibleMaterial {
+                        kind: "attachment".into(),
+                        identifier: format!("{} [{}]", a.filename, version),
+                        reason: "attachment path is outside the allowed storage root".into(),
+                    });
+                    continue;
+                };
+                let accessible = match tokio::fs::symlink_metadata(&path).await {
+                    Ok(meta) => !meta.file_type().is_symlink() && meta.is_file(),
+                    Err(_) => false,
+                };
+                if !accessible {
+                    inaccessible_materials.push(InaccessibleMaterial {
+                        kind: "attachment".into(),
+                        identifier: format!("{} [{}]", a.filename, version),
+                        reason: "attachment file is missing, a symlink, or unreadable on disk"
+                            .into(),
+                    });
+                    continue;
+                }
+                let inlined = if is_text_mockup(&a.mime, &a.filename) {
+                    read_inline_mockup_capped(&path, ATTACH_INLINE_CAP).await
+                } else {
+                    None
+                };
+                let display_name = format!("{} [{}]", a.filename, version);
+                let path_str = path.display().to_string();
+                approved_attachments.push(GroundedAttachment {
+                    id: a.id,
+                    filename: a.filename,
+                    mime: a.mime.clone(),
+                    version,
+                    sha256: a.sha256,
+                    path: path_str.clone(),
+                    inlined: inlined.is_some(),
+                });
+                attachments.push((display_name, a.mime, path_str, inlined));
+            }
+        }
+        Err(_) => {
+            inaccessible_materials.push(InaccessibleMaterial {
+                kind: "attachment".into(),
+                identifier: "story_attachments".into(),
+                reason: "could not load attachments for this story".into(),
+            });
         }
     }
 
@@ -277,7 +451,13 @@ pub(crate) async fn assemble_context(ctx: &dyn ProductStudioHost, story_id: &Id)
         .map(|n| n.body)
         .collect();
 
-    format_context(&story.title, &body, &attachments, None, &questions, &notes)
+    let context_md = format_context(&story.title, &body, &attachments, None, &questions, &notes);
+    GroundedContextBundle {
+        context_md,
+        approved_attachments,
+        inaccessible_materials,
+        excluded_unapproved_attachments,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -666,5 +846,46 @@ mod tests {
             std::os::unix::fs::symlink(&secret, &link).unwrap();
             assert!(read_inline_mockup_capped(&link, 120).await.is_none());
         }
+    }
+
+    #[test]
+    fn attachment_version_tag_and_approval_filter_work() {
+        let now = chrono::Utc::now();
+        let make =
+            |id: &str, sha: Option<&str>, meta: Option<&str>| otto_state::ProductAttachment {
+                id: id.into(),
+                story_id: "s1".into(),
+                workspace_id: "ws1".into(),
+                filename: "checkout-mockup.mmd".into(),
+                mime: "text/vnd.mermaid".into(),
+                size_bytes: 128,
+                sha256: sha.map(str::to_string),
+                storage_path: "product/attachments/s1/checkout-mockup.mmd".into(),
+                kind: "mockup".into(),
+                source: "upload".into(),
+                meta_json: meta.map(str::to_string),
+                created_by: "u1".into(),
+                created_at: now,
+                updated_at: now,
+            };
+
+        let a1 = make(
+            "att-1",
+            Some("abcdef0123456789abcdef"),
+            Some(r#"{"version":"v3","approved":true}"#),
+        );
+        assert_eq!(attachment_version_tag(&a1), "v3 (sha256:abcdef012345)");
+        assert!(is_attachment_approved(&a1, None));
+        assert!(is_attachment_approved(&a1, Some(&["att-1".to_string()])));
+        assert!(!is_attachment_approved(&a1, Some(&["att-2".to_string()])));
+
+        let unapproved = make("att-2", None, Some(r#"{"approved":false}"#));
+        assert!(!is_attachment_approved(&unapproved, None));
+        assert!(attachment_version_tag(&unapproved).starts_with("rev:"));
+
+        // OT-32.26: an explicit empty allowlist rejects unmarked attachments
+        // (such as when listAttachments is delayed or failed in the UI).
+        let unmarked = make("att-3", None, None);
+        assert!(!is_attachment_approved(&unmarked, Some(&[])));
     }
 }

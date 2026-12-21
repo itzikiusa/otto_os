@@ -71,9 +71,7 @@ export function stageErrorToast(e: unknown): void {
   }
 }
 
-export function composerDraftKey(stateKey: string | undefined, c: { path: string; side: string; line: number }): string {
-  return `${stateKey ?? ''}\0${c.path}\0${c.side}\0${c.line}`;
-}
+export { composerDraftKey } from './prNoteAnchors';
 
 export function onComposerKeydown(
   e: KeyboardEvent,

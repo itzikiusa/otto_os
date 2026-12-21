@@ -31,6 +31,7 @@ use super::classify::{self, Snapshot};
 use super::collector;
 use super::health::{self, WorkloadStat};
 use super::latest;
+use super::maintenance;
 use super::parse;
 use super::probes::{self, is_excluded, MonitorConfig, PodRef, ProbeFormat};
 use super::queries;
@@ -57,7 +58,10 @@ pub fn routes() -> Router<Arc<dyn K8sCtx>> {
         )
         .route("/k8s/clusters/{id}/monitor/test", post(test_probes))
         .route("/k8s/clusters/{id}/monitor/run", post(run_now))
-        .route("/k8s/clusters/{id}/monitor/workloads", get(workloads))
+        .route(
+            "/k8s/clusters/{id}/monitor/workloads",
+            get(workloads).post(set_maintenance),
+        )
         .route("/k8s/clusters/{id}/monitor/series", get(series))
         .route("/k8s/clusters/{id}/monitor/events", get(events))
         .route("/k8s/clusters/{id}/monitor/health", get(health_digest))
@@ -341,6 +345,27 @@ pub struct TestReq {
     pub pod: Option<String>,
 }
 
+fn probe_summary(
+    name: &str,
+    port: u16,
+    r: &scrape::ProbeResult,
+    parsed: &parse::Parsed,
+    failed_fields: &[String],
+) -> Value {
+    let samples: Vec<Value> = parsed
+        .samples
+        .iter()
+        .take(50)
+        .map(|s| json!({"metric": s.metric, "labels": s.labels, "value": s.value}))
+        .collect();
+    json!({
+        "name": name, "ok": (200..300).contains(&r.status), "status": r.status, "ms": r.ms, "bytes": r.body.len(), "failed_fields": failed_fields, "port": port,
+        "samples": samples, "sample_count": parsed.samples.len(), "labels": parsed.labels,
+        "parse_errors": parsed.parse_errors, "capped": parsed.capped,
+        "body_preview": otto_core::text::clip_chars(&r.body, 400),
+    })
+}
+
 /// `POST /k8s/clusters/{id}/monitor/test` — one pod, every probe, parsed.
 async fn test_probes(
     State(ctx): State<Arc<dyn K8sCtx>>,
@@ -470,6 +495,7 @@ async fn test_probes(
         for (probe, res) in probes.iter().zip(results) {
             match res {
                 Ok(r) => {
+                    let mut failed_fields = Vec::new();
                     let parsed = match probe.format {
                         ProbeFormat::Prometheus => parse::parse_prometheus(
                             &r.body,
@@ -477,21 +503,20 @@ async fn test_probes(
                             &probe.exclude,
                             cfg.series_cap as usize,
                         ),
-                        ProbeFormat::Json => parse::parse_json(&r.body, &probe.mappings),
+                        ProbeFormat::Json => {
+                            parse::parse_json_report(&r.body, &probe.mappings, |field| {
+                                failed_fields.push(field.to_string())
+                            })
+                        }
                         ProbeFormat::Health => parse::parse_health(r.status),
                     };
-                    let samples: Vec<Value> = parsed
-                        .samples
-                        .iter()
-                        .take(50)
-                        .map(|s| json!({"metric": s.metric, "labels": s.labels, "value": s.value}))
-                        .collect();
-                    out.push(json!({
-                        "name": probe.name, "ok": (200..300).contains(&r.status), "status": r.status, "ms": r.ms, "port": port,
-                        "samples": samples, "sample_count": parsed.samples.len(), "labels": parsed.labels,
-                        "parse_errors": parsed.parse_errors, "capped": parsed.capped,
-                        "body_preview": otto_core::text::clip_chars(&r.body, 400),
-                    }));
+                    out.push(probe_summary(
+                        &probe.name,
+                        port,
+                        &r,
+                        &parsed,
+                        &failed_fields,
+                    ));
                 }
                 Err(e) => {
                     if matches!(e, Error::Internal(_)) {
@@ -579,13 +604,7 @@ pub fn health_badge(
         return "off";
     }
     let Some(st) = status else { return "unknown" };
-    if st.last_ok_at.is_none() {
-        return if st.last_error.is_empty() {
-            "unknown"
-        } else {
-            "degraded"
-        };
-    }
+
     let unplanned: u32 = stats.iter().map(|s| s.restarts.total()).sum();
     let oom_crash: u32 = stats
         .iter()
@@ -601,6 +620,21 @@ pub fn health_badge(
         st.pods_failed > 0 && st.pods_failed * 5 >= (st.pods_scraped + st.pods_failed).max(1);
     if unplanned > 0 || !mem.is_empty() || !err.is_empty() || !lat.is_empty() || scrape_fail {
         return "degraded";
+    }
+    if stats.iter().any(|s| s.probe_failures > 0) || !st.last_error.is_empty() {
+        return "degraded";
+    }
+    if st.last_ok_at.is_none()
+        || stats.is_empty()
+        || stats.iter().any(|s| s.mem_sampled < s.pods)
+        || stats.iter().any(|s| {
+            s.pods_detail
+                .iter()
+                .any(|p| p.metrics_observed == Some(false))
+        })
+        || st.metrics_server.starts_with("forbidden")
+    {
+        return "unknown";
     }
     "healthy"
 }
@@ -749,8 +783,12 @@ async fn overview_row(
             restarts.probe += s.restarts.probe;
             restarts.unknown += s.restarts.unknown;
             churn += s.churn_planned;
-            mem_used += s.mem_bytes;
-            mem_limit += s.mem_limit;
+            for pod in &s.pods_detail {
+                if pod.memory_observed && pod.mem_limit > 0.0 {
+                    mem_used += pod.mem_bytes;
+                    mem_limit += pod.mem_limit;
+                }
+            }
             rps += s.rps;
             err_rps += s.rps * s.err_pct / 100.0;
             if s.versions.len() > 1 {
@@ -764,6 +802,7 @@ async fn overview_row(
             "interval_secs": cfg.interval_secs,
             "status": status,
             "health": badge,
+            "coverage": health::coverage(&stats),
             "window": window_label,
             "pods": pods,
             "restarts": restarts,
@@ -779,6 +818,54 @@ async fn overview_row(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MaintenanceRequest {
+    target: maintenance::Target,
+    mute: bool,
+}
+
+/// A signed-in person's own dashboard and watchdog. The monitor, raw events
+/// and other users' alert streams are never changed.
+async fn set_maintenance(
+    State(ctx): State<Arc<dyn K8sCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(id): Path<Id>,
+    Json(req): Json<MaintenanceRequest>,
+) -> ApiResult<Json<Value>> {
+    if otto_core::auth::request_is_agent() {
+        return Err(Error::Forbidden(
+            "Only a signed-in person may change maintenance windows".into(),
+        )
+        .into());
+    }
+    let target = req.target;
+    resources::validate_name("namespace", &target.namespace)?;
+    resources::validate_name("workload", &target.workload)?;
+    resources::validate_name("kind", &target.kind)?;
+    require_metrics(&ctx.pool(), &user, &id, Some(&target.namespace)).await?;
+    let (_, _, status) = load(&ctx, &id).await?;
+    if req.mute {
+        let snap = snapshot_of(&K8sMonitorRepo::new(ctx.pool()), &id, status.as_ref()).await;
+        if !target.verified(&snap) {
+            return Err(Error::Conflict(
+                "No unambiguous workload in the latest snapshot. Refresh before muting.".into(),
+            )
+            .into());
+        }
+    }
+    let until = maintenance::update(
+        user.id.as_str(),
+        id.as_str(),
+        target.clone(),
+        req.mute,
+        Utc::now().timestamp(),
+    )?;
+    let reply = json!({"target":target,"maintenance_until":until});
+    audit(&ctx, &user, "k8s.monitor.maintenance", &id, reply.clone()).await;
+    Ok(Json(reply))
+}
+
 /// `GET /k8s/clusters/{id}/monitor/workloads?window=&ns=`.
 async fn workloads(
     State(ctx): State<Arc<dyn K8sCtx>>,
@@ -791,6 +878,12 @@ async fn workloads(
     let window = queries::parse_window(&window_label)?;
     check_ident("ns", q.ns.as_deref())?;
     let (cluster, cfg, status) = load(&ctx, &id).await?;
+    let mut windows = maintenance::active(user.id.as_str(), id.as_str(), Utc::now().timestamp());
+    if !windows.is_empty() {
+        let snap = snapshot_of(&K8sMonitorRepo::new(ctx.pool()), &id, status.as_ref()).await;
+        windows.retain(|w| scope.allows(&w.target.namespace) && w.target.verified(&snap));
+    }
+    let present = |v| maintenance::annotate(scope_workloads(v, &scope), &windows);
     let ck = format!(
         "wl:{}:{}:{}",
         cluster.id,
@@ -801,11 +894,11 @@ async fn workloads(
     // the way out, hit or miss.
     let cycle = cycle_key(status.as_ref());
     if let Some(v) = cache::get(&ck, &cycle) {
-        return Ok(Json(scope_workloads(v, &scope)));
+        return Ok(Json(present(v)));
     }
     let _flight = cache::flight(&ck).await;
     if let Some(v) = cache::get(&ck, &cycle) {
-        return Ok(Json(scope_workloads(v, &scope)));
+        return Ok(Json(present(v)));
     }
     let sink = ctx
         .monitor_sink()
@@ -860,7 +953,7 @@ async fn workloads(
         "namespaces": all_namespaces, "workloads": rows,
     });
     cache::put(ck, &cycle, &out);
-    Ok(Json(scope_workloads(out, &scope)))
+    Ok(Json(present(out)))
 }
 
 fn str_field(v: &Value, k: &str) -> String {
@@ -1029,31 +1122,97 @@ async fn health_digest(
             "collector": {"enabled": false, "ok": false, "error": "monitoring is disabled for this cluster"},
         })));
     }
+    let mut windows = maintenance::active(user.id.as_str(), id.as_str(), Utc::now().timestamp());
     let ck = format!("hd:{}:{}", cluster.id, label);
     let cycle = status.last_cycle_at.clone().unwrap_or_default();
-    if let Some(v) = cache::get(&ck, &cycle) {
-        return Ok(Json(v));
-    }
-    let _flight = cache::flight(&ck).await;
-    if let Some(v) = cache::get(&ck, &cycle) {
-        return Ok(Json(v));
-    }
+    // A personal mute must neither reuse nor populate the shared digest.
+    let _flight = if windows.is_empty() {
+        if let Some(v) = cache::get(&ck, &cycle) {
+            return Ok(Json(v));
+        }
+        let guard = cache::flight(&ck).await;
+        if let Some(v) = cache::get(&ck, &cycle) {
+            return Ok(Json(v));
+        }
+        Some(guard)
+    } else {
+        None
+    };
     let snap = latest::load(
         &K8sMonitorRepo::new(ctx.pool()),
         cluster.id.as_str(),
         status.last_cycle_at.as_deref(),
     )
     .await;
+    windows.retain(|w| w.target.verified(&snap));
     let v = health::health(
         sink.as_ref(),
         &cluster,
         &status,
         &snap,
-        cfg.enabled,
+        &windows,
         window,
         &label,
     )
     .await?;
-    cache::put(ck, &cycle, &v);
+    if windows.is_empty() {
+        cache::put(ck, &cycle, &v);
+    }
     Ok(Json(v))
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+
+    #[test]
+    fn test_probes_reports_full_utf8_bytes_even_when_preview_is_shorter() {
+        let r = scrape::ProbeResult {
+            body: "é".repeat(500),
+            status: 200,
+            ms: 73,
+            probe: "preview".into(),
+        };
+        let row = probe_summary("preview", 8080, &r, &parse::Parsed::default(), &[]);
+        assert_eq!(row["bytes"], 1000);
+        assert_eq!(row["ms"], 73);
+        assert!(row["body_preview"].as_str().unwrap().chars().count() < 500);
+    }
+
+    #[test]
+    fn denied_namespace_does_not_hide_a_failed_probe_or_claim_full_coverage() {
+        let mut status = K8sMonitorStatusRow::empty("alpha");
+        status.last_ok_at = Some("2026-11-30T01:00:00Z".into());
+        status.metrics_server = "forbidden: cluster RBAC".into();
+        let mut rows = [
+            WorkloadStat {
+                namespace: "shop".into(),
+                workload: "api".into(),
+                pods: 1,
+                mem_sampled: 1,
+                metrics_sampled: 1,
+                probe_sampled: 1,
+                ..WorkloadStat::default()
+            },
+            WorkloadStat {
+                namespace: "ops".into(),
+                workload: "api".into(),
+                pods: 1,
+                probe_sampled: 1,
+                probe_failures: 1,
+                ..WorkloadStat::default()
+            },
+        ];
+        let pods = json!({"total":2});
+        assert_eq!(
+            health::coverage(&rows),
+            json!({"pods":2,"memory":1,"metrics_server":1,"probes":2,"failed_probes":1})
+        );
+        assert_eq!(health_badge(true, Some(&status), &rows, &pods), "degraded");
+        rows[1].probe_failures = 0;
+        assert_eq!(health_badge(true, Some(&status), &rows, &pods), "unknown");
+        status.metrics_server = "ok".into();
+        rows[1].mem_sampled = 1;
+        assert_eq!(health_badge(true, Some(&status), &rows, &pods), "healthy");
+    }
 }

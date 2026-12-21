@@ -438,8 +438,12 @@ pub(crate) fn diff_flights() -> &'static SingleFlight<Bytes> {
     F.get_or_init(SingleFlight::new)
 }
 
-pub(crate) fn pr_flights() -> &'static SingleFlight<Arc<DiffResp>> {
-    static F: OnceLock<SingleFlight<Arc<DiffResp>>> = OnceLock::new();
+// Share the forge metadata with every waiter for this download. It is not
+// stored in the diff memo: later hits still check the current revision.
+type PrDiffRead = (Arc<DiffResp>, crate::providers::PrDiffMeta);
+
+pub(crate) fn pr_flights() -> &'static SingleFlight<PrDiffRead> {
+    static F: OnceLock<SingleFlight<PrDiffRead>> = OnceLock::new();
     F.get_or_init(SingleFlight::new)
 }
 

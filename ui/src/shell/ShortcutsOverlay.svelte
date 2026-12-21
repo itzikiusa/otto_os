@@ -7,6 +7,9 @@
   import Modal from '../lib/components/Modal.svelte';
   import Icon from '../lib/components/Icon.svelte';
   import { announceShown } from '../lib/announce.svelte';
+  import { shortcuts, type ShortcutBinding } from '../lib/desktop';
+  import { desktopShortcut, shortcutConflict } from '../lib/shortcutConflicts';
+  import { prettyChord } from '../lib/chords';
   import { KEYMAP } from '../lib/shortcutSheet';
   import { shortcutChips } from '../lib/shortcutChips';
 
@@ -16,6 +19,22 @@
   }
   let { open, onclose }: Props = $props();
 
+  let registered = $state.raw<ShortcutBinding[]>([]);
+  $effect(() => {
+    if (!open) return;
+    let closed = false;
+    void shortcuts.list().then(rows => { if (!closed) registered = rows; }, () => {});
+    return () => { closed = true; };
+  });
+
+  const groups = $derived(KEYMAP.map(group => registered.length && group.category.startsWith('System-wide')
+    ? { ...group, bindings: registered.map(row => ({
+        keys: prettyChord(row.accel), label: [row.label, row.error || shortcutConflict(row.accel)].filter(Boolean).join(' · '),
+      })) }
+    : { ...group, bindings: group.bindings.map(binding => {
+      const menu = desktopShortcut(binding.keys);
+      return menu ? { ...binding, label: binding.label + ' · Desktop menu · ' + menu } : binding;
+    }) }));
   let query = $state('');
   let searchEl: HTMLInputElement | null = $state(null);
 
@@ -25,8 +44,8 @@
 
   const filteredGroups = $derived.by(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return KEYMAP;
-    return KEYMAP.map((group) => {
+    if (!q) return groups;
+    return groups.map((group) => {
       if (group.category.toLowerCase().includes(q)) return group;
       const bindings = group.bindings.filter(
         (b) => b.label.toLowerCase().includes(q) || b.keys.toLowerCase().includes(q),
@@ -160,10 +179,12 @@
   .sc-label {
     flex: 1;
     min-width: 0;
+    overflow-wrap: anywhere;
   }
   .sc-keys {
     direction: ltr;
-    flex-shrink: 0;
+    max-inline-size: 55%;
+    flex-wrap: wrap;
     display: inline-flex;
     align-items: center;
     gap: 2px;

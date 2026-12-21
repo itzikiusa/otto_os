@@ -82,6 +82,8 @@ impl Target {
             .build()
             .map_err(|e| format!("build remote MCP client: {e}"))?;
         Ok(Client {
+            client_info: super::ClientInfo::default(),
+            paired: true,
             http,
             endpoint: self.endpoint,
             token,
@@ -165,6 +167,8 @@ impl ServerCertVerifier for Pinned {
 }
 
 pub(super) struct Client {
+    client_info: super::ClientInfo,
+    paired: bool,
     http: reqwest::Client,
     endpoint: Url,
     token: String,
@@ -187,6 +191,8 @@ impl Client {
             endpoint.query_pairs_mut().append_pair("profile", &p);
         }
         let mut client = Self {
+            client_info: ctx.client_info,
+            paired: false,
             http: ctx.http,
             token: ctx.token,
             endpoint,
@@ -195,12 +201,26 @@ impl Client {
         Ok(client)
     }
 
+    pub(super) async fn retire(&self) {
+        // Paired credentials may reach only their pinned MCP HTTP endpoint.
+        // The local Code Mode bridge uses the same origin as its JSON-RPC calls.
+        if !self.paired {
+            let base = self.endpoint.origin().ascii_serialization();
+            self.client_info
+                .retire_local(&self.http, &base, &self.token)
+                .await;
+        }
+    }
+
     pub(super) async fn handle(&self, msg: Value) -> Option<Value> {
         // The outward endpoint is stateless. Like local stdio, never execute
         // an id-less request (including a tools/call disguised as a notification).
         let id = msg.get("id")?.clone();
         if !(id.is_string() || id.is_number()) {
             return Some(rpc_err(Value::Null, -32600, "Invalid request id"));
+        }
+        if msg["method"] == "initialize" {
+            self.client_info.initialize(&msg);
         }
         Some(
             self.forward(&msg)
@@ -218,7 +238,15 @@ impl Client {
         } else {
             CALL_TIMEOUT
         };
-        let mut response = self.http.post(self.endpoint.clone())
+        let transport = if self.paired {
+            "paired_remote"
+        } else {
+            "local_stdio"
+        };
+        let request = self
+            .client_info
+            .tag(self.http.post(self.endpoint.clone()), transport);
+        let mut response = request
             .bearer_auth(&self.token)
             .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
             .timeout(timeout)
@@ -363,6 +391,11 @@ mod tests {
                 count.fetch_add(1,Ordering::SeqCst);
                 assert_eq!(headers["authorization"], format!("Bearer {TOKEN}"));
                 assert_eq!(query["profile"], "git");
+                assert_eq!(headers["x-otto-client-transport"], "paired_remote");
+                assert!(uuid::Uuid::parse_str(headers["x-otto-client-instance-id"].to_str().unwrap()).is_ok());
+                if msg["id"] == "x" {
+                    assert_eq!(headers["x-otto-client-name"], "paired-fixture");
+                }
                 let result = match msg["method"].as_str().unwrap() {
                     "initialize" => json!({"serverInfo":{"name":"paired"}}),
                     "tools/list" if query.get("mode").is_some_and(|m|m=="code") => json!({"tools":otto_mcp::code_mode::specs()}),
@@ -430,7 +463,9 @@ mod tests {
         let fixture = Fixture::serve("127.0.0.1").await;
         let client = fixture.client(&fixture.pin);
         let request = |method| json!({"jsonrpc":"2.0","id":"x","method":method});
-        let init = client.handle(request("initialize")).await.unwrap();
+        let mut initialize = request("initialize");
+        initialize["params"] = json!({"clientInfo":{"name":"paired-fixture"}});
+        let init = client.handle(initialize).await.unwrap();
         assert_eq!(init["result"]["serverInfo"]["name"], "paired", "{init}");
         let list = client.handle(request("tools/list")).await.unwrap();
         assert_eq!(list["result"]["tools"][0]["name"], "otto.git");
@@ -445,6 +480,7 @@ mod tests {
             assert_eq!(error["error"]["code"], -32000);
             assert!(!error.to_string().contains(TOKEN));
         }
+        client.retire().await;
         assert_eq!(fixture.requests.load(Ordering::SeqCst), 6);
     }
 }

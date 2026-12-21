@@ -210,8 +210,50 @@ export interface IdeLocalHistoryEntry {
   sha256: string;
 }
 
+export interface IdeHistoryListQuery {
+  root: string;
+  path?: string;
+  include_deleted?: boolean;
+  limit?: number;
+  q?: string;
+}
+
+export type IdeHistoryPruneReason = 'retention_window' | 'entry_budget' | 'byte_budget';
+
+export interface IdeHistoryExpiredFileSummary {
+  path: string;
+  rel_path: string;
+  pruned_count: number;
+  pruned_bytes: number;
+  pruned_reason: IdeHistoryPruneReason;
+  reasons?: IdeHistoryPruneReason[];
+  oldest_expired_ms?: number;
+  newest_expired_ms?: number;
+  retained_count: number;
+}
+
+/** See docs/contracts/review-editing.md. Live usage covers the scanned roots.
+ *  A list path filter narrows expiration counts and file summaries. */
+export interface IdeHistoryRetentionInfo {
+  retention_days: number;
+  max_entries_per_root: number;
+  max_bytes_per_root: number;
+  min_protected_entries_per_file: number;
+  retained_entries: number;
+  retained_files: number;
+  used_bytes: number;
+  pruned_count: number;
+  pruned_reason?: IdeHistoryPruneReason;
+  pruned_by_retention_window: number;
+  pruned_by_entry_budget: number;
+  pruned_by_byte_budget: number;
+  expired_files?: IdeHistoryExpiredFileSummary[];
+  explanation: string;
+}
+
 export interface IdeHistoryListResp {
   entries: IdeLocalHistoryEntry[];
+  retention?: IdeHistoryRetentionInfo;
 }
 
 export interface IdeHistoryEntryResp {
@@ -240,10 +282,15 @@ export interface IdeHistorySnapshotReq {
   path: string;
   content?: string;
   label?: string | null;
+  local_history_enabled?: boolean;
+  local_history_retention_days?: number;
+  /** Accepted alias for local_history_retention_days. */
+  retention_days?: number;
 }
 
 export interface IdeHistorySnapshotResp {
   entry: IdeLocalHistoryEntry;
+  retention?: IdeHistoryRetentionInfo;
 }
 
 // ── Named Multi-Repo Projects & `@` Path Completion ──────────────────────────

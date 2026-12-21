@@ -371,9 +371,7 @@ fn lenient_verifier_items_are_skipped_counted_and_never_stored() {
         "{note}"
     );
     // Garbage as a whole is rejected with what was expected.
-    let err = draft_comments_from_json("not json")
-        .err()
-        .expect("rejected");
+    let err = draft_comments_from_json("not json").expect_err("rejected");
     assert!(
         err.to_string()
             .contains("expected a JSON array of comments"),

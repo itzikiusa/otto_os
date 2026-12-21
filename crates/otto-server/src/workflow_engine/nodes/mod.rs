@@ -9,7 +9,8 @@ use super::{AgentAssociation, ProgressSink, RunEnv, StepScope};
 use otto_core::domain::{User, Workspace};
 use otto_core::workflows::{NodeActivity, WorkflowNode};
 use otto_core::{Id, Result};
-use serde_json::{json, Value};
+use otto_workflows::bindings;
+use serde_json::Value;
 use std::time::Duration;
 
 use crate::state::ServerCtx;
@@ -62,7 +63,15 @@ pub(in crate::workflow_engine) struct NodeCall<'a> {
 pub(in crate::workflow_engine) async fn dispatch(
     call: NodeCall<'_>,
 ) -> Result<(Value, Vec<String>)> {
+    dispatch_with(call, &|_| None).await
+}
+
+pub(in crate::workflow_engine) async fn dispatch_with(
+    call: NodeCall<'_>,
+    lookup: &bindings::Lookup<'_>,
+) -> Result<(Value, Vec<String>)> {
     let (ctx, ws, user, node) = (call.ctx, call.ws, call.user, call.node);
+    otto_workflows::http::check_consumer(&node.kind, &call.input)?;
     let env = call.env;
     let run_id: &Id = &env.run_id;
     let p = &node.params;
@@ -96,10 +105,13 @@ pub(in crate::workflow_engine) async fn dispatch(
                     base.insert(k.clone(), v.clone());
                 }
             }
-            Ok((Value::Object(base), vec![]))
+            let logs = otto_state::WorkflowsRepo::new(ctx.pool.clone())
+                .apply_transform_corrections(run_id, &node.id, &mut base)
+                .await?;
+            Ok((Value::Object(base), logs))
         }
 
-        "agent_prompt" => otto_core::heap(move || agent_prompt::execute(call)).await,
+        "agent_prompt" => otto_core::heap(move || agent_prompt::execute(call, lookup)).await,
 
         "prepare_context" => otto_core::heap(move || prepare_context::execute(call)).await,
 
@@ -161,31 +173,16 @@ pub(in crate::workflow_engine) async fn dispatch(
 
         // --- API Run --------------------------------------------------------
         // Share the API client's environment, auth, transport and history path.
-        "api_run" => otto_core::heap(|| api_request::execute(ctx, ws, user, p)).await,
+        "api_run" => {
+            otto_core::heap(|| api_request::execute(ctx, ws, user, p, &env.run_input, lookup)).await
+        }
 
         // --- Condition (branching primitive) --------------------------------
         "condition" => {
             let expr = p.get("expr").and_then(Value::as_str).unwrap_or("true");
             let input = call.input;
             let run = super::run::state::run_data(&call.env.files, &call.env.run_input);
-            let root = otto_workflows::graph::condition_root(&input, &run);
-            let value = otto_core::expr::eval(expr, &root)
-                .map_err(|e| otto_core::Error::Invalid(format!("condition: {e}")))?;
-            let result = otto_core::expr::truthy(&value);
-            let mut out = match &input {
-                Value::Object(m) => m.clone(),
-                other => {
-                    let mut m = serde_json::Map::new();
-                    m.insert("input".into(), other.clone());
-                    m
-                }
-            };
-            out.insert("result".into(), json!(result));
-            out.insert("value".into(), value);
-            Ok((
-                Value::Object(out),
-                vec![format!("condition `{expr}` → {result}")],
-            ))
+            bindings::condition(expr, input, &run)
         }
 
         // --- Loop (bounded iterate-until) -----------------------------------

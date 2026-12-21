@@ -8,6 +8,7 @@
   import { focusOnMount } from '../../lib/focusOnMount';
   import { loadErrorText } from '../../lib/loadError';
   import { shortcuts, type ShortcutBinding } from '../../lib/desktop';
+  import { shortcutConflict } from '../../lib/shortcutConflicts';
   import { chordFromKey, prettyChord } from '../../lib/chords';
 
   interface Props {
@@ -49,6 +50,8 @@
 
   async function setChord(accel: string): Promise<void> {
     if (busy) return;
+    error = shortcutConflict(accel);
+    if (error) return;
     busy = true;
     error = '';
     try {
@@ -99,7 +102,7 @@
           class="input recorder"
           dir="ltr"
           use:focusOnMount
-          readonly
+          readonly data-shortcut-recorder
           aria-label="Press the new shortcut"
           placeholder="Press keys… (Esc cancels)"
           onkeydown={onRecordKey}
@@ -133,7 +136,7 @@
     flex-direction: column;
     gap: 4px;
     flex: 1;
-    min-width: 240px;
+    min-inline-size: min(240px, 100%);
   }
   .row-title {
     font-weight: 600;
@@ -164,9 +167,11 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
+    flex-wrap: wrap;
+    min-inline-size: 0;
   }
   .recorder {
-    width: 220px;
+    inline-size: min(220px, 100%);
     border-color: var(--accent);
   }
   .error {

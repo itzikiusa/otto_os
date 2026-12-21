@@ -5,6 +5,10 @@ mod program;
 pub mod rest;
 mod search;
 mod switches;
+pub use program::{
+    analyze_code, CallRecord, ExecutionAccounting, ExecutionLimits, ExpressionFailureLink,
+    IntermediateValueTrace, WorkPrediction,
+};
 pub use switches::FindTools;
 
 use serde_json::{json, Value};
@@ -27,9 +31,16 @@ pub fn specs() -> Vec<Value> {
             }}
         }),
         json!({"name":EXECUTE,
-            "description":r#"Run bounded Rust-like code over JSON. Use exact names from otto_search. let x = call("tool", {"key":1}); let out = []; for r in x.items { if r.ok == true { push(out, r.id); } } return out; Supports .field, [index], ==, !=, len(x), if/else. call returns tool data. No host access. Up to 16 sequential calls, each separately authorized and audited. Stops on error or pending approval. Earlier effects persist, do not replay completed writes."#,
+            "description":r#"Run bounded Rust-like code over JSON. Use exact names from otto_search. let x = call("tool", {"key":1}); let out = []; for r in x.items { if r.ok == true { push(out, r.id); } } return out; Supports .field, [index], ==, !=, len(x), if/else. call returns tool data. No host access. Up to 16 sequential calls, each separately authorized and audited. Set preview:true to predict call/write bounds before executing. Stops on ceiling, error, or pending approval and accounts for partial results. Earlier effects persist, do not replay completed writes."#,
             "inputSchema":{"type":"object","additionalProperties":false,"required":["code"],
-                "properties":{"code":{"type":"string","maxLength":16384}}}
+                "properties":{
+                    "code":{"type":"string","maxLength":16384},
+                    "preview":{"type":"boolean"},
+                    "strict_bounds":{"type":"boolean"},
+                    "max_calls":{"type":"integer","minimum":1,"maximum":16},
+                    "max_bytes":{"type":"integer","minimum":256,"maximum":262144},
+                    "timeout_ms":{"type":"integer","minimum":50,"maximum":540000}
+                }}
         }),
     ]
 }
@@ -88,19 +99,65 @@ async fn discover(
 
 pub async fn run(host: &impl Host, name: &str, args: &Value) -> Value {
     let mut completed = Vec::new();
+    let mut meta = program::RunOutcomeMeta::default();
     let result = match name {
-        SEARCH => discover(args,host.catalog()).await.map_err(|e|json!({"error":e})),
-        EXECUTE => tokio::time::timeout(TIMEOUT,program::run(host,args,&mut completed))
-            .await.unwrap_or_else(|_| Err(json!({"error":"Timeout. An operation may still have taken effect. Check the audit log before retrying."}))),
-        _ => Err(json!({"error":"Code mode exposes only otto_search and otto_execute"}))
+        SEARCH => discover(args, host.catalog())
+            .await
+            .map_err(|e| json!({"error":e})),
+        EXECUTE => tokio::time::timeout(
+            TIMEOUT,
+            program::run(host, args, &mut completed, &mut meta),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            meta.accounting.ceiling_hit = true;
+            meta.accounting.stop_reason = Some(
+                "Timeout. An operation may still have taken effect. Check the audit log before retrying."
+                    .into(),
+            );
+            Err(json!({"error":"Timeout. An operation may still have taken effect. Check the audit log before retrying."}))
+        }),
+        _ => Err(json!({"error":"Code mode exposes only otto_search and otto_execute"})),
     };
+    if meta.preview_only {
+        if let Ok(data) = result {
+            return json!({
+                "decision": "preview",
+                "executed": false,
+                "completed": completed,
+                "prediction": meta.prediction,
+                "content": data,
+            });
+        }
+    }
     match result {
         Ok(data) => {
-            json!({"decision":"allowed","executed":true,"completed":completed,"content":data})
+            let mut env = json!({
+                "decision": "allowed",
+                "executed": true,
+                "completed": completed,
+                "content": data,
+            });
+            if name == EXECUTE {
+                env["prediction"] = json!(meta.prediction);
+                env["accounting"] = json!(meta.accounting);
+            }
+            env
         }
-        Err(stop) => json!({"decision":stop.get("decision").cloned().unwrap_or(json!("error")),
-            "executed":!completed.is_empty() || stop["executed"] == true,
-            "is_error":true,"completed":completed,"content":stop}),
+        Err(stop) => {
+            let mut env = json!({
+                "decision": stop.get("decision").cloned().unwrap_or(json!("error")),
+                "executed": !completed.is_empty() || stop["executed"] == true,
+                "is_error": true,
+                "completed": completed,
+                "content": stop,
+            });
+            if name == EXECUTE {
+                env["prediction"] = json!(meta.prediction);
+                env["accounting"] = json!(meta.accounting);
+            }
+            env
+        }
     }
 }
 

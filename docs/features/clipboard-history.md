@@ -69,6 +69,13 @@ capture, storage, search and paste never touch the daemon. See
   no network surface; the content commands answer only the panel window
   (`otto-clipboard`), so the main window (which agents can drive) gets status
   and settings, never entries; the panel page never signs in to the daemon.
+- Under **Settings → Clipboard history → Excluded apps**, enter the app’s
+  bundle identifier (for example `com.apple.Safari`) and choose **Exclude
+  app**. **Allow** resumes future capture for that app. Existing copies stay
+  in history. With exclusions enabled, Otto also skips copies when it can’t
+  identify the frontmost app. The watcher checks that app at its next poll,
+  so a rapid switch between apps can affect attribution. Pause capture for
+  sensitive copies.
 - **Pause capture** stops recording (nothing copied while paused is read
   later). **Clear history** deletes every entry and image. **Turning it off
   deletes the history.**

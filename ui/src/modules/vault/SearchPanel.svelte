@@ -20,6 +20,8 @@
   import { lsGet, lsSet } from '../../lib/storage';
   import { plural } from '../../lib/plural';
   import { searchIndexNotice } from './searchIndex';
+  import { p5VaultApi, type ApiKnowledgeHit } from './p5Api';
+  import { loadErrorText } from '../../lib/loadError';
   import {
     AUDIT_PREDICATES,
     PREFIX_OPERATORS,
@@ -42,6 +44,13 @@
   let selIdx = $state(-1);
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   let searchCtl: AbortController | null = null;
+  // OT-31.26 — Optional unified cross-source search (Vault + Memory + Design)
+  // that ranks current decisions strictly ahead of superseded ones.
+  let crossKnowledge = $state(false);
+  let knowledgeHits = $state<ApiKnowledgeHit[]>([]);
+  let knowledgeSearching = $state(false);
+  let knowledgeError = $state<string | null>(null);
+  let knowledgeSeq = 0;
   // While the full-text index rebuilds, results come from the indexed part:
   // say so, and search again once it completes so the list is whole.
   const partial = $derived(vault.status?.search_index ?? null);
@@ -92,12 +101,54 @@
     lsSet(RECENT_KEY, '[]');
   }
 
+  async function runKnowledgeSearch(): Promise<void> {
+    const q = vault.searchQuery.trim();
+    const wsId = vault.wsId;
+    if (!wsId || q.length < 2) {
+      knowledgeHits = [];
+      knowledgeError = null;
+      return;
+    }
+    const seq = ++knowledgeSeq;
+    knowledgeSearching = true;
+    knowledgeError = null;
+    try {
+      const resp = await p5VaultApi.knowledgeSearch(wsId, {
+        query: q,
+        vault_id: vault.current?.id,
+        include_superseded: true,
+        limit: 30,
+      });
+      if (seq === knowledgeSeq) knowledgeHits = resp.hits;
+    } catch (e) {
+      if (seq === knowledgeSeq) knowledgeError = loadErrorText(e);
+    } finally {
+      if (seq === knowledgeSeq) knowledgeSearching = false;
+    }
+  }
+
+  function openKnowledgeHit(h: ApiKnowledgeHit): void {
+    if (h.source === 'vault' && h.uri.startsWith('otto://vault/')) {
+      const rest = h.uri.slice('otto://vault/'.length);
+      const slash = rest.indexOf('/');
+      const rel = slash >= 0 ? rest.slice(slash + 1) : rest;
+      if (rel) {
+        onpick();
+        void vault.open(rel);
+      }
+    }
+  }
+
   function runSearchNow(record = false): void {
     if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
     searchCtl?.abort();
     searchCtl = typeof AbortController !== 'undefined' ? new AbortController() : null;
     if (record && vault.searchQuery.trim()) recordRecentSearch(vault.searchQuery);
-    void vault.runSearch(searchCtl?.signal);
+    if (crossKnowledge) {
+      void runKnowledgeSearch();
+    } else {
+      void vault.runSearch(searchCtl?.signal);
+    }
   }
 
   function scheduleSearch(delayMs = 200): void {
@@ -198,9 +249,9 @@
       aria-autocomplete="list"
       aria-controls="vsearch-list"
       aria-expanded={hitsVisible}
-      placeholder="Search… (status: stale:true orphan:true tag:)"
+      placeholder="Search… (verified:human in:headings in:code tag:)"
       aria-label="Search this vault"
-      title="Full-text search. Operators: status:, type:, tag:, path:, stale:true, orphan:true, links-to:."
+      title="Full-text search. Operators: status:, type:, tag:, path:, stale:true, orphan:true, links-to:, verified:, in:headings, in:code."
       aria-activedescendant={hitsVisible && selIdx >= 0 && selIdx < vault.searchHits.length ? `vsearch-hit-${selIdx}` : undefined}
       oninput={() => scheduleSearch(200)}
       onkeydown={onInputKeydown}
@@ -233,6 +284,17 @@
         title="Wrap in quotes for exact phrase search"
         onclick={onInsertExactPhrase}
       >"Exact phrase"</button>
+      <button
+        type="button"
+        class="chip"
+        aria-pressed={crossKnowledge}
+        title="Search across Vault notes, approved Memory, and Design decisions (current first)"
+        data-testid="vault-search-all-knowledge"
+        onclick={() => {
+          crossKnowledge = !crossKnowledge;
+          runSearchNow();
+        }}
+      >All Knowledge</button>
       {#if activeCount > 0}
         <button
           type="button"
@@ -244,7 +306,44 @@
     </div>
   {/snippet}
   <div role="tabpanel" id="vault-left-panel-search" aria-labelledby="vault-left-tab-search">
-  <span class="sr-only" role="status">{hitsVisible ? summary : ''}</span>
+  {#if crossKnowledge}
+    {#if knowledgeSearching && knowledgeHits.length === 0}
+      <div class="dim">Searching all knowledge…</div>
+    {:else if knowledgeError}
+      <LoadState variant="compact" what="knowledge search" error={knowledgeError} empty onretry={() => runSearchNow()} />
+    {:else if vault.searchQuery.trim().length >= 2 && !knowledgeSearching && knowledgeHits.length === 0}
+      <div class="dim">No knowledge records match “{vault.searchQuery.trim()}”.</div>
+    {/if}
+    {#if knowledgeHits.length > 0}
+      <div class="match-summary">{plural(knowledgeHits.length, 'knowledge hit')} (current first)</div>
+      <div class="hits-wrap" role="listbox" aria-label="Cross-source knowledge hits" data-testid="vault-knowledge-hits">
+        {#each knowledgeHits as kh (kh.uri)}
+          <div class="side-row two-line" role="presentation">
+            <button
+              type="button"
+              role="option"
+              aria-selected="false"
+              class="side-row-main hit"
+              data-side-row
+              onclick={() => openKnowledgeHit(kh)}
+            >
+              <span class="side-row-text">
+                <span class="side-row-title t kh-head" dir="auto">
+                  <span>{kh.title}</span>
+                  <Badge label={kh.source} />
+                  <Badge label={kh.status === 'superseded' ? 'Superseded' : 'Current'} tone={kh.status === 'superseded' ? 'warn' : 'ok'} />
+                </span>
+                <span class="side-row-meta" title={kh.uri}>{kh.uri}</span>
+                {#if kh.snippet}
+                  <span class="s">{kh.snippet}</span>
+                {/if}
+              </span>
+            </button>
+          </div>
+        {/each}
+      </div>
+    {/if}
+  {:else}
   {#if vault.searching && vault.searchHits.length === 0}
     <div class="dim">Searching…</div>
   {:else if vault.searchError}
@@ -304,6 +403,7 @@
       <div class="dim cap-note">Narrow with status:, type:, tag:, path:, stale:true, orphan:true, or links-to:.</div>
     {/if}
     </div>
+  {/if}
   {/if}
   </div>
 </ListPane>
@@ -375,5 +475,11 @@
     color: var(--text);
     border-radius: var(--radius-s);
     padding: 0 1px;
+  }
+  .kh-head {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
   }
 </style>

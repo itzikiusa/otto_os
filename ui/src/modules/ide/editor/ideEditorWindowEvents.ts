@@ -9,6 +9,7 @@ import type { MenuItem } from '../../../lib/contextmenu.svelte';
 import { IDE_PREFS_EVENT } from '../../../lib/components/cm-ide-prefs';
 import { setLspApplyEditSink } from '../../../lib/components/cm-ide-lsp-actions';
 import { auth } from '../../../lib/stores/auth.svelte';
+import { getRepoGoBuildTags } from '../store/ideRepoTestAndBuildTags';
 import { ide, type IdeOpenTab } from '../ideStore.svelte';
 import { extractSafeDeleteSymbol, formatSafeDeleteMessage } from './ideEditorHelpers';
 import { putIdeLocalHistoryLabel } from './ideEditorStoreBridge.svelte';
@@ -45,7 +46,7 @@ export function attachIdeEditorWindowEvents(host: IdeEditorWindowEventsHost): ()
     const tags = det?.tags ?? [];
     if (tags.length === 0) return;
     const targetFile = det?.filePath || ide.activePath || ide.target.root;
-    const merged = [...ide.getRepoGoBuildTags(targetFile), ...tags];
+    const merged = [...getRepoGoBuildTags(ide, targetFile), ...tags];
     void ide.setRepoGoBuildTags(targetFile, merged);
   };
   const onReconnectLsp = (e: Event): void => {
@@ -139,8 +140,128 @@ export function attachIdeEditorWindowEvents(host: IdeEditorWindowEventsHost): ()
     void import('../store/ideHierarchy.svelte').then((m) => m.ideHierarchy.open(ide, kind, m.hierarchyQueryAt(el, kind, det.line, det.column)));
   };
 
+  const onEditorPaste = (e: Event): void => {
+    const det = (
+      e as CustomEvent<{
+        path?: string | null;
+        beforeDocumentText?: string;
+        afterDocumentText?: string;
+        pastedFragment?: string;
+        insertStartLine?: number;
+      }>
+    ).detail;
+    // OT-16.15: require the producing editor's exact path and post-paste document revision;
+    // never blindly attribute a split-pane paste to `ide.activePath`.
+    const targetPath = typeof det?.path === 'string' && det.path.length > 0 ? det.path : null;
+    if (
+      !targetPath ||
+      typeof det?.beforeDocumentText !== 'string' ||
+      typeof det?.afterDocumentText !== 'string' ||
+      typeof det?.pastedFragment !== 'string' ||
+      !det.insertStartLine
+    ) {
+      return;
+    }
+    const afterDoc = det.afterDocumentText;
+    void Promise.all([
+      import('./ideFormattingAndText'),
+      import('./ideEditingInsightsState.svelte'),
+      import('../../../lib/components/cm-ide-prefs'),
+    ]).then(([fmtMod, insightsMod, prefsMod]) => {
+      const analysis = fmtMod.detectPastedMixedIndentation({
+        beforeDocumentText: det.beforeDocumentText!,
+        pastedFragment: det.pastedFragment!,
+        insertStartLine: det.insertStartLine!,
+        fallbackWidth: prefsMod.readIdePreferences().tabSize,
+      });
+      insightsMod.ideEditingInsights.recordPastedMixedIndent(targetPath, analysis, afterDoc);
+    }).catch(() => {});
+  };
+
+  const findEditorDomForPath = (targetPath: string): HTMLElement | null => {
+    if (targetPath === host.getPrimaryPath()) {
+      return document.querySelector<HTMLElement>('[data-testid="ide-editor-area"] .ide-pane:not(.split-secondary) .cm-editor');
+    }
+    if (targetPath === host.getSplitPath()) {
+      return document.querySelector<HTMLElement>('[data-testid="ide-editor-area"] .ide-pane.split-secondary .cm-editor');
+    }
+    return null;
+  };
+
+  const onQueryFolds = (e: Event): void => {
+    const det = (e as CustomEvent<{ path?: string; folds?: Array<{ startLine: number; endLine: number }>; pending?: Promise<void>[] }>).detail;
+    if (!det?.path || !Array.isArray(det.folds)) return;
+    const dom = findEditorDomForPath(det.path);
+    if (!dom) return;
+    const job = Promise.all([import('@codemirror/view'), import('@codemirror/language')])
+      .then(([{ EditorView }, { foldedRanges }]) => {
+        const view = EditorView.findFromDOM(dom);
+        if (!view) return;
+        const cur = foldedRanges(view.state).iter();
+        while (cur.value) {
+          const startLine = view.state.doc.lineAt(cur.from).number;
+          const endLine = view.state.doc.lineAt(cur.to).number;
+          det.folds!.push({ startLine, endLine });
+          cur.next();
+        }
+      })
+      .catch(() => {});
+    det.pending?.push(job);
+  };
+
+  let foldRestoreSeq = 0;
+  const onRestoreFolds = (e: Event): void => {
+    const det = (e as CustomEvent<{ path?: string; ranges?: Array<{ startLine: number; endLine: number }> }>).detail;
+    if (!det?.path || !Array.isArray(det.ranges) || det.ranges.length === 0) return;
+    const targetPath = det.path;
+    const ranges = det.ranges;
+    const maxEndLine = ranges.reduce((m, r) => Math.max(m, r.endLine), 1);
+    const seq = ++foldRestoreSeq;
+    void Promise.all([import('@codemirror/view'), import('@codemirror/language')])
+      .then(([{ EditorView }, { foldEffect }]) => {
+        let attempts = 0;
+        const tryApply = (): void => {
+          if (seq !== foldRestoreSeq) return;
+          const tab = ide.tabs.find((t) => t.path === targetPath);
+          const dom = findEditorDomForPath(targetPath);
+          const view = dom ? EditorView.findFromDOM(dom) : null;
+          if (!view || tab?.loading || view.state.doc.lines < maxEndLine) {
+            if (++attempts < 18 && typeof requestAnimationFrame === 'function') {
+              requestAnimationFrame(tryApply);
+            }
+            return;
+          }
+          const doc = view.state.doc;
+          const effects = [];
+          for (const r of ranges) {
+            if (r.startLine >= 1 && r.endLine <= doc.lines && r.endLine > r.startLine) {
+              const from = doc.line(r.startLine).to;
+              const to = doc.line(r.endLine).to;
+              if (to > from) effects.push(foldEffect.of({ from, to }));
+            }
+          }
+          if (effects.length > 0) view.dispatch({ effects });
+        };
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(tryApply);
+        else tryApply();
+      })
+      .catch(() => {});
+  };
+
+  const onAnalysisSample = (e: Event): void => {
+    const det = (e as CustomEvent<{ op?: 'diagnostics' | 'completion' | 'hover' | 'indexing' | 'semantic_tokens'; durationMs?: number; path?: string }>).detail;
+    if (!det?.op || typeof det.durationMs !== 'number' || !Number.isFinite(det.durationMs)) return;
+    void import('./ideEditingInsightsState.svelte')
+      .then((m) => m.ideEditingInsights.recordAnalysisSample(det.op!, det.durationMs!, det.path))
+      .catch(() => {});
+  };
+
   window.addEventListener('otto:ide-show-locations', onShowLocations);
   window.addEventListener('otto:ide-hierarchy', onHierarchy);
+  window.addEventListener('otto:ide-analysis-sample', onAnalysisSample);
+  window.addEventListener('otto:ide-editor-paste', onEditorPaste);
+  window.addEventListener('otto:ide-query-folds', onQueryFolds);
+  window.addEventListener('otto:ide-restore-folds', onRestoreFolds);
   window.addEventListener('otto:ide-paste-history', onPasteHist);
   window.addEventListener('otto:ide-put-history-label', onPutLabel);
   window.addEventListener('otto:ide-apply-quickfix-edits', onApplyFixes);
@@ -153,12 +274,16 @@ export function attachIdeEditorWindowEvents(host: IdeEditorWindowEventsHost): ()
   window.addEventListener('otto:ide-editor-file-refactor', onFileRefactor);
   window.addEventListener('otto:ide-server-refactors', onServerRefactors);
   // A command-only code action's edit, sent back by the server, takes the same apply path.
-  setLspApplyEditSink((title, edits) => ide.applyQuickFixEdits(edits, title));
+  setLspApplyEditSink((title, edits, plan) => (plan ? ide.applyWorkspaceEdit(plan, title) : ide.applyQuickFixEdits(edits, title)));
 
   return () => {
     window.removeEventListener(IDE_PREFS_EVENT, onPrefs);
     window.removeEventListener('otto:ide-show-locations', onShowLocations);
     window.removeEventListener('otto:ide-hierarchy', onHierarchy);
+    window.removeEventListener('otto:ide-analysis-sample', onAnalysisSample);
+    window.removeEventListener('otto:ide-editor-paste', onEditorPaste);
+    window.removeEventListener('otto:ide-query-folds', onQueryFolds);
+    window.removeEventListener('otto:ide-restore-folds', onRestoreFolds);
     window.removeEventListener('otto:ide-paste-history', onPasteHist);
     window.removeEventListener('otto:ide-put-history-label', onPutLabel);
     window.removeEventListener('otto:ide-apply-quickfix-edits', onApplyFixes);

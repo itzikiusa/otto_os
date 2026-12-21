@@ -1729,7 +1729,7 @@ fn abort_reply<E: std::fmt::Display>(
 
 #[cfg(test)]
 #[path = "chat_files_tests.rs"]
-mod files_tests;
+pub(crate) mod files_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2271,6 +2271,7 @@ mod tests {
             spec,
             enabled: true,
             admission_generation: 0,
+            event_stats: None,
             created_at: chrono::Utc::now(),
             armed_at: None,
             last_fired_at: None,

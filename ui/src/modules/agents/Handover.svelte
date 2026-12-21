@@ -23,6 +23,8 @@
     HandoverBriefResp,
   } from '../../lib/api/types';
   import { agentProviders, defaultAgentProvider, providerReadiness, providerSubtitle } from '../../lib/providers';
+  import { takeoverAccountability } from '../../lib/stores/takeoverAccountability.svelte';
+  import TakeoverAccountabilityStrip from './TakeoverAccountabilityStrip.svelte';
 
   interface Props {
     sessionId: string;
@@ -159,6 +161,7 @@
         archive_source: archiveSource,
       };
       const session = await api.post<Session>(`/sessions/${encodeURIComponent(targetSession)}/handover`, req);
+      takeoverAccountability.capture(targetSession, 'handover');
       ws.addSession(session); // adds (if new) + navigates to the target session
       if (!isDestroyed()) onclose();
       const where = mode === 'new' ? `new ${provider} agent` : (session.title ?? 'the agent');
@@ -206,6 +209,8 @@
       summarizes what <Badge tone="accent" label={source?.provider ?? 'the agent'} /> has been doing
       (plus the repo’s git state) and hands the brief over.
     </p>
+
+    <TakeoverAccountabilityStrip {sessionId} mode="pre-handoff" />
 
     <!-- Target: new vs existing -->
     <div class="seg" role="group" aria-label="Hand over to">

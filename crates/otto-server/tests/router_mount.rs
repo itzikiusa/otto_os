@@ -141,6 +141,28 @@ async fn every_inventoried_route_is_mounted_on_the_daemon_router() {
     });
     let http = reqwest::Client::new();
 
+    // This sidecar endpoint always authenticates before parsing or selecting an account.
+    for body in ["{", r#"{"account":"fixture","path":"/rest/api/3/myself"}"#] {
+        let status = http
+            .post(format!("{base}/api/v1/plugin-host/jira/proxy"))
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED);
+    }
+    let diagnosis = http
+        .post(format!("{base}/api/v1/phone/pair/diagnose"))
+        .json(&serde_json::json!({"phase":"not-tailnet", "http_status":403, "code_valid":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(diagnosis.status(), reqwest::StatusCode::OK);
+    let data = diagnosis.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(data["diagnosis"]["stage"], "tailnet_reachability");
+
     // The root fallback page (a non-API path no route claims).
     let placeholder = http
         .get(format!("{base}/__otto_router_mount_probe__"))
@@ -248,6 +270,8 @@ const PUBLIC_ROUTES: &[&str] = &[
     "POST /api/v1/share/verify",
     // Phone pairing (the code / poll secret is the credential; tailnet only).
     "POST /api/v1/phone/pair/claim",
+    // Pre-pair diagnosis uses only the supplied flags, with no device or account lookup.
+    "POST /api/v1/phone/pair/diagnose",
     "POST /api/v1/phone/pair/poll",
     // Inbound webhooks — per-workspace webhook key.
     "POST /api/v1/webhooks/{workspace_id}",

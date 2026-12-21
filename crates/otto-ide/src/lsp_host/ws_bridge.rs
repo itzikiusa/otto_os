@@ -830,13 +830,19 @@ pub async fn attach_lsp_ws_session(
 
     match attach_res {
         Ok(Ok(attached)) => {
+            let mut params = serde_json::json!({
+                "root": attached.root,
+                "lang": attached.lang,
+            });
+            if let Some(ref mismatch) = attached.root_mismatch {
+                if mismatch.is_mismatched {
+                    params["rootMismatch"] = serde_json::to_value(mismatch).unwrap_or_default();
+                }
+            }
             let notice = serde_json::json!({
                 "jsonrpc": "2.0",
                 "method": "otto/lspAttached",
-                "params": {
-                    "root": attached.root,
-                    "lang": attached.lang,
-                }
+                "params": params
             })
             .to_string();
             Ok((attached, notice))

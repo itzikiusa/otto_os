@@ -377,6 +377,7 @@ fn a_task_works_in_one_repository() {
             title: "T".into(),
             description: String::new(),
             owned_files: files.iter().map(|f| f.to_string()).collect(),
+            ..TaskDraft::default()
         },
         repo: repo.into(),
         ..Default::default()

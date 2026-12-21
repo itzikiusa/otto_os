@@ -76,6 +76,38 @@ pub fn load(path: &Path) -> Registry {
         .unwrap_or_default()
 }
 
+/// Validate a persisted `windows.json` file for post-upgrade state restoration
+/// checks (OT-38.02). A missing file is valid (fresh install = 0 saved frames);
+/// an unreadable or corrupt JSON file, or one with degenerate frames, fails.
+pub fn verify_registry_file(path: &Path) -> Result<usize, String> {
+    if !path.exists() {
+        return Ok(0);
+    }
+    let bytes = fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    let reg: Registry = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("corrupt window registry {}: {e}", path.display()))?;
+    for w in &reg.windows {
+        if w.label.trim().is_empty() || w.w == 0 || w.h == 0 {
+            return Err(format!(
+                "invalid restored window frame in {} (label={:?}, {}x{})",
+                path.display(),
+                w.label,
+                w.w,
+                w.h
+            ));
+        }
+        if let Some(s) = w.scale {
+            if !s.is_finite() || !(0.5..=8.0).contains(&s) {
+                return Err(format!(
+                    "invalid scale {s} in window registry for {}",
+                    w.label
+                ));
+            }
+        }
+    }
+    Ok(reg.windows.len())
+}
+
 /// Atomic save: stream pretty JSON into a `create_new` sibling temp file,
 /// `sync_all`, then rename over the target.
 pub fn save(path: &Path, reg: &Registry) -> std::io::Result<()> {
@@ -212,22 +244,25 @@ fn is_registry_window(label: &str) -> bool {
     is_app_window(label) && !is_popout(label)
 }
 
-/// Local hosted rooms can outlive their originating workspace, but remain
-/// ephemeral and never receive shell menu commands or registry restoration.
+/// Local hosted rooms and paired remote Otto windows can outlive their
+/// originating workspace, but remain ephemeral and never receive shell menu
+/// commands or registry restoration.
 fn keeps_app_alive(label: &str) -> bool {
-    is_app_window(label) || label.starts_with("host-room-")
+    is_app_window(label) || label.starts_with("host-room-") || label.starts_with("remote-otto-")
 }
 
 /// Rune knows its primary surface. Otto also owns independent AppKit windows
 /// that can outlive it. A Dock click should surface a surviving workspace
 /// without reopening a closed primary or displacing a visible secondary.
 pub fn reopen(app: &crate::native::AppHandle) -> bool {
+    let started = std::time::Instant::now();
     let windows = app.windows();
     let live = windows.values().filter(|w| keeps_app_alive(w.label()));
     if live
         .clone()
         .any(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false))
     {
+        crate::startup::record_reopen_duration(started.elapsed());
         return true;
     }
     let target = live.min_by_key(|w| {
@@ -242,8 +277,41 @@ pub fn reopen(app: &crate::native::AppHandle) -> bool {
         let _ = w.unminimize();
         let _ = w.set_focus();
     }
+    crate::startup::record_reopen_duration(started.elapsed());
     // With no eligible window, the last close is already requesting quit.
     true
+}
+
+/// Inspect all live app windows against currently attached monitors and pull
+/// any window stranded off-screen after a display disconnect back onto a
+/// surviving screen (OT-38.20).
+pub fn recover_offscreen_windows(
+    app: &crate::native::AppHandle,
+) -> placement::WindowRecoveryReport {
+    let displays = Displays::current(app);
+    let mut live_frames = Vec::new();
+    for (label, win) in app.windows() {
+        if is_app_window(&label) {
+            if let Some(frame) = live_frame(&win) {
+                live_frames.push(frame);
+            }
+        }
+    }
+    let report = displays.recover_after_monitor_removal(&live_frames);
+    for item in &report.recovered {
+        if let Some(win) = app.get_window(&item.label) {
+            place(&win, &item.recovered);
+            crate::lifecycle::event(&format!(
+                "window recovered off-screen label={} -> ({},{}) {}x{}",
+                item.label, item.recovered.x, item.recovered.y, item.recovered.w, item.recovered.h
+            ));
+        }
+    }
+    if !report.recovered.is_empty() {
+        // Persist immediately so relocated frames survive an immediate restart (OT-38.20).
+        snapshot_all(app);
+    }
+    report
 }
 
 fn workspace_rank(label: &str) -> (bool, u32, &str) {
@@ -512,10 +580,49 @@ pub fn restore(app: &crate::native::AppHandle) {
         }
     }
     persist_async();
+    // OT-38.06: Read `last_active_pane` unconditionally (both single-window
+    // and multi-window restarts), restore its recorded route in the primary
+    // window ahead of background dashboards, and defer secondary/dashboard
+    // restores until the active pane signals ready (or bounded timeout).
+    let last_pane = crate::startup::last_active_pane();
+    if let Some(route) = crate::startup::restore_route_for_window(last_pane.as_ref(), "main") {
+        crate::startup::begin_phase("active_pane_restore", true);
+        let _ = app.emit_to("main", "otto://restore-active-pane", &route);
+        if let Some(main_wv) = app.get_webview("main") {
+            if let Ok(route_json) = serde_json::to_string(&route) {
+                let _ = main_wv.eval(format!(
+                    "(() => {{ const r = {route_json}; const h = r.startsWith('#') ? r : '#' + (r.startsWith('/') ? r : '/' + r); if (location.hash !== h) location.hash = h; }})()"
+                ));
+            }
+        }
+    }
     if !secondary.is_empty() {
+        let secondary_labels: Vec<String> = secondary.iter().map(|f| f.label.clone()).collect();
+        let ordered_plan =
+            crate::startup::order_startup_loads(last_pane.as_ref(), &secondary_labels, &[]);
+        if let Some(active_label) = last_pane.as_ref().map(|p| p.window_label.as_str()) {
+            secondary.sort_by_key(|f| {
+                let is_active = f.label == active_label;
+                let rank = ordered_plan
+                    .iter()
+                    .position(|(_, item)| {
+                        item == &f.label || item.starts_with(&format!("{}:", f.label))
+                    })
+                    .unwrap_or(usize::MAX);
+                (!is_active, rank)
+            });
+        }
         let app = app.clone();
+        let active_pane_route = last_pane
+            .as_ref()
+            .map(|p| (p.window_label.clone(), p.route.clone()));
         tokio::spawn(async move {
-            tokio::time::sleep(SECONDARY_RESTORE_DELAY).await;
+            // Wait for the primary active pane to become ready before restoring
+            // secondary windows/dashboards (bounded by SECONDARY_RESTORE_DELAY * 6).
+            let _ = tokio::task::spawn_blocking(|| {
+                crate::startup::wait_for_active_pane_ready(SECONDARY_RESTORE_DELAY * 6)
+            })
+            .await;
             if is_quitting() {
                 return;
             }
@@ -526,10 +633,23 @@ pub fn restore(app: &crate::native::AppHandle) {
                 }
                 let mut dropped = false;
                 for frame in secondary {
-                    if let Err(e) = build_window(&handle, &frame) {
-                        eprintln!("could not restore window {}: {e}", frame.label);
-                        with_registry(|reg| reg.windows.retain(|w| w.label != frame.label));
-                        dropped = true;
+                    match build_window(&handle, &frame) {
+                        Ok(_win) => {
+                            if let Some((ref target_label, ref route)) = active_pane_route {
+                                if target_label == &frame.label && !route.is_empty() {
+                                    let _ = handle.emit_to(
+                                        &frame.label,
+                                        "otto://restore-active-pane",
+                                        route,
+                                    );
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("could not restore window {}: {e}", frame.label);
+                            with_registry(|reg| reg.windows.retain(|w| w.label != frame.label));
+                            dropped = true;
+                        }
                     }
                 }
                 if dropped {
@@ -701,13 +821,7 @@ mod tests {
             after_destroy(&mut reg, "main", 0, true),
             AfterDestroy::Ignore
         );
-        for label in [
-            "otto-tray",
-            "otto-bar",
-            "otto-clipboard",
-            "otto-pane-main",
-            "remote-otto-1",
-        ] {
+        for label in ["otto-tray", "otto-bar", "otto-clipboard", "otto-pane-main"] {
             assert_eq!(
                 after_destroy(&mut reg, label, 0, false),
                 AfterDestroy::Ignore
@@ -717,8 +831,8 @@ mod tests {
     }
 
     #[test]
-    fn popouts_and_hosted_rooms_keep_otto_open_without_joining_the_registry() {
-        for label in ["popout-1", "host-room-1"] {
+    fn popouts_hosted_rooms_and_remote_otto_keep_app_open_without_joining_the_registry() {
+        for label in ["popout-1", "host-room-1", "remote-otto-1"] {
             let mut reg = Registry {
                 next_id: 2,
                 windows: vec![frame("main")],
@@ -749,6 +863,7 @@ mod tests {
             "otto-pane-main",
             "room-1",
             "host-room-1",
+            "remote-otto-1",
             "otto-browser-1",
             "otto-bar",
             "otto-tray",
@@ -763,15 +878,49 @@ mod tests {
     }
 
     #[test]
-    fn hosted_room_keeps_app_alive_without_becoming_a_shell_target() {
+    fn hosted_room_and_remote_otto_keep_app_alive_without_becoming_a_shell_target() {
         assert!(keeps_app_alive("main"));
         assert!(keeps_app_alive("host-room-1"));
+        assert!(keeps_app_alive("remote-otto-1"));
         assert!(!is_app_window("host-room-1"));
         assert!(!is_app_window("remote-otto-1"));
         assert!(!is_registry_window("host-room-1"));
+        assert!(!is_registry_window("remote-otto-1"));
         for label in ["room-1", "otto-bar", "otto-tray", "otto-pane-main"] {
             assert!(!keeps_app_alive(label));
         }
+    }
+
+    #[test]
+    fn verify_registry_file_accepts_valid_or_missing_and_rejects_corrupt() {
+        let dir = std::env::temp_dir().join(format!("otto-winver-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("windows.json");
+        assert_eq!(verify_registry_file(&path).unwrap(), 0);
+        let reg = Registry {
+            next_id: 2,
+            windows: vec![frame("main")],
+        };
+        save(&path, &reg).unwrap();
+        assert_eq!(verify_registry_file(&path).unwrap(), 1);
+        fs::write(&path, b"{not valid json").unwrap();
+        assert!(verify_registry_file(&path).is_err());
+        let bad = Registry {
+            next_id: 2,
+            windows: vec![WinFrame {
+                label: "main".into(),
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 700,
+                fullscreen: false,
+                scale: Some(1.0),
+            }],
+        };
+        save(&path, &bad).unwrap();
+        assert!(verify_registry_file(&path).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

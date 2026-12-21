@@ -62,6 +62,48 @@ pub fn validate(src: &str) -> Result<(), ExprError> {
     parser.expect_eof()
 }
 
+/// Validate syntax and list every path mentioned, including both sides of
+/// short-circuit operators and paths inside indices. Static string and number
+/// indices retain their literal segments. A computed index is represented by
+/// `[*]` and must be treated conservatively by callers checking dependencies.
+/// No expression or index is executed during this walk.
+pub fn referenced_paths(src: &str) -> Result<Vec<Vec<String>>, ExprError> {
+    let mut parser = Parser::new(lex(src)?);
+    let ast = parser.parse_expr()?;
+    parser.expect_eof()?;
+    let mut pending = vec![&ast];
+    let mut paths = Vec::new();
+    while let Some(part) = pending.pop() {
+        match part {
+            Ast::Lit(_) => {}
+            Ast::Unary(_, inner) => pending.push(inner),
+            Ast::Bin(_, left, right) => {
+                pending.push(right);
+                pending.push(left);
+            }
+            Ast::Call(_, args) => pending.extend(args.iter().rev()),
+            Ast::Path(segs) => {
+                let mut path = Vec::with_capacity(segs.len());
+                for seg in segs {
+                    path.push(match seg {
+                        Seg::Key(name) => name.clone(),
+                        Seg::Index(index) => match index.as_ref() {
+                            Ast::Lit(Value::String(name)) => name.clone(),
+                            Ast::Lit(Value::Number(n)) => n.to_string(),
+                            _ => {
+                                pending.push(index);
+                                "[*]".into()
+                            }
+                        },
+                    });
+                }
+                paths.push(path);
+            }
+        }
+    }
+    Ok(paths)
+}
+
 /// Parse and evaluate `src` against `ctx`, returning the resulting JSON value.
 pub fn eval(src: &str, ctx: &Value) -> Result<Value, ExprError> {
     let toks = lex(src)?;
@@ -1083,6 +1125,22 @@ mod tests {
         assert_eq!(ev("\"hi\"", &c), json!("hi"));
         assert_eq!(ev("true", &c), json!(true));
         assert_eq!(ev("null", &c), json!(null));
+    }
+
+    #[test]
+    fn dependencies_do_not_evaluate_expressions_or_match_path_like_text() {
+        assert_eq!(
+            referenced_paths(
+                r#"true || len(output["body"][0][input.k]) > 0 && run.input.note == "result""#
+            )
+            .unwrap(),
+            vec![
+                vec!["output", "body", "0", "[*]"],
+                vec!["input", "k"],
+                vec!["run", "input", "note"]
+            ]
+        );
+        assert!(referenced_paths("output.bad = true").is_err());
     }
 
     #[test]

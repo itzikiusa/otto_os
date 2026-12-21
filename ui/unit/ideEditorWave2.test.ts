@@ -13,7 +13,7 @@ function ideModules(api: Record<string, unknown>) {
   const imports = {
     svelte: { tick: async () => {} },
     '../../../lib/api/client': client,
-    '../../../lib/components/cm-ide-drafts': { readIdeUndoDraft: () => null, removeIdeUndoDraft: () => {}, writeIdeUndoDraftImmediate: () => {} },
+    '../../../lib/components/cm-ide-drafts': { ideWebStorage: () => null, readIdeUndoDraft: () => null, removeIdeUndoDraft: () => {}, writeIdeUndoDraftImmediate: () => {} },
     '../../../lib/components/cm-ide-prefs': { readIdePreferences: () => ({ localHistoryEnabled: false, localHistoryRetentionDays: 7 }) },
     '../../../lib/confirm.svelte': { confirmer: {} },
     '../../../lib/toast.svelte': { toasts },

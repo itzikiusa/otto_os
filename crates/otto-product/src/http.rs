@@ -27,10 +27,12 @@ use serde::Deserialize;
 use crate::host::ProductStudioHost;
 use crate::service::ProductService;
 use crate::types::{
-    BulkApproveTestcasesReq, CreateChildReq, NewDraftReq, NewLearningReq, NewNoteReq,
-    NewQuestionReq, NewTranscriptReq, PostQuestionsReq, PublishAsRfcReq, PublishAsStoryReq,
-    PublishTestsReq, ReorderTestcasesReq, UpdateDraftReq, UpdateLearningReq, UpdateNoteReq,
-    UpdateQuestionReq, UpdateStoryReq, UpdateTestcaseReq,
+    BulkApproveTestcasesReq, ConfirmAssumptionReq, CreateChildReq, FormatPreviewReq, NewDraftReq,
+    NewLearningReq, NewNoteReq, NewQuestionReq, NewTranscriptReq, PlanImpactReq, PostQuestionsReq,
+    PublishAsRfcReq, PublishAsStoryReq, PublishTestsReq, RedactedPreviewReq, ReleaseNotesTraceReq,
+    ReorderTestcasesReq, StoryIntelligenceReport, StoryIntelligenceReq, TerminologyCheckReq,
+    UpdateDraftReq, UpdateLearningReq, UpdateNoteReq, UpdateQuestionReq, UpdateStoryReq,
+    UpdateTestcaseReq,
 };
 
 // ---------------------------------------------------------------------------
@@ -285,6 +287,45 @@ pub fn router(ctx: Arc<dyn ProductCtx>) -> Router {
         .route("/product/stories/{sid}/versions", get(list_versions))
         .route("/product/versions/{vid}", get(get_version))
         .route("/product/versions/{vid}/publish", post(publish_version))
+        .route(
+            "/product/versions/{vid}/merge-preview",
+            post(preview_publish_merge),
+        )
+        // Requirement-revision impact review against existing plan / tests / designs (OT-32.01)
+        .route(
+            "/product/stories/{sid}/plan/impact",
+            get(get_plan_impact).post(post_plan_impact),
+        )
+        // Provenance classification: supported requirements vs agent assumptions (OT-32.03)
+        .route(
+            "/product/stories/{sid}/provenance",
+            get(get_story_provenance),
+        )
+        .route(
+            "/product/stories/{sid}/provenance/confirm",
+            post(confirm_story_assumption),
+        )
+        // Pass 5 local intelligence & preflight routes (OT-32.04 .. OT-32.25; zero external writes)
+        .route(
+            "/product/stories/{sid}/intelligence",
+            get(get_story_intelligence).post(post_story_intelligence),
+        )
+        .route(
+            "/product/stories/{sid}/format-preview",
+            post(post_story_format_preview),
+        )
+        .route(
+            "/product/stories/{sid}/redacted-preview",
+            post(post_story_redacted_preview),
+        )
+        .route(
+            "/product/stories/{sid}/terminology-check",
+            post(post_story_terminology_check),
+        )
+        .route(
+            "/product/stories/{sid}/release-notes-trace",
+            post(post_story_release_notes_trace),
+        )
         // Analyses (under-story collection + flat analysis item)
         .route("/product/stories/{sid}/analyses", get(list_analyses))
         .route("/product/analyses/{aid}", get(get_analysis))
@@ -717,6 +758,7 @@ async fn publish_version(
     State(ctx): State<Arc<dyn ProductCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(VersionId { vid }): Path<VersionId>,
+    body: Option<Json<crate::types::PublishVersionReq>>,
 ) -> ApiResult<Response> {
     // Resolve workspace via version → story chain, then role-check.
     let version = ctx.product_repo().get_version(&vid).await?;
@@ -728,9 +770,947 @@ async fn publish_version(
     ctx.product()
         .authorize_story_account(&version.story_id, &user)
         .await?;
+    let req = body.map(|b| b.0).unwrap_or_default();
     // Delegate to service: push to issue tracker + record publish event.
-    let (url, source_ref) = ctx.product().publish_version(&vid, &user.id).await?;
+    let (url, source_ref) = ctx
+        .product()
+        .publish_version_with_options(&vid, &user.id, &req)
+        .await?;
     Ok(Json(serde_json::json!({ "url": url, "ref": source_ref })).into_response())
+}
+
+/// `POST /product/versions/{vid}/merge-preview` — read-only 3-way merge preview
+/// against the saved sync base and live remote Jira/Confluence issue (OT-32.02).
+async fn preview_publish_merge(
+    State(ctx): State<Arc<dyn ProductCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(VersionId { vid }): Path<VersionId>,
+    body: Option<Json<crate::types::PreviewMergeReq>>,
+) -> ApiResult<Response> {
+    let version = ctx.product_repo().get_version(&vid).await?;
+    let story = ctx.product_repo().get_story(&version.story_id).await?;
+    ctx.roles()
+        .check(&user, &story.workspace_id, WorkspaceRole::Viewer)
+        .await?;
+    // Reads live remote tracker state through the story's bound credential.
+    ctx.product()
+        .authorize_story_account(&version.story_id, &user)
+        .await?;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let merge = ctx
+        .product()
+        .preview_publish_merge_with_body(&vid, req.body_md.as_deref())
+        .await?;
+    Ok(Json(merge).into_response())
+}
+
+// ---------------------------------------------------------------------------
+// Plan impact review (OT-32.01) & Provenance gate (OT-32.03)
+// ---------------------------------------------------------------------------
+
+fn is_story_body_version_kind(kind: &str) -> bool {
+    matches!(kind, "source" | "draft" | "suggested" | "published")
+}
+
+/// Load a full `ProductStoryVersion` (with real `body_md` and `raw_json`) from
+/// a `list_versions` summary, enforcing that it belongs to `sid`.
+async fn load_full_version(
+    ctx: &Arc<dyn ProductCtx>,
+    sid: &Id,
+    summary: &otto_state::ProductStoryVersion,
+) -> ApiResult<otto_state::ProductStoryVersion> {
+    let full = ctx.product_repo().get_version(&summary.id).await?;
+    if full.story_id != *sid {
+        return Err(ApiError(Error::NotFound(format!(
+            "version {} does not belong to story {sid}",
+            summary.id
+        ))));
+    }
+    Ok(full)
+}
+
+/// Load the newest body version matching `preferred_kinds` order (falling back
+/// to the latest body version overall), fetching the full `body_md`.
+async fn load_latest_body_md(
+    ctx: &Arc<dyn ProductCtx>,
+    sid: &Id,
+    versions: &[otto_state::ProductStoryVersion],
+    preferred_kinds: &[&str],
+) -> ApiResult<String> {
+    for kind in preferred_kinds {
+        if let Some(summary) = versions.iter().rev().find(|v| v.kind == *kind) {
+            let full = load_full_version(ctx, sid, summary).await?;
+            if !full.body_md.trim().is_empty() {
+                return Ok(full.body_md);
+            }
+        }
+    }
+    if let Some(summary) = versions
+        .iter()
+        .rev()
+        .find(|v| is_story_body_version_kind(&v.kind))
+    {
+        return Ok(load_full_version(ctx, sid, summary).await?.body_md);
+    }
+    Ok(String::new())
+}
+
+async fn compute_plan_impact(
+    ctx: &Arc<dyn ProductCtx>,
+    sid: &Id,
+    req: PlanImpactReq,
+) -> ApiResult<crate::plan_impact::PlanImpactReport> {
+    let plan = ctx
+        .product_repo()
+        .latest_plan_version(sid)
+        .await?
+        .ok_or_else(|| ApiError(Error::NotFound("no plan version for story".into())))?;
+
+    let mut versions = ctx.product_repo().list_versions(sid).await?;
+    versions.sort_by_key(|v| v.version_no);
+
+    let body_versions: Vec<&otto_state::ProductStoryVersion> = versions
+        .iter()
+        .filter(|v| is_story_body_version_kind(&v.kind))
+        .collect();
+
+    // Resolve explicit IDs strictly inside THIS story's body versions BEFORE
+    // loading full rows (OT-32.01: prevents cross-story / cross-workspace leaks).
+    let base_md = if let Some(ref base_id) = req.base_version_id {
+        let summary = body_versions
+            .iter()
+            .copied()
+            .find(|v| v.id == *base_id)
+            .ok_or_else(|| {
+                ApiError(Error::NotFound(format!(
+                    "version {base_id} does not belong to story {sid}"
+                )))
+            })?;
+        load_full_version(ctx, sid, summary).await?.body_md
+    } else if let Some(summary) = body_versions
+        .iter()
+        .rev()
+        .copied()
+        .find(|v| v.version_no <= plan.version_no)
+        .or_else(|| body_versions.first().copied())
+    {
+        load_full_version(ctx, sid, summary).await?.body_md
+    } else {
+        String::new()
+    };
+
+    let updated_md = if let Some(inline) = req.updated_body_md {
+        inline
+    } else if let Some(ref target_id) = req.target_version_id {
+        let summary = body_versions
+            .iter()
+            .copied()
+            .find(|v| v.id == *target_id)
+            .ok_or_else(|| {
+                ApiError(Error::NotFound(format!(
+                    "version {target_id} does not belong to story {sid}"
+                )))
+            })?;
+        load_full_version(ctx, sid, summary).await?.body_md
+    } else if let Some(summary) = body_versions.last().copied() {
+        load_full_version(ctx, sid, summary).await?.body_md
+    } else {
+        String::new()
+    };
+
+    let runs = ctx.product_repo().list_testcase_runs(sid).await?;
+    let tests: Vec<crate::plan_impact::TestCaseRef> = if let Some(latest_run) = runs.first() {
+        ctx.product_repo()
+            .list_testcases(&latest_run.id)
+            .await?
+            .into_iter()
+            .map(|tc| crate::plan_impact::TestCaseRef {
+                id: tc.id,
+                title: tc.title,
+                category: tc.category,
+                status: tc.status,
+                body_text: tc.steps_json,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let designs: Vec<crate::plan_impact::DesignRef> = if let Some(att_repo) = ctx.attachment_repo()
+    {
+        att_repo
+            .list_for_story(sid)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| crate::plan_impact::DesignRef {
+                id: a.id,
+                name: a.filename,
+                kind: a.kind,
+                summary: a.meta_json.unwrap_or_default(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    Ok(crate::plan_impact::analyze_plan_impact(
+        &base_md,
+        &updated_md,
+        &plan.body_md,
+        &tests,
+        &designs,
+    ))
+}
+
+async fn get_plan_impact(
+    State(ctx): State<Arc<dyn ProductCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(StoryId { sid }): Path<StoryId>,
+) -> ApiResult<Response> {
+    ws_from_story(&ctx, &user, &sid, WorkspaceRole::Viewer).await?;
+    let report = compute_plan_impact(&ctx, &sid, PlanImpactReq::default()).await?;
+    Ok(Json(report).into_response())
+}
+
+async fn post_plan_impact(
+    State(ctx): State<Arc<dyn ProductCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(StoryId { sid }): Path<StoryId>,
+    body: Option<Json<PlanImpactReq>>,
+) -> ApiResult<Response> {
+    ws_from_story(&ctx, &user, &sid, WorkspaceRole::Viewer).await?;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let report = compute_plan_impact(&ctx, &sid, req).await?;
+    Ok(Json(report).into_response())
+}
+
+async fn build_story_provenance_report(
+    ctx: &Arc<dyn ProductCtx>,
+    sid: &Id,
+) -> ApiResult<crate::provenance::ProvenanceReport> {
+    let mut versions = ctx.product_repo().list_versions(sid).await?;
+    versions.sort_by_key(|v| v.version_no);
+
+    // Fetch FULL rows (including `body_md` and `raw_json`) — `list_versions`
+    // projects empty `body_md` and omits `raw_json` (OT-32.03).
+    let latest_body = match versions
+        .iter()
+        .rev()
+        .find(|v| is_story_body_version_kind(&v.kind))
+    {
+        Some(summary) => Some(load_full_version(ctx, sid, summary).await?),
+        None => None,
+    };
+    let latest_plan = match versions.iter().rev().find(|v| v.kind == "plan") {
+        Some(summary) => Some(load_full_version(ctx, sid, summary).await?),
+        None => None,
+    };
+
+    let questions = ctx.product_repo().list_questions(sid).await?;
+    let answered_questions: Vec<crate::provenance::EvidenceItem> = questions
+        .into_iter()
+        .filter(|q| {
+            q.status == "answered" && q.answer.as_deref().is_some_and(|a| !a.trim().is_empty())
+        })
+        .map(|q| crate::provenance::EvidenceItem {
+            id: q.id,
+            label: q.text,
+            text: q.answer.unwrap_or_default(),
+        })
+        .collect();
+
+    let all_notes = ctx.product_repo().list_notes(sid).await?;
+    let mut notes = Vec::new();
+    let mut owner_decisions = Vec::new();
+    for n in all_notes {
+        if n.section.as_deref() == Some(crate::provenance::OWNER_DECISION_NOTE_SECTION) {
+            if let Some(dec) = crate::provenance::parse_owner_decision_note(&n.body) {
+                owner_decisions.push(dec);
+                continue;
+            }
+        }
+        notes.push(crate::provenance::EvidenceItem {
+            id: n.id,
+            label: n.section.unwrap_or_else(|| "note".into()),
+            text: n.body,
+        });
+    }
+
+    let attachments: Vec<crate::provenance::EvidenceItem> =
+        if let Some(att_repo) = ctx.attachment_repo() {
+            att_repo
+                .list_for_story(sid)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|a| crate::provenance::EvidenceItem {
+                    id: a.id,
+                    label: a.filename,
+                    text: a.meta_json.unwrap_or_default(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+    // Collect structured provenance entries emitted by the latest plan or analysis agents.
+    let mut raw_entries: Vec<crate::provenance::RawProvenanceEntry> = Vec::new();
+    if let Some(ref plan) = latest_plan {
+        if let Some(raw_json) = plan.raw_json.as_deref() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_json) {
+                if let Some(arr) = v.get("provenance") {
+                    if let Ok(parsed) = serde_json::from_value::<
+                        Vec<crate::provenance::RawProvenanceEntry>,
+                    >(arr.clone())
+                    {
+                        raw_entries.extend(parsed);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(latest_analysis) = ctx.product_repo().list_analyses(sid).await?.first() {
+        let agents = ctx
+            .product_repo()
+            .list_analysis_agents(&latest_analysis.id)
+            .await?;
+        for agent in agents {
+            if let Some(fj) = agent.findings_json.as_deref() {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(fj) {
+                    if let Some(arr) = v.get("provenance") {
+                        if let Ok(parsed) = serde_json::from_value::<
+                            Vec<crate::provenance::RawProvenanceEntry>,
+                        >(arr.clone())
+                        {
+                            raw_entries.extend(parsed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let corpus = crate::provenance::StoryEvidenceCorpus {
+        story_version_id: latest_body.as_ref().map(|v| v.id.clone()),
+        story_body_md: latest_body
+            .as_ref()
+            .map(|v| v.body_md.clone())
+            .unwrap_or_default(),
+        answered_questions,
+        notes,
+        attachments,
+        owner_decisions,
+    };
+
+    Ok(crate::provenance::classify_provenance(
+        &corpus,
+        latest_plan.as_ref().map(|v| v.body_md.as_str()),
+        &raw_entries,
+    ))
+}
+
+async fn get_story_provenance(
+    State(ctx): State<Arc<dyn ProductCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(StoryId { sid }): Path<StoryId>,
+) -> ApiResult<Response> {
+    ws_from_story(&ctx, &user, &sid, WorkspaceRole::Viewer).await?;
+    let report = build_story_provenance_report(&ctx, &sid).await?;
+    Ok(Json(report).into_response())
+}
+
+async fn confirm_story_assumption(
+    State(ctx): State<Arc<dyn ProductCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(StoryId { sid }): Path<StoryId>,
+    Json(req): Json<ConfirmAssumptionReq>,
+) -> ApiResult<Response> {
+    ws_from_story(&ctx, &user, &sid, WorkspaceRole::Editor).await?;
+    if req.criterion_id.trim().is_empty() {
+        return Err(ApiError(Error::Invalid(
+            "criterion_id must not be empty".into(),
+        )));
+    }
+    if req.decision_note.trim().is_empty() {
+        return Err(ApiError(Error::Invalid(
+            "decision_note must not be empty".into(),
+        )));
+    }
+    let criterion_id = req.criterion_id.trim().to_string();
+    // Bind the persisted decision to the exact verified criterion text so a
+    // later plan revision replacing this criterion cannot inherit the old sign-off.
+    let resolved_text = match req.criterion_text.filter(|t| !t.trim().is_empty()) {
+        Some(t) => Some(t),
+        None => {
+            let current = build_story_provenance_report(&ctx, &sid).await?;
+            current
+                .items
+                .into_iter()
+                .find(|i| i.id == criterion_id)
+                .map(|i| i.text)
+        }
+    };
+    let decision = crate::provenance::OwnerDecision {
+        criterion_id,
+        criterion_text: resolved_text,
+        decided_by: user.id.clone(),
+        decision_note: req.decision_note.trim().to_string(),
+        confirmed: req.confirmed,
+    };
+    let body = serde_json::to_string(&decision)
+        .map_err(|e| ApiError(Error::Internal(format!("serialize owner decision: {e}"))))?;
+    ctx.product_repo()
+        .create_note(NewNote {
+            story_id: sid.clone(),
+            section: Some(crate::provenance::OWNER_DECISION_NOTE_SECTION.into()),
+            body,
+            author_id: user.id.clone(),
+        })
+        .await?;
+    let _ = ctx
+        .product_repo()
+        .add_event(NewEvent {
+            story_id: sid.clone(),
+            section: "provenance".into(),
+            kind: if req.confirmed {
+                "assumption_confirmed".into()
+            } else {
+                "assumption_rejected".into()
+            },
+            summary: format!(
+                "{} assumption {}: {}",
+                if req.confirmed {
+                    "Confirmed"
+                } else {
+                    "Rejected"
+                },
+                decision.criterion_id,
+                decision.decision_note
+            ),
+            actor_id: Some(user.id.clone()),
+            meta_json: None,
+        })
+        .await;
+
+    let report = build_story_provenance_report(&ctx, &sid).await?;
+    Ok(Json(report).into_response())
+}
+
+// ---------------------------------------------------------------------------
+// Pass 5 Story Intelligence & Read-Only Preflight (OT-32.04 .. OT-32.25)
+// ---------------------------------------------------------------------------
+
+async fn build_story_intelligence_report(
+    ctx: &Arc<dyn ProductCtx>,
+    sid: &Id,
+    req: StoryIntelligenceReq,
+) -> ApiResult<StoryIntelligenceReport> {
+    let story = ctx.product_repo().get_story(sid).await?;
+    let mut versions = ctx.product_repo().list_versions(sid).await?;
+    versions.sort_by_key(|v| v.version_no);
+
+    let latest_body = match versions
+        .iter()
+        .rev()
+        .find(|v| is_story_body_version_kind(&v.kind))
+    {
+        Some(summary) => Some(load_full_version(ctx, sid, summary).await?),
+        None => None,
+    };
+    let reviewed_summary = versions
+        .iter()
+        .rev()
+        .find(|v| {
+            v.kind == "published"
+                || v.change_notes
+                    .as_deref()
+                    .is_some_and(|n| n.to_ascii_lowercase().contains("review"))
+        })
+        .or_else(|| {
+            versions
+                .iter()
+                .find(|v| is_story_body_version_kind(&v.kind))
+        });
+    let earliest_body = match reviewed_summary {
+        Some(summary) => Some(load_full_version(ctx, sid, summary).await?),
+        None => None,
+    };
+    let local_draft_md = req.local_draft_md.clone().unwrap_or_else(|| {
+        latest_body
+            .as_ref()
+            .map(|v| v.body_md.clone())
+            .unwrap_or_default()
+    });
+    let remote_ref = req.remote_revision_md.as_deref();
+
+    // Linked stories from same epic AND same authorized workspace (OT-32.06),
+    // fetching each sibling's FULL body via `get_version`.
+    let all_stories = ctx.product_repo().list_stories().await.unwrap_or_default();
+    let mut linked_docs = Vec::new();
+    for sibling in all_stories {
+        if sibling.id == story.id || sibling.workspace_id != story.workspace_id {
+            continue;
+        }
+        let same_epic = story.parent_id.is_some() && sibling.parent_id == story.parent_id
+            || sibling.parent_id.as_ref() == Some(&story.id)
+            || story.parent_id.as_ref() == Some(&sibling.id);
+        if !same_epic {
+            continue;
+        }
+        if let Ok(mut sv) = ctx.product_repo().list_versions(&sibling.id).await {
+            sv.sort_by_key(|v| v.version_no);
+            if let Some(body_summary) = sv
+                .iter()
+                .rev()
+                .find(|v| is_story_body_version_kind(&v.kind))
+            {
+                if let Ok(full_body) = ctx.product_repo().get_version(&body_summary.id).await {
+                    if full_body.story_id == sibling.id {
+                        linked_docs.push(crate::story_quality::LinkedStoryDoc {
+                            key: sibling.source_key.clone(),
+                            title: sibling.title.clone(),
+                            body_md: full_body.body_md,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let primary_doc = crate::story_quality::LinkedStoryDoc {
+        key: story.source_key.clone(),
+        title: story.title.clone(),
+        body_md: local_draft_md.clone(),
+    };
+
+    // Existing test case titles for OT-32.16
+    let runs = ctx
+        .product_repo()
+        .list_testcase_runs(sid)
+        .await
+        .unwrap_or_default();
+    let existing_test_titles: Vec<String> = if let Some(latest_run) = runs.first() {
+        ctx.product_repo()
+            .list_testcases(&latest_run.id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| c.title)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    // Questions & notes for OT-32.04, OT-32.14, OT-32.19, OT-32.25
+    let questions: Vec<crate::discovery_intel::QuestionSnapshot> = ctx
+        .product_repo()
+        .list_questions(sid)
+        .await?
+        .into_iter()
+        .map(|q| crate::discovery_intel::QuestionSnapshot {
+            id: q.id,
+            text: q.text,
+            rationale: if q.rationale.is_empty() {
+                None
+            } else {
+                Some(q.rationale)
+            },
+            category: if q.category.is_empty() {
+                None
+            } else {
+                Some(q.category)
+            },
+            status: q.status,
+            answer: q.answer,
+        })
+        .collect();
+
+    let all_notes = ctx.product_repo().list_notes(sid).await?;
+    let mut messages: Vec<crate::discovery_intel::DiscoveryMessage> =
+        req.discussion_messages.clone();
+    // Include persisted refinement/discovery conversation messages recorded on
+    // story events (OT-32.04 / OT-32.19) before falling back to notes.
+    if let Ok(refine_events) = ctx.product_repo().list_events(sid, Some("refine")).await {
+        for ev in refine_events {
+            if let Some(meta_raw) = ev.meta_json.as_deref() {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(meta_raw) {
+                    if let Some(arr) = val.get("messages").and_then(|m| m.as_array()) {
+                        for item in arr {
+                            if let Ok(msg) = serde_json::from_value::<
+                                crate::discovery_intel::DiscoveryMessage,
+                            >(item.clone())
+                            {
+                                if !messages.iter().any(|m| m.id == msg.id) {
+                                    messages.push(msg);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for n in all_notes
+        .iter()
+        .filter(|n| n.section.as_deref() != Some(crate::provenance::OWNER_DECISION_NOTE_SECTION))
+    {
+        if !messages.iter().any(|m| m.id == n.id) {
+            messages.push(crate::discovery_intel::DiscoveryMessage {
+                id: n.id.clone(),
+                source_kind: n.section.clone().unwrap_or_else(|| "note".into()),
+                author: n.author_id.clone(),
+                created_at: n.created_at.to_rfc3339(),
+                body: n.body.clone(),
+            });
+        }
+    }
+    if let Some(remote_md) = remote_ref {
+        messages.push(crate::discovery_intel::DiscoveryMessage {
+            id: "remote-revision".into(),
+            source_kind: "remote_revision".into(),
+            author: "Remote issue revision".into(),
+            created_at: String::new(),
+            body: remote_md.to_string(),
+        });
+    }
+
+    // Attachments & retained snapshot for latest analysis (OT-32.12)
+    let analyses = ctx
+        .product_repo()
+        .list_analyses(sid)
+        .await
+        .unwrap_or_default();
+    let latest_analysis = analyses.first();
+    let latest_analysis_at =
+        latest_analysis.map(|a| a.finished_at.unwrap_or(a.created_at).to_rfc3339());
+    let current_atts: Vec<crate::delivery_intel::AttachmentSnapshot> =
+        if let Some(att_repo) = ctx.attachment_repo() {
+            att_repo
+                .list_for_story(sid)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|a| crate::delivery_intel::AttachmentSnapshot {
+                    id: a.id,
+                    filename: a.filename,
+                    sha256: a.sha256,
+                    size_bytes: a.size_bytes,
+                    updated_at: a.updated_at.to_rfc3339(),
+                    revision_label: None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+    let retained_snapshot: Option<Vec<crate::delivery_intel::AttachmentSnapshot>> = ctx
+        .product_repo()
+        .list_events(sid, Some("analysis"))
+        .await
+        .ok()
+        .and_then(|evs| {
+            evs.into_iter()
+                .rev()
+                .filter(|e| e.kind == "analysis_attachments_snapshot")
+                .find_map(|e| {
+                    let meta =
+                        serde_json::from_str::<serde_json::Value>(e.meta_json.as_deref()?).ok()?;
+                    if let Some(la) = latest_analysis {
+                        if meta.get("analysis_id").and_then(|v| v.as_str()) != Some(la.id.as_str())
+                        {
+                            return None;
+                        }
+                    }
+                    serde_json::from_value(meta.get("attachments")?.clone()).ok()
+                })
+        });
+    let analyzed_atts: Vec<crate::delivery_intel::AttachmentSnapshot> = match retained_snapshot {
+        Some(snap) => snap,
+        None => match &latest_analysis_at {
+            Some(ts) => current_atts
+                .iter()
+                .filter(|a| a.updated_at.as_str() <= ts.as_str())
+                .cloned()
+                .collect(),
+            None => Vec::new(),
+        },
+    };
+
+    // Source access preflight (OT-32.18): include linked Confluence/Jira/URL
+    // refs mentioned in the story so unchecked sources report `unknown`.
+    let source_refs = if req.source_refs.is_empty() {
+        let mut refs = vec![crate::delivery_intel::SourceDocumentRef {
+            kind: story.source_kind.clone(),
+            reference: story.source_key.clone(),
+            accessible: !local_draft_md.trim().is_empty(),
+            http_status: None,
+            error_reason: if local_draft_md.trim().is_empty() {
+                Some("Story body is empty or not yet synced".into())
+            } else {
+                None
+            },
+        }];
+        refs.extend(crate::delivery_intel::extract_linked_source_refs(
+            &local_draft_md,
+            &story.source_key,
+        ));
+        refs
+    } else {
+        req.source_refs.clone()
+    };
+
+    let reviewed_body = req
+        .reviewed_body_md
+        .as_deref()
+        .or_else(|| earliest_body.as_ref().map(|v| v.body_md.as_str()))
+        .unwrap_or(local_draft_md.as_str());
+    let reviewed_label = req
+        .reviewed_label
+        .as_deref()
+        .unwrap_or("Last stakeholder review");
+
+    let extra_redaction_sections: Vec<(String, String)> = all_notes
+        .iter()
+        .filter(|n| n.section.as_deref() != Some(crate::provenance::OWNER_DECISION_NOTE_SECTION))
+        .map(|n| {
+            (
+                n.section.clone().unwrap_or_else(|| "Note".into()),
+                n.body.clone(),
+            )
+        })
+        .collect();
+
+    let mutually_exclusive_examples =
+        crate::story_quality::find_mutually_exclusive_examples(&local_draft_md, remote_ref);
+    let undefined_domain_terms = crate::story_quality::find_undefined_domain_terms(
+        &primary_doc,
+        &linked_docs,
+        &req.glossary_terms,
+    );
+    let delivery_splits =
+        crate::story_quality::suggest_delivery_splits(&local_draft_md, remote_ref);
+    let negative_test_gaps = crate::story_quality::find_missing_negative_test_cases(
+        &local_draft_md,
+        &existing_test_titles,
+        remote_ref,
+    );
+    let numeric_limit_conflicts =
+        crate::story_quality::detect_numeric_limit_conflicts(&local_draft_md, remote_ref);
+    let requirement_lifecycle =
+        crate::story_quality::classify_requirement_lifecycle(&local_draft_md, remote_ref);
+
+    let discovery_answer_links =
+        crate::discovery_intel::link_discovery_answers(&questions, &messages);
+    let grouped_open_questions = crate::discovery_intel::group_open_questions_by_owner(&questions);
+    let stakeholder_review_diff = crate::discovery_intel::track_section_changes_since_review(
+        reviewed_label,
+        reviewed_body,
+        &local_draft_md,
+        remote_ref,
+    );
+    let discussion_summary = crate::discovery_intel::summarize_discussion_points(&messages);
+    let redacted_preview = crate::discovery_intel::build_redacted_discovery_preview(
+        &local_draft_md,
+        &extra_redaction_sections,
+        &req.custom_redaction_terms,
+    );
+
+    let external_dependencies = otto_issues::preflight::analyze_external_team_dependencies(
+        &story.source_key,
+        &req.links,
+        &local_draft_md,
+        remote_ref,
+    );
+    let formatting_loss =
+        otto_issues::preflight::preview_jira_formatting_loss(&local_draft_md, remote_ref);
+    let status_transition_mapping = otto_issues::preflight::resolve_status_transition_mapping(
+        &story.stage,
+        req.remote_status.as_deref().unwrap_or(&story.stage),
+        &req.transitions,
+        None,
+    );
+
+    let replaced_attachments = crate::delivery_intel::detect_replaced_attachments(
+        latest_analysis_at.as_deref(),
+        &analyzed_atts,
+        &current_atts,
+    );
+    let source_access_preflight = crate::delivery_intel::check_source_access_gaps(&source_refs);
+    let scope_estimate_comparison =
+        crate::delivery_intel::compare_scope_estimates(reviewed_body, &local_draft_md, None, None);
+    let release_notes_traceability = req.release_notes_md.as_deref().map(|rn| {
+        crate::delivery_intel::link_release_notes_to_outcomes(
+            rn,
+            &story.source_key,
+            &local_draft_md,
+            remote_ref,
+        )
+    });
+    let admin_setup_readiness = crate::delivery_intel::evaluate_admin_setup_only(
+        &local_draft_md,
+        remote_ref,
+        &questions,
+        &req.links,
+    );
+
+    Ok(StoryIntelligenceReport {
+        story_id: story.id,
+        story_key: story.source_key,
+        mutually_exclusive_examples,
+        undefined_domain_terms,
+        delivery_splits,
+        negative_test_gaps,
+        numeric_limit_conflicts,
+        requirement_lifecycle,
+        discovery_answer_links,
+        grouped_open_questions,
+        stakeholder_review_diff,
+        discussion_summary,
+        redacted_preview,
+        external_dependencies,
+        formatting_loss,
+        status_transition_mapping,
+        replaced_attachments,
+        source_access_preflight,
+        scope_estimate_comparison,
+        release_notes_traceability,
+        admin_setup_readiness,
+        external_update_sent: false,
+    })
+}
+
+async fn get_story_intelligence(
+    State(ctx): State<Arc<dyn ProductCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(StoryId { sid }): Path<StoryId>,
+) -> ApiResult<Response> {
+    ws_from_story(&ctx, &user, &sid, WorkspaceRole::Viewer).await?;
+    let report =
+        build_story_intelligence_report(&ctx, &sid, StoryIntelligenceReq::default()).await?;
+    Ok(Json(report).into_response())
+}
+
+async fn post_story_intelligence(
+    State(ctx): State<Arc<dyn ProductCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(StoryId { sid }): Path<StoryId>,
+    body: Option<Json<StoryIntelligenceReq>>,
+) -> ApiResult<Response> {
+    ws_from_story(&ctx, &user, &sid, WorkspaceRole::Viewer).await?;
+    let report =
+        build_story_intelligence_report(&ctx, &sid, body.map(|b| b.0).unwrap_or_default()).await?;
+    Ok(Json(report).into_response())
+}
+
+async fn post_story_format_preview(
+    State(ctx): State<Arc<dyn ProductCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(StoryId { sid }): Path<StoryId>,
+    body: Option<Json<FormatPreviewReq>>,
+) -> ApiResult<Response> {
+    ws_from_story(&ctx, &user, &sid, WorkspaceRole::Viewer).await?;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let md = match req.markdown {
+        Some(m) => m,
+        None => {
+            let mut versions = ctx.product_repo().list_versions(&sid).await?;
+            versions.sort_by_key(|v| v.version_no);
+            load_latest_body_md(&ctx, &sid, &versions, &["suggested", "draft", "source"]).await?
+        }
+    };
+    let preview = otto_issues::preflight::preview_jira_formatting_loss(
+        &md,
+        req.remote_revision_md.as_deref(),
+    );
+    Ok(Json(preview).into_response())
+}
+
+async fn post_story_redacted_preview(
+    State(ctx): State<Arc<dyn ProductCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(StoryId { sid }): Path<StoryId>,
+    body: Option<Json<RedactedPreviewReq>>,
+) -> ApiResult<Response> {
+    ws_from_story(&ctx, &user, &sid, WorkspaceRole::Viewer).await?;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let draft_md = match req.draft_md {
+        Some(m) => m,
+        None => {
+            let mut versions = ctx.product_repo().list_versions(&sid).await?;
+            versions.sort_by_key(|v| v.version_no);
+            // Match `chat.rs:333-351` candidate context precedence: suggested -> draft -> source.
+            load_latest_body_md(&ctx, &sid, &versions, &["suggested", "draft", "source"]).await?
+        }
+    };
+    let notes: Vec<(String, String)> = ctx
+        .product_repo()
+        .list_notes(&sid)
+        .await?
+        .into_iter()
+        .filter(|n| n.section.as_deref() != Some(crate::provenance::OWNER_DECISION_NOTE_SECTION))
+        .map(|n| (n.section.unwrap_or_else(|| "Note".into()), n.body))
+        .collect();
+    let preview = crate::discovery_intel::build_redacted_discovery_preview(
+        &draft_md,
+        &notes,
+        &req.custom_terms,
+    );
+    Ok(Json(preview).into_response())
+}
+
+async fn post_story_terminology_check(
+    State(ctx): State<Arc<dyn ProductCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(StoryId { sid }): Path<StoryId>,
+    Json(req): Json<TerminologyCheckReq>,
+) -> ApiResult<Response> {
+    ws_from_story(&ctx, &user, &sid, WorkspaceRole::Viewer).await?;
+    let original = match req.original_draft_md {
+        Some(m) => m,
+        None => {
+            let mut versions = ctx.product_repo().list_versions(&sid).await?;
+            versions.sort_by_key(|v| v.version_no);
+            match versions
+                .iter()
+                .find(|v| v.kind == "draft" || v.kind == "source")
+            {
+                Some(summary) => load_full_version(&ctx, &sid, summary).await?.body_md,
+                None => String::new(),
+            }
+        }
+    };
+    let result = crate::story_quality::check_and_restore_terminology(
+        &original,
+        &req.candidate_rewrite_md,
+        &req.explicit_terms,
+        &[],
+    );
+    Ok(Json(result).into_response())
+}
+
+async fn post_story_release_notes_trace(
+    State(ctx): State<Arc<dyn ProductCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(StoryId { sid }): Path<StoryId>,
+    Json(req): Json<ReleaseNotesTraceReq>,
+) -> ApiResult<Response> {
+    ws_from_story(&ctx, &user, &sid, WorkspaceRole::Viewer).await?;
+    let story = ctx.product_repo().get_story(&sid).await?;
+    let draft_md = match req.local_draft_md {
+        Some(m) => m,
+        None => {
+            let mut versions = ctx.product_repo().list_versions(&sid).await?;
+            versions.sort_by_key(|v| v.version_no);
+            load_latest_body_md(&ctx, &sid, &versions, &["suggested", "draft", "source"]).await?
+        }
+    };
+    let report = crate::delivery_intel::link_release_notes_to_outcomes(
+        &req.release_notes_md,
+        &story.source_key,
+        &draft_md,
+        req.remote_revision_md.as_deref(),
+    );
+    Ok(Json(report).into_response())
 }
 
 // ---------------------------------------------------------------------------
@@ -2594,5 +3574,501 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(body_json(resp).await["parent_id"].is_null());
+    }
+
+    #[tokio::test]
+    async fn plan_impact_route_flags_affected_tasks_and_preserves_unrelated_approvals() {
+        let pool = mem_pool().await;
+        let user_id = seed_user(&pool).await;
+        let ws_id = seed_workspace(&pool).await;
+        let ctx = TestCtx::new(pool.clone());
+        let story_id = seed_draft(&ctx, &ws_id, &user_id, "Auth").await;
+        let repo = ProductRepo::new(pool);
+
+        // v1: baseline requirements
+        repo.add_version(otto_state::NewVersion {
+            story_id: story_id.clone(),
+            kind: "source".into(),
+            title: "Auth".into(),
+            body_md: "## Acceptance Criteria\n- AC-1: Lock after 5 failed attempts.\n- AC-2: Send reset email valid for 30 minutes.\n".into(),
+            raw_json: None,
+            change_notes: None,
+            created_by: user_id.clone(),
+        })
+        .await
+        .unwrap();
+
+        // v2: implementation plan built against v1
+        repo.add_version(otto_state::NewVersion {
+            story_id: story_id.clone(),
+            kind: "plan".into(),
+            title: "Implementation Plan".into(),
+            body_md: "\
+### Task 1: Account lockout policy (AC-1)
+**Goal:** Lock account after 5 failed attempts.
+- [x] Enforce failed attempt counter
+
+### Task 2: Password reset email (AC-2)
+**Goal:** Send password reset email valid for 30 minutes.
+- [x] Issue signed 30-minute reset email token
+"
+            .into(),
+            raw_json: None,
+            change_notes: None,
+            created_by: user_id.clone(),
+        })
+        .await
+        .unwrap();
+
+        // v3: approved requirement revision changing only AC-1
+        repo.add_version(otto_state::NewVersion {
+            story_id: story_id.clone(),
+            kind: "suggested".into(),
+            title: "Auth".into(),
+            body_md: "## Acceptance Criteria\n- AC-1: Lock after 3 failed attempts and notify SOC.\n- AC-2: Send reset email valid for 30 minutes.\n".into(),
+            raw_json: None,
+            change_notes: Some("Tightened lockout threshold".into()),
+            created_by: user_id.clone(),
+        })
+        .await
+        .unwrap();
+
+        // Seed two approved test cases: one for AC-1, one for AC-2.
+        let run = repo.create_testcase_run(&story_id, &user_id).await.unwrap();
+        let tc1 = repo
+            .add_testcase(otto_state::NewTestcase {
+                run_id: run.id.clone(),
+                story_id: story_id.clone(),
+                title: "Lockout after failed attempts (AC-1)".into(),
+                category: "security".into(),
+                priority: "high".into(),
+                steps_json: r#"{"expected":"account locked after 5 failed attempts"}"#.into(),
+                order_idx: 0,
+            })
+            .await
+            .unwrap();
+        let tc2 = repo
+            .add_testcase(otto_state::NewTestcase {
+                run_id: run.id.clone(),
+                story_id: story_id.clone(),
+                title: "Reset email token expiry (AC-2)".into(),
+                category: "happy".into(),
+                priority: "medium".into(),
+                steps_json: r#"{"expected":"reset email valid for 30 minutes"}"#.into(),
+                order_idx: 1,
+            })
+            .await
+            .unwrap();
+        repo.approve_run_testcases(&run.id).await.unwrap();
+
+        let a = app(ctx, &user_id);
+        let resp = a
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/product/stories/{story_id}/plan/impact"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert_eq!(body["has_changes"], true);
+        assert_eq!(body["tasks"][0]["review_status"], "needs_replan");
+        assert_eq!(body["tasks"][0]["preserve_approval"], false);
+        assert_eq!(body["tasks"][1]["review_status"], "unchanged");
+        assert_eq!(body["tasks"][1]["preserve_approval"], true);
+
+        let tests = body["tests"].as_array().unwrap();
+        let t1 = tests.iter().find(|t| t["id"] == tc1.id.as_str()).unwrap();
+        let t2 = tests.iter().find(|t| t["id"] == tc2.id.as_str()).unwrap();
+        assert_ne!(t1["review_status"], "unchanged");
+        assert_eq!(t1["preserve_approval"], false);
+        assert_eq!(t2["review_status"], "unchanged");
+        assert_eq!(t2["preserve_approval"], true);
+    }
+
+    #[tokio::test]
+    async fn story_provenance_and_owner_confirmation_routes_gate_ready_to_start() {
+        let pool = mem_pool().await;
+        let user_id = seed_user(&pool).await;
+        let ws_id = seed_workspace(&pool).await;
+        let ctx = TestCtx::new(pool.clone());
+        let story_id = seed_draft(&ctx, &ws_id, &user_id, "CSV Export").await;
+        let repo = ProductRepo::new(pool);
+
+        repo.add_version(otto_state::NewVersion {
+            story_id: story_id.clone(),
+            kind: "source".into(),
+            title: "CSV Export".into(),
+            body_md:
+                "## Acceptance Criteria\n- AC-1: Admins can export workspace audit logs as CSV.\n"
+                    .into(),
+            raw_json: None,
+            change_notes: None,
+            created_by: user_id.clone(),
+        })
+        .await
+        .unwrap();
+
+        repo.add_version(otto_state::NewVersion {
+            story_id: story_id.clone(),
+            kind: "plan".into(),
+            title: "Implementation Plan".into(),
+            body_md: "\
+## Assumptions
+- Assumption: Cap CSV exports at 50000 rows per request.
+
+### Task 1: Audit CSV Export (AC-1)
+- [ ] Allow workspace admins to export audit logs as CSV (AC-1)
+"
+            .into(),
+            raw_json: None,
+            change_notes: None,
+            created_by: user_id.clone(),
+        })
+        .await
+        .unwrap();
+
+        let a = app(ctx, &user_id);
+        let resp = a
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/product/stories/{story_id}/provenance"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let initial = body_json(resp).await;
+        assert_eq!(initial["ready_to_start"], false);
+        let blocking = initial["blocking_assumption_ids"].as_array().unwrap();
+        assert_eq!(blocking.len(), 1);
+        let assump_id = blocking[0].as_str().unwrap().to_string();
+
+        // Owner explicitly confirms the assumption → ready_to_start flips true!
+        let resp = a
+            .clone()
+            .oneshot(json_req(
+                Method::POST,
+                format!("/product/stories/{story_id}/provenance/confirm"),
+                serde_json::json!({
+                    "criterion_id": assump_id,
+                    "decision_note": "Approved 50k row cap for launch",
+                    "confirmed": true
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let confirmed = body_json(resp).await;
+        assert_eq!(confirmed["ready_to_start"], true);
+        assert_eq!(confirmed["summary"]["confirmed_assumption_count"], 1);
+
+        // OT-32.03 regression: replacing the first assumption in a new plan must
+        // NOT inherit the old confirmation even though it occupies slot 1.
+        repo.add_version(otto_state::NewVersion {
+            story_id: story_id.clone(),
+            kind: "plan".into(),
+            title: "Implementation Plan v2".into(),
+            body_md: "\
+## Assumptions
+- Assumption: Retain exported CSV files in unencrypted local disk for 14 days.
+
+### Task 1: Audit CSV Export (AC-1)
+- [ ] Allow workspace admins to export audit logs as CSV (AC-1)
+"
+            .into(),
+            raw_json: None,
+            change_notes: None,
+            created_by: user_id.clone(),
+        })
+        .await
+        .unwrap();
+
+        let resp2 = a
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/product/stories/{story_id}/provenance"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let replaced = body_json(resp2).await;
+        assert_eq!(replaced["ready_to_start"], false);
+        assert_eq!(replaced["summary"]["confirmed_assumption_count"], 0);
+        assert_ne!(
+            replaced["blocking_assumption_ids"][0].as_str().unwrap(),
+            assump_id.as_str()
+        );
+    }
+
+    #[tokio::test]
+    async fn ot_32_01_plan_impact_rejects_cross_story_and_cross_workspace_version_ids() {
+        let pool = mem_pool().await;
+        let user_id = seed_user(&pool).await;
+        let ws_a = seed_workspace(&pool).await;
+        let ws_b = seed_workspace(&pool).await;
+        let ctx = TestCtx::new(pool.clone());
+        let story_a = seed_draft(&ctx, &ws_a, &user_id, "Story A").await;
+        let story_same_ws = seed_draft(&ctx, &ws_a, &user_id, "Story B Same WS").await;
+        let story_other_ws = seed_draft(&ctx, &ws_b, &user_id, "Story C Other WS").await;
+        let repo = ProductRepo::new(pool);
+
+        repo.add_version(otto_state::NewVersion {
+            story_id: story_a.clone(),
+            kind: "source".into(),
+            title: "Story A".into(),
+            body_md: "## Acceptance Criteria\n- AC-1: Lock after 5 failed attempts.\n".into(),
+            raw_json: None,
+            change_notes: None,
+            created_by: user_id.clone(),
+        })
+        .await
+        .unwrap();
+        repo.add_version(otto_state::NewVersion {
+            story_id: story_a.clone(),
+            kind: "plan".into(),
+            title: "Plan A".into(),
+            body_md: "### Task 1: Lockout (AC-1)\n- [x] Enforce 5 failed attempts\n".into(),
+            raw_json: None,
+            change_notes: None,
+            created_by: user_id.clone(),
+        })
+        .await
+        .unwrap();
+        let v_same_ws = repo
+            .add_version(otto_state::NewVersion {
+                story_id: story_same_ws.clone(),
+                kind: "source".into(),
+                title: "Story B".into(),
+                body_md: "## Secret B\n- AC-99: Confidential same-workspace criterion.\n".into(),
+                raw_json: None,
+                change_notes: None,
+                created_by: user_id.clone(),
+            })
+            .await
+            .unwrap();
+        let v_other_ws = repo
+            .add_version(otto_state::NewVersion {
+                story_id: story_other_ws.clone(),
+                kind: "source".into(),
+                title: "Story C".into(),
+                body_md: "## Secret C\n- AC-88: Confidential other-workspace criterion.\n".into(),
+                raw_json: None,
+                change_notes: None,
+                created_by: user_id.clone(),
+            })
+            .await
+            .unwrap();
+
+        let a = app(ctx, &user_id);
+        for payload in [
+            serde_json::json!({ "base_version_id": v_same_ws.id }),
+            serde_json::json!({ "target_version_id": v_same_ws.id }),
+            serde_json::json!({ "base_version_id": v_other_ws.id }),
+            serde_json::json!({ "target_version_id": v_other_ws.id }),
+        ] {
+            let resp = a
+                .clone()
+                .oneshot(json_req(
+                    Method::POST,
+                    format!("/product/stories/{story_a}/plan/impact"),
+                    payload,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        }
+    }
+
+    #[tokio::test]
+    async fn ot_32_intelligence_and_preflight_routes_load_full_bodies_siblings_and_snapshots() {
+        let pool = mem_pool().await;
+        let user_id = seed_user(&pool).await;
+        let ws_id = seed_workspace(&pool).await;
+        let ctx = TestCtx::new(pool.clone());
+        let epic_id = seed_draft(&ctx, &ws_id, &user_id, "Payments Epic").await;
+        let repo = ProductRepo::new(pool.clone());
+
+        let story_a = repo
+            .create_story(otto_state::NewStory {
+                workspace_id: ws_id.clone(),
+                source_kind: "jira".into(),
+                account_id: "acc-1".into(),
+                source_key: "PAY-101".into(),
+                title: "Settlement hold".into(),
+                url: "https://jira.example.com/PAY-101".into(),
+                issue_type: None,
+                stage: "draft".into(),
+                cwd: None,
+                parent_id: Some(epic_id.clone()),
+                tree_kind: "story".into(),
+                folder: String::new(),
+                created_by: user_id.clone(),
+            })
+            .await
+            .unwrap();
+        let story_b = repo
+            .create_story(otto_state::NewStory {
+                workspace_id: ws_id.clone(),
+                source_kind: "jira".into(),
+                account_id: "acc-1".into(),
+                source_key: "PAY-102".into(),
+                title: "Payout release".into(),
+                url: "https://jira.example.com/PAY-102".into(),
+                issue_type: None,
+                stage: "draft".into(),
+                cwd: None,
+                parent_id: Some(epic_id.clone()),
+                tree_kind: "story".into(),
+                folder: String::new(),
+                created_by: user_id.clone(),
+            })
+            .await
+            .unwrap();
+
+        // Story A baseline (5 pts) + revised (8 pts) with KYB, list heading, and inline secret
+        repo.add_version(otto_state::NewVersion {
+            story_id: story_a.id.clone(),
+            kind: "source".into(),
+            title: "Settlement hold".into(),
+            body_md: "Estimate: 5 points\n## Security\n- Workspace Member holds funds until KYB clears.\n- [ ] AC-1: Export monthly invoices.\n".into(),
+            raw_json: None,
+            change_notes: Some("Stakeholder review baseline".into()),
+            created_by: user_id.clone(),
+        })
+        .await
+        .unwrap();
+        repo.add_version(otto_state::NewVersion {
+            story_id: story_a.id.clone(),
+            kind: "suggested".into(),
+            title: "Settlement hold".into(),
+            body_md: "Estimate: 8 points\n## Security\n- Workspace Member holds funds until KYB clears with `sk-secret1234567890`.\n- ## Approval rules\n- [ ] AC-1: Export monthly invoices.\n- [ ] AC-2: Notify finance on hold.\n".into(),
+            raw_json: None,
+            change_notes: None,
+            created_by: user_id.clone(),
+        })
+        .await
+        .unwrap();
+        // Sibling story B also uses KYB (full body must be loaded, not empty list_versions summary!)
+        repo.add_version(otto_state::NewVersion {
+            story_id: story_b.id.clone(),
+            kind: "source".into(),
+            title: "Payout release".into(),
+            body_md: "Release payout once KYB status is approved.\n".into(),
+            raw_json: None,
+            change_notes: None,
+            created_by: user_id.clone(),
+        })
+        .await
+        .unwrap();
+
+        let a = app(ctx, &user_id);
+
+        // GET /intelligence: sibling KYB term, estimate delta +3, formatting loss on list heading
+        let intel_resp = a
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/product/stories/{}/intelligence", story_a.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(intel_resp.status(), StatusCode::OK);
+        let intel = body_json(intel_resp).await;
+        assert!(
+            intel["undefined_domain_terms"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["term"] == "KYB" && t["story_count"] == 2),
+            "expected KYB across PAY-101 and PAY-102: {intel}"
+        );
+        assert_eq!(intel["scope_estimate_comparison"]["baseline_estimate"], 5.0);
+        assert_eq!(intel["scope_estimate_comparison"]["revised_estimate"], 8.0);
+        assert_eq!(intel["scope_estimate_comparison"]["delta"], 3.0);
+
+        // POST /format-preview with omitted markdown loads full body and flags `- ## Approval rules`
+        let fmt_resp = a
+            .clone()
+            .oneshot(json_req(
+                Method::POST,
+                format!("/product/stories/{}/format-preview", story_a.id),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(fmt_resp.status(), StatusCode::OK);
+        let fmt_json = body_json(fmt_resp).await;
+        assert_eq!(fmt_json["safe_to_publish_lossless"], false);
+
+        // POST /terminology-check with omitted original loads full source body and detects Workspace Member drift
+        let term_resp = a
+            .clone()
+            .oneshot(json_req(
+                Method::POST,
+                format!("/product/stories/{}/terminology-check", story_a.id),
+                serde_json::json!({
+                    "candidate_rewrite_md": "A Team User holds funds until KYB clears."
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(term_resp.status(), StatusCode::OK);
+        let term_json = body_json(term_resp).await;
+        assert!(term_json["drift_count"].as_u64().unwrap() >= 1);
+        assert!(term_json["preserved_rewrite_md"]
+            .as_str()
+            .unwrap()
+            .contains("Workspace Member"));
+
+        // POST /redacted-preview with omitted draft loads full suggested body and masks inline-code token
+        let red_resp = a
+            .clone()
+            .oneshot(json_req(
+                Method::POST,
+                format!("/product/stories/{}/redacted-preview", story_a.id),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(red_resp.status(), StatusCode::OK);
+        let red_json = body_json(red_resp).await;
+        assert!(!red_json["redacted_markdown"]
+            .as_str()
+            .unwrap()
+            .contains("sk-secret1234567890"));
+        assert!(red_json["redacted_markdown"]
+            .as_str()
+            .unwrap()
+            .contains("`[REDACTED:SECRET_TOKEN#1]`"));
+
+        // POST /release-notes-trace with omitted draft loads full body; unfinished AC-1 is tentative, 0% delivered
+        let rel_resp = a
+            .oneshot(json_req(
+                Method::POST,
+                format!("/product/stories/{}/release-notes-trace", story_a.id),
+                serde_json::json!({
+                    "release_notes_md": "- Export monthly invoices."
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rel_resp.status(), StatusCode::OK);
+        let rel_json = body_json(rel_resp).await;
+        assert_eq!(rel_json["links"].as_array().unwrap().len(), 0);
+        assert_eq!(rel_json["tentative_links"].as_array().unwrap().len(), 1);
+        assert_eq!(rel_json["delivered_outcome_coverage_pct"], 0);
     }
 }

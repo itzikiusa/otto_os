@@ -3,6 +3,8 @@
   // before/after diff vs the current source version, and allow publishing
   // back to Jira/Confluence.
   import { product } from '../../lib/stores/product.svelte';
+  import { api } from '../../lib/api/client';
+  import * as issues from '../../lib/api/issues';
   import { toastError } from '../../lib/toastError';
   import type { Poller } from '../../lib/poll';
   import { liveQuery } from '../../lib/live';
@@ -11,8 +13,8 @@
   import { onStoryChange } from './storyReset.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import Icon from '../../lib/components/Icon.svelte';
-  import { renderMarkdown } from '../../lib/md';
-  import DiffView from '../../lib/components/DiffView.svelte';
+  import RewriteDiff from './RewriteDiff.svelte';
+  import RewriteMergeReview from './RewriteMergeReview.svelte';
   import AgentByline from '../../lib/components/AgentByline.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
@@ -20,9 +22,19 @@
   import PublishReviewDialog from './PublishReviewDialog.svelte';
   import { STALE_SUGGESTION, suggestionIsStale } from './publishReview';
   import { confirmer } from '../../lib/confirm.svelte';
-  import { publishConflictMessage } from './publishConflict';
-  import type { ProductStoryVersion } from './types';
+  import {
+    conflictSectionLabels,
+    mergeRequiresManualReview,
+    publishConflictMessage,
+    type ConflictChoice,
+    type StoryMergeResult,
+  } from './publishConflict';
+  import type { IssueFull, ProductStoryDetail, ProductStoryVersion } from './types';
   import { agentProviders, defaultAgentProvider } from '../../lib/providers';
+  import StoryQualityPanel from './intelligence/StoryQualityPanel.svelte';
+  import IssuePreflightPanel from './intelligence/IssuePreflightPanel.svelte';
+  import { issueFieldValues } from './intelligence/issuePreflight';
+  import type { LinkedStoryDoc, TransitionDescriptor } from './intelligence/types';
 
   // The rewrite/tests/inject run spawns an agent CLI session via the live
   // registry, so the provider must be a real registered agent (built-in or
@@ -37,7 +49,18 @@
   // Loaded version bodies
   let sourceVersion = $state<ProductStoryVersion | null>(null);
   let suggestedVersion = $state<ProductStoryVersion | null>(null);
+  let restoredRewriteMd = $state<string | null>(null);
   let loadingBodies = $state(false);
+
+  // 3-way merge preview & explicit conflict resolution state (OT-32.02)
+  let mergePreview = $state<StoryMergeResult | null>(null);
+  let conflictChoices = $state<Record<string, ConflictChoice>>({});
+  let loadingMergePreview = $state(false);
+
+  // Live Jira preflight & linked sibling story data (OT-32.06, OT-32.07, OT-32.10, OT-32.11, OT-32.15, OT-32.25)
+  let remoteIssueFull = $state<IssueFull | null>(null);
+  let remoteTransitions = $state.raw<TransitionDescriptor[]>([]);
+  let linkedStories = $state.raw<LinkedStoryDoc[]>([]);
 
   // Diff view toggle
   let diffView = $state<'split' | 'source' | 'suggested'>('split');
@@ -117,7 +140,6 @@
     pollStartedAt = Date.now();
     pollFailures = 0;
     lastPollError = null;
-    // Immediate first poll, then interval.
     // Immediate first poll, then every POLL_INTERVAL_MS after each settles.
     // `product_changed` (onSectionChange, below) settles it; this chain is
     // a 15 s safety net while events flow, POLL_INTERVAL_MS while they cannot.
@@ -131,6 +153,12 @@
     // Reset local state when story changes.
     sourceVersion = null;
     suggestedVersion = null;
+    restoredRewriteMd = null;
+    mergePreview = null;
+    conflictChoices = {};
+    remoteIssueFull = null;
+    remoteTransitions = [];
+    linkedStories = [];
     clearPoll();
     // Kick off initial load if we have a story.
     if (sid) {
@@ -165,6 +193,63 @@
   /** A failed first load — inline with Retry, never as "no suggestion yet". */
   let loadError = $state<string | null>(null);
 
+  async function loadPreflightContext(owned: () => boolean): Promise<void> {
+    const s = product.detail?.story ?? null;
+    if (!s) return;
+    // Load test runs & open questions so Rewrite never shows stale gaps on direct entry (OT-32.16, OT-32.25).
+    const tasks: Promise<unknown>[] = [
+      product.loadTestcases().catch(() => {}),
+      product.loadQuestions().catch(() => {}),
+    ];
+    // Load same-epic sibling stories' full bodies for shared domain term detection (OT-32.06).
+    const siblings = product.stories.filter(
+      (other) =>
+        other.id !== s.id &&
+        ((s.parent_id && other.parent_id === s.parent_id) ||
+          other.parent_id === s.id ||
+          s.parent_id === other.id),
+    );
+    if (siblings.length > 0) {
+      tasks.push(
+        Promise.allSettled(
+          siblings.slice(0, 8).map((sib) =>
+            api.get<ProductStoryDetail>(`/product/stories/${encodeURIComponent(sib.id)}`),
+          ),
+        ).then((results) => {
+          if (!owned()) return;
+          const docs: LinkedStoryDoc[] = [];
+          for (const res of results) {
+            if (res.status !== 'fulfilled') continue;
+            const d = res.value;
+            const body = d.source?.body_md ?? '';
+            if (body.trim()) {
+              docs.push({ key: d.story.source_key, title: d.story.title, body_md: body });
+            }
+          }
+          linkedStories = docs;
+        }),
+      );
+    }
+    // For Jira stories, load live status, links, fields, and available transitions (OT-32.07/10/11/15/25).
+    if (s.source_kind === 'jira' && s.account_id && s.source_key) {
+      tasks.push(
+        issues
+          .issueFull(s.account_id, s.source_key)
+          .then((full) => {
+            if (owned()) remoteIssueFull = full;
+          })
+          .catch(() => {}),
+        issues
+          .transitions(s.account_id, s.source_key)
+          .then((trs) => {
+            if (owned()) remoteTransitions = trs;
+          })
+          .catch(() => {}),
+      );
+    }
+    await Promise.allSettled(tasks);
+  }
+
   async function initialLoad(): Promise<void> {
     const owned = product.captureSelection();
     try {
@@ -175,6 +260,7 @@
       if (suggested) {
         await loadVersionBodies(suggested);
       }
+      if (owned()) void loadPreflightContext(owned);
     } catch (e) {
       if (owned()) loadError = loadErrorText(e);
     }
@@ -196,6 +282,9 @@
       const fullSuggested = await product.getVersion(suggested.id);
       if (!current()) return;
       suggestedVersion = fullSuggested;
+      restoredRewriteMd = null;
+      mergePreview = null;
+      conflictChoices = {};
 
       // Load source body — use the current source from detail, or fetch by id.
       if (src) {
@@ -239,7 +328,66 @@
   // Refresh just pulled in): publishing it would replace that edit.
   const stale = $derived.by(() => suggestionIsStale(suggestedVersion, product.versions, source));
 
-  async function publish(): Promise<void> {
+  async function fetchMergePreview(
+    versionId: string,
+    bodyMdOverride?: string | null,
+  ): Promise<StoryMergeResult> {
+    const payload =
+      typeof bodyMdOverride === 'string' && bodyMdOverride.length > 0
+        ? { body_md: bodyMdOverride }
+        : {};
+    return api.post<StoryMergeResult>(
+      `/product/versions/${encodeURIComponent(versionId)}/merge-preview`,
+      payload,
+    );
+  }
+
+  interface PublishVersionPayload {
+    body_md?: string;
+    reviewed_remote_body_md?: string;
+    reviewed_remote_version?: number;
+  }
+
+  async function submitPublishVersion(
+    versionId: string,
+    payload?: PublishVersionPayload,
+  ): Promise<void> {
+    const hasPayload =
+      payload &&
+      (payload.body_md !== undefined ||
+        payload.reviewed_remote_body_md !== undefined ||
+        payload.reviewed_remote_version !== undefined);
+    if (hasPayload) {
+      await api.post(`/product/versions/${encodeURIComponent(versionId)}/publish`, payload);
+      return;
+    }
+    await product.publishVersion(versionId);
+  }
+
+  function applyRestoredTerminology(restoredMd: string): void {
+    restoredRewriteMd = restoredMd;
+    toasts.info(
+      'User terminology restored',
+      'Review the updated local rewrite before publishing; original draft stays intact.',
+    );
+  }
+
+  const activeRewriteMd = $derived(restoredRewriteMd ?? suggestedVersion?.body_md ?? '');
+  const remoteFixtureMd = $derived.by(() => {
+    const liveDesc = remoteIssueFull?.description_md?.trim() ?? '';
+    if (liveDesc && liveDesc !== (sourceVersion?.body_md ?? '').trim()) return liveDesc;
+    if (
+      sourceVersion?.body_md &&
+      suggestedVersion &&
+      sourceVersion.version_no > suggestedVersion.version_no
+    ) {
+      return sourceVersion.body_md;
+    }
+    return null;
+  });
+  const currentIssueFields = $derived(issueFieldValues(remoteIssueFull));
+
+  async function publish(resolvedOverrideMd?: string): Promise<void> {
     if (!suggestedVersion || publishing) return;
     // Publish exactly the version the user confirmed: a `product_changed`
     // poll can swap `suggestedVersion` to n+1 while the dialog is open, and
@@ -250,6 +398,65 @@
       toasts.warn('Not published', 'This suggestion belongs to another story — reopen Rewrite and try again.');
       return;
     }
+
+    const restoredLocalMd =
+      typeof restoredRewriteMd === 'string' && restoredRewriteMd.length > 0
+        ? restoredRewriteMd
+        : null;
+
+    // OT-32.02: fetch read-only 3-way merge preview before publishing so
+    // disjoint remote edits appear in the confirmed text and overlapping
+    // conflicts require explicit hunk-by-hunk review.
+    let preview: StoryMergeResult | null = null;
+    if (
+      resolvedOverrideMd === undefined &&
+      story?.source_kind !== 'draft' &&
+      typeof fetchMergePreview === 'function'
+    ) {
+      loadingMergePreview = true;
+      try {
+        preview = await fetchMergePreview(v.id, restoredLocalMd);
+      } catch {
+        preview = null;
+      } finally {
+        loadingMergePreview = false;
+      }
+      if (!owned()) return;
+      if (preview && mergeRequiresManualReview(preview)) {
+        mergePreview = preview;
+        conflictChoices = {};
+        toasts.warn(
+          'Merge conflict detected',
+          `Review conflicting sections (${conflictSectionLabels(preview).join(', ')}) before publishing.`,
+        );
+        return;
+      }
+      if (preview && preview.status === 'auto_merged') {
+        mergePreview = preview;
+      }
+    }
+
+    const reviewedPreview = resolvedOverrideMd !== undefined ? mergePreview : preview;
+    const baseText =
+      resolvedOverrideMd ??
+      (preview?.status === 'auto_merged' ? preview.merged.body_md : null) ??
+      (restoredLocalMd ?? (typeof activeRewriteMd === 'string' && activeRewriteMd ? activeRewriteMd : v.body_md ?? ''));
+
+    const extraNotes: string[] = [];
+    if (suggestionIsStale(v, product.versions, source)) {
+      extraNotes.push(
+        `${STALE_SUGGESTION}. Publishing suggested v${v.version_no} replaces the current ${targetNoun} of ${targetShort}, including any change made there after this suggestion was written.`,
+      );
+    }
+    if (preview?.status === 'auto_merged') {
+      extraNotes.push(
+        `Remote disjoint changes were merged (${preview.summary}). Review the full merged text below before publishing.`,
+      );
+    }
+    if (restoredLocalMd) {
+      extraNotes.push('Includes restored user terminology from your local review.');
+    }
+
     // WHERE (site + issue/page) and the FULL text sent — not its first lines.
     const ok = await publishReview.ask({
       owner: 'rewrite',
@@ -257,11 +464,9 @@
       title: `Overwrite ${targetShort}?`,
       where: targetLabel,
       url: story?.url,
-      what: v.body_md ?? '',
+      what: baseText,
       who: 'Everyone who can see it; Jira/Confluence notify its watchers.',
-      note: suggestionIsStale(v, product.versions, source)
-        ? `${STALE_SUGGESTION}. Publishing suggested v${v.version_no} replaces the current ${targetNoun} of ${targetShort}, including any change made there after this suggestion was written.`
-        : null,
+      note: extraNotes.length > 0 ? extraNotes.join(' ') : null,
       danger: true,
     });
     if (!ok) return;
@@ -272,7 +477,36 @@
     publishing = true;
     let conflict: string | null = null;
     try {
-      await product.publishVersion(v.id);
+      const reviewedRemoteBodyMd = reviewedPreview?.remote_body_md;
+      const reviewedRemoteVersion = reviewedPreview?.remote_version;
+      const bodyModified =
+        resolvedOverrideMd !== undefined ||
+        restoredLocalMd !== null ||
+        preview?.status === 'auto_merged' ||
+        baseText !== (v.body_md ?? '');
+      const publishPayload: PublishVersionPayload | undefined =
+        bodyModified ||
+        reviewedRemoteBodyMd !== undefined ||
+        reviewedRemoteVersion !== undefined
+          ? {
+              body_md: baseText,
+              ...(reviewedRemoteBodyMd !== undefined
+                ? { reviewed_remote_body_md: reviewedRemoteBodyMd }
+                : {}),
+              ...(reviewedRemoteVersion !== undefined
+                ? { reviewed_remote_version: reviewedRemoteVersion }
+                : {}),
+            }
+          : undefined;
+      if (typeof submitPublishVersion === 'function') {
+        await submitPublishVersion(v.id, publishPayload);
+      } else if (publishPayload) {
+        await api.post(`/product/versions/${encodeURIComponent(v.id)}/publish`, publishPayload);
+      } else {
+        await product.publishVersion(v.id);
+      }
+      mergePreview = null;
+      conflictChoices = {};
       toasts.success('Published', 'Suggested version published back to source.');
     } catch (e) {
       conflict = publishConflictMessage(e);
@@ -280,25 +514,34 @@
     } finally {
       publishing = false;
     }
-    // Edited in Jira/Confluence since the last sync: offer the refresh that
-    // makes the new text the base, instead of a raw error.
-    if (conflict && (await confirmer.ask(conflict, { title: 'Changed since the last sync', confirmLabel: 'Refresh', danger: false })) && owned()) {
-      try {
-        await product.refresh();
-        if (owned()) await initialLoad();
-      } catch (e) {
-        toastError('Couldn’t refresh the story', e);
+    // Edited in Jira/Confluence since the last sync: fetch the 3-way merge
+    // preview if available so both sides of conflicting paragraphs are shown,
+    // and offer Refresh.
+    if (conflict && owned()) {
+      if (typeof fetchMergePreview === 'function') {
+        try {
+          const livePreview = await fetchMergePreview(v.id, restoredLocalMd);
+          if (owned() && livePreview) {
+            mergePreview = livePreview;
+            conflictChoices = {};
+          }
+        } catch {
+          // Fall through to Refresh prompt below.
+        }
+      }
+      if (
+        (await confirmer.ask(conflict, { title: 'Changed since the last sync', confirmLabel: 'Refresh', danger: false })) &&
+        owned()
+      ) {
+        try {
+          await product.refresh();
+          if (owned()) await initialLoad();
+        } catch (e) {
+          toastError('Couldn’t refresh the story', e);
+        }
       }
     }
   }
-
-  // Rendered markdown for the two panes.
-  const renderedSource = $derived(
-    sourceVersion?.body_md ? renderMarkdown(sourceVersion.body_md) : ''
-  );
-  const renderedSuggested = $derived(
-    suggestedVersion?.body_md ? renderMarkdown(suggestedVersion.body_md) : ''
-  );
 </script>
 
 <!-- One ALWAYS-mounted live region for progress-check failures: a region
@@ -381,60 +624,43 @@
           </div>
         </section>
 
-        <!-- Diff view toggle -->
-        <div class="view-toggle-row">
-          <span class="field-label">View</span>
-          <div class="segmented" role="group" aria-label="Diff view">
-            <button class:active={diffView === 'split'} aria-pressed={diffView === 'split'} onclick={() => (diffView = 'split')}>Word diff</button>
-            <button class:active={diffView === 'source'} aria-pressed={diffView === 'source'} onclick={() => (diffView = 'source')}>Source only</button>
-            <button class:active={diffView === 'suggested'} aria-pressed={diffView === 'suggested'} onclick={() => (diffView = 'suggested')}>Suggested only</button>
-          </div>
-        </div>
+        <RewriteDiff {sourceVersion} {suggestedVersion} {activeRewriteMd} bind:diffView />
 
-        <!-- Word-level diff using the shared DiffView component (T3) -->
-        {#if diffView === 'split'}
-          <div class="diff-wrap rw-card">
-            <div class="pane-header diff-pane-header">
-              <span class="pane-label source-label">Source{sourceVersion ? ` v${sourceVersion.version_no}` : ''}</span>
-              <span class="pane-label suggested-label">Suggested v{suggestedVersion.version_no}</span>
-            </div>
-            <DiffView
-              before={sourceVersion?.body_md ?? ''}
-              after={suggestedVersion?.body_md ?? ''}
-              mode="split"
-              contextLines={4}
-            />
-          </div>
-        {:else if diffView === 'source'}
-          <div class="single-pane rw-card">
-            <div class="pane-header">
-              <span class="pane-label source-label">Source</span>
-              {#if sourceVersion}
-                <span class="pane-meta">v{sourceVersion.version_no}</span>
-              {/if}
-            </div>
-            <div class="md-body">
-              {#if renderedSource}
-                {@html renderedSource}
-              {:else}
-                <span class="muted">No source content.</span>
-              {/if}
-            </div>
-          </div>
-        {:else}
-          <div class="single-pane rw-card">
-            <div class="pane-header">
-              <span class="pane-label suggested-label">Suggested</span>
-              <span class="pane-meta">v{suggestedVersion.version_no}</span>
-            </div>
-            <div class="md-body">
-              {#if renderedSuggested}
-                {@html renderedSuggested}
-              {:else}
-                <span class="muted">No suggested content.</span>
-              {/if}
-            </div>
-          </div>
+        <!-- Pass 5 quality, terminology preservation, formatting loss & preflight checks -->
+        {#if story}
+          <StoryQualityPanel
+            storyKey={story.source_key}
+            storyTitle={story.title}
+            localDraftMd={activeRewriteMd}
+            originalDraftMd={sourceVersion?.body_md ?? ''}
+            {remoteFixtureMd}
+            {linkedStories}
+            existingTestTitles={product.testcaseRuns[0]?.cases.map((c) => c.title) ?? []}
+            onApplyRestoredRewrite={applyRestoredTerminology}
+          />
+          <IssuePreflightPanel
+            storyId={story.id}
+            storyKey={story.source_key}
+            localStage={story.stage}
+            remoteStatus={remoteIssueFull?.status ?? ''}
+            localDraftMd={activeRewriteMd}
+            {remoteFixtureMd}
+            links={remoteIssueFull?.links ?? []}
+            transitions={remoteTransitions}
+            currentFields={currentIssueFields}
+            openQuestions={product.questions}
+          />
+        {/if}
+
+        {#if mergePreview}
+          <RewriteMergeReview
+            {mergePreview}
+            bind:conflictChoices
+            {targetShort}
+            {publishing}
+            {publish}
+            refresh={() => void product.refresh().then(() => initialLoad())}
+          />
         {/if}
 
         <!-- Publish sits AFTER the diff: review what changes first, then
@@ -446,8 +672,8 @@
               v{suggestedVersion.version_no}, for everyone who can see it.
               {#if sourceVersion}Otto keeps the current text as source v{sourceVersion.version_no}.{/if}
             </p>
-            <button class="btn danger" onclick={publish} disabled={publishing} data-testid="rw-publish-btn">
-              {publishing ? 'Publishing…' : `Overwrite ${targetShort}…`}
+            <button class="btn danger" onclick={() => void publish()} disabled={publishing || loadingMergePreview} data-testid="rw-publish-btn">
+              {loadingMergePreview ? 'Checking remote changes…' : publishing ? 'Publishing…' : `Overwrite ${targetShort}…`}
             </button>
           </section>
         {/if}
@@ -458,184 +684,22 @@
 {/if}
 
 <style>
-  .muted {
-    padding: 24px 0;
-    font-size: var(--fs-m);
-    color: var(--text-dim);
-    font-style: italic;
-  }
-  .rewrite-tab {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    max-width: min(1100px, 92vw);
-    width: 100%;
-  }
-
-  /* ── Card ────────────────────────────────────────────────────── */
-  .rw-card {
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    padding: 12px 14px;
-    background: var(--surface);
-  }
-
-  /* ── Generate panel ──────────────────────────────────────────── */
-  .gen-row {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    flex-wrap: wrap;
-  }
-  .provider-wrap {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-  .field-label {
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: .06em;
-    color: var(--text-dim);
-    white-space: nowrap;
-  }
-  .rw-sel {
-    width: auto;
-    font-size: var(--fs-s);
-  }
+  .muted { padding: 24px 0; font-size: var(--fs-m); color: var(--text-dim); font-style: italic; }
+  .rewrite-tab { display: flex; flex-direction: column; gap: 12px; max-width: min(1100px, 92vw); width: 100%; }
+  .rw-card { border: 1px solid var(--border); border-radius: var(--radius-m); padding: 12px 14px; background: var(--surface); }
+  .gen-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .provider-wrap { display: flex; align-items: center; gap: 6px; }
+  .field-label, .cn-label { font-size: var(--fs-xs); font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--text-dim); }
+  .field-label { white-space: nowrap; }
+  .rw-sel { width: auto; font-size: var(--fs-s); }
   .poll-error { font-size: var(--fs-xs); color: var(--warning); overflow-wrap: anywhere; }
-  .polling-indicator {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    font-style: italic;
-  }
-
-  /* ── Version metadata card ───────────────────────────────────── */
-  .vm-row {
-    display: flex;
-    align-items: flex-start;
-    gap: 12px;
-    flex-wrap: wrap;
-  }
-  .vm-info {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 120px;
-  }
-  .vm-label {
-    font-size: var(--fs-m);
-    font-weight: 600;
-    color: var(--text);
-  }
-  .change-notes {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 200px;
-  }
-  .cn-label {
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: .06em;
-    color: var(--text-dim);
-  }
-  .cn-body {
-    font-size: var(--fs-m);
-    color: var(--text);
-    line-height: 1.5;
-    font-style: italic;
-  }
-
-  /* ── Publish (below the diff) ────────────────────────────────── */
-  .vm-stale {
-    font-size: var(--fs-s);
-    color: var(--warning);
-  }
-  .rw-publish {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    flex-wrap: wrap;
-    padding: 12px 14px;
-  }
-  .rw-publish-text {
-    flex: 1;
-    min-width: 220px;
-    margin: 0;
-    font-size: var(--fs-s);
-    line-height: 1.5;
-    color: var(--text-dim);
-  }
-
-  /* ── View toggle row ─────────────────────────────────────────── */
-  .view-toggle-row {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }
-  /* ── DiffView wrapper (split word-diff view, T3) ────────────── */
-  .diff-wrap {
-    padding: 0;
-    overflow: hidden;
-    min-height: 300px;
-  }
-  .diff-pane-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 8px 14px 6px;
-    border-bottom: 1px solid var(--border);
-    background: var(--surface);
-  }
-  .pane-header {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 8px 12px 6px;
-    border-bottom: 1px solid var(--border);
-    background: var(--surface);
-    flex-shrink: 0;
-  }
-  .pane-label {
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: .06em;
-    padding: 2px 8px;
-    border-radius: 999px;
-  }
-  .source-label {
-    background: color-mix(in srgb, var(--text-dim) 15%, transparent);
-    color: var(--text-dim);
-  }
-  /* Suggested is agent-written, not "selected": neutral, marked by its label. */
-  .suggested-label {
-    background: var(--surface-2);
-    color: var(--text);
-    border: 1px solid var(--border);
-  }
-  .pane-meta {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
-
-  /* ── Single pane ─────────────────────────────────────────────── */
-  .single-pane {
-    display: flex;
-    flex-direction: column;
-    gap: 0;
-    padding: 0;
-    overflow: hidden;
-  }
-  .single-pane .pane-header {
-    border-bottom: 1px solid var(--border);
-    padding: 8px 14px 6px;
-  }
-  .single-pane .md-body {
-    padding: 14px 16px;
-  }
+  .polling-indicator { font-size: var(--fs-xs); color: var(--text-dim); font-style: italic; }
+  .vm-row { display: flex; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+  .vm-info { display: flex; flex-direction: column; gap: 2px; min-width: 120px; }
+  .vm-label { font-size: var(--fs-m); font-weight: 600; color: var(--text); }
+  .change-notes { flex: 1; display: flex; flex-direction: column; gap: 2px; min-width: 200px; }
+  .cn-body { font-size: var(--fs-m); color: var(--text); line-height: 1.5; font-style: italic; }
+  .vm-stale { font-size: var(--fs-s); color: var(--warning); }
+  .rw-publish { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 12px 14px; }
+  .rw-publish-text { flex: 1; min-width: 220px; margin: 0; font-size: var(--fs-s); line-height: 1.5; color: var(--text-dim); }
 </style>

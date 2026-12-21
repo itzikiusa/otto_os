@@ -2,7 +2,22 @@
 //! materialisation, proof assembly and the findings read-models.
 
 use super::*;
+pub(crate) use otto_review::pipeline::{
+    clear_pending_resume_coverage, load_agent_claim_meta, persist_review_coverage_snapshot,
+    read_agent_raw_claim_meta, record_completed_resume_coverage, record_single_agent_claim_meta,
+};
+use otto_review::pipeline::{prepare_reviewer_diff, resolve_causal_pr_diff, ReviewData};
 use otto_review::restart::materialize_review_diff;
+
+impl ReviewData for ServerCtx {
+    fn review_runs(&self) -> &otto_state::ReviewsRepo {
+        &self.reviews_store
+    }
+
+    fn review_settings(&self) -> otto_state::SettingsRepo {
+        otto_state::SettingsRepo::new(self.pool.clone())
+    }
+}
 
 /// Load ReviewConfig from settings or fall back to the default. The default
 /// config's reviewers and summarizer follow the resolved default agent; a
@@ -258,6 +273,11 @@ pub(crate) async fn run_review_core(
         .await?;
     ctx.findings_store.freeze_prior(review_id, &[]).await?;
     user_ctx.push_str(&prior_context);
+
+    let raw_diff_for_coverage = diff_text;
+    let (diff_text, gen_cap_decisions) =
+        prepare_reviewer_diff(ctx, repo_id, &raw_diff_for_coverage, &mut user_ctx).await;
+
     let diff_path = materialize_review_diff(&ctx.reviews_store, review_id, &diff_text).await?;
     let (changed_files, lines) = otto_review::scope::diff_scale(&diff_text);
     let changed_lines = lines as usize;
@@ -393,26 +413,8 @@ pub(crate) async fn run_review_core(
     // even claude falls back to the inlined prompt text).
     let review_skills_dir = stage_all_review_skills(&ctx.context_library).await;
 
-    // Each reviewer watches its OWN cancel flag (the per-agent Stop button).
-    // Whole-review cancel trips every per-agent flag too, so review-level
-    // semantics are unchanged; pre-tripping here closes the race where cancel
-    // lands between set_agents and this registration. EVERY flag is registered
-    // before the first spawn (R3): the spawns are staggered below, and a Stop
-    // during the stagger must still reach the reviewers not started yet.
-    let agent_cancels: Vec<CancelGuard> = (0..run_count)
-        .map(|i| {
-            let guard = register_review_agent_cancel(&ctx.review_agent_cancels, review_id, i);
-            if cancel_flag
-                .as_ref()
-                .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
-            {
-                guard
-                    .flag()
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-            guard
-        })
-        .collect();
+    let agent_cancels =
+        register_reviewer_cancels(ctx, review_id, run_count, cancel_flag.as_deref());
 
     let threads = review_threads(ctx, Some(&cfg)).await;
     let prepared = otto_review::prompts::prepare_reviewer_prompts(
@@ -483,17 +485,8 @@ pub(crate) async fn run_review_core(
         });
     }
 
-    // Collect each agent's findings for the summarizer (each task already
-    // persisted its own live state, so a panicked task just yields no findings).
-    let mut agent_findings: Vec<Vec<otto_core::domain::ReviewFinding>> =
-        vec![Vec::new(); run_count];
-    while let Some(joined) = set.join_next().await {
-        if let Ok((i, res)) = joined {
-            if !res.errored {
-                agent_findings[i] = res.findings;
-            }
-        }
-    }
+    let agent_findings =
+        otto_review::pipeline::collect_reviewer_results(ctx, review_id, set, run_count).await;
     // Every reviewer has finished (stopped ones included) — drop their flags.
     drop(agent_cancels);
 
@@ -506,6 +499,26 @@ pub(crate) async fn run_review_core(
     {
         tracing::info!(review = %review_id, "review cancelled — skipping summarizer/persist");
         return Ok(());
+    }
+
+    // OT-15.02 & OT-15.19: Build and persist the real file + reviewer coverage
+    // map (omitted ranges + failed reviewers + reviewed text vs skipped binary
+    // breakdown + generated-file cap decisions) BEFORE summarization so both
+    // gaps are surfaced and available for targeted resume.
+    {
+        let reviewer_states_snap = {
+            let g = states.lock().await;
+            g[..run_count.min(g.len())].to_vec()
+        };
+        let _ = persist_review_coverage_snapshot(
+            ctx,
+            review_id,
+            &raw_diff_for_coverage,
+            &reviewer_states_snap,
+            Some(&scope_plan),
+            &gen_cap_decisions,
+        )
+        .await;
     }
 
     // 4–7. Summarize the per-agent findings and persist comments + workflow
@@ -527,58 +540,51 @@ pub(crate) async fn run_review_core(
     )
     .await;
 
-    // 8. The review is over: the reviewers' sessions are autonomous, nobody
-    //    types into them again, and each holds a PTY plus the CLI's whole fd
-    //    footprint. Suspend/kill them (and drop the per-lens scratch files)
-    //    whether the summarizer succeeded or not.
+    teardown_review_sessions(ctx, review_id, &states, threads.as_ref(), result.is_ok()).await;
+    result
+}
+
+/// Suspend/kill reviewer sessions and clean up per-lens scratch files once a
+/// review finishes (whether summarization succeeded or failed).
+async fn teardown_review_sessions(
+    ctx: &ServerCtx,
+    review_id: &Id,
+    states: &otto_review::session::SharedStates,
+    threads: Option<&otto_review::thread_run::Threads>,
+    succeeded: bool,
+) {
     let session_ids: Vec<String> = {
         let g = states.lock().await;
         g.iter().filter_map(|s| s.session_id.clone()).collect()
     };
     otto_review::session::stop_review_sessions(&ctx.manager, &session_ids).await;
     otto_review::session::remove_all_lens_findings_files_async(review_id.to_string()).await;
-    if let (Some(t), Ok(()), Ok((_, rows))) = (
-        &threads,
-        &result,
-        ctx.reviews_store.review_agents(review_id).await,
-    ) {
-        t.finished(&rows).await;
+    let Some(threads) = threads.filter(|_| succeeded) else {
+        return;
+    };
+    if let Ok((_, rows)) = ctx.reviews_store.review_agents(review_id).await {
+        threads.finished(&rows).await;
     }
-    result
 }
 
-/// Resolve the immutable merge-base..HEAD diff for a PR review and append the
-/// scope notice to `user_ctx`.
-async fn resolve_causal_pr_diff(
-    repo_path: &str,
-    branches: Option<&ReviewBranches>,
-    user_ctx: &mut String,
-) -> Result<(String, String, String)> {
-    let destination = branches
-        .map(|b| b.dest.as_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            Error::Invalid(
-                "PR target branch is unavailable; causal scope cannot be established".into(),
-            )
-        })?;
-    let git = otto_git::LocalGit::new(repo_path);
-    let remote_target = format!("origin/{destination}");
-    let target = if git.rev_parse(&remote_target).await.is_ok() {
-        remote_target
-    } else {
-        destination.to_string()
-    };
-    let causal = git.causal_review_diff(&target).await?;
-    {
-        use std::fmt::Write as _;
-        let _ = write!(
-            user_ctx,
-            "\nCausal PR scope is immutable merge-base {} to reviewed HEAD {}. The complete diff is in the supplied file; read in chunks as needed. Target-tip commits and worktree dirt are excluded.\n",
-            causal.base_sha, causal.head_sha
-        );
-    }
-    Ok((causal.text, causal.base_sha, causal.head_sha))
+/// Register all Stop targets before the first staggered spawn. A whole-review
+/// cancellation may have arrived between seeding agent rows and registration.
+fn register_reviewer_cancels(
+    ctx: &ServerCtx,
+    review_id: &Id,
+    run_count: usize,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+) -> Vec<CancelGuard> {
+    use std::sync::atomic::Ordering;
+    (0..run_count)
+        .map(|i| {
+            let guard = register_review_agent_cancel(&ctx.review_agent_cancels, review_id, i);
+            if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
+                guard.flag().store(true, Ordering::SeqCst);
+            }
+            guard
+        })
+        .collect()
 }
 
 /// Flags stop work immediately; the durable status covers daemon/retry paths

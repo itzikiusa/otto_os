@@ -14,6 +14,7 @@
   import { router } from '../../../lib/router.svelte';
   import type { UsageStatus, UsageSummary } from '../../../lib/api/usage.svelte';
   import { home, type HomeBox } from '../home.svelte';
+  import { refreshWidget } from './widgetQueue';
   import { freshness, poll, type Poller } from './poll';
   import LoadState from '../../../lib/components/LoadState.svelte';
 
@@ -109,7 +110,7 @@
   }
 
   let poller: Poller | null = null;
-  const fresh = freshness(load);
+  const fresh = freshness(signal => refreshWidget(() => load(signal), signal));
   $effect(() => {
     const key = String(days);
     if (!active) return;

@@ -144,6 +144,23 @@ pub fn api_router(ctx: Arc<dyn SessionsCtx>) -> Router {
         .route("/sessions/{id}/archive", post(archive_session))
         .route("/sessions/{id}/unarchive", post(unarchive_session))
         .route("/sessions/{id}/kill", post(kill_session))
+        // Verified process tree inspection + selective PID stop (OT-05.03).
+        .route("/sessions/{id}/processes", get(inspect_session_processes))
+        .route(
+            "/sessions/{id}/stop-processes",
+            post(stop_session_processes),
+        )
+        // Trusted input origin activity trail (OT-05.14).
+        .route("/sessions/{id}/input-trail", get(get_session_input_trail))
+        // Build-scoped stay-awake holds (OT-05.15).
+        .route(
+            "/sessions/{id}/stay-awake",
+            get(get_session_stay_awake).post(set_session_stay_awake),
+        )
+        .route(
+            "/sessions/{id}/stay-awake/build-exit",
+            post(release_session_build_stay_awake),
+        )
         // Live terminal screen as plain text (Home "Otto School" monitors).
         .route("/sessions/{id}/screen", get(session_screen))
         // Static segment beats the `{id}` capture in axum's route priority.
@@ -860,6 +877,175 @@ async fn kill_session(
     ensure_agent_may_control(auth.as_ref().map(|a| &a.0), &session)?;
     ctx.manager().kill_session(&id).await?;
     Ok(Json(ctx.manager().get(&id).await?))
+}
+
+#[derive(serde::Serialize)]
+struct InspectProcessesResp {
+    target: crate::process_tree::SessionTreeTarget,
+    snapshots: Vec<crate::process_tree::ProcessSnapshot>,
+    plan: crate::process_tree::SessionStopPlan,
+}
+
+/// GET /sessions/{id}/processes — live OS process tree with verified ownership (OT-05.03).
+async fn inspect_session_processes(
+    State(ctx): State<Arc<dyn SessionsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(id): Path<Id>,
+) -> ApiResult<Json<InspectProcessesResp>> {
+    let session = ctx.manager().get(&id).await?;
+    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session, WorkspaceRole::Viewer).await?;
+    let (target, snapshots, plan) = ctx.manager().inspect_process_tree(&id).await?;
+    Ok(Json(InspectProcessesResp {
+        target,
+        snapshots,
+        plan,
+    }))
+}
+
+#[derive(serde::Deserialize)]
+struct StopProcessesReq {
+    selected_pids: Vec<u32>,
+}
+
+/// POST /sessions/{id}/stop-processes — revalidate ownership and signal only
+/// explicitly selected verified-owned PIDs (OT-05.03).
+async fn stop_session_processes(
+    State(ctx): State<Arc<dyn SessionsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+    Path(id): Path<Id>,
+    Json(req): Json<StopProcessesReq>,
+) -> ApiResult<Json<crate::process_tree::SelectiveStopReport>> {
+    let session = ctx.manager().get(&id).await?;
+    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session, WorkspaceRole::Editor).await?;
+    ensure_agent_may_control(auth.as_ref().map(|a| &a.0), &session)?;
+    let report = ctx
+        .manager()
+        .stop_selected_processes(&id, &req.selected_pids)
+        .await?;
+    Ok(Json(report))
+}
+
+#[derive(serde::Serialize)]
+struct InputTrailResp {
+    entries: Vec<crate::session_p5::InputTrailEntry>,
+}
+
+/// GET /sessions/{id}/input-trail — redacted input origin trail (OT-05.14).
+async fn get_session_input_trail(
+    State(ctx): State<Arc<dyn SessionsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(id): Path<Id>,
+) -> ApiResult<Json<InputTrailResp>> {
+    let session = ctx.manager().get(&id).await?;
+    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session, WorkspaceRole::Viewer).await?;
+    Ok(Json(InputTrailResp {
+        entries: ctx.manager().input_trail_entries(&id),
+    }))
+}
+
+#[derive(serde::Serialize)]
+struct StayAwakeResp {
+    scope: crate::session_p5::StayAwakeScope,
+    keeps_awake: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct SetStayAwakeReq {
+    mode: String,
+    #[serde(default)]
+    build_id: Option<String>,
+    #[serde(default)]
+    command: Option<String>,
+}
+
+/// GET /sessions/{id}/stay-awake — current build-scoped stay-awake state (OT-05.15).
+async fn get_session_stay_awake(
+    State(ctx): State<Arc<dyn SessionsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(id): Path<Id>,
+) -> ApiResult<Json<StayAwakeResp>> {
+    let session = ctx.manager().get(&id).await?;
+    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session, WorkspaceRole::Viewer).await?;
+    let scope = ctx.manager().stay_awake_scope(&id);
+    let keeps_awake = ctx.manager().has_build_stay_awake(&id);
+    Ok(Json(StayAwakeResp { scope, keeps_awake }))
+}
+
+/// POST /sessions/{id}/stay-awake — arm or clear a build-scoped stay-awake hold (OT-05.15).
+async fn set_session_stay_awake(
+    State(ctx): State<Arc<dyn SessionsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+    Path(id): Path<Id>,
+    Json(req): Json<SetStayAwakeReq>,
+) -> ApiResult<Json<StayAwakeResp>> {
+    let session = ctx.manager().get(&id).await?;
+    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session, WorkspaceRole::Editor).await?;
+    ensure_agent_may_control(auth.as_ref().map(|a| &a.0), &session)?;
+    let scope = match req.mode.as_str() {
+        "until_build_exits" => {
+            let build_id = req
+                .build_id
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("build-{}", uuid::Uuid::new_v4()));
+            let command = req
+                .command
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "Current build".to_string());
+            ctx.manager()
+                .arm_stay_awake_until_build_exits(&id, build_id, command)
+        }
+        "off" => {
+            ctx.manager().clear_stay_awake(&id);
+            crate::session_p5::StayAwakeScope::Off
+        }
+        other => {
+            return Err(ApiErr(Error::Invalid(format!(
+                "unsupported stay-awake mode: {other}"
+            ))));
+        }
+    };
+    let keeps_awake = ctx.manager().has_build_stay_awake(&id);
+    Ok(Json(StayAwakeResp { scope, keeps_awake }))
+}
+
+#[derive(serde::Deserialize)]
+struct BuildExitReq {
+    #[serde(default)]
+    build_id: Option<String>,
+    #[serde(default)]
+    exit_code: i32,
+}
+
+#[derive(serde::Serialize)]
+struct BuildExitResp {
+    released: bool,
+    scope: crate::session_p5::StayAwakeScope,
+    keeps_awake: bool,
+}
+
+/// POST /sessions/{id}/stay-awake/build-exit — release build-scoped hold on exit (OT-05.15).
+async fn release_session_build_stay_awake(
+    State(ctx): State<Arc<dyn SessionsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Option<Extension<AuthContext>>,
+    Path(id): Path<Id>,
+    Json(req): Json<BuildExitReq>,
+) -> ApiResult<Json<BuildExitResp>> {
+    let session = ctx.manager().get(&id).await?;
+    ensure_session_owner_or_admin(ctx.as_ref(), &user, &session, WorkspaceRole::Editor).await?;
+    ensure_agent_may_control(auth.as_ref().map(|a| &a.0), &session)?;
+    let released =
+        ctx.manager()
+            .release_stay_awake_on_build_exit(&id, req.build_id.as_deref(), req.exit_code);
+    let scope = ctx.manager().stay_awake_scope(&id);
+    let keeps_awake = ctx.manager().has_build_stay_awake(&id);
+    Ok(Json(BuildExitResp {
+        released,
+        scope,
+        keeps_awake,
+    }))
 }
 
 /// Body for `POST /sessions/bulk`.

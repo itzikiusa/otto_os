@@ -175,7 +175,7 @@
   const hasRawError = $derived(Object.keys(rawDrafts).length > 0);
   const phoneSheetDirty = $derived(phoneDraftDirty || (!!phoneDraft && !!rawDrafts[phoneDraft.id]));
   const hasUnsaved = $derived(dirty || instructionsDirty || phoneDraftDirty || hasRawError);
-  $effect(() => guardUnsaved(() => hasUnsaved || triggerDraftDirty, { what: wf ? `“${wf.name}”` : 'this workflow' }));
+  $effect(() => guardUnsaved(() => hasUnsaved || triggerDraftDirty, { what: wf ? `“${wf.name}”` : 'this workflow', saving: () => saving }));
 
   const selected = $derived(selectedId ? graph.nodes.find((n) => n.id === selectedId) ?? null : null);
   const activeStep = $derived(phone && phoneDraft ? phoneDraft : selected);
@@ -733,7 +733,7 @@
               <EditorProblemsBar {problems} {onlyWarnings} showProblems={true} />
             {/if}
             {#key activeStep.id}
-              <StepInspector node={activeStep} {graph} {types} wsId={wf.workspace_id} {pickers} {defaultProvider} workflowName={wf.name} onedit={edit} onzoom={(field, label) => (zoom = { field, label })} onduplicate={(id) => void duplicateNode(id)} ondelete={deleteNode} rawDraft={rawDrafts[activeStep.id] ?? null} onrawchange={(d) => setRawDraft(activeStep.id, d)} />
+              <StepInspector node={activeStep} onsource={phone ? (phoneSheetDirty ? undefined : openSheet) : focusProblem} {graph} {types} wsId={wf.workspace_id} {pickers} {defaultProvider} workflowName={wf.name} onedit={edit} onzoom={(field, label) => (zoom = { field, label })} onduplicate={(id) => void duplicateNode(id)} ondelete={deleteNode} rawDraft={rawDrafts[activeStep.id] ?? null} onrawchange={(d) => setRawDraft(activeStep.id, d)} />
             {/key}
           {:else if selectedEdge}
             {#key selectedEdge.id}

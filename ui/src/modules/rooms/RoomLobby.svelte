@@ -7,6 +7,7 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import {loadErrorText} from '../../lib/loadError';
+  import LocalMicTest from './LocalMicTest.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import { api } from '../../lib/api/client';
@@ -134,7 +135,7 @@
   {#if review}
     <p class="destination" tabindex="-1" bind:this={hostLine}>Connect to {review.origin}?</p>
     <p class="destination">Room <bdi dir="ltr">{review.roomId}</bdi></p>
-    <p>Your display name and room activity will be shared with this host and admitted participants.</p>
+    <LocalMicTest /><p>Your display name and room activity will be shared with this host and admitted participants.</p>
   {:else}
     <label>Invitation link <input bind:this={invitationInput} dir="ltr" type="url" bind:value={link} oninput={() => joinError = ''} placeholder="https://host/#/room/…" autocomplete="off" spellcheck="false" /></label>
     <p>You will see the destination before connecting.</p>

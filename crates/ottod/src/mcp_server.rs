@@ -4,7 +4,7 @@
 //! restricted `kind='mcp'` token (minted in the MCP Control Plane UI). It speaks
 //! newline-delimited JSON-RPC 2.0 and exposes the `otto.*` tools. Every
 //! `tools/call` is forwarded to `POST /api/v1/mcp/otto-tools/invoke`, which is the
-//! ONLY route the restricted token may reach — the control plane governs (enabled?
+//! sole tool execution route. The control plane governs (enabled?
 //! allowlisted? dangerous→approval?), audits, and executes each call. `tools/list`
 //! reflects the currently-enabled tool set from `GET /api/v1/mcp/otto-server`.
 //!
@@ -31,7 +31,88 @@ use crate::config::Config;
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const CALL_TIMEOUT: Duration = Duration::from_secs(35);
 
+/// One stdio process serves one client. Display metadata is advisory. The
+/// daemon still authenticates the connection using its scoped bearer token.
+struct ClientInfo {
+    instance: String,
+    headers: std::sync::OnceLock<reqwest::header::HeaderMap>,
+    contacted: std::sync::atomic::AtomicBool,
+}
+
+impl Default for ClientInfo {
+    fn default() -> Self {
+        Self {
+            instance: uuid::Uuid::new_v4().to_string(),
+            headers: std::sync::OnceLock::new(),
+            contacted: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+impl ClientInfo {
+    fn initialize(&self, msg: &Value) {
+        self.headers.get_or_init(|| {
+            let mut headers = reqwest::header::HeaderMap::new();
+            for (field, header) in [
+                ("name", "x-otto-client-name"),
+                ("version", "x-otto-client-version"),
+            ] {
+                let Some(text) = msg["params"]["clientInfo"][field].as_str() else {
+                    continue;
+                };
+                let text = text.trim();
+                if (1..=96).contains(&text.len())
+                    && text.is_ascii()
+                    && !text.bytes().any(|b| b.is_ascii_control())
+                {
+                    if let Ok(value) = reqwest::header::HeaderValue::from_str(text) {
+                        headers.insert(header, value);
+                    }
+                }
+            }
+            headers
+        });
+    }
+
+    fn tag(
+        &self,
+        request: reqwest::RequestBuilder,
+        transport: &'static str,
+    ) -> reqwest::RequestBuilder {
+        self.contacted
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let request = request
+            .header("x-otto-client-transport", transport)
+            .header("x-otto-client-instance-id", &self.instance);
+        match self.headers.get() {
+            Some(headers) => request.headers(headers.clone()),
+            None => request,
+        }
+    }
+
+    /// Only local helpers may retire explicitly. Crash and disconnect recovery
+    /// uses the daemon's lease expiry, including when the daemon is upgrading.
+    async fn retire_local(&self, http: &reqwest::Client, base: &str, token: &str) {
+        if !self.contacted.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let url = format!(
+            "{}/api/v1/mcp/sessions/{}/retire",
+            base.trim_end_matches('/'),
+            self.instance
+        );
+        let _ = http
+            .post(url)
+            .header("x-otto-client-instance-id", &self.instance)
+            .bearer_auth(token)
+            .timeout(Duration::from_secs(1))
+            .send()
+            .await;
+    }
+}
+
 struct Ctx {
+    client_info: ClientInfo,
     http: reqwest::Client,
     base: String,
     token: String,
@@ -72,8 +153,8 @@ impl Ctx {
     async fn get_json(&self, path: &str) -> Result<Value, String> {
         let url = format!("{}/api/v1{}", self.base.trim_end_matches('/'), path);
         let resp = self
-            .http
-            .get(&url)
+            .client_info
+            .tag(self.http.get(&url), "local_stdio")
             .bearer_auth(&self.token)
             .send()
             .await
@@ -92,8 +173,8 @@ impl Ctx {
     async fn post_json(&self, path: &str, body: &Value, within: Duration) -> Result<Value, String> {
         let url = format!("{}/api/v1{}", self.base.trim_end_matches('/'), path);
         let resp = self
-            .http
-            .post(&url)
+            .client_info
+            .tag(self.http.post(&url), "local_stdio")
             .bearer_auth(&self.token)
             .timeout(within)
             .json(body)
@@ -286,6 +367,9 @@ async fn handle(ctx: &Ctx, msg: Value) -> Option<Value> {
     // anything: an id-less `tools/call` used to run the governed tool with
     // nobody receiving its result, then reply with `"id": null`.
     id.as_ref()?;
+    if method == "initialize" {
+        ctx.client_info.initialize(&msg);
+    }
     match method {
         "initialize" => Some(rpc_ok(
             id.unwrap_or(Value::Null),
@@ -334,6 +418,7 @@ fn local_client(profiles: Option<String>) -> Result<Ctx, String> {
         .build()
         .map_err(|e| format!("build http client: {e}"))?;
     Ok(Ctx {
+        client_info: ClientInfo::default(),
         http,
         base,
         token,
@@ -367,6 +452,19 @@ pub async fn run() -> Result<(), String> {
         None => Bridge::Local(local_client(profiles)?),
     };
 
+    let result = serve(&bridge).await;
+    match bridge {
+        Bridge::Local(ctx) => {
+            ctx.client_info
+                .retire_local(&ctx.http, &ctx.base, &ctx.token)
+                .await
+        }
+        Bridge::Remote(client) => client.retire().await,
+    }
+    result
+}
+
+async fn serve(bridge: &Bridge) -> Result<(), String> {
     let stdin = tokio::io::stdin();
     let mut reader = BufReader::new(stdin);
     let mut stdout = tokio::io::stdout();
@@ -424,7 +522,7 @@ pub async fn run() -> Result<(), String> {
                 continue;
             }
         };
-        let response = match &bridge {
+        let response = match bridge {
             Bridge::Local(ctx) => handle(ctx, msg).await,
             Bridge::Remote(client) => client.handle(msg).await,
         };
@@ -528,6 +626,7 @@ mod tests {
     fn ctx() -> Ctx {
         // Nothing listens here: a request that went out would fail, not hang.
         Ctx {
+            client_info: ClientInfo::default(),
             http: reqwest::Client::new(),
             base: "http://127.0.0.1:9".into(),
             token: "t".into(),
@@ -544,6 +643,71 @@ mod tests {
         assert_eq!(handle(&ctx(), ping).await, None);
         let req = json!({"jsonrpc": "2.0", "id": 7, "method": "ping"});
         assert_eq!(handle(&ctx(), req).await.unwrap()["id"], 7);
+    }
+
+    #[tokio::test]
+    async fn stdio_identity_follows_each_client_from_initialize_to_catalog_and_call() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = axum::Router::new().fallback(
+            move |uri: axum::http::Uri, headers: axum::http::HeaderMap| {
+                tx.send((uri.path().to_owned(), headers)).unwrap();
+                async { axum::Json(json!({"enabled":["otto.list_repos"],"executed":true})) }
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut instances = std::collections::HashSet::new();
+        for name in ["claude-code", "codex-cli", "claude-code"] {
+            let c = Ctx {
+                base: base.clone(),
+                http: reqwest::Client::builder().no_proxy().build().unwrap(),
+                ..ctx()
+            };
+            let init = json!({"id":1,"method":"initialize","params":{
+                "clientInfo":{"name":name,"version":"1.0"}
+            }});
+            handle(&c, init).await.unwrap();
+            handle(&c, json!({"id":2,"method":"tools/list"}))
+                .await
+                .unwrap();
+            let call = json!({"id":3,"method":"tools/call","params":{"name":"otto.list_repos"}});
+            let reply = handle(&c, call).await.unwrap();
+            assert_eq!(reply["result"]["isError"], false);
+            let instance = &c.client_info.instance;
+            assert!(instances.insert(instance.clone()));
+            c.client_info.retire_local(&c.http, &c.base, &c.token).await;
+            for path in [
+                "/api/v1/mcp/otto-server/enabled",
+                "/api/v1/mcp/otto-tools/invoke",
+            ] {
+                let (actual, headers) = rx.try_recv().unwrap();
+                assert_eq!(actual, path);
+                assert_eq!(headers["x-otto-client-instance-id"], instance.as_str());
+                assert_eq!(headers["x-otto-client-name"], name);
+                assert_eq!(headers["x-otto-client-version"], "1.0");
+                assert_eq!(headers["x-otto-client-transport"], "local_stdio");
+                assert_eq!(headers["authorization"], "Bearer t");
+            }
+            let (actual, headers) = rx.try_recv().unwrap();
+            assert_eq!(actual, format!("/api/v1/mcp/sessions/{instance}/retire"));
+            assert_eq!(headers["x-otto-client-instance-id"], instance.as_str());
+            assert_eq!(headers["authorization"], "Bearer t");
+        }
+        server.abort();
+    }
+
+    #[test]
+    fn malformed_client_metadata_cannot_break_outbound_requests() {
+        let info = ClientInfo::default();
+        info.initialize(&json!({"params":{"clientInfo":{"name":"bad\r\nx-injected: yes","version":"v".repeat(97)}}}));
+        let req = info
+            .tag(ctx().http.get("http://127.0.0.1/"), "local_stdio")
+            .build()
+            .unwrap();
+        assert!(!req.headers().contains_key("x-otto-client-name"));
+        assert!(!req.headers().contains_key("x-otto-client-version"));
+        assert!(!req.headers().contains_key("x-injected"));
     }
 
     #[test]
@@ -637,6 +801,7 @@ mod tests {
         let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let c = Ctx {
+            client_info: ClientInfo::default(),
             http: reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())

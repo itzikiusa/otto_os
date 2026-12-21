@@ -548,6 +548,376 @@ fn format_shell_fallback(content: &str) -> String {
     out
 }
 
+/// One formatter configuration layer ordered from highest to lowest precedence (OT-16.14).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FormatterScopeLayer {
+    pub scope: String,
+    pub source_label: String,
+    pub settings: BTreeMap<String, String>,
+}
+
+/// Reported setting key where two or more formatter scopes disagree.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FormatterScopeConflict {
+    pub key: String,
+    pub effective_value: String,
+    pub winning_scope: String,
+    pub overridden_values: Vec<(String, String)>,
+}
+
+/// Compare formatter settings across precedence-ordered scopes and return every
+/// key whose effective value overrides a conflicting lower-precedence setting (OT-16.14).
+pub fn inspect_formatter_scope_conflicts(
+    ordered_layers: &[FormatterScopeLayer],
+) -> Vec<FormatterScopeConflict> {
+    let mut keys: Vec<String> = Vec::new();
+    for layer in ordered_layers {
+        for k in layer.settings.keys() {
+            if !keys.contains(k) {
+                keys.push(k.clone());
+            }
+        }
+    }
+    keys.sort();
+
+    let mut conflicts = Vec::new();
+    for key in keys {
+        let mut winner: Option<(&str, &str)> = None;
+        let mut overridden: Vec<(String, String)> = Vec::new();
+        for layer in ordered_layers {
+            let Some(val) = layer.settings.get(&key) else {
+                continue;
+            };
+            match winner {
+                None => winner = Some((layer.scope.as_str(), val.as_str())),
+                Some((_, win_val)) if win_val != val.as_str() => {
+                    overridden.push((layer.scope.clone(), val.clone()));
+                }
+                Some(_) => {}
+            }
+        }
+        if let Some((win_scope, win_val)) = winner.filter(|_| !overridden.is_empty()) {
+            conflicts.push(FormatterScopeConflict {
+                key,
+                effective_value: win_val.to_string(),
+                winning_scope: win_scope.to_string(),
+                overridden_values: overridden,
+            });
+        }
+    }
+    conflicts
+}
+
+fn editorconfig_section_matches(section: &str, file_name: &str, rel_path: &str) -> bool {
+    let trimmed = section.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed == "*" {
+        return true;
+    }
+    // Expand simple `{a,b,c}` brace groups
+    let patterns: Vec<String> =
+        if let (Some(open), Some(close)) = (trimmed.find('{'), trimmed.find('}')) {
+            if open < close {
+                let prefix = &trimmed[..open];
+                let suffix = &trimmed[close + 1..];
+                trimmed[open + 1..close]
+                    .split(',')
+                    .map(|part| format!("{prefix}{}{suffix}", part.trim()))
+                    .collect()
+            } else {
+                vec![trimmed.to_string()]
+            }
+        } else {
+            vec![trimmed.to_string()]
+        };
+    let target = if trimmed.contains('/') {
+        rel_path
+    } else {
+        file_name
+    };
+    patterns.iter().any(|pat| {
+        if let Some(ext) = pat.strip_prefix("*.") {
+            target
+                .rsplit_once('.')
+                .is_some_and(|(_, e)| e.eq_ignore_ascii_case(ext))
+        } else if pat.contains('*') {
+            let parts: Vec<&str> = pat.split('*').collect();
+            let mut rest = target;
+            for (idx, part) in parts.iter().enumerate() {
+                if part.is_empty() {
+                    continue;
+                }
+                if idx == 0 {
+                    let Some(next) = rest.strip_prefix(part) else {
+                        return false;
+                    };
+                    rest = next;
+                } else if idx == parts.len() - 1 {
+                    if !rest.ends_with(part) {
+                        return false;
+                    }
+                    rest = "";
+                } else if let Some(pos) = rest.find(part) {
+                    rest = &rest[pos + part.len()..];
+                } else {
+                    return false;
+                }
+            }
+            true
+        } else {
+            target.eq_ignore_ascii_case(pat)
+        }
+    })
+}
+
+fn parse_editorconfig_settings(
+    text: &str,
+    file_name: &str,
+    rel_path: &str,
+) -> (bool, BTreeMap<String, String>) {
+    let mut is_root = false;
+    let mut active_section: Option<String> = None;
+    let mut matched = false;
+    let mut settings = BTreeMap::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let sec = line[1..line.len() - 1].trim().to_string();
+            matched = editorconfig_section_matches(&sec, file_name, rel_path);
+            active_section = Some(sec);
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim().to_ascii_lowercase();
+        if active_section.is_none() {
+            if key == "root" && val == "true" {
+                is_root = true;
+            }
+            continue;
+        }
+        if !matched {
+            continue;
+        }
+        match key.as_str() {
+            "indent_style"
+            | "indent_size"
+            | "tab_width"
+            | "end_of_line"
+            | "insert_final_newline"
+            | "trim_trailing_whitespace"
+            | "max_line_length" => {
+                settings.insert(key, val);
+            }
+            _ => {}
+        }
+    }
+    (is_root, settings)
+}
+
+/// Inspect real on-disk formatter configuration layers for `file_path` under `project_root`
+/// (`.editorconfig` nearest-first up to `project_root`, `.prettierrc*`, `biome.json`,
+/// `rustfmt.toml`, plus user IDE preferences) and return both the resolved layers and
+/// every detected conflict via [`inspect_formatter_scope_conflicts`] (OT-16.14).
+#[allow(clippy::disallowed_methods)]
+pub fn inspect_file_formatter_layers(
+    project_root: &std::path::Path,
+    file_path: &std::path::Path,
+    user_tab_size: Option<u32>,
+    user_indent_style: Option<&str>,
+    user_eol: Option<&str>,
+) -> (Vec<FormatterScopeLayer>, Vec<FormatterScopeConflict>) {
+    let Ok(canon_root) = project_root.canonicalize() else {
+        return (Vec::new(), Vec::new());
+    };
+    let Some(canon_file) = otto_core::secret_paths::canonicalize_prospective(file_path) else {
+        return (Vec::new(), Vec::new());
+    };
+    let Ok(relative) = canon_file.strip_prefix(&canon_root) else {
+        return (Vec::new(), Vec::new());
+    };
+    // Never start the ancestor walk at the parent of the project itself.
+    let Some(file_name) = relative.file_name().and_then(|n| n.to_str()) else {
+        return (Vec::new(), Vec::new());
+    };
+    let rel_path = relative.to_string_lossy().replace('\\', "/");
+
+    // Each config can itself be a symlink. Apply the same project and
+    // protected-file checks as navigation, without any SDK search roots.
+    let read_config = |path: &std::path::Path| {
+        super::navigation::read_confined_nav_file(
+            path,
+            std::slice::from_ref(&canon_root),
+            &[],
+            false,
+        )
+        .map(|(_, text)| text)
+    };
+
+    let mut layers: Vec<FormatterScopeLayer> = Vec::new();
+
+    // 1. Walk `.editorconfig` files from the file's directory up to `canon_root`.
+    let mut ec_merged: BTreeMap<String, String> = BTreeMap::new();
+    let mut ec_sources: Vec<String> = Vec::new();
+    let mut cur_dir = canon_file.parent().map(std::path::Path::to_path_buf);
+    while let Some(dir) = cur_dir {
+        let candidate = dir.join(".editorconfig");
+        if let Some(text) = read_config(&candidate) {
+            let (is_root, found) = parse_editorconfig_settings(&text, file_name, &rel_path);
+            if !found.is_empty() {
+                let label = candidate
+                    .strip_prefix(&canon_root)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| candidate.display().to_string());
+                ec_sources.push(label);
+                for (k, v) in found {
+                    ec_merged.entry(k).or_insert(v);
+                }
+            }
+            if is_root {
+                break;
+            }
+        }
+        if dir == canon_root {
+            break;
+        }
+        cur_dir = dir.parent().map(std::path::Path::to_path_buf);
+    }
+    if !ec_merged.is_empty() {
+        layers.push(FormatterScopeLayer {
+            scope: "editorconfig".into(),
+            source_label: ec_sources.join(", "),
+            settings: ec_merged,
+        });
+    }
+
+    // 2. Project formatter config files (`.prettierrc`, `.prettierrc.json`, `biome.json`, `rustfmt.toml`).
+    for name in [".prettierrc", ".prettierrc.json"] {
+        let p = canon_root.join(name);
+        if let Some(text) = read_config(&p) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                let mut settings = BTreeMap::new();
+                if let Some(w) = val.get("tabWidth").and_then(|v| v.as_u64()) {
+                    settings.insert("indent_size".into(), w.to_string());
+                }
+                if let Some(tabs) = val.get("useTabs").and_then(|v| v.as_bool()) {
+                    settings.insert(
+                        "indent_style".into(),
+                        if tabs { "tab" } else { "space" }.into(),
+                    );
+                }
+                if let Some(eol) = val.get("endOfLine").and_then(|v| v.as_str()) {
+                    settings.insert("end_of_line".into(), eol.to_ascii_lowercase());
+                }
+                if let Some(pw) = val.get("printWidth").and_then(|v| v.as_u64()) {
+                    settings.insert("max_line_length".into(), pw.to_string());
+                }
+                if !settings.is_empty() {
+                    layers.push(FormatterScopeLayer {
+                        scope: "prettier".into(),
+                        source_label: name.into(),
+                        settings,
+                    });
+                    break;
+                }
+            }
+        }
+    }
+
+    let biome = canon_root.join("biome.json");
+    if let Some(text) = read_config(&biome) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(fmt) = val.get("formatter") {
+                let mut settings = BTreeMap::new();
+                if let Some(w) = fmt.get("indentWidth").and_then(|v| v.as_u64()) {
+                    settings.insert("indent_size".into(), w.to_string());
+                }
+                if let Some(style) = fmt.get("indentStyle").and_then(|v| v.as_str()) {
+                    settings.insert("indent_style".into(), style.to_ascii_lowercase());
+                }
+                if let Some(eol) = fmt.get("lineEnding").and_then(|v| v.as_str()) {
+                    settings.insert("end_of_line".into(), eol.to_ascii_lowercase());
+                }
+                if let Some(lw) = fmt.get("lineWidth").and_then(|v| v.as_u64()) {
+                    settings.insert("max_line_length".into(), lw.to_string());
+                }
+                if !settings.is_empty() {
+                    layers.push(FormatterScopeLayer {
+                        scope: "project_formatter".into(),
+                        source_label: "biome.json".into(),
+                        settings,
+                    });
+                }
+            }
+        }
+    }
+
+    let rustfmt = canon_root.join("rustfmt.toml");
+    if file_name.ends_with(".rs") {
+        if let Some(text) = read_config(&rustfmt) {
+            let mut settings = BTreeMap::new();
+            for line in text.lines() {
+                let t = line.trim();
+                if let Some((k, v)) = t.split_once('=') {
+                    let key = k.trim();
+                    let val = v.trim().trim_matches('"');
+                    match key {
+                        "tab_spaces" => {
+                            settings.insert("indent_size".into(), val.into());
+                        }
+                        "hard_tabs" => {
+                            settings.insert(
+                                "indent_style".into(),
+                                if val == "true" { "tab" } else { "space" }.into(),
+                            );
+                        }
+                        "max_width" => {
+                            settings.insert("max_line_length".into(), val.into());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !settings.is_empty() {
+                layers.push(FormatterScopeLayer {
+                    scope: "project_formatter".into(),
+                    source_label: "rustfmt.toml".into(),
+                    settings,
+                });
+            }
+        }
+    }
+
+    // 3. User IDE Editor Preferences layer.
+    let mut user_settings = BTreeMap::new();
+    if let Some(ts) = user_tab_size {
+        user_settings.insert("indent_size".into(), ts.to_string());
+    }
+    if let Some(style) = user_indent_style.filter(|s| !s.trim().is_empty()) {
+        user_settings.insert("indent_style".into(), style.to_ascii_lowercase());
+    }
+    if let Some(eol) = user_eol.filter(|s| !s.trim().is_empty()) {
+        user_settings.insert("end_of_line".into(), eol.to_ascii_lowercase());
+    }
+    if !user_settings.is_empty() {
+        layers.push(FormatterScopeLayer {
+            scope: "user_ide".into(),
+            source_label: "IDE Editor Preferences".into(),
+            settings: user_settings,
+        });
+    }
+
+    let conflicts = inspect_formatter_scope_conflicts(&layers);
+    (layers, conflicts)
+}
+
 #[cfg(test)]
 mod trust_tests {
     use super::*;
@@ -582,5 +952,127 @@ mod trust_tests {
         let expected_sh = "if true; then\n  echo hi\n\n\nelse\n  echo bye\nfi\n";
         assert_eq!(format_shell_fallback(sh_in), expected_sh);
         assert_eq!(format_shell_fallback("   \n\n"), "");
+    }
+
+    #[test]
+    fn formatter_scope_conflicts_report_winning_and_overridden_scopes() {
+        let layers = vec![
+            FormatterScopeLayer {
+                scope: "editorconfig".into(),
+                source_label: ".editorconfig".into(),
+                settings: BTreeMap::from([
+                    ("indent_size".into(), "4".into()),
+                    ("end_of_line".into(), "lf".into()),
+                ]),
+            },
+            FormatterScopeLayer {
+                scope: "prettier".into(),
+                source_label: ".prettierrc".into(),
+                settings: BTreeMap::from([
+                    ("indent_size".into(), "2".into()),
+                    ("end_of_line".into(), "lf".into()),
+                ]),
+            },
+            FormatterScopeLayer {
+                scope: "user_ide".into(),
+                source_label: "IDE Preferences".into(),
+                settings: BTreeMap::from([("indent_size".into(), "2".into())]),
+            },
+        ];
+
+        let conflicts = inspect_formatter_scope_conflicts(&layers);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].key, "indent_size");
+        assert_eq!(conflicts[0].effective_value, "4");
+        assert_eq!(conflicts[0].winning_scope, "editorconfig");
+        assert_eq!(
+            conflicts[0].overridden_values,
+            vec![
+                ("prettier".to_string(), "2".to_string()),
+                ("user_ide".to_string(), "2".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn inspect_file_formatter_layers_reads_editorconfig_and_flags_ide_mismatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(
+            root.join(".editorconfig"),
+            "root = true\n\n[*.ts]\nindent_style = space\nindent_size = 4\nend_of_line = lf\n",
+        )
+        .unwrap();
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let file = src.join("billing.ts");
+        std::fs::write(&file, "export const x = 1;\n").unwrap();
+
+        let (layers, conflicts) =
+            inspect_file_formatter_layers(root, &file, Some(2), Some("space"), Some("lf"));
+        assert_eq!(layers.len(), 2);
+        assert_eq!(layers[0].scope, "editorconfig");
+        assert_eq!(
+            layers[0].settings.get("indent_size").map(String::as_str),
+            Some("4")
+        );
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].key, "indent_size");
+        assert_eq!(conflicts[0].effective_value, "4");
+        assert_eq!(conflicts[0].winning_scope, "editorconfig");
+    }
+
+    #[test]
+    fn formatter_layers_stop_at_the_project_for_an_unsaved_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(tmp.path().join(".editorconfig"), "[*]\nindent_size=9\n").unwrap();
+        std::fs::write(root.join(".editorconfig"), "[*.rs]\nindent_style=tab\n").unwrap();
+        let inspect =
+            |file: &std::path::Path| inspect_file_formatter_layers(&root, file, None, None, None).0;
+        assert!(inspect(&root).is_empty());
+        assert!(inspect(&root.join("../new.rs")).is_empty());
+        assert!(inspect(&tmp.path().join("new.rs")).is_empty());
+        let layers = inspect(&root.join("missing/new.rs"));
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0].settings["indent_style"], "tab");
+        assert!(!layers[0].settings.contains_key("indent_size"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn formatter_layers_confine_file_and_config_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        for (name, text) in [
+            (".editorconfig", "[*]\nindent_size=9\n"),
+            (".prettierrc", r#"{"tabWidth":9}"#),
+            (".prettierrc.json", r#"{"tabWidth":9}"#),
+            ("biome.json", r#"{"formatter":{"indentWidth":9}}"#),
+            ("rustfmt.toml", "tab_spaces = 9"),
+        ] {
+            let outside = tmp.path().join(name);
+            std::fs::write(&outside, text).unwrap();
+            symlink(outside, root.join(name)).unwrap();
+        }
+        let inspect =
+            |file: &str| inspect_file_formatter_layers(&root, &root.join(file), None, None, None).0;
+        assert!(inspect("new.rs").is_empty());
+
+        // A legitimate in-project config must still be ignored for escaping files.
+        std::fs::write(root.join("local.toml"), "tab_spaces = 2").unwrap();
+        std::fs::remove_file(root.join("rustfmt.toml")).unwrap();
+        symlink("local.toml", root.join("rustfmt.toml")).unwrap();
+        assert_eq!(inspect("new.rs")[0].settings["indent_size"], "2");
+        let outside = tmp.path().join("outside.rs");
+        std::fs::write(&outside, "").unwrap();
+        symlink(outside, root.join("link.rs")).unwrap();
+        symlink(tmp.path(), root.join("link")).unwrap();
+        assert!(inspect("link.rs").is_empty());
+        assert!(inspect("link/new.rs").is_empty());
     }
 }

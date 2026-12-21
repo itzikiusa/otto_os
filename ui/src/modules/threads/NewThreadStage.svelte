@@ -45,8 +45,13 @@
   // Null until the person picks: the folder then follows the workspace as it
   // loads (newThreadDefaults.ts), so a late workspace never leaves the stage
   // silently in the home folder.
-  let pickedCwd = $state<string | null>(null);
-  let pickedAccess = $state<RuntimeAccessMode | null>(null);
+  let { starter = null }: { starter?: { provider: string; account: string; request: number } | null } = $props();
+  // The opening prompt is consumed immediately. Keep its choices for this
+  // draft only, leaving the person's usual model and account untouched.
+  const seed = untrack(() => starter);
+  const pick = $derived(seed?.request === threads.draftRequestSeq && threads.draftWorkspaceId === ws.currentId ? seed : null);
+  let pickedCwd = $state<string | null>(untrack(() => seed ? threads.draftCwd : null));
+  let pickedAccess = $state<RuntimeAccessMode | null>(seed ? 'approval-required' : null);
   let useScratch = $state(false);
   let cwdError = $state('');
   let folderPicker = $state(false);
@@ -493,7 +498,9 @@
       cwd={cleanCwd}
       pickerStart={homePath}
       draftKey={stageDraftKey}
-      rememberScope="threads:{targetWs}"
+      defaultProvider={pick?.provider}
+      initialAccount={pick?.account}
+      rememberScope={pick ? undefined : 'threads:' + targetWs}
       error={cwdError}
       {accessMode}
       onaccess={(m) => (pickedAccess = m)}

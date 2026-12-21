@@ -132,7 +132,7 @@ impl MemoryService {
 
     /// Probe FTS5 once and cache the result; subsequent calls are a cheap atomic
     /// read. Returns whether FTS5-backed keyword search is available.
-    async fn fts_ready(&self) -> bool {
+    pub(crate) async fn fts_ready(&self) -> bool {
         match self.fts.load(Ordering::Relaxed) {
             FTS_YES => true,
             FTS_NO => false,
@@ -461,19 +461,39 @@ impl MemoryService {
         Ok((links, neighbors))
     }
 
+    /// Best-effort lookup of the workspace's `root_path` from SQLite so
+    /// freshness verification and recall rehearsal stay strictly bound to this
+    /// project without requiring an out-of-crate callback.
+    pub(crate) async fn workspace_root_path(&self, ws: &str) -> Option<std::path::PathBuf> {
+        if self.remote.is_some() {
+            return None;
+        }
+        let raw: Option<String> =
+            sqlx::query_scalar("SELECT root_path FROM workspaces WHERE id = ?")
+                .bind(ws)
+                .fetch_optional(self.pool())
+                .await
+                .ok()
+                .flatten();
+        raw.map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+    }
+
     /// Keyword search (FTS5, → LIKE fallback), re-ranked, annotated with a
     /// structured "why selected" reason per hit. The legacy `semantic`/`hybrid`
     /// modes are accepted and execute the same keyword path (tolerant contract
     /// for existing callers; vectors are gone).
     pub async fn search(&self, ws: &str, q: MemoryQuery) -> Result<Vec<MemoryHit>> {
-        self.search_inner(ws, q, true).await
+        self.search_inner(ws, q, true, true).await
     }
 
-    async fn search_inner(
+    pub(crate) async fn search_inner(
         &self,
         ws: &str,
         mut q: MemoryQuery,
         bump_access: bool,
+        persist_quarantine: bool,
     ) -> Result<Vec<MemoryHit>> {
         q.k = if q.k == 0 { 20 } else { q.k.min(200) };
         if let Some(r) = &self.remote {
@@ -482,7 +502,11 @@ impl MemoryService {
         let limit = q.k;
         let text = q.text.clone().unwrap_or_default();
 
-        let has_post_filters = q.scope.is_some() || !q.tags.is_empty() || !q.entities.is_empty();
+        let has_post_filters = q.scope.is_some()
+            || !q.tags.is_empty()
+            || !q.entities.is_empty()
+            || q.language.is_some()
+            || q.repository.is_some();
         let fetch_limit = if has_post_filters {
             (limit * 8).max(200)
         } else {
@@ -509,6 +533,13 @@ impl MemoryService {
         } else {
             self.repo.search_keyword(ws, &text, &kf).await?
         };
+        // Resolve the workspace root once for live code-freshness verification
+        // (OT-07.03) when automatic recall is active.
+        let ws_root = if !q.include_inactive {
+            self.workspace_root_path(ws).await.filter(|p| p.is_dir())
+        } else {
+            None
+        };
         // The search already returned full rows — rank them directly (this used
         // to re-`get` every hit: up to k*4 point queries per search, ~480 per
         // `recall_brief`).
@@ -520,9 +551,30 @@ impl MemoryService {
         let keyword_reason_label =
             (!trimmed_text.is_empty()).then(|| format!("matched \"{trimmed_text}\""));
         let mut hits: Vec<MemoryHit> = Vec::with_capacity(kw.len());
+        let mut to_quarantine: Vec<(String, Vec<crate::freshness::InvalidationReason>)> =
+            Vec::new();
         for (i, (m, _)) in kw.into_iter().enumerate() {
             let base = 1.0 / (1.0 + i as f32);
-            if !q.include_inactive && !m.active {
+            if !q.include_inactive
+                && (!m.active
+                    || m.state
+                        .eq_ignore_ascii_case(crate::governance::STATE_QUARANTINED)
+                    || m.state
+                        .eq_ignore_ascii_case(crate::governance::STATE_CONTRADICTED)
+                    || m.state.eq_ignore_ascii_case(crate::governance::STATE_STALE)
+                    || crate::curate::is_expired_temporary_decision(&m)
+                    || crate::curate::is_unapproved_or_rejected_correction(&m))
+            {
+                continue;
+            }
+            if !q.include_scratch && crate::curate::is_excluded_from_injection(&m) {
+                continue;
+            }
+            if !crate::curate::matches_language_and_repository(
+                &m,
+                q.language.as_deref(),
+                q.repository.as_deref(),
+            ) {
                 continue;
             }
             // Sharing: hide other users' private memories.
@@ -565,6 +617,18 @@ impl MemoryService {
             {
                 continue;
             }
+            // OT-07.03: Live code-reference freshness verification on eligible
+            // candidates. Invalidated notes are excluded immediately and routed
+            // into persistent quarantine when `persist_quarantine` is true.
+            if let Some(ref root) = ws_root {
+                let verdict = crate::freshness::verify_memory_freshness(&m, root);
+                if !verdict.is_fresh() {
+                    if persist_quarantine {
+                        to_quarantine.push((m.id.clone(), verdict.reasons().to_vec()));
+                    }
+                    continue;
+                }
+            }
             let scope_match =
                 q.story_id.is_some() && q.story_id.as_deref() == m.story_id.as_deref();
             let sig = RerankSignals {
@@ -574,15 +638,40 @@ impl MemoryService {
                 salience: m.salience,
                 scope_match,
             };
-            let score = rerank_score(base, &sig, q.recency_half_life_days.unwrap_or(30.0));
+            let canonical_boost = if crate::curate::is_canonical_decision(&m) {
+                0.35
+            } else {
+                0.0
+            };
+            let score = rerank_score(base, &sig, q.recency_half_life_days.unwrap_or(30.0))
+                + canonical_boost;
 
-            // Explainability: why did this surface?
-            let mut reasons: Vec<ContextReason> = Vec::with_capacity(2);
-            if let Some(ref label) = keyword_reason_label {
-                reasons.push(ContextReason::new("keyword", label.clone(), 1.0));
+            // Explainability: why did this surface? (OT-07.20)
+            let mut reasons: Vec<ContextReason> = Vec::with_capacity(4);
+            if !trimmed_text.is_empty() {
+                let expl = crate::curate::explain_recall_match(trimmed_text, &m);
+                if !expl.matched_terms.is_empty() {
+                    reasons.push(ContextReason::new("keyword", expl.summary.clone(), 1.0));
+                    for tm in expl.matched_terms {
+                        reasons.push(ContextReason::new(
+                            "term_match",
+                            format!("term '{}' matched in {}", tm.term, tm.matched_in.join("+")),
+                            tm.weight,
+                        ));
+                    }
+                } else if let Some(ref label) = keyword_reason_label {
+                    reasons.push(ContextReason::new("keyword", label.clone(), 1.0));
+                }
             }
             if scope_match {
                 reasons.push(ContextReason::new("scope", "same story", 0.15));
+            }
+            if canonical_boost > 0.0 {
+                reasons.push(ContextReason::new(
+                    "canonical",
+                    "canonical team decision",
+                    canonical_boost,
+                ));
             }
             if reasons.is_empty() {
                 reasons.push(ContextReason::new("keyword", "ranked by relevance", base));
@@ -597,6 +686,15 @@ impl MemoryService {
             });
             if hits.len() >= limit * 3 {
                 break;
+            }
+        }
+        // Persist any code-freshness invalidations discovered during automatic
+        // recall so subsequent searches/refreshes see persistent quarantine state.
+        if persist_quarantine && !to_quarantine.is_empty() {
+            for (mid, reasons) in to_quarantine {
+                if let Err(e) = self.quarantine_memory(ws, &mid, &reasons).await {
+                    tracing::warn!(workspace_id = %ws, memory_id = %mid, error = %e, "auto-quarantine failed");
+                }
             }
         }
         hits.sort_by(|a, b| b.score.total_cmp(&a.score));
@@ -664,6 +762,7 @@ impl MemoryService {
                     ..Default::default()
                 },
                 false,
+                true,
             )
             .await?;
         let saturated = combined.len() >= COMBINED_K;
@@ -698,6 +797,7 @@ impl MemoryService {
                                 ..Default::default()
                             },
                             false,
+                            true,
                         )
                         .await?;
                 }

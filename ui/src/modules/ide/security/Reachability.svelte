@@ -1,47 +1,80 @@
 <script lang="ts">
   import type { SecurityFinding } from '../../../lib/api/types';
   import { matchEvidence } from './reportEvidence';
+  import { assessFindingReachabilityCertainty } from './reportQualityProvenance';
+  import { applyRepoMoveMapping } from './reportQualityStore';
+  import type { RepoMoveMapping } from './reportQualityGovernance';
   import { reachLabels, reachState, severityLabel, traceLocation } from './securityViewModel';
 
-  let { finding, onOpen, traceRoots }: {
+  interface SkippedEngineNote {
+    engine: string;
+    reason: string;
+    failed: boolean;
+  }
+
+  let {
+    finding,
+    onOpen,
+    traceRoots,
+    skipped = [],
+    scannedRoots = [],
+    repoMoves = [],
+  }: {
     finding: SecurityFinding;
     traceRoots: readonly (string | null)[];
+    skipped?: readonly SkippedEngineNote[];
+    scannedRoots?: readonly string[];
+    repoMoves?: readonly RepoMoveMapping[];
     onOpen: (finding: SecurityFinding) => void;
   } = $props();
 
   const state = $derived(reachState(finding));
   const evidence = $derived(finding.reachability);
   const match = $derived(matchEvidence(finding));
-  const explanation = {
-    dependency_only: 'The scanner found an affected dependency. A path from your code has not been established.',
-    flow_reported: 'The analyzer reported these locations in sequence. Runtime execution depends on the inputs and configuration.',
-    called: 'The Go call graph contains a path to the affected symbol in this build.',
-    no_call_found: 'The Go symbol scan found no call in this build. Other build tags and dynamic dispatch may differ. Review the upgrade.',
-  };
+  // Single canonical certainty decision shared with ReportQualityModal & Rust (OT-18.16).
+  const certainty = $derived(assessFindingReachabilityCertainty(finding, skipped, scannedRoots));
+  const downgradedNoCall = $derived(
+    state === 'no_call_found' && certainty.certainty === 'reachability_unavailable',
+  );
+  const summaryLabel = $derived(
+    downgradedNoCall
+      ? 'Reachability unavailable'
+      : state === 'unknown'
+        ? `${match.label} · ${match.gap}`
+        : reachLabels[state],
+  );
+  const explanationText = $derived(
+    downgradedNoCall
+      ? certainty.explanation
+      : state === 'unknown'
+        ? match.explanation
+        : certainty.explanation,
+  );
 </script>
 
 <details class="reach">
   <summary>
-    {state === 'unknown' ? match.label + ' · ' + match.gap : reachLabels[state]}
-    {#if state === 'no_call_found' && finding.original_severity}
+    {summaryLabel}
+    {#if state === 'no_call_found' && !downgradedNoCall && finding.original_severity}
       · {severityLabel(finding.original_severity)} severity → {severityLabel(finding.severity)} priority
     {/if}
     {#if evidence?.steps.length} · {evidence.steps.length} steps{/if}
     {#if evidence?.truncated} · Partial trace{/if}
   </summary>
-  <p>{state === 'unknown' ? match.explanation : explanation[state]}</p>
-  {#if state === 'dependency_only'}
+  <p>{explanationText}</p>
+  {#if state === 'dependency_only' || downgradedNoCall}
     <p>Check the deployed version, runtime provider and any wrappers used by the application.</p>
   {/if}
   {#if evidence?.steps.length}
     <ol>
       {#each evidence.steps as step, i (i)}
         {@const { root, label } = traceLocation(finding, step, traceRoots)}
+        {@const relocatedRoot = root ? applyRepoMoveMapping(root, repoMoves) : root}
         <li>
-          {#if root && step.path && step.line}
+          {#if relocatedRoot && step.path && step.line}
             {@const path = step.path}
             {@const line = step.line}
-            <button type="button" dir="ltr" onclick={() => onOpen({ ...finding, root, path, line, end_line: line, sarif_source: null })}>{label}</button>
+            <button type="button" dir="ltr" onclick={() => onOpen({ ...finding, root: relocatedRoot, path, line, end_line: line, sarif_source: null })}>{label}</button>
           {:else}
             <code dir="ltr">{label}</code>
           {/if}

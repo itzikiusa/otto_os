@@ -1192,6 +1192,105 @@ async fn fresh_restart_retains_uuid_and_launch_options() {
 }
 
 #[tokio::test]
+async fn checked_context_conflict_stops_create_restart_and_structured_spawn() {
+    use otto_core::hooks::{SessionSpawnContext, SpawnInjection};
+
+    struct Block;
+    impl PreSpawnHook for Block {
+        fn try_before_spawn_session(
+            &self,
+            ws: &Workspace,
+            _: &str,
+            _: &str,
+            ctx: &SessionSpawnContext,
+        ) -> Result<SpawnInjection> {
+            assert_eq!(ctx.workspace_id, ws.id);
+            assert!(ctx.viewer.is_some());
+            Err(Error::Conflict("resolve instructions".into()))
+        }
+
+        fn before_spawn(&self, _: &Workspace, _: &str, _: &str) -> SpawnInjection {
+            panic!("the checked hook must run")
+        }
+
+        fn resume_injection(&self, _: &str, _: &str) -> SpawnInjection {
+            SpawnInjection::default()
+        }
+    }
+
+    let (mut manager, repo, mut ws, owner) = test_manager().await;
+    Arc::get_mut(&mut manager).unwrap().pre_spawn_hook = Some(Arc::new(Block));
+    let dir = tempfile::tempdir().unwrap();
+    ws.root_path = dir.path().to_string_lossy().into_owned();
+    let spec = || CommandSpec {
+        program: "/no-such-otto-fixture".into(),
+        args: vec![],
+        cwd: Some(ws.root_path.clone()),
+        env: vec![],
+    };
+    let req = CreateSessionReq {
+        kind: SessionKind::Agent,
+        provider: Some("pi".into()),
+        title: Some("Conflict".into()),
+        cwd: Some(ws.root_path.clone()),
+        connection_id: None,
+        model: None,
+        meta: None,
+    };
+    let conflict =
+        |err: Error| assert!(matches!(err, Error::Conflict(msg) if msg == "resolve instructions"));
+    conflict(
+        manager
+            .create(&ws, &owner, req, Some(spec()))
+            .await
+            .unwrap_err(),
+    );
+    assert!(manager.list_by_workspace(&ws.id).await.unwrap().is_empty());
+    assert!(manager.mcp_tokens.is_empty());
+
+    let session = repo
+        .create(NewSession {
+            workspace_id: ws.id.clone(),
+            kind: SessionKind::Agent,
+            provider: "pi".into(),
+            title: "Existing".into(),
+            cwd: ws.root_path.clone(),
+            provider_session_id: None,
+            connection_id: None,
+            created_by: owner,
+            meta: serde_json::json!({}),
+        })
+        .await
+        .unwrap();
+    conflict(
+        manager
+            .restart(&session.id, Some(spec()))
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(
+        manager.get(&session.id).await.unwrap().status,
+        session.status
+    );
+
+    let mut cmd = spec();
+    conflict(
+        manager
+            .prepare_runtime_spawn(
+                &ws,
+                &session,
+                &mut cmd,
+                vec![],
+                RuntimeMcpDelivery::Protocol,
+            )
+            .await
+            .unwrap_err(),
+    );
+    assert!(manager.mcp_tokens.is_empty());
+    assert!(!manager.is_live(&session.id));
+}
+
+#[tokio::test]
 async fn workspace_context_refreshes_on_create_and_restart_including_reviews() {
     #[derive(Default)]
     struct RecordingHook(std::sync::Mutex<Vec<serde_json::Value>>);
@@ -2557,6 +2656,32 @@ async fn evict_if_same_ignores_superseded_handle() {
     assert!(!live.contains_key(&id));
 
     // Drop kills both children (RAII); no orphan left behind.
+}
+
+#[tokio::test]
+async fn phone_preview_tracks_distinct_live_attachments_by_owner_and_device() {
+    let (mgr, repo, ws, owner) = test_manager().await;
+    let session = seed_session(&repo, &ws, &owner, Some("phone")).await;
+    let device = "phone-a".to_string();
+    let _desktop = mgr.attach(&session);
+    let pane = mgr.attach(&session);
+    let tile = mgr.attach(&session);
+    pane.bind_device(&owner, &device);
+    tile.bind_device(&owner, &device);
+    assert_eq!(
+        mgr.device_session_ids(&owner, &device),
+        vec![session.clone()]
+    );
+    assert!(mgr.device_session_ids(&owner, &"phone-b".into()).is_empty());
+    assert!(mgr.device_session_ids(&"other".into(), &device).is_empty());
+    drop(tile);
+    assert_eq!(
+        mgr.device_session_ids(&owner, &device),
+        vec![session.clone()]
+    );
+    drop(pane);
+    assert!(mgr.device_session_ids(&owner, &device).is_empty());
+    assert_eq!(mgr.attached_count(&session), 1);
 }
 
 #[tokio::test]

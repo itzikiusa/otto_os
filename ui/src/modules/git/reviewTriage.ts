@@ -1,5 +1,6 @@
 import type { CommentTriage, ReviewComment, ReviewTriage } from '../../lib/api/types';
 import { getCollator } from '../../lib/intlCache.ts';
+import { dedupeTriageLinks } from './reviewRepoBinding.ts';
 const TRIAGE_COLLATOR = getCollator();
 
 // How the review panel decides what "Post all" sends. A draft comment and its
@@ -10,9 +11,11 @@ const TRIAGE_COLLATOR = getCollator();
 
 export const UNVERIFIED_MARK = '[unverified] ';
 
-/** comment id → its triage row (empty while the triage is not loaded). */
-export function triageIndex(t: ReviewTriage | null): Map<string, CommentTriage> {
-  return new Map((t?.comments ?? []).map((c) => [c.comment_id, c]));
+/** comment id → its triage row (empty while the triage is not loaded).
+ *  Enforces strict 1:1 draft ↔ finding deduplication and rejects stale
+ *  triage payloads for another review when `expectedReviewId` is given. */
+export function triageIndex(t: ReviewTriage | null, expectedReviewId?: string | null): Map<string, CommentTriage> {
+  return dedupeTriageLinks(t, expectedReviewId);
 }
 
 const DISMISSED = new Set(['false_positive', 'waived']);

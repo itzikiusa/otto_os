@@ -23,6 +23,9 @@ use serde_json::{json, Value};
 use crate::service::{InvokeCtx, InvokeOutcome, McpService};
 use crate::types::*;
 
+#[path = "http_p5.rs"]
+mod p5;
+
 /// Server-side context required by the control-plane routes.
 pub trait McpCtx: Send + Sync + 'static {
     fn mcp(&self) -> &Arc<McpService>;
@@ -47,6 +50,7 @@ impl McpCtx for Arc<dyn McpCtx> {
 }
 
 /// Local problem mapper (orphan rule: can't impl `IntoResponse` for `Error`).
+#[derive(Debug)]
 pub struct ApiErr(pub Error);
 impl From<Error> for ApiErr {
     fn from(e: Error) -> Self {
@@ -364,8 +368,20 @@ pub fn api_router(ctx: Arc<dyn McpCtx>) -> Router {
         )
         .route("/mcp/servers/{id}/oauth/start", post(oauth_start))
         .route("/mcp/servers/{id}/tools", get(list_tools))
+        .route(
+            "/mcp/servers/{id}/capability-diffs",
+            get(list_capability_diffs),
+        )
         .route("/mcp/servers/{id}/tools/{name}/invoke", post(invoke_tool))
         .route("/mcp/tools/{tool_id}", patch(patch_tool))
+        .route(
+            "/mcp/tools/{tool_id}/capability-diff",
+            get(get_tool_capability_diff),
+        )
+        // post-upgrade per-client verification (OT-24.01)
+        .route("/mcp/clients/verification", get(list_client_verifications))
+        .route("/mcp/clients/verify-all", post(verify_all_clients))
+        .route("/mcp/clients/{id}/verify", post(verify_client))
         // allowlists
         .route(
             "/workspaces/{wid}/mcp/allowlist",
@@ -387,6 +403,7 @@ pub fn api_router(ctx: Arc<dyn McpCtx>) -> Router {
         // audit + stats
         .route("/mcp/audit", get(list_audit))
         .route("/mcp/stats", get(stats))
+        .merge(p5::router())
         .merge(crate::profiles::routes::router())
         .with_state(ctx)
 }
@@ -597,6 +614,15 @@ async fn create_server(
             },
         )
         .await?;
+    ctx.mcp().invalidate_alias_cache();
+    ctx.mcp().config_revisions().record_config_change(
+        "server_env_or_command",
+        format!("Registered MCP server '{name}'"),
+    );
+    let _ = ctx
+        .mcp()
+        .mark_external_clients_needing_update(&format!("Registered MCP server '{name}'"))
+        .await;
     ctx.mcp()
         .registry()
         .get(&server.id)
@@ -625,9 +651,11 @@ async fn get_server(
         .visible_tools_with(&mut access, &policy, &server, &user)
         .await
         .map_err(ApiErr)?;
+    let isolation = ctx.mcp().server_isolation_status(&server.id);
     Ok(Json(json!({
         "server": public_server_with(&ctx, &user, server, &policy, &mut access).await?,
-        "tools": tools
+        "tools": tools,
+        "isolation": isolation,
     })))
 }
 
@@ -762,6 +790,22 @@ async fn update_server(
         )
         .await
         .map_err(ApiErr)?;
+    ctx.mcp().invalidate_alias_cache();
+    let change_key = if req.runs.is_some() {
+        "server_run_mode"
+    } else {
+        "server_env_or_command"
+    };
+    let change_summary = format!("Updated MCP server '{}'", updated.name);
+    ctx.mcp()
+        .config_revisions()
+        .record_config_change(change_key, change_summary.clone());
+    if req.runs.is_some() || req.command.is_some() || req.url.is_some() || req.args.is_some() {
+        let _ = ctx
+            .mcp()
+            .mark_external_clients_needing_update(&change_summary)
+            .await;
+    }
     // After the fields (a name clash refuses both); the scope is validated.
     if rescope {
         return Ok(Json(
@@ -790,6 +834,11 @@ async fn delete_server(
     ctx.mcp().forget_server_secrets(&id).await;
     ctx.mcp().evict_client(&id);
     ctx.mcp().registry().delete(&id).await.map_err(ApiErr)?;
+    ctx.mcp().invalidate_alias_cache();
+    ctx.mcp().config_revisions().record_config_change(
+        "server_env_or_command",
+        format!("Removed MCP server '{}'", server.name),
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -993,15 +1042,45 @@ async fn patch_tool(
         .get(&tool.server_id)
         .await
         .map_err(ApiErr)?;
+    let has_pending_cap_diff = ctx
+        .mcp()
+        .capability_diff_for_tool(&server.id, &tool.name)
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+    let is_capability_approval = req.acknowledge == Some(true)
+        && (has_pending_cap_diff
+            || tool.changed_since_review
+            || req.expected_capability_hash.is_some());
+    // Capability expansion approval requires administrator authority (OT-24.02).
+    let min_role = if is_capability_approval {
+        WorkspaceRole::Admin
+    } else {
+        WorkspaceRole::Editor
+    };
     require_resource(
         &ctx,
         &user,
         &server,
         "configure",
         Some(&tool.name),
-        WorkspaceRole::Editor,
+        min_role,
     )
     .await?;
+    if is_capability_approval {
+        // Administrator authority is required in BOTH Legacy and Enforced modes (OT-24.02).
+        require_ws(&ctx, &user, &server.workspace_id, WorkspaceRole::Admin).await?;
+    }
+    if req.acknowledge == Some(true) {
+        // Validate hash binding and update reviewed capability baseline BEFORE
+        // acknowledging the DB row so a stale approval leaves NEITHER baseline
+        // mutated (OT-24.02).
+        ctx.mcp()
+            .acknowledge_tool_capability_checked(&tool, req.expected_capability_hash.as_deref())
+            .await
+            .map_err(ApiErr)?;
+    }
     let patched = ctx
         .mcp()
         .tools()
@@ -1014,21 +1093,167 @@ async fn patch_tool(
         )
         .await
         .map_err(ApiErr)?;
+    if req.enabled.is_some() || req.require_approval.is_some() {
+        ctx.mcp().config_revisions().record_config_change(
+            "tool_enabled",
+            format!("Updated tool '{}' on '{}'", tool.name, server.name),
+        );
+    }
     if req.acknowledge != Some(true) {
         return Ok(Json(patched));
     }
-    ctx.mcp()
+    let acked = ctx
+        .mcp()
         .tools()
         .acknowledge(&tool_id)
         .await
+        .map_err(ApiErr)?;
+    Ok(Json(acked))
+}
+
+async fn list_capability_diffs(
+    Path(id): Path<Id>,
+    State(ctx): State<Arc<dyn McpCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+) -> ApiResult<Json<Value>> {
+    let server = ctx.mcp().registry().get(&id).await.map_err(ApiErr)?;
+    require_resource(
+        &ctx,
+        &user,
+        &server,
+        "discover",
+        None,
+        WorkspaceRole::Viewer,
+    )
+    .await?;
+    let diffs = ctx
+        .mcp()
+        .capability_diffs_for_server(&id)
+        .await
+        .map_err(ApiErr)?;
+    Ok(Json(json!({
+        "server_id": id,
+        "pending_count": diffs.len(),
+        "diffs": diffs,
+    })))
+}
+
+async fn get_tool_capability_diff(
+    Path(tool_id): Path<Id>,
+    State(ctx): State<Arc<dyn McpCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+) -> ApiResult<Json<Value>> {
+    let tool = ctx.mcp().tools().get(&tool_id).await.map_err(ApiErr)?;
+    let server = ctx
+        .mcp()
+        .registry()
+        .get(&tool.server_id)
+        .await
+        .map_err(ApiErr)?;
+    require_resource(
+        &ctx,
+        &user,
+        &server,
+        "discover",
+        Some(&tool.name),
+        WorkspaceRole::Viewer,
+    )
+    .await?;
+    ctx.mcp()
+        .capability_review_detail(&tool)
+        .await
         .map(Json)
         .map_err(ApiErr)
+}
+
+async fn list_client_verifications(
+    State(ctx): State<Arc<dyn McpCtx>>,
+    Extension(AuthUser(_user)): Extension<AuthUser>,
+) -> ApiResult<Json<crate::client_verify::ClientUpgradeSummary>> {
+    ctx.mcp()
+        .client_verifications_snapshot()
+        .await
+        .map(Json)
+        .map_err(ApiErr)
+}
+
+async fn verify_all_clients(
+    State(ctx): State<Arc<dyn McpCtx>>,
+    Extension(AuthUser(_user)): Extension<AuthUser>,
+) -> ApiResult<Json<crate::client_verify::ClientUpgradeSummary>> {
+    let snap = ctx
+        .mcp()
+        .client_verifications_snapshot()
+        .await
+        .map_err(ApiErr)?;
+    let _ = ctx.mcp().persist_client_verifications().await;
+    Ok(Json(snap))
+}
+
+async fn verify_client(
+    Path(id): Path<Id>,
+    State(ctx): State<Arc<dyn McpCtx>>,
+    Extension(AuthUser(_user)): Extension<AuthUser>,
+    body: Option<Json<VerifyClientReq>>,
+) -> ApiResult<Json<crate::client_verify::ClientVerificationRecord>> {
+    ctx.mcp()
+        .ensure_client_inventory_loaded()
+        .await
+        .map_err(ApiErr)?;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let tracker = ctx.mcp().client_verifier();
+    if tracker.get(&id).is_none() {
+        let transport = req
+            .transport
+            .as_deref()
+            .map(crate::client_verify::ClientTransport::parse_loose)
+            .unwrap_or(crate::client_verify::ClientTransport::DirectHttp);
+        let client_name = req
+            .client_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| id.clone());
+        tracker.register_client(crate::client_verify::ClientIdentity {
+            client_id: id.clone(),
+            client_name,
+            client_version: req.client_version.clone(),
+            transport,
+            peer_label: req.peer_label.clone(),
+        });
+    }
+    let has_probe_fields = req.handshake_ok.is_some()
+        || req.catalog_ok.is_some()
+        || req.read_ok.is_some()
+        || req.error.is_some();
+    if has_probe_fields {
+        let outcome = crate::client_verify::ClientProbeOutcome {
+            handshake_ok: req.handshake_ok.unwrap_or(false),
+            protocol_version: req.protocol_version,
+            catalog_ok: req.catalog_ok.unwrap_or(false),
+            catalog_tool_count: req.catalog_tool_count,
+            read_ok: req.read_ok.unwrap_or(false),
+            read_tool_name: req.read_tool_name,
+            latency_ms: req.latency_ms,
+            error: req.error,
+        };
+        let rec = tracker
+            .apply_probe_outcome(&id, outcome)
+            .ok_or_else(|| ApiErr(Error::NotFound("MCP client".into())))?;
+        let _ = ctx.mcp().persist_client_verifications().await;
+        return Ok(Json(rec));
+    }
+    let _ = ctx.mcp().persist_client_verifications().await;
+    tracker
+        .get(&id)
+        .map(Json)
+        .ok_or_else(|| ApiErr(Error::NotFound("MCP client".into())))
 }
 
 async fn invoke_tool(
     Path((id, name)): Path<(Id, String)>,
     State(ctx): State<Arc<dyn McpCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<InvokeReq>,
 ) -> ApiResult<Json<InvokeResp>> {
     let server = ctx.mcp().registry().get(&id).await.map_err(ApiErr)?;
@@ -1048,6 +1273,24 @@ async fn invoke_tool(
         WorkspaceRole::Editor,
     )
     .await?;
+    let client_transport = req
+        .client_transport
+        .as_deref()
+        .or_else(|| {
+            headers
+                .get("x-otto-client-transport")
+                .and_then(|v| v.to_str().ok())
+        })
+        .map(crate::client_verify::ClientTransport::parse_loose)
+        .or_else(|| {
+            otto_core::auth::request_peer().map(|p| {
+                if p.kind == otto_core::peer::PeerKind::Local {
+                    crate::client_verify::ClientTransport::DirectHttp
+                } else {
+                    crate::client_verify::ClientTransport::PairedRemote
+                }
+            })
+        });
     let ictx = InvokeCtx {
         workspace_id: Some(ws),
         dry_run: req.dry_run,
@@ -1055,6 +1298,7 @@ async fn invoke_tool(
         caller_kind: "ui".into(),
         direction: "outbound".into(),
         caller_session_id: None,
+        client_transport,
     };
     let outcome = ctx
         .mcp()
@@ -1068,6 +1312,16 @@ pub fn outcome_to_resp(outcome: InvokeOutcome) -> InvokeResp {
     match outcome {
         InvokeOutcome::Denied { reason } => InvokeResp {
             decision: "denied".into(),
+            executed: false,
+            dry_run: false,
+            reason: Some(reason),
+            approval_id: None,
+            content: None,
+            is_error: None,
+            preview: None,
+        },
+        InvokeOutcome::Rejected { reason } => InvokeResp {
+            decision: "rejected".into(),
             executed: false,
             dry_run: false,
             reason: Some(reason),
@@ -1183,6 +1437,10 @@ async fn set_allowlist(
         .replace_for_ws(&wid, &entries, &user.id)
         .await
         .map_err(ApiErr)?;
+    ctx.mcp().config_revisions().record_config_change(
+        "workspace_allowlist",
+        format!("Updated workspace '{wid}' allowlist"),
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1316,6 +1574,9 @@ async fn create_policy(
         })),
     )
     .await;
+    ctx.mcp()
+        .config_revisions()
+        .record_config_change("policy_rule", format!("Created policy '{}'", created.name));
     Ok(Json(created))
 }
 
@@ -1364,6 +1625,9 @@ async fn update_policy(
         })),
     )
     .await;
+    ctx.mcp()
+        .config_revisions()
+        .record_config_change("policy_rule", format!("Updated policy '{}'", updated.name));
     Ok(Json(updated))
 }
 
@@ -1392,6 +1656,9 @@ async fn delete_policy(
         })),
     )
     .await;
+    ctx.mcp()
+        .config_revisions()
+        .record_config_change("policy_rule", format!("Deleted policy '{}'", existing.name));
     Ok(StatusCode::NO_CONTENT)
 }
 

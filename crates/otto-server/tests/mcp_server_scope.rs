@@ -135,6 +135,7 @@ impl Daemon {
                 children: None,
                 grantable_operations: vec![],
                 credential_connection_id: None,
+                metadata: None,
             })
             .collect();
         let policy = AccessPolicy {

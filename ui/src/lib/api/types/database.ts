@@ -275,6 +275,20 @@ export interface QueryResult {
   next_cursor?: unknown;
 }
 
+/** Explicit editor actions for a writable nonproduction PostgreSQL profile.
+ *  POST /connections/{id}/db/postgres-workspace adds node?: string | null. */
+export type PgWorkspaceAction =
+  | { action: 'begin' }
+  | { action: 'measure'; statement: string }
+  | { action: 'run'; transaction: string; statement: string }
+  | { action: 'rollback' | 'commit'; transaction: string };
+
+export type PgWorkspaceResponse =
+  | { transaction: string; ttl_seconds: number }
+  | { estimated: DbQueryPlan; observed: DbQueryPlan }
+  | { result: QueryResult }
+  | { closed: true };
+
 /** One node in a normalized query plan (`POST …/db/query-plan`). `warnings`
  *  flags costly access patterns the UI badges in red (full scans, filesort,
  *  temporary tables). */
@@ -380,9 +394,9 @@ export type ImportFormat = 'csv' | 'tsv' | 'ndjson' | 'json' | 'parquet' | 'arro
 
 /**
  * `POST /connections/{id}/db/import` — import a local file (on the daemon host)
- * into an existing table/collection. Guarded like a query, so a Prod/read-only
- * connection refuses the import unless `confirm_write` is set (the typed-
- * confirmation flow re-sends it). MySQL/ClickHouse import as batched `INSERT`s;
+ * into an existing table/collection. Read-only connections refuse imports
+ * regardless of confirmation. Writable production connections require a typed
+ * confirmation. MySQL/ClickHouse import as batched `INSERT`s;
  * **MongoDB** imports as `insertMany` batches (`table` = the collection; CSV/TSV
  * string cells are coerced to numbers/bools/null). Redis has no bulk-load surface.
  */

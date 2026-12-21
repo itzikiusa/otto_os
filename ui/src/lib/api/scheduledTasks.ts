@@ -24,6 +24,16 @@ export interface ScheduledTaskInput {
   keep_background_jobs?: boolean;
 }
 
+export interface DeliveryReceipt {
+  recipient: number;
+  kind: string;
+  state: string;
+  attempts: number;
+  updated_at: string;
+  target?: string;
+  can_retry?: boolean;
+}
+
 const enc = encodeURIComponent;
 
 export const scheduledTasksApi = {
@@ -34,10 +44,16 @@ export const scheduledTasksApi = {
   update: (id: string, body: Partial<ScheduledTaskInput>) =>
     api.patch<ScheduledTask>(`/scheduled-tasks/${enc(id)}`, body),
   remove: (id: string) => api.del<{ ok: boolean }>(`/scheduled-tasks/${enc(id)}`),
+  stewardship: (task: ScheduledTask, action: 'offer' | 'accept' | 'cancel', username?: string) =>
+    api.post<ScheduledTask>(`/scheduled-tasks/${enc(task.id)}/stewardship`, {action, username, updated_at: task.updated_at}),
+  runLocal: (id: string) => api.post<ScheduledTaskRun>(`/scheduled-tasks/${enc(id)}/run`, {store_only:true}),
   run: (id: string) => api.post<ScheduledTaskRun>(`/scheduled-tasks/${enc(id)}/run`, {}),
   runs: (id: string) => api.get<ScheduledTaskRun[]>(`/scheduled-tasks/${enc(id)}/runs`),
   /** Stop a running run (its session / shell / workflow run is stopped; it settles `canceled`). */
   cancelRun: (runId: string) => api.post<{ ok: boolean }>(`/scheduled-tasks/runs/${enc(runId)}/cancel`, {}),
+  redactions: (sample: string) => api.post<{text: string}>('/scheduled-tasks/redactions', {sample}),
+  receipts: (id: string) => api.get<DeliveryReceipt[]>(`/scheduled-tasks/runs/${enc(id)}/deliveries`),
+  retry: (id: string, index: number) => api.post<{ok: boolean}>(`/scheduled-tasks/runs/${enc(id)}/deliveries/${index}/retry`, {}),
   presets: () => api.get<ScheduledTaskPreset[]>(`/scheduled-tasks/presets`),
   /** Next fire times (RFC 3339 UTC) of an UNSAVED schedule — #137a. */
   preview: (schedule: Record<string, unknown>, timezone?: string) =>

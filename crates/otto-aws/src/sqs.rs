@@ -96,6 +96,7 @@ pub struct PurgeReq {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RedriveReq {
+    pub rate: Option<u16>,
     pub source_arn: String,
     pub destination_arn: Option<String>,
     /// On a PROD account: must equal the source queue's name.
@@ -364,6 +365,31 @@ pub async fn send(
     region: Option<&str>,
 ) -> Result<SendResp> {
     validate_url(&req.url)?;
+    if queue_name(&req.url).ends_with(".fifo") {
+        let valid_id =
+            |s: &str| !s.is_empty() && s.len() <= 128 && s.bytes().all(|c| c.is_ascii_graphic());
+        if !req.group_id.as_deref().is_some_and(valid_id) || req.delay_seconds.is_some() {
+            return Err(Error::Invalid("FIFO messages require a group ID (1–128 visible ASCII characters) and cannot set per-message delay.".into()));
+        }
+        if let Some(d) = &req.dedup_id {
+            if !valid_id(d) {
+                return Err(Error::Invalid("Invalid FIFO deduplication ID.".into()));
+            }
+        } else {
+            let attrs = attributes(svc, a, &req.url, region).await?;
+            if attrs
+                .attributes
+                .get("ContentBasedDeduplication")
+                .and_then(Value::as_str)
+                != Some("true")
+            {
+                return Err(Error::Invalid(
+                    "FIFO deduplication ID required unless content-based deduplication is enabled."
+                        .into(),
+                ));
+            }
+        }
+    }
     if req.body.is_empty() || req.body.len() > 256 * 1024 {
         return Err(Error::Invalid(
             "message body must be 1 byte .. 256 KiB".into(),
@@ -509,12 +535,21 @@ pub async fn redrive(
         source,
         "redrive",
     )?;
+    let rate = req.rate.map(|n| n.to_string());
+    if req.rate.is_some_and(|n| !(1..=500).contains(&n)) {
+        return Err(Error::Invalid(
+            "Choose a redrive rate from 1 to 500 messages per second.".into(),
+        ));
+    }
     let mut args = vec![
         "sqs",
         "start-message-move-task",
         "--source-arn",
         req.source_arn.as_str(),
     ];
+    if let Some(rate) = &rate {
+        args.extend(["--max-number-of-messages-per-second", rate]);
+    }
     if let Some(d) = req.destination_arn.as_deref().filter(|s| !s.is_empty()) {
         validate_arn(d)?;
         args.extend(["--destination-arn", d]);
@@ -526,6 +561,101 @@ pub async fn redrive(
         .ok_or_else(|| Error::Upstream("start-message-move-task returned no TaskHandle".into()))?
         .to_string();
     Ok(RedriveResp { task_handle })
+}
+
+#[derive(Deserialize)]
+pub struct MoveQuery {
+    pub source_arn: String,
+    pub region: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct StopReq {
+    pub source_arn: String,
+    pub task_handle: String,
+    pub confirm_name: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct Move {
+    pub status: String,
+    pub task_handle: Option<String>,
+    pub moved: Option<u64>,
+    pub total: Option<u64>,
+    pub started_ms: Option<u64>,
+    pub destination: Option<String>,
+    pub failure: Option<String>,
+}
+
+pub async fn moves(
+    svc: &AwsService,
+    a: &AwsAccountRow,
+    source: &str,
+    region: Option<&str>,
+) -> Result<Vec<Move>> {
+    validate_arn(source)?;
+    let v = svc
+        .run_json(
+            a,
+            region,
+            &[
+                "sqs",
+                "list-message-move-tasks",
+                "--source-arn",
+                source,
+                "--max-results",
+                "10",
+            ],
+        )
+        .await?;
+    Ok(v["Results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["SourceArn"].as_str() == Some(source))
+        .map(|m| {
+            let string = |k: &str| m[k].as_str().map(str::to_owned);
+            Move {
+                status: string("Status").unwrap_or_else(|| "UNKNOWN".into()),
+                task_handle: string("TaskHandle"),
+                moved: m["ApproximateNumberOfMessagesMoved"].as_u64(),
+                total: m["ApproximateNumberOfMessagesToMove"].as_u64(),
+                started_ms: m["StartedTimestamp"].as_u64(),
+                destination: string("DestinationArn"),
+                failure: string("FailureReason"),
+            }
+        })
+        .collect())
+}
+
+pub async fn stop(
+    svc: &AwsService,
+    a: &AwsAccountRow,
+    req: &StopReq,
+    region: Option<&str>,
+) -> Result<Option<u64>> {
+    let name = req.source_arn.rsplit(':').next().unwrap_or_default();
+    check_prod_confirm(
+        a.environment,
+        req.confirm_name.as_deref(),
+        name,
+        "stop redrive",
+    )?;
+    let tasks = moves(svc, a, &req.source_arn, region).await?;
+    if !tasks
+        .iter()
+        .any(|m| m.status == "RUNNING" && m.task_handle.as_ref() == Some(&req.task_handle))
+    {
+        return Err(Error::Conflict(
+            "This queue has no matching active redrive. Refresh task status.".into(),
+        ));
+    }
+    crate::cli::reject_url_param_expansion("redrive handle", &req.task_handle)?;
+    let handle = format!("--task-handle={}", req.task_handle);
+    let v = svc
+        .run_json(a, region, &["sqs", "cancel-message-move-task", &handle])
+        .await?;
+    Ok(v["ApproximateNumberOfMessagesMoved"].as_u64())
 }
 
 #[cfg(test)]

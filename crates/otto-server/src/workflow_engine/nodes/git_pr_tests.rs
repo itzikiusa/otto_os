@@ -247,3 +247,31 @@ fn git_pr_asked_to_open_but_none_opened_is_an_error() {
     // Drafted-only entries with no error (nothing to report) don't fail.
     assert!(require_opened(true, 0, &[json!({"opened": false})]).is_ok());
 }
+
+#[tokio::test]
+async fn a_claim_survives_lost_response_and_is_distinct_per_loop_iteration() {
+    use super::Operation;
+    let f = Fixture::new().await;
+    let first = Operation::new("feature", "main", "b".repeat(40));
+    let other = Operation::new("feature", "main", "b".repeat(40));
+    first
+        .claim(&f.ctx.pool, &f.run_id, "loop#1.2", &f.repo.id)
+        .await
+        .unwrap();
+    assert!(other
+        .claim(&f.ctx.pool, &f.run_id, "loop#1.2", &f.repo.id)
+        .await
+        .is_err());
+    let prior = Operation::prior(&f.ctx.pool, &f.run_id, "loop#1.2", &f.repo.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prior.marker(), first.marker());
+    other
+        .claim(&f.ctx.pool, &f.run_id, "loop#2.2", &f.repo.id)
+        .await
+        .unwrap();
+}
+
+#[path = "../../../tests/unit/workflow_pr_recovery.rs"]
+mod recovery;

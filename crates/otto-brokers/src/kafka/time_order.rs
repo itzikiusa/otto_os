@@ -48,6 +48,7 @@ mod tests {
             partition,
             offset,
             timestamp_ms: ts,
+            timestamp_type: "NotAvailable",
             key: None,
             value: None,
             headers: Vec::new(),

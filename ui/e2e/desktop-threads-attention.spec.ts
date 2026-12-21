@@ -87,7 +87,13 @@ async function onTop(page: Page, loc: import('@playwright/test').Locator): Promi
   }, { x: box.x + box.width / 2, y: box.y + box.height / 2 });
 }
 
-test('Show keeps a visible approval in place and follows the next reply', async ({ page }) => {
+test('Show keeps a visible approval in place and follows the next reply', async ({ page, baseURL }) => {
+  // Split-origin Vite runs use a fixture matching the browser. Embedded tests
+  // exercise the actual daemon identity at its serving origin.
+  const origin = new URL(baseURL!).origin;
+  if (origin !== new URL(base).origin) {
+    await page.route('**/api/v1/phone/identity', r => r.fulfill({ json: { origin, machine_id: 'attention-mac' } }));
+  }
   await page.setViewportSize({ width: 390, height: 844 });
   const { thread, composer } = await openThread(page, 'Approval in view');
   await composer.fill('ask');
@@ -104,8 +110,14 @@ test('Show keeps a visible approval in place and follows the next reply', async 
   await expect(timeline).toHaveAttribute('data-at-bottom', '1');
   expect((await marker.boundingBox())!.y).toBeCloseTo(y, 0);
   await expect(thread.getByTestId('runtime-new-pill')).toHaveCount(0);
-  await dock.getByTestId('runtime-dock-accept').click();
-  await expect(dock).toHaveCount(0);
+  const hold = dock.getByRole('button', { name: /^Hold to Approve on / });
+  await hold.focus();
+  await page.keyboard.down('Space');
+  try {
+    await expect(dock).toHaveCount(0);
+  } finally {
+    await page.keyboard.up('Space');
+  }
   await expect(timeline).toHaveAttribute('data-at-bottom', '1');
   await expect(thread.getByTestId('runtime-new-pill')).toHaveCount(0);
 });
@@ -146,7 +158,7 @@ test('an approval docks above the composer and ⌘↵ answers it from an empty c
   await expect(thread.locator('[data-item-type="command_execution"]').getByText('Waiting for your approval')).toBeVisible();
   // Stop steps back: the dock's Approve is the one primary action.
   await expect(thread.getByTestId('runtime-stop')).toHaveClass(/quiet/);
-  await expect(composer).toHaveAttribute('placeholder', 'Answer above, or type to send a message instead');
+  await expect(composer).toHaveAttribute('placeholder', 'Answer above or send a message');
   // One place: the timeline keeps a quiet line, no second box; the composer
   // folds to one row and focus is on the dock's primary action.
   await expect(thread.locator('.ra:not(.ra-docked)')).toHaveCount(0);

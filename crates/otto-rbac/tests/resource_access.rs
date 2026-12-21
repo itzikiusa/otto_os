@@ -70,6 +70,7 @@ fn rule(
         children: children.map(|values| values.iter().map(|v| (*v).to_owned()).collect()),
         grantable_operations: Vec::new(),
         credential_connection_id: None,
+        metadata: None,
     }
 }
 
@@ -938,4 +939,42 @@ async fn non_discover_operations_require_discovery_at_the_same_effective_scope()
             .unwrap()
             .allowed
     );
+}
+
+#[test]
+fn cached_temporary_grant_expires_without_a_policy_revision() {
+    let mut timed = rule(
+        "maintenance",
+        SubjectKind::Group,
+        "ops",
+        RuleEffect::Allow,
+        &["discover", "db_query"],
+        None,
+    );
+    let now = chrono::Utc::now();
+    timed.metadata = Some(otto_core::access::RuleMetadata {
+        expires_at: Some(now),
+        ..Default::default()
+    });
+    assert!(timed.active_at(now - chrono::Duration::seconds(1)));
+    assert!(!timed.active_at(now));
+    let mut policy = enforced("db", vec![timed]);
+    let evaluate = |policy: &AccessPolicy| {
+        ResourceAccess::evaluate_policy(
+            &"user".into(),
+            false,
+            false,
+            &["ops".into()],
+            policy,
+            &resource("db", Some("app")),
+            "db_query",
+        )
+        .unwrap()
+        .allowed
+    };
+    assert!(!evaluate(&policy));
+    policy.rules[0].metadata.as_mut().unwrap().expires_at = Some(now + chrono::Duration::days(1));
+    assert!(evaluate(&policy));
+    policy.rules[0].effect = RuleEffect::Deny;
+    assert!(otto_core::access::validate_policy(&policy).is_err());
 }

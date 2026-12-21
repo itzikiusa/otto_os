@@ -16,8 +16,8 @@
   import SideRow from '../../lib/components/side/SideRow.svelte';
   import { copyWithToast } from '../../lib/clipboard';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
-  import { pollWhileVisible } from '../../lib/poll';
   import { usePageActive } from '../../lib/pageActive.svelte';
+  import { useRunElapsed } from './run/ideRunElapsed.svelte';
   import { router } from '../../lib/router.svelte';
   import { formatSeconds } from '../../lib/metric-format';
   import { viewport } from '../../lib/stores/viewport.svelte';
@@ -29,8 +29,13 @@
     type IdeTestResult,
   } from './ideStore.svelte';
   import { ideAgent } from './store/ideAgentController.svelte';
-  import IdeConsoleView, { type ConsoleLineInput } from './debug/IdeConsoleView.svelte';
+  import IdeConsoleView from './debug/IdeConsoleView.svelte';
   import IdeRunTestDetailCard from './debug/IdeRunTestDetailCard.svelte';
+  import IdeRunOutcomesCard from './run/IdeRunOutcomesCard.svelte';
+  import {
+    buildPerTestRerunCommands,
+  } from './ideRunDebugEnv';
+  import { createRunOutcomes } from './run/ideRunOutcomes.svelte';
   import { stripAnsiCodes } from './debug/ideLogParser';
   import {
     browserPresetForDevice,
@@ -40,7 +45,7 @@
   } from './devices/ideDevServerDetect';
   import { ideDevices } from './devices/ideDevicesState.svelte';
   import { planFailedTestDebug, type FailedTestDebugPlan } from './debug/ideFailedTestDebug';
-  import { runOutputSeqBase } from './store/ideDebugSnapshotSync';
+  import { createRunConsoleLines } from './run/ideRunConsoleLines';
   import { ideCoverage } from './store/ideCoverage.svelte';
   import { coverageTree } from './store/ideCoverageTree';
   import { failedReason } from './store/ideParkedRuns';
@@ -60,7 +65,7 @@
   let debuggingTestKey = $state<string | null>(null);
   let showTestsPane = $state(true);
   let listMode = $state<'tests' | 'coverage'>('tests');
-  let liveNow = $state(Date.now());
+  let outcomesOpen = $state(true);
   /** A past session from the test history, shown instead of the run's own results. */
   let historySession = $state.raw<IdeTestSession | null>(null); let historySelectSeq = 0;
   const phone = $derived(viewport.navDrawer);
@@ -91,32 +96,6 @@
     if (coverageShown && ideCoverage.runId !== run.id) {
       untrack(() => void ideCoverage.load(run.id, resolveReportPath));
     }
-  });
-
-  // Live elapsed timer ticker while a run is executing and page is active.
-  let runStartById = new Map<string, number>();
-  const isPageActive = usePageActive();
-  $effect(() => {
-    const run = shownRun;
-    if (!isPageActive() || !run || run.status !== 'running') return;
-    if (!runStartById.has(run.id)) {
-      const parsedStart = run.started_at ? Date.parse(run.started_at) : NaN;
-      runStartById.set(run.id, Number.isFinite(parsedStart) ? parsedStart : Date.now());
-    }
-    liveNow = Date.now();
-    const ticker = pollWhileVisible(async () => { liveNow = Date.now(); }, { ms: 1000 });
-    return () => ticker.stop();
-  });
-
-  const liveElapsedMs = $derived.by(() => {
-    const cur = historySession ?? shownRun;
-    if (!cur) return null;
-    if (cur.duration_ms != null) return cur.duration_ms;
-    if (!historySession && shownRun?.status === 'running') {
-      const started = runStartById.get(shownRun.id) ?? (shownRun.started_at ? Date.parse(shownRun.started_at) : liveNow);
-      return Math.max(0, liveNow - (Number.isFinite(started) ? started : liveNow));
-    }
-    return null;
   });
 
   function resolveReportPath(p: string): string {
@@ -199,6 +178,10 @@
   const shownRun = $derived(
     allRuns.find((r) => r.id === selectedRunId) ?? ide.activeRun ?? allRuns[0] ?? null,
   );
+  const isPageActive = usePageActive();
+  const elapsed = useRunElapsed(() => shownRun, () => historySession, isPageActive);
+  const liveElapsedMs = $derived(elapsed());
+
   const shownRunCwd = $derived.by((): string | null => {
     if (!shownRun) return null;
     const memo = ide.envState.runLaunchById[shownRun.id] ?? ide.envState.lastRunLaunch;
@@ -396,15 +379,31 @@
       ide.runFromGutter(plan.item, 'run');
       return;
     }
+    const built = buildPerTestRerunCommands(outcomes.activeRunConfigLike, [t])[0];
     void ide.startRun({
       adhoc: {
-        name: t.name,
+        name: built?.runConfig.name ?? t.name,
         runner: shownRun.runner,
-        target_path: t.file || undefined,
-        test_filter: t.name,
+        args: built?.runConfig.args ?? [],
+        build_flags: built?.runConfig.build_flags ?? [],
+        cwd: built?.runConfig.cwd ?? shownRunCwd ?? undefined,
+        env_overrides: built?.runConfig.env_overrides ?? {},
+        sdk_path: built?.runConfig.sdk_path ?? undefined,
+        toolchain_id: built?.runConfig.toolchain_id ?? undefined,
+        target_path: t.file || built?.runConfig.target_path || undefined,
+        test_filter: built?.runConfig.test_filter ?? t.name,
       },
     });
   }
+
+  const outcomes = createRunOutcomes({
+    get shownRun() { return shownRun; },
+    get shownRunCwd() { return shownRunCwd; },
+    get allRuns() { return allRuns; },
+    get historySession() { return historySession; },
+    get tests() { return tests; },
+    get stoppingRun() { return stoppingRun; },
+  });
 
   function covMeterTone(pct: number): 'ok' | 'warn' | 'bad' {
     if (pct >= 80) return 'ok';
@@ -449,49 +448,8 @@
       })),
     );
   }
-  // Line `i` is sequence `base + i` (the daemon counts every line ever written),
-  // so Clear and row keys survive the 2,000-line window sliding.
-  // Incrementally extend/slide the cached ConsoleLineInput array so streaming chunks
-  // do not re-allocate 2,000 wrapper objects on every stdout tick.
-  let runConsoleCache = { runId: '', base: 0, lines: [] as ConsoleLineInput[] };
-  const consoleLines = $derived.by((): readonly ConsoleLineInput[] => {
-    const run = shownRun;
-    if (!run || run.output.length === 0) {
-      runConsoleCache = { runId: run?.id ?? '', base: 0, lines: [] };
-      return [];
-    }
-    const base = runOutputSeqBase(run);
-    const out = run.output;
-    if (runConsoleCache.runId === run.id && runConsoleCache.lines.length > 0) {
-      const prevBase = runConsoleCache.base;
-      const prevLines = runConsoleCache.lines;
-      if (base === prevBase && out.length >= prevLines.length && out[0] === prevLines[0]?.text) {
-        if (out.length === prevLines.length && out[out.length - 1] === prevLines[prevLines.length - 1]?.text) {
-          return prevLines;
-        }
-        const next = prevLines.slice();
-        for (let i = prevLines.length; i < out.length; i++) {
-          next.push({ text: out[i], seq: base + i });
-        }
-        runConsoleCache = { runId: run.id, base, lines: next };
-        return next;
-      }
-      const shift = base - prevBase;
-      if (shift > 0 && shift < prevLines.length && out[0] === prevLines[shift]?.text) {
-        const kept = prevLines.length - shift;
-        const next = prevLines.slice(shift);
-        for (let i = kept; i < out.length; i++) {
-          next.push({ text: out[i], seq: base + i });
-        }
-        runConsoleCache = { runId: run.id, base, lines: next };
-        return next;
-      }
-    }
-    const fresh = new Array<ConsoleLineInput>(out.length);
-    for (let i = 0; i < out.length; i++) fresh[i] = { text: out[i], seq: base + i };
-    runConsoleCache = { runId: run.id, base, lines: fresh };
-    return fresh;
-  });
+  const readConsoleLines = createRunConsoleLines();
+  const consoleLines = $derived(readConsoleLines(shownRun));
 
   function testKey(t: IdeTestResult, idx: number): string {
     return `${t.suite ?? ''}::${t.name}::${idx}`;
@@ -586,8 +544,11 @@
       {#if tests.length > 0}
         <button type="button" class="run-pane-toggle" class:is-on={showTestsPane} aria-pressed={showTestsPane} title={showTestsPane ? 'Hide test tree column' : 'Show test tree column'} onclick={() => (showTestsPane = !showTestsPane)}>Tests ({tests.length})</button>
       {/if}
+      {#if outcomes.hasOutcomesContent}
+        <button type="button" class="run-pane-toggle" class:is-on={outcomesOpen} aria-pressed={outcomesOpen} title="Toggle run outcomes, per-test commands, benchmarks, and fixture capture" onclick={() => (outcomesOpen = !outcomesOpen)} data-testid="ide-run-outcomes-toggle">Actions</button>
+      {/if}
       <button type="button" class="btn small run-compact-btn" disabled={!ide.hasTarget} title={!ide.hasTarget ? 'Select a workspace target to run' : stoppingRun ? 'Kill it now and run again' : isRunning ? 'Stop, then run again (press again to kill)' : 'Re-run'} onclick={() => void ide.restartRun(shownRun.id)} data-testid="ide-run-rerun"><Icon name="refresh" size={12} /><span>{stoppingRun ? 'Kill & restart' : isRunning ? 'Restart' : 'Re-run'}</span></button>
-      <button type="button" class="icon-btn" class:run-kill={stoppingRun} aria-label={stoppingRun ? 'Kill run now' : 'Stop run'} title={stoppingRun ? 'Still stopping: kill it now' : 'Stop run (press again to kill)'} disabled={!isRunning} onclick={() => void ide.stopRun(shownRun.id, stoppingRun)} data-testid="ide-run-stop"><Icon name={stoppingRun ? 'zap' : 'stop'} size={13} /></button>
+      <button type="button" class="icon-btn" class:run-kill={stoppingRun} aria-label={stoppingRun ? 'Kill run now' : 'Stop run'} title={stoppingRun ? 'Still stopping: kill it now' : 'Stop run (press again to kill)'} disabled={!isRunning} onclick={() => void outcomes.stopShownRun()} data-testid="ide-run-stop"><Icon name={stoppingRun ? 'zap' : 'stop'} size={13} /></button>
     </header>
 
     {#if detectedServers.length > 0}
@@ -735,6 +696,22 @@
             />
           {/if}
           <IdeConsoleView cwd={shownRunCwd} sessionKey={historySession ? `history:${historySession.run_id}` : shownRun.id} lines={historySession ? [] : consoleLines} emptyText={historySession ? 'Archived test history stores test results only; console output and coverage are unavailable.' : isRunning ? 'Waiting for process output…' : 'Process finished with no console output.'} />
+          {#if outcomesOpen && outcomes.hasOutcomesContent}
+            <div class="run-outcomes-wrap">
+              <IdeRunOutcomesCard
+                runConfig={outcomes.activeRunConfigLike}
+                testResults={tests}
+                changedFiles={outcomes.changedFilesSinceRun}
+                compoundChildren={outcomes.compoundChildren}
+                baselineBenchmarks={outcomes.benchmarkComparisonSets.baseline}
+                candidateBenchmarks={outcomes.benchmarkComparisonSets.candidate}
+                failingScratch={outcomes.failingScratchInput}
+                onrestartchanged={outcomes.launchRunFromConfigLike}
+                onreruntest={outcomes.launchRunFromConfigLike}
+                onexportfixture={(p, src, man) => void outcomes.exportScratchFixture(p, src, man)}
+              />
+            </div>
+          {/if}
         </section>
       </ListDetail>
     </div>
@@ -789,4 +766,5 @@
   .cov-fill.is-bad { background: var(--danger); }
   .cov-pct { min-inline-size: 40px; text-align: end; font-variant-numeric: tabular-nums; }
   .run-log-pane { flex: 1; min-block-size: 0; min-inline-size: 0; display: flex; flex-direction: column; }
+  .run-outcomes-wrap { padding: 8px; border-block-start: 1px solid var(--border); background: var(--surface); max-block-size: 40%; overflow-y: auto; flex-shrink: 0; }
 </style>

@@ -86,6 +86,56 @@ export function applyOverlayBatch(
   return { matched: true, nextItems, nextOutput };
 }
 
+export const isAbortError = (e: unknown): boolean =>
+  Boolean(e && typeof e === 'object' && (e as { name?: unknown }).name === 'AbortError');
+
+export function createProjectionProxy<B extends { v: RuntimeProjection | undefined }>(
+  makeBox: () => B,
+  onMissingRead: () => void,
+): Record<string, RuntimeProjection> {
+  const boxes = new Map<string, B>();
+  const added = makeBox();
+  let n = 0;
+  const box = (id: string): B => {
+    let b = boxes.get(id);
+    if (!b) {
+      boxes.set(id, (b = makeBox()));
+      added.v = { n: ++n } as unknown as RuntimeProjection;
+    }
+    return b;
+  };
+  const live = (k: string | symbol): k is string => typeof k === 'string' && boxes.get(k)?.v !== undefined;
+  return new Proxy({} as Record<string, RuntimeProjection>, {
+    get: (_t, k) => {
+      if (typeof k !== 'string') return undefined;
+      const b = boxes.get(k);
+      if (!b) {
+        onMissingRead();
+        void added.v;
+        return undefined;
+      }
+      return b.v;
+    },
+    set: (_t, k, v: RuntimeProjection | undefined) => {
+      if (typeof k === 'string') box(k).v = v;
+      return true;
+    },
+    deleteProperty: (_t, k) => {
+      if (typeof k === 'string') {
+        const b = boxes.get(k);
+        if (b) {
+          b.v = undefined;
+          boxes.delete(k);
+        }
+      }
+      return true;
+    },
+    has: (_t, k) => live(k),
+    ownKeys: () => [...boxes.keys()].filter(live),
+    getOwnPropertyDescriptor: (_t, k) => (live(k) ? { enumerable: true, configurable: true, writable: true, value: boxes.get(k)!.v } : undefined),
+  });
+}
+
 // Count retained JSON values without stringifying large inline images, tool
 // inputs or before/after file contents. Unusually deep data is never parked.
 function payloadBytes(value: unknown, depth = 0): number {

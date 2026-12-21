@@ -9,6 +9,7 @@ import type { ConnCheck } from '../../lib/stores/connectionList.svelte';
 import { resourceWord, type StatusWord } from '../../lib/statusWords.ts';
 import { connectionRoute, hostOf } from '../../lib/database/connectionTarget.ts';
 import { KIND_LABEL } from '../../lib/database/kindLabel.ts';
+import { addressMatches, bootstrapAddresses, connectionHops, sshHops } from './connectionEndpoints.ts';
 import { fuzzyMatch } from '../../lib/commandSearch.ts';
 
 export { KIND_LABEL, hostOf };
@@ -28,6 +29,8 @@ export interface ListItem {
   database?: string;
   destination: string;
   via?: string;
+  hops?: string[];
+  addresses?: string[];
   sectionId: Id | null;
   environment: Connection['environment'];
   readOnly: boolean;
@@ -37,12 +40,15 @@ export interface ListItem {
 }
 
 export function fromConnection(c: Connection): ListItem {
+  const { explorer, terminal } = connectionHops(c);
+  const hops = [...new Set([...explorer, ...terminal])];
   const db = c.params?.database || c.params?.db;
   return {
     id: c.id,
     name: c.name,
     kind: c.kind,
     ...connectionRoute(c),
+    hops, via: (explorer.length ? explorer : terminal).join(' → '),
     database: DATABASE_KINDS.includes(c.kind) && typeof db === 'string' ? db.trim() : '',
     sectionId: c.section_id,
     environment: c.environment,
@@ -53,12 +59,14 @@ export function fromConnection(c: Connection): ListItem {
 }
 
 export function fromCluster(cl: BrokerCluster): ListItem {
-  const host = cl.bootstrap_servers.split(',')[0]?.trim() ?? '';
+  const addresses = bootstrapAddresses(cl.bootstrap_servers);
+  const host = addresses[0] ?? '';
+  const hops = sshHops(cl.ssh);
   return {
     id: cl.id,
     name: cl.name,
     kind: 'kafka',
-    host, destination: host,
+    host, destination: host, addresses, hops, via: hops.join(' → '),
     sectionId: cl.section_id ?? null,
     environment: cl.environment,
     readOnly: cl.read_only,
@@ -109,7 +117,7 @@ export function sectionPath(sections: readonly ConnectionSection[], id: Id | nul
 
 const MIN = 60_000;
 
-/** A good result older than this is no longer evidence: "Not checked". */
+/** A check older than this is history, not a current verdict. */
 export const CHECK_FRESH_MS = 30 * MIN;
 
 const AUTH_RE = /access denied|authenticat|password|auth failed|not authori[sz]ed|permission denied \(publickey|login failed|sasl/i;
@@ -117,6 +125,7 @@ const AUTH_RE = /access denied|authenticat|password|auth failed|not authori[sz]e
 export interface RowWord extends StatusWord {
   /** "tunnel refused" — why it can't connect (line 3), else null. */
   reason: string | null;
+  historical?: boolean;
   /** "14 ms" for a fresh good check, else null. */
   latency: string | null;
   /** Tooltip: what was observed and when. */
@@ -132,8 +141,13 @@ export function rowWord(check: ConnCheck | undefined, now: number, ago: (at: num
   const when = ago(check.at);
   if (!check.ok) {
     const msg = (check.message ?? '').trim();
+    if (age > CHECK_FRESH_MS) {
+      const word = 'Last check failed ' + when.replace(/^(\d+)m ago$/, '$1 min ago');
+      return { word, tone: '', historical: true, reason: shortReason(msg) ?? 'No reason supplied',
+        latency: null, tip: word + ' · ' + (msg || 'No reason supplied') };
+    }
     const state = AUTH_RE.test(msg) ? 'auth' : 'error';
-    return { ...resourceWord(state), reason: shortReason(msg), latency: null, tip: `${msg || 'The server gave no reason'} (${when})` };
+    return { ...resourceWord(state), reason: shortReason(msg) ?? 'No reason supplied', latency: null, tip: `${msg || 'The server gave no reason'} (${when})` };
   }
   if (age > CHECK_FRESH_MS) return { ...resourceWord(null), reason: null, latency: null, tip: `Last checked ${when}` };
   const latency = check.latencyMs != null ? `${Math.round(check.latencyMs)} ms` : null;
@@ -281,6 +295,31 @@ export function scoreMatch(
   sectionIndex?: SectionIndex,
   fuzzy = true,
 ): number | null {
+  return bestMatch(item, f, sections, sectionIndex, fuzzy)?.score ?? null;
+}
+
+// Score each bootstrap independently so terms cannot be stitched across
+// brokers. Keep the original cluster object (and ID) for every action.
+function bestMatch(
+  item: ListItem, f: ListFilter, sections: readonly ConnectionSection[],
+  sectionIndex?: SectionIndex, fuzzy = true,
+): { item: ListItem; score: number } | null {
+  let best: { item: ListItem; score: number } | null = null;
+  const addresses = f.q.trim() && item.addresses?.length ? item.addresses : null;
+  const exact = addresses ? new Set(f.q.trim().toLowerCase().split(/\s+/).filter(term =>
+    addresses.some(host => addressMatches(host, term)))) : undefined;
+  for (const host of addresses ?? [item.host]) {
+    const candidate = host === item.host ? item : { ...item, host, destination: host };
+    const score = scoreCandidate(candidate, f, sections, sectionIndex, fuzzy, exact);
+    if (score !== null && (!best || score > best.score)) best = { item: candidate, score };
+  }
+  return best;
+}
+
+function scoreCandidate(
+  item: ListItem, f: ListFilter, sections: readonly ConnectionSection[],
+  sectionIndex: SectionIndex | undefined, fuzzy: boolean, exact?: Set<string>,
+): number | null {
   if (f.kind === 'database') {
     if (item.kind === 'kafka' || !DATABASE_KINDS.includes(item.kind)) return null;
   } else if (f.kind !== 'all' && item.kind !== (f.kind === 'broker' ? 'kafka' : f.kind)) return null;
@@ -296,9 +335,15 @@ export function scoreMatch(
   const queryTokens: string[] = [];
   let address = false;
   for (const term of raw.split(/\s+/)) {
-    if (/^(?:[^:]+|\[.+\]):\d+$/.test(term) || /^(?:\d{1,3}\.){3}\d{1,3}$/.test(term)) {
+    if (item.cluster && /^:?\d+$/.test(term)) {
+      if (!item.destination.endsWith(':' + term.replace(/^:/, ''))) return null;
       address = true;
-      if (!item.host.toLowerCase().split(' → ').some(h => h === term || h.replace(/:\d+$/, '') === term)) return null;
+    } else if (exact?.has(term)) {
+      if (!addressMatches(item.destination, term)) return null;
+      address = true;
+    } else if (/^\[[^\]]+\]$/.test(term) || /^(?:[^:]+|\[.+\]):\d+$/.test(term) || /^(?:\d{1,3}\.){3}\d{1,3}$/.test(term)) {
+      address = true;
+      if (!addressMatches(item.destination, term) && !item.hops?.some(h => addressMatches(h, term, true))) return null;
     } else {
       queryTokens.push(...term.split(SEP_RE).filter(Boolean));
     }
@@ -312,7 +357,8 @@ export function scoreMatch(
     { key: 'name', text: item.name, weight: 1.0 },
     { key: 'section', text: item.sectionId ? (idx!.paths.get(item.sectionId) ?? '') : '', weight: 0.78 },
     { key: 'database', text: item.database ?? '', weight: 0.85 },
-    { key: 'host', text: item.host, weight: 0.72 },
+    { key: 'host', text: item.destination, weight: 0.72 },
+    ...(item.hops ?? []).map(text => ({ key: 'host' as const, text, weight: 0.7 })),
     { key: 'env', text: envAliases(item.environment), weight: 0.65 },
     { key: 'kind', text: `${item.kind} ${KIND_LABEL[item.kind]}${item.kind === 'postgres' ? ' pg' : ''}`, weight: 0.6 },
   ];
@@ -377,8 +423,8 @@ export function rankItems(
   // on every row. Only offer subsequences if direct matches are exhausted.
   for (const fuzzy of [false, true]) {
     for (const item of items) {
-      const score = scoreMatch(item, f, sections, idx, fuzzy);
-      if (score !== null) scored.push({ item, score });
+      const hit = bestMatch(item, f, sections, idx, fuzzy);
+      if (hit) scored.push(hit);
     }
     if (scored.length || !f.q.trim()) break;
   }

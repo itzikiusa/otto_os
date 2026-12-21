@@ -10,7 +10,7 @@ import {
   UNAUTHORIZED_EVENT,
   setAltLoopbackBase,
 } from '../api/client';
-import { lsRemove, ssGet, ssSet, ssRemove } from '../storage';
+import { lsRemove, lsSet, ssGet, ssSet, ssRemove } from '../storage';
 import { registerMetaSource } from '../freshRestart';
 import { pollWhileVisible, type Poller } from '../poll';
 import type { CapabilitiesResp, LoginResp, MeResp, MetaResp, User } from '../api/types';
@@ -648,6 +648,10 @@ class AuthStore {
     } catch {
       /* token may already be invalid */
     }
+    // Only explicit sign-out establishes a briefing boundary. Keep the
+    // authenticated account's timestamp, never the impersonated identity.
+    const account = this.realUser?.id ?? this.me?.id;
+    if (account) lsSet('otto.home.signout.' + account, String(Date.now()));
     setToken(null);
     clearIdeAuthStorage();
     this.me = null;

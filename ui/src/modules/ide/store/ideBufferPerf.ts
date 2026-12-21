@@ -2,7 +2,7 @@
 // scheduling, and undoable agent edit helpers for `IdeStore`.
 
 import { tick } from 'svelte'; import { safeJsonParseObject } from '../../../lib/safeJson.ts';
-import { api, ApiError } from '../../../lib/api/client';
+import { api } from '../../../lib/api/client';
 import {
   ideHistoryKey, readIdeUndoDraft, removeIdeUndoDraft,
   writeIdeUndoDraftImmediate,
@@ -11,15 +11,18 @@ import { readIdePreferences } from '../../../lib/components/cm-ide-prefs';
 import { confirmer } from '../../../lib/confirm.svelte';
 import { normalizeMacPrivatePath } from '../../../lib/fileUri';
 import { loadErrorText } from '../../../lib/loadError';
-import { toasts } from '../../../lib/toast.svelte';
 import { toastError } from '../../../lib/toastError';
 import { findContainingRoot, isPathExternal } from '../shell/ideProjectHelpers';
+import { notifySaved } from './ideBufferSave';
+import type { ExternalChangeOrigin, IdeConflictDetail } from './ideConflictMerge';
 import {
   detectIdeLanguage, detectTextEol, diskEolsOf, ideBasename, ideTabLanguage, isReadOnlySdkOrCachePath,
-  normalizeEditorLf, serializeTabDiskContent, sha256HexOfText,
+  normalizeEditorLf,
   type IdeDiagnostic, type IdeEditorHandle, type IdeFileReadResp,
   type IdeGutterItem, type IdeOpenTab, type IdeProjectRoot, type IdeSymbolNode, type IdeTargetSpec,
 } from './ideTypes';
+
+export { expectedDiskSha, performSaveFile, subscribeIdeDiskConflict, subscribeIdeFileSaved } from './ideBufferSave';
 
 /** A Makefile (makefilePath.ts): its symbols and ▶ targets are read from the buffer here,
  *  with no request. Inlined: the store's unit harness lists every import it allows. */
@@ -64,10 +67,13 @@ export function saveWorkspaceOpenTabs(host: { target: StripTarget; tabs: readonl
   const { target: { root }, tabs, activePath, splitPath } = host;
   if (!root || ideTabRestore.active || (tabs.length === 0 && !host.hasClosedAllTabs) || typeof localStorage === 'undefined') return;
   const cap = Math.max(15, Math.min(40, readIdePreferences().maxOpenTabs || 20));
-  const open = tabs.filter((t, i) => i < cap || t.pinned || t.path === activePath || t.path === splitPath);
+  const persistable = tabs.filter((t) => !t.path.startsWith('revision://'));
+  const safeActive = activePath && !activePath.startsWith('revision://') ? activePath : (persistable[0]?.path ?? null);
+  const safeSplit = splitPath && !splitPath.startsWith('revision://') ? splitPath : null;
+  const open = persistable.filter((t, i) => i < cap || t.pinned || t.path === safeActive || t.path === safeSplit);
   const where = (keep: (t: (typeof open)[number]) => unknown): string[] => open.flatMap((t) => (keep(t) ? [t.path] : []));
   try {
-    localStorage.setItem(stripKey(host.target), JSON.stringify({ paths: where(() => true), activePath, splitPath, projectScoped: where((t) => t.projectScoped), pinned: where((t) => t.pinned) }));
+    localStorage.setItem(stripKey(host.target), JSON.stringify({ paths: where(() => true), activePath: safeActive, splitPath: safeSplit, projectScoped: where((t) => t.projectScoped), pinned: where((t) => t.pinned) }));
   } catch { /* quota */ }
 }
 
@@ -86,10 +92,7 @@ export function loadWorkspaceOpenTabs(root: string, target: StripTarget = { root
 }
 
 type EvictionListener = (paths: ReadonlySet<string> | 'all') => void;
-type FileSavedListener = (path: string, content: string) => void;
-
 const evictionListeners = new Set<EvictionListener>();
-const fileSavedListeners = new Set<FileSavedListener>();
 
 /** Subscribe to tab/buffer evictions so `CodeEditor` can drop cached `EditorState`s immediately. */
 export function subscribeIdeBufferEvictions(fn: EvictionListener): () => void {
@@ -97,26 +100,8 @@ export function subscribeIdeBufferEvictions(fn: EvictionListener): () => void {
   return () => evictionListeners.delete(fn);
 }
 
-/** Subscribe to completed disk/collab saves so LSP `didSave` and post-save hooks fire reliably. */
-export function subscribeIdeFileSaved(fn: FileSavedListener): () => void {
-  fileSavedListeners.add(fn);
-  return () => fileSavedListeners.delete(fn);
-}
-
-const diskConflictListeners = new Set<(path: string) => void>();
-/** An autosave found the disk copy changed (409): the editor's "changed on disk" banner
- *  takes it from there (re-reads, offers Compare / Reload / Keep mine) instead of a toast. */
-export function subscribeIdeDiskConflict(fn: (path: string) => void): () => void {
-  diskConflictListeners.add(fn);
-  return () => diskConflictListeners.delete(fn);
-}
-
 function notifyEvicted(paths: ReadonlySet<string> | 'all'): void {
   for (const fn of evictionListeners) fn(paths);
-}
-
-function notifySaved(path: string, content: string): void {
-  for (const fn of fileSavedListeners) fn(path, content);
 }
 
 /** `defer`: add the tab without reading it (a restored strip); it is read when activated or
@@ -124,6 +109,7 @@ function notifySaved(path: string, content: string): void {
 export type IdeOpenFileOpts = { line?: number; col?: number; preview?: boolean; inSplit?: boolean; reload?: boolean; background?: boolean; projectScoped?: boolean; defer?: boolean; lane?: 'bg'; prefetched?: IdeFileReadResp };
 
 export interface IdeBufferHost {
+  readonly targetOs?: string; readonly localTreeReady?: Promise<void>;
   target: IdeTargetSpec; readonly targetPayload: IdeTargetSpec; readonly projectRoots?: IdeProjectRoot[];
   tabs: IdeOpenTab[]; hasClosedAllTabs: boolean;
   activePath: string | null; splitPath: string | null; readonly activeTab: IdeOpenTab | null;
@@ -132,6 +118,9 @@ export interface IdeBufferHost {
   cursorInfo: { line: number; col: number; cursors: number; selections: { anchor: number; head: number }[] };
   resolvePath(p: string): string; targetQuery(extra?: Record<string, string | boolean | null | undefined>): string;
   replaceBufferContent?(path: string, nextContent: string, range?: { from: number; to: number }): boolean;
+  describeConflictOrigin?(path: string, diskSha256?: string | null): ExternalChangeOrigin | null;
+  reconcileDiskWriteProvenance?(path: string, diskContent: string, diskSha256: string, baseContent: string): void;
+  isRemoteWriteBlocked?(path: string): { blocked: boolean; reason: string | null };
   openFile(rawPath: string, opts?: IdeOpenFileOpts): Promise<void>;
   closeSplit(): void; saveFile(path?: string, forceOverwrite?: boolean, opts?: { silent?: boolean }): Promise<boolean>;
   updateBuffer(path: string, content: string): void; sendCollabEdit(path: string, content: string, save?: boolean): Promise<boolean>;
@@ -155,6 +144,7 @@ function contentFingerprint(text: string): string {
 export class IdeBufferPerfController {
   readonly liveBuffers = new Map<string, string>();
   readonly conflictedPaths = new Set<string>();
+  readonly conflictDetails = new Map<string, IdeConflictDetail>();
   /** The save or buffer-format op in flight per path: a second save or format waits
    *  for it, so saves send the fresh sha256 and formatting never races autosave. */
   readonly savesInFlight = new Map<string, Promise<boolean>>(); readonly reads = new Map<string, Promise<void>>(); // tab reads in flight (a save waits)
@@ -261,6 +251,7 @@ export class IdeBufferPerfController {
     if (tab.content !== text) tab.content = text;
     const d = text !== tab.savedContent;
     if (tab.dirty !== d) tab.dirty = d;
+    if (tab.crashRecovery) return;
     if (immediateDraft) {
       this.clearDraftTimer(tab.path);
       writeIdeUndoDraftImmediate(tab.historyKey ?? tab.path, tab.savedContent, text);
@@ -338,7 +329,7 @@ export class IdeBufferPerfController {
   }
   markClean(tab: IdeOpenTab, content: string, sha256?: string, preserveDraft = false): void {
     this.clearSync(tab.path); this.clearAutoSaveTimer(tab.path); this.clearDraftTimer(tab.path);
-    this.liveBuffers.delete(tab.path); this.conflictedPaths.delete(tab.path);
+    this.liveBuffers.delete(tab.path); this.conflictedPaths.delete(tab.path); this.conflictDetails.delete(tab.path);
     tab.content = content; tab.savedContent = content; tab.dirty = false; tab.crashRecovery = null;
     this.lastSnapshotted.set(tab.path, contentFingerprint(content));
     if (!preserveDraft) removeIdeUndoDraft(tab.historyKey ?? tab.path);
@@ -362,7 +353,7 @@ export class IdeBufferPerfController {
     if (closed.size === 0) return;
     for (const p of closed) {
       this.clearSync(p); this.clearAutoSaveTimer(p); this.clearDraftTimer(p); this.clearHistoryTimer(p); this.clearCollabEditTimer(p);
-      this.liveBuffers.delete(p); this.lastSnapshotted.delete(p); this.conflictedPaths.delete(p);
+      this.liveBuffers.delete(p); this.lastSnapshotted.delete(p); this.conflictedPaths.delete(p); this.conflictDetails.delete(p);
       this.cancelJob(this.gutterJobs, p); this.cancelJob(this.symbolJobs, p);
       if (clearProblems) removeIdeUndoDraft(host.target.kind === 'ssh' ? ideHistoryKey(p, host.target.connection_id) : p);
     }
@@ -383,7 +374,7 @@ export class IdeBufferPerfController {
     for (const t of this.draftTimers.values()) clearTimeout(t);
     for (const t of this.historyTimers.values()) clearTimeout(t);
     this.syncTimers.clear(); this.autoSaveTimers.clear(); this.draftTimers.clear(); this.historyTimers.clear(); this.clearAllCollabEditTimers();
-    this.liveBuffers.clear(); this.lastSnapshotted.clear(); this.conflictedPaths.clear();
+    this.liveBuffers.clear(); this.lastSnapshotted.clear(); this.conflictedPaths.clear(); this.conflictDetails.clear();
     for (const p of [...this.gutterJobs.keys()]) this.cancelJob(this.gutterJobs, p);
     for (const p of [...this.symbolJobs.keys()]) this.cancelJob(this.symbolJobs, p);
     this.activeSymbolLoads = 0; host.symbolsLoading = false;
@@ -436,10 +427,20 @@ export class IdeBufferPerfController {
         const text = content ?? this.getBuffer(host, path), cfg = configOutlineKind(path, host.tabs.find((t) => t.path === path)?.language);
         if (cfg) return import('../../../lib/components/configModel').then(async (m) => ({ symbols: m.configSymbols(cfg, text), problems: cfg === 'yaml' ? await m.yamlProblems(path, text) : undefined }));
         if (MAKEFILE_PATH.test(path)) return import('../../../lib/components/makefileModel').then((m) => ({ symbols: m.makefileSymbols(text) }));
-        return api.bg.post<{ symbols: IdeSymbolNode[] }>('/ide/lsp/symbols', this.canOmitCleanLocalContent(host, path, content) ? { target: host.targetPayload, path } : { target: host.targetPayload, path, content: text }, sig);
+        const startMs = typeof performance !== 'undefined' ? performance.now() : 0;
+        return api.bg
+          .post<{ symbols: IdeSymbolNode[] }>('/ide/lsp/symbols', this.canOmitCleanLocalContent(host, path, content) ? { target: host.targetPayload, path } : { target: host.targetPayload, path, content: text }, sig)
+          .then((res) => {
+            if (startMs > 0 && typeof performance !== 'undefined') {
+              const elapsed = Math.max(0, performance.now() - startMs);
+              void import('../editor/ideEditingInsightsState.svelte').then((m) => m.ideEditingInsights.recordAnalysisSample('indexing', elapsed, path)).catch(() => {});
+            }
+            return res;
+          });
       },
       (resp) => {
         host.symbolsByPath = { ...host.symbolsByPath, [path]: resp.symbols ?? [] };
+        if (resp.symbols?.length && host.target.root) void import('../shell/ideWarmIndexState.svelte').then((m) => m.ideWarmIndex.ingestFileSymbols(`${host.target.kind}:${host.target.connection_id ?? ''}:${host.target.root}`, path, resp.symbols)).catch(() => {});
         if (resp.problems) host.problems = [...host.problems.filter((d) => !(d.path === path && d.source === 'yaml')), ...resp.problems];
       },
       immediate ? 0 : BG_ANALYZE_DEBOUNCE_MS);
@@ -564,11 +565,21 @@ export async function performOpenFile(
     tabReads.set(tab, ticket);
     const current = () => host.tabs.includes(tab) && tabReads.get(tab) === ticket;
     try {
+      const readStartMs = host.target.kind === 'ssh' && typeof performance !== 'undefined' ? performance.now() : 0;
+      const prevContentForReload = opts.reload ? perf.getBuffer(host, fullPath) : null;
+      const prevFoldLines = opts.reload ? await queryMountedFoldLines(fullPath) : [];
       const res = opts.prefetched?.path === fullPath ? opts.prefetched : await (opts.lane === 'bg' ? api.bg : api).get<IdeFileReadResp>(readFileUrl());
+      if (readStartMs > 0 && typeof performance !== 'undefined') {
+        const elapsedMs = Math.max(0, performance.now() - readStartMs);
+        void import('../editor/ideEditingInsightsState.svelte').then((m) => m.ideEditingInsights.recordRemoteFsSample('read', elapsedMs, fullPath)).catch(() => {});
+      }
       const eol = detectTextEol(res.content); const normContent = normalizeEditorLf(res.content);
-      const isReadOnly = Boolean(res.read_only) || Boolean(res.truncated) || sdkReadOnly;
+      const { readOnly: isReadOnly, disclosure: symlinkDisclosure } =
+        await readPermissions(host, tab, res, sdkReadOnly);
       if (!current()) return;
       tab.eol = eol; tab.diskEols = diskEolsOf(res.content);
+      tab.savedEol = eol; tab.savedDiskEols = tab.diskEols ? [...tab.diskEols] : undefined;
+      tab.symlinkDisclosure = symlinkDisclosure;
       const persisted = !opts.reload ? readIdeUndoDraft(tab.historyKey ?? fullPath) : null;
       const persistedSaved = persisted && typeof persisted.savedContent === 'string' ? normalizeEditorLf(persisted.savedContent) : null;
       const persistedDraft = persisted && typeof persisted.draftContent === 'string' ? normalizeEditorLf(persisted.draftContent) : null;
@@ -580,6 +591,9 @@ export async function performOpenFile(
       } else perf.markClean(tab, normContent, res.sha256, isReadOnly && !!persisted);
       tab.language = ideTabLanguage(res.language, fullPath, normContent); tab.truncated = Boolean(res.truncated);
       tab.binary = Boolean(res.binary); tab.readOnly = isReadOnly; tab.loading = false;
+      if (opts.reload && prevContentForReload !== null && prevFoldLines.length > 0) {
+        void restoreSemanticFoldsAfterReload(fullPath, prevContentForReload, normContent, prevFoldLines);
+      }
       saveWorkspaceOpenTabs(host);
       if (host.activePath === fullPath || host.splitPath === fullPath) {
         const isMake = MAKEFILE_PATH.test(fullPath), cfgKind = configOutlineKind(fullPath, tab.language);
@@ -588,6 +602,7 @@ export async function performOpenFile(
         else void host.loadGutter(fullPath, effectiveContent, true);
         if (useBundled && Array.isArray(res.symbols) && ((!isMake && !cfgKind) || res.symbols.length > 0)) host.symbolsByPath = { ...host.symbolsByPath, [fullPath]: res.symbols };
         else void host.loadSymbols(fullPath, effectiveContent, true);
+        if (tab.pendingCursor && !opts.line) { const pc = tab.pendingCursor; tab.pendingCursor = null; host.jumpTo(fullPath, pc.line, pc.col); }
       }
     } catch (e) {
       if (current()) { tab.loading = false; tab.error = loadErrorText(e); }
@@ -611,7 +626,8 @@ export async function performOpenFile(
       await readTab();
     }
     if (!host.tabs.includes(tab) || latestOpen.get(host) !== request) return;
-    if (opts.line) host.jumpTo(fullPath, opts.line, opts.col ?? 1);
+    if (opts.line) { existing.pendingCursor = null; host.jumpTo(fullPath, opts.line, opts.col ?? 1); }
+    else if (existing.pendingCursor && !opts.background) { const pc = existing.pendingCursor; existing.pendingCursor = null; host.jumpTo(fullPath, pc.line, pc.col); }
     if (!isNavigatingHistory) host.pushNavLocation(fullPath, opts.line ?? 1, opts.col ?? 1);
     return;
   }
@@ -624,6 +640,7 @@ export async function performOpenFile(
     language: detectIdeLanguage(fullPath), readOnly: sdkReadOnly, truncated: false, loading: !isGuest, error: null,
     preview: false, pinned: false, external, projectScoped, lastAccessedAt: nextTabAccessStamp(),
     ...(opts.defer && !isGuest ? { deferred: true } : {}),
+    ...(opts.line && (opts.defer || opts.background) ? { pendingCursor: { line: opts.line, col: opts.col ?? 1 } } : {}),
   };
   host.tabs = [...host.tabs, placeholder];
   tab = host.tabs[host.tabs.length - 1]; // use the reactive tab, not its unwrapped initializer
@@ -636,119 +653,6 @@ export async function performOpenFile(
   if (latestOpen.get(host) === request && opts.line && host.tabs.includes(tab)) host.jumpTo(fullPath, opts.line, opts.col ?? 1);
 }
 
-export function performSaveFile(
-  host: IdeBufferHost,
-  perf: IdeBufferPerfController,
-  path?: string,
-  forceOverwrite = false,
-  opts: { silent?: boolean } = {},
-): Promise<boolean> {
-  const key = (path ? host.resolvePath(path) : host.activePath) ?? '';
-  const tab = host.tabs.find((t) => t.path === key);
-  return tab ? perf.enqueuePathOp(key, () => saveFileNow(host, perf, tab, forceOverwrite, opts)) : Promise.resolve(false);
-}
-
-async function saveFileNow(
-  host: IdeBufferHost,
-  perf: IdeBufferPerfController,
-  tab: IdeOpenTab,
-  forceOverwrite: boolean,
-  opts: { silent?: boolean },
-): Promise<boolean> {
-  const targetPath = tab.path;
-  if (!host.tabs.includes(tab)) return false;
-  if (tab.deferred) await host.openFile(targetPath, { background: true });
-  await perf.reads.get(targetPath);
-  if (!host.tabs.includes(tab) || tab.loading || tab.error) return false;
-  if (tab.crashRecovery && perf.getBuffer(host, targetPath) === tab.savedContent) return false;
-  const rawFlushed = perf.flush(host, targetPath);
-  const contentToSave = normalizeEditorLf(rawFlushed);
-  if (tab.readOnly || tab.truncated || !host.canEditCollab) return false;
-  if (host.collabIsGuest) {
-    const ok = await host.sendCollabEdit(targetPath, contentToSave, true);
-    if (!ok || !host.tabs.includes(tab)) return false;
-    tab.savedContent = contentToSave; tab.dirty = perf.getBuffer(host, targetPath) !== contentToSave;
-    perf.conflictedPaths.delete(targetPath);
-    if (tab.dirty) { perf.flush(host, targetPath); perf.scheduleAutoSave(host, targetPath); }
-    else removeIdeUndoDraft(tab.historyKey ?? targetPath);
-    notifySaved(targetPath, contentToSave);
-    if (!opts.silent) toasts.success('Saved to shared session', tab.name);
-    return true;
-  }
-  try {
-    const prefs = readIdePreferences();
-    const folders = host.targetPayload.project_folders ?? [];
-    const inProject = folders.some((r) => targetPath === r || targetPath.startsWith(`${r}/`));
-    const parentDir = targetPath.lastIndexOf('/') > 0 ? targetPath.slice(0, targetPath.lastIndexOf('/')) : host.target.root;
-    const saveTarget = !inProject && host.target.kind === 'local'
-      ? { ...host.targetPayload, additional_roots: [...(host.targetPayload.additional_roots ?? []), parentDir] }
-      : host.targetPayload;
-    const diskContent = serializeTabDiskContent(tab, contentToSave);
-    const expected_sha256 = forceOverwrite ? undefined : await expectedDiskSha(tab);
-    if (!host.tabs.includes(tab)) return false;
-    const resp = await api.put<{ path: string; size: number; sha256: string }>('/ide/fs/file', {
-      target: saveTarget, path: targetPath, content: diskContent, expected_sha256,
-      local_history_enabled: prefs.localHistoryEnabled,
-      local_history_retention_days: prefs.localHistoryRetentionDays,
-    });
-    if (!host.tabs.includes(tab)) return false;
-    tab.savedContent = contentToSave; tab.sha256 = resp.sha256; tab.diskEols = diskEolsOf(diskContent);
-    perf.conflictedPaths.delete(targetPath);
-    const latest = perf.getBuffer(host, targetPath);
-    tab.dirty = latest !== tab.savedContent;
-    // Undo to the previous disk version during a save cancelled its draft and autosave.
-    // Rebase any remaining edit on the text that actually reached the disk.
-    if (tab.dirty) { perf.flush(host, targetPath); perf.scheduleAutoSave(host, targetPath); }
-    else removeIdeUndoDraft(tab.historyKey ?? targetPath);
-    notifySaved(targetPath, contentToSave);
-    void host.loadGutter(targetPath, latest); void host.loadSymbols(targetPath, latest);
-    return true;
-  } catch (e) {
-    if (!host.tabs.includes(tab)) return false;
-    if (e instanceof ApiError && e.status === 409) {
-      perf.conflictedPaths.add(targetPath);
-      if (opts.silent) {
-        if (diskConflictListeners.size) for (const fn of diskConflictListeners) fn(targetPath);
-        else toasts.error(`Conflict on disk for ${tab.name}`, 'Save manually to overwrite or reload from disk.');
-        return false;
-      }
-      let conflictMsg = `“${tab.name}” changed on disk since you opened it.`;
-      while (true) {
-        const choice = await confirmer.choose(conflictMsg, {
-          title: 'File conflict on disk',
-          options: [
-            { label: 'Compare with disk', value: 'compare', kind: 'normal' },
-            { label: 'Reload from disk', value: 'reload', kind: 'normal' },
-            { label: 'Overwrite disk', value: 'overwrite', kind: 'danger' },
-          ],
-        });
-        if (!host.tabs.includes(tab)) return false;
-        if (choice.value === 'overwrite') return saveFileNow(host, perf, tab, true, {});
-        if (choice.value === 'reload') { await host.openFile(targetPath, { reload: true }); return false; }
-        if (choice.value === 'compare' && typeof window !== 'undefined') {
-          try {
-            const disk = await api.get<IdeFileReadResp>(`/ide/fs/file?${host.targetQuery({ path: targetPath })}`);
-            window.dispatchEvent(new CustomEvent('otto:ide-open-compare', { detail: { mode: 'clipboard', path: targetPath, clipboardText: normalizeEditorLf(disk.content), leftLabel: 'On disk' } }));
-            return false;
-          } catch (compareErr) { conflictMsg = `Couldn’t read “${tab.name}” (${loadErrorText(compareErr)}). Retry Compare, Reload, or Overwrite.`; continue; }
-        }
-        return false;
-      }
-    }
-    if (!opts.silent) toastError(`Couldn’t save ${tab.name}`, e);
-    return false;
-  }
-}
-
-/** The precondition for overwriting an existing file: the sha the tab was read with, or
- *  (a tab whose sha a collab save cleared) the hash of what the tab believes is on disk.
- *  Without one the daemon writes unconditionally, so this only gives up where WebCrypto
- *  is missing. */
-export async function expectedDiskSha(tab: IdeOpenTab): Promise<string | undefined> {
-  if (tab.sha256) return tab.sha256;
-  return sha256HexOfText(serializeTabDiskContent(tab, tab.savedContent));
-}
-
 /** Re-read `paths` from disk after a workspace operation (Replace in Path, Rename) wrote
  *  them. A tab that still holds unsaved edits (its save failed or is in conflict) keeps
  *  them: it is not marked clean, its stale sha makes the next save ask, and its path is
@@ -757,24 +661,17 @@ export async function reloadTabsFromDisk(host: IdeBufferHost, perf: IdeBufferPer
   const kept: string[] = [];
   const normalized = new Set<string>();
   for (const p of paths) {
-    normalized.add(p);
-    normalized.add(normalizeMacPrivatePath(p));
     const resolved = host.resolvePath(p);
-    normalized.add(resolved);
-    normalized.add(normalizeMacPrivatePath(resolved));
+    normalized.add(p); normalized.add(normalizeMacPrivatePath(p));
+    normalized.add(resolved); normalized.add(normalizeMacPrivatePath(resolved));
   }
-  // A tab not read yet reads the new disk copy when it is opened.
-  const matching = host.tabs.filter(
-    (tab) => !tab.deferred && (normalized.has(tab.path) || normalized.has(normalizeMacPrivatePath(tab.path))),
-  );
+  const matching = host.tabs.filter((tab) => !tab.deferred && (normalized.has(tab.path) || normalized.has(normalizeMacPrivatePath(tab.path))));
   await Promise.allSettled(
     matching.map(async (tab) => {
       perf.flush(host, tab.path);
       if (tab.crashRecovery || perf.isTabDirty(tab)) { kept.push(tab.path); return; }
       const before = perf.getBuffer(host, tab.path), baseSha = tab.sha256;
-      const containing = host.target.kind === 'local' && host.projectRoots
-        ? findContainingRoot(tab.path, host.projectRoots)
-        : null;
+      const containing = host.target.kind === 'local' && host.projectRoots ? findContainingRoot(tab.path, host.projectRoots) : null;
       const query = containing && !containing.isPrimary && host.target.kind === 'local'
         ? host.targetQuery({ root: containing.path, path: tab.path })
         : host.targetQuery({ path: tab.path });
@@ -784,14 +681,23 @@ export async function reloadTabsFromDisk(host: IdeBufferHost, perf: IdeBufferPer
       if (!host.tabs.includes(tab) || tab.sha256 !== baseSha || tab.loading || tab.crashRecovery) return;
       // Typed into while the read was in flight: those keystrokes win over the disk copy.
       if (perf.getBuffer(host, tab.path) !== before) { kept.push(tab.path); return; }
+      const prevFoldLines = await queryMountedFoldLines(tab.path);
+      const permissions = await readPermissions(host, tab, fresh,
+        Boolean(tab.external && tab.projectScoped) || isReadOnlySdkOrCachePath(tab.path));
+      if (!host.tabs.includes(tab) || tab.sha256 !== baseSha || tab.loading || tab.crashRecovery) return;
+      if (perf.getBuffer(host, tab.path) !== before || perf.isTabDirty(tab)) { kept.push(tab.path); return; }
       const eol = detectTextEol(fresh.content);
       const normContent = normalizeEditorLf(fresh.content);
       tab.eol = eol; tab.diskEols = diskEolsOf(fresh.content);
+      tab.savedEol = eol; tab.savedDiskEols = tab.diskEols ? [...tab.diskEols] : undefined;
       tab.truncated = Boolean(fresh.truncated); tab.binary = Boolean(fresh.binary);
-      tab.readOnly = Boolean(fresh.read_only) || Boolean(fresh.truncated) || Boolean(tab.external && tab.projectScoped) || isReadOnlySdkOrCachePath(tab.path);
+      tab.readOnly = permissions.readOnly; tab.symlinkDisclosure = permissions.disclosure;
       tab.error = null;
       host.replaceBufferContent?.(tab.path, normContent);
       perf.markClean(tab, normContent, fresh.sha256);
+      if (prevFoldLines.length > 0) {
+        void restoreSemanticFoldsAfterReload(tab.path, before, normContent, prevFoldLines);
+      }
       notifySaved(tab.path, normContent);
       if (tab.path === host.activePath || tab.path === host.splitPath) {
         void host.loadGutter(tab.path, normContent);
@@ -824,4 +730,53 @@ export async function performAgentEdit(
   host.updateBuffer(fullPath, range ? `${cur.slice(0, from)}${nextContent}${cur.slice(to)}` : nextContent);
   perf.flush(host, fullPath);
   return true;
+}
+
+/** Ask any mounted editor for `path` to report its current folded 1-based line ranges (OT-16.22). */
+async function queryMountedFoldLines(path: string): Promise<Array<{ startLine: number; endLine: number }>> {
+  if (typeof window === 'undefined') return [];
+  const folds: Array<{ startLine: number; endLine: number }> = [];
+  const pending: Promise<void>[] = [];
+  window.dispatchEvent(new CustomEvent('otto:ide-query-folds', { detail: { path, folds, pending } }));
+  if (pending.length > 0) await Promise.allSettled(pending);
+  return folds;
+}
+
+/** Remap semantic fold anchors after an external reload and ask the mounted editor to restore unchanged folds (OT-16.22). */
+async function restoreSemanticFoldsAfterReload(
+  path: string,
+  oldContent: string,
+  newContent: string,
+  foldedRanges: Array<{ startLine: number; endLine: number }>,
+): Promise<void> {
+  if (foldedRanges.length === 0 || typeof window === 'undefined') return;
+  const mod = await import('./ideBufferInsightsBridge').catch(() => null);
+  mod?.restoreSemanticFoldsAfterReload(path, oldContent, newContent, foldedRanges);
+}
+
+async function readPermissions(host: IdeBufferHost, tab: IdeOpenTab, res: IdeFileReadResp, restricted: boolean) {
+  const baseReadOnly = restricted || Boolean(res.binary || res.read_only || res.truncated);
+  if (res.path === tab.path) return { readOnly: baseReadOnly, disclosure: null };
+  if (!res.path) return { readOnly: true, disclosure: null };
+  const bridge = await import('./ideBufferInsightsBridge');
+  const additionalWorkspaceRoots = host.projectRoots?.map(root => root.path) ?? [];
+  // The daemon returns the /private spelling of local /tmp and /var paths.
+  // Only recognize that exact local alias. Keep the canonical file path for
+  // disclosure, and let the usual root-boundary and traversal checks decide.
+  if (host.target.kind === 'local' && res.path === '/private' + tab.path && normalizeMacPrivatePath(res.path) === tab.path) {
+    // On cold restore the file read races the tree response that identifies the OS.
+    await host.localTreeReady;
+    if (host.targetOs === 'macos') {
+      const root = [host.target.root, ...additionalWorkspaceRoots].find(r => r && tab.path.startsWith(r + '/'));
+      if (root) additionalWorkspaceRoots.push('/private' + root);
+    }
+  }
+  return bridge.evaluateOpenedSymlink({
+    projectRoot: host.target.root,
+    additionalWorkspaceRoots,
+    requestedPath: tab.path,
+    returnedPath: res.path,
+    previousDisclosure: tab.symlinkDisclosure,
+    baseReadOnly,
+  });
 }

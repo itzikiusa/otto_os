@@ -30,6 +30,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { chapterAt, timeLabel, type FilmManifest } from './guide';
+  import { transcript } from './context';
   import { BUNDLED_CAPTIONS } from './tourManifest';
 
   interface Props {
@@ -84,6 +85,7 @@
   // Captions: bundled VTT → blob URL; else remote only from a CORS-capable host.
   const loadBundledVtt = $derived(film?.captions ? BUNDLED_CAPTIONS[film.captions] : undefined);
   let bundledVtt = $state<string | undefined>(undefined);
+  const cues = $derived(transcript(bundledVtt ?? ''));
   $effect(() => {
     void captionsReloadNonce;
     bundledVtt = undefined;
@@ -340,6 +342,17 @@
       </button>
     {/if}
 
+    {#if cues.length}
+      <details class="transcript">
+        <summary>Read the tour transcript</summary>
+        {#each chapters as chapter (chapter.id)}
+          <h3>{timeLabel(chapter.start)} · {chapter.title}</h3>
+          {#each cues.filter(c => c.start >= chapter.start && c.start < chapter.start + chapter.duration) as cue (cue.start)}
+            <p>{cue.text}</p>
+          {/each}
+        {/each}
+      </details>
+    {/if}
     {#if chapters.length && (status !== 'failed' || showOfflineChapters)}
       <input dir="auto" class="input chapter-query" type="search" aria-label="Find a chapter" placeholder="Find a chapter…" bind:value={chapterQuery} />
       {#if !visibleChapters.length}<span class="dim">No chapters match this search.</span>{/if}
@@ -366,6 +379,10 @@
 </section>
 
 <style>
+  .transcript { padding-block: 8px; font-size: var(--fs-s); line-height: 1.5; }
+  .transcript h3 { font-size: var(--fs-m); margin: 12px 0 4px; }
+  .transcript p { margin: 4px 0; }
+  .transcript summary { cursor: pointer; }
   .film {
     display: flex;
     flex-direction: column;

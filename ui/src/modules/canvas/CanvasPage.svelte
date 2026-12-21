@@ -22,11 +22,23 @@
   import { toasts } from '../../lib/toast.svelte';
   import { router } from '../../lib/router.svelte';
   import { registry } from '../../lib/commands.svelte';
+  import { api } from '../../lib/api/client';
   import SceneList from './SceneList.svelte';
   import ExcalidrawCanvas from './ExcalidrawCanvas.svelte';
   import MermaidCanvas from './MermaidCanvas.svelte';
   import D2Canvas from './D2Canvas.svelte';
   import ConversationPanel from './ConversationPanel.svelte';
+  import CanvasRegionLinkModal from './CanvasRegionLinkModal.svelte';
+  import {
+    fromServerRegionLink,
+    nextMonotonicRegionVersionSeq,
+    openAndFocusRegionLink,
+    toCreateRegionLinkPayload,
+    type CanvasRegionBounds,
+    type CanvasRegionDiscussionLink,
+    type CreateRegionLinkDraft,
+    type ServerCanvasRegionLink,
+  } from './canvasOps';
   import type { CanvasFormat } from '../../lib/canvas/types';
 
   // Three modes the user picks at creation: Excalidraw (a fully editable board,
@@ -45,13 +57,123 @@
     canvas.scenes.find((scene) => scene.id === canvas.currentId)?.title,
   );
 
-  // The board exposes generate()/isGenerating() for agent drawing.
+  // The board exposes generate()/isGenerating() for agent drawing, plus optional
+  // region selection & focus hooks (OT-34.25).
   let editor = $state<
-    { generate: (p: string) => Promise<boolean>; isGenerating: () => boolean } | undefined
+    {
+      generate: (p: string) => Promise<boolean>;
+      isGenerating: () => boolean;
+      getSelectedRegion?: () => { bounds: CanvasRegionBounds; nodeIds: string[] } | null;
+      focusRegion?: (region: CanvasRegionBounds) => void;
+    } | undefined
   >(undefined);
   // The Assistant panel (the agent shell + Ask-AI input) — opens on demand.
   let showConvo = $state(false);
+  // OT-34.25: link selected Canvas region to a review discussion (persisted per scene).
+  let showRegionLink = $state(false);
+  let regionLinks = $state.raw<CanvasRegionDiscussionLink[]>([]);
+  let regionLinksLoading = $state(false);
+  let sceneVersionSeq = $state(1);
+  let loadedRevisionId = $state<string | null>(null);
+  let activeRegionSelection = $state<{ bounds: CanvasRegionBounds; nodeIds: string[] } | null>(null);
   let workspaceEmpty: HTMLDivElement | undefined = $state();
+
+  async function refreshRegionMetadata(sceneId: string): Promise<void> {
+    regionLinksLoading = true;
+    try {
+      const [rawLinks, versions] = await Promise.all([
+        api.get<ServerCanvasRegionLink[]>(`/canvas/scenes/${encodeURIComponent(sceneId)}/region-links`).catch(() => []),
+        canvas.listVersions(sceneId).catch(() => []),
+      ]);
+      if (canvas.currentId !== sceneId) return;
+      const mapped = Array.isArray(rawLinks) ? rawLinks.map(fromServerRegionLink) : [];
+      regionLinks = mapped;
+      sceneVersionSeq = nextMonotonicRegionVersionSeq(mapped, Array.isArray(versions) ? versions.length : 0);
+    } finally {
+      if (canvas.currentId === sceneId) regionLinksLoading = false;
+    }
+  }
+
+  $effect(() => {
+    const id = canvas.currentId;
+    void canvas.savedAt;
+    loadedRevisionId = null;
+    if (!id) {
+      regionLinks = [];
+      sceneVersionSeq = 1;
+      activeRegionSelection = null;
+      return;
+    }
+    untrack(() => {
+      void refreshRegionMetadata(id);
+    });
+  });
+
+  async function openRegionLinkModal(): Promise<void> {
+    const id = canvas.currentId;
+    if (!id) return;
+    activeRegionSelection = editor?.getSelectedRegion?.() ?? null;
+    await refreshRegionMetadata(id);
+    if (canvas.currentId === id) showRegionLink = true;
+  }
+
+  async function persistRegionLink(draft: CreateRegionLinkDraft): Promise<CanvasRegionDiscussionLink> {
+    const id = canvas.currentId;
+    if (!id) throw new Error('No active canvas scene.');
+    if (canvas.dirty) await canvas.saveNow().catch(() => {});
+    const payload = toCreateRegionLinkPayload(draft);
+    const created = await api.post<ServerCanvasRegionLink>(
+      `/canvas/scenes/${encodeURIComponent(id)}/region-links`,
+      payload,
+    );
+    const mapped = fromServerRegionLink(created);
+    regionLinks = [...regionLinks, mapped];
+    sceneVersionSeq = Math.max(sceneVersionSeq, mapped.versionSeq + 1);
+    loadedRevisionId = mapped.versionId ?? null;
+    if (!canvas.dirty) void canvas.open(id).catch(() => {});
+    return mapped;
+  }
+
+  async function removeRegionLink(linkId: string): Promise<void> {
+    const id = canvas.currentId;
+    if (!id) return;
+    if (canvas.dirty) await canvas.saveNow().catch(() => {});
+    await api.del(`/canvas/scenes/${encodeURIComponent(id)}/region-links/${encodeURIComponent(linkId)}`);
+    regionLinks = regionLinks.filter((l) => l.linkId !== linkId);
+    if (!canvas.dirty) void canvas.open(id).catch(() => {});
+  }
+
+  async function focusRegionLink(link: CanvasRegionDiscussionLink): Promise<void> {
+    try {
+      if (canvas.dirty) await canvas.saveNow().catch(() => {});
+      const result = await openAndFocusRegionLink(link, {
+        listVersions: (sceneId) => canvas.listVersions(sceneId),
+        restoreVersion: (sceneId, vid) => canvas.restoreVersion(sceneId, vid),
+        focusRegion: (region) => {
+          // Wait one animation frame after a revision restore so the board renders the restored revision first.
+          if (typeof requestAnimationFrame === 'function') {
+            requestAnimationFrame(() => editor?.focusRegion?.(region));
+          } else {
+            editor?.focusRegion?.(region);
+          }
+        },
+        currentVersionId: loadedRevisionId,
+        currentVersionSeq: sceneVersionSeq,
+      });
+      if (result.status === 'unavailable') {
+        toasts.warn('Region revision unavailable', result.message);
+        return;
+      }
+      loadedRevisionId = result.versionId;
+      showRegionLink = false;
+      toasts.info(
+        result.restored ? `Opened v${result.versionSeq} & focused region` : `Focused v${result.versionSeq} region`,
+        `${link.discussionTitle} (${Math.round(result.region.x)}, ${Math.round(result.region.y)}, ${Math.round(result.region.width)}×${Math.round(result.region.height)})`,
+      );
+    } catch (e) {
+      toastError('Couldn’t open region revision', e);
+    }
+  }
 
   // Canvas is global — list the user's scenes across all workspaces. A failure
   // lands in `canvas.listError` and renders inline with Retry.
@@ -282,6 +404,9 @@
                 <button class="ai-fab" onclick={() => (showConvo = true)} title="Open the assistant: describe a change and the agent redraws the scene (⌥⌘B)">
                   <Icon name="sparkle" size={14} /> Ask Otto
                 </button>
+                <button class="ai-fab" onclick={() => void openRegionLinkModal()} title="Link a selected Canvas region to a specific review discussion" data-testid="canvas-link-region-btn">
+                  <Icon name="link" size={14} /> Link region{#if regionLinks.length > 0} ({regionLinks.length}){/if}
+                </button>
               </div>
             {/if}
           </div>
@@ -334,6 +459,20 @@
       {/if}
     {/snippet}
   </ListDetail>
+{/if}
+{#if showRegionLink && canvas.currentId}
+  <CanvasRegionLinkModal
+    sceneId={canvas.currentId}
+    versionSeq={sceneVersionSeq}
+    initialRegion={activeRegionSelection?.bounds ?? null}
+    initialNodeIds={activeRegionSelection?.nodeIds ?? []}
+    existingLinks={regionLinks.filter((l) => l.sceneId === canvas.currentId)}
+    loadingLinks={regionLinksLoading}
+    onlink={persistRegionLink}
+    ondelete={removeRegionLink}
+    onfocus={focusRegionLink}
+    onclose={() => (showRegionLink = false)}
+  />
 {/if}
 </PageBody>
 </div>

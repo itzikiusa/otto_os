@@ -40,6 +40,7 @@ class UsageStore {
   ottoOnly = $state(true);
   loading = $state(false);
   installing = $state(false);
+  private installation: AbortController | null = null;
   saving = $state(false);
   /** Usage budgets (caps + live spend status). Null until loaded. */
   budgets: UsageBudgetStatus | null = $state.raw(null);
@@ -106,6 +107,8 @@ class UsageStore {
   private authEpoch = 0;
   resetAuthContext(): void {
     ++this.authEpoch;
+    this.cancelInstallation();
+    this.installation = null;
     ++this.summarySeq;
     ++this.statusSeq;
     ++this.reportSeq;
@@ -356,7 +359,7 @@ class UsageStore {
   async loadReport(full = false): Promise<void> {
     const mine = ++this.reportSeq;
     this.reportLoading = true;
-    const shape = full ? `sessions_limit=${REPORT_FULL_SESSIONS}&include=daily_models` : `sessions_limit=${REPORT_PAGE_SESSIONS}`;
+    const shape = full ? `sessions_limit=${REPORT_FULL_SESSIONS}&include=daily_models,breakdown,unmetered_sessions` : `sessions_limit=${REPORT_PAGE_SESSIONS}`;
     try {
       const r = await api.get<UsageReport>(`/usage/report?${this.summaryQuery()}&${shape}`, undefined, { noDedupe: this.requireFreshRead });
       if (mine !== this.reportSeq) return;
@@ -381,7 +384,7 @@ class UsageStore {
       && !this.reportError && !this.reportLoading ? this.report : null;
   }
 
-  /** Opt-in: run `npx ccusage` through the daemon and compare (root only).
+  /** Opt-in: run local ccusage in the daemon’s sandbox and compare (root only).
    *  A run that executes but fails comes back as `ran=false` + `error`; a
    *  request failure (timeout, 403…) lands in `ccusageError`. */
   async runCcusage(days: number): Promise<void> {
@@ -422,6 +425,8 @@ class UsageStore {
         cache_write_tokens: m.cache_write_tokens,
         total_tokens: m.total_tokens,
         cost_usd: m.cost_usd,
+        pricing_json: JSON.stringify(m.pricing ?? []),
+        rate_cards_json: JSON.stringify(m.rate_cards ?? []),
       })),
       this.exportName('usage-models'),
     );
@@ -517,6 +522,7 @@ class UsageStore {
         cache_write_tokens: p.cache_write_tokens,
         total_tokens: p.total_tokens,
         cost_usd: p.cost_usd,
+        price_bases: p.price_bases?.join(' | ') || 'unknown',
       })),
       this.exportName('usage-providers'),
     );
@@ -535,6 +541,7 @@ class UsageStore {
         cache_write_tokens: d.cache_write_tokens,
         total_tokens: d.total_tokens,
         cost_usd: d.cost_usd,
+        price_bases: d.price_bases?.join(' | ') || 'unknown',
       })),
       this.exportName('usage-daily'),
     );
@@ -561,6 +568,7 @@ class UsageStore {
         cache_write_tokens: s.unmetered ? '' : s.cache_write_tokens,
         total_tokens: s.unmetered ? '' : s.total_tokens,
         cost_usd: s.unmetered ? '' : s.cost_usd,
+        price_bases: s.unmetered ? '' : s.price_bases?.join(' | ') || 'unknown',
         fallback_priced: s.unmetered ? '' : s.fallback_priced ? 'yes' : 'no',
         first_active: s.first_active ?? '',
         last_active: s.last_active,
@@ -584,6 +592,7 @@ class UsageStore {
         cache_write_tokens: f.cache_write_tokens,
         total_tokens: f.total_tokens,
         cost_usd: f.cost_usd,
+        price_bases: f.price_bases?.join(' | ') || 'unknown',
       })),
       this.exportName('usage-features'),
     );
@@ -595,26 +604,40 @@ class UsageStore {
     return downloadJson(this.summary, this.exportName('usage-summary', 'json'));
   }
 
-  /** Install/update ClickHouse via the official installer (large download). */
-  async install(): Promise<void> {
+  cancelInstallation(): void {
+    this.installation?.abort();
+  }
+
+  /** A disconnect cancels staging. Once verified, activation can finish. */
+  async install(): Promise<string | undefined> {
     if (this.installing) return;
     const epoch = this.authEpoch;
+    const request = new AbortController();
+    this.installation = request;
     this.installing = true;
-    toasts.info('Installing ClickHouse…', 'Downloading the engine — this can take a few minutes.');
+    toasts.info('Installing ClickHouse…', 'Downloading and verifying the engine can take several minutes.');
     try {
-      const next = await api.post<UsageStatus>('/usage/install', {});
-      if (epoch !== this.authEpoch) return;
+      const next = await api.post<UsageStatus>('/usage/install', {}, request.signal);
+      if (epoch !== this.authEpoch || request.signal.aborted) return;
       this.acceptStatus(next);
       if (next.available) {
-        toasts.success('ClickHouse ready', next.version ?? 'installed');
-        await this.loadAll();
-      } else {
-        toasts.error('Install finished but engine is not available', 'Check daemon logs.');
+        toasts.success('ClickHouse ready', next.version ?? 'Installed');
+        void this.loadAll();
+        return next.binary ?? undefined;
       }
+      toasts.error('ClickHouse is unavailable', 'Check the daemon logs and retry.');
     } catch (e) {
-      toasts.error('Couldn’t install', loadErrorText(e));
+      if (epoch !== this.authEpoch) return;
+      if (request.signal.aborted) {
+        toasts.info('Cancellation requested', 'A verified download may already be activating. Refresh to check.');
+      } else {
+        toasts.error('Couldn’t install ClickHouse', loadErrorText(e));
+      }
     } finally {
-      if (epoch === this.authEpoch) this.installing = false;
+      if (this.installation === request) {
+        this.installation = null;
+        this.installing = false;
+      }
     }
   }
 

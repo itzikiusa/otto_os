@@ -460,6 +460,188 @@ impl AgentRuntime {
     /// narrower one — created all or none; the parent's timeline gets one
     /// notice naming them. A full group is refused (409) with what to do.
     pub async fn ask_children(&self, caller: &Id, req: AskChildReq) -> Result<Vec<RuntimeSession>> {
+        self.ask_children_inner(caller, req, None).await
+    }
+
+    /// [`Self::ask_children`] with an explicit
+    /// [`worktree_writers::CompetingWriterPolicy`] (e.g. `IsolateOrRefuse` or
+    /// `IsolateOrWarn` so each delegated child receives its own reviewable
+    /// isolated worktree on `otto/subagent/<short_id>`).
+    /// Compare actual account-specific tool availability across candidate
+    /// providers before assigning a subagent (OT-04.14). Distinguishes
+    /// eligible targets, missing-tool targets, and unavailable providers.
+    pub async fn compare_child_tools(
+        &self,
+        caller: &Id,
+        requirements: &provider_negotiation::SubagentToolRequirements,
+        candidates: &[(RuntimeProvider, Option<String>, Option<String>)],
+    ) -> Result<provider_negotiation::SubagentToolComparisonReport> {
+        let live = self.live(caller).await?;
+        let (owner, workspace_id, caller_slug, caller_account, caller_mcp_names) = {
+            let st = live.lock();
+            let mcps: Vec<String> = st.proj.mcp_servers.iter().map(|m| m.name.clone()).collect();
+            (
+                st.session.created_by.clone(),
+                st.session.workspace_id.clone(),
+                st.session.provider_slug().to_string(),
+                st.session.account_id().map(str::to_string),
+                mcps,
+            )
+        };
+        let default_list: Vec<(RuntimeProvider, Option<String>, Option<String>)>;
+        let list = if candidates.is_empty() {
+            default_list = RuntimeProvider::ALL
+                .iter()
+                .map(|&p| (p, None, None))
+                .collect();
+            &default_list[..]
+        } else {
+            candidates
+        };
+
+        let mut surfaces = Vec::with_capacity(list.len());
+        for (provider, custom_slug, account_id) in list {
+            let effective_slug = custom_slug
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| provider.as_str());
+            let clean_acct = account_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let named_account_allowed = clean_acct.is_none()
+                || (custom_slug.is_none()
+                    && matches!(provider, RuntimeProvider::Claude | RuntimeProvider::Codex));
+            let enabled = self.inner.host.is_provider_enabled(effective_slug);
+            let has_driver = self.inner.drivers.create(*provider).is_some();
+            let pin_ok = self
+                .inner
+                .governance
+                .check_workspace_account_admission(
+                    &workspace_id,
+                    effective_slug,
+                    clean_acct.as_deref(),
+                    enabled && has_driver,
+                )
+                .is_none_or(|d| d.selectable);
+            let available = enabled && has_driver && named_account_allowed && pin_ok;
+            let caps = self.resolve_adapter_capabilities(*provider, effective_slug);
+            let supports_mcp = caps.mcp_delivery != switch_controls::McpDeliverySupport::None;
+            let mut tools = vec![
+                "shell".to_string(),
+                "file_read".to_string(),
+                "file_edit".to_string(),
+            ];
+            if supports_mcp {
+                tools.push("mcp".to_string());
+                // OT-04.14: Resolve each candidate account's ACTUAL configured
+                // MCP servers instead of copying the caller's servers blindly.
+                let is_same_account = effective_slug == caller_slug && clean_acct == caller_account;
+                let candidate_mcps: Vec<String> = if let Some(explicit) = self
+                    .inner
+                    .governance
+                    .account_mcp_servers(effective_slug, clean_acct.as_deref())
+                {
+                    explicit
+                } else if let Some(host_mcps) = self
+                    .inner
+                    .host
+                    .account_mcp_servers(
+                        &owner,
+                        &workspace_id,
+                        effective_slug,
+                        clean_acct.as_deref(),
+                    )
+                    .await
+                {
+                    host_mcps
+                } else if is_same_account || clean_acct.is_none() {
+                    caller_mcp_names.clone()
+                } else {
+                    // Different named account with no configured MCP servers of its own.
+                    Vec::new()
+                };
+                for server in &candidate_mcps {
+                    tools.push(format!("mcp:{server}"));
+                }
+            }
+            if caps.structured_questions == switch_controls::ControlSupport::Full {
+                tools.push("structured_questions".to_string());
+            }
+            if caps.sandbox_confinement == switch_controls::ControlSupport::Full {
+                tools.push("sandbox".to_string());
+            }
+            let rt_caps = otto_core::agent_runtime::RuntimeCapabilities::for_provider(*provider);
+            if rt_caps.images {
+                tools.push("vision".to_string());
+            }
+            if rt_caps.plan {
+                tools.push("plan_mode".to_string());
+            }
+            let label = self
+                .inner
+                .governance
+                .label_for(effective_slug, clean_acct.as_deref());
+            surfaces.push(provider_negotiation::ProviderToolSurface {
+                provider: effective_slug.to_string(),
+                account_id: clean_acct,
+                label,
+                available,
+                supports_mcp,
+                supports_shell: true,
+                supports_file_edit: true,
+                supports_web: supports_mcp,
+                tools,
+            });
+        }
+        Ok(provider_negotiation::compare_subagent_tool_availability(
+            requirements,
+            &surfaces,
+        ))
+    }
+
+    /// Ask 1–4 subagents with optional per-target account bindings and required
+    /// tool preflight check (OT-04.14).
+    pub async fn ask_children_with_options(
+        &self,
+        caller: &Id,
+        req: AskChildReq,
+        account_ids: &[Option<String>],
+        required_tools: Option<&provider_negotiation::SubagentToolRequirements>,
+    ) -> Result<Vec<RuntimeSession>> {
+        self.ask_children_inner_opts(caller, req, None, account_ids, required_tools)
+            .await
+    }
+
+    pub async fn ask_children_with_policy(
+        &self,
+        caller: &Id,
+        req: AskChildReq,
+        policy: worktree_writers::CompetingWriterPolicy,
+    ) -> Result<Vec<RuntimeSession>> {
+        self.ask_children_inner(caller, req, Some(policy)).await
+    }
+
+    async fn ask_children_inner(
+        &self,
+        caller: &Id,
+        req: AskChildReq,
+        policy: Option<worktree_writers::CompetingWriterPolicy>,
+    ) -> Result<Vec<RuntimeSession>> {
+        self.ask_children_inner_opts(caller, req, policy, &[], None)
+            .await
+    }
+
+    async fn ask_children_inner_opts(
+        &self,
+        caller: &Id,
+        req: AskChildReq,
+        policy: Option<worktree_writers::CompetingWriterPolicy>,
+        account_ids: &[Option<String>],
+        required_tools: Option<&provider_negotiation::SubagentToolRequirements>,
+    ) -> Result<Vec<RuntimeSession>> {
         let prompt = req.prompt.trim().to_string();
         if prompt.is_empty() && req.images.is_empty() {
             return Err(Error::Invalid("write what to ask first".into()));
@@ -494,7 +676,8 @@ impl AgentRuntime {
             )));
         }
         let mut resolved = Vec::with_capacity(n);
-        for t in &req.targets {
+        let mut compare_candidates = Vec::with_capacity(n);
+        for (idx, t) in req.targets.iter().enumerate() {
             let (provider, custom_slug) =
                 self.resolve_target_provider(t.provider, t.provider_slug.as_deref())?;
             if self.inner.drivers.create(provider).is_none() {
@@ -503,7 +686,47 @@ impl AgentRuntime {
                     custom_slug.as_deref().unwrap_or_else(|| provider.as_str())
                 )));
             }
-            resolved.push((provider, custom_slug));
+            let acct = account_ids
+                .get(idx)
+                .and_then(|a| a.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if acct.is_some()
+                && (custom_slug.is_some()
+                    || !matches!(provider, RuntimeProvider::Claude | RuntimeProvider::Codex))
+            {
+                return Err(Error::Invalid(
+                    "subscription accounts support Claude and Codex".into(),
+                ));
+            }
+            compare_candidates.push((provider, custom_slug.clone(), acct.clone()));
+            resolved.push((provider, custom_slug, acct));
+        }
+        // OT-04.14: Preflight tool availability before opening any child thread.
+        if let Some(reqs) = required_tools {
+            let has_reqs = !reqs.required_tools.is_empty()
+                || reqs.requires_mcp
+                || reqs.requires_shell
+                || reqs.requires_file_edit
+                || reqs.requires_web;
+            if has_reqs {
+                let cmp = self
+                    .compare_child_tools(caller, reqs, &compare_candidates)
+                    .await?;
+                let blocked: Vec<String> = cmp
+                    .candidates
+                    .iter()
+                    .filter(|r| !r.compatible)
+                    .map(|r| r.summary.clone())
+                    .collect();
+                if !blocked.is_empty() {
+                    return Err(Error::Conflict(format!(
+                        "Subagent assignment blocked by missing required tools or unavailable target: {}",
+                        blocked.join("; ")
+                    )));
+                }
+            }
         }
         let base = req
             .title
@@ -519,8 +742,15 @@ impl AgentRuntime {
                     l
                 }
             });
+        let force_isolate = matches!(
+            policy,
+            Some(
+                worktree_writers::CompetingWriterPolicy::IsolateOrRefuse
+                    | worktree_writers::CompetingWriterPolicy::IsolateOrWarn
+            )
+        );
         let open_results = futures_util::future::join_all(req.targets.iter().zip(&resolved).map(
-            |(t, (provider, custom_slug))| {
+            |(t, (provider, custom_slug, account_id))| {
                 let title = if n > 1 {
                     let who = custom_slug
                         .as_deref()
@@ -529,6 +759,28 @@ impl AgentRuntime {
                 } else {
                     base.clone()
                 };
+                let mut meta = child_meta_with_slug(
+                    caller,
+                    if req.to_me_only {
+                        ChildOpener::Person
+                    } else {
+                        ChildOpener::Agent
+                    },
+                    custom_slug.as_deref(),
+                );
+                if let Some(acct) = account_id {
+                    if let Some(obj) = meta.as_object_mut() {
+                        obj.insert("account_id".into(), serde_json::Value::String(acct.clone()));
+                    }
+                }
+                if force_isolate {
+                    if let Some(obj) = meta.as_object_mut() {
+                        obj.insert(
+                            worktree_writers::WORKTREE_ISOLATION_META_KEY.into(),
+                            serde_json::Value::Bool(true),
+                        );
+                    }
+                }
                 let open_req = OpenPeerReq {
                     provider: *provider,
                     prompt: None,
@@ -536,17 +788,13 @@ impl AgentRuntime {
                     model: t.model.clone(),
                     effort: None,
                     cwd: None,
-                    meta: Some(child_meta_with_slug(
-                        caller,
-                        if req.to_me_only {
-                            ChildOpener::Person
-                        } else {
-                            ChildOpener::Agent
-                        },
-                        custom_slug.as_deref(),
-                    )),
+                    meta: Some(meta),
                 };
-                async move { self.open_linked(caller, open_req, false).await }
+                async move {
+                    self.open_linked_with_policy(caller, open_req, false, policy)
+                        .await
+                        .map(|(s, _)| s)
+                }
             },
         ))
         .await;
@@ -565,7 +813,7 @@ impl AgentRuntime {
         }
         // Reporting to the thread's agent: the task header (so its answer wakes
         // that agent) and a bounded summary of the conversation so far.
-        let text = if req.to_me_only {
+        let base_text = if req.to_me_only {
             prompt.clone()
         } else {
             let context = self.context_block(caller).await;
@@ -573,8 +821,17 @@ impl AgentRuntime {
         };
         let prompt_results =
             futures_util::future::join_all(made.iter().zip(&req.targets).map(|(s, t)| {
+                let text = match worktree_writers::DelegatedWorktreeRecord::from_session_meta(
+                    s.meta.as_ref(),
+                ) {
+                    Some(wt) => format!(
+                        "{}\n\n{base_text}",
+                        worktree_writers::delegated_worktree_task_context(&wt)
+                    ),
+                    None => base_text.clone(),
+                };
                 let p = RuntimePromptReq {
-                    text: text.clone(),
+                    text,
                     effort: t.effort.clone().filter(|e| !e.trim().is_empty()),
                     images: req.images.clone(),
                     // Narrower than the parent's: the child's first turn sets it.
@@ -610,6 +867,11 @@ impl AgentRuntime {
     /// Remove children a failed ask already made (none has answered yet).
     async fn discard_children(&self, made: &[RuntimeSession]) {
         for s in made.iter().rev() {
+            if let Some(wt) =
+                worktree_writers::DelegatedWorktreeRecord::from_session_meta(s.meta.as_ref())
+            {
+                self.rollback_worktree_via_host(&wt).await;
+            }
             if let Err(e) = self.delete(&s.id).await {
                 tracing::warn!(session = %s.id, "could not remove an asked thread: {e}");
             }
@@ -756,6 +1018,8 @@ impl AgentRuntime {
                     req: Arc::new(RuntimePromptReq::of(&text)),
                     wake: Some(key),
                     error: error.clone(),
+                    depends_on: Vec::new(),
+                    submission_id: None,
                 }),
             }
             emit_queue(&self.inner, &live, &mut st);
@@ -1014,6 +1278,8 @@ mod tests {
                 turn: "t".into(),
             }),
             error: None,
+            depends_on: Vec::new(),
+            submission_id: None,
         };
         let mut q = vec![
             rec("a", "A said", true),

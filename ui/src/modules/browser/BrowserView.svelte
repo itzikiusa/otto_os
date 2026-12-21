@@ -2,8 +2,8 @@
   import { untrack } from 'svelte';
   import { toastError } from '../../lib/toastError';
   import { openExternal, safeHttpUrl } from '../../lib/external';
-  import { pollWhileVisible } from '../../lib/poll';
   import { ws } from '../../lib/stores/workspace.svelte';
+  import { auth } from '../../lib/stores/auth.svelte';
   import { router } from '../../lib/router.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
   import { browser } from '../../lib/stores/browser.svelte';
@@ -15,9 +15,9 @@
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { registry } from '../../lib/commands.svelte';
   import { keyContext } from '../../lib/keys';
-  import { nativeBrowser, nativeBrowserAvailable, type Rect } from '../../lib/nativeBrowser';
-  import * as browserApi from '../../lib/api/browser';
-  import type { BrowserCredential, BrowserInspectedElement, SimDevice } from '../../lib/api/types';
+  import { nativeBrowser, nativeBrowserAvailable } from '../../lib/nativeBrowser';
+  import type { BrowserInspectedElement, SimDevice } from '../../lib/api/types';
+  import type { BrowserAskDraftPayload, BrowserDraftTarget } from '../../lib/browserPort';
   import TabStrip from './TabStrip.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import CustomizeViewButton from '../../lib/components/CustomizeViewButton.svelte';
@@ -30,7 +30,8 @@
   import type ReaderView from './ReaderView.svelte';
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
   import Tabs from '../../lib/components/Tabs.svelte';
-  import AskBar from './AskBar.svelte';
+  const AskBarChunk = lazyComponent(() => import('./AskBar.svelte'));
+  const RecoveryBannerChunk = lazyComponent(() => import('./RecoveryBanner.svelte'));
   import { readerHistory } from './readerHistory.svelte';
   import BrowserUrlBar from './BrowserUrlBar.svelte';
   import type LiveBrowserStageView from './live/LiveBrowserStage.svelte';
@@ -42,6 +43,7 @@
   const NotesRail = lazyComponent(() => import('./NotesRail.svelte'));
   const AgentDockChunk = lazyComponent(() => import('./AgentDock.svelte'));
   const BrowserSummaryChunk = lazyComponent(() => import('./BrowserSummary.svelte'));
+  const TabResearchPanel = lazyComponent(() => import('./TabResearchPanel.svelte'));
   import LazyMount from '../../lib/components/LazyMount.svelte';
   const Reader = lazyComponent(() => import('./ReaderView.svelte'));
   const LiveBrowserStage = lazyComponent(() => import('./live/LiveBrowserStage.svelte'));
@@ -52,19 +54,64 @@
   import { browserBookmarks } from './bookmarks.svelte';
   import { browserLive } from '../../lib/stores/browserLive.svelte';
   import * as liveApi from '../../lib/api/browserLive';
-  import { fillAllowedForUrl, hostOf, matchDomain } from './autofill';
-  import { drainOverlayTick, injectLiveOverlay, runLiveAutofill } from './autofillRunner';
-  import { liveWebviews, nativeEventHub, NATIVE_NAV_JS, type LiveNav } from './liveWebviews';
+  import type NativeBrowserController from './NativeBrowserController.svelte';
+  const NativeController = lazyComponent(() => import('./NativeBrowserController.svelte'));
+  import { liveWebviews, NATIVE_NAV_JS, type LiveNav } from './liveWebviews';
+  import type { SessionRecoveryPlan, TabRecoveryDecision } from './recovery';
+  import { createReaderPageState } from './readerPageState.svelte';
+  import type { LivePageSelection } from './livePageText';
 
   interface Props {
     /** Hosted inside the agent-mode right panel (the "v2" Browser tab): no
      *  embedded agent dock — the session is the main pane — just the ask bar
-     *  targeting `targetSessionId`. */
+     *  targeting `targetSessionId` or attaching to `draftTarget`. */
     embedded?: boolean;
-    /** The session the embedded ask bar submits to (the active agent session). */
+    /** The legacy terminal session the embedded ask bar submits to (the active agent session). */
     targetSessionId?: string | null;
+    /** Structured runtime thread to attach Browser Ask context to as a draft (never auto-sends). */
+    draftTarget?: BrowserDraftTarget | null;
+    /** Callback invoked in structured-thread draft mode to attach page URL + excerpt + note. */
+    onattachdraft?: (payload: BrowserAskDraftPayload) => boolean;
   }
-  let { embedded = false, targetSessionId = null }: Props = $props();
+  let { embedded = false, targetSessionId = null, draftTarget = null, onattachdraft }: Props = $props();
+
+  let webPaneEl = $state<HTMLDivElement | null>(null);
+  let showTabResearch = $state(false);
+  const readerState = createReaderPageState(() => embedded, () => webPaneEl);
+  const { onReaderResolutionsChange, queryLiveDomForReader } = readerState;
+  const selectedExcerpt = $derived(readerState.selectedExcerpt);
+  const selectedExcerptUrl = $derived(readerState.selectedExcerptUrl);
+  let liveSelectedExcerpt = $state('');
+  let liveSelectedExcerptUrl = $state('');
+  const effectiveSelectedExcerpt = $derived(selectedExcerpt || liveSelectedExcerpt);
+  const effectiveSelectedExcerptUrl = $derived(selectedExcerpt ? selectedExcerptUrl : liveSelectedExcerptUrl);
+  let lastLiveSelKey: string | undefined;
+  $effect(() => {
+    const k = `${activeScopeKey}\u001f${browser.activeId ?? ''}\u001f${displayedUrl}`;
+    if (lastLiveSelKey !== undefined && k !== lastLiveSelKey) { liveSelectedExcerpt = ''; liveSelectedExcerptUrl = ''; }
+    lastLiveSelKey = k;
+  });
+  async function captureLiveSelection(): Promise<LivePageSelection | null> {
+    const tab = browser.activeTab;
+    if (!tab || tab.mode !== 'live') return null;
+    const expectedTabId = tab.id, expectedScope = activeScopeKey;
+    const { livePageSelection } = await import('./livePageText');
+    const sel = await livePageSelection(tab);
+    if (browser.activeTab?.id !== expectedTabId || activeScopeKey !== expectedScope || !sel?.text) return null;
+    liveSelectedExcerpt = sel.text;
+    liveSelectedExcerptUrl = sel.url || displayedUrl;
+    return sel;
+  }
+  function clearAllSelection(): void { readerState.clearSelection(); liveSelectedExcerpt = ''; liveSelectedExcerptUrl = ''; }
+  const indexedTextByKey = $derived(readerState.indexedTextByKey);
+  const canonicalByUrl = $derived(readerState.canonicalByUrl);
+  const fromLocalCache = $derived(readerState.fromLocalCache);
+  const activeScopeKey = $derived(readerState.activeScopeKey);
+  const scopedPage = $derived(readerState.scopedPage);
+  const displayedUrl = $derived(readerState.displayedUrl);
+  const effectiveAnnotations = $derived(readerState.effectiveAnnotations);
+  const workspaceUnresolvedIds = $derived(readerState.workspaceUnresolvedIds);
+  const liveMarkResolutions = $derived(readerState.liveMarkResolutions);
 
   const files = fileTabs();
   const preview = $derived(files.active);
@@ -96,11 +143,78 @@
   let inspectorOpen = $state(false);
   let mirroredSim = $state.raw<SimDevice | null>(null);
   let simSplit = $state(true);
+  let recoveryPlan = $state.raw<SessionRecoveryPlan | null>(null);
+  let recoveryRefreshSeq = 0;
+
+  // OT-23.03: Load BOTH the daemon's server-enriched recovery plan (includes
+  // unwatched crashed tabs + DB mark IDs) and local snapshots, reconciling them
+  // strictly for `(workspaceId, userId)`.
+  async function refreshRecoveryPlan(): Promise<void> {
+    const wid = ws.currentId;
+    const uid = auth.me?.id ?? '';
+    if (!wid) {
+      recoveryPlan = null;
+      return;
+    }
+    const seq = ++recoveryRefreshSeq;
+    const recMod = await import('./recovery');
+    const localPlan = recMod.loadCrashedRecoveryPlan(wid, uid);
+    const daemonPlan = await recMod.fetchDaemonRecoveryPlan(wid);
+    if (seq !== recoveryRefreshSeq || ws.currentId !== wid || (auth.me?.id ?? '') !== uid) return;
+    const merged = recMod.mergeRecoveryPlans(wid, uid, daemonPlan, localPlan);
+    recoveryPlan = merged.tabs.length > 0 ? merged : null;
+  }
+
+  async function recoverCrashedTab(decision: TabRecoveryDecision): Promise<boolean> {
+    const existing = browser.tabs.find((t) => t.id === decision.tab_id);
+    if (existing && activeRemote?.id === existing.id && remoteView) {
+      return await remoteView.recover();
+    }
+    if (existing?.mode === 'live') {
+      const recMod = await import('./recovery');
+      await recMod.recoverDaemonLiveTab(existing.id);
+      browser.select(existing.id);
+      return true;
+    }
+    if (decision.restore_url) {
+      if (existing) {
+        browser.select(existing.id);
+        if (existing.url !== decision.restore_url) {
+          await browser.navigate(decision.restore_url);
+        }
+      } else {
+        await browser.openTab(decision.restore_url);
+      }
+      return true;
+    }
+    return true;
+  }
+
+  let lastBrowserScopeKey: string | undefined;
+  $effect(() => {
+    const nextScope = activeScopeKey;
+    if (lastBrowserScopeKey !== undefined && nextScope !== lastBrowserScopeKey) {
+      untrack(() => {
+        // OT-23.02: Full UI containment on user OR workspace switch (even within
+        // the SAME workspace when impersonating a second user).
+        readerState.reset(lastBrowserScopeKey);
+        remoteState = null;
+        emulation = { ...DEFAULT_EMULATION_STATE };
+        inspectorOpen = false;
+        nativeController?.nativeTab.resetPicking();
+      });
+    }
+    lastBrowserScopeKey = nextScope;
+    untrack(() => void refreshRecoveryPlan());
+  });
 
   $effect(() => {
     const id = ws.currentId;
     if (id) {
-      untrack(() => void browser.loadTabs(id));
+      untrack(() => {
+        browser.setUserScope(auth.me?.id ?? null);
+        void browser.loadTabs(id);
+      });
       browserBookmarks.load(id);
     }
   });
@@ -142,7 +256,7 @@
     const tab = browser.activeTab;
     if (!tab) return;
     if (nav === 'reload') {
-      if (tab.url) await browser.loadPage(tab.url, { fresh: true }).catch((e) => { if (!browser.pageError) toastError('Couldn’t reload page', e); });
+      if (tab.url) await browser.reloadPage().catch((e) => { if (!browser.pageError) toastError('Couldn’t reload page', e); });
       return;
     }
     const entry = activeEntry();
@@ -269,248 +383,26 @@
       },
     ]);
   }
-  function hostRect(): Rect | null {
-    if (!liveHostEl) return null;
-    const r = liveHostEl.getBoundingClientRect();
-    if (r.width < 1 || r.height < 1) return null;
-    // The native WKWebView page-zoom magnifies the whole SPA from the
-    // window's top-left without reflowing, so getBoundingClientRect() (CSS
-    // px) must be scaled by the zoom factor to land in window-logical points,
-    // which is what the child webview is positioned in.
-    const z = ui.zoom || 1;
-    return { x: r.left * z, y: r.top * z, width: r.width * z, height: r.height * z };
-  }
 
-  // Show active live webview; hide only previously shown native webview (no broadcast hide IPC).
-  let shownNativeId: string | null = null;
-  $effect(() => {
-    if (!nativeBrowserAvailable) return;
-    const active = activeLive;
-    const overlay = ui.overlayOpen || ctxMenu.open;
-    const targetId = active && !overlay ? active.id : null;
-    if (shownNativeId && shownNativeId !== targetId) { void nativeBrowser.hide(shownNativeId); shownNativeId = null; }
-    if (!active || overlay) return;
-    const r = hostRect();
-    if (!r) return;
-    shownNativeId = active.id;
-    if (liveWebviews.action(active.id, active.url) === 'navigate') {
-      liveWebviews.set(active.id, active.url);
-      void nativeBrowser.open(active.id, active.url, r).then(() => injectOverlay(active.id));
-    } else {
-      void nativeBrowser.open(active.id, active.url, r);
-    }
-  });
-
-  // Coalesce native webview bounds IPC to at most once per animation frame.
-  $effect(() => {
-    if (!nativeBrowserAvailable || !activeLive || !liveHostEl) return;
-    const id = activeLive.id;
-    const _z = ui.zoom;
-    let rafId = 0, lastBounds = '';
-    const sync = (): void => {
-      if (rafId) return;
-      rafId = requestAnimationFrame(() => { rafId = 0; const r = hostRect(); if (!r) return; const k = `${Math.round(r.x)},${Math.round(r.y)},${Math.round(r.width)},${Math.round(r.height)}`; if (k !== lastBounds) { lastBounds = k; void nativeBrowser.bounds(id, r); } });
-    };
-    const ro = new ResizeObserver(sync);
-    ro.observe(liveHostEl);
-    window.addEventListener('resize', sync);
-    sync();
-    return () => { if (rafId) cancelAnimationFrame(rafId); ro.disconnect(); window.removeEventListener('resize', sync); };
-  });
-
-  let pickMode = $state(false);
-  const injectOverlay = (id: string) => injectLiveOverlay(id, pickMode && id === activeLive?.id);
-
-  function togglePick(): void {
-    const active = activeLive;
-    if (!active) return;
-    pickMode = !pickMode;
-    void nativeBrowser.eval(active.id, `window.__ottoOverlay && window.__ottoOverlay.setPicking(${pickMode})`);
-  }
-
-  // Reset picking when the active live TAB changes — by id, not object
-  // identity (every annotation update replaces the object).
-  let lastLiveId: string | null = null;
-  $effect(() => {
-    const id = activeLive?.id ?? null;
-    if (id !== lastLiveId) {
-      lastLiveId = id;
-      pickMode = false;
-    }
-  });
-
-  let pollInFlight = false;
-  async function pollOverlay(id: string, url: string): Promise<void> {
-    if (pollInFlight) return;
-    pollInFlight = true;
-    try {
-      await drainOverlayTick(id, url);
-    } finally {
-      pollInFlight = false;
-    }
-  }
-
-  // Poll while picking or while this page has marks to keep highlighted.
-  $effect(() => {
-    const active = activeLive;
-    // Idle (not picking, no marks on this page): nothing to drain or draw.
-    if (!active || !(pickMode || browser.annotations.some((a) => a.url === active.url))) return;
-    const id = active.id;
-    const url = active.url;
-    // Shared poll chain: never overlaps a stalled `browser_eval`, and pauses
-    // while the Otto window is hidden (SB-14) — one catch-up tick on return.
-    const p = pollWhileVisible(() => untrack(() => pollOverlay(id, url)), { ms: 700, floorMs: 500, maxBackoff: 4 });
-    return () => p.stop();
-  });
-
-  // ── Live tab: credential autofill (user-triggered, key icon) ───────────
-  // Not the agent's `browser_login` (off-screen CDP): this fills the visible
-  // native tab via `browser_eval` and NEVER submits. The key shows only when a
-  // stored credential matches the host, the page has a password field now,
-  // and it isn't plain http on a non-loopback host.
-  let credentials: BrowserCredential[] = $state.raw([]);
-  $effect(() => {
-    const id = ws.currentId;
-    credentials = []; // never a previous workspace's accounts; autofill is native-only
-    if (!id || !nativeBrowserAvailable) return;
-    let aborted = false;
-    void browserApi
-      .listCredentials(id)
-      .then((c) => {
-        if (!aborted && ws.currentId === id) credentials = c;
-      })
-      .catch(() => {
-        if (!aborted && ws.currentId === id) credentials = [];
-      });
-    return () => {
-      aborted = true;
-    };
-  });
-
-  const matchedCredentials = $derived.by(() => {
-    const tab = activeLive;
-    if (!tab) return [] as BrowserCredential[];
-    const host = hostOf(tab.url);
-    if (!host || !fillAllowedForUrl(tab.url)) return [] as BrowserCredential[];
-    return credentials.filter((c) => matchDomain(host, c.domain));
-  });
-  const matchedCredential = $derived(matchedCredentials[0] ?? null);
-
-  // Whether the CURRENT page has a password field — polled only while a
-  // stored credential matches the domain.
-  let hasLoginForm = $state(false);
-  $effect(() => {
-    if (!nativeBrowserAvailable) return;
-    const cred = matchedCredential;
-    const active = activeLive;
-    if (!cred || !active) {
-      hasLoginForm = false;
-      return;
-    }
-    const id = active.id;
-    let stopped = false;
-    const check = async (): Promise<void> => {
-      const raw = await nativeBrowser.eval(
-        id,
-        "window.__ottoOverlay && window.__ottoOverlay.hasLoginForm ? window.__ottoOverlay.hasLoginForm() : false",
-      );
-      if (!stopped) hasLoginForm = raw === 'true';
-    };
-    // In-flight guard + hidden pause (SB-14): a stalled `browser_eval` used to
-    // stack one more call every second.
-    const p = pollWhileVisible(() => untrack(() => check()), { ms: 1000, maxBackoff: 4 });
-    return () => {
-      stopped = true;
-      p.stop();
-    };
-  });
-
-  const canAutofill = $derived(!!activeLive && matchedCredentials.length > 0 && hasLoginForm);
-  let filling = $state(false);
-
-  function onAutofillClick(anchor: HTMLElement): void {
-    if (matchedCredentials.length === 0 || filling) return;
-    if (matchedCredentials.length === 1) {
-      void autofill(matchedCredentials[0]);
-      return;
-    }
-    ctxMenu.showAt(
-      anchor,
-      matchedCredentials.map((c) => ({
-        label: `${c.username} (${c.domain})`,
-        icon: 'key',
-        action: () => void autofill(c),
-      })),
-    );
-  }
-
-  async function autofill(cred: BrowserCredential): Promise<void> {
-    if (filling) return;
-    filling = true;
-    try {
-      await runLiveAutofill(cred, () => activeLive);
-    } finally {
-      filling = false;
-    }
-  }
-
-  // In-page navigations and `window.open()` via one ref-counted native event
-  // hub, so several mounted BrowserViews never duplicate tabs or overlays.
-  $effect(() => {
-    if (!nativeBrowserAvailable) return;
-    return nativeEventHub.attach(nativeBrowser, {
-      onUrlChange(id, url) {
-        liveWebviews.set(id, url); // keep the driver effect from re-navigating (loop)
-        browser.trackLiveNav(id, url);
-        void injectOverlay(id); // in-page nav reloaded the DOM — re-arm the picker
-      },
-      onLocalUrlChange(id, url) {
-        if (!urlFocused && id === browser.activeId) urlInput = url;
-      },
-      onNewTab(url) {
-        void browser.openLiveTab(url);
-      },
-    });
-  });
-
-  // Destroy the native webview of a live tab closed via ✕. Never closeAll()/
-  // hideAll(): another native-browser host (right panel) shares the window.
-  let knownLiveIds = new Set<string>();
-  $effect(() => {
-    if (!nativeBrowserAvailable) return;
-    const current = new Set(browser.tabs.filter((t) => t.mode === 'live').map((t) => t.id));
-    for (const id of knownLiveIds) {
-      if (!current.has(id)) {
-        void nativeBrowser.close(id);
-        liveWebviews.forget(id);
-      }
-    }
-    knownLiveIds = current;
-  });
-
-  // Cap live native webviews (perf SB-14): keep the most recently shown few;
-  // a closed one re-opens at the tab's URL (in-page state lost, like Safari).
-  const MAX_LIVE_WEBVIEWS = 4;
-  $effect(() => {
-    if (!nativeBrowserAvailable) return;
-    const id = activeLive?.id;
-    if (!id) return;
-    untrack(() => liveWebviews.touch(id, MAX_LIVE_WEBVIEWS).forEach((old) => void nativeBrowser.close(old)));
-  });
+  // Reader and remote sessions don't need the native overlay or autofill.
+  // Once active, keep the controller mounted to handle background navigation
+  // and close hidden webviews, including after a panel remount.
+  let nativeNeeded = $state(nativeBrowserAvailable && liveWebviews.hasOpen());
+  let nativeController = $state<ReturnType<typeof NativeBrowserController> | null>(null);
+  const liveCreds = $derived(nativeController?.credentials);
+  $effect(() => { if (activeLive) nativeNeeded = true; });
 
   // Back / Forward / Reload / Stop for whichever engine renders the live tab.
   function liveNav(nav: LiveNav): void {
     if (activeRemote) {
       remoteView?.[nav]();
-    } else if (activeLive) {
+    } else if (activeLive && nativeController) {
       if (nav === 'reload') void nativeBrowser.reload(activeLive.id);
       else void nativeBrowser.eval(activeLive.id, NATIVE_NAV_JS[nav]);
     }
   }
   const remoteDown = $derived.by(() => !!activeRemote && remoteState?.status !== 'live');
 
-  // Hide currently shown native webview on unmount; prune closed tabs' reader history.
-  $effect(() => () => { if (nativeBrowserAvailable && shownNativeId) { void nativeBrowser.hide(shownNativeId); shownNativeId = null; } });
 
   const liveCapable = $derived(nativeBrowserAvailable || browserLive.supported !== false);
   const startLive = $derived(opensNewTabLive(embedded, liveCapable, (nativeBrowserAvailable && browserLive.renderer === 'native') || browserLive.ready));
@@ -636,9 +528,15 @@
   });
 </script>
 
+{#if nativeNeeded && NativeController.component}
+  {@const Controller = NativeController.component}
+  <Controller bind:this={nativeController} tab={activeLive} host={liveHostEl} reader={readerState}
+    onaddress={(url) => { if (!urlFocused) urlInput = url; }} />
+{/if}
+
 <div class="browser">
   {#if embedded}
-    <TabStrip {files} onnew={newTab} />
+    <TabStrip {files} onnew={newTab} {canonicalByUrl} researchOpen={showTabResearch} ontoggleresearch={() => (showTabResearch = !showTabResearch)} />
   {:else}
     <PageHeader title="Browser">
       {#snippet actions()}
@@ -646,13 +544,31 @@
         <BrowserMenu oncredentials={openCredentials} onsimulators={openSimulators} simActive={!!mirroredSim} />
       {/snippet}
       {#snippet tabs()}
-        <TabStrip {files} onnew={newTab} inbar />
+        <TabStrip {files} onnew={newTab} inbar {canonicalByUrl} researchOpen={showTabResearch} ontoggleresearch={() => (showTabResearch = !showTabResearch)} />
       {/snippet}
     </PageHeader>
   {/if}
   {#if embedded}
     {@render browserContent()}
-    {#if !preview}<AskBar sessionId={targetSessionId} unboundHint="Open an agent session to ask about this page." />{/if}
+    {#if !preview}
+      <LazyMount
+        lazy={AskBarChunk}
+        what="ask bar"
+        quiet
+        props={{
+          sessionId: targetSessionId,
+          draftTarget,
+          selectedExcerpt: effectiveSelectedExcerpt,
+          selectionSourceUrl: effectiveSelectedExcerptUrl,
+          displayedUrl,
+          pageAnnotations: effectiveAnnotations,
+          onclearselection: clearAllSelection,
+          oncaptureliveselection: captureLiveSelection,
+          onattachdraft,
+          unboundHint: 'Open an agent session or thread to ask about this page.',
+        }}
+      />
+    {/if}
   {:else}
     <PageBody fill padded={false}>{@render browserContent()}</PageBody>
   {/if}
@@ -679,16 +595,16 @@
     {urlInput}
     customizable={!embedded}
     live={{
-      activeLive,
+      activeLive: nativeController ? activeLive : null,
       activeRemote,
       remoteState,
       remoteDown,
       liveCapable,
-      pickMode: activeRemote ? !!remoteView?.elementPicking() : pickMode,
-      canAutofill,
-      matchedCredential,
-      matchedCredentialsCount: matchedCredentials.length,
-      filling,
+      pickMode: activeRemote ? !!remoteView?.elementPicking() : !!nativeController?.nativeTab.pickMode,
+      canAutofill: !!liveCreds?.canAutofill,
+      matchedCredential: liveCreds?.matchedCredential ?? null,
+      matchedCredentialsCount: liveCreds?.matchedCredentials.length ?? 0,
+      filling: !!liveCreds?.filling,
     }}
     tools={{
       vaultSaving: saver.busy,
@@ -707,12 +623,12 @@
       onUrlFocus: (f) => (urlFocused = f),
       go: () => submitAddress(urlInput), openFile, browse: () => { picking = true; },
       liveNav,
-      readerNav: (nav) => void readerNav(nav),
+      readerNav: activeLive ? undefined : (nav) => void readerNav(nav),
       toggleMode: (m) => void toggleMode(m),
       chooseRenderer,
       setGuard: (on) => remoteView?.setGuard(on) ?? false,
-      togglePick: () => activeRemote ? remoteView?.toggleElementPicker() : togglePick(),
-      autofill: onAutofillClick,
+      togglePick: () => activeRemote ? remoteView?.toggleElementPicker() : nativeController?.nativeTab.togglePick(),
+      autofill: (anchor) => liveCreds?.onAutofillClick(anchor),
       toggleDevice: toggleDevicePreview,
       toggleInspector,
       screenshot: () => void remoteView?.captureScreenshot('viewport'),
@@ -726,16 +642,36 @@
     }}
   />
 
-  {#if browser.summarizing || browser.summary}<LazyMount lazy={BrowserSummaryChunk} what="page summary" quiet />{/if}
+  {#if recoveryPlan && recoveryPlan.tabs.length > 0}
+    <LazyMount
+      lazy={RecoveryBannerChunk}
+      what="session recovery"
+      quiet
+      props={{
+        workspaceId: ws.currentId ?? null,
+        userId: auth.me?.id ?? '',
+        plan: recoveryPlan,
+        onrecovertab: recoverCrashedTab,
+        onrefresh: refreshRecoveryPlan,
+      }}
+    />
+  {/if}
+
+  {#if showTabResearch}<LazyMount lazy={TabResearchPanel} what="tab research" quiet props={{ scopeKey: activeScopeKey, indexedTextByKey, canonicalByUrl, onselecttab: (id: string) => { browser.select(id); showTabResearch = false; }, onclose: () => (showTabResearch = false) }} />{/if}
+
+  <LazyMount lazy={BrowserSummaryChunk} what="page summary" quiet props={{ scopeKey: activeScopeKey, onnavigate: (u: string) => { urlInput = u; void go(); } }} />
 
   <div class="body" class:sim-split={!!mirroredSim && simSplit}>
     {#if !fullSimActive}
-      <div class="web-pane" class:stack={!activeLive && !activeRemote} id="browser-tabpanel" role="tabpanel">
+      <div class="web-pane" class:stack={!activeLive && !activeRemote} bind:this={webPaneEl} id="browser-tabpanel" role="tabpanel">
         {#if browser.tabsError || (browser.loadingTabs && !browser.tabs.length)}
           <LoadState what="browser tabs" variant="page" loading={browser.loadingTabs} error={browser.tabsError} empty
             onretry={() => ws.currentId && void browser.loadTabs(ws.currentId)} />
         {:else if !browser.activeTab && !browser.loadingPage && !browser.pageError && !browser.page}
           <BrowserStart browse={() => { picking = true; }} pick={() => urlBar?.chooseFile()} navigate={submitAddress} live={startLive} />
+        {:else if activeLive && !NativeController.component}
+          <LoadState what="the native browser" variant="panel" empty loading={!NativeController.error}
+            error={NativeController.error} onretry={() => NativeController.retry()} />
         {:else if activeLive}
           <!-- The native child webview paints ABOVE this div's rect — the div
                itself just holds the geometry the ResizeObserver above tracks. -->
@@ -758,6 +694,7 @@
             onfocusurl={focusUrl}
             onnewtab={(url) => void browser.openLiveTab(url)}
             onreader={() => toggleMode('reader')}
+            oncrashrecovery={() => refreshRecoveryPlan()}
           />
         {:else if activeRemote}
           <LazyMount lazy={LiveEngineSetup} what="live browsing setup" variant="panel" props={{ onreader: () => toggleMode('reader') }} />
@@ -772,13 +709,19 @@
           {/if}
           <Article
             bind:this={readerView}
-            page={browser.page}
+            page={scopedPage}
             loading={browser.loadingPage}
             error={browser.pageError}
+            requestedUrl={browser.activeTab?.url ?? ''}
+            {fromLocalCache}
+            annotations={effectiveAnnotations}
+            onmarkcreated={readerState.onMarkCreated}
+            onresolutionschange={onReaderResolutionsChange}
+            queryLiveDom={queryLiveDomForReader}
             onopenurl={focusUrl}
             onfocusmarktoggle={() => urlBar?.focusReaderMark()}
             onnavigate={(url) => { urlInput = url; void go(); }}
-            onretry={() => browser.activeTab?.url && void browser.loadPage(browser.activeTab.url, { fresh: true })}
+            onretry={() => void readerNav('reload')}
           />
         {/if}
       </div>
@@ -792,14 +735,25 @@
         onclose={closePane} ontoggle={() => (!yielded && (showMarksRail || agentShown) ? closePane() : showView(embedded ? 'marks' : 'agent'))} testid="browser-pane">
         {#snippet views()}
           <Tabs label="Marks or agent" value={view} onchange={(v) => showView(v)} idBase={detailTabsId}
-            tabs={[...(canShowMarksRail ? [{ id: 'marks' as const, label: 'Marks', count: browser.annotations.length }] : []), ...(embedded ? [] : [{ id: 'agent' as const, label: 'Agent' }])]} />
+            tabs={[...(canShowMarksRail ? [{ id: 'marks' as const, label: 'Marks', count: effectiveAnnotations.length }] : []), ...(embedded ? [] : [{ id: 'agent' as const, label: 'Agent' }])]} />
         {/snippet}
         <div class="pane-view" role="tabpanel" id="{detailTabsId}-panel-marks" aria-labelledby={canShowMarksRail ? `${detailTabsId}-tab-marks` : undefined} hidden={view !== 'marks'}
           onfocusin={() => (marksRailOverride = true)}>
           {#if showMarksRail}
             <LazyMount lazy={NotesRail} what="page marks" variant="panel" props={{
-              annotations: browser.annotations, liveMode: !!activeLive || !!activeRemote, remote: !!activeRemote,
-              onfocusmark: !activeLive && !activeRemote && browser.page ? (sel: string) => readerView?.scrollToMark(sel) : undefined,
+              annotations: effectiveAnnotations, liveMode: !!activeLive || !!activeRemote, remote: !!activeRemote,
+              currentPage: !activeLive && !activeRemote ? scopedPage : null,
+              workspaceUnresolvedIds,
+              getSelectorText: !activeLive && !activeRemote && scopedPage ? (sel: string) => readerView?.currentSelectorText(sel) ?? null : undefined,
+              getMarkResolutions: !activeLive && !activeRemote && scopedPage
+                ? () => readerView?.getMarkResolutions() ?? {}
+                : activeLive
+                  ? () => liveMarkResolutions
+                  : undefined,
+              onfocusmark: !activeLive && !activeRemote && scopedPage ? (sel: string) => readerView?.scrollToMark(sel) : undefined,
+              onnavigateurl: (u: string) => { urlInput = u; void go(); },
+              onexportselected: (anchor: HTMLElement, url: string, ids: string[], summary: string) => saver.saveSelectedMarks(anchor, url, ids, summary),
+              onexportvault: (anchor: HTMLElement, url: string, md: string) => saver.saveCustom(anchor, url, md),
             }} />
           {/if}
         </div>
@@ -811,7 +765,7 @@
 {/snippet}
 
 {#if showCredentials && ws.currentId}
-  <Modal title="Site credentials" width={640} onclose={() => { showCredentials = false; const id = ws.currentId; if (id) void browserApi.listCredentials(id).then(c => { if (ws.currentId === id) credentials = c; }).catch(() => {}); }}>
+  <Modal title="Site credentials" width={640} onclose={() => { showCredentials = false; liveCreds?.reload(); }}>
     <LazyMount lazy={CredentialsPanel} what="site credentials" variant="panel" props={{ workspaceId: ws.currentId }} />
   </Modal>
 {/if}

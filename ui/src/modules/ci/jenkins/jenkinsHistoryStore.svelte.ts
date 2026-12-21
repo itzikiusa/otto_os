@@ -83,7 +83,9 @@ export class JenkinsHistoryStore {
       return true;
     };
     try {
-      show(await jenkinsApi.history(ctrlId, job, { refresh, limit: 30 }, (fresh) => void fresh.then(show, () => {})));
+      // Request stage ticks (`stages: true`) so stage timing baselines (OT-25.05) and
+      // stage-level failure history (OT-25.02) have real comparable stage samples on cold open.
+      show(await jenkinsApi.history(ctrlId, job, { refresh, limit: 30, stages: true }, (fresh) => void fresh.then(show, () => {})));
     } catch (e) {
       if (my === this.seq && isCurrent()) this.recentError = loadErrorText(e);
     }

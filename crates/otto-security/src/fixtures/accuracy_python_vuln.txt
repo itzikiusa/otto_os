@@ -1,0 +1,33 @@
+import os
+import pickle
+import hashlib
+import requests
+from flask import Flask, request, render_template_string
+
+app = Flask(__name__)
+
+@app.route("/sqli")
+def py_sqli(cursor):
+    name = request.args.get("name")
+    cursor.execute("SELECT * FROM users WHERE name = '" + name + "'")
+
+@app.route("/cmdi")
+def py_cmdi():
+    folder = request.args.get("dir")
+    os.system("ls " + folder)
+
+@app.route("/ssti")
+def py_ssti():
+    tpl = request.args.get("tpl")
+    return render_template_string(tpl)
+
+@app.route("/deser", methods=["POST"])
+def py_pickle():
+    return pickle.loads(request.data)
+
+def py_tls():
+    url = "https://internal.api/v1/data"
+    return requests.get(url, verify=False)
+
+def py_hash(password):
+    return hashlib.md5(password.encode()).hexdigest()

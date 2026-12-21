@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { formatTime } from '../../lib/intlCache';
+  import { formatDateTime, formatTime } from '../../lib/intlCache';
   import { announce } from '../../lib/announce.svelte';
   import { untrack } from 'svelte';
   import { api } from '../../lib/api/client';
@@ -101,9 +101,12 @@
   </summary>
   <div class="contents">
     {#if network?.status === 'connected'}<p>SSH forwards ready. Service health is not checked.</p>{/if}
+    {#if network?.forwards_started_at}
+      <p>Forwards opened {formatDateTime(network.forwards_started_at)}{#if network.forwards_ended_at} · ended {formatDateTime(network.forwards_ended_at)}{/if}</p>
+    {/if}
     {#if network?.error}<p class="error">{network.error} Restart the session to rebuild its forwards.</p>{/if}
     {#if network?.restart_required}<p>Restart required to apply the selected profile or its latest settings.</p>{/if}
-    {#each network?.endpoints ?? [] as endpoint (endpoint.name)}
+    {#each network?.status === 'connected' ? network.endpoints : [] as endpoint (endpoint.name)}
       {@const localAddr = `${endpoint.host}:${endpoint.port}`}
       {@const envExports = [
         `export OTTO_TUNNEL_${endpoint.name.toUpperCase()}_HOST=${endpoint.host}`,

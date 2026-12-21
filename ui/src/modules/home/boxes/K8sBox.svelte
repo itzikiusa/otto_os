@@ -21,6 +21,7 @@
   import { WINDOWS, fmtPct, fmtRate, healthLabel, isWindow } from '../../kubernetes/monitor/monitor-util';
   import { loadErrorText } from '../../../lib/loadError';
   import { home, type HomeBox } from '../home.svelte';
+  import { refreshWidget } from './widgetQueue';
   import { freshness, poll, type Poller } from './poll';
 
   interface Props {
@@ -73,7 +74,7 @@
   }
 
   let poller: Poller | null = null;
-  const fresh = freshness(load);
+  const fresh = freshness(signal => refreshWidget(() => load(signal), signal));
   $effect(() => {
     const key = win;
     if (!active) return;

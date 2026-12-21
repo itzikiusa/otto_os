@@ -37,6 +37,11 @@
   import { daemonStatus } from './daemonStatus.svelte';
   import { canRestartDaemon, restartDaemonNow } from './daemonRestart';
   import { copyWithToast } from '../../lib/clipboard';
+  import { isForeground } from '../../lib/stores/sessionBuckets';
+  import { termSessionP5 } from '../../lib/components/termSessionP5Registry';
+  import type { Session } from '../../lib/api/types';
+  import type { IdlePolicySpec, IdlePolicyTabCandidate } from '../../lib/idlePolicyPreview';
+  import IdlePolicyPreviewModal from '../../lib/components/IdlePolicyPreviewModal.svelte';
 
   interface NetworkListener {
     enabled: boolean;
@@ -95,7 +100,70 @@
   const restartPending = $derived(!!daemonStatus.posture?.network_listener_restart_required);
   /** Presets for the manual idle grace (seconds; 0 = never). A value set
    *  elsewhere (the API) that matches none is offered as-is. */
-  const GRACE_PRESETS = [1800, 3600, 4 * 3600, 8 * 3600, 86_400, 3 * 86_400, 7 * 86_400, 0];
+  const GRACE_PRESETS = [900, 1800, 3600, 4 * 3600, 8 * 3600, 86_400, 3 * 86_400, 7 * 86_400, 0];
+  // Latest full settings object (the PUT response). Saves send ONLY the keys
+  // they change: PUT /settings upserts exactly the keys in the body, so
+  // spreading this page-load snapshot reverted keys written since (auto-update
+  // last-run, MCP/PR-review settings, another window) and wrote false
+  // skip-permissions / network-listener audit entries on every save.
+  let allSettings: Record<string, unknown> = $state.raw({});
+  let idlePreviewLoading = $state(false);
+  let idlePreviewError = $state('');
+  let idlePreviewOpen = $state(false);
+  let idlePreviewTabs = $state.raw<IdlePolicyTabCandidate[]>([]);
+  let idlePreviewCommitAfter = $state(false);
+  const currentIdlePolicy = $derived<IdlePolicySpec>({
+    manualGraceSecs: savedSessions.manualGrace,
+    engineGraceSecs: policyFromSettings(allSettings).engineGraceSecs,
+  });
+  const nextIdlePolicy = $derived<IdlePolicySpec>({
+    manualGraceSecs: manualGrace,
+    engineGraceSecs: policyFromSettings(allSettings).engineGraceSecs,
+  });
+  function toTabCandidate(s: Session): IdlePolicyTabCandidate {
+    const meta = (s.meta ?? {}) as Record<string, unknown>;
+    const hold = termSessionP5.stayAwake(s.id);
+    const origin = (meta.work as { origin?: unknown } | undefined)?.origin;
+    const userStarted = isForeground(s) && (typeof origin !== 'string' || origin === 'manual');
+    return {
+      sessionId: s.id,
+      name: s.title,
+      status: s.status,
+      watching: (s.viewers ?? 0) > 0,
+      userStarted,
+      lastActiveAtMs: Date.parse(s.last_active_at || s.created_at) || Date.now(),
+      stayAwakeMode: meta.keep_alive === true ? 'pinned' : hold.mode,
+    };
+  }
+  async function openIdlePolicyPreview(commitOnApply: boolean): Promise<void> {
+    if (idlePreviewLoading || idlePreviewOpen || saving || confirming || destroyed) return;
+    idlePreviewLoading = true;
+    idlePreviewCommitAfter = commitOnApply;
+    idlePreviewError = '';
+    try {
+      // The policy applies across workspaces. Shells and stopped PTYs cannot suspend.
+      const sessions = await api.get<Session[]>('/sessions?archived=false');
+      if (destroyed) return;
+      idlePreviewTabs = sessions
+        .filter((s) => s.kind === 'agent' && !s.archived && s.live !== false)
+        .map(toTabCandidate);
+      idlePreviewOpen = true;
+    } catch (error) {
+      if (!destroyed) idlePreviewError = loadErrorText(error);
+    } finally {
+      idlePreviewLoading = false;
+    }
+  }
+  async function confirmIdlePolicyPreview(confirmed: IdlePolicySpec): Promise<void> {
+    if (!idlePreviewOpen || destroyed) return;
+    manualGrace = confirmed.manualGraceSecs;
+    const shouldSave = idlePreviewCommitAfter;
+    idlePreviewOpen = false;
+    idlePreviewCommitAfter = false;
+    if (shouldSave) {
+      await commitSave();
+    }
+  }
   const graceOptions = $derived(
     GRACE_PRESETS.includes(manualGrace) ? GRACE_PRESETS : [...GRACE_PRESETS.slice(0, -1), manualGrace, 0],
   );
@@ -128,12 +196,6 @@
   }
   const LOG_DIR = '~/Library/Logs/Otto/';
   const formError = $derived(portError || archiveError || Object.values(machineErrors)[0] || '');
-  // Latest full settings object (the PUT response). Saves send ONLY the keys
-  // they change: PUT /settings upserts exactly the keys in the body, so
-  // spreading this page-load snapshot reverted keys written since (auto-update
-  // last-run, MCP/PR-review settings, another window) and wrote false
-  // skip-permissions / network-listener audit entries on every save.
-  let allSettings: Record<string, unknown> = $state.raw({});
   const exemptOptions = $derived(
     exemptCandidates(auth.meta?.providers ?? [], allSettings['providers'], sandboxExempt),
   );
@@ -150,7 +212,7 @@
   $effect(() => guardUnsaved(() => dirty, { what: 'the daemon settings' }));
 
   let loadSeq = 0;
-  let confirming = false;
+  let confirming = $state(false);
   let destroyed = false;
   $effect(() => () => {
     destroyed = true;
@@ -196,6 +258,17 @@
   }
 
   async function save(): Promise<void> {
+    if (idlePreviewLoading || idlePreviewOpen || saving || (typeof confirming === 'boolean' && confirming) || (typeof destroyed === 'boolean' && destroyed) || !dirty || formError) return;
+    // OT-05.16: Always preview affected open tabs before persisting a changed
+    // idle suspension grace window; cancellation skips the PUT completely.
+    if (sessionsDirty && manualGrace !== savedSessions.manualGrace) {
+      await openIdlePolicyPreview(true);
+      return;
+    }
+    await commitSave();
+  }
+
+  async function commitSave(): Promise<void> {
     if (saving || (typeof confirming === 'boolean' && confirming) || (typeof destroyed === 'boolean' && destroyed) || !dirty || formError) return;
     // Exposing the daemon beyond this Mac is outward-facing: say where it
     // goes and who can reach it before writing it.
@@ -321,7 +394,7 @@
       {#if !loading && !loadError}
         <button
           class="btn small primary"
-          disabled={!dirty || saving || !!formError}
+          disabled={!dirty || saving || confirming || idlePreviewLoading || !!formError}
           title={formError || (dirty ? 'Save the daemon settings' : 'No changes to save')}
           onclick={() => void save()}
         >
@@ -448,17 +521,31 @@
       </SettingToggle>
       <div class="field">
         <label for="dm-manual-grace">Suspend idle sessions you started after</label>
-        <select
-          id="dm-manual-grace"
-          class="input"
-          bind:value={manualGrace}
-          aria-describedby="dm-manual-grace-hint"
-          data-testid="manual-idle-grace"
-        >
-          {#each graceOptions as secs (secs)}
-            <option value={secs}>{graceLabel(secs)}</option>
-          {/each}
-        </select>
+        <div class="grace-row">
+          <select
+            id="dm-manual-grace"
+            class="input"
+            bind:value={manualGrace}
+            aria-describedby="dm-manual-grace-hint"
+            data-testid="manual-idle-grace"
+          >
+            {#each graceOptions as secs (secs)}
+              <option value={secs}>{graceLabel(secs)}</option>
+            {/each}
+          </select>
+          <button
+            type="button"
+            class="btn small ghost"
+            disabled={saving || confirming || idlePreviewLoading}
+            onclick={() => void openIdlePolicyPreview(false)}
+            data-testid="preview-idle-policy-btn"
+          >Preview affected tabs…</button>
+        </div>
+        {#if idlePreviewLoading || idlePreviewError}
+          <LoadState what="idle suspension preview" variant="compact" empty
+            loading={idlePreviewLoading} error={idlePreviewError}
+            onretry={() => openIdlePolicyPreview(idlePreviewCommitAfter)} />
+        {/if}
         <p class="hint-line" id="dm-manual-grace-hint">
           Counted from the last output, and only while nobody is watching, no turn is open and
           nothing is running in the session. A suspended agent resumes its conversation when you
@@ -510,9 +597,24 @@
     </SettingsGroup>
   {/if}
   </PageBody>
+  {#if idlePreviewOpen}
+    <IdlePolicyPreviewModal
+      tabs={idlePreviewTabs}
+      currentPolicy={currentIdlePolicy}
+      initialNextPolicy={nextIdlePolicy}
+      onapply={confirmIdlePolicyPreview}
+      onclose={() => { idlePreviewOpen = false; idlePreviewCommitAfter = false; }}
+    />
+  {/if}
 </div>
 
 <style>
+  .grace-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--sp-2);
+  }
   /* Section chrome: shared PageHeader bar + scrolling PageBody. */
   .settings-section {
     display: flex;

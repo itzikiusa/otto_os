@@ -60,3 +60,12 @@ test('the After view marks new steps and the steps a ticked change touches', () 
   assert.deepEqual(afterMarks(base, after, changes, ['a']), { n1: 'side by side', draft: 'new' });
   assert.deepEqual(afterMarks(base, after, changes, ['d']), { n3: 'skipped on one repo', draft: 'new' });
 });
+
+test('estimate comparisons show seconds across minute and hour boundaries', () => {
+  const estimate = estimateLines({runs: 4, typical_before_ms: 123_000, typical_after_ms: 119_000,
+    slow_before_ms: 3_601_000, slow_after_ms: 3_599_000});
+  assert.equal(estimate.typical, 'about 2m 3s → 1m 59s (typical)');
+  assert.equal(estimate.slow, 'slow runs 1h 1s → 59m 59s');
+  assert.equal(estimateLines({runs: 3, typical_before_ms: 60_200, typical_after_ms: 59_900}).typical,
+    'about 1m 0.2s → 59.9s (typical)');
+});

@@ -62,7 +62,7 @@
         toasts.success(`MCP tools: ${label}`, 'Agent restarted with the new tool set.');
       } catch (e) {
         toasts.push('error', 'MCP tools saved, but the agent didn’t restart', loadErrorText(e), 12000, {
-          action: { label: 'Restart', run: () => ws.requestRestart(sessionId) },
+          action: { label: 'Restart', run: async () => { await ws.requestRestart(sessionId); } },
         });
       }
     } finally {

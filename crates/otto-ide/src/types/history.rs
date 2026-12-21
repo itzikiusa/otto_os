@@ -173,9 +173,64 @@ pub struct IdeHistoryListQuery {
     pub q: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdeHistoryPruneReason {
+    /// Expired because the checkpoint aged past the configured retention window (`retention_days`).
+    RetentionWindow,
+    /// Expired because the project root exceeded its checkpoint count cap;
+    /// oldest surplus checkpoints from the busiest file(s) expired first.
+    EntryBudget,
+    /// Expired because the project root exceeded its deduplicated blob byte budget;
+    /// oldest surplus checkpoints from the busiest/largest file(s) expired first.
+    ByteBudget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdeHistoryExpiredFileSummary {
+    pub path: String,
+    pub rel_path: String,
+    pub pruned_count: u64,
+    pub pruned_bytes: u64,
+    pub pruned_reason: IdeHistoryPruneReason,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<IdeHistoryPruneReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_expired_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest_expired_ms: Option<u64>,
+    #[serde(default)]
+    pub retained_count: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdeHistoryRetentionInfo {
+    pub retention_days: u32,
+    pub max_entries_per_root: usize,
+    pub max_bytes_per_root: u64,
+    pub min_protected_entries_per_file: usize,
+    pub retained_entries: usize,
+    pub retained_files: usize,
+    pub used_bytes: u64,
+    pub pruned_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pruned_reason: Option<IdeHistoryPruneReason>,
+    #[serde(default)]
+    pub pruned_by_retention_window: u64,
+    #[serde(default)]
+    pub pruned_by_entry_budget: u64,
+    #[serde(default)]
+    pub pruned_by_byte_budget: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expired_files: Vec<IdeHistoryExpiredFileSummary>,
+    pub explanation: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdeHistoryListResp {
     pub entries: Vec<IdeLocalHistoryEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention: Option<IdeHistoryRetentionInfo>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -260,4 +315,6 @@ impl IdeHistorySnapshotReq {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdeHistorySnapshotResp {
     pub entry: IdeLocalHistoryEntry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention: Option<IdeHistoryRetentionInfo>,
 }

@@ -7,7 +7,8 @@
   import Modal from '../../lib/components/Modal.svelte';
   import { toastError } from '../../lib/toastError';
   import { api } from '../../lib/api/client';
-  import type { BranchInfo, Collaborator, DraftPrResp, PrSummary, RepoFileAtRevResp } from '../../lib/api/types';
+  import type { BranchInfo, RefBranch, RefsResp, Collaborator, DraftPrResp, GitAccount, PrSummary, RepoFileAtRevResp } from '../../lib/api/types';
+  import { createDraftIssueLookup } from './prDraftIssues.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import AgentByline from '../../lib/components/AgentByline.svelte';
@@ -24,17 +25,28 @@
   import { isComposerSubmitKey } from './gitUiHelpers';
   import { runPushPreflight } from './pushPreflight';
   import { loadPrTemplate } from './pr-template';
+  import PrDraftHygieneBar from './PrDraftHygieneBar.svelte';
+  import PrReviewerRecipientsPreview from './PrReviewerRecipientsPreview.svelte';
+  import {
+    loadSelectedDraftingProvider,
+    refreshAgentDraftPreservingManualEdits,
+    saveSelectedDraftingProvider,
+    type DraftingProviderId,
+    type PreserveManualRefreshResult,
+  } from './prDraftHygiene';
+  import { getForgeReviewCapabilities } from './prForgeGovernance';
+  import { peekPendingPrScopeSelection, validatePrScopeTransition } from '../../lib/prScopeSelection';
 
   interface Props {
     repoId: string;
-    /** When set, default the Source branch to this (e.g. opened from a branch /
-     *  commit context menu). Still editable; target auto-picks a different one. */
     initialSource?: string;
+    initialTarget?: string;
+    pinnedHead?: string;
     initialDraft?: { title: string; description: string };
     onclose: () => void;
     oncreated: (pr: PrSummary) => void;
   }
-  let { repoId, initialSource, initialDraft, onclose, oncreated }: Props = $props();
+  let { repoId, initialSource, initialTarget, pinnedHead, initialDraft, onclose, oncreated }: Props = $props();
   // A retry supersedes only this sheet’s previous creation error. Two
   // composers for the same repository can have independent outcomes.
   const createErrorScope = $props.id();
@@ -77,11 +89,46 @@
   let drafting = $state(false);
   /** Aborts the running draft (the headless agent dies with the request). */
   let draftCtl: AbortController | null = null;
-  /** When the agent's draft landed — drives the byline next to the fields. */
   let draftedAt = $state<number | null>(null);
-  /** Seconds since the draft started — the whole point is that a long turn
-   *  should never look indistinguishable from a wedged one. */
   let draftElapsed = $state(0);
+  let draftingProvider = $state<DraftingProviderId>(loadSelectedDraftingProvider());
+  let lastAgentDraftDesc = $state<string | null>(null);
+  let lastAgentDraftHeadSha = $state<string>('');
+  let lastRefreshMerge = $state<PreserveManualRefreshResult | null>(null);
+  let linkedTaskKey = $state('');
+  let gitAccounts = $state.raw<GitAccount[]>([]);
+
+  // Load bound git account metadata (for self-hosted GitLab api_base_url, OT-14.24).
+  $effect(() => {
+    void api.bg.get<GitAccount[]>('/git/accounts').then((list) => {
+      if (alive && Array.isArray(list)) gitAccounts = list;
+    }, () => {});
+  });
+
+  // Resolve the actual commit SHA for the currently selected source branch (OT-14.07/08/11).
+  let localRefs = $state.raw<RefBranch[]>([]);
+  const sourceHeadSha = $derived(localRefs.find((ref) => ref.name === source)?.sha ?? '');
+
+  const boundGitAccount = $derived(
+    prRepo?.git_account_id ? gitAccounts.find((a) => a.id === prRepo.git_account_id) ?? null : null,
+  );
+  const gitlabApiBaseUrl = $derived(boundGitAccount?.api_base_url ?? null);
+  const forgeCaps = $derived(
+    getForgeReviewCapabilities({
+      provider: prRepo?.provider ?? null,
+      forge: prRepo?.forge ?? null,
+      remoteUrl: prRepo?.remote_url ?? null,
+      gitlabApiBaseUrl,
+      headSha: sourceHeadSha || null,
+    }),
+  );
+
+  const issues = createDraftIssueLookup(() => repoId, () => description);
+
+  function selectDraftingProvider(id: DraftingProviderId): void {
+    draftingProvider = id;
+    saveSelectedDraftingProvider(id);
+  }
   // What the Create button is doing, for the label.
   let phase: '' | 'pushing' | 'creating' = $state('');
 
@@ -172,6 +219,7 @@
       .then(([b, r]) => {
         if (stale || !alive) return;
         branches = b;
+        localRefs = r.refs?.local ?? [];
         targetNames = prTargetNames(
           b.map((x) => x.name),
           (r.refs?.remote ?? []).map((x) => x.name),
@@ -182,11 +230,17 @@
             b.find((x) => x.is_current)?.name ||
             b[0]?.name ||
             '';
-        if (target === '') target = defaultPrTarget(targetNames, source);
+        if (target === '') {
+          const carriedTarget = initialTarget ?? peekPendingPrScopeSelection(repoId)?.baseBranch ?? null;
+          target = carriedTarget && targetNames.includes(carriedTarget)
+            ? carriedTarget
+            : defaultPrTarget(targetNames, source);
+        }
       })
       .catch((e) => {
         if (stale || !alive) return;
         branches = [];
+        localRefs = [];
         targetNames = [];
         branchesError = loadErrorText(e);
       });
@@ -215,6 +269,11 @@
     // the wrong diff.
     const head = source;
     const base = target;
+    const backendProvider = draftingProvider;
+    if (backendProvider !== 'codex' && backendProvider !== 'claude') {
+      toasts.warn('Choose Claude or Codex to draft a pull request');
+      return;
+    }
     drafting = true;
     draftElapsed = 0;
     draftCtl?.abort();
@@ -225,12 +284,30 @@
         draftElapsed = Math.floor((Date.now() - draftStartedAt) / 1000);
       }
     }, 1000);
-    if (typeof draftTick !== 'undefined') {
-      if (draftTick !== null) clearInterval(draftTick);
-      draftTick = tick;
-    }
+    if (draftTick !== null) clearInterval(draftTick);
+    draftTick = tick;
     try {
-      const d = await api.post<DraftPrResp>(`/repos/${repoId}/pr/draft`, { base, head: head || undefined }, ctl.signal);
+      // Refresh local branch tip SHA right before drafting so we capture real
+      // commit SHAs (not branch names) across H1 -> H2 (OT-14.08 / OT-14.27).
+      const refs = await api.bg.get<RefsResp>(`/repos/${repoId}/refs`, ctl.signal, { noDedupe: true });
+      if (!alive || ctl.signal.aborted) return;
+      localRefs = refs.local;
+      const selected = localRefs.find((ref) => ref.name === head);
+      if (!selected) {
+        toasts.warn('Source branch unavailable', 'Choose a local branch and draft again.');
+        return;
+      }
+      const liveSourceSha = selected.sha ?? '';
+      const d = await api.post<DraftPrResp>(
+        `/repos/${repoId}/pr/draft`,
+        {
+          base,
+          head: head || undefined,
+          provider: backendProvider,
+          expected_head_sha: liveSourceSha || undefined,
+        },
+        ctl.signal,
+      );
       if (!alive) return;
       // If the user switched Source or Target while drafting, refuse to apply
       // text generated against the superseded branch pair.
@@ -250,13 +327,41 @@
           `The agent described ${draftedBranch}, but Source is ${source}. Check the text before opening the PR.`,
         );
       }
+      // Preserve manual PR edits when refreshing previously agent-drafted sections (OT-14.08).
+      if (lastAgentDraftDesc !== null && description.trim() !== '' && description !== template) {
+        const merged = refreshAgentDraftPreservingManualEdits({
+          previousAgentDraft: lastAgentDraftDesc,
+          currentUserDraft: description,
+          incomingAgentDraft: d.description,
+          previousHeadSha: lastAgentDraftHeadSha,
+          incomingHeadSha: liveSourceSha,
+        });
+        // Honor the revision-drift guard before applying merged text when the
+        // same branch advanced from H1 to H2 between drafts (OT-14.08).
+        if (merged.verdict.needsReconfirmation) {
+          const ok = await confirmer.ask(merged.verdict.detail, {
+            title: merged.verdict.headline,
+            confirmLabel: merged.verdict.confirmLabel,
+            cancelLabel: 'Keep current draft',
+          });
+          if (!alive || !ok || head !== source || base !== target) return;
+        }
+        lastRefreshMerge = merged;
+        if (!title.trim()) title = d.title;
+        description = merged.mergedDescription;
+        lastAgentDraftDesc = d.description;
+        lastAgentDraftHeadSha = liveSourceSha || '';
+        draftedAt = Date.now();
+        toasts.info('Draft refreshed', 'Manual edits were preserved.');
+        return;
+      }
       // Never overwrite what the person already typed without asking.
       if (title.trim() || (description.trim() && description !== template)) {
         const ok = await confirmer.ask(
           'The agent’s draft will replace the title and description you have typed.',
           { title: 'Replace your title and description?', confirmLabel: 'Replace', cancelLabel: 'Keep mine', danger: false },
         );
-        if (!alive) return;
+        if (!alive || head !== source || base !== target) return;
         if (!ok) {
           draftedAt = null;
           return;
@@ -264,13 +369,16 @@
       }
       title = d.title;
       description = d.description;
+      lastAgentDraftDesc = d.description;
+      lastAgentDraftHeadSha = liveSourceSha || '';
+      lastRefreshMerge = null;
       draftedAt = Date.now();
       toasts.info('Draft ready', 'Review and edit before creating.');
     } catch (e) {
       if (alive) toastError('Couldn’t draft the description', e);
     } finally {
       clearInterval(tick);
-      if (typeof draftTick !== 'undefined' && draftTick === tick) draftTick = null;
+      if (draftTick === tick) draftTick = null;
       if (draftCtl === ctl) drafting = false;
     }
   }
@@ -302,7 +410,7 @@
       return;
     }
     // Commit any uncommitted reviewer text typed without pressing Enter so it isn't silently dropped.
-    if (revQuery.trim() !== '') addReviewer(revQuery);
+    if (forgeCaps.reviewRequestsAvailable && revQuery.trim() !== '') addReviewer(revQuery);
     // Snapshot the submitted PR fields before pushing so changing Source/Target
     // during a slow push never opens a PR for a different branch than was pushed.
     const pushedSource = source;
@@ -310,24 +418,28 @@
     const prTitle = title.trim();
     const prDescription = description;
     const prDraft = openAsDraft;
-    const prReviewers = [...reviewers];
+    // Never submit reviewer requests when the selected forge marks them unavailable (OT-14.24).
+    const prReviewers = forgeCaps.reviewRequestsAvailable ? [...reviewers] : [];
+    if (!forgeCaps.reviewRequestsAvailable && reviewers.length > 0) {
+      toasts.warn(
+        'Reviewer requests omitted',
+        forgeCaps.unavailableReason ?? 'Review requests are unavailable on the selected forge.',
+      );
+    }
+    const reviewedScope = peekPendingPrScopeSelection(repoId) ?? (pinnedHead ? { repoId, sourceBranch: initialSource ?? pushedSource, baseBranch: initialTarget ?? targetBranch, pinnedHead, comparisonState: 'ready' as const, verifiedAt: 0 } : null);
+    const liveHead = localRefs.find((r) => r.name === pushedSource)?.sha ?? null;
+    const scopeDrift = validatePrScopeTransition(reviewedScope, { sourceBranch: pushedSource, targetBase: targetBranch, liveHeadSha: liveHead });
+    if (!scopeDrift.valid) {
+      toasts.warn('PR scope changed since preview', scopeDrift.reason ?? 'Review the updated comparison before creating the PR.');
+      return;
+    }
     busy = true;
     try {
-      // Push the SELECTED source branch first (sets upstream for a fresh
-      // branch) so the provider can find it — a bare push would push whatever
-      // branch happens to be checked out, which may not be the PR's source.
       phase = 'pushing';
       try {
-        // Through the store: the fresh ahead/behind and a graph re-sync land
-        // with the push (a raw POST left both stale until the next poll). Not
-        // `runPush` — its rejected-push "Pull" acts on the CHECKED-OUT branch,
-        // which may not be this PR's source. The same safety check as the
-        // toolbar push runs first; its confirm is the daemon's ack (G-008).
         if (!(await runPushPreflight(repoId, { branch: pushedSource })).ok) return;
         await git.push(repoId, { branch: pushedSource, preflight_ack: true });
       } catch (e) {
-        // "Everything up-to-date" surfaces as a normal push; a real failure
-        // (e.g. auth) should stop us before trying to open the PR.
         toastError('Couldn’t push the branch', e);
         return;
       }
@@ -464,10 +576,20 @@
         {/each}
       </div>
     {/if}
+    <div style="margin-block-start: 6px">
+      <PrReviewerRecipientsPreview
+        requestedReviewers={reviewers}
+        provider={prRepo?.provider ?? null}
+        forge={prRepo?.forge ?? null}
+        remoteUrl={prRepo?.remote_url ?? null}
+        {gitlabApiBaseUrl}
+        headSha={sourceHeadSha || null}
+      />
+    </div>
   </div>
 
   <div class="draft-row">
-    <button class="btn small ghost" disabled={drafting || busy || target === ''} onclick={draftWithAgent}>
+    <button class="btn small ghost" disabled={drafting || busy || !target || !source} onclick={draftWithAgent}>
       {#if drafting}
         <span class="spinner" style="--spinner-size: 10px" aria-hidden="true"></span> Drafting…
       {:else}
@@ -485,6 +607,25 @@
       <span class="dim draft-hint">Generates the title + description from your branch diff vs {target || 'target'}.</span>
     {/if}
   </div>
+
+  <PrDraftHygieneBar
+    {title}
+    {description}
+    sourceBranch={source}
+    headSha={lastAgentDraftHeadSha || sourceHeadSha || null}
+    liveHeadSha={sourceHeadSha || null}
+    selectedProvider={draftingProvider}
+    onproviderchange={selectDraftingProvider}
+    ontitlechange={(next) => (title = next)}
+    ondescriptionchange={(next) => (description = next)}
+    knownIssues={issues.knownIssues}
+    unavailableIssueKeys={issues.unavailableIssueKeys}
+    {linkedTaskKey}
+    onlinkedtaskchange={(next) => (linkedTaskKey = next)}
+    {lastRefreshMerge}
+    onmergeupdate={(next) => (lastRefreshMerge = next)}
+    disabled={busy || drafting}
+  />
 
   <div class="field">
     <label for="pr-title">Title</label>

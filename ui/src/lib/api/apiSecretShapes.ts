@@ -65,7 +65,12 @@ export function stripSecretsForStorage<T extends SecretBearing>(d: T, saved?: Se
       // The saved request's own row (already persisted daemon-side) is the
       // only form written; an unsaved credential is not.
       const stored = savedRows?.find((s) => sameKey(s.key, r.key));
-      return { ...r, value: stored ? stored.value : '' };
+      const copy = { ...r, value: stored ? stored.value : '' };
+      if (copy.query_format) {
+        copy.query_format = { ...copy.query_format };
+        delete copy.query_format.value;
+      }
+      return copy;
     });
   return {
     ...d,

@@ -10,13 +10,50 @@
   import Icon from '../../lib/components/Icon.svelte';
   import { browser } from '../../lib/stores/browser.svelte';
   import { toastError } from '../../lib/toastError';
+  import type { DuplicateTabsReport } from './tabResearch';
 
   // inbar: rendered inside the PageHeader bar (no own border row / padding).
-  let { files, onnew, inbar = false }: { files: ReturnType<typeof fileTabs>; onnew: () => void; inbar?: boolean } = $props();
+  let {
+    files,
+    onnew,
+    inbar = false,
+    canonicalByUrl = {},
+    researchOpen = false,
+    ontoggleresearch,
+  }: {
+    files: ReturnType<typeof fileTabs>;
+    onnew: () => void;
+    inbar?: boolean;
+    canonicalByUrl?: Record<string, string>;
+    researchOpen?: boolean;
+    ontoggleresearch?: () => void;
+  } = $props();
   let stripEl = $state<HTMLDivElement | null>(null);
   let newBtnEl = $state<HTMLButtonElement | null>(null);
 
   const tabs = $derived([...browser.tabs, ...files.files]);
+  const EMPTY_DUPLICATES: DuplicateTabsReport = {
+    groups: [],
+    duplicateCountByTabId: {},
+    canonicalByTabId: {},
+    duplicateTabCount: 0,
+  };
+  let duplicates = $state.raw<DuplicateTabsReport>(EMPTY_DUPLICATES);
+  $effect(() => {
+    const openTabs = browser.tabs;
+    const canon = canonicalByUrl;
+    if (openTabs.length < 2) {
+      duplicates = EMPTY_DUPLICATES;
+      return;
+    }
+    let canceled = false;
+    void import('./tabResearch').then((mod) => {
+      if (!canceled) duplicates = mod.detectDuplicateCanonicalTabs(openTabs, canon);
+    });
+    return () => {
+      canceled = true;
+    };
+  });
   const activeId = $derived(files.active?.id ?? browser.activeId);
   $effect(() => {
     void activeId;
@@ -72,6 +109,8 @@
   <div class="tabs-scroll scroll-thin" role="tablist" aria-label="Browser tabs"><!-- ui-guards: allow — closeable browser tab strip with roving focus and arrow keys -->
   {#each tabs as tab, idx (tab.id)}
     {@const selected = tab.id === activeId}
+    {@const dupCount = duplicates.duplicateCountByTabId[tab.id] ?? 0}
+    {@const dupCanon = duplicates.canonicalByTabId[tab.id] ?? ''}
     <!-- The tab is a wrapper holding TWO real buttons (select + close): a
          close control nested inside the select button was a clickable span
          no keyboard or screen reader could reach. Middle-click closes too. -->
@@ -85,10 +124,13 @@
         onclick={() => select(tab.id)}
         onkeydown={(e) => onTabKeydown(e, idx)}
         onauxclick={(e) => { if (e.button === 1) void close(e, tab.id); }}
-        title={tab.title ? `${tab.title}\n${tab.url}` : tab.url}
+        title={dupCount > 1 ? `${tab.title || tab.url}\nDuplicate canonical document (${dupCount} tabs): ${dupCanon}` : tab.title ? `${tab.title}\n${tab.url}` : tab.url}
       >
         <Icon name={tab.mode === 'live' ? 'globe' : 'file'} size={12} />
         <span class="title">{tab.title || tab.url}</span>
+        {#if dupCount > 1}
+          <span class="dup-count" data-testid="tab-duplicate-indicator">{dupCount}×</span>
+        {/if}
       </button>
       <button
         class="close"
@@ -104,6 +146,20 @@
   <button class="new" bind:this={newBtnEl} onclick={onnew} title="New tab" aria-label="New tab">
     <Icon name="plus" size={13} />
   </button>
+  {#if ontoggleresearch && browser.tabs.length > 0}
+    <button
+      type="button"
+      class="new"
+      class:on={researchOpen || duplicates.duplicateTabCount > 0}
+      aria-pressed={researchOpen}
+      onclick={ontoggleresearch}
+      title={duplicates.duplicateTabCount > 0 ? `Search tabs or review ${duplicates.duplicateTabCount} duplicate canonical tab` : 'Search visible text across selected research tabs'}
+      aria-label="Search research tabs"
+      data-testid="tab-research-toggle"
+    >
+      <Icon name="search" size={12} />
+    </button>
+  {/if}
 </div>
 
 <style>
@@ -203,6 +259,19 @@
   .new:hover {
     background: var(--surface);
     color: var(--text);
+  }
+  .new.on {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+  .dup-count {
+    font-size: var(--fs-xs);
+    color: var(--warning);
+    background: var(--warning-soft);
+    padding-block: 0;
+    padding-inline: 4px;
+    border-radius: var(--radius-s);
+    flex-shrink: 0;
   }
   /* Touch: the glyphs stay small, the hit areas grow to 36 px. */
   @media (pointer: coarse) {

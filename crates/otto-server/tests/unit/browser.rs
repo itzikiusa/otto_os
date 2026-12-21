@@ -1010,6 +1010,7 @@ async fn live_routes_check_the_role_on_the_tabs_workspace() {
         (Method::DELETE, ""),
         (Method::POST, "/nav"),
         (Method::POST, "/control"),
+        (Method::GET, "/selection"),
         (Method::POST, "/screenshot"),
         (Method::POST, "/emulate"),
     ] {
@@ -1030,8 +1031,21 @@ async fn live_routes_check_the_role_on_the_tabs_workspace() {
         assert_eq!(status, StatusCode::FORBIDDEN, "{m} {suffix}");
     }
 
-    // A viewer may read (404: nothing open) but not open a session.
+    let selection = format!("/browser/tabs/{tab_id}/live/selection");
+    let req = Request::builder()
+        .uri(&selection)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    // A viewer can read session metadata but cannot capture text.
     let viewer = non_root_user("viewer1");
+    let (status, _) = send_as(&app, Method::GET, &selection, None, &viewer).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = get(&app, &selection).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(json(&body)["code"], "not_found");
+
     let (status, _) = send_as(
         &app,
         Method::GET,
@@ -1453,6 +1467,7 @@ fn page_query_include_html_defaults_on_and_zero_or_false_drops_it() {
         url: "https://example.com".into(),
         include_html: v.map(str::to_string),
         fresh: None,
+        preserve_cache: None,
     };
     assert!(q(None).wants_html());
     assert!(q(Some("1")).wants_html());
@@ -2609,55 +2624,4 @@ async fn login_is_rate_limited_per_domain() {
         "{}",
         String::from_utf8_lossy(&body)
     );
-}
-
-/// perf N6: the idle decision — stop only when idle long enough AND no
-/// call is in flight.
-#[test]
-fn engine_idle_stop_needs_quiet_and_no_calls_in_flight() {
-    let t0 = std::time::Instant::now();
-    let idle = ENGINE_IDLE_STOP;
-    assert!(!engine_idle_expired(t0, t0 + idle / 2, 0, idle));
-    assert!(engine_idle_expired(t0, t0 + idle, 0, idle));
-    assert!(
-        !engine_idle_expired(t0, t0 + idle * 2, 1, idle),
-        "never mid-render"
-    );
-    // A clock that reads earlier than the last use is not idle.
-    assert!(!engine_idle_expired(t0 + idle, t0, 0, idle));
-}
-
-/// perf N6: an idle engine is dropped from the slot (killing a sidecar)
-/// but a leased one is kept; the next call starts a fresh engine.
-#[tokio::test]
-async fn idle_engine_is_stopped_and_restarted_on_next_use() {
-    let slot = std::sync::Arc::new(EngineSlot::default());
-    let svc = std::sync::Arc::new(otto_browser::BrowserService::with_engines(
-        std::sync::Arc::new(otto_browser::FallbackEngine::from_static("<p>a</p>")),
-        otto_browser::FallbackEngine::from_static("<p>a</p>"),
-    ));
-    *slot.svc.lock().await = Some(svc.clone());
-    let later = std::time::Instant::now() + ENGINE_IDLE_STOP * 2;
-
-    let lease = EngineLease::new(svc.clone(), slot.clone());
-    assert!(
-        !slot.stop_if_idle(later, ENGINE_IDLE_STOP).await,
-        "in flight"
-    );
-    assert!(slot.svc.lock().await.is_some());
-    drop(lease);
-    assert_eq!(slot.in_flight.load(std::sync::atomic::Ordering::SeqCst), 0);
-    assert!(slot.stop_if_idle(later, ENGINE_IDLE_STOP).await);
-    assert!(slot.svc.lock().await.is_none(), "engine dropped");
-
-    // The handle restarts an engine on demand (plain fetch here: no
-    // lightpanda binary is configured in tests).
-    let handle = BrowserEngineHandle::new(
-        Some("/nonexistent/lightpanda".into()),
-        std::path::PathBuf::from("/tmp"),
-    );
-    *handle.engine.svc.lock().await = None;
-    let lease = handle.service().await;
-    assert!(handle.engine.svc.lock().await.is_some());
-    drop(lease);
 }

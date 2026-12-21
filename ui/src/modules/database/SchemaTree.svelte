@@ -8,7 +8,6 @@
   import { pageNav } from '../../lib/components/side/pageNav.svelte';
   import Icon, { type IconName } from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
-  import RedisKeyFilter from './RedisKeyFilter.svelte';
   import { database } from '../../lib/stores/database.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { api } from '../../lib/api/client';
@@ -16,10 +15,15 @@
   import { copyWithToast } from '../../lib/clipboard';
   import { quoteIdent } from '../../lib/database/sql-dialect'; import { INT_FMT } from '../../lib/dateFmt';
   import { confirmer } from '../../lib/confirm.svelte';
-  import { newKeyCommand } from './edit-redis';
+  import { toastError } from '../../lib/toastError';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
 
+  const SearchPathLazy = lazyComponent(() => import('./SearchPath.svelte'));
+  const RedisKeyFilterLazy = lazyComponent(() => import('./RedisKeyFilter.svelte'));
+  function ambiguousLookup(engine: string | undefined, matches: ObjectHit[]) {
+    return engine === 'postgres' && new Set(matches.map(h => h.name)).size < matches.length;
+  }
   const TableDesignerLazy = lazyComponent(() => import('./TableDesigner.svelte'));
   /** "New table…": the database / schema the designer creates it in. */
   let newTableIn = $state<string | null>(null);
@@ -455,13 +459,21 @@
   /** C-294: pick a type, name the key, review its command in a new tab. */
   function newKeyMenu(e: MouseEvent | KeyboardEvent, node: SchemaNode): void {
     const pick = async (type: 'string' | 'hash' | 'list' | 'set' | 'zset', label: string): Promise<void> => {
-      const cmd = newKeyCommand(type, (await confirmer.promptText('Key name', { title: `New ${label} key`, confirmLabel: 'Create' }))?.trim() ?? '');
+      const id = database.selectedConnId, epoch = database.accessEpoch;
+      const key = (await confirmer.promptText('Key name', { title: `New ${label} key`, confirmLabel: 'Create' }))?.trim();
+      if (!key) return;
+      const current = () => database.selectedConnId === id && database.accessEpoch === epoch;
+      const editor = await import('./edit-redis').catch(e => {
+        if (current()) toastError('Couldn’t load the key editor', e);
+        return null;
+      });
+      if (!editor || !current()) return;
+      const cmd = editor.newKeyCommand(type, key);
       if (cmd) void database.openInNewTab(cmd, { name: 'New key', node: node.id });
     };
     const types = [['string', 'String'], ['hash', 'Hash'], ['list', 'List'], ['set', 'Set'], ['zset', 'Sorted set']] as const;
     setTimeout(() => ctxMenu.show(e, types.map(([t, label]) => ({ label, action: () => void pick(t, label.toLowerCase()) }))));
   }
-
   function showMenu(e: MouseEvent | KeyboardEvent, node: SchemaNode): void {
     const isObject = OBJECT_KINDS.has(node.kind);
     const isSqlTable =
@@ -471,26 +483,21 @@
       database.capabilities?.sql === true &&
       (node.kind === 'procedure' || node.kind === 'function');
     const isMongoCollection = node.kind === 'collection';
-
     const items = [];
-
     if (node.kind === 'database' || node.kind === 'schema') {
       const owner = database.selectedConnId, active = database.activeDb === node.label;
       items.push({ label: active ? 'Clear active ' + node.kind : 'Use for queries', icon: 'db', action: () => {
         if (database.selectedConnId === owner) database.setActiveDb(active ? null : node.label);
       } }, { separator: true });
     }
-
     // SQL database / schema / Tables folder: start a new table in it.
     const newIn = database.capabilities?.sql === true && (node.kind === 'database' || node.kind === 'schema' || node.id.endsWith('/folder:tables')) ? schemaOf(node) : null;
     if (newIn) items.push({ label: 'New table…', icon: 'plus', action: () => (newTableIn = newIn) });
     if (newIn && node.kind !== 'folder') items.push({ label: `Drop ${node.kind}…`, icon: 'trash', danger: true, action: () => void database.objects.databaseDdl(newIn) });
     if (newIn) items.push({ separator: true });
-
     // Redis keyspace (db0/db1/…): the active DB commands run against.
     if (node.kind === 'keyspace' && database.activeDb !== node.id) items.push({ label: 'Use for queries', icon: 'db', action: () => database.setActiveDb(node.id) });
     if (node.kind === 'keyspace') items.push({ label: 'New key…', icon: 'plus', action: () => newKeyMenu(e, node) }, { separator: true });
-
     // Redis key: read its value with the TYPE-correct command (GET only works on
     // strings; a hash needs HGETALL, a list LRANGE, …). This is the reliable way
     // to query a key — no guessing the command or retyping the full key name.
@@ -526,7 +533,6 @@
       });
       items.push({ separator: true });
     }
-
     // Workbench-style data actions for SQL tables/views.
     if (isSqlTable) {
       items.push({
@@ -556,7 +562,6 @@
       items.push({ label: pins.some((p) => p.id === node.id) ? 'Unpin' : 'Pin to top', icon: 'pin', action: () => (pins = database.tree.togglePin(node)) });
       items.push({ separator: true });
     }
-
     // Data actions for Mongo collections: find({}) capped at the row limit.
     if (isMongoCollection) {
       items.push({
@@ -580,12 +585,10 @@
       items.push({ label: 'Insert document…', icon: 'plus', action: () => void database.objects.insertRowInto(node) });
       items.push({ separator: true });
     }
-
     if (isObject) {
       items.push({ label: 'Open structure', icon: 'eye', action: () => openStructure(node) });
     }
     items.push({ label: 'Explain with agent', icon: 'zap', action: () => explain(node) });
-
     items.push({ separator: true });
     items.push({ label: 'Copy name', icon: 'file', action: () => void copyName(node) });
     const qualified = qualifiedNameOf(node);
@@ -605,7 +608,6 @@
     if (node.has_children) {
       items.push({ label: 'Refresh', icon: 'refresh', action: () => void database.refreshNode(node) });
     }
-
     // Destructive SQL actions — pre-fill a tab (NOT auto-run); user reviews + runs.
     if (isSqlTable) {
       items.push({ separator: true });
@@ -624,7 +626,6 @@
         action: () => void database.dropObject(node),
       });
     }
-
     ctxMenu.show(e, items);
   }
   $effect(() => {
@@ -633,7 +634,6 @@
   });
   $effect(() => { if (database.schemaLoading || database.activeConnStatus?.phase === 'connecting') announce('Loading schema…'); });
   $effect(() => { if (database.objectSearching) announce('Searching…'); });
-
   // Lazily fetch MongoDB collection counts ONLY for visible windowed rows.
   let countAc: AbortController | null = null;
   $effect(() => {
@@ -673,7 +673,6 @@
     return () => { clearTimeout(t); countAc?.abort(); };
   });
 </script>
-
 <!-- The search / scope / counts controls and the search-hit list sit OUTSIDE
      the role="tree" element: a tree may own only treeitems (one roving-tabindex
      widget, entered with Tab, walked with the arrows). -->
@@ -761,6 +760,9 @@
           {/if}
         </span>
       </div>
+      {#if ambiguousLookup(database.selectedConn?.kind, hits)}
+        <LazyMount lazy={SearchPathLazy} what="the search path" quiet />
+      {/if}
       {#each hits as hit (hit.path)}
         <button use:rowMenu
           class="hit"
@@ -797,7 +799,7 @@
             <button class="node-failed-retry" onclick={() => expandNode(row.node)}>retry</button>
           </div>
         {:else if row.t === 'redis'}
-          <RedisKeyFilter node={row.node} depth={row.depth} />
+          <LazyMount lazy={RedisKeyFilterLazy} what="the key filter" quiet props={{ node: row.node, depth: row.depth }} />
         {:else if row.t === 'empty'}
           <div class="node-empty" role="group" class:fixed-h={windowed} style="padding-inline-start: {(row.depth + 1) * 13 + 18}px">
             {row.text}
@@ -814,7 +816,6 @@
     </div>
   {/if}
 </div>
-
 {#snippet nodeRow(node: SchemaNode, depth: number, pos: number, size: number)}
   {@const scope = node.kind === 'database' || node.kind === 'schema'}
   {@const open = database.isExpanded(node.id)}
@@ -869,11 +870,9 @@
     {/if}
   </div>
 {/snippet}
-
 {#if newTableIn !== null}
   <LazyMount lazy={TableDesignerLazy} what="the table designer" quiet onerror={() => (newTableIn = null)} props={{ create: true, schema: newTableIn, onclose: () => (newTableIn = null) }} />
 {/if}
-
 <style>
   .scope-btn { flex: none; border: none; background: transparent; color: var(--accent-text); font-size: var(--fs-xs); padding-inline: var(--sp-2); block-size: 100%; }
   .scope-btn:hover { background: var(--hover); }
@@ -956,7 +955,6 @@
     width: 15px;
     flex-shrink: 0;
   }
-  
   .node-icon {
     display: grid;
     place-items: center;

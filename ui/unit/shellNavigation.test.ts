@@ -70,13 +70,14 @@ test('removing the last workspace clears its notes from the inspector', async ()
 test('unrecognized page names that overlap object keys still show the route gate', () => {
   const c = componentFunctions(shell('pages.svelte.ts'), ['pageKeyOf', 'canPrefetch'], {
     knownRoute, NOT_SHELL: new Set(), BUILTIN_PAGES, builtinEnabled, ROUTE_GATE: 'gate',
-    lightMode: { active: false }, routeLocked: () => false,
+    lightMode: { active: false }, lightRouteAllowed: (id: string) => id === 'home', routeLocked: () => false,
   });
   for (const key of ['toString', 'constructor', '__proto__']) {
     assert.equal(c.pageKeyOf([key]), 'gate');
     assert.equal(c.canPrefetch(key), false);
   }
   assert.equal(c.pageKeyOf(['home']), 'home');
+  assert.equal(c.pageKeyOf(['ide?ws=second&mode=full']), 'gate');
 });
 
 test('moving a navigator item in edit mode skips modules displayed only in Favorites', () => {

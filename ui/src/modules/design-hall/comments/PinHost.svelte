@@ -16,17 +16,25 @@
   import { toasts } from '../../../lib/toast.svelte';
   import type { CommentsStore } from './commentsStore.svelte';
   import { isTypingTarget, nudge, pinAt, pinWords, pinsFor } from './pins';
+  import {
+    attachElementAnchorToPin,
+    extractStageElementBoxes,
+    resolvePinOnStage,
+    type ElementLayoutBox,
+  } from '../review/reviewTools';
 
   interface Props {
     store: CommentsStore;
     /** The version the stage shows (null: no version yet). */
     versionId: string | null;
+    /** Current version's source text (HTML/SVG/JSON) for element-anchored pins. */
+    source?: string | null;
     canComment: boolean;
     /** Show the Comments tab (a pin was selected). */
     onshow?: () => void;
     children: Snippet;
   }
-  let { store, versionId, canComment, onshow, children }: Props = $props();
+  let { store, versionId, source = null, canComment, onshow, children }: Props = $props();
 
   let host = $state<HTMLDivElement | null>(null);
   /** The content box, in px relative to the host. */
@@ -112,7 +120,54 @@
     };
   });
 
-  const drawn = $derived(pinsFor(store.threads, versionId));
+  /** Collect live DOM element boxes from the stage surface (for non-iframe stages)
+   *  merged with CSS-evaluated scaled boxes (for sandboxed HTML iframes). */
+  function collectElementBoxes(stageRect: ElementLayoutBox): Record<string, ElementLayoutBox> {
+    const el = surface();
+    const styledDocW = el ? parseFloat(el.style.width) : NaN;
+    const docViewportWidth = Number.isFinite(styledDocW) && styledDocW > 0 ? styledDocW : undefined;
+    const parsed = extractStageElementBoxes(source, stageRect, docViewportWidth);
+    if (!el) return parsed;
+    const base = el.getBoundingClientRect();
+    const nodes = el.querySelectorAll<HTMLElement>('[data-testid], [data-section], [data-node], [id]');
+    for (const node of nodes) {
+      const id =
+        node.getAttribute('data-testid') ||
+        node.getAttribute('data-section') ||
+        node.getAttribute('data-node') ||
+        node.id;
+      if (!id || id === 'design-stage') continue;
+      const r = node.getBoundingClientRect();
+      if (r.width > 2 && r.height > 2) {
+        parsed[id] = {
+          x: r.left - base.left,
+          y: r.top - base.top,
+          width: r.width,
+          height: r.height,
+        };
+      }
+    }
+    return parsed;
+  }
+
+  const stageBox = $derived<ElementLayoutBox>(
+    box ? { x: 0, y: 0, width: box.width, height: box.height } : { x: 0, y: 0, width: 1280, height: 800 },
+  );
+  const elementBoxes = $derived(collectElementBoxes(stageBox));
+
+  const drawn = $derived(
+    pinsFor(store.threads, versionId).map((d) => {
+      const p = d.thread.root.pin!;
+      const resolved = resolvePinOnStage(
+        d.thread.root.id,
+        d.thread.root.version_seq ?? 1,
+        p,
+        elementBoxes,
+        stageBox,
+      );
+      return { ...d, resolved };
+    }),
+  );
 
   function toggleMode(): void {
     if (store.mode) store.exitMode();
@@ -124,8 +179,10 @@
     if (!box || !host) return;
     const h = host.getBoundingClientRect();
     const keyboard = e.detail === 0;
-    const pin = keyboard ? { x: 0.5, y: 0.5 } : pinAt(e.clientX, e.clientY, { left: h.left + box.left, top: h.top + box.top, width: box.width, height: box.height });
-    if (!pin) return;
+    const rawPin = keyboard ? { x: 0.5, y: 0.5 } : pinAt(e.clientX, e.clientY, { left: h.left + box.left, top: h.top + box.top, width: box.width, height: box.height });
+    if (!rawPin) return;
+    const liveBoxes = collectElementBoxes({ x: 0, y: 0, width: box.width, height: box.height });
+    const pin = attachElementAnchorToPin(rawPin, liveBoxes, { x: 0, y: 0, width: box.width, height: box.height });
     store.draft = pin;
     draftVersionId = versionId;
     store.selectedId = null;
@@ -224,12 +281,14 @@
       {/if}
       {#each drawn as d (d.thread.root.id)}
         {@const p = d.thread.root.pin!}
-        <button class="pin" class:muted={d.muted} class:sel={store.selectedId === d.thread.root.id}
-          style:left="{p.x * 100}%" style:top="{p.y * 100}%"
+        <button class="pin" class:muted={d.muted} class:detached={d.resolved.detached} class:sel={store.selectedId === d.thread.root.id}
+          style:left="{d.resolved.x * 100}%" style:top="{d.resolved.y * 100}%"
           onclick={() => select(d.thread.root.id)} data-testid="design-pin"
+          data-anchor-element={d.resolved.elementId ?? undefined}
+          data-anchor-detached={d.resolved.detached ? 'true' : undefined}
           aria-pressed={store.selectedId === d.thread.root.id}
-          aria-label="Comment {d.thread.n} by {d.thread.root.author_name}{d.muted && d.thread.root.version_seq != null ? `, made on v${d.thread.root.version_seq}` : ''}, {pinWords(p)}"
-          title={d.thread.root.body}>{d.thread.n}</button>
+          aria-label="Comment {d.thread.n} by {d.thread.root.author_name}{d.muted && d.thread.root.version_seq != null ? `, made on v${d.thread.root.version_seq}` : ''}{d.resolved.detached ? `, anchored element ${d.resolved.elementId} removed` : d.resolved.elementId ? `, anchored to ${d.resolved.elementId}` : ''}, {pinWords(p)}"
+          title={d.resolved.detached ? `${d.thread.root.body} (detached: "${d.resolved.elementId}" not in this version)` : d.thread.root.body}>{d.thread.n}</button>
       {/each}
       {#if store.draft}
         <span class="pin draft" aria-hidden="true" style:left="{store.draft.x * 100}%" style:top="{store.draft.y * 100}%"><Icon name="plus" size={12} /></span>
@@ -315,6 +374,12 @@
     background: var(--surface);
     color: var(--text-dim);
     border-color: var(--border);
+  }
+  .pin.detached {
+    border-style: dashed;
+    border-color: var(--warning);
+    background: var(--warning-soft);
+    color: var(--warning);
   }
   .pin.sel {
     outline: 3px solid var(--accent-soft);

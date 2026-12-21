@@ -8,19 +8,45 @@
   // Blocking reasons disable Merge until "Merge anyway" is ticked.
   import { onDestroy, untrack } from 'svelte';
   import { api, ApiError } from '../../lib/api/client';
-  import type { MergeStrategy, PrChecksResp, PrCommit, PrDetail, PrReadiness } from '../../lib/api/types';
+  import type { CommitInfo, MergeStrategy, PrChecksResp, PrCommit, PrDetail, PrReadiness } from '../../lib/api/types';
   import { router } from '../../lib/router.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { loadErrorText } from '../../lib/loadError';
-  import { openExternal } from '../../lib/external';
+  import PrMergeCiChecks from './PrMergeCiChecks.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
-  import Icon, { type IconName } from '../../lib/components/Icon.svelte';
+  import Icon from '../../lib/components/Icon.svelte';
   import { pinnedHead } from './pr-cache';
-  import { unseenHead, type UnseenHead } from './pr-merge-gate';
+  import {
+    assessMergeRevisionChange,
+    extractPrRevisionMeta,
+    findTargetBranchSha,
+    mergeAncestryCommits,
+    unseenDetailText,
+    type AncestryCommit,
+    type RevisionChangeAssessment,
+    type UnseenHead,
+  } from './pr-merge-gate';
   import { lastStrategy, mergeStrategies, rememberStrategy } from './pr-merge-strategy';
   import { mergeCheckReasons } from './pr-merge-checks';
   import PrMergeUnseen from './PrMergeUnseen.svelte';
+  import PrMergeDepsNotice from './PrMergeDepsNotice.svelte';
+  import PrMergeStrategyPreview from './PrMergeStrategyPreview.svelte';
+  import {
+    evaluateLandingPlan,
+    loadDependencyGraph,
+    repointSupersededPrerequisite,
+    saveDependencyGraph,
+    subscribeDependencyGraph,
+    type PrDependencyGraph,
+    type PrRef,
+  } from './prDependencyGraph';
+  import {
+    acceptPinnedPrCommits,
+    clearPinnedPrCommitsForHead,
+    resolvePinnedPrCommitCount,
+    type PinnedPrCommitsState,
+  } from './prForgeGovernance';
   import { invalidateFocusPrs } from './focusPrHelpers';
 
   interface Props {
@@ -37,13 +63,15 @@
     /** The head the PR's diff view was loaded at — what the user actually read
      *  ('' / omitted = no diff loaded, nothing to compare). */
     reviewedHead?: string | null;
+    /** The target/base branch SHA when the user reviewed this PR (OT-13.27). */
+    reviewedBase?: string | null;
     /** Close the dialog and reload the PR + its diff ("Reload the diff"). */
     onreload?: () => void;
     /** The repo's forge (`github` | `bitbucket` | `gitlab`): strategy labels
      *  say what that forge actually does. */
     provider?: string | null;
   }
-  let { repoId, number, pr, onclose, onmerged, onstale, initialStrategy, reviewedHead = null, onreload, provider = null }: Props = $props();
+  let { repoId, number, pr, onclose, onmerged, onstale, initialStrategy, reviewedHead = null, reviewedBase = null, onreload, provider = null }: Props = $props();
 
   let disposed = false;
   onDestroy(() => { disposed = true; });
@@ -53,6 +81,7 @@
   let mergeAnyway = $state(false);
   let merging = $state(false);
   let error = $state<string | null>(null);
+  let lastErrorStatus = $state<number | null>(null);
 
   // Both probes are best-effort, but a failed probe is NOT "all clear": the
   // row reads "Unavailable" with a Retry, and Merge needs "Merge anyway" until
@@ -89,6 +118,8 @@
     // Retry can change the destination, blockers and unseen commit set.
     mergeAnyway = ackUnseen = false;
     unseenCommits = null;
+    if (typeof pinnedPrCommits !== 'undefined') pinnedPrCommits = { headSha: null, commits: null };
+    if (typeof prCommitsLoadedFor !== 'undefined') prCommitsLoadedFor = '';
     // Unreadable: fall back to the parent's head — the daemon still refuses a
     // merge whose head moved, so this can only fail closed.
     const head = () => api.get<PrDetail>(`/repos/${encodeURIComponent(id)}/prs/${n}?fresh=true`, undefined, { noDedupe: true }).then((r) => r, () => null);
@@ -126,23 +157,136 @@
   const pinSha = $derived(pinnedHead(liveHead, pr.head_sha ?? null));
   const gone = $derived(liveState && liveState !== 'open' ? (liveState === 'merged' ? 'merged' : 'closed') : null);
 
-  // A push after the diff was read (not just during this dialog): Merge waits
-  // for "including changes I have not reviewed". The commit list is read only
-  // then, to say how many commits you haven't seen. `reviewed` is fixed at
-  // open: a 409 makes the parent reload its diff in the background, which
-  // must not count as having read it.
+  // Snapshot review-time base/merge-commit/mergeable state before live probes
+  // so OT-13.27 can distinguish a base-branch update from a PR head push.
   const reviewed = untrack(() => reviewedHead);
-  let unseenCommits = $state.raw<PrCommit[] | null>(null);
+  const initialMeta = untrack(() => extractPrRevisionMeta(pr as unknown as Record<string, unknown>));
+  const reviewedBaseSha = untrack(() => reviewedBase ?? initialMeta.baseSha);
+  let pinnedPrCommits = $state.raw<PinnedPrCommitsState>({ headSha: null, commits: null });
+  let unseenCommits = $state.raw<AncestryCommit[] | null>(null);
+  let liveTargetBranchSha = $state<string | null>(null);
+  let liveRemoteTargetSha = $state<string | null>(null);
+  let liveBaseLoading = $state(false);
+  let liveBaseCheckedTick = -1;
   let ackUnseen = $state(false);
-  const unseen: UnseenHead = $derived(headLoading ? { moved: false, count: null } : unseenHead(pinSha, reviewed, unseenCommits));
+  const checksMeta = $derived(
+    (checks ?? null) as (PrChecksResp & {
+      head_sha?: string | null;
+      base_sha?: string | null;
+      tested_sha?: string | null;
+      ci_ref?: string | null;
+      merge_commit_sha?: string | null;
+    }) | null,
+  );
+  const liveMeta = $derived(
+    extractPrRevisionMeta(
+      detail as unknown as Record<string, unknown>,
+      readiness as unknown as Record<string, unknown> | null,
+      checks as unknown as Record<string, unknown> | null,
+    ),
+  );
+  const effectiveTestedSha = $derived(checksMeta?.tested_sha ?? liveMeta.ci.testedSha ?? null);
+  const effectiveCiRef = $derived(checksMeta?.ci_ref ?? null);
+  const effectiveLiveMergeSha = $derived(checksMeta?.merge_commit_sha ?? liveMeta.mergeCommitSha ?? null);
+  const effectiveTestedMergeSha = $derived(
+    effectiveCiRef && /\/merge\b/i.test(effectiveCiRef)
+      ? (effectiveTestedSha ?? liveMeta.ci.testedMergeCommitSha ?? null)
+      : (liveMeta.ci.testedMergeCommitSha ?? null),
+  );
+  const effectiveBaseSha = $derived(checksMeta?.base_sha ?? liveMeta.baseSha ?? liveRemoteTargetSha ?? liveTargetBranchSha);
+  const revisionAssessment: RevisionChangeAssessment = $derived(
+    headLoading
+      ? assessMergeRevisionChange({ reviewedHead: reviewed, liveHead: null, targetBranch: detail.target_branch })
+      : assessMergeRevisionChange({
+          reviewedHead: reviewed,
+          liveHead: pinSha,
+          reviewedBase: reviewedBaseSha,
+          reviewedBaseSource: initialMeta.baseSha ? 'forge' : reviewedBaseSha ? 'local_fallback' : 'unavailable',
+          liveBase: liveMeta.baseSha ?? liveRemoteTargetSha ?? liveTargetBranchSha,
+          liveBaseSource: (liveMeta.baseSha || liveRemoteTargetSha) ? 'forge' : liveTargetBranchSha ? 'local_fallback' : 'unavailable',
+          targetBranch: detail.target_branch,
+          reviewedMergeCommitSha: initialMeta.mergeCommitSha,
+          liveMergeCommitSha: liveMeta.mergeCommitSha,
+          reviewedMergeable: initialMeta.mergeable,
+          liveMergeable: liveMeta.mergeable,
+          reviewedBehindBy: initialMeta.behindBy,
+          liveBehindBy: liveMeta.behindBy,
+          reviewedFreshness: initialMeta.freshness,
+          liveFreshness: liveMeta.freshness,
+          commits: unseenCommits,
+          ci: liveMeta.ci,
+        }),
+  );
+  const unseen: UnseenHead = $derived(revisionAssessment.head);
+  const showRevisionBanner = $derived(
+    !headLoading &&
+      (revisionAssessment.kind === 'pr_head_pushed' ||
+        revisionAssessment.kind === 'base_branch_advanced' ||
+        revisionAssessment.kind === 'both_advanced' ||
+        revisionAssessment.baseIdentityStatus === 'unverifiable_local_only'),
+  );
+  async function refreshTargetRevision(id: string, n: number, tick: number, moved: boolean, targetBranch: string, alive: () => boolean, expectedHead: string | null = typeof pinSha !== 'undefined' ? pinSha : null): Promise<void> {
+    liveBaseLoading = true;
+    try {
+      const [logRes, prRes, remoteRefRes] = await Promise.allSettled([
+        api.get<CommitInfo[]>(`/repos/${encodeURIComponent(id)}/log?all=true&limit=250`, undefined, { noDedupe: true }),
+        moved ? api.get<PrCommit[]>(`/repos/${encodeURIComponent(id)}/prs/${n}/commits`) : Promise.resolve(null),
+        api.get<{ sha: string | null; source: 'forge' | 'unavailable' }>(`/repos/${encodeURIComponent(id)}/remote-ref?branch=${encodeURIComponent(targetBranch)}`, undefined, { noDedupe: true }),
+      ]);
+      if (!alive() || tick !== probeTick) return;
+      const logList = logRes.status === 'fulfilled' ? logRes.value : null;
+      const prList = prRes.status === 'fulfilled' ? prRes.value : null;
+      liveRemoteTargetSha = remoteRefRes.status === 'fulfilled' ? (remoteRefRes.value?.sha ?? null) : null;
+      if (prList && typeof pinnedPrCommits !== 'undefined' && typeof acceptPinnedPrCommits === 'function') {
+        const accepted = acceptPinnedPrCommits(expectedHead, prList);
+        if (accepted.commits) pinnedPrCommits = accepted;
+      }
+      liveTargetBranchSha = findTargetBranchSha(logList, targetBranch);
+      if (moved) unseenCommits = mergeAncestryCommits(prList, logList);
+    } finally {
+      if (alive() && tick === probeTick) liveBaseLoading = false;
+    }
+  }
+  // OT-14.20: Always load PR-only commits at the pinned head, clearing any
+  // previous head's commit count immediately on head change and accepting only
+  // responses that match the current `pinSha`.
+  let prCommitsLoadedFor = '';
   $effect(() => {
-    if (!unseen.moved || unseenCommits) return;
-    const id = repoId;
-    const n = number;
+    const currentHead = pinSha;
+    pinnedPrCommits = clearPinnedPrCommitsForHead(pinnedPrCommits, currentHead);
+    if (headLoading) return;
+    const key = `${repoId}#${number}@${currentHead || probeTick}`;
+    if (prCommitsLoadedFor === key) return;
+    prCommitsLoadedFor = key;
+    const rid = repoId, num = number;
+    void api.bg.get<PrCommit[]>(`/repos/${encodeURIComponent(rid)}/prs/${num}/commits`).then((list) => {
+      if (!disposed && prCommitsLoadedFor === key && Array.isArray(list)) {
+        const accepted = acceptPinnedPrCommits(currentHead, list);
+        if (accepted.commits) pinnedPrCommits = accepted;
+      }
+    }, () => {});
+  });
+  const effectivePrCommitCount = $derived(resolvePinnedPrCommitCount(pinnedPrCommits, pinSha));
+  $effect(() => {
+    if (headLoading) { liveBaseCheckedTick = -1; liveTargetBranchSha = null; return; }
+    const tick = probeTick, moved = unseen.moved, target = detail.target_branch, expectedHead = pinSha;
+    if (liveBaseCheckedTick === tick && (!moved || unseenCommits !== null)) return;
+    liveBaseCheckedTick = tick;
     let live = true;
-    void api.get<PrCommit[]>(`/repos/${encodeURIComponent(id)}/prs/${n}/commits`).then((c) => { if (live && !disposed) unseenCommits = c; }).catch(() => {});
+    void refreshTargetRevision(repoId, number, tick, moved, target, () => live && !disposed, expectedHead);
     return () => { live = false; };
   });
+
+  // OT-14.03: cross-repo landing prerequisites evaluated live against the persisted graph.
+  let depGraph = $state.raw<PrDependencyGraph>(loadDependencyGraph());
+  $effect(() => subscribeDependencyGraph(() => { depGraph = loadDependencyGraph(); }));
+  const depPlan = $derived(evaluateLandingPlan(depGraph, { repoId, prNumber: number }));
+  function repointPrerequisite(oldPrereq: PrRef): void {
+    const res = repointSupersededPrerequisite(depGraph, { repoId, prNumber: number }, oldPrereq);
+    if (!res.repointedTo) return;
+    depGraph = res.graph;
+    saveDependencyGraph(res.graph);
+  }
 
   const blockers = $derived(readiness?.review?.unresolved_blocker_count ?? 0);
   const mergeable = $derived(readiness?.mergeable ?? detail.mergeable ?? null);
@@ -163,10 +307,17 @@
       checksError || readinessError || checks?.ci.state === 'unknown' ? 'Unable to verify CI / readiness' : null,
       // The forge's own merge checks + open tasks (CI ones are the row above).
       ...mergeCheckReasons(detail),
+      // Cross-repo landing prerequisites (OT-14.03).
+      ...(typeof depPlan !== 'undefined' ? depPlan.blockingReasons : []),
     ].filter((r): r is string => r !== null);
   }
-  const loading = $derived(checksLoading || readinessLoading || headLoading);
-  const canMerge = $derived(!merging && !loading && (reasons.length === 0 || mergeAnyway) && (!unseen.moved || ackUnseen));
+  const loading = $derived(checksLoading || readinessLoading || headLoading || liveBaseLoading);
+  const canMerge = $derived(
+    !merging &&
+      !loading &&
+      (reasons.length === 0 || mergeAnyway) &&
+      (!revisionAssessment.requiresAck || ackUnseen),
+  );
 
   const FRESHNESS: Record<string, string> = {
     fresh: 'Up to date with the target branch',
@@ -176,24 +327,6 @@
 
   const strategyOptions = $derived(mergeStrategies(provider));
   const selectedStrategyHint = $derived(strategyOptions.find((o) => o.value === strategy)?.hint ?? '');
-  function checkRank(state: string): number {
-    if (state === 'failure') return 0;
-    if (state === 'pending') return 1;
-    if (state === 'success') return 2;
-    return 3;
-  }
-  const sortedChecks = $derived.by(() =>
-    checks ? [...checks.checks].sort((a, b) => checkRank(a.state) - checkRank(b.state)) : [],
-  );
-
-  function checkIcon(state: string): { icon: IconName; cls: string } {
-    if (state === 'success') return { icon: 'check', cls: 'ok' };
-    if (state === 'failure') return { icon: 'x', cls: 'bad' };
-    if (state === 'skipped' || state === 'neutral') return { icon: 'dot', cls: 'dim' };
-    // Anything else is still pending / in progress — waiting on CI.
-    return { icon: 'clock', cls: 'warn' };
-  }
-
   /** Persist the Review tab and route to the PR — PrDetail honours the stored
    *  tab when this modal closes, so the blockers link lands on the findings. */
   function openReview(): void {
@@ -211,6 +344,7 @@
     const mergedNumber = number;
     merging = true;
     error = null;
+    if (typeof lastErrorStatus !== 'undefined') lastErrorStatus = null;
     try {
       // Pin the merge to the head these checks/readiness rows describe: a push
       // while the modal is open must 409, not merge unreviewed commits.
@@ -227,6 +361,7 @@
       // Keep the provider's own words — "Required status check failing" and
       // friends are the actionable text.
       const moved = e instanceof ApiError && e.status === 409 && /head|changed|sha/i.test(e.message);
+      if (typeof lastErrorStatus !== 'undefined') lastErrorStatus = e instanceof ApiError ? e.status : null;
       const detail = moved
         ? 'The pull request changed since these checks ran (new commits were pushed). The checks below were re-read for the new head — review them, then merge again.'
         : loadErrorText(e);
@@ -238,6 +373,8 @@
         mergeAnyway = false;
         ackUnseen = false;
         unseenCommits = null;
+        if (typeof pinnedPrCommits !== 'undefined') pinnedPrCommits = { headSha: null, commits: null };
+        if (typeof prCommitsLoadedFor !== 'undefined') prCommitsLoadedFor = '';
         probeTick++;
         onstale?.();
       }
@@ -261,12 +398,48 @@
     {#if gone}
       <p use:announceShown={{ text: `This pull request was ${gone} meanwhile.` }}>This pull request was {gone} meanwhile — there is nothing to merge.</p>
     {:else}
-    {#if unseen.moved}
-      <PrMergeUnseen {unseen} bind:ack={ackUnseen} disabled={merging} onreload={() => (onreload ?? onclose)()} />
+    {#if showRevisionBanner}
+      <PrMergeUnseen {unseen} assessment={revisionAssessment} bind:ack={ackUnseen} disabled={merging} prKey={`${repoId}#${number}`} onreload={() => (onreload ?? onclose)()} />
+    {:else if !headLoading && unseen.status === 'unread'}
+      <div class="unread" role="group" aria-label="Diff not loaded" data-testid="pr-merge-unread" use:announceShown={{ text: 'Diff not loaded in this view.' }}>
+        <div class="unread-head">
+          <Icon name="eyeOff" size={14} />
+          <span class="unread-title">Diff not loaded in this view</span>
+        </div>
+        <p class="unread-text">{unseenDetailText(unseen)}</p>
+        {#if onreload}
+          <div class="unread-actions">
+            <button class="btn small" disabled={merging} onclick={onreload}>Open diff</button>
+          </div>
+        {/if}
+      </div>
     {/if}
+
+    <PrMergeDepsNotice plan={depPlan} disabled={merging} onrepoint={repointPrerequisite} />
 
     <!-- readiness rows -->
     <div class="rows">
+      <div class="row-item" data-testid="pr-merge-review-state" data-review-state={headLoading ? 'loading' : unseen.status}>
+        <span class="rlabel">Reviewed diff</span>
+        <span class="rvalue">
+          {#if headLoading}
+            <span class="spinner" role="img" aria-label="Checking reviewed revision" title="Checking reviewed revision"></span>
+          {:else if unseen.status === 'matched'}
+            <span class="rev-state ok"><Icon name="check" size={12} /> Matches head</span>
+            {#if unseen.liveHead}<span class="mono dim">{unseen.liveHead.slice(0, 7)}</span>{/if}
+          {:else if unseen.status === 'stale'}
+            <span class="rev-state bad"><Icon name="warning" size={12} /> Outdated</span>
+            {#if unseen.reviewedHead && unseen.liveHead}
+              <span class="mono dim">{unseen.reviewedHead.slice(0, 7)} <span class="dir-arrow">→</span> {unseen.liveHead.slice(0, 7)}</span>
+            {/if}
+            <span class="dim">· {unseen.count !== null ? plural(unseen.count, 'new commit') : 'count unknown'}</span>
+          {:else}
+            <span class="rev-state warn"><Icon name="eyeOff" size={12} /> Not loaded</span>
+            {#if unseen.liveHead}<span class="dim">head <span class="mono">{unseen.liveHead.slice(0, 7)}</span> unread</span>{/if}
+            {#if onreload}<button class="linkbtn" disabled={merging} onclick={onreload}>Open diff</button>{/if}
+          {/if}
+        </span>
+      </div>
       <div class="row-item">
         <span class="rlabel">CI</span>
         <span class="rvalue">
@@ -277,27 +450,25 @@
           {:else if checks.checks.length === 0}
             <span class="dim">No checks reported</span>
           {:else}
-            <span class="checks">
-              {#each sortedChecks as c, i (i)}
-                {@const ic = checkIcon(c.state)}
-                {#if c.url}
-                  <button
-                    class="check link {ic.cls}"
-                    title="{c.name} — {c.state}"
-                    onclick={() => void openExternal(c.url)}
-                  >
-                    <span class="glyph"><Icon name={ic.icon} size={12} /></span>{c.name}
-                  </button>
-                {:else}
-                  <span class="check {ic.cls}" title="{c.name} — {c.state}">
-                    <span class="glyph"><Icon name={ic.icon} size={12} /></span>{c.name}
-                  </span>
-                {/if}
-              {/each}
-            </span>
+            <PrMergeCiChecks {checks} />
           {/if}
         </span>
       </div>
+
+      {#if !headLoading && (revisionAssessment.baseMoved || revisionAssessment.baseIdentityStatus === 'unavailable')}
+        <div class="row-item" data-testid="pr-merge-target-base" data-base-status={revisionAssessment.baseIdentityStatus}>
+          <span class="rlabel">Target base</span>
+          <span class="rvalue"><span class:warn={revisionAssessment.baseIdentityStatus !== 'verified_unchanged'}>{revisionAssessment.baseIdentityLabel}</span></span>
+        </div>
+      {/if}
+      {#if !headLoading && (revisionAssessment.baseMoved || revisionAssessment.kind === 'both_advanced' || revisionAssessment.ciCoverage !== 'current_combination')}
+        <div class="row-item" data-testid="pr-merge-ci-combination" data-ci-coverage={revisionAssessment.ciCoverage}>
+          <span class="rlabel">CI combination</span>
+          <span class="rvalue" title={revisionAssessment.ciCoverageDetail}>
+            <span class:ok={revisionAssessment.ciCoverage === 'current_combination'} class:warn={revisionAssessment.ciCoverage !== 'current_combination'}>{revisionAssessment.ciCoverageLabel}</span>
+          </span>
+        </div>
+      {/if}
 
       <div class="row-item">
         <span class="rlabel">Approvals</span>
@@ -364,6 +535,7 @@
           <p class="dim strategy-hint">{selectedStrategyHint}</p>
         {/if}
       </div>
+      <PrMergeStrategyPreview {provider} prNumber={number} sourceBranch={detail.source_branch} targetBranch={detail.target_branch} headSha={pinSha} targetBaseSha={effectiveBaseSha} commitCount={effectivePrCommitCount} selectedStrategy={strategy} allowedStrategies={null} behindTarget={readiness?.branch_freshness === 'behind'} testedSha={effectiveTestedSha} testedMergeCommitSha={effectiveTestedMergeSha} liveMergeCommitSha={effectiveLiveMergeSha} ciRefName={effectiveCiRef} mergeChecks={detail.merge_checks ?? null} {lastErrorStatus} lastErrorMessage={error} />
       <label class="check-opt">
         <input type="checkbox" bind:checked={deleteSource} />
         <span>Delete source branch after merge</span>
@@ -464,30 +636,42 @@
     gap: 6px;
     min-width: 0;
   }
-  .checks {
+  .rev-state {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-weight: 500;
+  }
+  .unread {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 12px;
+    border-radius: var(--radius-m);
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    font-size: var(--fs-s);
+  }
+  .unread-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--warning);
+  }
+  .unread-title {
+    font-weight: 600;
+    color: var(--text);
+  }
+  .unread-text {
+    margin: 0;
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    line-height: 1.45;
+  }
+  .unread-actions {
     display: flex;
     flex-wrap: wrap;
-    gap: 4px 10px;
-  }
-  .check {
-    display: inline-flex;
-    align-items: baseline;
-    gap: 4px;
-    font-size: var(--fs-xs);
-    overflow-wrap: anywhere;
-  }
-  .check.link {
-    background: none;
-    border: none;
-    padding: 0;
-    color: inherit;
-    cursor: pointer;
-    text-decoration: underline;
-    text-underline-offset: 2px;
-  }
-  .glyph {
-    display: inline-flex;
-    margin-inline-end: 2px;
+    gap: 6px;
   }
   .ok {
     color: var(--success);

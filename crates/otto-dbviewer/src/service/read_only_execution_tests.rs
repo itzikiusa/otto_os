@@ -143,6 +143,12 @@ async fn a_read_only_connection_runs_every_statement_in_native_read_only_mode() 
         .await
         .expect_err("a read-only connection refuses a write");
     assert!(matches!(refused, Error::Forbidden(_)), "{refused:?}");
+    let mut confirmed = query("DELETE FROM t");
+    confirmed.confirm_write = true;
+    assert!(matches!(
+        svc.run(&read_only, &user, &confirmed).await,
+        Err(Error::Forbidden(_))
+    ));
     // A connection that is not Read-only keeps its normal run path.
     svc.run(&writable, &user, &query("SELECT my_writing_function()"))
         .await
@@ -153,5 +159,41 @@ async fn a_read_only_connection_runs_every_statement_in_native_read_only_mode() 
             ("SELECT my_writing_function()".to_string(), true),
             ("SELECT my_writing_function()".to_string(), false),
         ]
+    );
+}
+
+#[tokio::test]
+async fn read_only_profile_allows_agent_reads_but_never_dispatches_confirmed_writes() {
+    use otto_core::auth::{with_request_credential, RequestCredential};
+
+    let (svc, recorder, profile, _, user) = fixture().await;
+    let agent = RequestCredential {
+        agent: true,
+        root_withheld: true,
+    };
+    with_request_credential(agent, async {
+        // MCP and UI-initiated agent runs use separate query gates.
+        let mut read = query("SELECT 42");
+        svc.run_read_only(&profile, &user, &read).await.unwrap();
+        read.read_only = true;
+        svc.run(&profile, &user, &read).await.unwrap();
+        let mut write = query("DELETE FROM orders");
+        write.confirm_write = true;
+        assert!(matches!(
+            svc.run_read_only(&profile, &user, &write).await,
+            Err(Error::Forbidden(_))
+        ));
+        for read_only in [false, true] {
+            write.read_only = read_only;
+            assert!(matches!(
+                svc.run(&profile, &user, &write).await,
+                Err(Error::Forbidden(_))
+            ));
+        }
+    })
+    .await;
+    assert_eq!(
+        *recorder.ran.lock().unwrap(),
+        vec![("SELECT 42".to_string(), true); 2]
     );
 }

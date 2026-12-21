@@ -438,13 +438,17 @@ export class ApiDrafts {
       return true;
     }
     const kvDiff = (a: ApiKeyVal[], b: ApiKeyVal[]): boolean => {
-      const liveA = a.filter((r) => r.key.trim() !== '' || r.value.trim() !== '');
-      const liveB = b.filter((r) => r.key.trim() !== '' || r.value.trim() !== '');
+      const liveA = a.filter((r) => r.query_format || r.key.trim() !== '' || r.value.trim() !== '');
+      const liveB = b.filter((r) => r.query_format || r.key.trim() !== '' || r.value.trim() !== '');
       if (liveA.length !== liveB.length) return true;
       for (let i = 0; i < liveA.length; i++) {
         if (
           liveA[i].key !== liveB[i].key ||
           liveA[i].value !== liveB[i].value ||
+          !!liveA[i].query_format !== !!liveB[i].query_format ||
+          liveA[i].query_format?.bare !== liveB[i].query_format?.bare ||
+          liveA[i].query_format?.key !== liveB[i].query_format?.key ||
+          liveA[i].query_format?.value !== liveB[i].query_format?.value ||
           (liveA[i].enabled ?? true) !== (liveB[i].enabled ?? true)
         ) {
           return true;

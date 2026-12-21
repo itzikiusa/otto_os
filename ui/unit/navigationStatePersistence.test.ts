@@ -1,3 +1,4 @@
+import { capturePhoneRoute } from '../src/lib/phoneRoute.ts';
 // App-wide navigation state preservation:
 // - Router `openModule` resume for Settings, Help (walkthroughs), IDE security,
 //   and Product Learnings (plus second-click-goes-home).
@@ -65,8 +66,8 @@ function routerFixture(initialHash = '#/agents') {
         storedShareToken: () => null,
         dropShareToken: () => {},
       },
-      './phonePair': {
-        parsePairRoute: () => null,
+      './phoneRoute': { capturePhoneRoute },
+      './phone/pairState': {
         savePairState: () => {},
       },
     },

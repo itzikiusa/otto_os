@@ -19,7 +19,10 @@ test('a stored light choice changes nothing on desktop', async ({ page }) => {
   await expect.poll(() => page.evaluate(() => location.hash)).not.toBe('#/threads');
   await expect(page.locator('nav.bottomnav')).toHaveCount(0);
 
-  // Modules outside the six are in the sidebar and open normally.
+  // The desktop sidebar can collapse infrequently used pages into More.
+  // Expand it before checking that every full-mode destination is available.
+  const more = page.locator('.sidebar [data-testid="sidebar-more-toggle"][aria-expanded="false"]');
+  if (await more.isVisible()) await more.click();
   for (const id of ['agents', 'home', 'kubernetes', 'git', 'usage']) {
     await expect(page.locator(`.sidebar [data-nav-id="${id}"]`).first()).toBeVisible();
   }

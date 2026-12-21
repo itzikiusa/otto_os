@@ -137,6 +137,8 @@ export const personalAgentsApi = {
     const qs = q.toString();
     return api.get<PersonalAgentActivity>(`/personal-agents/${enc(agentId)}/activity${qs ? `?${qs}` : ''}`);
   },
+  roomMemories: (agentId: string, roomId: string) =>
+    api.get<PersonalAgentMemories>(`/personal-agents/${enc(agentId)}/memories?room_id=${enc(roomId)}`),
   memories: (agentId: string) =>
     api.get<PersonalAgentMemories>(`/personal-agents/${enc(agentId)}/memories`),
   /** Edit (`text`) or forget (`text: null`) one memory item. */
@@ -176,6 +178,6 @@ export const personalAgentsApi = {
     return api.get<AgentRoomMessage[]>(`/agent-rooms/${enc(roomId)}/messages?${q}`);
   },
   /** A user post (no session_id — agent posts go through the room MCP tools). */
-  postMessage: (roomId: string, text: string) =>
-    api.post<AgentRoomMessage>(`/agent-rooms/${enc(roomId)}/messages`, { text }),
+  postMessage: (roomId: string, text: string, members?: string[]) =>
+    api.post<AgentRoomMessage>(`/agent-rooms/${enc(roomId)}/messages`, { text, expected_members: members }),
 };

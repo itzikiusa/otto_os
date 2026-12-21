@@ -6,6 +6,7 @@
   // Reads revision-/generation-aware checkpoints shared through RunSync (ARCH-1).
   import { elapsed } from '../../../lib/statusWords';
   import type { Criterion, GoalProgress, WorkflowCheckpoint, WorkflowRun } from '../../../lib/api/types';
+  import GoalEvidence from '../goal/GoalEvidence.svelte';
   import CriteriaTable from '../goal/CriteriaTable.svelte';
   import {
     activeMs,
@@ -61,10 +62,11 @@
     <span class="bar-val">{budgetPct}%</span>
   </div>
 </div>
-{#if rows.length}<CriteriaTable {rows} />{/if}
+{#if rows.length}<CriteriaTable {rows} /><GoalEvidence {run} {rows} {checkpoints} />{/if}
 <p class="meta" data-testid="wf-goal-budget">
   Iteration {goal.iteration} of {goal.max_iterations} · {elapsed(activeTimeMs)}{goal.max_active_ms ? ` of ${elapsed(goal.max_active_ms)}` : ''} active
 </p>
+<p class="meta">Elapsed time includes pauses and waits. Only active attempts use this budget.</p>
 {#if settled && kept}<p class="meta" data-testid="wf-goal-kept">{kept}</p>{/if}
 
 <style>

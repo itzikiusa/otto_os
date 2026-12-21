@@ -26,6 +26,7 @@ pub mod gateway;
 pub mod health;
 pub mod http;
 pub mod latest;
+mod maintenance;
 pub mod parse;
 pub mod probes;
 pub mod queries;

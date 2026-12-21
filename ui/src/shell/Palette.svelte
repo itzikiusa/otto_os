@@ -1,6 +1,7 @@
 <script lang="ts">
   // ⌘K searches commands and workspace artifacts. Plain English runs
   // literal commands directly and asks for confirmation on proposed plans.
+  import { titleSegments } from './titleSegments';
   import { dialogFocus } from '../lib/dialogFocus';
   import { NO_WORKSPACE } from '../lib/labels';
   import { toastError } from '../lib/toastError';
@@ -9,7 +10,8 @@
   import type { Action, SearchHit } from '../lib/api/types';
   import { tick, untrack } from 'svelte';
   import { registry, type Command } from '../lib/commands.svelte';
-  import { RESULT_LIMIT, recordUsage } from '../lib/commandSearch';
+  import { RESULT_LIMIT, recordUsage as rememberCommand } from '../lib/commandSearch';
+  const recordUsage = (id: string) => rememberCommand(id, Date.now(), auth.me?.id);
   import { preview, threadQuery } from '../lib/artifactSearch';
   import { ArtifactResults } from '../lib/artifactResults.svelte';
   import ArtifactMore from '../lib/components/ArtifactMore.svelte';
@@ -173,26 +175,6 @@
     ...(results.scoped ? [] : threadPick.tail.map(cmd => ({ cmd, score: 0, indices: [] as number[], recent: false }))),
   ]);
   const firstRecentIdx = $derived(query.trim() === '' ? filtered.findIndex((x) => x.recent) : -1);
-
-  /** Split a title into highlighted/plain runs from matched character indices. */
-  function titleSegments(title: string, indices: number[]): { text: string; hl: boolean }[] {
-    if (indices.length === 0) return [{ text: title, hl: false }];
-    const set = new Set(indices);
-    const segs: { text: string; hl: boolean }[] = [];
-    let cur = '';
-    let curHl = set.has(0);
-    for (let i = 0; i < title.length; i++) {
-      const hl = set.has(i);
-      if (hl !== curHl && cur) {
-        segs.push({ text: cur, hl: curHl });
-        cur = '';
-      }
-      curHl = hl;
-      cur += title[i];
-    }
-    if (cur) segs.push({ text: cur, hl: curHl });
-    return segs;
-  }
 
   $effect(() => {
     void auth.me?.id; void auth.isRoot; void auth.capabilities;
@@ -647,6 +629,7 @@
             <button
               id="pal-opt-{i}" tabindex="-1" class="pal-item"
               class:selected={i === selected}
+              class:expanded-result={(item.cmd.disabled || item.cmd.id.startsWith('repo.') || item.cmd.id.startsWith('window.') || item.cmd.id === 'split.locate' || item.cmd.detail === 'Hidden in sidebar')}
               class:disabled={item.cmd.disabled}
               role="option"
               aria-selected={i === selected}
@@ -655,7 +638,7 @@
               onmousemove={(e) => { if (e.movementX || e.movementY) selected = i; }}
               onclick={() => run(item.cmd)}
             >
-              <span class="pal-item-title" title={item.cmd.title.length > 48 ? item.cmd.title : undefined}
+              <span class="pal-item-title" dir="auto" title={item.cmd.title.length > 48 ? item.cmd.title : undefined}
                 >{#each titleSegments(item.cmd.title, item.indices) as seg, si (si)}{#if seg.hl}<mark class="pal-hl">{seg.text}</mark>{:else}{seg.text}{/if}{/each}</span
               >
               {#if item.cmd.detail}<span class="pal-detail">{item.cmd.detail}</span>{/if}
@@ -695,9 +678,9 @@
               aria-selected={selected === hitBase + h}
               onmousemove={(e) => { if (e.movementX || e.movementY) selected = hitBase + h; }}
             >
-              <div class="pal-hit-main">
+              <div class="pal-hit-main" class:repo-hit={hit.kind === 'repo'}>
                 <Icon name={hitIcon(hit.kind)} size={12} />
-                <span class="pal-hit-title" title={hit.title}>{hit.title}</span>
+                <span class="pal-hit-title" dir="auto" title={hit.title}>{hit.title}</span>
                 {#if preview(hit)}<span class="pal-hit-sub" title={preview(hit)}>{preview(hit)}</span>{/if}
                 <span class="grow"></span>
                 <span class="pal-group pal-hit-kind">{hit.kind.replace('_', ' ')}</span>
@@ -794,12 +777,12 @@
   .pal-mode-row { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px 0; }
   .pal-hint { font-size: var(--fs-xs); color: var(--text-dim); }
   .pal-input-row { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--border); color: var(--text-dim); }
-  .pal-input-row input { flex: 1; border: none; background: transparent; font-size: var(--fs-l); color: var(--text); outline: none; }
+  .pal-input-row input { min-inline-size: 0; flex: 1; border: none; background: transparent; font-size: var(--fs-l); color: var(--text); outline: none; }
   .pal-input-row:focus-within { box-shadow: inset 0 -2px 0 var(--accent-text); }
   .pal-list { overflow-y: auto; padding: 6px; background: var(--surface); }
   .pal-item { display: flex; align-items: center; gap: 8px; width: 100%; height: 30px; padding: 0 10px; border: none; background: transparent; border-radius: var(--radius-s); font-size: var(--fs-m); color: var(--text); cursor: pointer; text-align: start; }
   .pal-item.selected { background: var(--accent-soft); }
-  .pal-item.disabled { opacity: var(--disabled-opacity); cursor: default; }
+  .pal-item.disabled { color: var(--text-dim); cursor: default; }
   .pal-hl { color: var(--accent-text); font-weight: 600; background: transparent; padding: 0; }
   .pal-clear { flex-shrink: 0; }
   .pal-item-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -810,6 +793,8 @@
   .pal-group[data-tone='success'] { color: var(--success); }
   .pal-section-header.pal-first { border-top: 0; margin-top: 0; }
   @media (pointer: coarse), (max-width: 640px) {
+    .pal-mode-row, .pal-english-row, .pal-plan-actions { flex-wrap: wrap; }
+    .pal-hint { display: none; }
     .pal-item, .pal-hit-btn, .pal-status button { height: auto; min-height: 44px; }
     .pal-hit:has(.pal-hit-btn:only-child) { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
   }
@@ -838,9 +823,22 @@
   .pal-hit.selected { background: var(--accent-soft); }
   .pal-hit-main { display: flex; align-items: center; gap: 6px; font-size: var(--fs-m); color: var(--text); min-width: 0; }
   .pal-hit-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 220px; }
+  .repo-hit { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; }
+  .repo-hit .pal-hit-title { white-space: normal; overflow-wrap: anywhere; max-width: none; }
+  .repo-hit .grow { display: none; }
+  .repo-hit .pal-hit-sub { grid-column: 2 / -1; grid-row: 2; }
   .pal-hit-sub { font-size: var(--fs-xs); color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 140px; }
   .pal-hit-kind { flex-shrink: 0; }
   .pal-hit-actions { display: flex; flex-wrap: wrap; gap: 4px; padding-inline-start: 18px; }
   .pal-hit-btn { padding: 2px 6px; font-family: inherit; font-size: var(--fs-xs); border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text); cursor: pointer; line-height: 1.6; }
   .pal-hit-btn:hover { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-text); }
+
+  .pal-item.expanded-result { height: auto; display: grid; grid-template-columns: minmax(0, 1fr) auto; padding-block: 6px; row-gap: 2px; }
+  .expanded-result .grow { display: none; }
+  .expanded-result .pal-detail { grid-column: 1; grid-row: 2; }
+  .expanded-result .pal-item-title, .expanded-result .pal-detail {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    unicode-bidi: isolate;
+  }
 </style>

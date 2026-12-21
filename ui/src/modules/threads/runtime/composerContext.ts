@@ -26,6 +26,7 @@ export function assembleComposerMessage(text: string, context: readonly Composer
     if (c.id.startsWith('file:')) return 'File context';
     if (c.id.startsWith('dir:')) return 'Folder context';
     if (c.id.startsWith('terminal:')) return 'Terminal output';
+    if (c.id.startsWith('browser:')) return 'Browser page context';
     if (c.id.startsWith('notes:')) return 'Review notes on the diff';
     if (c.id.startsWith('recovery:')) return 'Previous conversation for reference';
     return c.kind === 'diff' ? 'Diff context' : 'Review conversation';
@@ -78,6 +79,74 @@ export function terminalContext(selection: string): ComposerContext {
   let h = 0;
   for (let i = 0; i < text.length; i++) h = (h * 31 + text.charCodeAt(i)) | 0;
   return { id: `terminal:${text.length}:${(h >>> 0).toString(36)}`, kind: 'diff', label: `Terminal · ${n} ${n === 1 ? 'line' : 'lines'}`, text };
+}
+
+export interface BrowserAskContextInput {
+  url: string;
+  title?: string;
+  excerpt?: string;
+  marks?: readonly { id?: string; selector?: string; excerpt?: string; text?: string; comment?: string }[];
+  pageText?: string;
+}
+
+function browserChipLabel(url: string, title?: string): string {
+  const cleanTitle = (title ?? '').replace(/\s+/g, ' ').trim();
+  let host = '';
+  try {
+    host = new URL(url).host;
+  } catch {
+    host = url.slice(0, 40);
+  }
+  if (cleanTitle && cleanTitle !== url) {
+    const short = cleanTitle.length > 44 ? `${cleanTitle.slice(0, 43).trimEnd()}…` : cleanTitle;
+    return host ? `${short} · ${host}` : short;
+  }
+  return `Browser · ${host || 'page'}`;
+}
+
+/** Browser Ask page context attached to a structured thread draft. Retains the
+ *  source URL and selected/marked excerpt cleanly without sending anything. */
+export function browserAskContext(input: BrowserAskContextInput): ComposerContext {
+  const url = input.url.trim();
+  const title = (input.title ?? '').replace(/\s+/g, ' ').trim();
+  const excerpt = (input.excerpt ?? '').trim();
+  const marks = (input.marks ?? []).filter((m) => (m.excerpt ?? m.text ?? m.comment ?? '').trim() !== '');
+  const pageText = (input.pageText ?? '').trim();
+
+  const sections: string[] = [`URL: ${url}`];
+  if (title && title !== url) sections.push(`Page: ${title}`);
+  if (excerpt) {
+    const bounded = excerpt.length > 2_000 ? `${excerpt.slice(0, 1_999).trimEnd()}…` : excerpt;
+    const quoted = bounded
+      .split('\n')
+      .map((line) => (line ? `> ${line}` : '>'))
+      .join('\n');
+    sections.push(`Excerpt:\n${quoted}`);
+  }
+  if (marks.length > 0) {
+    const lines = marks.slice(0, 20).map((m, idx) => {
+      const body = (m.text || m.excerpt || '').replace(/\s+/g, ' ').trim().slice(0, 400);
+      const comment = m.comment?.trim() ? ` — Note: ${m.comment.trim()}` : '';
+      const sel = m.selector?.trim() ? ` [${m.selector.trim()}]` : '';
+      return `${idx + 1}.${sel} ${body}${comment}`.trim();
+    });
+    sections.push(`Marked passages:\n${lines.join('\n')}`);
+  } else if (!excerpt && pageText) {
+    const bounded = pageText.length > 4_000 ? `${pageText.slice(0, 3_999).trimEnd()}…` : pageText;
+    sections.push(`Page excerpt:\n${bounded}`);
+  }
+
+  const text = sections.join('\n\n');
+  let h = 0;
+  const sig = `${url}\n${excerpt}\n${marks.map((m) => m.id ?? m.text ?? m.excerpt ?? '').join('|')}`;
+  for (let i = 0; i < sig.length; i++) h = (h * 31 + sig.charCodeAt(i)) | 0;
+  return {
+    id: `browser:${sig.length}:${(h >>> 0).toString(36)}`,
+    kind: 'diff',
+    label: browserChipLabel(url, title),
+    url,
+    text,
+  };
 }
 
 // Keep the stable id for matching a draft chip, but give the person and

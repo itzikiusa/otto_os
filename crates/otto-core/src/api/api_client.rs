@@ -279,14 +279,27 @@ pub struct ApiRunResult {
 
 /// Run options. Dataset rows overlay the chosen environment independently;
 /// values remain in memory and are never included in the persisted snapshot.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StartApiAutomationRunReq {
-    #[serde(default)]
     pub environment_id: Option<Id>,
-    #[serde(default)]
     pub stop_on_failure: bool,
-    #[serde(default)]
+    /// Omitted means one run without overrides. An explicit [] must never send.
     pub dataset: Vec<serde_json::Map<String, Value>>,
+    /// Retry only the failed row's remaining steps, using its failed result id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_result_id: Option<Id>,
+}
+
+impl Default for StartApiAutomationRunReq {
+    fn default() -> Self {
+        Self {
+            environment_id: None,
+            stop_on_failure: false,
+            dataset: vec![serde_json::Map::new()],
+            resume_result_id: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -361,6 +374,9 @@ pub struct ApiOverviewRequest {
     pub auth_type: String,
     /// Whether execution uses an SSH connection.
     pub has_ssh: bool,
+    /// Saved bastion reference for route impact previews. No SSH settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_connection_id: Option<Id>,
     /// True when `extras.agent` is set (created/edited through an agent session).
     pub agent_authored: bool,
     /// Last saved timestamp.

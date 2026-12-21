@@ -96,6 +96,8 @@
     <span class="hint">Created if it doesn’t exist. Sessions and repos run inside it. <code>~</code> expands to your home.</span>
   </div>
 
+  <p class="hint">You become the workspace administrator. Creating it sends no invitations. Members you add later may see shared repositories, sessions and workspace context according to their access. Choose a project folder to limit what sessions can reach.</p>
+
   {#snippet footer()}
     <button class="btn" onclick={close}>{busy ? 'Hide' : 'Cancel'}</button>
     <button class="btn primary" disabled={!canCreate} onclick={create}>

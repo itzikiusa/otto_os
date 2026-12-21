@@ -4,6 +4,7 @@
   // Usage: <CostForecastChip feature="review" provider="claude" />
   //        <CostForecastChip feature="agent" provider="claude" estTokens={4000} />
   import { untrack } from 'svelte';
+  import LoadState from '../../lib/components/LoadState.svelte';
   import { api } from '../../lib/api/client';
   import type { ForecastReq, ForecastResp } from './types';
   import { formatUsd } from '../../lib/metric-format';
@@ -24,8 +25,9 @@
 
   let { feature, provider, estTokens, lead = '· next run ≈' }: Props = $props();
 
-  let resp: ForecastResp | null = $state.raw(null);
-  let loading = $state(false);
+  let resp = $state.raw<ForecastResp | null>(null);
+  let loading = $state(true);
+  const unavailable = $derived(!loading && !(resp && resp.projected_cost_usd > 0));
 
   // Request token: a newer load supersedes any in-flight one, so a slow
   // response for stale inputs can never overwrite the current forecast.
@@ -59,22 +61,31 @@
 
 </script>
 
-<!-- A quiet, one-line projection under a figure: sans + tabular-nums like
-     the figure it annotates. The basis (what the estimate is built from) is
-     the tooltip. Nothing renders while loading or when there's no history to
-     project from — "no data" next to a KPI was noise. -->
-{#if !loading && resp && resp.projected_cost_usd > 0}
-  <span class="forecast" title="Estimated cost of the next {feature === 'agent' ? 'agent run' : `${feature} run`} on {provider}. {resp.basis}">
-    {lead} {formatUsd(resp.projected_cost_usd)}
-  </span>
-{/if}
+<LoadState
+  what="next run estimate"
+  variant="compact"
+  errorTitle="Couldn’t estimate the next run"
+  error={unavailable ? resp?.basis || 'Try again in a moment.' : null}
+  empty={unavailable}
+  onretry={() => void load(feature, provider, estTokens)}
+>
+  {#if loading}
+    <span class="forecast">Estimating next run…</span>
+  {:else if resp}
+    <details class="forecast">
+      <summary>{lead} {formatUsd(resp.projected_cost_usd)} · How it’s estimated</summary>
+      {resp.basis}
+    </details>
+  {/if}
+</LoadState>
 
 <style>
   .forecast {
     font-size: var(--fs-s);
     color: var(--text-dim);
     font-variant-numeric: tabular-nums;
-    white-space: nowrap;
-    cursor: help;
+    overflow-wrap: anywhere;
+    line-height: 1.5;
   }
+  summary { cursor: pointer; color: var(--accent-text); }
 </style>

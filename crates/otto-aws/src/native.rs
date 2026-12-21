@@ -440,7 +440,16 @@ async fn signed_request(
     };
     otto_netguard::precheck_url_allow_local(&url)
         .map_err(|m| Error::Forbidden(format!("aws endpoint blocked: {m}")))?;
-    if transport_backoff(&backoff_key) {
+    // Once a versioned S3 transfer starts it cannot switch to "aws s3 cp",
+    // which would silently follow the latest version. Its own bounded retry
+    // budget governs these ranges. Keep the endpoint cooldown for new reads.
+    let pinned_range = service == "s3"
+        && method == "GET"
+        && query
+            .iter()
+            .any(|(k, v)| k == "versionId" && !v.is_empty() && v != "null")
+        && extra_headers.iter().any(|(k, _)| k == "range");
+    if !pinned_range && transport_backoff(&backoff_key) {
         return Err(Error::Upstream(format!(
             "{TRANSPORT}{service}: recent failure"
         )));

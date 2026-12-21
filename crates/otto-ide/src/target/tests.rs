@@ -294,6 +294,7 @@ async fn multi_folder_additional_roots_and_readonly_sdk_allowlist_work() {
                 file_glob: Some("*.go".into()),
                 scope_path: None,
                 limit: Some(50),
+                exclude_dependency_trees: false,
             },
         )
         .await
@@ -339,6 +340,7 @@ async fn search_and_replace_whole_word_glob_scope_and_dry_run_work() {
                 file_glob: None,
                 scope_path: None,
                 limit: Some(50),
+                exclude_dependency_trees: false,
             },
         )
         .await
@@ -527,4 +529,105 @@ async fn replace_preserves_executable_mode_and_supports_multiline_regex() {
         let mode = std::fs::metadata(&script).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o755, "executable mode must survive replace");
     }
+}
+
+#[tokio::test]
+async fn ot16_18_read_file_line_range_reads_distant_window_without_whole_file_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let big = root.join("huge.log");
+    // Write 12,000 lines (~1.2 MiB) and place a distant hit at line 10,500.
+    let mut content = String::with_capacity(1_300_000);
+    for i in 1..=12_000 {
+        if i == 10_500 {
+            content.push_str("DISTANT_HIT_LINE_10500: needle=invoice_42\n");
+        } else {
+            content.push_str(&format!(
+                "line_{i:05}_padding_payload_0123456789abcdefghijklmnopqrstuvwxyz0123456789\n"
+            ));
+        }
+    }
+    std::fs::write(&big, &content).unwrap();
+
+    let mgr = TargetManager::new();
+    let spec = IdeTargetSpec::local(root.to_string_lossy().into_owned());
+    let target = mgr.resolve_local(&spec, true).unwrap();
+
+    let range = mgr
+        .read_file_line_range(&target, big.to_str().unwrap(), 10_498, 10_502)
+        .await
+        .unwrap();
+    assert_eq!(range.start_line, 10_498);
+    assert_eq!(range.end_line, 10_502);
+    assert_eq!(range.total_lines, 12_000);
+    assert_eq!(range.total_bytes, content.len() as u64);
+    assert_eq!(range.lines.len(), 5);
+    assert_eq!(range.lines[2], "DISTANT_HIT_LINE_10500: needle=invoice_42");
+}
+
+#[tokio::test]
+async fn ot16_20_exclude_dependency_trees_applied_before_search_limit_finds_81st_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let vendor_dir = root.join("vendor");
+    let src_dir = root.join("src");
+    std::fs::create_dir_all(&vendor_dir).unwrap();
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    // Seed 85 matches in `vendor/` (which sort before `src/`) and 1 match in `src/billing.ts`.
+    for i in 0..85 {
+        std::fs::write(
+            vendor_dir.join(format!("dep_{i:03}.ts")),
+            format!("export const token_{i} = 'UNIQUE_OT1620_TOKEN';\n"),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        src_dir.join("billing.ts"),
+        "export const realMatch = 'UNIQUE_OT1620_TOKEN';\n",
+    )
+    .unwrap();
+
+    let mgr = TargetManager::new();
+    let spec = IdeTargetSpec::local(root.to_string_lossy().into_owned());
+    let target = mgr.resolve_local(&spec, true).unwrap();
+
+    // One-shot search excluding dependency trees MUST exclude vendor/ BEFORE applying limit=80.
+    let excluded_resp = mgr
+        .search(
+            &target,
+            &IdeSearchReq {
+                target: spec.clone(),
+                query: "UNIQUE_OT1620_TOKEN".into(),
+                mode: IdeSearchMode::Text,
+                limit: Some(80),
+                exclude_dependency_trees: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(excluded_resp.items.len(), 1);
+    assert!(excluded_resp.items[0].path.ends_with("src/billing.ts"));
+
+    // Subsequent ordinary search (exclude_dependency_trees=false) still includes vendor/ matches.
+    let ordinary_resp = mgr
+        .search(
+            &target,
+            &IdeSearchReq {
+                target: spec,
+                query: "UNIQUE_OT1620_TOKEN".into(),
+                mode: IdeSearchMode::Text,
+                limit: Some(80),
+                exclude_dependency_trees: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ordinary_resp.items.len(), 80);
+    assert!(ordinary_resp
+        .items
+        .iter()
+        .any(|it| it.path.contains("/vendor/")));
 }

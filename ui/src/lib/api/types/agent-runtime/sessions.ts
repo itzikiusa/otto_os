@@ -296,6 +296,10 @@ export interface ThreadMetaPatch {
  *  ACP agents that advertise them; Antigravity is text only. Unsupported input
  *  is a 400. */
 export interface RuntimePromptReq {
+  /** Client receipt key for retried sends and submission lookups. */
+  submission_id?: string;
+  /** Queued message IDs that must leave the queue before automatic delivery. */
+  depends_on?: readonly string[];
   /** Omit Otto's optional first-message delegation instructions only. */
   skip_delegation_instructions?: boolean;
   /** Start a fresh provider conversation in the same thread; refuses outstanding work. */

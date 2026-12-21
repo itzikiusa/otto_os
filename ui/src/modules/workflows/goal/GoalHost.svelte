@@ -1,9 +1,11 @@
 <script lang="ts">
+  import { auth } from '../../../lib/stores/auth.svelte';
+  import { takeStarter } from '../../../lib/firstRun/starter';
   // The Goal form's one mount point (goal.md §3.3), mounted once on the
   // Workflows page. It loads the form on first open, registers ⌘K "New
   // goal…", and opens the form filled from a staged draft (Insights, the
   // Automate guide, an older loop's Continue). Nothing starts until Start goal.
-  import { onMount } from 'svelte';
+  import { untrack, onMount } from 'svelte';
   import { router } from '../../../lib/router.svelte';
   import { api } from '../../../lib/api/client';
   import type { GoalLoopDetail, Repo } from '../../../lib/api/types';
@@ -17,6 +19,23 @@
   const GoalForm = lazyComponent(() => import('./GoalForm.svelte'));
 
   let { workspaceId }: { workspaceId: string } = $props();
+
+  $effect(() => {
+    if (router.module !== 'workflows') return;
+    const id = workspaceId;
+    const draft = untrack(() => takeStarter('workflows', auth.me?.id, id));
+    if (!draft || !auth.can('workflows', 'edit')) return;
+    void import('./goalForm').then(({ emptyFields, setGoal }) => {
+      if (!alive || id !== workspaceId || router.module !== 'workflows' || auth.me?.id !== draft.user) return;
+      if (goalLauncher.isOpen) {
+        toasts.info('A goal is already open', 'Finish that draft and return to Getting started.');
+        return;
+      }
+      const fields = setGoal(emptyFields(), draft.prompt);
+      fields.worker.provider = draft.provider;
+      goalLauncher.open(fields);
+    }).catch(() => toasts.error('Couldn’t load the goal form', 'Return to Getting started and try again.'));
+  });
 
   let alive = true;
   let fromArchive = false;

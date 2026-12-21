@@ -13,8 +13,16 @@
 
     <div class="preview" aria-label="Restore preview">
       <strong>{plural(preview.record_count, 'record')} · {plural(preview.file_count, 'file')} · {plural(preview.conflicts.length, 'conflict')}</strong>
-      <details open><summary>Included records</summary><div class="scroll"><table><thead><tr><th scope="col">Area</th><th scope="col" class="num">Records</th></tr></thead><tbody>{#each sortedTableCounts as [table, count] (table)}<tr><td>{table.replaceAll('_', ' ')}</td><td class="num">{count}</td></tr>{/each}</tbody></table></div></details>
-      {#if preview.conflicts.length}<details><summary>Existing items ({preview.conflicts.length})</summary><ul>{#each preview.conflicts.slice(0, 100) as conflict}<li>{conflict.location}: {conflict.reason}</li>{/each}{#if preview.conflicts.length > 100}<li>Showing the first 100 conflicts.</li>{/if}</ul></details>{/if}
+      {#if sortedTableCounts.length}<details open><summary>Included records</summary><div class="scroll"><table><thead><tr><th scope="col">Area</th><th scope="col" class="num">Records</th></tr></thead><tbody>{#each sortedTableCounts as [table, count] (table)}<tr><td>{table.replaceAll('_', ' ')}</td><td class="num">{count}</td></tr>{/each}</tbody></table></div></details>{/if}
+      {#if preview.conflicts.length}<details><summary>Existing items ({preview.conflicts.length})</summary><ul>{#each preview.conflicts.slice(0, 100) as conflict}<li>{conflict.location} · {conflict.reason}
+        {#if conflict.differences?.length}
+          <details><summary>Compare saved fields</summary>
+            <table><thead><tr><th>Field</th><th>On this Mac</th><th>Archive</th></tr></thead>
+              <tbody>{#each conflict.differences as diff}<tr><td>{diff.field.replaceAll('_',' ')}</td><td>{diff.local || '—'}</td><td>{diff.incoming || '—'}</td></tr>{/each}</tbody>
+            </table>
+          </details>
+        {/if}
+      </li>{/each}{#if preview.conflicts.length > 100}<li>Showing the first 100 conflicts.</li>{/if}</ul></details>{/if}
       {#if preview.excluded.length}<details><summary>Excluded items</summary><ul>{#each preview.excluded as item}<li>{item}</li>{/each}</ul></details>{/if}
       {#if preview.reconnect.length}<details open><summary>Reconnect after restore</summary><ul>{#each preview.reconnect as item}<li>{item}</li>{/each}</ul></details>{/if}
       {#if preview.warnings.length}<ul class="warnings">{#each preview.warnings as warning}<li>{warning}</li>{/each}</ul>{/if}

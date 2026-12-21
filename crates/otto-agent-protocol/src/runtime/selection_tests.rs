@@ -580,6 +580,8 @@ async fn the_queue_is_capped() {
         origin: TurnOrigin::User,
         interrupting: false,
         stalled_after: None,
+        started_at: std::time::Instant::now(),
+        first_useful_recorded: false,
     });
     let queued = RuntimePromptReq {
         delivery: Some(PromptDelivery::Queue),
@@ -899,6 +901,8 @@ async fn a_family_stop_drops_every_members_queued_replies() {
                 turn: "t".into(),
             }),
             error: None,
+            depends_on: Vec::new(),
+            submission_id: None,
         });
     }
     f.rt.stop_family(&lead, false).await.unwrap();

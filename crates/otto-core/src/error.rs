@@ -50,10 +50,40 @@ impl Error {
         Self::Internal(format!("{PUBLIC_INTERNAL_PREFIX}{}", msg.into()))
     }
 
+    /// Recognize the direct Keychain provider and the encrypted store's
+    /// wrapped master-key failure. Do not infer a lock from an item name,
+    /// an authorization rejection, a missing key or a generic SQLite error.
+    pub fn is_credential_store_locked(&self) -> bool {
+        let message = match self {
+            Self::Internal(detail) => detail,
+            Self::Upstream(detail) => return detail.starts_with("secret store locked:"),
+            _ => return false,
+        };
+        let message = message
+            .strip_prefix("secret store: internal: ")
+            .unwrap_or(message);
+        let Some(detail) = message.strip_prefix("keychain ") else {
+            return false;
+        };
+        let reason = detail
+            .rsplit_once("': ")
+            .map_or(detail, |(_, reason)| reason)
+            .to_ascii_lowercase();
+        reason.contains("-25308")
+            || reason.contains("interaction is not allowed")
+            || reason.contains("interaction not allowed")
+            || reason
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|word| word == "locked")
+    }
+
     /// Safe message to expose in HTTP `Problem` JSON responses. Unvetted
     /// `Error::Internal` variants are scrubbed to `"internal server error"` so
     /// SQLite errors, filesystem paths, and Keychain internals never leak.
     pub fn public_message(&self) -> String {
+        if self.is_credential_store_locked() {
+            return "The credential store is locked or requires interaction. Unlock Keychain or approve the prompt, then retry.".into();
+        }
         match self {
             Error::Internal(msg) => msg
                 .strip_prefix(PUBLIC_INTERNAL_PREFIX)
@@ -65,6 +95,9 @@ impl Error {
 
     /// Stable machine-readable code used in API problem responses.
     pub fn code(&self) -> &'static str {
+        if self.is_credential_store_locked() {
+            return "credential_store_locked";
+        }
         match self {
             Error::NotFound(_) => "not_found",
             Error::Unauthorized => "unauthorized",

@@ -6,8 +6,10 @@
 //! are never kept awake by UI polling.
 
 mod containers;
+mod diagnostics;
 mod logs;
 mod parse;
+mod preview;
 mod resources;
 mod secrets;
 mod transport;
@@ -282,6 +284,9 @@ impl DockerClient {
 
         ContainersStatusResp {
             available: true,
+            target: self.engine_target(context_name, &info),
+            host_cpus: std::thread::available_parallelism().ok().map(usize::from),
+            host_memory_bytes: diagnostics::host_memory().await,
             error: None,
             active_context: context_name.to_string(),
             socket_path: socket_str,

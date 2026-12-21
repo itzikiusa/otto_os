@@ -439,7 +439,56 @@ fn walk_legacy(
 impl Theme {
     /// Build from a brand document (`None` → the default palette).
     pub fn from_kit(kit: Option<&Value>) -> Theme {
-        let tokens = tokens_of(kit);
+        Self::from_kit_with_propagation(kit, None)
+    }
+
+    /// Build from a brand document, overlaying any `_brand_propagation` snapshot
+    /// recorded on the site document (`resolved_tokens` + explicit `preserved_overrides`)
+    /// so propagated brand changes visibly render while honoring approved exceptions.
+    pub fn from_kit_with_propagation(kit: Option<&Value>, doc_raw: Option<&Value>) -> Theme {
+        let mut tokens = tokens_of(kit);
+        if let Some(prop) = doc_raw.and_then(|d| d.get("_brand_propagation")) {
+            let preserved = prop.get("preserved_overrides").and_then(Value::as_object);
+            let mut upsert = |path: &str, raw_val: &str| {
+                let Some((group, name)) = path.split_once('.') else {
+                    return;
+                };
+                let cv = css_var(group, name);
+                let val = css_value(raw_val);
+                if val.is_empty() {
+                    return;
+                }
+                if let Some(existing) = tokens
+                    .iter_mut()
+                    .find(|t| t.path == path || t.css_var == cv)
+                {
+                    existing.value = val;
+                } else {
+                    tokens.push(BrandToken {
+                        path: path.to_string(),
+                        css_var: cv,
+                        value: val,
+                    });
+                }
+            };
+            if let Some(resolved) = prop.get("resolved_tokens").and_then(Value::as_object) {
+                for (path, v) in resolved {
+                    if preserved.is_some_and(|p| p.contains_key(path)) {
+                        continue;
+                    }
+                    if let Some(s) = v.as_str() {
+                        upsert(path, s);
+                    }
+                }
+            }
+            if let Some(preserved_map) = preserved {
+                for (path, v) in preserved_map {
+                    if let Some(s) = v.as_str().filter(|s| *s != "preserved") {
+                        upsert(path, s);
+                    }
+                }
+            }
+        }
         let find = |slot: &str| -> Option<BrandToken> {
             let none: &[&str] = &[];
             let sources: &[&str] = SLOTS

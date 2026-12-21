@@ -3,6 +3,7 @@
   // interrupting it. Empty: one question box. Running: the side conversation
   // (its own composer for follow-ups) with two quiet actions — open it as a
   // normal thread, or dismiss it. Loaded lazily by ThreadInspector.
+  import { announceShown } from '../../lib/announce.svelte';
   import { enterSends } from '../../lib/enterSends';
   import { fetchTranscript, transcript } from '../../lib/stores/transcript.svelte';
   import { toasts } from '../../lib/toast.svelte';
@@ -12,7 +13,22 @@
   import { ws } from '../../lib/stores/workspace.svelte';
   import ConversationView from '../agents/conversation/ConversationView.svelte'; // ui-guards: allow — the side chat renders the shared conversation
   import { relayToThread } from './threadRelay';
-  import { dismissSideChat, promoteSideChat, sideChatFor, startSideChat } from './threadSideChat';
+  import {
+    dismissSideChat,
+    loadSideChatMainContext,
+    prepareSideChatContext,
+    promoteSideChat,
+    sideChatFor,
+    startSideChat,
+    type SideChatContextSnapshot,
+  } from './threadSideChat';
+  import {
+    captureSideChatSubmission,
+    evaluateSideChatRefresh,
+    previewSideChatTokenBudget,
+    type SideChatForwardPreview,
+  } from './sideChatBudget';
+  import { runtimeViews } from './runtime/runtimeView.svelte';
   import { isPlainShellSession } from './threadsHelpers';
   import { threads } from './threadsStore.svelte';
   import { asThreadSession, runtimeThreads } from './runtime/runtimeThreads.svelte';
@@ -27,13 +43,73 @@
     return (mainId ? ws.getSession(mainId) : null) ?? (rt ? asThreadSession(rt) : null);
   });
   const side = $derived(sideChatFor(mainId));
-  // Keep unsent side-chat drafts scoped per thread so switching threads never
-  // submits thread A's unsent question against thread B's context (#35).
+  // Keep unsent side-chat drafts and budget controls scoped per thread so
+  // switching threads never submits thread A's unsent question or mutates A's
+  // pending budget from thread B (#35, OT-03.07).
   const questionByThread = new Map<string, string>();
+  const budgetByThread = new Map<string, { includeChangedFiles: boolean; maxContextTurns: number }>();
+  interface PendingSideChatConfirmation {
+    threadId: string;
+    question: string;
+    includeChangedFiles: boolean;
+    maxContextTurns: number;
+    ctx: SideChatContextSnapshot;
+    preview: SideChatForwardPreview;
+    notice: string;
+    blocked: boolean;
+  }
+  const confirmationByThread = new Map<string, PendingSideChatConfirmation>();
   let activeThreadKey = $state<string | null>(null);
   let question = $state('');
+  let includeChangedFiles = $state(true);
+  let maxContextTurns = $state(8);
+  let pendingConfirm = $state.raw<PendingSideChatConfirmation | null>(null);
   let busy = $state(false);
   let acting = $state(false);
+  let loadedSnapshot = $state.raw<{ threadId: string; ctx: SideChatContextSnapshot } | null>(null);
+
+  // Load the thread's real context snapshot (branch, changed files, and runtime
+  // or legacy transcript turns) so the token preview matches actual dispatch (OT-03.07).
+  $effect(() => {
+    const target = main;
+    if (!target || side) {
+      loadedSnapshot = null;
+      return;
+    }
+    const targetId = target.id;
+    let active = true;
+    void loadSideChatMainContext(target)
+      .then((ctx) => {
+        if (active && main?.id === targetId) loadedSnapshot = { threadId: targetId, ctx };
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  });
+
+  const activeContextSnapshot = $derived.by<SideChatContextSnapshot | null>(() => {
+    if (!main || side) return null;
+    if (loadedSnapshot && loadedSnapshot.threadId === main.id) return loadedSnapshot.ctx;
+    const rtItems = runtimeViews.projections[main.id]?.items ?? [];
+    const turns = rtItems.flatMap((i) =>
+      i.type === 'user_message' || i.type === 'assistant_message'
+        ? [{ id: i.id, role: i.type === 'user_message' ? 'user' as const : 'assistant' as const, ts: i.started_at, blocks: [{ kind: 'text' as const, md: i.text }], duration_ms: null, model: null, system: [], reasoning_steps: 0 }]
+        : [],
+    );
+    return { title: main.title, harness: main.provider, cwd: main.cwd, branch: null, changedFiles: [], turns };
+  });
+
+  const tokenPreview = $derived.by(() => {
+    if (!main || side || !activeContextSnapshot) return null;
+    const prepared = prepareSideChatContext(activeContextSnapshot, {
+      includeChangedFiles,
+      maxTurns: maxContextTurns,
+    });
+    return previewSideChatTokenBudget(
+      question || 'Preview question',
+      prepared,
+      { sourceThreadId: main.id, includeChangedFiles, maxTurns: maxContextTurns },
+    );
+  });
 
   $effect(() => {
     const nextKey = mainId ?? null;
@@ -41,11 +117,24 @@
       if (activeThreadKey) {
         if (question.trim()) questionByThread.set(activeThreadKey, question);
         else questionByThread.delete(activeThreadKey);
+        budgetByThread.set(activeThreadKey, { includeChangedFiles, maxContextTurns });
+        if (pendingConfirm && pendingConfirm.threadId === activeThreadKey) {
+          confirmationByThread.set(activeThreadKey, pendingConfirm);
+        }
       }
       activeThreadKey = nextKey;
       question = nextKey ? (questionByThread.get(nextKey) ?? '') : '';
+      const savedBudget = nextKey ? budgetByThread.get(nextKey) : undefined;
+      includeChangedFiles = savedBudget?.includeChangedFiles ?? true;
+      maxContextTurns = savedBudget?.maxContextTurns ?? 8;
+      pendingConfirm = nextKey ? (confirmationByThread.get(nextKey) ?? null) : null;
     }
   });
+
+  function clearPendingConfirmation(tid: string | null = mainId): void {
+    if (tid) confirmationByThread.delete(tid);
+    if (!tid || pendingConfirm?.threadId === tid) pendingConfirm = null;
+  }
 
   const STARTER_CHIPS = [
     'Summarize what this thread has done so far',
@@ -87,19 +176,73 @@
     }
   }
 
-  async function ask(q: string): Promise<void> {
+  async function ask(q: string, opts?: { confirmed?: PendingSideChatConfirmation }): Promise<void> {
     const targetMain = main;
     if (!targetMain || busy || !q.trim()) return;
     const targetId = targetMain.id;
-    // Keep the pending question in this thread's draft until startSideChat succeeds.
+
+    // If the user explicitly confirmed a refreshed snapshot for this thread,
+    // dispatch using that exact captured context and budget without re-reading
+    // mutable controls from any other thread (OT-03.07).
+    const confirmed = opts?.confirmed;
+    if (confirmed && confirmed.threadId === targetId && !confirmed.blocked) {
+      busy = true;
+      try {
+        const created = await startSideChat(targetMain, confirmed.question, {
+          includeChangedFiles: confirmed.includeChangedFiles,
+          maxTurns: confirmed.maxContextTurns,
+          contextSnapshot: confirmed.ctx,
+        });
+        if (created) {
+          clearPendingConfirmation(targetId);
+          questionByThread.delete(targetId);
+          if (mainId === targetId && question === confirmed.question) question = '';
+        }
+      } finally {
+        busy = false;
+      }
+      return;
+    }
+
+    // Capture thread-bound budget and displayed preview BEFORE awaiting refresh.
+    const captured = captureSideChatSubmission({
+      sourceThreadId: targetId,
+      question: q,
+      includeChangedFiles,
+      maxTurns: maxContextTurns,
+      displayedPreview: tokenPreview,
+    });
     questionByThread.set(targetId, q);
     if (mainId === targetId && !question.trim()) question = q;
     busy = true;
     try {
-      const created = await startSideChat(targetMain, q);
+      const freshCtx = await loadSideChatMainContext(targetMain);
+      if (main?.id === targetId) loadedSnapshot = { threadId: targetId, ctx: freshCtx };
+      const evalResult = evaluateSideChatRefresh(captured, freshCtx, main?.id ?? null);
+      if (evalResult.action !== 'dispatch') {
+        const nextConfirm: PendingSideChatConfirmation = {
+          threadId: targetId,
+          question: captured.question,
+          includeChangedFiles: captured.includeChangedFiles,
+          maxContextTurns: captured.maxTurns,
+          ctx: evalResult.refreshedCtx,
+          preview: evalResult.refreshedPreview,
+          notice: evalResult.notice ?? 'Review the updated token estimate before sending.',
+          blocked: evalResult.action === 'blocked',
+        };
+        confirmationByThread.set(targetId, nextConfirm);
+        if (main?.id === targetId) pendingConfirm = nextConfirm;
+        return;
+      }
+      const created = await startSideChat(targetMain, captured.question, {
+        includeChangedFiles: captured.includeChangedFiles,
+        maxTurns: captured.maxTurns,
+        contextSnapshot: evalResult.refreshedCtx,
+      });
       if (created) {
+        clearPendingConfirmation(targetId);
         questionByThread.delete(targetId);
-        if (mainId === targetId && question === q) question = '';
+        if (mainId === targetId && question === captured.question) question = '';
       }
     } finally {
       busy = false;
@@ -216,8 +359,51 @@
         aria-label="Side question about this thread"
         data-testid="side-chat-input"
         disabled={busy}
+        oninput={() => clearPendingConfirmation(main?.id ?? null)}
         onkeydown={onKey}
       ></textarea>
+      {#if tokenPreview}
+        <div class="sc-budget sc-budget-{tokenPreview.breakdown.severity}" data-testid="side-chat-token-preview">
+          <span class="sc-budget-main">
+            ~{tokenPreview.breakdown.totalTokens.toLocaleString('en-US')} tokens ({tokenPreview.breakdown.utilizationPct}%)
+            · {tokenPreview.breakdown.includedTurnCount} turns
+          </span>
+          <label class="sc-budget-toggle">
+            <input type="checkbox" bind:checked={includeChangedFiles} onchange={() => clearPendingConfirmation(main?.id ?? null)} />
+            Files
+          </label>
+          <select class="sc-budget-select" aria-label="Forwarded turns" bind:value={maxContextTurns} onchange={() => clearPendingConfirmation(main?.id ?? null)}>
+            <option value={8}>Last 8 turns</option>
+            <option value={4}>Last 4 turns</option>
+            <option value={2}>Last 2 turns</option>
+            <option value={0}>No turns</option>
+          </select>
+        </div>
+        {#if tokenPreview.breakdown.warning}
+          <p class="sc-budget-warn" use:announceShown={{ text: tokenPreview.breakdown.warning, assertive: false }}>{tokenPreview.breakdown.warning}</p>
+        {/if}
+      {/if}
+      {#if pendingConfirm && pendingConfirm.threadId === main.id}
+        <div class="sc-confirm" data-testid="side-chat-refresh-confirm">
+          <p class="sc-confirm-msg" use:announceShown={{ text: pendingConfirm.notice, assertive: false }}>{pendingConfirm.notice}</p>
+          <div class="sc-confirm-actions">
+            <button type="button" class="btn small ghost" disabled={busy} onclick={() => clearPendingConfirmation(main.id)}>
+              Cancel
+            </button>
+            {#if !pendingConfirm.blocked}
+              <button
+                type="button"
+                class="btn small primary"
+                disabled={busy}
+                data-testid="side-chat-confirm-send"
+                onclick={() => void ask(pendingConfirm!.question, { confirmed: pendingConfirm! })}
+              >
+                {busy ? 'Starting…' : 'Confirm & ask'}
+              </button>
+            {/if}
+          </div>
+        </div>
+      {/if}
       <div class="sc-row">
         <button
           type="button"
@@ -297,6 +483,55 @@
   .sc-row {
     display: flex;
     justify-content: flex-end;
+  }
+  .sc-budget {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding-block: 4px;
+    padding-inline: 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    background: var(--surface);
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+  }
+  .sc-budget-high { border-color: color-mix(in srgb, var(--warning) 45%, var(--border)); background: var(--warning-soft); color: var(--text); }
+  .sc-budget-over { border-color: color-mix(in srgb, var(--danger) 50%, var(--border)); background: var(--danger-soft); color: var(--danger); }
+  .sc-budget-main { flex: 1; min-inline-size: 0; font-variant-numeric: tabular-nums; }
+  .sc-budget-toggle { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+  .sc-budget-select {
+    padding-block: 2px;
+    padding-inline: 4px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    background: var(--bg);
+    color: var(--text);
+    font: inherit;
+    font-size: var(--fs-xs);
+  }
+  .sc-budget-warn { margin: 0; font-size: var(--fs-xs); color: var(--warning); }
+  .sc-confirm {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-block: 8px;
+    padding-inline: 10px;
+    border: 1px solid color-mix(in srgb, var(--warning) 45%, var(--border));
+    border-radius: var(--radius-m);
+    background: var(--warning-soft);
+  }
+  .sc-confirm-msg {
+    margin: 0;
+    font-size: var(--fs-xs);
+    line-height: 1.45;
+    color: var(--text);
+  }
+  .sc-confirm-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
   }
   .sc-relay {
     flex: none;

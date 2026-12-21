@@ -99,6 +99,8 @@ function grpcPicker() {
     ['onProtoFile','reflectGrpc','firstSupportedGrpcMethod','selectGrpcMethod','setGrpcServices'],{
       apiClient,draft,grpcReflecting:false,grpcServicesCache:new Map(),grpcCacheTick:0,lastGrpcTemplateByTab:new Map(),
       grpcGeneration:0,parseProto:async ()=>{},api:{long:{post:()=>reply.promise}},
+      grpcServices:[{name:'Old'}], comparison:{tab:'one',changes:['previous']},
+      compareMethods:()=>['replacement'], confirmer:{ask:async()=>false},
       toasts:{success(){},error(){}},toastError(){},
     });
   return {handler,apiClient,reply};
@@ -121,6 +123,20 @@ test('gRPC reflection with no invokable method preserves the uploaded schema and
   await loading;
   assert.equal(apiClient.draft.proto,'prior');
   assert.equal(apiClient.draft.grpc_method,'Old/Method');
+});
+
+test('canceling reflection keeps the last confirmed method comparison', async () => {
+  const {handler, apiClient, reply} = grpcPicker();
+  let asked = 0;
+  handler.confirmer.ask = async () => { asked++; return false; };
+  const before = handler.comparison;
+  const loading = handler.reflectGrpc();
+  reply.resolve({services:[{name:'Service',methods:[{full:'New/Method'}]}]});
+  await loading;
+  assert.equal(asked, 1);
+  assert.equal(handler.comparison, before);
+  assert.equal(handler.grpcServicesCache.size, 0);
+  assert.equal(apiClient.draft.proto, 'prior');
 });
 
 test('gRPC reflection cannot replace an uploaded schema after switching environment', async () => {

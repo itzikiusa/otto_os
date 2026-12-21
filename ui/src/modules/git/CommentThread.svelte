@@ -15,6 +15,7 @@
   import { fmtLocalDateTime } from '../../lib/dateFmt';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import Icon from '../../lib/components/Icon.svelte';
+  import Badge from '../../lib/components/Badge.svelte';
   import PrReactions from './PrReactions.svelte';
   import { prCommentActions } from './pr-comment-ctx';
   import { isReviewSummary, replyingTo, reviewChip } from './pr-comments';
@@ -28,11 +29,14 @@
     onresolve?: (threadId: string, resolved: boolean) => Promise<void>;
     /** Jump to the comment's file/line in the Files tab. */
     onjump?: () => void;
+    /** Individual comment/reply IDs posted strictly after the author's last recorded push (OT-14.15). */
+    postPushCommentIds?: ReadonlySet<string>;
     depth?: number;
     /** The thread head (set on replies): names who a reply-to-a-reply answers. */
     root?: PrComment;
   }
-  let { comment, onreply, onresolve, onjump, depth = 0, root }: Props = $props();
+  let { comment, onreply, onresolve, onjump, postPushCommentIds, depth = 0, root }: Props = $props();
+  const isPostPush = $derived(Boolean(postPushCommentIds?.has(comment.id)));
 
   const actions = prCommentActions();
   const summary = $derived(isReviewSummary(comment));
@@ -139,10 +143,19 @@
   }
 </script>
 
-<div class="cmt" style="margin-inline-start: {indent}px">
+<div
+  class="cmt"
+  class:cmt-post-push={isPostPush}
+  style="margin-inline-start: {indent}px"
+  data-comment-id={comment.id}
+  data-post-push={isPostPush ? 'true' : undefined}
+>
   <div class="cmt-head">
     <span class="cmt-avatar">{comment.author.slice(0, 1).toUpperCase()}</span>
     <span class="cmt-author">{comment.author}</span>
+    {#if isPostPush}
+      <Badge tone="info" label="After push" testid="comment-post-push-badge" />
+    {/if}
     {#if comment.path && comment.line !== null && depth === 0}
       <button
         type="button"
@@ -210,7 +223,7 @@
     </div>
   {/if}
   {#each comment.replies as r (r.id)}
-    <CommentThread comment={r} {onreply} depth={depth + 1} root={root ?? comment} />
+    <CommentThread comment={r} {onreply} {postPushCommentIds} depth={depth + 1} root={root ?? comment} />
   {/each}
 </div>
 

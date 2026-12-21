@@ -2,10 +2,16 @@
 //! merge (N→1 with provenance), split (1→N with provenance), and governed import
 //! of AGENTS.md / CLAUDE.md / .cursorrules text into tagged memories.
 
+use std::path::Path;
+
 use otto_core::{new_id, Error, Result};
-use otto_state::memory::Scope;
+use otto_state::memory::{ListFilter, Scope};
 use otto_state::GovernedImport;
 
+use crate::freshness::{
+    self, CodeRefSnapshot, FreshnessVerdict, InvalidationReason, QuarantineReport,
+    QuarantinedMemory,
+};
 use crate::service::MemoryService;
 use crate::types::{kind, Memory, NewMemory};
 
@@ -13,18 +19,23 @@ use crate::types::{kind, Memory, NewMemory};
 // Valid lifecycle states
 // ---------------------------------------------------------------------------
 
-/// The four valid lifecycle states for a memory.
+/// The valid lifecycle states for a memory.
 pub const STATE_SUGGESTED: &str = "suggested";
 pub const STATE_ACCEPTED: &str = "accepted";
 pub const STATE_STALE: &str = "stale";
 pub const STATE_CONTRADICTED: &str = "contradicted";
+/// Quarantined: invalidated by code changes (deleted/modified file or renamed
+/// API symbol) and excluded from automatic recall pending human review
+/// (OT-07.03).
+pub const STATE_QUARANTINED: &str = "quarantined";
 
 /// Every valid state, so the validator cannot drift from the constants.
-const STATES: [&str; 4] = [
+const STATES: [&str; 5] = [
     STATE_SUGGESTED,
     STATE_ACCEPTED,
     STATE_STALE,
     STATE_CONTRADICTED,
+    STATE_QUARANTINED,
 ];
 
 fn is_valid_state(s: &str) -> bool {
@@ -130,7 +141,7 @@ impl MemoryService {
     pub async fn set_state(&self, ws: &str, id: &str, state: &str) -> Result<Memory> {
         if !is_valid_state(state) {
             return Err(Error::Invalid(format!(
-                "invalid state '{}'; must be one of suggested|accepted|stale|contradicted",
+                "invalid state '{}'; must be one of suggested|accepted|stale|contradicted|quarantined",
                 state
             )));
         }
@@ -205,6 +216,8 @@ impl MemoryService {
             .get(first_id.as_str())
             .copied()
             .ok_or_else(|| Error::NotFound("memory".into()))?;
+        let mut ordered_sources: Vec<&Memory> = Vec::with_capacity(req.ids.len());
+        ordered_sources.push(first);
         let mut visibility = first.visibility.clone();
         for id in rest_ids {
             let src = by_id
@@ -214,15 +227,30 @@ impl MemoryService {
             if src.visibility != "shared" {
                 visibility = "private".into();
             }
+            ordered_sources.push(src);
         }
 
-        let provenance = serde_json::json!({
-            "op": "merge",
-            "source_ids": req.ids,
-        });
-        let prov_str = provenance.to_string();
+        // OT-07.07: If any source is private, the merged memory is private and
+        // MUST NOT carry canonical tags or canonical provenance metadata.
+        let mut merged_tags: Vec<String> = Vec::new();
+        let mut merged_entities: Vec<String> = Vec::new();
+        for src in &ordered_sources {
+            for t in &src.tags {
+                if visibility != "shared" && t.eq_ignore_ascii_case("canonical") {
+                    continue;
+                }
+                if !merged_tags.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                    merged_tags.push(t.clone());
+                }
+            }
+            for e in &src.entities {
+                if !merged_entities.iter().any(|x| x.eq_ignore_ascii_case(e)) {
+                    merged_entities.push(e.clone());
+                }
+            }
+        }
 
-        // Create the merged memory as a new row.
+        // Create (or deduplicate into) the merged memory row.
         let new_mem = NewMemory {
             collection: first.collection.clone(),
             record_type: "item".into(),
@@ -231,17 +259,55 @@ impl MemoryService {
             kind: first.kind.clone(),
             title: req.title,
             body: req.body,
-            entities: vec![],
-            tags: vec![],
+            entities: merged_entities,
+            tags: merged_tags.clone(),
             source_kind: "manual".into(),
-            source_ref: None,
+            source_ref: first.source_ref.clone(),
             refs: vec![],
             confidence: Some(first.confidence),
             salience: Some(first.salience),
-            visibility,
+            visibility: visibility.clone(),
         };
-        let mut created = self.save(ws, by, vec![new_mem]).await?;
-        let merged = created.remove(0);
+        let mut created = self.save_detailed(ws, by, vec![new_mem]).await?;
+        let (merged, outcome) = created.remove(0);
+
+        // OT-07.22 + OT-07.07: When save deduplicated onto an already-live
+        // destination row (e.g. a second merge whose body matches an earlier
+        // merged record C), NEVER overwrite C's prior decision_history or
+        // widen visibility! Union C's existing history with the new sources.
+        let destination_is_separate_existing =
+            !outcome.is_new() && !req.ids.iter().any(|id| id == &merged.id);
+        if destination_is_separate_existing
+            && merged.visibility != "shared"
+            && merged.created_by != by
+        {
+            return Err(Error::Conflict(
+                "merged body collides with an existing private memory owned by another user".into(),
+            ));
+        }
+
+        let final_visibility = if visibility != "shared" || merged.visibility != "shared" {
+            "private"
+        } else {
+            "shared"
+        };
+
+        let mut history_sources: Vec<&Memory> = ordered_sources;
+        if destination_is_separate_existing {
+            history_sources.push(&merged);
+        }
+
+        // OT-07.22: Preserve full chronological decision history across all
+        // merged notes (including any prior chained merge histories and any
+        // deduplicated existing destination's prior history).
+        // OT-07.07: Omit canonical metadata whenever the merged result is private.
+        let provenance = crate::curate::build_merged_decision_history_for_visibility(
+            &history_sources,
+            by,
+            &crate::curate::now_rfc3339(),
+            final_visibility,
+        );
+        let prov_str = provenance.to_string();
 
         // Record provenance on the merged row + mark sources contradicted.
         // Save deduplicates: when the merged text equals a source (after
@@ -250,6 +316,38 @@ impl MemoryService {
         self.repo()
             .record_merge(ws, &merged.id, &req.ids, &prov_str)
             .await?;
+
+        // If the destination already existed and must now be private (or needs
+        // canonical tag stripped / tags unioned), enforce visibility & tags
+        // atomically so a mixed-visibility merge can never remain shared/canonical.
+        if destination_is_separate_existing || final_visibility != "shared" {
+            let mut combined_tags = merged_tags;
+            for t in &merged.tags {
+                if final_visibility != "shared" && t.eq_ignore_ascii_case("canonical") {
+                    continue;
+                }
+                if !combined_tags.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                    combined_tags.push(t.clone());
+                }
+            }
+            if final_visibility != "shared" {
+                combined_tags.retain(|t| !t.eq_ignore_ascii_case("canonical"));
+            }
+            let tags_json = serde_json::to_string(&combined_tags)
+                .map_err(|e| Error::Internal(format!("memory.merge tags json: {e}")))?;
+            sqlx::query(
+                "UPDATE memories SET visibility = ?, tags_json = ?, \
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                 WHERE workspace_id = ? AND id = ?",
+            )
+            .bind(final_visibility)
+            .bind(&tags_json)
+            .bind(ws)
+            .bind(&merged.id)
+            .execute(self.pool())
+            .await
+            .map_err(|e| Error::Internal(format!("memory.merge visibility/tags: {e}")))?;
+        }
 
         // Re-fetch to get the updated provenance_json column.
         self.repo().get(ws, &merged.id).await
@@ -431,6 +529,230 @@ impl MemoryService {
             ));
         }
         self.repo().list_governed_imports(ws).await
+    }
+
+    /// Quarantine a memory whose code references were invalidated (OT-07.03).
+    /// Marks `state = 'quarantined'` and merges structured invalidation reasons
+    /// into `provenance_json` while preserving existing provenance fields (such
+    /// as `code_refs`). Quarantined memories are automatically excluded from
+    /// recall (`search`, `recall_brief`, `recall_context_brief`, and
+    /// `otto-context` memory briefs) until reviewed and released.
+    pub async fn quarantine_memory(
+        &self,
+        ws: &str,
+        id: &str,
+        reasons: &[InvalidationReason],
+    ) -> Result<Memory> {
+        if self.remote_client().is_some() {
+            return self.set_state(ws, id, STATE_QUARANTINED).await;
+        }
+        let existing = self.repo().get(ws, id).await?;
+        let mut prov = existing
+            .provenance_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| serde_json::json!({}));
+        if let Some(obj) = prov.as_object_mut() {
+            obj.insert(
+                "quarantine".to_string(),
+                serde_json::json!({
+                    "review_required": true,
+                    "reasons": reasons,
+                }),
+            );
+        }
+        let prov_str = prov.to_string();
+        sqlx::query(
+            "UPDATE memories SET state = ?, provenance_json = ?, \
+             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+             WHERE workspace_id = ? AND id = ?",
+        )
+        .bind(STATE_QUARANTINED)
+        .bind(&prov_str)
+        .bind(ws)
+        .bind(id)
+        .execute(self.pool())
+        .await
+        .map_err(|e| Error::Internal(format!("memory.quarantine: {e}")))?;
+        self.repo().get(ws, id).await
+    }
+
+    /// Release a reviewed memory from quarantine back into `accepted` state,
+    /// optionally updating its `code_refs` snapshots so future freshness checks
+    /// track the updated files/symbols.
+    pub async fn release_quarantine(
+        &self,
+        ws: &str,
+        id: &str,
+        refreshed_code_refs: Option<Vec<CodeRefSnapshot>>,
+    ) -> Result<Memory> {
+        if self.remote_client().is_some() {
+            return self.set_state(ws, id, STATE_ACCEPTED).await;
+        }
+        let existing = self.repo().get(ws, id).await?;
+        let mut prov = existing
+            .provenance_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| serde_json::json!({}));
+        if let Some(obj) = prov.as_object_mut() {
+            obj.remove("quarantine");
+            if let Some(refs) = refreshed_code_refs {
+                obj.insert(
+                    "code_refs".to_string(),
+                    serde_json::to_value(refs).unwrap_or_else(|_| serde_json::json!([])),
+                );
+            }
+        }
+        let prov_str = if prov.as_object().is_some_and(|o| o.is_empty()) {
+            None
+        } else {
+            Some(prov.to_string())
+        };
+        sqlx::query(
+            "UPDATE memories SET state = ?, provenance_json = ?, \
+             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+             WHERE workspace_id = ? AND id = ?",
+        )
+        .bind(STATE_ACCEPTED)
+        .bind(&prov_str)
+        .bind(ws)
+        .bind(id)
+        .execute(self.pool())
+        .await
+        .map_err(|e| Error::Internal(format!("memory.release_quarantine: {e}")))?;
+        self.repo().get(ws, id).await
+    }
+
+    /// Attach or update structured `code_refs` snapshots on an existing memory
+    /// so future code changes (deletions, symbol renames, hash changes) can be
+    /// detected automatically.
+    pub async fn set_code_refs(
+        &self,
+        ws: &str,
+        id: &str,
+        code_refs: Vec<CodeRefSnapshot>,
+    ) -> Result<Memory> {
+        if self.remote_client().is_some() {
+            return Err(Error::Invalid(
+                "setting code_refs must run on the memory host".into(),
+            ));
+        }
+        let existing = self.repo().get(ws, id).await?;
+        let mut prov = existing
+            .provenance_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| serde_json::json!({}));
+        if let Some(obj) = prov.as_object_mut() {
+            obj.insert(
+                "code_refs".to_string(),
+                serde_json::to_value(code_refs).unwrap_or_else(|_| serde_json::json!([])),
+            );
+        }
+        let prov_str = prov.to_string();
+        sqlx::query(
+            "UPDATE memories SET provenance_json = ?, \
+             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+             WHERE workspace_id = ? AND id = ?",
+        )
+        .bind(&prov_str)
+        .bind(ws)
+        .bind(id)
+        .execute(self.pool())
+        .await
+        .map_err(|e| Error::Internal(format!("memory.set_code_refs: {e}")))?;
+        self.repo().get(ws, id).await
+    }
+
+    /// Sweep all active memories in `ws` (visible to `viewer`) against
+    /// `workspace_root`, automatically quarantining any memory whose referenced
+    /// code files or symbols were deleted, renamed, or materially changed
+    /// (OT-07.03).
+    pub async fn verify_and_quarantine_workspace(
+        &self,
+        ws: &str,
+        workspace_root: &Path,
+        viewer: Option<&str>,
+    ) -> Result<QuarantineReport> {
+        if self.remote_client().is_some() {
+            return Err(Error::Invalid(
+                "code freshness verification must run on the memory host".into(),
+            ));
+        }
+        let memories = self
+            .repo()
+            .list(
+                ws,
+                &ListFilter {
+                    include_inactive: false,
+                    limit: 1000,
+                    viewer: viewer.map(str::to_string),
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        let root_owned = workspace_root.to_path_buf();
+        let evaluated = tokio::task::spawn_blocking(move || {
+            let mut report = QuarantineReport::default();
+            let mut to_quarantine: Vec<(String, String, Vec<InvalidationReason>)> = Vec::new();
+            for m in memories {
+                if m.state.eq_ignore_ascii_case(STATE_QUARANTINED) {
+                    report.already_quarantined += 1;
+                    continue;
+                }
+                if m.state.eq_ignore_ascii_case(STATE_CONTRADICTED) {
+                    continue;
+                }
+                report.checked += 1;
+                match freshness::verify_memory_freshness(&m, &root_owned) {
+                    FreshnessVerdict::Fresh => {
+                        report.fresh += 1;
+                    }
+                    FreshnessVerdict::Invalidated(reasons) => {
+                        to_quarantine.push((m.id, m.title, reasons));
+                    }
+                }
+            }
+            (report, to_quarantine)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("memory.freshness sweep task: {e}")))?;
+
+        let (mut report, to_quarantine) = evaluated;
+        for (id, title, reasons) in to_quarantine {
+            self.quarantine_memory(ws, &id, &reasons).await?;
+            report.quarantined.push(QuarantinedMemory {
+                memory_id: id,
+                title,
+                reasons,
+            });
+        }
+        Ok(report)
+    }
+
+    /// List all quarantined memories in `ws` (visible to `viewer`) awaiting
+    /// owner review.
+    pub async fn list_quarantined(&self, ws: &str, viewer: Option<&str>) -> Result<Vec<Memory>> {
+        let rows = self
+            .list(
+                ws,
+                ListFilter {
+                    include_inactive: false,
+                    limit: 500,
+                    viewer: viewer.map(str::to_string),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .filter(|m| m.state.eq_ignore_ascii_case(STATE_QUARANTINED))
+            .collect())
     }
 }
 
@@ -677,5 +999,179 @@ mod tests {
         ));
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn renaming_referenced_api_quarantines_memory_and_excludes_from_automatic_recall() {
+        use crate::types::{MemoryQuery, RecallOpts};
+
+        let (pool, ws, user) = crate::test_support::mem_pool().await;
+        let svc = MemoryService::with_defaults(pool);
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let api_file = src.join("checkout.rs");
+        std::fs::write(
+            &api_file,
+            "pub fn submit_order(id: &str) -> bool { !id.is_empty() }\n",
+        )
+        .unwrap();
+
+        let snap =
+            freshness::capture_code_snapshot(dir.path(), "src/checkout.rs", &["submit_order"])
+                .expect("snapshot captured");
+
+        let saved = svc
+            .save(
+                &ws,
+                &user,
+                vec![
+                    NewMemory {
+                        collection: "product".into(),
+                        record_type: "item".into(),
+                        scope: Scope::Story,
+                        story_id: Some("story-1".into()),
+                        kind: kind::DECISION.into(),
+                        title: "Checkout submission API".into(),
+                        body: "Always invoke `submit_order()` in `src/checkout.rs` with retry key."
+                            .into(),
+                        entities: vec!["submit_order".into()],
+                        tags: vec!["checkout".into()],
+                        source_kind: "code".into(),
+                        source_ref: Some("src/checkout.rs::submit_order".into()),
+                        refs: vec![],
+                        confidence: Some(0.95),
+                        salience: Some(0.95),
+                        visibility: "shared".into(),
+                    },
+                    NewMemory {
+                        collection: "product".into(),
+                        record_type: "item".into(),
+                        scope: Scope::Story,
+                        story_id: Some("story-1".into()),
+                        kind: kind::DECISION.into(),
+                        title: "Idempotency header policy".into(),
+                        body: "Every checkout mutation requires an Idempotency-Key header.".into(),
+                        entities: vec![],
+                        tags: vec!["checkout".into()],
+                        source_kind: "manual".into(),
+                        source_ref: Some("ADR-12".into()),
+                        refs: vec![],
+                        confidence: Some(0.95),
+                        salience: Some(0.95),
+                        visibility: "shared".into(),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        let api_mem_id = saved[0].id.clone();
+        svc.set_code_refs(&ws, &api_mem_id, vec![snap])
+            .await
+            .unwrap();
+
+        // Before code change: sweep reports both fresh, recall includes both.
+        let clean = svc
+            .verify_and_quarantine_workspace(&ws, dir.path(), Some(&user))
+            .await
+            .unwrap();
+        assert_eq!(clean.checked, 2);
+        assert_eq!(clean.fresh, 2);
+        assert!(clean.quarantined.is_empty());
+
+        let before_hits = svc
+            .search(
+                &ws,
+                MemoryQuery {
+                    text: Some("checkout".into()),
+                    viewer: Some(user.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(before_hits.len(), 2);
+
+        // Rename referenced API `submit_order` -> `place_order`.
+        std::fs::write(
+            &api_file,
+            "pub fn place_order(id: &str) -> bool { !id.is_empty() }\n",
+        )
+        .unwrap();
+
+        let sweep = svc
+            .verify_and_quarantine_workspace(&ws, dir.path(), Some(&user))
+            .await
+            .unwrap();
+        assert_eq!(sweep.quarantined.len(), 1);
+        assert_eq!(sweep.quarantined[0].memory_id, api_mem_id);
+        assert!(sweep.quarantined[0]
+            .reasons
+            .iter()
+            .any(|r| r.kind == freshness::InvalidationKind::SymbolMissing));
+
+        // Quarantined row is flagged for review...
+        let flagged = svc.list_quarantined(&ws, Some(&user)).await.unwrap();
+        assert_eq!(flagged.len(), 1);
+        assert_eq!(flagged[0].id, api_mem_id);
+        assert_eq!(flagged[0].state, STATE_QUARANTINED);
+
+        // ...and excluded from automatic search & recall_brief & recall_context_brief!
+        let after_hits = svc
+            .search(
+                &ws,
+                MemoryQuery {
+                    text: Some("checkout".into()),
+                    viewer: Some(user.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_hits.len(), 1);
+        assert_eq!(after_hits[0].memory.title, "Idempotency header policy");
+
+        let brief = svc
+            .recall_brief(
+                &ws,
+                "story-1",
+                RecallOpts {
+                    focus: Some("checkout".into()),
+                    viewer: Some(user.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!brief.used.contains(&api_mem_id));
+
+        // After owner reviews and updates the note + releases quarantine, it returns to recall.
+        let new_snap =
+            freshness::capture_code_snapshot(dir.path(), "src/checkout.rs", &["place_order"])
+                .unwrap();
+        let released = svc
+            .release_quarantine(&ws, &api_mem_id, Some(vec![new_snap]))
+            .await
+            .unwrap();
+        assert_eq!(released.state, STATE_ACCEPTED);
+        assert!(svc
+            .list_quarantined(&ws, Some(&user))
+            .await
+            .unwrap()
+            .is_empty());
+
+        let restored_hits = svc
+            .search(
+                &ws,
+                MemoryQuery {
+                    text: Some("checkout".into()),
+                    viewer: Some(user.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(restored_hits.len(), 2);
     }
 }

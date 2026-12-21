@@ -153,7 +153,15 @@ impl ClaudeDriver {
             }
         } else {
             match change {
-                Change::Model(m) => self.model = Some(m),
+                Change::Model(m) => {
+                    self.model = Some(m.clone());
+                    if active {
+                        step.push(DriverEvent::ModelApplied {
+                            turn_id: turn,
+                            model: m,
+                        });
+                    }
+                }
                 Change::Effort(level) => {
                     self.effort = Some(level.clone());
                     if active {

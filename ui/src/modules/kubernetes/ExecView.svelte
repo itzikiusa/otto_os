@@ -1,4 +1,11 @@
+<script lang="ts" module>
+  // In-memory only. A rejected or abandoned shell must not move the marker.
+  const execNamespaces = new Map<string, string>();
+</script>
+
 <script lang="ts">
+  import { auth } from '../../lib/stores/auth.svelte';
+  import { announceShown } from '../../lib/announce.svelte';
   import { NO_WORKSPACE } from '../../lib/labels';
   // Drawer "Terminal" tab: opens a `kubectl exec -it` terminal session for the pod
   // (`POST …/exec`, Edit) and renders it inline with `<LazyTerminal preferDom>`
@@ -45,6 +52,21 @@
   let alive = true;
   let error = $state('');
 
+  function shellScope(): string {
+    return JSON.stringify([auth.me?.id, ws.currentId, clusterId]);
+  }
+  const execKey = $derived(shellScope());
+  let attachedScope = $state<string | null>(null);
+  function namespaceChange(): string | undefined {
+    if (!canExec || shellScope() !== execKey) return;
+    const previous = execNamespaces.get(execKey);
+    return previous !== ns ? previous : undefined;
+  }
+  const previousNamespace = $derived(namespaceChange());
+  function rememberNamespace(): void {
+    if (sessionId && canExec && attachedScope === JSON.stringify([execKey, ns])) execNamespaces.set(execKey, ns);
+  }
+  $effect(rememberNamespace);
   const running = $derived(containers.filter((c) => !c.init));
   const cluster = $derived(k8s.clusters.find((c) => c.id === clusterId) ?? null);
   const isProd = $derived(isProdEnv(cluster?.environment));
@@ -58,13 +80,14 @@
     }
     const seq = typeof openSeq === 'number' ? ++openSeq : 0;
     const sameOpen = () => typeof openSeq !== 'number' || seq === openSeq;
+    const sourceScope = execKey;
     const targetCluster = clusterId;
     const targetNs = ns;
     const targetPod = pod;
     const targetContainer = container;
     const targetProd = isProd;
     const sameTarget = () =>
-      alive && sameOpen() && clusterId === targetCluster && ns === targetNs && pod === targetPod;
+      alive && sameOpen() && canExec && execKey === sourceScope && ws.currentId === wsId && clusterId === targetCluster && ns === targetNs && pod === targetPod;
     // A shell in a production pod can change anything in it — ask first.
     if (targetProd) {
       const ok = await confirmProd({
@@ -92,6 +115,7 @@
         void api.del(`/sessions/${encodeURIComponent(s.id)}`).catch(() => {});
         return;
       }
+      attachedScope = JSON.stringify([sourceScope, targetNs]);
       sessionId = s.id;
     } catch (e) {
       if (sameTarget()) error = loadErrorText(e);
@@ -102,6 +126,7 @@
 
   async function close(): Promise<void> {
     const id = sessionId;
+    attachedScope = null;
     sessionId = null;
     status = null;
     if (!id) return;
@@ -136,6 +161,9 @@
 </script>
 
 <div class="exec">
+  {#if canExec && previousNamespace && previousNamespace !== ns}
+    <div class="note" use:announceShown={`Shell namespace changed from ${previousNamespace} to ${ns}`}><Icon name="warning" size={13} /> Shell namespace changed from <b>{previousNamespace}</b> to <b>{ns}</b>.</div>
+  {/if}
   {#if !canExec}
     <div class="note"><Icon name="lock" size={13} /> Opening a shell needs the Kubernetes <b>edit</b> grant.</div>
   {:else if sessionId}

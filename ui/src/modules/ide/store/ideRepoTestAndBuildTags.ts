@@ -63,6 +63,21 @@ export function resolveRepoRootForPath(
   return { path: normPrimary, name: fallbackName };
 }
 
+// Only the editor needs this synchronous lookup. Importing it in the root
+// store would load the tag parser and test planner on every IDE route.
+export function getRepoGoBuildTags(
+  host: {
+    target: { root: string };
+    projectRoots: readonly Pick<IdeProjectRoot, 'path' | 'name'>[];
+    projectEnv: IdeProjectEnvironment | null;
+    activePath: string | null;
+  },
+  pathOrRoot?: string | null,
+): string[] {
+  const repo = resolveRepoRootForPath(host.target.root, host.projectRoots, pathOrRoot ?? host.activePath);
+  return resolveRepoGoBuildTags(host.projectEnv, host.target.root, repo.path);
+}
+
 export function resolveRepoGoBuildTags(
   env: IdeProjectEnvironment | null | undefined,
   primaryRoot: string,

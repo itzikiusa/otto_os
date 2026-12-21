@@ -14,4 +14,7 @@ pub(crate) mod pool_spawn;
 mod pool_tests;
 pub mod servers;
 mod servers_root;
+pub use servers_root::{
+    inspect_file_project_root_mismatch, ProjectRootMismatchKind, ProjectRootMismatchReport,
+};
 pub mod ws_bridge;

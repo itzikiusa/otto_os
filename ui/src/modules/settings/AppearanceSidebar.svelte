@@ -1,5 +1,7 @@
 <script lang="ts">
   // Settings › Appearance › Sidebar (lazy: below the fold).
+  import ReadingPreferences from './ReadingPreferences.svelte';
+  import SidebarPresets from './SidebarPresets.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import SettingToggle from './SettingToggle.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
@@ -54,6 +56,7 @@
   }
 </script>
 
+<ReadingPreferences />
 <div class="section-title">Sidebar</div>
 <p class="hint-line">
   Show, hide and reorder the items and sections of the left sidebar — keep only what you use. Star
@@ -61,6 +64,7 @@
   can also drag directly in the sidebar (“Customize sidebar” at the bottom of the expanded
   sidebar). Saved per device.
 </p>
+<SidebarPresets modules={sidebarResolved} />
 <div class="sidebar-list" data-testid="settings-sidebar-list">
   <!-- Section by section, as the sidebar shows them; item moves stay
        in-section (a favorite moves among the favorites). -->
@@ -263,5 +267,11 @@
     .sidebar-group-label .sb-btn:last-child {
       margin-inline-end: calc(var(--hit-min) + var(--sp-3));
     }
+  }
+  @media (max-width: 640px) {
+    .sidebar-row > :global(.st) { flex-wrap: wrap; padding-block: 6px; row-gap: 4px; }
+    .sidebar-row :global(.st-text) { flex-basis: 100%; }
+    .sidebar-row :global(.st-label) { white-space: normal; overflow-wrap: anywhere; }
+    .sidebar-list .sb-btn { inline-size: var(--hit-min); block-size: var(--hit-min); }
   }
 </style>

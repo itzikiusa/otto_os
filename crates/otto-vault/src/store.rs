@@ -60,6 +60,8 @@ pub struct Store {
     #[cfg(test)]
     pub(crate) registration_pause: std::sync::Arc<std::sync::Mutex<Option<RegistrationPausePair>>>,
     #[cfg(test)]
+    pub(crate) fts_search_pause: std::sync::Arc<std::sync::Mutex<Option<RegistrationPausePair>>>,
+    #[cfg(test)]
     pub(crate) fts_fail_once: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -95,6 +97,8 @@ impl Store {
             index_commits: Default::default(),
             #[cfg(test)]
             registration_pause: Default::default(),
+            #[cfg(test)]
+            fts_search_pause: Default::default(),
             #[cfg(test)]
             fts_fail_once: Default::default(),
         }
@@ -710,6 +714,31 @@ impl Store {
             .execute(&mut *tx)
             .await
             .map_err(dberr("vault.remove.fts"))?;
+            let has_green: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='vault_fts2_b_docs' AND type='table')",
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(dberr("vault.remove.fts_b_check"))?;
+            if has_green {
+                sqlx::query(
+                    "DELETE FROM vault_fts2_b WHERE rowid IN \
+                     (SELECT rid FROM vault_fts2_b_docs WHERE vault_id = ? AND path IN (SELECT value FROM json_each(?)))",
+                )
+                .bind(vault)
+                .bind(&json)
+                .execute(&mut *tx)
+                .await
+                .map_err(dberr("vault.remove.fts_b"))?;
+                sqlx::query(
+                    "DELETE FROM vault_fts2_b_docs WHERE vault_id = ? AND path IN (SELECT value FROM json_each(?))",
+                )
+                .bind(vault)
+                .bind(&json)
+                .execute(&mut *tx)
+                .await
+                .map_err(dberr("vault.remove.fts_b"))?;
+            }
         }
         tx.commit().await.map_err(dberr("vault.remove.commit"))?;
         Ok(())
@@ -1369,6 +1398,17 @@ impl Store {
         f: &SearchFilters<'_>,
         limit: i64,
     ) -> Result<Vec<(String, String, String, f32, bool)>> {
+        self.search_filtered_paged(vault, mode, f, limit, 0).await
+    }
+
+    pub(crate) async fn search_filtered_paged(
+        &self,
+        vault: i64,
+        mode: SearchMode<'_>,
+        f: &SearchFilters<'_>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<(String, String, String, f32, bool)>> {
         let path_upper = f.path_prefix.and_then(prefix_upper_bound);
         let mut filter_sql = String::new();
         if f.path_prefix.is_some() {
@@ -1527,127 +1567,183 @@ impl Store {
                 ));
             }
         }
-        let sql = match mode {
-            // Contentless index: no stored body, so the snippet is computed
-            // afterwards for this page only (`search_index::fill_snippets`).
-            // CROSS JOIN pins the MATCH as the outer loop (never one MATCH
-            // per doc row of the vault).
-            SearchMode::Fts(_) => format!(
-                "SELECT n.path AS path, n.title AS title, n.reserved AS reserved, \
-                 '' AS snip, bm25(vault_fts2) AS rank FROM vault_fts2 \
-                 CROSS JOIN vault_fts2_docs d ON d.rid = vault_fts2.rowid \
-                 CROSS JOIN vault_notes n ON n.vault_id = ? AND n.path = d.path \
-                 WHERE d.vault_id = ? AND vault_fts2 MATCH ?{filter_sql} \
-                 ORDER BY rank LIMIT ?"
-            ),
-            SearchMode::Like(_) => format!(
-                "SELECT n.path AS path, n.title AS title, n.reserved AS reserved, \
-                 n.title AS snip, -0.1 AS rank FROM vault_notes n WHERE n.vault_id = ? AND \
-                 (n.title LIKE ? ESCAPE '\\' OR n.path LIKE ? ESCAPE '\\' OR n.description LIKE ? ESCAPE '\\')\
-                 {filter_sql} ORDER BY n.path LIMIT ?"
-            ),
-            SearchMode::FilterOnly => format!(
-                "SELECT n.path AS path, n.title AS title, n.reserved AS reserved, \
-                 n.title AS snip, 0.0 AS rank FROM vault_notes n WHERE n.vault_id = ?\
-                 {filter_sql} ORDER BY n.path LIMIT ?"
-            ),
+        let run_once = |active_slot: FtsSlot| -> String {
+            let fts_tbl = active_slot.fts_table();
+            let docs_tbl = active_slot.docs_table();
+            match mode {
+                // Contentless index: no stored body, so the snippet is computed
+                // afterwards for this page only (`search_index::fill_snippets`).
+                // CROSS JOIN pins the MATCH as the outer loop (never one MATCH
+                // per doc row of the vault). Active slot switches atomically
+                // during blue/green rebuilds so active searches are never disrupted.
+                SearchMode::Fts(_) => format!(
+                    "SELECT n.path AS path, n.title AS title, n.reserved AS reserved, \
+                     '' AS snip, bm25({fts_tbl}) AS rank FROM {fts_tbl} \
+                     CROSS JOIN {docs_tbl} d ON d.rid = {fts_tbl}.rowid \
+                     CROSS JOIN vault_notes n ON n.vault_id = ? AND n.path = d.path \
+                     WHERE d.vault_id = ? AND {fts_tbl} MATCH ?{filter_sql} \
+                     ORDER BY rank LIMIT ? OFFSET ?"
+                ),
+                SearchMode::Like(_) => format!(
+                    "SELECT n.path AS path, n.title AS title, n.reserved AS reserved, \
+                     n.title AS snip, -0.1 AS rank FROM vault_notes n WHERE n.vault_id = ? AND \
+                     (n.title LIKE ? ESCAPE '\\' OR n.path LIKE ? ESCAPE '\\' OR n.description LIKE ? ESCAPE '\\')\
+                     {filter_sql} ORDER BY n.path LIMIT ? OFFSET ?"
+                ),
+                SearchMode::FilterOnly => format!(
+                    "SELECT n.path AS path, n.title AS title, n.reserved AS reserved, \
+                     n.title AS snip, 0.0 AS rank FROM vault_notes n WHERE n.vault_id = ?\
+                     {filter_sql} ORDER BY n.path LIMIT ? OFFSET ?"
+                ),
+            }
         };
-        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(vault);
-        match mode {
-            SearchMode::Fts(expr) => q = q.bind(vault).bind(expr.to_string()),
-            SearchMode::Like(needle) => {
-                let pat = format!("%{}%", like_escape(needle));
-                q = q.bind(pat.clone()).bind(pat.clone()).bind(pat);
+
+        let bind_query = |sql: &str| {
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(vault);
+            match mode {
+                SearchMode::Fts(expr) => q = q.bind(vault).bind(expr.to_string()),
+                SearchMode::Like(needle) => {
+                    let pat = format!("%{}%", like_escape(needle));
+                    q = q.bind(pat.clone()).bind(pat.clone()).bind(pat);
+                }
+                SearchMode::FilterOnly => {}
             }
-            SearchMode::FilterOnly => {}
-        }
-        if let Some(pp) = f.path_prefix {
-            q = q.bind(pp.to_string());
-            if let Some(upper) = path_upper {
-                q = q.bind(upper);
+            if let Some(pp) = f.path_prefix {
+                q = q.bind(pp.to_string());
+                if let Some(ref upper) = path_upper {
+                    q = q.bind(upper.clone());
+                }
             }
-        }
-        if let Some(ty) = f.okf_type {
-            q = q.bind(ty.to_string());
-        }
-        if let Some(t) = f.tag {
-            q = q
-                .bind(t.to_string())
-                .bind(format!("{t}/"))
-                .bind(format!("{t}0"));
-        }
-        if let Some(status) = f.okf_status {
-            if !status.is_empty() {
-                q = q.bind(status.to_string());
+            if let Some(ty) = f.okf_type {
+                q = q.bind(ty.to_string());
             }
-        }
-        if let Some((target_lc, stem_lc, has_md, has_slash)) = links_to_params {
-            if !target_lc.is_empty() {
-                let base_of = |s: &str| s.rsplit('/').next().unwrap_or(s).to_string();
-                let raw_base_of = |s: &str| s.trim().rsplit('/').next().unwrap_or("").to_string();
-                let dst_base = base_of(&target_lc);
-                if has_md {
-                    let target_md = format!("{stem_lc}.md");
-                    let raw_stem_base = raw_base_of(&stem_lc);
-                    let raw_md_base = raw_base_of(&target_md);
-                    if has_slash {
-                        let pat_target = format!("%/{}", like_escape(&target_lc));
-                        q = q
-                            .bind(vault)
-                            .bind(dst_base)
-                            .bind(target_lc)
-                            .bind(pat_target)
-                            .bind(vault)
-                            .bind(raw_stem_base)
-                            .bind(raw_md_base)
-                            .bind(stem_lc)
-                            .bind(target_md);
+            if let Some(t) = f.tag {
+                q = q
+                    .bind(t.to_string())
+                    .bind(format!("{t}/"))
+                    .bind(format!("{t}0"));
+            }
+            if let Some(status) = f.okf_status {
+                if !status.is_empty() {
+                    q = q.bind(status.to_string());
+                }
+            }
+            if let Some((ref target_lc, ref stem_lc, has_md, has_slash)) = links_to_params {
+                if !target_lc.is_empty() {
+                    let base_of = |s: &str| s.rsplit('/').next().unwrap_or(s).to_string();
+                    let raw_base_of =
+                        |s: &str| s.trim().rsplit('/').next().unwrap_or("").to_string();
+                    let dst_base = base_of(target_lc);
+                    if has_md {
+                        let target_md = format!("{stem_lc}.md");
+                        let raw_stem_base = raw_base_of(stem_lc);
+                        let raw_md_base = raw_base_of(&target_md);
+                        if has_slash {
+                            let pat_target = format!("%/{}", like_escape(target_lc));
+                            q = q
+                                .bind(vault)
+                                .bind(dst_base)
+                                .bind(target_lc.clone())
+                                .bind(pat_target)
+                                .bind(vault)
+                                .bind(raw_stem_base)
+                                .bind(raw_md_base)
+                                .bind(stem_lc.clone())
+                                .bind(target_md);
+                        } else {
+                            q = q
+                                .bind(vault)
+                                .bind(dst_base)
+                                .bind(vault)
+                                .bind(raw_stem_base)
+                                .bind(raw_md_base)
+                                .bind(stem_lc.clone())
+                                .bind(target_md);
+                        }
                     } else {
-                        q = q
-                            .bind(vault)
-                            .bind(dst_base)
-                            .bind(vault)
-                            .bind(raw_stem_base)
-                            .bind(raw_md_base)
-                            .bind(stem_lc)
-                            .bind(target_md);
-                    }
-                } else {
-                    let dst_base_md = format!("{dst_base}.md");
-                    let raw_target_base = raw_base_of(&target_lc);
-                    if has_slash {
-                        let esc = like_escape(&target_lc);
-                        let pat_target = format!("%/{esc}");
-                        let pat_md = format!("%/{esc}.md");
-                        let target_md = format!("{target_lc}.md");
-                        q = q
-                            .bind(vault)
-                            .bind(dst_base)
-                            .bind(dst_base_md)
-                            .bind(target_lc.clone())
-                            .bind(target_md)
-                            .bind(pat_target)
-                            .bind(pat_md)
-                            .bind(vault)
-                            .bind(raw_target_base)
-                            .bind(target_lc);
-                    } else {
-                        q = q
-                            .bind(vault)
-                            .bind(dst_base)
-                            .bind(dst_base_md)
-                            .bind(vault)
-                            .bind(raw_target_base)
-                            .bind(target_lc);
+                        let dst_base_md = format!("{dst_base}.md");
+                        let raw_target_base = raw_base_of(target_lc);
+                        if has_slash {
+                            let esc = like_escape(target_lc);
+                            let pat_target = format!("%/{esc}");
+                            let pat_md = format!("%/{esc}.md");
+                            let target_md = format!("{target_lc}.md");
+                            q = q
+                                .bind(vault)
+                                .bind(dst_base)
+                                .bind(dst_base_md)
+                                .bind(target_lc.clone())
+                                .bind(target_md)
+                                .bind(pat_target)
+                                .bind(pat_md)
+                                .bind(vault)
+                                .bind(raw_target_base)
+                                .bind(target_lc.clone());
+                        } else {
+                            q = q
+                                .bind(vault)
+                                .bind(dst_base)
+                                .bind(dst_base_md)
+                                .bind(vault)
+                                .bind(raw_target_base)
+                                .bind(target_lc.clone());
+                        }
                     }
                 }
             }
-        }
-        let rows = q
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(dberr("vault.search_filtered"))?;
+            q.bind(limit).bind(offset)
+        };
+
+        // For FTS queries, read the active slot & generation AND execute MATCH
+        // inside a single SQLite read transaction (consistent WAL snapshot) and
+        // retry on generation change if a swap+cleanup raced before MATCH.
+        let rows = if matches!(mode, SearchMode::Fts(_)) {
+            let mut attempt = 0u8;
+            loop {
+                attempt += 1;
+                let (slot_before, gen_before) = self.fts_active_slot_and_gen(vault).await;
+                #[cfg(test)]
+                {
+                    let pause = self
+                        .fts_search_pause
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if let Some((started, resume)) = pause {
+                        let _ = started.send(());
+                        let _ = resume.await;
+                    }
+                }
+                let mut tx = self
+                    .pool
+                    .begin()
+                    .await
+                    .map_err(dberr("vault.search_filtered.tx"))?;
+                let (tx_slot, tx_gen) = fts_active_slot_and_gen_conn(&mut tx, vault).await;
+                let use_slot = if tx_slot != slot_before || tx_gen != gen_before {
+                    tx_slot
+                } else {
+                    slot_before
+                };
+                let sql = run_once(use_slot);
+                let got = bind_query(&sql)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(dberr("vault.search_filtered"))?;
+                let _ = tx.commit().await;
+                let (slot_after, gen_after) = self.fts_active_slot_and_gen(vault).await;
+                if (slot_after != use_slot || gen_after != tx_gen) && attempt < 3 {
+                    continue;
+                }
+                break got;
+            }
+        } else {
+            let sql = run_once(FtsSlot::Blue);
+            bind_query(&sql)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(dberr("vault.search_filtered"))?
+        };
         Ok(rows
             .iter()
             .map(|r| {
@@ -1708,6 +1804,32 @@ impl Store {
         )
         .execute(&self.pool)
         .await?;
+        // Blue/green partner slot for zero-downtime atomic index rebuilds (OT-31.03).
+        sqlx::query(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS vault_fts2_b USING fts5(\
+             title, body, content='', contentless_delete=1, \
+             tokenize='unicode61 remove_diacritics 2')",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS vault_fts2_b_docs (rid INTEGER PRIMARY KEY, \
+             vault_id INTEGER NOT NULL, path TEXT NOT NULL, UNIQUE (vault_id, path))",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS vault_fts2_meta (\
+             vault_id INTEGER PRIMARY KEY, \
+             active_slot INTEGER NOT NULL DEFAULT 0, \
+             active_gen INTEGER NOT NULL DEFAULT 1, \
+             active_built_at TEXT NOT NULL, \
+             stage_slot INTEGER, \
+             stage_gen INTEGER, \
+             stage_started_at TEXT)",
+        )
+        .execute(&self.pool)
+        .await?;
         self.retire_legacy_fts().await?;
         Ok(true)
     }
@@ -1735,6 +1857,15 @@ impl Store {
         sqlx::query("DELETE FROM vault_fts2_docs")
             .execute(&mut *tx)
             .await?;
+        sqlx::query("INSERT INTO vault_fts2_b(vault_fts2_b) VALUES('delete-all')")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM vault_fts2_b_docs")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM vault_fts2_meta")
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DROP TABLE vault_fts")
             .execute(&mut *tx)
             .await?;
@@ -1748,6 +1879,203 @@ impl Store {
              the v2 index is rebuilt from the notes in the background"
         );
         Ok(())
+    }
+
+    pub(crate) async fn fts_meta(
+        &self,
+        vault: i64,
+    ) -> std::result::Result<Option<FtsMeta>, sqlx::Error> {
+        let row = sqlx::query(
+            "SELECT active_slot, active_gen, active_built_at, stage_slot, stage_gen \
+             FROM vault_fts2_meta WHERE vault_id = ?",
+        )
+        .bind(vault)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| FtsMeta {
+            active_slot: FtsSlot::from_i64(r.get("active_slot")),
+            active_gen: r.get("active_gen"),
+            active_built_at: r.get("active_built_at"),
+            stage_slot: r.get::<Option<i64>, _>("stage_slot").map(FtsSlot::from_i64),
+            stage_gen: r.get("stage_gen"),
+        }))
+    }
+
+    pub(crate) async fn fts_active_slot(&self, vault: i64) -> FtsSlot {
+        self.fts_active_slot_and_gen(vault).await.0
+    }
+
+    pub(crate) async fn fts_active_slot_and_gen(&self, vault: i64) -> (FtsSlot, i64) {
+        sqlx::query("SELECT active_slot, active_gen FROM vault_fts2_meta WHERE vault_id = ?")
+            .bind(vault)
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten()
+            .map(|r| (FtsSlot::from_i64(r.get("active_slot")), r.get("active_gen")))
+            .unwrap_or((FtsSlot::Blue, 0))
+    }
+
+    /// Record that `slot` is the complete active index for `vault`.
+    pub(crate) async fn fts_mark_active_complete(
+        &self,
+        vault: i64,
+        slot: FtsSlot,
+    ) -> std::result::Result<FtsMeta, sqlx::Error> {
+        let built_at = now();
+        sqlx::query(
+            "INSERT INTO vault_fts2_meta \
+             (vault_id, active_slot, active_gen, active_built_at, stage_slot, stage_gen, stage_started_at) \
+             VALUES (?, ?, 1, ?, NULL, NULL, NULL) \
+             ON CONFLICT(vault_id) DO UPDATE SET \
+             active_slot = excluded.active_slot, \
+             active_built_at = excluded.active_built_at, \
+             stage_slot = NULL, stage_gen = NULL, stage_started_at = NULL",
+        )
+        .bind(vault)
+        .bind(slot.as_i64())
+        .bind(&built_at)
+        .execute(&self.pool)
+        .await?;
+        self.fts_meta(vault).await?.ok_or(sqlx::Error::RowNotFound)
+    }
+
+    /// Start a blue/green rebuild into the inactive slot, keeping the active
+    /// slot completely intact and serving active searches with its recorded age.
+    pub(crate) async fn fts_begin_stage_rebuild(
+        &self,
+        vault: i64,
+    ) -> std::result::Result<(FtsMeta, FtsSlot, i64), sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        let existing = sqlx::query(
+            "SELECT active_slot, active_gen, active_built_at, stage_gen \
+             FROM vault_fts2_meta WHERE vault_id = ?",
+        )
+        .bind(vault)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (active_slot, active_gen, active_built_at, prev_stage_gen) = match existing {
+            Some(r) => (
+                FtsSlot::from_i64(r.get("active_slot")),
+                r.get::<i64, _>("active_gen"),
+                r.get::<String, _>("active_built_at"),
+                r.get::<Option<i64>, _>("stage_gen"),
+            ),
+            None => {
+                let ts = now();
+                sqlx::query(
+                    "INSERT INTO vault_fts2_meta (vault_id, active_slot, active_gen, active_built_at) \
+                     VALUES (?, 0, 1, ?)",
+                )
+                .bind(vault)
+                .bind(&ts)
+                .execute(&mut *tx)
+                .await?;
+                (FtsSlot::Blue, 1, ts, None)
+            }
+        };
+        let stage_slot = active_slot.other();
+        let stage_gen = active_gen.max(prev_stage_gen.unwrap_or(0)) + 1;
+        let started_at = now();
+        fts_clear_slot_conn(&mut tx, stage_slot, vault).await?;
+        sqlx::query(
+            "UPDATE vault_fts2_meta SET stage_slot = ?, stage_gen = ?, stage_started_at = ? \
+             WHERE vault_id = ?",
+        )
+        .bind(stage_slot.as_i64())
+        .bind(stage_gen)
+        .bind(&started_at)
+        .bind(vault)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let meta = FtsMeta {
+            active_slot,
+            active_gen,
+            active_built_at,
+            stage_slot: Some(stage_slot),
+            stage_gen: Some(stage_gen),
+        };
+        Ok((meta, stage_slot, stage_gen))
+    }
+
+    /// Atomically swap the completed staging slot to become the active slot.
+    /// Returns the retired slot so the caller can clean it up out-of-band.
+    pub(crate) async fn fts_commit_stage_swap(
+        &self,
+        vault: i64,
+        expected_stage_slot: FtsSlot,
+        expected_stage_gen: i64,
+    ) -> std::result::Result<Option<FtsSlot>, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            "SELECT active_slot, stage_slot, stage_gen FROM vault_fts2_meta WHERE vault_id = ?",
+        )
+        .bind(vault)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        let old_active = FtsSlot::from_i64(row.get("active_slot"));
+        let cur_stage_slot = row
+            .get::<Option<i64>, _>("stage_slot")
+            .map(FtsSlot::from_i64);
+        let cur_stage_gen: Option<i64> = row.get("stage_gen");
+        if cur_stage_slot != Some(expected_stage_slot) || cur_stage_gen != Some(expected_stage_gen)
+        {
+            tx.commit().await?;
+            return Ok(None);
+        }
+        // Confirm complete staging coverage inside the swap transaction: if any
+        // FTS-eligible note is missing from the staging slot (e.g. due to a
+        // transient read failure), refuse the swap and keep the complete
+        // serving slot active while unreadable notes await retry (OT-31.03).
+        let stage_docs = expected_stage_slot.docs_table();
+        let missing_sql = format!(
+            "SELECT COUNT(*) FROM vault_notes n \
+             WHERE n.vault_id = ? AND n.size <= ? \
+               AND NOT EXISTS (\
+                 SELECT 1 FROM {stage_docs} d \
+                 WHERE d.vault_id = n.vault_id AND d.path = n.path\
+               )"
+        );
+        let missing_in_stage: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(missing_sql.as_str()))
+            .bind(vault)
+            .bind(crate::scan::MAX_FTS_BYTES as i64)
+            .fetch_one(&mut *tx)
+            .await?;
+        if missing_in_stage > 0 {
+            tx.commit().await?;
+            return Ok(None);
+        }
+        let built_at = now();
+        sqlx::query(
+            "UPDATE vault_fts2_meta \
+             SET active_slot = ?, active_gen = ?, active_built_at = ?, \
+                 stage_slot = NULL, stage_gen = NULL, stage_started_at = NULL \
+             WHERE vault_id = ?",
+        )
+        .bind(expected_stage_slot.as_i64())
+        .bind(expected_stage_gen)
+        .bind(&built_at)
+        .bind(vault)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Some(old_active))
+    }
+
+    /// Clear only one slot for one vault (used for staging reset or post-swap cleanup).
+    pub(crate) async fn fts_clear_slot(
+        &self,
+        vault: i64,
+        slot: FtsSlot,
+    ) -> std::result::Result<(), sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        fts_clear_slot_conn(&mut tx, slot, vault).await?;
+        tx.commit().await
     }
 
     pub async fn fts_index(&self, vault: i64, path: &str, title: &str, body: &str) {
@@ -1769,6 +2097,37 @@ impl Store {
         if fts_del_conn(&mut tx, vault, path).await.is_ok() {
             let _ = tx.commit().await;
         }
+    }
+
+    /// Notes for OKF code-change impact tracing: keyset-paginated batch carrying
+    /// `path`, `title`, `okf_type`, `frontmatter_json`, and `reserved`.
+    pub async fn okf_claim_rows_batch(
+        &self,
+        vault: i64,
+        after_path: &str,
+        limit: i64,
+    ) -> Result<Vec<OkfClaimRow>> {
+        let rows = sqlx::query(
+            "SELECT path, title, okf_type, frontmatter_json, reserved \
+             FROM vault_notes \
+             WHERE vault_id = ? AND path > ? ORDER BY path LIMIT ?",
+        )
+        .bind(vault)
+        .bind(after_path)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("vault.okf_claim_rows_batch"))?;
+        Ok(rows
+            .iter()
+            .map(|r| OkfClaimRow {
+                path: r.get("path"),
+                title: r.get("title"),
+                okf_type: r.get("okf_type"),
+                frontmatter_json: r.get("frontmatter_json"),
+                reserved: r.get::<i64, _>("reserved") != 0,
+            })
+            .collect())
     }
 
     /// Notes for OKF validation: bounded keyset page so large vaults don't
@@ -1878,6 +2237,152 @@ impl Store {
             .map(|r| (r.get("path"), r.get("title"), r.get("description")))
             .collect())
     }
+
+    /// Ensure the derived note-readership table exists (OT-31.06). Stored as a
+    /// self-initializing table so older builds roll back safely.
+    async fn ensure_read_stats_table(&self) -> Result<()> {
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS vault_note_reads (\
+             id INTEGER PRIMARY KEY AUTOINCREMENT, \
+             vault_id INTEGER NOT NULL, \
+             path TEXT NOT NULL, \
+             read_at TEXT NOT NULL)",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(dberr("vault.reads.table"))?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_vault_note_reads_vp \
+             ON vault_note_reads (vault_id, path, read_at)",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(dberr("vault.reads.index"))?;
+        Ok(())
+    }
+
+    /// Record a readership event for `path` inside `vault` (OT-31.06).
+    pub async fn record_note_read(&self, vault: i64, path: &str, at: Option<&str>) -> Result<()> {
+        self.ensure_read_stats_table().await?;
+        let ts = at.map(str::to_string).unwrap_or_else(now);
+        sqlx::query("INSERT INTO vault_note_reads (vault_id, path, read_at) VALUES (?, ?, ?)")
+            .bind(vault)
+            .bind(path)
+            .bind(ts)
+            .execute(&self.pool)
+            .await
+            .map_err(dberr("vault.reads.insert"))?;
+        Ok(())
+    }
+
+    /// Return `(total_reads, recent_reads, last_read_at)` per note path.
+    pub async fn note_read_stats(
+        &self,
+        vault: i64,
+        recent_since: &str,
+    ) -> Result<std::collections::HashMap<String, (i64, i64, Option<String>)>> {
+        self.ensure_read_stats_table().await?;
+        let rows = sqlx::query(
+            "SELECT path, \
+                    COUNT(*) AS total_reads, \
+                    SUM(CASE WHEN read_at >= ? THEN 1 ELSE 0 END) AS recent_reads, \
+                    MAX(read_at) AS last_read_at \
+             FROM vault_note_reads \
+             WHERE vault_id = ? \
+             GROUP BY path",
+        )
+        .bind(recent_since)
+        .bind(vault)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("vault.reads.stats"))?;
+        let mut out = std::collections::HashMap::with_capacity(rows.len());
+        for r in rows {
+            out.insert(
+                r.get("path"),
+                (
+                    r.get("total_reads"),
+                    r.get::<Option<i64>, _>("recent_reads").unwrap_or(0),
+                    r.get("last_read_at"),
+                ),
+            );
+        }
+        Ok(out)
+    }
+
+    /// Return all notes `(path, title, frontmatter_json, reserved)` in a vault.
+    pub async fn all_note_frontmatters(
+        &self,
+        vault: i64,
+    ) -> Result<Vec<(String, String, String, bool)>> {
+        let rows = sqlx::query(
+            "SELECT path, title, frontmatter_json, reserved \
+             FROM vault_notes WHERE vault_id = ? ORDER BY path",
+        )
+        .bind(vault)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("vault.all_note_frontmatters"))?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                (
+                    r.get("path"),
+                    r.get("title"),
+                    r.get("frontmatter_json"),
+                    r.get::<i64, _>("reserved") != 0,
+                )
+            })
+            .collect())
+    }
+
+    /// Return all links `(src_path, raw_target, dst_path, kind)` for a vault.
+    pub async fn all_links_with_kind(
+        &self,
+        vault: i64,
+    ) -> Result<Vec<(String, String, Option<String>, String)>> {
+        let rows = sqlx::query(
+            "SELECT src_path, raw_target, dst_path, kind \
+             FROM vault_links WHERE vault_id = ? ORDER BY src_path, raw_target",
+        )
+        .bind(vault)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("vault.all_links_with_kind"))?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                (
+                    r.get("src_path"),
+                    r.get("raw_target"),
+                    r.get("dst_path"),
+                    r.get("kind"),
+                )
+            })
+            .collect())
+    }
+
+    /// Return non-reserved notes that have zero incoming resolved links (OT-31.06).
+    pub async fn orphan_notes(&self, vault: i64) -> Result<Vec<(String, String, String)>> {
+        let rows = sqlx::query(
+            "SELECT n.path, n.title, n.frontmatter_json \
+             FROM vault_notes n \
+             WHERE n.vault_id = ? AND n.reserved = 0 \
+               AND NOT EXISTS (\
+                 SELECT 1 FROM vault_links l \
+                 WHERE l.vault_id = n.vault_id AND l.dst_path = n.path AND l.src_path != n.path\
+               ) \
+             ORDER BY n.path",
+        )
+        .bind(vault)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("vault.orphan_notes"))?;
+        Ok(rows
+            .iter()
+            .map(|r| (r.get("path"), r.get("title"), r.get("frontmatter_json")))
+            .collect())
+    }
 }
 
 pub struct OkfNoteRow {
@@ -1890,42 +2395,164 @@ pub struct OkfNoteRow {
     pub parse_error: bool,
 }
 
+pub struct OkfClaimRow {
+    pub path: String,
+    pub title: String,
+    pub okf_type: Option<String>,
+    pub frontmatter_json: String,
+    pub reserved: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FtsSlot {
+    Blue = 0,
+    Green = 1,
+}
+
+impl FtsSlot {
+    pub(crate) fn from_i64(v: i64) -> Self {
+        if v == 1 {
+            Self::Green
+        } else {
+            Self::Blue
+        }
+    }
+
+    pub(crate) fn as_i64(self) -> i64 {
+        match self {
+            Self::Blue => 0,
+            Self::Green => 1,
+        }
+    }
+
+    pub(crate) fn other(self) -> Self {
+        match self {
+            Self::Blue => Self::Green,
+            Self::Green => Self::Blue,
+        }
+    }
+
+    pub(crate) fn fts_table(self) -> &'static str {
+        match self {
+            Self::Blue => "vault_fts2",
+            Self::Green => "vault_fts2_b",
+        }
+    }
+
+    pub(crate) fn docs_table(self) -> &'static str {
+        match self {
+            Self::Blue => "vault_fts2_docs",
+            Self::Green => "vault_fts2_b_docs",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FtsMeta {
+    pub active_slot: FtsSlot,
+    pub active_gen: i64,
+    pub active_built_at: String,
+    pub stage_slot: Option<FtsSlot>,
+    pub stage_gen: Option<i64>,
+}
+
 /// Escape a LIKE pattern for `ESCAPE '\\'` — the one shared helper (backslash
 /// first, then `%` and `_`), re-exported so callers here keep their path.
 pub use otto_state::like_escape;
 
-/// Replace one note's FTS row through the doc map (see
-/// [`Store::ensure_fts`]): the map row keeps its rowid, the contentless row
-/// is deleted and re-inserted under it. Never scans the index.
-pub(crate) async fn fts_put_conn(
+async fn fts_slots_for_conn(
     conn: &mut sqlx::SqliteConnection,
+    vault: i64,
+) -> (FtsSlot, Option<FtsSlot>) {
+    let row = sqlx::query("SELECT active_slot, stage_slot FROM vault_fts2_meta WHERE vault_id = ?")
+        .bind(vault)
+        .fetch_optional(&mut *conn)
+        .await
+        .ok()
+        .flatten();
+    match row {
+        Some(r) => (
+            FtsSlot::from_i64(r.get("active_slot")),
+            r.get::<Option<i64>, _>("stage_slot").map(FtsSlot::from_i64),
+        ),
+        None => (FtsSlot::Blue, None),
+    }
+}
+
+pub(crate) async fn fts_active_slot_and_gen_conn(
+    conn: &mut sqlx::SqliteConnection,
+    vault: i64,
+) -> (FtsSlot, i64) {
+    sqlx::query("SELECT active_slot, active_gen FROM vault_fts2_meta WHERE vault_id = ?")
+        .bind(vault)
+        .fetch_optional(&mut *conn)
+        .await
+        .ok()
+        .flatten()
+        .map(|r| (FtsSlot::from_i64(r.get("active_slot")), r.get("active_gen")))
+        .unwrap_or((FtsSlot::Blue, 0))
+}
+
+pub(crate) async fn fts_clear_slot_conn(
+    conn: &mut sqlx::SqliteConnection,
+    slot: FtsSlot,
+    vault: i64,
+) -> std::result::Result<(), sqlx::Error> {
+    let fts_tbl = slot.fts_table();
+    let docs_tbl = slot.docs_table();
+    let del_fts = format!(
+        "DELETE FROM {fts_tbl} WHERE rowid IN (SELECT rid FROM {docs_tbl} WHERE vault_id = ?)"
+    );
+    let del_docs = format!("DELETE FROM {docs_tbl} WHERE vault_id = ?");
+    sqlx::query(sqlx::AssertSqlSafe(del_fts.as_str()))
+        .bind(vault)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(del_docs.as_str()))
+        .bind(vault)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Replace one note's FTS row in an explicit `slot` (`Blue` or `Green`).
+pub(crate) async fn fts_put_slot_conn(
+    conn: &mut sqlx::SqliteConnection,
+    slot: FtsSlot,
     vault: i64,
     path: &str,
     title: &str,
     body: &str,
 ) -> std::result::Result<(), sqlx::Error> {
-    let rid: Option<i64> =
-        sqlx::query_scalar("SELECT rid FROM vault_fts2_docs WHERE vault_id = ? AND path = ?")
-            .bind(vault)
-            .bind(path)
-            .fetch_optional(&mut *conn)
-            .await?;
+    let fts_tbl = slot.fts_table();
+    let docs_tbl = slot.docs_table();
+    let sel_sql = format!("SELECT rid FROM {docs_tbl} WHERE vault_id = ? AND path = ?");
+    let rid: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(sel_sql.as_str()))
+        .bind(vault)
+        .bind(path)
+        .fetch_optional(&mut *conn)
+        .await?;
     let rid = match rid {
         Some(rid) => {
-            sqlx::query("DELETE FROM vault_fts2 WHERE rowid = ?")
+            let del_sql = format!("DELETE FROM {fts_tbl} WHERE rowid = ?");
+            sqlx::query(sqlx::AssertSqlSafe(del_sql.as_str()))
                 .bind(rid)
                 .execute(&mut *conn)
                 .await?;
             rid
         }
-        None => sqlx::query("INSERT INTO vault_fts2_docs (vault_id, path) VALUES (?, ?)")
-            .bind(vault)
-            .bind(path)
-            .execute(&mut *conn)
-            .await?
-            .last_insert_rowid(),
+        None => {
+            let ins_doc = format!("INSERT INTO {docs_tbl} (vault_id, path) VALUES (?, ?)");
+            sqlx::query(sqlx::AssertSqlSafe(ins_doc.as_str()))
+                .bind(vault)
+                .bind(path)
+                .execute(&mut *conn)
+                .await?
+                .last_insert_rowid()
+        }
     };
-    sqlx::query("INSERT INTO vault_fts2 (rowid, title, body) VALUES (?, ?, ?)")
+    let ins_fts = format!("INSERT INTO {fts_tbl} (rowid, title, body) VALUES (?, ?, ?)");
+    sqlx::query(sqlx::AssertSqlSafe(ins_fts.as_str()))
         .bind(rid)
         .bind(title)
         .bind(body)
@@ -1934,27 +2561,63 @@ pub(crate) async fn fts_put_conn(
     Ok(())
 }
 
-/// Drop one note's FTS row by rowid (and its map row).
+/// Replace one note's FTS row through the doc map (see
+/// [`Store::ensure_fts`]): writes to the vault's active slot and, when a
+/// blue/green rebuild is in flight, keeps the staging slot in sync too.
+pub(crate) async fn fts_put_conn(
+    conn: &mut sqlx::SqliteConnection,
+    vault: i64,
+    path: &str,
+    title: &str,
+    body: &str,
+) -> std::result::Result<(), sqlx::Error> {
+    let (active, stage) = fts_slots_for_conn(conn, vault).await;
+    fts_put_slot_conn(conn, active, vault, path, title, body).await?;
+    if let Some(stage_slot) = stage.filter(|s| *s != active) {
+        let _ = fts_put_slot_conn(conn, stage_slot, vault, path, title, body).await;
+    }
+    Ok(())
+}
+
+async fn fts_del_slot_conn(
+    conn: &mut sqlx::SqliteConnection,
+    slot: FtsSlot,
+    vault: i64,
+    path: &str,
+) -> std::result::Result<(), sqlx::Error> {
+    let fts_tbl = slot.fts_table();
+    let docs_tbl = slot.docs_table();
+    let sel_sql = format!("SELECT rid FROM {docs_tbl} WHERE vault_id = ? AND path = ?");
+    let rid: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(sel_sql.as_str()))
+        .bind(vault)
+        .bind(path)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if let Some(rid) = rid {
+        let del_fts = format!("DELETE FROM {fts_tbl} WHERE rowid = ?");
+        let del_doc = format!("DELETE FROM {docs_tbl} WHERE rid = ?");
+        sqlx::query(sqlx::AssertSqlSafe(del_fts.as_str()))
+            .bind(rid)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query(sqlx::AssertSqlSafe(del_doc.as_str()))
+            .bind(rid)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Drop one note's FTS row by rowid (and its map row) from both slots.
 async fn fts_del_conn(
     conn: &mut sqlx::SqliteConnection,
     vault: i64,
     path: &str,
 ) -> std::result::Result<(), sqlx::Error> {
-    let rid: Option<i64> =
-        sqlx::query_scalar("SELECT rid FROM vault_fts2_docs WHERE vault_id = ? AND path = ?")
-            .bind(vault)
-            .bind(path)
-            .fetch_optional(&mut *conn)
-            .await?;
-    if let Some(rid) = rid {
-        sqlx::query("DELETE FROM vault_fts2 WHERE rowid = ?")
-            .bind(rid)
-            .execute(&mut *conn)
-            .await?;
-        sqlx::query("DELETE FROM vault_fts2_docs WHERE rid = ?")
-            .bind(rid)
-            .execute(&mut *conn)
-            .await?;
+    let (active, stage) = fts_slots_for_conn(conn, vault).await;
+    fts_del_slot_conn(conn, active, vault, path).await?;
+    if let Some(stage_slot) = stage.filter(|s| *s != active) {
+        let _ = fts_del_slot_conn(conn, stage_slot, vault, path).await;
     }
     Ok(())
 }

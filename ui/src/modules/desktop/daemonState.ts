@@ -7,8 +7,63 @@
 // (`launchctl kickstart -k`, or a reinstall when the job isn't loaded) and
 // Reinstall after a failed install.
 //
-// Self-contained (no relative imports) so `node --test` can load it. Every
+// Uses type-only imports so `node --test` can load it. Every
 // call is a no-op outside the Rune shell.
+
+export type LockHolderState =
+  | 'none'
+  | 'active_current'
+  | 'active_other_build'
+  | 'stale_dead_pid'
+  | 'draining';
+
+/** Mirrors `supervisor::DaemonLockDiagnosis` (OT-38.08). */
+export interface DaemonLockDiagnosis {
+  state: LockHolderState;
+  lock_path: string;
+  holder_pid?: number | null;
+  holder_version?: string | null;
+  holder_age_secs?: number | null;
+  process_alive: boolean;
+  safe_to_recover: boolean;
+  explanation: string;
+  recommended_action: string;
+}
+
+export type SidecarStaleReason =
+  | 'binary_mismatch'
+  | 'version_skew'
+  | 'foreign_install_path';
+
+/** Mirrors `supervisor::SidecarStatus` (OT-38.09). */
+export interface SidecarStatus {
+  stale: boolean;
+  reason?: SidecarStaleReason | null;
+  bundled_path?: string | null;
+  installed_path?: string | null;
+  running_version?: string | null;
+  app_version: string;
+  detail: string;
+}
+
+/** Mirrors `quit::QuitBlocker` (OT-38.19). */
+export interface QuitBlocker {
+  id: string;
+  kind: string;
+  label: string;
+  cancellable: boolean;
+  detail?: string | null;
+}
+
+/** Mirrors `quit::QuitBlockerReport` (OT-38.19). */
+export interface QuitBlockerReport {
+  can_quit_cleanly: boolean;
+  blockers: QuitBlocker[];
+  summary: string;
+}
+
+import type { RemoteClientVersionMismatch } from '../../lib/wsReliability.ts';
+export type { RemoteClientVersionMismatch } from '../../lib/wsReliability.ts';
 
 /** Mirrors `supervisor::DaemonReport`. */
 export interface DaemonReport {
@@ -17,6 +72,10 @@ export interface DaemonReport {
   daemon_version: string | null;
   app_version: string;
   detail: string;
+  api_version?: number | null;
+  expected_api_version?: number | null;
+  lock_diagnosis?: DaemonLockDiagnosis | null;
+  sidecar_status?: SidecarStatus | null;
 }
 
 const inDesktop = (): boolean =>
@@ -28,6 +87,90 @@ export function offlineDetail(report: DaemonReport | null): string | null {
   if (!report || report.healthy) return null;
   const detail = report.detail.trim();
   return detail || null;
+}
+
+/** True when the daemon reports an API contract version incompatible with this desktop build. */
+export function apiIncompatible(report: DaemonReport | null): boolean {
+  if (!report) return false;
+  if (report.api_version == null || report.expected_api_version == null) return false;
+  return report.api_version !== report.expected_api_version;
+}
+
+/** Human-readable desktop/daemon version or UI API incompatibility diagnosis (OT-38.02). */
+export function versionMismatchDetail(report: DaemonReport | null): string | null {
+  if (!report) return null;
+  if (apiIncompatible(report)) {
+    return `Incompatible UI API: desktop expects v${report.expected_api_version}, daemon reported v${report.api_version}. Reinstall or roll back the app.`;
+  }
+  if (
+    report.healthy &&
+    report.daemon_version &&
+    report.app_version &&
+    report.daemon_version !== report.app_version
+  ) {
+    return `Version mismatch: desktop is ${report.app_version}, daemon is ${report.daemon_version}. Restart or reinstall the daemon.`;
+  }
+  return null;
+}
+
+/** Plain-English explanation of why the daemon lock is still held (OT-38.08). */
+export function lockDiagnosisDetail(report: DaemonReport | null): string | null {
+  const lock = report?.lock_diagnosis;
+  if (!lock || lock.state === 'none') return null;
+  const action = lock.recommended_action.trim();
+  return action ? `${lock.explanation} ${action}` : lock.explanation;
+}
+
+/** True when a stale sidecar from another installed build was detected (OT-38.09). */
+export function hasStaleSidecar(report: DaemonReport | null): boolean {
+  return Boolean(report?.sidecar_status?.stale);
+}
+
+/** Plain-English explanation of a stale sidecar from another build (OT-38.09). */
+export function staleSidecarDetail(report: DaemonReport | null): string | null {
+  if (!report?.sidecar_status?.stale) return null;
+  return report.sidecar_status.detail.trim() || null;
+}
+
+/** Evaluate whether a remote web client's version or API contract differs from
+ *  the running daemon (OT-38.10). */
+export function evaluateRemoteClientVersion(
+  clientVersion: string | null,
+  daemonVersion: string,
+  clientApiVersion: number | null = null,
+  daemonApiVersion = 1,
+): RemoteClientVersionMismatch | null {
+  if (clientApiVersion != null && clientApiVersion !== daemonApiVersion) {
+    return {
+      client_version: clientVersion,
+      daemon_version: daemonVersion,
+      client_api_version: clientApiVersion,
+      daemon_api_version: daemonApiVersion,
+      severity: 'breaking',
+      detail: `Remote web client API v${clientApiVersion} is incompatible with daemon API v${daemonApiVersion}.`,
+      action: 'Hard-reload the browser tab to load the matching web client.',
+    };
+  }
+  const cleanClient = clientVersion?.trim() ?? '';
+  const cleanDaemon = daemonVersion.trim();
+  if (cleanClient && cleanDaemon && cleanClient !== cleanDaemon) {
+    return {
+      client_version: cleanClient,
+      daemon_version: cleanDaemon,
+      client_api_version: clientApiVersion,
+      daemon_api_version: daemonApiVersion,
+      severity: 'minor',
+      detail: `Remote web client v${cleanClient} differs from daemon v${cleanDaemon}.`,
+      action: 'Reload the page to sync UI assets with the running daemon.',
+    };
+  }
+  return null;
+}
+
+/** Summarize active background tasks preventing normal quit (OT-38.19). */
+export function quitBlockersDetail(report: QuitBlockerReport | null): string | null {
+  if (!report || report.can_quit_cleanly || report.blockers.length === 0) return null;
+  return report.summary.trim() || null;
 }
 
 /** The last install/bootstrap attempt failed: offer Reinstall. */
@@ -66,6 +209,15 @@ export const daemonSupervisor = {
   /** Rewrite the launchd plist and bootstrap again. */
   reinstall: (): Promise<string | null> =>
     inDesktop() ? invoke<string>('daemon_install') : Promise.resolve(null),
+  /** Explain why a daemon lock file is still held (OT-38.08). */
+  lockDiagnosis: (): Promise<DaemonLockDiagnosis | null> =>
+    inDesktop() ? invoke<DaemonLockDiagnosis>('daemon_lock_diagnosis') : Promise.resolve(null),
+  /** Detect a stale sidecar installed from another build (OT-38.09). */
+  sidecarStatus: (): Promise<SidecarStatus | null> =>
+    inDesktop() ? invoke<SidecarStatus>('daemon_sidecar_status') : Promise.resolve(null),
+  /** Identify background work preventing normal quit (OT-38.19). */
+  quitBlockers: (): Promise<QuitBlockerReport | null> =>
+    inDesktop() ? invoke<QuitBlockerReport>('quit_blockers') : Promise.resolve(null),
 };
 
 /** Listen immediately and query the current state for a window opened after

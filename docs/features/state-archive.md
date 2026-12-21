@@ -22,7 +22,7 @@ Archives contain private free-form documents and histories. A user-written promp
 
 ## Restore behavior
 
-An archive must match the installed database migration version. Restore validates its table/column names, explicit primary keys, root ownership, relative paths, file sizes/encoding/hashes, SQLite CHECK/NOT NULL constraints, and deferred foreign keys before publishing files. The preview simulates inserts in a rolled-back transaction and reports counts, conflicts, exclusions, reconnect notices, and validation failures.
+Archives from known older migrations must pass an isolated rehearsal against the installed database schema. See [recovery options](../contracts/storage-recovery.md). Restore validates its table/column names, explicit primary keys, root ownership, relative paths, file sizes/encoding/hashes, SQLite CHECK/NOT NULL constraints, and deferred foreign keys before publishing files. The preview simulates inserts in a rolled-back transaction and reports counts, conflicts, exclusions, reconnect notices, and validation failures.
 
 `abort` refuses any existing primary/unique key or destination file. `skip_existing` keeps existing records and files. Existing Canvas, Product attachment/story, session-transcript, and Vault owners also retain their associated assets. There is no replace or delete mode. Existing users with the same username are mapped to their local IDs; their credentials and permissions are retained. Newly imported users are disabled and have no password or root role. Imported services/schedules are disabled, active runs are marked interrupted/error, and approvals expire; restore does not launch agents, sessions, workflows, or remote operations.
 

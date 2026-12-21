@@ -3,6 +3,7 @@
   // Inline prefix-filter for a Redis keyspace node. Typing a prefix + Enter
   // re-scans the keyspace with `MATCH <prefix>*` (bounded server-side) so huge
   // databases load a narrow, responsive set instead of every key.
+  import { redisCoverage } from './grid-inspection';
   import Icon from '../../lib/components/Icon.svelte';
   import { database } from '../../lib/stores/database.svelte';
   import type { SchemaNode } from '../../lib/api/types';
@@ -18,6 +19,7 @@
     draft = active;
   });
 
+  const coverage = $derived(redisCoverage(node.detail, database.childrenOf(node.id) ?? [], !!active));
   function apply(): void {
     void database.applyNodeFilter(node, draft);
   }
@@ -47,10 +49,12 @@
     </button>
   {/if}
   </div>
+  {#if coverage}<small title="SCAN is a sample. Concurrent changes may skip or repeat keys. Refresh the keyspace to update the count.">{coverage} · live estimate</small>{/if}
 </div>
 
 <style>
   /* An inline row of the schema tree, indented to its key's level: the shared quiet field (app.css .side-search). */
+  small { font-size: var(--fs-xs); color: var(--text-dim); }
   .kf {
     padding-block: 2px;
     padding-inline-end: 6px;

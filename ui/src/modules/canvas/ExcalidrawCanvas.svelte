@@ -28,6 +28,7 @@
   import { ui } from '../../lib/stores/ui.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import type { CanvasDoc } from '../../lib/canvas/types';
+  import { routeArrows } from './excalidrawArrows';
   import { docFromAssist } from './assistDoc';
   import {
     buildExcalidrawElements,
@@ -47,6 +48,7 @@
   import { copyText } from '../../lib/clipboard';
   import { filesForSave, releaseFiles, resolveFiles, sha256Hex } from './canvasFiles';
   import type { ExFile } from './canvasFileRefs';
+  import { mergeExcalidrawRegeneration, type CanvasRegionBounds } from './canvasOps';
 
   interface Props {
     readonly?: boolean;
@@ -88,67 +90,6 @@
   // images don't outlive it (unless another open board uses them).
   const fileOwner = {};
   const inlineOf = new WeakMap<CanvasDoc, ExFile[]>();
-
-  function center(e: ExcalidrawElementLike): { x: number; y: number } {
-    return {
-      x: (Number(e.x) || 0) + (Number(e.width) || 0) / 2,
-      y: (Number(e.y) || 0) + (Number(e.height) || 0) / 2,
-    };
-  }
-
-  // Route arrows that the agent left as id-only (`start:{id}`/`end:{id}` with no
-  // geometry) — without this they (and their labels) collapse onto (0,0) when the
-  // scene goes through restoreElements (which doesn't auto-route). Give each such
-  // arrow explicit x/y + points between the two nodes' centres + bindings, and pull
-  // any bound text onto the arrow midpoint.
-  function routeArrows(els: ExcalidrawElementLike[]): ExcalidrawElementLike[] {
-    const byId = new Map<string, ExcalidrawElementLike>();
-    for (const e of els) if (e && typeof e.id === 'string') byId.set(e.id, e);
-    for (const a of els) {
-      if (!a || a.type !== 'arrow') continue;
-      const last = Array.isArray(a.points) ? a.points[a.points.length - 1] : null;
-      const hasGeom = last && (Math.abs(last[0]) > 1 || Math.abs(last[1]) > 1);
-      const sid = a.start?.id ?? a.startBinding?.elementId;
-      const eid = a.end?.id ?? a.endBinding?.elementId;
-      if (hasGeom || !sid || !eid) continue;
-      const s = byId.get(sid);
-      const t = byId.get(eid);
-      if (!s || !t) continue;
-      const sc = center(s);
-      const tc = center(t);
-      a.x = Math.round(sc.x);
-      a.y = Math.round(sc.y);
-      a.points = [
-        [0, 0],
-        [Math.round(tc.x - sc.x), Math.round(tc.y - sc.y)],
-      ];
-      a.width = Math.abs(tc.x - sc.x);
-      a.height = Math.abs(tc.y - sc.y);
-      a.startBinding = { elementId: sid, focus: 0, gap: 4 };
-      a.endBinding = { elementId: eid, focus: 0, gap: 4 };
-      delete a.start;
-      delete a.end;
-    }
-    // RESCUE bound text (labels) that collapsed to ~(0,0): re-centre every bound
-    // text on its container (arrow midpoint, or shape centre). Fixes legacy full
-    // docs that an earlier converter scattered.
-    for (const e of els) {
-      if (!e || e.type !== 'text' || typeof e.containerId !== 'string') continue;
-      const c = byId.get(e.containerId);
-      if (!c) continue;
-      const w = Number(e.width) || 0;
-      const h = Number(e.height) || 0;
-      if (c.type === 'arrow' && Array.isArray(c.points)) {
-        const p = c.points[c.points.length - 1] ?? [0, 0];
-        e.x = Math.round((Number(c.x) || 0) + p[0] / 2 - w / 2);
-        e.y = Math.round((Number(c.y) || 0) + p[1] / 2 - h / 2);
-      } else if (Number.isFinite(c.width) && Number.isFinite(c.height)) {
-        e.x = Math.round((Number(c.x) || 0) + (Number(c.width) || 0) / 2 - w / 2);
-        e.y = Math.round((Number(c.y) || 0) + (Number(c.height) || 0) / 2 - h / 2);
-      }
-    }
-    return els;
-  }
 
   /** A scene-load fallback fired: tell the user once per scene (it used to
    *  be console-only, so a half-drawn board looked like a silent bug). */
@@ -288,6 +229,28 @@
     lastApplied = source;
   }
 
+  // OT-34.24: track node IDs manually repositioned by the user so partial
+  // regeneration preserves their coordinates and avoids overlaps.
+  const manuallyMovedIds = new Set<string>();
+  const knownNodePositions = new Map<string, { x: number; y: number }>();
+
+  function recordElementPositions(elements: readonly ExcalidrawElementLike[], detectMoves: boolean): void {
+    for (const raw of elements) {
+      const el = raw as Record<string, unknown>;
+      if (el.isDeleted === true || typeof el.id !== 'string') continue;
+      const x = typeof el.x === 'number' ? el.x : null;
+      const y = typeof el.y === 'number' ? el.y : null;
+      if (x == null || y == null) continue;
+      const cd = el.customData as Record<string, unknown> | undefined;
+      if (cd?.manuallyPositioned === true) manuallyMovedIds.add(el.id);
+      const prev = knownNodePositions.get(el.id);
+      if (detectMoves && prev && (Math.abs(prev.x - x) > 1 || Math.abs(prev.y - y) > 1)) {
+        manuallyMovedIds.add(el.id);
+      }
+      knownNodePositions.set(el.id, { x, y });
+    }
+  }
+
   /** Ask the agent to edit this scene's canvas.json. The server commits it +
    *  streams the edit over canvas_updated; the source effect reloads it. A
    *  stopped turn, or one that kept a save made while it ran, reloads that
@@ -296,6 +259,8 @@
     const p = prompt.trim();
     if (!p || generating) return false;
     generating = true;
+    const preGenSource = canvas.source ?? '';
+    const pinnedSnapshot = [...manuallyMovedIds];
     try {
       const res = await canvas.assist(p);
       // Read before finishAssistTurn: Undo must not restore the pre-turn board.
@@ -323,8 +288,18 @@
         else toasts.success('Ask Otto finished', 'The drawing was saved to the scene you asked from.');
         return true;
       }
+      // OT-34.24: preserve manually positioned nodes across partial regeneration
+      // and shift colliding newly generated nodes cleanly before persisting.
+      let mergedDoc = doc!;
+      if (!kept && pinnedSnapshot.length > 0 && preGenSource) {
+        const { source: mergedSrc, merge } = mergeExcalidrawRegeneration(preGenSource, src, pinnedSnapshot);
+        if (merge.preservedIds.length > 0 && mergedSrc !== src) {
+          mergedDoc = { ...mergedDoc, source: mergedSrc };
+          if (sceneId) void canvas.persistDoc(sceneId, mergedDoc, saveContext);
+        }
+      }
       // ingestDoc drops a source that is not the document saved during this turn.
-      const applied = canvas.ingestDoc(doc!, sceneId);
+      const applied = canvas.ingestDoc(mergedDoc, sceneId);
       if (kept) toasts.info('Saved changes kept', res.note || 'Your edits stay on the board.');
       else if (applied) toastAgentEdit(sceneId, 'Otto edited the canvas', res.note || 'Diagram updated.');
       void canvas.refreshSession();
@@ -339,6 +314,72 @@
   }
   export function isGenerating(): boolean {
     return generating;
+  }
+
+  /** OT-34.25: Return the bounding box & element IDs of the active selection. */
+  export function getSelectedRegion(): { bounds: CanvasRegionBounds; nodeIds: string[] } | null {
+    if (!excaliApi) return null;
+    const appState = excaliApi.getAppState?.() as Record<string, unknown> | undefined;
+    const selectedMap = (appState?.selectedElementIds ?? {}) as Record<string, boolean>;
+    const elements = excaliApi.getSceneElements();
+    const picked = elements.filter((raw) => {
+      const el = raw as Record<string, unknown>;
+      return el.isDeleted !== true && typeof el.id === 'string' && selectedMap[el.id];
+    });
+    if (picked.length === 0) return null;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    const nodeIds: string[] = [];
+    for (const raw of picked) {
+      const el = raw as Record<string, unknown>;
+      const x = Number(el.x ?? 0);
+      const y = Number(el.y ?? 0);
+      const w = Math.max(1, Number(el.width ?? 120));
+      const h = Math.max(1, Number(el.height ?? 60));
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x + w > maxX) maxX = x + w;
+      if (y + h > maxY) maxY = y + h;
+      if (typeof el.id === 'string') nodeIds.push(el.id);
+    }
+    if (!Number.isFinite(minX)) return null;
+    return {
+      bounds: {
+        x: Math.round(minX),
+        y: Math.round(minY),
+        width: Math.max(1, Math.round(maxX - minX)),
+        height: Math.max(1, Math.round(maxY - minY)),
+      },
+      nodeIds,
+    };
+  }
+
+  /** OT-34.25: Pan & highlight the target region when reopening a region deep link. */
+  export function focusRegion(region: CanvasRegionBounds): void {
+    if (!excaliApi) return;
+    const elements = excaliApi.getSceneElements();
+    const inside = elements.filter((raw) => {
+      const el = raw as Record<string, unknown>;
+      if (el.isDeleted === true || typeof el.id !== 'string') return false;
+      const x = Number(el.x ?? 0);
+      const y = Number(el.y ?? 0);
+      const w = Number(el.width ?? 0);
+      const h = Number(el.height ?? 0);
+      return x < region.x + region.width && x + w > region.x && y < region.y + region.height && y + h > region.y;
+    });
+    const apiAny = excaliApi as unknown as { scrollToContent?: (targets?: unknown, opts?: Record<string, unknown>) => void };
+    if (inside.length > 0 && typeof apiAny.scrollToContent === 'function') {
+      apiAny.scrollToContent(inside, { fitToContent: true, animate: true });
+    } else {
+      excaliApi.updateScene({
+        appState: {
+          scrollX: -(region.x - 80),
+          scrollY: -(region.y - 80),
+        } as unknown as ExcalidrawAppStateLike,
+      });
+    }
   }
 
   // Keep mounted Excalidraw in sync when the user switches light/dark scheme.
@@ -387,13 +428,14 @@
     const { files, inline } = filesForSave((excaliApi.getFiles?.() ?? {}) as Record<string, ExFile>, knownFiles, elements);
     const doc: CanvasDoc = {
       type: 'otto-canvas', version: 1, format: 'excalidraw',
+      ...(manuallyMovedIds.size > 0 ? { manual_positions: [...manuallyMovedIds] } : {}),
       source: JSON.stringify({
         type: 'excalidraw', version: 2, source: 'otto',
         elements,
         appState: { viewBackgroundColor: appState.viewBackgroundColor, gridSize: appState.gridSize ?? 20, gridModeEnabled: appState.gridModeEnabled ?? false },
         files,
       }),
-    };
+    } as CanvasDoc;
     if (inline.length) inlineOf.set(doc, inline);
     return doc;
   }
@@ -440,6 +482,7 @@
     if (suppressSave) {
       if (suppressSave === 'load' || baseline) {
         lastFingerprint = fp;
+        recordElementPositions(elements, false);
       } else if (!unchanged && !readonly && canvas.saveContext === saveContext && sceneId) {
         // User edit landed during a transient image/theme suppression window:
         // do not advance lastFingerprint so it is staged once suppression lifts.
@@ -449,7 +492,12 @@
     }
     lastFingerprint = fp;
     // The mount's first report only sets the baseline; a scroll, zoom or selection is not an edit.
-    if (baseline || unchanged) return;
+    if (baseline) {
+      recordElementPositions(elements, false);
+      return;
+    }
+    if (unchanged) return;
+    recordElementPositions(elements, true);
     if (canvas.saveContext !== saveContext || readonly || !sceneId) return;
     changePending = true;
     if (canvas.currentId === sceneId) canvas.dirty = true; // unsaved, before the snapshot

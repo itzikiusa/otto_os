@@ -233,6 +233,7 @@ impl IdeEngine {
         let shell_env = Arc::new(environments::ShellEnvResolver::with_cache_dir(&data_dir));
         shell_env.ensure_warming_in_background();
         let history = local_history::LocalHistoryStore::new(data_dir.clone());
+        scratches::register_default_history(history.clone());
         let projects = projects::ProjectStore::new(data_dir.clone());
         let environments = environments::EnvironmentManager::with_shell_env(
             data_dir.clone(),

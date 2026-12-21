@@ -4,7 +4,7 @@
 // must run the connection's SQL dialect (`lib/sql-dialects.ts`), or MySQL `\'`
 // escapes and `#` comments invert the string/code boundaries.
 
-import { snippetCompletion, type Completion } from '@codemirror/autocomplete';
+import { closeCompletion, insertCompletionText, pickedCompletion, snippetCompletion, type Completion } from '@codemirror/autocomplete';
 import { ensureSyntaxTree, syntaxTree } from '@codemirror/language';
 import type { EditorState } from '@codemirror/state';
 import type { DbCompletionItem, DbCompletionKind } from '../../lib/api/types';
@@ -44,12 +44,22 @@ const CM_TYPE: Partial<Record<DbCompletionKind, string>> = {
 /** Server completion items as CodeMirror options. Index columns/fields and
  *  in-scope tables carry a higher score, so they sort above plain columns /
  *  keywords among matching options. */
-export function toCompletions(items: readonly DbCompletionItem[]): Completion[] {
+export function toCompletions(items: readonly DbCompletionItem[], current?: () => boolean): Completion[] {
   return items.map((it) => ({
     label: it.label,
     type: CM_TYPE[it.kind] ?? 'variable',
     detail: it.detail ?? undefined,
-    apply: it.insert_text ?? undefined,
+    apply: current ? (view, completion, from, to) => {
+      // An item can outlive its request while the popup remains open.
+      if (!current()) {
+        closeCompletion(view);
+        return;
+      }
+      view.dispatch({
+        ...insertCompletionText(view.state, it.insert_text ?? it.label, from, to),
+        annotations: pickedCompletion.of(completion),
+      });
+    } : it.insert_text ?? undefined,
     boost: it.score ?? undefined,
   }));
 }

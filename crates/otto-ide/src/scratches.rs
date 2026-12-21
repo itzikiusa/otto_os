@@ -17,12 +17,28 @@
 //! the DB (all workspaces, live docs only) into the folder — see [`export`].
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::RwLock;
 
 use otto_core::{Error, Result};
 use otto_state::{ArchivedDoc, DbPool, WorkbenchArchive};
 use serde::{Deserialize, Serialize};
+use sqlx::Row;
 
-use crate::local_history::LocalHistoryStore;
+use crate::local_history::{LegacyWorkbenchRevisionInput, LocalHistoryStore};
+
+static DEFAULT_HISTORY: RwLock<Option<LocalHistoryStore>> = RwLock::new(None);
+
+/// Register the daemon's [`LocalHistoryStore`] so [`ensure_root`] can durably
+/// import archived Workbench revisions into scratch Local History (OT-16.27).
+pub fn register_default_history(history: LocalHistoryStore) {
+    if let Ok(mut guard) = DEFAULT_HISTORY.write() {
+        *guard = Some(history);
+    }
+}
+
+fn default_history() -> Option<LocalHistoryStore> {
+    DEFAULT_HISTORY.read().ok().and_then(|g| g.clone())
+}
 
 pub(crate) mod mockups;
 
@@ -53,8 +69,21 @@ pub fn user_root(home: &Path, user_id: &str) -> PathBuf {
 }
 
 /// The caller's folder, created on first use, with any not-yet-copied
-/// Workbench docs exported into it. Returns its canonical path.
+/// Workbench docs exported into it and archived Workbench revisions imported
+/// once into scratch Local History (OT-16.27). Returns its canonical path.
 pub async fn ensure_root(pool: &DbPool, home: &Path, user_id: &str) -> Result<PathBuf> {
+    let hist = default_history();
+    ensure_root_with_history(pool, home, user_id, hist.as_ref()).await
+}
+
+/// Same as [`ensure_root`] with an explicit [`LocalHistoryStore`] for importing
+/// archived Workbench revisions into scratch Local History (OT-16.27).
+pub async fn ensure_root_with_history(
+    pool: &DbPool,
+    home: &Path,
+    user_id: &str,
+    history: Option<&LocalHistoryStore>,
+) -> Result<PathBuf> {
     let root = user_root(home, user_id);
     let dir = root.clone();
     let root = tokio::task::spawn_blocking(move || {
@@ -64,7 +93,7 @@ pub async fn ensure_root(pool: &DbPool, home: &Path, user_id: &str) -> Result<Pa
     .await
     .map_err(|e| Error::Internal(format!("scratches folder: {e}")))?
     .map_err(|e| Error::Internal(format!("create scratches folder {}: {e}", root.display())))?;
-    export(pool, user_id, &root).await?;
+    export_and_import_history(pool, user_id, &root, history).await?;
     Ok(root)
 }
 
@@ -75,12 +104,29 @@ pub async fn ensure_root(pool: &DbPool, home: &Path, user_id: &str) -> Result<Pa
 /// Serializes exports so two first requests can't copy a doc twice.
 static EXPORT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+fn parse_rfc3339_ms(raw: &str) -> u64 {
+    chrono::DateTime::parse_from_rfc3339(raw.trim())
+        .ok()
+        .map(|dt| dt.timestamp_millis().max(0) as u64)
+        .unwrap_or(0)
+}
+
 /// Copy every live, unexported Workbench doc of `user` (from every workspace)
 /// into `root`: folder → sub-folders, name + language → file name + extension,
 /// an image doc → its picture file. Never overwrites: a clash gets ` (2)`, ` (3)`…
 /// Each doc is marked with its new path, so this runs once per doc; trashed
 /// docs stay in the DB archive only.
-async fn export(pool: &DbPool, user_id: &str, root: &Path) -> Result<()> {
+///
+/// When `history` is provided, also loads archived `workbench_revisions` for
+/// every mapped scratch path (including previously exported documents) and
+/// invokes [`LocalHistoryStore::import_legacy_workbench_revisions_once`] so
+/// original revision dates land in Local History idempotently (OT-16.27).
+async fn export_and_import_history(
+    pool: &DbPool,
+    user_id: &str,
+    root: &Path,
+    history: Option<&LocalHistoryStore>,
+) -> Result<()> {
     let _guard = EXPORT_LOCK.lock().await;
     let archive = WorkbenchArchive::new(pool.clone());
     for doc in archive.unexported(user_id).await? {
@@ -90,6 +136,80 @@ async fn export(pool: &DbPool, user_id: &str, root: &Path) -> Result<()> {
             .map_err(|e| Error::Internal(format!("export scratch: {e}")))??;
         archive.mark_exported(&doc.id, &rel).await?;
     }
+    if let Some(hist) = history {
+        import_archived_workbench_revisions(pool, user_id, root, hist).await?;
+    }
+    Ok(())
+}
+
+async fn import_archived_workbench_revisions(
+    pool: &DbPool,
+    user_id: &str,
+    root: &Path,
+    history: &LocalHistoryStore,
+) -> Result<()> {
+    let rows = match sqlx::query(
+        "SELECT d.id AS doc_id, d.exported_path AS exported_path, \
+                r.seq AS seq, r.kind AS kind, r.created_at AS created_at, \
+                r.updated_at AS updated_at, b.content AS content \
+         FROM workbench_docs d \
+         JOIN workbench_revisions r ON r.doc_id = d.id \
+         JOIN workbench_blobs b ON b.hash = r.content_hash \
+         WHERE d.owner_id = ? \
+           AND d.deleted_at IS NULL \
+           AND d.exported_path IS NOT NULL \
+           AND TRIM(d.exported_path) != '' \
+           AND d.language != 'image' \
+         ORDER BY d.id, r.seq",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(rows) => rows,
+        // Guard against stripped test DBs without workbench_revisions table.
+        Err(err) if err.to_string().contains("no such table") => return Ok(()),
+        Err(err) => {
+            return Err(Error::Internal(format!(
+                "load archived workbench revisions: {err}"
+            )));
+        }
+    };
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut inputs = Vec::with_capacity(rows.len());
+    for row in rows {
+        let doc_id: String = row.get("doc_id");
+        let exported_path: String = row.get("exported_path");
+        let seq: i64 = row.get("seq");
+        let kind: String = row.get("kind");
+        let created_at: String = row.get("created_at");
+        let updated_at: String = row.get("updated_at");
+        let content: String = row.get("content");
+        let ts_ms = {
+            let u = parse_rfc3339_ms(&updated_at);
+            if u > 0 {
+                u
+            } else {
+                parse_rfc3339_ms(&created_at)
+            }
+        };
+        inputs.push(LegacyWorkbenchRevisionInput {
+            legacy_id: format!("{doc_id}:rev:{seq}"),
+            rel_path: exported_path,
+            timestamp_ms: ts_ms,
+            label: Some(format!("Workbench ({kind} #{seq})")),
+            content: content.into_bytes(),
+        });
+    }
+    let hist = history.clone();
+    let canon_root = root.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        hist.import_legacy_workbench_revisions_once(&canon_root, &inputs, false)
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("import legacy workbench revisions: {e}")))??;
     Ok(())
 }
 
@@ -678,5 +798,122 @@ mod tests {
             "relative path strips canonical root cleanly"
         );
         let _ = history;
+    }
+
+    #[tokio::test]
+    async fn ensure_root_imports_archived_workbench_revisions_idempotently_including_pre_exported()
+    {
+        let opts = sqlx::sqlite::SqliteConnectOptions::new().in_memory(true);
+        let raw_pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+        otto_state::migrator().run(&raw_pool).await.unwrap();
+        let pool: DbPool = raw_pool.into();
+
+        // Insert blobs & two docs:
+        // - doc-1: unexported live doc with 2 dated revisions
+        // - doc-2: already marked exported before revision import existed, with 1 dated revision
+        for (hash, body) in [
+            ("h1", "SELECT 1;\n"),
+            ("h2", "SELECT 1, 2;\n"),
+            ("h3", "# Previously exported\n"),
+        ] {
+            sqlx::query(
+                "INSERT OR IGNORE INTO workbench_blobs (hash, content, size) VALUES (?, ?, ?)",
+            )
+            .bind(hash)
+            .bind(body)
+            .bind(body.len() as i64)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO workbench_docs (id, workspace_id, owner_id, name, language, folder, \
+             content_hash, size, created_at, updated_at, exported_path) \
+             VALUES ('doc-1', 'ws', 'alice', 'query', 'sql', 'ops', 'h2', 13, \
+                     '2025-11-10T08:00:00Z', '2025-11-12T10:30:00Z', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO workbench_docs (id, workspace_id, owner_id, name, language, folder, \
+             content_hash, size, created_at, updated_at, exported_path) \
+             VALUES ('doc-2', 'ws', 'alice', 'notes', 'md', '', 'h3', 22, \
+                     '2025-10-01T12:00:00Z', '2025-10-01T12:00:00Z', 'notes.md')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        for (doc_id, seq, kind, hash, ts) in [
+            ("doc-1", 1_i64, "save", "h1", "2025-11-10T08:00:00Z"),
+            ("doc-1", 2_i64, "save", "h2", "2025-11-12T10:30:00Z"),
+            ("doc-2", 1_i64, "save", "h3", "2025-10-01T12:00:00Z"),
+        ] {
+            sqlx::query(
+                "INSERT INTO workbench_revisions (doc_id, seq, kind, content_hash, size, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, 10, ?, ?)",
+            )
+            .bind(doc_id)
+            .bind(seq)
+            .bind(kind)
+            .bind(hash)
+            .bind(ts)
+            .bind(ts)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("scratches");
+        let history = LocalHistoryStore::new(tmp.path().join("hist"));
+
+        // First open: exports doc-1 and imports all 3 archived revisions with original dates
+        let root1 = ensure_root_with_history(&pool, &home, "alice", Some(&history))
+            .await
+            .unwrap();
+        assert!(root1.join("ops/query.sql").is_file());
+
+        let list1 = history
+            .list_entries(&root1, &[], true, None, true, Some(50), None)
+            .unwrap();
+        assert_eq!(
+            list1.entries.len(),
+            3,
+            "all 3 revisions (including pre-exported doc-2) imported"
+        );
+        let timestamps1: Vec<u64> = list1.entries.iter().map(|e| e.timestamp_ms).collect();
+        let expected_ts = [
+            parse_rfc3339_ms("2025-11-12T10:30:00Z"),
+            parse_rfc3339_ms("2025-11-10T08:00:00Z"),
+            parse_rfc3339_ms("2025-10-01T12:00:00Z"),
+        ];
+        for ts in expected_ts {
+            assert!(
+                timestamps1.contains(&ts),
+                "expected preserved timestamp {ts} in {timestamps1:?}"
+            );
+        }
+
+        // Second open: strictly idempotent — zero duplicates added, exact same count & dates
+        let root2 = ensure_root_with_history(&pool, &home, "alice", Some(&history))
+            .await
+            .unwrap();
+        assert_eq!(root1, root2);
+        let list2 = history
+            .list_entries(&root2, &[], true, None, true, Some(50), None)
+            .unwrap();
+        assert_eq!(
+            list2.entries.len(),
+            3,
+            "second open must not duplicate revisions"
+        );
+        let timestamps2: Vec<u64> = list2.entries.iter().map(|e| e.timestamp_ms).collect();
+        assert_eq!(timestamps1, timestamps2);
     }
 }

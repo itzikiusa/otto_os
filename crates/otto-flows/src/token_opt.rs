@@ -463,7 +463,8 @@ pub(crate) fn slice_brief(
     let linked: Vec<_> = checks
         .iter()
         .filter(|c| {
-            c.task_ids.contains(&task.id)
+            !c.held_out
+                && c.task_ids.contains(&task.id)
                 && (c.task_ids.len() == 1 || (c.source == "record" && c.kind == CheckKind::Command))
                 && !matches!(c.status, CheckStatus::NotRelevant | CheckStatus::Skipped)
         })
@@ -475,7 +476,8 @@ pub(crate) fn slice_brief(
     let shared = checks
         .iter()
         .filter(|c| {
-            c.task_ids.len() > 1
+            !c.held_out
+                && c.task_ids.len() > 1
                 && c.task_ids.contains(&task.id)
                 && !(c.source == "record" && c.kind == CheckKind::Command)
                 && !matches!(c.status, CheckStatus::NotRelevant | CheckStatus::Skipped)

@@ -13,6 +13,7 @@
   import { activatePathLink } from '../../../lib/pathLinks/open';
   import FlowAgentCard from './FlowAgentCard.svelte';
   import FlowBadge from './FlowBadge.svelte';
+  import FlowFindingsInsights from './FlowFindingsInsights.svelte';
   import FlowThreadLink from './FlowThreadLink.svelte';
   import { FINDING_STATUS, SEVERITY, findingMeta, isVerifierAgent, reviewRoundLabel, reviewRounds, severityMeta, type ReviewRound } from './flowModel';
   import { VERDICT } from './securityReview';
@@ -112,6 +113,7 @@
 {#if snap.findings.length === 0}
   <EmptyState icon="search" title="No findings yet" body="Reviewers post findings here; a skeptic verifies each before anything is fixed." />
 {:else}
+  <FlowFindingsInsights {snap} />
   <div class="ffv-filters">
     <input type="search" dir="auto" class="input ffv-search" aria-label="Search findings" placeholder="Find a claim, file or verdict" bind:value={search} />
     <select class="input" aria-label="Severity" bind:value={sev} data-testid="flow-findings-severity">

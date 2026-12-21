@@ -65,22 +65,25 @@ use self::db_watch::{
     db_watch_snapshot_now, db_watch_start, db_watch_update,
 };
 use self::intelligence::{
-    fs_complete, history_entry, history_list, history_restore, history_snapshot, lsp_code_actions,
-    lsp_definition, lsp_diagnostics, lsp_format, lsp_hover, lsp_implementation, lsp_references,
-    lsp_rename, lsp_status, lsp_symbols,
+    fs_complete, history_entry, history_list, history_recover_folder, history_restore,
+    history_snapshot, lsp_check_root, lsp_code_actions, lsp_definition, lsp_diagnostics,
+    lsp_format, lsp_format_config, lsp_hover, lsp_implementation, lsp_references, lsp_rename,
+    lsp_status, lsp_symbols,
 };
 use self::notebooks::{
-    notebook_execute, notebook_input, notebook_interrupt, notebook_kernels, notebook_restart,
-    notebook_shutdown, notebook_stream, notebook_variables,
+    notebook_active_kernels, notebook_execute, notebook_input, notebook_interrupt,
+    notebook_kernels, notebook_restart, notebook_shutdown, notebook_stream, notebook_variables,
+    notebook_verify_reproducibility,
 };
 use self::projects_deps::{
     add_project_folders_bulk, build_tools_model, delete_project, deps_action, deps_inspect,
     list_projects, module_languages, scan_repos, upsert_project,
 };
 use self::runtime_debug::{
-    create_python_venv, debug_command, debug_disassemble, debug_evaluate, debug_port,
-    debug_processes, debug_read_memory, debug_set_variable, debug_variables, delete_run_config,
-    get_debug_session, get_run, list_debug_sessions, list_run_configs, list_runs,
+    create_python_venv, debug_ack_source_binding, debug_command, debug_disassemble, debug_evaluate,
+    debug_port, debug_processes, debug_read_memory, debug_set_variable, debug_source_binding,
+    debug_source_revision, debug_variables, delete_run_config, get_debug_session, get_run,
+    list_debug_sessions, list_run_configs, list_runs, plan_ci_repro, save_ci_repro,
     set_debug_breakpoints, start_debug_session, start_run, stop_run, stream_debug_events,
     stream_run_events, stream_runs, unity_instances, upsert_run_config,
 };
@@ -161,6 +164,7 @@ pub fn api_router(ctx: Arc<dyn IdeCtx>) -> Router {
         // A. Target Filesystem, Search, Gutter, Completion & Extended LSP
         .route("/ide/fs/tree", get(fs_tree))
         .route("/ide/fs/file", get(fs_read_file).put(fs_write_file))
+        .route("/ide/fs/file-range", get(fs_read_file_range))
         .route("/ide/fs/git-base", get(fs_git_base))
         .route("/ide/fs/mutate", post(fs_mutate))
         .route("/ide/fs/watch", post(tree_watch::fs_watch))
@@ -169,6 +173,8 @@ pub fn api_router(ctx: Arc<dyn IdeCtx>) -> Router {
         .route("/ide/replace", post(replace_workspace))
         .route("/ide/gutter", post(detect_gutter))
         .route("/ide/lsp/status", get(lsp_status))
+        .route("/ide/lsp/check-root", post(lsp_check_root))
+        .route("/ide/lsp/format-config", post(lsp_format_config))
         .route("/ide/lsp/symbols", post(lsp_symbols))
         .route("/ide/lsp/definition", post(lsp_definition))
         .route("/ide/lsp/implementation", post(lsp_implementation))
@@ -182,7 +188,12 @@ pub fn api_router(ctx: Arc<dyn IdeCtx>) -> Router {
         .route("/ide/history/list", get(history_list))
         .route("/ide/history/entry", get(history_entry))
         .route("/ide/history/restore", post(history_restore))
+        .route("/ide/history/recover-folder", post(history_recover_folder))
         .route("/ide/history/snapshot", post(history_snapshot))
+        .route(
+            "/ide/notebooks/verify-reproducibility",
+            post(notebook_verify_reproducibility),
+        )
         .layer(buffer_body());
     buffer_routes
         .merge(crate::scratches::mockups::routes())
@@ -334,6 +345,8 @@ pub fn api_router(ctx: Arc<dyn IdeCtx>) -> Router {
                 )
                 .route("/ide/environments/python-venv", post(create_python_venv))
                 .route("/ide/environments/bridge-test", post(test_network_bridge))
+                .route("/ide/environments/ci-repro/plan", post(plan_ci_repro))
+                .route("/ide/environments/ci-repro/save", post(save_ci_repro))
                 .route(
                     "/ide/run-configs",
                     get(list_run_configs).post(upsert_run_config),
@@ -359,6 +372,10 @@ pub fn api_router(ctx: Arc<dyn IdeCtx>) -> Router {
                 .route("/ide/notebooks/shutdown", post(notebook_shutdown))
                 .route("/ide/notebooks/input", post(notebook_input))
                 .route("/ide/notebooks/stream", get(notebook_stream))
+                .route(
+                    "/ide/notebooks/active-kernels",
+                    post(notebook_active_kernels),
+                )
                 // D. Full DAP Debugger Engine
                 .route(
                     "/ide/debug/sessions",
@@ -382,6 +399,18 @@ pub fn api_router(ctx: Arc<dyn IdeCtx>) -> Router {
                 .route(
                     "/ide/debug/sessions/{id}/disassemble",
                     post(debug_disassemble),
+                )
+                .route(
+                    "/ide/debug/sessions/{id}/source-binding",
+                    get(debug_source_binding),
+                )
+                .route(
+                    "/ide/debug/sessions/{id}/source-binding/ack",
+                    post(debug_ack_source_binding),
+                )
+                .route(
+                    "/ide/debug/sessions/{id}/source-revision",
+                    get(debug_source_revision),
                 )
                 .route("/ide/debug/processes", get(debug_processes))
                 .route("/ide/debug/unity/instances", post(unity_instances))
@@ -504,6 +533,21 @@ async fn fs_tree(
         Ok(Json(resp))
     })
     .await
+}
+
+async fn fs_read_file_range(
+    State(ctx): State<Arc<dyn IdeCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Query(q): Query<crate::types::IdeFileRangeQuery>,
+) -> ApiResult<Json<crate::types::IdeFileRangeResp>> {
+    let spec = q.target_spec()?;
+    let resolved = ctx.ide().targets.resolve(&ctx, &user, &spec).await?;
+    let resp = ctx
+        .ide()
+        .targets
+        .read_file_line_range(&resolved, &q.path, q.start_line, q.end_line)
+        .await?;
+    Ok(Json(resp))
 }
 
 async fn fs_read_file(
@@ -691,11 +735,12 @@ async fn fs_mutate(
     let resp = ctx
         .ide()
         .targets
-        .mutate_fs_with_history(
+        .mutate_fs_with_expected_sha(
             &resolved,
             req.op,
             &req.path,
             req.dest_path.as_deref(),
+            req.expected_sha256.as_deref(),
             crate::target::HistoryWriteOpts {
                 enabled: req.local_history_enabled,
                 retention_days: req.local_history_retention_days,

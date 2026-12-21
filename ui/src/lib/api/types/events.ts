@@ -39,7 +39,10 @@ import type {
  *  `OttoEvent` variant. */
 export interface EventsResyncFrame {
   type: 'resync';
+  boot_id?: string;
   skipped: number;
+  missed_events?: true;
+  latest_bus_seq?: number;
 }
 
 /** Client → `/ws/events` (any socket, ws.md "Topic subscription"): deliver
@@ -48,12 +51,99 @@ export interface EventsResyncFrame {
 export interface EventsSubscribeFrame {
   type: 'subscribe';
   topics: string[];
+  boot_id?: string;
+  client_version?: string;
+  client_api_version?: number;
+  since_bus_seq?: number;
+  restored_sessions?: string[];
+}
+
+/** The serialized fields mirror otto-telemetry-collector resource and diagnostics. */
+export interface CpuWorkloadSplit {
+  daemon_cpu_percent: number;
+  child_agent_cpu_percent: number;
+  desktop_ui_cpu_percent: number;
+  other_cpu_percent: number;
+  total_cpu_percent: number;
+  child_agent_share_percent: number;
+  per_agent_cpu_percent: Record<string, number>;
+}
+
+export interface ViewMemoryGrowth {
+  view_id: string;
+  route: string;
+  baseline_mb: number;
+  current_mb: number;
+  delta_mb: number;
+  growth_mb_per_hour: number;
+  sample_count: number;
+  duration_secs: number;
+  flagged_growth: boolean;
+}
+
+export interface OperationLatencyDelta {
+  operation: string;
+  before_p50_ms: number;
+  after_p50_ms: number;
+  delta_p50_ms: number;
+  before_p95_ms: number;
+  after_p95_ms: number;
+  delta_p95_ms: number;
+  pct_change_p95: number;
+  status: 'improved' | 'neutral' | 'regressed';
+}
+
+export interface UpgradeLatencyComparison {
+  before_version: string;
+  after_version: string;
+  verdict: 'improved' | 'neutral' | 'regressed';
+  regressed_count: number;
+  improved_count: number;
+  operations: OperationLatencyDelta[];
+}
+
+export interface StorageTimingSplit {
+  write_wait_count: number;
+  write_wait_total_ms: number;
+  write_wait_p50_ms: number;
+  write_wait_p95_ms: number;
+  query_exec_count: number;
+  query_exec_total_ms: number;
+  query_exec_p50_ms: number;
+  query_exec_p95_ms: number;
+  write_wait_share_percent: number;
+  bottleneck: 'local_state_write_wait' | 'query_execution' | 'none';
+}
+
+export interface EventsViewMemorySample {
+  type: 'view_memory_sample';
+  view_id: string;
+  route: string;
+  rss_mb: number;
+}
+
+export type EventsDiagnosticsRequest = { type: 'diagnostics_snapshot' };
+export type EventsDiagnosticsResponse = EventsDiagnosticsRequest &
+  import('../../wsReliability').LiveDiagnosticsSnapshot & { boot_id: string };
+
+export interface EventsResumeFrame {
+  type: 'resume';
+  since_bus_seq: number;
+}
+
+export interface ReconnectTimingFrame {
+  type: 'reconnect_timing';
+  reconnect_ms: number;
+  restored_sessions: string[];
+  replay_frames: number;
+  required_snapshot: boolean;
 }
 
 /** Server → that socket: the active filter (`null` = everything) and the
  *  daemon's boot id (a different id than before = the daemon restarted). */
 export interface EventsSubscribeAckFrame {
   type: 'subscribe_ack';
+  latest_bus_seq?: number;
   topics: string[] | null;
   boot_id: string;
 }
@@ -682,3 +772,6 @@ export type OttoEvent =
       error: string | null;
       ts: string;
     };
+
+/** Bus metadata is independent of an event's domain-specific sequence. */
+export type EventsBusFrame = OttoEvent & { bus_seq?: number };

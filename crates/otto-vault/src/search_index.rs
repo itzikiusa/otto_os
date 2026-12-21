@@ -39,7 +39,7 @@ use sqlx::Connection;
 
 use crate::engine::{fuzzy_score, VaultEngine};
 use crate::scan::MAX_FTS_BYTES;
-use crate::store::{fts_put_conn, Store};
+use crate::store::{fts_clear_slot_conn, fts_put_slot_conn, FtsMeta, FtsSlot, Store};
 use crate::types::{SearchHit, SearchIndexStatus, SwitchHit};
 
 /// Notes per backfill query batch (metadata only).
@@ -63,11 +63,102 @@ const SNIPPET_MAX_ROWS: usize = 50;
 /// concurrent cold searches never buffer ~200 MiB waiting on the scratch DB.
 const SNIPPET_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const SNIPPET_BATCH_MAX_DOCS: usize = 8;
+/// Parallel in-memory SQLite FTS5 scratch connections for snippet extraction,
+/// removing the single-connection mutex bottleneck under concurrent searches.
+const SNIPPET_POOL_SIZE: usize = 4;
 
 type FileRev = (i64, u64);
 type SnippetCacheKey = (String, String, String);
 type SwitcherCacheKey = (i64, usize, usize);
 type SwitcherCacheEntry = (SwitcherCacheKey, i64, Arc<Vec<SwitchCand>>);
+
+/// Bounded pool of independent in-memory SQLite FTS5 scratch connections so
+/// concurrent searches generate snippets in parallel without lock contention.
+struct SnippetPool {
+    permits: Arc<tokio::sync::Semaphore>,
+    idle: Mutex<Vec<sqlx::SqliteConnection>>,
+}
+
+impl Default for SnippetPool {
+    fn default() -> Self {
+        Self {
+            permits: Arc::new(tokio::sync::Semaphore::new(SNIPPET_POOL_SIZE)),
+            idle: Mutex::default(),
+        }
+    }
+}
+
+impl SnippetPool {
+    async fn open_scratch() -> std::result::Result<sqlx::SqliteConnection, sqlx::Error> {
+        let mut c = sqlx::SqliteConnection::connect("sqlite::memory:").await?;
+        sqlx::query(
+            "CREATE VIRTUAL TABLE s USING fts5(title, body, \
+             tokenize='unicode61 remove_diacritics 2')",
+        )
+        .execute(&mut c)
+        .await?;
+        Ok(c)
+    }
+
+    async fn snippets(
+        &self,
+        expr: &str,
+        docs: &[(&str, &str)],
+    ) -> std::result::Result<Vec<Option<String>>, sqlx::Error> {
+        let _permit = self
+            .permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| sqlx::Error::PoolClosed)?;
+        let maybe_conn = self.idle.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let mut conn = match maybe_conn {
+            Some(c) => c,
+            None => Self::open_scratch().await?,
+        };
+        let res = async {
+            let mut tx = conn.begin().await?;
+            for (i, (title, body)) in docs.iter().enumerate() {
+                sqlx::query("INSERT INTO s (rowid, title, body) VALUES (?, ?, ?)")
+                    .bind(i as i64)
+                    .bind(*title)
+                    .bind(*body)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            let rows: Vec<(i64, String)> = sqlx::query_as(
+                "SELECT rowid, snippet(s, 1, '\u{2039}', '\u{203a}', '…', 14) FROM s WHERE s MATCH ?",
+            )
+            .bind(expr)
+            .fetch_all(&mut *tx)
+            .await?;
+            // The page is scratch: rolling back leaves the table empty.
+            tx.rollback().await?;
+            Ok::<_, sqlx::Error>(rows)
+        }
+        .await;
+        match res {
+            Ok(rows) => {
+                let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+                if idle.len() < SNIPPET_POOL_SIZE {
+                    idle.push(conn);
+                }
+                let mut out = vec![None; docs.len()];
+                for (rid, snip) in rows {
+                    if let Some(slot) = usize::try_from(rid).ok().and_then(|i| out.get_mut(i)) {
+                        *slot = Some(snip);
+                    }
+                }
+                Ok(out)
+            }
+            Err(e) => {
+                // Drop unhealthy scratch connection rather than returning it.
+                drop(conn);
+                Err(e)
+            }
+        }
+    }
+}
 
 pub(crate) struct SwitchStrings {
     pub path: String,
@@ -97,9 +188,9 @@ pub(crate) struct SearchIndexes {
     rerun: Mutex<HashSet<i64>>,
     /// Bound concurrent FTS backfills across vaults so RAM and writer lock stay bounded.
     backfill_permits: Arc<tokio::sync::Semaphore>,
-    /// The snippet scratch: a private in-memory SQLite connection, never the
-    /// state database (no writer contention, no read-only reader issue).
-    snip: tokio::sync::Mutex<Option<sqlx::SqliteConnection>>,
+    /// Parallel scratch pool of private in-memory SQLite FTS5 connections
+    /// (no state DB writer contention, no single-connection serialization).
+    snip: SnippetPool,
     /// Revision-validated snippet cache `(root, path, expr) -> (rev, snippet)`.
     pub(crate) snippet_cache: Mutex<HashMap<SnippetCacheKey, (FileRev, String)>>,
     /// Per-vault immutable snapshot of switcher note candidates, keyed by
@@ -109,9 +200,13 @@ pub(crate) struct SearchIndexes {
     #[cfg(test)]
     pub(crate) no_auto_backfill: std::sync::atomic::AtomicBool,
     /// Test-only: runs inside a rebuild between un-marking the vault and
-    /// clearing its rows (where a finishing backfill can re-mark it).
+    /// starting the staging rebuild (where a finishing backfill can re-mark it).
     #[cfg(test)]
     rebuild_race: Mutex<Option<RebuildRaceHook>>,
+    /// Test-only: interrupt a staging rebuild after N committed batches,
+    /// simulating a mid-rebuild crash/cancellation before atomic cutover.
+    #[cfg(test)]
+    pub(crate) interrupt_after_batches: std::sync::atomic::AtomicI64,
 }
 
 impl Default for SearchIndexes {
@@ -121,13 +216,15 @@ impl Default for SearchIndexes {
             running: Mutex::default(),
             rerun: Mutex::default(),
             backfill_permits: Arc::new(tokio::sync::Semaphore::new(2)),
-            snip: tokio::sync::Mutex::default(),
+            snip: SnippetPool::default(),
             snippet_cache: Mutex::default(),
             switcher_cache: Mutex::default(),
             #[cfg(test)]
             no_auto_backfill: std::sync::atomic::AtomicBool::default(),
             #[cfg(test)]
             rebuild_race: Mutex::default(),
+            #[cfg(test)]
+            interrupt_after_batches: std::sync::atomic::AtomicI64::new(0),
         }
     }
 }
@@ -387,138 +484,138 @@ impl SearchIndexes {
     }
 
     /// FTS5 `snippet()` for each `(title, body)` against `expr`, computed in
-    /// the scratch table (same tokenizer and arguments as the v1 query).
+    /// the parallel scratch pool (same tokenizer and arguments as the v1 query).
     /// `None` for a row the expression no longer matches (file changed).
     async fn snippets(
         &self,
         expr: &str,
         docs: &[(&str, &str)],
     ) -> std::result::Result<Vec<Option<String>>, sqlx::Error> {
-        let mut guard = self.snip.lock().await;
-        if guard.is_none() {
-            let mut c = sqlx::SqliteConnection::connect("sqlite::memory:").await?;
-            sqlx::query(
-                "CREATE VIRTUAL TABLE s USING fts5(title, body, \
-                 tokenize='unicode61 remove_diacritics 2')",
-            )
-            .execute(&mut c)
-            .await?;
-            *guard = Some(c);
-        }
-        let conn = guard.as_mut().expect("scratch connection just opened");
-        let res = async {
-            let mut tx = conn.begin().await?;
-            for (i, (title, body)) in docs.iter().enumerate() {
-                sqlx::query("INSERT INTO s (rowid, title, body) VALUES (?, ?, ?)")
-                    .bind(i as i64)
-                    .bind(*title)
-                    .bind(*body)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            let rows: Vec<(i64, String)> = sqlx::query_as(
-                "SELECT rowid, snippet(s, 1, '\u{2039}', '\u{203a}', '…', 14) FROM s WHERE s MATCH ?",
-            )
-            .bind(expr)
-            .fetch_all(&mut *tx)
-            .await?;
-            // The page is scratch: rolling back leaves the table empty.
-            tx.rollback().await?;
-            Ok::<_, sqlx::Error>(rows)
-        }
-        .await;
-        let rows = match res {
-            Ok(rows) => rows,
-            Err(e) => {
-                *guard = None;
-                return Err(e);
-            }
-        };
-        let mut out = vec![None; docs.len()];
-        for (rid, snip) in rows {
-            if let Some(slot) = usize::try_from(rid).ok().and_then(|i| out.get_mut(i)) {
-                *slot = Some(snip);
-            }
-        }
-        Ok(out)
+        self.snip.snippets(expr, docs).await
     }
 }
 
+fn age_secs_from_rfc3339(ts: &str) -> Option<i64> {
+    let dt = chrono::DateTime::parse_from_rfc3339(ts).ok()?;
+    let secs = (chrono::Utc::now() - dt.with_timezone(&chrono::Utc)).num_seconds();
+    Some(secs.max(0))
+}
+
 impl Store {
-    /// `(indexed, total)` notes of one vault.
+    /// `(indexed, total)` notes of one vault in an explicit FTS slot.
+    pub(crate) async fn fts_counts_in(
+        &self,
+        vault: i64,
+        slot: FtsSlot,
+    ) -> std::result::Result<(i64, i64), sqlx::Error> {
+        let docs_tbl = slot.docs_table();
+        let sql = format!(
+            "SELECT (SELECT count(*) FROM {docs_tbl} WHERE vault_id = ?), \
+                    (SELECT count(*) FROM vault_notes WHERE vault_id = ?)"
+        );
+        sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(vault)
+            .bind(vault)
+            .fetch_one(self.pool())
+            .await
+    }
+
+    /// `(indexed, total)` notes of one vault in its active serving slot.
     pub(crate) async fn fts_counts(
         &self,
         vault: i64,
     ) -> std::result::Result<(i64, i64), sqlx::Error> {
-        sqlx::query_as(
-            "SELECT (SELECT count(*) FROM vault_fts2_docs WHERE vault_id = ?), \
-                    (SELECT count(*) FROM vault_notes WHERE vault_id = ?)",
-        )
-        .bind(vault)
-        .bind(vault)
-        .fetch_one(self.pool())
-        .await
+        let slot = self.fts_active_slot(vault).await;
+        self.fts_counts_in(vault, slot).await
     }
 
-    /// The next `limit` notes (by path, after `after`) with no index row.
+    /// The next `limit` notes (by path, after `after`) with no row in `slot`.
+    async fn fts_missing_batch_in(
+        &self,
+        vault: i64,
+        slot: FtsSlot,
+        after: &str,
+        limit: i64,
+    ) -> std::result::Result<Vec<(String, String)>, sqlx::Error> {
+        let docs_tbl = slot.docs_table();
+        let sql = format!(
+            "SELECT n.path, n.title FROM vault_notes n WHERE n.vault_id = ? AND n.path > ? \
+             AND NOT EXISTS (SELECT 1 FROM {docs_tbl} d \
+                             WHERE d.vault_id = n.vault_id AND d.path = n.path) \
+             ORDER BY n.path LIMIT ?"
+        );
+        sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(vault)
+            .bind(after)
+            .bind(limit)
+            .fetch_all(self.pool())
+            .await
+    }
+
+    /// The next `limit` notes (by path, after `after`) with no index row in the active slot.
+    #[cfg(test)]
     async fn fts_missing_batch(
         &self,
         vault: i64,
         after: &str,
         limit: i64,
     ) -> std::result::Result<Vec<(String, String)>, sqlx::Error> {
-        sqlx::query_as(
-            "SELECT n.path, n.title FROM vault_notes n WHERE n.vault_id = ? AND n.path > ? \
-             AND NOT EXISTS (SELECT 1 FROM vault_fts2_docs d \
-                             WHERE d.vault_id = n.vault_id AND d.path = n.path) \
-             ORDER BY n.path LIMIT ?",
-        )
-        .bind(vault)
-        .bind(after)
-        .bind(limit)
-        .fetch_all(self.pool())
-        .await
+        let slot = self.fts_active_slot(vault).await;
+        self.fts_missing_batch_in(vault, slot, after, limit).await
     }
 
-    /// Insert rows for notes that STILL have none, in one transaction. A
-    /// scan or save that indexed a note after the batch was read wins (its
-    /// row is newer than the body read here); a note removed meanwhile is
-    /// skipped.
-    async fn fts_fill(
+    /// Insert rows into `slot` for notes that STILL have none in `slot`, in
+    /// one transaction.
+    async fn fts_fill_in(
         &self,
         vault: i64,
+        slot: FtsSlot,
         docs: &[(String, String, String)],
     ) -> std::result::Result<i64, sqlx::Error> {
         if docs.is_empty() {
             return Ok(0);
         }
+        let docs_tbl = slot.docs_table();
         let mut tx = self.pool().begin().await?;
         let paths: Vec<&str> = docs.iter().map(|(p, _, _)| p.as_str()).collect();
         let json = serde_json::to_string(&paths).unwrap_or_else(|_| "[]".into());
         // Prefetch all eligible (still-present, not-yet-indexed) paths in ONE
         // query per batch instead of 2 EXISTS subqueries per note.
-        let mut eligible: HashSet<String> = sqlx::query_scalar(
+        let sel_sql = format!(
             "SELECT n.path FROM vault_notes n \
              WHERE n.vault_id = ? AND n.path IN (SELECT value FROM json_each(?)) \
-             AND NOT EXISTS (SELECT 1 FROM vault_fts2_docs d \
-                             WHERE d.vault_id = n.vault_id AND d.path = n.path)",
-        )
-        .bind(vault)
-        .bind(&json)
-        .fetch_all(&mut *tx)
-        .await?
-        .into_iter()
-        .collect();
+             AND NOT EXISTS (SELECT 1 FROM {docs_tbl} d \
+                             WHERE d.vault_id = n.vault_id AND d.path = n.path)"
+        );
+        let mut eligible: HashSet<String> =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(sel_sql.as_str()))
+                .bind(vault)
+                .bind(&json)
+                .fetch_all(&mut *tx)
+                .await?
+                .into_iter()
+                .collect();
         let mut filled = 0;
         for (path, title, body) in docs {
             if !eligible.remove(path) {
                 continue;
             }
-            fts_put_conn(&mut tx, vault, path, title, body).await?;
+            fts_put_slot_conn(&mut tx, slot, vault, path, title, body).await?;
             filled += 1;
         }
         tx.commit().await?;
         Ok(filled)
+    }
+
+    /// Insert rows into the active slot (used by backfill tests).
+    #[cfg(test)]
+    async fn fts_fill(
+        &self,
+        vault: i64,
+        docs: &[(String, String, String)],
+    ) -> std::result::Result<i64, sqlx::Error> {
+        let slot = self.fts_active_slot(vault).await;
+        self.fts_fill_in(vault, slot, docs).await
     }
 
     /// Hand unreadable notes to the scanner: a changed signature makes the
@@ -543,35 +640,47 @@ impl Store {
         Ok(())
     }
 
-    /// Drop one vault's index rows (unregister, explicit rebuild).
+    /// Drop one vault's index rows across BOTH blue/green slots and clear its
+    /// slot metadata (unregister, cold upgrade reset).
     pub(crate) async fn fts_clear_vault(&self, vault: i64) -> std::result::Result<(), sqlx::Error> {
         let mut tx = self.pool().begin().await?;
-        sqlx::query(
-            "DELETE FROM vault_fts2 WHERE rowid IN \
-             (SELECT rid FROM vault_fts2_docs WHERE vault_id = ?)",
+        fts_clear_slot_conn(&mut tx, FtsSlot::Blue, vault).await?;
+        let has_green: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='vault_fts2_b_docs' AND type='table')",
         )
-        .bind(vault)
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
-        sqlx::query("DELETE FROM vault_fts2_docs WHERE vault_id = ?")
-            .bind(vault)
-            .execute(&mut *tx)
-            .await?;
+        if has_green {
+            fts_clear_slot_conn(&mut tx, FtsSlot::Green, vault).await?;
+        }
+        let has_meta: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='vault_fts2_meta' AND type='table')",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if has_meta {
+            sqlx::query("DELETE FROM vault_fts2_meta WHERE vault_id = ?")
+                .bind(vault)
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await
     }
 
-    /// Incremental segment merge (FTS5 `'merge'`, every segment eligible):
-    /// the "optimize" for the vault index only, in bounded steps that each
-    /// hold the writer briefly. Done when a step changes < 2 rows
-    /// (`total_changes()` on the same connection, per the FTS5 docs).
-    /// Returns the steps run.
-    pub(crate) async fn fts_merge(&self) -> std::result::Result<usize, sqlx::Error> {
+    /// Incremental segment merge on one FTS5 slot (`'merge'`, every segment
+    /// eligible) in bounded steps that each hold the writer briefly.
+    pub(crate) async fn fts_merge_slot(
+        &self,
+        slot: FtsSlot,
+    ) -> std::result::Result<usize, sqlx::Error> {
+        let fts_tbl = slot.fts_table();
+        let merge_sql = format!("INSERT INTO {fts_tbl} ({fts_tbl}, rank) VALUES ('merge', ?)");
         for step in 1..=MERGE_MAX_STEPS {
             let mut conn = self.pool().acquire().await?;
             let before: i64 = sqlx::query_scalar("SELECT total_changes()")
                 .fetch_one(&mut *conn)
                 .await?;
-            sqlx::query("INSERT INTO vault_fts2 (vault_fts2, rank) VALUES ('merge', ?)")
+            sqlx::query(sqlx::AssertSqlSafe(merge_sql.as_str()))
                 .bind(-MERGE_PAGES)
                 .execute(&mut *conn)
                 .await?;
@@ -586,12 +695,47 @@ impl Store {
         }
         Ok(MERGE_MAX_STEPS)
     }
+
+    /// Incremental segment merge on the blue/green active table(s).
+    pub(crate) async fn fts_merge(&self) -> std::result::Result<usize, sqlx::Error> {
+        let a = self.fts_merge_slot(FtsSlot::Blue).await?;
+        let has_green: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='vault_fts2_b' AND type='table')",
+        )
+        .fetch_one(self.pool())
+        .await
+        .unwrap_or(false);
+        let b = if has_green {
+            self.fts_merge_slot(FtsSlot::Green).await?
+        } else {
+            0
+        };
+        Ok(a + b)
+    }
+}
+
+fn enrich_status_with_meta(
+    mut status: SearchIndexStatus,
+    meta: Option<&FtsMeta>,
+    serving_prev: bool,
+) -> SearchIndexStatus {
+    if let Some(m) = meta {
+        status.active_index_at = Some(m.active_built_at.clone());
+        status.active_index_age_secs = age_secs_from_rfc3339(&m.active_built_at);
+        status.generation = Some(m.active_gen);
+    }
+    if serving_prev {
+        status.serving_previous_complete = Some(true);
+    }
+    status
 }
 
 impl VaultEngine {
-    /// `None` when the index is complete (or FTS5 is unavailable — search
-    /// then uses title/path matching, a separate documented mode).
+    /// `None` when the index is complete and no staging rebuild is active
+    /// (or FTS5 is unavailable — search then uses title/path matching).
     pub(crate) async fn search_index_status(&self, id: i64) -> Option<SearchIndexStatus> {
+        let meta = self.store().fts_meta(id).await.ok().flatten();
+        let stage_slot = meta.as_ref().and_then(|m| m.stage_slot);
         let running = self
             .search_index
             .running
@@ -604,15 +748,48 @@ impl VaultEngine {
                 p.indexed.load(Ordering::Relaxed),
                 p.total.load(Ordering::Relaxed),
             );
-            if indexed < total {
-                return Some(SearchIndexStatus {
-                    state: "rebuilding".into(),
-                    indexed,
-                    total,
-                });
+            if indexed < total || stage_slot.is_some() {
+                let (idx, tot) = if total > 0 {
+                    (indexed, total)
+                } else if let Some(slot) = stage_slot {
+                    self.store().fts_counts_in(id, slot).await.unwrap_or((0, 0))
+                } else {
+                    (indexed, total)
+                };
+                if idx < tot || stage_slot.is_some() {
+                    return Some(enrich_status_with_meta(
+                        SearchIndexStatus {
+                            state: "rebuilding".into(),
+                            indexed: idx,
+                            total: tot,
+                            serving_previous_complete: None,
+                            active_index_at: None,
+                            active_index_age_secs: None,
+                            generation: None,
+                        },
+                        meta.as_ref(),
+                        stage_slot.is_some(),
+                    ));
+                }
             }
             // Counts not loaded yet, or nothing was missing (the common
             // verification pass): decide from the tables, never flash 0/0.
+        }
+        if let Some(slot) = stage_slot {
+            let (indexed, total) = self.store().fts_counts_in(id, slot).await.ok()?;
+            return Some(enrich_status_with_meta(
+                SearchIndexStatus {
+                    state: "pending".into(),
+                    indexed,
+                    total,
+                    serving_previous_complete: None,
+                    active_index_at: None,
+                    active_index_age_secs: None,
+                    generation: None,
+                },
+                meta.as_ref(),
+                true,
+            ));
         }
         if !self.fts_known_ready()
             || self
@@ -628,11 +805,19 @@ impl VaultEngine {
         if indexed >= total {
             return None;
         }
-        Some(SearchIndexStatus {
-            state: "pending".into(),
-            indexed,
-            total,
-        })
+        Some(enrich_status_with_meta(
+            SearchIndexStatus {
+                state: "pending".into(),
+                indexed,
+                total,
+                serving_previous_complete: None,
+                active_index_at: None,
+                active_index_age_secs: None,
+                generation: None,
+            },
+            meta.as_ref(),
+            false,
+        ))
     }
 
     /// Fire-and-forget backfill of the notes missing from the index (one
@@ -705,12 +890,21 @@ impl VaultEngine {
         });
     }
 
-    /// Run the backfill inline (tests only; the background kick fills in place).
+    /// Run the backfill (or pending staging rebuild) inline (tests only).
     #[cfg(test)]
     pub(crate) async fn run_search_backfill(&self, id: i64) -> Result<BackfillReport> {
         let progress = Progress::default();
         let report = self.backfill_with(id, &progress).await?;
-        self.search_index.verified.lock().unwrap().insert(id);
+        let still_staging = self
+            .store()
+            .fts_meta(id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|m| m.stage_slot.is_some());
+        if !still_staging {
+            self.search_index.verified.lock().unwrap().insert(id);
+        }
         Ok(report)
     }
 
@@ -720,20 +914,34 @@ impl VaultEngine {
             return Ok(report);
         }
         let v = self.store().get_vault(id).await?;
+        let meta = self
+            .store()
+            .fts_meta(id)
+            .await
+            .map_err(dberr("vault.search_index.meta"))?;
+        let stage_target = meta.as_ref().and_then(|m| m.stage_slot.zip(m.stage_gen));
+        let target_slot = stage_target
+            .map(|(slot, _)| slot)
+            .unwrap_or_else(|| meta.as_ref().map_or(FtsSlot::Blue, |m| m.active_slot));
+
         let (indexed, total) = self
             .store()
-            .fts_counts(id)
+            .fts_counts_in(id, target_slot)
             .await
             .map_err(dberr("vault.search_index.count"))?;
         progress.indexed.store(indexed, Ordering::Relaxed);
         progress.total.store(total, Ordering::Relaxed);
-        if indexed >= total {
+        if indexed >= total && stage_target.is_none() {
+            if meta.is_none() {
+                let _ = self.store().fts_mark_active_complete(id, target_slot).await;
+            }
             return Ok(report);
         }
         tracing::info!(
             vault = id,
             indexed,
             total,
+            staging = stage_target.is_some(),
             "vault search index: backfilling notes missing from the full-text index"
         );
         let _permit = self
@@ -745,10 +953,12 @@ impl VaultEngine {
             .map_err(|_| Error::Internal("vault search backfill closed".into()))?;
         let started = std::time::Instant::now();
         let mut after = String::new();
+        #[cfg(test)]
+        let mut interrupted = false;
         loop {
             let batch = self
                 .store()
-                .fts_missing_batch(id, &after, BACKFILL_BATCH)
+                .fts_missing_batch_in(id, target_slot, &after, BACKFILL_BATCH)
                 .await
                 .map_err(dberr("vault.search_index.batch"))?;
             let Some((last, _)) = batch.last() else {
@@ -785,7 +995,7 @@ impl VaultEngine {
                 offset += consumed;
                 let filled = self
                     .store()
-                    .fts_fill(id, &docs)
+                    .fts_fill_in(id, target_slot, &docs)
                     .await
                     .map_err(dberr("vault.search_index.fill"))?;
                 self.store()
@@ -797,11 +1007,64 @@ impl VaultEngine {
                 report.batches += 1;
                 progress.indexed.fetch_add(filled, Ordering::Relaxed);
                 tokio::task::yield_now().await;
+
+                #[cfg(test)]
+                {
+                    let cap = self
+                        .search_index
+                        .interrupt_after_batches
+                        .load(Ordering::Relaxed);
+                    if cap > 0 && report.batches >= cap {
+                        interrupted = true;
+                        break;
+                    }
+                }
+            }
+            #[cfg(test)]
+            if interrupted {
+                break;
             }
         }
+        #[cfg(test)]
+        if interrupted {
+            // Interrupted mid-rebuild: DO NOT swap the staging slot! Keep the
+            // previous complete active slot serving undisturbed with its age.
+            return Err(Error::Conflict(
+                "vault search index rebuild interrupted before atomic swap".into(),
+            ));
+        }
+
+        // Atomic blue/green swap once the staging slot is completely built!
+        if let Some((stage_slot, stage_gen)) = stage_target {
+            if report.skipped > 0 {
+                tracing::warn!(
+                    vault = id,
+                    skipped = report.skipped,
+                    generation = stage_gen,
+                    "vault search index: retaining complete active slot while unreadable notes await retry"
+                );
+            } else if let Some(old_slot) = self
+                .store()
+                .fts_commit_stage_swap(id, stage_slot, stage_gen)
+                .await
+                .map_err(dberr("vault.search_index.swap"))?
+            {
+                if old_slot != stage_slot {
+                    let _ = self.store().fts_clear_slot(id, old_slot).await;
+                }
+                tracing::info!(
+                    vault = id,
+                    generation = stage_gen,
+                    "vault search index: atomically swapped rebuilt FTS slot"
+                );
+            }
+        } else {
+            let _ = self.store().fts_mark_active_complete(id, target_slot).await;
+        }
+
         let merge_steps = if report.filled >= MERGE_AFTER_ROWS {
             self.store()
-                .fts_merge()
+                .fts_merge_slot(target_slot)
                 .await
                 .map_err(dberr("vault.search_index.merge"))?
         } else {
@@ -819,9 +1082,10 @@ impl VaultEngine {
         Ok(report)
     }
 
-    /// `POST …/search-index` `{"action":"rebuild"}`: drop this vault's rows
-    /// and rebuild them from the files in the background. Idempotent while
-    /// a rebuild runs. `{"action":"optimize"}` runs the bounded merge pass.
+    /// `POST …/search-index` `{"action":"rebuild"}`: rebuild this vault's FTS
+    /// index into the inactive blue/green slot without interrupting active
+    /// searches, then swap atomically on completion. `{"action":"optimize"}`
+    /// runs the bounded merge pass.
     pub async fn search_index_action(
         self: &Arc<Self>,
         ws: &str,
@@ -836,9 +1100,6 @@ impl VaultEngine {
         }
         match action {
             "rebuild" => {
-                // Always clear and always refill: a backfill already running
-                // (e.g. the quick verification pass after start) used to turn
-                // the request into a silent no-op.
                 self.search_index
                     .verified
                     .lock()
@@ -856,11 +1117,31 @@ impl VaultEngine {
                         hook(&self.search_index, id);
                     }
                 }
-                self.store()
-                    .fts_clear_vault(id)
+                // Blue/green zero-downtime rebuild: if the active slot already
+                // has indexed notes, keep it intact and serving while rebuilding
+                // into the inactive staging slot; otherwise backfill in place.
+                let (active_indexed, _total) = self
+                    .store()
+                    .fts_counts(id)
                     .await
-                    .map_err(dberr("vault.search_index.clear"))?;
-                tracing::info!(vault = id, "vault search index: rebuild requested");
+                    .map_err(dberr("vault.search_index.count"))?;
+                if active_indexed > 0 {
+                    self.store()
+                        .fts_begin_stage_rebuild(id)
+                        .await
+                        .map_err(dberr("vault.search_index.stage"))?;
+                    tracing::info!(
+                        vault = id,
+                        active_indexed,
+                        "vault search index: blue/green staging rebuild requested (previous index kept active)"
+                    );
+                } else {
+                    self.store()
+                        .fts_clear_vault(id)
+                        .await
+                        .map_err(dberr("vault.search_index.clear"))?;
+                    tracing::info!(vault = id, "vault search index: cold rebuild requested");
+                }
                 let queued = {
                     let running = self
                         .search_index
@@ -868,10 +1149,8 @@ impl VaultEngine {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     // A backfill that finished between the un-mark above and
-                    // the clear marked the vault complete again: un-mark it
-                    // under `running` (the lock that task decides under), or
-                    // the kick below is a no-op and the emptied index stays
-                    // empty while status reports it ready.
+                    // starting the stage rebuild marked the vault complete
+                    // again: un-mark it under `running` so the kick runs.
                     self.search_index
                         .verified
                         .lock()
@@ -910,14 +1189,22 @@ impl VaultEngine {
             .fts_counts(id)
             .await
             .map_err(dberr("vault.search_index.count"))?;
-        Ok(self
-            .search_index_status(id)
-            .await
-            .unwrap_or_else(|| SearchIndexStatus {
-                state: "ready".into(),
-                indexed,
-                total,
-            }))
+        let meta = self.store().fts_meta(id).await.ok().flatten();
+        Ok(self.search_index_status(id).await.unwrap_or_else(|| {
+            enrich_status_with_meta(
+                SearchIndexStatus {
+                    state: "ready".into(),
+                    indexed,
+                    total,
+                    serving_previous_complete: None,
+                    active_index_at: None,
+                    active_index_age_secs: None,
+                    generation: None,
+                },
+                meta.as_ref(),
+                false,
+            )
+        }))
     }
 
     /// Snippets for one page of FTS hits, from the note files (capped to the
@@ -1265,9 +1552,9 @@ mod tests {
         ));
     }
 
-    /// A rebuild requested while a backfill is already running (the quick
-    /// verification pass after start) still clears the rows and queues a
-    /// second full pass on that task — it used to be dropped silently.
+    /// A rebuild requested while a backfill is already running queues a rerun
+    /// and opens a fresh staging slot while preserving the active complete
+    /// index so active searches are never disrupted (OT-31.03).
     #[tokio::test]
     async fn rebuild_during_a_running_backfill_is_queued_not_dropped() {
         let (e, _dir, id) = fixture().await;
@@ -1276,22 +1563,29 @@ mod tests {
             .lock()
             .unwrap()
             .insert(id, Arc::new(Progress::default()));
-        e.search_index_action("ws", id, "rebuild").await.unwrap();
+        let status = e.search_index_action("ws", id, "rebuild").await.unwrap();
         assert!(e.search_index.rerun.lock().unwrap().contains(&id));
         assert_eq!(
             e.store().fts_counts(id).await.unwrap(),
+            (NOTES.len() as i64, NOTES.len() as i64),
+            "active slot stays complete and serving while staging slot rebuilds"
+        );
+        assert_eq!(status.serving_previous_complete, Some(true));
+        let meta = e.store().fts_meta(id).await.unwrap().unwrap();
+        let stage_slot = meta.stage_slot.expect("staging slot opened");
+        assert_eq!(
+            e.store().fts_counts_in(id, stage_slot).await.unwrap(),
             (0, NOTES.len() as i64),
-            "the rows were cleared, not left as they were"
+            "staging slot cleared for fresh pass"
         );
     }
 
     /// A backfill that finishes (marking the vault complete) after a rebuild
-    /// un-marked the vault but before it cleared the rows must not turn the
-    /// rebuild into a no-op: the rows are refilled, not left empty.
+    /// un-marked the vault but before it started the staging rebuild must not
+    /// turn the rebuild into a no-op: the staging slot completes and swaps in.
     #[tokio::test]
     async fn rebuild_racing_a_finishing_backfill_still_refills() {
         let (e, _dir, id) = fixture().await;
-        // No backfill may be running: its rerun would mask the race.
         loop {
             let busy = e.search_index.running.lock().unwrap().contains_key(&id);
             if !busy {
@@ -1305,14 +1599,160 @@ mod tests {
             }));
         e.search_index_action("ws", id, "rebuild").await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while e.store().fts_counts(id).await.unwrap()
-                != (NOTES.len() as i64, NOTES.len() as i64)
-            {
+            while e.search_index_status(id).await.is_some() {
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("the cleared index is refilled");
+        .expect("the staged rebuild completes and atomically swaps");
+        let meta = e.store().fts_meta(id).await.unwrap().unwrap();
+        assert!(meta.active_gen >= 2, "generation bumped on atomic swap");
+        assert_eq!(
+            e.store().fts_counts(id).await.unwrap(),
+            (NOTES.len() as i64, NOTES.len() as i64)
+        );
+    }
+
+    /// OT-31.03: interrupting a rebuild halfway keeps the previous complete
+    /// index available (with its age) until atomic replacement completes.
+    #[tokio::test]
+    async fn interrupted_rebuild_preserves_previous_complete_index_until_atomic_swap() {
+        let e = Arc::new(VaultEngine::new(otto_state::db::test_pool().await));
+        let dir = tempfile::tempdir().unwrap();
+        let n = BACKFILL_BATCH as usize + 15;
+        for i in 0..n {
+            std::fs::write(
+                dir.path().join(format!("doc_{i:04}.md")),
+                format!("# Doc {i}\noldtoken{i} sharedterm"),
+            )
+            .unwrap();
+        }
+        let id = e
+            .store()
+            .create_vault("ws", "BlueGreen", dir.path().to_str().unwrap(), true)
+            .await
+            .unwrap();
+        e.scan(id).await.unwrap();
+        // Ensure active index is complete and recorded with generation 1.
+        e.run_search_backfill(id).await.unwrap();
+        let initial_meta = e.store().fts_meta(id).await.unwrap().unwrap();
+        assert_eq!(initial_meta.active_slot, FtsSlot::Blue);
+        assert_eq!(initial_meta.active_gen, 1);
+
+        // Update one file on disk without re-indexing yet so the rebuilt index
+        // will pick up `newreplacementtoken` only AFTER atomic cutover.
+        std::fs::write(
+            dir.path().join("doc_0000.md"),
+            "# Doc 0\nnewreplacementtoken sharedterm",
+        )
+        .unwrap();
+
+        // Disable auto background task so we drive the halfway interruption deterministically.
+        e.search_index
+            .no_auto_backfill
+            .store(true, Ordering::Relaxed);
+        let st = e.search_index_action("ws", id, "rebuild").await.unwrap();
+        assert_eq!(st.serving_previous_complete, Some(true));
+        assert!(st.active_index_at.is_some());
+        assert!(st.active_index_age_secs.is_some());
+
+        // Interrupt halfway (after 1 batch out of 2).
+        e.search_index
+            .interrupt_after_batches
+            .store(1, Ordering::Relaxed);
+        let err = e.run_search_backfill(id).await.unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)));
+
+        // Active searches MUST STILL serve the previous complete index (all `oldtoken*`),
+        // NOT the incomplete staging slot, and report the previous index's age!
+        let mid_status = e
+            .search_index_status(id)
+            .await
+            .expect("rebuild still pending after interruption");
+        assert_eq!(mid_status.serving_previous_complete, Some(true));
+        assert_eq!(
+            mid_status.active_index_at.as_deref(),
+            Some(initial_meta.active_built_at.as_str())
+        );
+        assert!(mid_status.active_index_age_secs.is_some());
+        assert_eq!(mid_status.indexed, BACKFILL_BATCH);
+        assert_eq!(mid_status.total, n as i64);
+
+        let page_old = e.search_page("ws", id, &req("oldtoken0")).await.unwrap();
+        assert_eq!(
+            page_old.hits.len(),
+            1,
+            "previous complete index still serves"
+        );
+        assert_eq!(page_old.hits[0].path, "doc_0000.md");
+        assert_eq!(
+            page_old
+                .index
+                .as_ref()
+                .and_then(|i| i.serving_previous_complete),
+            Some(true)
+        );
+        let page_last = e
+            .search_page("ws", id, &req(&format!("oldtoken{}", n - 1)))
+            .await
+            .unwrap();
+        assert_eq!(
+            page_last.hits.len(),
+            1,
+            "tail notes beyond halfway point remain searchable from previous complete index"
+        );
+
+        // Resume and finish: staging slot finishes remaining notes and atomically swaps!
+        e.search_index
+            .interrupt_after_batches
+            .store(0, Ordering::Relaxed);
+        let report = e.run_search_backfill(id).await.unwrap();
+        assert_eq!(report.filled, n as i64 - BACKFILL_BATCH);
+
+        assert!(
+            e.search_index_status(id).await.is_none(),
+            "rebuilt index is complete after atomic swap"
+        );
+        let swapped_meta = e.store().fts_meta(id).await.unwrap().unwrap();
+        assert_eq!(swapped_meta.active_slot, FtsSlot::Green);
+        assert_eq!(swapped_meta.active_gen, 2);
+        assert!(swapped_meta.stage_slot.is_none());
+
+        // New token is now searchable; old stale token is gone; retired Blue slot cleaned up.
+        let page_new = e
+            .search_page("ws", id, &req("newreplacementtoken"))
+            .await
+            .unwrap();
+        assert_eq!(page_new.hits.len(), 1);
+        assert_eq!(page_new.hits[0].path, "doc_0000.md");
+        let retired = e.store().fts_counts_in(id, FtsSlot::Blue).await.unwrap();
+        assert_eq!(retired.0, 0, "retired slot cleaned up after atomic cutover");
+    }
+
+    /// OT-31.03: concurrent snippet requests execute across the pooled scratch
+    /// connections without serializing on a single Mutex<Option<Connection>>.
+    #[tokio::test]
+    async fn concurrent_snippet_requests_use_parallel_pool() {
+        let (e, _dir, id) = fixture().await;
+        let queries = [
+            "deployment",
+            "kafka",
+            "omega",
+            "consumer",
+            "region",
+            "deploy",
+        ];
+        let mut futs = Vec::new();
+        for q in queries {
+            let eng = e.clone();
+            futs.push(tokio::spawn(async move {
+                eng.search_page("ws", id, &req(q)).await.unwrap()
+            }));
+        }
+        for f in futs {
+            let page = f.await.unwrap();
+            assert!(!page.hits.is_empty());
+        }
     }
 
     /// A note whose file vanished before the backfill read it is left to
@@ -1386,5 +1826,105 @@ mod tests {
         let _ = e.search_index_status(id).await;
         let page = e.search_page("ws", id, &req("deployment")).await.unwrap();
         assert!(!page.hits.is_empty());
+    }
+
+    /// OT-31.03 regression 1: a body-only FTS reader paused after reading the
+    /// Blue slot MUST still return body-only results after Green cutover AND
+    /// Blue cleanup finish (single-transaction slot read + generation retry).
+    #[tokio::test]
+    async fn body_only_search_spanning_blue_green_swap_and_cleanup_returns_results() {
+        let (e, dir, id) = fixture().await;
+        e.search_index
+            .no_auto_backfill
+            .store(true, Ordering::Relaxed);
+        // Write a body-only token not present in path/title/description.
+        std::fs::write(
+            dir.path().join("deploy.md"),
+            "# Deploy\nUnique body-only phrase: zephyrcutovertoken.\n",
+        )
+        .unwrap();
+        e.scan(id).await.unwrap();
+        e.run_search_backfill(id).await.unwrap();
+
+        // Arm the search pause hook right after slot selection.
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        *e.store().fts_search_pause.lock().unwrap() = Some((started_tx, resume_rx));
+
+        let reader_eng = e.clone();
+        let reader = tokio::spawn(async move {
+            reader_eng
+                .search_page("ws", id, &req("zephyrcutovertoken"))
+                .await
+                .unwrap()
+        });
+
+        // Wait until the reader has read the Blue slot and paused before MATCH.
+        started_rx.await.unwrap();
+
+        // Now complete a full Blue -> Green rebuild + atomic swap + Blue cleanup!
+        let _ = e.search_index_action("ws", id, "rebuild").await.unwrap();
+        let _ = e.run_search_backfill(id).await.unwrap();
+        let meta = e.store().fts_meta(id).await.unwrap().unwrap();
+        assert_eq!(meta.active_slot, FtsSlot::Green);
+        assert_eq!(
+            e.store().fts_counts_in(id, FtsSlot::Blue).await.unwrap().0,
+            0,
+            "old Blue slot has already been cleaned up"
+        );
+
+        // Resume the paused reader: it MUST still find the body-only token!
+        let _ = resume_tx.send(());
+        let page = reader.await.unwrap();
+        assert_eq!(page.hits.len(), 1);
+        assert_eq!(page.hits[0].path, "deploy.md");
+    }
+
+    /// OT-31.03 regression 2: a transient unreadable note during a staged
+    /// rebuild MUST NOT swap an incomplete staging slot over the complete
+    /// serving slot.
+    #[tokio::test]
+    async fn unreadable_note_during_staged_rebuild_retains_complete_active_slot() {
+        let (e, dir, id) = fixture().await;
+        e.search_index
+            .no_auto_backfill
+            .store(true, Ordering::Relaxed);
+        let _ = e.run_search_backfill(id).await.unwrap();
+        let initial_meta = e.store().fts_meta(id).await.unwrap().unwrap();
+        assert_eq!(initial_meta.active_slot, FtsSlot::Blue);
+
+        // Start a staged rebuild into Green, then make one note temporarily unreadable.
+        let _ = e.search_index_action("ws", id, "rebuild").await.unwrap();
+        let removed_bytes = std::fs::read(dir.path().join("notes/long.md")).unwrap();
+        std::fs::remove_file(dir.path().join("notes/long.md")).unwrap();
+
+        let report = e.run_search_backfill(id).await.unwrap();
+        assert_eq!(report.skipped, 1);
+
+        // The complete Blue slot MUST remain active (no premature swap to incomplete Green).
+        let after_meta = e.store().fts_meta(id).await.unwrap().unwrap();
+        assert_eq!(after_meta.active_slot, FtsSlot::Blue);
+        assert_eq!(after_meta.stage_slot, Some(FtsSlot::Green));
+
+        // Even calling `fts_commit_stage_swap` directly refuses an incomplete stage!
+        let forced = e
+            .store()
+            .fts_commit_stage_swap(id, FtsSlot::Green, after_meta.stage_gen.unwrap())
+            .await
+            .unwrap();
+        assert!(forced.is_none(), "swap must refuse incomplete staging slot");
+
+        // The temporarily unreadable note itself remains searchable from the complete Blue slot!
+        let hit = e.search_page("ws", id, &req("omega")).await.unwrap();
+        assert_eq!(hit.hits.len(), 1);
+        assert_eq!(hit.hits[0].path, "notes/long.md");
+
+        // Restore file, rescan, finish backfill -> now swap succeeds cleanly.
+        std::fs::write(dir.path().join("notes/long.md"), removed_bytes).unwrap();
+        e.scan(id).await.unwrap();
+        let _ = e.run_search_backfill(id).await.unwrap();
+        let final_meta = e.store().fts_meta(id).await.unwrap().unwrap();
+        assert_eq!(final_meta.active_slot, FtsSlot::Green);
+        assert!(final_meta.stage_slot.is_none());
     }
 }

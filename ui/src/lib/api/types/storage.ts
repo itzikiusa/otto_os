@@ -17,6 +17,7 @@ export interface StorageCategory {
   /** Largest first, at most 12. */
   parts: StoragePart[];
   cleanable: boolean;
+  measurement_note?: string;
   /** Automatic retention in days; 0 = off. */
   retention_days: number;
 }
@@ -50,6 +51,11 @@ export interface StorageCleanReport {
   applied: boolean;
   items: StorageGone[];
   total_bytes: number;
+  survivors?: {
+    oldest: string | null;
+    exceptions_total: number;
+    exceptions: { id: string; owner: string; reason: string; until: string }[];
+  };
   compaction: 'reclaimed' | 'next_restart' | null;
 }
 

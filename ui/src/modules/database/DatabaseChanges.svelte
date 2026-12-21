@@ -1,4 +1,9 @@
 <script lang="ts">
+  import ChangeImpact from './ChangeImpact.svelte';
+  import ChangeReviewPanel from './ChangeReview.svelte';
+  import type { ChangeReview } from '../../lib/api/types';
+  import { auditRows, dataOf, impact, importSql, syntaxWarnings, type Engine } from './change-review';
+  import { toasts } from '../../lib/toast.svelte';
   import { announce } from '../../lib/announce.svelte';
   import { badgeTone, runStatus } from '../../lib/status';
   import Badge from '../../lib/components/Badge.svelte';
@@ -52,6 +57,17 @@
     if(unknown)parts.push(`${unknown} outcome unknown`);
     return parts.join(' · ');
   });
+  let query=$state(''),auditQuery=$state('');
+  const engines=$derived([...new Set((editing?draftTargets:selected?.targets??[])
+    .map(t=>connById.get(t.connection_id)?.kind).filter((kind):kind is Engine=>kind==='mysql'||kind==='postgres'))]);
+  const audit=$derived(detail?auditRows(detail,engines[0]??'mysql',auditQuery):[]);
+  const filtered=$derived.by(()=>{
+    const term=query.trim().toLowerCase();
+    if(!term)return changes;
+    return changes.filter(c=>c.title.toLowerCase().includes(term) ||
+      impact(c.script,connById.get(c.targets[0]?.connection_id)?.kind==='postgres'?'postgres':'mysql')
+        .some(step=>step.object?.toLowerCase().includes(term)));
+  });
   const child=$derived((node ?? '').replace(/^db:/,'').split('/')[0] || undefined);
   const owner=$derived(selected?.author_id===auth.me?.id);
   const independent=$derived(selected !== null && ![selected.author_id,selected.real_author_id].includes(auth.me?.id ?? '') && ![selected.author_id,selected.real_author_id].includes(auth.realUser?.id ?? ''));
@@ -68,9 +84,18 @@
       if(mine!==generation)return;
       changes=rows;
       loadError='';
-      if(selected){
+      if(!selected && rows.length && !editing){
+        loading=false;
+        await select(rows[0]);
+      }else if(selected){
         const next=await changesApi.get(selected.id);
-        if(mine===generation){detail=next; await loadCapabilities(next.change);}
+        if(mine===generation && !editing){
+          if(next.overlaps===undefined && detail?.target_locked && next.target_locked===false && next.change.author_id===auth.me?.id)
+            toasts.info('Database target available',next.change.title);
+          if(selected.revision!==next.change.revision || selected.status!==next.change.status)note='';
+          detail=next;
+          await loadCapabilities(next.change);
+        }
       }
     } catch(e) {
       if(mine===generation)loadError=loadErrorText(e);
@@ -82,20 +107,24 @@
     await Promise.all(change.targets.map(t=>resourceAccess.load('connection',t.connection_id,t.node.replace(/^db:/,''))));
   }
   async function select(change:DatabaseChange) {
-    editing=false;error='';note='';const mine=++generation;
+    if(selected?.id!==change.id)auditQuery='';
+    editing=false;error='';note='';executors=[];const mine=++generation;
     try {
       const next=await changesApi.get(change.id);
       if(mine!==generation)return;
       detail=next;
       executor=next.change.executor_id ?? auth.me?.id ?? '';
       await loadCapabilities(next.change);
-      if(next.change.author_id===auth.me?.id){executors=await changesApi.executors(next.change.id);}
+      if(mine===generation && next.change.author_id===auth.me?.id){
+        const eligible=await changesApi.executors(next.change.id);
+        if(mine===generation)executors=eligible;
+      }
     } catch(e) {
       if(mine===generation)error=String(e);
     }
   }
   function draft() {
-    detail=null;title='';description='';script='';
+    generation++;detail=null;title='';description='';script='';
     targetDb=child ?? '';executor=auth.me?.id ?? '';
     editing=true;draftTargets=[{connection_id:connectionId,node:child ?? ''}];
     draftTargetKeys=[nextDraftTargetKey++];
@@ -103,24 +132,68 @@
   }
   function revise() {
     if(!selected)return;
+    generation++;
     title=selected.title;description=selected.description;script=selected.script;
     targetDb=selected.targets[0]?.node.replace(/^db:/,'') ?? '';
     draftTargets=structuredClone($state.snapshot(selected.targets));
     draftTargetKeys=draftTargets.map(()=>nextDraftTargetKey++);
     editing=true;
   }
+  function clone(sql?:string,target?:number) {
+    if(!selected)return;
+    const source=selected;
+    draft();
+    title=(sql!==undefined?'Compensate · ':'Follow up · ')+source.title;
+    title=title.slice(0,200);
+    description=source.description+'\n\nSource · '+source.title+' · revision '+source.revision+' · '+source.id;
+    script=sql??source.script;
+    draftTargets=structuredClone(target===undefined?source.targets:[source.targets[target]]);
+    draftTargetKeys=draftTargets.map(()=>nextDraftTargetKey++);
+  }
+  async function readFile(input:HTMLInputElement){
+    const file=input.files?.[0];
+    input.value='';
+    if(!file)return;
+    const original=script, mine=generation;
+    try{
+      if(file.size>262144)throw new Error('Choose an SQL file up to 256 KiB.');
+      const text=importSql(new Uint8Array(await file.arrayBuffer()));
+      if(original && !await confirmer.ask('Replace the SQL currently in this editor?',{title:'Import SQL?',confirmLabel:'Replace SQL',danger:true}))return;
+      if(mine!==generation || !editing || original!==script)return;
+      script=text;
+      error='';
+      announce('UTF-8 round trip verified. Review the imported SQL before saving.');
+    }catch(e){if(mine===generation)error=loadErrorText(e);}
+  }
+  function record(event:ChangeReview){
+    const c=selected;
+    return c?perform('review',()=>changesApi.review(c.id,c.revision,event)):Promise.resolve(false);
+  }
   async function perform(key:string,work:()=>Promise<DatabaseChange>) {
-    busy=true;pending=key;error='';
+    generation++;busy=true;pending=key;error='';
     try {
       const change=await work();
       editing=false;
       await select(change);
       await refresh();
+      return true;
     } catch(e) {
-      error=String(e);
+      const message=loadErrorText(e);
+      error=key==='validate' ? credentialFailure(message) : message;
+      return false;
     } finally {
       busy=false;pending='';
     }
+  }
+  function credentialFailure(message:string){
+    if(/read.only/i.test(message))return 'A read-only target cannot run changes. Select a writable connection.';
+    if(/native_scope_required|credential|privilege|password|authentication|secret/i.test(message)){
+      if(/grant authority|global|administrative|exceeds/i.test(message))return 'The credential has privileges beyond this change. Ask the owner for a restricted profile.';
+      return 'Otto could not verify the selected credential. Ask the owner to check its native grants and target scope.';
+    }
+    if(/count|author|query access|row check/i.test(message))return 'Check your query access and table names. Validation requires read-only access to verify the matching rows.';
+    if(/revision/i.test(message))return 'This revision changed. Reload it before validating.';
+    return 'Validation failed. Check the SQL, database and executor permissions, then retry.';
   }
   /** Button label: the idle verb, or its in-flight form while that action runs. */
   const label=(key:string,idle:string,active='Working…')=>pending===key?active:idle;
@@ -130,16 +203,22 @@
   }
   function action(which:'submit'|'approve'|'reject'|'execute'|'cancel') {if(selected)void perform(which,()=>changesApi.action(selected!.id,selected!.revision,which,note));}
   async function execute() {
-    if(!selected)return;
-    const ok=await confirmer.ask(executeMessage(selected.revision,selected.targets,database.connections),{title:'Execute approved revision?',confirmLabel:'Execute',danger:true});
-    if(ok)action('execute');
+    const approved=selected;
+    if(!approved)return;
+    const ok=await confirmer.ask(executeMessage(approved.revision,approved.targets,database.connections),{title:'Execute approved revision?',confirmLabel:'Execute',danger:true});
+    if(!ok)return;
+    if(selected?.id!==approved.id || selected.revision!==approved.revision || selected.updated_at!==approved.updated_at || selected.content_hash!==approved.content_hash || selected.status!=='approved'){
+      error='The approved change was updated. Review the latest revision before executing.';
+      return;
+    }
+    void perform('execute',()=>changesApi.action(approved.id,approved.revision,'execute'));
   }
   const who=(id:string|null|undefined)=>personName(detail,id);
   $effect(()=>{
     const id=connectionId;
     const currentChild=child;
     untrack(()=>{
-      detail=null;editing=false;targetDb=currentChild ?? '';
+      detail=null;changes=[];query='';editing=false;targetDb=currentChild ?? '';
       void resourceAccess.load('connection',id,currentChild);
       void refresh();
     });
@@ -165,15 +244,19 @@
       <h2>Database changes</h2>
       <p>Review scripts independently, then execute the approved revision.</p>
     </div>
-    <button class="btn primary" onclick={draft} disabled={busy || !resourceAccess.can('connection',connectionId,'change_submit','database','edit',child)}>New change</button>
-    <button class="btn" onclick={()=>void refresh()} disabled={busy}>Refresh</button>
+    <button class="btn" class:primary={!selected && !editing} onclick={draft} disabled={busy || !resourceAccess.can('connection',connectionId,'change_submit','database','edit',child)}>New change</button>
+    <button class="btn" onclick={()=>void refresh()} disabled={busy||editing}>Refresh</button>
   </div>
   {#if error}<div class="error">{error}</div>{/if}
   <div class="layout">
     <nav aria-label="Database changes">
+      {#if changes.length}
+        <label>Search changes<input dir="auto" type="search" bind:value={query} placeholder="Title or affected object"/></label>
+        {#if !filtered.length}<p class="hint">No matching changes in this list.</p>{/if}
+      {/if}
       <LoadState what="database changes" {loading} error={loadError} empty={changes.length===0} onretry={()=>void refresh()} variant="compact">
         {#snippet emptyView()}<p class="hint">No visible changes yet.</p>{/snippet}
-        {#each changes as change (change.id)}
+        {#each filtered as change (change.id)}
           <button class="item" class:active={selected?.id===change.id} aria-current={selected?.id===change.id ? 'true' : undefined} onclick={()=>void select(change)} disabled={busy}>
             <strong>{change.title}</strong>
             <span>{sentenceCase(change.status)} · r{change.revision}</span>
@@ -203,7 +286,16 @@
           {/each}
           <button class="btn" disabled={draftTargets.length>=20} onclick={()=>{draftTargets=[...draftTargets,{connection_id:connectionId,node:''}];draftTargetKeys=[...draftTargetKeys,nextDraftTargetKey++];}}>Add target</button>
         </fieldset>
+        <details>
+          <summary>Import SQL file</summary>
+          <label>UTF-8 file<input type="file" accept=".sql,.txt" onchange={e=>readFile(e.currentTarget)} /></label>
+          <p>Otto checks that every byte survives UTF-8 decoding and encoding before replacing the editor.</p>
+        </details>
         <label>SQL script<textarea dir="ltr" class="script" bind:value={script} rows="14" spellcheck="false" maxlength="262144" placeholder="ALTER TABLE …"></textarea></label>
+        <p class="hint">Use <code dir="ltr">-- expect rows 1..10</code> on a separate line before a statement to share an expected range.</p>
+        {#each engines as engine (engine)}
+          {#each syntaxWarnings(script,engine) as hint (hint)}<p class="warning">{hint}</p>{/each}
+        {/each}
         <p class="hint">Saving a revision invalidates earlier validation and approval. Scripts run in target order; a rollout is not one transaction.</p>
         <div class="actions">
           <button class="btn primary" onclick={save} disabled={busy || !title.trim() || !script.trim() || draftTargets.some(t=>!t.node.trim()) || !can('change_submit')}>{label('save','Save draft','Saving…')}</button>
@@ -219,7 +311,15 @@
             <span>{target.node.replace(/^db:/,'')} <small>{targetConn?.name ?? target.connection_id}</small> <EnvBadge env={targetConn?.environment} /></span>
           {/each}
         </div>
-        <pre class="approved-script">{selected.script}</pre>
+        <pre dir="ltr" class="approved-script">{selected.script}</pre>
+        {#each detail.history.filter(e=>e.action==='drift_detected' && e.revision===selected?.revision) as item (item.id)}
+          <p class="warning">{dataOf(item).note}</p>
+        {/each}
+        {#if detail.target_locked}<p class="warning">Another change holds a target lock. {detail.overlaps ? 'Otto will notify the author when all targets become available.' : 'Keep this view open for an availability notice.'}</p>{/if}
+        {#key selected.id+':'+selected.revision}
+          <ChangeImpact change={selected} {detail} {changes} {engines} canTest={owner?can('change_submit'):can('change_approve')} />
+          <ChangeReviewPanel targetName={id=>connectionName(database.connections,id)} {detail} {busy} approve={can('change_approve')} execute={can('change_execute')} submit={can('change_submit')} {record} {clone} engine={engines[0]}/>
+        {/key}
         {#if selected.content_hash}
           <details>
             <summary>Approval binding</summary>
@@ -229,6 +329,8 @@
           </details>
         {/if}
         {#if ['draft','validated','rejected'].includes(selected.status) && owner && can('change_submit')}
+          <p class="hint">Validation checks credentials. Simple updates and deletes also run read-only probes using your access. Reviewers can see the matching count.</p>
+          {#if !executors.length}<p class="warning">No eligible executor. Check database access and execution permission on every target.</p>{/if}
           <label>Executor
             <select aria-label="Executor" bind:value={executor}>
               <option value="">Choose an eligible executor</option>
@@ -236,7 +338,7 @@
             </select>
           </label>
           <div class="actions">
-            <button class="btn" disabled={busy||!executor.trim()} onclick={()=>void perform('validate',()=>changesApi.validate(selected!.id,selected!.revision,executor.trim()))}>{label('validate','Validate for executor')}</button>
+            <button class="btn" disabled={busy||!executors.some(e=>e.id===executor)} onclick={()=>void perform('validate',()=>changesApi.validate(selected!.id,selected!.revision,executor.trim()))}>{label('validate','Validate for executor')}</button>
             {#if selected.status==='validated'}
               <button class="btn primary" disabled={busy} onclick={()=>action('submit')}>{label('submit','Submit for review')}</button>
             {/if}
@@ -252,7 +354,7 @@
         {/if}
         {#if selected.status==='approved' && can('change_execute')}
           <p class="hint">Execution can change data or schema. Only the selected executor can run this approved script.</p>
-          <button class="btn primary" disabled={busy || selected.executor_id!==auth.me?.id} onclick={()=>void execute()}>{label('execute','Execute approved revision')}</button>
+          <button class="btn primary" disabled={busy || detail.target_locked || selected.executor_id!==auth.me?.id} onclick={()=>void execute()}>{label('execute','Execute approved revision')}</button>
         {/if}
         <div class="actions">
           {#if owner && ['draft','validated','awaiting_review','approved','rejected'].includes(selected.status) && can('change_submit')}
@@ -283,8 +385,13 @@
         {/if}
         <details>
           <summary>History ({detail.history.length})</summary>
-          {#each detail.history as event, hi (`${event.created_at}:${event.action}:${event.actor_id}:${hi}`)}
+          <label>Search history<input dir="auto" type="search" bind:value={auditQuery} placeholder="Object, action or person"/></label>
+          {#if !audit.length}<p class="hint">No matching history in the visible revisions.</p>{/if}
+          {#each audit as {event,names} (event.id)}
+            <strong>Revision {event.revision}{names.length?' · '+names.join(', '):''}</strong>
+            {@const info=dataOf(event)}
             <p>{fmtLocalDateTime(event.created_at)} · {sentenceCase(event.action)} · {who(event.actor_id)}{event.real_actor_id!==event.actor_id ? ` (via ${who(event.real_actor_id)})` : ''}</p>
+            {#if info.note || info.evidence}<p class="hint">{info.note ?? info.evidence}</p>{/if}
           {/each}
         </details>
       {:else if !loading && !loadError}
@@ -318,7 +425,7 @@
     flex-wrap: wrap;
   }
   .toolbar > div {
-    flex: 1;
+    flex: 1 1 240px;
   }
   .toolbar p,
   .hint,
@@ -435,6 +542,7 @@
   legend {
     font-size: var(--fs-s);
   }
+  .warning { color: var(--warning); }
   .error {
     padding: 10px;
     border: 1px solid var(--danger);
@@ -465,7 +573,7 @@
   }
   @media (max-width: 640px) {
     .layout {
-      grid-template-columns: 1fr;
+      grid-template-columns: minmax(0, 1fr);
     }
     nav {
       max-height: 150px;
@@ -475,6 +583,14 @@
     }
     main {
       max-height: none;
+    }
+    .toolbar p {
+      display: none;
+    }
+    .changes :global(button) {
+      min-height: 36px;
+      max-width: 100%;
+      white-space: normal;
     }
     .changes {
       padding: 10px;

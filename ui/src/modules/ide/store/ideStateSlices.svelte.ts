@@ -29,12 +29,45 @@ import type {
   IdeWatch,
 } from './ideTypes';
 
+export interface IdeRunExecutedSourceSnapshot {
+  path: string;
+  name: string;
+  language: string;
+  content: string;
+}
+
 export interface IdeRunLaunchMemo {
   configId?: string;
   adhoc?: Partial<IdeRunConfig>;
   keepTestcontainers?: boolean;
   coverage?: boolean;
   cwd?: string | null;
+  /** Immutable launch config frozen when this run started (OT-17.07). */
+  snapshotConfig?: {
+    id: string;
+    name: string;
+    runner: string;
+    command?: string | null;
+    args?: string[];
+    build_flags?: string[];
+    cwd?: string | null;
+    env_overrides?: Record<string, string>;
+    env_file?: string | null;
+    inherit_shell_env?: boolean;
+    sdk_path?: string | null;
+    toolchain_id?: string | null;
+    target_path?: string | null;
+    test_filter?: string | null;
+    compound_configs?: string[];
+  };
+  /** Resolved toolchain/SDK version identity captured when this run launched (OT-17.19). */
+  toolchainVersion?: string | null;
+  /** Immutable source text executed by this run (OT-17.24); never substituted from activeTab later. */
+  executedSource?: IdeRunExecutedSourceSnapshot | null;
+  /** Verified parent compound run ID, if this run was spawned as a child of a compound run (OT-17.18). */
+  parentRunId?: string | null;
+  /** Frozen ordered member specs for a compound run (OT-17.18). */
+  compoundStepSpecs?: Array<{ configId: string; configName: string }>;
 }
 
 export interface IdeDebugLaunchMemo {
@@ -500,6 +533,7 @@ export async function fetchIdeWorkspaceTree(
         host.expandedDirs = { ...host.expandedDirs, [normalizeRootPath(resp.root)]: wasOpen };
       }
       const entries = canon(resp.entries);
+      void import('../shell/ideWarmIndexState.svelte').then((m) => m.ideWarmIndex.ingestTreeEntries(key, entries)).catch(() => {});
       const rootKey = normalizeRootPath(host.target.root);
       noteIdeTreeDirListed(rootKey);
       for (const l of resp.listings ?? []) noteIdeTreeDirListed(abs(l.path));
@@ -538,6 +572,7 @@ export async function fetchIdeWorkspaceTree(
       if (!opts.deferTabRestore) void restoreWorkspaceTabsOrInitial(host);
     } else if (normDir) {
       const entries = canon(resp.entries);
+      void import('../shell/ideWarmIndexState.svelte').then((m) => m.ideWarmIndex.ingestTreeEntries(key, entries)).catch(() => {});
       noteIdeTreeDirListed(normDir);
       if (live && sameListing(host.childrenByDir[normDir], entries)) return;
       host.childrenByDir = { ...host.childrenByDir, [normDir]: entries };
@@ -714,13 +749,17 @@ export type IncomingIdeDiagnostic = Omit<IdeDiagnostic, 'path' | 'quick_fixes'> 
 };
 
 export function normalizePathDiagnostics(path: string, items: readonly IncomingIdeDiagnostic[]): IdeDiagnostic[] {
-  return items.map((d) => ({
-    ...d,
-    path: d.path || path,
-    quick_fixes: d.quick_fixes?.map((qf, idx): IdeCodeAction =>
-      'id' in qf
-        ? qf
-        : { id: `qf-${d.line}-${idx}`, title: qf.title, kind: 'quickfix', is_preferred: qf.is_preferred ?? idx === 0, edits: qf.edits },
-    ),
-  }));
+  return items.map((d) => {
+    const related = d.relatedPaths ?? d.related_paths;
+    return {
+      ...d,
+      path: d.path || path,
+      ...(related && related.length > 0 ? { related_paths: [...related], relatedPaths: [...related] } : {}),
+      quick_fixes: d.quick_fixes?.map((qf, idx): IdeCodeAction =>
+        'id' in qf
+          ? qf
+          : { id: `qf-${d.line}-${idx}`, title: qf.title, kind: 'quickfix', is_preferred: qf.is_preferred ?? idx === 0, edits: qf.edits },
+      ),
+    };
+  });
 }

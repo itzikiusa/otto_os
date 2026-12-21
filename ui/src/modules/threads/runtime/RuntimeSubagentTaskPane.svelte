@@ -9,6 +9,7 @@
   import { now } from '../../../lib/stores/now.svelte';
   import Markdown from '../../agents/conversation/Markdown.svelte'; // ui-guards: allow — shared chat markdown
   import { agentTasks, taskElapsed, type AgentTaskStatus } from './agentTasks';
+  import { evaluateDelegatedFileScope, resolveDelegatedFileScope } from './delegationScope';
   import { SWARM_ROW, withSwarm } from './swarmTasks';
   import { swarmRoster } from './swarmRoster.svelte';
   import { runtimeThreads } from './runtimeThreads.svelte';
@@ -80,6 +81,27 @@
   });
   const prompt = $derived(subagent?.prompt ?? task?.prompt ?? (typeof tool?.input === 'string' ? tool.input : null));
   const input = $derived(!prompt && tool?.input != null ? JSON.stringify(tool.input, null, 2) : null);
+  const sessionObj = $derived(runtimeThreads.get(sessionId));
+  const delegationScope = $derived.by(() => {
+    const rawInput = (tool?.input && typeof tool.input === 'object' ? tool.input : null) as Record<string, unknown> | null;
+    const meta = (sessionObj?.meta ?? null) as Record<string, unknown> | null;
+    const toList = (v: unknown): string[] => Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+    return resolveDelegatedFileScope({
+      taskId: item?.id ?? itemId,
+      threadId: sessionId,
+      label: name,
+      explicitWritableFiles: [...toList(rawInput?.writable_files ?? rawInput?.allowed_files), ...toList(meta?.writable_files ?? meta?.allowed_files)],
+      explicitReadOnlyFiles: [...toList(rawInput?.read_only_files ?? rawInput?.readonly_files), ...toList(meta?.read_only_files ?? meta?.readonly_files)],
+      prompt,
+      cwd: sessionObj?.cwd ?? null,
+    });
+  });
+  const scopeAudit = $derived.by(() => {
+    const touched = activity
+      .filter((a): a is Extract<TurnItem, { type: 'file_change' }> => a.type === 'file_change' && !!a.file_name)
+      .map((a) => ({ threadId: sessionId, path: a.file_name }));
+    return evaluateDelegatedFileScope(delegationScope, touched, { cwd: sessionObj?.cwd ?? null });
+  });
   const result = $derived(runtimeViews.liveOutput.get(sessionId)?.[selectedItem] || output[selectedItem] || (subagent?.output ?? tool?.output ?? task?.output ?? notice?.message ?? null));
   const error = $derived(subagent?.error ?? tool?.error ?? task?.error ?? null);
   const hydrateId = $derived(item?.id ?? task?.itemId ?? (!swarm && !task ? itemId : null));
@@ -132,6 +154,34 @@
     {#if prompt}
       <p class="stp-label">Task</p>
       <p class="stp-prompt" dir="auto">{prompt}</p>
+    {/if}
+    {#if delegationScope.restricted || scopeAudit.touchedFiles.length > 0}
+      <section class="stp-scope" aria-label="Delegated file scope" data-testid="delegation-scope-card">
+        <div class="stp-label-row">
+          <p class="stp-label">File scope</p>
+          <span class="stp-scope-badge" class:violation={!scopeAudit.compliant} data-testid="delegation-scope-badge">
+            {scopeAudit.badgeText}
+          </span>
+        </div>
+        {#if delegationScope.writableFiles.length > 0}
+          <div class="stp-scope-group" data-testid="delegation-writable-files">
+            <span class="stp-scope-k">Writable ({delegationScope.writableFiles.length})</span>
+            <ul class="stp-scope-list">
+              {#each delegationScope.writableFiles as fp (fp)}<li class="stp-file" dir="ltr">{fp}</li>{/each}
+            </ul>
+          </div>
+        {/if}
+        {#if delegationScope.readOnlyFiles.length > 0}
+          <div class="stp-scope-group" data-testid="delegation-readonly-files">
+            <span class="stp-scope-k">Read-only ({delegationScope.readOnlyFiles.length})</span>
+            <ul class="stp-scope-list">
+              {#each delegationScope.readOnlyFiles as fp (fp)}
+                <li class="stp-file readonly" class:violation={scopeAudit.readOnlyViolations.includes(fp)} dir="ltr">{fp}</li>
+              {/each}
+            </ul>
+          </div>
+        {/if}
+      </section>
     {/if}
     {#if input}
       <p class="stp-label">Input</p>
@@ -252,6 +302,15 @@
     font-size: var(--fs-s);
     color: var(--text-dim);
   }
+  .stp-scope { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface-2); }
+  .stp-scope-badge { font-size: var(--fs-xs); padding: 2px 6px; border-radius: 999px; background: var(--success-soft); color: var(--success); }
+  .stp-scope-badge.violation { background: var(--danger-soft); color: var(--danger); }
+  .stp-scope-group { display: flex; flex-direction: column; gap: 4px; }
+  .stp-scope-k { font-size: var(--fs-xs); font-weight: 600; color: var(--text-dim); }
+  .stp-scope-list { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px; }
+  .stp-file { font-family: var(--font-mono); font-size: var(--fs-xs); padding: 1px 6px; border-radius: var(--radius-s); background: var(--surface); border: 1px solid var(--border); color: var(--text); }
+  .stp-file.readonly { color: var(--text-dim); border-style: dashed; }
+  .stp-file.violation { border-color: var(--danger); background: var(--danger-soft); color: var(--danger); }
   .stp-error {
     margin: 0;
     font-size: var(--fs-s);

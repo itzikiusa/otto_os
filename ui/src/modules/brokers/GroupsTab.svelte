@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { announceShown } from '../../lib/announce.svelte';
   import { announce } from '../../lib/announce.svelte'; import { getNumberFormat } from '../../lib/intlCache';
   import { plural } from '../../lib/plural';
   import { toastError } from '../../lib/toastError';
@@ -16,9 +17,13 @@
   import { pollWhileVisible } from '../../lib/poll';
   import { usePageActive } from '../../lib/pageActive.svelte';
   const isPageActive = usePageActive();
+  import LagTimeline from './LagTimeline.svelte';
+  import { snapshot, analyze, type Snapshot } from './groupHistory';
+  import type { TopicDetail } from '../../lib/api/types';
   import { TableWindow } from '../../lib/tableWindow.svelte';
   import type { BrokerCluster, GroupDetail, GroupOffset, GroupSummary } from '../../lib/api/types';
   import type { DryRunResp, GroupCatalogResp, GroupLagDeltasResp, TopicJumpTarget } from './types';
+  import ResetPreview from './ResetPreview.svelte';
   import ResetWarning, { resetWarning } from './ResetWarning.svelte';
   import GroupLagBadge from './GroupLagBadge.svelte'; import { nextLagPoll } from './brokerFigures';
   import {
@@ -56,6 +61,33 @@
   let selected = $state<string | null>(null);
   let detail = $state.raw<GroupDetail | null>(null);
   let detailLoading = $state(false);
+  let history = $state.raw<Snapshot[]>([]);
+  let replicas = $state.raw<TopicDetail | null>(null);
+  let checking = $state('');
+  let replicationError = $state('');
+  let replicationSeq = 0;
+  const replicationById = $derived(new Map(replicas?.partitions.map(p => [p.id, p])));
+  function resetHistory() {
+    history = [];
+    replicas = null;
+    checking = replicationError = '';
+    replicationSeq++;
+  }
+  async function checkReplicas(topic: string) {
+    const id = cluster.id, session = detailSession, seq = ++replicationSeq;
+    const current = () => id === cluster.id && session === detailSession && seq === replicationSeq;
+    checking = topic;
+    replicas = null;
+    replicationError = '';
+    try {
+      const info = await api.get<TopicDetail>(`/brokers/clusters/${encodeURIComponent(id)}/topics/${encodeURIComponent(topic)}`);
+      if (current() && info.name === topic) replicas = info;
+    } catch (e) {
+      if (current()) replicationError = loadErrorText(e);
+    } finally {
+      if (current()) checking = '';
+    }
+  }
   let detailSession = 0;
   let detailFetchSeq = 0;
   let listRequest = 0;
@@ -90,6 +122,7 @@
     detailSession++;
     detailFetchSeq++;
     selected = null;
+    resetHistory();
     detail = null;
     detailLoading = false;
     dryRunResult = null;
@@ -182,7 +215,11 @@
     detailLoading = true;
     api
       .get<GroupDetail>(`/brokers/clusters/${clusterId}/groups/${encodeURIComponent(id)}`)
-      .then((d) => { if (current()) detail = d; })
+      .then((d) => {
+        if (!current() || d.group_id !== id) return;
+        detail = d;
+        history = [...history.slice(-23), snapshot(d, Date.now())];
+      })
       .catch((e) => { if (current()) detailError = loadErrorText(e); })
       .finally(() => { if (fetchSeq === detailFetchSeq && cluster.id === clusterId) detailLoading = false; });
   }
@@ -193,6 +230,7 @@
       dryRunResult = null;
       dryRunLoading = false;
       detail = null;
+      resetHistory();
       selected = id;
       resetTopic = '';
     }
@@ -240,13 +278,6 @@
     void offsetsWin;
     offsetsTw.measure(offsetsEl);
   });
-  const dryRunTw = new TableWindow();
-  const dryRunWin = $derived(dryRunTw.range(dryRunResult?.partitions.length ?? 0));
-  let dryRunEl = $state<HTMLDivElement>();
-  $effect(() => {
-    void dryRunWin;
-    dryRunTw.measure(dryRunEl);
-  });
   // ⌘F over every group / offset row, not just the mounted slice.
   $effect(() =>
     groupsTw.findRows(
@@ -271,11 +302,6 @@
     offsetsTw.reset(offsetsEl);
     membersTw.reset(membersEl);
   });
-  $effect(() => {
-    void dryRunResult;
-    dryRunTw.reset(dryRunEl);
-  });
-
   // Guarded/prod clusters require a dry-run preview before resetting offsets.
   const needsPreview = $derived(
     guarded && !(dryRunResult && dryRunResult.group === selected),
@@ -323,7 +349,7 @@
   const resetTargetText = (): string => formatResetTarget(resetMode, resetOffset, resetTs);
 
   async function resetOffsets() {
-    if (!selected || resetError) return;
+    if (cluster.read_only || !selected || resetError) return;
     const groupId = selected;
     const clusterId = cluster.id;
     const session = detailSession;
@@ -347,7 +373,7 @@
       typed: groupId,
       danger: true,
     });
-    if (!ok || !current()) return;
+    if (!ok || !current() || cluster.read_only) return;
 
     resetting = true;
     detailFetchSeq++;
@@ -356,7 +382,7 @@
         `/brokers/clusters/${clusterId}/groups/${encodeURIComponent(groupId)}/reset`,
         body,
       );
-      if (current()) detail = updated;
+      if (current()) { resetHistory(); detail = updated; history = [snapshot(updated, Date.now())]; }
       toasts.success(`Offsets reset for "${groupId}"`);
     } catch (e) {
       toastError("Couldn’t reset offsets", e);
@@ -504,6 +530,7 @@
         {/if}
       </header>
 
+      <LagTimeline {history} />
       {#if detail.members.length > 0}
         <h5>Members ({detail.members.length})</h5>
         <div
@@ -531,6 +558,7 @@
         </div>
       {/if}
 
+      {#if replicationError}<p use:announceShown={replicationError}>Replica check failed. {replicationError} Use Check again.</p>{/if}
       <div class="offsets-header">
         <h5>Committed offsets &amp; lag</h5>
         <label class="sort-toggle">
@@ -550,12 +578,15 @@
           <tr>
             <th>Topic</th><th>P</th><th>Current</th><th>End</th>
             <th class="lag-col">Lag</th><th class="bar-col"></th>
+            <th>In / commits per s</th><th>Outlook</th><th>Owner · lag history</th><th>ISR snapshot</th>
           </tr>
         </thead>
         <tbody>
-          {#if offsetsWin.top}<tr class="tw-spacer" aria-hidden="true"><td colspan="6" style="height:{offsetsWin.top}px"></td></tr>{/if}
+          {#if offsetsWin.top}<tr class="tw-spacer" aria-hidden="true"><td colspan="10" style="height:{offsetsWin.top}px"></td></tr>{/if}
           {#each sortedOffsets.slice(offsetsWin.start, offsetsWin.end) as o (o.topic + '-' + o.partition)}
             {@const tier = lagClass(o.lag)}
+            {@const stats = analyze(history, o)}
+            {@const replica = replicas?.name === o.topic ? replicationById.get(o.partition) : null}
             <tr>
               <td class="mono">
                 {#if onjumptopic}
@@ -591,9 +622,30 @@
                   </div>
                 {/if}
               </td>
+              <td>{stats.rates}</td>
+              <td class:lag-warn={stats.lost || !!stats.risk || stats.outcome === 'Stalled commits'}>
+                {stats.outcome}{#if stats.risk} · retention in ~{stats.risk}{/if}
+              </td>
+              <td>
+                <details class="owner">
+                  <summary>{stats.owner ?? 'Unassigned'}</summary>
+                  {#if stats.before}Previous owner {stats.before} · lag {stats.beforeLag ?? '—'}<br />{/if}
+                  {stats.trend}
+                </details>
+              </td>
+              <td>
+                {#if replica}
+                  <span class:lag-warn={replica.isr.length < replica.replicas.length}>
+                    {replica.isr.length}/{replica.replicas.length}{replica.isr.length < replica.replicas.length ? ' under-replicated' : ''}
+                  </span>
+                {/if}
+                <button class="jump-link" disabled={!!checking} onclick={() => void checkReplicas(o.topic)}>
+                  {checking === o.topic ? 'Checking…' : replica ? 'Refresh' : 'Check'}
+                </button>
+              </td>
             </tr>
           {/each}
-          {#if offsetsWin.bottom}<tr class="tw-spacer" aria-hidden="true"><td colspan="6" style="height:{offsetsWin.bottom}px"></td></tr>{/if}
+          {#if offsetsWin.bottom}<tr class="tw-spacer" aria-hidden="true"><td colspan="10" style="height:{offsetsWin.bottom}px"></td></tr>{/if}
         </tbody>
       </table>
       </div>
@@ -617,6 +669,7 @@
 
       <!-- Offset reset panel (Editor only; dry-run preview then typed confirm) -->
       <h5>Reset offsets</h5>
+      {#if cluster.read_only}<p class="muted">Read-only cluster. You can preview offsets, but you can’t reset them.</p>{/if}
       <div class="reset-bar">
         <select bind:value={resetMode} aria-label="Reset to" title="Reset to" onchange={() => (dryRunResult = null)}>
           <option value="earliest">Earliest</option>
@@ -652,11 +705,11 @@
           type="button"
           class="btn small danger"
           onclick={applyReset}
-          disabled={resetting || dryRunLoading || !!resetError || !!blockedBy || needsPreview}
-          title={blockedBy
+          disabled={cluster.read_only || resetting || dryRunLoading || !!resetError || !!blockedBy || needsPreview}
+          title={cluster.read_only ? 'Read-only clusters allow previews only' : blockedBy
             ? `Can’t reset yet: ${blockedBy}`
             : needsPreview
-              ? 'Run Preview first before resetting offsets on a production or read-only cluster'
+              ? 'Run Preview first before resetting offsets on a production cluster'
               : guarded
                 ? 'Cluster is guarded — requires confirmation'
                 : 'Reset committed offsets'}
@@ -669,52 +722,7 @@
 
       {#if dryRunResult}<!-- Dry-run preview table -->
         <ResetWarning preview={dryRunResult} group={selected} />
-        <div class="dryrun-preview">
-          <div class="dryrun-summary">
-            <span>Preview: lag <strong>{INT_FMT.format(dryRunResult.total_lag_before)}</strong>
-            → <strong class:ok={dryRunResult.total_lag_after < dryRunResult.total_lag_before}
-                       class:warn={dryRunResult.total_lag_after > dryRunResult.total_lag_before}>
-              {INT_FMT.format(dryRunResult.total_lag_after)}</strong>
-            ({plural(dryRunResult.partitions.length, 'partition')} affected)
-            </span>
-            <button
-              type="button"
-              class="icon-btn close-dry"
-              onclick={() => (dryRunResult = null)}
-              aria-label="Close preview"
-              title="Close preview"
-            >
-              <Icon name="x" size={12} />
-            </button>
-          </div>
-          <div
-            class="dryrun-wrap"
-            class:windowed={dryRunTw.active(dryRunResult.partitions.length)}
-            bind:this={dryRunEl}
-            bind:clientHeight={dryRunTw.viewH}
-            onscroll={dryRunTw.onscroll}
-          >
-          <table class="dryrun-table">
-            <thead><tr><th>Topic</th><th>P</th><th>Current</th><th>Target</th><th>Lag Δ</th></tr></thead>
-            <tbody>
-              {#if dryRunWin.top}<tr class="tw-spacer" aria-hidden="true"><td colspan="5" style="height:{dryRunWin.top}px"></td></tr>{/if}
-              {#each dryRunResult.partitions.slice(dryRunWin.start, dryRunWin.end) as p (p.topic + '-' + p.partition)}
-                <tr>
-                  <td class="mono">{p.topic}</td>
-                  <td>{p.partition}</td>
-                  <td class="muted">{INT_FMT.format(p.current_offset)}</td>
-                  <td class="muted">{INT_FMT.format(p.target_offset)}</td>
-                  <td class:ok={p.lag_delta > 0} class:warn={p.lag_delta < 0}>
-                    {p.lag_delta >= 0 ? '-' : '+'}{INT_FMT.format(Math.abs(p.lag_delta))}
-                  </td>
-                </tr>
-              {/each}
-              {#if dryRunWin.bottom}<tr class="tw-spacer" aria-hidden="true"><td colspan="5" style="height:{dryRunWin.bottom}px"></td></tr>{/if}
-            </tbody>
-          </table>
-          </div>
-          {#if !blockedBy}<p class="muted small">Click <strong>Reset</strong> above to apply after reviewing.</p>{/if}
-        </div>
+        <ResetPreview {dryRunResult} blocked={!!blockedBy} close={() => (dryRunResult = null)} />
       {/if}
     {:else if accessDenied}
       <div class="acl-denied pad">
@@ -789,15 +797,17 @@
     overflow-y: auto;
   }
   /* The offsets/members/dry-run tables scroll on their own only while windowed. */
+  .offsets-wrap { overflow: auto; }
+  .owner { max-inline-size: 200px; overflow-wrap: anywhere; white-space: normal; }
+  .owner summary { cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  span.lag-warn { color: var(--warning); }
   .offsets-wrap.windowed,
-  .sub-wrap.windowed,
-  .dryrun-wrap.windowed {
+  .sub-wrap.windowed {
     max-height: 60vh;
     overflow: auto;
   }
   .offsets-wrap.windowed th,
-  .sub-wrap.windowed th,
-  .dryrun-wrap.windowed th {
+  .sub-wrap.windowed th {
     position: sticky;
     top: 0;
     background: var(--surface);
@@ -1007,31 +1017,6 @@
     padding: 0 4px;
     border-radius: var(--radius-s);
   }
-  /* Dry-run preview */
-  .dryrun-preview {
-    margin-top: 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    overflow: hidden;
-  }
-  .dryrun-summary {
-    display: flex;
-    align-items: center;
-    padding: 6px 10px;
-    background: var(--accent-faint);
-    font-size: var(--fs-s);
-    gap: 8px;
-  }
-  .dryrun-summary .ok { color: var(--success); }
-  .dryrun-summary .warn { color: var(--warning); }
-  .close-dry { margin-inline-start: auto; flex: none; }
-  .dryrun-table { width: 100%; border-collapse: collapse; font-size: var(--fs-s); }
-  .dryrun-table th { text-align: start; padding: 4px 8px; color: var(--text-dim); font-size: var(--fs-xs); font-weight: 500; border-bottom: 1px solid var(--border); }
-  .dryrun-table td { padding: 2px 8px; border-top: 1px solid var(--border); }
-  .dryrun-table td.ok { color: var(--success); }
-  .dryrun-table td.warn { color: var(--warning); }
-  .dryrun-preview p { padding: 4px 10px; margin: 0; }
-
   /* Follow the actual content width, including resizable app/cluster panes. */
   @container (max-width: 760px) {
     .reset-bar select,

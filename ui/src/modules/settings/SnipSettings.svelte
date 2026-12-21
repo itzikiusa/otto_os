@@ -15,6 +15,7 @@
   import SectionIntro from './SectionIntro.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import { shortcutConflict } from '../../lib/shortcutConflicts';
   import { chordFromKey, prettyChord as pretty } from '../../lib/chords';
 
   const DEFAULT_ACCEL = 'Cmd+Ctrl+Shift+2';
@@ -102,6 +103,8 @@
     const chord = chordFromKey(e);
     if (!chord) return;
     recording = false;
+    saveError = shortcutConflict(chord);
+    if (saveError) { void restoreFocus(); return; }
     void save(chord).then(restoreFocus);
   }
 </script>
@@ -140,7 +143,7 @@
             <input dir="auto"
               class="input recorder"
               use:focusOnMount
-              readonly
+              readonly data-shortcut-recorder
               aria-label="Press the new shortcut"
               placeholder="Press keys… (Esc cancels)"
               onkeydown={onRecordKey}

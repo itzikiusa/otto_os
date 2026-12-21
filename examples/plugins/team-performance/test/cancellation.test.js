@@ -11,7 +11,7 @@ test('quality: Jira Stop aborts active I/O without retrying', async () => {
   const server = http.createServer((_req, res) => { calls++; started(); res.writeHead(200); res.write('['); });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const controller = new AbortController();
-  const client = makeClient({ base_url: `http://127.0.0.1:${server.address().port}`, email: 'fixture', token: 'fixture' }, { signal: controller.signal });
+  const client = makeClient({ hostApi: `http://127.0.0.1:${server.address().port}`, account: 'fixture', token: 'fixture' }, { signal: controller.signal });
   try {
     const call = client.fields();
     const outcome = call.then(() => 'resolved', (e) => e.name);

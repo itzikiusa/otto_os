@@ -129,8 +129,10 @@ fn summarize_criteria<'a>(
             } else {
                 last_row.and_then(|r| r.get("met").and_then(Value::as_bool))
             };
-            all_total += 1;
-            if !awaiting && met == Some(true) {
+            let advisory = slot.criteria.iter().any(|c| c.id == id && c.advisory)
+                || last_row.is_some_and(|r| r["advisory"] == true);
+            all_total += u32::from(!advisory);
+            if !advisory && !awaiting && met == Some(true) {
                 all_met += 1;
             }
             if keep_row {

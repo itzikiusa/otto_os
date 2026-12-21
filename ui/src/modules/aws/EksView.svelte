@@ -49,6 +49,9 @@
   function matchedK8s(c: EksClusterSummary): K8sCluster | null {
     return findMatchingK8sCluster(c, account.id, rowRegion(c), k8s.clusters);
   }
+  function changedPrincipal(k: K8sCluster): boolean {
+    return !!k.params?.eks_principal && !!account.principal_revision && k.params.eks_principal !== account.principal_revision;
+  }
   function jumpToK8s(clusterId: string): void {
     router.go(`kubernetes/${encodeURIComponent(clusterId)}`);
   }
@@ -203,15 +206,35 @@
   async function openInK8s(c: EksClusterSummary): Promise<void> {
     const isGone = () => typeof disposed === 'boolean' && disposed;
     if (!canImport || importing || isGone()) return;
-    const acctId = account.id, reg = rowRegion(c);
+    const acctId = account.id, reg = rowRegion(c), revision = account.target_revision;
     importing = c.name;
     try {
+      if (!k8s.clustersLoaded) await k8s.loadClusters();
+      if (isGone()) return;
+      if (k8s.clustersError) {
+        toasts.warn('Couldn’t check existing contexts', k8s.clustersError);
+        return;
+      }
+      const taken = (alias: string) => k8s.clusters?.some(k => k.name === alias || k.context_name === alias);
+      let alias = c.name;
+      if (taken(alias)) {
+        const response = await confirmer.promptText(
+          `The context “${alias}” already exists. Choose a unique context name for ${account.name} · ${reg}.`,
+          { title: 'Context name in use', placeholder: `${alias}-${reg}`, confirmLabel: 'Review' },
+        );
+        if (response == null || isGone() || account.id !== acctId) return;
+        alias = response.trim();
+        if (!alias || /\s/.test(alias) || alias.length > 200 || taken(alias)) {
+          toasts.warn('Choose an unused name without spaces');
+          return;
+        }
+      }
       const ok = await confirmer.ask(
-        `Import “${c.name}” into the Kubernetes console? Otto writes an Otto-owned kubeconfig (your ~/.kube/config is untouched) and links it to this AWS account for credentials.`,
+        `Import “${c.name}” from ${account.name}${account.identity ? ` · ${account.identity.account} · ${account.identity.arn}` : ''} · ${reg} as “${alias}” in Kubernetes? Otto writes an Otto-owned kubeconfig (your ~/.kube/config is untouched) and links it to this AWS account for credentials.`,
         { title: 'Open in Kubernetes', confirmLabel: 'Import', danger: false },
       );
       if (!ok || isGone() || account.id !== acctId) return;
-      const k = await awsApi.eksImport(acctId, c.name, {}, reg);
+      const k = await awsApi.eksImport(acctId, c.name, { cluster_name_override: alias }, reg, revision);
       void k8s.loadClusters(true);
       if (!isGone()) toasts.success('Cluster imported', k.name);
       if (!isGone() && account.id === acctId) jumpToK8s(k.id);
@@ -237,7 +260,7 @@
       { label: 'Details', icon: 'info', action: () => void openDetail(c) },
       ...(c.arn ? [{ label: 'Copy ARN', icon: 'copy', action: () => void copy(c.arn!, 'ARN') }] : []),
       ...(c.endpoint ? [{ label: 'Copy endpoint', icon: 'copy', action: () => void copy(c.endpoint!, 'endpoint') }] : []),
-      ...(match
+      ...(match && !changedPrincipal(match)
         ? [{ separator: true }, { label: 'Open in Kubernetes', icon: 'helm', action: () => jumpToK8s(match.id) }]
         : canImport
           ? [{ separator: true }, { label: 'Import into Kubernetes…', icon: 'helm', action: () => void openInK8s(c) }]
@@ -311,7 +334,9 @@
             <td class="mono dim hide-sm" title={c.endpoint ?? ''}>{c.endpoint ?? '—'}</td>
             <td class="dim hide-sm" title={fmtDate(c.created_at)}>{fmtAgo(c.created_at)}</td>
             <td class="act">
-              {#if match}
+              {#if match && changedPrincipal(match)}
+                <Badge tone="warn" label="AWS identity changed" title="The imported context was created for another role or account. Review its credentials in Kubernetes." />
+              {:else if match}
                 <button class="btn small primary" onclick={(e) => { e.stopPropagation(); jumpToK8s(match.id); }} title="Jump directly to this cluster in the Kubernetes console">
                   <Icon name="helm" size={12} /> Open in Kubernetes
                 </button>
@@ -347,7 +372,9 @@
         <span class="mono">v{d.c.version ?? '?'}</span>
         <span class="mono dim ell" title={d.c.arn ?? ''}>{d.c.arn ?? ''}</span>
         <button class="btn small" onclick={() => router.go(`aws/${account.id}/logs/${encodeURIComponent(`/aws/eks/${d.c.name}/cluster`)}/${encodeURIComponent(rowRegion(d.c))}`)} title="Open the control-plane log group in CloudWatch Logs (needs control-plane logging enabled on the cluster)"><Icon name="text" size={12} /> Control-plane logs</button>
-        {#if detailMatch}
+        {#if detailMatch && changedPrincipal(detailMatch)}
+          <p>AWS identity changed since this import. Review the linked context “{detailMatch.context_name}” before using it.</p>
+        {:else if detailMatch}
           <span class="spacer"></span>
           <button class="btn primary small" onclick={() => { detail = null; jumpToK8s(detailMatch.id); }}><Icon name="helm" size={12} /> Open in Kubernetes</button>
         {:else if canImport}

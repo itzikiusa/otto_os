@@ -813,6 +813,8 @@ async fn six_independent_writers_can_run_while_a_different_flow_owns_the_heavy_s
                 agent_id: "benchmark".into(),
                 command_label: "Shared replay".into(),
                 timeout_secs: None,
+                repo_key: None,
+                slots: Some(svc.lock.status().max_slots),
             })
             .unwrap();
         let lease = ticket.acquire(None).await.unwrap();

@@ -3,7 +3,7 @@
   // Each kind exposes only its meaningful params; unrecognised kinds fall
   // through to a raw JSON editor. Every edit goes through the page's `set`
   // (the selected node's `onParam`), which marks the canvas dirty.
-  import type { NodeTypeSpec, WorkflowNode } from '../../../lib/api/types';
+  import type { NodeTypeSpec, WorkflowGraph, WorkflowNode } from '../../../lib/api/types';
   import BrokerPeek from './BrokerPeek.svelte';
   import Canvas from './Canvas.svelte';
   import DbQuery from './DbQuery.svelte';
@@ -28,6 +28,8 @@
 
   interface Props {
     node: WorkflowNode;
+    graph: WorkflowGraph;
+    onsource?: (id: string) => void;
     set: SetParam;
     /** Replace the node's params wholesale (the raw-JSON fallback). */
     setParams: (params: unknown) => void;
@@ -45,7 +47,7 @@
     /** The node-type catalog: loop sub-step kinds show its labels. */
     types?: readonly NodeTypeSpec[];
   }
-  let { node, set, setParams, wsId, pickers, workflowName, onzoom, body, rawDraft = null, onrawchange, types }: Props = $props();
+  let { node, graph, onsource, set, setParams, wsId, pickers, workflowName, onzoom, body, rawDraft = null, onrawchange, types }: Props = $props();
   /** The other kinds that run an agent: provider · model · effort under their form. */
   const MODEL_KINDS = ['prepare_context', 'product_analyze', 'product_rewrite', 'product_plan', 'canvas'];
   import ThreadAccess from './ThreadAccess.svelte';
@@ -63,7 +65,7 @@
   {:else if node.kind === 'prepare_context'}
     <PrepareContext {node} {set} {pickers} />
   {:else if node.kind === 'http_request' || node.kind === 'api_run'}
-    <HttpRequest {node} {set} {onzoom} />
+    <HttpRequest {node} {graph} {set} {setParams} {wsId} {pickers} {onzoom} {onsource} />
   {:else if UTILITY_KINDS.includes(node.kind)}
     <Utility {node} {set} {onzoom} />
   {:else if node.kind === 'db_query' || node.kind === 'db_execute'}

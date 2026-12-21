@@ -33,3 +33,61 @@ export function headMoved(shown: string | null | undefined, next: string | null 
   const b = (next ?? '').trim();
   return a !== '' && b !== '' && a !== b;
 }
+
+/** The diff revision the reviewer actually viewed on the Files tab (OT-14.01 / OT-13.27).
+ *  Kept strictly separate from the background diff cache (`diffHead`) so a periodic
+ *  refresh while Files is hidden cannot overwrite the reviewer's evidence before Merge. */
+export interface ViewedDiffRevision {
+  headSha: string;
+  baseSha: string | null;
+}
+
+export function resolveViewedRevision(
+  current: ViewedDiffRevision,
+  input: {
+    filesVisible: boolean;
+    diffLoaded: boolean;
+    diffHead: string;
+    diffBaseSha: string | null;
+    autoFollowed: boolean;
+    /** True when at least one patch (or genuinely empty diff) was actually rendered in the visible viewer (OT-14.01). */
+    patchRendered?: boolean;
+  },
+): ViewedDiffRevision {
+  const nextHead = input.diffHead.trim();
+  if (!input.filesVisible || !input.diffLoaded || !nextHead) {
+    return current;
+  }
+  // A summary-only file list where every file is collapsed (`hunks_omitted=true`,
+  // no patch rendered in the visible viewer) must NEVER advance `viewedRev`
+  // from unread or from an earlier reviewed revision (OT-14.01).
+  if (input.patchRendered === false) {
+    return current;
+  }
+  // A background auto-follow must not silently advance previously viewed evidence
+  // until the reviewer explicitly inspects the updated Files tab or reloads.
+  if (input.autoFollowed && current.headSha !== '' && current.headSha !== nextHead) {
+    return current;
+  }
+  const nextBase = input.diffBaseSha?.trim() || null;
+  if (current.headSha === nextHead && current.baseSha === nextBase) {
+    return current;
+  }
+  // If we already captured the base SHA for this same head, don't wipe it back to null
+  // while a background target-tip lookup is still resolving.
+  const mergedBase = nextBase ?? (current.headSha === nextHead ? current.baseSha : null);
+  return { headSha: nextHead, baseSha: mergedBase };
+}
+
+/** True when the visible diff viewer actually rendered at least one expanded file patch (or an empty diff). */
+export function hasVisibleRenderedPatch(
+  rows: readonly { kind: string }[],
+  fileCount: number,
+): boolean {
+  if (fileCount === 0) return true;
+  for (let i = 0; i < rows.length; i++) {
+    const k = rows[i].kind;
+    if (k === 'hunk' || k === 'line' || k === 'split' || k === 'binary') return true;
+  }
+  return false;
+}

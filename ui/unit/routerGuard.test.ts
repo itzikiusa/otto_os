@@ -1,3 +1,4 @@
+import { capturePhoneRoute } from '../src/lib/phoneRoute.ts';
 // Router leave-guards (router.guard): go(), back/forward and a direct hash
 // change all await every guard; a false keeps the route (a hash change is
 // reverted to the previous hash); replace() is never guarded.
@@ -8,7 +9,7 @@ import { captureRoomInvite, roomInvite, forgetRoom } from '../src/modules/rooms/
 import { activeNavId, moduleHome } from '../src/lib/sidebar.ts';
 import * as routeKeys from '../src/lib/routeKeys.ts';
 import { dropShareToken, storeShareToken, storedShareToken, type TokenStorage } from '../src/lib/shareTokenStore.ts';
-import { loadPairState, parsePairRoute, resetPairMemory, savePairState, type PairState, type PairStorage } from '../src/lib/phonePair.ts';
+import { loadPairState, resetPairMemory, savePairState, type PairState, type PairStorage } from '../src/lib/phonePair.ts';
 
 const flush = async () => {
   for (let i = 0; i < 20; i++) await Promise.resolve();
@@ -33,7 +34,7 @@ function bindShareStore(st: TokenStorage) {
 }
 
 function bindPairStore(st: PairStorage) {
-  return { parsePairRoute, savePairState: (v: PairState | null) => savePairState(v, st) };
+  return { savePairState: (v: PairState | null) => savePairState(v, st) };
 }
 
 function fixture(initialHash = '#/home', shareStore = bindShareStore(fakeSession()), pairStore = bindPairStore(fakeSession())) {
@@ -72,7 +73,8 @@ function fixture(initialHash = '#/home', shareStore = bindShareStore(fakeSession
       './sidebar': { activeNavId, moduleHome },
       './routeKeys': routeKeys,
       './shareTokenStore': shareStore,
-      './phonePair': pairStore,
+      './phoneRoute': { capturePhoneRoute },
+      './phone/pairState': pairStore,
     },
     { window, history },
   );
@@ -226,7 +228,8 @@ function loadReloaded(hash: string, tab: TokenStorage) {
       './sidebar': { activeNavId, moduleHome },
       './routeKeys': routeKeys,
       './shareTokenStore': bindShareStore(tab),
-      './phonePair': bindPairStore(tab),
+      './phoneRoute': { capturePhoneRoute },
+      './phone/pairState': bindPairStore(tab),
     },
     { window: { location, addEventListener: () => {}, removeEventListener: () => {} }, history: { replaceState: () => {} } },
   );
@@ -277,4 +280,47 @@ test('a leave-guard that cancels openModule leaves no resume mark for a link fol
   await flush();
   assert.equal(f.location.hash, '#/threads/t-1');
   assert.equal(f.router.remembered, false, 'a followed link is not a remembered route');
+});
+
+test('phone task coordinates survive pairing reload but stay out of session ids and history', async () => {
+  const code = 'Q'.repeat(43);
+  const tab = fakeSession();
+  const query = 'm=ts%3Amac%3A7700&w=W1&k=thread&e=T1&r=turn%3A2&h=H1';
+  const handoff = { machineId: 'ts:mac:7700', workspaceId: 'W1', entityKind: 'thread', entityId: 'T1', revision: 'turn:2', handoffId: 'H1' };
+  resetPairMemory();
+  const scan = fixture(`#/pair/${code}/threads/T1?${query}`, bindShareStore(fakeSession()), bindPairStore(tab));
+  assert.equal(scan.location.hash, '#/pair');
+  resetPairMemory();
+  assert.deepEqual(loadPairState(tab)?.handoff, handoff);
+  assert.equal(loadPairState(tab)?.next, 'threads/T1');
+  const landing = fixture(`#/threads/T1?${query}`);
+  assert.equal(landing.location.hash, '#/threads/T1');
+  assert.deepEqual(Array.from(landing.router.parts), ['threads', 'T1']);
+  assert.deepEqual(landing.router.phoneHandoff, handoff);
+  await landing.typeHash('#/home');
+  assert.equal(landing.router.phoneHandoff, null);
+  resetPairMemory();
+});
+
+test('crafted phone routes cannot substitute a different task or revive a prior claim', () => {
+  const code = 'Q'.repeat(43);
+  const query = 'm=mac&w=W1&k=thread&e=T1&r=2';
+  const tab = fakeSession();
+  const scan = (route: string) => {
+    fixture(`#/pair/${route}`, bindShareStore(fakeSession()), bindPairStore(tab));
+    resetPairMemory();
+    return loadPairState(tab);
+  };
+  for (const path of ['settings/users', 'https://other.test', 'agents/../threads/T1', 'wrong#/threads/T1', 'wrong%23/threads/T1']) {
+    const state = scan(`${code}/${path}?${query}`);
+    assert.equal(state?.next, null);
+    assert.equal(state.handoff, undefined);
+  }
+  const mismatch = scan(`${code}/threads/T2?${query}`);
+  assert.equal(mismatch?.next, 'threads/T2');
+  assert.equal(mismatch.handoff, undefined);
+  const landing = fixture(`#/threads/T2?${query}`);
+  assert.equal(landing.location.hash, '#/threads/T2');
+  assert.equal(landing.router.phoneHandoff, null);
+  assert.equal(scan('short'), null);
 });

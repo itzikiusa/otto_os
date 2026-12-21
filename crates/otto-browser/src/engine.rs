@@ -23,6 +23,25 @@ pub struct Page {
     pub engine: String,
 }
 
+/// Same-navigation render telemetry collected alongside a [`Page`] fetch
+/// (OT-23.05 pre-render baseline, OT-23.11 subresource failures, OT-23.17
+/// actual HTTP status & cookie expiry). Kept separate from [`Page`] so all
+/// existing callers/mocks constructing `Page { … }` stay source-compatible.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PageRenderMeta {
+    /// Pre-JS static Markdown extracted from the same navigation's initial
+    /// document response before scripts mutated the DOM (OT-23.05).
+    /// `None` means no pre-render baseline was captured.
+    pub pre_render_markdown: Option<String>,
+    /// Actual subresource / response load failures observed during this
+    /// navigation (OT-23.11), strictly bound to this page's final URL.
+    pub failed_resources: Vec<crate::diagnostics::FailedResource>,
+    /// Actual HTTP status code returned for the document response (OT-23.17).
+    pub http_status: Option<u16>,
+    /// Earliest session/auth cookie expiry timestamp in epoch seconds, if known.
+    pub cookie_expires_at_epoch_secs: Option<i64>,
+}
+
 /// One selector match returned by `BrowserEngine::query`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatchedNode {
@@ -51,6 +70,30 @@ pub trait BrowserEngine: Send + Sync {
     ///
     /// Caller must netguard-check `url` first — see crate docs.
     async fn fetch_page(&self, url: &str) -> Result<Page, EngineError>;
+    /// Navigate and return the settled page inside a strictly isolated browser
+    /// context bound to `scope = (workspace_id, user_id)` (OT-23.02).
+    /// Engines that would otherwise fall back to a shared default browser
+    /// context MUST override this and return `EngineError::Unavailable(...)`
+    /// when isolation is refused so [`crate::BrowserService`] degrades to the
+    /// stateless plain-fetch reader instead of sharing cookies across users.
+    async fn fetch_page_scoped(
+        &self,
+        scope: &crate::cdp::BrowserIdentityScope,
+        url: &str,
+    ) -> Result<Page, EngineError> {
+        let _ = scope;
+        self.fetch_page(url).await
+    }
+    /// Identity-scoped fetch returning both the settled [`Page`] and its
+    /// same-navigation [`PageRenderMeta`] (OT-23.05, OT-23.11, OT-23.17).
+    async fn fetch_page_scoped_with_meta(
+        &self,
+        scope: &crate::cdp::BrowserIdentityScope,
+        url: &str,
+    ) -> Result<(Page, PageRenderMeta), EngineError> {
+        let page = self.fetch_page_scoped(scope, url).await?;
+        Ok((page, PageRenderMeta::default()))
+    }
     async fn query(&self, url: &str, selector: &str) -> Result<Vec<MatchedNode>, EngineError>;
     /// Navigate to `url`, fill the page's first `input[type=password]` (plus a
     /// best-effort username/email field) with `username`/`password`, and

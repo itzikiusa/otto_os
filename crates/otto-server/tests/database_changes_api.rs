@@ -51,6 +51,7 @@ async fn prod_connection(
             children: Some(vec!["shop".into()]),
             grantable_operations: vec![],
             credential_connection_id: None,
+            metadata: None,
         })
         .collect();
     let actor = AccessActor {
@@ -220,6 +221,35 @@ async fn each_review_step_is_refused_to_a_user_without_its_authority() {
     assert_eq!(s, 200, "{detail}");
     assert_eq!(detail["change"]["status"], "awaiting_review");
 
+    // An annotation cannot borrow a different revision, alter an artifact,
+    // or grant an approval capability to a submitter.
+    let path = format!("/database-changes/{id}/review");
+    let question = json!({"revision":rev,"action":"question","start":0,"end":5,"note":"Why alter this table?"});
+    let (s, body) = api.post(&peer_t, &path, question.clone()).await;
+    assert_eq!(s, 403, "submit only: {body}");
+    let mut stale = question.clone();
+    stale["revision"] = json!(0);
+    let (s, body) = api.post(&reviewer_t, &path, stale).await;
+    assert_eq!(s, 409, "stale review: {body}");
+    let (s, body) = api.post(&reviewer_t, &path, question).await;
+    assert_eq!(s, 200, "question: {body}");
+    assert_eq!(body["content_hash"], change["content_hash"]);
+    let (_, detail) = api
+        .get(&reviewer_t, &format!("/database-changes/{id}"))
+        .await;
+    let event = detail["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["action"] == "question")
+        .unwrap();
+    assert_eq!(event["data"]["quote"], "ALTER");
+    let resolution = json!({"revision":rev,"action":"resolve","event_id":event["id"]});
+    let (s, body) = api.post(&root_t, &path, resolution.clone()).await;
+    assert_eq!(s, 409, "only originating reviewer can resolve: {body}");
+    let (s, body) = api.post(&reviewer_t, &path, resolution).await;
+    assert_eq!(s, 200, "resolve question: {body}");
+
     // 2. The reviewer holds change_approve.
     let (s, change) = api
         .post(
@@ -365,5 +395,226 @@ async fn each_review_step_is_refused_to_a_user_without_its_authority() {
         detail["attempts"][0]["state"], "outcome_unknown",
         "{detail}"
     );
+    let denied = json!({"revision":rev,"action":"aftercare","note":"Check count","due":chrono::Utc::now().timestamp_millis()});
+    assert_eq!(api.post(&peer_t, &path, denied).await.0, 403);
+    // The separate fixture needs an independent, unlocked synthetic target.
+    let fixture_connection = prod_connection(&pool, &root, "Review fixture", &[]).await;
+    review_ledger_fixture(&api, &pool, &fixture_connection).await;
     server.abort();
+}
+
+/// Exercise the actual HTTP handlers without a database driver. Seed and
+/// advance the rollout ledger directly so no execution task can be spawned.
+async fn review_ledger_fixture(api: &Api, pool: &otto_state::DbPool, connection_id: &str) {
+    use otto_state::database_changes::{
+        ChangeInput, ChangeTarget, DatabaseChangesRepo, TargetSnapshot,
+    };
+    let users = UsersRepo::new(pool.clone());
+    let auth = otto_rbac::AuthRepo::new(pool.clone());
+    let mut actors = Vec::new();
+    for name in [
+        "writer",
+        "origin",
+        "approver",
+        "runner",
+        "claimant",
+        "settler",
+        "inspector",
+    ] {
+        let user = users.create(name, "unused", name, true).await.unwrap();
+        let token = auth.issue(&user.id).await.unwrap();
+        actors.push((user.id, token));
+    }
+    let [writer, origin, approver, runner, claimant, settler, inspector] = actors.as_slice() else {
+        unreachable!()
+    };
+    let target = ChangeTarget {
+        connection_id: connection_id.into(),
+        node: "db:shop".into(),
+    };
+    let mut input=ChangeInput{
+        title:"Review synthetic columns".into(),
+        description:String::new(),
+        script:"-- 📦\r\nALTER TABLE orders ADD active INT; ALTER TABLE orders ADD verified INT; ALTER TABLE orders ADD id INT; DELETE FROM orders".into(),
+        targets:vec![target.clone()],
+    };
+    let snapshots = [TargetSnapshot {
+        target,
+        environment: "prod".into(),
+        policy_revision: 1,
+        connection_fingerprint: "fixture".into(),
+    }];
+    let repo = DatabaseChangesRepo::new(pool.clone());
+    let draft = repo.create(&input, &writer.0, &origin.0).await.unwrap();
+    let url = format!("/database-changes/{}", draft.id);
+    let review = format!("{url}/review");
+    let ask = json!({"revision":draft.revision,"action":"question","start":7,"end":12,"note":"Why add these columns?"});
+    assert_eq!(api.post(&approver.1, &review, ask.clone()).await.0, 400);
+    let change = repo
+        .validate(&draft, &runner.0, &snapshots, &writer.0, &origin.0)
+        .await
+        .unwrap();
+    let change = repo
+        .transition(&change, "awaiting_review", &writer.0, &origin.0, "")
+        .await
+        .unwrap();
+    let (_, initial) = api.get(&approver.1, &url).await;
+    let fixture = json!({"revision":change.revision,"tables":[{"name":"orders","columns":["id","customer"],"primary_key":"id","rows":[[1,"synthetic-value"]]}]});
+    let (status, report) = api
+        .post(&approver.1, &format!("{url}/rehearse"), fixture.clone())
+        .await;
+    assert_eq!(status, 200, "{report}");
+    assert_eq!(report.as_array().unwrap().len(), 3);
+    for i in 0..2 {
+        assert_eq!(report[i]["verified"], true);
+        assert_eq!(report[i]["affected"], 0);
+        assert!(report[i]["lock_us"].is_u64());
+    }
+    assert_eq!(report[2]["failure"], "Column already exists.");
+    assert!(report[2]["verified"].is_null());
+    assert_eq!(api.post(&approver.1, &review, ask.clone()).await.0, 200);
+    let (_, detail) = api.get(&approver.1, &url).await;
+    assert_eq!(
+        detail["change"]["content_hash"],
+        initial["change"]["content_hash"]
+    );
+    assert!(!detail.to_string().contains("synthetic-value"));
+    let events = detail["history"].as_array().unwrap();
+    assert!(events
+        .iter()
+        .any(|e| e["action"] == "rehearsed" && e["data"]["observations"] == report));
+    let question = events.iter().find(|e| e["action"] == "question").unwrap();
+    assert_eq!(question["data"]["quote"], "ALTER");
+    input.script.push(';');
+    let revised = repo
+        .revise(&change, &input, &writer.0, &origin.0)
+        .await
+        .unwrap();
+    assert_eq!(api.post(&approver.1, &review, ask).await.0, 409);
+    assert_eq!(
+        api.post(&approver.1, &format!("{url}/rehearse"), fixture)
+            .await
+            .0,
+        409
+    );
+    let rev = revised.revision;
+    let resolve = json!({"revision":rev,"action":"resolve","event_id":question["id"]});
+    let (_, detail) = api.get(&approver.1, &url).await;
+    assert!(detail["history"].as_array().unwrap().contains(question));
+    assert_eq!(
+        api.post(&inspector.1, &review, resolve.clone()).await.0,
+        409
+    );
+    assert_eq!(api.post(&approver.1, &review, resolve.clone()).await.0, 200);
+    assert_eq!(api.post(&approver.1, &review, resolve).await.0, 409);
+    let change = repo
+        .validate(&revised, &runner.0, &snapshots, &writer.0, &origin.0)
+        .await
+        .unwrap();
+    let change = repo
+        .transition(&change, "awaiting_review", &writer.0, &origin.0, "")
+        .await
+        .unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let window =
+        |start: i64, end: i64| json!({"revision":rev,"action":"window","start":start,"end":end});
+    let valid = window(now - 1000, now + 600_000);
+    assert_eq!(api.post(&approver.1, &review, valid.clone()).await.0, 400);
+    repo.transition(&change, "approved", &approver.0, &approver.0, "")
+        .await
+        .unwrap();
+    assert_eq!(api.post(&writer.1, &review, valid.clone()).await.0, 400);
+    let acted = auth
+        .issue_impersonation_token(&inspector.0, &approver.0, chrono::Duration::minutes(5))
+        .await
+        .unwrap();
+    assert_eq!(api.post(&acted, &review, valid.clone()).await.0, 400);
+    for invalid in [
+        window(now - 5000, now - 4000),
+        window(now + 5000, now + 3000),
+    ] {
+        assert_eq!(api.post(&approver.1, &review, invalid).await.0, 400);
+    }
+    assert_eq!(api.post(&approver.1, &review, valid).await.0, 200);
+    assert_eq!(
+        api.post(&approver.1, &review, window(now - 1000, now + 800_000))
+            .await
+            .0,
+        200
+    );
+    let aftercare = |due: i64| json!({"revision":rev,"action":"aftercare","note":"Verify replica count","due":due});
+    assert_eq!(api.post(&runner.1, &review, aftercare(now)).await.0, 400);
+    let approved = repo.get(&change.id).await.unwrap();
+    let attempts = repo
+        .claim(&approved, &snapshots, &runner.0, &claimant.0)
+        .await
+        .unwrap();
+    let attempt = &attempts[0].id;
+    repo.start_attempt(attempt).await.unwrap();
+    repo.finish_attempt_progress(attempt, false, Some(2))
+        .await
+        .unwrap();
+    let unknown = repo
+        .finish(&change.id, &runner.0, &claimant.0)
+        .await
+        .unwrap();
+    let peer = repo.create(&input, &writer.0, &origin.0).await.unwrap();
+    let attest = |id: &str| json!({"revision":rev,"action":"attest","attempt_id":id,"note":"Verified columns independently"});
+    assert_eq!(
+        api.post(&inspector.1, &review, attest(attempt)).await.0,
+        400
+    );
+    assert!(repo.target_locked(&peer).await.unwrap());
+    repo.reconcile(
+        &unknown,
+        attempt,
+        "partially_applied",
+        "Verified first two columns",
+        &settler.0,
+        &settler.0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        api.post(&inspector.1, &review, attest("never-started"))
+            .await
+            .0,
+        400
+    );
+    for excluded in [writer, origin, runner, claimant, settler] {
+        assert_eq!(api.post(&excluded.1, &review, attest(attempt)).await.0, 403);
+        let borrowed = auth
+            .issue_impersonation_token(&excluded.0, &inspector.0, chrono::Duration::minutes(5))
+            .await
+            .unwrap();
+        assert_eq!(api.post(&borrowed, &review, attest(attempt)).await.0, 403);
+    }
+    assert_eq!(
+        api.post(&inspector.1, &review, attest(attempt)).await.0,
+        200
+    );
+    assert_eq!(
+        api.post(&runner.1, &review, aftercare(i64::MAX)).await.0,
+        400
+    );
+    assert_eq!(
+        api.post(&runner.1, &review, aftercare(now + 60_000))
+            .await
+            .0,
+        200
+    );
+    let events = repo.history(&approved.id).await.unwrap();
+    let check = events.iter().find(|e| e.action == "aftercare").unwrap();
+    let done =
+        json!({"revision":rev,"action":"complete","event_id":check.id,"note":"Ten rows confirmed"});
+    assert_eq!(api.post(&runner.1, &review, done.clone()).await.0, 200);
+    assert_eq!(api.post(&runner.1, &review, done).await.0, 409);
+    let events = repo.history(&approved.id).await.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.action == "checked" && e.data["note"] == "Ten rows confirmed")
+            .count(),
+        1
+    );
 }

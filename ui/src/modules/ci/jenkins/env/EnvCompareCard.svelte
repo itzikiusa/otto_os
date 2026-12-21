@@ -3,11 +3,12 @@
   // moving `from`'s version into `to` would change — the version file's
   // difference between their branches and paths, or the source commits
   // between their two source commits when a source repository is linked.
+  import PromotionHistory from './PromotionHistory.svelte';
   import Icon from '../../../../lib/components/Icon.svelte';
   import LoadState from '../../../../lib/components/LoadState.svelte';
   import { envStore } from './envStore.svelte';
   import { plural } from '../../../../lib/plural';
-  import { diffLineKind, shortSha } from './envModel';
+  import { byIssue, promotion, diffLineKind, shortSha } from './envModel';
 
   interface Props {
     controller: string;
@@ -45,6 +46,10 @@
   </header>
   <LoadState what="the comparison" loading={cmp.loading} error={cmp.error} empty={!data} onretry={() => envStore.loadCompare(controller, job, from, to, true)}>
     {#if data}
+      {#if data.from.argocd_app && data.to.argocd_app && data.from.argocd_app !== data.to.argocd_app}
+        {#key data}<PromotionHistory from={data.from.argocd_app} to={data.to.argocd_app} />{/key}
+      {/if}
+      {#if promotion(data.from, data.to)}<p class="note">{promotion(data.from, data.to)}</p>{/if}
       {#if mode === 'source' && data.source}
         {@const s = data.source}
         {#if s.note}<p class="dim note">{s.note}</p>{/if}
@@ -53,8 +58,11 @@
           <p class="dim note">No source commits are in {from} and not in {to}{s.behind.length ? ` (${to} has ${plural(s.behind.length, 'commit')} that ${from} does not)` : ''}.</p>
         {/if}
         <ul class="commits">
-          {#each s.ahead as c (c.sha)}
-            <li><code>{shortSha(c.sha)}</code> <span class="subj">{c.subject}</span> <span class="dim">{c.author}</span></li>
+          {#each byIssue(s.ahead) as [key, commits] (key)}
+            <li><strong>{key}</strong><span class="dim">{commits.length} waiting in {from}</span></li>
+            {#each commits as c (c.sha)}
+              <li><code>{shortSha(c.sha)}</code> <span class="subj">{c.subject}</span> <span class="dim">{c.author}</span></li>
+            {/each}
           {/each}
         </ul>
         {#if s.ahead.length && s.behind.length}<p class="dim note">{to} also has {plural(s.behind.length, 'commit')} that {from} does not.</p>{/if}

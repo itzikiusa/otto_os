@@ -269,8 +269,7 @@ original untouched and retries next start. Both tables use
 
 ### 4.1 How it runs
 
-Otto ships no embedded C++; it drives the *same* `clickhouse` binary you'd install
-via `curl https://clickhouse.com/ | sh`, as one persistent **`clickhouse server`**
+Otto runs one persistent **`clickhouse server`**
 child bound to a random loopback HTTP port over the data dir
 (`crates/otto-usage/src/clickhouse.rs`). Writes are batched (usage events every
 90 s while any are buffered, or sooner when a dashboard reads; system metrics every
@@ -292,8 +291,7 @@ With the default data dir (`$OTTO_DATA_DIR`, else `~/Library/Application Support
 | Path | Contents |
 |---|---|
 | `…/Otto/clickhouse/` | The ClickHouse data directory (`usage_events`, `system_metrics`, merges, TTL). |
-| `…/Otto/bin/clickhouse` | The binary, when installed via Otto's **Install ClickHouse** button. |
-| `~/.local/bin/clickhouse` | A symlink onto `PATH` created by the installer so the binary is runnable daemon-wide. |
+| `…/Otto/bin/clickhouse-<id>/clickhouse` | Verified installation in a private directory. Updates preserve earlier binaries and leave `PATH` unchanged. |
 | `…/Otto/usage_tailer.json` | The tailer's per-file byte-offset cursors (see §3.4). |
 
 ### 4.3 Binary discovery
@@ -305,19 +303,27 @@ path: (1) the configured `clickhouse_path` if it's a file; (2) `which clickhouse
 
 ### 4.4 Install / enable (`POST /usage/install`)
 
-When no binary is found the dashboard shows a **"Set up usage tracking"** card with
-an **Install ClickHouse** button and a field to point at an existing binary. The
-install flow (`UsageEngine::install_clickhouse`):
+Choose **Install ClickHouse** on the setup card or **Update ClickHouse** in
+storage settings. Confirm the download from GitHub. Usage data stays local.
 
-1. Runs `curl -fsSL https://clickhouse.com/ | sh` with cwd = `…/Otto/bin`, dropping
-   a `clickhouse` binary there. **The download is large (hundreds of MB) and can
-   take a while.**
-2. Symlinks it to `~/.local/bin/clickhouse` (ottod augments `PATH` with that dir).
-3. Sets `clickhouse_path` + `enabled = true` and re-initializes the engine against
-   the new binary (no daemon restart).
+1. Otto reads the latest published release metadata over HTTPS from
+   `api.github.com/repos/ClickHouse/ClickHouse/releases/latest`. It requires
+   a macOS binary for this architecture with a size and SHA-256. GitHub's
+   release metadata is the trust source. A missing digest stops installation.
+2. Otto downloads only the selected GitHub asset, following at most one
+   redirect to `release-assets.githubusercontent.com` or
+   `objects.githubusercontent.com`. The file can be hundreds of MB.
+   Otto limits the download to 1 GiB, checks its length and SHA-256, and
+   grants execute permission only after verification.
+3. **Cancel download** interrupts the request. An interrupted or invalid
+   download leaves the previous binary in place. Once verification finishes,
+   Otto completes activation even if the page closes. It saves the path
+   after a successful startup and attempts to restore the previous engine
+   if startup or settings persistence fails.
 
-The route then persists the config and returns the fresh `UsageStatus`. Pointing at
-an existing binary instead uses `PUT /usage/config` with `{enabled: true, clickhouse_path}`.
+To use a binary you already trust, enter its path and choose **Use binary**.
+This manual option uses `PUT /usage/config` with `{enabled: true, clickhouse_path}`
+and skips release verification.
 
 ### 4.5 Graceful degradation
 
@@ -477,19 +483,19 @@ tooltip *"Estimated — model not in the rate table; priced at the Opus tier."*
   with the section buttons. Column headings and row labels stay in place
   when scrolling long tables. For a longer list, use **Session** in the
   overview and load more history.
-- **Compare with ccusage** (root, opt-in, `POST /usage/ccusage-check {days}`):
-  the daemon runs `npx --yes ccusage@20.0.26 daily --json --breakdown --since … --until …`
-  only when a person clicks **Compare with ccusage** — never on its own. The
-  version is pinned (`ccusage::VERSION`, the release the parser was written
-  against) because the command runs as the daemon user, unsandboxed, over every
-  transcript on the Mac; the page shows the exact command before and after the
-  run (no Otto dependency; npx downloads/caches that release on first use;
-  120 s timeout; 1–90 days, default 7) and shows its numbers beside Otto's for
-  the same dates — **external sessions included** on Otto's side, because
-  ccusage reads every local transcript — with the difference per
-  provider/model and per day. Models only ccusage sees (e.g. Hermes'
-  `gpt-*`) are labelled `untracked`. Expect small cost differences: ccusage
-  prices from LiteLLM's table, Otto from §5.2.
+- **Compare with ccusage** (root only, opt-in) requires Node.js and global
+  ccusage 20.0.26 under the same prefix, `/opt/homebrew` or `/usr/local`.
+  Otto downloads nothing for the comparison. The macOS sandbox blocks
+  networking and file writes. Otto checks `--version` with an empty home
+  before allowing the comparison to read Claude project and subagent
+  JSONL transcripts and Codex `sessions/YYYY/MM/DD/rollout-*.jsonl` under
+  the default home. It can read these transcripts in full. The date range
+  filters totals only.
+- The comparison includes external sessions on Otto’s side. Other providers
+  and custom homes can appear only on Otto’s side. The panel shows the
+  pinned version and arguments, including on failure. If the tool or sandbox
+  is unavailable, the version differs, or the command times out after
+  120 seconds, the ordinary report and export remain available.
 
 ---
 
@@ -589,15 +595,35 @@ providers.
 
 `GET /usage/attribution?by=<dim>&days=N&otto_only=B` follows the dashboard scope and groups activity by
 one work-graph dimension over the window, returning cost / tokens / distinct
-sessions per group (empty "not set" keys filtered out). Dimensions (`by=`):
-`repo`, `branch`, `pr`, `story`, `swarm_task`, `workflow`, `channel`, `review`,
-`origin` (default). The columns are populated from each session's
-`meta_json["work"]` `WorkRef` at ingest time — **only** on the
-`POST /ingest/usage` path. The transcript tailer, where nearly all real usage
-comes from, writes no work tags, so the drilldown is usually empty; the panel
-then says so (usage is still counted in the tables above) instead of showing a
-blank table. Pre-migration installs that haven't restarted simply return empty
-rows for the new columns until the migration runs.
+sessions per group. The dimensions are `repo`, `branch`, `pr`, `story`, `swarm_task`,
+`workflow`, `channel`, `review` and `origin` (default). Transcript and runtime
+events capture work and login identity at ingestion. A late ownership match
+can relabel an external event without creating another charge. Earlier events
+without the selected tag remain in **Unassigned**. Select any group to inspect
+its retained records and verified workflow retry links. Raw records expire
+on the configured retention schedule.
+
+**Check closed sessions and imports** compares the latest structured turn with measured
+usage for the selected login and period. An explicit final zero and an
+incomplete turn are separate states. Terminals lack a reliable final-turn
+boundary, so Otto flags sessions with no recorded counts in this window.
+The check includes usage recorded before Otto linked the transcript to its
+workspace. When the session has no saved login, the filter uses the login on
+each measured record. If several logins contributed, only **All accounts**
+shows a final count that cannot be tied to one of them.
+The check covers the newest 2,000 closed Otto sessions before login filtering.
+The transcript status above the dashboard covers the entire machine.
+
+When two Codex profiles contain overlapping history, Otto counts increases
+in the same thread's cumulative tokens once. If a counter rises from 50 to
+100 and the latest turn accounts for 30, the imported history check shows
+20 tokens without individual turn details, at positions 51–70. Those 20
+are already in the 100 measured tokens. The displayed login supplied the
+counter and may differ from the login used by an earlier turn. Importing
+the missing snapshots narrows or clears the gap without adding usage.
+This requires both cumulative and individual counts. Use the all-sessions
+scope to include external transcripts. Otto retains up to 256 unresolved
+intervals and indicates when earlier evidence may have been omitted.
 
 `POST /usage/forecast` (`{feature, provider, est_tokens?}`) estimates the cost of a
 future run, returning `{projected_cost_usd, basis}` (always `Ok`, with a "no data"
@@ -765,6 +791,12 @@ per-session totals folded into per-workspace and per-provider buckets. When the 
 engine can't report spend, the status carries `spend_unavailable: true` and the page
 shows **Spend unavailable** instead of a $0 reading.
 
+Usage counts distinct dates with an observed cost when projecting the month or a cap.
+A recorded zero is a valid cost. Missing dates and unpriced activity pause the forecast until the next refresh
+with complete data. A workspace uses only its own Otto activity over its rolling
+window. When this history is incomplete, Usage labels the window average and
+withholds the predicted date. Each cap shows whether Otto tracks, warns or blocks.
+
 A stored config that can't be read or no longer parses is an **error**, not "no
 budgets": `GET /usage/budgets` fails (the card shows it with **Retry** and offers no
 editor, so an empty form can't be saved over the real caps), and the admission check
@@ -823,12 +855,16 @@ Each non-`NoChange` signal broadcasts a `budget_exceeded` WS event:
 - For a workspace cap, `provider` is empty; for a provider cap, `workspace_id` is empty.
 - **Scope: `Everyone`** — all connected clients receive it (every admin should see it),
   not filtered per workspace.
-- De-dup is in-memory; a daemon restart resets it (harmless re-alert at worst).
+- The daemon saves each crossing before broadcasting. Dismissal survives reopening Usage
+  or restarting Otto. The standing status remains visible until spend drops below the cap.
+- If the previous sample plus newly observed spend for today falls short of the cap,
+  earlier activity explains the crossing. Usage labels that correction and keeps the
+  alert quiet. A subsequent recovery lets a fresh crossing trigger a new alert.
 - The `channels.notify_budget_exceeded` setting (default **off**) also routes it to
   Slack / Telegram via `otto-channels/improve_notify.rs`.
 
-In the UI a dismissible banner appears at the top of the Usage page; a `recovered`
-event auto-clears it. The daemon-consultable `check_budget(ctx, workspace, provider)`
+A dismissible banner at the top of Usage identifies the affected workspace or
+provider. A `recovered` event replaces the alert with the new balance. The daemon-consultable `check_budget(ctx, workspace, provider)`
 (`crate::budget`, also `BudgetGate::check`) returns a `BudgetVerdict` (`blocked` /
 `exceeded` / `reason`) that callers can use to gate or warn on work; it is a no-op when
 enforcement is off.
@@ -929,7 +965,7 @@ last fetch) so sparklines update in near-real-time without blind polling.
   ClickHouse; only the parsed counts are.
 - **Local data.** The ClickHouse data dir and cursor file live under the user's
   Application Support directory. Provider checks can contact the provider
-  through its CLI. The installer and opt-in ccusage can download software.
+  through its CLI. The ClickHouse installer downloads software. The optional ccusage comparison runs offline.
 - **Budget gating** is advisory by default (`block_on_exceed` off) and never blocks
   work unless a root user opts into both `enforce` and `block_on_exceed`.
 

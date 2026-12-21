@@ -4,6 +4,7 @@
 import type {
   Id,
 } from './core';
+import type { PrCommentSide } from './git-merge';
 
 // ---------------------------------------------------------------------------
 // PR Review (AI agents)
@@ -91,9 +92,50 @@ export interface ReviewComment {
   created_at: string;
 }
 
-/** PATCH /pr-review-comments/{cid}: edit a draft's body and/or restore a declined comment. */
+/** Optional inline coordinates, flattened into the approval body. */
+export interface CommentAnchorOverride {
+  line?: number;
+  side?: PrCommentSide;
+  old_line?: number;
+  old_path?: string;
+  /** Reviewed PR head SHA. */
+  commit_id?: string;
+}
+
+/** Resolved by the server from the comment, supplied overrides and available diffs. */
+export interface CommentAnchor extends CommentAnchorOverride {
+  path?: string;
+  outdated: boolean;
+  outdated_reason?: string;
+}
+
+/** Optional approval body. See docs/contracts/review-editing.md. */
+export interface ApproveCommentReq extends CommentAnchorOverride {
+  /** Only for a PR review. Local reviews still approve when this is true. */
+  preview?: boolean;
+  /** Check existing PR threads before retrying an uncertain delivery. */
+  reconcile?: boolean;
+  /** Explicit consent to post a general comment if the forge rejects the inline anchor. */
+  allow_general_fallback?: boolean;
+}
+
+/** The wire response keeps the comment at the top level. Check posted and
+ *  post_error before treating an approval as delivered to the forge. */
+export interface ApproveCommentResp extends ReviewComment {
+  external_id?: string;
+  thread_id?: string;
+  anchor?: CommentAnchor;
+  matched_existing?: boolean;
+  posted_as_general_fallback?: boolean;
+  needs_fallback_confirmation?: boolean;
+  outdated_needs_reanchor?: boolean;
+  post_error?: string;
+}
+
+/** Edit or re-anchor an unposted draft, or restore a declined comment. */
 export interface EditReviewCommentReq {
   body?: string;
+  line?: number;
   restore_draft?: boolean;
   /** Record an approved-but-unposted comment as posted WITHOUT sending it
    *  (its copy was found on the PR). Alone; 409 unless approved + unposted. */

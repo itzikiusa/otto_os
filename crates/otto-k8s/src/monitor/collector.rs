@@ -606,6 +606,7 @@ async fn action_hints(ctx: &dyn K8sCtx, cluster_id: &Id, now: DateTime<Utc>) -> 
 
 /// What one pod's scrape produced.
 struct Scraped {
+    failures: u32,
     ok: bool,
     parse_errors: u32,
     capped: u32,
@@ -614,6 +615,25 @@ struct Scraped {
     /// Every sample with its labels merged exactly as written to raw (the
     /// wide row's input).
     samples: Vec<Sample>,
+}
+
+/// One observation per pod/cycle. A transport failure has no duration
+/// or body measurement, so do not turn a missing response into a zero.
+fn probe_totals(failures: usize, measurements: Option<(usize, u64)>) -> Parsed {
+    let gauge = |metric: &str, value: f64| Sample {
+        metric: metric.into(),
+        labels: BTreeMap::new(),
+        value,
+    };
+    let mut samples = vec![gauge("otto_probe_failures", failures as f64)];
+    if let Some((response_bytes, slowest_ms)) = measurements {
+        samples.push(gauge("otto_probe_response_bytes", response_bytes as f64));
+        samples.push(gauge("otto_probe_slowest_ms", slowest_ms as f64));
+    }
+    Parsed {
+        samples,
+        ..Parsed::default()
+    }
 }
 
 /// Scrape one pod: every probe on every port, parsed into NDJSON.
@@ -630,6 +650,9 @@ async fn scrape_pod(
 ) -> Scraped {
     let (by_port, unresolved) = scrape::group_by_port(&cfg.probes, pod.first_port);
     let mut any_ok = false;
+    let mut failures = unresolved.len();
+    let mut response_bytes = 0usize;
+    let mut slowest_ms = 0u64;
     let mut parse_errors = unresolved.len() as u32;
     let mut capped = 0u32;
     let mut ndjson_buf = Vec::new();
@@ -665,6 +688,9 @@ async fn scrape_pod(
         for (probe, res) in probes.iter().zip(results) {
             match res {
                 Ok(r) => {
+                    response_bytes += r.body.len();
+                    slowest_ms = slowest_ms.max(r.ms);
+                    failures += usize::from(!(200..300).contains(&r.status));
                     let parsed = match probe.format {
                         ProbeFormat::Prometheus => {
                             if (200..300).contains(&r.status) {
@@ -735,6 +761,7 @@ async fn scrape_pod(
                 Err(e) => {
                     tracing::debug!(pod = %pod.name, probe = %probe.name, "k8s monitor scrape failed: {e}");
                     parse_errors += 1;
+                    failures += 1;
                     // A failed health probe is still a signal: up=0.
                     if probe.format == ProbeFormat::Health {
                         per_probe.push((probe.name.clone(), parse::parse_health(0)));
@@ -744,6 +771,10 @@ async fn scrape_pod(
         }
     }
     let container = pod.containers.keys().next().cloned().unwrap_or_default();
+    if !cfg.probes.is_empty() {
+        let measurements = any_ok.then_some((response_bytes, slowest_ms));
+        per_probe.push((String::new(), probe_totals(failures, measurements)));
+    }
     // Histogram buckets go to the wide row's `hist` only (`samples` below):
     // one row per `le` per label set, they were ~84 % of every raw and
     // per-series tier row, and nothing reads them there.
@@ -781,6 +812,7 @@ async fn scrape_pod(
             .collect()
     };
     Scraped {
+        failures: failures as u32,
         ok: any_ok,
         parse_errors,
         capped,
@@ -1285,6 +1317,25 @@ fn apply_pod_versions(
     }
 }
 
+/// Keep transport setup and collection on the same eligible set.
+fn scrape_targets<'a>(cur: &'a Snapshot, cfg: &MonitorConfig) -> Vec<&'a PodSnap> {
+    cur.values()
+        .filter(|p| p.phase == "Running" && !p.deleting)
+        .filter(|p| {
+            !is_excluded(
+                &cfg.exclusions,
+                &PodRef {
+                    namespace: &p.namespace,
+                    name: &p.name,
+                    workload_kind: &p.workload_kind,
+                    workload: &p.workload,
+                    labels: &p.labels,
+                },
+            )
+        })
+        .collect()
+}
+
 /// [`run_cycle`] reusing the loop's [`LoopState`]: the cluster's `kubectl
 /// proxy` gateway (probe scrapes, events and metrics are pooled HTTP requests
 /// instead of processes — r3-08-02), the cached transport decision and the
@@ -1397,15 +1448,21 @@ pub async fn run_cycle_with(
     let mut wide_samples: std::collections::HashMap<String, Vec<Sample>> = Default::default();
     let mut forbidden = None;
     let mut gateway_rejected = false;
+    if cfg.metrics_server {
+        for p in cur.values_mut() {
+            p.metrics_observed = Some(false);
+        }
+    }
     for (ns, res) in metrics {
         match res {
             Ok(pods) => {
                 ms_state = "ok".into();
                 for pm in pods {
                     let key = classify::snap_key(&pm.namespace, &pm.name);
-                    let Some(p) = cur.get(&key) else {
+                    let Some(p) = cur.get_mut(&key) else {
                         continue;
                     };
+                    p.metrics_observed = Some(true);
                     // metrics-server reports per CONTAINER; the series
                     // identity has no container, so write the pod total
                     // (container "") — a sidecar no longer turns the pod's
@@ -1429,24 +1486,10 @@ pub async fn run_cycle_with(
 
     // 3–5. Targets + transport + incremental scrape, overlapped with event
     // watches (M03) and byte-bounded incremental ClickHouse batch flushes (M04).
-    let targets: Vec<&PodSnap> = cur
-        .values()
-        .filter(|p| p.phase == "Running" && !p.deleting)
-        .filter(|p| {
-            !is_excluded(
-                &cfg.exclusions,
-                &PodRef {
-                    namespace: &p.namespace,
-                    name: &p.name,
-                    workload_kind: &p.workload_kind,
-                    workload: &p.workload,
-                    labels: &p.labels,
-                },
-            )
-        })
-        .collect();
+    let targets = scrape_targets(&cur, cfg);
     let mut parse_errors = 0u32;
     let mut capped = 0u32;
+    let mut probe_results = Vec::new();
     let mut scraped_versions: Vec<(String, String)> = Vec::new();
     let mut transport_used = None;
     let mut probes_rbac_denied = false;
@@ -1527,6 +1570,7 @@ pub async fn run_cycle_with(
                 status.pods_failed += 1;
                 *ns_fail.entry(pod.namespace.clone()).or_default() += 1;
             }
+            probe_results.push((key.clone(), r.failures));
             parse_errors += r.parse_errors;
             capped += r.capped;
             samples_batch.push(&r.ndjson).await;
@@ -1591,6 +1635,11 @@ pub async fn run_cycle_with(
     state.event_rv = event_rv;
     // Past the gateway's last use: a rejected credential restarts it next cycle.
     drop_rejected_gateway(&mut state.gateway, gateway_rejected);
+    for (key, failures) in probe_results {
+        if let Some(pod) = cur.get_mut(&key) {
+            pod.probe_failures = Some(failures);
+        }
+    }
     apply_pod_versions(&mut cur, prev, scraped_versions);
 
     // Fold any remaining unscraped pods that had metrics-server samples into
@@ -1906,6 +1955,27 @@ async fn sleep_or_cancel(total: Duration, cancel: &AtomicBool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_volume_and_duration_distinguish_missing_and_zero_replies() {
+        let failed = probe_totals(1, None);
+        assert_eq!(failed.samples.len(), 1);
+        assert_eq!(failed.samples[0].metric, "otto_probe_failures");
+        for values in [(0, 0), (4096, 350)] {
+            let parsed = probe_totals(1, Some(values));
+            let value = |name: &str| {
+                parsed
+                    .samples
+                    .iter()
+                    .find(|s| s.metric == name)
+                    .unwrap()
+                    .value
+            };
+            assert_eq!(value("otto_probe_failures"), 1.0);
+            assert_eq!(value("otto_probe_response_bytes"), values.0 as f64);
+            assert_eq!(value("otto_probe_slowest_ms"), values.1 as f64);
+        }
+    }
 
     /// integrations-6-04: a gateway 401 is a rejected credential (the cycle
     /// drops the proxy so `ensure` restarts it), not cluster RBAC; a 403 stays

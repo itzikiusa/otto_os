@@ -12,26 +12,19 @@ import { loadErrorText } from '../../../lib/loadError';
 import { plural } from '../../../lib/plural';
 import { toasts } from '../../../lib/toast.svelte';
 import { toastError } from '../../../lib/toastError';
-import { auth } from '../../../lib/stores/auth.svelte';
-import { buildFallbackQuickFixes } from './ideFallbackQuickFixes';
-import { runApplyQuickFixEdits, runLspAction } from './ideServerEdits';
+import { readProjectFile } from './ideFileActions';
 import { ideHierarchy } from '../store/ideHierarchy.svelte';
-import { findContainingRoot } from './ideProjectHelpers';
-import { namesOf, noteFormatSkipped, stillDirtyTabsIn, toastKeptTabs, type IdeFormatAnswer } from './ideWorkspaceOpGuards';
+import { namesOf, stillDirtyTabsIn, toastKeptTabs } from './ideWorkspaceOpGuards';
 import { ideCollabNotices } from '../store/ideCollabNotices.svelte';
 import { collabStatus, isNotKeepingUp, recoverRefusedEdit } from '../store/ideCollabSync';
 import { type IdeBufferHost, type IdeBufferPerfController, reloadTabsFromDisk } from '../store/ideBufferPerf';
 import {
   collabGuestPost,
-  normalizeEditorLf,
-  type IdeCodeAction,
   type IdeCollabRole,
   type IdeCollabRoom,
   type IdeDebugSessionSnapshot,
   type IdeEditorHandle,
-  type IdeFileReadResp,
   type IdePluginInfo,
-  type IdeQuickFix,
   type IdeReferenceLocation,
   type IdeRenameEdit,
   type IdeReplaceResp,
@@ -161,6 +154,7 @@ export async function runFindReferences(
       await fillServerUsages(host, lspLocs, symbol, () => ticket.current);
       return;
     }
+    const refStartMs = typeof performance !== 'undefined' ? performance.now() : 0;
     const resp = await api.post<{ symbol: string; locations: IdeReferenceLocation[] }>('/ide/lsp/references', {
       target: host.targetPayload,
       project_folders: host.targetPayload.project_folders,
@@ -170,6 +164,10 @@ export async function runFindReferences(
       symbol,
       content: host.getBuffer(path),
     }, ticket.signal);
+    if (refStartMs > 0 && typeof performance !== 'undefined') {
+      const elapsed = Math.max(0, performance.now() - refStartMs);
+      void import('../editor/ideEditingInsightsState.svelte').then((m) => m.ideEditingInsights.recordAnalysisSample('indexing', elapsed, path)).catch(() => {});
+    }
     if (!ticket.current) return;
     host.usagesSymbol = resp.symbol || symbol || '';
     host.usages = resp.locations ?? [];
@@ -302,178 +300,9 @@ export async function runApplyRename(
   }
 }
 
-export async function runFormatActiveFile(
-  host: IdeLspSearchHost,
-  bufPerf: IdeBufferPerfController,
-  opts: { organizeImports?: boolean; path?: string } = {},
-): Promise<void> {
-  const tab = opts.path ? (host.tabs.find((t) => t.path === opts.path) ?? null) : host.activeTab;
-  if (!tab || tab.readOnly || tab.truncated || tab.loading || tab.error || tab.crashRecovery) return;
-  const targetPath = tab.path;
-  const content = bufPerf.flush(host, targetPath);
-  const local = opts.organizeImports ? null : /\.(sql|xml|svg)$/i.exec(targetPath)?.[1].toLowerCase(); // no daemon formatter
-  try {
-    const resp: IdeFormatAnswer & { formatted: string; changed: boolean; formatter: string } = local
-      ? await (await import('../filetools/lib/format')).formatForIde(local, content)
-      : await api.post('/ide/lsp/format', {
-          target: host.targetPayload,
-          path: targetPath,
-          content,
-          language: tab.language,
-          organize_imports: Boolean(opts.organizeImports),
-        });
-    if (noteFormatSkipped(targetPath, resp)) return; // on purpose, not an error: buffer untouched
-    if (resp.changed && typeof resp.formatted === 'string') {
-      if (!host.tabs.includes(tab)) return;
-      if (bufPerf.getBuffer(host, targetPath) !== content) {
-        toasts.info('The file changed while formatting. Format it again');
-        return;
-      }
-      const text = normalizeEditorLf(resp.formatted);
-      if (host.activePath && targetPath !== host.activePath && targetPath !== host.splitPath) {
-        if (!host.canEditCollab || tab.readOnly || tab.loading || tab.error || tab.crashRecovery) return;
-        host.updateBuffer(targetPath, text);
-        bufPerf.flush(host, targetPath);
-      } else if (!(await host.applyAgentEdit(targetPath, text))) return;
-      toasts.info(opts.organizeImports ? 'Optimized imports' : `Formatted with ${resp.formatter || 'formatter'}`);
-    } else {
-      toasts.info(opts.organizeImports ? 'Imports are already in order'
-        : resp.formatter === 'builtin' ? 'No changes: no formatter is installed for this file type'
-        : `Already formatted (${resp.formatter || 'formatter'})`);
-    }
-  } catch (e) {
-    toastError(opts.organizeImports ? 'Couldn’t optimize imports' : 'Couldn’t format file', e);
-  }
-}
-
-export { runApplyQuickFixEdits } from './ideServerEdits';
+export { runApplyCodeAction, runFetchCodeActions, runFormatActiveFile, toIdeCodeAction } from './ideFileActions';
+export { runApplyQuickFixEdits, runApplyWorkspaceEdit } from './ideServerEdits';
 export { textEditToOffsets } from './ideTextEdits';
-
-export function toIdeCodeAction(
-  path: string,
-  item: IdeCodeAction | IdeQuickFix,
-  idx = 0,
-  content = '',
-): IdeCodeAction {
-  if ('id' in item) return item;
-  let edits = item.edits;
-  if (!edits || edits.length === 0) {
-    const lines = content ? content.split('\n') : null;
-    const endIdx = Math.max(0, item.end_line - 1);
-    if (item.delete_line) {
-      const hasNext = lines ? item.end_line < lines.length : true;
-      edits = hasNext
-        ? [{ path, start_line: item.line, start_col: 1, end_line: item.end_line + 1, end_col: 1, new_text: '' }]
-        : [{ path, start_line: item.line, start_col: 1, end_line: item.end_line, end_col: (lines?.[endIdx]?.length ?? 0) + 1, new_text: '' }];
-    } else {
-      // Problems can replace a line in a closed tab. Resolve its end against
-      // the actual text in the preview, leaving the original terminator intact.
-      const endCol = lines?.[endIdx] !== undefined ? lines[endIdx].length + 1 : Number.MAX_SAFE_INTEGER;
-      edits = [{ path, start_line: item.line, start_col: 1, end_line: item.end_line, end_col: endCol, new_text: item.replacement }];
-    }
-  }
-  return {
-    id: `qf-${item.line}-${idx}`,
-    title: item.title,
-    kind: 'quickfix',
-    is_preferred: item.is_preferred ?? idx === 0,
-    edits,
-  };
-}
-
-/** A file's text: the open buffer, else the disk copy (from the project folder that holds it). */
-async function readProjectFile(host: IdeLspSearchHost, resolved: string, bufPerf?: IdeBufferPerfController): Promise<string | null> {
-  if (host.tabs.some((t) => t.path === resolved)) return bufPerf ? bufPerf.flush(host, resolved) : host.getBuffer(resolved);
-  try {
-    const containing = host.target.kind === 'local' && host.projectRoots
-      ? findContainingRoot(resolved, host.projectRoots)
-      : null;
-    const q = containing && !containing.isPrimary && host.target.kind === 'local'
-      ? host.targetQuery({ root: containing.path, path: resolved })
-      : host.targetQuery({ path: resolved });
-    const disk = await api.get<IdeFileReadResp>(`/ide/fs/file?${q}`);
-    return disk.binary || disk.truncated ? null : normalizeEditorLf(disk.content);
-  } catch {
-    return null;
-  }
-}
-
-export async function runFetchCodeActions(
-  host: IdeLspSearchHost,
-  bufPerf: IdeBufferPerfController,
-  path: string,
-  line: number,
-  column: number,
-): Promise<IdeCodeAction[]> {
-  const resolved = host.resolvePath(path);
-  const target = host.target, tab = host.tabs.find((t) => t.path === resolved);
-  if (tab?.loading) await host.openFile(resolved, { background: true });
-  if (target !== host.target || tab?.loading || tab?.error || tab?.crashRecovery) return [];
-  const content = await readProjectFile(host, resolved, bufPerf);
-  if (content === null) return [];
-  const closedSource = tab ? undefined : { path: resolved, content };
-  const stillCurrent = () => target === host.target && host.tabs.find((t) => t.path === resolved) === tab &&
-    (!tab || bufPerf.getBuffer(host, resolved) === content);
-  const owned = (actions: IdeCodeAction[]) => stillCurrent() ? actions.map((a) => ({ ...a, stillCurrent, closedSource })) : [];
-  if (!stillCurrent()) return [];
-  // The live server's own fixes (an import for an unknown name, …) rank first; its refactors and
-  // source actions for the selection or caret (command-only ones for root on a local project)
-  // are asked at the same time.
-  const [lspFixes, lspMore] = await Promise.all([
-    host.editorHandleForPath(resolved)?.lspQuickFixes?.(line).catch(() => null),
-    import('../../../lib/components/cm-ide-lsp-actions').then((m) => m.queryPooledLspActionsAt(resolved, line, column, auth.isRoot && host.target.kind === 'local')).catch(() => null),
-  ]);
-  if (!stillCurrent()) return [];
-  const lspActions: IdeCodeAction[] = [
-    ...(lspFixes ?? []).map((f, idx): IdeCodeAction => ({ id: `lsp-${line}-${idx}`, title: f.title, kind: 'quickfix', is_preferred: f.isPreferred, edits: f.edits })),
-    ...(lspMore ?? []).map((a, idx): IdeCodeAction => ({ id: `lsp-r-${line}-${idx}`, title: a.title, kind: a.kind, is_preferred: a.isPreferred, lsp: a })),
-  ];
-  const diagOnLine = host.problems.find((d) => host.resolvePath(d.path) === resolved && d.line === line);
-  const diagActions = (diagOnLine?.quick_fixes ?? []).map((qf, idx) => toIdeCodeAction(resolved, qf, idx, content));
-  try {
-    const resp = await api.post<{ actions: IdeCodeAction[] }>('/ide/lsp/code-actions', {
-      target: host.targetPayload,
-      project_folders: host.targetPayload.project_folders,
-      path: resolved,
-      line,
-      column,
-      content,
-    });
-    const serverActions = resp.actions ?? [];
-    if (serverActions.some((a) => (a.edits && a.edits.length > 0) || typeof a.replacement_content === 'string')) {
-      return owned([...lspActions, ...serverActions]);
-    }
-    const fallbacks = buildFallbackQuickFixes(resolved, content, line, diagOnLine?.message);
-    return owned([...lspActions, ...diagActions, ...fallbacks, ...serverActions]);
-  } catch {
-    return owned([...lspActions, ...diagActions, ...buildFallbackQuickFixes(resolved, content, line, diagOnLine?.message)]);
-  }
-}
-
-export async function runApplyCodeAction(
-  host: IdeLspSearchHost,
-  bufPerf: IdeBufferPerfController,
-  path: string,
-  rawAction: IdeCodeAction | IdeQuickFix,
-): Promise<boolean> {
-  const resolved = host.resolvePath(path);
-  const action = 'id' in rawAction ? rawAction : toIdeCodeAction(resolved, rawAction, 0, bufPerf.flush(host, resolved));
-  if (action.stillCurrent && !action.stillCurrent()) { toasts.info('The file changed. Run the action again.'); return false; }
-  if (action.lsp) return runLspAction(host, bufPerf, action.lsp, action.stillCurrent);
-  if (action.edits && action.edits.length > 0) {
-    return runApplyQuickFixEdits(host, bufPerf, action.edits, action.title, action.closedSource);
-  }
-  if (typeof action.replacement_content === 'string') {
-    if (action.closedSource) {
-      const edit = { path: resolved, start_line: 1, start_col: 1, end_line: Number.MAX_SAFE_INTEGER, end_col: 1, new_text: action.replacement_content };
-      return runApplyQuickFixEdits(host, bufPerf, [edit], action.title, action.closedSource);
-    }
-    const ok = await host.applyAgentEdit(resolved, action.replacement_content);
-    if (ok) toasts.info(action.title);
-    return ok;
-  }
-  return false;
-}
 
 export async function runSearchWorkspace(
   host: IdeLspSearchHost,
@@ -486,6 +315,10 @@ export async function runSearchWorkspace(
     fileGlob?: string;
     scopePath?: string | null;
     limit?: number;
+    excludeDependencyTreesOnce?: boolean;
+    selectedKey?: string | null;
+    onWarmHits?: (items: IdeSearchItem[]) => void;
+    onSearchMeta?: (meta: { activeSelectionKey: string | null; excludedCount: number }) => void;
   } = {},
 ): Promise<void> {
   const effectiveQuery = mode === 'text' ? query : query.trim();
@@ -497,9 +330,82 @@ export async function runSearchWorkspace(
     host.searchResults = [];
     host.searchTruncated = false;
     host.searchLoading = false;
+    stableSearchSession = null;
     return;
   }
   host.searchLoading = true;
+  const rootKey = `${host.target.kind}:${host.target.connection_id ?? ''}:${host.target.root}`;
+  const querySessionKey = `${rootKey}::${mode}::${effectiveQuery}::${opts.caseSensitive ? 1 : 0}::${opts.wholeWord ? 1 : 0}::${opts.regex ? 1 : 0}::${opts.fileGlob ?? ''}::${opts.scopePath ?? host.searchScopePath ?? ''}::${opts.excludeDependencyTreesOnce ? 1 : 0}`;
+  if (stableSearchSession && stableSearchSession.key !== querySessionKey) {
+    stableSearchSession = null;
+  }
+
+  const searchEnhMod = await import('./ideSearchEnhanced').catch(() => null);
+  const filterItems = (rawItems: IdeSearchItem[]): { kept: IdeSearchItem[]; excludedCount: number } => {
+    if (!opts.excludeDependencyTreesOnce || !searchEnhMod) return { kept: rawItems, excludedCount: 0 };
+    const oneShot = searchEnhMod.createOneShotSearchExclude(true);
+    const filtered = searchEnhMod.applyOneShotDependencyExclude(
+      rawItems,
+      { excludePatterns: [], caseSensitive: Boolean(opts.caseSensitive), regex: Boolean(opts.regex) },
+      oneShot,
+    );
+    return { kept: filtered.kept, excludedCount: filtered.excludedCount };
+  };
+  const reconcileItems = (rawItems: IdeSearchItem[]): { items: IdeSearchItem[]; activeSelectionKey: string | null } => {
+    if (!searchEnhMod) return { items: rawItems, activeSelectionKey: opts.selectedKey ?? null };
+    const byKey = new Map<string, IdeSearchItem>();
+    const incoming = rawItems.map((it) => {
+      const m = {
+        path: it.path,
+        line: it.line ?? 0,
+        column: it.column ?? 0,
+        matchText: it.kind === 'file' ? it.path : (it.preview ?? ''),
+        linePreview: it.preview ?? '',
+      };
+      const k = searchEnhMod.stableSearchMatchKey(m);
+      if (!byKey.has(k)) byKey.set(k, it);
+      return m;
+    });
+    const prev = stableSearchSession?.key === querySessionKey ? stableSearchSession.items : [];
+    const reconciled = searchEnhMod.reconcileStableSearchResults({
+      previous: prev,
+      incoming,
+      activeSelectionKey: opts.selectedKey ?? null,
+    });
+    stableSearchSession = { key: querySessionKey, items: reconciled.items };
+    const ordered: IdeSearchItem[] = [];
+    for (const st of reconciled.items) {
+      const original = byKey.get(st.stableKey);
+      if (original) ordered.push(original);
+    }
+    return { items: ordered, activeSelectionKey: reconciled.activeSelectionKey };
+  };
+
+  const warmEligible = mode === 'all' || mode === 'files' || mode === 'symbols';
+  let warmMod: typeof import('./ideWarmIndexState.svelte') | null = null;
+  let warmHitsUsed = false;
+  if (warmEligible) {
+    warmMod = await import('./ideWarmIndexState.svelte').catch(() => null);
+    if (!ticket.current) return;
+    const warmRes = warmMod?.ideWarmIndex.searchWarm(rootKey, effectiveQuery, {
+      mode,
+      limit: opts.limit ?? 80,
+      scopePath: opts.scopePath ?? host.searchScopePath ?? null,
+      excludeDependencyTrees: Boolean(opts.excludeDependencyTreesOnce),
+    });
+    if (warmRes && warmRes.items.length > 0) {
+      const filteredWarm = filterItems(warmRes.items);
+      const stabilizedWarm = reconcileItems(filteredWarm.kept);
+      host.searchResults = stabilizedWarm.items;
+      host.searchTruncated = false;
+      warmHitsUsed = true;
+      opts.onWarmHits?.(stabilizedWarm.items);
+      opts.onSearchMeta?.({
+        activeSelectionKey: stabilizedWarm.activeSelectionKey,
+        excludedCount: (warmRes.excludedCount ?? 0) + filteredWarm.excludedCount,
+      });
+    }
+  }
   try {
     const resp = await api.long.post<{ items: IdeSearchItem[]; truncated: boolean }>('/ide/search', {
       target: host.targetPayload,
@@ -511,14 +417,23 @@ export async function runSearchWorkspace(
       file_glob: opts.fileGlob || undefined,
       scope_path: opts.scopePath ?? host.searchScopePath ?? undefined,
       limit: opts.limit ?? 80,
+      exclude_dependency_trees: opts.excludeDependencyTreesOnce ? true : undefined,
     }, ticket.signal);
     if (!ticket.current) return;
-    host.searchResults = resp.items ?? [];
+    const filteredDaemon = filterItems(resp.items ?? []);
+    const stabilizedDaemon = reconcileItems(filteredDaemon.kept);
+    host.searchResults = stabilizedDaemon.items;
     host.searchTruncated = Boolean(resp.truncated);
+    opts.onSearchMeta?.({ activeSelectionKey: stabilizedDaemon.activeSelectionKey, excludedCount: filteredDaemon.excludedCount });
+    if (warmEligible && (resp.items?.length ?? 0) > 0) {
+      warmMod?.ideWarmIndex.ingestSearchItems(rootKey, resp.items);
+    }
   } catch (e) {
     if (ticket.current) {
-      host.searchResults = [];
-      host.searchTruncated = false;
+      if (!warmHitsUsed) {
+        host.searchResults = [];
+        host.searchTruncated = false;
+      }
       host.searchError = loadErrorText(e);
     }
   } finally {
@@ -527,10 +442,12 @@ export async function runSearchWorkspace(
 }
 
 const workspaceSearch = latestOnly();
+let stableSearchSession: { key: string; items: import('./ideSearchEnhanced').StabilizedSearchItem[] } | null = null;
 
 /** Drop any in-flight workspace search (the search sheet closed, or the project changed). */
 export function cancelWorkspaceSearch(): void {
   workspaceSearch.cancel();
+  stableSearchSession = null;
 }
 
 /** Cancel all in-flight workspace search, find-references, and rename-preview requests on target reset. */
@@ -605,6 +522,38 @@ export async function runReplaceInWorkspace(
       dry_run: dryRun,
     });
     if (host.target !== target) return null;
+    if (dryRun && (resp.previews?.length ?? 0) > 0) {
+      const [bridgeMod, diskMod] = await Promise.all([
+        import('./ideSearchFormatBridge').catch(() => null),
+        import('../store/ideDiskChange.svelte').catch(() => null),
+      ]);
+      if (bridgeMod) {
+        const plan = await bridgeMod.buildMultiFileCapturePlan({
+          query,
+          replacement,
+          regex: opts.regex,
+          wholeWord: opts.wholeWord,
+          caseSensitive: opts.caseSensitive,
+          previews: resp.previews,
+          loadTarget: async (relOrFull) => {
+            const resolvedPath = host.resolvePath(relOrFull);
+            const openTab = host.tabs.find((t) => t.path === resolvedPath);
+            const content = await readProjectFile(host, resolvedPath, bufPerf);
+            if (content === null) return null;
+            return {
+              path: relOrFull,
+              content,
+              baseContent: openTab?.savedContent,
+              externalDiskContent: diskMod?.ideDiskChange.notices[resolvedPath]?.diskContent,
+              dirty: Boolean(openTab && bufPerf.isTabDirty(openTab)),
+            };
+          },
+        });
+        if (plan && host.target === target) {
+          resp.capturePlan = plan;
+        }
+      }
+    }
     host.replacePreview = resp;
     if (!dryRun) {
       toastKeptTabs(await reloadTabsFromDisk(host, bufPerf, new Set(resp.previews.map((p) => p.path))));

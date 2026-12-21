@@ -7,27 +7,28 @@
   import Badge from '../../lib/components/Badge.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import { formatBytes } from '../../lib/metric-format';
-  import { formatForDiff, summarizeResponseDelta, type ResponseSnapshot } from './responseDiff';
+  import { compareTimings, formatForDiff, summarizeResponseDelta, type ResponseSnapshot } from './responseDiff';
 
   interface Props {
     current: ResponseSnapshot;
     pinned: ResponseSnapshot | null;
     previous: ResponseSnapshot | null;
-    onpin: () => void;
-    onunpin: () => void;
+    success: ResponseSnapshot | null;
+    oncontract?: () => void;
+    onpin?: () => void;
+    onunpin?: () => void;
   }
-  let { current, pinned, previous, onpin, onunpin }: Props = $props();
+  let { current, pinned, previous, success, oncontract, onpin, onunpin }: Props = $props();
 
-  let target = $state<'pinned' | 'previous'>('pinned');
+  type Target = 'pinned' | 'previous' | 'success';
+  let target = $state<Target | null>(null);
   let mode = $state<'word' | 'split'>('word');
   let canonical = $state(true);
 
-  const effectiveTarget = $derived<'pinned' | 'previous' | null>(
-    target === 'pinned'
-      ? (pinned ? 'pinned' : previous ? 'previous' : null)
-      : (previous ? 'previous' : pinned ? 'pinned' : null),
-  );
-  const baseline = $derived(effectiveTarget === 'pinned' ? pinned : effectiveTarget === 'previous' ? previous : null);
+  const choices = $derived({ success, pinned, previous });
+  const effectiveTarget = $derived(target && choices[target] ? target : success ? 'success' : pinned ? 'pinned' : 'previous');
+  const baseline = $derived(choices[effectiveTarget]);
+  const timings = $derived(baseline ? compareTimings(baseline, current) : []);
   const beforeFmt = $derived(baseline ? formatForDiff(baseline.body, baseline.content_type, canonical) : null);
   const afterFmt = $derived(formatForDiff(current.body, current.content_type, canonical));
   const delta = $derived(
@@ -51,14 +52,21 @@
       title="No response to compare yet"
       body="Pin this response as a baseline, or send the request again to diff against the previous response."
     >
-      <button class="btn small primary" onclick={onpin}><Icon name="pin" size={12} /> Pin current as baseline</button>
+      {#if onpin}<button class="btn small primary" onclick={onpin}><Icon name="pin" size={12} /> Pin current as baseline</button>{/if}
     </EmptyState>
   {:else}
     <div class="rdiff-bar">
-      {#if pinned && previous}
+      {#if (pinned && previous) || success}
         <div class="segmented" role="group" aria-label="Compare against">
-          <button class:active={effectiveTarget === 'pinned'} aria-pressed={effectiveTarget === 'pinned'} onclick={() => (target = 'pinned')}>Baseline</button>
-          <button class:active={effectiveTarget === 'previous'} aria-pressed={effectiveTarget === 'previous'} onclick={() => (target = 'previous')}>Previous</button>
+          {#if success}
+            <button class:active={effectiveTarget === 'success'} aria-pressed={effectiveTarget === 'success'} onclick={() => (target = 'success')} title="Last HTTP 2xx in this tab">Last success</button>
+          {/if}
+          {#if pinned}
+            <button class:active={effectiveTarget === 'pinned'} aria-pressed={effectiveTarget === 'pinned'} onclick={() => (target = 'pinned')}>Baseline</button>
+          {/if}
+          {#if previous}
+            <button class:active={effectiveTarget === 'previous'} aria-pressed={effectiveTarget === 'previous'} onclick={() => (target = 'previous')}>Previous</button>
+          {/if}
         </div>
       {:else}
         <span class="rdiff-src">vs <strong>{baseline.label}</strong></span>
@@ -86,11 +94,32 @@
         <button class:active={mode === 'word'} aria-pressed={mode === 'word'} onclick={() => (mode = 'word')}>Unified</button>
         <button class:active={mode === 'split'} aria-pressed={mode === 'split'} onclick={() => (mode = 'split')}>Split</button>
       </div>
-      <button class="btn small ghost" onclick={onpin} title="Replace the pinned baseline with the current response"><Icon name="pin" size={12} /> Pin</button>
+      {#if onpin}<button class="btn small ghost" onclick={onpin} title="Replace the pinned baseline with the current response"><Icon name="pin" size={12} /> Pin</button>{/if}
       {#if pinned}
+        <button class="btn small ghost" onclick={oncontract} title="Check fields against the pinned response">Contract…</button>
         <button class="btn small ghost" onclick={onunpin} title="Clear pinned baseline">Clear</button>
       {/if}
     </div>
+
+    {#if timings.some(t => t.previous != null || t.current != null)}
+      <details class="timings">
+        <summary>Compare latency · {baseline.label} to current</summary>
+        <table>
+          <thead><tr><th>Phase</th><th>Before</th><th>Now</th><th>Change</th></tr></thead>
+          <tbody>
+            {#each timings as phase (phase.label)}
+              <tr>
+                <th scope="row">{phase.label}</th>
+                <td>{phase.previous == null ? '—' : `${phase.previous} ms`}</td>
+                <td>{phase.current == null ? '—' : `${phase.current} ms`}</td>
+                <td>{phase.delta == null ? '—' : fmtSignedMs(phase.delta)}</td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+        <p>— means no separate measurement. Time to first byte includes setup and server wait. Reported values come from the response’s Server-Timing header.</p>
+      </details>
+    {/if}
 
     {#if baseline.too_large || current.too_large}
       <p class="rdiff-note">One of the responses exceeded the inline body limit — download both responses to compare full payloads.</p>
@@ -132,6 +161,11 @@
     padding: 6px 10px;
     border-bottom: 1px solid var(--border);
   }
+  .timings { flex: none; padding-inline: 10px; overflow: auto; font-size: var(--fs-s); }
+  .timings table { width: 100%; font-variant-numeric: tabular-nums; }
+  .timings :is(th, td) { text-align: end; padding: 4px; }
+  .timings th:first-child { text-align: start; }
+  .timings p { color: var(--text-dim); margin: 4px 0; }
   .rdiff-src {
     font-size: var(--fs-s);
     color: var(--text-dim);

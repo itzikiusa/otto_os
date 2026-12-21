@@ -36,9 +36,14 @@
   import Icon from '../../lib/components/Icon.svelte';
   import VirtualList from '../../lib/components/VirtualList.svelte';
   import { plural } from '../../lib/plural';
-  import { apiStream } from '../../lib/stores/apiStream.svelte';
+  import Modal from '../../lib/components/Modal.svelte';
+  import { apiStream, type StreamItem } from '../../lib/stores/apiStream.svelte';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
-  import { ws } from '../../lib/stores/workspace.svelte';
+  import { confirmer } from '../../lib/confirm.svelte';
+  import { announceEdge } from '../../lib/announce.svelte';
+  import { validCorrelation } from '../../lib/stores/streamAnalysis';
+  import { streamRequest } from './streamRequest';
+  import StreamExcerpt from './StreamExcerpt.svelte';
   import { confirmProd } from '../../lib/confirmProd';
   import { classifyProdTarget } from './prodGuard';
 
@@ -49,6 +54,14 @@
   let { streamKind, tabId }: Props = $props();
 
   const STREAM_RING_MAX = 500;
+  const ROW_HEIGHT = 46;
+  let selected = $state.raw<{ epoch: number; item: StreamItem } | null>(null);
+  const detail = $derived(selected?.epoch === apiStream.epoch ? selected.item : null);
+  function messageLabel(it: StreamItem): string {
+    if (it.kind === 'event') return it.event || 'event';
+    if (it.kind === 'message') return it.dir === 'out' ? 'Sent' : 'Received';
+    return it.kind;
+  }
   const STREAM_STATUS: Record<string, string> = {
     idle: 'Not connected',
     connecting: 'Connecting…',
@@ -62,7 +75,7 @@
       ? apiStream.items.slice(apiStream.items.length - STREAM_RING_MAX)
       : apiStream.items,
   );
-  const draftKey = $derived(`${ws.currentId ?? ''}:${tabId ?? apiStream.tabId ?? '__default__'}`);
+  const draftKey = $derived(`${apiClient.wsId() ?? ''}:${tabId ?? apiStream.tabId ?? '__default__'}`);
   let wsSend = $state('');
   let lastDraftKey = '';
   $effect(() => {
@@ -76,33 +89,55 @@
     wsSend = value;
     setWsDraft(draftKey, value);
   }
-  // Identify the active connection epoch (first `open` item timestamp) so
-  // production confirmation applies once per open WebSocket connection.
-  const openEvent = $derived(apiStream.items.find((it) => it.kind === 'open') ?? null);
-  // The `open` item's data is status text ("connected"), not a URL — so the
-  // destination is the draft URL captured when this connection epoch opened
-  // (editing the draft afterwards must not re-target the prod check).
-  let openUrl = $state('');
-  let openEpoch = -1;
-  $effect(() => {
-    const t = openEvent?.t ?? 0;
-    if (t !== openEpoch) {
-      openEpoch = t;
-      openUrl = t ? untrack(() => apiClient.draft.url) : '';
-    }
-  });
-  const prodTarget = $derived.by(() => {
-    const plainVars = { ...apiClient.activeEnv?.variables, ...apiClient.runtimeVars };
-    return classifyProdTarget({
-      envName: apiClient.activeEnv?.name,
-      url: openUrl || apiClient.draft.url,
-      vars: plainVars,
-      kind: streamKind,
-      method: 'GET',
+  // A connection remains bound to its destination when the user edits the
+  // draft, switches environments or scrolls far enough to evict the open row.
+  const draftTarget = $derived.by(() => {
+    const env = apiClient.activeEnv;
+    const prod = classifyProdTarget({
+      envName: env?.name, url: apiClient.draft.url, kind: streamKind,
+      vars: { ...env?.variables, ...apiClient.runtimeVars }, method: apiClient.draft.method,
     });
+    return { ...prod, envName: env?.name };
   });
-  const connectedDest = $derived(prodTarget.resolvedUrl || (openUrl || apiClient.draft.url).trim());
-  const connKey = $derived(`${draftKey}:${openEvent?.t ?? 0}:${connectedDest}`);
+  const prodTarget = $derived(apiStream.target ?? draftTarget);
+  const connectedDest = $derived(prodTarget.resolvedUrl || apiClient.draft.url.trim());
+  const connKey = $derived(`${draftKey}:${apiStream.epoch}`);
+  const request = $derived(streamRequest(apiClient.draft, apiClient.activeEnv, apiClient.runtimeVars));
+  const resumable = $derived(!!apiStream.resumeId && streamKind === 'sse'
+    && apiStream.canResume(apiClient.wsId(), tabId, request, draftTarget));
+  const speakStatus = announceEdge();
+  $effect(() => {
+    const status = apiStream.status;
+    speakStatus(status === 'idle' ? '' : STREAM_STATUS[status], { assertive: status === 'error' });
+  });
+
+  async function resume(): Promise<void> {
+    const epoch = apiStream.epoch;
+    const wid = apiClient.wsId();
+    if (!wid || !resumable) return;
+    const ok = await confirmProd({
+      env: draftTarget.isProd ? 'prod' : draftTarget.envName,
+      where: [draftTarget.envName, draftTarget.host || draftTarget.resolvedUrl].filter(Boolean).join(' · '),
+      verb: 'Resume stream', readOnly: !draftTarget.mayMutate,
+      what: `Repeat ${request.method} with the last confirmed event ID. Redirects are disabled.`,
+    });
+    if (!ok || !resumable || wid !== apiClient.wsId() || apiClient.draft.kind !== 'sse') return;
+    apiStream.resume(wid, tabId, request, draftTarget, epoch);
+  }
+
+  async function chooseField(): Promise<void> {
+    const epoch = apiStream.epoch;
+    const field = await confirmer.promptText(
+      'Match future JSON replies by a unique string or integer field, such as meta.requestId. Clear the field to stop measuring.',
+      {
+        title: 'Measure reply time', confirmLabel: 'Apply', initial: apiStream.correlationField,
+        placeholder: 'requestId', allowEmpty: true,
+        validate: (v) => !v || validCorrelation(v) ? null : 'Use a dot-separated field path of up to 128 characters.',
+      },
+    );
+    if (epoch === apiStream.epoch && field !== null) apiStream.setCorrelationField(field);
+  }
+
   let confirmedConnKey = $state('');
   let confirmingWsSend = $state(false);
 
@@ -138,7 +173,7 @@
   let followTail = $state(true);
   let unreadCount = $state(0);
   let prevTotal = 0;
-  let prevTabKey: string | undefined;
+  let prevTabKey: number | undefined;
 
   function scroller(): HTMLElement | null {
     return logWrapEl?.querySelector<HTMLElement>('.stream-vlist') ?? null;
@@ -167,7 +202,7 @@
   }
 
   $effect(() => {
-    const tabKey = apiStream.tabId;
+    const tabKey = apiStream.epoch;
     const total = apiStream.items.length + apiStream.dropped;
     if (tabKey !== prevTabKey) {
       prevTabKey = tabKey;
@@ -206,10 +241,10 @@
       {STREAM_STATUS[apiStream.status] ?? apiStream.status}
     </span>
     {#if connectedDest && (apiStream.status === 'open' || apiStream.status === 'connecting')}
-      <span class="dest mono" title={connectedDest}>{connectedDest}</span>
+      <span class="dest mono" title={connectedDest}>{prodTarget.envName ? prodTarget.envName + ' · ' : ''}{connectedDest}</span>
     {/if}
     <span class="meta">
-      {plural(apiStream.items.length, 'message')}{apiStream.dropped ? ` · ${apiStream.dropped} older discarded` : ''}
+      {plural(apiStream.lastNumber, 'message')}{apiStream.dropped ? ` · ${apiStream.dropped} older rows discarded` : ''}
     </span>
     <span class="grow"></span>
     {#if !followTail && apiStream.items.length > 0}
@@ -218,41 +253,62 @@
         Jump to latest{unreadCount > 0 ? ` (${unreadCount} new)` : ''}
       </button>
     {/if}
+    {#if streamKind === 'sse' && apiStream.resumeId}
+      {#if resumable}
+        <button class="btn small" onclick={resume}>Resume stream…</button>
+      {:else}
+        <span class="meta">Restore the original request and environment to resume.</span>
+      {/if}
+    {/if}
+    {#if apiStream.lastNumber}
+      {#key apiStream.epoch}
+        <StreamExcerpt />
+      {/key}
+    {/if}
     <button class="btn small ghost" onclick={() => apiStream.clear()} disabled={apiStream.items.length === 0}>Clear</button>
   </div>
-  <div class="stream-log mono" bind:this={logWrapEl} onscrollcapture={onScrollCapture}>
+  <div class="stream-log mono" style:--stream-row-height={ROW_HEIGHT + 'px'} bind:this={logWrapEl} onscrollcapture={onScrollCapture}>
     {#if apiStream.items.length === 0}
       <p class="empty-line">
-        {streamKind === 'sse'
+        {apiStream.active ? 'Waiting for messages…' : streamKind === 'sse'
           ? 'Connect to start receiving server-sent events.'
           : 'Connect, then send and receive WebSocket messages here.'}
       </p>
     {:else}
       {#if apiStream.items.length > STREAM_RING_MAX}
-        <div class="ring-note">Showing the last {STREAM_RING_MAX} of {apiStream.items.length} messages.</div>
+        <div class="ring-note">Showing the last {STREAM_RING_MAX} rows. Earlier retained messages can still be pinned.</div>
       {/if}
       <VirtualList
         items={streamItems}
-        estimateHeight={28}
+        estimateHeight={ROW_HEIGHT}
         class="stream-vlist"
-        findText={(it) => `${it.kind === 'event' ? it.event || 'event' : it.kind === 'message' ? (it.dir === 'out' ? 'Sent' : 'Received') : it.kind}\n${it.data}`}
+        findText={(it) => `#${it.number ?? ''} ${messageLabel(it)} ${it.id ?? ''} ${it.note ?? ''}\n${it.data}`}
       >
         {#snippet row(it)}
-          <div class="stream-item {it.kind} {it.dir ?? ''}">
-            <span class="si-time" title={formatFullTime(it.t)}>{formatTime(it.t)}</span>
-            <span class="si-tag">
-              {#if it.kind === 'event'}{it.event || 'event'}
-              {:else if it.kind === 'message'}{it.dir === 'out' ? 'Sent' : 'Received'}
-              {:else}{it.kind}{/if}
+          <button class="stream-item {it.kind} {it.dir ?? ''}" title="Inspect message"
+            onclick={() => { selected = { epoch: apiStream.epoch, item: it }; }}>
+            <span class="si-meta">
+              {#if it.number}<span class="si-number">#{it.number}</span>{/if}
+              <span class="si-time" title={formatFullTime(it.t)}>{formatTime(it.t)}</span>
+              <span class="si-tag">{messageLabel(it)}</span>
+              {#if it.replyTo}<span class="si-id">Reply to #{it.replyTo} · {it.latencyMs} ms</span>{/if}
+              {#if it.note}<span class="si-note">{it.note}</span>{/if}
+              {#if it.clipped}<span class="si-note">Message clipped</span>{/if}
+              {#if it.id}<span class="si-id">ID <bdi>{it.id}</bdi></span>{/if}
             </span>
-            <span class="si-data">{it.data}</span>
-          </div>
+            <span class="si-data" dir="auto">{it.data}</span>
+          </button>
         {/snippet}
       </VirtualList>
     {/if}
   </div>
   {#if streamKind === 'websocket'}
     <div class="ws-send">
+      {#if apiStream.status === 'open'}
+        <button class="btn small ghost timing" onclick={chooseField} title="Measure WebSocket reply time by correlation field">
+          {apiStream.correlationField ? 'Timing · ' + apiStream.correlationField : 'Measure replies…'}
+        </button>
+      {/if}
       <input
         dir="ltr"
         class="input mono grow"
@@ -272,6 +328,19 @@
     </div>
   {/if}
 </div>
+
+{#if detail}
+  <Modal title={detail.number ? `Message #${detail.number}` : 'Connection details'} width={620} onclose={() => { selected = null; }}>
+    <div class="message-detail">
+      <span>{formatFullTime(detail.t)} · {messageLabel(detail)}</span>
+      {#if detail.id}<span>Event ID <bdi>{detail.id}</bdi></span>{/if}
+      {#if detail.replyTo}<span>Reply to #{detail.replyTo} · {detail.latencyMs} ms</span>{/if}
+      {#if detail.note}<span class="si-note">{detail.note}</span>{/if}
+      {#if detail.clipped}<span class="si-note">Only the beginning of this message is available.</span>{/if}
+      <textarea class="mono input" rows="12" readonly dir="auto" aria-label="Message content" value={detail.data}></textarea>
+    </div>
+  </Modal>
+{/if}
 
 <style>
   .head {
@@ -299,20 +368,35 @@
     font-size: var(--fs-s);
     color: var(--text-dim);
   }
-  .stream-console { display: flex; flex-direction: column; height: 100%; min-height: 0; }
-  .stream-log { flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column; gap: 2px; padding: 4px 0; }
+  .stream-console { display: flex; flex-direction: column; height: 100%; min-height: 0; min-inline-size: 0; overflow-y: auto; }
+  .stream-log { flex: 1; min-height: 96px; overflow: hidden; display: flex; flex-direction: column; gap: 2px; padding: 4px 0; }
   :global(.stream-vlist) { flex: 1; min-height: 0; height: 100%; }
   .ring-note { font-size: var(--fs-xs); color: var(--text-dim); padding: 2px 8px 4px; flex-shrink: 0; }
-  .stream-item { display: flex; gap: 8px; padding: 4px 8px; border-radius: var(--radius-s); align-items: baseline; }
-  .stream-item.event { background: var(--surface-2); }
+  /* VirtualList uses uniform heights. Keep one metadata and one preview
+     line, with the complete retained message available in a selectable sheet. */
+  .stream-item {
+    display: flex; flex-direction: column; gap: 2px; padding: 4px 8px; text-align: start;
+    inline-size: 100%; block-size: var(--stream-row-height); border: 0; border-radius: var(--radius-s);
+    background: transparent; color: var(--text); font: inherit; cursor: pointer; overflow: hidden;
+  }
+  .stream-item.event, .stream-item.message.in { background: var(--surface-2); }
   .stream-item.message.out { background: var(--accent-soft); }
-  .stream-item.message.in { background: var(--surface-2); }
   .stream-item.error { background: var(--danger-soft); }
-  .stream-item.open, .stream-item.closed { color: var(--text-dim); font-style: italic; }
-  .si-time { flex: 0 0 auto; font-size: var(--fs-xs); color: var(--text-dim); font-variant-numeric: tabular-nums; }
-  .si-tag { flex: 0 0 auto; min-width: 64px; font-weight: 600; font-size: var(--fs-xs); color: var(--text-dim); }
+  .stream-item:hover { background: var(--accent-soft); }
+  .stream-item:focus-visible { outline-offset: -2px; }
+  .si-meta { display: flex; gap: 8px; white-space: nowrap; line-height: 16px; font-size: var(--fs-xs); color: var(--text-dim); }
+  .si-meta, .si-data { inline-size: 100%; overflow: hidden; }
+  .si-id, .si-tag, .si-note, .si-data { overflow: hidden; text-overflow: ellipsis; }
+  .si-time { font-variant-numeric: tabular-nums; }
+  .si-id { color: var(--text); }
+  .si-note { color: var(--warning); }
+  .si-tag { max-inline-size: 35%; font-weight: 600; }
   .stream-item.error .si-tag { color: var(--danger); }
-  .si-data { flex: 1; white-space: pre-wrap; word-break: break-word; user-select: text; color: var(--text); }
+  .si-data { white-space: nowrap; line-height: 18px; }
+  .message-detail { display: flex; flex-direction: column; gap: 8px; overflow-wrap: anywhere; }
+  .message-detail textarea { max-block-size: 48dvh; }
   .jump-btn { gap: 4px; }
-  .ws-send { display: flex; gap: 6px; padding-top: 8px; border-top: 1px solid var(--border); }
+  .ws-send { display: flex; flex-wrap: wrap; gap: 6px; padding-block-start: 8px; border-block-start: 1px solid var(--border); }
+  .ws-send input { min-inline-size: 0; flex: 1 1 140px; }
+  .timing { max-inline-size: min(180px, 100%); overflow: hidden; text-overflow: ellipsis; }
 </style>

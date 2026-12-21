@@ -246,6 +246,7 @@ fn ctx(ws: &str) -> InvokeCtx {
         caller_kind: "ui".into(),
         direction: "outbound".into(),
         caller_session_id: None,
+        client_transport: None,
     }
 }
 

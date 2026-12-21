@@ -10,6 +10,7 @@ import { confirmer } from '../../../lib/confirm.svelte';
 import { auth } from '../../../lib/stores/auth.svelte';
 import { toasts } from '../../../lib/toast.svelte';
 import { toastError } from '../../../lib/toastError';
+import { credentialBindings } from './credentialBindings';
 import { canSeeScheduledBy } from '../scheduledBy';
 
 let creatingBlankWorkflow = false;
@@ -37,6 +38,12 @@ export async function duplicateWorkflow(wsId: string, wf: Pick<Workflow, 'id'>):
   duplicatingWorkflowIds.add(wf.id);
   try {
     const src = await api.get<Workflow>(`/workflows/${encodeURIComponent(wf.id)}`);
+    const bindings = credentialBindings(src.graph);
+    if (bindings.length && !(await confirmer.ask(
+      'The copy keeps these references. Replace or verify them in the editor before running it.\n\n' +
+      bindings.map(line => '• ' + line).join('\n'),
+      { title: 'Review credentials for the copy', confirmLabel: 'Duplicate workflow', danger: false },
+    ))) return null;
     const copy = await api.post<Workflow>(`/workspaces/${encodeURIComponent(wsId)}/workflows`, {
       name: `${src.name} (copy)`,
       description: src.description,

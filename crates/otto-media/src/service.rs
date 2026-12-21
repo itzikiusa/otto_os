@@ -17,6 +17,11 @@ use otto_state::DbPool;
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, Mutex, Semaphore};
 
+use crate::checkpoints::{
+    compute_3d_stage_input_hash, compute_tts_stage_input_hash, extract_provider_job_id, sha256_hex,
+    CheckpointStore, JobCheckpointLedger, ReconcileProviderJobReq, ResumeMedia3dJobReq,
+    StageCheckpoint, StageHashInput, TtsStageHashInput,
+};
 use crate::export::{
     export_bytes_to_workspace, parse_safe_relative, ALLOWED_3D_EXPORT_EXTS,
     ALLOWED_AUDIO_EXPORT_EXTS,
@@ -140,6 +145,10 @@ impl MediaService {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    pub fn checkpoints(&self) -> CheckpointStore {
+        CheckpointStore::new(&self.data_dir)
     }
 
     pub(crate) fn design_service(&self) -> DesignService {
@@ -711,11 +720,384 @@ impl MediaService {
                 workspace_root,
                 export_rel,
                 cancel_guard,
+                None,
+                None,
             )
             .await;
         }));
 
         Ok(job)
+    }
+
+    /// Return the persisted stage checkpoint ledger for a 3D job.
+    pub async fn get_3d_job_checkpoints(&self, job_id: &str) -> Result<JobCheckpointLedger> {
+        let job = self.store.require_3d_job(job_id).await?;
+        let ledger = self
+            .checkpoints()
+            .load_job_ledger(&job.id)
+            .await?
+            .unwrap_or_else(|| {
+                JobCheckpointLedger::new(job.id.clone(), job.workspace_id, job.provider_id)
+            });
+        Ok(ledger)
+    }
+
+    /// Reconcile a completed remote provider job ID (and its verified bytes or
+    /// artifact version) into a 3D job's checkpoint ledger so resuming skips
+    /// paying twice for the already-completed remote generation stage.
+    pub async fn reconcile_3d_job_provider(
+        &self,
+        job_id: &str,
+        req: ReconcileProviderJobReq,
+    ) -> Result<StageCheckpoint> {
+        let job = self.store.require_3d_job(job_id).await?;
+        let provider_job_id = req.provider_job_id.trim().to_string();
+        if provider_job_id.is_empty() {
+            return Err(Error::Invalid("provider_job_id must not be empty".into()));
+        }
+        let stage = req
+            .stage
+            .as_deref()
+            .unwrap_or("generate")
+            .trim()
+            .to_ascii_lowercase();
+        if !MEDIA_3D_PIPELINE_STAGES.contains(&stage.as_str()) {
+            return Err(Error::Invalid(format!(
+                "stage must be one of: {}",
+                MEDIA_3D_PIPELINE_STAGES.join(", ")
+            )));
+        }
+        let checkpoints = self.checkpoints();
+        let mut ledger = checkpoints
+            .load_job_ledger(&job.id)
+            .await?
+            .unwrap_or_else(|| {
+                let mut l = JobCheckpointLedger::new(
+                    job.id.clone(),
+                    job.workspace_id.clone(),
+                    job.provider_id.clone(),
+                );
+                l.initial_stages = std::iter::once(job.pipeline_stage.clone())
+                    .chain(job.then_stages.iter().cloned())
+                    .collect();
+                l
+            });
+
+        let provider = self.store.require_3d_provider(&job.provider_id).await?;
+        let (bytes, output_format, artifact_id, version_id) = if let Some(raw_b64) = req
+            .output_b64
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let clean = raw_b64.split_once(',').map(|(_, r)| r).unwrap_or(raw_b64);
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(clean)
+                .map_err(|e| Error::Invalid(format!("invalid output_b64: {e}")))?;
+            let fmt = req
+                .output_format
+                .as_deref()
+                .unwrap_or(&job.output_format)
+                .trim()
+                .to_ascii_lowercase();
+            validate_3d_output(&fmt, &bytes, provider.effective_max_output_bytes())?;
+            (bytes, fmt, req.artifact_id, req.version_id)
+        } else if let Some(aid) = req.artifact_id.as_deref().or(job.artifact_id.as_deref()) {
+            let design = self.design_service();
+            let art = design.store().require_artifact(aid).await?;
+            if art.workspace_id != job.workspace_id {
+                return Err(Error::Forbidden(
+                    "artifact_id belongs to a different workspace".into(),
+                ));
+            }
+            let (ver, bytes) = match req.version_id.as_deref().or(job.version_id.as_deref()) {
+                Some(vid) => {
+                    let v = design.resolve_version(&art, vid).await?;
+                    let b = design.version_bytes(&v).await?;
+                    (v, b)
+                }
+                None => design.head_content(&art).await?,
+            };
+            validate_3d_output(&art.format, &bytes, provider.effective_max_output_bytes())?;
+            (bytes, art.format, Some(art.id), Some(ver.id))
+        } else if let Some((existing_cp, existing_bytes)) = checkpoints
+            .find_by_provider_job_id(&job.workspace_id, &provider_job_id)
+            .await
+        {
+            (
+                existing_bytes,
+                existing_cp.output_format,
+                existing_cp.artifact_id,
+                existing_cp.version_id,
+            )
+        } else {
+            return Err(Error::Invalid(
+                "provide output_b64, artifact_id, or a previously indexed provider_job_id to verify reconciliation"
+                    .into(),
+            ));
+        };
+
+        let empty_params = json!({});
+        let input_hash = compute_3d_stage_input_hash(&StageHashInput {
+            stage: &stage,
+            provider_id: &job.provider_id,
+            prompt: job.prompt.as_deref(),
+            image_sha256: None,
+            source_mesh_sha256: None,
+            output_format: &output_format,
+            preset: job.preset.as_deref(),
+            poly_budget: job.poly_budget.and_then(|v| u32::try_from(v).ok()),
+            seed: job.seed,
+            params: &empty_params,
+        });
+
+        let cp = checkpoints
+            .record_stage_checkpoint(
+                &mut ledger,
+                &stage,
+                input_hash,
+                &output_format,
+                &bytes,
+                artifact_id,
+                version_id,
+                Some(provider_job_id),
+                req.manifest,
+            )
+            .await?;
+
+        let mut merged_manifest = job.manifest.unwrap_or_else(|| json!({}));
+        if let Some(obj) = merged_manifest.as_object_mut() {
+            obj.insert("_checkpoints".into(), ledger.summary_value());
+        }
+        let _ = self
+            .store
+            .update_3d_job_manifest(&job.id, &merged_manifest)
+            .await;
+
+        Ok(cp)
+    }
+
+    /// Resume a failed, cancelled, or interrupted multi-stage 3D job from its
+    /// verified stage checkpoints, skipping already-verified stages and
+    /// rerunning only stages invalidated by changed inputs (or uncompleted stages/export).
+    pub async fn resume_3d_job(
+        self: &Arc<Self>,
+        job_id: &str,
+        req: ResumeMedia3dJobReq,
+        user_id: &str,
+        workspace_root: Option<PathBuf>,
+    ) -> Result<Media3dJob> {
+        let orig = self.store.require_3d_job(job_id).await?;
+        if matches!(orig.status.as_str(), "queued" | "running") {
+            return Err(Error::Conflict(
+                "cannot resume a 3D job that is still queued or running".into(),
+            ));
+        }
+        let provider = self.store.require_3d_provider(&orig.provider_id).await?;
+        if !provider.enabled {
+            return Err(Error::Conflict(format!(
+                "3D provider '{}' is disabled",
+                provider.name
+            )));
+        }
+
+        let checkpoints = self.checkpoints();
+        let mut prior_ledger = checkpoints
+            .load_job_ledger(&orig.id)
+            .await?
+            .unwrap_or_else(|| {
+                JobCheckpointLedger::new(
+                    orig.id.clone(),
+                    orig.workspace_id.clone(),
+                    orig.provider_id.clone(),
+                )
+            });
+
+        let reconciled_pjid =
+            clean_opt_str(req.provider_job_id).or_else(|| prior_ledger.provider_job_id.clone());
+
+        // Reconstruct the full stage pipeline starting from the original first stage.
+        let orig_first_stage = prior_ledger
+            .initial_stages
+            .first()
+            .cloned()
+            .unwrap_or_else(|| {
+                if prior_ledger.stages.contains_key("generate") {
+                    "generate".into()
+                } else {
+                    orig.pipeline_stage.clone()
+                }
+            });
+        let then_stages: Vec<String> = match req.then_stages {
+            Some(ts) => {
+                let cleaned: Vec<String> = ts
+                    .into_iter()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .collect();
+                if cleaned.len() > MAX_3D_THEN_STAGES {
+                    return Err(Error::Invalid(format!(
+                        "then_stages takes at most {MAX_3D_THEN_STAGES} stages"
+                    )));
+                }
+                for s in &cleaned {
+                    if s == "generate" || !MEDIA_3D_PIPELINE_STAGES.contains(&s.as_str()) {
+                        return Err(Error::Invalid(
+                            "then_stages takes only gameready, rig or animate".into(),
+                        ));
+                    }
+                }
+                cleaned
+            }
+            None => orig.then_stages.clone(),
+        };
+
+        let prompt = clean_opt_str(req.prompt).or_else(|| orig.prompt.clone());
+        let poly_budget = req
+            .poly_budget
+            .or_else(|| orig.poly_budget.and_then(|v| u32::try_from(v).ok()));
+        let seed = req.seed.or(orig.seed);
+        let preset_spec = orig
+            .preset
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|pid| {
+                builtin_game_asset_presets()
+                    .into_iter()
+                    .find(|p| p.id == pid)
+            });
+        let mut params = match req.params {
+            Some(p) => clean_params_object(Some(p))?,
+            None => prior_ledger
+                .effective_params
+                .clone()
+                .unwrap_or_else(|| json!({})),
+        };
+        if let Some(ps) = &preset_spec {
+            if let Some(obj) = params.as_object_mut() {
+                obj.entry("resolution".to_string())
+                    .or_insert_with(|| json!(ps.resolution));
+                obj.entry("texture_size".to_string())
+                    .or_insert_with(|| json!(ps.texture_size));
+                obj.entry("decimation_target".to_string())
+                    .or_insert_with(|| json!(ps.poly_budget));
+            }
+        }
+        let export_rel = clean_opt_str(req.export_relative_path)
+            .or_else(|| prior_ledger.requested_export_path.clone())
+            .or_else(|| orig.exported_path.clone());
+        if let Some(rel) = &export_rel {
+            parse_safe_relative(rel, ALLOWED_3D_EXPORT_EXTS)?;
+            if workspace_root.is_none() {
+                return Err(Error::Invalid(format!(
+                    "cannot resume pending export to '{rel}': workspace root is unavailable"
+                )));
+            }
+        }
+
+        // Restore original input image bytes/identity if the initial job was image-to-3D.
+        let (image_bytes, image_mime) = match (
+            prior_ledger.input_image_cache_file.as_deref(),
+            prior_ledger.input_image_sha256.as_deref(),
+        ) {
+            (Some(file), Some(sha)) => (
+                checkpoints.load_blob_by_file_and_sha(file, sha).await,
+                prior_ledger.input_image_mime.clone(),
+            ),
+            _ => (None, prior_ledger.input_image_mime.clone()),
+        };
+
+        // Load original source mesh bytes if the first stage is a transform stage.
+        let (source_mesh_bytes, source_mesh_format) = if let Some(sid) = &orig.source_artifact_id {
+            let design = self.design_service();
+            let a = design.store().require_artifact(sid).await?;
+            let (_, bytes) = match orig.source_version_id.as_deref() {
+                Some(vid) => {
+                    let v = design.resolve_version(&a, vid).await?;
+                    let b = design.version_bytes(&v).await?;
+                    (v, b)
+                }
+                None => design.head_content(&a).await?,
+            };
+            (Some(bytes), Some(a.format))
+        } else {
+            (None, None)
+        };
+
+        let new_job_id = new_id();
+        let now = Utc::now();
+        let resumed_job = Media3dJob {
+            id: new_job_id.clone(),
+            workspace_id: orig.workspace_id.clone(),
+            project_id: orig.project_id.clone(),
+            provider_id: orig.provider_id.clone(),
+            provider_kind: orig.provider_kind.clone(),
+            pipeline_stage: orig_first_stage.clone(),
+            then_stages,
+            source_artifact_id: orig.source_artifact_id.clone(),
+            source_version_id: orig.source_version_id.clone(),
+            target_artifact_id: orig.target_artifact_id.clone(),
+            title: orig.title.clone(),
+            prompt: prompt.clone(),
+            output_format: orig.output_format.clone(),
+            preset: orig.preset.clone(),
+            poly_budget: poly_budget.map(i64::from),
+            seed,
+            status: "queued".into(),
+            progress_pct: 5,
+            stage: "Resuming from verified checkpoints".into(),
+            artifact_id: orig.artifact_id.clone(),
+            version_id: orig.version_id.clone(),
+            exported_path: None,
+            size_bytes: None,
+            manifest: None,
+            error: None,
+            created_by: user_id.to_string(),
+            created_at: now,
+            updated_at: now,
+            finished_at: None,
+        };
+        let saved = self.store.insert_3d_job(&resumed_job).await?;
+        prior_ledger.resumed_from_job_id = Some(orig.id.clone());
+
+        let cancel_guard = self.gen3d_cancels.register(&new_job_id);
+        let svc = Arc::clone(self);
+        let auto_save = req.auto_save_artifact.unwrap_or(true);
+        let max_output_bytes = provider.effective_max_output_bytes();
+        let gen_req = Gen3dRequest {
+            job_id: new_job_id,
+            pipeline_stage: orig_first_stage,
+            prompt,
+            image_bytes,
+            image_mime,
+            source_mesh_bytes,
+            source_mesh_format,
+            output_format: orig.output_format,
+            poly_budget,
+            seed,
+            params,
+            max_output_bytes,
+            timeout: Duration::from_secs(provider.timeout_secs.max(15) as u64),
+            progress: None,
+        };
+        let user_id_owned = user_id.to_string();
+
+        tokio::spawn(otto_core::auth::carry_request_credential(async move {
+            svc.execute_3d_job(
+                saved.clone(),
+                provider,
+                gen_req,
+                user_id_owned,
+                auto_save,
+                workspace_root,
+                export_rel,
+                cancel_guard,
+                Some(prior_ledger),
+                reconciled_pjid,
+            )
+            .await;
+        }));
+
+        Ok(resumed_job)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -729,6 +1111,8 @@ impl MediaService {
         workspace_root: Option<PathBuf>,
         export_rel: Option<String>,
         cancel_guard: CancelGuard,
+        resume_from: Option<JobCheckpointLedger>,
+        reconciled_provider_job_id: Option<String>,
     ) {
         let _guard = &cancel_guard;
         let _permit = match self.gen3d_permits.clone().acquire_owned().await {
@@ -770,11 +1154,26 @@ impl MediaService {
             .unwrap_or_else(|| driver_for_kind(&provider.kind));
 
         // A chained job (`then_stages`) runs its stages one after the other on
-        // the previous stage's mesh; each commits its own version.
+        // the previous stage's mesh; each commits its own version and persists
+        // a verified checkpoint so resuming skips completed stages.
         let stages: Vec<String> = std::iter::once(job.pipeline_stage.clone())
             .chain(job.then_stages.iter().cloned())
             .collect();
         let spans = stage_progress_spans(&stages);
+        let checkpoints = self.checkpoints();
+        let mut ledger = Self::initial_3d_ledger(
+            &checkpoints,
+            &job,
+            &provider,
+            &req,
+            &stages,
+            resume_from.as_ref(),
+            export_rel.clone(),
+        )
+        .await;
+        let allow_resume_reuse = resume_from.is_some() || reconciled_provider_job_id.is_some();
+        let mut upstream_invalidated = false;
+
         let mut target = job.target_artifact_id.clone();
         let mut source = (
             job.source_artifact_id.clone(),
@@ -819,6 +1218,138 @@ impl MediaService {
                     .await;
             }
             let (lo, hi) = spans[k];
+
+            let image_sha = if k == 0 {
+                req.image_bytes
+                    .as_deref()
+                    .map(sha256_hex)
+                    .or_else(|| ledger.input_image_sha256.clone())
+            } else {
+                None
+            };
+            let source_mesh_sha = req.source_mesh_bytes.as_deref().map(sha256_hex);
+            let stage_input_hash = compute_3d_stage_input_hash(&StageHashInput {
+                stage,
+                provider_id: &provider.id,
+                prompt: if k == 0 { req.prompt.as_deref() } else { None },
+                image_sha256: image_sha.as_deref(),
+                source_mesh_sha256: source_mesh_sha.as_deref(),
+                output_format: &req.output_format,
+                preset: job.preset.as_deref(),
+                poly_budget: req.poly_budget,
+                seed: req.seed,
+                params: &req.params,
+            });
+
+            // When resuming a job (or reconciling a remote provider job ID), check
+            // whether this stage already has a cryptographically verified checkpoint
+            // whose inputs are unchanged. If so, skip calling the provider entirely!
+            let reused_hit = if allow_resume_reuse && !upstream_invalidated {
+                let by_hash = checkpoints
+                    .find_verified_stage(
+                        &job.workspace_id,
+                        resume_from.as_ref(),
+                        stage,
+                        &stage_input_hash,
+                    )
+                    .await;
+                if by_hash.is_some() {
+                    by_hash
+                } else if k == 0 {
+                    if let Some(pjid) = reconciled_provider_job_id.as_deref() {
+                        checkpoints
+                            .find_by_provider_job_id(&job.workspace_id, pjid)
+                            .await
+                            .filter(|(cp, _)| {
+                                cp.stage == *stage && cp.input_hash == stage_input_hash
+                            })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some((cp, cached_bytes)) = reused_hit {
+                let _ = self
+                    .store
+                    .update_3d_job_progress(
+                        &job.id,
+                        "running",
+                        hi,
+                        &format!("Reusing verified '{stage}' checkpoint"),
+                    )
+                    .await;
+                let out = Gen3dOutput {
+                    bytes: cached_bytes,
+                    format: cp.output_format.clone(),
+                    manifest: cp.manifest.clone(),
+                };
+                if let (Some(aid), Some(vid)) = (cp.artifact_id.clone(), cp.version_id.clone()) {
+                    target = Some(aid.clone());
+                    source = (Some(aid.clone()), Some(vid.clone()));
+                    saved = Some((aid, vid));
+                } else if auto_save {
+                    match self
+                        .commit_3d_output(
+                            &job,
+                            &provider,
+                            stage,
+                            &source,
+                            target.as_deref(),
+                            &out,
+                            &user_id,
+                        )
+                        .await
+                    {
+                        Ok((aid, vid)) => {
+                            target = Some(aid.clone());
+                            source = (Some(aid.clone()), Some(vid.clone()));
+                            saved = Some((aid, vid));
+                        }
+                        Err(e) => {
+                            let _ = self
+                                .store
+                                .finish_3d_job_terminal(
+                                    &job.id,
+                                    "failed",
+                                    "Artifact save failed",
+                                    Some(&e.public_message()),
+                                )
+                                .await;
+                            return;
+                        }
+                    }
+                }
+                ledger.reused_stages.push(stage.clone());
+                if let Some(pjid) = &cp.provider_job_id {
+                    ledger.provider_job_id = Some(pjid.clone());
+                }
+                let mut updated_cp = cp;
+                if let Some((aid, vid)) = &saved {
+                    updated_cp.artifact_id = Some(aid.clone());
+                    updated_cp.version_id = Some(vid.clone());
+                }
+                ledger.stages.insert(stage.clone(), updated_cp);
+                ledger.updated_at = Utc::now();
+                let _ = checkpoints.save_job_ledger(&ledger).await;
+                let _ = self
+                    .store
+                    .update_3d_job_manifest(
+                        &job.id,
+                        &json!({ "_checkpoints": ledger.summary_value() }),
+                    )
+                    .await;
+                output = Some(out);
+                continue;
+            }
+
+            // Stage did not match a verified checkpoint -> run it and invalidate downstream stages.
+            upstream_invalidated = true;
+
             let label = match stage.as_str() {
                 "gameready" => "Making game-ready",
                 "rig" => "Rigging skeleton",
@@ -938,8 +1469,88 @@ impl MediaService {
                     }
                 }
             }
+            let provider_job_id = extract_provider_job_id(out.manifest.as_ref());
+            let (cp_aid, cp_vid) = saved.clone().unzip();
+            if let Err(e) = checkpoints
+                .record_stage_checkpoint(
+                    &mut ledger,
+                    stage,
+                    stage_input_hash,
+                    &out.format,
+                    &out.bytes,
+                    cp_aid,
+                    cp_vid,
+                    provider_job_id,
+                    out.manifest.clone(),
+                )
+                .await
+            {
+                tracing::warn!(job_id = %job.id, stage = %stage, error = %e, "failed to persist 3d stage checkpoint");
+            } else {
+                let mut interim = out.manifest.clone().unwrap_or_else(|| json!({}));
+                if let Some(obj) = interim.as_object_mut() {
+                    obj.insert("_checkpoints".into(), ledger.summary_value());
+                }
+                let _ = self.store.update_3d_job_manifest(&job.id, &interim).await;
+            }
             output = Some(out);
         }
+        self.finish_3d_pipeline(&job, output, saved, &ledger, workspace_root, export_rel)
+            .await;
+    }
+
+    /// Record the planned stages and input image before the first stage runs.
+    async fn initial_3d_ledger(
+        checkpoints: &CheckpointStore,
+        job: &Media3dJob,
+        provider: &Media3dProviderRecord,
+        req: &Gen3dRequest,
+        stages: &[String],
+        resume_from: Option<&JobCheckpointLedger>,
+        export_rel: Option<String>,
+    ) -> JobCheckpointLedger {
+        let mut ledger = JobCheckpointLedger::new(
+            job.id.clone(),
+            job.workspace_id.clone(),
+            provider.id.clone(),
+        );
+        ledger.initial_stages = stages.to_vec();
+        ledger.resumed_from_job_id = resume_from.and_then(|l| l.resumed_from_job_id.clone());
+        ledger.effective_params = Some(req.params.clone());
+        ledger.requested_export_path = export_rel;
+        if let Some(img_bytes) = req.image_bytes.as_deref() {
+            let ext = req
+                .image_mime
+                .as_deref()
+                .and_then(|m| m.split('/').nth(1))
+                .unwrap_or("bin");
+            if let Ok((sha, file)) = checkpoints.store_blob(img_bytes, ext).await {
+                ledger.input_image_sha256 = Some(sha);
+                ledger.input_image_cache_file = Some(file);
+            } else {
+                ledger.input_image_sha256 = Some(sha256_hex(img_bytes));
+            }
+            ledger.input_image_mime = req.image_mime.clone();
+        } else if let Some(prev) = resume_from {
+            ledger.input_image_sha256 = prev.input_image_sha256.clone();
+            ledger.input_image_cache_file = prev.input_image_cache_file.clone();
+            ledger.input_image_mime = prev.input_image_mime.clone();
+        }
+        let _ = checkpoints.save_job_ledger(&ledger).await;
+        ledger
+    }
+
+    /// Export the last output and publish the final manifest. A failed export
+    /// is terminal only if no saved artifact survived.
+    async fn finish_3d_pipeline(
+        &self,
+        job: &Media3dJob,
+        output: Option<Gen3dOutput>,
+        saved: Option<(Id, Id)>,
+        ledger: &JobCheckpointLedger,
+        workspace_root: Option<PathBuf>,
+        export_rel: Option<String>,
+    ) {
         let Some(output) = output else {
             if let Err(e) = self
                 .store
@@ -959,33 +1570,60 @@ impl MediaService {
         let (saved_artifact_id, saved_version_id) = saved.unzip();
 
         let (mut exported_path, mut export_error) = (None, None);
-        if let (Some(rel), Some(ws_root)) = (export_rel, workspace_root) {
-            match export_bytes_to_workspace(
-                &ws_root,
-                &self.data_dir,
-                &rel,
-                ALLOWED_3D_EXPORT_EXTS,
-                &output.bytes,
-                true,
-            )
-            .await
-            {
-                Ok(exp) => exported_path = Some(exp.path),
-                Err(e) => {
-                    tracing::warn!(job = %job.id, "3D job export to {rel} failed: {e}");
-                    let msg = format!("export to {rel} failed: {e}");
-                    // Nothing was kept: the job failed. A saved artifact still succeeds.
-                    if saved_artifact_id.is_none() {
-                        let _ = self
-                            .store
-                            .finish_3d_job_terminal(&job.id, "failed", "Export failed", Some(&msg))
-                            .await;
-                        return;
+        if let Some(rel) = export_rel {
+            if let Some(ws_root) = workspace_root {
+                match export_bytes_to_workspace(
+                    &ws_root,
+                    &self.data_dir,
+                    &rel,
+                    ALLOWED_3D_EXPORT_EXTS,
+                    &output.bytes,
+                    true,
+                )
+                .await
+                {
+                    Ok(exp) => exported_path = Some(exp.path),
+                    Err(e) => {
+                        tracing::warn!(job = %job.id, "3D job export to {rel} failed: {e}");
+                        let msg = format!("export to {rel} failed: {e}");
+                        // Nothing was kept: the job failed. A saved artifact still succeeds.
+                        if saved_artifact_id.is_none() {
+                            let _ = self
+                                .store
+                                .finish_3d_job_terminal(
+                                    &job.id,
+                                    "failed",
+                                    "Export failed",
+                                    Some(&msg),
+                                )
+                                .await;
+                            return;
+                        }
+                        export_error = Some(msg);
                     }
-                    export_error = Some(msg);
                 }
+            } else {
+                let msg = format!("export to {rel} skipped: workspace root is unavailable");
+                if saved_artifact_id.is_none() {
+                    let _ = self
+                        .store
+                        .finish_3d_job_terminal(&job.id, "failed", "Export failed", Some(&msg))
+                        .await;
+                    return;
+                }
+                export_error = Some(msg);
             }
         }
+
+        let final_manifest = if !ledger.stages.is_empty() {
+            let mut m = output.manifest.unwrap_or_else(|| json!({}));
+            if let Some(obj) = m.as_object_mut() {
+                obj.insert("_checkpoints".into(), ledger.summary_value());
+            }
+            Some(m)
+        } else {
+            output.manifest
+        };
 
         let _ = self
             .store
@@ -995,7 +1633,7 @@ impl MediaService {
                 saved_version_id.as_deref(),
                 exported_path.as_deref(),
                 size_bytes,
-                output.manifest.as_ref(),
+                final_manifest.as_ref(),
                 export_error.as_deref(),
             )
             .await;
@@ -1401,6 +2039,17 @@ impl MediaService {
             return Err(Error::Invalid("speed must be between 0.5 and 2.0".into()));
         }
 
+        let model = clean_opt_str(req.model.clone());
+        let input_hash = compute_tts_stage_input_hash(&TtsStageHashInput {
+            provider_id: &provider.id,
+            voice_id,
+            text: &text,
+            speed,
+            format: &format,
+            model: model.as_deref(),
+            voice_settings: req.voice_settings.as_ref(),
+        });
+
         let _permit = self
             .tts_permits
             .acquire()
@@ -1420,7 +2069,7 @@ impl MediaService {
                     text: text.clone(),
                     speed,
                     format: format.clone(),
-                    model: clean_opt_str(req.model.clone()),
+                    model,
                     voice_settings: req.voice_settings.clone(),
                 },
                 &provider,
@@ -1428,10 +2077,32 @@ impl MediaService {
             )
             .await?;
 
+        let _ = self
+            .checkpoints()
+            .record_tts_checkpoint(
+                &req.workspace_id,
+                input_hash,
+                &synth.format,
+                &synth.mime,
+                &synth.bytes,
+                synth.duration_ms,
+                synth.visemes.clone(),
+                None,
+            )
+            .await;
+
         Ok((provider, synth, text))
     }
 
-    pub async fn synthesize_tts(&self, req: SynthesizeTtsReq, user_id: &str) -> Result<TtsClip> {
+    /// Synthesize a TTS clip, optionally reusing a cryptographically verified
+    /// checkpoint for identical `(provider, voice, text, speed, format, model, settings)`
+    /// so retries never pay twice for completed remote TTS synthesis.
+    pub async fn synthesize_tts_resumable(
+        &self,
+        req: SynthesizeTtsReq,
+        user_id: &str,
+        reuse_checkpoint: bool,
+    ) -> Result<(TtsClip, bool)> {
         let artifact_id = clean_opt_str(req.artifact_id.clone());
         if let Some(aid) = &artifact_id {
             let a = self.design_service().store().require_artifact(aid).await?;
@@ -1442,7 +2113,64 @@ impl MediaService {
             }
         }
 
-        let (provider, synth, text) = self.render_tts(&req).await?;
+        let (provider, synth, text, reused) = if reuse_checkpoint {
+            let provider_id = req
+                .provider_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(BUILTIN_MACOS_SAY_ID);
+            let provider = self.store.require_tts_provider(provider_id).await?;
+            let clean_text: String = req
+                .text
+                .chars()
+                .filter(|c| *c != '\0')
+                .collect::<String>()
+                .trim()
+                .to_string();
+            let format = req
+                .format
+                .as_deref()
+                .unwrap_or("wav")
+                .trim()
+                .to_ascii_lowercase();
+            let speed = req.speed.unwrap_or(1.0);
+            let model = clean_opt_str(req.model.clone());
+            let input_hash = compute_tts_stage_input_hash(&TtsStageHashInput {
+                provider_id: &provider.id,
+                voice_id: req.voice_id.trim(),
+                text: &clean_text,
+                speed,
+                format: &format,
+                model: model.as_deref(),
+                voice_settings: req.voice_settings.as_ref(),
+            });
+            if let Some((cp, bytes)) = self
+                .checkpoints()
+                .find_verified_tts(&req.workspace_id, &input_hash)
+                .await
+            {
+                (
+                    provider,
+                    crate::tts::TtsSynthOutput {
+                        bytes,
+                        format: cp.format,
+                        mime: cp.mime,
+                        duration_ms: cp.duration_ms,
+                        visemes: cp.visemes,
+                    },
+                    clean_text,
+                    true,
+                )
+            } else {
+                let (p, s, t) = self.render_tts(&req).await?;
+                (p, s, t, false)
+            }
+        } else {
+            let (p, s, t) = self.render_tts(&req).await?;
+            (p, s, t, false)
+        };
+
         let voice_id = req.voice_id.trim();
         let speed = req.speed.unwrap_or(1.0);
         let clip_id = new_id();
@@ -1500,7 +2228,12 @@ impl MediaService {
                 return Err(e);
             }
         };
-        Ok(saved.clip)
+        Ok((saved.clip, reused))
+    }
+
+    pub async fn synthesize_tts(&self, req: SynthesizeTtsReq, user_id: &str) -> Result<TtsClip> {
+        let (clip, _) = self.synthesize_tts_resumable(req, user_id, false).await?;
+        Ok(clip)
     }
 
     /// Write a clip's audio into the clip store (atomically); returns its path.

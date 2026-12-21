@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { announceShown } from '../../../../lib/announce.svelte';
   // The build page's Environments tab (DESIGN §9, mockup 8): per environment
   // the version git says it should run (the head of its branch + path in the
   // deploy repository), the build inside that version, when it changed, the
@@ -23,7 +24,7 @@
   import SourceRefs from './SourceRefs.svelte';
   import { envStore } from './envStore.svelte';
   import { getEnvViewState, setEnvViewState, togglePick } from './envState';
-  import { approvalFor, changeBy, locationText, shortSha, type EnvLiveProvider } from './envModel';
+  import { deploymentNotes, approvalFor, changeBy, locationText, shortSha, type EnvLiveProvider } from './envModel';
 
   interface Props {
     /** The connection (Jenkins controller) id. */
@@ -59,13 +60,27 @@
   const srcCommits = $derived(envStore.source(controller, job).data?.commits ?? {});
 
   let argoLive = $state<EnvLiveProvider | undefined>();
+  let linkNotes = $state.raw<string[]>([]);
+  let refreshId = $state(0);
   const liveOf = $derived(live ?? argoLive);
   $effect(() => {
     const rows = data?.rows;
+    const refresh = refreshId;
+    linkNotes = [];
+    argoLive = undefined;
     if (live || !rows?.some((r) => r.argocd_app)) return;
+    let active = true;
     void import('../../argocd/argoLinks')
-      .then((m) => m.argoEnvLive(rows))
-      .then((f) => (argoLive = rows.some((r) => f(r)) ? f : undefined), () => {});
+      .then((m) => {
+        if (refresh) m.forgetArgoLinks();
+        return m.envReport(rows);
+      })
+      .then(({cell, notes}) => {
+        if (!active) return;
+        argoLive = rows.some(r => cell(r)) ? cell : undefined;
+        linkNotes = notes;
+      }, () => { if (active) linkNotes = ['Argo CD refresh failed · ' + rows.filter(r => r.argocd_app).map(r => r.name).join(', ')]; });
+    return () => { active = false; };
   });
   const openArgo = (app: string) => void import('../../argocd/argoLinks').then((m) => m.openInArgoCd(app));
 
@@ -74,6 +89,7 @@
     setEnvViewState(controller, job, { compare: picked });
   }
   function refresh(): void {
+    refreshId++;
     envStore.loadEnvs(controller, job, true);
     if (pair) envStore.loadCompare(controller, job, pair[0], pair[1], true);
   }
@@ -123,8 +139,12 @@
     <button type="button" class="btn" onclick={() => (editing = true)} data-testid="jk-env-edit">Edit link…</button>
   </div>
 
+  {#if env.error && data}<p class="notice" use:announceShown={'Git refresh failed'}>Git refresh failed · {data.rows.map(r => r.name).join(', ')} · showing the last read</p>{/if}
   <LoadState what="environments" loading={env.loading} error={env.error} empty={!data} onretry={() => envStore.loadEnvs(controller, job, true)}>
     {#if data}
+      {#each [...deploymentNotes(data.rows), ...linkNotes] as note, i (i)}
+        <p class="notice">{note}</p>
+      {/each}
       {#if viewport.isPhone}
         <div class="phone-head">
           <span>{data.rows.length} environments</span>
@@ -140,7 +160,7 @@
             <span role="columnheader">Build</span>
             <span role="columnheader">Changed</span>
             <span role="columnheader">Branch · path</span>
-            <span role="columnheader">Commit</span>
+            <span role="columnheader">Introduced</span>
             <span role="columnheader">By</span>
             {#if liveOf}<span role="columnheader">Live (Argo CD)</span>{/if}
           </div>
@@ -157,7 +177,7 @@
                 <span class="dot">{#if on}<Icon name="check" size={12} />{/if}</span>
               </button>
             </span>
-            <span role="cell" class="name">{r.name}</span>
+            <span role="cell" class="name">{r.name}{#if viewport.isPhone && r.introduced} · {shortSha(r.introduced.sha)}{/if}</span>
             <span role="cell" class="mono ver" class:errcell={!r.version && !!r.error}>
               {#if r.version}{r.version}{:else if r.error}<span class="err" title={r.error}>{r.error}</span>{:else}—{/if}
             </span>
@@ -172,7 +192,7 @@
                 <button type="button" class="linkish" title="Open {locationText(r)} on the git host" onclick={() => void openExternal(r.web_url)}>{locationText(r)}</button>
               {:else}<span title={locationText(r)}>{locationText(r)}</span>{/if}
             </span>
-            <span role="cell" class="mono dim" title={own?.subject}>{shortSha(own?.sha)}</span>
+            <span role="cell" class="mono dim" title={r.introduced ? r.introduced.sha + " · " + r.introduced.subject : "Version origin unknown"}>{shortSha(r.introduced?.sha) || "—"}</span>
             <span role="cell" class="by" data-testid="jk-env-by">
               {#if who}<span title={who.title}>{who.name}</span>{/if}
               {#if ok}<span class="dim" title={ok.title} data-testid="jk-env-approved">approved by {ok.by}</span>{/if}
@@ -208,6 +228,7 @@
 {/if}
 
 <style>
+  .notice { margin:0; font-size:var(--fs-s); color:var(--warning); overflow-wrap:anywhere; }
   .envtab {
     flex: 1;
     min-height: 0;

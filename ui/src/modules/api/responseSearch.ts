@@ -190,18 +190,100 @@ export function base64ToBlob(b64: string, ct: string): Blob {
   return new Blob([arr], { type: ct || 'application/octet-stream' });
 }
 
-export function evalJsonPath(root: unknown, path: string): unknown {
-  let p = path.trim();
-  if (p === '' || p === '$') return root;
-  p = p.replace(/^\$\.?/, '');
-  const tokens = p.match(/[^.[\]'"]+/g) ?? [];
-  let cur: unknown = root;
-  for (const t of tokens) {
-    if (cur == null || typeof cur !== 'object') return undefined;
-    const key = /^\d+$/.test(t) ? Number(t) : t;
+/** Parse the complete expression before traversal. Otherwise an early missing
+ *  field hides a malformed suffix. Only bracket indices may select array rows. */
+export function parseResponsePath(path: string): (string | number)[] {
+  const p = path.trim();
+  const parts: (string | number)[] = [];
+  let i = p.startsWith('$') ? 1 : 0;
+  function invalid(reason: string): never {
+    throw new SyntaxError(`Invalid JSONPath at character ${i + 1}. ${reason}`);
+  }
+  function skipSpaces(): void {
+    while (i < p.length && /\s/.test(p[i])) i++;
+  }
+  while (i < p.length) {
+    if (p[i] !== '[') {
+      if (p[i] === '.') i++;
+      else if (i !== 0) invalid('Use a dot or brackets before the next field.');
+      const start = i;
+      while (i < p.length && /[\w$-]/.test(p[i])) i++;
+      if (start === i) invalid('Use a field name or quote the key in brackets, like $["a.b"].');
+      parts.push(p.slice(start, i));
+      continue;
+    }
+
+    i++;
+    skipSpaces();
+    const quote = p[i];
+    if (quote === '"' || quote === "'") {
+      i++;
+      let key = '';
+      while (i < p.length && p[i] !== quote) {
+        if (p.charCodeAt(i) < 32) invalid('Escape control characters in keys.');
+        if (p[i] !== '\\') {
+          key += p[i++];
+          continue;
+        }
+        i++;
+        if (i >= p.length) invalid('Close the quoted key.');
+        const escaped = p[i];
+        if (escaped === '"' || escaped === "'" || escaped === '\\' || escaped === '/') {
+          key += escaped;
+        } else if (escaped === 'u') {
+          const hex = p.slice(i + 1, i + 5);
+          if (!/^[0-9a-f]{4}$/i.test(hex)) invalid('Use four hexadecimal digits after a Unicode escape.');
+          key += String.fromCharCode(parseInt(hex, 16));
+          i += 4;
+        } else {
+          const index = 'bfnrt'.indexOf(escaped);
+          if (index < 0) invalid('Invalid escape in the quoted key.');
+          key += '\b\f\n\r\t'[index];
+        }
+        i++;
+      }
+      if (i >= p.length) invalid('Close the quoted key.');
+      i++;
+      parts.push(key);
+    } else {
+      const start = i;
+      while (i < p.length && /\d/.test(p[i])) i++;
+      if (start === i) invalid('Use a non-negative array index or a quoted key in brackets.');
+      if (i - start > 1 && p[start] === '0') invalid('Remove leading zeros from the array index.');
+      const index = Number(p.slice(start, i));
+      if (!Number.isSafeInteger(index)) invalid('Array index is too large.');
+      parts.push(index);
+    }
+    skipSpaces();
+    if (p[i] !== ']') invalid('Close the bracket after one key or index.');
+    i++;
+  }
+  return parts;
+}
+
+export function responseValue(root: unknown, parts: readonly (string | number)[]): unknown {
+  let cur = root;
+  for (const key of parts) {
+    if (cur === null || typeof cur !== 'object' || Array.isArray(cur) !== (typeof key === 'number')
+        || !Object.prototype.hasOwnProperty.call(cur, key)) return undefined;
     cur = (cur as Record<string | number, unknown>)[key];
   }
   return cur;
+}
+
+export function evalJsonPath(root: unknown, path: string): unknown {
+  return responseValue(root, parseResponsePath(path));
+}
+
+export function searchJsonPath(root: unknown, path: string): { output: string; badge: string } {
+  try {
+    const value = evalJsonPath(root, path);
+    if (value === undefined) return { output: `// Nothing at ${path}`, badge: 'No match' };
+    return { output: safeReindentJson(JSON.stringify(value)).text, badge: 'JSONPath' };
+  } catch (error) {
+    if (error instanceof SyntaxError) return { output: `// ${error.message}`, badge: 'Invalid path' };
+    return { output: '// This result is too deeply nested. Select a smaller branch.', badge: 'Too deep' };
+  }
 }
 
 /** True when `query` looks like a JSONPath expression (`$` or `$.foo` or `$[0]`). */

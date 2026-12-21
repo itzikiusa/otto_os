@@ -1459,3 +1459,24 @@ fn glob_eq_dual_wildcard_intersection_exact_and_disjoint() {
         }
     }
 }
+
+#[test]
+fn measured_excess_requires_matching_version_path_and_repository_count() {
+    let base = reviewer();
+    let mut history = Vec::new();
+    for (day, seconds, repos, version) in [
+        (1, 14, 1, 7),
+        (2, 16, 1, 7),
+        (3, 31, 1, 7),
+        (4, 95, 2, 7),
+        (5, 90, 1, 6),
+    ] {
+        let mut r = run(day, &[("n2", seconds * 1000)], repos, true);
+        r.workflow_version = Some(version);
+        history.push(r);
+    }
+    let mut different_path = run(6, &[("n2", 100_000), ("n3", 10_000)], 1, true);
+    different_path.workflow_version = Some(7);
+    history.push(different_path);
+    assert_eq!(observed::excess_ms(&base, &history)["n2"], (15_000, 3));
+}

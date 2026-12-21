@@ -110,8 +110,32 @@ pub struct UpdateNoteReq {
     pub body: String,
 }
 
-#[derive(Debug, Default, Deserialize)]
-pub struct PublishVersionReq {}
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct PublishVersionReq {
+    /// Optional reviewed body override (e.g. locally restored terminology from
+    /// OT-32.20, or explicitly resolved 3-way merge text from OT-32.02).
+    /// Never mutates the original suggested version row.
+    #[serde(default)]
+    pub body_md: Option<String>,
+    /// Exact Jira remote description reviewed during 3-way conflict resolution
+    /// (OT-32.02). Publishing verifies live remote still matches this revision
+    /// and rejects subsequent drift with 409 Conflict.
+    #[serde(default)]
+    pub reviewed_remote_body_md: Option<String>,
+    /// Exact Confluence page version reviewed during merge preview (OT-32.02).
+    /// Publishing verifies live page version still matches and rejects drift.
+    #[serde(default)]
+    pub reviewed_remote_version: Option<i64>,
+}
+
+/// Optional request body for `POST /product/versions/{vid}/merge-preview`
+/// (OT-32.02 / OT-32.20) so locally restored terminology can be previewed
+/// against base and live remote without mutating the original version.
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct PreviewMergeReq {
+    #[serde(default)]
+    pub body_md: Option<String>,
+}
 
 #[derive(Debug, Deserialize)]
 pub struct NewLearningReq {
@@ -397,4 +421,142 @@ pub struct InjectSessionReq {
     pub model: Option<String>,
     #[serde(default)]
     pub cwd: Option<String>,
+}
+
+/// Optional request body for `POST /product/stories/{sid}/plan/impact` (OT-32.01).
+#[derive(Debug, Default, Deserialize)]
+pub struct PlanImpactReq {
+    /// Baseline story version id (defaults to the newest story body version at
+    /// or before the latest plan version).
+    #[serde(default)]
+    pub base_version_id: Option<String>,
+    /// Target story version id (defaults to the newest story body version).
+    #[serde(default)]
+    pub target_version_id: Option<String>,
+    /// Optional inline updated requirement markdown to preview impact against
+    /// before saving a new story version.
+    #[serde(default)]
+    pub updated_body_md: Option<String>,
+}
+
+/// Request body for `POST /product/stories/{sid}/provenance/confirm` (OT-32.03).
+#[derive(Debug, Deserialize)]
+pub struct ConfirmAssumptionReq {
+    pub criterion_id: String,
+    #[serde(default)]
+    pub criterion_text: Option<String>,
+    pub decision_note: String,
+    /// Defaults to `true` (confirmed); pass `false` to explicitly reject.
+    #[serde(default = "default_confirm_true")]
+    pub confirmed: bool,
+}
+
+fn default_confirm_true() -> bool {
+    true
+}
+
+/// Optional request body for `POST /product/stories/{sid}/intelligence` (Pass 5 OT-32.04..OT-32.25).
+#[derive(Debug, Default, Deserialize)]
+pub struct StoryIntelligenceReq {
+    /// Optional inline local draft markdown (falls back to latest draft/source version).
+    #[serde(default)]
+    pub local_draft_md: Option<String>,
+    /// Optional newer remote fixture issue revision markdown for offline comparison.
+    #[serde(default)]
+    pub remote_revision_md: Option<String>,
+    /// Optional remote issue status name for OT-32.10 mapping check.
+    #[serde(default)]
+    pub remote_status: Option<String>,
+    /// Optional stakeholder-reviewed baseline markdown (OT-32.08).
+    #[serde(default)]
+    pub reviewed_body_md: Option<String>,
+    #[serde(default)]
+    pub reviewed_label: Option<String>,
+    /// Optional Jira links for OT-32.07 / OT-32.25.
+    #[serde(default)]
+    pub links: Vec<otto_issues::JiraLink>,
+    /// Optional available Jira transitions for OT-32.10 / OT-32.11.
+    #[serde(default)]
+    pub transitions: Vec<otto_issues::JiraTransition>,
+    /// Optional custom terminology terms for OT-32.06 / OT-32.20.
+    #[serde(default)]
+    pub glossary_terms: Vec<String>,
+    /// Optional release notes draft for OT-32.24.
+    #[serde(default)]
+    pub release_notes_md: Option<String>,
+    /// Optional custom redaction terms for OT-32.22.
+    #[serde(default)]
+    pub custom_redaction_terms: Vec<String>,
+    /// Optional explicit source document refs for OT-32.18 preflight.
+    #[serde(default)]
+    pub source_refs: Vec<crate::delivery_intel::SourceDocumentRef>,
+    /// Optional explicit discussion / conversation messages for OT-32.04 and OT-32.19.
+    #[serde(default)]
+    pub discussion_messages: Vec<crate::discovery_intel::DiscoveryMessage>,
+}
+
+/// Unified Pass 5 story intelligence snapshot (strictly local, zero external writes).
+#[derive(Debug, Clone, Serialize)]
+pub struct StoryIntelligenceReport {
+    pub story_id: String,
+    pub story_key: String,
+    pub mutually_exclusive_examples: Vec<crate::story_quality::MutuallyExclusivePair>,
+    pub undefined_domain_terms: Vec<crate::story_quality::UndefinedDomainTerm>,
+    pub delivery_splits: crate::story_quality::DeliverySplitReport,
+    pub negative_test_gaps: crate::story_quality::NegativeTestGapReport,
+    pub numeric_limit_conflicts: Vec<crate::story_quality::NumericLimitConflict>,
+    pub requirement_lifecycle: crate::story_quality::RequirementLifecycleReport,
+    pub discovery_answer_links: crate::discovery_intel::DiscoveryAnswerLinkReport,
+    pub grouped_open_questions: crate::discovery_intel::GroupedOpenQuestions,
+    pub stakeholder_review_diff: crate::discovery_intel::StakeholderReviewDiffReport,
+    pub discussion_summary: crate::discovery_intel::DiscussionSummaryReport,
+    pub redacted_preview: crate::discovery_intel::RedactedDiscoveryPreview,
+    pub external_dependencies: otto_issues::preflight::ExternalDependenciesReport,
+    pub formatting_loss: otto_issues::preflight::FormattingLossPreview,
+    pub status_transition_mapping: otto_issues::preflight::StatusTransitionResolution,
+    pub replaced_attachments: crate::delivery_intel::ReplacedAttachmentsReport,
+    pub source_access_preflight: crate::delivery_intel::SourceAccessPreflight,
+    pub scope_estimate_comparison: crate::delivery_intel::ScopeEstimateComparison,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_notes_traceability: Option<crate::delivery_intel::ReleaseNotesTraceabilityReport>,
+    pub admin_setup_readiness: crate::delivery_intel::AdminSetupReadinessReport,
+    pub external_update_sent: bool,
+}
+
+/// Request body for `POST /product/stories/{sid}/format-preview` (OT-32.09).
+#[derive(Debug, Default, Deserialize)]
+pub struct FormatPreviewReq {
+    #[serde(default)]
+    pub markdown: Option<String>,
+    #[serde(default)]
+    pub remote_revision_md: Option<String>,
+}
+
+/// Request body for `POST /product/stories/{sid}/redacted-preview` (OT-32.22).
+#[derive(Debug, Default, Deserialize)]
+pub struct RedactedPreviewReq {
+    #[serde(default)]
+    pub draft_md: Option<String>,
+    #[serde(default)]
+    pub custom_terms: Vec<String>,
+}
+
+/// Request body for `POST /product/stories/{sid}/terminology-check` (OT-32.20).
+#[derive(Debug, Deserialize)]
+pub struct TerminologyCheckReq {
+    pub candidate_rewrite_md: String,
+    #[serde(default)]
+    pub original_draft_md: Option<String>,
+    #[serde(default)]
+    pub explicit_terms: Vec<String>,
+}
+
+/// Request body for `POST /product/stories/{sid}/release-notes-trace` (OT-32.24).
+#[derive(Debug, Deserialize)]
+pub struct ReleaseNotesTraceReq {
+    pub release_notes_md: String,
+    #[serde(default)]
+    pub local_draft_md: Option<String>,
+    #[serde(default)]
+    pub remote_revision_md: Option<String>,
 }

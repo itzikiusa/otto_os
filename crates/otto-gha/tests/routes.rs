@@ -160,6 +160,63 @@ fn github(port: u16, m: &Method, uri: &str, inm: &str) -> Response {
     let path = uri.split('?').next().unwrap_or_default();
     let r = "/repos/acme/shop";
     match (m.as_str(), path) {
+        ("GET", p) if p == format!("{r}/actions/runs/105") => {
+            let mut current = run_json(105, "completed", Some("success"), 2);
+            current["head_sha"] = json!("pr12headsha");
+            current["pull_requests"] = json!([{ "number": 12 }]);
+            reply(200, current)
+        }
+        ("GET", p) if p == format!("{r}/actions/runs/105/attempts/2/jobs") => {
+            reply(200, json!({"jobs": [job_json(55502, "CI / test", "completed", Some("success"))]}))
+        }
+        ("GET", p) if p == format!("{r}/actions/runs/106") => {
+            let mut current = run_json(106, "completed", Some("success"), 1);
+            current["head_sha"] = json!("pr13headsha");
+            current["pull_requests"] = json!([{ "number": 13 }]);
+            reply(200, current)
+        }
+        ("GET", p) if p == format!("{r}/actions/runs/106/attempts/1/jobs") => {
+            reply(200, json!({"jobs": [job_json(55503, "CI / test", "completed", Some("success"))]}))
+        }
+        ("GET", p) if p == format!("{r}/pulls/12") => reply(
+            200,
+            json!({ "number": 12, "head": { "sha": "pr12headsha" }, "base": { "ref": "main" } }),
+        ),
+        ("GET", p) if p == format!("{r}/pulls/13") => reply(
+            200,
+            json!({ "number": 13, "head": { "sha": "pr13headsha" }, "base": { "ref": "main" } }),
+        ),
+        ("GET", p) if p == format!("{r}/branches/main/protection/required_status_checks") => {
+            reply(200, json!({ "contexts": ["CI / test"] }))
+        }
+        ("GET", p) if p == format!("{r}/actions/runs") && uri.contains("head_sha=pr12headsha") => {
+            reply(
+                200,
+                json!({
+                    "workflow_runs": [
+                        { "id": 105, "run_attempt": 2, "head_sha": "pr12headsha" }
+                    ]
+                }),
+            )
+        }
+        ("GET", p) if p == format!("{r}/commits/pr12headsha/check-runs") => reply(
+            200,
+            json!({
+                "check_runs": [
+                    {
+                        "id": 55502,
+                        "name": "CI / test",
+                        "head_sha": "pr12headsha",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "details_url": "https://github.com/acme/shop/actions/runs/105/job/55502"
+                    }
+                ]
+            }),
+        ),
+        ("GET", p) if p == format!("{r}/commits/pr13headsha/check-runs") => {
+            reply(502, json!({ "message": "check-runs upstream error" }))
+        }
         ("GET", p) if p == format!("{r}/actions/runs/104/artifacts") => {
             let ids = if uri.ends_with("&page=2") { 101..=101 } else { 1..=100 };
             let artifacts: Vec<_> = ids.map(|id| json!({"id":id,"name":format!("report-{id}")})).collect();
@@ -255,6 +312,22 @@ fn github(port: u16, m: &Method, uri: &str, inm: &str) -> Response {
         ("GET", p) if p == format!("{r}/environments") => reply(200, json!({"environments":[{"name":"staging"},{"name":"production"}]})),
         ("GET", p) if p == format!("{r}/actions/jobs/7") => reply(200, job_json(7, "build", "completed", Some("failure"))),
         ("GET", p) if p == format!("{r}/actions/jobs/8") => reply(200, job_json(8, "test (linux)", "in_progress", None)),
+        ("GET", p) if p == format!("{r}/actions/jobs/21") => reply(200, job_json(21, "lint", "completed", Some("failure"))),
+        ("GET", p) if p == format!("{r}/actions/jobs/21/logs") => (
+            StatusCode::FOUND,
+            [("location", format!("http://localhost:{port}/storage/job-21.txt?sig=x"))],
+        )
+            .into_response(),
+        ("GET", "/storage/job-21.txt") => (
+            StatusCode::OK,
+            "2026-01-02T03:04:05.0000000Z Current runner version: '2.320.0'\n\
+2026-01-02T03:04:06.0000000Z ##[group]Run make test\n\
+2026-01-02T03:04:06.1000000Z make test\n\
+2026-01-02T03:04:06.2000000Z ##[endgroup]\n\
+2026-01-02T03:04:07.0000000Z FAIL shop/cart token=ghp_abcdefghijklmnopqrstuvwxyz0123456789\n\
+2026-01-02T03:04:08.0000000Z ##[error]Process completed with exit code 2.\n",
+        )
+            .into_response(),
         ("GET", p) if p == format!("{r}/actions/jobs/7/logs") => (
             StatusCode::FOUND,
             [("location", format!("http://localhost:{port}/storage/job-7.txt?sig=x"))],
@@ -1025,4 +1098,165 @@ async fn runs_do_not_wrap_a_large_page_number() {
         .await;
     assert_eq!(st, 200);
     assert!(list.get("next_page").is_none());
+}
+
+#[tokio::test]
+async fn diagnose_builds_redacted_evidence_packet_at_exact_revision() {
+    let o = otto().await;
+    o.fake.clear();
+    let (st, pkt) = o
+        .get("/diagnose?repo=acme/shop&run_id=103&job_id=21&attempt=1")
+        .await;
+    assert_eq!(st, 200, "{pkt}");
+    assert_eq!(pkt["provider"], "github_actions");
+    assert_eq!(pkt["repo"], "acme/shop");
+    assert_eq!(pkt["run_id"], 103);
+    assert_eq!(pkt["run_attempt"], 1);
+    assert_eq!(pkt["job_id"], 21);
+    assert_eq!(pkt["job_name"], "lint");
+    assert_eq!(pkt["head_sha"], "def456");
+    assert_eq!(pkt["workflow_path"], ".github/workflows/ci.yml");
+    assert_eq!(pkt["failed_step"], "Run make test");
+    assert_eq!(pkt["failed_command"], "make test");
+    assert_eq!(pkt["log_source"], "step");
+    assert_eq!(pkt["guard"]["mode"], "read_only");
+    assert_eq!(pkt["guard"]["allow_checkout_mutation"], false);
+    assert_eq!(pkt["guard"]["allow_pr_publish"], false);
+    assert_eq!(pkt["guard"]["requires_approval_for_repro"], true);
+
+    let digest = pkt["packet_digest"].as_str().unwrap_or_default();
+    assert_eq!(digest.len(), 64, "SHA-256 hex packet digest: {pkt}");
+    assert!(
+        pkt["log"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("FAIL shop/cart"),
+        "expected failing log line: {pkt}"
+    );
+    assert!(
+        !pkt["log"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"),
+        "log secret must be redacted: {pkt}"
+    );
+    assert!(
+        !pkt["annotations"][0]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"),
+        "annotation secret must be redacted: {pkt}"
+    );
+    assert!(
+        pkt["redacted"].as_u64().unwrap_or(0) >= 2,
+        "redacted count must reflect scrubbed secrets: {pkt}"
+    );
+    assert!(
+        pkt["workflow_excerpt"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("name: CI"),
+        "workflow at head_sha must be included: {pkt}"
+    );
+
+    // Strictly read-only: zero write requests sent to GitHub.
+    assert!(
+        o.fake.posts().is_empty(),
+        "diagnose must never mutate GitHub: {:?}",
+        o.fake.posts()
+    );
+
+    // Deterministic digest on a second identical read.
+    let (st2, pkt2) = o
+        .get("/diagnose?repo=acme/shop&run_id=103&job_id=21&attempt=1")
+        .await;
+    assert_eq!(st2, 200);
+    assert_eq!(pkt2["packet_digest"], pkt["packet_digest"]);
+
+    // Strict job_id binding: unknown job_id never silently falls back.
+    let (st_missing, _) = o
+        .get("/diagnose?repo=acme/shop&run_id=103&job_id=9999&attempt=1")
+        .await;
+    assert_eq!(st_missing, 404);
+}
+
+#[tokio::test]
+async fn run_analysis_and_provenance_endpoints_are_read_only_and_structured() {
+    let o = otto().await;
+    o.fake.clear();
+
+    // 1. Causal failure isolation & rerun advisory (OT-25.01 + OT-25.02) on run 101:
+    //    `build` failed while `test (linux)` / `test (mac)` depend on `build`.
+    let (st, analysis) = o
+        .get("/run/analysis?repo=acme/shop&run_id=101&attempt=2")
+        .await;
+    assert_eq!(st, 200, "{analysis}");
+    assert_eq!(analysis["repo"], "acme/shop");
+    assert_eq!(analysis["run_id"], 101);
+    assert_eq!(analysis["failure_isolation"]["origin_count"], 1);
+    assert_eq!(
+        analysis["failure_isolation"]["primary_origin"]["node_key"],
+        "build"
+    );
+    assert_eq!(
+        analysis["rerun_advisory"]["comparisons"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+
+    // 2. Unified artifact provenance (OT-25.03) on run 103.
+    let (st_p, prov) = o
+        .get("/run/provenance?repo=acme/shop&run_id=103&attempt=1")
+        .await;
+    assert_eq!(st_p, 200, "{prov}");
+    assert_eq!(prov["repo"], "acme/shop");
+    assert_eq!(prov["run_id"], 103);
+    let arts = prov["artifacts"].as_array().expect("artifacts array");
+    assert_eq!(arts.len(), 2);
+    assert_eq!(arts[0]["artifact_name"], "report");
+    assert_eq!(arts[0]["provider"], "github_actions");
+    assert_eq!(arts[0]["source_commit_sha"], "def456");
+
+    // Strictly read-only: zero write requests sent to GitHub.
+    assert!(
+        o.fake.posts().is_empty(),
+        "analysis/provenance must never mutate GitHub: {:?}",
+        o.fake.posts()
+    );
+}
+
+#[tokio::test]
+async fn run_analysis_route_reports_pr_watch_retry_2_and_checks_unavailable_status() {
+    let o = otto().await;
+    o.fake.clear();
+
+    // 1. Retry 2 on PR #12 through the full `/run/analysis?include_insights=true` route:
+    //    must report workflow run_id = 105 (NOT check_run_id 55502) and attempt = 2 (NOT 1).
+    let (st, body) = o
+        .get("/run/analysis?repo=acme/shop&run_id=105&attempt=2&include_insights=true")
+        .await;
+    assert_eq!(st, 200, "{body}");
+    let insights = &body["insights"];
+    assert_eq!(insights["pr_watch_status"], "ok");
+    assert_eq!(insights["pr_required_checks_verified"], true);
+    let checks = insights["pr_watch"]["blocking_checks"]
+        .as_array()
+        .expect("blocking_checks");
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0]["check_name"], "CI / test");
+    assert_eq!(checks[0]["run_id"], 105);
+    assert_eq!(checks[0]["check_run_id"], 55502);
+    assert_eq!(checks[0]["attempt"], 2);
+
+    // 2. When check-runs retrieval fails on PR #13 (which HAS required checks in branch protection),
+    //    the route must return `pr_watch_status = "checks_unavailable"`, NOT `"no_required_checks"`.
+    let (st2, body2) = o
+        .get("/run/analysis?repo=acme/shop&run_id=106&attempt=1&include_insights=true")
+        .await;
+    assert_eq!(st2, 200, "{body2}");
+    let insights2 = &body2["insights"];
+    assert!(insights2["pr_watch"].is_null());
+    assert_eq!(insights2["pr_watch_status"], "checks_unavailable");
+    assert_eq!(insights2["pr_required_checks_verified"], false);
 }

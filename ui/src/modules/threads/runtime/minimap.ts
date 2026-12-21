@@ -46,3 +46,5 @@ export function currentTick(tops: readonly number[], viewport: number, atEnd = f
   for (let i = 0; i < tops.length; i++) if (tops[i] <= viewport / 3) cur = i;
   return cur;
 }
+
+export { extractDecisionAnchors, stepDecisionAnchor, type DecisionAnchor, type DecisionAnchorKind } from './decisionNav.ts';

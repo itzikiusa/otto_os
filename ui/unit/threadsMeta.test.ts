@@ -135,6 +135,19 @@ test('Done = the last turn ended after thread_seen_at; seeing it writes once', a
   assert.deepEqual(inbox.migrationPatches(['x'], ['x', 'y'], (id) => id !== 'y'), [['x', { thread_pinned: true, thread_history: true }]]);
 });
 
+test('a pending approval keeps its revision when an earlier seen timer fires', async () => {
+  const t = load(async (_, data) => ({ meta: (data as { meta: unknown }).meta }), { a: row() });
+  t.threadMeta.markSeen('a');
+  t.rows.a.status = 'awaiting_permission';
+  await t.settle();
+  assert.equal(t.patched.length, 0);
+  t.rows.a.status = 'idle';
+  t.threadMeta.markSeen('a');
+  await t.settle();
+  assert.equal(t.patched.length, 1);
+  assert.ok((t.patched[0][1] as { meta: { thread_seen_at: string } }).meta.thread_seen_at);
+});
+
 test('a seen mark that fails is tried once per ended turn, not in a loop', async () => {
   const t = load(async () => { throw new Error('daemon down'); }, {
     a: row({ last_turn_ended_at: '2026-11-23T10:05:00Z', thread_seen_at: '2026-11-23T10:00:00Z' }),

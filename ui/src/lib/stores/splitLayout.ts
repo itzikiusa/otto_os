@@ -14,11 +14,35 @@ import type { Id } from '../api/types';
 
 export type Axis = 'col' | 'row';
 export type Side = 'left' | 'right' | 'up' | 'down';
-/** What a pane shows. Ids are unique across both kinds (both are UUIDs). */
-export type PaneKind = 'session' | 'thread';
+export type SplitMode = 'fresh' | 'mirror';
+/** What a pane shows. Ids are unique across real kinds (both are UUIDs);
+ *  `'picker'` is a transient split placeholder that lets the user choose a
+ *  fresh independent session or explicitly mirror an existing one (OT-05.33). */
+export type PaneKind = 'session' | 'thread' | 'picker';
 export type PaneRef = { kind: PaneKind; id: Id };
+export const PICKER_ID_PREFIX = '__split_picker__:';
 export const sessionRef = (id: Id): PaneRef => ({ kind: 'session', id });
 export const threadRef = (id: Id): PaneRef => ({ kind: 'thread', id });
+export const pickerRef = (sourceId: Id = ''): PaneRef => ({
+  kind: 'picker',
+  id: `${PICKER_ID_PREFIX}${sourceId}:${newKey()}`,
+});
+export const isPickerRef = (ref: PaneRef): boolean =>
+  ref.kind === 'picker' || ref.id.startsWith(PICKER_ID_PREFIX);
+export function pickerSourceId(ref: PaneRef): Id | null {
+  if (!isPickerRef(ref) || !ref.id.startsWith(PICKER_ID_PREFIX)) return null;
+  const rest = ref.id.slice(PICKER_ID_PREFIX.length);
+  const sep = rest.lastIndexOf(':');
+  const id = sep > 0 ? rest.slice(0, sep) : '';
+  return id || null;
+}
+export interface MirrorInfo {
+  isMirrored: boolean;
+  paneIndex: number;
+  totalMirrors: number;
+  sessionId: Id;
+  kind: 'session' | 'thread';
+}
 export type Leaf = { kind: 'leaf'; key: string; ref: PaneRef };
 export type Split = { kind: 'split'; key: string; axis: Axis; frac: number; a: LayoutNode; b: LayoutNode };
 export type LayoutNode = Leaf | Split;
@@ -126,6 +150,37 @@ export function replaceSession(t: LayoutNode | null, from: Id, to: PaneRef | nul
   }
   return out;
 }
+/** Replace ONLY leaf `key` with `ref` (e.g. resolving a split picker into a
+ *  fresh independent session or an explicit mirrored view). */
+export function replaceLeafRef(t: LayoutNode | null, key: string, ref: PaneRef): LayoutNode | null {
+  return mapLeaf(t, key, (x) => ({ ...x, ref }));
+}
+/** Mirror metadata for leaf `key`: distinguishes a mirrored view (2+ leaves
+ *  pointing at the same session/thread ID) from an independent pane. */
+export function mirrorInfoForLeaf(t: LayoutNode | null, key: string): MirrorInfo | null {
+  const target = findLeaf(t, key);
+  if (!target || isPickerRef(target.ref)) return null;
+  const matches = leaves(t).filter(
+    (l) => l.ref.kind === target.ref.kind && l.ref.id === target.ref.id,
+  );
+  const paneIndex = matches.findIndex((l) => l.key === key) + 1;
+  return {
+    isMirrored: matches.length > 1,
+    paneIndex: Math.max(1, paneIndex),
+    totalMirrors: matches.length,
+    sessionId: target.ref.id,
+    kind: target.ref.kind as 'session' | 'thread',
+  };
+}
+/** True when closing leaf `key` must ONLY close that pane and never end the
+ *  underlying session (a transient split picker, or one mirrored view while
+ *  another pane still shows the same session). */
+export function canClosePaneWithoutEndingSession(t: LayoutNode | null, key: string): boolean {
+  const target = findLeaf(t, key);
+  if (!target) return false;
+  if (isPickerRef(target.ref)) return true;
+  return mirrorInfoForLeaf(t, key)?.isMirrored === true;
+}
 function mapLeaf(t: LayoutNode | null, key: string, f: (l: Leaf) => Leaf): LayoutNode | null {
   if (!t) return null;
   if (t.kind === 'leaf') return t.key === key ? f(t) : t;
@@ -187,20 +242,26 @@ export function toLegacy(t: LayoutNode | null): { panes: Id[]; axis: Axis } {
   return { panes: leaves(t).map((l) => l.ref.id), axis: t?.kind === 'split' ? t.axis : 'col' };
 }
 
-/** Whether a tab / pane may keep showing `ref` (restore and reconcile): a thread always — the session list says
- *  nothing about threads, so its pane drops it once the thread is gone — else a loaded, non-archived session
- *  (`archived(id)` is undefined for an id with no loaded row: a phantom tab). */
+/** Whether a tab / pane may keep showing `ref` (restore and reconcile): a thread or
+ *  transient split picker always survives in-memory reconcile — else a loaded,
+ *  non-archived session (`archived(id)` is undefined for a phantom tab). */
 export function keepPane(ref: PaneRef, archived: (id: Id) => boolean | undefined): boolean {
-  return ref.kind === 'thread' || archived(ref.id) === false;
+  return ref.kind === 'picker' || ref.kind === 'thread' || archived(ref.id) === false;
 }
 
-/** A leaf as STORED: `{session}` (the payload every build reads — a plain id is a session) or `{thread}`. An
- *  older build drops a `{thread}` leaf (no `session`) and keeps the rest of the tree, so a rollback loses
- *  only the thread panes. */
+/** A leaf as STORED: `{session}` (the payload every build reads — a plain id is a session) or `{thread}`.
+ *  Transient `'picker'` leaves are omitted on save so reload restores only real panes. */
 export function storeTree(t: LayoutNode | null): unknown {
   if (!t) return null;
-  if (t.kind === 'leaf') return { kind: 'leaf', key: t.key, [t.ref.kind]: t.ref.id };
-  return { ...t, a: storeTree(t.a), b: storeTree(t.b) };
+  if (t.kind === 'leaf') {
+    if (isPickerRef(t.ref)) return null;
+    return { kind: 'leaf', key: t.key, [t.ref.kind]: t.ref.id };
+  }
+  const a = storeTree(t.a);
+  const b = storeTree(t.b);
+  if (!a) return b;
+  if (!b) return a;
+  return { ...t, a, b };
 }
 /** The stored ref of a leaf or a tab entry: a plain string or `{session}` is a session, `{thread}` a thread. */
 function storedRef(o: unknown): PaneRef | null {

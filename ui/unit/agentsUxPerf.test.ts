@@ -105,7 +105,7 @@ function makeWorkspaceHarness(routerModule = 'agents') {
       isForeground: () => true, isShownKind: () => true, isThreadSurfaceSession: () => false,
       partitionSessionsForWorkspace: () => ({ sessions: [], otherWsSessions: [] }),
       sessionRoute: (_s: unknown, id: string) => `agents/${id}`,
-      shownListQuery: () => '', visibleWorkingCount: () => 0,
+      shownListQuery: () => '', visibleWorkingCount: () => 0, visibleNeedsYouCount: () => 0,
     },
     '../lazy-component.svelte': { whenIdle: () => () => {} },
     '../toastError': { toastError() {} },

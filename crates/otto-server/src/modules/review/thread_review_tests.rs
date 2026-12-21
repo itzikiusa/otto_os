@@ -10,6 +10,9 @@ use serde_json::json;
 /// Six lenses, each on Claude and Codex (an explicit comparison): twelve reviewers.
 const LENSES: usize = 6;
 const REVIEWERS: usize = 2 * LENSES;
+// The fixture in src/lib.rs returns a - b. Give the verifier a concrete
+// counterexample, required for the finding to retain blocking severity.
+const ADD_REPRO: &str = "src/lib.rs:1 returns a - b\ninput: add(5, 2)\nexpected: 7\nactual: 3";
 
 type Rig = (
     tempfile::TempDir,
@@ -87,7 +90,7 @@ async fn rig_with(extra: &[&str]) -> Rig {
         .collect();
     let drafts = json!([{"source_ids": ids, "path": "src/lib.rs", "line": 1, "severity": "bug",
         "body": "add subtracts", "category": "correctness", "disposition": "verified",
-        "evidence": "src/lib.rs:1 returns a - b"}]);
+        "evidence": ADD_REPRO}]);
     std::fs::write(fakes.join("summarizer.json"), drafts.to_string()).unwrap();
     let ctx = ctx_on_pool(&pool, tmp.path(), &fakes).await;
     let settings = otto_state::SettingsRepo::new(pool.clone());
@@ -284,6 +287,10 @@ async fn a_whole_review_runs_on_threads_scope_twelve_reviewers_and_the_summarize
         plan.verification_notes
     );
     assert_eq!(done.comments[0].body, "add subtracts");
+    assert_eq!(
+        done.comments[0].severity,
+        otto_core::domain::CommentSeverity::Bug
+    );
     // Every review agent is a closed, retained runtime thread with the review's meta.
     let mut threads = Vec::new();
     for source in ["review", "review_summarizer"] {
@@ -723,7 +730,7 @@ async fn a_held_summarizer_thread_is_awaited_on_restart_without_spawning_a_secon
         "body": "add subtracts",
         "category": "correctness",
         "disposition": "verified",
-        "evidence": "src/lib.rs:1 returns a - b"
+        "evidence": ADD_REPRO
     }]);
     std::fs::write(&result_path, drafts.to_string()).unwrap();
 
@@ -736,6 +743,10 @@ async fn a_held_summarizer_thread_is_awaited_on_restart_without_spawning_a_secon
     assert_eq!(done.status, ReviewStatus::Done, "{:?}", done.error);
     assert_eq!(done.comments.len(), 1);
     assert_eq!(done.comments[0].body, "add subtracts");
+    assert_eq!(
+        done.comments[0].severity,
+        otto_core::domain::CommentSeverity::Bug
+    );
     let sum_threads = ctx2
         .agent_runtime
         .list_filtered(&ws.id, None, Some("review_summarizer"), None)
@@ -813,6 +824,12 @@ async fn resume_held_review_restores_frozen_workflow_summarizer_provider_and_nev
         start_ordinal: None,
     };
     wf_repo.save_checkpoint(&run.id, &cp).await.unwrap();
+    let (retry, _) = super::super::resume::workflow_retry_config(&ctx, &review.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry.thread_meta["run_id"], run.id);
+    assert_eq!(retry.thread_meta["node_id"], "loop_server");
     // Reviewers are already done; summarizer row has empty provider (or stale claude)
     // as when a prior bad resume/retry touched it — the frozen workflow checkpoint
     // config MUST win and run codex, never claude.

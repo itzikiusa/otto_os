@@ -195,3 +195,348 @@ async fn bitbucket_set_reviewers_refuses_an_unknown_name_before_writing() {
         .expect_err("unknown reviewer");
     assert!(err.to_string().contains("nobody"), "{err}");
 }
+
+#[tokio::test]
+async fn ot14_09_github_create_and_edit_send_team_reviewers_and_pin_head() {
+    let server = MockServer::start().await;
+    ok_json(
+        &server,
+        "GET",
+        "/repos/acme-team/app/pulls/12",
+        json!({
+            "number": 12, "title": "team pr", "state": "open",
+            "user": { "login": "author", "id": 1 },
+            "head": { "ref": "feat", "sha": "bbbbbbb9999999" },
+            "base": { "ref": "main", "sha": "1111111aaaaaaa" },
+            "updated_at": "2026-11-12T10:00:00Z", "html_url": "https://x/12",
+            "requested_reviewers": []
+        }),
+    )
+    .await;
+    ok_json(
+        &server,
+        "GET",
+        "/repos/acme-team/app/pulls/12/reviews",
+        json!([]),
+    )
+    .await;
+    ok_json(
+        &server,
+        "GET",
+        "/repos/acme-team/app/commits/bbbbbbb9999999/check-runs",
+        json!({ "check_runs": [] }),
+    )
+    .await;
+    ok_json(
+        &server,
+        "GET",
+        "/repos/acme-team/app/commits/bbbbbbb9999999/status",
+        json!({ "statuses": [] }),
+    )
+    .await;
+    ok_json(&server, "GET", "/user", json!({ "login": "me", "id": 7 })).await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme-team/app/pulls/12/requested_reviewers"))
+        .and(body_json(
+            json!({ "reviewers": ["alice"], "team_reviewers": ["platform"] }),
+        ))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "number": 12 })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let gh = super::github::Github::with_base("tok".into(), server.uri());
+    // Drift: expected head A while live is B -> refused before write.
+    let err = gh
+        .set_reviewers_pinned(
+            &rr("acme-team"),
+            12,
+            &["@alice".into(), "@org/platform".into()],
+            &[],
+            Some("aaaaaaa1111111"),
+        )
+        .await
+        .expect_err("head drift must be rejected");
+    assert!(err.to_string().contains("PR changed"), "{err}");
+    // Matching head B -> sends both individual and team_reviewers.
+    gh.set_reviewers_pinned(
+        &rr("acme-team"),
+        12,
+        &["@alice".into(), "@org/platform".into()],
+        &[],
+        Some("bbbbbbb9999999"),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn ot14_17_github_bodyless_dismissal_is_propagated_alongside_changes_requested() {
+    let server = MockServer::start().await;
+    ok_json(&server, "GET", "/user", json!({ "login": "me", "id": 7 })).await;
+    ok_json(
+        &server,
+        "GET",
+        "/repos/acme-dismiss/app/pulls/21",
+        json!({
+            "number": 21, "title": "dismiss test", "state": "open",
+            "user": { "login": "author", "id": 1 },
+            "head": { "ref": "feat", "sha": "head2222222" },
+            "base": { "ref": "main", "sha": "base1111111" },
+            "updated_at": "2026-11-12T10:00:00Z", "html_url": "https://x/21",
+            "requested_reviewers": []
+        }),
+    )
+    .await;
+    ok_json(
+        &server,
+        "GET",
+        "/repos/acme-dismiss/app/pulls/21/reviews",
+        json!([
+            { "id": 101, "user": { "login": "alice", "id": 2 }, "state": "APPROVED", "body": "", "submitted_at": "2026-11-12T10:00:00Z" },
+            { "id": 102, "user": { "login": "alice", "id": 2 }, "state": "DISMISSED", "body": "", "submitted_at": "2026-11-12T11:00:00Z" },
+            { "id": 103, "user": { "login": "bob", "id": 3 }, "state": "CHANGES_REQUESTED", "body": "Fix null guard", "submitted_at": "2026-11-12T11:05:00Z" }
+        ]),
+    )
+    .await;
+    ok_json(
+        &server,
+        "GET",
+        "/repos/acme-dismiss/app/pulls/21/comments",
+        json!([]),
+    )
+    .await;
+    ok_json(
+        &server,
+        "GET",
+        "/repos/acme-dismiss/app/issues/21/comments",
+        json!([]),
+    )
+    .await;
+    ok_json(
+        &server,
+        "GET",
+        "/repos/acme-dismiss/app/commits/head2222222/check-runs",
+        json!({ "check_runs": [] }),
+    )
+    .await;
+    ok_json(
+        &server,
+        "GET",
+        "/repos/acme-dismiss/app/commits/head2222222/status",
+        json!({ "statuses": [] }),
+    )
+    .await;
+    ok_json(&server, "POST", "/graphql", json!({ "data": { "repository": { "pullRequest": { "reviewThreads": { "nodes": [], "pageInfo": { "hasNextPage": false, "endCursor": null } } } } } })).await;
+
+    let gh = super::github::Github::with_base("tok".into(), server.uri());
+    let detail = gh.get_pr(&rr("acme-dismiss"), 21).await.unwrap();
+    let alice_dismiss = detail
+        .comments
+        .iter()
+        .find(|c| c.author == "alice" && c.review_state.as_deref() == Some("dismissed"));
+    assert!(
+        alice_dismiss.is_some(),
+        "bodyless DISMISSED review must be preserved in comments: {:?}",
+        detail.comments
+    );
+    let bob = detail.reviewers.iter().find(|r| r.name == "bob").unwrap();
+    assert!(bob.changes_requested);
+}
+
+#[tokio::test]
+async fn ot14_19_github_checks_snapshot_reports_synthetic_merge_ref_and_head() {
+    let server = MockServer::start().await;
+    ok_json(
+        &server,
+        "GET",
+        "/repos/acme-ci/app/pulls/42",
+        json!({
+            "number": 42, "title": "merge ref ci", "state": "open",
+            "user": { "login": "author", "id": 1 },
+            "head": { "ref": "feat", "sha": "head42424242" },
+            "base": { "ref": "main", "sha": "base42424242" },
+            "merge_commit_sha": "merge9999999",
+            "updated_at": "2026-11-12T10:00:00Z", "html_url": "https://x/42"
+        }),
+    )
+    .await;
+    ok_json(
+        &server,
+        "GET",
+        "/repos/acme-ci/app/commits/head42424242/check-runs",
+        json!({ "check_runs": [] }),
+    )
+    .await;
+    ok_json(
+        &server,
+        "GET",
+        "/repos/acme-ci/app/commits/head42424242/status",
+        json!({ "statuses": [] }),
+    )
+    .await;
+    ok_json(
+        &server,
+        "GET",
+        "/repos/acme-ci/app/commits/merge9999999/check-runs",
+        json!({
+            "check_runs": [
+                { "name": "ci/build", "status": "completed", "conclusion": "success", "html_url": "https://x/run/1" }
+            ]
+        }),
+    )
+    .await;
+    let gh = super::github::Github::with_base("tok".into(), server.uri());
+    let snap = gh.pr_checks_snapshot(&rr("acme-ci"), 42).await.unwrap();
+    assert_eq!(snap.head_sha.as_deref(), Some("head42424242"));
+    assert_eq!(snap.base_sha.as_deref(), Some("base42424242"));
+    assert_eq!(snap.merge_commit_sha.as_deref(), Some("merge9999999"));
+    assert_eq!(snap.tested_sha.as_deref(), Some("merge9999999"));
+    assert_eq!(snap.ci_ref.as_deref(), Some("refs/pull/42/merge"));
+    assert_eq!(snap.ci.state, "success");
+    assert_eq!(snap.checks.len(), 1);
+    assert_eq!(snap.checks[0].target_sha.as_deref(), Some("merge9999999"));
+}
+
+#[tokio::test]
+async fn ot14_19_same_name_check_preserves_target_sha_and_reports_failed_merge_verdict() {
+    let server = MockServer::start().await;
+    ok_json(
+        &server,
+        "GET",
+        "/repos/acme-ci2/app/pulls/43",
+        json!({
+            "number": 43, "title": "same-name ci merge failure", "state": "open",
+            "user": { "login": "author", "id": 1 },
+            "head": { "ref": "feat", "sha": "head43434343" },
+            "base": { "ref": "main", "sha": "base43434343" },
+            "merge_commit_sha": "merge8888888",
+            "updated_at": "2026-11-12T10:00:00Z", "html_url": "https://x/43"
+        }),
+    )
+    .await;
+    // Head commit H2 has a PASSING check named "CI".
+    ok_json(
+        &server,
+        "GET",
+        "/repos/acme-ci2/app/commits/head43434343/check-runs",
+        json!({
+            "check_runs": [
+                { "name": "CI", "status": "completed", "conclusion": "success", "html_url": "https://x/run/head" }
+            ]
+        }),
+    )
+    .await;
+    ok_json(
+        &server,
+        "GET",
+        "/repos/acme-ci2/app/commits/head43434343/status",
+        json!({ "statuses": [] }),
+    )
+    .await;
+    // Synthetic merge commit has a FAILING check with the SAME name "CI".
+    ok_json(
+        &server,
+        "GET",
+        "/repos/acme-ci2/app/commits/merge8888888/check-runs",
+        json!({
+            "check_runs": [
+                { "name": "CI", "status": "completed", "conclusion": "failure", "html_url": "https://x/run/merge" }
+            ]
+        }),
+    )
+    .await;
+    let gh = super::github::Github::with_base("tok".into(), server.uri());
+    let snap = gh.pr_checks_snapshot(&rr("acme-ci2"), 43).await.unwrap();
+    assert_eq!(snap.tested_sha.as_deref(), Some("merge8888888"));
+    assert_eq!(snap.ci_ref.as_deref(), Some("refs/pull/43/merge"));
+    // Aggregate verdict MUST reflect the failing synthetic merge commit, NEVER green head CI.
+    assert_eq!(snap.ci.state, "failure");
+    assert_eq!(snap.ci.failed, 1);
+    assert_eq!(snap.ci.passed, 0);
+    // Both same-name checks are preserved with distinct `target_sha` identity.
+    assert_eq!(snap.checks.len(), 2);
+    let merge_ci = snap
+        .checks
+        .iter()
+        .find(|c| c.target_sha.as_deref() == Some("merge8888888"))
+        .expect("merge-target CI row preserved");
+    assert_eq!(merge_ci.name, "CI");
+    assert_eq!(merge_ci.state, "failure");
+    let head_ci = snap
+        .checks
+        .iter()
+        .find(|c| c.target_sha.as_deref() == Some("head43434343"))
+        .expect("head-target CI row preserved");
+    assert_eq!(head_ci.name, "CI");
+    assert_eq!(head_ci.state, "success");
+}
+
+#[tokio::test]
+async fn ot14_26_bitbucket_file_diff_checked_rejects_head_and_base_drift_and_github_reports_5000_total(
+) {
+    let server = MockServer::start().await;
+    // Bitbucket PR moved to head B and base M2 while caller still holds A / M1.
+    ok_json(
+        &server,
+        "GET",
+        "/repositories/acme-bb26/app/pullrequests/7",
+        json!({
+            "id": 7,
+            "source": { "commit": { "hash": "bbbbbbb22222" } },
+            "destination": { "commit": { "hash": "mmmmmmm22222" } }
+        }),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/repositories/acme-bb26/app/pullrequests/7/diff"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("diff --git a/a.rs b/a.rs\n"))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let bb = super::bitbucket::Bitbucket::with_base("u".into(), "tok".into(), server.uri());
+    let head_err = bb
+        .get_pr_file_diff_checked(
+            &rr("acme-bb26"),
+            7,
+            "a.rs",
+            None,
+            Some("aaaaaaa11111"),
+            Some("mmmmmmm22222"),
+        )
+        .await
+        .expect_err("head drift must fail before fetching file diff");
+    assert!(head_err.to_string().contains("PR changed"), "{head_err}");
+    let base_err = bb
+        .get_pr_file_diff_checked(
+            &rr("acme-bb26"),
+            7,
+            "a.rs",
+            None,
+            Some("bbbbbbb22222"),
+            Some("mmmmmmm11111"),
+        )
+        .await
+        .expect_err("base drift must fail before fetching file diff");
+    assert!(base_err.to_string().contains("PR changed"), "{base_err}");
+
+    // GitHub 5000-file PR reports authoritative total_files=5000 via pr_diff_meta.
+    ok_json(
+        &server,
+        "GET",
+        "/repos/acme-gh26/app/pulls/50",
+        json!({
+            "number": 50, "title": "huge", "state": "open",
+            "user": { "login": "author", "id": 1 },
+            "head": { "ref": "feat", "sha": "head50005000" },
+            "base": { "ref": "main", "sha": "base50005000" },
+            "changed_files": 5000,
+            "updated_at": "2026-11-12T10:00:00Z", "html_url": "https://x/50"
+        }),
+    )
+    .await;
+    let gh = super::github::Github::with_base("tok".into(), server.uri());
+    let meta = gh.pr_diff_meta(&rr("acme-gh26"), 50).await.unwrap();
+    assert_eq!(meta.head_sha.as_deref(), Some("head50005000"));
+    assert_eq!(meta.base_sha.as_deref(), Some("base50005000"));
+    assert_eq!(meta.total_files, Some(5000));
+}

@@ -71,6 +71,7 @@ fn full_node() -> NodeRunState {
             started_at: Some(t(2)),
             ended_at: None,
             note: Some("12 findings".into()),
+            turns: None,
             usage: Default::default(),
         }],
         deliverables: vec![Deliverable {

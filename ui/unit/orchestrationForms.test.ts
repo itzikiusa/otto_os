@@ -1,4 +1,5 @@
 import {test} from 'node:test';
+import * as recovery from '../src/modules/scheduled-tasks/recovery.ts';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
@@ -32,6 +33,8 @@ function scheduled(create=false) {
   const calls:{kind:string;id:string;body:any;result:ReturnType<typeof deferred<any>>}[]=[];
   let confirm=false,prompts=0;
   const form=handlers('modules/scheduled-tasks/TaskForm.svelte',{
+    ...recovery, policy: 'latest', limit: 3, holidays: '', output: '', targets: [], start: '', end: '', age: undefined, heartbeat: undefined,
+    savedDestWhere: (d: Record<string,string>) => d.chat_id ?? d.to ?? d.url,
     creating:create,editId:create?null:'task-A',busy:false,error:'',formSnapshot:'',originalDest:'',originalDelivery:'',tzSent:'UTC',
     fName:'name A',fPrompt:'prompt A',fSkill:'',fKind:'agent_prompt',fProvider:'claude',fModel:'',fWorkflowId:'',fCadence:'interval',
     fEveryMin:60,fAt:'03:00',fWeekday:0,fCronExpr:'0 9 * * 1',fRunAt:'',fTimezone:'UTC',fSandbox:'none',fMaxRetries:0,

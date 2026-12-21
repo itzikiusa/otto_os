@@ -2,7 +2,7 @@
 // Keeps row rebuilds and layout measurement O(files + changed_file_rows) instead
 // of flattening and Fenwick-rebuilding 100k+ rows across every file on every frame.
 import type { FileDiff } from '../../lib/api/types';
-import { estimateRow, type Row } from '../../lib/diff/diff-model';
+import { estimateRow, isOverlayRow, type Row } from '../../lib/diff/diff-model';
 
 export interface FileBlock {
   path: string;
@@ -52,7 +52,7 @@ export function buildFileBlock(
     const h = measured.get(r.key) ?? estimateRow(r, mob);
     heights[j] = h;
     totalHeight += h;
-    if (r.kind === 'comment' || r.kind === 'composer' || r.kind === 'fcomments') {
+    if (isOverlayRow(r)) {
       overlayLocal.push(j);
     }
   }
@@ -193,6 +193,10 @@ export function buildBlockLayout(blocks: readonly FileBlock[]): BlockLayout {
         if (r.comments.some((c) => c.line === line && (!side || !c.side || c.side === side))) {
           fallbackComment = base + j;
         }
+      } else if (fallbackComment < 0 && r.kind === 'ai') {
+        if (r.line === line && (!side || !r.side || r.side === side)) {
+          fallbackComment = base + j;
+        }
       }
     }
     return fallbackComment >= 0 ? fallbackComment : base;
@@ -325,4 +329,20 @@ export function hunkRowNear(l: Pick<BlockLayout, 'rowAtIdx' | 'findNextHunk'>, i
   let i = l.rowAtIdx(idx)?.kind === 'file' ? l.findNextHunk(idx, 1) : idx;
   for (let r = l.rowAtIdx(i); r && r.kind !== 'file'; r = l.rowAtIdx(--i)) if (r.kind === 'hunk') return r;
   return null;
+}
+
+/** Whether a mounted diff row must be observed by ResizeObserver.
+ *  - Overlay rows (comments, composers, inline AI review cards) always vary in
+ *    height (expand, edit, wrap) and must ALWAYS be measured, even in unwrapped
+ *    desktop mode.
+ *  - When any overlay exists in the diff layout, mounted code/header rows must
+ *    also be observed so zoom levels or custom font scales never cause `.drow-overlay`
+ *    absolute `top` offsets to drift away from the actual DOM rows. */
+export function shouldObserveDiffRow(opts: {
+  wrapLines: boolean;
+  isMobile: boolean;
+  isOverlay: boolean;
+  hasOverlays: boolean;
+}): boolean {
+  return opts.isOverlay || opts.wrapLines || opts.isMobile || opts.hasOverlays;
 }

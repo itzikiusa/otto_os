@@ -102,6 +102,28 @@ pub struct Settled {
     pub incomplete: bool,
 }
 
+/// Per-batch reviewer attribution supplied to [`settle_with_context`] so every
+/// verified and recovered comment retains its real originating reviewer, lens,
+/// actual report timestamp/order at ingestion, diff side, and reviewed revision
+/// (OT-15.06, OT-15.15, OT-15.21).
+#[derive(Debug, Clone, Default)]
+pub struct BatchAttribution {
+    pub reviewer: String,
+    pub lens: Option<String>,
+    pub default_side: Option<String>,
+    pub reviewed_revision: Option<String>,
+    /// Base revision SHA (used when a claim targets the `old`/deleted side).
+    pub base_revision: Option<String>,
+    /// Actual ingestion/report timestamp (RFC-3339) recorded when this batch
+    /// reported, ordered before promotion time or batch index (OT-15.06).
+    pub reported_at: Option<String>,
+    /// Monotonic ingestion sequence assigned as each reviewer reports (OT-15.06).
+    pub ingestion_seq: Option<u32>,
+    /// Per-claim structured metadata aligned 1:1 with the batch's findings so
+    /// opposite-side/revision claims never need magic text tags (OT-15.21).
+    pub claim_meta: Vec<crate::session::RawClaimMeta>,
+}
+
 /// Settle the summarizer's comments against the raw reviewer batches.
 /// `fallback_cause` is `Some` when the managed verifier failed and `parsed`
 /// is the deterministic floor (deduped + ranked, never verified).
@@ -114,13 +136,140 @@ pub fn settle(
     batches: &[Vec<ReviewFinding>],
     fallback_cause: Option<&str>,
 ) -> Settled {
+    settle_with_context(parsed, batches, &[], fallback_cause)
+}
+
+fn is_earlier_claim(
+    candidate: &crate::fallback::FallbackClaimContext,
+    current: &crate::fallback::FallbackClaimContext,
+) -> bool {
+    match (
+        candidate.reported_at.as_deref(),
+        current.reported_at.as_deref(),
+    ) {
+        (Some(a), Some(b)) if a != b => return a < b,
+        _ => {}
+    }
+    candidate.report_order.unwrap_or(u32::MAX) < current.report_order.unwrap_or(u32::MAX)
+}
+
+/// Context-aware twin of [`settle`] that preserves originating reviewer, lens,
+/// report order, diff side, and reviewed revision on both verified and
+/// recovered-omitted comments (OT-15.06, OT-15.15, OT-15.21).
+pub fn settle_with_context(
+    mut parsed: Vec<DraftComment>,
+    batches: &[Vec<ReviewFinding>],
+    batch_meta: &[BatchAttribution],
+    fallback_cause: Option<&str>,
+) -> Settled {
     let total: usize = batches.iter().map(Vec::len).sum();
-    let (unreadable, parsed): (Vec<DraftComment>, Vec<DraftComment>) =
-        parsed.into_iter().partition(DraftComment::unreadable);
-    let skipped_note = unreadable_note(&unreadable, parsed.len() + unreadable.len());
+    let (unreadable, mut readable): (Vec<DraftComment>, Vec<DraftComment>) =
+        parsed.drain(..).partition(DraftComment::unreadable);
+    let skipped_note = unreadable_note(&unreadable, readable.len() + unreadable.len());
+
+    // Build lookup from raw claim id -> (batch_idx, claim_idx, metadata)
+    let mut claim_ctx_by_id: std::collections::HashMap<
+        String,
+        (usize, usize, crate::fallback::FallbackClaimContext),
+    > = std::collections::HashMap::with_capacity(total);
+    for (b, batch) in batches.iter().enumerate() {
+        let attr = batch_meta.get(b);
+        for (j, f) in batch.iter().enumerate() {
+            let sid = raw_claim_id(b, j);
+            let cm = attr.and_then(|a| a.claim_meta.get(j));
+            let reviewer = attr
+                .map(|a| a.reviewer.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let lens = f.lens.clone().filter(|s| !s.trim().is_empty()).or_else(|| {
+                attr.and_then(|a| a.lens.clone())
+                    .filter(|s| !s.trim().is_empty())
+            });
+            let diff_side = cm
+                .and_then(|m| m.diff_side.clone())
+                .or_else(|| crate::fallback::infer_diff_side(f.lens.as_deref(), &f.body))
+                .or_else(|| attr.and_then(|a| a.default_side.clone()));
+            let reviewed_revision = cm
+                .and_then(|m| m.reviewed_revision.clone())
+                .or_else(|| crate::fallback::infer_reviewed_revision(f.lens.as_deref(), &f.body))
+                .or_else(|| {
+                    if diff_side.as_deref() == Some("old") {
+                        attr.and_then(|a| {
+                            a.base_revision
+                                .clone()
+                                .or_else(|| a.reviewed_revision.clone())
+                        })
+                    } else {
+                        attr.and_then(|a| a.reviewed_revision.clone())
+                    }
+                });
+            let reported_at = cm
+                .and_then(|m| m.reported_at.clone())
+                .or_else(|| attr.and_then(|a| a.reported_at.clone()));
+            let report_order = cm
+                .and_then(|m| m.report_order)
+                .or_else(|| {
+                    attr.and_then(|a| a.ingestion_seq)
+                        .map(|seq| seq.saturating_mul(1000).saturating_add(j as u32))
+                })
+                .or(Some((b * 1000 + j) as u32));
+            let trigger_condition = cm.and_then(|m| m.trigger_condition.clone());
+            let ctx = crate::fallback::FallbackClaimContext {
+                source_id: Some(sid.clone()),
+                reviewer,
+                lens,
+                report_order,
+                reported_at,
+                diff_side,
+                reviewed_revision,
+                disposition: Some(UNVERIFIED.to_string()),
+                trigger_condition,
+            };
+            claim_ctx_by_id.insert(sid, (b, j, ctx));
+        }
+    }
+
+    // Backfill real reviewer, lens, report order/time, side & revision onto each draft.
+    for c in &mut readable {
+        let mut best: Option<&crate::fallback::FallbackClaimContext> = None;
+        for sid in &c.source_ids {
+            if let Some((_, _, ctx)) = claim_ctx_by_id.get(sid) {
+                if best.is_none_or(|cur| is_earlier_claim(ctx, cur)) {
+                    best = Some(ctx);
+                }
+            }
+        }
+        if let Some(ctx) = best {
+            if c.produced_by_agent.is_none() {
+                c.produced_by_agent = ctx.reviewer.clone();
+            }
+            if c.source_lens.is_none() {
+                c.source_lens = ctx.lens.clone();
+            }
+            if c.category.is_none() {
+                c.category = ctx.lens.clone();
+            }
+            if c.report_order.is_none() {
+                c.report_order = ctx.report_order;
+            }
+            if c.reported_at.is_none() {
+                c.reported_at = ctx.reported_at.clone();
+            }
+            if c.diff_side.is_none() {
+                c.diff_side = ctx.diff_side.clone();
+            }
+            if c.reviewed_revision.is_none() {
+                c.reviewed_revision = ctx.reviewed_revision.clone();
+            }
+            if c.trigger_condition.is_none() {
+                c.trigger_condition = ctx.trigger_condition.clone();
+            }
+        }
+    }
+
     if let Some(cause) = fallback_cause {
         let why = format!("the final verifier did not run ({cause})");
-        let comments: Vec<_> = parsed.into_iter().map(|c| mark(c, &why)).collect();
+        let comments: Vec<_> = readable.into_iter().map(|c| mark(c, &why)).collect();
         return Settled {
             unverified: comments.len(),
             notes: vec![format!(
@@ -138,17 +287,17 @@ pub fn settle(
         .flat_map(|(b, f)| (0..f.len()).map(move |j| raw_claim_id(b, j)))
         .collect();
     let exact = crate::engine::verifier_covers_claims(
-        &parsed,
+        &readable,
         &batches.iter().map(Vec::len).collect::<Vec<_>>(),
     );
-    let covered: HashSet<&String> = parsed
+    let covered: HashSet<&String> = readable
         .iter()
         .filter(|c| c.verification_complete())
         .flat_map(|c| c.source_ids.iter())
         .filter(|id| expected.contains(*id))
         .collect();
     let accounted = covered.len();
-    let mut notes: Vec<String> = parsed
+    let mut notes: Vec<String> = readable
         .iter()
         .filter(|c| c.suppressed())
         .map(|c| {
@@ -160,26 +309,35 @@ pub fn settle(
             )
         })
         .collect();
-    let uncovered: Vec<Vec<ReviewFinding>> = batches
-        .iter()
-        .enumerate()
-        .map(|(b, f)| {
-            f.iter()
-                .enumerate()
-                .filter(|(j, _)| !covered.contains(&raw_claim_id(b, *j)))
-                .map(|(_, f)| f.clone())
-                .collect()
+    let mut omitted: Vec<(ReviewFinding, crate::fallback::FallbackClaimContext)> = Vec::new();
+    for (b, batch) in batches.iter().enumerate() {
+        for (j, f) in batch.iter().enumerate() {
+            let sid = raw_claim_id(b, j);
+            if !covered.contains(&sid) {
+                let ctx = claim_ctx_by_id
+                    .get(&sid)
+                    .map(|(_, _, c)| c.clone())
+                    .unwrap_or_else(|| crate::fallback::FallbackClaimContext {
+                        source_id: Some(sid),
+                        ..Default::default()
+                    });
+                omitted.push((f.clone(), ctx));
+            }
+        }
+    }
+    let why = "the final verifier did not account for this claim";
+    let carried: Vec<DraftComment> = crate::fallback::recover_omitted_claims(&omitted, why)
+        .into_iter()
+        .map(|mut c| {
+            if !is_unverified(&c.body) {
+                c.body = format!("{UNVERIFIED_MARK}{}", c.body);
+            }
+            c.disposition = Some(UNVERIFIED.into());
+            c
         })
         .collect();
-    let why = "the final verifier did not account for this claim";
-    let carried: Vec<DraftComment> = crate::engine::draft_comments_from_json(
-        &crate::fallback::deterministic_summary(&uncovered),
-    )
-    .unwrap_or_default()
-    .into_iter()
-    .map(|c| mark(c, why))
-    .collect();
-    let mut comments: Vec<DraftComment> = parsed.into_iter().filter(|c| !c.suppressed()).collect();
+    let mut comments: Vec<DraftComment> =
+        readable.into_iter().filter(|c| !c.suppressed()).collect();
     if total > 0 {
         notes.push(format!(
             "{COVERAGE_NOTE_PREFIX}{accounted} of {total} reviewer claims verified{}",

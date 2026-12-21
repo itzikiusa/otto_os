@@ -14,6 +14,7 @@
 //! the persistence op all happen under it, so they agree on order; DB writes
 //! run on a per-session persister task fed in that order.
 
+pub mod account_governance;
 mod admission;
 mod archive;
 mod attachments;
@@ -22,6 +23,7 @@ mod auto_close;
 mod child_question;
 mod children;
 mod client_calls;
+mod context_usage;
 pub mod council;
 mod delegation;
 mod digest;
@@ -31,6 +33,42 @@ pub use secret_request::{answer_secret_request, pending_secret_requests};
 mod descendants;
 mod fresh;
 mod handoff;
+pub mod handoff_transfer;
+pub use account_governance::{
+    attribute_native_login_failure, compare_account_quotas, diff_native_profile_overrides,
+    evaluate_account_health_probes, evaluate_fallback_billing, evaluate_workspace_account_pin,
+    identify_affected_jobs, migrate_jobs_and_retire_account, record_quota_probe,
+    rename_account_display_name, report_adapter_executable, report_all_adapter_executables,
+    report_configured_adapter_executable, resolve_account_by_alias, AccountBoundJob,
+    AccountGovernanceState, AccountGovernanceStore, AccountHealthComposite, AccountLifecycleStatus,
+    AccountPinVerdict, AccountProbeReport, AccountProfileEntry, AccountQuotaComparisonRow,
+    AccountQuotaSnapshot, AccountRetirementError, AccountRetirementReceipt,
+    AdapterExecutableReport, AffectedJobEntry, AliasRenameResult, BillingArrangement,
+    BillingBoundarySeverity, CatalogProbeResult, CatalogProbeStatus, ConfiguredAdapterEntry,
+    ExecutableResolutionSource, FallbackBillingFlag, FallbackBillingProfile, JobImpactSeverity,
+    JobKind, JobMigrationRecord, LoginFailureCategory, NativeLoginFailureRecord,
+    ProfileChangeAction, ProfileChangeImpactReport, ProfileNonSecretSettings,
+    ProfileOverrideReport, ProfileSettingOverride, ProviderAccountAliasRecord, QuotaFreshness,
+    SignInProbeResult, SignInProbeStatus, WorkspaceAccountDecision, WorkspaceAccountPinPolicy,
+};
+pub use fresh::{SwitchPreviewReq, SwitchPreviewResp, SwitchTransferOptions};
+pub use handoff::{
+    build_with_options as build_handoff_with_options, destination_allowance, estimate_tokens,
+    estimate_tokens_for_destination, estimate_tokens_with_bpe_or_fallback,
+    estimate_tokens_with_tokenizer, model_context_window, model_supports_vision,
+    pinned_decisions_from_meta, resolve_destination_tokenizer, BlockedImageReattach, BpeVocabulary,
+    DestinationAllowance, DestinationTarget, DestinationTokenizer, HandoffBudgetReport,
+    HandoffOptions, HandoffPlan, OmittedPinnedDecision, OmittedTurnPreview, PinnedDecision,
+    PinnedOverflowPolicy, ReattachedImageRef, TokenizerEstimate, TurnImageRef,
+    BUDGET_TOKENS as DEFAULT_HANDOFF_BUDGET_TOKENS, DEFAULT_CONTEXT_WINDOW_TOKENS,
+    HANDOFF_WINDOW_DIVISOR, MAX_HANDOFF_TOKENS, MAX_OUTPUT_HEADROOM_TOKENS, MIN_HANDOFF_TOKENS,
+};
+pub use handoff_transfer::{
+    export_conversation_history, preview_account_handoff, trace_account_lineage,
+    AccountHandoffPreview, AccountHandoffPreviewRequest, AccountHistorySegment, AccountHop,
+    AccountHopKind, AccountIdentity, AccountLineageTrace, ExportedAccountLabel,
+    ExportedConversationHistory, ExportedTurnRecord,
+};
 mod held_adopt;
 pub use held_adopt::Adopted;
 mod held_proc;
@@ -43,19 +81,43 @@ mod paging;
 mod peers;
 mod persister;
 mod projection;
+mod prompt_submission;
 mod provider_lists;
+pub mod provider_negotiation;
+pub use provider_negotiation::{
+    apply_in_place_ack, apply_reasoning_acknowledgement, compare_subagent_tool_availability,
+    compare_time_to_first_useful_response, confirm_effort_mapping, detect_removed_scheduled_model,
+    mark_reasoning_unacknowledged, propose_effort_mapping, record_reasoning_request,
+    request_in_place_change, suggest_equivalent_models, CatalogModelDescriptor,
+    ConfiguredProviderSlot, DisqualifiedModelCandidate, EffortMappingDirection,
+    EffortMappingOutcome, EffortMappingProposal, EquivalentModelReport, EquivalentModelSuggestion,
+    FirstUsefulResponseSample, InPlaceAdapterAck, InPlaceChangeOutcome, InPlaceChangeRequest,
+    InPlaceSessionState, ModelModality, ModelTier, PendingInPlaceChange, ProviderLatencySummary,
+    ProviderToolSurface, ReasoningAckRecord, ReasoningAckStatus, ResponseSampleOutcome,
+    ScheduledModelBinding, ScheduledModelLaunchCheck, ScheduledModelStatus,
+    SubagentToolCandidateReport, SubagentToolComparisonReport, SubagentToolRequirements,
+};
+pub mod rehearsal;
 mod steer;
 use steer::steer_turn;
+mod step_apply;
+use step_apply::apply_step_opts;
+#[cfg(test)]
+use step_apply::provider_ready;
+use step_apply::{apply_step, apply_step_with_activity};
+mod recovery;
 mod reopen;
 mod request_ids;
 mod retention;
 mod secret_request;
 mod selection;
 mod swarm_resume;
+pub mod switch_controls;
 mod task_stop;
 mod unattended;
 mod usage_hook;
 mod workspace_text;
+mod worktree_writers;
 pub use admission::{HANDSHAKE_TIMEOUT, MAX_QUEUED_BYTES, MAX_QUEUED_PROMPTS};
 pub use archive::settle_archived_entity_json;
 use attachments::DecodedAttachment;
@@ -64,15 +126,37 @@ pub use loop_guard::{
     PAUSED_QUEUED,
 };
 use persister::{channel as persist_channel, persister, PersistOp, PersistSender};
+pub use rehearsal::{
+    builtin_fixtures_for, validate_question_payload, ActiveAdapterRecord, AdapterActivationGate,
+    AdapterCandidate, CapabilityId, ContractMismatch, DriverBuilder, EventExpectation,
+    FixtureLaunch, FixtureResult, FixtureStep, JsonFieldExpectation, MismatchKind,
+    ProviderInteractionFixture, QuestionWireContract, QuestionWireFormat, RehearsalOutcome,
+    RehearsalReceipt, RehearsalReport, UpgradeRehearsalRunner,
+};
 use request_ids::RequestIds;
 pub use retention::{retain_stamp, RETAIN_UNTIL_KEY};
 pub use selection::check_effort;
+pub use switch_controls::{
+    evaluate_provider_switch_controls, extract_control_requirements, known_adapter_profiles,
+    ControlKind, ControlRequirement, ControlSupport, McpDeliverySupport,
+    PreservedConversationState, ProviderCapabilities, ProviderSwitchCheck, ProviderSwitchConflict,
+    ProviderSwitchOutcome, UnmetControl, PROVIDER_SWITCH_CONFLICT_CODE, REQUIRED_CONTROLS_META_KEY,
+};
 pub use task_stop::{TaskStopAllResp, TaskStopEntry, TaskStopOutcome, TaskStopResp};
 pub use unattended::{
     Ended, SettledTurn, TurnOpts, AUTO_TURN_GRACE, BACKGROUND_LIMIT, RESUME_REFUSED,
 };
+pub use worktree_writers::{
+    competing_writers_notice, delegated_worktree_notice, delegated_worktree_task_context,
+    detect_competing_writers, is_writable_session, resolve_worktree_identity, CompetingWriter,
+    CompetingWriterPolicy, CompetingWritersReport, DelegatedPeerOutcome,
+    DelegatedWorktreeProvisionResult, DelegatedWorktreeProvisioner, DelegatedWorktreeRecord,
+    DelegatedWorktreeRequest, WorktreeIdentity, WorktreeProvisionFallbackCode,
+    COMPETING_WRITERS_META_KEY, COMPETING_WRITER_POLICY_META_KEY, DELEGATED_BRANCH_PREFIX,
+    DELEGATED_WORKTREE_META_KEY, WORKTREE_ISOLATION_META_KEY,
+};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -81,18 +165,18 @@ use chrono::Utc;
 use dashmap::DashMap;
 use otto_core::agent_runtime::{
     ApprovalDecision, Attachment, CancelReason, ContextHandoff, CreateRuntimeSessionReq,
-    PlanArtifact, PromptDelivery, ProviderFailure, ProviderSession, ProviderSessionStatus,
-    ProviderThread, ProviderTurn, ProviderTurnStatus, QueuedPrompt, ResponseCapability,
-    RuntimeEvent, RuntimeEventBody, RuntimePromptReq, RuntimePromptResp, RuntimeReplay,
-    RuntimeRequest, RuntimeRequestStatus, RuntimeSession, RuntimeSessionStatus, TurnItem,
-    TurnItemKind, TurnItemStatus, TurnOrigin, TurnTerminalStatus, TurnTokenUsage,
+    PromptDelivery, ProviderFailure, ProviderSession, ProviderSessionStatus, ProviderThread,
+    ProviderTurn, ProviderTurnStatus, QueuedPrompt, ResponseCapability, RuntimeEvent,
+    RuntimeEventBody, RuntimePromptReq, RuntimePromptResp, RuntimeReplay, RuntimeRequest,
+    RuntimeRequestStatus, RuntimeSession, RuntimeSessionStatus, TurnItem, TurnItemKind,
+    TurnItemStatus, TurnOrigin, TurnTerminalStatus,
 };
 use otto_core::{new_id, Error, Id, Result};
 use otto_state::{AgentRuntimeRepo, NewRuntimeSession};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::driver::{
-    item, ChildSignal, DriverEvent, DriverFactory, DriverStep, LaunchContext, StructuredDriver,
+    item, DriverEvent, DriverFactory, DriverStep, LaunchContext, StructuredDriver,
 };
 use crate::host::RuntimeHost;
 use crate::process::{
@@ -181,8 +265,103 @@ const K_ITEM: &str = "turn_item";
 const K_REQUEST: &str = "runtime_request";
 const K_PLAN: &str = "plan";
 const K_QUEUE: &str = "queue";
+const K_SUBMISSIONS: &str = "submission_receipts";
+const K_INFLIGHT_QUEUE: &str = "inflight_queue";
 const K_COMMANDS: &str = "commands";
 const K_MCP: &str = "mcp_servers";
+
+const MAX_SUBMISSION_RECEIPTS: usize = 1024;
+
+/// Deterministic 128-bit fingerprint binding a client `submission_id` to the
+/// complete prompt payload (text, every image/file attachment, provider,
+/// account, model, effort, access mode, fresh_context, delivery, plan) so a
+/// retry with edited content or added attachments is never silently swallowed
+/// under an earlier receipt (OT-03.01).
+pub(super) fn prompt_payload_fingerprint(req: &RuntimePromptReq) -> String {
+    fn fnv_update(mut h: u64, bytes: &[u8]) -> u64 {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        h
+    }
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    let mut feed = |tag: &[u8], data: &[u8]| {
+        h1 = fnv_update(h1, tag);
+        h1 = fnv_update(h1, &(data.len() as u64).to_le_bytes());
+        h1 = fnv_update(h1, data);
+        h2 = fnv_update(h2, data);
+        h2 = fnv_update(h2, tag);
+        h2 = fnv_update(h2, &(data.len() as u64).to_be_bytes());
+    };
+    feed(b"text", req.text.as_bytes());
+    feed(
+        b"provider",
+        req.provider.as_deref().unwrap_or("").as_bytes(),
+    );
+    feed(
+        b"account",
+        req.account_id.as_deref().unwrap_or("").as_bytes(),
+    );
+    feed(b"model", req.model.as_deref().unwrap_or("").as_bytes());
+    feed(b"effort", req.effort.as_deref().unwrap_or("").as_bytes());
+    feed(
+        b"access",
+        req.access_mode.map(|a| a.as_str()).unwrap_or("").as_bytes(),
+    );
+    feed(b"fresh", &[u8::from(req.fresh_context)]);
+    feed(b"plan", &[u8::from(req.plan)]);
+    feed(b"delivery", format!("{:?}", req.delivery).as_bytes());
+    for img in &req.images {
+        feed(b"img_mime", img.mime.as_bytes());
+        feed(b"img_name", img.name.as_deref().unwrap_or("").as_bytes());
+        feed(b"img_data", img.data_base64.as_bytes());
+    }
+    for file in &req.files {
+        feed(b"file_mime", file.mime.as_bytes());
+        feed(b"file_name", file.name.as_bytes());
+        feed(b"file_data", file.data_base64.as_bytes());
+    }
+    format!("{h1:016x}{h2:016x}")
+}
+
+/// Persisted submission receipt entry for restart-safe idempotency (OT-03.01).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct StoredSubmissionReceipt {
+    pub(super) resp: RuntimePromptResp,
+    pub(super) payload_fingerprint: String,
+    pub(super) recorded_at_ms: i64,
+}
+
+/// Durable per-session submission ledger stored in `runtime_entities` under
+/// [`K_SUBMISSIONS`] so accepted direct submissions survive daemon restart
+/// and eviction uncertainty is reported explicitly (OT-03.01).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct PersistedSubmissionLedger {
+    #[serde(default)]
+    pub(super) receipts: HashMap<String, StoredSubmissionReceipt>,
+    #[serde(default)]
+    pub(super) order: VecDeque<String>,
+    #[serde(default)]
+    pub(super) evicted_count: u64,
+}
+
+/// Authoritative status for a client-generated `submission_id` (OT-03.01).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PromptSubmissionStatus {
+    pub submission_id: String,
+    /// `"pending"`, `"delivered"`, `"queued"`, `"expired"`, or `"not_found"`.
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queued_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload_fingerprint: Option<String>,
+}
 
 /// A queued message as persisted: the whole prompt (its images / files
 /// too), so it goes out unchanged after a restart.
@@ -199,6 +378,14 @@ struct QueuedRecord {
     /// until a person retries, edits or removes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// Prerequisite queued-message IDs that must complete cleanly before this
+    /// record may drain (OT-03.04). Persisted across disconnects and restarts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    depends_on: Vec<Id>,
+    /// Client-assigned stable submission ID for idempotent retries and
+    /// authoritative delivery reconciliation (OT-03.01).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    submission_id: Option<String>,
 }
 
 impl QueuedRecord {
@@ -286,6 +473,24 @@ pub(super) struct ActiveTurn {
     /// Inactivity allowance that triggered the stop, before the provider
     /// closes its tools or acknowledges the interrupt.
     pub(super) stalled_after: Option<Duration>,
+    /// Monotonic start timestamp for measuring time-to-first-useful-response (OT-04.23).
+    pub(super) started_at: Instant,
+    /// Whether this turn has already recorded its first useful output sample (OT-04.23).
+    pub(super) first_useful_recorded: bool,
+}
+
+/// Deferred commit record for [`TurnContextHook`] held on [`State`] until
+/// stdin writes for the turn (or its deferred `dispatch_turn`) succeed
+/// (OT-07.02, OT-07.15).
+pub(super) struct PendingTurnContextCommit {
+    pub(super) turn_id: Id,
+    pub(super) hook: Arc<dyn TurnContextHook>,
+    pub(super) session_id: Id,
+    pub(super) workspace_id: Id,
+    pub(super) turn_number: u64,
+    pub(super) delivery_token: Option<String>,
+    pub(super) omission_token: Option<String>,
+    pub(super) awaiting_dispatch: bool,
 }
 
 pub(super) struct State {
@@ -300,6 +505,9 @@ pub(super) struct State {
     staging_selection: bool,
     /// A provider switch in flight: what its first prompt hands over (`fresh.rs`).
     pub(super) handoff: Option<ContextHandoff>,
+    /// Most recent interrupted provider switch conflict diagnostic (`switch_controls.rs`).
+    pub(super) last_switch_conflict: Option<switch_controls::ProviderSwitchConflict>,
+    pub(super) pending_context_commit: Option<PendingTurnContextCommit>,
     ring: EventRing,
     pub(super) proj: Projection,
     pub(super) turn: Option<ActiveTurn>,
@@ -343,9 +551,56 @@ pub(super) struct State {
     /// Background work ended with no turn running: the agent may start its
     /// own turn within `unattended::AUTO_TURN_GRACE`.
     background_ended_idle_at: Option<Instant>,
+    /// Recent accepted submission receipts keyed by client `submission_id` for
+    /// idempotent retries and authoritative delivery reconciliation (OT-03.01).
+    pub(super) submission_receipts: HashMap<String, StoredSubmissionReceipt>,
+    pub(super) submission_order: VecDeque<String>,
+    pub(super) submission_evicted_count: u64,
+    /// Durable association between a dequeued prerequisite record and its
+    /// active turn so async dispatch refusal or timeout restores it to the
+    /// queue before kicking dependents (OT-03.04).
+    pub(in crate::runtime) active_queue_prereq: Option<(drain::QueuedTurn, QueuedRecord)>,
+    /// Requested vs adapter-acknowledged reasoning effort records per turn (OT-04.11).
+    pub(super) reasoning_acks: HashMap<Id, provider_negotiation::ReasoningAckRecord>,
+    /// Pending live in-place model change awaiting wire acknowledgement (OT-04.26).
+    pub(super) pending_model_switch: Option<provider_negotiation::PendingInPlaceChange>,
+    pub(super) in_place_state: Option<provider_negotiation::InPlaceSessionState>,
 }
 
 impl State {
+    /// Record an accepted submission receipt under `submission_id` and persist
+    /// the bounded ledger so status/idempotency survive daemon restart (OT-03.01).
+    pub(in crate::runtime) fn record_submission_receipt(
+        &mut self,
+        persist: &PersistSender,
+        sid: String,
+        payload_fingerprint: String,
+        resp: RuntimePromptResp,
+    ) {
+        if !self.submission_receipts.contains_key(&sid) {
+            self.submission_order.push_back(sid.clone());
+            while self.submission_order.len() > MAX_SUBMISSION_RECEIPTS {
+                if let Some(old) = self.submission_order.pop_front() {
+                    self.submission_receipts.remove(&old);
+                    self.submission_evicted_count = self.submission_evicted_count.saturating_add(1);
+                }
+            }
+        }
+        self.submission_receipts.insert(
+            sid,
+            StoredSubmissionReceipt {
+                resp,
+                payload_fingerprint,
+                recorded_at_ms: Utc::now().timestamp_millis(),
+            },
+        );
+        let ledger = PersistedSubmissionLedger {
+            receipts: self.submission_receipts.clone(),
+            order: self.submission_order.clone(),
+            evicted_count: self.submission_evicted_count,
+        };
+        let _ = persist.send(PersistOp::Submissions(self.session.last_sequence, ledger));
+    }
     /// When the oldest held streaming upsert is due.
     fn held_deadline(&self, window: Duration) -> Option<Instant> {
         self.held
@@ -385,12 +640,50 @@ pub(super) struct Live {
     /// A pre-admitted machine place for the next spawn (`TurnOpts::permit`,
     /// or the create's `meta.admission_permit`, stripped before the row).
     permit: Mutex<Option<String>>,
+    /// Submissions currently in-flight (`submission_id -> payload_fingerprint`)
+    /// recorded BEFORE acquiring `prompt_lock` so concurrent `submission_status`
+    /// queries return `"pending"` instead of `"not_found"` (OT-03.01).
+    in_flight_submissions: Mutex<HashMap<String, String>>,
 }
 
 impl Live {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+/// Staged turn-context payload produced right before a real outbound turn
+/// prompt is dispatched to a driver (OT-07.02, OT-07.15).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StagedTurnContext {
+    pub prompt_prefix: Option<String>,
+    pub omitted_sections: Vec<String>,
+    pub delivery_token: Option<String>,
+    pub omission_token: Option<String>,
+}
+
+/// Zero-dependency host hook invoked by [`AgentRuntime`] around real outbound
+/// turn dispatches so decision deltas (OT-07.02) and one-turn omissions
+/// (OT-07.15) stage before send and commit ONLY after driver send succeeds.
+pub trait TurnContextHook: Send + Sync + 'static {
+    fn stage_turn(
+        &self,
+        session_id: &str,
+        workspace: &otto_core::domain::Workspace,
+        viewer_id: Option<&str>,
+        cwd: &str,
+        provider: &str,
+        turn_number: u64,
+    ) -> StagedTurnContext;
+
+    fn commit_turn(
+        &self,
+        session_id: &str,
+        workspace_id: &str,
+        turn_number: u64,
+        delivery_token: Option<&str>,
+        omission_token: Option<&str>,
+    );
 }
 
 pub(super) struct Inner {
@@ -405,11 +698,25 @@ pub(super) struct Inner {
     loading: otto_core::keyed_lock::KeyedLocks<Id>,
     /// Where settled turns' token usage goes (`usage_hook`); unset = nowhere.
     usage: std::sync::OnceLock<Arc<otto_usage::UsageEngine>>,
+    spend_check: std::sync::OnceLock<Arc<otto_sessions::manager::SpendCheck>>,
+    /// Host-installed isolated worktree provisioner (`worktree_writers`).
+    worktree_provisioner:
+        std::sync::OnceLock<Arc<dyn worktree_writers::DelegatedWorktreeProvisioner>>,
     /// Agent-to-agent prompts per linked group since a person's last one.
     loop_guard: loop_guard::LoopGuard,
     /// The armed "Resume at reset" timer per session; its lock makes a
     /// timer's check-and-clear atomic against a re-arm or cancel.
     resume_timers: tokio::sync::Mutex<HashMap<Id, tokio::task::AbortHandle>>,
+    /// Per-adapter control capability overrides for provider switch checks (`switch_controls.rs`).
+    adapter_capabilities: DashMap<String, switch_controls::ProviderCapabilities>,
+    /// Upgrade rehearsal & activation gate when installed (OT-04.03).
+    activation_gate: Option<Arc<rehearsal::AdapterActivationGate>>,
+    /// Durable account governance store (quotas, workspace pins, aliases,
+    /// retirement/migration, login failures, adapter commands, settings diffs,
+    /// latency samples, billing arrangements; OT-04.06..04.25).
+    governance: Arc<account_governance::AccountGovernanceStore>,
+    /// Optional host-supplied turn-context hook (OT-07.02, OT-07.15).
+    turn_context_hook: std::sync::RwLock<Option<Arc<dyn TurnContextHook>>>,
 }
 
 /// Cheap to clone.
@@ -425,6 +732,38 @@ impl AgentRuntime {
         drivers: Arc<dyn DriverFactory>,
         config: RuntimeConfig,
     ) -> Self {
+        Self::new_with_parts(repo, host, drivers, config, None, None)
+    }
+
+    /// Construct a runtime whose driver creation is governed by `gate`
+    /// (`daemon_runtime` uses this so all live spawns pass through
+    /// [`rehearsal::AdapterActivationGate`], OT-04.03).
+    pub fn with_activation_gate(
+        repo: AgentRuntimeRepo,
+        host: Arc<dyn RuntimeHost>,
+        gate: Arc<rehearsal::AdapterActivationGate>,
+        config: RuntimeConfig,
+    ) -> Self {
+        let drivers: Arc<dyn DriverFactory> = gate.clone();
+        let gov_path = config
+            .holders_dir
+            .as_ref()
+            .and_then(|d| d.parent())
+            .map(|p| p.join("account-governance.json"));
+        Self::new_with_parts(repo, host, drivers, config, Some(gate), gov_path)
+    }
+
+    fn new_with_parts(
+        repo: AgentRuntimeRepo,
+        host: Arc<dyn RuntimeHost>,
+        drivers: Arc<dyn DriverFactory>,
+        config: RuntimeConfig,
+        activation_gate: Option<Arc<rehearsal::AdapterActivationGate>>,
+        governance_path: Option<PathBuf>,
+    ) -> Self {
+        let governance = Arc::new(account_governance::AccountGovernanceStore::open(
+            governance_path,
+        ));
         Self {
             inner: Arc::new_cyclic(|me| Inner {
                 me: me.clone(),
@@ -436,296 +775,368 @@ impl AgentRuntime {
                 live: DashMap::new(),
                 loading: otto_core::keyed_lock::KeyedLocks::new(),
                 usage: std::sync::OnceLock::new(),
+                spend_check: std::sync::OnceLock::new(),
+                worktree_provisioner: std::sync::OnceLock::new(),
                 loop_guard: Default::default(),
                 resume_timers: Default::default(),
+                adapter_capabilities: DashMap::new(),
+                activation_gate,
+                governance,
+                turn_context_hook: std::sync::RwLock::new(None),
             }),
         }
     }
 
+    pub fn set_spend_check(&self, check: Arc<otto_sessions::manager::SpendCheck>) {
+        let _ = self.inner.spend_check.set(check);
+    }
+
+    /// Install or replace the runtime's [`TurnContextHook`] (OT-07.02, OT-07.15).
+    pub fn set_turn_context_hook(&self, hook: Arc<dyn TurnContextHook>) {
+        *self
+            .inner
+            .turn_context_hook
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    /// Builder-style variant of [`Self::set_turn_context_hook`] (OT-07.02, OT-07.15).
+    pub fn with_turn_context_hook(self, hook: Arc<dyn TurnContextHook>) -> Self {
+        self.set_turn_context_hook(hook);
+        self
+    }
+
+    /// Read the installed [`TurnContextHook`], if any.
+    pub(crate) fn turn_context_hook(&self) -> Option<Arc<dyn TurnContextHook>> {
+        self.inner
+            .turn_context_hook
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Access the runtime's [`rehearsal::AdapterActivationGate`] when installed (OT-04.03).
+    pub fn activation_gate(&self) -> Option<&Arc<rehearsal::AdapterActivationGate>> {
+        self.inner.activation_gate.as_ref()
+    }
+
+    /// Access the runtime's [`account_governance::AccountGovernanceStore`] (OT-04.06..04.25).
+    pub fn governance(&self) -> &Arc<account_governance::AccountGovernanceStore> {
+        &self.inner.governance
+    }
+
+    /// Rehearse (and optionally activate) a staged CLI candidate executable
+    /// through the runtime's [`rehearsal::AdapterActivationGate`] (OT-04.03).
+    pub fn rehearse_staged_cli(
+        &self,
+        provider: otto_core::agent_runtime::RuntimeProvider,
+        candidate_version: impl Into<String>,
+        executable_path: impl Into<String>,
+        probe_live_binary: bool,
+        activate: bool,
+    ) -> Result<rehearsal::RehearsalReport> {
+        let gate = self.inner.activation_gate.as_ref().ok_or_else(|| {
+            Error::Invalid("adapter activation gate is not installed on this runtime".into())
+        })?;
+        Ok(gate.rehearse_staged_cli(
+            provider,
+            candidate_version,
+            executable_path,
+            probe_live_binary,
+            activate,
+        ))
+    }
+
+    /// Collect live queued prompts across loaded sessions for an account impact
+    /// preview (OT-04.16).
+    pub fn live_account_queued_jobs(
+        &self,
+        provider: &str,
+        account_id: &str,
+    ) -> Vec<AccountBoundJob> {
+        let mut out = Vec::new();
+        for entry in self.inner.live.iter() {
+            let st = entry.value().lock();
+            if st.session.provider_slug() != provider {
+                continue;
+            }
+            if st.session.account_id() != Some(account_id) {
+                continue;
+            }
+            for q in &st.proj.queue {
+                out.push(AccountBoundJob {
+                    job_id: format!("queue:{}:{}", st.session.id, q.id),
+                    title: q.req.text.chars().take(80).collect(),
+                    kind: JobKind::QueuedPrompt,
+                    provider: provider.to_string(),
+                    account_id: account_id.to_string(),
+                    account_alias: None,
+                    workspace_id: st.session.workspace_id.clone(),
+                    next_run_at_ms: None,
+                    migrated_from_account_id: None,
+                });
+            }
+        }
+        out
+    }
+
+    /// Preview affected queued prompts and scheduled jobs before renaming or
+    /// retiring an account profile (OT-04.16).
+    pub fn preview_account_profile_impact(
+        &self,
+        provider: &str,
+        account_id: &str,
+        action: ProfileChangeAction,
+    ) -> ProfileChangeImpactReport {
+        let live_queued = self.live_account_queued_jobs(provider, account_id);
+        self.inner
+            .governance
+            .identify_impact(provider, account_id, &live_queued, action)
+    }
+
+    /// Preview account impact including live queued prompts AND persisted
+    /// scheduled tasks owned by `owner` (OT-04.16).
+    pub async fn preview_account_profile_impact_for_owner(
+        &self,
+        owner: &Id,
+        provider: &str,
+        account_id: &str,
+        action: ProfileChangeAction,
+    ) -> ProfileChangeImpactReport {
+        let mut extra = self.live_account_queued_jobs(provider, account_id);
+        extra.extend(self.inner.host.list_persisted_scheduled_jobs(owner).await);
+        self.inner
+            .governance
+            .identify_impact(provider, account_id, &extra, action)
+    }
+
+    /// Configured named provider accounts for `owner` from host persistence
+    /// (OT-04.16, OT-04.17, OT-04.21, OT-04.23).
+    pub async fn host_provider_accounts(
+        &self,
+        owner: &Id,
+    ) -> Vec<otto_core::provider_accounts::ProviderAccount> {
+        self.inner.host.list_provider_accounts(owner).await
+    }
+
+    /// Seed real configured accounts and persisted scheduled tasks for `owner`
+    /// into the governance store so rename/retirement operate on live records
+    /// rather than test-only in-memory fixtures (OT-04.17, OT-04.21).
+    pub async fn sync_owner_accounts_and_jobs(&self, owner: &Id) {
+        let accounts = self.inner.host.list_provider_accounts(owner).await;
+        let existing_ids: std::collections::HashSet<String> = self
+            .inner
+            .governance
+            .snapshot()
+            .profiles
+            .into_iter()
+            .map(|p| p.account_id)
+            .collect();
+        for acct in accounts {
+            if !existing_ids.contains(&acct.id) {
+                self.inner.governance.upsert_profile(AccountProfileEntry {
+                    account_id: acct.id.clone(),
+                    provider: acct.provider.clone(),
+                    stable_alias: format!("{}-{}", acct.provider, acct.id),
+                    display_name: acct.label,
+                    available: self.inner.host.is_provider_enabled(&acct.provider),
+                    status: AccountLifecycleStatus::Active,
+                    retired_at_ms: None,
+                    migrated_to_account_id: None,
+                });
+            }
+        }
+        for job in self.inner.host.list_persisted_scheduled_jobs(owner).await {
+            self.inner.governance.register_job(job);
+        }
+    }
+
+    /// Rename a named account against BOTH the host's persisted account record
+    /// and the governance alias store (OT-04.21).
+    pub async fn rename_account_for_owner(
+        &self,
+        owner: &Id,
+        account_id: &str,
+        new_display_name: &str,
+        now_ms: i64,
+    ) -> Result<AliasRenameResult> {
+        self.sync_owner_accounts_and_jobs(owner).await;
+        // Persist against the real provider_accounts DB table first when backed.
+        let _ = self
+            .inner
+            .host
+            .rename_provider_account(owner, account_id, new_display_name)
+            .await?;
+        self.inner
+            .governance
+            .rename_display_name(account_id, new_display_name, now_ms)
+            .map_err(Error::Invalid)
+    }
+
+    /// Migrate bound jobs and retire an account against BOTH persisted
+    /// `scheduled_tasks` / `provider_accounts` records and the governance store
+    /// (OT-04.17).
+    pub async fn retire_account_for_owner(
+        &self,
+        owner: &Id,
+        account_id: &str,
+        target_account_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<AccountRetirementReceipt> {
+        self.sync_owner_accounts_and_jobs(owner).await;
+        let receipt = self
+            .inner
+            .governance
+            .migrate_and_retire_opt(account_id, target_account_id, now_ms)
+            .map_err(|e| Error::Conflict(format!("{e:?}")))?;
+        self.inner
+            .host
+            .migrate_persisted_scheduled_jobs(account_id, target_account_id)
+            .await?;
+        let _ = self
+            .inner
+            .host
+            .retire_provider_account(owner, account_id)
+            .await?;
+        Ok(receipt)
+    }
+
+    /// Compute non-secret profile override diff combining live workspace
+    /// defaults + isolated native profile files with any explicit governance
+    /// overrides (OT-04.20).
+    pub async fn profile_override_diff_live(
+        &self,
+        workspace_id: &Id,
+        provider: &str,
+        account_id: &str,
+    ) -> ProfileOverrideReport {
+        let live_read = self
+            .inner
+            .host
+            .read_profile_non_secret_settings(workspace_id, provider, account_id)
+            .await;
+        let snap = self.inner.governance.snapshot();
+        let mut ws_defaults = std::collections::BTreeMap::new();
+        let mut prof_settings = std::collections::BTreeMap::new();
+        let mut home = format!("{provider}/{account_id}");
+        let mut source_file = format!("{provider}/{account_id}/settings.json");
+
+        if let Some((live_ws, live_prof, live_home, live_src)) = live_read {
+            ws_defaults.extend(live_ws);
+            prof_settings.extend(live_prof);
+            home = live_home;
+            source_file = live_src;
+        }
+        if let Some(explicit_ws) = snap.workspace_defaults.get(workspace_id) {
+            for (k, v) in explicit_ws {
+                ws_defaults.insert(k.clone(), v.clone());
+            }
+        }
+        let pkey = account_governance::isolation_key(provider, Some(account_id));
+        if let Some(explicit_prof) = snap.profile_settings.get(&pkey) {
+            if !explicit_prof.profile_home.is_empty() {
+                home = explicit_prof.profile_home.clone();
+            }
+            if !explicit_prof.source_file.is_empty() {
+                source_file = explicit_prof.source_file.clone();
+            }
+            for (k, v) in &explicit_prof.values {
+                prof_settings.insert(k.clone(), v.clone());
+            }
+        }
+
+        let label = self.inner.governance.label_for(provider, Some(account_id));
+        let profile = account_governance::ProfileNonSecretSettings {
+            profile_home: home,
+            source_file,
+            values: prof_settings,
+        };
+        account_governance::diff_native_profile_overrides(
+            workspace_id,
+            provider,
+            account_id,
+            &label,
+            &ws_defaults,
+            &profile,
+        )
+    }
+
+    /// Read requested vs adapter-acknowledged reasoning effort records for all
+    /// turns of session `id` (OT-04.11).
+    pub async fn reasoning_acknowledgements(
+        &self,
+        id: &Id,
+    ) -> Result<Vec<provider_negotiation::ReasoningAckRecord>> {
+        let live = self.live(id).await?;
+        let st = live.lock();
+        Ok(st.reasoning_acks.values().cloned().collect())
+    }
+
+    /// Inspect the live in-place model/effort staged state for session `id` (OT-04.26).
+    pub async fn in_place_selection_state(
+        &self,
+        id: &Id,
+    ) -> Result<provider_negotiation::InPlaceSessionState> {
+        let live = self.live(id).await?;
+        let st = live.lock();
+        Ok(st
+            .in_place_state
+            .clone()
+            .unwrap_or_else(|| provider_negotiation::InPlaceSessionState {
+                session_id: st.session.id.clone(),
+                provider: st.session.provider_slug().to_string(),
+                account_id: st.session.account_id().map(str::to_string),
+                native_thread_id: st.session.native_thread_id.clone(),
+                provider_available: true,
+                supports_live_model_switch: st
+                    .proc
+                    .as_ref()
+                    .is_some_and(|p| p.driver.switches_model_live()),
+                supports_live_effort_switch: true,
+                supported_models: Vec::new(),
+                supported_efforts: st.session.capabilities.efforts.clone(),
+                active_model: st.session.model.clone(),
+                active_effort: st.session.effort.clone(),
+                process_generation: st.epoch as u32,
+                pending_change: st.pending_model_switch.clone(),
+            }))
+    }
+
+    /// Evaluate fallback billing arrangement transition for switching session
+    /// `id` onto a fallback provider/account (OT-04.25).
+    pub async fn evaluate_session_fallback_billing(
+        &self,
+        id: &Id,
+        target_provider: &str,
+        target_account_id: Option<&str>,
+    ) -> Result<FallbackBillingFlag> {
+        let live = self.live(id).await?;
+        let (cur_provider, cur_slug, cur_account) = {
+            let st = live.lock();
+            (
+                st.session.provider,
+                st.session.provider_slug().to_string(),
+                st.session.account_id().map(str::to_string),
+            )
+        };
+        let target_available = self
+            .resolve_target_provider(cur_provider, Some(target_provider))
+            .ok()
+            .is_some_and(|(p, _)| self.inner.drivers.create(p).is_some());
+        let primary =
+            self.inner
+                .governance
+                .billing_profile_for(&cur_slug, cur_account.as_deref(), true);
+        let fallback = self.inner.governance.billing_profile_for(
+            target_provider,
+            target_account_id,
+            target_available,
+        );
+        Ok(evaluate_fallback_billing(&primary, &fallback))
+    }
+
     pub fn repo(&self) -> &AgentRuntimeRepo {
         &self.inner.repo
-    }
-
-    /// Boot recovery (T3 Code `reconcileProjection`,
-    /// `ProviderRuntimeRecoveryService.ts:369-396`): every turn a previous
-    /// life left open ends `interrupted` (T3 Code says `cancelled`; Otto
-    /// reports what happened to the person — the daemon stopped it), its open
-    /// items too, every pending request `expired` / not resumable, the
-    /// provider session `stopped`. Written above the persisted sequence
-    /// floor. The next prompt respawns the CLI and resumes the provider's own
-    /// session id. Also removes the attachments of sessions that no longer
-    /// exist (a workspace delete cascades their rows). A child thread whose
-    /// turn this cut off reports it to its parent (`children.rs`). Returns
-    /// sessions touched.
-    pub async fn recover(&self) -> Result<usize> {
-        let none = std::collections::HashSet::new();
-        let touched = self.recover_excluding(&none).await?;
-        self.arm_resumes();
-        Ok(touched)
-    }
-
-    /// Evict idle cached projections and reconcile non-live sessions in SQLite
-    /// after a state-archive restore without auto-spawning queued prompts.
-    pub async fn settle_after_restore(&self) -> Result<usize> {
-        let active: std::collections::HashSet<Id> = self
-            .inner
-            .live
-            .iter()
-            .filter_map(|e| {
-                let st = e.value().lock();
-                (st.proc.is_some() || st.starting > 0).then(|| e.key().clone())
-            })
-            .collect();
-        self.inner.live.retain(|id, _| active.contains(id));
-        self.inner.repo.expire_drafts().await?;
-        let candidate_ids: Vec<Id> = self
-            .inner
-            .repo
-            .session_ids()
-            .await?
-            .into_iter()
-            .filter(|sid| !active.contains(sid))
-            .collect();
-        let mut by_session: std::collections::BTreeMap<Id, Vec<otto_state::RawRuntimeEntityRow>> =
-            std::collections::BTreeMap::new();
-        for (sid, row) in self
-            .inner
-            .repo
-            .open_entities_for_recovery(&candidate_ids)
-            .await?
-        {
-            by_session.entry(sid).or_default().push(row);
-        }
-        let mut touched = 0;
-        for (sid, entities) in by_session {
-            let mut changed_rows = Vec::new();
-            for mut r in entities {
-                if let Some(next_str) = settle_archived_entity_json(&r.kind, &r.payload_json) {
-                    r.payload_json = next_str;
-                    changed_rows.push(r);
-                }
-            }
-            if !changed_rows.is_empty() {
-                let rec = self.inner.repo.get(&sid).await?;
-                let mut seq = rec.seq_reserved.max(rec.session.last_sequence);
-                for r in &mut changed_rows {
-                    seq += 1;
-                    r.sequence = seq;
-                }
-                touched += 1;
-                self.inner
-                    .repo
-                    .upsert_raw_entities(&sid, &changed_rows)
-                    .await?;
-            }
-        }
-        Ok(touched)
-    }
-
-    pub(super) async fn recover_excluding(
-        &self,
-        excluded: &std::collections::HashSet<Id>,
-    ) -> Result<usize> {
-        self.inner.repo.expire_drafts().await?;
-        let candidate_ids: Vec<Id> = self
-            .inner
-            .repo
-            .session_ids()
-            .await?
-            .into_iter()
-            .filter(|sid| !excluded.contains(sid))
-            .collect();
-        let mut by_session: std::collections::BTreeMap<Id, Vec<otto_state::RawRuntimeEntityRow>> =
-            std::collections::BTreeMap::new();
-        for (sid, row) in self
-            .inner
-            .repo
-            .open_entities_for_recovery(&candidate_ids)
-            .await?
-        {
-            by_session.entry(sid).or_default().push(row);
-        }
-        let mut touched = 0;
-        let mut queued = Vec::new();
-        let mut cut_children = Vec::new();
-        for (sid, entities) in by_session {
-            let rec = self.inner.repo.get(&sid).await?;
-            let mut seq = rec.seq_reserved.max(rec.session.last_sequence);
-            let now = Utc::now();
-            let mut rows = Vec::new();
-            // Messages a PERSON queued before the restart go out now (which
-            // respawns the agent). A queue holding only child threads'
-            // replies waits for the person instead (children.rs).
-            if !rec.closed
-                && entities
-                    .iter()
-                    .any(|e| e.kind == K_QUEUE && has_person_entry_raw(e))
-            {
-                queued.push(sid.clone());
-            }
-            let is_child = rec.session.child_of().is_some();
-            // The latest turn this restart cut off (ordinal, id).
-            let mut cut: Option<(u32, Id)> = None;
-            let mut cut_turn: Option<(u32, Id)> = None;
-            // The latest turn, and whether background work it left died.
-            let mut latest: Option<(u32, Id)> = None;
-            let mut background_cut = false;
-            for mut r in entities {
-                let changed = match r.kind.as_str() {
-                    K_TURN => serde_json::from_str::<ProviderTurn>(&r.payload_json)
-                        .ok()
-                        .inspect(|t| {
-                            if latest.as_ref().is_none_or(|(o, _)| t.ordinal > *o) {
-                                latest = Some((t.ordinal, t.id.clone()));
-                            }
-                        })
-                        .filter(|t| !t.status.is_terminal())
-                        .map(|mut t| {
-                            if cut_turn.as_ref().is_none_or(|(o, _)| t.ordinal > *o) {
-                                cut_turn = Some((t.ordinal, t.id.clone()));
-                            }
-                            if is_child && cut.as_ref().is_none_or(|(o, _)| t.ordinal > *o) {
-                                cut = Some((t.ordinal, t.id.clone()));
-                            }
-                            t.status = ProviderTurnStatus::Interrupted;
-                            t.completed_at = Some(now);
-                            serde_json::to_string(&t)
-                        }),
-                    K_ITEM => serde_json::from_str::<TurnItem>(&r.payload_json)
-                        .ok()
-                        .filter(|i| i.status.is_open() || i.is_streaming())
-                        .map(|mut i| {
-                            settle_item(&mut i, TurnItemStatus::Interrupted, now);
-                            serde_json::to_string(&i)
-                        }),
-                    K_REQUEST => serde_json::from_str::<RuntimeRequest>(&r.payload_json)
-                        .ok()
-                        .filter(|q| q.status == RuntimeRequestStatus::Pending)
-                        .map(|mut q| {
-                            q.status = RuntimeRequestStatus::Expired;
-                            q.response_capability = ResponseCapability::NotResumable {
-                                reason: "The server restarted while this request was pending."
-                                    .into(),
-                            };
-                            serde_json::to_string(&q)
-                        }),
-                    K_SESSION => serde_json::from_str::<ProviderSession>(&r.payload_json)
-                        .ok()
-                        .filter(|s| {
-                            s.status != ProviderSessionStatus::Stopped
-                                || !s.background_tasks.is_empty()
-                        })
-                        .map(|mut s| {
-                            // The process (and its background work) is gone.
-                            background_cut |= !s.background_tasks.is_empty();
-                            s.background_tasks.clear();
-                            s.status = ProviderSessionStatus::Stopped;
-                            s.updated_at = now;
-                            serde_json::to_string(&s)
-                        }),
-                    _ => None,
-                };
-                if let Some(Ok(json)) = changed {
-                    seq += 1;
-                    r.payload_json = json;
-                    r.sequence = seq;
-                    rows.push(r);
-                }
-            }
-            if !rows.is_empty() {
-                touched += 1;
-                self.inner.repo.upsert_raw_entities(&sid, &rows).await?;
-            }
-            // If background work died after its turn already reached a terminal
-            // state, resolve the latest turn on demand (rare path only).
-            if background_cut && cut_turn.is_none() && latest.is_none() {
-                if let Ok(all) = self.inner.repo.raw_entities(&sid).await {
-                    for r in all {
-                        if r.kind == K_TURN {
-                            if let Ok(t) = serde_json::from_str::<ProviderTurn>(&r.payload_json) {
-                                if latest.as_ref().is_none_or(|(o, _)| t.ordinal > *o) {
-                                    latest = Some((t.ordinal, t.id));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            // An engine thread remembers which turn the restart cut (or whose
-            // background work it killed), so its step ends as a server
-            // restart even after a second restart.
-            let cut_turn = cut_turn.or(latest.filter(|_| background_cut));
-            if let (Some((_, turn)), true) = (
-                &cut_turn,
-                otto_core::agent_runtime::is_engine_thread(rec.session.meta.as_ref()),
-            ) {
-                let mut mark = serde_json::Map::new();
-                mark.insert(unattended::RESTART_CUT_KEY.into(), turn.clone().into());
-                self.inner.repo.patch_meta(&sid, &mark.into()).await?;
-            }
-            if let Some((_, turn)) = cut {
-                cut_children.push((rec.session, turn));
-            }
-        }
-        // After every session's own settling, so each parent loads its
-        // recovered state before the notice lands in it.
-        self.report_restart_cut(cut_children).await;
-        if let Ok(mut dirs) = tokio::fs::read_dir(&self.inner.config.attachments_dir).await {
-            while let Ok(Some(d)) = dirs.next_entry().await {
-                let sid = d.file_name().to_string_lossy().to_string();
-                if matches!(self.inner.repo.get(&sid).await, Err(Error::NotFound(_))) {
-                    let _ = tokio::fs::remove_dir_all(d.path()).await;
-                }
-            }
-        }
-        for sid in queued {
-            self.kick_queue(&sid);
-        }
-        Ok(touched)
-    }
-
-    /// Daemon teardown: close every live child's stdin and SIGTERM its
-    /// process group now (no grace timer — the tokio runtime is about to
-    /// stop), then wait for the queued DB writes. The next boot's
-    /// [`Self::recover`] settles the turns they leave open.
-    pub async fn shutdown(&self) {
-        let lives: Vec<Arc<Live>> = self
-            .inner
-            .live
-            .iter()
-            .map(|e| Arc::clone(e.value()))
-            .collect();
-        let mut held_shutdowns = Vec::new();
-        for live in &lives {
-            let (proc, sid) = {
-                let mut st = live.lock();
-                (st.proc.take(), st.session.id.clone())
-            };
-            // After the take: a terminal still starting sees its epoch gone.
-            client_calls::drop_session(&sid);
-            if let Some(p) = proc {
-                live.proc_ended.notify_waiters();
-                match p.transport {
-                    ProcTransport::Direct { stdin, control } => {
-                        drop(stdin);
-                        let _ = control.send(ChildControl::Signal(libc::SIGTERM));
-                    }
-                    ProcTransport::Held { client, .. } => {
-                        held_shutdowns.push(tokio::spawn(async move {
-                            client.shutdown(Duration::ZERO).await;
-                        }));
-                    }
-                }
-            }
-        }
-        for task in held_shutdowns {
-            let _ = task.await;
-        }
-        for live in lives {
-            let (tx, rx) = oneshot::channel();
-            let _ = live.persist.send(PersistOp::Flush(tx));
-            let _ = rx.await;
-        }
     }
 
     /// Keep `value` (a secret the person gave through a private request) out
@@ -751,42 +1162,6 @@ impl AgentRuntime {
             let st = e.value().lock();
             st.turn.is_some() || st.starting > 0
         })
-    }
-
-    /// Evict all cached in-memory [`Live`] sessions (stopping any live child
-    /// processes first) and reconcile the persisted projection after a
-    /// portable state-archive restore.
-    pub async fn reset_for_restore(&self) -> Result<usize> {
-        let keys: Vec<Id> = self.inner.live.iter().map(|e| e.key().clone()).collect();
-        let mut held_shutdowns = Vec::new();
-        for id in keys {
-            if let Some((_, live)) = self.inner.live.remove(&id) {
-                let proc = {
-                    let mut st = live.lock();
-                    st.epoch += 1;
-                    st.proc.take()
-                };
-                client_calls::drop_session(&id);
-                if let Some(p) = proc {
-                    live.proc_ended.notify_waiters();
-                    match p.transport {
-                        ProcTransport::Direct { stdin, control } => {
-                            drop(stdin);
-                            let _ = control.send(ChildControl::Signal(libc::SIGTERM));
-                        }
-                        ProcTransport::Held { client, .. } => {
-                            held_shutdowns.push(tokio::spawn(async move {
-                                client.shutdown(Duration::ZERO).await;
-                            }));
-                        }
-                    }
-                }
-            }
-        }
-        for task in held_shutdowns {
-            let _ = task.await;
-        }
-        self.recover().await
     }
 
     // ---- sessions -------------------------------------------------------
@@ -829,6 +1204,24 @@ impl AgentRuntime {
                 provider.as_str()
             )));
         }
+        // OT-04.07: Enforce persisted workspace approved-account pins on create.
+        let requested_account = req
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("account_id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(decision) = self.inner.governance.check_workspace_account_admission(
+            ws_id,
+            effective_slug,
+            requested_account,
+            true,
+        ) {
+            if !decision.selectable {
+                return Err(Error::Forbidden(decision.reason));
+            }
+        }
         let ws = self.inner.host.workspace(ws_id).await?;
         let cwd = req
             .cwd
@@ -849,6 +1242,9 @@ impl AgentRuntime {
             .filter(|m| !m.is_empty());
         if let Some(m) = &model {
             crate::http::drafts::validate_model_name(m)?;
+        }
+        if let Some(check) = self.inner.spend_check.get() {
+            check(&ws.id, effective_slug).await?;
         }
         // A pre-admitted place rides the create; its key never reaches the row.
         let mut meta = req.meta;
@@ -1014,9 +1410,45 @@ impl AgentRuntime {
         otto_telemetry::context::measure_result("threads.hydrate_db", async {
             let rec = self.inner.repo.get(id).await?;
             let raw_rows = self.inner.repo.raw_entities(id).await?;
-            let proj = tokio::task::spawn_blocking(move || Projection::load_raw(raw_rows))
+            let (mut proj, persisted_submissions, persisted_inflight) =
+                tokio::task::spawn_blocking(move || {
+                    let mut submissions = PersistedSubmissionLedger::default();
+                    let mut inflight: Option<QueuedRecord> = None;
+                    let mut filtered = Vec::with_capacity(raw_rows.len());
+                    for row in raw_rows {
+                        if row.kind == K_SUBMISSIONS {
+                            if let Ok(parsed) =
+                                serde_json::from_str::<PersistedSubmissionLedger>(&row.payload_json)
+                            {
+                                submissions = parsed;
+                            }
+                        } else if row.kind == K_INFLIGHT_QUEUE {
+                            if let Ok(parsed) =
+                                serde_json::from_str::<Option<QueuedRecord>>(&row.payload_json)
+                            {
+                                inflight = parsed;
+                            }
+                        } else {
+                            filtered.push(row);
+                        }
+                    }
+                    let proj = Projection::load_raw(filtered);
+                    (proj, submissions, inflight)
+                })
                 .await
                 .map_err(|e| Error::Internal(format!("projection load join error: {e}")))?;
+            // OT-03.04: If an in-flight prerequisite queue record survived a
+            // crash/restart without settling cleanly, restore it at the front of
+            // `proj.queue` marked failed so dependents stay held until retried.
+            if let Some(mut rec) = persisted_inflight {
+                if !proj.queue.iter().any(|q| q.id == rec.id) {
+                    rec.error.get_or_insert_with(|| {
+                        "Otto restarted during delivery. Check the conversation before retrying."
+                            .into()
+                    });
+                    proj.queue.insert(0, rec);
+                }
+            }
             let (tx, rx) = persist_channel();
             let next_seq = rec.seq_reserved.max(rec.session.last_sequence) + 1;
             let live = Arc::new(Live {
@@ -1034,6 +1466,8 @@ impl AgentRuntime {
                     fresh_starting: false,
                     staging_selection: false,
                     handoff: None,
+                    last_switch_conflict: None,
+                    pending_context_commit: None,
                     ring: EventRing::new(self.inner.config.ring),
                     proj,
                     turn: None,
@@ -1054,6 +1488,13 @@ impl AgentRuntime {
                     switch_from: None,
                     released: false,
                     background_ended_idle_at: None,
+                    submission_receipts: persisted_submissions.receipts,
+                    submission_order: persisted_submissions.order,
+                    submission_evicted_count: persisted_submissions.evicted_count,
+                    active_queue_prereq: None,
+                    reasoning_acks: HashMap::new(),
+                    pending_model_switch: None,
+                    in_place_state: None,
                 }),
                 persist: tx,
                 detaching_for_restart: std::sync::atomic::AtomicBool::new(false),
@@ -1061,6 +1502,7 @@ impl AgentRuntime {
                 wake_turns: Mutex::default(),
                 resolvers: Mutex::default(),
                 permit: Mutex::default(),
+                in_flight_submissions: Mutex::default(),
             });
             let entry = self.inner.live.entry(id.clone()).or_insert_with(|| {
                 tokio::spawn(persister(self.inner.repo.clone(), id.clone(), rx));
@@ -1283,275 +1725,6 @@ impl AgentRuntime {
     }
 
     // ---- turn control ---------------------------------------------------
-
-    pub async fn prompt(&self, id: &Id, text: &str) -> Result<RuntimePromptResp> {
-        self.prompt_with(id, &RuntimePromptReq::of(text)).await
-    }
-
-    /// A prompt with an optional model / effort / access mode and inline
-    /// images and files.
-    pub async fn prompt_with(&self, id: &Id, req: &RuntimePromptReq) -> Result<RuntimePromptResp> {
-        let live = self.live(id).await?;
-        let _prompt = live.prompt_lock.lock().await;
-        mcp_reload::check_pending(&live.lock())?;
-        self.cancel_resume(id).await; // new input (a switch, a fresh start) takes over
-        otto_telemetry::context::measure_result(
-            "threads.prompt",
-            otto_core::heap(|| self.prompt_locked(id, &live, req, None)),
-        )
-        .await
-    }
-
-    async fn prompt_locked(
-        &self,
-        id: &Id,
-        live: &Arc<Live>,
-        raw_req: &RuntimePromptReq,
-        queued: Option<(usize, PromptDelivery)>,
-    ) -> Result<RuntimePromptResp> {
-        let normalized = admission::normalize(raw_req);
-        let req = normalized.as_ref();
-        let delivery = queued.map(|(_, d)| d).or(req.delivery);
-        let requeue = queued.map(|(slot, _)| slot);
-        if let Some(m) = req.model.as_deref().filter(|m| !m.is_empty()) {
-            crate::http::drafts::validate_model_name(m)?;
-        }
-        if req.text.trim().is_empty() && req.images.is_empty() && req.files.is_empty() {
-            return Err(Error::Invalid("prompt text is empty".into()));
-        }
-        if let Some(bad) = req.images.iter().find(|i| !i.mime.starts_with("image/")) {
-            return Err(Error::Invalid(format!(
-                "'{}' is not an image type",
-                bad.mime
-            )));
-        }
-        if let Some(bad) = req.files.iter().find(|f| f.mime != "application/pdf") {
-            return Err(Error::Invalid(format!(
-                "'{}' ({}) is not supported; only PDF files can be attached",
-                bad.name, bad.mime
-            )));
-        }
-        // Same caps as a saved draft (`http::drafts`): 20 attachments, 1 KiB names.
-        if req.images.len() + req.files.len() > 20 {
-            return Err(Error::PayloadTooLarge(
-                "at most 20 attachments per prompt".into(),
-            ));
-        }
-        for img in &req.images {
-            if img.name.as_ref().is_some_and(|n| n.len() > 1024) {
-                return Err(Error::Invalid("attachment filename is too long".into()));
-            }
-        }
-        for file in &req.files {
-            if file.name.len() > 1024 {
-                return Err(Error::Invalid("attachment filename is too long".into()));
-            }
-        }
-        let decoded = Self::validate_and_decode_attachments(req).await?;
-        let switch = self.provider_switch(live, req)?;
-        if req.fresh_context || switch.is_some() {
-            return otto_core::heap(|| self.prompt_fresh(id, live, req, switch)).await;
-        }
-        for _ in 0..8 {
-            if !poll_driver_sideband(&self.inner, live, None).await {
-                break;
-            }
-        }
-        {
-            let mut st = live.lock();
-            let ready_to_settle = idle_settle_deadline(&st, &self.inner.config).is_some();
-            if ready_to_settle {
-                if let Some(proc) = st.proc.as_mut() {
-                    let step = proc.driver.on_idle_settle();
-                    if !step.events.is_empty() || !step.writes.is_empty() || step.signal.is_some() {
-                        apply_step(&self.inner, live, &mut st, step);
-                    }
-                }
-            }
-        }
-        let first = check_can_prompt(&live.lock());
-        match (first, delivery) {
-            (Err(Error::Conflict(m)), Some(d)) if m == TURN_RUNNING => {
-                return self
-                    .deliver_busy(id, live, req, d, Some(decoded), requeue)
-                    .await;
-            }
-            (r, _) => r?,
-        }
-        match otto_core::heap(|| self.prompt_now_decoded(id, live, req, Some(decoded))).await {
-            Err(Error::Conflict(m)) if m == TURN_RUNNING && delivery.is_some() => {
-                let d = delivery.unwrap_or(PromptDelivery::Queue);
-                self.deliver_busy(id, live, req, d, None, requeue).await
-            }
-            other => other,
-        }
-    }
-
-    /// Start a turn with `req` (no turn may be running).
-    async fn prompt_now(
-        &self,
-        id: &Id,
-        live: &Arc<Live>,
-        req: &RuntimePromptReq,
-    ) -> Result<RuntimePromptResp> {
-        self.prompt_now_decoded(id, live, req, None).await
-    }
-
-    pub(super) async fn prompt_now_decoded(
-        &self,
-        id: &Id,
-        live: &Arc<Live>,
-        req: &RuntimePromptReq,
-        predecoded: Option<Vec<DecodedAttachment>>,
-    ) -> Result<RuntimePromptResp> {
-        let live = Arc::clone(live);
-        let _starting = Starting::new(&live);
-        let mut selection = selection::Admission::new(&self.inner, &live);
-        let req = &self.apply_selection(&live, req, &mut selection).await?;
-        otto_core::heap(|| self.spawn_resuming(&live)).await?;
-        if req.fresh_context && !self.fresh_process_ready(&live).await {
-            return Err(fresh::not_started(&live.lock()));
-        }
-        if !req.images.is_empty() || !req.files.is_empty() {
-            let still_starting = live
-                .lock()
-                .proc
-                .as_ref()
-                .is_some_and(|p| p.handshake_pending);
-            if still_starting {
-                let _ = self.wait_started(&live).await;
-            }
-        }
-        let background = self.workspace_background(&live, req).await;
-        let attachments = self.store_attachments_from(id, req, predecoded).await?;
-        let req = self.with_paths(id, req, &attachments);
-        let res = self.start_turn(
-            &live,
-            req.as_ref(),
-            attachments.clone(),
-            &mut selection,
-            background,
-        );
-        if res.is_err() {
-            for a in &attachments {
-                let _ = tokio::fs::remove_file(self.attachments(id).join(&a.id)).await;
-            }
-        }
-        res
-    }
-
-    fn start_turn(
-        &self,
-        live: &Arc<Live>,
-        req: &RuntimePromptReq,
-        attachments: Vec<Attachment>,
-        selection: &mut selection::Admission<'_>,
-        background: Option<String>,
-    ) -> Result<RuntimePromptResp> {
-        let mut st = live.lock();
-        check_can_prompt(&st)?;
-        let work = claim_personal_chat_work(&st)?;
-        let turn_id = new_id();
-        let (sent, input) = delegation::for_driver(&self.inner, &st, req, background.is_some());
-        let Some(proc) = st.proc.as_mut() else {
-            // It died in its handshake (signed out, bad argv) before this
-            // prompt reached it; the next prompt respawns.
-            let why = st.proj.session.as_ref().and_then(|s| s.last_error.clone());
-            return Err(Error::Invalid(format!(
-                "the agent could not start: {}",
-                why.unwrap_or_else(|| "it exited".into())
-            )));
-        };
-        let step = proc
-            .driver
-            .prompt_with_background(&turn_id, &sent, background)
-            .map_err(|e| Error::Invalid(e.0))?;
-        let awaiting_dispatch = proc.driver.pending_dispatch().is_some();
-        let confirms_effort = proc.driver.confirms_effort();
-        if work.is_some() {
-            st.personal_chat_work = work;
-        }
-        if req.fresh_context {
-            self.commit_fresh(live, &mut st, &turn_id);
-        }
-        selection.commit(&mut st);
-        if !confirms_effort {
-            selection::accept_effort(&self.inner, live, &mut st, req);
-        }
-        let now = Utc::now();
-        st.proj.next_turn_ordinal += 1;
-        let turn = ProviderTurn {
-            id: turn_id.clone(),
-            ordinal: st.proj.next_turn_ordinal,
-            status: ProviderTurnStatus::Running,
-            started_at: Some(now),
-            completed_at: None,
-            turn_token_usage: None,
-            origin: TurnOrigin::User,
-            input: Some(input),
-            model: st.session.model.clone(),
-            effort: if confirms_effort {
-                st.session.effort.clone()
-            } else {
-                req.effort.clone()
-            },
-        };
-        st.turn = Some(ActiveTurn {
-            id: turn_id.clone(),
-            origin: TurnOrigin::User,
-            client_terminal_waits: 0,
-            interrupting: false,
-            stalled_after: None,
-        });
-        let sequence = emit(
-            &self.inner,
-            live,
-            &mut st,
-            RuntimeEventBody::ProviderTurnUpdated {
-                provider_turn: turn,
-            },
-        );
-        let mut user = item(
-            format!("{turn_id}:user"),
-            if awaiting_dispatch {
-                TurnItemStatus::Pending
-            } else {
-                TurnItemStatus::Completed
-            },
-            None,
-            TurnItemKind::UserMessage {
-                text: req.text.clone(),
-                attachments,
-            },
-        );
-        user.started_at = Some(now);
-        user.completed_at = (!awaiting_dispatch).then_some(now);
-        user.turn_id = Some(turn_id.clone());
-        upsert_item(&self.inner, live, &mut st, user);
-        set_session_status(
-            &self.inner,
-            live,
-            &mut st,
-            ProviderSessionStatus::Running,
-            None,
-        );
-        st.session.last_active_at = now;
-        st.background_ended_idle_at = None;
-        apply_step_opts(&self.inner, live, &mut st, step, true, true);
-        let stop = std::mem::take(&mut st.stop_requested);
-        drop(st);
-        admission::watch_dispatch(&self.inner, live);
-        if stop {
-            interrupt_turn(&self.inner, live);
-        }
-        Ok(RuntimePromptResp {
-            turn_id,
-            sequence,
-            queued_id: None,
-            steered: false,
-            pending_steer_id: None,
-        })
-    }
 
     /// Image `n` a tool of item `item_id` left on disk (Codex `imageView` /
     /// `imageGeneration`): its mime type and bytes. Only a PNG, JPEG, GIF or
@@ -2345,6 +2518,7 @@ fn open_agent_turn(inner: &Inner, live: &Live, st: &mut State, turn_id: String) 
         started_at: Some(now),
         completed_at: None,
         turn_token_usage: None,
+        context_used_tokens: None,
         origin: TurnOrigin::Agent,
         input: None,
         model: st.session.model.clone(),
@@ -2356,6 +2530,8 @@ fn open_agent_turn(inner: &Inner, live: &Live, st: &mut State, turn_id: String) 
         client_terminal_waits: 0,
         interrupting: false,
         stalled_after: None,
+        started_at: Instant::now(),
+        first_useful_recorded: false,
     });
     emit(
         inner,
@@ -3100,6 +3276,44 @@ fn finish_turn(
         ProviderSessionStatus::Stopped
     };
     set_session_status(inner, live, st, next, None);
+    // OT-04.11: If a turn requested an effort level and the provider finished
+    // without emitting `EffortApplied`, record it as unacknowledged.
+    if let Some(ack_rec) = st.reasoning_acks.get_mut(&active.id) {
+        if ack_rec.status == provider_negotiation::ReasoningAckStatus::PendingAcknowledgement {
+            provider_negotiation::mark_reasoning_unacknowledged(
+                ack_rec,
+                false,
+                "provider completed turn without acknowledging effort",
+            );
+        }
+    }
+    // OT-04.23: If the turn ended before any useful output, record an error/cancelled
+    // latency sample attributed to the session's provider & isolated account.
+    if !active.first_useful_recorded {
+        let elapsed_ms = active.started_at.elapsed().as_millis() as u64;
+        let outcome = if status == TurnTerminalStatus::Interrupted {
+            provider_negotiation::ResponseSampleOutcome::Cancelled
+        } else {
+            provider_negotiation::ResponseSampleOutcome::Error
+        };
+        inner
+            .governance
+            .record_latency_sample(provider_negotiation::FirstUsefulResponseSample {
+                provider: st.session.provider_slug().to_string(),
+                account_id: st.session.account_id().map(str::to_string),
+                model: st.session.model.clone(),
+                ttfr_ms: elapsed_ms,
+                outcome,
+                recorded_at_ms: now.timestamp_millis(),
+            });
+    }
+    // OT-04.26: Clear any unacknowledged pending live model switch when the turn
+    // finishes without acknowledgement (never committing an unacked model).
+    if !st.proc.as_ref().is_some_and(|p| p.driver.retrying_model()) {
+        st.pending_model_switch = None;
+    }
+    // Resolve failed deliveries and prerequisites before waking the next prompt.
+    drain::finish_queued_turn(inner, live, st, &active.id, status);
     if !st.proj.queue.is_empty() {
         kick_queue(inner, &st.session.id);
     }
@@ -3141,535 +3355,6 @@ fn coalesce_command_output(inner: &Inner, live: &Live, st: &mut State, item_id: 
                 RuntimeEventBody::CommandOutputDelta { item_id, chunk },
             );
         }
-    }
-}
-
-fn step_forces_checkpoint(step: &DriverStep) -> bool {
-    step.signal.is_some()
-        // A final control acknowledgement can release the only copy of
-        // a pending prompt. Persist that transition before any reply.
-        || step.dispatch_turn.is_some()
-        || step.events.iter().any(|ev| {
-            matches!(
-                ev,
-                DriverEvent::Ready { .. }
-                    | DriverEvent::TurnStarted { .. }
-                    | DriverEvent::Request { .. }
-                    | DriverEvent::Question { .. }
-                    | DriverEvent::RequestClosed { .. }
-                    | DriverEvent::Terminal { .. }
-                    | DriverEvent::Fatal(_)
-            )
-        })
-}
-
-/// Apply a driver step: events, then stdin writes, then the signal.
-fn apply_step(inner: &Inner, live: &Live, st: &mut State, step: DriverStep) {
-    apply_step_opts(inner, live, st, step, false, true);
-}
-
-pub(super) fn apply_step_opts(
-    inner: &Inner,
-    live: &Live,
-    st: &mut State,
-    step: DriverStep,
-    force_checkpoint: bool,
-    sync_checkpoint: bool,
-) {
-    let advances_provider_clock = force_checkpoint
-        || step.dispatch_turn.is_some()
-        || step.events.iter().any(|ev| match ev {
-            DriverEvent::TurnItem(i) => !i.id.ends_with(crate::driver::RETRY_NOTICE_SUFFIX),
-            // Reading the existing buffer is a poll. The actual command
-            // output reaches us separately through client_calls::deliver.
-            DriverEvent::ClientCall {
-                op: crate::driver::ClientOp::TerminalOutput { .. },
-                ..
-            } => false,
-            _ => true,
-        });
-    apply_step_with_activity(
-        inner,
-        live,
-        st,
-        step,
-        force_checkpoint,
-        sync_checkpoint,
-        advances_provider_clock,
-    );
-}
-
-fn provider_ready(
-    inner: &Inner,
-    live: &Live,
-    st: &mut State,
-    native_thread_id: Option<String>,
-    model: Option<String>,
-) {
-    if st
-        .proc
-        .as_mut()
-        .is_some_and(|p| std::mem::take(&mut p.recovering))
-    {
-        reopen::record_recovery(inner, live, st, model.as_deref());
-        if native_thread_id.is_none() {
-            st.session.native_thread_id = None;
-            let _ = live.persist.send(PersistOp::ClearNativeThreadId);
-        }
-    }
-    if let Some(native) = native_thread_id {
-        if st.session.native_thread_id.as_deref() != Some(native.as_str()) {
-            st.session.native_thread_id = Some(native.clone());
-            if !st.fresh_starting {
-                let _ = live.persist.send(PersistOp::NativeThreadId(native));
-            }
-        }
-    }
-    if model.is_some() && (st.session.model.is_none() || st.model_from_provider) {
-        st.session.model = model.clone();
-        st.model_from_provider = true;
-        // A fast first prompt may have been admitted while the CLI was
-        // still discovering its default. Fill this turn's record as well.
-        if let Some(mut turn) = st
-            .turn
-            .as_ref()
-            .and_then(|t| st.proj.turns.get(&t.id))
-            .filter(|turn| turn.model.is_none())
-            .cloned()
-        {
-            turn.model = model;
-            emit(
-                inner,
-                live,
-                st,
-                RuntimeEventBody::ProviderTurnUpdated {
-                    provider_turn: turn,
-                },
-            );
-        }
-    }
-    // What the agent reported it takes in its handshake.
-    if let Some(p) = st.proc.as_mut() {
-        p.handshake_pending = false;
-        st.session.capabilities = p.driver.capabilities();
-        if p.driver.confirms_effort() {
-            selection::reconcile_effort(inner, live, st);
-        }
-    }
-    // A failed resume can fall back to a brand new native thread.
-    let previous = st
-        .proj
-        .thread
-        .as_ref()
-        .filter(|t| t.native_thread_id == st.session.native_thread_id);
-    let provider_thread = ProviderThread {
-        native_thread_id: st.session.native_thread_id.clone(),
-        goal: previous.and_then(|t| t.goal.clone()),
-        context_usage: previous.and_then(|t| t.context_usage.clone()),
-        updated_at: Utc::now(),
-    };
-    emit(
-        inner,
-        live,
-        st,
-        RuntimeEventBody::ProviderThreadUpdated { provider_thread },
-    );
-    let status = if st.turn.is_some() {
-        ProviderSessionStatus::Running
-    } else {
-        ProviderSessionStatus::Ready
-    };
-    set_session_status(inner, live, st, status, None);
-}
-
-fn apply_step_with_activity(
-    inner: &Inner,
-    live: &Live,
-    st: &mut State,
-    step: DriverStep,
-    force_checkpoint: bool,
-    sync_checkpoint: bool,
-    advances_provider_clock: bool,
-) {
-    let force = force_checkpoint || step_forces_checkpoint(&step);
-    // Input admission and provider events start work intervals. Synthetic
-    // projection updates and retry notices leave the provider clock alone.
-    if advances_provider_clock {
-        st.last_activity = Instant::now();
-        live.deadline_changed.notify_waiters();
-    }
-    for ev in step.events {
-        match ev {
-            DriverEvent::Ready {
-                native_thread_id,
-                model,
-            } => {
-                provider_ready(inner, live, st, native_thread_id, model);
-            }
-            DriverEvent::CapabilitiesChanged => {
-                if let Some(proc) = st.proc.as_ref() {
-                    st.session.capabilities = proc.driver.capabilities();
-                    selection::reconcile_effort(inner, live, st);
-                    let (status, last_error) = current_status(st);
-                    set_session_status(inner, live, st, status, last_error);
-                }
-            }
-            DriverEvent::EffortApplied {
-                turn_id,
-                level,
-                latest,
-            } => {
-                selection::confirm_effort(inner, live, st, &turn_id, level, latest);
-            }
-            DriverEvent::ModelNotApplied => selection::rollback_model(inner, live, st),
-            DriverEvent::Interjection { item_id, status } => {
-                steer::settle_delivery(inner, live, st, &item_id, status);
-            }
-            DriverEvent::TurnItem(mut item) => {
-                if item.turn_id.is_none() {
-                    item.turn_id = st.turn.as_ref().map(|t| t.id.clone());
-                }
-                upsert_item(inner, live, st, item);
-            }
-            DriverEvent::TextDelta {
-                item_id,
-                message_id,
-                reasoning,
-                delta,
-                started_at,
-            } => {
-                apply_text_delta(
-                    inner, live, st, item_id, message_id, reasoning, delta, started_at,
-                );
-            }
-            DriverEvent::Plan { steps, explanation } => {
-                let turn_id = st.turn.as_ref().map(|t| t.id.clone());
-                let id = format!("{}:plan", turn_id.as_deref().unwrap_or_default());
-                let plan = PlanArtifact {
-                    id: id.clone(),
-                    turn_id: turn_id.clone(),
-                    steps: steps.clone(),
-                    explanation: explanation.clone(),
-                };
-                emit(inner, live, st, RuntimeEventBody::PlanUpdated { plan });
-                let mut todo = item(
-                    id.clone(),
-                    TurnItemStatus::Running,
-                    None,
-                    TurnItemKind::TodoList {
-                        plan_id: id,
-                        steps,
-                        explanation,
-                    },
-                );
-                todo.turn_id = turn_id;
-                upsert_item(inner, live, st, todo);
-            }
-            DriverEvent::ClientCall { id, op } => client_calls::start(inner, st, id, op),
-            DriverEvent::AgentSettings { model, access } => {
-                selection::follow_agent(inner, live, st, model, access)
-            }
-            DriverEvent::CommandOutput { item_id, chunk } => {
-                coalesce_command_output(inner, live, st, item_id, chunk);
-            }
-            DriverEvent::Request {
-                id,
-                kind,
-                title,
-                prompt,
-                reason,
-                options,
-                tool_item_id,
-            } => {
-                let id = scope_request_id(st, &id);
-                let turn_id = st.turn.as_ref().map(|t| t.id.clone());
-                let request = RuntimeRequest {
-                    id: id.clone(),
-                    turn_id: turn_id.clone(),
-                    kind,
-                    status: RuntimeRequestStatus::Pending,
-                    response_capability: ResponseCapability::Live,
-                    created_at: Utc::now(),
-                    resolved_at: None,
-                    decision: None,
-                    cancel_reason: None,
-                    questions: vec![],
-                    question_title: None,
-                    answers: None,
-                    for_person: false,
-                    resolved_by: None,
-                };
-                let mut item = item(
-                    format!("{}:approval:{id}", turn_id.as_deref().unwrap_or_default()),
-                    TurnItemStatus::Waiting,
-                    title.clone(),
-                    TurnItemKind::ApprovalRequest {
-                        request_id: id,
-                        request_kind: kind,
-                        prompt: prompt.or(title),
-                        reason,
-                        options,
-                        tool_item_id,
-                        cancel_reason: None,
-                    },
-                );
-                item.turn_id = turn_id;
-                emit(
-                    inner,
-                    live,
-                    st,
-                    RuntimeEventBody::RuntimeRequestUpdated {
-                        runtime_request: request,
-                    },
-                );
-                upsert_item(inner, live, st, item);
-                set_session_status(inner, live, st, ProviderSessionStatus::Waiting, None);
-            }
-            DriverEvent::Question {
-                id,
-                title,
-                questions,
-                tool_item_id: _,
-                for_person,
-            } => {
-                let id = scope_request_id(st, &id);
-                let turn_id = st.turn.as_ref().map(|t| t.id.clone());
-                let request = RuntimeRequest {
-                    id,
-                    turn_id,
-                    kind: otto_core::agent_runtime::RequestKind::Question,
-                    status: RuntimeRequestStatus::Pending,
-                    response_capability: ResponseCapability::Live,
-                    created_at: Utc::now(),
-                    resolved_at: None,
-                    decision: None,
-                    cancel_reason: None,
-                    questions,
-                    question_title: title,
-                    answers: None,
-                    for_person,
-                    resolved_by: None,
-                };
-                emit(
-                    inner,
-                    live,
-                    st,
-                    RuntimeEventBody::RuntimeRequestUpdated {
-                        runtime_request: request,
-                    },
-                );
-                set_session_status(inner, live, st, ProviderSessionStatus::Waiting, None);
-            }
-            DriverEvent::RequestClosed { request_id, status } => {
-                let request_id = scope_request_id(st, &request_id);
-                let open = st
-                    .proj
-                    .requests
-                    .get(&request_id)
-                    .is_some_and(|r| r.status == RuntimeRequestStatus::Pending);
-                if open {
-                    let reason =
-                        (status == RuntimeRequestStatus::Cancelled).then_some(CancelReason::Agent);
-                    resolve_request(inner, live, st, &request_id, status, None, reason);
-                    if !has_pending(st) {
-                        let next = settled_status(st);
-                        set_session_status(inner, live, st, next, None);
-                    }
-                }
-            }
-            DriverEvent::Usage(usage) => {
-                let turn = st
-                    .turn
-                    .as_ref()
-                    .and_then(|t| st.proj.turns.get(&t.id))
-                    .cloned();
-                if let Some(mut turn) = turn {
-                    let cost = usage
-                        .cost_usd
-                        .or_else(|| turn.turn_token_usage.as_ref().and_then(|u| u.cost_usd));
-                    turn.turn_token_usage = Some(TurnTokenUsage {
-                        cost_usd: cost,
-                        ..usage
-                    });
-                    emit(
-                        inner,
-                        live,
-                        st,
-                        RuntimeEventBody::ProviderTurnUpdated {
-                            provider_turn: turn,
-                        },
-                    );
-                }
-            }
-            DriverEvent::TurnCost(cost) => {
-                let turn = st
-                    .turn
-                    .as_ref()
-                    .and_then(|t| st.proj.turns.get(&t.id))
-                    .cloned();
-                if let Some(mut turn) = turn.filter(|_| cost.is_finite() && cost >= 0.0) {
-                    let mut usage =
-                        turn.turn_token_usage
-                            .take()
-                            .unwrap_or_else(|| TurnTokenUsage {
-                                unreported: TurnTokenUsage::missing_counts(None, None),
-                                ..Default::default()
-                            });
-                    usage.cost_usd = Some(cost);
-                    turn.turn_token_usage = Some(usage);
-                    emit(
-                        inner,
-                        live,
-                        st,
-                        RuntimeEventBody::ProviderTurnUpdated {
-                            provider_turn: turn,
-                        },
-                    );
-                }
-            }
-            DriverEvent::Commands(list) => {
-                let commands = provider_lists::bounded_commands(list);
-                if commands != st.proj.commands {
-                    emit(
-                        inner,
-                        live,
-                        st,
-                        RuntimeEventBody::CommandsUpdated { commands },
-                    );
-                }
-            }
-            DriverEvent::Title(title) => adopt_title(inner, live, st, &title),
-            DriverEvent::McpServers { servers, spawn } => {
-                provider_lists::on_mcp(inner, live, st, servers, spawn)
-            }
-            DriverEvent::Goal(goal) => {
-                if let Some(thread) = st.proj.thread.as_ref().filter(|t| t.goal != goal) {
-                    let provider_thread = ProviderThread {
-                        goal,
-                        updated_at: Utc::now(),
-                        ..thread.clone()
-                    };
-                    emit(
-                        inner,
-                        live,
-                        st,
-                        RuntimeEventBody::ProviderThreadUpdated { provider_thread },
-                    );
-                }
-            }
-            DriverEvent::ContextUsage(usage)
-                if st
-                    .proj
-                    .thread
-                    .as_ref()
-                    .and_then(|t| t.context_usage.as_ref())
-                    == Some(&usage) => {}
-            DriverEvent::ContextUsage(usage) => {
-                let provider_thread = ProviderThread {
-                    native_thread_id: st.session.native_thread_id.clone(),
-                    goal: st.proj.thread.as_ref().and_then(|t| t.goal.clone()),
-                    context_usage: Some(usage),
-                    updated_at: Utc::now(),
-                };
-                emit(
-                    inner,
-                    live,
-                    st,
-                    RuntimeEventBody::ProviderThreadUpdated { provider_thread },
-                );
-            }
-            DriverEvent::TurnStarted { turn_id } => open_agent_turn(inner, live, st, turn_id),
-            DriverEvent::BackgroundTasks(tasks) => {
-                let tasks = task_stop::carry_marks(&st.session.background_tasks, tasks);
-                if st.session.background_tasks != tasks {
-                    // The idle release waits as long after background work as after a turn.
-                    st.session.last_active_at = Utc::now();
-                    st.background_ended_idle_at = (tasks.is_empty() && st.turn.is_none())
-                        .then(Instant::now)
-                        .or(st.background_ended_idle_at.filter(|_| tasks.is_empty()));
-                    st.session.background_tasks = tasks;
-                    let (status, last_error) = current_status(st);
-                    set_session_status(inner, live, st, status, last_error);
-                }
-            }
-            DriverEvent::TaskStopAnswered { task_id, error } => {
-                task_stop::on_answer(inner, live, st, task_id, error);
-            }
-            DriverEvent::Terminal {
-                status,
-                failure,
-                reason,
-            } => {
-                let Some(active) = st.turn.as_ref() else {
-                    continue;
-                };
-                // An interrupted turn the provider ends as failed is still
-                // "interrupted" to the client (T3 Code's Codex adapter overrides
-                // the terminal the same way).
-                let status = if active.interrupting && status == TurnTerminalStatus::Failed {
-                    TurnTerminalStatus::Interrupted
-                } else {
-                    status
-                };
-                finish_turn(inner, live, st, status, failure, reason);
-                if !st.proc.as_ref().is_some_and(|p| p.driver.retrying_model()) {
-                    st.switch_from = None;
-                }
-                if st.session.title_auto {
-                    if let Some(path) = st.proc.as_ref().and_then(|p| p.driver.title_transcript()) {
-                        probe_title(inner, &st.session.id, path);
-                    }
-                }
-            }
-            DriverEvent::Fatal(failure) => {
-                if st.turn.is_some() {
-                    finish_turn(
-                        inner,
-                        live,
-                        st,
-                        TurnTerminalStatus::Failed,
-                        Some(failure.clone()),
-                        None,
-                    );
-                }
-                if selection::drop_proc(inner, live, st, inner.config.close_grace) {
-                    if let Some(me) = inner.me.upgrade() {
-                        retire(&me, &st.session);
-                    }
-                }
-                set_session_status(
-                    inner,
-                    live,
-                    st,
-                    ProviderSessionStatus::Stopped,
-                    Some(failure.message),
-                );
-            }
-            DriverEvent::Error(failure) => selection::on_error(inner, live, st, failure),
-        }
-    }
-    if let Some(p) = st.proc.as_ref() {
-        let mut accepted = !step.writes.is_empty();
-        for line in step.writes {
-            accepted &= p.send_stdin(line);
-        }
-        if step.signal == Some(ChildSignal::Interrupt) {
-            p.interrupt_process_group();
-        }
-        if let Some(turn) = step
-            .dispatch_turn
-            .filter(|id| st.turn.as_ref().is_some_and(|t| t.id == *id))
-        {
-            let status = if accepted {
-                TurnItemStatus::Completed
-            } else {
-                TurnItemStatus::Interrupted
-            };
-            steer::settle_delivery(inner, live, st, &format!("{turn}:user"), status);
-        }
-    }
-    if sync_checkpoint {
-        held_proc::sync_holder_checkpoint(st, force);
     }
 }
 
@@ -3949,12 +3634,9 @@ fn retire(inner: &Arc<Inner>, session: &RuntimeSession) {
     tokio::spawn(async move { host.retire(&session).await });
 }
 
-fn scope_request_id(st: &State, native: &str) -> String {
-    st.proc
-        .as_ref()
-        .map(|p| p.request_ids.scoped(native))
-        .unwrap_or_else(|| native.to_string())
-}
+#[cfg(test)]
+#[path = "runtime/ot04_r2_tests.rs"]
+mod ot04_r2_tests;
 
 #[cfg(test)]
 mod tests {

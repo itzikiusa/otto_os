@@ -15,7 +15,7 @@ function view() {
   const state: Record<string, any> = {
     canExec: true, opening: false, isProd: false, error: '', sessionId: null, status: null,
     container: '', clusterId: 'c', ns: 'default', pod: 'p', alive: true,
-    ws: { currentId: 'w1' }, NO_WORKSPACE: 'x',
+    ws: { currentId: 'w1' }, execKey: 'user/w1/c', attachedScope: null, NO_WORKSPACE: 'x',
     k8sApi: { exec: () => posted.promise },
     api: { del: async (url: string) => { deleted.push(url); } },
   };
@@ -62,4 +62,27 @@ test('autoExec is consumed once the Terminal acts on it (S16-306)', () => {
   assert.match(drawer, /autoOpen: autoExec, onautoopened: onautoexec/);
   const ws = readFileSync(new URL('../src/modules/kubernetes/ClusterWorkspace.svelte', import.meta.url), 'utf8');
   assert.match(ws, /autoExec,\s*onautoexec:\s*\(\) => \(autoExec = false\)/);
+});
+
+test('previous namespace only follows a connected shell in the same account, workspace and cluster', () => {
+  const f = componentFunctions(EXEC, ['shellScope', 'rememberNamespace', 'namespaceChange'], {
+    auth: { me: { id: 'u1' } }, ws: { currentId: 'w1' }, canExec: true,
+    clusterId: 'c', ns: 'dev', execNamespaces: new Map(), sessionId: 'connected',
+    execKey: '', attachedScope: '',
+  });
+  f.execKey = f.shellScope();
+  f.attachedScope = JSON.stringify([f.execKey, f.ns]);
+  f.rememberNamespace();
+  assert.equal(f.namespaceChange(), undefined);
+  f.ns = 'prod';
+  assert.equal(f.namespaceChange(), 'dev');
+  for (const [user, workspace, cluster] of [['u2','w1','c'], ['u1','w2','c'], ['u1','w1','d']]) {
+    f.auth.me.id = user;
+    f.ws.currentId = workspace;
+    f.clusterId = cluster;
+    f.execKey = f.shellScope();
+    f.rememberNamespace();
+    assert.equal(f.namespaceChange(), undefined);
+  }
+  assert.equal(f.execNamespaces.size, 1);
 });

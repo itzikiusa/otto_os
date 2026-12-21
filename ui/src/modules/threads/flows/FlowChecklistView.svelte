@@ -24,6 +24,7 @@
   import FlowCheckStage from './FlowCheckStage.svelte';
   import FlowEvidenceFile from './FlowEvidenceFile.svelte';
   import { checkLifecycle, lifecycleCtx, lifecycleMix } from './checkLifecycle';
+  import { buildCheckFormRequest, type CheckFormDraft } from './flowInsights';
 
   let { snap }: { snap: FlowRunSnapshot } = $props();
 
@@ -132,11 +133,13 @@
   let file = $state<{ path: string; name: string } | null>(null);
 
   // ── Add / Edit (one small form) ──
-  interface Draft { title: string; detail: string; kind: FlowCheckKind; priority: FlowCheckPriority; command: string; how: string; expect: string; metricName: string; target: string; unit: string; direction: 'lower' | 'higher' }
-  let form = $state<{ check: ThreadFlowCheck | null; d: Draft } | null>(null);
-  const blank = (): Draft => ({ title: '', detail: '', kind: 'command', priority: 'medium', command: '', how: '', expect: '', metricName: '', target: '', unit: '', direction: 'lower' });
+  const answeredQuestions = $derived(
+    (snap.questions ?? []).filter((q) => q.status !== 'open' && Boolean(q.answer?.trim())),
+  );
+  let form = $state<{ check: ThreadFlowCheck | null; d: CheckFormDraft } | null>(null);
+  const blank = (): CheckFormDraft => ({ title: '', detail: '', kind: 'command', priority: 'medium', command: '', how: '', expect: '', metricName: '', target: '', unit: '', direction: 'lower', questionId: '' });
   function edit(c: ThreadFlowCheck): void {
-    form = { check: c, d: { title: c.title, detail: c.detail, kind: c.kind, priority: c.priority, command: c.command ?? '', how: c.how, expect: c.expect, metricName: c.metric?.name ?? '', target: c.metric ? String(c.metric.target) : '', unit: c.metric?.unit ?? '', direction: c.metric?.direction ?? 'lower' } };
+    form = { check: c, d: { title: c.title, detail: c.detail, kind: c.kind, priority: c.priority, command: c.command ?? '', how: c.how, expect: c.expect, metricName: c.metric?.name ?? '', target: c.metric ? String(c.metric.target) : '', unit: c.metric?.unit ?? '', direction: c.metric?.direction ?? 'lower', questionId: '' } };
   }
   const usesCommand = (k: FlowCheckKind): boolean => k === 'command' || k === 'api' || k === 'metric';
   const formProblem = $derived.by(() => {
@@ -146,19 +149,9 @@
     if (d.kind === 'metric' && (!d.metricName.trim() || !Number.isFinite(Number(d.target)) || !d.target.trim())) return 'A metric needs a name and a numeric target.';
     return null;
   });
-  /** The request: every field for a new check; only what changed for an edit (an unchanged field never resets it to pending). */
-  function request(c: ThreadFlowCheck | null, d: Draft): UpdateFlowCheckReq {
-    const metric = d.kind === 'metric'
-      ? { name: d.metricName.trim(), target: Number(d.target), unit: d.unit.trim(), direction: d.direction, baseline: c?.metric?.baseline ?? null, best: c?.metric?.best ?? null }
-      : null;
-    const full: UpdateFlowCheckReq = { title: d.title.trim(), detail: d.detail.trim(), kind: d.kind, priority: d.priority, command: usesCommand(d.kind) ? d.command.trim() || null : null, how: d.how.trim(), expect: d.expect.trim(), metric };
-    if (!c) return full;
-    const before: Record<string, unknown> = { title: c.title, detail: c.detail, kind: c.kind, priority: c.priority, command: c.command, how: c.how, expect: c.expect, metric: c.metric };
-    return Object.fromEntries(Object.entries(full).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(before[k] ?? null)));
-  }
   async function submit(): Promise<void> {
     if (!form || formProblem) return;
-    const req = request(form.check, form.d);
+    const req = buildCheckFormRequest(form.check, form.d);
     if (!Object.keys(req).length || (await save(form.check, req))) form = null;
   }
   const uid = $props.id();
@@ -378,6 +371,17 @@
       <label class="fcl-field"><span>How to judge it</span><textarea class="input" rows="2" dir="auto" bind:value={f.d.how}></textarea></label>
       <label class="fcl-field"><span>Expected result</span><input class="input" dir="auto" bind:value={f.d.expect} /></label>
       <label class="fcl-field"><span>Detail</span><textarea class="input" rows="2" dir="auto" bind:value={f.d.detail}></textarea></label>
+      {#if answeredQuestions.length > 0}
+        <label class="fcl-field">
+          <span>From user clarification <span class="fcl-dim">(optional provenance link)</span></span>
+          <select class="input" bind:value={f.d.questionId} data-testid="flow-check-form-question">
+            <option value="">None</option>
+            {#each answeredQuestions as q (q.id)}
+              <option value={q.id}>{q.question} — {q.answer?.slice(0, 60)}</option>
+            {/each}
+          </select>
+        </label>
+      {/if}
       {#if f.check && f.check.status !== 'pending'}<p class="fcl-dim">Changing what it verifies sets it back to pending.</p>{/if}
     </form>
     {#snippet footer()}

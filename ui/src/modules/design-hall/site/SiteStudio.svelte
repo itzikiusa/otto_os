@@ -263,9 +263,16 @@
   let brandSeq = 0;
   const projectKit = $derived(hallLibrary.projectOf(artifact.project_id)?.brand_kit_id ?? null);
   const docBrand = $derived(doc?.brand);
+  const sitePropagation = $derived.by<Record<string, unknown> | null>(() => {
+    if (!source) return null;
+    const raw = safeJsonParseObject<Record<string, unknown> | null>(source, null);
+    const prop = raw?._brand_propagation;
+    return prop && typeof prop === 'object' && !Array.isArray(prop) ? (prop as Record<string, unknown>) : null;
+  });
   function loadBrand(): void {
     const my = ++brandSeq;
-    void resolveBrand({ projectKitId: projectKit, docBrand, artifactId: artifact.id }).then((r) => {
+    const siteDoc = sitePropagation ? { _brand_propagation: sitePropagation } : undefined;
+    void resolveBrand({ projectKitId: projectKit, docBrand, artifactId: artifact.id, siteDoc }).then((r) => {
       if (my !== brandSeq) return;
       brand = r;
     });
@@ -273,6 +280,7 @@
   $effect(() => {
     void projectKit;
     void docBrand;
+    void sitePropagation;
     untrack(loadBrand);
   });
   if (!hallLibrary.loaded) void hallLibrary.load();
@@ -858,19 +866,7 @@
     padding-inline-start: 18px;
     font-size: var(--fs-s);
   }
-  .dim {
-    color: var(--text-dim);
-    margin: 2px 0 0;
-    font-size: var(--fs-s);
-  }
-  .compact {
-    flex: 1;
-    height: 100%;
-    min-height: 240px;
-  }
-  .msg {
-    margin: 16px;
-    color: var(--text-dim);
-    font-size: var(--fs-s);
-  }
+  .dim { color: var(--text-dim); margin: 2px 0 0; font-size: var(--fs-s); }
+  .compact { flex: 1; height: 100%; min-height: 240px; }
+  .msg { margin: 16px; color: var(--text-dim); font-size: var(--fs-s); }
 </style>

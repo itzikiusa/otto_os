@@ -13,6 +13,8 @@
 //! commands on stdin and capturing stdout/stderr; on a non-zero exit the
 //! stderr is surfaced as the error.
 
+pub mod wire;
+
 use std::path::PathBuf;
 use std::process::Stdio;
 
@@ -176,6 +178,12 @@ impl SftpSession {
     /// per-session ControlMaster socket. The target (`user@host`) is appended
     /// by the caller via [`Self::target`].
     fn base_args(&self) -> Vec<String> {
+        self.client_args(false)
+    }
+
+    // The subsystem and batch clients must see the same profile, ProxyJump,
+    // authentication options and ControlPath. Only the client syntax differs.
+    fn client_args(&self, subsystem: bool) -> Vec<String> {
         let p = &self.params;
         // Reuse a warm bastion ControlMaster from Otto's shared MuxPool when
         // running the real system `sftp` client so SFTP opens in ~15–40 ms
@@ -184,8 +192,8 @@ impl SftpSession {
             .then(|| crate::existing_mux_control_path(&self.tunnel_config()))
             .flatten();
         let mut args = vec![
-            "-b".into(),
-            "-".into(),
+            if subsystem { "-T" } else { "-b" }.into(),
+            if subsystem { "-s" } else { "-" }.into(),
             "-o".into(),
             "BatchMode=yes".into(),
             "-o".into(),
@@ -220,7 +228,7 @@ impl SftpSession {
             "ServerAliveCountMax=2".into(),
         ]);
         if let Some(port) = p.port {
-            args.extend(["-P".into(), port.to_string()]);
+            args.extend([if subsystem { "-p" } else { "-P" }.into(), port.to_string()]);
         }
         args.extend(crate::KEYCHAIN_OPTS.iter().map(|s| s.to_string()));
         let identity = p.identity_file.as_deref().filter(|s| !s.is_empty());
@@ -235,6 +243,9 @@ impl SftpSession {
         // (a profile host like `-oProxyCommand=…` would otherwise run locally).
         args.push("--".into());
         args.push(self.target());
+        if subsystem {
+            args.push("sftp".into());
+        }
         args
     }
 

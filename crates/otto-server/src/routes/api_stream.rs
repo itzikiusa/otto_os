@@ -6,12 +6,12 @@
 //! CORS/CSP and keeps secrets server-side.
 //!
 //! Wire protocol (JSON text frames):
-//!   UI → daemon : {action:"open", kind:"sse"|"websocket", url, method?, headers?, body?}
+//!   UI → daemon : {action:"open", kind:"sse"|"websocket", request:ExecuteApiReq, resume_from?}
 //!                 {action:"send", data}            (websocket only)
 //!                 {action:"close"}
 //!   daemon → UI : {type:"open", detail}
-//!                 {type:"event", event, data, id}  (sse)
-//!                 {type:"message", dir:"in"|"out", data, binary}  (websocket)
+//!                 {type:"event", event, data, id, id_reset?}  (sse)
+//!                 {type:"message", dir:"in"|"out", data, binary, elapsed_ms}  (websocket)
 //!                 {type:"error", message}
 //!                 {type:"closed", detail}
 
@@ -43,6 +43,7 @@ struct OpenSpec {
     action: String,
     kind: String,
     request: ExecuteApiReq,
+    resume_from: Option<String>,
 }
 
 /// Root-level WS router: authenticate AND authorize before upgrading.
@@ -179,9 +180,25 @@ async fn serve(mut socket: WebSocket, ctx: ServerCtx, wid: Id, actor: Id, confir
 
 // ── SSE upstream ────────────────────────────────────────────────────────────
 
+// Apply the server-supplied cursor after template expansion. A literal
+// {{name}} from an event must never cause a variable or secret substitution.
+fn resume_headers(id: &str) -> Result<reqwest::header::HeaderMap, String> {
+    if id.is_empty() || id.len() > 4096 || id.trim() != id || id.chars().any(char::is_control) {
+        return Err(
+            "This event ID cannot be sent as a header. Connect again to start fresh.".into(),
+        );
+    }
+    let mut value = reqwest::header::HeaderValue::from_bytes(id.as_bytes())
+        .map_err(|_| "Invalid event ID".to_string())?;
+    value.set_sensitive(true);
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("last-event-id", value);
+    Ok(headers)
+}
+
 async fn serve_sse(
     mut socket: WebSocket,
-    spec: OpenSpec,
+    mut spec: OpenSpec,
     ctx: &ServerCtx,
     wid: &Id,
     actor: &Id,
@@ -191,16 +208,43 @@ async fn serve_sse(
     // event stream itself may run for as long as the user keeps it open.
     let head_timeout = otto_apiclient::engine::effective_timeout(spec.request.timeout_ms);
     let connecting = async {
-        let req =
-            otto_apiclient::engine::prepare_stream(ctx, wid, &spec.request, actor, confirm_allowed)
-                .await?;
+        let cursor = spec
+            .resume_from
+            .as_deref()
+            .map(resume_headers)
+            .transpose()?;
+        if cursor.is_some() {
+            // Do not forward a private cursor across redirects.
+            spec.request.follow_redirects = Some(false);
+        }
+        let (req, lease) = otto_apiclient::engine::prepare_stream_leased(
+            ctx,
+            wid,
+            &spec.request,
+            actor,
+            confirm_allowed,
+        )
+        .await?;
+        let req = match cursor {
+            Some(headers) => req.headers(headers),
+            None => req,
+        };
         match tokio::time::timeout(
             head_timeout,
             req.header("Accept", "text/event-stream").send(),
         )
         .await
         {
-            Ok(sent) => sent.map_err(|e| e.without_url().to_string()),
+            Ok(sent) => {
+                let resp = sent.map_err(|e| e.without_url().to_string())?;
+                let status = resp.status();
+                if !status.is_success() {
+                    return Err(format!("Event stream request failed ({status})"));
+                }
+                let stream =
+                    otto_apiclient::engine::stream_with_tunnel_lease(resp.bytes_stream(), lease);
+                Ok((status, stream))
+            }
             Err(_) => Err(format!(
                 "no response from the server within {} ms",
                 head_timeout.as_millis()
@@ -211,14 +255,13 @@ async fn serve_sse(
         result = connecting => result,
         _ = socket.recv() => return,
     };
-    let resp = match result {
-        Ok(resp) => resp,
+    let (status, mut stream) = match result {
+        Ok(pair) => pair,
         Err(message) => {
             let _ = send_json(&mut socket, json!({"type":"error","message":message})).await;
             return;
         }
     };
-    let status = resp.status();
     if send_json(
         &mut socket,
         json!({"type":"open","detail":format!("{status} — streaming events")}),
@@ -229,7 +272,6 @@ async fn serve_sse(
         return;
     }
 
-    let mut stream = resp.bytes_stream();
     let mut framer = SseFramer::default();
     loop {
         tokio::select! {
@@ -255,11 +297,12 @@ async fn serve_sse(
             },
             msg = socket.recv() => match msg {
                 Some(Ok(Message::Text(t))) => { if is_close_action(t.as_str()) { break; } }
-                Some(Ok(Message::Close(_))) | None => return,
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
                 _ => {}
             },
         }
     }
+    drop(stream);
     let _ = send_json(
         &mut socket,
         json!({"type":"closed","detail":"stream ended"}),
@@ -324,7 +367,7 @@ impl SseFramer {
 fn parse_sse_event(block: &str) -> Option<Value> {
     let mut event = String::new();
     let mut data: Vec<String> = Vec::new();
-    let mut id = String::new();
+    let mut id = None;
     for line in block.lines() {
         if line.is_empty() || line.starts_with(':') {
             continue;
@@ -336,19 +379,25 @@ fn parse_sse_event(block: &str) -> Option<Value> {
         match field {
             "event" => event = value.to_string(),
             "data" => data.push(value.to_string()),
-            "id" => id = value.to_string(),
+            // A missing field keeps the prior cursor, an empty field clears
+            // it, and a field containing NUL is ignored per EventSource.
+            "id" if !value.contains('\0') => id = Some(value),
             _ => {}
         }
     }
-    if data.is_empty() && event.is_empty() && id.is_empty() {
+    if data.is_empty() && event.is_empty() && id.is_none() {
         return None;
     }
-    Some(json!({
+    let mut frame = json!({
         "type": "event",
         "event": if event.is_empty() { "message".to_string() } else { event },
         "data": data.join("\n"),
-        "id": id,
-    }))
+        "id": id.unwrap_or_default(),
+    });
+    if id == Some("") {
+        frame["id_reset"] = json!(true);
+    }
+    Some(frame)
 }
 
 // ── WebSocket upstream ──────────────────────────────────────────────────────
@@ -429,15 +478,19 @@ async fn serve_websocket(
         return;
     }
     let (mut up_tx, mut up_rx) = upstream.split();
+    // One monotonic origin for both directions. Capture before the upstream
+    // write and on receipt, independent of relay delivery and browser paints.
+    let start = std::time::Instant::now();
+    let elapsed_ms = || start.elapsed().as_secs_f64() * 1000.0;
 
     loop {
         tokio::select! {
             up = up_rx.next() => match up {
                 Some(Ok(TMsg::Text(t))) => {
-                    if send_json(&mut socket, json!({"type":"message","dir":"in","data":t.as_str(),"binary":false})).await.is_err() { break; }
+                    if send_json(&mut socket, json!({"type":"message","dir":"in","elapsed_ms":elapsed_ms(),"data":t.as_str(),"binary":false})).await.is_err() { break; }
                 }
                 Some(Ok(TMsg::Binary(b))) => {
-                    if send_json(&mut socket, json!({"type":"message","dir":"in","data":B64.encode(&b),"binary":true})).await.is_err() { break; }
+                    if send_json(&mut socket, json!({"type":"message","dir":"in","elapsed_ms":elapsed_ms(),"data":B64.encode(&b),"binary":true})).await.is_err() { break; }
                 }
                 Some(Ok(TMsg::Close(_))) | None => break,
                 Some(Ok(_)) => {}
@@ -452,11 +505,12 @@ async fn serve_websocket(
                     match v.get("action").and_then(|a| a.as_str()) {
                         Some("send") => {
                             let data = v.get("data").and_then(|d| d.as_str()).unwrap_or("").to_string();
+                            let sent_at = elapsed_ms();
                             if up_tx.send(TMsg::Text(data.clone().into())).await.is_err() {
                                 let _ = send_json(&mut socket, json!({"type":"error","message":"upstream send failed"})).await;
                                 break;
                             }
-                            let _ = send_json(&mut socket, json!({"type":"message","dir":"out","data":data,"binary":false})).await;
+                            let _ = send_json(&mut socket, json!({"type":"message","dir":"out","elapsed_ms":sent_at,"data":data,"binary":false})).await;
                         }
                         Some("close") => break,
                         _ => {}
@@ -548,6 +602,37 @@ mod tests {
         }
         assert_eq!(big.push(b"\n\n").len(), 1);
         assert_eq!(big.pending(), 0);
+    }
+
+    #[test]
+    fn resume_header_is_literal_sensitive_and_unique() {
+        for bad in ["", " bad", "a\rb", "a\nb", "x\0y", &"x".repeat(4097)] {
+            assert!(resume_headers(bad).is_err());
+        }
+        let request = reqwest::Client::new()
+            .get("https://fixture.invalid/events")
+            .header("Last-Event-ID", "old")
+            .headers(resume_headers("{{key}}").unwrap())
+            .build()
+            .unwrap();
+        let ids = request.headers().get_all("last-event-id");
+        assert_eq!(ids.iter().count(), 1);
+        let value = ids.iter().next().unwrap();
+        assert_eq!(value, "{{key}}");
+        assert!(value.is_sensitive());
+    }
+
+    #[test]
+    fn resume_cursor_only_changes_at_complete_id_blocks() {
+        let mut framer = SseFramer::default();
+        assert!(framer.push(b"id: 12\ndata: incomplete\n").is_empty());
+        let blocks = framer.push(b"\nid: 13\nid: bad\0id\ndata: done\n\nid:\n\ndata: next\n\n");
+        let events: Vec<_> = blocks.iter().filter_map(|b| parse_sse_event(b)).collect();
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0]["id"], "12");
+        assert_eq!(events[1]["id"], "13");
+        assert_eq!(events[2]["id_reset"], true);
+        assert!(events[3].get("id_reset").is_none());
     }
 
     #[test]

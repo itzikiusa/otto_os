@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { newId } from '../lib/id';
   import { timedRoute, watchPageReady } from './pageTiming';
   import '../workspaceLooks.css';
   import { transcript as transcriptStore } from '../lib/stores/transcript.svelte';
@@ -15,7 +16,6 @@
   import PageSlot from './PageSlot.svelte';
   import { KEEP_ALIVE_PAGES, KeepAlivePool } from './keepAlive.svelte';
   import TabBar from './TabBar.svelte';
-  import BottomNav from './BottomNav.svelte';
   import Drawer from './Drawer.svelte';
   import PhoneNavDrawer from './PhoneNavDrawer.svelte';
   import { DRAWER_LEFT_WIDTH } from '../lib/components/side/paneKeys';
@@ -29,11 +29,18 @@
     PaletteChunk, TriageBarChunk, ShortcutsOverlayChunk, FloatingBarChunk, UpdateHostChunk, FindInPageChunk,
     SidePaneChunk,
   } from './overlays.svelte';
+  const BottomNav = lazyComponent(() => import('./BottomNav.svelte'));
   import TaskDialogs from './TaskDialogs.svelte';
   import { triage } from './triage.svelte';
   import { loadErrorText } from '../lib/loadError';
-  import { announceShown } from '../lib/announce.svelte';
+  import ReadingLayout from './ReadingLayout.svelte';
+  import { syncReading } from '../lib/reading.svelte';
+  import { paneTarget, approvalUpdates, offeredCommand } from '../lib/navigationIntent';
+  import { navUsage } from '../lib/stores/navUsage.svelte';
+  import { activeNavId } from '../lib/sidebar';
+  import { announce, announceShown } from '../lib/announce.svelte';
   import StatusBar from './StatusBar.svelte';
+  let repoDetailsOpen = $state(false);
   let { restart, onprobe }: { restart?: 'pending' | 'failed'; onprobe?: () => void } = $props();
   import { barStore } from '../lib/stores/bar.svelte';
   import { serviceHealth } from '../lib/stores/serviceHealth.svelte';
@@ -46,7 +53,7 @@
   import { router } from '../lib/router.svelte';
   import { navPending } from '../lib/navPending.svelte';
   import { startSnip } from '../lib/snip';
-  import { ui, isDesktopApp, RIGHT_MIN, RIGHT_MAX } from '../lib/stores/ui.svelte';
+  import { ui, isDesktopApp } from '../lib/stores/ui.svelte';
   import { SIDE_PANEL } from '../lib/rightTabs';
   import { rightPanel } from '../lib/stores/rightPanel.svelte';
   import { sidePanelChrome } from '../lib/stores/sidePanelChrome.svelte';
@@ -67,14 +74,18 @@
   // Agent UI control: every module's `ui_*` handlers, registered before the
   // events socket introduces this document (`hello.capabilities`).
   import '../lib/uiCommands/index';
+  import { installUiSafety } from '../lib/uiCommands';
   import SplitDivider from './SplitDivider.svelte';
   import { sidePane } from '../lib/stores/sidePane.svelte'; import { ideWindowTitle } from '../modules/ide/store/ideWindowTitle.svelte';
   import { startGuest, postToHost } from '../lib/embedGuest';
-  import { embeddedKeyTarget, paneKey, routeOf, clampShare, PANE_MIN_PX } from '../lib/sidePane';
+  import { embeddedKeyTarget, paneKey, routeOf, clampShare } from '../lib/sidePane';
   import { nativePane } from '../lib/nativePane';
-  import { paneWindowAction, showPaneDisplays } from '../lib/nativePaneMenu';
+  import { sessionVerbsApply } from '../lib/stores/sessionScope';
+  import { inspectorFit, preserveReader } from './inspectorFit';
+  import { paneCommands, paneDocumentTitle } from './paneCommands.svelte';
   import { ctxMenu } from '../lib/contextmenu.svelte'; import { copyText } from '../lib/clipboard';
   import { viewport } from '../lib/stores/viewport.svelte';
+  import PhoneNavigation from './PhoneNavigation.svelte';
   import { lightMode } from '../lib/lightMode.svelte';
   import { isTextEntry, resyncViewportFit } from '../lib/viewportFit';
   import { ws, LS_ATTENTION } from '../lib/stores/workspace.svelte';
@@ -87,8 +98,8 @@
   import { attachMenuBridge, attachCloseHandler, handleMenu } from '../lib/menu';
   import { gcWindowKeys } from '../lib/win';
   import { listenForExternalLinks } from '../lib/external';
-  import { registry, type Command } from '../lib/commands.svelte';
-  import { availableModules, groupLabel, moduleLabel, routeAllowed } from '../lib/sidebar';
+  import { registry } from '../lib/commands.svelte';
+  import { availableModules, moduleLabel, routeAllowed } from '../lib/sidebar';
   import { trackActivePlugin } from '../lib/stores/builtinPlugins.svelte';
   import { installNavPrefetch } from './navPrefetch';
   import { shouldPrefetch } from '../lib/prefetchGate';
@@ -225,9 +236,6 @@
     const page = moduleName === 'agents' ? (ws.activeSession?.title ?? 'Agents') : moduleName === 'ide' && ideWindowTitle.project ? `${ideWindowTitle.project} — IDE` : moduleTitle;
     document.title = page ? `${page} — Otto` : 'Otto';
   });
-  // Close overlays on navigation. On resize carry the open reader into its new presentation.
-  let drawerRoute: string | undefined;
-  $effect.pre(() => { const route = router.parts.join('/'), compact = compactShell; void [viewport.mode, viewport.isShort, lightMode.active]; untrack(() => ui.resetDrawers(compact, route === drawerRoute)); drawerRoute = route; });
   let prevModule = '';
   $effect(() => {
     const changed = prevModule && prevModule !== router.module;
@@ -247,6 +255,19 @@
   // session — so a split never shows two rails.
   const topNav = $derived(!compactShell && !focused && !ui.railExpanded && isTopNavigation(ui.look));
   const showRightPanel = $derived(!isEmbedded || rightPanel.session);
+
+  const newApprovals = approvalUpdates();
+  $effect(() => {
+    if (isEmbedded || !ws.operatorPresent) return;
+    const message = newApprovals(auth.me?.id ?? '', triage.activeApprovals);
+    if (message) announce(message);
+  });
+  $effect(() => {
+    if (isEmbedded || isPopout || ottoPane) return;
+    const user = auth.me?.id;
+    const id = activeNavId(router.parts);
+    untrack(() => navUsage.visit(user, id));
+  });
 
   // ---- "needs you" raise/lower flag (lib/attention.ts) ----
   // The operator is present while this window is visible and focused. Focus
@@ -358,7 +379,7 @@
   $effect(() => {
     const sessionId = router.parts[1];
     const module = router.module;
-    if (module === 'agents' && sessionId) {
+    if (module === 'agents' && sessionId && !lightMode.active && !sessionId.includes('?')) {
       // React ONLY to route changes. `activeSessionId` is read untracked: it
       // changes whenever you focus a different pane (focusedPane moves), and if
       // this effect tracked it, focusing pane B would re-fire here with the URL
@@ -668,6 +689,7 @@
   }
 
   // ---- palette sources + one-shot installers (installShell.svelte.ts) ----
+  onMount(() => installUiSafety(() => import('./uiCommandSafety'), () => router.module, (e) => toastError('Couldn’t enable agent control shortcuts', e)));
   onMount(() =>
     installShell({
       moduleName: () => moduleName,
@@ -685,7 +707,7 @@
   $effect(() => {
     void focusedKey;
     const active = untrack(() => ws.activeSession);
-    if (!active) return registry.register('focused-session', []);
+    if (!active || !sessionVerbsApply(router.module)) return registry.register('focused-session', []);
     const isAgent = active.kind === 'agent';
     const cmds = [
       { id: 'focus.restart', title: 'Restart focused session', group: 'Session', keywords: 'reload reboot relaunch active current', run: () => void ws.requestRestart(active.id) },
@@ -699,7 +721,16 @@
         ? [{ id: 'focus.attach-product', title: 'Attach product story to focused session…', group: 'Session', keywords: 'product story link context active current', run: () => openSessionAction('attach-product') }]
         : []),
     ];
-    return registry.register('focused-session', cmds);
+    const workspace = ws.currentId;
+    const account = auth.me?.id;
+    return registry.register('focused-session', cmds.map(cmd => ({ ...cmd, run: () => {
+      if (!account || auth.me?.id !== account || ws.currentId !== workspace ||
+          !sessionVerbsApply(router.module) || ws.activeSession?.id !== active.id) {
+        toasts.warn('The focused session changed', 'Focus the session and choose the command again.');
+        return;
+      }
+      cmd.run();
+    }})));
   });
 
   // Native page zoom keeps the terminal crisp.
@@ -770,6 +801,10 @@
     }),
   );
 
+  // Rotate whenever the registry changes, including selection changes on the same route.
+  let paneInstance = '';
+  const guestTarget = () => paneTarget(paneInstance, auth.me?.id, ws.currentId, currentRoute());
+
   // The host's workspace, applied once this pane's list knows it.
   let guestWorkspace = $state<string | null>(null);
   $effect(() => {
@@ -797,81 +832,32 @@
   // The navigator and a second document both take space before the inspector.
   let primaryWidth = $state(0);
   const hasSide = $derived(!!sideMeta && (sidePane.showing || sidePane.retained));
-  const panelOverlay = $derived(compactShell || (primaryWidth > 0 && primaryWidth < PANE_MIN_PX + RIGHT_MIN));
-  const panelMax = $derived(Math.max(RIGHT_MIN, Math.min(RIGHT_MAX, primaryWidth - PANE_MIN_PX, hasSide ? Math.floor(primaryWidth * 0.6) : RIGHT_MAX)));
+  // A passive inspector yields first. An explicit toggle can still open it
+  // as a temporary drawer without shrinking the editor or persisting a close.
+  const inspector = $derived(inspectorFit(moduleName, primaryWidth, compactShell, hasSide));
+  const panelOverlay = $derived(inspector.overlay);
+  const panelMax = $derived(inspector.maxWidth);
+  let drawerRoute: string | undefined;
+  let wasOverlay = false;
+  $effect.pre(() => {
+    const route = router.parts.join('/'), overlay = panelOverlay;
+    void [viewport.mode, viewport.isShort, lightMode.active];
+    untrack(() => ui.resetDrawers(overlay, preserveReader(drawerRoute, route, wasOverlay, overlay)));
+    drawerRoute = route;
+    wasOverlay = overlay;
+  });
   $effect(() => {
     sidePane.width = splitWidth;
   });
   const sideShare = $derived(clampShare(sidePane.share, splitWidth));
 
-  // ⌘K: the side-by-side verbs.
-  $effect(() => {
-    if (!sidePane.supported) return registry.register('split', []);
-    const cmds: Command[] = [
-      { id: 'split.pick', title: 'Open side pane…', group: 'Pane', shortcut: '⌘\\', keywords: 'split side by side two panes pane module picker compare', run: () => openSidePicker() },
-      ...splitModules
-        .filter((m) => m.id !== sidePane.primaryKey && m.id !== (sidePane.active ? sidePane.key : null))
-        .map((m) => ({
-          id: `split.open-${m.id}`,
-          title: `Open ${m.label} side by side`,
-          group: 'Pane',
-          detail: groupLabel(m.group),
-          keywords: `split side by side pane ${m.id.replace(/[-/]/g, ' ')} ${m.keywords ?? ''}`,
-          run: () => sidePane.open(m.id, { label: m.label }),
-        })),
-    ];
-    if (sidePane.active && sideMeta) {
-      const side = sideMeta.label;
-      if (isDesktopApp) {
-        if (sidePane.detached) cmds.push(
-          { id: 'split.return', title: 'Return to split', group: 'Pane', keywords: 'pane window attach restore', run: () => sidePane.returnToSplit() },
-          { id: 'split.top', title: 'Toggle pane keep on top', group: 'Pane', keywords: 'pane window float', run: () => paneWindowAction('toggle-top') },
-          { id: 'split.fill', title: 'Fill display with pane', group: 'Pane', keywords: 'pane window maximize', run: () => paneWindowAction('maximize') },
-          { id: 'split.fullscreen', title: 'Toggle pane fullscreen', group: 'Pane', keywords: 'pane window fullscreen', run: () => paneWindowAction('toggle-fullscreen') },
-          { id: 'split.display', title: 'Move pane to display…', group: 'Pane', keywords: 'pane window monitor', run: () => showPaneDisplays() },
-        );
-        else cmds.push(
-          { id: 'split.detach-primary', title: 'Detach main pane', group: 'Pane', keywords: 'pane window float display', run: () => sidePane.detachPane('primary') },
-          { id: 'split.detach-side', title: 'Detach side pane', group: 'Pane', keywords: 'pane window float display', run: () => sidePane.detachPane('side') },
-        );
-      }
-      cmds.push(
-        { id: 'split.close', title: 'Close side pane', group: 'Pane', shortcut: '⌘\\', keywords: `split side by side ${side}`, run: () => sidePane.close() },
-        { id: 'split.swap', title: 'Swap panes', group: 'Pane', keywords: `split side by side flip ${side}`, run: () => sidePane.swap() },
-        { id: 'split.promote', title: `Open ${side} in main pane`, group: 'Pane', keywords: 'split side by side promote maximize', run: () => sidePane.promote() },
-        { id: 'split.reset', title: 'Reset split to 50/50', group: 'Pane', keywords: 'split side by side divider equal half', run: () => sidePane.resetSplit() },
-        sidePane.focused
-          ? { id: 'split.focus-main', title: `Focus ${mainMeta.label} (main pane)`, group: 'Pane', keywords: 'split pane switch', run: () => sidePane.focusMain() }
-          : { id: 'split.focus-side', title: `Focus ${side} (side pane)`, group: 'Pane', keywords: 'split pane switch', run: () => sidePane.focusPane() },
-      );
-    }
-    return registry.register('split', cmds);
-  });
-
-  // ⌘K: the side pane's own commands, mirrored (they run in the pane). Ids the
-  // window already has — the shell registers the same set in both documents —
-  // stay the window's.
-  $effect(() => {
-    const remote = sidePane.active ? sidePane.commands : [];
-    const label = sideMeta?.label ?? 'Side pane';
-    const own = new Set(untrack(() => registry.all).filter((c) => !c.id.startsWith('side:')).map((c) => c.id));
-    return registry.register(
-      'side-pane-commands',
-      remote
-        .filter((c) => !own.has(c.id))
-        .map((c) => ({
-          ...c,
-          id: `side:${c.id}`,
-          detail: c.detail ? `${c.detail} · ${label}` : label,
-          run: () => sidePane.post({ type: 'run-command', id: c.id }),
-        })),
-    );
-  });
+  paneCommands(() => ({ splitModules, sideMeta, mainMeta, openSidePicker }));
 
   // All windows: reapply appearance tokens immediately on cross-window storage writes; split panes also sync tab layout.
   $effect(() => {
     const onStorage = (e: StorageEvent): void => {
       if (e.storageArea !== localStorage) return;
+      syncReading(e);
       if (ui.reloadAppearance(e.key)) return;
       if ((isEmbedded || sidePane.route !== null) && ws.ownsLayoutKey(e.key) && paneKey(router.parts.join('/')) !== 'agents') ws.adoptPersistedLayout();
     };
@@ -891,7 +877,14 @@
         // hold it until the list settles instead of selecting an unknown id.
         guestWorkspace = id;
       },
-      runCommand: (id) => void registry.all.find((c) => c.id === id)?.run(),
+      runCommand: (id, target) => {
+        const command = offeredCommand(registry.all, id, target, guestTarget());
+        if (!command || ui.overlayOpen) {
+          toasts.warn('The pane changed', 'Choose the command again in this pane.');
+          return;
+        }
+        void command.run();
+      },
     });
     return stop;
   });
@@ -907,12 +900,17 @@
   });
   $effect(() => {
     if (!isEmbedded) return;
-    const list = registry.all.map(({ id, title, group, detail, keywords, shortcut }) => ({ id, title, group, detail, keywords, shortcut }));
-    const t = setTimeout(() => postToHost({ type: 'commands', list }), 150);
+    void router.parts.join('/');
+    paneInstance = newId();
+    const target = guestTarget();
+    const list = registry.all.map(({ id, title, group, detail, keywords, shortcut, disabled }) => ({ id, title, group, detail, keywords, shortcut, disabled }));
+    const title = paneDocumentTitle()?.slice(0, 256);
+    const t = setTimeout(() => postToHost({ type: 'commands', list, target, title }), 150);
     return () => clearTimeout(t);
   });
 </script>
 
+<ReadingLayout />
 {#if router.module === 's'}
   <!-- Guest share view: full-screen terminal, no shell chrome. (The root App
        normally renders it before the shell ever loads.) -->
@@ -990,6 +988,7 @@
       <div class="nav-pending-bar" role="progressbar" aria-label="Loading page" data-testid="nav-pending-bar"></div>
     </div>
   {/if}
+  <PhoneNavigation />
   <div class="content" id="app-content" tabindex="-1">
     <!-- #app-content: focusAppContent() target. Hot pages stay mounted in the bounded LRU keep-alive pool; other pages swap normally. -->
     {#if !focused}{#each keepAlive.slots as slot (slot.key)}<PageSlot component={slot.component} pageKey={slot.key} active={slot.key === pageKey} />{/each}{/if}
@@ -1117,10 +1116,10 @@
 
   {#if auth.capabilitiesError && !auth.isRoot && !auth.capabilitiesNoticeDismissed}<LazyMount lazy={CapsBanner} what="the permissions notice" variant="compact" />{/if}
   {#if compactShell && viewport.isPhone}
-    <BottomNav />
+    <LazyMount lazy={BottomNav} what="phone navigation" variant="compact" />
   {/if}
-  {#if !focused && (restart || !viewport.navDrawer || events.state !== 'connected')}
-    <StatusBar {restart} {onprobe} />
+  {#if !focused && (repoDetailsOpen || restart || !viewport.navDrawer || events.state !== 'connected')}
+    <StatusBar {restart} {onprobe} bind:details={repoDetailsOpen} />
   {/if}
 </div>
 <!-- Phone (and a phone on its side): the ONE drawer — Navigator, workspaces and the old "More"

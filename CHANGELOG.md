@@ -7,6 +7,13 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.8.6
 
+#### 0.8.6-rc.6
+
+- **Faster, more reliable Threads, Agents, and multi-provider sessions.** Added failed-send draft recovery across pane switches, independent prompt queueing, verified live selection capture from the in-app Browser, provider upgrade rehearsal with atomic rollback, retained quota readings, and responsive streaming terminal input and resize handling.
+- **Safer Git, PR review, IDE, and Security workflows.** Hardened PR revision and base-branch tracking, revision-scoped review drafts, multi-repo update rehearsal, interrupted-operation recovery, remote SSH save/reconnect guards, warm quick-open navigation, dependency/license impact governance, and release-to-release security comparison.
+- **Stronger API Client, Usage, Database, Brokers, CI, and Cloud consoles.** Added structured response inspection, account- and source-aware Usage attribution with spend and reset guards, read-only database export volume protection, Kafka/Jenkins/GitHub Actions diagnostics and cancel guards, and owner-scoped MCP UI-control and helper lifecycle controls.
+- **Upgraded Vault, Design Hall, Product, Workflows, Phone, and Desktop reliability.** Added conflict-aware Vault reconciliation, Design Hall artifact adoption and 3D animation checks, Product rewrite confirmation guards, workflow event inbox and stewardship tracking, verified machine-bound mobile approvals over Tailscale Serve, boot-scoped WebSocket resync, and pre-commit updater rollback checks.
+
 #### 0.8.6-rc.5
 
 - **Follow a Flow in Threads.** Overview keeps active workers, upcoming tasks, decisions and blockers in view. Open Graph to see shared checks and the worker timeline. Choose Redirect to guide the run or pause and rethink the plan. Save the report as HTML for offline review.

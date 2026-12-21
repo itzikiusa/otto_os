@@ -136,3 +136,17 @@ export function nearestDelta(a: number, b: number, lo: number, hi: number, pad =
   if (a < lo) return a - lo - pad;
   return b - hi + pad;
 }
+
+/** Only disclose a known destination. Deep links can contain user data or credentials. */
+export function focusDestination(
+  command: string, args: Record<string, unknown>, known: (module: string) => boolean, sideVisible: boolean,
+): Record<string, string> | undefined {
+  if (command === 'focus') {
+    const pane = args.pane === 'main' || args.pane === 'side' ? args.pane : sideVisible ? 'side' : 'main';
+    return { pane };
+  }
+  if (command !== 'open') return;
+  const module = typeof args.module === 'string' ? args.module.trim() : '';
+  if (!module || !known(module)) return;
+  return { module, placement: args.placement === 'main' ? 'main' : 'side' };
+}

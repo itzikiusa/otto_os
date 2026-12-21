@@ -16,8 +16,7 @@ the next refresh or clean-up:
   much of it is free pages (given back by compaction, see
   [Backup, restore, and Git snapshots](./backup-restore.md)).
 - **Usage data** (the embedded ClickHouse store): bytes per table from
-  `system.parts`. Opening the page may wake a stopped store once; it does not
-  keep it awake. When the store is not installed or not answering, the page
+  `system.parts`. Opening the page leaves a sleeping store alone. Refresh wakes it once. When the store is not installed or not answering, the page
   says so and counts its folder under "Usage store files".
 - **Files**: every entry of Otto's data folder, sized by the space it takes on
   disk. Symlinks are counted as links, never followed.
@@ -31,6 +30,8 @@ the next refresh or clean-up:
 Every table and folder is counted once. What no category claims lands in the
 group's "other" category, whose details list its largest pieces.
 
+**Refresh** compares categories with the previous successful measurement in this session. Incomplete usage breakdowns have no growth estimate. Open **Vault index** to identify derived search data that can be rebuilt from source while idle.
+
 ## Cleaning up
 
 Open a category with a clean-up, pick **Clean up older than** (7 days to a
@@ -41,7 +42,7 @@ removes what the selection finds.
 
 | Category | What "older than N days" removes |
 |---|---|
-| Code reviews | Finished (`done`, `error`, `cancelled`) reviews created before the window lose their retry data (agent prompts, diffs, run context). Those no finding points at are deleted with their comments and proof packs. Running reviews and findings stay. |
+| Code reviews | Finished reviews before the window can be deleted with their retry data, comments and proof packs only if no finding or review observation points at them. Running and linked reviews keep their evidence. |
 | Thread Flows | Completed, failed and cancelled runs that finished before the window and whose worktree is already gone, with all their rows and their evidence folder. |
 | Usage history | Whole months of usage events and machine metrics. The daily totals the dashboards read stay. |
 | Kubernetes monitoring | Whole partitions of monitoring samples. Each cluster's own retention (its monitoring settings) keeps working too. |
@@ -63,12 +64,18 @@ Every other category is shown for its size only. Otto never deletes
 repositories, workspaces, vault notes, connections, secrets or live sessions
 from this page.
 
+Expand **Vault index** to identify rebuildable search data, including current and legacy Vault FTS tables and code symbol, node and edge indexes. Rescan when idle and keep your original notes.
+
+The preview separates potential disk recovery from reusable SQLite pages. **Database storage** in Backup & Restore estimates space to budget for a temporary copy. Previews show the oldest known surviving date and explain protected review and flow evidence by owner and release condition.
+
+**Export cleanup audit** saves dates and counts for the latest 500 cleanup events without usernames, paths or network addresses. See [recovery and storage response fields](../contracts/storage-recovery.md).
+
 ### Automatic clean-up
 
 Each category with a clean-up has **Automatic clean-up**: Off (the default for
 every category) or "Keep N days". Switching it on asks first. The daemon then
 runs the same clean-up once an hour, together with its other data retention.
-For Kubernetes monitoring this is the retention of all samples across clusters.
+Use **Forecast cleanup** to preview a saved rule without deleting anything. For Kubernetes monitoring this is the retention of all samples across clusters.
 
 ## API
 

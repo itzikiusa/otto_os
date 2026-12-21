@@ -12,6 +12,30 @@ It is the generic engine behind examples like an hourly *"go over every ticket
 updated in the last 24h, re-analyze it, check for new comments, and produce a
 follow-up report"* — shipped as the built-in **`ticket-followup-review` preset**.
 
+## Recover missed runs and deliveries
+
+In the schedule form, choose what should happen after sleep or a restart.
+Choose **Skip** when old results have no value, **Latest** when one fresh
+report is enough, or **Catch up** to keep a bounded number of occurrences.
+Check the timezone preview and add local dates to exclude. If two tasks
+write the same file, declare its path on both to see a conflict warning.
+
+In delivery options, add recipients and preview how Otto redacts a sample.
+Quiet hours delay delivery while computation continues. Set a maximum age
+to avoid sending an outdated report. For a periodic heartbeat, ask the
+agent to return only `NO_FINDINGS` when there are no findings and choose
+the number of consecutive empty scheduled runs.
+
+Open **Runs** and a saved report to inspect receipts or compare it with
+the last delivered report in history. **Send again** retries one failed
+recipient. If the receipt is unknown after a restart, check with the
+recipient first. The task menu also lets you run once without delivering
+the report, or offer ownership to another editor. On acceptance, review
+the task and configure delivery again before resuming.
+
+See the [recovery contract](../contracts/scheduled-task-recovery.md)
+for exact limits and restart behavior.
+
 ## What's new in v2
 
 Scheduled Tasks v2 lifts every v1 limit (claude-only, no cron, UTC-only, headless

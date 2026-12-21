@@ -135,7 +135,7 @@ impl DbViewerService {
                         .export_to_writer(&r.config, statement, node, format, max_rows, w),
                     crate::export::drain_to_file(stage_path, rx),
                 );
-                written.map_err(|e| Error::Internal(format!("write export file: {e}")))?;
+                written.map_err(crate::export::disk::write_error)?;
                 exported
             })
             .await

@@ -182,7 +182,7 @@ async fn serve(
     // guard does not start a process and does not claim ordinary input.
     let (session, is_guest) = {
         let room = shared.lock().await;
-        (room.session.clone(), member != room.host)
+        (room.session.clone(), member != room.owner_member)
     };
     let _attach = ctx.manager.attach(&session);
     let mut output = handle.subscribe();

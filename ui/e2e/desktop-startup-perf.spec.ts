@@ -287,3 +287,44 @@ test('slow authentication does not reuse speculative errors after discovery has 
   await ready(page);
   expect(reads).toBe(6);
 });
+
+test('phone receipt opens the selected workspace and file once when the acknowledgement is lost', async ({ page }) => {
+  const { ctx, base } = await apiCtx();
+  const { mkdtempSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const root = mkdtempSync(join(tmpdir(), 'otto-e2e-ws-'));
+  writeFileSync(join(root, 'investigation.txt'), 'First line\nSelected investigation line\nThird line\n');
+  const response = await ctx.post(base + '/api/v1/workspaces', {
+    data: { name: 'Paired Mac workspace', root_path: root },
+  });
+  expect(response.ok()).toBeTruthy();
+  const { id } = await response.json();
+  await ctx.dispose();
+  await desktop(page);
+  const item = {
+    request_id: 'location-1', machine_id: 'paired', workspace_id: id, route: 'ide/editor',
+    file_path: 'investigation.txt', line: 2, consumed: false, queued_at_epoch: 1,
+    desktop_url: 'https://ignored.invalid',
+  };
+  let acknowledgements = 0;
+  await page.route('**/api/v1/phone/identity', r => r.fulfill({ json: { machine_id: 'paired', origin: 'https://phone.invalid' } }));
+  await page.route('**/api/v1/phone/open-on-mac?pending=true', r => r.fulfill({ json: acknowledgements < 2 ? [item] : [] }));
+  await page.route('**/api/v1/phone/open-on-mac/location-1/ack', r => {
+    expect(r.request().method()).toBe('POST');
+    return ++acknowledgements === 1 ? r.fulfill({ status: 409, json: { error: 'reply lost' } }) :
+      r.fulfill({ json: { ...item, consumed: true } });
+  });
+  await page.goto('/#/usage');
+  await page.evaluate(() => (window as Window & { bridge?: Bridge }).bridge?.reportDaemon(true));
+  await expect.poll(() => acknowledgements, { timeout: 20_000 }).toBe(1);
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('otto_workspace'))).toBe(id);
+  await expect(page.getByRole('textbox', { name: 'Code editor for investigation.txt' })).toContainText('Selected investigation line');
+  await expect(page.getByRole('button', { name: 'Ln 2, Col 1' })).toBeVisible();
+  if (process.env.OTTO_E2E_SHOTS) await page.screenshot({ path: process.env.OTTO_E2E_SHOTS + '/phone-location.png', scale: 'css' });
+  await page.evaluate(() => { location.hash = '#/usage'; });
+  await expect.poll(() => page.evaluate(() => location.hash)).toBe('#/usage');
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect.poll(() => acknowledgements, { timeout: 15_000 }).toBe(2);
+  expect(await page.evaluate(() => location.hash)).toBe('#/usage');
+});

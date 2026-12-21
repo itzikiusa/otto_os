@@ -178,6 +178,106 @@ pub trait RuntimeHost: Send + Sync + 'static {
     /// needs attention" notice ([`crate::attention`]). Called under the
     /// session lock: must not block.
     fn attention(&self, _session: &RuntimeSession, _what: Option<&str>) {}
+
+    /// Provision a reviewable isolated git worktree for a delegated subagent
+    /// thread (`otto/subagent/<short_id>`). Hosts wired to `otto-git` delegate
+    /// to `otto_git::worktree_ready::try_provision_delegated_worktree` (or
+    /// install a [`crate::DelegatedWorktreeProvisioner`] via
+    /// [`crate::AgentRuntime::set_worktree_provisioner`]).
+    async fn provision_delegated_worktree(
+        &self,
+        req: &crate::runtime::DelegatedWorktreeRequest,
+    ) -> crate::runtime::DelegatedWorktreeProvisionResult {
+        crate::runtime::DelegatedWorktreeProvisionResult::Fallback {
+            fallback_cwd: req.repo_path.clone(),
+            code: crate::runtime::WorktreeProvisionFallbackCode::Unavailable,
+            reason: "isolated worktree provisioning is not configured on this runtime host".into(),
+        }
+    }
+
+    /// Best-effort rollback if creating or prompting a delegated child thread
+    /// fails immediately after [`Self::provision_delegated_worktree`] succeeded.
+    async fn rollback_delegated_worktree(&self, _record: &crate::runtime::DelegatedWorktreeRecord) {
+    }
+
+    /// Configured adapter CLI executables from the host's provider registry
+    /// (same program & path resolution as `prepare_runtime_spawn`, OT-04.19).
+    fn configured_adapter_programs(&self) -> Vec<crate::runtime::ConfiguredAdapterEntry> {
+        Vec::new()
+    }
+
+    /// Configured named provider accounts owned by `owner` (OT-04.16, OT-04.17,
+    /// OT-04.21, OT-04.23).
+    async fn list_provider_accounts(
+        &self,
+        _owner: &Id,
+    ) -> Vec<otto_core::provider_accounts::ProviderAccount> {
+        Vec::new()
+    }
+
+    /// Persist a provider account display-name rename against the real account
+    /// record (`Ok(true)` if updated, `Ok(false)` if host has no DB store; OT-04.21).
+    async fn rename_provider_account(
+        &self,
+        _owner: &Id,
+        _account_id: &str,
+        _new_label: &str,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Persist account retirement against the real account record (`Ok(true)` if
+    /// retired, `Ok(false)` if host has no DB store; OT-04.17).
+    async fn retire_provider_account(&self, _owner: &Id, _account_id: &str) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Persisted scheduled tasks bound to named accounts (OT-04.16, OT-04.17).
+    async fn list_persisted_scheduled_jobs(
+        &self,
+        _owner: &Id,
+    ) -> Vec<crate::runtime::AccountBoundJob> {
+        Vec::new()
+    }
+
+    /// Persist account migration on real `scheduled_tasks` rows in SQLite
+    /// (`to_account_id = None` clears/pauses account binding; OT-04.17).
+    async fn migrate_persisted_scheduled_jobs(
+        &self,
+        _from_account_id: &str,
+        _to_account_id: Option<&str>,
+    ) -> Result<usize> {
+        Ok(0)
+    }
+
+    /// Resolve MCP server names actually configured for a specific candidate
+    /// `(provider, account_id)` from its isolated profile home (OT-04.14).
+    async fn account_mcp_servers(
+        &self,
+        _owner: &Id,
+        _workspace_id: &Id,
+        _provider: &str,
+        _account_id: Option<&str>,
+    ) -> Option<Vec<String>> {
+        None
+    }
+
+    /// Read live non-secret workspace defaults and native profile settings for
+    /// `(workspace_id, provider, account_id)` (OT-04.20). Returns
+    /// `(workspace_defaults, native_profile_settings, profile_home, source_file)`.
+    async fn read_profile_non_secret_settings(
+        &self,
+        _workspace_id: &Id,
+        _provider: &str,
+        _account_id: &str,
+    ) -> Option<(
+        std::collections::BTreeMap<String, String>,
+        std::collections::BTreeMap<String, String>,
+        String,
+        String,
+    )> {
+        None
+    }
 }
 
 /// Baseline agent `cwd` confinement used by [`RuntimeHost::check_agent_cwd`]:
@@ -484,5 +584,532 @@ impl RuntimeHost for SessionManagerHost {
             owner_id: session.created_by.clone(),
             event,
         });
+    }
+
+    fn configured_adapter_programs(&self) -> Vec<crate::runtime::ConfiguredAdapterEntry> {
+        let reg = self.manager.providers();
+        let mut out = Vec::new();
+        for (slug, spec) in reg.enabled_specs() {
+            let Some(provider) = reg
+                .runtime_provider_for(&slug)
+                .or_else(|| RuntimeProvider::parse(&slug))
+            else {
+                continue;
+            };
+            let program = reg
+                .program_for(&slug)
+                .or_else(|| (!spec.cmd.trim().is_empty()).then(|| spec.cmd.clone()))
+                .or_else(|| reg.resolved_family_program(&reg.cli_family(&slug)));
+            out.push(crate::runtime::ConfiguredAdapterEntry {
+                provider,
+                adapter_id: slug,
+                account_id: None,
+                configured_program: program,
+            });
+        }
+        out
+    }
+}
+
+/// Extract non-secret key-value settings and MCP server names from a JSON
+/// settings file (`settings.json`, `.claude/settings.json`, `.mcp.json`).
+fn parse_json_profile_file(
+    path: &std::path::Path,
+    settings_out: &mut std::collections::BTreeMap<String, String>,
+    mcp_out: &mut Vec<String>,
+) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    for (k, v) in &map {
+        if k == "mcpServers" || k == "mcp_servers" {
+            if let Some(obj) = v.as_object() {
+                for name in obj.keys() {
+                    if !mcp_out.contains(name) {
+                        mcp_out.push(name.clone());
+                    }
+                }
+            }
+            continue;
+        }
+        match v {
+            serde_json::Value::String(s) => {
+                settings_out.insert(k.clone(), s.clone());
+            }
+            serde_json::Value::Bool(b) => {
+                settings_out.insert(k.clone(), b.to_string());
+            }
+            serde_json::Value::Number(n) => {
+                settings_out.insert(k.clone(), n.to_string());
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Extract simple non-secret key-value settings and `[mcp_servers.<name>]`
+/// sections from a TOML config file (`config.toml`, `.codex/config.toml`).
+fn parse_toml_profile_file(
+    path: &std::path::Path,
+    settings_out: &mut std::collections::BTreeMap<String, String>,
+    mcp_out: &mut Vec<String>,
+) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let mut section = String::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed[1..trimmed.len() - 1].trim().to_string();
+            if let Some(rest) = section.strip_prefix("mcp_servers.") {
+                let name = rest
+                    .split('.')
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches('"')
+                    .trim();
+                if !name.is_empty() && !mcp_out.contains(&name.to_string()) {
+                    mcp_out.push(name.to_string());
+                }
+            }
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            let val = v
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_string();
+            if !key.is_empty() && !val.is_empty() {
+                let full_key = if section.is_empty() {
+                    key.to_string()
+                } else {
+                    format!("{section}.{key}")
+                };
+                settings_out.insert(full_key, val);
+            }
+        }
+    }
+    true
+}
+
+/// Read isolated profile home settings & MCP servers for `account_id` under `data_dir`.
+pub(crate) fn read_isolated_profile_files(
+    data_dir: &std::path::Path,
+    provider: &str,
+    account_id: &str,
+) -> (
+    std::collections::BTreeMap<String, String>,
+    Vec<String>,
+    std::path::PathBuf,
+    String,
+) {
+    let accounts_root = data_dir.join("provider-accounts");
+    let home = otto_sessions::accounts::account_home(&accounts_root, &account_id.to_string())
+        .unwrap_or_else(|_| accounts_root.join(account_id));
+    let mut settings = std::collections::BTreeMap::new();
+    let mut mcp_servers = Vec::new();
+    let mut source_file = String::new();
+
+    let json_candidates = [
+        home.join("settings.json"),
+        home.join(".claude").join("settings.json"),
+        home.join(".mcp.json"),
+        home.join(".claude.json"),
+    ];
+    for candidate in &json_candidates {
+        if parse_json_profile_file(candidate, &mut settings, &mut mcp_servers)
+            && source_file.is_empty()
+        {
+            source_file = candidate.to_string_lossy().into_owned();
+        }
+    }
+    let toml_candidates = [
+        home.join("config.toml"),
+        home.join(".codex").join("config.toml"),
+    ];
+    for candidate in &toml_candidates {
+        if parse_toml_profile_file(candidate, &mut settings, &mut mcp_servers)
+            && source_file.is_empty()
+        {
+            source_file = candidate.to_string_lossy().into_owned();
+        }
+    }
+    if source_file.is_empty() {
+        source_file = match provider {
+            "codex" => home.join("config.toml").to_string_lossy().into_owned(),
+            _ => home.join("settings.json").to_string_lossy().into_owned(),
+        };
+    }
+    (settings, mcp_servers, home, source_file)
+}
+
+/// Production daemon host wrapping [`SessionManagerHost`] with live SQLite and
+/// data-dir access so governance routes read and persist real accounts,
+/// scheduled tasks, native profile overrides, and per-account MCP configs
+/// without altering [`SessionManagerHost`]'s public struct layout.
+pub(crate) struct DaemonHost {
+    pub inner: SessionManagerHost,
+    pub pool: otto_state::DbPool,
+    pub data_dir: std::path::PathBuf,
+}
+
+#[async_trait::async_trait]
+impl RuntimeHost for DaemonHost {
+    async fn workspace(&self, id: &Id) -> Result<Workspace> {
+        self.inner.workspace(id).await
+    }
+    async fn sandboxed(&self, session: &RuntimeSession) -> bool {
+        self.inner.sandboxed(session).await
+    }
+    async fn prepare_spawn(
+        &self,
+        ws: &Workspace,
+        session: &RuntimeSession,
+        spec: &mut LaunchSpec,
+        mcp: McpDelivery,
+    ) -> Result<Vec<McpServerDef>> {
+        self.inner.prepare_spawn(ws, session, spec, mcp).await
+    }
+    fn mcp_status(
+        &self,
+        session: &RuntimeSession,
+    ) -> Vec<otto_core::agent_runtime::McpServerStatus> {
+        self.inner.mcp_status(session)
+    }
+    async fn retire(&self, session: &RuntimeSession) {
+        self.inner.retire(session).await;
+    }
+    fn network_profile_active(&self, session: &RuntimeSession) -> bool {
+        self.inner.network_profile_active(session)
+    }
+    fn default_access_mode(&self) -> RuntimeAccessMode {
+        self.inner.default_access_mode()
+    }
+    fn resolve_custom_provider(&self, slug: &str) -> Option<RuntimeProvider> {
+        self.inner.resolve_custom_provider(slug)
+    }
+    async fn codex_takes_effort(
+        &self,
+        owner: &Id,
+        account: Option<&str>,
+        model: &str,
+        effort: &str,
+    ) -> Result<bool> {
+        self.inner
+            .codex_takes_effort(owner, account, model, effort)
+            .await
+    }
+    async fn subagent_targets(&self) -> Vec<otto_core::agent_runtime::SubagentTarget> {
+        self.inner.subagent_targets().await
+    }
+    fn teaches_delegation(&self) -> bool {
+        self.inner.teaches_delegation()
+    }
+    fn is_provider_enabled(&self, slug: &str) -> bool {
+        self.inner.is_provider_enabled(slug)
+    }
+    fn builtin_context_target(&self, slug: &str) -> bool {
+        self.inner.builtin_context_target(slug)
+    }
+    fn claude_config_dir_for(&self, slug: &str) -> Option<std::path::PathBuf> {
+        self.inner.claude_config_dir_for(slug)
+    }
+    async fn session_persistence_enabled(&self) -> bool {
+        self.inner.session_persistence_enabled().await
+    }
+    async fn max_linked_open(&self) -> usize {
+        self.inner.max_linked_open().await
+    }
+    async fn max_agent_hops(&self) -> u32 {
+        self.inner.max_agent_hops().await
+    }
+    async fn check_agent_cwd(
+        &self,
+        ws: &Workspace,
+        caller_id: &Id,
+        caller_cwd: &str,
+        cwd: Option<&str>,
+    ) -> Result<()> {
+        self.inner
+            .check_agent_cwd(ws, caller_id, caller_cwd, cwd)
+            .await
+    }
+    async fn viewable_workspace_ids(&self, user_id: &Id) -> Option<std::collections::HashSet<Id>> {
+        self.inner.viewable_workspace_ids(user_id).await
+    }
+    fn publish(&self, session: &RuntimeSession, event: Arc<RuntimeEvent>) {
+        self.inner.publish(session, event);
+    }
+    fn admit_spawn(&self, session: &RuntimeSession, permit_key: Option<String>) -> Box<dyn Send> {
+        self.inner.admit_spawn(session, permit_key)
+    }
+    async fn register_runtime(
+        &self,
+        session: &RuntimeSession,
+        pid: Option<u32>,
+        exit: tokio::sync::watch::Receiver<Option<i32>>,
+    ) {
+        self.inner.register_runtime(session, pid, exit).await;
+    }
+    async fn memory_critical(&self) -> bool {
+        self.inner.memory_critical().await
+    }
+    fn attention(&self, session: &RuntimeSession, what: Option<&str>) {
+        self.inner.attention(session, what);
+    }
+    fn configured_adapter_programs(&self) -> Vec<crate::runtime::ConfiguredAdapterEntry> {
+        self.inner.configured_adapter_programs()
+    }
+
+    async fn list_provider_accounts(
+        &self,
+        owner: &Id,
+    ) -> Vec<otto_core::provider_accounts::ProviderAccount> {
+        otto_state::provider_accounts::ProviderAccountsRepo::new(self.pool.clone())
+            .list(owner)
+            .await
+            .unwrap_or_default()
+    }
+
+    async fn rename_provider_account(
+        &self,
+        owner: &Id,
+        account_id: &str,
+        new_label: &str,
+    ) -> Result<bool> {
+        let trimmed = new_label.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 80 {
+            return Err(otto_core::Error::Invalid(
+                "account label must be 1–80 characters".into(),
+            ));
+        }
+        let res =
+            sqlx::query("UPDATE provider_accounts SET label = ? WHERE id = ? AND user_id = ?")
+                .bind(trimmed)
+                .bind(account_id)
+                .bind(owner)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| {
+                    if e.as_database_error()
+                        .is_some_and(|db| db.is_unique_violation())
+                    {
+                        otto_core::Error::Conflict(
+                            "an account with this label already exists for that provider".into(),
+                        )
+                    } else {
+                        otto_core::Error::Internal(format!("rename provider account failed: {e}"))
+                    }
+                })?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn retire_provider_account(&self, owner: &Id, account_id: &str) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM provider_accounts WHERE id = ? AND user_id = ?")
+            .bind(account_id)
+            .bind(owner)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| {
+                otto_core::Error::Internal(format!("retire provider account failed: {e}"))
+            })?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn list_persisted_scheduled_jobs(
+        &self,
+        owner: &Id,
+    ) -> Vec<crate::runtime::AccountBoundJob> {
+        use sqlx::Row as _;
+        let visible = self.inner.viewable_workspace_ids(owner).await;
+        let Ok(rows) = sqlx::query(
+            "SELECT id, workspace_id, name, provider, schedule, destination, next_run_at FROM scheduled_tasks",
+        )
+        .fetch_all(&self.pool)
+        .await
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for row in rows {
+            let id: String = row.get("id");
+            let workspace_id: String = row.get("workspace_id");
+            if let Some(ref allowed) = visible {
+                if !allowed.contains(&workspace_id) {
+                    continue;
+                }
+            }
+            let name: String = row.get("name");
+            let provider: String = row.get("provider");
+            let schedule_raw: String = row.get("schedule");
+            let dest_raw: String = row.get("destination");
+            let next_run_at: Option<String> = row.get("next_run_at");
+            let sched_val: serde_json::Value =
+                serde_json::from_str(&schedule_raw).unwrap_or(serde_json::Value::Null);
+            let dest_val: serde_json::Value =
+                serde_json::from_str(&dest_raw).unwrap_or(serde_json::Value::Null);
+            let acct = sched_val
+                .get("account_id")
+                .and_then(|v| v.as_str())
+                .or_else(|| dest_val.get("account_id").and_then(|v| v.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(account_id) = acct else {
+                continue;
+            };
+            let next_run_at_ms = next_run_at
+                .as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.timestamp_millis());
+            out.push(crate::runtime::AccountBoundJob {
+                job_id: id,
+                title: name,
+                kind: crate::runtime::JobKind::ScheduledTask,
+                provider,
+                account_id: account_id.to_string(),
+                account_alias: None,
+                workspace_id,
+                next_run_at_ms,
+                migrated_from_account_id: sched_val
+                    .get("migrated_from_account_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+            });
+        }
+        out
+    }
+
+    async fn migrate_persisted_scheduled_jobs(
+        &self,
+        from_account_id: &str,
+        to_account_id: Option<&str>,
+    ) -> Result<usize> {
+        use sqlx::Row as _;
+        let rows = sqlx::query("SELECT id, schedule FROM scheduled_tasks")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| otto_core::Error::Internal(format!("read scheduled_tasks: {e}")))?;
+        let mut updated = 0usize;
+        for row in rows {
+            let id: String = row.get("id");
+            let schedule_raw: String = row.get("schedule");
+            let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&schedule_raw) else {
+                continue;
+            };
+            let matches = val
+                .get("account_id")
+                .and_then(|v| v.as_str())
+                .is_some_and(|a| a == from_account_id);
+            if !matches {
+                continue;
+            }
+            if let Some(obj) = val.as_object_mut() {
+                if let Some(target) = to_account_id.map(str::trim).filter(|s| !s.is_empty()) {
+                    obj.insert("account_id".into(), serde_json::json!(target));
+                    obj.insert(
+                        "migrated_from_account_id".into(),
+                        serde_json::json!(from_account_id),
+                    );
+                } else {
+                    obj.remove("account_id");
+                }
+            }
+            let encoded = serde_json::to_string(&val).unwrap_or(schedule_raw);
+            let _ = sqlx::query("UPDATE scheduled_tasks SET schedule = ? WHERE id = ?")
+                .bind(encoded)
+                .bind(&id)
+                .execute(&self.pool)
+                .await;
+            updated += 1;
+        }
+        Ok(updated)
+    }
+
+    async fn account_mcp_servers(
+        &self,
+        _owner: &Id,
+        _workspace_id: &Id,
+        provider: &str,
+        account_id: Option<&str>,
+    ) -> Option<Vec<String>> {
+        let acct = account_id?.trim();
+        if acct.is_empty() {
+            return None;
+        }
+        let (_, mcp_servers, _, _) = read_isolated_profile_files(&self.data_dir, provider, acct);
+        Some(mcp_servers)
+    }
+
+    async fn read_profile_non_secret_settings(
+        &self,
+        workspace_id: &Id,
+        provider: &str,
+        account_id: &str,
+    ) -> Option<(
+        std::collections::BTreeMap<String, String>,
+        std::collections::BTreeMap<String, String>,
+        String,
+        String,
+    )> {
+        use sqlx::Row as _;
+        let mut ws_defaults = std::collections::BTreeMap::new();
+        // Collect workspace-level defaults from persisted settings and provider registry.
+        ws_defaults.insert(
+            "access_mode".into(),
+            match self.inner.default_access_mode() {
+                RuntimeAccessMode::FullAccess => "full-access",
+                RuntimeAccessMode::AutoAcceptEdits => "auto-accept-edits",
+                RuntimeAccessMode::ApprovalRequired => "approval-required",
+            }
+            .to_string(),
+        );
+        if let Ok(rows) = sqlx::query(
+            "SELECT key, value FROM settings WHERE key LIKE 'default_%' OR key LIKE ? OR key = 'providers'",
+        )
+        .bind(format!("workspace:{workspace_id}:%"))
+        .fetch_all(&self.pool)
+        .await
+        {
+            for row in rows {
+                let k: String = row.get("key");
+                let v: String = row.get("value");
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&v) {
+                    if let Some(s) = parsed.as_str() {
+                        ws_defaults.insert(k, s.to_string());
+                    } else if let Some(b) = parsed.as_bool() {
+                        ws_defaults.insert(k, b.to_string());
+                    } else if let Some(obj) = parsed.as_object() {
+                        if let Some(prov_obj) = obj.get(provider).and_then(|x| x.as_object()) {
+                            for (pk, pv) in prov_obj {
+                                if let Some(s) = pv.as_str() {
+                                    ws_defaults.insert(pk.clone(), s.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let (profile_settings, _, home, source_file) =
+            read_isolated_profile_files(&self.data_dir, provider, account_id);
+        Some((
+            ws_defaults,
+            profile_settings,
+            home.to_string_lossy().into_owned(),
+            source_file,
+        ))
     }
 }

@@ -13,6 +13,8 @@ import type { FileDiff } from '../../lib/api/types';
 export interface PrFilesFeed {
   /** The PR's Viewed-marks storage key (prFilesKey) — one per PR. */
   key: string;
+  /** Head commit SHA of the currently displayed diff (OT-14.12). */
+  headSha?: string | null;
   /** The files the viewer shows (test files hidden when it hides them). */
   files: readonly FileDiff[];
   /** Preserve the file finder’s place while filtering down to a short list. */

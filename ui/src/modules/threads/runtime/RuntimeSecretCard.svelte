@@ -1,8 +1,8 @@
 <script lang="ts">
   // A private secret request (`otto.request_secret`, T3 Code #15907): the
   // thread's agent asks its owner for a token or password. What is typed here
-  // goes straight to the daemon and from there only to the agent's tool
-  // result — never the composer, a draft, the timeline or the database.
+  // goes directly to the daemon. Delivery to the agent depends on the
+  // request mode, which the host confirms separately from the prompt.
   import Icon from '../../../lib/components/Icon.svelte';
   import { secretRequests, type SecretRequest } from '../../../lib/stores/secretRequests.svelte';
   import { toastError } from '../../../lib/toastError';
@@ -14,6 +14,7 @@
   }
   let { request, docked = false }: Props = $props();
 
+  const delivery = $derived(request.delivery ?? request.delivery_mode);
   let value = $state('');
   let busy = $state(false);
 
@@ -47,6 +48,15 @@
       <span><strong>The agent asks for a secret{request.name ? ` (${request.name})` : ''}:</strong> {request.prompt}</span>
     {/if}
   </p>
+  <p class="sc-ask" role="status">
+    {#if delivery === 'handle'}
+      <span>Otto keeps the value private. The agent gets a reference{#if request.purpose} for <bdi>{request.purpose}</bdi>{/if}.</span>
+    {:else if delivery === 'value'}
+      <strong>The agent will receive the secret value.</strong>
+    {:else}
+      <strong>The agent may receive the secret value. Decline if unsure.</strong>
+    {/if}
+  </p>
   <div class="sc-row">
     <input
       type="password"
@@ -54,11 +64,11 @@
       bind:value
       autocomplete="off"
       spellcheck="false"
-      placeholder="Only the agent gets it, not the chat"
+      placeholder="Enter a secret"
       aria-label="Secret"
       data-testid="runtime-secret-input"
     />
-    <button type="submit" class="btn small primary sc-btn" disabled={busy || !value} data-testid="runtime-secret-send">Give secret</button>
+    <button type="submit" class="btn small primary sc-btn" disabled={busy || !value} data-testid="runtime-secret-send">{delivery === 'handle' ? 'Allow private use' : 'Give secret'}</button>
     <button type="button" class="btn small sc-btn" disabled={busy} onclick={() => void send(null)} data-testid="runtime-secret-decline">Decline</button>
   </div>
 </form>
@@ -77,6 +87,7 @@
   .sc-ask {
     display: flex;
     gap: 6px;
+    overflow-wrap: anywhere;
     align-items: baseline;
     margin: 0;
     color: var(--text);

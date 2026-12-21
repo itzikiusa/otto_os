@@ -74,7 +74,7 @@ export interface GuestHooks {
   /** The host switched workspace. */
   selectWorkspace: (id: string) => void;
   /** Run one of this pane's ⌘K commands (the host mirrors them). */
-  runCommand: (id: string) => void;
+  runCommand: (id: string, target: string) => void;
 }
 
 /**
@@ -108,7 +108,7 @@ export function startGuest(hooks: GuestHooks): () => void {
         hooks.selectWorkspace(msg.id);
         break;
       case 'run-command':
-        hooks.runCommand(msg.id);
+        hooks.runCommand(msg.id, msg.target);
         break;
       case 'menu':
         hooks.runMenu(msg.id);

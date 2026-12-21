@@ -335,6 +335,11 @@ pub(in crate::workflow_engine) async fn execute(
             }
             break;
         }
+        if !until.is_empty() && otto_workflows::http::inconclusive(&until, &ictx) {
+            return Err(otto_core::Error::Invalid(
+                otto_workflows::http::INCONCLUSIVE.into(),
+            ));
+        }
         if !until.is_empty() && otto_core::expr::eval_bool(&until, &ictx) {
             satisfied = true;
             let line = format!("loop: `{until}` satisfied at iteration {i}");

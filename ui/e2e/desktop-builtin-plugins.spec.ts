@@ -47,7 +47,7 @@ test('same-name plugin grants remain independent in the sidebar and a saved link
   });
   await page.goto('/#/plugin/design');
   await expect(page.getByText('You don’t have access to Team drawings plugin')).toBeVisible();
-  const more = page.getByRole('button', { name: /^Show \d+ more modules$/ });
+  const more = page.getByRole('button', { name: /^More \(\d+\)$/, expanded: false });
   if (await more.isVisible()) await more.click();
   await expect(page.locator('[data-nav-id="design"]').first()).toBeVisible();
   await expect(page.locator('[data-nav-id="plugin/design"]')).toHaveCount(0);

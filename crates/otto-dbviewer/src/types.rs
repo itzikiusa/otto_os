@@ -901,6 +901,33 @@ pub struct QueryStats {
     pub bytes_read: Option<u64>,
 }
 
+/// Explicit editor-only PostgreSQL actions. Control never travels in SQL.
+#[derive(Deserialize)]
+pub struct PgWorkspaceRequest {
+    pub node: Option<String>,
+    #[serde(flatten)]
+    pub action: PgWorkspaceAction,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum PgWorkspaceAction {
+    Measure {
+        statement: String,
+    },
+    Begin,
+    Run {
+        transaction: String,
+        statement: String,
+    },
+    Rollback {
+        transaction: String,
+    },
+    Commit {
+        transaction: String,
+    },
+}
+
 /// A tabular result. Non-tabular replies (a Redis OK, a Mongo insert) still use
 /// this shape: one column ("result") and one row, with `message` set.
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -4,9 +4,29 @@
 // never imports a module folder (arch-1-13).
 
 import type { IconName } from '../components/Icon.svelte';
-import type { K8sAction, K8sResourceKind, K8sRow } from '../api/types';
+import type { K8sAction, K8sResourceDetail, K8sResourceKind, K8sRow } from '../api/types';
 import { confirmer } from '../confirm.svelte';
 import { toasts } from '../toast.svelte';
+
+/** Conservative one-pod disruption estimate, never a guarantee of uptime.
+ * Kubernetes does not enforce eviction budgets on controller changes. */
+export function availability(detail: K8sResourceDetail, target?: number): string {
+  const m = detail.manifest as { spec?: {replicas?: number; strategy?: {type?: string}}; status?: {
+    readyReplicas?: number; numberReady?: number; desiredNumberScheduled?: number
+  }} | null;
+  if (!m?.status) return 'Availability unknown. Check readiness and disruption budgets before continuing.';
+  const ready = m.status.readyReplicas ?? m.status.numberReady ?? 0;
+  const desired = m.spec?.replicas ?? m.status.desiredNumberScheduled;
+  const loss = target === undefined ? (m.spec?.strategy?.type === 'Recreate' ? ready : 1)
+    : Math.max(0, (desired ?? ready) - target);
+  const remaining = Math.max(0, ready - loss);
+  const budgets = detail.budgets;
+  const tight = budgets?.some(b => b.allowed === 0 || (b.required != null && remaining < b.required));
+  const risk = remaining === 0 ? 'Outage possible.' : tight ? 'Disruption risk.' : 'Estimate only.';
+  const budget = !budgets ? 'Disruption budgets unknown.' : budgets.length === 0 ? 'No matching disruption budget.'
+    : budgets.map(b => `${b.name} allows ${b.allowed ?? 'unknown'} disruptions, requires ${b.required ?? 'unknown'} healthy`).join(' · ');
+  return `${risk} ${ready} ready now, ${remaining} if ${loss} leave before replacements are ready. ${budget} Budgets may not prevent this change.`;
+}
 
 export interface ActionDef {
   id: K8sAction;

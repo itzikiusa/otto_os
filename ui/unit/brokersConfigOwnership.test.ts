@@ -138,7 +138,7 @@ test('Kafka dismissing a topic invalidates pending produce and delete approvals'
         reads: new AbortController(), topic: 'demo', cluster: { id: 'c1', environment: 'prod', read_only: false },
         guarded: true, confirmProd: () => approve.promise, producing: false, pValueMode: 'empty', pKeyMode: 'absent',
         pHeaders: [], pPartition: '', pValue: '', pKey: '', pValueBase64: false, pKeyBase64: false,
-        produceError: null, pValueErr: null, cloneProduceDraft, produceDraftMatches, pKeepInputs: true,
+        uncertain: null, produceError: null, pValueErr: null, cloneProduceDraft, produceDraftMatches, pKeepInputs: true,
         api: { post: async (url: string) => { requests.push(url); return {}; }, del: async (url: string) => requests.push(url) },
         toasts: { success() {} }, ondeleted() {}, loadDetail() {},
       });

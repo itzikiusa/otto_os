@@ -11,6 +11,7 @@ name = "it"
 path = "tests/it.rs"
 
 [dependencies]
+otto-git-cmd.workspace = true
 otto-core = { workspace = true }
 otto-state = { workspace = true }
 # The PTY spawn's safety pipeline (cwd refusal, trust, context, Seatbelt) via

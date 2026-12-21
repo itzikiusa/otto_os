@@ -12,6 +12,7 @@ license.workspace = true
 # depend on otto-server.
 
 [dependencies]
+otto-transcript.workspace = true
 otto-core.workspace = true
 otto-state.workspace = true
 otto-sessions.workspace = true

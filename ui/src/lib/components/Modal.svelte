@@ -3,6 +3,7 @@
   // close. `dismissable={false}` (a busy form mid-submit) blocks Esc, the
   // backdrop and the header ✕ — the caller closes it when the work settles.
   import type { Snippet } from 'svelte';
+  import { trackLocalEdits } from '../pwaEdits';
   import { untrack } from 'svelte';
   import { ui } from '../stores/ui.svelte';
   import Icon from './Icon.svelte';
@@ -44,6 +45,7 @@
     fullBleed = false,
   }: Props = $props();
   const titleId = $props.id();
+  $effect(() => trackLocalEdits(title, () => ({ dirty, pending: !dismissable })));
 
   let closingGuard = false;
   let closeAccepted = false;
@@ -297,6 +299,8 @@
     animation: otto-pop-in var(--dur-enter) var(--ease-out);
   }
   header {
+    max-block-size: min(30%, 30dvh);
+    overflow: auto;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -327,7 +331,17 @@
   .sheet-body :global(:focus-visible) {
     outline-offset: -2px;
   }
+  footer :global(button) {
+    max-inline-size: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    block-size: auto;
+    min-block-size: 28px;
+  }
   footer {
+    overflow: auto;
+    max-block-size: min(40%, 40dvh);
+    scroll-padding: 6px;
     display: flex;
     flex-wrap: wrap;
     flex-shrink: 0;

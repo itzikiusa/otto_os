@@ -2713,6 +2713,8 @@ impl Capability {
 /// scheduler cursor (advanced on run completion). `report_*` are output-only.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ScheduledTask {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_owner_id: Option<String>,
     pub id: String,
     pub workspace_id: String,
     pub name: String,
@@ -2767,6 +2769,9 @@ pub struct ScheduledTask {
 /// session the run drove (v2: every agent run is an openable session).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ScheduledTaskRun {
+    /// UTC slot reserved by an explicit recovery policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrence_at: Option<String>,
     pub id: String,
     pub task_id: String,
     pub workspace_id: String,
@@ -3182,6 +3187,9 @@ mod tests {
             "implement",
             "approve",
             "approve2",
+            // Edge endpoints in the workflow correction replay fixture.
+            "independent",
+            "source",
             // Antigravity (`agy`) JSONL transcript record `source` values (otto-transcript, acp_sideband).
             "MODEL",
             "SYSTEM",
@@ -3202,6 +3210,8 @@ mod tests {
             "firewallManaged",
             // A Thread Flow check's origin (`ThreadFlowCheck.source`, otto-flows), not a session.
             "plan",
+            // A pinned-decision origin tag (`pinned_decisions[].source`, otto-agent-protocol), not a session.
+            "ui",
         ];
         let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import AccessQueue from './AccessQueue.svelte';
+  import GroupReview from './GroupReview.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import { sectionLabel } from './sections';
   import SectionIntro from './SectionIntro.svelte';
@@ -114,6 +116,8 @@
         loadGeneration.groups++;
         loadGeneration.presets++;
         membershipGeneration++;
+        groupReview = null;
+        queueOpen = false;
         groups = [];
         roles = [];
         users = [];
@@ -197,40 +201,56 @@
       await selectGroup(g);
     }, creating ? 'Group created' : 'Group saved');
   }
-  async function removeGroup() {
-    const g = selected;
-    if (!g || busy || (typeof destroyed === 'boolean' && destroyed)) return;
-    const ok = await confirmer.ask(
-      `Delete ${g.name}? Its memberships and rules stop applying, including Deny rules.`,
-      { title: 'Delete access group', confirmLabel: 'Delete group', danger: true },
-    );
-    if (!ok || busy || (typeof destroyed === 'boolean' && destroyed)) return;
-    await mutate('delete the group', async () => {
-      await accessApi.deleteGroup(g.id);
-      if (typeof destroyed === 'boolean' && destroyed) return;
-      newGroup();
-      groups = await accessApi.groups();
-      if (!(typeof destroyed === 'boolean' && destroyed) && groups[0]) void selectGroup(groups[0]);
-    }, `Deleted ${g.name}`);
+  function removeGroup() {
+    if (selected && !busy) groupReview = { group: selected, member: null, deleting: true };
   }
-  async function membership(userId: string, add: boolean) {
-    const g = selected;
-    if (!g || busy || (typeof destroyed === 'boolean' && destroyed)) return;
-    if (
-      !add &&
-      !(await confirmer.ask(
-        `Remove ${users.find((u) => u.id === userId)?.display_name ?? 'this member'} from ${g.name}? Both Allow and Deny rules from this group stop applying to them.`,
-        { title: 'Remove group member', danger: true, confirmLabel: 'Remove member' },
-      ))
-    )
-      return;
-    if (busy || (typeof destroyed === 'boolean' && destroyed)) return;
-    await mutate(add ? 'add the member' : 'remove the member', async () => {
-      if (add) await accessApi.addMember(g.id, userId);
-      else await accessApi.removeMember(g.id, userId);
-      if (!(typeof destroyed === 'boolean' && destroyed) && selected?.id === g.id) members = await accessApi.members(g.id);
+  async function applyDeletion(token: string) {
+    const target = groupReview?.group;
+    if (busy || destroyed || !groupReview?.deleting || !target || selected?.id !== target.id) return;
+    const generation = membershipGeneration;
+    busy = true;
+    try {
+      await accessApi.deleteGroup(target.id, token);
+      if (destroyed || generation !== membershipGeneration) return;
+      groupReview = null;
+      resourceAccess.invalidate();
+      newGroup();
+      groups = groups.filter(g => g.id !== target.id);
+      toasts.success(`Deleted ${target.name}`);
+      if (groups[0]) await selectGroup(groups[0]);
+    } finally {
+      busy = false;
+    }
+  }
+  let queueOpen = $state(false);
+  let groupReview = $state<{group: AccessGroup; member: { id: string; add: boolean } | null; deleting?: boolean} | null>(null);
+  function membership(id: string, add: boolean) {
+    if (selected && !busy) groupReview = { group: selected, member: { id, add } };
+  }
+  async function applyMembership(token: string) {
+    const change = groupReview;
+    if (busy || !change?.member || selected?.id !== change.group.id) return;
+    const { id, add } = change.member;
+    const group = change.group;
+    const generation = membershipGeneration;
+    busy = true;
+    error = '';
+    try {
+      await (add ? accessApi.addMember : accessApi.removeMember)(group.id, id, token);
+      if (destroyed || generation !== membershipGeneration) return;
+      groupReview = null;
+      resourceAccess.invalidate();
       memberId = '';
-    });
+      toasts.success(add ? 'Member added' : 'Member removed');
+      try {
+        const updated = await accessApi.members(group.id);
+        if (generation === membershipGeneration) members = updated;
+      } catch (e) {
+        if (generation === membershipGeneration) error = `Membership saved. Couldn’t refresh the list. ${loadErrorText(e)}`;
+      }
+    } finally {
+      busy = false;
+    }
   }
   function editRole(role?: AccessRole) {
     roleId = role?.id ?? '';
@@ -312,6 +332,11 @@
   {#if !auth.isRoot}
     <PageBody width="readable"><p class="hint">Only the root account can manage groups and role presets.</p></PageBody>
   {:else}
+  {#if queueOpen}<AccessQueue onclose={() => (queueOpen = false)} />{/if}
+  {#if groupReview}
+    <GroupReview group={groupReview.group} member={groupReview.member} deleting={groupReview.deleting}
+      onclose={() => (groupReview = null)} onapply={groupReview.deleting ? applyDeletion : applyMembership} />
+  {/if}
   <PageBody fill padded={false}>
   <LoadState what={tab === 'groups' ? 'groups and members' : 'role presets'} {loading} error={loadError} empty={loading || !!loadError} rows={4} onretry={() => void loadInventory(tab)}>
     {#if tab === 'groups'}
@@ -332,13 +357,16 @@
             <SectionIntro>
               Groups grant access to resources for users with page access in <strong>Settings → Users</strong>.
             </SectionIntro>
+            <div><button class="btn small" onclick={() => (queueOpen = true)}>Review approvals and direct integrations…</button></div>
             {#if error}<p class="error" use:announceShown={{ text: error, assertive: true }}><Icon name="warning" size={12} /> {error}</p>{/if}
         <fieldset disabled={busy} class="detail">
           <legend class="detail-title">{selected ? selected.name : 'New group'}</legend>
           <div class="field"><label for="ag-name">Group name</label><input dir="auto" id="ag-name" class="input" bind:value={name} maxlength="120" placeholder="Database readers" /></div>
           <div class="field"><label for="ag-desc">Description</label><textarea dir="auto" id="ag-desc" class="input" bind:value={description} rows="2" placeholder="Read-only access to production databases"></textarea></div>
           <div class="actions">
-            {#if selected}<button class="btn small danger" onclick={removeGroup}><Icon name="trash" size={12} /> Delete group…</button>{/if}
+            {#if selected}
+              <button class="btn small" onclick={() => { if (selected) groupReview = {group: selected, member: null}; }}>Review access…</button>
+              <button class="btn small danger" onclick={removeGroup}><Icon name="trash" size={12} /> Delete group…</button>{/if}
             <span class="grow"></span>
             <button
               class="btn primary"
@@ -382,7 +410,7 @@
                 >
               </div>
               <button class="btn" disabled={!memberId} onclick={() => membership(memberId, true)}
-                >Add member</button
+                >Add member…</button
               >
             </div>
           {/if}

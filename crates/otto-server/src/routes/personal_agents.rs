@@ -165,6 +165,7 @@ struct MemberReq {
 #[derive(Deserialize)]
 struct PostMessageReq {
     text: String,
+    expected_members: Option<Vec<String>>,
     /// A personal-agent session posting via the room MCP tools; resolved to
     /// the agent through the session's `meta.personal_agent`.
     #[serde(default)]
@@ -649,12 +650,23 @@ async fn document_agent(
     Ok(agent)
 }
 
+/// Unscoped notes may contain private context. Room membership grants
+/// access only to the human-curated projection in list_memories.
+fn require_private_reader(auth: &otto_core::auth::AuthContext) -> ApiResult<()> {
+    if crate::ui_bridge::is_human(auth) {
+        Ok(())
+    } else {
+        Err(Error::Forbidden("Use room-scoped memories for a channel.".into()).into())
+    }
+}
+
 async fn read_memory(
     Path(id): Path<String>,
     State(ctx): State<ServerCtx>,
-    CurrentUser(user): CurrentUser,
+    CurrentAuthContext(auth): CurrentAuthContext,
 ) -> ApiResult<Json<crate::personal_agent_documents::AgentDocument>> {
-    let agent = document_agent(&ctx, &user, &id, WorkspaceRole::Viewer).await?;
+    require_private_reader(&auth)?;
+    let agent = document_agent(&ctx, &auth.effective_user, &id, WorkspaceRole::Viewer).await?;
     let root = personal_agents_engine::agent_directory_async(&ctx, &agent).await?;
     crate::personal_agent_documents::read_memory(&root)
         .await
@@ -681,9 +693,10 @@ async fn save_memory(
 async fn read_context(
     Path(id): Path<String>,
     State(ctx): State<ServerCtx>,
-    CurrentUser(user): CurrentUser,
+    CurrentAuthContext(auth): CurrentAuthContext,
 ) -> ApiResult<Json<crate::personal_agent_documents::AgentDocument>> {
-    document_agent(&ctx, &user, &id, WorkspaceRole::Viewer).await?;
+    require_private_reader(&auth)?;
+    document_agent(&ctx, &auth.effective_user, &id, WorkspaceRole::Viewer).await?;
     let (content, version) = agents(&ctx).context(&id).await.map_err(ApiError)?;
     Ok(Json(crate::personal_agent_documents::AgentDocument {
         exists: version != "missing",
@@ -1080,12 +1093,15 @@ async fn post_message(
     };
 
     let msg = repo
-        .add_message(NewRoomMessage {
-            room_id: id,
-            author_kind,
-            author_id,
-            text,
-        })
+        .add_message_checked(
+            NewRoomMessage {
+                room_id: id,
+                author_kind,
+                author_id,
+                text,
+            },
+            req.expected_members.as_deref(),
+        )
         .await
         .map_err(ApiError)?;
     let _ = ctx.events.send(Event::AgentRoomMessage {

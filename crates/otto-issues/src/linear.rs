@@ -959,6 +959,7 @@ pub(crate) fn transitions_from(issue: &Value) -> Vec<JiraTransition> {
             id: s(st, "id"),
             name: s(st, "name"),
             to_status: s(st, "name"),
+            required_fields: Vec::new(),
         })
         .collect()
 }

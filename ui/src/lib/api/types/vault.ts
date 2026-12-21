@@ -59,7 +59,8 @@ export interface VaultStatus {
    *  before Otto ignored them; untrack with `git rm --cached -r <dir>`. Omitted when none. */
   tracked_recovery?: string[];
   /** Present only while the full-text index is incomplete (rebuilding after
-   *  an upgrade or an explicit rebuild); search answers from the indexed part. */
+   *  an upgrade or an explicit rebuild). Check serving_previous_complete before
+   *  interpreting indexed as the number of notes available to search. */
   search_index?: VaultSearchIndexStatus;
 }
 
@@ -68,8 +69,14 @@ export interface VaultSearchIndexStatus {
   /** `rebuilding` (running) | `pending` (missing notes, not started) | `ready`
    *  (only in the `POST …/search-index` answer). */
   state: 'rebuilding' | 'pending' | 'ready';
+  /** During a rebuild this counts notes in the new index. */
   indexed: number;
   total: number;
+  /** Search still uses the last complete index while rebuilding. */
+  serving_previous_complete?: boolean;
+  active_index_at?: string;
+  active_index_age_secs?: number;
+  generation?: number;
 }
 
 /** `POST …/search` with `with_index: true`. `index` is absent when complete. */

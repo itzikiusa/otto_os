@@ -26,8 +26,8 @@
 //!   POST /api/v1/product/refinement-threads/{tid}/apply     (ws editor) → ApplyResult
 //!   POST /api/v1/product/refinement-threads/{tid}/archive   (ws editor) → RefinementThread
 
+use std::path::Path as FsPath;
 use std::sync::Arc;
-
 use std::time::Duration;
 
 use axum::extract::{Path, State};
@@ -39,6 +39,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tracing::warn;
 
+use crate::chat::{GroundedAttachment, InaccessibleMaterial};
 use crate::chat_actions::{apply_story_action, card_actions, ActionTarget, ApplyReq, ApplyResult};
 use crate::host::ProductStudioHost;
 use crate::http::{ApiError, ApiResult, CurrentUser};
@@ -62,13 +63,19 @@ pub struct CreateThreadReq {
     /// Override the thread title (defaults to `"Refinement"`).
     #[serde(default)]
     pub title: Option<String>,
+    /// Optional repository path override (validated against the workspace root
+    /// or git checkout). When omitted, binds to `story.cwd` if configured.
+    #[serde(default)]
+    pub cwd: Option<String>,
 }
 
-/// A thread plus its full message transcript.
+/// A thread plus its full message transcript and read-only repo branch snapshot.
 #[derive(Debug, Serialize)]
 pub struct ThreadDetail {
     pub thread: RefinementThread,
     pub messages: Vec<RefinementMessage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_snapshot: Option<RepoSnapshot>,
 }
 
 /// Request body for `POST /product/refinement-threads/{tid}/messages`.
@@ -88,12 +95,57 @@ pub struct SendMessageReq {
     /// provider default).
     #[serde(default)]
     pub model: Option<String>,
+    /// Optional user-selected git branch or ref to pin for this turn. Resolved
+    /// strictly read-only without mutating working-tree files.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// Optional explicit allowlist of approved attachment IDs for this turn.
+    /// Unlisted attachments are excluded; missing/unreadable IDs are flagged.
+    #[serde(default)]
+    pub approved_attachment_ids: Option<Vec<String>>,
+}
+
+/// Pinned, strictly read-only snapshot of the repository bound to a Story Chat
+/// thread/turn (OT-32.26).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoSnapshot {
+    pub cwd: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked_out_branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_branches: Vec<String>,
+    pub dirty: bool,
+    pub read_only: bool,
+    pub is_repo_bound: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inaccessible_reason: Option<String>,
+}
+
+/// Complete grounding record attached to a Story Chat turn so answers cite
+/// exact branch revisions and approved mockup versions while flagging
+/// inaccessible or unapproved material.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnGrounding {
+    pub repo: RepoSnapshot,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approved_attachments: Vec<GroundedAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inaccessible_materials: Vec<InaccessibleMaterial>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_unapproved_attachments: Vec<String>,
 }
 
 /// Result of one conversational turn: the persisted user + agent messages,
-/// whether a `suggested` version was written (with its number), and the
-/// action cards the agent proposed (also stored in the agent message's
-/// `meta_json.actions`; empty when none).
+/// whether a `suggested` version was written (with its number), the action
+/// cards the agent proposed, and the pinned grounding snapshot.
 #[derive(Debug, Serialize)]
 pub struct TurnResp {
     pub user_message: RefinementMessage,
@@ -101,6 +153,8 @@ pub struct TurnResp {
     pub story_updated: bool,
     pub version_no: Option<i64>,
     pub actions: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grounding: Option<TurnGrounding>,
 }
 
 // ---------------------------------------------------------------------------
@@ -135,10 +189,11 @@ async fn thread_with_role(
 // ---------------------------------------------------------------------------
 
 /// `POST /product/stories/{sid}/refinement-threads` — create a refinement thread
-/// on a story (Editor). Allocates an isolated working dir for the thread (the
-/// linked discovery run's repo path when present + resolvable, else a fresh
-/// scratch dir under `data_dir/product/refine/`). The dir is created lazily in
-/// the turn engine, not here.
+/// on a story (Editor). Binds the thread to the user-selected repository path
+/// (`req.cwd` → `story.cwd`, validated against the workspace root or a git
+/// checkout) so Story Chat is grounded in the real repository snapshot instead
+/// of an empty scratch folder; falls back to an isolated scratch dir under
+/// `data_dir/product/refine/` only when no valid repo is configured.
 pub async fn create_thread(
     Path(sid): Path<Id>,
     State(ctx): State<Arc<dyn ProductStudioHost>>,
@@ -153,15 +208,20 @@ pub async fn create_thread(
         .check(&user, &story.workspace_id, WorkspaceRole::Editor)
         .await?;
 
-    // Pick the working dir: fresh per-thread scratch dir (fresh ULID so it's
-    // unique regardless of the row id the repo generates).
+    let ws_root = ctx
+        .workspaces()
+        .get(&story.workspace_id)
+        .await
+        .ok()
+        .map(|w| w.root_path);
     let discovery_run_id = req.discovery_run_id.filter(|r| !r.trim().is_empty());
-    let cwd = ctx
-        .data_dir()
-        .join("product/refine")
-        .join(new_id())
-        .to_string_lossy()
-        .to_string();
+    let cwd = resolve_thread_cwd(
+        req.cwd.as_deref(),
+        story.cwd.as_deref(),
+        ws_root.as_deref(),
+        ctx.data_dir(),
+    )
+    .map_err(ApiError)?;
 
     let title = req
         .title
@@ -216,7 +276,12 @@ pub async fn get_thread(
         .list_messages(&tid)
         .await
         .map_err(ApiError)?;
-    Ok(Json(ThreadDetail { thread, messages }))
+    let repo_snapshot = Some(inspect_repo_snapshot(&thread.cwd, None).await);
+    Ok(Json(ThreadDetail {
+        thread,
+        messages,
+        repo_snapshot,
+    }))
 }
 
 /// `POST /product/refinement-threads/{tid}/archive` — archive a thread (Editor),
@@ -303,10 +368,16 @@ async fn send_message_inner(
         .await
         .map_err(ApiError)?;
 
-    // 3. Gather story bundle + bounded tail history concurrently (last
-    //    `HISTORY_TURN_CAP` messages excluding the just-persisted user message).
-    let (context, history) = tokio::join!(
-        crate::chat::assemble_context(&ctx, &thread.story_id),
+    // 3. Gather grounded story bundle (approved attachments + version tags),
+    //    read-only repo snapshot (pinned branch + commit SHA, never mutating
+    //    source files), and bounded tail history concurrently.
+    let (bundle, repo_snapshot, history) = tokio::join!(
+        crate::chat::assemble_grounded_context(
+            &ctx,
+            &thread.story_id,
+            req.approved_attachment_ids.as_deref(),
+        ),
+        inspect_repo_snapshot(&thread.cwd, req.branch.as_deref()),
         async {
             ctx.refinement_repo()
                 .list_recent_messages(&tid, Some(&user_message.id), HISTORY_TURN_CAP)
@@ -315,13 +386,36 @@ async fn send_message_inner(
         },
     );
 
-    // 4. Build the one-shot prompt.
-    let prompt = build_turn_prompt(&context, &history, &req.body);
+    let mut inaccessible_materials = bundle.inaccessible_materials;
+    if let Some(reason) = &repo_snapshot.inaccessible_reason {
+        let (kind, identifier) = match repo_snapshot.selected_branch.as_deref() {
+            Some(b) => ("branch".to_string(), b.to_string()),
+            None => ("repository".to_string(), repo_snapshot.cwd.clone()),
+        };
+        inaccessible_materials.push(InaccessibleMaterial {
+            kind,
+            identifier,
+            reason: reason.clone(),
+        });
+    }
+    let grounding = TurnGrounding {
+        repo: repo_snapshot,
+        approved_attachments: bundle.approved_attachments,
+        inaccessible_materials,
+        excluded_unapproved_attachments: bundle.excluded_unapproved_attachments,
+    };
 
-    // 5. Ensure the thread cwd exists (run_prompt canonicalizes it and degrades
-    //    if it's missing). Best-effort — logged on error.
-    if let Err(e) = tokio::fs::create_dir_all(&thread.cwd).await {
-        warn!("product_refine: create_dir_all({}) failed: {e}", thread.cwd);
+    // 4. Build the one-shot grounded prompt.
+    let prompt =
+        build_grounded_turn_prompt(&bundle.context_md, Some(&grounding), &history, &req.body);
+
+    // 5. Ensure scratch thread cwd exists (only for scratch dirs under
+    //    `data_dir/product/refine`; never mutate or create arbitrary repo paths).
+    let scratch_root = ctx.data_dir().join("product/refine");
+    if FsPath::new(&thread.cwd).starts_with(&scratch_root) {
+        if let Err(e) = tokio::fs::create_dir_all(&thread.cwd).await {
+            warn!("product_refine: create_dir_all({}) failed: {e}", thread.cwd);
+        }
     }
 
     // 6. Run the agent as a managed, provider-aware Otto session (history
@@ -338,8 +432,18 @@ async fn send_message_inner(
         .resolve_provider(Some(&ws), req.provider.as_deref())
         .await
         .map_err(ApiError)?;
-    let mut meta =
-        json!({ "source": "product_refine", "story_id": thread.story_id, "thread_id": tid });
+    let mut meta = json!({
+        "source": "product_refine",
+        "story_id": thread.story_id,
+        "thread_id": tid,
+        "read_only_snapshot": true,
+    });
+    if let Some(ref b) = grounding.repo.selected_branch {
+        meta["selected_branch"] = json!(b);
+    }
+    if let Some(ref sha) = grounding.repo.commit_sha {
+        meta["commit_sha"] = json!(sha);
+    }
     // Model: this turn's override, else the thread's stored model.
     if let Some(m) = req
         .model
@@ -394,14 +498,16 @@ async fn send_message_inner(
     }
     let story_updated = version_no.is_some();
 
-    // 9. Persist the agent message (with the turn-outcome meta) + a Product event.
+    // 9. Persist the agent message (with the turn-outcome + grounding meta) + a Product event.
     let agent_message = ctx
         .refinement_repo()
         .create_message(NewRefinementMessage {
             thread_id: tid.clone(),
             role: "agent".into(),
             body: parsed.reply,
-            meta_json: Some(turn_meta(version_no, &parsed.actions).to_string()),
+            meta_json: Some(
+                turn_meta_with_grounding(version_no, &parsed.actions, Some(&grounding)).to_string(),
+            ),
         })
         .await
         .map_err(ApiError)?;
@@ -413,17 +519,40 @@ async fn send_message_inner(
             kind: "refined".into(),
             summary: parsed.summary.unwrap_or_else(|| "Chat turn".into()),
             actor_id: Some(user.id.clone()),
-            meta_json: Some(json!({ "thread_id": tid, "version_no": version_no }).to_string()),
+            meta_json: Some(
+                json!({
+                    "thread_id": tid,
+                    "version_no": version_no,
+                    "messages": [
+                        {
+                            "id": user_message.id,
+                            "source_kind": "refinement_thread",
+                            "author": user.id,
+                            "created_at": user_message.created_at.to_rfc3339(),
+                            "body": user_message.body,
+                        },
+                        {
+                            "id": agent_message.id,
+                            "source_kind": "refinement_thread",
+                            "author": "agent",
+                            "created_at": agent_message.created_at.to_rfc3339(),
+                            "body": agent_message.body,
+                        },
+                    ],
+                })
+                .to_string(),
+            ),
         })
         .await;
 
-    // 10. Return both messages, the update result and the cards.
+    // 10. Return both messages, the update result, the cards, and the grounding snapshot.
     Ok(Json(TurnResp {
         user_message,
         agent_message,
         story_updated,
         version_no,
         actions: parsed.actions,
+        grounding: Some(grounding),
     }))
 }
 
@@ -449,15 +578,289 @@ pub async fn apply_action(
 }
 
 // ---------------------------------------------------------------------------
+// Repository snapshot & grounding helpers (OT-32.26)
+// ---------------------------------------------------------------------------
+
+/// Resolve the working directory for a Story Chat thread:
+/// 1. Explicit `req_cwd` (validated; 400 on invalid path),
+/// 2. Story's configured `story_cwd` (validated; falls back to scratch with a
+///    warning only if the stored path is stale/invalid),
+/// 3. Fresh scratch dir under `data_dir/product/refine/<ulid>`.
+pub(crate) fn resolve_thread_cwd(
+    req_cwd: Option<&str>,
+    story_cwd: Option<&str>,
+    ws_root: Option<&str>,
+    data_dir: &FsPath,
+) -> Result<String, Error> {
+    if let Some(c) = req_cwd.map(str::trim).filter(|c| !c.is_empty()) {
+        return crate::service::validate_agent_cwd(c, ws_root);
+    }
+    if let Some(c) = story_cwd.map(str::trim).filter(|c| !c.is_empty()) {
+        match crate::service::validate_agent_cwd(c, ws_root) {
+            Ok(valid) => return Ok(valid),
+            Err(e) => {
+                warn!(
+                    "product_refine: stored story cwd rejected ({e}); falling back to scratch dir"
+                )
+            }
+        }
+    }
+    Ok(data_dir
+        .join("product/refine")
+        .join(new_id())
+        .to_string_lossy()
+        .to_string())
+}
+
+async fn run_git_readonly(cwd: &str, args: &[&str]) -> Option<String> {
+    let out = otto_git_cmd::hardened_command()
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Inspect a repository snapshot strictly read-only (never checks out a branch
+/// and never writes to the working tree). Resolves the pinned commit SHA for
+/// `selected_branch` (or `HEAD` when omitted) and enumerates competing local
+/// branches so Story Chat answers cite exact branch revisions and flag
+/// inaccessible branches.
+pub async fn inspect_repo_snapshot(cwd: &str, selected_branch: Option<&str>) -> RepoSnapshot {
+    let requested_branch = selected_branch
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(str::to_string);
+
+    let path = FsPath::new(cwd);
+    if !path.is_dir() {
+        return RepoSnapshot {
+            cwd: cwd.to_string(),
+            repo_root: None,
+            checked_out_branch: None,
+            selected_branch: requested_branch.clone(),
+            commit_sha: None,
+            short_sha: None,
+            other_branches: Vec::new(),
+            dirty: false,
+            read_only: true,
+            is_repo_bound: false,
+            inaccessible_reason: Some(format!("repository directory '{cwd}' is not accessible")),
+        };
+    }
+
+    let Some(repo_root) = run_git_readonly(cwd, &["rev-parse", "--show-toplevel"]).await else {
+        let inaccessible_reason = requested_branch
+            .as_ref()
+            .map(|b| format!("branch '{b}' was requested, but '{cwd}' is not a git repository"));
+        return RepoSnapshot {
+            cwd: cwd.to_string(),
+            repo_root: None,
+            checked_out_branch: None,
+            selected_branch: requested_branch,
+            commit_sha: None,
+            short_sha: None,
+            other_branches: Vec::new(),
+            dirty: false,
+            read_only: true,
+            is_repo_bound: false,
+            inaccessible_reason,
+        };
+    };
+
+    let checked_out_branch = run_git_readonly(cwd, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .await
+        .filter(|s| !s.is_empty());
+    let branches_raw = run_git_readonly(
+        cwd,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
+    )
+    .await
+    .unwrap_or_default();
+    let all_branches: Vec<String> = branches_raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    let dirty = run_git_readonly(cwd, &["status", "--porcelain"])
+        .await
+        .is_some_and(|s| !s.is_empty());
+
+    let (effective_branch, commit_sha, inaccessible_reason) = if let Some(ref req_b) =
+        requested_branch
+    {
+        // Guard against option injection in git rev-parse.
+        if req_b.starts_with('-') {
+            (
+                Some(req_b.clone()),
+                None,
+                Some(format!("invalid branch/ref '{req_b}'")),
+            )
+        } else {
+            let rev_expr = format!("{req_b}^{{commit}}");
+            match run_git_readonly(cwd, &["rev-parse", "--verify", "--quiet", &rev_expr]).await {
+                Some(sha) if !sha.is_empty() => (Some(req_b.clone()), Some(sha), None),
+                _ => (
+                    Some(req_b.clone()),
+                    None,
+                    Some(format!(
+                        "selected branch/ref '{req_b}' was not found or is inaccessible in repository"
+                    )),
+                ),
+            }
+        }
+    } else {
+        let sha = run_git_readonly(cwd, &["rev-parse", "--verify", "--quiet", "HEAD"])
+            .await
+            .filter(|s| !s.is_empty());
+        (checked_out_branch.clone(), sha, None)
+    };
+
+    let short_sha = commit_sha
+        .as_deref()
+        .map(|s| s[..s.len().min(12)].to_string());
+    let other_branches = all_branches
+        .into_iter()
+        .filter(|b| effective_branch.as_deref() != Some(b.as_str()))
+        .collect();
+
+    RepoSnapshot {
+        cwd: cwd.to_string(),
+        repo_root: Some(repo_root),
+        checked_out_branch,
+        selected_branch: effective_branch,
+        commit_sha,
+        short_sha,
+        other_branches,
+        dirty,
+        read_only: true,
+        is_repo_bound: true,
+        inaccessible_reason,
+    }
+}
+
+/// Render the grounding block injected into the Story Chat prompt so the agent
+/// cites the exact selected branch/revision and approved mockup versions,
+/// respects read-only source boundaries, and flags inaccessible material.
+pub(crate) fn format_grounding_section(grounding: &TurnGrounding) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    out.push_str("## Grounded Context (Read-Only Snapshot)\n");
+    out.push_str(
+        "- STRICT READ-ONLY RULE: Never modify, create, delete, or checkout files in the user's repository.\n",
+    );
+    out.push_str(
+        "- CITATION RULE: Cite the exact selected branch/commit revision and approved mockup/attachment version tags in your answer. Explicitly flag any inaccessible or unapproved material instead of guessing.\n",
+    );
+
+    let r = &grounding.repo;
+    if r.is_repo_bound {
+        let _ = writeln!(
+            out,
+            "- Repository snapshot: {}",
+            r.repo_root.as_deref().unwrap_or(&r.cwd)
+        );
+        match (&r.selected_branch, &r.short_sha) {
+            (Some(branch), Some(sha)) => {
+                let _ = writeln!(out, "- Selected branch & revision: `{branch}` @ `{sha}`");
+                if r.checked_out_branch.as_deref() != Some(branch.as_str()) {
+                    let _ = writeln!(
+                        out,
+                        "- Working tree is currently on `{}`; inspect `{branch}` read-only via `git show {sha}:<path>` without running `git checkout`.",
+                        r.checked_out_branch.as_deref().unwrap_or("HEAD")
+                    );
+                }
+            }
+            (Some(branch), None) => {
+                let _ = writeln!(
+                    out,
+                    "- Selected branch: `{branch}` (UNRESOLVED / INACCESSIBLE)"
+                );
+            }
+            (None, Some(sha)) => {
+                let _ = writeln!(out, "- Pinned commit: `{sha}`");
+            }
+            (None, None) => {
+                let _ = writeln!(out, "- Repository has no resolved HEAD commit.");
+            }
+        }
+        if !r.other_branches.is_empty() {
+            let _ = writeln!(
+                out,
+                "- Other branches present (do NOT conflate with selected branch): {}",
+                r.other_branches.join(", ")
+            );
+        }
+        if r.dirty {
+            out.push_str("- Working tree status: dirty (uncommitted changes present; rely on pinned revision when citing branch state).\n");
+        }
+    } else {
+        let _ = writeln!(
+            out,
+            "- Repository snapshot: none bound (scratch working dir `{}`)",
+            r.cwd
+        );
+    }
+
+    if !grounding.approved_attachments.is_empty() {
+        out.push_str("### Approved Attachments & Mockups (cite exact versions)\n");
+        for a in &grounding.approved_attachments {
+            let _ = writeln!(
+                out,
+                "- `{}` · version `{}` ({})",
+                a.filename, a.version, a.mime
+            );
+        }
+    }
+
+    if !grounding.excluded_unapproved_attachments.is_empty() {
+        out.push_str("### Unapproved Attachments (excluded — do not assume contents)\n");
+        for name in &grounding.excluded_unapproved_attachments {
+            let _ = writeln!(out, "- {name}");
+        }
+    }
+
+    if !grounding.inaccessible_materials.is_empty() {
+        out.push_str("### Inaccessible Material (flag these gaps in your answer)\n");
+        for m in &grounding.inaccessible_materials {
+            let _ = writeln!(out, "- [{}] `{}`: {}", m.kind, m.identifier, m.reason);
+        }
+    }
+
+    out.push('\n');
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Pure helpers (unit-tested, no DB)
 // ---------------------------------------------------------------------------
 
 /// The agent message's meta: the turn outcome, plus the cards when there are
 /// any (the UI renders them from here when it reloads the thread).
+#[allow(dead_code)]
 fn turn_meta(version_no: Option<i64>, actions: &[Value]) -> Value {
+    turn_meta_with_grounding(version_no, actions, None)
+}
+
+fn turn_meta_with_grounding(
+    version_no: Option<i64>,
+    actions: &[Value],
+    grounding: Option<&TurnGrounding>,
+) -> Value {
     let mut meta = json!({ "story_updated": version_no.is_some(), "version_no": version_no });
     if !actions.is_empty() {
         meta["actions"] = Value::Array(actions.to_vec());
+    }
+    if let Some(g) = grounding {
+        if let Ok(v) = serde_json::to_value(g) {
+            meta["grounding"] = v;
+        }
     }
     meta
 }
@@ -467,7 +870,17 @@ fn turn_meta(version_no: Option<i64>, actions: &[Value]) -> Value {
 /// load-bearing (`parse_turn` reads the reply against it). The first line is
 /// the `OTTO_TASK: discovery_chat` sentinel, which routes the deterministic
 /// E2E stub (whose prose + `actions` reply `parse_turn` also reads).
+#[cfg_attr(not(test), allow(dead_code))]
 fn build_turn_prompt(context: &str, history: &[RefinementMessage], new_message: &str) -> String {
+    build_grounded_turn_prompt(context, None, history, new_message)
+}
+
+fn build_grounded_turn_prompt(
+    context: &str,
+    grounding: Option<&TurnGrounding>,
+    history: &[RefinementMessage],
+    new_message: &str,
+) -> String {
     let mut s = String::new();
 
     // 1. Framing + the JSON contract (verbatim — load-bearing).
@@ -490,11 +903,17 @@ fn build_turn_prompt(context: &str, history: &[RefinementMessage], new_message: 
          `updated_story_md`, never in an action.\n\n",
     );
 
-    // 2. The story bundle.
-    if !context.trim().is_empty() {
+    // 2. Grounding snapshot + the story bundle.
+    let has_grounding = grounding.is_some();
+    if has_grounding || !context.trim().is_empty() {
         s.push_str("# Context\n");
-        s.push_str(context);
-        s.push('\n');
+        if let Some(g) = grounding {
+            s.push_str(&format_grounding_section(g));
+        }
+        if !context.trim().is_empty() {
+            s.push_str(context);
+            s.push('\n');
+        }
     }
 
     // 3. Replayed history (chronological).
@@ -727,5 +1146,169 @@ mod tests {
         assert_eq!(t.updated_story_md.as_deref(), Some("# From the contract"));
         assert!(t.title.is_none());
         assert!(t.actions.is_empty());
+    }
+
+    #[test]
+    fn resolve_thread_cwd_binds_to_story_repo_instead_of_empty_scratch() {
+        let td = tempfile::tempdir().unwrap();
+        let repo_dir = td.path().join("repo");
+        std::fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        let data_dir = td.path().join("data");
+
+        let bound =
+            resolve_thread_cwd(None, Some(repo_dir.to_str().unwrap()), None, &data_dir).unwrap();
+        let canon_repo = std::fs::canonicalize(&repo_dir).unwrap();
+        assert_eq!(bound, canon_repo.to_string_lossy());
+
+        // Missing/unset story.cwd falls back to a fresh scratch directory.
+        let scratch = resolve_thread_cwd(None, None, None, &data_dir).unwrap();
+        assert!(
+            FsPath::new(&scratch).starts_with(data_dir.join("product/refine")),
+            "expected scratch fallback, got {scratch}"
+        );
+
+        // Explicit invalid request cwd is rejected with 400 (Invalid).
+        let err = resolve_thread_cwd(
+            Some("/nonexistent/otto/repo/path"),
+            Some(repo_dir.to_str().unwrap()),
+            None,
+            &data_dir,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn inspect_repo_snapshot_pins_selected_conflicting_branch_without_touching_files() {
+        let td = tempfile::tempdir().unwrap();
+        let repo = td.path();
+        let run_git = |args: &[&str]| {
+            let repo = repo.to_path_buf();
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            async move {
+                let out = otto_git_cmd::hardened_command()
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(&args)
+                    .env("GIT_AUTHOR_NAME", "Otto Test")
+                    .env("GIT_AUTHOR_EMAIL", "test@otto.local")
+                    .env("GIT_COMMITTER_NAME", "Otto Test")
+                    .env("GIT_COMMITTER_EMAIL", "test@otto.local")
+                    .output()
+                    .await
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "git {:?} failed: {}",
+                    args,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            }
+        };
+
+        run_git(&["init", "-b", "branch-a"]).await;
+        tokio::fs::write(repo.join("rules.txt"), "limit = 3\n")
+            .await
+            .unwrap();
+        run_git(&["add", "rules.txt"]).await;
+        run_git(&["commit", "-m", "initial branch-a"]).await;
+        let sha_a = run_git(&["rev-parse", "HEAD"]).await;
+
+        // Create a conflicting second branch with different rule value.
+        run_git(&["checkout", "-b", "branch-b"]).await;
+        tokio::fs::write(repo.join("rules.txt"), "limit = 10\n")
+            .await
+            .unwrap();
+        run_git(&["add", "rules.txt"]).await;
+        run_git(&["commit", "-m", "conflicting branch-b"]).await;
+        let sha_b = run_git(&["rev-parse", "HEAD"]).await;
+        assert_ne!(sha_a, sha_b);
+
+        // Return working tree to branch-a, then pin Story Chat to branch-b.
+        run_git(&["checkout", "branch-a"]).await;
+        let snap_b = inspect_repo_snapshot(repo.to_str().unwrap(), Some("branch-b")).await;
+        assert!(snap_b.is_repo_bound);
+        assert!(snap_b.read_only);
+        assert_eq!(snap_b.checked_out_branch.as_deref(), Some("branch-a"));
+        assert_eq!(snap_b.selected_branch.as_deref(), Some("branch-b"));
+        assert_eq!(snap_b.commit_sha.as_deref(), Some(sha_b.as_str()));
+        assert_eq!(snap_b.other_branches, vec!["branch-a".to_string()]);
+        assert!(snap_b.inaccessible_reason.is_none());
+
+        // Working tree files and checked-out branch MUST remain untouched.
+        let disk_contents = tokio::fs::read_to_string(repo.join("rules.txt"))
+            .await
+            .unwrap();
+        assert_eq!(disk_contents, "limit = 3\n");
+        assert_eq!(
+            run_git(&["rev-parse", "--abbrev-ref", "HEAD"]).await,
+            "branch-a"
+        );
+
+        // Requesting a missing branch flags it as inaccessible without crashing.
+        let missing = inspect_repo_snapshot(repo.to_str().unwrap(), Some("no-such-branch")).await;
+        assert!(missing.commit_sha.is_none());
+        assert!(missing
+            .inaccessible_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("no-such-branch")));
+    }
+
+    #[test]
+    fn grounded_turn_prompt_cites_branch_mockup_version_and_flags_inaccessible_material() {
+        let grounding = TurnGrounding {
+            repo: RepoSnapshot {
+                cwd: "/work/app".into(),
+                repo_root: Some("/work/app".into()),
+                checked_out_branch: Some("branch-a".into()),
+                selected_branch: Some("branch-b".into()),
+                commit_sha: Some("abcdef0123456789abcdef0123456789abcdef01".into()),
+                short_sha: Some("abcdef012345".into()),
+                other_branches: vec!["branch-a".into()],
+                dirty: false,
+                read_only: true,
+                is_repo_bound: true,
+                inaccessible_reason: None,
+            },
+            approved_attachments: vec![GroundedAttachment {
+                id: "att-1".into(),
+                filename: "checkout-flow.mmd".into(),
+                mime: "text/vnd.mermaid".into(),
+                version: "v2 (sha256:998877665544)".into(),
+                sha256: Some("99887766554433221100".into()),
+                path: "/data/product/attachments/s1/checkout-flow.mmd".into(),
+                inlined: true,
+            }],
+            inaccessible_materials: vec![InaccessibleMaterial {
+                kind: "attachment".into(),
+                identifier: "att-missing".into(),
+                reason: "requested attachment was not found on this story".into(),
+            }],
+            excluded_unapproved_attachments: vec!["draft-unapproved.png (att-9)".into()],
+        };
+
+        let prompt = build_grounded_turn_prompt(
+            "## Latest version\n# Checkout\n",
+            Some(&grounding),
+            &[],
+            "Which retry limit applies?",
+        );
+        assert!(prompt.contains("STRICT READ-ONLY RULE"));
+        assert!(prompt.contains("`branch-b` @ `abcdef012345`"));
+        assert!(prompt.contains("git show abcdef012345:<path>"));
+        assert!(prompt.contains("Other branches present"));
+        assert!(prompt.contains("branch-a"));
+        assert!(prompt.contains("`checkout-flow.mmd` · version `v2 (sha256:998877665544)`"));
+        assert!(prompt.contains("draft-unapproved.png (att-9)"));
+        assert!(prompt.contains("[attachment] `att-missing`"));
+
+        let meta = turn_meta_with_grounding(None, &[], Some(&grounding));
+        assert_eq!(meta["grounding"]["repo"]["selected_branch"], "branch-b");
+        assert_eq!(meta["grounding"]["repo"]["short_sha"], "abcdef012345");
+        assert_eq!(
+            meta["grounding"]["approved_attachments"][0]["version"],
+            "v2 (sha256:998877665544)"
+        );
     }
 }

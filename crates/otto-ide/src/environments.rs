@@ -3,6 +3,7 @@
 //! Python Virtualenv Manager, Run Configurations CRUD + Instant Auto-Discovery,
 //! and Multi-Language Test/Run Execution Engine (`EnvironmentManager`).
 
+pub mod ci_repro;
 mod coverage;
 mod crud;
 mod crud_folders;
@@ -16,6 +17,7 @@ pub(crate) mod module_sdks;
 mod python_venv;
 mod rerun_failed;
 mod run_configs;
+pub mod run_diagnostics;
 mod runner;
 pub(crate) mod runner_cmd;
 pub(crate) use self::runner_cmd::{find_build_wrapper, pytest_rootdir};
@@ -47,6 +49,14 @@ use otto_state::DbPool;
 use crate::toolchains::system_search_dirs;
 use crate::types::{canonical_local_root, IdeEnvVarEntry, IdeProjectEnvironment, IdeShellEnvResp};
 
+pub use self::ci_repro::{
+    apply_reviewed_bindings, map_ci_job_to_local_repro, parse_ci_job_fixture_json, CiEnvVarInput,
+    CiJobFixture, CiProvider, CiReproBlocker, CiReproBlockerKind, CiReproPlan,
+    CiReproReviewDecision, CiServiceRequirement, CiToolchainSpec, EnvMappingDisposition,
+    LocalReproContext, LocalServiceEndpoint, ResolvedReproLaunch, ReviewedEnvMapping,
+    RevisionMatchStatus, SecretBindingMode, SecretBindingRequest, SecretBindingResolution,
+    ServiceAvailabilityStatus, ServiceCheck, ToolchainMatch, ToolchainMatchStatus,
+};
 pub(crate) use self::crud::local_env_mutation_requires_root;
 pub use self::db_store::parse_dotenv;
 use self::db_store::{
@@ -64,6 +74,19 @@ pub(crate) use self::module_sdks::effective_go_build_tags_for_paths_in_project;
 use self::module_sdks::{
     apply_module_sdk_to_project_env, effective_go_build_tags_for_paths,
     match_longest_module_go_build_tags, match_longest_module_sdk,
+};
+pub use self::run_diagnostics::{
+    build_per_test_rerun_commands, capture_failing_scratch_fixture,
+    compare_benchmark_distributions, compare_run_configs, detect_stale_port_assignment,
+    explain_remote_local_runner_incompatibility, find_unavailable_toolchain,
+    plan_changed_test_restart, resolve_inherited_env_overrides, summarize_compound_stop,
+    ActiveRunSessionRef, BenchmarkDistributionDiff, BenchmarkSampleSet, BenchmarkVerdict,
+    CapturedScratchFixture, ChangedTestRestartOffer, CompoundChildStopOutcome,
+    CompoundChildStopStatus, CompoundStopReport, ConfigLaunchDecision, DistributionStats,
+    EnvKeyDiffKind, EnvLayerSource, FailingScratchRunInput, InheritedEnvOverrideRow,
+    InheritedEnvPreview, PerTestRerunCommand, PortOccupantRecord, RemoteRunnerIncompatibility,
+    RunConfigComparison, RunConfigEnvKeyDiff, RunConfigFieldDiff, RunSessionGuard,
+    StalePortCheckResult, StalePortStatus, MASKED_SECRET_DISPLAY,
 };
 use self::runner::ActiveRunHandle;
 pub use self::runner_parsers::parse_test_output;

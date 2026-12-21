@@ -1902,6 +1902,7 @@ mod tests {
                     children: None,
                     grantable_operations: vec![],
                     credential_connection_id: None,
+                    metadata: None,
                 })
                 .into_iter()
                 .collect();
