@@ -630,6 +630,7 @@ fn scope_of(event: &Event) -> Scope<'_> {
         | Event::BudgetExceeded { workspace_id, .. }
         | Event::ScheduledTaskRunUpdated { workspace_id, .. }
         | Event::ThreadFlowUpdated { workspace_id, .. }
+        | Event::FactoryItemUpdated { workspace_id, .. }
         | Event::PersonalAgentRunUpdated { workspace_id, .. }
         | Event::PersonalAgentActivity { workspace_id, .. }
         | Event::PersonalAgentChanged { workspace_id, .. }

@@ -635,6 +635,15 @@ pub enum Event {
         kind: String,
         payload: serde_json::Value,
     },
+    /// A workspace's Factory work item changed (`rev` bumped), or it was
+    /// archived (`deleted`). Clients refetch the item. Workspace scoped,
+    /// same visibility as `ThreadFlowUpdated`.
+    FactoryItemUpdated {
+        workspace_id: Id,
+        item_id: Id,
+        rev: u64,
+        deleted: bool,
+    },
     /// Structured agent runtime: one normalized event of a runtime session
     /// (`otto_core::agent_runtime`). High-rate (token deltas) — published on
     /// the streaming path. Session-family scoped; the owner rides the event
@@ -862,6 +871,7 @@ impl Event {
             Event::TranscriptLive { .. } => "transcript_live",
             Event::ArtifactAdded { .. } => "artifact_added",
             Event::ThreadFlowUpdated { .. } => "thread_flow_updated",
+            Event::FactoryItemUpdated { .. } => "factory_item_updated",
             Event::AgentRuntimeEvent { .. } => "agent_runtime_event",
             Event::K8sMonitorCycle { .. } => "k8s_monitor_cycle",
             Event::UiControlRequested { .. } => "ui_control_requested",

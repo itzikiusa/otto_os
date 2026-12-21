@@ -884,6 +884,7 @@ pub fn module_routers(ctx: &ServerCtx) -> (Vec<Router>, Vec<Router>) {
         otto_simulators::api_router(shared.clone()),
         otto_agent_protocol::api_router(shared.clone()),
         otto_flows::api_router(shared.clone()),
+        otto_factory::api_router(shared.clone()),
         otto_k8s::api_router(shared.clone()),
         otto_containers::api_router(shared.clone()),
         otto_jenkins::api_router(shared.clone()),

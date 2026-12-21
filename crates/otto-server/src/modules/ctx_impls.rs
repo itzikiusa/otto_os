@@ -383,6 +383,18 @@ impl otto_flows::FlowsCtx for ServerCtx {
     }
 }
 
+impl otto_factory::FactoryCtx for ServerCtx {
+    fn flows_ctx(&self) -> &dyn otto_flows::FlowsCtx {
+        self
+    }
+    fn pool(&self) -> otto_state::DbPool {
+        self.pool.clone()
+    }
+    fn events(&self) -> &tokio::sync::broadcast::Sender<otto_core::event::Event> {
+        &self.events
+    }
+}
+
 /// The Security Review's daemon side for otto-flows (which keeps no
 /// otto-security dependency): the job (D1–D10) and the agents' test cases run
 /// in otto-ide's `http::security_targets`, through the daemon's one client.

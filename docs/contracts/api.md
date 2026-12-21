@@ -8504,6 +8504,83 @@ Local container console backed by any Docker Engine API v1.47 Unix socket (Docke
 | DELETE /containers/networks/{id} | containers:Edit | — | `ContainerActionResp` |
 | POST /containers/system/prune | containers:Edit | query `expected_engine?`; `SystemPruneReq?` (`include_volumes?`, `all_unused_images?`) | `SystemPruneResp`. `expected_engine?` = `<active_context>::<socket_path>` from `GET /containers/status` (the engine the person confirmed); **409** `context_changed: …` when another engine is active, nothing is removed. Absent = no check. `errors: [{phase, error}]` describes failed phases alongside successful results. |
 
+## Factory
+
+Factory (`crates/otto-factory`) tracks a **work item** through
+`spec → plan → build → verify → review → ship`. One Thread Flows run sits
+behind each item (Understand → spec, Blueprint → plan, Build → build,
+Verify → verify, Review → review, Summary → the item's `result`). Ship is
+the run's pull-request preview and create. Slice 1 never merges or
+deploys, and never opens a pull request without a person's confirmation,
+even with autonomy `hands_off`.
+
+Guards are the same as Thread Flows: the `Agents` feature (GET `View`,
+otherwise `Edit`), workspace Viewer to read and Editor to change, no share
+credentials, an MCP credential only in its own workspace, and a project
+workspace for non-root callers. Every `/factory/items/{id}` route checks the
+stored item's workspace (`403` for a non-member, `404` for an unknown or
+archived item). Directions and pull-request creation also need a signed-in
+person's own credential (`403` otherwise).
+
+| Method | Path relative to `/api/v1` | Request and response |
+|---|---|---|
+| GET | `/workspaces/{wid}/factory/items` | Optional `state=active\|done\|all` (default `all`) and `limit` (default 200, max 500). Returns `{items: FactoryItemSummary[]}`: active items first, then items finished within the last 7 days, each group newest change first. |
+| POST | `/workspaces/{wid}/factory/items` | `CreateFactoryItemReq`. `repo_id` must be a repository of this workspace whose folder is inside the workspace folder (`404`/`403` otherwise). Starts the run unless `start: false`. If the run cannot start, the item is stored as `failed` with `error` set. Returns `201` and `FactoryItemDetail`. |
+| GET | `/factory/items/{id}` | Returns `FactoryItemDetail`. |
+| PATCH | `/factory/items/{id}` | `{title?, kind?, autonomy?}`. Stored only: a started run keeps its settings. Returns `FactoryItemDetail`. |
+| POST | `/factory/items/{id}/control` | `{action: "pause"\|"resume"\|"stop"\|"retry", reason?}`. On a `queued` item, `resume`/`retry` start it and `stop` stops it. Otherwise these map to the run's Pause / Resume / Cancel / Resume. Returns `FactoryItemDetail`; `409` when the run refuses. |
+| POST | `/factory/items/{id}/gates/{gate_id}` | `{action, answer?, note?}`. `action` is one of the gate's `actions[].id`; an action with `needs_answer` requires `answer` or `note`. Calls the matching Thread Flows operation (see below). Returns `FactoryItemDetail`; `409` when the gate is already closed; `400` for an action the gate does not offer. |
+| POST | `/factory/items/{id}/directions` | `{message, rethink?}`. Proxies the run's directions. Returns `FactoryItemDetail`; `409` before the run starts or after it settles. |
+| GET | `/factory/items/{id}/diff` | Optional `path`. Returns `{base, files: FactoryFileChange[], patch?}`. `files` are the files the run's integrations wrote, counted from the run's starting tree to its recorded end tree (or to the working tree while it runs). `patch` is that file's unified diff, only for a `path` in `files` (`404` otherwise; no other path is read). |
+| GET | `/factory/items/{id}/pull-request/preview` | Workspace Editor. Returns `FactoryPrPreview` and sends nothing. `can_open` is false, with `reason` set, when the run has not finished, a PR exists, the repository is not registered or not editable, the base is missing, files are `blocked_files`, or nothing changed. |
+| POST | `/factory/items/{id}/pull-request` | `{title, body, draft, head_guard}`; `head_guard` comes from the preview (`409` if HEAD moved since). Pushes the run's branch and opens the PR in the item's `base_branch` (the Thread Flows pull-request create), resolves the `open_pr` gate and logs it. Returns `FactoryItemDetail`. |
+| DELETE | `/factory/items/{id}` | Only when `state` is `done`, `stopped` or `failed` (`409` otherwise). Archives the item: its `F-<n>` number is never reused, and the run, branch and PR are untouched. Returns `{deleted: true}` and sends `factory_item_updated` with `deleted: true`. |
+
+Every change bumps `rev` and sends `factory_item_updated` (see ws.md):
+changes made through these routes, and changes of the item's run, coalesced
+over about 0.4 s.
+
+**Gates** are derived from the run and stored. Each gate kind, when it is
+raised, and what its actions do:
+
+| `kind` | Raised when | `actions[].id` → effect |
+|---|---|---|
+| `question` | a blocking question of the run is open | `option:<n>` / `answer` → answer it; `skip` → dismiss it (the agent decides) |
+| `approve_plan` | autonomy `ask_every_gate` paused the run after planning | `approve` → continue; `change` → send the note as a direction, then continue; `stop` |
+| `finding` | a verified finding has no fixer and review has stopped working on it | `fix` (only while the run is open) → direct the lead; `accept` → stored `accepted`, listed under Known issues in the PR body; `dismiss` → stored `dismissed` (and refuted in an open run) |
+| `check_decision` | a check needs a decision | `fix` / `skip` / `not_relevant` → the check decision |
+| `resume` | the run is paused (by a person, a daemon restart, or a rethink) | `resume`, `stop` |
+| `limit` | the run is paused at a provider rate or usage limit (`state` is `waiting`) | `resume`, `stop` |
+| `conflict` | the run failed on a conflict | `retry`, `stop` |
+| `open_pr` | the run completed with nothing else open and no PR | `open_pr` → `400`: use the preview route, then confirm; `finish` → done without a PR |
+
+A record gate (`question`, `approve_plan`, `finding`, `check_decision`) is
+never raised again after it is resolved. A condition gate is raised again
+whenever its condition returns. Open gates whose condition ended are
+marked `expired`. `gates` lists open gates first, newest first.
+`resolved_by` is the person's display name.
+
+**Mapping notes (slice 1).**
+- `created_by` is the creator's user id.
+- `criteria` is always `[]` and `criterion_id` always null (Thread Flows has
+  no acceptance criteria); `plan.risks` is `[]`.
+- `estimate` is null.
+- `branch` is null (the changes are in the person's checkout).
+- A check's `run_by` is `"agent"` (every command is run by an agent) and
+  `duration_secs` is null.
+- An agent's `last_message` is null; `activity` is the flow agent's live line.
+- `pr.state` is `draft` or `open`, from what was requested; Otto does not
+  follow the PR afterwards.
+- `FactoryTask.status` adds `skipped` (a task set aside by a stop or a
+  dropped stage) to the contract's values.
+- `cost.usd` is the sum of each agent's tokens × its model price
+  (`estimated: true`), and null when any agent that used tokens has no known
+  price.
+- A finding's `excerpt` is read from the repository (±3 lines), only for a
+  relative path that stays inside it after symlinks are resolved.
+- When Settings → Storage removes the run, the item keeps its last cached
+  summary.
+
 ## Thread Flows
 
 Thread Flows run independent orchestration in Threads. They use the ordinary

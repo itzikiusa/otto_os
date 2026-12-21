@@ -2218,6 +2218,23 @@ clients refetch the review. No extra event shape is introduced. A fix-goal launc
 returns a Goal Loop id and subsequent progress/cancellation uses the existing Goal
 Loop event contract.
 
+## Factory item updates
+
+`/ws/events` delivers `factory_item_updated` to viewers of the item's
+workspace who have the Agents View grant (the same rule as
+`thread_flow_updated`). It is sent on every change of an item: changes made
+through the Factory routes, and changes of the item's flow run, coalesced
+over about 0.4 s.
+
+```json
+{ "type": "factory_item_updated", "workspace_id": "<id>", "item_id": "<id>", "rev": 12, "deleted": false }
+```
+
+`rev` grows with every change. `deleted: true` means the item was archived;
+drop it. Clients refetch the item (and its list row) on this event, and
+refetch everything after a reconnect or a `resync` frame. See the
+[Factory REST contract](./api.md#factory).
+
 ## Thread Flow updates
 
 `/ws/events` delivers `thread_flow_updated` to viewers of the event's

@@ -34,6 +34,8 @@ mod canvas_refs_api;
 mod database_changes_api;
 #[path = "email_sender_storage.rs"]
 mod email_sender_storage;
+#[path = "factory.rs"]
+mod factory;
 #[path = "flows_api_check.rs"]
 mod flows_api_check;
 #[path = "foundation_integrity.rs"]

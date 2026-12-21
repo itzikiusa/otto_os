@@ -33,6 +33,7 @@ DELETE /design/artifacts/{id}	ws editor (?hard=true: ws admin) · — · 204 —
 DELETE /design/artifacts/{id}/comments/{comment_id}	ws editor + author, or ws admin · — · 204; a thread takes its replies. 403 for someone else's comment unless a workspace admin. A hard delete of the artifact removes its comments; archiving keeps them
 DELETE /design/artifacts/{id}/links/{link_id}	ws editor · — · 204; 409 for an extracted link (edit the document instead)
 DELETE /design/projects/{id}	ws editor (?hard=true: ws admin) · — · 204 — archives; ?hard=true deletes an EMPTY project (409 while it files artifacts). Artifacts are never deleted with a project
+DELETE /factory/items/{id}
 DELETE /gha/connections/{id}	ci:Edit, a person · — · 204 — also its pins (the git account and its token are untouched)
 DELETE /gha/log-cache
 DELETE /git/accounts/{id}	member (owner) · — · 204
@@ -270,6 +271,9 @@ GET /design/search	design view · ?q= + the GET /design/artifacts filters (defau
 GET /design/signals	design view · ?workspace_id=&artifact_id=&kind=&since=&limit= · DesignSignal[] (newest first)
 GET /email-sender	member (self-owned) · — · EmailSenderResp {gmail_address?, verified} (never the password)
 GET /eval-matrices/{id}	ws viewer · — · EvalMatrix (with live cell composites/proof)
+GET /factory/items/{id}
+GET /factory/items/{id}/diff
+GET /factory/items/{id}/pull-request/preview
 GET /findings/{id}	ws viewer (Git) · — · FindingDetail {finding, events} (the finding + its full event timeline)
 GET /fs/browse	root, or Agents Edit · — · non-root callers get 403 inside Otto's data dir ($OTTO_DATA_DIR and the default ~/Library/Application Support/Otto), ~/.ssh/~/.aws/~/.gnupg/… and for key-like file names. FsBrowse {path, parent, is_git_repo, entries, truncated} lists directories and optionally files (files=true). An optional name_filter matches a case-ins…
 GET /fs/raw	root, or Agents Edit · — · inline binary media preview (image/png, image/jpeg, image/gif, image/webp, image/avif, image/bmp, image/x-icon, image/svg+xml, application/pdf; any other extension → 415; >16 MiB → 413; agent-session credentials → 403). Refuses otto.db*, secrets*, *.key, *.pem, and secret_paths::is_denied_file (403). Non-root callers are …
@@ -784,6 +788,7 @@ GET /workspaces/{wid}/browser/tabs	ws viewer · Browser View · — · BrowserTa
 GET /workspaces/{wid}/db/dashboards	ws viewer · — · Dashboard[]
 GET /workspaces/{wid}/db/saved-queries	ws viewer · — · SavedQuery[] — each carries builder (the visual builder's canvas, opaque JSON, or null for a text query)
 GET /workspaces/{wid}/db/widgets	ws viewer · — · Widget[]
+GET /workspaces/{wid}/factory/items
 GET /workspaces/{wid}/goals	ws viewer (Workflows View) · — · Array: goal runs (each goal workflow's latest run, newest goal first, at most 50: {id: <run id>, run_id, workflow_id, name, state, started_at, ended_at}) followed by the workspace's older loops ({id, name, status, legacy: true}). The directory list route of kind goal
 GET /workspaces/{wid}/mcp/allowlist	mcp:view + ws viewer · — · McpAllowlistEntry[]
 GET /workspaces/{wid}/mcp/code-search	mcp:view + ws viewer · ?q=&path=&max= · {query, root, matches, truncated, stopped} — runs off the async workers; stops early at 20 000 entries, 64 MiB read or 10 s (truncated: true, stopped: "walk_limit"\|"byte_budget"\|"time_budget") and when the request is dropped; stopped: null when it covered the tree or hit max
@@ -848,6 +853,7 @@ PATCH /design/artifacts/{id}	ws editor · UpdateDesignArtifactReq {title?, proje
 PATCH /design/artifacts/{id}/comments/{comment_id}	ws editor · UpdateDesignCommentReq {body?, resolved?} · 200 DesignComment. body: the author only (403 otherwise; sets edited_at); resolved: any editor, top-level comments only (400 on a reply). 400 when neither is sent; 404 for another artifact's comment. Emits design_artifact_updated {change: "comments"}
 PATCH /design/productions/{id}	design edit + ws editor · {items: [{id, enabled?, name?, description?, details?}]} · 200 Production; 409 unless ready or cancelled; 400 when the edited plan does not validate, or an item's new details.reuse is no piece of the project. Switching a piece: details with reuse: {artifact_id, version_id} of one of project_pieces (filled in as above), or …
 PATCH /design/projects/{id}	ws editor · UpdateDesignProjectReq (omitted = unchanged, "" clears an id, meta shallow-merged, null values delete keys) · DesignProject
+PATCH /factory/items/{id}
 PATCH /gha/connections/{id}	ci:Edit, a person · partial { name?, repos?, prod_pattern?, account_id? } · GhaConnection
 PATCH /git/accounts/{id}	member (owner) · UpdateGitAccountReq {label?, username?, namespace?, api_base_url?, token?} — namespace/api_base_url "" clears; a non-empty token rotates the Keychain secret (the old secret is deleted only after the row points at the new one), empty/absent keeps it · GitAccount
 PATCH /ide/db-watch/watches/{id}	Agents: Edit (owner only; same target rules as start) · IdeDbWatchUpdateReq (items? replaces the list — kept items keep their checkpoints, new ones get their baseline now —, bind?, confirm_production?) · IdeDbWatch
@@ -1072,6 +1078,10 @@ POST /design/projects	design edit + ws editor · CreateDesignProjectReq {workspa
 POST /design/signals	design edit + ws editor on the artifact · DesignSignalReq {artifact_id, kind, version_id?, actor_kind?, session_id?, payload?} · 201 DesignSignal; kinds variant_chosen, variant_accepted, variant_rejected, agent_draft, edit_after_draft, review_comment, critique_finding, a11y_fix, brand_correction, rule_feedback, status_change, shipped, restored, ref…
 POST /email-sender/verify	member (self-owned) · — (no body) · EmailSenderResp {gmail_address, verified: true} — re-runs the SMTP check for the caller's EXISTING sender with the App Password already in the Keychain (Settings → Re-verify). 400 when no sender is configured or its Keychain entry is missing (re-enter the password via PUT); 502 when SMTP still fails (stays unveri…
 POST /eval-matrices/{id}/cancel	ws editor · — · cancel all still-running cells; read/cancellation failures return an error without marking the matrix cancelled (already cancelled cells remain cancelled)
+POST /factory/items/{id}/control
+POST /factory/items/{id}/directions
+POST /factory/items/{id}/gates/{gate_id}
+POST /factory/items/{id}/pull-request
 POST /findings/{id}/accept	ws editor (Git) · — · Finding (open → accepted)
 POST /findings/{id}/approve	ws editor (Git) · {decision, note?} · Finding — decision ∈ approve\|reject; approve clears the gate (open → accepted), reject → false_positive (and declines its still-draft comment, like false-positive)
 POST /findings/{id}/false-positive	ws editor (Git) · {reason?} · Finding (→ false_positive); declines its still-draft comment like waive
@@ -1594,6 +1604,7 @@ POST /workspaces/{wid}/browser/vault-save	ws editor · Browser Edit · {url, vau
 POST /workspaces/{wid}/db/dashboards	ws editor · CreateDashboardReq · Dashboard
 POST /workspaces/{wid}/db/saved-queries	ws editor · NewSavedQueryReq {name, statement, connection_id?, builder?} · SavedQuery
 POST /workspaces/{wid}/db/widgets	ws editor · CreateWidgetReq · Widget
+POST /workspaces/{wid}/factory/items
 POST /workspaces/{wid}/goals	ws editor (Workflows Edit) · GoalSpec (+ from?: "insights") · GoalStartResp {workflow, run}. 400 naming the field (title 1–120, goal 1–8,000, criteria 1–40 with unique [a-z0-9-] ids, a command / rule criterion needs its command / rule, budget.iterations 1–50, budget.active_s 900–28,800, budget.step_timeout_s 300–7,200), or naming the invalid built …
 POST /workspaces/{wid}/goals/from-loop	ws editor (Workflows Edit) · CreateGoalLoopReq (MCP otto.run_goal_loop; autostart ignored) · {workflow, run, workflow_id, run_id, ignored: ["planner", "digester", "definer"]}; origin_ref = "mcp". Criteria: command → command (verify_cmd, else verify), agent / legacy manual → agent with how = verify, human → human; ids lower-cased to [a-z0-9-]; limit…
 POST /workspaces/{wid}/mcp/context-packet	mcp:edit + ws viewer · {query?, story_id?, max_excerpts?} · context packet

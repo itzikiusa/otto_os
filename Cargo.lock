@@ -4539,6 +4539,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "otto-factory"
+version = "0.7.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "otto-core",
+ "otto-flows",
+ "otto-git",
+ "otto-state",
+ "otto-usage",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "otto-flows"
 version = "0.7.0"
 dependencies = [
@@ -5132,6 +5151,7 @@ dependencies = [
  "otto-dbviewer",
  "otto-design",
  "otto-design-assist",
+ "otto-factory",
  "otto-flows",
  "otto-gha",
  "otto-git",
