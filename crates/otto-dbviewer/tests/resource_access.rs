@@ -109,6 +109,7 @@ impl Fixture {
                     children: Some(vec!["shop".into()]),
                     grantable_operations: vec![],
                     credential_connection_id: Some(profile.clone()),
+                    metadata: None,
                 }],
             },
             current.revision,
@@ -202,6 +203,7 @@ async fn grants_block_writes_exports_and_hidden_ids_before_network_and_revocatio
         children: None,
         grantable_operations: vec![],
         credential_connection_id: None,
+        metadata: None,
     });
     repo.put_policy(
         &policy,

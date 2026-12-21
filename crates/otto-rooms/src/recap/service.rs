@@ -69,6 +69,11 @@ pub async fn create(
     let _creation = storage.creation.lock().await;
     let r = shared.lock().await;
     r.live()?;
+    if r.host != r.owner_member {
+        return Err(Error::Forbidden(
+            "Return hosting to the session owner to start a recap".into(),
+        ));
+    }
     if r.recap
         .as_ref()
         .is_some_and(|c| c.view.state != RecapState::Stopped)
@@ -112,11 +117,12 @@ pub async fn create(
         .await
         .map_err(|e| Error::Internal(e.to_string()))??;
     let mut r = shared.lock().await;
-    if r.live().is_err() || handle.has_exited() {
+    if r.live().is_err() || r.host != r.owner_member || handle.has_exited() {
         drop(r);
         let target = archive.clone();
         tokio::task::spawn_blocking(move || {
             target.transition(&RecapCapture {
+                speech_only: false,
                 pending_jobs: 0,
                 id: target.metadata().id,
                 state: RecapState::Stopped,
@@ -132,6 +138,9 @@ pub async fn create(
     }
     let mut capture = Capture::new(archive.clone(), &shared, handle, r.recap_required());
     capture.publish(None);
+    for m in r.members.values_mut() {
+        m.view.recap_speaker = None;
+    }
     r.recap = Some(capture);
     r.changed();
     drop(r);
@@ -149,6 +158,8 @@ pub async fn list(ctx: &dyn RoomsCtx, owner: &str) -> Result<Vec<RecapMetadata>>
 pub struct Page {
     #[serde(default)]
     pub after: u64,
+    #[serde(default)]
+    pub transcript_only: bool,
     #[serde(default = "limit")]
     pub limit: usize,
 }
@@ -164,9 +175,24 @@ pub async fn revision(ctx: &dyn RoomsCtx, owner: &str, id: String) -> Result<Rec
 }
 pub async fn detail(ctx: &dyn RoomsCtx, owner: &str, id: &str, page: Page) -> Result<RecapDetail> {
     let a = super::get_archive(ctx, id, owner).await?;
-    tokio::task::spawn_blocking(move || a.detail(page.after, page.limit))
-        .await
-        .map_err(|e| Error::Internal(e.to_string()))?
+    tokio::task::spawn_blocking(move || {
+        let mut detail = a.detail(page.after, page.limit)?;
+        if page.transcript_only {
+            detail.events.retain(|event| {
+                matches!(
+                    event.payload,
+                    RecapEventData::Speech { .. }
+                        | RecapEventData::Chat { .. }
+                        | RecapEventData::Gap { .. }
+                        | RecapEventData::Capture { .. }
+                )
+            });
+            detail.draft = None;
+        }
+        Ok(detail)
+    })
+    .await
+    .map_err(|e| Error::Internal(e.to_string()))?
 }
 /// One stored JPEG of the owner's archive.
 pub async fn image(ctx: &dyn RoomsCtx, owner: &str, id: &str, image: String) -> Result<Vec<u8>> {

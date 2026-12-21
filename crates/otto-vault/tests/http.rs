@@ -456,3 +456,171 @@ async fn create_vault_refuses_home_when_root_authority_withheld() {
         assert_eq!(status, StatusCode::FORBIDDEN, "{target:?}: {body}");
     }
 }
+
+#[tokio::test]
+async fn p4_http_impact_bulk_conflicts_and_permission_checked_knowledge_search() {
+    use otto_core::domain::{Capability, Feature};
+
+    let pool = otto_state::db::test_pool().await;
+    let now = chrono::Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT OR IGNORE INTO workspaces (id, name, root_path, created_at) VALUES (?, ?, ?, ?)",
+    )
+    .bind(WS)
+    .bind("HTTP WS")
+    .bind("/tmp")
+    .bind(&now)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT OR IGNORE INTO users (id, username, display_name, password_hash, is_root, disabled, created_at) \
+         VALUES (?, ?, ?, '', 0, 0, ?)",
+    )
+    .bind("user-http")
+    .bind("http")
+    .bind("HTTP Test")
+    .bind(&now)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Grant Product: View ONLY (no Design grant) to verify fail-closed source RBAC!
+    otto_state::GrantsRepo::new(pool.clone())
+        .set_grants("user-http", &[(Feature::Product, Capability::View)])
+        .await
+        .unwrap();
+
+    let vault = Arc::new(VaultEngine::new(pool.clone()));
+    let td = tempfile::tempdir().unwrap();
+    let initial = "---\n\
+type: Reference\n\
+title: Checkout API\n\
+status: superseded\n\
+superseded_by: otto://design/art-checkout-v2@approved\n\
+sources:\n\
+  - resource: crates/otto-server/src/routes/checkout.rs\n\
+    section: Response\n\
+verified:\n\
+  - by: human:alice\n\
+    at: 2026-04-01T10:00:00Z\n\
+    scope: Examples\n\
+---\n\n\
+## Response\n\
+Returns `order_id` and `total_cents`.\n\n\
+## Examples\n\
+```json\n{\"ok\": true}\n```\n";
+    std::fs::write(td.path().join("checkout.md"), initial).unwrap();
+
+    // Seed a restricted Design decision that must NOT leak to a Product-only user.
+    sqlx::query(
+        "INSERT INTO design_artifacts \
+         (id, workspace_id, studio, format, mime, title, status, approved_version_id, \
+          meta_json, created_by, created_at, updated_at) \
+         VALUES ('art-checkout-v2', ?, 'frames', 'html', 'text/html', \
+                 'RESTRICTED_DESIGN_CHECKOUT_V2', 'approved', 'v2', \
+                 '{\"summary\":\"RESTRICTED_DESIGN_SNIPPET\"}', 'user-admin', ?, ?)",
+    )
+    .bind(WS)
+    .bind(&now)
+    .bind(&now)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let rec = vault
+        .register(
+            WS,
+            "HTTP Vault",
+            Some(td.path().to_string_lossy().into_owned()),
+            true,
+        )
+        .await
+        .unwrap();
+    vault.scan(rec.id).await.unwrap();
+    let base_hash = vault
+        .note(WS, rec.id, "checkout.md")
+        .await
+        .unwrap()
+        .meta
+        .hash;
+
+    let ctx = TestCtx {
+        vault: vault.clone(),
+        roles: Arc::new(FixedRoles(WorkspaceRole::Editor)),
+    };
+    let app = otto_vault::router(Arc::new(ctx)).layer(Extension(AuthUser(user())));
+
+    // 1. OT-31.01: POST .../okf/impact
+    let (status, impact) = send(
+        &app,
+        Method::POST,
+        format!("/workspaces/{WS}/vault/vaults/{}/okf/impact", rec.id),
+        Some(json!({
+            "changed_paths": ["crates/otto-server/src/routes/checkout.rs"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{impact}");
+    assert_eq!(impact["impacted_docs"][0]["path"], "checkout.md");
+    assert_eq!(
+        impact["impacted_docs"][0]["affected_claims"][0]["heading"],
+        "Response"
+    );
+    assert_eq!(
+        impact["impacted_docs"][0]["unaffected_verified_sections"][0],
+        "Examples"
+    );
+
+    // 2. OT-31.02: external edit overlaps agent update -> conflict queued via bulk-write
+    let external_edit = initial.replace(
+        "Returns `order_id` and `total_cents`.",
+        "Returns `order_id`, `total_cents`, and human caveat.",
+    );
+    std::fs::write(td.path().join("checkout.md"), &external_edit).unwrap();
+    let agent_edit = initial.replace(
+        "Returns `order_id` and `total_cents`.",
+        "Returns `order_id`, `total_cents`, and `tax_cents`.",
+    );
+    let (status, bulk) = send(
+        &app,
+        Method::POST,
+        format!("/workspaces/{WS}/vault/vaults/{}/bulk-write", rec.id),
+        Some(json!({
+            "writes": [{
+                "path": "checkout.md",
+                "content": agent_edit,
+                "base_hash": base_hash,
+                "base_content": initial,
+                "author": "docs-agent"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{bulk}");
+    assert_eq!(bulk["conflicts"], 1);
+    let conflict_id = bulk["outcomes"][0]["conflict_id"].as_str().unwrap();
+
+    let (status, queued) = send(
+        &app,
+        Method::GET,
+        format!("/workspaces/{WS}/vault/vaults/{}/conflicts", rec.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{queued}");
+    assert_eq!(queued[0]["id"], conflict_id);
+
+    // 3. OT-31.26: POST .../knowledge/search enforces Product-only RBAC (Design restricted)
+    let (status, kresp) = send(
+        &app,
+        Method::POST,
+        format!("/workspaces/{WS}/vault/knowledge/search"),
+        Some(json!({ "query": "checkout" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{kresp}");
+    assert_eq!(kresp["restricted_sources"], json!(["design"]));
+    let raw_json = serde_json::to_string(&kresp).unwrap();
+    assert!(!raw_json.contains("RESTRICTED_DESIGN_CHECKOUT_V2"));
+    assert!(!raw_json.contains("RESTRICTED_DESIGN_SNIPPET"));
+}

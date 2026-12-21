@@ -1,11 +1,8 @@
 //! otto-usage — embedded ClickHouse usage & metrics store.
 //!
-//! Otto ships a *local* ClickHouse engine (the same `clickhouse` binary the
-//! user installs via `curl https://clickhouse.com/ | sh`) and drives it in
-//! `clickhouse local --path <dir>` mode: no separate server, no port, data
-//! persisted on disk under the daemon's data directory. All access is
-//! serialized through a single [`clickhouse::ClickHouse`] handle (a per-path
-//! lock — `clickhouse local` refuses concurrent openers of the same path).
+//! Otto manages a local `clickhouse server` child for usage and metrics.
+//! Setup accepts an existing binary or verifies a GitHub release before
+//! activation. The child listens only on loopback.
 //!
 //! Two tables, both `MergeTree` with a configurable `TTL` (the retention
 //! window, default 180 days, adjustable live from the dashboard):
@@ -21,6 +18,7 @@
 
 pub mod activity;
 pub mod budget_dedup;
+mod budget_rows;
 pub mod ccusage;
 mod clickhouse;
 mod engine;
@@ -31,6 +29,7 @@ mod metrics;
 mod pricing;
 mod schema;
 pub mod tailer;
+pub mod task_budget;
 mod types;
 pub mod unattended;
 
@@ -41,6 +40,7 @@ pub mod unattended;
 pub const EXTERNAL_WORKSPACE: &str = "external";
 
 pub use budget_dedup::{BudgetCheckStamp, BudgetDedup, BudgetSignal};
+pub use budget_rows::budget_rows;
 pub use clickhouse::{ClickHouse, ClickHouseLease};
 pub use engine::runtime_turns::{
     runtime_turn_event, transcript_tailed, RuntimeTurnUsage, RUNTIME_TURN_ORIGIN,
@@ -48,7 +48,7 @@ pub use engine::runtime_turns::{
 };
 pub use engine::{ReportOptions, UsageEngine, UsageScope};
 pub use metrics::{Metric, MetricsSampler};
-pub use pricing::{estimate_cost, estimate_cost_with_1h, is_priced, PRICED_AS_OF};
+pub use pricing::{estimate_cost, estimate_cost_with_1h, is_priced, price_basis, PRICED_AS_OF};
 pub use tailer::{
     codex_model_name, merge_max, parse_claude_line, parse_codex_line, parse_codex_session_meta,
     seen_key_hash, ClaudeLine, CodexCounterStore, CodexMeta, CursorStore, HeldResponse,

@@ -7,6 +7,8 @@
   import Terminal from '../../lib/components/Terminal.svelte';
   import type { RoomSearchFrame } from '../../lib/api/types';
   import { PRIMARY_SCROLLBACK } from '../../lib/components/termFlow';
+  import SessionLinks from './SessionLinks.svelte';
+  import LocalMicTest from './LocalMicTest.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import RoomRecap from './RoomRecap.svelte';
   import RoomMedia from './RoomMedia.svelte';
@@ -27,7 +29,7 @@
   import { announce } from '../../lib/announce.svelte';
   import { router } from '../../lib/router.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
-  import { applyRoomEvent, hostRequests } from './room-state';
+  import { applyRoomEvent, hostRequests, inputOwner, latestMention } from './room-state';
   import { RoomClient, joinRoom, pasteRoomImage, type RoomConnection } from './room-client';
   import { recallRoom, rememberRoom, forgetRoom, roomInvite } from './room-access';
   import type { RoomSnapshot, RoomAction, RoomEvent, RoomInvite } from '../../lib/api/room-types';
@@ -54,7 +56,7 @@
   }
   function moreMenu(anchor: HTMLElement) {
     const items: MenuItem[] = terminalItems();
-    if (host) items.push({ label: endLabel(), icon: 'stop', danger: true, disabled: finishing, action: () => void leave() });
+    if (host) items.push({ label: endLabel(), icon: 'stop', danger: true, disabled: finishing, action: () => { if (owner && room?.session_id) ending = true; else void leave(); } });
     ctxMenu.showAt(anchor, items, { align: 'end' });
   }
   // Room windows run without the app shell, so its ⌘F / ⌘± / ⌘0 map is absent.
@@ -85,6 +87,7 @@
     recapForceReady = false;
     if (!send({type: 'end'})) finishing = false;
   }
+  let ending = $state(false), closedSession = $state('');
   let finishing = $state(false), needsName = $state(false), inviteOpen = $state(false), inviteRole = $state<'viewer' | 'editor'>('viewer');
   let invitation = $state<RoomInvite | null>(null), invitationRole = $state<'viewer' | 'editor' | null>(null), inviting = $state(false), copied = $state(false);
   let inviteError = $state('');
@@ -95,6 +98,26 @@
   let peopleOpen = $state(viewport.isDesktop);
   const host = $derived(room?.member_id === room?.host_member_id && !!room?.host_member_id);
   const self = $derived(room?.members?.find(m => m.id === room?.member_id));
+  const owner = $derived(room?.member_id === room?.owner_member_id && !guest);
+  function readMention(key: string) {
+    try {return Number(sessionStorage.getItem(key)) || 0;} catch {return 0;}
+  }
+  const mentionKey = $derived(`otto.room.mention.${roomId}.${room?.member_id}`);
+  // A local read override is valid only for this room and member.
+  let seen = $derived(readMention(mentionKey));
+  const mention = $derived(room && latestMention(room, seen));
+  function markRead(seq: number) {
+    seen = seq;
+    try {sessionStorage.setItem(mentionKey,String(seq));} catch { /* memory only */ }
+  }
+  async function revoke(id: string) {
+    if (await confirmer.ask('Anyone holding this unused link will lose the ability to request entry. No admitted participant or pending guest loses access.', {title:'Revoke invitation?', confirmLabel:'Revoke link', danger:true})) {
+      if (!destroyed && connected && owner && room?.invitations?.some(row => row.id === id && !row.opened_by)) {
+        send({type:'revoke_invite', id});
+        resetInvite();
+      }
+    }
+  }
   const driver = $derived(room?.members?.find(m => m.id === room?.driver_member_id));
   const connected = $derived(connection === 'connected');
   const canType = $derived(!finishing && connected && room?.admission === 'admitted' && room?.driver_member_id === room?.member_id);
@@ -108,8 +131,8 @@
   $effect(() => { if (connectionLine) announce(connectionLine, { assertive: connection !== 'connecting' }); });
   // Who controls the terminal: the visible row holds buttons, so it is not a live
   // region; the line is spoken here when it changes (first admission included).
-  const roleLabel = $derived(self?.role === 'host' ? 'Host' : self?.role === 'editor' ? 'May be granted control' : 'View only');
-  const controlLine = $derived(room?.admission === 'admitted' ? `${roleLabel} · ${driver?.name ?? 'Host'} controls the terminal` : '');
+  const roleLabel = $derived(host ? 'Host' : self?.role === 'editor' ? 'May be granted control' : 'View only');
+  const controlLine = $derived(room?.admission === 'admitted' ? `${roleLabel} · ${inputOwner(room, connected)}` : '');
   $effect(() => { if (controlLine) announce(controlLine); });
   /** Reconnect from the interrupted banner; it stays mounted (and focused) while connecting. */
   function reconnect() { if (connection !== 'connecting') client?.connect(); }
@@ -174,13 +197,16 @@
     finally { joining = false; }
   }
   function receive(event: RoomEvent) {
+    // A late snapshot must not replace this room's permissions or media.
+    if (event.type === 'snapshot' && event.room.room_id !== roomId) return;
     mediaPanel?.handleEvent(event);
     if (event.type === 'snapshot') {
       room = event.room; error = '';
-      if (roomChatPending && event.room.messages?.some(m => m.nonce === roomChatPending!.nonce)) roomChatPending = null;
+      if (roomChatPending && event.room.messages?.some(m => m.member_id === event.room.member_id && m.nonce === roomChatPending!.nonce)) roomChatPending = null;
+      if (room.owner_member_id === room.member_id && room.invitations && invitation && !room.invitations.some(i => !i.opened_by && i.id === invitation?.id)) resetInvite();
       if (waitingForRecap && ['stopped', 'paused'].includes(room.recap?.state ?? 'stopped')) { waitingForRecap = false; if (!send({type: 'end'})) finishing = false; }
     }
-    else if (event.type === 'ended') { ended = event.reason; room = null; roomChatDraft = ''; roomChatPending = null; forgetRoom(roomId); }
+    else if (event.type === 'ended') { if (owner) closedSession = room?.session_id ?? ''; ending = inviteOpen = false; ended = event.reason; room = null; roomChatDraft = ''; roomChatPending = null; forgetRoom(roomId); }
     else if (event.type === 'error') { error = event.message; finishing = false; waitingForRecap = false; }
     else if (room) room = applyRoomEvent(room, event);
   }
@@ -215,14 +241,15 @@
     if (canType) send({type: 'release_control'});
     else if (!self?.control_requested) send({type: 'request_control'});
   }
-  async function leave() {
+  async function leave(approved = false) {
+    const wasHost = host;
     const label = host ? 'End room' : 'Leave room';
     // A guest still waiting for admission has no access to lose: the confirm
     // repeats the action they clicked ("Cancel request") instead.
-    const ok = room?.admission === 'pending' && !host
+    const ok = approved || (room?.admission === 'pending' && !host
       ? await confirmer.ask('The host won’t see your request any more.', {title: 'Cancel your request to join?', confirmLabel: 'Cancel request'})
-      : await confirmer.ask(host ? 'Everyone will lose access to this room. Your session and agent will keep running.' : 'Your terminal, chat and media access will close.', {title: `${label}?`, confirmLabel: label, danger: host});
-    if (!ok) return;
+      : await confirmer.ask(host ? 'Everyone will lose room access. No room invitations will remain valid. The owner’s session and agent keep running.' : 'Your terminal, chat and media access will close.', {title: `${label}?`, confirmLabel: label, danger: host}));
+    if (!ok || host !== wasHost || !room) return;
     if (host) {
       finishing = true;
       await recapPanel?.finishCapture();
@@ -291,18 +318,19 @@
       <button class="icon-btn" class:on={peopleOpen} data-keep aria-pressed={peopleOpen} aria-keyshortcuts="Alt+Meta+B" title="{peopleOpen ? 'Hide' : 'Show'} people & chat (⌥⌘B)" aria-label={host && requests.total ? `People & chat, ${requests.total} ${requests.total === 1 ? 'request' : 'requests'}` : 'People & chat'} onclick={() => (peopleOpen = !peopleOpen)}><Icon name="people" size={14} />{#if host && requests.total}<span class="count" aria-hidden="true">{requests.total}</span>{/if}</button>
       {#if host}
         <button class="icon-btn" data-keep aria-haspopup="menu" title="More room actions" aria-label="More room actions" onclick={(e) => moreMenu(e.currentTarget)}><Icon name="more" size={14} /></button>
-        <button class="btn small primary" disabled={!connected} onclick={() => { resetInvite(); inviteOpen = true; }}>Invite someone…</button>
+        {#if owner}<button class="btn small primary" disabled={!connected} onclick={() => { resetInvite(); inviteOpen = true; }}>Invite someone…</button>{/if}
       {:else}
         {#if room.session_id && connected}<button class="icon-btn" data-keep aria-haspopup="menu" title="Terminal options" aria-label="Terminal options" onclick={(e) => moreMenu(e.currentTarget)}><Icon name="more" size={14} /></button>{/if}
-        <button class="btn small" disabled={finishing} onclick={leave}>{endLabel()}</button>
+        <button class="btn small" disabled={finishing} onclick={() => leave()}>{endLabel()}</button>
       {/if}
     {/if}{/snippet}
   </PageHeader>
   <PageBody fill padded={false}>
     {#if needsName}<div class="join-form"><h2>Join this session</h2><p>Connecting to <strong>{origin}</strong></p><p>The host will see your display name and decide whether to admit you. Admitted participants can see your messages and shared media.</p>
-      <form onsubmit={(event) => { event.preventDefault(); void join(); }}><label>Your display name <input dir="auto" bind:value={name} maxlength="80" autocomplete="nickname" /></label>
+      <LocalMicTest /><form onsubmit={(event) => { event.preventDefault(); void join(); }}><label>Your display name <input dir="auto" bind:value={name} maxlength="80" autocomplete="nickname" /></label>
         {#if error}<p class="alert-text">{error}</p>{/if}<button type="submit" class="btn primary" disabled={joining || !name.trim()}>{joining ? 'Requesting entry…' : 'Request entry'}</button>
       </form></div>
+    {:else if ended && closedSession && !guest}<div class="join-form"><h2>Room closed</h2><p>Room invitations have expired. Your session remains available.</p><SessionLinks sessionId={closedSession} /><button class="btn" onclick={() => router.go('rooms')}>Back to Rooms</button></div>
     {:else if ended}<EmptyState variant="page" icon="people" title={guest ? 'Room closed' : 'Open in another window'} body={ended} actionLabel={guest ? undefined : 'Back to Rooms'} onaction={guest ? undefined : () => router.go('rooms')} />
     {:else if !room}{#if error}<p class="error">{error}</p>{/if}
       {#if connection === 'connecting'}<div><EmptyState variant="page" icon="people" title="Connecting to the room…" body="Joining the host’s session. This usually takes a few seconds." /></div>
@@ -311,13 +339,16 @@
     {:else}
       <!-- One banner for the whole outage (announced by connectionLine): Reconnect
            stays mounted while the attempt runs, so its focus is never dropped. -->
+      {#if mention && !peopleOpen}<button class="btn small" onclick={() => peopleOpen = true}>Unread mention · Open chat</button>{/if}
       {#if !connected}<div class={connection === 'connecting' ? 'room-status' : 'error'}>{connection === 'connecting' ? 'Reconnecting… Terminal access is paused.' : 'Connection interrupted. Terminal access is paused.'}<button class="btn small" aria-disabled={connection === 'connecting'} onclick={reconnect}>{connection === 'connecting' ? 'Reconnecting…' : 'Reconnect'}</button></div>{/if}
       <div class="room-status"><span>{controlLine}</span>
         {#if host && requests.total}<span class="requests"><strong>{requests.summary}</strong><button class="btn small" onclick={reviewRequests}>Review</button></span>{/if}
-        {#if host && !canType}<button class="btn small" onclick={() => send({type: 'grant_control', member_id: room!.member_id})}>Take back control</button>{/if}
+        {#if host && !canType && connected && self?.role !== 'viewer'}<button class="btn small" onclick={() => send({type: 'grant_control', generation: self?.generation, member_id: room!.member_id})}>{owner ? 'Take back control' : 'Take control'}</button>{/if}
         <!-- One always-mounted Release ↔ Request button: the echo of either action
              swaps its label and action instead of unmounting the focused control. -->
-        {#if !host && (canType || self?.role === 'editor')}<button class="btn small" aria-disabled={!canType && self?.control_requested} onclick={controlButton}>{canType ? 'Release control' : self?.control_requested ? 'Control requested' : 'Request control'}</button>{/if}
+        {#if host && !owner && room.driver_member_id !== room.owner_member_id}
+          <button class="btn small" disabled={!connected || finishing} onclick={() => send({type:'release_control'})}>Return control to owner</button>
+        {:else if !host && (!owner || !canType) && (canType || self?.role === 'editor')}<button class="btn small" aria-disabled={!canType && self?.control_requested} onclick={controlButton}>{canType ? 'Release control' : self?.control_requested ? 'Control requested' : 'Request control'}</button>{/if}
       </div>
       {#if waitingForRecap}<div class="room-status"><span>Finishing recap before ending the room…</span>{#if recapForceReady}<button class="btn small danger" onclick={forceEndWithoutRecap}>End room now</button>{/if}</div>{/if}
       {#if error}<div class="error">{error}<button class="btn small" onclick={dismissError}>Dismiss</button></div>{/if}
@@ -328,7 +359,8 @@
         <DetailPane module="rooms" pane="people" title="People & chat" open={peopleOpen} onclose={() => (peopleOpen = false)} ontoggle={() => (peopleOpen = !peopleOpen)} testid="room-people">
           <div class="people"><RoomParticipants {room} {send} disabled={!connected} /></div>
           <RoomChat
-            messages={room.messages ?? []}
+            messages={room.messages ?? []} memberId={room.member_id} {mention} onread={markRead}
+            speechOnly={room.recap?.speech_only}
             {send}
             {connected}
             recapState={room.recap?.state ?? null}
@@ -342,10 +374,23 @@
     {/if}
   </PageBody>
 </div>
-{#if inviteOpen}<Modal title="Invite someone" onclose={() => inviteOpen = false}>
-  <p>A single-use invitation expires after ten minutes. You still approve admission and terminal control.</p>
+{#if ending && host && owner && room?.session_id}<Modal title="End room?" onclose={() => ending = false}>
+  <p>Everyone loses access to this room. Room invitations expire. Your session and agent keep running. To keep the room open, transfer hosting in People first.</p>
+  <SessionLinks sessionId={room.session_id} />
+  {#snippet footer()}<button class="btn" onclick={() => ending=false}>Cancel</button><button class="btn danger" disabled={!connected} onclick={() => {ending=false; void leave(true);}}>End room</button>{/snippet}
+</Modal>{/if}
+{#if inviteOpen && owner}<Modal title="Invite someone" onclose={() => inviteOpen = false}>
+  <p>Unused links last ten minutes. All room invitations expire when this room ends. Viewers follow the session and chat. Presenters share an approved region. Editors can request control, and only the controller can type.</p>
+  {#if room?.invitations?.length}
+    <details><summary>Invitation activity ({room.invitations.length})</summary>
+    {#each room.invitations as row (row.id)}
+      <div class="room-status"><span>{row.role === 'editor' ? 'Editor' : 'Viewer'} · {row.id.slice(0,6)} · {row.opened_by ? `Used by ${row.opened_name} to request entry` : `Unused · expires ${formatTime(row.expires_at)}`}</span>
+        {#if !row.opened_by}<button class="btn small danger" disabled={!connected} onclick={() => revoke(row.id)}>Revoke…</button>{/if}
+      </div>
+    {/each}</details>
+  {/if}
   <label>Maximum access <select bind:value={inviteRole} onchange={resetInvite}><option value="viewer">View only</option><option value="editor">May be granted control</option></select></label>
-  {#if invitation}<label>Invitation link ({invitationRole === 'editor' ? 'May be granted control' : 'View only'}) <input dir="ltr" readonly value={invitation.url} aria-label="Invitation link" /></label><p>Expires {formatTime(invitation.expires_at)}.</p>{/if}
+  {#if invitation}<label>Invitation link {invitation.id?.slice(0,6)} ({invitationRole === 'editor' ? 'May be granted control' : 'View only'}) <input dir="ltr" readonly value={invitation.url} aria-label="Invitation link" /></label><p>Expires {formatTime(invitation.expires_at)}.</p>{/if}
   {#if inviteError}<p class="alert-text">{inviteError}<button class="btn small" type="button" onclick={dismissInviteError}>Dismiss</button></p>{/if}
   {#snippet footer()}<button class="btn" bind:this={inviteDoneEl} onclick={() => inviteOpen = false}>Done</button>{#if invitation}<button class="btn primary" onclick={copyInvite}>{copied ? 'Copied' : 'Copy invitation'}</button>{:else}<button class="btn primary" disabled={inviting} onclick={makeInvite}>{inviting ? 'Creating…' : 'Create invitation'}</button>{/if}{/snippet}
 </Modal>{/if}

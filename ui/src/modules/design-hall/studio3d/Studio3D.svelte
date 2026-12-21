@@ -64,7 +64,9 @@
   import Pin3DLayer from './Pin3DLayer.svelte';
   import Studio3dLeftPanel from './Studio3dLeftPanel.svelte';
   import Studio3dModals from './Studio3dModals.svelte';
+  import Studio3dQaPanel from './Studio3dQaPanel.svelte';
   import Studio3dToolbar from './Studio3dToolbar.svelte';
+  import type { ModelTransformSpec } from './mediaQa';
   import { anchorEventNearLeftPanel, bytesToB64, exportViewportAs, listImportable3dModels, renderAndPutThumbnail, saveBlob, uploadGlbFileArtifact } from './studio3dExport';
   import {
     buildExportMenuItems,
@@ -76,10 +78,10 @@
   } from './studio3dMenus';
   import { blenderRefinePrompt, blockoutPrompt, type Gen3dContext, type Gen3dKind } from './providers';
   import { loadBrandKit, modelScope, type BrandKit } from './sources';
-  import { openArtifact } from '../nav';
+  import Studio3dUsedIn from './Studio3dUsedIn.svelte';
   import { library } from '../library.svelte';
   import { createStore } from '../create/createStore.svelte';
-  import { policyLabel, type LinkRow } from '../model';
+  import type { LinkRow } from '../model';
   import { turnOutcome, type AssistSelection } from '../assist/model';
 
   interface Props {
@@ -183,10 +185,32 @@
   const canComment = $derived(auth.can('design', 'edit'));
   const canAdmin3d = $derived(auth.can('design', 'admin'));
   const effectiveVersionId = $derived(shownVersionId ?? head?.id ?? null);
+  const effectiveVersionSeq = $derived(
+    (effectiveVersionId ? seqOf(effectiveVersionId) : null) ?? head?.seq ?? artifact.head_seq ?? 1,
+  );
+  const liveModelTransform = $derived.by<ModelTransformSpec>(() => {
+    const b = topologyStats.bounds;
+    const extents: [number, number, number] = b
+      ? [
+          Math.round(b[0] * 1000) / 1000,
+          Math.round(b[1] * 1000) / 1000,
+          Math.round(b[2] * 1000) / 1000,
+        ]
+      : [1, 1, 1];
+    return {
+      unit: 'meters',
+      upAxis: 'Y',
+      forwardAxis: '-Z',
+      handedness: 'right',
+      scale: [1, 1, 1],
+      boundsExtents: extents,
+    };
+  });
 
-  type RightTab = 'inspector' | 'comments' | 'otto' | 'versions' | 'links';
+  type RightTab = 'inspector' | 'qa' | 'comments' | 'otto' | 'versions' | 'links';
   const rightTabs = $derived<TabItem<RightTab>[]>([
     ...(!isModelArtifact ? [{ id: 'inspector' as const, label: 'Inspector', testid: 's3d-tab-inspector' }] : []),
+    { id: 'qa' as const, label: 'QA', testid: 's3d-tab-qa' },
     ...(commentsPanel ? [{ id: 'comments' as const, label: 'Comments', count: commentCount ?? undefined, testid: 'design-tab-comments' }] : []),
     { id: 'otto', label: 'Otto', testid: 'design-tab-otto' },
     { id: 'versions', label: 'Versions', testid: 'design-tab-versions' },
@@ -623,12 +647,6 @@
     ]);
   });
 
-  function usedInBadge(r: LinkRow): string {
-    const pinned = r.link.pinned_version_id ? seqOf(r.link.pinned_version_id) : null;
-    if (r.link.policy === 'pinned') return pinned != null ? `pinned v${pinned}` : 'pinned';
-    const target = r.link.policy === 'follow_latest' ? artifact.head_seq : seqOf(artifact.approved_version_id ?? '') ?? artifact.head_seq;
-    return target != null ? `v${target}` : policyLabel(r.link.policy, pinned);
-  }
 </script>
 
 {#if !doc}
@@ -798,23 +816,20 @@
         {#if rightTab === 'inspector'}
           <Inspector {doc} bind:selectedId onchange={edit} {readonly} {swatches} brandName={kit?.label ?? null} {colors} {editState} />
           {#if usedIn.length}
-            <section class="usedin" aria-label="Used in" data-testid="s3d-usedin">
-              <div class="block-head">
-                <span class="k">Used in</span>
-                <button class="linkbtn" onclick={() => (rightTab = 'links')}>See links</button>
-              </div>
-              <ul>
-                {#each usedIn.slice(0, 6) as r (r.link.id)}
-                  <li>
-                    <button class="linkbtn row" disabled={!r.other} onclick={() => r.other && openArtifact(r.other.id)}>
-                      <Icon name="link" size={12} /> <span class="name">{r.label}{r.link.src_node ? ` › ${r.link.src_node}` : ''}</span>
-                    </button>
-                    <span class="ver" class:pinned={r.link.policy === 'pinned'}>{usedInBadge(r)}</span>
-                  </li>
-                {/each}
-              </ul>
-            </section>
+            <Studio3dUsedIn {artifact} {usedIn} {seqOf} onlinks={() => (rightTab = 'links')} />
           {/if}
+        {:else if rightTab === 'qa'}
+          <Studio3dQaPanel
+            {artifact}
+            versionSeq={effectiveVersionSeq}
+            {usedIn}
+            {seqOf}
+            {topologyStats}
+            {subMeshes}
+            {rigInfo}
+            activeClipIndex={animClipIndex}
+            getContentRoot={() => vp?.contentRoot() ?? null}
+          />
         {:else if rightTab === 'comments' && commentsPanel}
           {@render commentsPanel({ onfocus3d: onFocus3d, onregenerate3d: onRegenerate3d })}
         {:else if rightTab === 'otto'}
@@ -842,6 +857,8 @@
   {canAdmin3d}
   {readonly}
   {effectiveVersionId}
+  {effectiveVersionSeq}
+  modelTransform={liveModelTransform}
   {providersOpen}
   {exportWsOpen}
   {opt}
@@ -862,19 +879,6 @@
     flex: 1;
     min-height: 0;
     display: flex;
-  }
-  .block-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-  .k {
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: var(--text-dim);
   }
   .center {
     flex: 1;
@@ -973,65 +977,6 @@
   .panel > :global(.s3d-inspector) {
     height: auto;
     overflow: visible;
-  }
-  .usedin {
-    margin: 12px;
-    padding: 10px 12px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    background: var(--bg);
-  }
-  .usedin ul {
-    list-style: none;
-    margin: 8px 0 0;
-    padding: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-  .usedin li {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-  .linkbtn {
-    border: 0;
-    background: none;
-    padding: 0;
-    color: var(--accent-text);
-    font: inherit;
-    font-size: var(--fs-s);
-    cursor: pointer;
-  }
-  .linkbtn.row {
-    flex: 1;
-    min-width: 0;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    color: var(--text);
-    text-align: start;
-  }
-  .linkbtn.row .name {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .linkbtn:disabled {
-    cursor: default;
-  }
-  .ver {
-    font-size: var(--fs-xs);
-    padding: 1px 6px;
-    border-radius: 999px;
-    background: var(--success-soft);
-    color: var(--success);
-    white-space: nowrap;
-  }
-  .ver.pinned {
-    background: transparent;
-    border: 1px solid var(--border);
-    color: var(--text-dim);
   }
   .bad {
     margin: 20px;

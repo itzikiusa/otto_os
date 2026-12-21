@@ -61,30 +61,36 @@ fn parse(value: &Value) -> Result<Preview> {
     Ok(preview)
 }
 
-/// Expose the exact gate input while waiting, so the approval banner cannot
-/// accidentally show some other branch's successful preview. Returns the
-/// gate output it wrote (the board keeps it there, `waiting_gate`).
-pub(super) async fn expose_pending(
+/// The same gate may re-open days later. Recheck the local story, the
+/// reviewed version, account ownership and destination before offering it.
+pub(super) async fn check_pending(
     ctx: &ServerCtx,
-    run_id: &Id,
-    node: &WorkflowNode,
-    input: &Value,
-) -> Result<Option<Value>> {
-    let Some(preview) = input.get("publication_preview") else {
-        return Ok(None);
-    };
-    parse(preview)?;
-    let repo = WorkflowsRepo::new(ctx.pool.clone());
-    let mut run = repo.get_run(run_id).await?;
-    let gate = run
-        .nodes
-        .iter_mut()
-        .find(|state| state.node_id == node.id)
-        .ok_or_else(|| invalid("approval node is not in this run"))?;
-    let out = json!({"publication_preview":preview});
-    gate.output = Some(out.clone());
-    repo.update_run_progress(run_id, &run.nodes).await?;
-    Ok(Some(out))
+    ws: &Workspace,
+    user: &User,
+    value: &Value,
+) -> Result<()> {
+    let preview = parse(value)?;
+    let account_id = preview.request["account_id"]
+        .as_str()
+        .ok_or_else(|| invalid("missing account"))?
+        .to_owned();
+    ctx.roles
+        .check(user, &ws.id, otto_core::domain::WorkspaceRole::Editor)
+        .await?;
+    ctx.product.authorize_account_id(&account_id, user).await?;
+    let account = otto_state::IssuesRepo::new(ctx.pool.clone())
+        .get_account(&account_id)
+        .await?;
+    let (story, _, reviewed) = ctx.product.publication_snapshot(&preview.story_id).await?;
+    if story.workspace_id != ws.id
+        || account.base_url != preview.account_url
+        || preview.request["reviewed_content"] != json!(reviewed)
+    {
+        return Err(invalid(
+            "the story, content or account changed before approval",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) async fn execute(

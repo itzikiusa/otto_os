@@ -3,7 +3,12 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import DiffFileActions from './DiffFileActions.svelte';
   import DiffAiFindingCard from './DiffAiFindingCard.svelte';
-  import { aiOverlayCountForFile, aiOverlayForFile, aiOverlayForLine, buildAiOverlayIndex, type AiOverlayItem, type DiffAiOverlayData } from './diffAiOverlay';
+  import PrDraftNotesBanner from './PrDraftNotesBanner.svelte';
+  import PrOmittedFilesBanner from './PrOmittedFilesBanner.svelte';
+  import { buildOmissionLedger, extractRevisionMismatch, isSelectedFileOnlyMode, manifestFromDiffResp, shouldAutoPrefetchNeighbors, shouldViewportLoadFile, type RevisionMismatchError } from './prLargeDiffLoader';
+  import { aiOverlayCountForFile, aiOverlayForFile, buildAiOverlayIndex, createFileAiOverlayMatcher, type AiOverlayItem, type DiffAiOverlayData } from './diffAiOverlay';
+  import { confirmReanchoredNote, fromNoteSide, loadUnpublishedNotes, noteLineNumber, noteMatchesCoordinates, sameHeadSha, purgeFallbackDraftsForNote, reanchorNotes, removeUnpublishedNote, removeUnpublishedNoteForHead, resolveComposerOpenText, saveUnpublishedNotes, syncComposerDraftNote, toNoteSide, upsertUnpublishedNote, type AnchorCandidate, type UnpublishedPrNote } from './prNoteAnchors';
+  import { hasVisibleRenderedPatch } from './pr-head-follow';
   import { plural } from '../../lib/plural';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import { prCommentActions } from './pr-comment-ctx';
@@ -23,7 +28,8 @@
     composerDraftKey, dispatchDiffKeydown, fileNavDelta,
     lineTapRow, onComposerKeydown, revealComposer, stageErrorToast,
   } from './diff-dom';
-  import { buildBlockLayout, buildFileBlock, fileMatchesFast, hunkRowNear, type FileBlock } from './diffBlockLayout';
+  import { groupWindowRows } from './diffWindowGroups';
+  import { buildBlockLayout, buildFileBlock, fileMatchesFast, hunkRowNear, shouldObserveDiffRow, type FileBlock } from './diffBlockLayout';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { codeWrap } from '../../lib/stores/codeWrap.svelte';
   import { PREF_HIDE_TESTS, PREF_SPLIT, fileStatus, readPref, writePref } from './diff-pr';
@@ -45,22 +51,10 @@
   import CommentThread from './CommentThread.svelte';
   import { localWs, prDiffCacheNearCap, prIgnoreWhitespace, setPrIgnoreWhitespace, type DiffFileLoader } from '../../lib/diff/diff-load';
   import {
-    COLLAPSE_ALL_FILES,
-    COLLAPSE_ALL_LINES,
-    FILE_COLLAPSE_LINES,
-    ROW_KEY_SEP,
-    buildFileRows,
-    fileStat,
-    findTextOf,
-    inHunk,
-    indexComments,
-    lineAnchor,
-    needsHunks,
-    isGenerated,
-    prefetchable,
-    filePatch,
-    type ComposerAt,
-    type Row,
+    COLLAPSE_ALL_FILES, COLLAPSE_ALL_LINES, FILE_COLLAPSE_LINES,
+    buildFileRows, filePatch, fileStat, findTextOf, indexComments,
+    isGenerated, isOverlayRow, lineAnchor, needsHunks, prefetchable,
+    type ComposerAt, type Row,
   } from '../../lib/diff/diff-model';
   import { findScroller } from '../../lib/diff/diff-virtual';
   import { readingLine } from '../../lib/diff/blameAnchor';
@@ -118,26 +112,20 @@
     canIgnoreWs?: boolean;
     /** PR mode: inline AI review draft comments & persisted findings overlay (E-08). */
     aiOverlay?: DiffAiOverlayData;
+    /** PR mode: head commit SHA of the diff being reviewed (anchors unpublished drafts). */
+    diffHead?: string;
+    /** PR mode: reload the PR diff when a provider revision mismatch is detected (OT-14.26). */
+    onReloadDiff?: () => void;
+    /** PR mode: reports whether at least one file patch is visibly rendered for `diffHead` (OT-14.01). */
+    onPatchEvidence?: (headSha: string, hasRenderedPatch: boolean) => void;
   }
   let {
-    diff,
-    prMode = false,
-    comments = [],
-    onAddComment,
-    onReplyComment,
-    onResolveComment,
-    repoId,
-    wip,
-    loadFile,
-    stateKey,
-    toolbarLead,
-    viewedStorageKey,
-    canIgnoreWs = false,
-    aiOverlay,
+    diff, prMode = false, comments = [], onAddComment, onReplyComment, onResolveComment,
+    repoId, wip, loadFile, stateKey, toolbarLead, viewedStorageKey, canIgnoreWs = false, aiOverlay, diffHead = '', onReloadDiff, onPatchEvidence,
   }: Props = $props();
 
   let showAiOverlay = $state(true);
-  const aiIdx = $derived(prMode && aiOverlay ? buildAiOverlayIndex(aiOverlay.comments, aiOverlay.findings) : null);
+  const aiIdx = $derived(prMode && aiOverlay ? buildAiOverlayIndex(aiOverlay.comments, aiOverlay.findings, aiOverlay.triage) : null);
   const aiCount = $derived(aiIdx?.total ?? 0);
 
   const commentActions = prCommentActions();
@@ -175,51 +163,22 @@
   const isMobile = $derived(viewport.isMobile);
   const effMode = $derived<'unified' | 'split'>(isMobile ? 'unified' : mode);
 
-  // ── Per-diff view state ─────────────────────────────────────────────────
-  // Everything the user toggles belongs to ONE diff object: the state records
-  // which diff it was made for, and a different `diff` prop reads as a fresh
-  // state synchronously (no reset effect ⇒ no render with stale state first).
-  // Split by what it feeds: `vs` changes the row model; `viewed` /
-  // `sel` only restyle rows, so toggling them never rebuilds rows.
+  // ── Per-diff view state (scoped to one `diff`; reloads with same `stateKey` carry unchanged files) ──
   interface ViewState {
-    for: DiffResp | null;
-    /** The `stateKey` this state was made under (carry-over across reloads). */
-    key: string | undefined;
-    /** Explicit collapse choices; a missing path uses its derived default. */
-    overrides: Record<string, boolean>;
-    composer: ComposerAt | null;
-    /** path → hunk indices uncapped by "Show N more lines". */
-    uncapped: Map<string, Set<number>>;
-    /** Lazily fetched files (path → full FileDiff). */
-    loaded: Map<string, FileDiff>;
-    errors: Map<string, string>;
-    /** Too-large files the user asked to load anyway. */
-    full: Set<string>;
+    for: DiffResp | null; key: string | undefined; overrides: Record<string, boolean>; composer: ComposerAt | null;
+    uncapped: Map<string, Set<number>>; loaded: Map<string, FileDiff>; errors: Map<string, string>; full: Set<string>;
   }
   const freshState = (d: DiffResp | null): ViewState => ({
-    for: d,
-    key: stateKey,
-    overrides: {},
-    composer: null,
-    uncapped: new Map(),
-    loaded: new Map(),
-    errors: new Map(),
-    full: new Set(),
+    for: d, key: stateKey, overrides: {}, composer: null, uncapped: new Map(), loaded: new Map(), errors: new Map(), full: new Set(),
   });
   let vsRaw = $state.raw<ViewState>(freshState(null));
   const byPath = $derived(new Map(diff.files.map((f) => [f.path, f])));
-  /** Same identity, new diff object (a reload): carry, don't reset. */
   const sameKey = (k: string | undefined): boolean => stateKey !== undefined && k === stateKey;
-  // Carried only for files whose content didn't change (S15-304).
   const vs: ViewState = $derived(
-    vsRaw.for === diff
-      ? vsRaw
-      : sameKey(vsRaw.key)
-        ? { ...freshState(diff), ...carryViewState(vsRaw, unchangedPaths(vsRaw.for, diff), wip ? byPath : undefined) }
-        : freshState(diff),
+    vsRaw.for === diff ? vsRaw : sameKey(vsRaw.key)
+      ? { ...freshState(diff), ...carryViewState(vsRaw, unchangedPaths(vsRaw.for, diff), wip ? byPath : undefined) }
+      : freshState(diff),
   );
-  // The open composer's file changed under it: its anchor was dropped above.
-  // Keep the typed text for the next composer and say why it closed.
   let keepComposerText = false;
   let reanchorToasted: ComposerAt | null = null;
   $effect(() => {
@@ -228,36 +187,50 @@
     if (!byPath.has(prev.composer.path) || reanchorToasted === prev.composer) return;
     if (untrack(() => composerText).trim() !== '') {
       reanchorToasted = prev.composer;
-      keepComposerText = true;
+      if (prMode && stateKey) { composerText = ''; } else { keepComposerText = true; }
       toasts.info('File changed — re-anchor your comment', `${prev.composer.path} changed with the new push. Your text is kept; open the comment on the line you mean.`);
     }
   });
-  /** Patch the view state of diff `d` — a no-op once `d` is no longer shown. */
-  function patchVs(p: Partial<ViewState>, d: DiffResp = diff): void {
-    if (d !== diff) return;
-    vsRaw = { ...vs, ...p, for: d, key: stateKey };
-  }
+  function patchVs(p: Partial<ViewState>, d: DiffResp = diff): void { if (d === diff) vsRaw = { ...vs, ...p, for: d, key: stateKey }; }
 
   let viewedRaw = $state.raw<{ for: DiffResp | null; key: string | undefined; v: Set<string> }>({ for: null, key: undefined, v: new Set() });
   const viewed = $derived(
-    viewedRaw.for === diff
-      ? viewedRaw.v
-      : sameKey(viewedRaw.key)
-        ? carryViewed(viewedRaw.v, unchangedPaths(viewedRaw.for, diff))
-        : prMode && viewedStorageKey
-          ? loadViewed(viewedStorageKey, diff.files)
-          : new Set<string>(),
+    viewedRaw.for === diff ? viewedRaw.v : sameKey(viewedRaw.key) ? carryViewed(viewedRaw.v, unchangedPaths(viewedRaw.for, diff))
+      : prMode && viewedStorageKey ? loadViewed(viewedStorageKey, diff.files) : new Set<string>(),
   );
 
   let composerText = $state('');
   let composerBusy = $state(false);
   const composerDrafts = new Map<string, string>();
+  let unpublishedNotes = $state.raw<UnpublishedPrNote[]>([]);
+  $effect(() => { unpublishedNotes = loadUnpublishedNotes(prMode ? stateKey : undefined); });
+  const diffWithLoaded = $derived(vs.loaded.size === 0 ? diff : { ...diff, files: diff.files.map((f) => vs.loaded.get(f.path) ?? f) });
+  let revisionMismatch = $state<RevisionMismatchError | null>(null);
+  $effect(() => { void diff; void diffHead; revisionMismatch = null; composerDrafts.clear(); });
+  const omissionLedger = $derived(prMode ? buildOmissionLedger(manifestFromDiffResp(diff, diffHead), vs.loaded) : null);
+  const reanchoredNotes = $derived(prMode && unpublishedNotes.length > 0 ? reanchorNotes(unpublishedNotes, diffWithLoaded, diffHead || null) : []);
+  function setUnpublishedNotes(next: UnpublishedPrNote[]): void { unpublishedNotes = next; if (prMode) saveUnpublishedNotes(stateKey, next); }
   $effect(() => {
     const c = vs.composer;
     if (!c) return;
-    const k = composerDraftKey(stateKey, c);
-    if (composerText) composerDrafts.set(k, composerText); else composerDrafts.delete(k);
+    if (!prMode || !stateKey) {
+      const k = composerDraftKey(stateKey, c, diffHead);
+      if (composerText) composerDrafts.set(k, composerText); else composerDrafts.delete(k);
+      return;
+    }
+    const next = syncComposerDraftNote({ notes: untrack(() => unpublishedNotes), prKey: stateKey, headSha: untrack(() => diffHead), file: untrack(() => vs.loaded.get(c.path) ?? byPath.get(c.path)), composer: c, body: composerText });
+    if (next) setUnpublishedNotes(next);
   });
+  function confirmNoteAnchor(note: UnpublishedPrNote, cand: AnchorCandidate, openAfter = false): void {
+    const updated = confirmReanchoredNote(note, cand, diffHead || null);
+    setUnpublishedNotes(upsertUnpublishedNote(removeUnpublishedNote(unpublishedNotes, note.id), updated));
+    if (!openAfter) return;
+    const side = fromNoteSide(cand.side), line = noteLineNumber(cand);
+    if (line === null) return;
+    composerText = updated.body;
+    patchVs({ composer: { path: cand.path, oldLine: cand.old_line, newLine: cand.new_line, line, side } });
+    void scrollToFile(cand.path, line, side);
+  }
 
   // ── Search: one debounced pass per term ──────────────────────────────────
   let rawSearch = $state('');
@@ -302,7 +275,7 @@
   /** PR mode opens on a collapsed file list (T3/GitHub style) past this many files. */
   const PR_COLLAPSED_FILES = 5;
   function defaultCollapsed(f: FileDiff): boolean {
-    if (collapseAll || isGenerated(f.path)) return true;
+    if (collapseAll || (typeof selectedFileMode !== 'undefined' && selectedFileMode) || isGenerated(f.path)) return true;
     if (prMode && (diff.files.length > PR_COLLAPSED_FILES || viewed.has(f.path))) return true;
     const s = fileStat(f);
     return diff.files.length > 1 && s.add + s.del > FILE_COLLAPSE_LINES; // the only file opens whatever its size (G-111)
@@ -312,6 +285,7 @@
   }
   let reading = $state<string | null>(null);
   const reader = $derived(viewport.navDrawer && reading && visibleFiles.some((f) => f.path === reading && !isCollapsed(f)) ? reading : null);
+  const selectedFileMode = $derived(isSelectedFileOnlyMode({ prMode, fileCount: diff.files.length, truncated: diff.truncated, reader }));
   function toggleCollapsed(f: FileDiff): void {
     if (prMode) {
       reading = isCollapsed(f) ? f.path : null;
@@ -393,14 +367,19 @@
       const file = files[fi], eff = st.loaded.get(file.path) ?? file, collapsed = st.overrides[file.path] ?? defaultCollapsed(file);
       const fc = prMode ? commentIdx.get(file.path) : undefined, composer = st.composer && st.composer.path === file.path ? st.composer : null;
       const uncapped = st.uncapped.get(file.path), loadError = st.errors.get(file.path), forceFull = st.full.has(file.path);
-      const deps = [eff, collapsed, fi === 0, split, fc, uncapped, composer, loadError, forceFull, canLoad];
+      const aiActive = showAiOverlay && aiIdx && aiOverlayCountForFile(aiIdx, file.path) > 0 ? aiIdx : null;
+      const deps = [eff, collapsed, fi === 0, split, fc, uncapped, composer, loadError, forceFull, canLoad, aiActive];
       const hit = rowCache.get(file.path);
       const block: FileBlock = hit && sameDeps(hit.deps, deps)
         ? (hit.mob === mob ? hit : buildFileBlock(file.path, deps, hit.rows, mob, measured))
         : buildFileBlock(
             file.path,
             deps,
-            buildFileRows({ file, eff, collapsed, first: fi === 0, split, fc, uncapped, composer, loadError, forceFull, canLoad }),
+            buildFileRows({
+              file, eff, collapsed, first: fi === 0, split, fc, uncapped, composer, loadError, forceFull, canLoad,
+              aiForFile: aiActive ? aiOverlayForFile(aiActive, file.path) : undefined,
+              aiForLine: aiActive ? createFileAiOverlayMatcher(aiActive, eff) : undefined,
+            }),
             mob,
             measured,
           );
@@ -411,6 +390,12 @@
     return out;
   });
   const layout = $derived(buildBlockLayout(blocks));
+  const hasRenderedPatch = $derived(
+    diff.files.length === 0 || blocks.some((b) => hasVisibleRenderedPatch(b.rows, diff.files.length)),
+  );
+  $effect(() => {
+    if (prMode) onPatchEvidence?.(diffHead, hasRenderedPatch);
+  });
 
   /** Visible band of the diff body, in body coordinates. */
   let view = $state({ top: 0, h: 1200 });
@@ -432,37 +417,12 @@
     return { top: layout.offsetAt(s), bottom: Math.max(0, layout.total - layout.offsetAt(e)) };
   });
 
-  /** Window rows grouped for the DOM: consecutive in-hunk rows share one
-   *  `.dtable` block keyed by hunk (stable while scrolling inside it). */
-  interface Seg {
-    key: string;
-    group: boolean;
-    split: boolean;
-    items: { r: Row; i: number }[];
-  }
-  const segs: Seg[] = $derived.by(() => {
+  const segs = $derived.by(() => {
     const [s, e] = parseRange(winRange);
-    const slice = layout.sliceRange(s, e);
-    const out: Seg[] = [];
-    let g: Seg | null = null;
-    for (let k = 0; k < slice.length; k++) {
-      const { r, i } = slice[k];
-      if (inHunk(r)) {
-        const gk = `${r.file.path}${ROW_KEY_SEP}g${r.hi}`;
-        if (!g || g.key !== gk) {
-          g = { key: gk, group: true, split: r.kind === 'split' || effMode === 'split', items: [] };
-          out.push(g);
-        }
-        g.items.push({ r, i });
-      } else {
-        g = null;
-        out.push({ key: r.key, group: false, split: false, items: [{ r, i }] });
-      }
-    }
-    return out;
+    return groupWindowRows(layout.sliceRange(s, e), effMode);
   });
 
-  const isOverlay = (r: Row) => r.kind === 'comment' || r.kind === 'composer' || r.kind === 'fcomments';
+  const isOverlay = isOverlayRow;
   const overlays = $derived.by(() => {
     void measureVersion;
     return layout.collectOverlays();
@@ -538,7 +498,13 @@
     }
     clippers = list;
     clipBounds.valid = false;
-    const onResize = () => { clipBounds.valid = false; scheduleView(); };
+    const onResize = () => {
+      clipBounds.valid = false;
+      scheduleView();
+      if (rowRO && overlays.length > 0) {
+        for (const [node] of observedRows) { rowRO.unobserve(node); rowRO.observe(node); }
+      }
+    };
     for (const c of list) c.addEventListener('scroll', scheduleView, { passive: true });
     window.addEventListener('scroll', scheduleView, { passive: true });
     window.addEventListener('resize', onResize);
@@ -596,15 +562,8 @@
       const sc = activeScroller();
       if (sc) sc.scrollTop += aboveDelta;
       else window.scrollBy(0, aboveDelta);
+      view = { top: view.top + aboveDelta, h: view.h };
     }
-    // The re-render (spacer heights, newly windowed rows) waits for the next
-    // frame: done here, inside the ResizeObserver delivery, it resized the
-    // body and its overflow ancestors mid-loop — shallower observed boxes the
-    // loop then had to skip, which is the "ResizeObserver loop completed with
-    // undelivered notifications" error the huge-diff spec logged hundreds of
-    // times a second (plus an extra layout pass per frame). The DOM already
-    // shows the real heights and the scroll compensation above stays
-    // synchronous, so the one-frame deferral moves nothing on screen.
     if (!measureFrame) {
       measureFrame = requestAnimationFrame(() => {
         measureFrame = 0;
@@ -617,19 +576,29 @@
     if (measureFrame) cancelAnimationFrame(measureFrame);
     measureFrame = 0;
   });
-  const observedRows = new Set<HTMLElement>();
+  const observedRows = new Map<HTMLElement, boolean>();
   $effect(() => {
-    const observe = wrapLines || isMobile;
+    const hasOverlays = overlays.length > 0;
+    const w = wrapLines;
+    const m = isMobile;
     if (!rowRO) return;
-    if (observe) { for (const node of observedRows) rowRO.observe(node); }
-    else rowRO.disconnect();
+    for (const [node, isOv] of observedRows) {
+      if (shouldObserveDiffRow({ wrapLines: w, isMobile: m, isOverlay: isOv, hasOverlays })) rowRO.observe(node);
+      else rowRO.unobserve(node);
+    }
   });
-  function measure(node: HTMLElement, p: [string, number]) {
+  function measure(node: HTMLElement, p: [string, number, boolean?]) {
+    const isOv = !!p[2];
     rowMeta.set(node, { key: p[0], i: p[1] });
-    observedRows.add(node);
-    if (wrapLines || isMobile) rowRO?.observe(node);
+    observedRows.set(node, isOv);
+    if (shouldObserveDiffRow({ wrapLines, isMobile, isOverlay: isOv, hasOverlays: overlays.length > 0 })) rowRO?.observe(node);
     return {
-      update(q: [string, number]) { rowMeta.set(node, { key: q[0], i: q[1] }); },
+      update(q: [string, number, boolean?]) {
+        const nextOv = !!q[2];
+        rowMeta.set(node, { key: q[0], i: q[1] });
+        observedRows.set(node, nextOv);
+        if (shouldObserveDiffRow({ wrapLines, isMobile, isOverlay: nextOv, hasOverlays: overlays.length > 0 })) rowRO?.observe(node);
+      },
       destroy() { observedRows.delete(node); rowRO?.unobserve(node); },
     };
   }
@@ -659,13 +628,14 @@
       // MAX_LOADS in flight, the file the user is looking at — e.g. the target
       // of a nav jump — must not wait behind the ones above it.
       const vis = Math.min(Math.max(s, l.rowAt(view.top)), e);
+      const canAutoLoad = (path: string) => shouldViewportLoadFile({ selectedFileMode, path, selectedPath: reading, explicitlyExpanded: vs.overrides[path] === false });
       for (let i = vis; i < e && i < l.n; i++) {
         const r = l.rowAtIdx(i);
-        if (r?.kind === 'pending') startLoad(r.file, lf);
+        if (r?.kind === 'pending' && canAutoLoad(r.file.path)) startLoad(r.file, lf);
       }
       for (let i = s; i < vis && i < l.n; i++) {
         const r = l.rowAtIdx(i);
-        if (r?.kind === 'pending') startLoad(r.file, lf);
+        if (r?.kind === 'pending' && canAutoLoad(r.file.path)) startLoad(r.file, lf);
       }
     });
   });
@@ -726,6 +696,7 @@
       (e: unknown) => {
         done();
         if (isAbortError(e) || ctl.signal.aborted || d !== diff) return;
+        const mm = extractRevisionMismatch(e); if (mm) revisionMismatch = mm;
         land(d, file.path, null, loadErrorText(e));
       },
     );
@@ -766,7 +737,9 @@
     if (same && keepOpen) return;
     const nextComposer: ComposerAt | null = same ? null : { path, oldLine: line.old_line, newLine: line.new_line, line: a.line, side: a.side };
     patchVs({ composer: nextComposer });
-    if (!keepComposerText) composerText = nextComposer ? (composerDrafts.get(composerDraftKey(stateKey, nextComposer)) ?? '') : '';
+    if (!keepComposerText) {
+      composerText = nextComposer ? resolveComposerOpenText({ prMode, stateKey, reanchored: reanchoredNotes, fallbackDrafts: composerDrafts, fallbackKey: composerDraftKey(stateKey, nextComposer, diffHead), composer: nextComposer, headSha: diffHead }) : '';
+    }
     keepComposerText = false;
   }
   async function submitComment(): Promise<void> {
@@ -775,9 +748,8 @@
     composerBusy = true;
     try {
       await onAddComment(c.path, c.line, composerText.trim(), { side: c.side, oldLine: c.oldLine, oldPath: diff.files.find((f) => f.path === c.path)?.old_path });
-      composerDrafts.delete(composerDraftKey(stateKey, c));
-      // Only close the composer that was posted: the user may have opened
-      // another line's composer (and typed into it) while this one posted.
+      composerDrafts.delete(composerDraftKey(stateKey, c, diffHead));
+      if (prMode) setUnpublishedNotes(removeUnpublishedNoteForHead(unpublishedNotes, c.path, toNoteSide(c.side), c.oldLine, c.newLine, diffHead));
       if (vs.composer === c) {
         patchVs({ composer: null });
         composerText = '';
@@ -949,6 +921,7 @@
    *  if jumping to a line, then scroll to the matching row. */
   async function scrollToFile(path: string, line?: number | null, side?: 'old' | 'new' | null): Promise<void> {
     const f = diff.files.find((x) => x.path === path);
+    if (prMode && f) reading = path;
     if (f && isCollapsed(f)) patchVs({ overrides: { ...vs.overrides, [path]: false } });
     await tick();
     const bIdx = layout.blockIndexByPath.get(path);
@@ -1003,7 +976,7 @@
   }
 
   const currentPath = $derived(layout.rowAtIdx(layout.rowAt(view.top + 1))?.file.path ?? null);
-  publishPrFiles(() => (prMode && viewedStorageKey ? { key: prFeedKey(viewedStorageKey), files: filteredFiles, unfilteredCount: diff.files.length, viewed, commentCounts, current: currentPath, jump: scrollToFile, toggleViewed, setAllViewed } : null));
+  publishPrFiles(() => (prMode && viewedStorageKey ? { key: prFeedKey(viewedStorageKey), headSha: diffHead || null, files: filteredFiles, unfilteredCount: diff.files.length, viewed, commentCounts, current: currentPath, jump: scrollToFile, toggleViewed, setAllViewed } : null));
 
   // ── Neighbour prefetch + search loading (diff-prefetch.ts), PR mode ──────
   // Warms the files around the one being read; a search loads the files it
@@ -1021,6 +994,7 @@
   $effect(() => {
     const at = currentPath, q = search, all = searchAllFor === search, d = diff;
     if (!prMode || !loadFile || d.files.length === 0) return;
+    if (!shouldAutoPrefetchNeighbors({ prMode, fileCount: d.files.length, truncated: d.truncated, reader, search: q }) && !(q && all)) { untrack(() => prefetch.reset()); return; }
     if (q && lastSearchPlanned && lastSearchPlanned.d === d && lastSearchPlanned.q === q && lastSearchPlanned.all === all) return;
     lastSearchPlanned = q ? { d, q, all } : null;
     untrack(() => prefetch.planSoon(() => (q ? searchPlan(fileOrder, Math.max(0, fileOrder.indexOf(at ?? '')), unsearched, all ? Infinity : SEARCH_CAP).paths : neighbours(fileOrder, Math.max(0, fileOrder.indexOf(at ?? ''))))));
@@ -1154,7 +1128,6 @@
       {@const stats = fileStat(r.file)}
       {@const cCount = commentCounts.get(r.file.path) ?? 0}
       {@const aiFileCount = showAiOverlay && aiIdx ? aiOverlayCountForFile(aiIdx, r.file.path) : 0}
-      {@const aiFileItems = !r.collapsed && showAiOverlay && aiIdx ? aiOverlayForFile(aiIdx, r.file.path) : []}
       {@const isViewed = prMode && viewed.has(r.file.path)}
       {@const st = prMode ? fileStatus(r.file) : null}
       {@const splitAt = r.file.path.lastIndexOf('/') + 1}
@@ -1206,7 +1179,6 @@
           {/if}
           <DiffFileActions {repoId} file={r.file} onmenu={(e, route) => fileToolsMenu(e, r.file, route)} />
         </div>
-        {#if aiFileItems.length > 0}{@render aiCards(aiFileItems)}{/if}
       </div>
     {:else if r.kind === 'hunk'}
       <div class="drow inf hunk-header mono" dir="ltr" data-rk={r.key} use:measure={[r.key, i]}>
@@ -1243,7 +1215,6 @@
         {@render gut('new', r.line.new_line, r.line.old_line, act, wip ? 'select' : 'comment', picked)}
         <span class="sign" data-find-skip>{sign(r.line)}</span>
         <span class="code mono">{@render codeText(r.line.content, lang, r.key, lineWords(vs.loaded.get(r.file.path) ?? r.file, r.hi, r.line))}</span>
-        {#if showAiOverlay && aiIdx}{@const aiItems = aiOverlayForLine(aiIdx, r.file.path, r.line.new_line, r.line.old_line)}{#if aiItems.length > 0}{@render aiCards(aiItems)}{/if}{/if}
       </div>
     {:else if r.kind === 'split'}
       {@const lang = langOf(r.file.path)}
@@ -1256,21 +1227,24 @@
         {@render gut('new', R?.new_line ?? null, null, prMode && onAddComment && R ? () => gutterClick(r.file.path, R) : null, 'comment')}
         <span class="code mono half {R ? (R.origin === 'add' ? 'add' : '') : 'void'}"
           >{#if R}{@render codeText(R.content, lang, r.key + ':R', lineWords(vs.loaded.get(r.file.path) ?? r.file, r.hi, R))}{/if}</span>
-        {#if showAiOverlay && aiIdx}{@const aiItems = aiOverlayForLine(aiIdx, r.file.path, R?.new_line ?? null, L?.old_line ?? null)}{#if aiItems.length > 0}{@render aiCards(aiItems)}{/if}{/if}
+      </div>
+    {:else if r.kind === 'ai' || r.kind === 'fai'}
+      <div class="ai-overlay-row" data-rk={r.key} data-ai-line={r.kind === 'ai' ? r.line : undefined} data-ai-side={r.kind === 'ai' ? r.side : undefined} use:measure={[r.key, i, true]}>
+        {@render aiCards(r.items as readonly AiOverlayItem[])}
       </div>
     {:else if r.kind === 'comment'}
-      <div class="comment-row" data-rk={r.key} use:measure={[r.key, i]}>
+      <div class="comment-row" data-rk={r.key} use:measure={[r.key, i, true]}>
         {#each r.comments as c (c.id)}
           <CommentThread comment={c} onreply={onReplyComment} onresolve={onResolveComment} />
         {/each}
       </div>
     {:else if r.kind === 'composer'}
-      <div class="comment-row" data-rk={r.key} use:measure={[r.key, i]}>
+      <div class="comment-row" data-rk={r.key} use:measure={[r.key, i, true]}>
         {@render composerBox()}
       </div>
     {:else if r.kind === 'fcomments'}
       <!-- File-level comments (no line anchor, or line not in diff) -->
-      <div class="file-comments-block" data-rk={r.key} use:measure={[r.key, i]}>
+      <div class="file-comments-block" data-rk={r.key} use:measure={[r.key, i, true]}>
         <div class="file-comments-label dim">File comments</div>
         {#each r.comments as c (c.id)}
           {#if c.outdated || r.notShown?.has(c)}
@@ -1377,6 +1351,13 @@
 
     {/if}
 
+    {#if prMode && reanchoredNotes.length > 0}
+      <PrDraftNotesBanner items={reanchoredNotes} onconfirm={(n, c) => confirmNoteAnchor(n, c, false)} onopen={(n, c) => confirmNoteAnchor(n, c, true)} onjump={(p, l, s) => void scrollToFile(p, l, s)} ondiscard={(n) => { purgeFallbackDraftsForNote(composerDrafts, stateKey, n); setUnpublishedNotes(removeUnpublishedNote(unpublishedNotes, n.id)); if (vs.composer && (!n.head_sha || sameHeadSha(n.head_sha, diffHead)) && noteMatchesCoordinates(n, vs.composer.path, toNoteSide(vs.composer.side), vs.composer.oldLine, vs.composer.newLine)) composerText = ''; }} />
+    {/if}
+    {#if prMode && omissionLedger}
+      <PrOmittedFilesBanner ledger={omissionLedger} {revisionMismatch} onselectpath={(p) => void scrollToFile(p)} onreload={onReloadDiff} ondismissmismatch={() => (revisionMismatch = null)} />
+    {/if}
+
     {#if hiddenJumpPath && search}
       <div class="diff-hidden-jump" role="note">
         <span><code class="mono">{hiddenJumpPath}</code> is hidden by the active search “{search}”.</span>
@@ -1467,7 +1448,8 @@
   .drow-file.first { padding-top: 0; }
   .inf, .dtable { border-inline: 1px solid var(--border); background: var(--surface); }
   .drow-end { height: 4px; border: 1px solid var(--border); border-top: none; border-end-start-radius: var(--radius-m); border-end-end-radius: var(--radius-m); background: var(--surface); }
-  .drow-overlay { position: absolute; inset-inline: 0; top: 0; }
+  .drow-overlay { position: absolute; inset-inline: 0; top: 0; z-index: 2; }
+  .ai-overlay-row { border-inline: 1px solid var(--border); background: var(--bg); }
   .dfile-large, .dfile-error { display: flex; align-items: center; gap: 8px; padding: 12px 14px; font-size: var(--fs-s); }
   .dfile-large { color: var(--text-dim); }
   .dfile-error { color: var(--danger); }

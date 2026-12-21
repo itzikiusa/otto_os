@@ -37,7 +37,7 @@ test('workspace tasks reopen the chosen session after reload and unlink without 
     localStorage.setItem('otto_orch_fallback', '0');
   }, workspace);
   await page.goto('/#/agents/' + id);
-  await expect(page.getByText('Task shell').first()).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByText('Task shell', { exact: true }).filter({ visible: true }).first()).toBeVisible({ timeout: 30_000 });
   let picker = await showTasks(page);
   await picker.getByRole('button', { name: 'New task…' }).click();
   const input = page.getByPlaceholder('Task name', { exact: true });
@@ -64,12 +64,12 @@ test('workspace tasks reopen the chosen session after reload and unlink without 
   await picker.getByRole('button', { name: 'Agent · Task shell' }).click();
   await expect(page).toHaveURL(new RegExp('#/agents/' + id + '$'));
   await expect(picker).toBeHidden();
-  await expect(page.getByText('Task shell').first()).toBeVisible();
+  await expect(page.getByText('Task shell', { exact: true }).filter({ visible: true }).first()).toBeVisible();
   picker = await showTasks(page);
   await picker.getByRole('button', { name: 'Unlink Task shell' }).click();
   await expect(picker.getByText('This task has no links yet.')).toBeVisible();
   await picker.getByRole('button', { name: 'Done' }).click();
-  await expect(page.getByText('Task shell').first()).toBeVisible();
+  await expect(page.getByText('Task shell', { exact: true }).filter({ visible: true }).first()).toBeVisible();
 });
 
 test('the floating command bar saves three local files, restores the active file and leaves file bodies out of the task', async ({ page }) => {
@@ -304,7 +304,7 @@ test('a task reopens the saved query buffer with unsaved edits and never execute
   await row('Customers').click();
   await expect(editor).toContainText('SELECT 1 AS Customers');
   await page.goto('/#/home');
-  await expect(page.locator('h1').first()).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Home dashboard' })).toBeVisible();
   picker = await showTasks(page);
   await taskEvidence(page, 'query', true);
   await picker.getByRole('button', { name: /Query · Orders · Task database .* · dev/ }).click();
@@ -351,7 +351,7 @@ test('a task reopens a saved API request without sending it or retaining its bod
   expect(data[0]).not.toContain(url);
   expect(data[0]).not.toContain('Request payload');
   await page.goto('/#/home');
-  await expect(page.locator('h1').first()).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Home dashboard' })).toBeVisible();
   picker = await showTasks(page);
   await picker.getByRole('button', { name: 'Request · Invoice total' }).click();
   await expect(page).toHaveURL(new RegExp('/api/' + id + '$'));

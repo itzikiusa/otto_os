@@ -725,11 +725,16 @@ fn build_doc(base: &Value, format: &str, source: &str) -> Value {
         Value::Object(m) => m.clone(),
         _ => serde_json::Map::new(),
     };
+    let final_source = if format == "excalidraw" {
+        crate::canvas_ops::merge_excalidraw_source_preserving_manual_positions(base, source)
+    } else {
+        source.to_string()
+    };
     doc.entry("type")
         .or_insert_with(|| Value::from("otto-canvas"));
     doc.entry("version").or_insert_with(|| Value::from(1));
     doc.insert("format".into(), Value::from(format));
-    doc.insert("source".into(), Value::from(source));
+    doc.insert("source".into(), Value::from(final_source));
     Value::Object(doc)
 }
 

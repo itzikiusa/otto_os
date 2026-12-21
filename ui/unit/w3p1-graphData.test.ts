@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { deferred, loadSource } from './sourceHarness.ts';
+import * as graphWipInsights from '../src/modules/git/gitWorktreeGraphWipInsights.ts';
 
 // architecture-1-09: the refs + history state left GraphView for
 // git/graph/graphData.svelte.ts. The splice-safety rules that
@@ -25,7 +26,7 @@ function data(firstPage: number) {
     '../graph-cache': { graphCache: { get: () => null, set() {} } },
     '../graph-splice': { spliceHistory: () => null },
     '../ref-menus': loadSource(git('ref-menus.ts'), {}),
-    './historyScope': loadSource(new URL('../src/modules/git/graph/historyScope.ts', import.meta.url), {}),
+    './historyScope': loadSource(new URL('../src/modules/git/graph/historyScope.ts', import.meta.url), { '../gitWorktreeGraphWipInsights': graphWipInsights }),
     './graphSync.svelte': { createGraphSync: () => ({ flushPendingRefs() {}, adoptRefsRev() {}, flushResync() {} }) },
   });
   // Exercise the rules at a 2-commit "first page".
@@ -130,7 +131,7 @@ test('a re-sync whose refs prove the splice unsafe reads the history ONCE, only 
     '../graph-cache': { graphCache: { get: () => null, set() {} } },
     '../graph-splice': loadSource(git('graph-splice.ts'), {}),
     '../ref-menus': loadSource(git('ref-menus.ts'), {}),
-    './historyScope': loadSource(new URL('../src/modules/git/graph/historyScope.ts', import.meta.url), {}),
+    './historyScope': loadSource(new URL('../src/modules/git/graph/historyScope.ts', import.meta.url), { '../gitWorktreeGraphWipInsights': graphWipInsights }),
     './graphSync.svelte': {
       createGraphSync: (h: { setRefs(r: unknown): void }) => ({
         adoptRefsRev() {},
@@ -171,7 +172,7 @@ test('a re-sync that moved only remote refs (a fetch) reads the history alone, n
     '../graph-cache': { graphCache: { get: () => null, set() {} } },
     '../graph-splice': loadSource(git('graph-splice.ts'), {}),
     '../ref-menus': loadSource(git('ref-menus.ts'), {}),
-    './historyScope': loadSource(new URL('../src/modules/git/graph/historyScope.ts', import.meta.url), {}),
+    './historyScope': loadSource(new URL('../src/modules/git/graph/historyScope.ts', import.meta.url), { '../gitWorktreeGraphWipInsights': graphWipInsights }),
     './graphSync.svelte': {
       createGraphSync: (h: { setRefs(r: unknown): void }) => ({
         adoptRefsRev() {},
@@ -220,7 +221,7 @@ function racing() {
     // The reload's page is δ new commits on top of what is held.
     '../graph-splice': { spliceHistory: (held: unknown[], page: { sha: string }[]) => [...page.filter((c) => c.sha.startsWith('new')), ...held] },
     '../ref-menus': loadSource(git('ref-menus.ts'), {}),
-    './historyScope': loadSource(new URL('../src/modules/git/graph/historyScope.ts', import.meta.url), {}),
+    './historyScope': loadSource(new URL('../src/modules/git/graph/historyScope.ts', import.meta.url), { '../gitWorktreeGraphWipInsights': graphWipInsights }),
     './graphSync.svelte': { createGraphSync: () => ({ flushPendingRefs() {}, adoptRefsRev() {}, flushResync() {}, pendingRefsFor: () => null }) },
   });
   const d = src.createGraphData({ repoId: 'r1', onstatus() {}, graphVisible: () => true });

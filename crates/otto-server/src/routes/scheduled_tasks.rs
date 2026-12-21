@@ -10,6 +10,7 @@
 //! arbitrary path), and canonicalizes the resolved path against the scheduled
 //! reports root before reading (path-traversal/symlink guard).
 
+mod recovery;
 use axum::extract::{Path, State};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -35,11 +36,24 @@ pub fn routes() -> Router<ServerCtx> {
         .route("/workspaces/{id}/scheduled-tasks", get(list).post(create))
         .route("/scheduled-tasks/presets", get(presets))
         .route("/scheduled-tasks/preview", post(preview))
+        .route("/scheduled-tasks/redactions", post(recovery::redactions))
+        .route(
+            "/scheduled-tasks/runs/{run_id}/deliveries",
+            get(recovery::deliveries),
+        )
+        .route(
+            "/scheduled-tasks/runs/{run_id}/deliveries/{index}/retry",
+            post(recovery::retry),
+        )
         .route(
             "/scheduled-tasks/{id}",
             get(get_one).patch(update).delete(remove),
         )
         .route("/scheduled-tasks/{id}/run", post(run_now))
+        .route(
+            "/scheduled-tasks/{id}/stewardship",
+            post(recovery::stewardship),
+        )
         .route("/scheduled-tasks/{id}/runs", get(list_runs))
         .route("/scheduled-tasks/runs/{run_id}/report", get(report))
         .route("/scheduled-tasks/runs/{run_id}/cancel", post(cancel_run))
@@ -303,6 +317,7 @@ fn check_timezone(tz: &str) -> Result<(), ApiError> {
 }
 
 fn validate_schedule(schedule: &Value) -> Result<(), ApiError> {
+    recovery::validate(schedule)?;
     cadence::validate(schedule).map_err(ApiError)
 }
 
@@ -338,12 +353,11 @@ async fn list(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Vec<ScheduledTask>>> {
     require_ws_role(&ctx, &user, &ws_id, WorkspaceRole::Viewer).await?;
-    Ok(Json(
-        ctx.scheduled_tasks
-            .list_by_workspace(&ws_id)
-            .await
-            .map_err(ApiError)?,
-    ))
+    let mut tasks = ctx.scheduled_tasks.list_by_workspace(&ws_id).await?;
+    for task in &mut tasks {
+        otto_automation::recovery::display_next(task);
+    }
+    Ok(Json(tasks))
 }
 
 /// `POST /workspaces/{id}/scheduled-tasks`
@@ -379,6 +393,7 @@ async fn create(
     }
     agent_task_write(None, req.destination.as_ref(), &[])?;
     let destination = req.destination.unwrap_or_else(|| json!({"type":"none"}));
+    recovery::validate_destination(&destination)?;
     let tz = cadence::task_tz(&timezone);
     let next = cadence::next_run(&schedule, chrono::Utc::now(), tz).map(|d| d.to_rfc3339());
 
@@ -406,8 +421,13 @@ async fn create(
             if req.enabled { next } else { None },
         )
         .await
-        .map(Json)
+        .map(task_response)
         .map_err(ApiError)
+}
+
+fn task_response(mut task: ScheduledTask) -> Json<ScheduledTask> {
+    otto_automation::recovery::display_next(&mut task);
+    Json(task)
 }
 
 /// `GET /scheduled-tasks/{id}`
@@ -418,7 +438,7 @@ async fn get_one(
 ) -> ApiResult<Json<ScheduledTask>> {
     let task = ctx.scheduled_tasks.get(&id).await.map_err(ApiError)?;
     require_ws_role(&ctx, &user, &task.workspace_id, WorkspaceRole::Viewer).await?;
-    Ok(Json(task))
+    Ok(task_response(task))
 }
 
 /// `PATCH /scheduled-tasks/{id}`
@@ -437,6 +457,9 @@ async fn update(
     let shell =
         task.kind == "agent_prompt" && req.provider.as_deref().unwrap_or(&task.provider) == "shell";
     let keep_background_jobs = shell_jobs(shell, req.keep_background_jobs)?;
+    if let Some(dest) = &req.destination {
+        recovery::validate_destination(dest)?;
+    }
     let changed = owner_only_changes(&task, &req);
     agent_task_write(Some(&task.destination), req.destination.as_ref(), &changed)?;
     if !changed.is_empty()
@@ -487,6 +510,7 @@ async fn update(
         .update_with_next_run(
             &id,
             ScheduledTaskPatch {
+                expected_owner: Some(task.created_by.clone()),
                 name: req.name,
                 prompt: req.prompt,
                 skill: req.skill,
@@ -514,7 +538,7 @@ async fn update(
         )
         .await
         .map_err(ApiError)?;
-    Ok(Json(updated))
+    Ok(task_response(updated))
 }
 
 /// `DELETE /scheduled-tasks/{id}`
@@ -530,6 +554,12 @@ async fn remove(
     Ok(Json(json!({"ok": true})))
 }
 
+#[derive(Deserialize)]
+struct RunNowReq {
+    #[serde(default)]
+    store_only: bool,
+}
+
 /// `POST /scheduled-tasks/{id}/run` — run now (manual; does not move the cursor).
 /// Starts the run in the background and returns its `running` row at once;
 /// completion arrives as `scheduled_task_run_updated`. 409 while a run of the
@@ -538,9 +568,13 @@ async fn run_now(
     Path(id): Path<String>,
     State(ctx): State<ServerCtx>,
     CurrentUser(user): CurrentUser,
+    body: Option<Json<RunNowReq>>,
 ) -> ApiResult<Json<ScheduledTaskRun>> {
-    let task = ctx.scheduled_tasks.get(&id).await.map_err(ApiError)?;
+    let mut task = ctx.scheduled_tasks.get(&id).await.map_err(ApiError)?;
     require_ws_role(&ctx, &user, &task.workspace_id, WorkspaceRole::Editor).await?;
+    if body.is_some_and(|b| b.0.store_only) {
+        task.destination = json!({"type":"none"});
+    }
     scheduled_tasks_engine::spawn_run(&ctx, &task, "manual")
         .await
         .map(Json)
@@ -648,7 +682,10 @@ async fn preview(
         timezone.trim()
     });
     let next = preview_fire_times(&req.schedule, tz, chrono::Utc::now(), PREVIEW_FIRES);
-    Ok(Json(json!({ "next_fire_times": next })))
+    let transition = recovery::transition(&req.schedule, tz, chrono::Utc::now());
+    Ok(Json(
+        json!({ "next_fire_times": next, "offset_change": transition }),
+    ))
 }
 
 /// Up to `n` successive fire instants after `from` (RFC 3339, UTC), stepping the
@@ -662,7 +699,9 @@ fn preview_fire_times(
     let mut out = Vec::with_capacity(n);
     let mut cursor = from;
     for _ in 0..n {
-        let Some(at) = cadence::next_run(schedule, cursor, tz) else {
+        let Some(at) = cadence::next_run(schedule, cursor, tz)
+            .and_then(|at| otto_automation::recovery::eligible(schedule, tz, at))
+        else {
             break;
         };
         out.push(at.to_rfc3339());

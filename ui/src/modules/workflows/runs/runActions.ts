@@ -30,13 +30,13 @@ export async function retryStep(
   runId: string,
   nodeId: string,
   downstream = true,
-  opts?: { stepName?: string; canRetryOnly?: boolean },
+  opts?: { stepName?: string; canRetryOnly?: boolean; preview?: string },
 ): Promise<boolean> {
   if (!downstream) {
     return attempt('retry the step', 'Retrying the step', () => retryRunNode(runId, nodeId, false));
   }
   const label = opts?.stepName?.trim() || nodeId;
-  const msg = `Re-run “${label}” and all steps after it? Downstream steps — including posts, PR updates, or writes — will run again.`;
+  const msg = [`Re-run “${label}” and its dependent steps? Posts and writes may repeat. Existing PR operations will be checked first.`, opts?.preview].filter(Boolean).join('\n\n');
   let includeDownstream = true;
   if (opts?.canRetryOnly) {
     const { value } = await confirmer.choose(msg, {
@@ -105,8 +105,12 @@ export function resumeRun(runId: string, extend?: { iterations?: number; active_
 }
 
 /** "Add a note for the next step…": the note reaches the next agent step. */
-export async function steerRun(runId: string): Promise<boolean> {
+export async function steerRun(runId: string, remaining?: string[]): Promise<boolean> {
   const note = await confirmer.promptText('The next agent step reads this note before it starts.', { title: 'Add a note for the next step', confirmLabel: 'Add note', placeholder: 'Also check the migration rollback' });
+  if (remaining && note?.trim()) {
+    const pending = remaining.length ? remaining.join('\n') : 'No outstanding required criteria recorded.';
+    if (!await confirmer.ask(`The next agent step receives this guidance before work begins. The checks stay unchanged.\n\n${note.trim()}\n\nRequired checks still open\n${pending}`, {title: 'Preview the next attempt', confirmLabel: 'Queue note'})) return false;
+  }
   return !!note?.trim() && attempt('add the note', 'Note added', () => api.post(`${run(runId)}/steer`, { note: note.trim() }));
 }
 

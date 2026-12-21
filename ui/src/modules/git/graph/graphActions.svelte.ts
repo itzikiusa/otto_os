@@ -19,7 +19,7 @@ import { copyTextOrThrow } from '../../../lib/clipboard';
 import { git } from '../../../lib/stores/git.svelte';
 import { ws } from '../../../lib/stores/workspace.svelte';
 import { runPull } from '../pullFlow';
-import { followSubmodules } from '../submoduleFollow';
+import { confirmDirtySubmodulesBeforeCheckout, followSubmodules } from '../submoduleFollow';
 import { toastStashDropped } from '../stashUndo';
 import { refNameProblem } from '../../../lib/gitRefName';
 
@@ -550,10 +550,17 @@ export function createGraphActions(h: GraphActionsHost) {
   /** Switch branches. NEVER pulls, fetches or merges — a dirty tree is cleared
    *  with stash → switch → restore (for both `create` values; the remote-row
    *  double-click used to dead-end on it), and bringing the branch up to date
-   *  is the separate, explicit Pull action. */
+   *  is the separate, explicit Pull action. Runs nested submodule preflight
+   *  before switching when submodules exist (OT-13.08). */
   async function checkout(branch: string, create: boolean): Promise<void> {
     h.checkoutBusy = branch;
     try {
+      if (h.submodules.length > 0) {
+        const proceed = await confirmDirtySubmodulesBeforeCheckout(h.repoId, branch, (msg, opts) =>
+          confirmer.ask(msg, opts),
+        );
+        if (!proceed) return;
+      }
       const s = await git.checkout(h.repoId, { branch, create });
       adoptRefsRev();
       toasts.success(create ? 'Branch created' : `Switched to ${branch}`, create ? branch : undefined);
@@ -615,6 +622,12 @@ export function createGraphActions(h: GraphActionsHost) {
     if (remoteRef.startsWith('origin/')) return checkout(localName, true);
     h.checkoutBusy = localName;
     try {
+      if (h.submodules.length > 0) {
+        const proceed = await confirmDirtySubmodulesBeforeCheckout(h.repoId, remoteRef, (msg, opts) =>
+          confirmer.ask(msg, opts),
+        );
+        if (!proceed) return;
+      }
       const s = await api.post<RepoStatusResp>(`/repos/${encodeURIComponent(h.repoId)}/branch`, {
         name: localName,
         start_point: remoteRef,

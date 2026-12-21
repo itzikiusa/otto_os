@@ -24,12 +24,20 @@ use crate::types::{
     SessionUsage, TokenTotals, UsageConfig, UsageEvent, UsageReport, UsageStatus, UsageSummary,
 };
 
+#[path = "engine/attribution.rs"]
+mod attribution;
+#[path = "engine/budget_history.rs"]
+mod budget_history;
 #[path = "engine/health.rs"]
 mod health;
+#[path = "engine/installer.rs"]
+mod installer;
 #[path = "engine/reattribute.rs"]
 mod reattribute;
 #[path = "engine/recovery.rs"]
 mod recovery;
+#[path = "engine/report_breakdown.rs"]
+pub(crate) mod report_breakdown;
 #[path = "engine/rollup.rs"]
 mod rollup;
 #[path = "engine/runtime_turns.rs"]
@@ -64,6 +72,12 @@ const WRITER_DRAIN: Duration = Duration::from_secs(15);
 /// than the writer's flush interval, so it never hides a flush for long.
 const SESSION_TOTALS_TTL: Duration = Duration::from_secs(5);
 const TOTALS_CACHE_CAP: usize = 8;
+
+/// Pure activity (e.g. opening a tool) is not a missing token price.
+/// Always retain supplied costs, even when usage and cost are both zero.
+const PRICE_BASES_SQL: &str = "arraySort(groupUniqArrayIf(price_basis,
+    input_tokens + output_tokens + cache_read_tokens + cache_write_tokens > 0
+    OR cost_usd > 0 OR price_basis = 'recorded'))";
 
 /// How long a `summary_scoped` rollup is reused at an unchanged `usage_gen`
 /// and calendar day.
@@ -358,6 +372,7 @@ pub struct UsageEngine {
     /// Reported by the transcript tailer ([`Self::set_tailer_status`]) and
     /// surfaced on [`UsageStatus::tailer`].
     tailer_status: std::sync::Mutex<Option<crate::types::TailerStatus>>,
+    scan_progress: std::sync::Mutex<crate::types::ScanProgress>,
     /// Per-`days` 60 s TTL + 24 h SWR memo backing `/workspaces/{wid}/sessions/usage`
     /// on this `UsageEngine` instance (avoids global `Arc::as_ptr` address reuse).
     sidebar_totals_cache: std::sync::Mutex<SidebarTotalsMemo>,
@@ -620,6 +635,7 @@ impl UsageEngine {
             ingestion_checked: AtomicBool::new(false),
             ingestion_pending_since: std::sync::Mutex::new(None),
             tailer_status: std::sync::Mutex::new(None),
+            scan_progress: Default::default(),
             sidebar_totals_cache: std::sync::Mutex::new(HashMap::new()),
             sidebar_totals_refreshing: std::sync::Mutex::new(std::collections::HashSet::new()),
             session_usage_cache: std::sync::Mutex::new(HashMap::new()),
@@ -1621,63 +1637,6 @@ impl UsageEngine {
         Ok(())
     }
 
-    /// Install (or update) ClickHouse via the official one-liner
-    /// (`curl https://clickhouse.com/ | sh`), dropping the binary into Otto's
-    /// own `bin/` directory, symlinking it onto `PATH` (`~/.local/bin`) so it's
-    /// runnable from anywhere, then re-initializing the engine against it. The
-    /// download is large (~hundreds of MB) so this can take a while. Returns the
-    /// absolute path to the installed binary.
-    pub async fn install_clickhouse(&self) -> Result<PathBuf> {
-        use otto_core::Error;
-
-        let bin_dir = self.data_dir.join("bin");
-        std::fs::create_dir_all(&bin_dir)
-            .map_err(|e| Error::Internal(format!("create bin dir: {e}")))?;
-
-        // The official installer drops a `clickhouse` binary in the cwd.
-        let out = tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg("curl -fsSL https://clickhouse.com/ | sh")
-            .current_dir(&bin_dir)
-            .output()
-            .await
-            .map_err(|e| Error::Internal(format!("run clickhouse installer: {e}")))?;
-        let bin = bin_dir.join("clickhouse");
-        if !out.status.success() && !bin.is_file() {
-            return Err(Error::Internal(format!(
-                "clickhouse install failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )));
-        }
-        if !bin.is_file() {
-            return Err(Error::Internal(
-                "clickhouse installer did not produce a binary".into(),
-            ));
-        }
-
-        // Make it runnable from anywhere by symlinking onto PATH. ottod augments
-        // PATH with ~/.local/bin, so a link there is picked up daemon-wide.
-        #[cfg(unix)]
-        if let Some(home) = dirs::home_dir() {
-            let local = home.join(".local/bin");
-            if std::fs::create_dir_all(&local).is_ok() {
-                let link = local.join("clickhouse");
-                let _ = std::fs::remove_file(&link);
-                if let Err(e) = std::os::unix::fs::symlink(&bin, &link) {
-                    tracing::warn!("usage: could not symlink clickhouse onto PATH: {e}");
-                }
-            }
-        }
-
-        // Adopt the freshly installed binary and bring the engine up against it.
-        let mut cfg = self.config();
-        cfg.clickhouse_path = Some(bin.display().to_string());
-        cfg.enabled = true;
-        self.reinit(cfg).await;
-        tracing::info!("usage: clickhouse installed at {}", bin.display());
-        Ok(bin)
-    }
-
     /// Update the metrics sampling interval in the in-memory config. The
     /// daemon's sampler loop reads it via [`Self::metrics_interval`].
     pub fn set_metrics_interval(&self, secs: u64) {
@@ -1701,6 +1660,7 @@ impl UsageEngine {
                     sum(cache_read_tokens) AS cache_read_tokens,
                     sum(cache_write_tokens) AS cache_write_tokens,
                     sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS total_tokens,
+                    {PRICE_BASES_SQL} AS price_bases,
                     round(sum(cost_usd), 6) AS cost_usd
              FROM usage_rollup_daily
              WHERE event_date >= today() - {since} {ws}
@@ -1722,6 +1682,7 @@ impl UsageEngine {
                     sum(cache_read_tokens) AS cache_read_tokens,
                     sum(cache_write_tokens) AS cache_write_tokens,
                     sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS total_tokens,
+                    {PRICE_BASES_SQL} AS price_bases,
                     round(sum(cost_usd), 6) AS cost_usd
              FROM usage_rollup_daily
              WHERE event_date >= today() - {since} {ws}
@@ -1752,6 +1713,7 @@ impl UsageEngine {
                     sum(cache_write_tokens) AS cache_write_tokens,
                     sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS total_tokens,
                     round(sum(cost_usd), 6) AS cost_usd,
+                    {PRICE_BASES_SQL} AS price_bases,
                     toString(max(last_ts)) AS last_active
              FROM usage_rollup_daily
              WHERE event_date >= today() - {since} {ws}
@@ -2223,8 +2185,11 @@ fn session_totals_sql(days: u32, otto_only: bool) -> String {
                     sum(cache_read_tokens) AS cache_read_tokens,
                     sum(cache_write_tokens) AS cache_write_tokens,
                     sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS total_tokens,
+                    if(countIf(event_date = today()) > 0,
+                       round(sumIf(usage_rollup_daily.cost_usd, event_date = today()), 6), NULL) AS today_cost_usd,
                     round(sum(cost_usd), 6) AS cost_usd,
                     argMax(model, events) AS model,
+                    {PRICE_BASES_SQL} AS price_bases,
                     toString(max(last_ts)) AS last_active
              FROM usage_rollup_daily
              WHERE event_date >= today() - {since} {ws}
@@ -2273,6 +2238,11 @@ impl UsageEngine {
             b.cache_write_tokens += t.cache_write_tokens;
             b.total_tokens += t.total_tokens;
             b.cost_usd += t.cost_usd;
+            for basis in &t.price_bases {
+                if !b.price_bases.contains(basis) {
+                    b.price_bases.push(basis.clone());
+                }
+            }
             b.sessions += 1;
         }
         let mut out: Vec<FeatureUsage> = buckets.into_values().collect();
@@ -2292,8 +2262,7 @@ impl UsageEngine {
     // ── Work-graph attribution + forecast (B1) ───────────────────────────────
 
     /// `GET /usage/attribution?by=<dim>` — GROUP BY one work-graph dimension over
-    /// the last `days`. Returns rows sorted by cost descending, filtering out the
-    /// empty-string "not set" key so callers only see attributed work. Returns an
+    /// the last `days`. The empty key is the unassigned group. Returns an
     /// empty vec when the engine is disabled or the column doesn't exist yet
     /// (pre-migration installs that haven't restarted will get empty rows for the
     /// new columns until the migration runs — that's correct and safe).
@@ -2321,146 +2290,56 @@ impl UsageEngine {
         // NOT_AN_AGGREGATE in ClickHouse's strict alias-resolution mode.
         // Use a distinct alias `cost` and rename client-side via the
         // `AttributionRow.cost_usd` field mapping.
-        self.rows(&format!(
+        let Some(ch) = self.dashboard_read().await? else {
+            return Ok(Vec::new());
+        };
+        ch.query_typed(&format!(
             "SELECT {col} AS key,
+                    {PRICE_BASES_SQL} AS price_bases,
                     round(sum(cost_usd), 6) AS cost,
                     sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS tokens,
                     uniqExact(session_id) AS sessions
              FROM usage_accounted
              WHERE event_date >= today() - {since} {workspace}
-               AND {col} != ''
              GROUP BY {col}
              ORDER BY cost DESC, tokens DESC"
         ))
         .await
     }
 
-    /// The model with the most events for `provider` over the last 30 days —
-    /// `None` when the engine is down or has no history for it.
-    async fn dominant_model(&self, provider: &str) -> Option<String> {
-        let ch = self.ch_read().await?;
-        let _rollup_guard = self.ensure_rollup_fresh(&ch).await.ok()?;
-        let provider = ch_string(provider);
-        let rows = ch
-            .query_rows(&format!(
-                "SELECT model, sum(events) AS n
-                 FROM usage_rollup_daily
-                 WHERE event_date >= today() - 29
-                   AND provider = '{provider}'
-                   AND model != ''
-                 GROUP BY model
-                 ORDER BY n DESC
-                 LIMIT 1"
-            ))
-            .await
-            .ok()?;
-        rows.first()
-            .and_then(|r| r["model"].as_str())
-            .filter(|m| !m.is_empty())
-            .map(str::to_string)
-    }
-
-    /// `POST /usage/forecast` — estimate the cost of a future run from recent
-    /// per-run averages. `req.feature` is the usage-kind label ("review",
-    /// "product", "agent", …). When `req.est_tokens` is given the projected cost
-    /// is priced directly; otherwise it is derived from the average tokens per
-    /// session over the last 30 days for the feature + provider pair.
-    ///
-    /// Returns a [`ForecastResp`] that is always `Ok` — if the engine is down or
-    /// has no history the resp carries a "$0 (no data)" basis string.
+    /// Match the most recent 100 measured sessions, retaining the individual
+    /// model, cache TTL and per-turn prompt tier within each session.
     pub async fn forecast(&self, req: &ForecastReq) -> ForecastResp {
-        // Price a caller-supplied token estimate directly (most actionable path).
-        if let Some(est) = req.est_tokens.filter(|&t| t > 0) {
-            // Split evenly between input / output for pricing (conservative).
-            let half = est / 2;
-            // Price by the provider's dominant recent MODEL: the rate card is
-            // keyed by model id, and a bare provider name ("claude") matched
-            // nothing, so every forecast used the flagship fallback rate.
-            let model = self
-                .dominant_model(&req.provider)
-                .await
-                .unwrap_or_else(|| req.provider.clone());
-            let cost = crate::pricing::estimate_cost(&model, half, half, 0, 0);
-            return ForecastResp {
-                projected_cost_usd: cost,
-                basis: format!(
-                    "priced {est} estimated tokens ({half} in / {half} out) at {model} rates"
-                ),
-            };
-        }
-
-        // No explicit token count — derive from recent-run averages for this
-        // feature + provider pair over the last 30 days. We query the per-session
-        // totals and compute the average cost per session for matching sessions.
+        use crate::pricing::{project, RunMix};
         let Some(ch) = self.ch_read().await else {
-            return ForecastResp {
-                projected_cost_usd: 0.0,
-                basis: "usage engine not available".into(),
-            };
+            return project(req, &[], Some("Usage engine unavailable"));
         };
-
-        // We need to join with the SQLite session metadata to know a session's
-        // feature label — but the engine has no SQLite access. Instead we use
-        // the `origin` dimension (stamped by the runner) as a proxy. "review" →
-        // origin="review"; "product" → "product"; plain sessions → "manual".
-        // This is best-effort: un-attributed sessions return the "no data" path.
-        let feature = ch_string(&req.feature);
+        let origin = if req.feature == "agent" {
+            "origin IN ('agent', 'manual', 'thread')".to_string()
+        } else {
+            format!("origin = '{}'", ch_string(&req.feature))
+        };
         let provider = ch_string(&req.provider);
-
-        // Per-session totals subquery — one row per session_id, all within the
-        // last 30 days, matching origin + provider. The outer query averages them.
-        // Uses explicit column aliases that don't collide with column names.
-        let inner_sql = format!(
-            "SELECT session_id,
-                    round(sum(cost_usd), 6) AS sess_cost,
-                    sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS sess_tokens
-             FROM usage_accounted
-             WHERE event_date >= today() - 29
-               AND origin = '{feature}'
-               AND provider = '{provider}'
-             GROUP BY session_id
-             HAVING count() > 0"
+        let sql = format!(
+            "SELECT groupArray(tuple(model, toBool(long_prompt), i, o, r, w, h)) AS parts
+             FROM (
+               SELECT session_id, model, (input_tokens + cache_read_tokens + cache_write_tokens > 100000) AS long_prompt,
+                      sum(input_tokens) AS i, sum(output_tokens) AS o,
+                      sum(cache_read_tokens) AS r, sum(cache_write_tokens) AS w,
+                      sum(cache_write_1h_tokens) AS h, max(ts) AS latest
+               FROM usage_accounted
+               WHERE event_date BETWEEN today() - 29 AND today()
+                 AND {origin} AND provider = '{provider}' AND session_id != ''
+               GROUP BY session_id, model, long_prompt
+               HAVING i + o + r + w > 0
+             ) GROUP BY session_id ORDER BY max(latest) DESC, session_id LIMIT 100"
         );
-        let agg_sql = format!(
-            "SELECT count() AS n,
-                    avg(sess_cost) AS mean_cost,
-                    avg(sess_tokens) AS mean_tokens
-             FROM ({inner_sql}) AS s"
-        );
-
-        let rows: Vec<serde_json::Value> = match ch.query_rows(&agg_sql).await {
-            Ok(r) => r,
+        match ch.query_typed::<RunMix>(&sql).await {
+            Ok(runs) => project(req, &runs, None),
             Err(e) => {
                 tracing::warn!("usage: forecast query failed: {e}");
-                return ForecastResp {
-                    projected_cost_usd: 0.0,
-                    basis: "forecast query failed".into(),
-                };
+                project(req, &[], Some("Forecast query failed"))
             }
-        };
-
-        let row = rows.first();
-        let n = row.and_then(|r| r["n"].as_u64()).unwrap_or(0);
-        let mean_cost = row.and_then(|r| r["mean_cost"].as_f64()).unwrap_or(0.0);
-        let mean_tokens = row.and_then(|r| r["mean_tokens"].as_f64()).unwrap_or(0.0);
-
-        if n == 0 || mean_cost == 0.0 {
-            return ForecastResp {
-                projected_cost_usd: 0.0,
-                basis: format!(
-                    "no recent {feature}/{provider} runs in the last 30 days to base a forecast on"
-                ),
-            };
-        }
-
-        let cost = (mean_cost * 1_000_000.0).round() / 1_000_000.0;
-        ForecastResp {
-            projected_cost_usd: cost,
-            basis: format!(
-                "average of {n} {feature}/{provider} sessions over last 30d \
-                 (mean {:.0} tokens, mean ${:.4} each)",
-                mean_tokens, mean_cost
-            ),
         }
     }
 
@@ -2739,6 +2618,7 @@ impl UsageEngine {
                     sum(cache_write_tokens) AS cache_write_tokens,
                     sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS total_tokens,
                     round(sum(cost_usd), 6) AS cost_usd,
+                    {PRICE_BASES_SQL} AS price_bases,
                     toString(max(last_ts)) AS last_active
              FROM usage_rollup_daily
              WHERE event_date >= today() - {since} {ws}
@@ -2900,6 +2780,7 @@ impl UsageEngine {
                     sum(cache_write_tokens) AS cache_write_tokens,
                     sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS total_tokens,
                     round(sum(cost_usd), 6) AS cost_usd,
+                    {PRICE_BASES_SQL} AS price_bases,
                     toString(max(last_ts)) AS last_active
              FROM usage_rollup_daily WHERE {cond}
              GROUP BY session_id
@@ -2947,7 +2828,7 @@ impl UsageEngine {
         let until = today.to_string();
         let args = ccusage::args(&since, &until);
         let mut out = crate::types::CcusageCheck {
-            command: format!("npx {}", args.join(" ")),
+            command: format!("ccusage@{} {}", ccusage::VERSION, args.join(" ")),
             since: since.clone(),
             until: until.clone(),
             ..Default::default()
@@ -2959,12 +2840,8 @@ impl UsageEngine {
                 return out;
             }
         };
-        let Some(npx) = ccusage::find_npx() else {
-            out.error = Some("npx was not found (install Node.js to run ccusage)".into());
-            return out;
-        };
         let started = std::time::Instant::now();
-        let result = ccusage::run(&npx, &args).await;
+        let result = ccusage::run(&args).await;
         out.duration_ms = started.elapsed().as_millis() as u64;
         let theirs = match result {
             Ok(v) => ccusage::parse_daily(&v),
@@ -3131,6 +3008,7 @@ impl UsageEngine {
                 metric_rows,
                 disk_bytes,
                 priced_as_of: crate::PRICED_AS_OF.to_string(),
+                scan: self.scan_snapshot(),
                 tailer: self.tailer_status(),
                 outage_since,
                 journal_fill,
@@ -3149,6 +3027,7 @@ impl UsageEngine {
                 metric_rows: 0,
                 disk_bytes: 0,
                 priced_as_of: crate::PRICED_AS_OF.to_string(),
+                scan: self.scan_snapshot(),
                 tailer: self.tailer_status(),
                 outage_since,
                 journal_fill,
@@ -3596,17 +3475,26 @@ fn decode_rows<T: serde::de::DeserializeOwned>(raw: Vec<serde_json::Value>) -> R
 /// The single `(day, provider, model)` grouped scan behind the summary AND the
 /// report (unrounded cost: the Rust rollups round once, like the old SQL).
 fn grouped_sql(cond: &str) -> String {
+    // The inner group bounds the number of price slices by day/account/card,
+    // independent of the number of sessions. Tuple order matches PriceSlice.
     format!(
         "SELECT toString(event_date) AS day, provider, model,
-                sum(events) AS events,
-                sum(input_tokens) AS input_tokens,
-                sum(output_tokens) AS output_tokens,
-                sum(cache_read_tokens) AS cache_read_tokens,
-                sum(cache_write_tokens) AS cache_write_tokens,
-                sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS total_tokens,
-                sum(cost_usd) AS cost_usd
-         FROM usage_rollup_daily
-         WHERE {cond}
+                sum(events) AS events, sum(i) AS input_tokens, sum(o) AS output_tokens,
+                sum(r) AS cache_read_tokens, sum(w) AS cache_write_tokens,
+                sum(i + o + r + w) AS total_tokens, sum(c) AS cost_usd,
+                groupArrayIf(tuple(toString(event_date), account_id, billing_mode,
+                    price_basis, priced_as_of, events, i, o, r, w, h, toBool(long_prompt), c),
+                    i + o + r + w > 0 OR c > 0 OR price_basis = 'recorded') AS pricing
+         FROM (
+             SELECT event_date, provider, model, account_id, billing_mode,
+                    price_basis, priced_as_of, long_prompt, sum(events) AS events, sum(input_tokens) AS i, sum(output_tokens) AS o,
+                    sum(cache_read_tokens) AS r, sum(cache_write_tokens) AS w,
+                    sum(cache_write_1h_tokens) AS h, sum(cost_usd) AS c
+             FROM usage_rollup_daily
+             WHERE {cond}
+             GROUP BY event_date, provider, model, account_id, billing_mode,
+                      price_basis, priced_as_of, long_prompt
+         )
          GROUP BY event_date, provider, model
          ORDER BY event_date, total_tokens DESC"
     )
@@ -3676,6 +3564,7 @@ fn session_page(totals: &[SessionTotals], limit: usize, offset: usize) -> Vec<Se
         .skip(offset)
         .take(limit)
         .map(|t| SessionUsage {
+            price_bases: t.price_bases.clone(),
             session_id: t.session_id.clone(),
             workspace_id: t.workspace_id.clone(),
             provider: t.provider.clone(),
@@ -3696,6 +3585,8 @@ fn session_page(totals: &[SessionTotals], limit: usize, offset: usize) -> Vec<Se
 /// One `(day, provider, model)` group of the summary's single scan.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 struct DayModelRow {
+    #[serde(default)]
+    pricing: Vec<crate::types::PriceSlice>,
     day: String,
     provider: String,
     model: String,
@@ -3763,6 +3654,7 @@ fn summary_rollups(
         let m = models
             .entry((r.provider.clone(), r.model.clone()))
             .or_insert_with(|| ModelUsage {
+                rate_cards: crate::pricing::rate_cards(&r.model),
                 provider: r.provider.clone(),
                 model: r.model.clone(),
                 ..Default::default()
@@ -3774,11 +3666,23 @@ fn summary_rollups(
         m.cache_write_tokens += r.cache_write_tokens;
         m.total_tokens += r.total_tokens;
         m.cost_usd += r.cost_usd;
-        // A $0 row charts nothing (and may be a provider not listed above).
-        if !has_usage(r.total_tokens, r.cost_usd) {
+        let mut price_bases = Vec::new();
+        for price in &r.pricing {
+            for bases in [&mut p.price_bases, &mut d.price_bases, &mut price_bases] {
+                if !bases.contains(&price.price_basis) {
+                    bases.push(price.price_basis.clone());
+                }
+            }
+        }
+        m.pricing.extend(r.pricing);
+        // A reported zero establishes coverage even without a token count.
+        if !has_usage(r.total_tokens, r.cost_usd)
+            && !price_bases.iter().any(|basis| basis == "recorded")
+        {
             continue;
         }
         daily_models.push(DailyModelUsage {
+            price_bases,
             day: r.day,
             provider: r.provider,
             model: r.model,
@@ -3825,6 +3729,7 @@ fn daily_models_sql(cond: &str) -> String {
                 sum(cache_read_tokens) AS cache_read_tokens,
                 sum(cache_write_tokens) AS cache_write_tokens,
                 sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS total_tokens,
+                {PRICE_BASES_SQL} AS price_bases,
                 round(sum(cost_usd), 6) AS cost_usd
          FROM usage_rollup_daily
          WHERE {cond}
@@ -4658,6 +4563,7 @@ mod writer_policy_tests {
             ingestion_checked: AtomicBool::new(false),
             ingestion_pending_since: std::sync::Mutex::new(None),
             tailer_status: std::sync::Mutex::new(None),
+            scan_progress: Default::default(),
             sidebar_totals_cache: std::sync::Mutex::new(HashMap::new()),
             sidebar_totals_refreshing: std::sync::Mutex::new(std::collections::HashSet::new()),
             session_usage_cache: std::sync::Mutex::new(HashMap::new()),

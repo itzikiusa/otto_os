@@ -62,6 +62,10 @@
   // Repo-specific commands → scored as tests/lint signals.
   let testCmd = $state('');
   let lintCmd = $state('');
+  // Optional metadata persisted through launch for reproducibility & privacy (OT-33.24, OT-33.25).
+  let taskLanguage = $state('');
+  let taskType = $state('');
+  let isPrivateTask = $state(false);
   // Saved defaults (Settings → Skill eval). A blank field falls back to these
   // on the daemon, so the placeholder shows what will actually run.
   let testDefault = $state('');
@@ -256,7 +260,10 @@
       base_ref: baseRef.trim() || null,
       test_cmd: testCmd.trim() || null,
       lint_cmd: lintCmd.trim() || null,
-    };
+      ...(typeof taskLanguage === 'string' && taskLanguage.trim() ? { language: taskLanguage.trim() } : {}),
+      ...(typeof taskType === 'string' && taskType.trim() ? { task_type: taskType.trim() } : {}),
+      ...(typeof isPrivateTask === 'boolean' && isPrivateTask ? { private: true } : {}),
+    } as StartSkillEvalReq;
     onstart(req);
   }
 
@@ -440,6 +447,20 @@
             (created automatically).
           </p>
         </div>
+        <div class="grid2">
+          <div class="field">
+            <label class="field-label" for="se-lang">Language <span class="hint-inline">optional</span></label>
+            <input dir="ltr" id="se-lang" class="input" bind:value={taskLanguage} placeholder="e.g. rust, typescript, python" />
+          </div>
+          <div class="field">
+            <label class="field-label" for="se-task-type">Task type <span class="hint-inline">optional</span></label>
+            <input dir="ltr" id="se-task-type" class="input" bind:value={taskType} placeholder="e.g. bugfix, refactor, feature" />
+          </div>
+        </div>
+        <label class="check-row">
+          <input type="checkbox" bind:checked={isPrivateTask} data-testid="eval-private-task" />
+          <span>Private task (redact prompt from exported evaluation recipes)</span>
+        </label>
       </div>
     {/if}
   </section>
@@ -686,5 +707,13 @@
   }
   .mono {
     font-family: var(--font-mono);
+  }
+  .check-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: var(--fs-xs);
+    color: var(--text);
+    cursor: pointer;
   }
 </style>

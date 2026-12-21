@@ -1020,7 +1020,7 @@
   /* Phone: the title keeps its room; the state is its word (the details are
      in the error banner / the ⋯). */
   @media (max-width: 640px) {
-    .db-conn-state .db-sub,
+    .db-conn-state .db-sub.ellipsis,
     .db-conn-state .db-link {
       display: none;
     }

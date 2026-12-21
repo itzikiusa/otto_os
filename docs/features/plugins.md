@@ -175,8 +175,10 @@ the iframe loads, the parent hands it everything it needs via a `postMessage`
 ```js
 { type: 'otto:init',
   slug,
-  apiBase: '<baseUrl>/api/v1/plugins/<slug>',  // call your backend through here
-  token:   '<the user's bearer>',              // for the gated proxy calls
+  apiBase: '<origin>/plugins/<slug>/api',
+  token:   '<short-lived plugin bearer>',
+  tokenScope: 'view' | 'edit',
+  tokenExpiresAt: '<RFC 3339 timestamp>',
   theme:   { '--bg', '--text', '--text-dim', '--accent', '--border' },
   scheme:  'light' | 'dark' }
 ```
@@ -191,9 +193,9 @@ When the person later switches light/dark, the theme or the accent, the parent
 posts `{ type: 'otto:theme', theme, scheme }` with the fresh values — apply it
 the same way so an open plugin follows the app.
 
-So the iframe's data calls go to `${apiBase}/<rest>` → through the RBAC-gated
-reverse-proxy → the sidecar. The theme vars let the plugin match Otto's
-light/dark theme. (The handshake details live in
+The frame calls `${apiBase}/<rest>` with its scoped bearer. The proxy
+checks that token's slug, expiry and scope before forwarding to the sidecar.
+Theme variables let the plugin match Otto's light or dark theme. (The handshake details live in
 [`../plugins/AUTHORING.md`](../plugins/AUTHORING.md) §5.)
 
 ### 2.5 The scoped host API
@@ -268,6 +270,7 @@ reads (`PluginManifestFile` in `plugins.rs`):
 | `exec` | yes | argv to launch the sidecar, run from the plugin dir; **must not be empty**. Must bind `$OTTO_PLUGIN_PORT`. |
 | `ui` | no | Iframe-assets dir (relative; must contain `index.html`). Omit for a **backend-only** plugin (no nav entry UI). |
 | `health` | no | Health path Otto polls on spawn (default `/health`). |
+| `capabilities` | no | Allowed host operations. Empty or absent grants no access. |
 
 > The manifest, package layout, and SDK helpers are documented in full in
 > **[`../plugins/AUTHORING.md`](../plugins/AUTHORING.md)** §1. This page only
@@ -277,35 +280,31 @@ reads (`PluginManifestFile` in `plugins.rs`):
 
 ## 5. What a plugin can — and cannot — do
 
-The **scoped host API** is the *entire* surface a plugin can call back into Otto
-through. It is authenticated by the sidecar's `OTTO_PLUGIN_TOKEN` (not user
-auth), and validated **per handler** against the `plugins` registry (the token
-must match an **enabled** plugin):
+The host API checks the sidecar's `OTTO_PLUGIN_TOKEN` against the
+registry of enabled plugins. Each request also needs a declared,
+unrevoked [host capability](../contracts/plugin-operations.md#host-capabilities-and-revocation).
 
-| Method & path (under `$OTTO_HOST_API`) | Returns / does |
+| Method & path (under `/api/v1`) | Returns / does |
 |---|---|
 | `GET  /plugin-host/repos` | `[{id, name, path, remote_url}]` — every Git repo Otto knows about. The plugin runs git itself against `path`. |
 | `GET  /plugin-host/repos/{id}/prs[/{number}[/commits\|/diff]]` | Read-only PRs (list, detail, commits, diff) — same query params and bodies as the user `/repos/{id}/prs…` routes, read with the **root user's** forge credential. No user API token needed; writes (comment, approve, merge…) are not exposed. |
 | `GET  /plugin-host/jira/accounts` | `[{id, label, base_url, email}]` — configured Jira accounts (no tokens). |
-| `GET  /plugin-host/jira/credentials?account=<id>` | `{base_url, email, token}` — the Jira **token** for one account, so the plugin can call Jira directly. |
+| `POST /plugin-host/jira/proxy` | Otto authenticates a Jira REST request and returns the upstream status, content type and body. |
+| `GET  /plugin-host/jira/credentials?account=<id>` | Exports `{base_url, email, token}` only with explicit `jira:credentials`. |
 | `POST /plugin-host/agents/run` | `{prompt, provider?, model?, cwd?}` → `{text}` — one agent turn (`claude`, or `codex`). By default **text in, text out**: no tools, no MCP, Seatbelt-confined, in a throwaway scratch dir (`cwd` ignored), because the prompt carries third-party text (Jira, git). Full tools only when the manifest sets `"agent_tools": true`; then `cwd` (default `$OTTO_PLUGIN_DATA_DIR`) must be inside the data dir or a registered repo and never the daemon's own directory (else 400). Every run is audited (`plugin.agent_run`). |
 
-**A plugin CAN:** serve its own UI + backend; read the repo list and run git on
-those paths; read PRs (list/detail/commits/diff); read Jira accounts and fetch a Jira account's credentials; run a
-one-shot agent prompt; persist its own state under `$OTTO_PLUGIN_DATA_DIR`
-(files, SQLite, whatever it wants); know the calling user via `X-Otto-User`.
+Plugins can serve their own UI and backend, store state under
+`$OTTO_PLUGIN_DATA_DIR`, and identify callers via `X-Otto-User`. Use the
+Jira proxy to keep account credentials in Otto.
 
 **A sidecar must authenticate the proxy.** Every proxied request carries
 `X-Otto-Plugin-Token` (= `OTTO_PLUGIN_TOKEN`). Any local process can reach the
 loopback port, so a sidecar answers 401 without that exact header, except on
 `/health` (Otto's readiness probe sends none). Both bundled plugins do.
 
-**A plugin CANNOT:** reach any other Otto endpoint (the host API is exactly the
-four routes above — there is no generic passthrough); touch the SQLite state DB,
-the Keychain, sessions, or other users' data; receive a **share/guest token**
-(those are scoped to a single session and never reach a plugin); listen on a
-non-loopback interface (it is spawned on `127.0.0.1` only); or run while
-disabled (its token stops authenticating the moment it is disabled or removed).
+The sidecar token authorizes only the listed host operations and stops
+authenticating when the plugin is disabled or removed. Share and guest
+tokens stay scoped to their respective sessions.
 
 > Note: a plugin is **trusted, user-installed local code** — fetching Jira
 > credentials and running agents are real capabilities. Treat installing a
@@ -344,9 +343,9 @@ installed is harmless — the row is simply unused). A `PUT` atomically replaces
 the user's plugin grants and writes a `plugin_grant.changed` audit entry
 (`{old, new}`); it 404s if the target user doesn't exist.
 
-The two exemptions: `GET /plugins` (the enabled-plugins **list** for the
-sidebar) is allowed for any authed member (the UI then filters by grant), and
-the host API (`/plugin-host/*`) is sidecar-token authed, not user-gated.
+Any signed-in member can list enabled plugins. The sidebar filters the
+result by grant. The host API checks the sidecar token and capabilities.
+An iframe uses its own token with the grant captured at issuance.
 
 ---
 
@@ -385,7 +384,10 @@ while). Files: `Cargo.toml`, `src/main.rs`, `otto-plugin.json`, `ui/index.html`.
 
 ## 8. API / contract reference
 
-`docs/contracts/api.md` is authoritative. All paths are under `/api/v1`.
+See [the API contract](../contracts/api.md) and
+[plugin operations](../contracts/plugin-operations.md) for iframe tokens,
+revocation and Jira proxy calls. The user, admin and host APIs use `/api/v1`.
+Iframe assets and the scoped iframe proxy start at the daemon origin.
 
 ### Management (root)
 
@@ -412,7 +414,8 @@ while). Files: `Cargo.toml`, `src/main.rs`, `otto-plugin.json`, `ui/index.html`.
 | `GET /plugin-host/repos` | `[{id,name,path,remote_url}]` |
 | `GET /plugin-host/repos/{id}/prs[/{number}[/commits\|/diff]]` | read-only PRs as the root user |
 | `GET /plugin-host/jira/accounts` | `[{id,label,base_url,email}]` |
-| `GET /plugin-host/jira/credentials?account=<id>` | `{base_url,email,token}` |
+| `POST /plugin-host/jira/proxy` | `{status,content_type,body}` |
+| `GET /plugin-host/jira/credentials?account=<id>` | `{base_url,email,token}` with explicit `jira:credentials` |
 | `POST /plugin-host/agents/run` | `{prompt,provider?,model?,cwd?}` → `{text}` (tool-less unless `agent_tools`) |
 
 ### Grants
@@ -430,8 +433,8 @@ while). Files: `Cargo.toml`, `src/main.rs`, `otto-plugin.json`, `ui/index.html`.
   This is the whole point: a plugin is data + a child process, not compiled code.
 - **Any language.** As long as it serves HTTP on `$OTTO_PLUGIN_PORT` and answers
   the health check.
-- **Backend-only plugins** are allowed (omit `ui`): they still get a proxied API
-  and host-API access, just no nav entry/iframe.
+- **Backend-only plugins** omit `ui`. They retain a proxied API and can use
+  declared host operations. The sidebar shows only plugins with a UI.
 - **Crash isolation:** a sidecar runs in its own process; if it dies, proxied
   calls return `502` but `ottod` and the rest of the app keep working.
 
@@ -448,13 +451,12 @@ can be enabled. See the [release guide](../RELEASE.md).
 - **Process isolation.** Plugins never run in `ottod`'s address space. They are
   separate OS processes spawned on **loopback only**, killed on disable/remove
   and on daemon exit.
-- **Scoped host API, not a passthrough.** The sidecar can reach **exactly four**
-  host routes (repos, Jira accounts, Jira credentials, agent run) — nothing
-  else. Each is validated against the sidecar's `OTTO_PLUGIN_TOKEN`, which only
-  authenticates while the plugin is **enabled**.
-- **RBAC on every proxied call.** Per-slug grants gate access (`GET`=view,
-  else=edit); root bypasses; the nav entry hides without ≥ view. Share/guest
-  tokens (scoped to one session) never reach a plugin.
+- **Scoped host API.** Each operation checks the enabled plugin's token,
+  manifest capabilities and live revocations.
+- **User permissions.** Per-slug grants gate the user proxy and determine
+  the iframe token's scope at issuance. View tokens allow GET, HEAD and
+  OPTIONS. Other methods need edit. A root administrator can revoke
+  current iframe sessions without stopping the sidecar.
 - **Admin install.** Install/enable/disable/remove are root-only and audited
   (`plugin.installed`, `plugin.removed`). New plugins are disabled by default.
 - **Asset path containment.** The iframe asset server canonicalizes paths and
@@ -478,6 +480,8 @@ can be enabled. See the [release guide](../RELEASE.md).
 | Nav entry missing for a non-root user | No grant — give them ≥ `view` on the slug in Settings → Users. |
 | Proxied call returns **403** | Caller lacks the needed grant (`GET`=view, write=edit) on `<slug>`. |
 | Host-API call returns **401** | Missing/invalid `OTTO_PLUGIN_TOKEN`, or the plugin is disabled (token only authenticates while enabled). |
+| Host-API call returns **403** | Check the installed manifest's `capabilities` list and any live revocations for this operation. |
+| Iframe API returns **401** | Reopen the plugin page to request a fresh scoped token. Verify that the plugin is enabled and that the frame uses the supplied `apiBase`. |
 | Iframe loads but stays blank | The UI never handled `otto:init` (`apiBase`/`token`), or `ui` points at a dir without `index.html`. See [`../plugins/AUTHORING.md`](../plugins/AUTHORING.md) §5. |
 | The plugin page loaded but did not finish starting | Older desktop hosts need an `otto:ready` reply from a cross-origin plugin. Check the installed UI version, then use **Retry** after updating its files. |
 | Install from local path "did nothing" | Local installs **copy** into `~/otto-plugins/<slug>`; edits to the original folder won't take effect — re-install, or point the source at the home copy. |

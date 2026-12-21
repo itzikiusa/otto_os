@@ -75,6 +75,15 @@ extern "C" {
 }
 
 #[no_mangle]
+extern "C" fn otto_screens_changed() {
+    dispatch2::DispatchQueue::main().exec_async(|| {
+        crate::panic_guard::guard("screens-changed", || {
+            let _ = crate::windows::recover_offscreen_windows(&app());
+        });
+    });
+}
+
+#[no_mangle]
 extern "C" fn otto_window_event(label: *const c_char, event: i32) {
     // SAFETY: OttoObserver borrows its label for the duration of this callback.
     let label = unsafe { CStr::from_ptr(label) }

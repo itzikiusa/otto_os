@@ -134,10 +134,24 @@ pub struct SiteLocalResp {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct SitePreflightResp {
+    pub version_id: Id,
+    pub seq: i64,
+    pub pinned: Vec<PinnedRef>,
+    pub warnings: Vec<String>,
+    pub missing_count: usize,
+    pub preflight: crate::design_checks::OfflinePreviewPreflight,
+}
+
 /// The Site Studio routes, relative to the `/api/v1` mount point.
 pub fn routes() -> Router<Arc<dyn DesignCtx>> {
     Router::new()
         .route("/design/artifacts/{id}/export", post(export_route))
+        .route(
+            "/design/artifacts/{id}/export/preflight",
+            get(preflight_route),
+        )
         .route("/design/artifacts/{id}/preview", get(preview_home))
         .route("/design/artifacts/{id}/preview/{page}", get(preview_page))
         .route("/design/artifacts/{id}/publishes", get(publishes_route))
@@ -568,12 +582,13 @@ async fn resolve(
     site: &DesignArtifact,
     version: &DesignVersion,
     doc: &SiteDoc,
+    raw_doc: Option<&Value>,
     pinned: Option<&[PinnedRef]>,
     mut mode: AssetMode,
 ) -> SiteResult<Resolved> {
     let mut warnings: Vec<String> = Vec::new();
     let (kit, brand_ref) = resolve_brand(ctx, svc, user, site, doc, pinned, &mut warnings).await?;
-    let theme = Theme::from_kit(kit.as_ref());
+    let theme = Theme::from_kit_with_propagation(kit.as_ref(), raw_doc);
     let mut embeds: HashMap<String, EmbedInfo> = HashMap::new();
     let mut assets: HashMap<String, String> = HashMap::new();
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
@@ -904,7 +919,9 @@ async fn export_route(
     let svc = ctx.design();
     let a = load_site(&ctx, &svc, &user, &id, WorkspaceRole::Editor).await?;
     let v = site_version(&svc, &a, req.version.as_deref()).await?;
-    let doc = SiteDoc::parse(&svc.version_bytes(&v).await?)?;
+    let raw_bytes = svc.version_bytes(&v).await?;
+    let raw_doc: Option<Value> = serde_json::from_slice(&raw_bytes).ok();
+    let doc = SiteDoc::parse(&raw_bytes)?;
     if doc.pages.is_empty() {
         return Err(SiteErr(Error::Invalid(
             "this site has no pages yet — pick a template or add a page first".into(),
@@ -920,7 +937,18 @@ async fn export_route(
     let _blob_refs = svc.blobs().reference_guard().await?;
     super::validate::validate(&serde_json::to_value(&doc).map_err(Error::from)?)
         .map_err(|e| Error::Invalid(format!("invalid site: {e:?}")))?;
-    let r = resolve(&ctx, &svc, &user, &a, &v, &doc, None, mode).await?;
+    let r = resolve(
+        &ctx,
+        &svc,
+        &user,
+        &a,
+        &v,
+        &doc,
+        raw_doc.as_ref(),
+        None,
+        mode,
+    )
+    .await?;
     let pinned_value =
         serde_json::to_value(&r.pinned).map_err(|e| Error::Internal(format!("pinned set: {e}")))?;
 
@@ -1055,7 +1083,9 @@ async fn preview(
         }
         None => (site_version(&svc, &a, q.version.as_deref()).await?, None),
     };
-    let doc = SiteDoc::parse(&svc.version_bytes(&v).await?)?;
+    let raw_bytes = svc.version_bytes(&v).await?;
+    let raw_doc: Option<Value> = serde_json::from_slice(&raw_bytes).ok();
+    let doc = SiteDoc::parse(&raw_bytes)?;
     super::validate::validate(&serde_json::to_value(&doc).map_err(Error::from)?)
         .map_err(|e| Error::Invalid(format!("invalid site: {e:?}")))?;
     let idx = export::page_index(&doc, page.as_deref()).ok_or_else(|| {
@@ -1072,6 +1102,7 @@ async fn preview(
         &a,
         &v,
         &doc,
+        raw_doc.as_ref(),
         pinned.as_deref(),
         AssetMode::Inline(MAX_PREVIEW_INLINE),
     )
@@ -1099,6 +1130,45 @@ async fn preview(
         .header("x-design-seq", v.seq.to_string())
         .body(Body::from(html))
         .map_err(|e| SiteErr(Error::Internal(format!("build response: {e}"))))
+}
+
+async fn preflight_route(
+    State(ctx): State<Arc<dyn DesignCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(IdPath { id }): Path<IdPath>,
+    Query(q): Query<PreviewQuery>,
+) -> SiteResult<Response> {
+    let svc = ctx.design();
+    let a = load_site(&ctx, &svc, &user, &id, WorkspaceRole::Viewer).await?;
+    let v = site_version(&svc, &a, q.version.as_deref()).await?;
+    let raw_bytes = svc.version_bytes(&v).await?;
+    let raw_doc: Option<Value> = serde_json::from_slice(&raw_bytes).ok();
+    let doc = SiteDoc::parse(&raw_bytes)?;
+    super::validate::validate(&serde_json::to_value(&doc).map_err(Error::from)?)
+        .map_err(|e| Error::Invalid(format!("invalid site: {e:?}")))?;
+    let r = resolve(
+        &ctx,
+        &svc,
+        &user,
+        &a,
+        &v,
+        &doc,
+        raw_doc.as_ref(),
+        None,
+        AssetMode::Pins,
+    )
+    .await?;
+    let preflight = crate::design_checks::preflight_offline_preview(Some(v.seq), &r.pinned);
+    let missing_count = preflight.missing_assets.len();
+    Ok(Json(SitePreflightResp {
+        version_id: v.id,
+        seq: v.seq,
+        pinned: r.pinned,
+        warnings: r.warnings,
+        missing_count,
+        preflight,
+    })
+    .into_response())
 }
 
 async fn publishes_route(
@@ -1649,6 +1719,7 @@ mod tests {
             &site,
             &site_v,
             &doc,
+            Some(&doc_val),
             None,
             AssetMode::Inline(100),
         )

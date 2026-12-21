@@ -178,6 +178,39 @@ pub async fn analyze(
         .await
         .map_err(ApiError)?;
 
+    // Snapshot the exact attachment IDs, filenames, and hashes used by this
+    // analysis run so OT-32.12 accurately distinguishes replaced vs added files
+    // even after a file is replaced in-place or re-uploaded later.
+    let att_repo = otto_state::ProductAttachmentRepo::new(ctx.pool().clone());
+    if let Ok(atts) = att_repo.list_for_story(&sid).await {
+        let snapshots: Vec<crate::delivery_intel::AttachmentSnapshot> = atts
+            .into_iter()
+            .map(|a| crate::delivery_intel::AttachmentSnapshot {
+                id: a.id,
+                filename: a.filename,
+                sha256: a.sha256,
+                size_bytes: a.size_bytes,
+                updated_at: a.updated_at.to_rfc3339(),
+                revision_label: None,
+            })
+            .collect();
+        let meta = serde_json::json!({
+            "analysis_id": analysis.id,
+            "attachments": snapshots,
+        });
+        let _ = ctx
+            .product_repo()
+            .add_event(otto_state::NewEvent {
+                story_id: sid.clone(),
+                section: "analysis".into(),
+                kind: "analysis_attachments_snapshot".into(),
+                summary: format!("Snapshotted {} attachment(s) for analysis", snapshots.len()),
+                actor_id: Some(user.id.clone()),
+                meta_json: Some(meta.to_string()),
+            })
+            .await;
+    }
+
     // Spawn the fan-out; errors are isolated inside run_analysis. Each lens
     // (and the summarizer) runs as a real session on behalf of the current
     // user, mirroring the PR-review mechanism.

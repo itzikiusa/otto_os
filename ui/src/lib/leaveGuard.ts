@@ -8,12 +8,15 @@
 // Friction fits the risk: nothing is asked when the editor is clean, and the
 // confirm names the loss ("Discard") with "Keep editing" as the safe default.
 
+import { trackLocalEdits } from './pwaEdits';
 import { router } from './router.svelte';
 import { confirmer } from './confirm.svelte';
 
 export interface GuardUnsavedOpts {
   /** What is unsaved, for the message ("the brand kit", "this skill"). */
   what?: string;
+  /** Saves may temporarily suppress a discard prompt but still block a reload. */
+  saving?: () => boolean;
   /** Routes (without `#/`) this editor may move to WITHOUT asking — e.g. its
    *  own sub-routes, when they keep the draft mounted. */
   allow?: (to: string) => boolean;
@@ -22,7 +25,8 @@ export interface GuardUnsavedOpts {
 /** Ask "Discard unsaved changes?" before leaving while `isDirty()` holds.
  *  Returns the unregister function. */
 export function guardUnsaved(isDirty: () => boolean, opts: GuardUnsavedOpts = {}): () => void {
-  return router.guard(async (to) => {
+  const release = trackLocalEdits(opts.what || 'Editor', () => ({ dirty: isDirty(), saving: opts.saving?.() }));
+  const unregister = router.guard(async (to) => {
     if (!isDirty()) return true;
     if (opts.allow?.(to)) return true;
     return confirmer.ask(
@@ -32,4 +36,5 @@ export function guardUnsaved(isDirty: () => boolean, opts: GuardUnsavedOpts = {}
       { title: 'Discard unsaved changes?', confirmLabel: 'Discard', cancelLabel: 'Keep editing', danger: true },
     );
   });
+  return () => { unregister(); release(); };
 }

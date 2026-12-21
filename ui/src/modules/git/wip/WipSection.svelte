@@ -18,6 +18,7 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import Badge from '../../../lib/components/Badge.svelte';
   import { sumLines, KIND_LETTER, KIND_WORD, type LineCounts, type Row, type TFile, type TFolder, type WipSection } from './wipTree';
+  import { isLockfilePath, isManifestPath } from '../gitWorktreeGraphWipInsights';
 
   type Origin = { section: WipSection; key: string };
   interface Props {
@@ -55,10 +56,12 @@
     waiting?: boolean;
     /** Changed files over 5 MiB, path → bytes (G-096). */
     large?: Record<string, number>;
+    /** OT-13.16: Copy only staged changes as a reviewable patch. */
+    oncopystagedpatch?: () => void;
   }
   let {
     section, title, count, included, rows, lw, open = $bindable(), empty, tree, selected, partial, counts,
-    collapsed, ontoggle, onstage, ondiscard, onselect, onfilemenu, onfoldermenu, all, diffId, footer, busy, locked = false, waiting = false, large,
+    collapsed, ontoggle, onstage, ondiscard, onselect, onfilemenu, onfoldermenu, all, diffId, footer, busy, locked = false, waiting = false, large, oncopystagedpatch,
   }: Props = $props();
 
   const isStaged = $derived(section === 'staged');
@@ -156,6 +159,11 @@
         <!-- Same path in both trees: some hunks staged, some not. -->
         <Badge tone="accent" variant="outline" label="Partial" title="Partially staged" testid="wip-partial" />
       {/if}
+      {#if isLockfilePath(path)}
+        <Badge tone="neutral" variant="outline" label="Lockfile" title="Dependency lockfile — grouped semantically with its manifest" testid="wip-lockfile" />
+      {:else if isManifestPath(path)}
+        <Badge tone="neutral" variant="outline" label="Manifest" title="Dependency manifest" testid="wip-manifest" />
+      {/if}
       {#if large?.[path]}
         <Badge tone="warn" variant="outline" label="{(large[path] / 1048576).toFixed(0)} MB" title="Large file — leave it out (.gitignore) or track it with Git LFS before committing" testid="wip-large" />
       {/if}
@@ -235,6 +243,19 @@
       {/if}
     </button>
     {#if all.length > 0}
+      {#if isStaged && oncopystagedpatch}
+        <button
+          type="button"
+          class="icon-btn wp-sec-btn"
+          title="Copy only staged changes as a reviewable patch"
+          aria-label="Copy staged patch"
+          data-testid="wip-copy-staged-patch"
+          disabled={locked}
+          onclick={oncopystagedpatch}
+        >
+          <Icon name="copy" size={13} />
+        </button>
+      {/if}
       <button
         type="button"
         class="icon-btn wp-sec-btn"

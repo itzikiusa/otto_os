@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { deferred, loadSource } from './sourceHarness.ts';
+import * as graphWipInsights from '../src/modules/git/gitWorktreeGraphWipInsights.ts';
 
 // UG1 (Git history graph batch): graph/graphSync.svelte.ts re-syncs.
 const git = (name: string) => new URL(`../src/modules/git/${name}`, import.meta.url);
@@ -88,12 +89,12 @@ test('G-160: "Current branch" scope reads history without --all, is remembered, 
     '../graph-cache': { graphCache: { get: () => null, set() {} } },
     '../graph-splice': { spliceHistory: () => null },
     '../ref-menus': loadSource(git('ref-menus.ts'), {}),
-    './historyScope': loadSource(new URL('../src/modules/git/graph/historyScope.ts', import.meta.url), {}),
+    './historyScope': loadSource(new URL('../src/modules/git/graph/historyScope.ts', import.meta.url), { '../gitWorktreeGraphWipInsights': graphWipInsights }),
     './graphSync.svelte': { createGraphSync: () => ({}) },
   });
   const d = src.createGraphData({ repoId: 'r1', onstatus() {}, graphVisible: () => true });
   assert.equal(d.scope, 'all');
-  const scope = loadSource(git('graph/historyScope.ts'), {});
+  const scope = loadSource(git('graph/historyScope.ts'), { '../gitWorktreeGraphWipInsights': graphWipInsights });
   assert.equal(scope.scopeParam('r1'), 'all=true');
   await d.setScope('head');
   assert.equal(d.scope, 'head');
@@ -121,7 +122,7 @@ test('G-335: a walk to an abbreviated sha finds its commit, and the jump selects
     '../graph-cache': { graphCache: { get: () => null, set() {} } },
     '../graph-splice': { spliceHistory: () => null },
     '../ref-menus': loadSource(git('ref-menus.ts'), {}),
-    './historyScope': loadSource(new URL('../src/modules/git/graph/historyScope.ts', import.meta.url), {}),
+    './historyScope': loadSource(new URL('../src/modules/git/graph/historyScope.ts', import.meta.url), { '../gitWorktreeGraphWipInsights': graphWipInsights }),
     './graphSync.svelte': { createGraphSync: () => ({}) },
   });
   const d = src.createGraphData({ repoId: 'r1', onstatus() {}, graphVisible: () => true });

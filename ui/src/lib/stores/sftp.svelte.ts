@@ -300,14 +300,13 @@ class SftpStore {
     const slot = this.pollers.get(connId);
     if (!slot || slot.waiters.size === 0) return;
     for (const w of [...slot.waiters]) {
+      // A resume reuses its ID. A GET started before the POST may still
+      // contain its previous failure, which cannot settle this new waiter.
+      if (pollStartGen <= w.registeredAtGen) continue;
       const current = list.find((t) => t.id === w.transferId);
       if (!current) {
-        // Ignore polls that started before this waiter was registered so an
-        // in-flight GET from before the upload POST never rejects the upload.
-        if (pollStartGen > w.registeredAtGen) {
-          slot.waiters.delete(w);
-          w.reject(new Error('Transfer is no longer available; refresh to check its status.'));
-        }
+        slot.waiters.delete(w);
+        w.reject(new Error('Transfer is no longer available; refresh to check its status.'));
       } else if (current.status === 'completed') {
         slot.waiters.delete(w);
         w.resolve(current);
@@ -327,19 +326,22 @@ class SftpStore {
     }
   }
 
-  private async transfer(connId: string, body: SftpTransferReq): Promise<SftpTransfer> {
-    const started = await api.post<SftpTransfer>(`/connections/${encodeURIComponent(connId)}/sftp/transfers`, body);
+  async transfer(connId: string, body: SftpTransferReq): Promise<SftpTransfer> {
+    if (body.verify && body.verify.target.id !== connId) throw new Error('SSH profile changed. Review the transfer again.');
+    const query = body.verify?.reviewed?.remote ? '?overwrite=true' : '';
+    const started = await api.post<SftpTransfer>(`/connections/${encodeURIComponent(connId)}/sftp/transfers${query}`, body);
     const state = this.ensure(connId);
-    state.transfers = [...state.transfers, started];
+    state.transfers = [...state.transfers.filter(t => t.id !== started.id), started];
     if (started.status === 'completed') return started;
     if (started.status !== 'running' && started.status !== 'finalizing') {
       throw new Error(started.error ?? `Transfer ${started.status}`);
     }
     return new Promise<SftpTransfer>((resolve, reject) => {
-      const slot = this.ensurePoller(connId, false);
+      const registeredAtGen = this.transferPollSeq;
+      const slot = this.ensurePoller(connId, true);
       slot.waiters.add({
         transferId: started.id,
-        registeredAtGen: this.transferPollSeq,
+        registeredAtGen,
         resolve,
         reject,
       });
@@ -373,7 +375,9 @@ class SftpStore {
   /** Drop a connection's state (on browser close). */
   reset(connId: string): void {
     const slot = this.pollers.get(connId);
-    if (slot) this.stopPollerSlot(connId, slot);
+    if (slot && !slot.waiters.size) this.stopPollerSlot(connId, slot);
+    this.listInFlight.get(connId)?.ac.abort();
+    this.listInFlight.delete(connId);
     const { [connId]: _drop, ...rest } = this.states;
     this.states = rest;
   }

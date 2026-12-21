@@ -244,6 +244,10 @@ pub struct AppQuery {
     since_seconds: Option<u64>,
     #[serde(default)]
     previous: bool,
+    #[serde(default)]
+    inspect: bool,
+    #[serde(default)]
+    windows: bool,
 }
 
 impl AppQuery {
@@ -321,7 +325,14 @@ async fn get_app(
 ) -> ApiResult<Json<apps::ArgoCdAppDetail>> {
     let (_, c) = open(ctx.as_ref(), &id).await?;
     let v = c.get(&[APPS[0], APPS[1], APPS[2], &app], &q.ns()).await?;
-    Ok(Json(apps::app_detail(&v)))
+    let mut detail = apps::app_detail(&v);
+    if q.windows {
+        let w = c
+            .get(&[APPS[0], APPS[1], APPS[2], &app, "syncwindows"], &q.ns())
+            .await?;
+        detail.windows = Some(apps::sync_windows(&w));
+    }
+    Ok(Json(detail))
 }
 
 async fn app_tree(
@@ -333,7 +344,11 @@ async fn app_tree(
     let v = c
         .get(&[APPS[0], APPS[1], APPS[2], &app, "resource-tree"], &q.ns())
         .await?;
-    Ok(Json(apps::tree(&v)))
+    let mut tree = apps::tree(&v);
+    if q.inspect {
+        tree.observations = Some(crate::inspection::inspect(&c, &app, &q.ns(), &tree.nodes).await);
+    }
+    Ok(Json(tree))
 }
 
 async fn app_events(
@@ -507,6 +522,7 @@ async fn act(
 
 #[derive(Debug, Deserialize)]
 pub struct SyncReq {
+    resources: Option<Vec<Selection>>,
     confirm_name: Option<String>,
     #[serde(default)]
     revision: Option<String>,
@@ -514,6 +530,16 @@ pub struct SyncReq {
     prune: bool,
     #[serde(default)]
     dry_run: bool,
+}
+
+#[derive(Debug, Deserialize, serde::Serialize)]
+struct Selection {
+    #[serde(default)]
+    group: String,
+    kind: String,
+    name: String,
+    #[serde(default)]
+    namespace: String,
 }
 
 async fn sync(
@@ -527,6 +553,20 @@ async fn sync(
     check_confirm(&conn, &app, "sync", req.confirm_name.as_deref())?;
     let c = connections::client_for(ctx.as_ref(), &conn).await?;
     let mut body = json!({ "name": app, "prune": req.prune, "dryRun": req.dry_run });
+    if let Some(resources) = req.resources {
+        if resources.is_empty()
+            || resources.len() > 200
+            || resources.iter().any(|r| {
+                r.kind.trim().is_empty()
+                    || r.name.trim().is_empty()
+                    || r.name == "*"
+                    || r.kind == "*"
+            })
+        {
+            return Err(Error::Invalid("Select 1 to 200 named resources.".into()).into());
+        }
+        body["resources"] = json!(resources);
+    }
     if let Some(r) = req.revision.filter(|r| !r.trim().is_empty()) {
         body["revision"] = json!(r.trim());
     }

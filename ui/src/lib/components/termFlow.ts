@@ -212,7 +212,8 @@ export class WriteQueue {
   private write: (bytes: Uint8Array, done: () => void) => void;
   private readonly flow: TermFlow;
   private canSend: () => boolean;
-  private readonly schedulePump?: (run: () => void) => void;
+  private schedulePump?: (run: () => void) => void;
+  private budgetedNotify?: () => void;
   private pumpScheduled = false;
 
   constructor(
@@ -225,6 +226,19 @@ export class WriteQueue {
     this.flow = flow;
     this.canSend = canSend;
     this.schedulePump = schedulePump;
+  }
+
+  /** Attach or detach a frame-budgeted output scheduler (OT-05.02).
+   *  When set, `push()` and parse callbacks notify the scheduler instead of
+   *  pumping unboundedly, and the scheduler drains slices via `pumpSlice()`. */
+  setBudgetedNotifier(notify?: () => void): void {
+    this.budgetedNotify = notify;
+    this.pumpScheduled = false;
+  }
+
+  /** True when queued bytes can be handed to xterm right now. */
+  get hasPending(): boolean {
+    return this.head < this.q.length && this.inflight < WRITE_INFLIGHT;
   }
 
   /** Re-point the emulator/socket callbacks (park → adopt, see
@@ -252,6 +266,10 @@ export class WriteQueue {
     this.flow.add(n, this.canSend());
     this.q.push({ bytes, onParsed, stream });
     this.queued += n;
+    if (this.budgetedNotify) {
+      this.budgetedNotify();
+      return;
+    }
     const schedule = this.schedulePump;
     if (schedule) {
       if (!this.pumpScheduled) {
@@ -278,79 +296,96 @@ export class WriteQueue {
     return item;
   }
 
+  /** Hand at most ONE coalesced slice (≤ `maxBytes`) to xterm. Used directly
+   *  by the frame-budgeted multi-pane scheduler (`termOutputScheduler.ts`). */
+  pumpSlice(maxBytes = WRITE_SLICE): { bytesWritten: number; hasMore: boolean } {
+    this.pumpScheduled = false;
+    const bytesWritten = this.pumpOne(maxBytes);
+    return { bytesWritten, hasMore: this.hasPending };
+  }
+
   /** Hand slices to xterm while there is room inside it, coalescing
    *  consecutive queued chunks of the same stream up to WRITE_SLICE into one
    *  `term.write()` call instead of scheduling dozens of separate callbacks. */
   private pump(): void {
-    while (this.head < this.q.length && this.inflight < WRITE_INFLIGHT) {
-      // A small echo may already occupy part of the last available slice.
-      const limit = Math.min(WRITE_SLICE, WRITE_INFLIGHT - this.inflight);
-      const rem = this.q.length - this.head;
-      const head = this.q[this.head];
-      const stream = head.stream;
-      let slice: Uint8Array;
-      let hook: (() => void) | undefined;
-      if (head.bytes.byteLength < limit && rem > 1 && this.q[this.head + 1].stream === stream) {
-        let total = head.bytes.byteLength;
-        let count = 1;
-        while (
-          count < rem &&
-          this.q[this.head + count].stream === stream &&
-          total + this.q[this.head + count].bytes.byteLength <= limit
-        ) {
-          total += this.q[this.head + count].bytes.byteLength;
-          count++;
+    while (this.pumpOne(WRITE_SLICE) > 0) {
+      /* drain up to WRITE_INFLIGHT */
+    }
+  }
+
+  private pumpOne(maxBytes: number): number {
+    if (this.head >= this.q.length || this.inflight >= WRITE_INFLIGHT) return 0;
+    const limit = Math.min(Math.max(1, maxBytes), WRITE_SLICE, WRITE_INFLIGHT - this.inflight);
+    const rem = this.q.length - this.head;
+    const head = this.q[this.head];
+    const stream = head.stream;
+    let slice: Uint8Array;
+    let hook: (() => void) | undefined;
+    if (head.bytes.byteLength < limit && rem > 1 && this.q[this.head + 1].stream === stream) {
+      let total = head.bytes.byteLength;
+      let count = 1;
+      while (
+        count < rem &&
+        this.q[this.head + count].stream === stream &&
+        total + this.q[this.head + count].bytes.byteLength <= limit
+      ) {
+        total += this.q[this.head + count].bytes.byteLength;
+        count++;
+      }
+      if (count > 1) {
+        const merged = new Uint8Array(total);
+        const hooks: (() => void)[] = [];
+        let off = 0;
+        for (let i = 0; i < count; i++) {
+          const item = this.dequeueHead();
+          merged.set(item.bytes, off);
+          off += item.bytes.byteLength;
+          if (item.onParsed) hooks.push(item.onParsed);
         }
-        if (count > 1) {
-          const merged = new Uint8Array(total);
-          const hooks: (() => void)[] = [];
-          let off = 0;
-          for (let i = 0; i < count; i++) {
-            const item = this.dequeueHead();
-            merged.set(item.bytes, off);
-            off += item.bytes.byteLength;
-            if (item.onParsed) hooks.push(item.onParsed);
-          }
-          slice = merged;
-          if (hooks.length === 1) hook = hooks[0];
-          else if (hooks.length > 1) {
-            hook = () => {
-              for (const fn of hooks) fn();
-            };
-          }
-        } else {
-          this.dequeueHead();
-          slice = head.bytes;
-          hook = head.onParsed;
+        slice = merged;
+        if (hooks.length === 1) hook = hooks[0];
+        else if (hooks.length > 1) {
+          hook = () => {
+            for (const fn of hooks) fn();
+          };
         }
-      } else if (head.bytes.byteLength <= limit) {
+      } else {
         this.dequeueHead();
         slice = head.bytes;
         hook = head.onParsed;
-      } else {
-        slice = head.bytes.subarray(0, limit);
-        head.bytes = head.bytes.subarray(limit);
       }
-      const n = slice.byteLength;
-      this.queued -= n;
-      this.inflight += n;
-      let settled = false;
-      const done = (): void => {
-        if (settled) return;
-        settled = true;
-        this.inflight = Math.max(0, this.inflight - n);
-        this.flow.done(n, stream);
-        hook?.();
-        this.pump();
-      };
-      try {
-        this.write(slice, done);
-      } catch {
-        // xterm throws (dropping the data) past its discard watermark; the
-        // callback never fires — un-count it or the gate would stay shut.
-        done();
-      }
+    } else if (head.bytes.byteLength <= limit) {
+      this.dequeueHead();
+      slice = head.bytes;
+      hook = head.onParsed;
+    } else {
+      slice = head.bytes.subarray(0, limit);
+      head.bytes = head.bytes.subarray(limit);
     }
+    const n = slice.byteLength;
+    this.queued -= n;
+    this.inflight += n;
+    let settled = false;
+    const done = (): void => {
+      if (settled) return;
+      settled = true;
+      this.inflight = Math.max(0, this.inflight - n);
+      this.flow.done(n, stream);
+      hook?.();
+      if (this.budgetedNotify) {
+        if (this.hasPending) this.budgetedNotify();
+      } else {
+        this.pump();
+      }
+    };
+    try {
+      this.write(slice, done);
+    } catch {
+      // xterm throws (dropping the data) past its discard watermark; the
+      // callback never fires — un-count it or the gate would stay shut.
+      done();
+    }
+    return n;
   }
 
   /**
@@ -527,9 +562,6 @@ export const COMPACT_ROW_DELTA = 2;
  *  tabs, so brief Cmd+Tab / tab switches never wipe the glyph atlas. */
 export const WEBGL_HIDE_GRACE_MS = 30_000;
 
-const DANGEROUS_PASTE_RE =
-  /(?:^|[\n;&|]\s*)(?:sudo\b|rm\s+[^\n]*-[a-zA-Z]*r[a-zA-Z]*f|rm\s+[^\n]*-[a-zA-Z]*f[a-zA-Z]*r|mkfs\b|dd\s+if=|chmod\s+-R\s+777|:\(\)\s*\{)|(?:curl|wget)\b[^|\n]*\|\s*(?:ba|z)?sh\b/i;
-
 /** Small bounded LRU cache for unwrapped single-row link scan results keyed by
  *  `(allowFiles, lineText)`, so hovering across repeated or scrolled terminal
  *  lines avoids re-running all URL and path regexes. */
@@ -554,27 +586,13 @@ export class RowLinkCache<T> {
   }
 }
 
-/** Detect multi-line pastes that warrant confirmation before writing to a PTY.
- *  Single-line pastes never prompt. */
-export function inspectPasteSafety(text: string): {
-  needsConfirm: boolean;
-  dangerous: boolean;
-  lineCount: number;
-  preview: string;
-} {
-  const normalized = text.replace(/\r\n?/g, '\n');
-  if (!normalized.includes('\n')) {
-    return { needsConfirm: false, dangerous: false, lineCount: 1, preview: '' };
-  }
-  const lines = normalized.split('\n');
-  const trimmedLines = lines.length > 0 && lines[lines.length - 1] === '' ? lines.slice(0, -1) : lines;
-  const lineCount = trimmedLines.length;
-  const dangerous = DANGEROUS_PASTE_RE.test(normalized);
-  const needsConfirm = lineCount >= 3 || (lineCount >= 2 && dangerous);
-  const preview = trimmedLines
-    .slice(0, 4)
-    .map((l) => (l.length > 80 ? `${l.slice(0, 77)}…` : l))
-    .join('\n')
-    .concat(lineCount > 4 ? `\n… (${lineCount - 4} more lines)` : '');
-  return { needsConfirm, dangerous, lineCount, preview };
-}
+export {
+  BRACKETED_PASTE_MAX_CHARS,
+  BRACKETED_PASTE_MAX_LINES,
+  exposeInvisibleChars,
+  inspectPasteSafety,
+  pasteReviewDialog,
+  type PasteSafetyOptions,
+  type PasteSafetyReason,
+  type PasteSafetyResult,
+} from './termPasteSafety.ts';

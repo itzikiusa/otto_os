@@ -3,6 +3,10 @@
   // usage_events by a chosen work-graph dimension (repo/branch/PR/…) and shows
   // cost + tokens per group. Loads only while this view is open; the page's
   // one Export saves the rows shown (handed out through `onrows`).
+  import { untrack } from 'svelte';
+  import UsageEvidence from './UsageEvidence.svelte';
+  import { displayPrice } from './pricing';
+  import { groupTotals } from './reconciliation';
   import { api } from '../../lib/api/client';
   import { usageUi } from './usageUiState.svelte';
   import { usage } from '../../lib/api/usage.svelte';
@@ -36,16 +40,15 @@
     'branch',
     'pr',
     'story',
+    'swarm_task',
     'workflow',
     'channel',
     'review',
   ];
 
-  // Honest empty state: only usage that carries work tags (POST /ingest/usage
-  // stamps them) lands here; the transcript tailer — where nearly all real
-  // usage comes from — writes none, so an empty table is the normal case.
-  const ATTRIBUTION_EMPTY_BODY =
-    'This breakdown fills only for usage tagged with a repo, branch, PR, review or other work item. Usage read from session transcripts carries no such tags yet — it is counted in the tables above.';
+  let expanded = $state<string | null>(null);
+  let showCoverage = $state(false);
+  const scope = $derived({ by: selectedDim, days, otto_only: usage.summaryOttoOnly });
 
   let loading = $state(false);
   /** Last load failure — shown inline with Retry (an empty table would read
@@ -61,15 +64,16 @@
 
   // The dimension/window the current `rows` belong to: a new grouping clears
   // them so the old dimension's keys never sit under the new column label.
-  let rowsKey = '';
+  let rowsKey = $state('');
 
   async function load(): Promise<void> {
     const mine = ++seq;
     const query: AttributionQuery = { by: selectedDim, days, otto_only: usage.summaryOttoOnly };
     const key = `${query.by}:${query.days}:${query.otto_only}`;
-    if (key !== rowsKey) {
+    if (key !== untrack(() => rowsKey)) {
       rows = [];
       rowsKey = key;
+      expanded = null;
     }
     loading = true;
     try {
@@ -97,14 +101,8 @@
     usage.summaryRevision;
   });
 
-  const totals = $derived.by(() => {
-    let cost = 0, tokens = 0;
-    for (let i = 0; i < rows.length; i++) {
-      cost += rows[i].cost_usd;
-      tokens += rows[i].tokens;
-    }
-    return { cost, tokens };
-  });
+  const totals = $derived(groupTotals(rows));
+  const priceBases = $derived([...new Set(rows.flatMap(r => r.price_bases ?? ['unknown']))]);
   const totalCost = $derived(totals.cost);
   const totalTokens = $derived(totals.tokens);
 
@@ -156,7 +154,11 @@
         {/each}
       </select>
     </div>
+    <button class="btn" aria-expanded={showCoverage} onclick={() => showCoverage = !showCoverage}>Check closed sessions and imports</button>
   </div>
+  {#if showCoverage}
+    {#key rowsKey}<UsageEvidence query={scope} group={null} {estimate} />{/key}
+  {/if}
 
   {#if partialRetention}
     <p class="retention-note" data-testid="attribution-partial-retention">
@@ -175,17 +177,21 @@
     {#snippet emptyView()}
       <EmptyState
         icon="chart"
-        title="No tagged usage by {DIM_LABELS[selectedDim].toLowerCase()} in the last {partialRetention ? rawRetentionDays : days} days"
-        body={ATTRIBUTION_EMPTY_BODY}
+        title="No retained records in the last {partialRetention ? rawRetentionDays : days} days"
+        body="Check closed sessions for missing counts. Any unassigned usage appears here once recorded."
       />
     {/snippet}
+    <p class="retention-note">{INT_FMT.format(totals.assigned)} assigned + {INT_FMT.format(totals.unassigned)} unassigned = {INT_FMT.format(totalTokens)} measured tokens</p>
+    {#if expanded !== null}
+      {#key expanded}<UsageEvidence query={scope} group={expanded} {estimate} />{/key}
+    {/if}
     <div class="attr-table-wrap" bind:this={wrapEl} bind:clientHeight={tw.viewH} onscroll={tw.onscroll} use:scrollFocus role="region" aria-label="Usage by {DIM_LABELS[selectedDim].toLowerCase()} table">
       <table class="attr-table" aria-label="Usage by {DIM_LABELS[selectedDim].toLowerCase()}">
         <thead>
           <tr>
             <th scope="col" class="col-key">{DIM_LABELS[selectedDim]}</th>
             <th scope="col" class="col-bar"><span class="sr-only">Share of usage</span></th>
-            {#if estimate}<th scope="col" class="col-cost">Est. cost</th>{/if}
+            {#if estimate}<th scope="col" class="col-cost">Cost</th>{/if}
             <th scope="col" class="col-pct">Share</th>
             <th scope="col" class="col-tokens">Tokens</th>
             <th scope="col" class="col-sessions">Sessions</th>
@@ -197,13 +203,13 @@
           {#each sorted.slice(win.start, win.end) as r (r.key)}
             {@const share = pct(r).toFixed(1)}
             <tr class="attr-row">
-              <td class="col-key"><span class="attr-key" title={r.key}>{r.key}</span></td>
+              <td class="col-key"><button class="btn ghost attr-key" title="Show records for {r.key || 'Unassigned'}" aria-expanded={expanded === r.key} onclick={() => expanded = expanded === r.key ? null : r.key}>{r.key || 'Unassigned'}</button></td>
               <td class="col-bar">
                 <div class="bar-track">
                   <div class="bar-fill" style="width: {share}%"></div>
                 </div>
               </td>
-              {#if estimate}<td class="col-cost">{formatUsd(r.cost_usd)}</td>{/if}
+              {#if estimate}<td class="col-cost">{displayPrice(r.cost_usd, r.price_bases, formatUsd)}<div class="basis">{r.price_bases?.join(' + ') || 'unknown'}</div></td>{/if}
               <td class="col-pct dim-pct">{share}%</td>
               <td class="col-tokens" title="{INT_FMT.format(r.tokens)} tokens">{formatCount(r.tokens)}</td>
               <td class="col-sessions">{r.sessions}</td>
@@ -225,8 +231,8 @@
           <tr class="attr-total">
             <td class="col-key">Total</td>
             <td class="col-bar"></td>
-            {#if estimate}<td class="col-cost">{formatUsd(totalCost)}</td>{/if}
-            <td class="col-pct">100%</td>
+            {#if estimate}<td class="col-cost">{displayPrice(totalCost, priceBases, formatUsd)}<div class="basis">{priceBases.join(' + ')}</div></td>{/if}
+            <td class="col-pct">{(estimate ? totalCost : totalTokens) > 0 ? '100%' : '—'}</td>
             <td class="col-tokens">{formatCount(totalTokens)}</td>
             <td class="col-sessions"></td>
             <td class="col-copy"></td>
@@ -323,6 +329,8 @@
   }
   .attr-key {
     display: block;
+    max-inline-size: 100%;
+    color: var(--accent-text);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -350,6 +358,7 @@
     text-align: end;
     white-space: nowrap;
   }
+  .basis { color: var(--text-dim); font-size: var(--fs-s); }
   .dim-pct {
     color: var(--text-dim);
   }

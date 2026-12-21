@@ -16,24 +16,16 @@ import { paneMessage } from './runtime/paneMessage.svelte';
 import { projectPeers, sendSummary } from './runtime/paneStrip';
 import { asThreadSession, runtimeThreads } from './runtime/runtimeThreads.svelte';
 import { legacyReviveItem, reviveLegacyThread } from './threadMenu';
-import { threadOrigin } from './threadOrigins';
-import { isThreadSession } from './threadsHelpers';
+import { relayTargets } from './threadRelayTargets';
 import { threads } from './threadsStore.svelte';
+
+export { relayTargets };
 
 /** A thread by id, terminal or runtime (as a sidebar row). */
 export function anyThread(id: string | null): Session | null {
   if (!id) return null;
   const runtime = runtimeThreads.get(id);
   return ws.getSession(id) ?? (runtime ? asThreadSession(runtime) : null);
-}
-
-/** Live threads a relay from `fromId` can reach: terminal threads and the
- *  person's own runtime threads (not agent runs or other modules' helpers). */
-export function relayTargets(fromId: string | null): Session[] {
-  return [
-    ...ws.sessions.filter((s) => !s.archived && isThreadSession(s)),
-    ...runtimeThreads.rows().filter((s) => threadOrigin(s) === 'main'),
-  ].filter((s) => s.id !== fromId);
 }
 
 /** Who "All open threads in this project" reaches from `fromId`. */

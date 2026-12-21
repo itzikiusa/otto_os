@@ -503,3 +503,52 @@ fn the_files_own_method_wins_over_a_library_step_of_that_name() {
         "```groovy\ndef deployApp(String to)\n```\n\nDefined in this file, line 1."
     );
 }
+
+#[test]
+fn completion_items_carry_supplying_controller_provenance() {
+    let mut a = Assist::default();
+    a.catalog.origin = catalog::Origin {
+        kind: "controller".into(),
+        name: "prod-jenkins".into(),
+        url: "https://jenkins.prod.internal/".into(),
+        jenkins: "2.580.3".into(),
+        plugins: vec![],
+    };
+    let (p, o) = at(PIPE);
+    let raw = items_json_for_origin(a.complete(&p, o), &a.catalog.origin);
+    let arr = raw.as_array().expect("completion array");
+    let junit = arr
+        .iter()
+        .find(|item| item["label"] == "junit")
+        .expect("junit item");
+    assert_eq!(
+        junit["labelDetails"]["description"].as_str(),
+        Some("controller: prod-jenkins")
+    );
+    assert_eq!(
+        junit["data"]["sourceController"]["kind"].as_str(),
+        Some("controller")
+    );
+    assert_eq!(
+        junit["data"]["sourceController"]["name"].as_str(),
+        Some("prod-jenkins")
+    );
+    assert_eq!(
+        junit["data"]["sourceController"]["url"].as_str(),
+        Some("https://jenkins.prod.internal/")
+    );
+
+    // Switching to another controller updates provenance immediately.
+    a.catalog.origin.name = "staging-jenkins".into();
+    let raw2 = items_json_for_origin(a.complete(&p, o), &a.catalog.origin);
+    let junit2 = raw2
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["label"] == "junit")
+        .unwrap();
+    assert_eq!(
+        junit2["labelDetails"]["description"].as_str(),
+        Some("controller: staging-jenkins")
+    );
+}

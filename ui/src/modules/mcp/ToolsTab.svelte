@@ -13,6 +13,7 @@
   import Switch from '../../lib/components/Switch.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { safeJsonParseResult } from '../../lib/safeJson';
+  import { createToolFilter } from './toolFilter';
   import { ListWindow } from '../../lib/listWindow.svelte';
   import { mcpCpApi } from '../../lib/api/mcp';
   import { toasts } from '../../lib/toast.svelte';
@@ -25,6 +26,9 @@
   } from '../../lib/api/types';
   import McpPill from './McpPill.svelte';
   import ToolReviewBadge from './ToolReviewBadge.svelte';
+  import { mcpCpExtraApi } from './cp-api';
+  import type { CapabilityDiff } from './toolCapabilityDiff';
+  import { validateSavedArguments } from './catalogOps';
   import { homeMember } from './serverScope';
   import { auth } from '../../lib/stores/auth.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
@@ -48,25 +52,14 @@
   // Settings stay with a shared server's home workspace (serverScope.ts).
   const can = (operation:string, child?:string) => !!selectedServerId && (operation !== 'configure' || (!!server && homeMember(server, wsId, auth.isRoot, ws.workspaces))) && resourceAccess.can('mcp_server',selectedServerId,operation,'mcp',operation==='invoke'?'edit':'admin',child);
   let tools = $state.raw<McpToolView[]>([]);
+  let capabilityDiffs = $state.raw<Record<string, CapabilityDiff>>({});
   let toolQuery = $state('');
   let loading = $state(false);
   /** Failed load — inline with Retry, never the empty state. */
   let loadError = $state<string | null>(null);
   let busyTool = $state<Record<string, boolean>>({});
-  const toolHayCache = new WeakMap<McpToolView, string>();
-  function toolHay(t: McpToolView): string {
-    let hay = toolHayCache.get(t);
-    if (hay === undefined) {
-      hay = `${t.name}\0${t.title ?? ''}\0${t.description ?? ''}\0${t.risk_label}`.toLowerCase();
-      toolHayCache.set(t, hay);
-    }
-    return hay;
-  }
-  const filteredTools = $derived.by(() => {
-    const q = toolQuery.trim().toLowerCase();
-    if (!q) return tools;
-    return tools.filter((t) => toolHay(t).includes(q));
-  });
+  const filterTools = createToolFilter();
+  const filteredTools = $derived(filterTools(tools, toolQuery));
   const lw = new ListWindow('.trow', { min: 60, overscan: 12, rowH: 56 });
   const win = $derived(lw.range(filteredTools.length));
   $effect(() => {
@@ -89,14 +82,21 @@
     const id = selectedServerId;
     if (!id) {
       tools = [];
+      if (typeof capabilityDiffs !== 'undefined') capabilityDiffs = {};
       return;
     }
     loading = true;
     tools = [];
+    if (typeof capabilityDiffs !== 'undefined') capabilityDiffs = {};
     try {
-      const rows = await mcpCpApi.cpTools(id);
+      const diffsPromise =
+        typeof mcpCpExtraApi !== 'undefined'
+          ? mcpCpExtraApi.serverCapabilityDiffs(id).catch(() => null)
+          : Promise.resolve(null);
+      const [rows, diffsResp] = await Promise.all([mcpCpApi.cpTools(id), diffsPromise]);
       if (generation !== toolsGeneration || id !== selectedServerId) return;
       tools = rows;
+      if (typeof capabilityDiffs !== 'undefined') capabilityDiffs = diffsResp?.diffs ?? {};
       loadError = null;
     } catch (e) {
       if (generation === toolsGeneration && id === selectedServerId) loadError = loadErrorText(e);
@@ -117,17 +117,40 @@
 
   async function patchTool(
     t: McpToolView,
-    patch: { enabled?: boolean; require_approval?: boolean; risk_label?: McpRiskLabel; acknowledge?: boolean },
+    patch: {
+      enabled?: boolean;
+      require_approval?: boolean;
+      risk_label?: McpRiskLabel;
+      acknowledge?: boolean;
+      expected_capability_hash?: string;
+    },
   ): Promise<void> {
     if (busyTool[t.id] || (typeof destroyed === 'boolean' && destroyed)) return;
     const serverId = typeof selectedServerId === 'string' ? selectedServerId : undefined;
     busyTool = { ...busyTool, [t.id]: true };
     try {
-      const updated = await mcpCpApi.cpPatchTool(t.id, patch);
+      const reviewedHash =
+        patch.expected_capability_hash ??
+        (patch.acknowledge && typeof capabilityDiffs !== 'undefined'
+          ? capabilityDiffs[t.name]?.new_hash
+          : undefined);
+      const body = reviewedHash ? { ...patch, expected_capability_hash: reviewedHash } : patch;
+      const updated = await mcpCpApi.cpPatchTool(t.id, body as Parameters<typeof mcpCpApi.cpPatchTool>[1]);
       if ((typeof destroyed === 'boolean' && destroyed) || (serverId !== undefined && selectedServerId !== serverId)) return;
       replaceTool(updated);
+      if (patch.acknowledge && typeof capabilityDiffs !== 'undefined' && capabilityDiffs[updated.name]) {
+        const nextDiffs = { ...capabilityDiffs };
+        delete nextDiffs[updated.name];
+        capabilityDiffs = nextDiffs;
+      }
     } catch (e) {
-      if (!(typeof destroyed === 'boolean' && destroyed)) toastError('Couldn’t update tool', e);
+      if (!(typeof destroyed === 'boolean' && destroyed)) {
+        toastError('Couldn’t update tool', e);
+        if (patch.acknowledge && typeof loadTools === 'function') {
+          // Reload tools & latest capability diff if a second discovery raced approval (OT-24.02).
+          void loadTools();
+        }
+      }
     } finally {
       const n = { ...busyTool };
       delete n[t.id];
@@ -180,8 +203,13 @@
     loading = true;
     try {
       const found = await mcpCpApi.cpDiscover(id);
+      const diffsResp =
+        typeof mcpCpExtraApi !== 'undefined'
+          ? await mcpCpExtraApi.serverCapabilityDiffs(id).catch(() => null)
+          : null;
       if (!current()) return;
       tools = found;
+      if (typeof capabilityDiffs !== 'undefined') capabilityDiffs = diffsResp?.diffs ?? {};
       loadError = null;
       toasts.success('Discovered tools', `${found.length} found`);
       ondiscovered?.();
@@ -274,6 +302,14 @@
       }
       args = res.value;
     }
+    const selectedTool = tools.find((t) => t.name === testToolName);
+    if (selectedTool?.input_schema) {
+      const check = validateSavedArguments(testToolName, selectedTool.input_schema, args);
+      if (!check.valid) {
+        argError = `${check.summary} ${check.issues.map((i) => i.message).join(' ')}`;
+        return;
+      }
+    }
     running = true;
     result = null;
     try {
@@ -363,7 +399,20 @@
             <span class="nm">{t.title || t.name}</span>
             <code class="code">{t.name}</code>
             {#if t.description}<span class="desc" title={t.description}>{t.description}</span>{/if}
-            <ToolReviewBadge tool={t} busy={busyTool[t.id]} canConfigure={can('configure', t.name)} onacknowledge={() => void patchTool(t, { acknowledge: true })} />
+            <ToolReviewBadge
+              tool={t}
+              capabilityDiff={capabilityDiffs[t.name] ?? null}
+              busy={busyTool[t.id]}
+              canConfigure={can('configure', t.name)}
+              onacknowledge={() =>
+                void patchTool(t, {
+                  acknowledge: true,
+                  ...(capabilityDiffs[t.name]?.new_hash
+                    ? { expected_capability_hash: capabilityDiffs[t.name].new_hash }
+                    : {}),
+                })
+              }
+            />
           </div>
           <span class="cell">
             <span class="cl">Risk</span>

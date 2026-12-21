@@ -55,6 +55,7 @@ export interface TodayRow {
   kind?: string;
   /** Keep provider searches stable when a working session starts waiting. */
   provider?: string;
+  workers?: number;
   open: () => void;
 }
 
@@ -106,6 +107,12 @@ class TodayStore {
   /** Per-approval inline failure copy when a decision POST fails. */
   decideErrors: Record<string, string> = $state.raw({});
 
+  // Disable decisions immediately on sleep. A successful, uncached read
+  // must replace the stale snapshot before Home can write again.
+  verifying = $state(false);
+  resolved = $state.raw<McpApproval[]>([]);
+  historyFailed = $state(false);
+  private historySeq = 0;
   private users = 0;
   private pollers: Poller[] = [];
   private seq = 0;
@@ -136,6 +143,9 @@ class TodayStore {
     this.designSeq++;
     this.schedSeq++;
     this.approvals = [];
+    this.historySeq++;
+    this.resolved = [];
+    this.historyFailed = this.verifying = false;
     this.designs = [];
     this.scheduled = [];
     this.deciding = {};
@@ -177,7 +187,9 @@ class TodayStore {
   async decideApproval(approval: McpApproval, approved: boolean, note?: string | null): Promise<boolean> {
     const owner = auth.me?.id, workspace = ws.currentId;
     const current = () => owner === auth.me?.id && workspace === ws.currentId;
-    if (!this.canDecideApproval(approval) || this.deciding[approval.id] ||
+    if (this.verifying || this.failedSources.includes('approvals') ||
+      (approval.expires_at && Date.parse(approval.expires_at) <= Date.now()) ||
+      !this.canDecideApproval(approval) || this.deciding[approval.id] ||
       mcpCpApi.attention && !mcpCpApi.attention.active.some(a => a.id === approval.id)) return false;
     this.deciding = { ...this.deciding, [approval.id]: approved ? 'approve' : 'deny' };
     if (approval.id in this.decideErrors) {
@@ -187,9 +199,13 @@ class TodayStore {
     }
     try {
       const trimmed = note?.trim();
-      await mcpCpApi.cpDecide(approval.id, { approved, ...(trimmed ? { note: trimmed } : {}) });
+      const result = await mcpCpApi.cpDecide(approval.id, { approved, ...(trimmed ? { note: trimmed } : {}) });
       if (!current()) return true;
       this.apprSeq++;
+      if (result?.decided_at) {
+        this.historySeq++;
+        this.resolved = [result, ...this.resolved.filter(a => a.id !== result.id)];
+      }
       this.approvals = this.approvals.filter((x) => x.id !== approval.id);
       toasts.success(approved ? 'Approved' : 'Denied', approval.title);
       return true;
@@ -224,14 +240,15 @@ class TodayStore {
       rows.push({
         id: `approval:${a.id}`,
         title: a.title,
-        detail: a.server_name ? `Approval · ${a.server_name}` : 'Approval',
+        detail: [a.tool, a.risk_label].filter(Boolean).join(' · ') ||
+          (a.kind === 'human_ask' ? 'Question from an agent' : 'Review the request before deciding'),
         icon: 'shield',
         tone: 'warning',
         word: 'Approval',
         kind: a.server_name ?? 'MCP',
         at: a.created_at,
         approval: a,
-        open: () => router.go('mcp/activity'),
+        open: () => router.go(`mcp/home/${encodeURIComponent(a.id)}`),
       });
     }
     for (const s of this.waiting) {
@@ -365,12 +382,12 @@ class TodayStore {
         row: {
           id: `scheduled:${t.id}`,
           title: t.name,
-          detail: `Scheduled task · ${timeOfDay(t.next_run_at)}`,
+          detail: `Scheduled task · ${timeOfDay(t.next_run_at)} · ${ts < now ? 'Past its scheduled time' : 'Due in the next 24 hours'}`,
           icon: 'calendar' as IconName,
           tone: 'idle' as const,
           kind: 'Scheduled task',
           at: t.next_run_at,
-          open: () => router.go('scheduled-tasks'),
+          open: () => router.go(`scheduled-tasks/${encodeURIComponent(t.id)}`),
         },
       });
     }
@@ -378,7 +395,33 @@ class TodayStore {
     return keyed.map((k) => k.row);
   });
 
-  private async loadApprovals(signal?: AbortSignal): Promise<boolean> {
+  private async history(): Promise<void> {
+    const seq = ++this.historySeq;
+    const user = auth.me?.id, scope = ws.currentId;
+    const current = () => seq === this.historySeq && user === auth.me?.id && scope === ws.currentId && auth.can('mcp', 'view');
+    if (!user || !current() || !mcpCpApi.cpApprovals) return;
+    try {
+      const rows = await mcpCpApi.cpApprovals();
+      if (!current()) return;
+      this.resolved = rows.filter(a => (!a.workspace_id || a.workspace_id === scope) &&
+        (a.status === 'approved' || a.status === 'denied'));
+      this.historyFailed = false;
+    } catch {
+      if (current()) this.historyFailed = true;
+    }
+  }
+
+  suspend() {
+    this.apprSeq++;
+    this.verifying = true;
+  }
+
+  async resume() {
+    this.suspend();
+    await this.loadApprovals(undefined, true);
+  }
+
+  private async loadApprovals(signal?: AbortSignal, force = false): Promise<boolean> {
     this.syncWorkspace();
     const mine = this.seq;
     const myAppr = ++this.apprSeq;
@@ -392,9 +435,15 @@ class TodayStore {
     const bgGet = api.bg?.get?.bind(api.bg);
     try {
       const rows = await (mcpCpApi.cpPendingApprovals
-        ? mcpCpApi.cpPendingApprovals({ signal })
+        ? mcpCpApi.cpPendingApprovals({ signal, force: force || this.verifying })
         : (bgGet ?? api.get.bind(api))<McpApproval[]>('/mcp/approvals?status=pending', signal));
       if (mine !== this.seq || myAppr !== this.apprSeq || ws.currentId !== wsId || signal?.aborted) return false;
+      const pending = new Set(rows.map(a => a.id));
+      if (this.verifying || this.approvals.some(a => !pending.has(a.id))) await this.history();
+      if (mine !== this.seq || myAppr !== this.apprSeq || ws.currentId !== wsId || signal?.aborted) return false;
+      // If history failed, show the refreshed list but keep decisions locked
+      // until retry can explain what happened to the missing requests.
+      this.verifying = this.historyFailed;
       this.approvals = rows.filter((a) => !a.workspace_id || !wsId || a.workspace_id === wsId);
       this.approvalsReady = true;
       this.sourceFailed.approvals = false;
@@ -403,7 +452,7 @@ class TodayStore {
       for (const a of this.approvals) {
         if (a.server_id) void resourceAccess.load('mcp_server', a.server_id, a.tool ?? undefined);
       }
-      return true;
+      return !this.historyFailed;
     } catch {
       if (mine !== this.seq || myAppr !== this.apprSeq || ws.currentId !== wsId || signal?.aborted) return false;
       this.sourceFailed.approvals = true;
@@ -508,6 +557,7 @@ class TodayStore {
   stop(): void {
     this.users = Math.max(0, this.users - 1);
     if (this.users > 0) return;
+    this.historySeq++;
     this.seq++;
     this.apprSeq++;
     this.designSeq++;

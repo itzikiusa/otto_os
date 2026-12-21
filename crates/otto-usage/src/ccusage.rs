@@ -1,27 +1,19 @@
 //! Opt-in cross-check against [ccusage](https://github.com/ryoppippi/ccusage).
 //!
-//! ccusage reads the same local transcripts Otto's tailer does and is the
-//! community's reference for "what did my agents use". The check runs it ON
-//! DEMAND through `npx` (no Otto dependency — npx fetches/caches it), bounded
-//! by a timeout, and lines its `daily --json --breakdown` numbers up against
-//! Otto's rows for the same dates, broken down by provider/model. Everything
-//! here except [`run`] is pure, so parsing and diffing are unit-tested against
-//! the exact shape ccusage 20 emits.
-//!
-//! The version is PINNED ([`VERSION`]): `npx` runs it as the daemon user,
-//! unsandboxed, over every transcript on the Mac, so it runs the exact release
-//! the parser was written against — never whatever npm serves as `latest`.
-//! It only ever runs when a person clicks Run on the Usage page.
+//! Only on explicit request, compare a version-checked, sandboxed local
+//! installation with Otto’s usage for the same dates.
+
+mod runner;
+pub use runner::run;
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::Value;
 
 use crate::types::{CcusageDayRow, CcusageDiffRow, DailyModelUsage, TokenTotals};
 
-/// How long ccusage may run (a first `npx` run downloads it).
+/// The version check and comparison share one deadline.
 pub const TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The ccusage release the parser and its test fixture were taken from
@@ -39,8 +31,6 @@ pub struct TheirCell {
 /// The ccusage arguments for an inclusive `YYYY-MM-DD` range.
 pub fn args(since: &str, until: &str) -> Vec<String> {
     vec![
-        "--yes".into(),
-        format!("ccusage@{VERSION}"),
         "daily".into(),
         "--json".into(),
         "--breakdown".into(),
@@ -49,52 +39,6 @@ pub fn args(since: &str, until: &str) -> Vec<String> {
         "--until".into(),
         until.replace('-', ""),
     ]
-}
-
-/// Locate `npx`: the daemon's `PATH` first, then the usual Homebrew / system
-/// prefixes (a launchd-started daemon has a minimal `PATH`).
-pub fn find_npx() -> Option<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
-    dirs.extend(
-        ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
-            .iter()
-            .map(PathBuf::from),
-    );
-    dirs.into_iter()
-        .map(|d| d.join("npx"))
-        .find(|p| p.is_file())
-}
-
-/// Run ccusage via `npx` and return its parsed JSON. `Err` carries a
-/// user-facing reason (missing npx, non-zero exit, timeout, bad JSON).
-pub async fn run(npx: &Path, args: &[String]) -> Result<Value, String> {
-    let mut cmd = tokio::process::Command::new(npx);
-    cmd.args(args)
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true);
-    // npx needs `node` next to it on PATH.
-    if let Some(dir) = npx.parent() {
-        let mut path = vec![dir.to_path_buf()];
-        if let Some(p) = std::env::var_os("PATH") {
-            path.extend(std::env::split_paths(&p));
-        }
-        if let Ok(joined) = std::env::join_paths(path) {
-            cmd.env("PATH", joined);
-        }
-    }
-    let out = match tokio::time::timeout(TIMEOUT, cmd.output()).await {
-        Err(_) => return Err(format!("ccusage timed out after {}s", TIMEOUT.as_secs())),
-        Ok(Err(e)) => return Err(format!("could not run npx: {e}")),
-        Ok(Ok(o)) => o,
-    };
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let tail: String = err.lines().rev().take(5).collect::<Vec<_>>().join(" | ");
-        return Err(format!("ccusage exited with {}: {tail}", out.status));
-    }
-    serde_json::from_slice(&out.stdout).map_err(|e| format!("ccusage output is not JSON: {e}"))
 }
 
 fn num(v: &Value, keys: &[&str]) -> u64 {
@@ -300,7 +244,7 @@ mod tests {
     #[test]
     fn args_use_compact_dates() {
         let a = args("2026-09-26", "2026-10-03");
-        assert_eq!(a[1], "ccusage@20.0.26", "an exact pinned release");
+        assert_eq!(a[0], "daily");
         assert!(
             SAMPLE_VERSION_NOTE.contains(VERSION),
             "the fixture's version"
@@ -334,6 +278,7 @@ mod tests {
     fn diff_lines_models_up_and_flags_untracked_ones() {
         let theirs = parse_daily(&serde_json::from_str(SAMPLE).unwrap());
         let ours = vec![DailyModelUsage {
+            price_bases: vec!["estimated".into()],
             day: "2026-10-02".into(),
             provider: "claude".into(),
             model: "claude-opus-5-5".into(),

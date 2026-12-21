@@ -61,6 +61,9 @@ struct ProxyShared {
     /// local listener port → real (host, port), for displaying real broker
     /// addresses (the metadata the client sees is rewritten to 127.0.0.1).
     reverse: Mutex<HashMap<u16, (String, u16)>>,
+    /// Latest completed SOCKS/TLS establishment per real endpoint. Never infer
+    /// reachability from a metadata response returned by another broker.
+    dials: Mutex<HashMap<(String, u16), &'static str>>,
     /// Accept-loop handles, aborted when the tunnel drops.
     handles: Mutex<Vec<JoinHandle<()>>>,
     /// Caps concurrent in-flight proxy connections (see [`MAX_INFLIGHT_CONNS`]),
@@ -100,6 +103,7 @@ impl BrokerTunnel {
             tls,
             endpoints: AsyncMutex::new(HashMap::new()),
             reverse: Mutex::new(HashMap::new()),
+            dials: Mutex::new(HashMap::new()),
             handles: Mutex::new(Vec::new()),
             sem: Arc::new(Semaphore::new(MAX_INFLIGHT_CONNS)),
         });
@@ -136,15 +140,16 @@ impl BrokerTunnel {
         self._ssh.is_alive()
     }
 
-    /// Real broker `(host, port)` for a local proxy listener port — used to show
-    /// the actual broker address instead of the rewritten `127.0.0.1:<local>`.
+    pub fn last_dial(&self, host: &str, port: u16) -> Option<&'static str> {
+        self.shared.last_dial(host, port)
+    }
+
     pub fn real_endpoint(&self, local_port: u16) -> Option<(String, u16)> {
-        self.shared
-            .reverse
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&local_port)
-            .cloned()
+        self.shared.real_endpoint(local_port)
+    }
+
+    pub(crate) fn restore_broker(&self, broker: &mut crate::types::BrokerNode) {
+        self.shared.restore_broker(broker);
     }
 }
 
@@ -162,6 +167,35 @@ impl Drop for BrokerTunnel {
 }
 
 impl ProxyShared {
+    fn restore_broker(&self, broker: &mut crate::types::BrokerNode) {
+        let Ok(local) = u16::try_from(broker.port) else {
+            return;
+        };
+        if let Some((host, port)) = self.real_endpoint(local) {
+            broker.tunnel_dial = Some(self.last_dial(&host, port).unwrap_or("unobserved"));
+            broker.host = host;
+            broker.port = i32::from(port);
+        }
+    }
+
+    fn last_dial(&self, host: &str, port: u16) -> Option<&'static str> {
+        self.dials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(host.to_owned(), port))
+            .copied()
+    }
+
+    /// Real broker `(host, port)` for a local proxy listener port — used to show
+    /// the actual broker address instead of the rewritten `127.0.0.1:<local>`.
+    fn real_endpoint(&self, local_port: u16) -> Option<(String, u16)> {
+        self.reverse
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&local_port)
+            .cloned()
+    }
+
     /// Local listener port forwarding to real broker `host:port` (created once).
     async fn ensure_listener(self: &Arc<Self>, host: &str, port: u16) -> Result<u16> {
         let key = (host.to_string(), port);
@@ -264,12 +298,21 @@ fn handle_conn(
     dial_permit: Option<OwnedSemaphorePermit>,
 ) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
     Box::pin(async move {
+        let record = |result: &'static str| {
+            shared
+                .dials
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((host.clone(), port), result);
+        };
         let socks = tokio::time::timeout(
             dial_timeout,
             Socks5Stream::connect(shared.socks_addr, (host.as_str(), port)),
         )
         .await
+        .inspect_err(|_| record("socks_timeout"))
         .map_err(|_| Error::Upstream(format!("socks dial {host}:{port} timed out")))?
+        .inspect_err(|_| record("socks_failed"))
         .map_err(|e| Error::Upstream(format!("socks dial {host}:{port}: {e}")))?;
 
         if shared.uses_tls {
@@ -281,8 +324,11 @@ fn handle_conn(
                 .map_err(|_| Error::Invalid(format!("invalid broker hostname: {host}")))?;
             let tls = tokio::time::timeout(dial_timeout, connector.connect(server_name, socks))
                 .await
+                .inspect_err(|_| record("tls_timeout"))
                 .map_err(|_| Error::Upstream(format!("broker tls handshake {host} timed out")))?
+                .inspect_err(|_| record("tls_failed"))
                 .map_err(|e| Error::Upstream(format!("broker tls handshake {host}: {e}")))?;
+            record("connected");
             drop(dial_permit);
             // Zero-lock split on the client TCP stream (`into_split`), avoiding
             // `tokio::io::split`'s BiLock mutex on every read/write.
@@ -290,6 +336,7 @@ fn handle_conn(
             let (br, bw) = tokio::io::split(tls);
             pump_halves(cr, cw, br, bw, shared).await
         } else {
+            record("connected");
             drop(dial_permit);
             // Zero-lock split on both client and raw SOCKS5 TCP streams.
             let (cr, cw) = client.into_split();
@@ -657,6 +704,7 @@ mod tests {
             tls: None,
             endpoints: AsyncMutex::new(HashMap::new()),
             reverse: Mutex::new(HashMap::new()),
+            dials: Mutex::new(HashMap::new()),
             handles: Mutex::new(Vec::new()),
             sem: Arc::new(Semaphore::new(MAX_INFLIGHT_CONNS)),
         });
@@ -711,6 +759,7 @@ mod tests {
             tls: None,
             endpoints: AsyncMutex::new(HashMap::new()),
             reverse: Mutex::new(HashMap::new()),
+            dials: Mutex::new(HashMap::new()),
             handles: Mutex::new(Vec::new()),
             sem: Arc::new(Semaphore::new(MAX_INFLIGHT_CONNS)),
         });
@@ -819,6 +868,7 @@ mod tests {
             tls: None,
             endpoints: AsyncMutex::new(HashMap::new()),
             reverse: Mutex::new(HashMap::new()),
+            dials: Mutex::new(HashMap::new()),
             handles: Mutex::new(Vec::new()),
             sem: sem.clone(),
         });
@@ -873,6 +923,7 @@ mod tests {
             tls: None,
             endpoints: AsyncMutex::new(HashMap::new()),
             reverse: Mutex::new(HashMap::new()),
+            dials: Mutex::new(HashMap::new()),
             handles: Mutex::new(Vec::new()),
             sem: Arc::new(Semaphore::new(MAX_INFLIGHT_CONNS)),
         });
@@ -885,7 +936,7 @@ mod tests {
 
         let start = Instant::now();
         let res = handle_conn(
-            shared,
+            shared.clone(),
             "broker.internal".into(),
             9094,
             client,
@@ -894,6 +945,35 @@ mod tests {
         )
         .await;
         assert!(res.is_err(), "a hung upstream dial must error, not hang");
+        assert_eq!(
+            shared
+                .dials
+                .lock()
+                .unwrap()
+                .get(&("broker.internal".to_owned(), 9094)),
+            Some(&"socks_timeout")
+        );
+        shared.reverse.lock().unwrap().extend([
+            (11001, ("broker.internal".to_owned(), 9094)),
+            (11002, ("other.internal".to_owned(), 9094)),
+        ]);
+        let mut broker = crate::types::BrokerNode {
+            id: 1,
+            host: "127.0.0.1".into(),
+            port: 11001,
+            rack: None,
+            is_controller: false,
+            partition_leaders: 0,
+            tunnel_dial: None,
+        };
+        shared.restore_broker(&mut broker);
+        assert_eq!(broker.host, "broker.internal");
+        assert_eq!(broker.port, 9094);
+        assert_eq!(broker.tunnel_dial, Some("socks_timeout"));
+        broker.port = 11002;
+        shared.restore_broker(&mut broker);
+        assert_eq!(broker.host, "other.internal");
+        assert_eq!(broker.tunnel_dial, Some("unobserved"));
         assert!(
             start.elapsed() < Duration::from_secs(3),
             "handle_conn must give up promptly (was {:?})",

@@ -23,7 +23,7 @@
 {#if freeMode}
   <label for="{ids}-expr">Expression</label>
   <input dir="ltr" id="{ids}-expr" type="text" class="dc-mono" placeholder="passed == true" value={expr} oninput={(e) => set('expr', e.currentTarget.value)} />
-  <p class="node-hint">Sees the previous step’s output and <code>run.input</code>, <code>run.repos</code>, <code>run.prs</code>.</p>
+  <p class="node-hint">Read input fields directly (for example <code>passed</code>), plus <code>run.input</code>, <code>run.repos</code>, <code>run.prs</code>.</p>
   {#if !expr || parsed}<button type="button" class="btn ghost small dc-switch" onclick={() => (free = false)}>Use a rule instead</button>{/if}
 {:else}
   <label for="{ids}-field">Field</label>
@@ -41,7 +41,7 @@
   <p class="node-hint">Writes <code class="dc-mono">{ruleExpr(rule)}</code></p>
   <button type="button" class="btn ghost small dc-switch" onclick={() => (free = true)}>Write an expression instead</button>
 {/if}
-<p class="node-hint">Outgoing connections marked yes / no follow the result.</p>
+<p class="node-hint">A single previous step supplies input fields directly. With several, use the step ID first. Outgoing Yes and No connections read <code>output.result</code>.</p>
 
 <style>
   .dc-row {

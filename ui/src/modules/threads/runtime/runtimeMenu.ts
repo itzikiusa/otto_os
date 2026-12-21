@@ -15,10 +15,13 @@ import { ui } from '../../../lib/stores/ui.svelte';
 import { uiControl } from '../../../lib/stores/uiControl.svelte';
 import { toasts } from '../../../lib/toast.svelte';
 import { toastError } from '../../../lib/toastError';
-import { closeWithChildrenDialog, openDescendants } from '../threadClosePlan';
+import { closeWithChildrenDialog, openDescendants, previewCloseParentEffects, type CloseParentImpactPreview } from '../threadClosePlan';
 import { threads } from '../threadsStore.svelte';
+import { threadRepos } from '../threadRepos.svelte';
+import { git } from '../../../lib/stores/git.svelte';
 import { phoneHandoff } from '../../../lib/stores/phoneHandoff.svelte';
-import { councilMenuItems } from './councilStore.svelte';
+import { councilMenuItems } from './councilMenu';
+import { mcpAsks } from './mcpAsks.svelte';
 import { mcpServersSheet } from './mcpServersSheet.svelte';
 import { runtimeThreads } from './runtimeThreads.svelte';
 import { runtimeViews } from './runtimeView.svelte';
@@ -194,13 +197,57 @@ async function renameThread(id: string): Promise<void> {
   }
 }
 
+/** Build the live child impact preview & close dialog from current runtime
+ *  state (pending runtime/MCP approvals, running turns, dirty worktrees),
+ *  strictly scoping to `id`'s descendants and excluding siblings (OT-03.24). */
+export function buildLiveCloseDialog(
+  id: string,
+  title: string,
+  allRows: readonly { id: string; title?: string; status: string; cwd?: string | null; workspace_id?: string | null; meta?: Record<string, unknown> | null }[],
+  deps?: {
+    pendingApprovalsFor?: (childId: string) => number;
+    isDirtyWorktree?: (child: { cwd?: string | null; workspace_id?: string | null; meta?: Record<string, unknown> | null }) => boolean;
+  },
+): {
+  kids: typeof allRows[number][];
+  preview: CloseParentImpactPreview;
+  dialog: ReturnType<typeof closeWithChildrenDialog>;
+} {
+  const enriched = allRows.map((r) => {
+    const pending = deps?.pendingApprovalsFor ? deps.pendingApprovalsFor(r.id) : 0;
+    const dirty = deps?.isDirtyWorktree ? deps.isDirtyWorktree(r) : false;
+    return {
+      ...r,
+      pending_approvals: pending,
+      dirty_worktree: dirty,
+    };
+  });
+  const kids = openDescendants(enriched, id);
+  const preview = previewCloseParentEffects(enriched, id, title);
+  const dialog = closeWithChildrenDialog(title, kids.length, preview);
+  return { kids, preview, dialog };
+}
+
 async function closeThread(id: string): Promise<void> {
   const title = runtimeThreads.get(id)?.title ?? 'this thread';
-  const kids = openDescendants(Object.values(runtimeThreads.byId), id);
+  const allRows = Object.values(runtimeThreads.byId);
+  const { kids, dialog } = buildLiveCloseDialog(id, title, allRows, {
+    pendingApprovalsFor: (childId) => {
+      const proj = runtimeViews.projections[childId];
+      const runtimePending = proj ? proj.requests.filter((r) => r.status === 'pending').length : 0;
+      const mcpPending = mcpAsks.rows(childId).length;
+      return runtimePending + mcpPending;
+    },
+    isDirtyWorktree: (child) => {
+      if (child.meta?.dirty_worktree === true) return true;
+      if (!child.cwd) return false;
+      const repo = threadRepos.repoFor(child.cwd, child.workspace_id ?? undefined);
+      return repo ? (git.statusById[repo.id]?.changes?.length ?? 0) > 0 : false;
+    },
+  });
   let ids = [id];
   if (kids.length > 0) {
-    const d = closeWithChildrenDialog(title, kids.length);
-    const { value } = await confirmer.choose(d.message, { title: d.title, options: d.options });
+    const { value } = await confirmer.choose(dialog.message, { title: dialog.title, options: dialog.options });
     if (!value) return;
     // Children first, so none of them reports back into a closing parent.
     if (value === 'all') ids = [...kids.map((k) => k.id).reverse(), id];

@@ -89,6 +89,7 @@
     findAdjacentUserTurn,
     flashUserTurnBubble,
   } from './conversationScrollHelpers';
+  import { conversationTurnFocus } from './conversationTurnFocus.svelte';
 
   let {
     sessionId,
@@ -427,6 +428,7 @@
   });
   function jumpTo(i: number): void {
     if (!hits.length) return;
+    turnFocus.clear();
     hitIdx = ((i % hits.length) + hits.length) % hits.length;
     const id = hits[hitIdx];
     ctx.revealId = id;
@@ -438,6 +440,7 @@
       reading.release();
     });
   }
+  const turnFocus = conversationTurnFocus({ get sessionId() { return sessionId; }, get conv() { return conv; }, get listEl() { return listEl; }, allGroups, reveal: (idx, id) => { ctx.revealId = id; reading.reveal(idx); }, release: () => reading.release(), loadEarlier: () => void loadEarlier() });
 
   // ---- jump between your prompts (⌥↑ / ⌥↓) ------------------------------------
   /** Scroll to the previous (-1) / next (+1) of YOUR messages relative to the
@@ -726,7 +729,7 @@
           active={alive && !hasLater && i === displayItems.length - 1 && item.role === 'assistant'}
           waiting={waiting && i === displayItems.length - 1}
           hit={!!searchQ && hitSet.has(item.id)}
-          current={item.id === currentHit}
+          current={item.id === currentHit || item.id === turnFocus.focusedId}
           quiet={surface === 'threads'} showModel={surface !== 'threads' || modelShownAt[i]}
         />
       {/each}

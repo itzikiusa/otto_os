@@ -18,7 +18,7 @@
 //!   (`kept_running` / `suspended`), so the UI can say "Otto restarted — N kept
 //!   running, M suspended" once per boot id.
 
-use std::sync::{LazyLock, OnceLock};
+use std::sync::OnceLock;
 
 static ALT_LOOPBACK_BASE: OnceLock<String> = OnceLock::new();
 
@@ -108,12 +108,8 @@ pub(crate) fn network_identity(port: Option<u16>) -> (Option<String>, Option<Str
     )
 }
 
-static BOOT_ID: LazyLock<String> = LazyLock::new(otto_core::new_id);
-
-/// This daemon process's boot id (stable for its lifetime).
-pub fn boot_id() -> &'static str {
-    BOOT_ID.as_str()
-}
+/// The event writer and the HTTP handshake share one process generation.
+pub use otto_events::protocol::boot_id;
 
 /// What the boot restore did (review A4): sessions re-adopted from their PTY
 /// holders vs sessions that lost their process with the previous daemon.

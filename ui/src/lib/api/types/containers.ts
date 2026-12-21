@@ -101,6 +101,9 @@ export interface VmResources {
 
 /** `GET /containers/status` response. */
 export interface ContainersStatusResp {
+  target?: string;
+  host_cpus?: number | null;
+  host_memory_bytes?: number | null;
   available: boolean;
   error?: string | null;
   active_context: string;
@@ -151,6 +154,7 @@ export interface ContainerSummary {
   labels: Record<string, string>;
   networks: string[];
   mounts_count: number;
+  volume_names?: string[];
 }
 
 /** Compose project rollup derived from container labels. */
@@ -190,6 +194,7 @@ export interface MountInfo {
 
 /** Network attachment on a container detail view. */
 export interface NetworkAttachment {
+  aliases?: string[];
   name: string;
   network_id: string;
   ip_address: string;
@@ -199,6 +204,10 @@ export interface NetworkAttachment {
 
 /** `GET /containers/{id}` response. */
 export interface ContainerDetail {
+  restart_count?: number;
+  health_checks?: { end: string; exit_code: number | null }[];
+  cpu_limit?: number | null;
+  process_user?: string;
   id: string;
   short_id: string;
   name: string;
@@ -347,6 +356,9 @@ export interface ImagesListResp {
 
 /** `GET /containers/images/{id}` response: what a local image declares (never its env). */
 export interface ImageInspectResp {
+  architecture?: string | null;
+  layers?: string[];
+  env_keys?: string[];
   id: string;
   /** `Config.ExposedPorts` keys such as `27017/tcp`, sorted by port. */
   exposed_ports: string[];
@@ -457,3 +469,23 @@ export interface PullStreamEvent {
   digest?: string | null;
   error?: string | null;
 }
+
+export interface ContainerInsights {
+  id: string;
+  current_image: string | null;
+  overrides: string[] | null;
+  listeners: { port: number; protocol: string; pid: number; process: string; binding: string }[] | null;
+}
+export interface LayerSharing {
+  id: string;
+  total: number;
+  shared: Record<string, string[]>;
+  unknown: number;
+}
+export type PruneScope = 'system' | 'images' | 'volumes' | 'networks';
+export interface PrunePlan {
+  fingerprint: string;
+  rows: { kind: string; id: string; name: string; owner: string; keep: string | null }[];
+}
+export interface EngineEvents { until: number; changed: string[]; missed: boolean }
+export interface DiskUsage { layers: Record<string, number>; volumes: Record<string, number> }

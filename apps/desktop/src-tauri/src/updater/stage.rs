@@ -277,6 +277,95 @@ pub fn bundle_version(app: &Path) -> Result<String, String> {
 /// app's supervisor installs (~94 % of the bundle), measured from the running
 /// bundle, plus a margin. The old app moves to the rollback copy, which only
 /// replaces the one before it.
+/// Combined free-space requirement breakdown showing staging, daemon install,
+/// rollback copy, and critical draft reserve together (OT-38.14).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SpaceRequirementBreakdown {
+    pub archive_bytes: u64,
+    pub staged_unpacked_bytes: u64,
+    pub daemon_install_bytes: u64,
+    pub rollback_copy_bytes: u64,
+    pub critical_reserve_bytes: u64,
+    pub total_required_bytes: u64,
+    pub available_bytes: Option<u64>,
+    pub capacity_known: bool,
+    pub shortfall_bytes: u64,
+    pub sufficient: bool,
+    pub summary: String,
+}
+
+/// Compute the combined free-space requirement for staging the incoming update
+/// AND preserving the rollback copy alongside the critical state reserve
+/// (OT-38.14). Distinguishes unknown disk availability (`capacity_known: false`,
+/// `sufficient: false`) from verified sufficient space.
+pub fn space_requirement_breakdown(
+    current_app: &Path,
+    archive_bytes: Option<u64>,
+    available_bytes: Option<u64>,
+) -> SpaceRequirementBreakdown {
+    let bundle_bytes = tree_size(current_app).max(400 * 1024 * 1024);
+    let archive = archive_bytes.unwrap_or(140 * 1024 * 1024);
+    let staged_unpacked_bytes = bundle_bytes;
+    let daemon_install_bytes = (bundle_bytes * 94) / 100;
+    let rollback_copy_bytes = bundle_bytes;
+    let critical_reserve_bytes = super::fetch::DEFAULT_CRITICAL_RESERVE_BYTES;
+    let total_required_bytes = archive
+        .saturating_add(staged_unpacked_bytes)
+        .saturating_add(daemon_install_bytes)
+        .saturating_add(rollback_copy_bytes)
+        .saturating_add(critical_reserve_bytes);
+
+    let capacity_known = available_bytes.is_some();
+    let (shortfall_bytes, sufficient) = match available_bytes {
+        Some(avail) => (
+            total_required_bytes.saturating_sub(avail),
+            avail >= total_required_bytes,
+        ),
+        None => (0, false),
+    };
+    let gb = |b: u64| b as f64 / 1e9;
+    let summary = match available_bytes {
+        Some(avail) if sufficient => format!(
+            "{:.2} GB free covers {:.2} GB total (staging {:.2} GB + rollback {:.2} GB + critical reserve {:.2} GB).",
+            gb(avail),
+            gb(total_required_bytes),
+            gb(archive.saturating_add(staged_unpacked_bytes).saturating_add(daemon_install_bytes)),
+            gb(rollback_copy_bytes),
+            gb(critical_reserve_bytes),
+        ),
+        Some(avail) => format!(
+            "Need {:.2} GB more free space ({:.2} GB free; {:.2} GB required for staging {:.2} GB + rollback {:.2} GB + reserve {:.2} GB).",
+            gb(shortfall_bytes),
+            gb(avail),
+            gb(total_required_bytes),
+            gb(archive.saturating_add(staged_unpacked_bytes).saturating_add(daemon_install_bytes)),
+            gb(rollback_copy_bytes),
+            gb(critical_reserve_bytes),
+        ),
+        None => format!(
+            "Free space unavailable — requires {:.2} GB total for staging ({:.2} GB), rollback ({:.2} GB), and local state reserve ({:.2} GB).",
+            gb(total_required_bytes),
+            gb(archive.saturating_add(staged_unpacked_bytes).saturating_add(daemon_install_bytes)),
+            gb(rollback_copy_bytes),
+            gb(critical_reserve_bytes),
+        ),
+    };
+
+    SpaceRequirementBreakdown {
+        archive_bytes: archive,
+        staged_unpacked_bytes,
+        daemon_install_bytes,
+        rollback_copy_bytes,
+        critical_reserve_bytes,
+        total_required_bytes,
+        available_bytes,
+        capacity_known,
+        shortfall_bytes,
+        sufficient,
+        summary,
+    }
+}
+
 pub fn needed_bytes(current_app: &Path) -> u64 {
     2 * tree_size(current_app).max(400 * 1024 * 1024) + DISK_MARGIN
 }
@@ -293,19 +382,51 @@ fn tree_size(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// Free bytes on the volume holding `path`.
+/// Free bytes on the volume holding `path` (walking up to the nearest existing
+/// ancestor when `path` does not exist yet).
 pub fn free_bytes(path: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
-    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let existing = path.ancestors().find(|p| p.exists())?;
+    let c = std::ffi::CString::new(existing.as_os_str().as_bytes()).ok()?;
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: `c` is a valid NUL-terminated path and `st` a writable statfs.
-    (unsafe { libc::statfs(c.as_ptr(), &mut st) } == 0).then(|| st.f_bavail * st.f_bsize as u64)
+    (unsafe { libc::statfs(c.as_ptr(), &mut st) } == 0)
+        .then(|| st.f_bavail.saturating_mul(st.f_bsize as u64))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::updater::testkit::{tar_gz, Kit, TarEntry};
+
+    #[test]
+    fn space_requirement_breakdown_combines_staging_rollback_and_reserve() {
+        let dir = tmp("space");
+        let missing_bundle = dir.join("Missing.app");
+        let tight = space_requirement_breakdown(
+            &missing_bundle,
+            Some(150 * 1024 * 1024),
+            Some(1_000 * 1024 * 1024),
+        );
+        assert!(!tight.sufficient);
+        assert!(tight.shortfall_bytes > 0);
+        assert_eq!(tight.staged_unpacked_bytes, 400 * 1024 * 1024);
+        assert_eq!(tight.rollback_copy_bytes, 400 * 1024 * 1024);
+        assert_eq!(
+            tight.critical_reserve_bytes,
+            super::super::fetch::DEFAULT_CRITICAL_RESERVE_BYTES
+        );
+        assert!(tight.summary.contains("rollback"), "{}", tight.summary);
+
+        let ample = space_requirement_breakdown(
+            &missing_bundle,
+            Some(150 * 1024 * 1024),
+            Some(4 * 1024 * 1024 * 1024),
+        );
+        assert!(ample.sufficient);
+        assert_eq!(ample.shortfall_bytes, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn paths_must_stay_in_the_bundle() {

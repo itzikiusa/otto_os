@@ -320,6 +320,21 @@ fn build_cargo_runner_cmd(
     filter: Option<&str>,
 ) -> (String, Vec<String>) {
     let prog = cmd_opt.unwrap_or("cargo").to_string();
+    // Preserve `cargo nextest ...` verbatim if passed via a CargoTest config.
+    if is_test && args.first().map(String::as_str) == Some("nextest") {
+        let mut out = vec![args.remove(0)];
+        if args.first().map(String::as_str) == Some("run") {
+            out.push(args.remove(0));
+        }
+        out.extend(build_flags);
+        if let Some(f) = filter {
+            if !args.iter().any(|a| a == f) {
+                args.insert(0, f.to_string());
+            }
+        }
+        out.extend(args);
+        return (prog, out);
+    }
     let sub = if is_test { "test" } else { "run" };
     if args.first().map(String::as_str) == Some(sub) {
         args.remove(0);

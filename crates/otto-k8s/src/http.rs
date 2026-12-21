@@ -106,6 +106,8 @@ pub struct ResourcesQuery {
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ResourceQuery {
+    #[serde(default)]
+    pub budgets: bool,
     pub kind: String,
     pub ns: Option<String>,
     pub name: String,
@@ -1155,18 +1157,41 @@ async fn resource_detail(
     let c = Clusters::new(&ctx).get(&id).await?;
     let k = clusters::kubectl_for(&ctx, &c).await?;
     let gw = crate::list_gateway::get(c.id.as_str(), &k).await;
-    Ok(Json(
-        resources::detail_sections(
-            &k,
-            gw.as_deref(),
+    let mut detail = resources::detail_sections(
+        &k,
+        gw.as_deref(),
+        kind,
+        q.ns.as_deref(),
+        q.name.trim(),
+        sections,
+        q.uid.as_deref(),
+    )
+    .await?;
+    if let Some((renew, expires)) = crate::eks_token::deadlines(&c) {
+        detail["renew_at"] = json!(renew);
+        if let Some(t) = expires {
+            detail["credential_expires_at"] = json!(t);
+        }
+    }
+    if q.budgets
+        && sections.manifest
+        && matches!(
             kind,
-            q.ns.as_deref(),
-            q.name.trim(),
-            sections,
-            q.uid.as_deref(),
+            Kind::Deployments | Kind::Statefulsets | Kind::Daemonsets | Kind::Rollouts
         )
-        .await?,
-    ))
+    {
+        let ns = q.ns.as_deref().unwrap_or_default();
+        resources::validate_name("namespace", ns)?;
+        if crate::access::allowed(&ctx.pool(), &user, &id, "resources_view", Some(ns)).await? {
+            if let Ok(list) = k
+                .json(["get", "poddisruptionbudgets.policy", "-n", ns, "-o", "json"])
+                .await
+            {
+                detail["budgets"] = json!(resources::budgets_for(&detail["manifest"], &list));
+            }
+        }
+    }
+    Ok(Json(detail))
 }
 
 async fn pod_containers(

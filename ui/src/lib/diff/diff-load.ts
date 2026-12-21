@@ -69,6 +69,102 @@ const PR_TTL_MS = 60_000;
 const PR_MAX_ENTRIES = 8;
 const PR_MAX_BYTES = 48 * 1024 * 1024;
 
+export interface PrDiffRevisionExpectation {
+  headSha?: string | null;
+  baseSha?: string | null;
+}
+
+export interface DiffEnvelopeMismatch {
+  kind: 'head_mismatch' | 'base_mismatch' | 'both_mismatch';
+  path: string;
+  expectedHeadSha: string;
+  responseHeadSha: string | null;
+  expectedBaseSha: string | null;
+  responseBaseSha: string | null;
+  message: string;
+}
+
+export class DiffRevisionMismatchError extends Error {
+  readonly mismatch: DiffEnvelopeMismatch;
+  constructor(mismatch: DiffEnvelopeMismatch) {
+    super(mismatch.message);
+    this.name = 'DiffRevisionMismatchError';
+    this.mismatch = mismatch;
+  }
+}
+
+type DiffRespWithMeta = DiffResp & {
+  head_sha?: string | null;
+  base_sha?: string | null;
+  rev?: string | null;
+};
+
+type FileDiffWithMeta = FileDiff & {
+  head_sha?: string | null;
+  base_sha?: string | null;
+  rev?: string | null;
+};
+
+function cleanRevSha(v: unknown): string | null {
+  if (typeof v !== 'string') return null;
+  const t = v.trim();
+  return t.length > 0 ? t : null;
+}
+
+function sameRevSha(a: string, b: string): boolean {
+  const x = a.toLowerCase();
+  const y = b.toLowerCase();
+  return x.length <= y.length ? y.startsWith(x) : x.startsWith(y);
+}
+
+function shortRevSha(sha: string | null): string {
+  return sha ? sha.slice(0, 7) : 'unknown';
+}
+
+/**
+ * Validate a raw `DiffResp` envelope's `head_sha`/`rev` and `base_sha` against
+ * the pinned PR revision BEFORE `pick()` and BEFORE inserting into the PR diff
+ * cache (OT-14.26). Falls back to per-file metadata if the envelope omits it.
+ */
+export function validateDiffResponseRevision(
+  resp: DiffResp,
+  path: string,
+  expected: PrDiffRevisionExpectation | null | undefined,
+): DiffEnvelopeMismatch | null {
+  if (!expected) return null;
+  const expHead = cleanRevSha(expected.headSha);
+  const expBase = cleanRevSha(expected.baseSha);
+  if (!expHead && !expBase) return null;
+
+  const env = resp as DiffRespWithMeta;
+  const fileMeta = (fileFor(resp, path) ?? (resp.files.length === 1 ? resp.files[0] : null)) as FileDiffWithMeta | null;
+  const resHead = cleanRevSha(env.head_sha) ?? cleanRevSha(env.rev) ?? cleanRevSha(fileMeta?.head_sha) ?? cleanRevSha(fileMeta?.rev);
+  const resBase = cleanRevSha(env.base_sha) ?? cleanRevSha(fileMeta?.base_sha);
+
+  const headBad = expHead !== null && resHead !== null && !sameRevSha(expHead, resHead);
+  const baseBad = expBase !== null && resBase !== null && !sameRevSha(expBase, resBase);
+  if (!headBad && !baseBad) return null;
+
+  const kind: DiffEnvelopeMismatch['kind'] =
+    headBad && baseBad ? 'both_mismatch' : headBad ? 'head_mismatch' : 'base_mismatch';
+  const message =
+    kind === 'both_mismatch'
+      ? `Provider returned ${path} for head ${shortRevSha(resHead)} / base ${shortRevSha(resBase)}, expected ${shortRevSha(expHead)} / ${shortRevSha(expBase)}. Refusing to display mismatched patch.`
+      : kind === 'head_mismatch'
+        ? `Provider returned ${path} for commit ${shortRevSha(resHead)}, expected PR head ${shortRevSha(expHead)}. Refusing to display stale patch.`
+        : `Provider returned ${path} against base ${shortRevSha(resBase)}, expected base ${shortRevSha(expBase)}. Refusing to display mismatched patch.`;
+
+  return {
+    kind,
+    path,
+    expectedHeadSha: expHead ?? '',
+    responseHeadSha: resHead,
+    expectedBaseSha: expBase,
+    responseBaseSha: resBase,
+    message,
+  };
+}
+
 interface Shared<T> {
   promise: Promise<T>;
   ctl: AbortController;
@@ -78,6 +174,7 @@ interface Shared<T> {
 interface PrEntry {
   at: number;
   head: string;
+  base: string;
   rev: string;
   summary: Shared<DiffResp> | null;
   files: Map<string, Shared<FileDiff | null>>;
@@ -174,18 +271,30 @@ export const onPrWhitespaceChange = prWs.on;
 export const localWs = boolPref('otto_local_ignore_ws');
 const prCacheKey = (repoId: string, num: number, ws: boolean): string => `${repoId}#${num}${ws ? '~ws' : ''}`;
 
-function prEntry(repoId: string, num: number, head?: string | null, ws = false): PrEntry {
+function prEntry(
+  repoId: string,
+  num: number,
+  head?: string | null,
+  ws = false,
+  base?: string | null,
+): PrEntry {
   const key = prCacheKey(repoId, num, ws);
   let e = prCache.get(key);
   const expired = !e || Date.now() - e.at > PR_TTL_MS;
-  if (!e || expired || (head && e.head && e.head !== head)) {
-    const h = head || e?.head || '';
+  const hIn = cleanRevSha(head);
+  const bIn = cleanRevSha(base);
+  const headChanged = !!(hIn && e?.head && !sameRevSha(e.head, hIn));
+  const baseChanged = !!(bIn && e?.base && !sameRevSha(e.base, bIn));
+  if (!e || expired || headChanged || baseChanged) {
+    const h = hIn || (!headChanged ? e?.head : '') || '';
+    const b = bIn || (!headChanged && !baseChanged ? e?.base : '') || '';
     const rev = (h ? `&rev=${encodeURIComponent(h)}` : '') + (ws ? '&ignore_whitespace=true' : '');
-    e = { at: Date.now(), head: h, rev, summary: null, files: new Map(), bytes: 0 };
+    e = { at: Date.now(), head: h, base: b, rev, summary: null, files: new Map(), bytes: 0 };
     prCache.delete(key);
     prCache.set(key, e);
   } else {
-    if (head && !e.head) e.head = head;
+    if (hIn && !e.head) e.head = hIn;
+    if (bIn && !e.base) e.base = bIn;
     prCache.delete(key);
     prCache.set(key, e);
   }
@@ -242,10 +351,27 @@ export function prDiffSummary(
   signal?: AbortSignal,
   head?: string | null,
   ws = false,
+  base?: string | null,
 ): Promise<DiffResp> {
-  const e = prEntry(repoId, num, head, ws);
+  const e = prEntry(repoId, num, head, ws, base);
   if (!e.summary) {
-    const sh = share((sig) => api.get<DiffResp>(`/repos/${repoId}/prs/${num}/diff?summary=true${e.rev}`, sig));
+    const pinnedHead = cleanRevSha(head) ?? (e.head || null);
+    const pinnedBase = cleanRevSha(base) ?? (e.base || null);
+    const sh = share((sig) =>
+      api.get<DiffResp>(`/repos/${repoId}/prs/${num}/diff?summary=true${e.rev}`, sig).then((resp) => {
+        const mismatch = validateDiffResponseRevision(resp, `PR #${num} summary`, {
+          headSha: pinnedHead,
+          baseSha: pinnedBase,
+        });
+        if (mismatch) throw new DiffRevisionMismatchError(mismatch);
+        const env = resp as DiffRespWithMeta;
+        const respHead = cleanRevSha(env.head_sha) ?? cleanRevSha(env.rev);
+        const respBase = cleanRevSha(env.base_sha);
+        if (respHead && !e.head) e.head = respHead;
+        if (respBase && !e.base) e.base = respBase;
+        return resp;
+      }),
+    );
     e.summary = sh;
     const key = prCacheKey(repoId, num, ws);
     sh.promise.then(
@@ -282,13 +408,49 @@ export function prDiffFile(
   full: boolean,
   signal?: AbortSignal,
   ws = false,
+  expected?: PrDiffRevisionExpectation,
 ): Promise<FileDiff | null> {
-  const e = prEntry(repoId, num, undefined, ws);
+  const expHead = cleanRevSha(expected?.headSha);
+  const expBase = cleanRevSha(expected?.baseSha);
+  const e = prEntry(repoId, num, expHead, ws, expBase);
   const key = full ? `${file.path}\u0000full` : file.path;
   let sh = e.files.get(key);
   if (!sh) {
+    const pinnedHead = expHead ?? (e.head || null);
+    const pinnedBase = expBase ?? (e.base || null);
+    const baseQ = pinnedBase ? `&base_rev=${encodeURIComponent(pinnedBase)}` : '';
     const created = share((sig) =>
-      api.get<DiffResp>(`/repos/${repoId}/prs/${num}/diff?${fileQuery(file, full)}${e.rev}`, sig).then((r) => pick(r, file)),
+      api
+        .get<DiffResp>(`/repos/${repoId}/prs/${num}/diff?${fileQuery(file, full)}${e.rev}${baseQ}`, sig)
+        .then(
+          (r) => {
+            // Validate raw envelope metadata against pinned head/base BEFORE pick() and BEFORE caching.
+            const mismatch = validateDiffResponseRevision(r, file.path, {
+              headSha: pinnedHead,
+              baseSha: pinnedBase,
+            });
+            if (mismatch) throw new DiffRevisionMismatchError(mismatch);
+            return pick(r, file);
+          },
+          (err: unknown) => {
+            // Convert daemon 409 "PR changed" revision-pin conflict into a structured
+            // DiffRevisionMismatchError so callers show the mismatch banner and never cache.
+            const status = err && typeof err === 'object' ? (err as { status?: number }).status : undefined;
+            const msg = err instanceof Error ? err.message : String(err ?? '');
+            if (status === 409 && /pr changed|head|base/i.test(msg)) {
+              throw new DiffRevisionMismatchError({
+                kind: 'head_mismatch',
+                path: file.path,
+                expectedHeadSha: pinnedHead ?? '',
+                responseHeadSha: null,
+                expectedBaseSha: pinnedBase,
+                responseBaseSha: null,
+                message: msg,
+              });
+            }
+            throw err;
+          },
+        ),
     );
     created.promise.then(
       (f) => charge(prCacheKey(repoId, num, ws), e, fileDiffBytes(f)),
@@ -305,14 +467,28 @@ export function prDiffFile(
   });
 }
 
-export function prDiffFileLoader(repoId: string, num: number): DiffFileLoader {
-  return (file, { full, signal }) => prDiffFile(repoId, num, file, full, signal, prWs.get());
+export function prDiffFileLoader(
+  repoId: string,
+  num: number,
+  getExpected?: () => PrDiffRevisionExpectation,
+): DiffFileLoader {
+  return (file, { full, signal }) =>
+    prDiffFile(repoId, num, file, full, signal, prWs.get(), getExpected?.());
 }
 
 export function prDiffHead(repoId: string, num: number): string {
   return prCache.get(prCacheKey(repoId, num, prWs.get()))?.head ?? '';
 }
 
-export function notePrHead(repoId: string, num: number, head: string | null | undefined): void {
-  for (const ws of [false, true]) if (head && prCache.has(prCacheKey(repoId, num, ws))) prEntry(repoId, num, head, ws);
+export function notePrHead(
+  repoId: string,
+  num: number,
+  head: string | null | undefined,
+  base?: string | null,
+): void {
+  for (const ws of [false, true]) {
+    if ((head || base) && prCache.has(prCacheKey(repoId, num, ws))) {
+      prEntry(repoId, num, head, ws, base);
+    }
+  }
 }

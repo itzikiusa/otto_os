@@ -5,20 +5,59 @@
   import { nativeBrowserAvailable } from '../../lib/nativeBrowser';
   import LoadState from '../../lib/components/LoadState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
+  import LocalPreviewInspector from './LocalPreviewInspector.svelte';
   import { api } from '../../lib/api/client';
   import type { FsRead } from '../../lib/api/types';
   import { frameDocument, localPath, readFileInput, type FileInput, type LocalDocument } from './localFile';
+  import type { RuntimeCspViolation } from './previewAudit';
 
   let { input, close, navigate, openFile }: { input: FileInput; openFile: (f: File) => void; close: () => void; navigate: (address: string) => void } = $props();
   let draft = $state('');
   let source = $state(false);
   let scripts = $state(false);
+  let compareSplit = $state(false);
   let revision = $state(0);
   let file = $state.raw<LocalDocument>();
   let frame = $state('');
   let error = $state('');
   let scheme = $state<'light' | 'dark' | 'auto'>('auto');
+  let frameInstanceId = $state('');
+  let runtimeViolations = $state.raw<RuntimeCspViolation[]>([]);
   let picker: HTMLInputElement;
+
+  const activeSourceId = $derived(typeof input === 'string' ? input : (file?.name ?? input.name));
+
+  function nextFrameToken(): string {
+    return typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function'
+      ? `csp-${crypto.getRandomValues(new Uint32Array(2)).join('-')}`
+      : `csp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  }
+
+  // Collect observed runtime `securitypolicyviolation` reports strictly bound
+  // to the CURRENT isolated frame instance & file so stale-frame events never
+  // leak across files or reloads (OT-23.21).
+  $effect(() => {
+    const expectedToken = frameInstanceId;
+    const expectedSource = activeSourceId;
+    if (!expectedToken || !scripts) return;
+    const onMessage = (e: MessageEvent): void => {
+      const data = e.data as { ottoPreviewCsp?: unknown; blockedUri?: unknown; effectiveDirective?: unknown } | null;
+      if (!data || data.ottoPreviewCsp !== expectedToken) return;
+      const blockedUri = typeof data.blockedUri === 'string' ? data.blockedUri : '';
+      const effectiveDirective = typeof data.effectiveDirective === 'string' ? data.effectiveDirective : 'CSP';
+      runtimeViolations = [
+        ...runtimeViolations.slice(-49),
+        {
+          sourceId: expectedSource,
+          frameInstanceId: expectedToken,
+          blockedUri,
+          effectiveDirective,
+        },
+      ];
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  });
 
   function readScheme(): 'light' | 'dark' | 'auto' {
     const attr = document.documentElement.dataset.scheme;
@@ -73,6 +112,9 @@
     frame = '';
     source = false;
     scripts = false;
+    compareSplit = false;
+    frameInstanceId = '';
+    runtimeViolations = [];
     error = '';
     const request = new AbortController();
     void readFileInput(selected, address => readPath(address, request.signal)).then(async doc => {
@@ -92,13 +134,48 @@
     return () => { stale = true; request.abort(); };
   });
 
-  async function toggleScripts() {
-    if (scripts) { scripts = false; return; }
+  async function confirmEnableScripts(): Promise<boolean> {
     const current = file;
     const ok = await confirmer.ask('Inline scripts can change this preview. Only continue if you trust the file. External resources stay disabled.', {
       title: 'Run scripts in this preview?', confirmLabel: 'Run scripts',
     });
-    if (ok && current === file && current) scripts = true;
+    return ok && current === file && !!current;
+  }
+
+  async function toggleScripts() {
+    if (scripts) {
+      // Disabling scripts MUST also tear down the interactive split-compare pane
+      // so no `allow-scripts` frame stays running (OT-23.20).
+      scripts = false;
+      compareSplit = false;
+      frameInstanceId = '';
+      runtimeViolations = [];
+      return;
+    }
+    if (await confirmEnableScripts()) {
+      frameInstanceId = nextFrameToken();
+      runtimeViolations = [];
+      scripts = true;
+    }
+  }
+
+  async function toggleCompareSplit() {
+    if (compareSplit) {
+      compareSplit = false;
+      return;
+    }
+    // Starting side-by-side comparison mounts an `allow-scripts` frame and MUST
+    // require the exact same per-file confirmation as "Run scripts…" (OT-23.20).
+    if (!scripts) {
+      if (!(await confirmEnableScripts())) return;
+      frameInstanceId = nextFrameToken();
+      runtimeViolations = [];
+      scripts = true;
+    } else if (!frameInstanceId) {
+      frameInstanceId = nextFrameToken();
+      runtimeViolations = [];
+    }
+    compareSplit = true;
   }
 
   let addressInput: HTMLInputElement;
@@ -151,12 +228,46 @@
       {/if}
     </div>
     {#if file.warning}<div class="warning" use:announceShown={{ text: file.warning }}>{file.warning}</div>{/if}
+    {#if file.kind === 'HTML' && !source && file.text}
+      <LocalPreviewInspector
+        html={file.text}
+        sourceId={activeSourceId}
+        scriptsEnabled={scripts}
+        {compareSplit}
+        {runtimeViolations}
+        activeFrameInstanceId={frameInstanceId}
+        ontogglecompare={() => void toggleCompareSplit()}
+      />
+    {/if}
     {#if !file.text}
       <div class="blank" use:announceShown={{ text: 'This file is empty.' }}>This file is empty.</div>
+    {:else if !source && file.kind === 'HTML' && compareSplit && scripts}
+      <div class="compare-grid" data-testid="preview-compare-split">
+        <div class="compare-pane">
+          <div class="compare-label">Scripts disabled (sandbox="")</div>
+          <iframe
+            sandbox=""
+            title={`${file.name} preview (scripts disabled)`}
+            referrerpolicy="no-referrer"
+            srcdoc={frameDocument(frame, false, false, 'light')}
+          ></iframe>
+        </div>
+        <div class="compare-pane">
+          <div class="compare-label">Sandboxed scripts (allow-scripts)</div>
+          {#key `cmp:${file.name}:${revision}:${frameInstanceId}`}
+            <iframe
+              sandbox="allow-scripts"
+              title={`${file.name} preview (sandboxed scripts)`}
+              referrerpolicy="no-referrer"
+              use:interactive={frameDocument(frame, true, false, 'light', frameInstanceId)}
+            ></iframe>
+          {/key}
+        </div>
+      </div>
     {:else if !source && (file.kind === 'HTML' || file.kind === 'Markdown')}
-      {#key `${scripts}:${file.kind === 'Markdown' ? scheme : 'html'}`}
+      {#key `${scripts}:${file.kind === 'Markdown' ? scheme : 'html'}:${frameInstanceId}`}
         {#if scripts}
-          <iframe sandbox="allow-scripts" title={`${file.name} preview`} referrerpolicy="no-referrer" use:interactive={frameDocument(frame, true, false)}></iframe>
+          <iframe sandbox="allow-scripts" title={`${file.name} preview`} referrerpolicy="no-referrer" use:interactive={frameDocument(frame, true, false, 'light', frameInstanceId)}></iframe>
         {:else}
         <iframe
           class:markdown={file.kind === 'Markdown'}
@@ -186,6 +297,10 @@
   .blank { margin: auto; padding: var(--sp-4); text-align: center; overflow-wrap: anywhere; }
   .warning { padding: var(--sp-2) var(--sp-3); font-size: var(--fs-s); color: var(--warning); background: var(--warning-soft); overflow-wrap: anywhere; }
   .source-view, iframe { flex: 1; min-block-size: 0; inline-size: 100%; margin: 0; border: 0; }
+  .compare-grid { flex: 1; min-block-size: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 1px; background: var(--border); }
+  .compare-pane { display: flex; flex-direction: column; min-block-size: 0; background: var(--bg); }
+  .compare-label { padding-block: 4px; padding-inline: 10px; font-size: var(--fs-xs); font-weight: 500; color: var(--text-dim); background: var(--surface); border-block-end: 1px solid var(--separator); }
+  @media (max-width: 640px) { .compare-grid { grid-template-columns: 1fr; } }
   .source-view { box-sizing: border-box; overflow: auto; max-inline-size: 100%; }
   .source-view:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
   pre { box-sizing: border-box; margin: 0; padding: var(--sp-4); font-size: var(--fs-m); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; max-inline-size: 100%; }

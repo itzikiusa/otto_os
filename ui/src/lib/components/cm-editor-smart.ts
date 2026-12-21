@@ -6,8 +6,12 @@ import { indentWithTab } from '@codemirror/commands';
 import { indentUnit } from '@codemirror/language';
 import { EditorSelection, EditorState, Prec, StateEffect, StateField, type Extension } from '@codemirror/state';
 import { EditorView, keymap } from '@codemirror/view';
-import { IDE_CURSOR_POS_KEY, isSecretIdePath } from './cm-ide-drafts.ts';
-import { safeJsonParse } from '../safeJson.ts';
+import {
+  clearIdeViewPositions,
+  getIdeViewPosition,
+  MAX_IDE_VIEW_POSITIONS,
+  saveIdeViewPosition,
+} from './cm-editor-view-position.ts';
 import {
   clampSelectionToDoc,
   computeMinimalTextUpdate,
@@ -16,7 +20,16 @@ import {
   langExtOf,
 } from './cm-editor-helpers.ts';
 
-export { clampSelectionToDoc, computeMinimalTextUpdate, extOf, langExtOf };
+export {
+  clampSelectionToDoc,
+  clearIdeViewPositions,
+  computeMinimalTextUpdate,
+  extOf,
+  getIdeViewPosition,
+  langExtOf,
+  MAX_IDE_VIEW_POSITIONS,
+  saveIdeViewPosition,
+};
 
 export function useTabsForLang(filePath: string, hint?: string): boolean {
   const ext = extOf(filePath);
@@ -118,7 +131,11 @@ export function toggleTabMovesFocus(view: EditorView): boolean {
   return true;
 }
 
-export function createSmartIndentExtension(getUnit: () => string, getLang: () => string): Extension {
+export function createSmartIndentExtension(
+  getUnit: () => string,
+  getLang: () => string,
+  getFilePath?: () => string | null,
+): Extension {
   const unit = getUnit();
   const tabWidth = unit === '\t' ? 4 : Math.max(1, unit.length);
 
@@ -182,12 +199,45 @@ export function createSmartIndentExtension(getUnit: () => string, getLang: () =>
     return true;
   });
 
+  const pasteIndentObserver = EditorView.updateListener.of((update) => {
+    if (!update.docChanged || typeof window === 'undefined') return;
+    const pasteTr = update.transactions.find((tr) => tr.isUserEvent('input.paste'));
+    if (!pasteTr) return;
+    let firstInsertLine = 0;
+    const fragments: string[] = [];
+    pasteTr.changes.iterChanges((_fromA, _toA, fromB, _toB, inserted) => {
+      const text = inserted.toString();
+      if (!text) return;
+      if (firstInsertLine === 0) {
+        firstInsertLine = update.state.doc.lineAt(Math.max(0, Math.min(update.state.doc.length, fromB))).number;
+      }
+      fragments.push(text);
+    });
+    if (firstInsertLine === 0 || fragments.length === 0) return;
+    const editorPath =
+      getFilePath?.() ||
+      update.view.dom.closest('[data-editor-path]')?.getAttribute('data-editor-path') ||
+      null;
+    window.dispatchEvent(
+      new CustomEvent('otto:ide-editor-paste', {
+        detail: {
+          path: editorPath,
+          beforeDocumentText: update.startState.doc.toString(),
+          afterDocumentText: update.state.doc.toString(),
+          pastedFragment: fragments.join('\n'),
+          insertStartLine: firstInsertLine,
+        },
+      }),
+    );
+  });
+
   return [
     EditorState.tabSize.of(tabWidth),
     indentUnit.of(unit),
     tabMovesFocusField,
     enterBinding,
     closeDedentHandler,
+    pasteIndentObserver,
     keymap.of([
       { key: 'Ctrl-m', run: toggleTabMovesFocus },
       {
@@ -197,145 +247,6 @@ export function createSmartIndentExtension(getUnit: () => string, getLang: () =>
       },
     ]),
   ];
-}
-
-export const MAX_IDE_VIEW_POSITIONS = 300;
-const keptViewPositions = new Map<string, { anchor: number; head: number; scrollTop: number }>();
-let hydratedSessionPositions = false;
-let cursorPersistTimer: ReturnType<typeof setTimeout> | null = null;
-
-function viewPosKey(rootPath: string, filePath: string): string {
-  const normRoot = (rootPath ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
-  const normFile = filePath.split('?')[0].replace(/\\/g, '/');
-  return `${normRoot}::${normFile}`;
-}
-
-function defaultSessionStore(): Storage | null {
-  try {
-    return typeof sessionStorage !== 'undefined' ? sessionStorage : null;
-  } catch {
-    return null;
-  }
-}
-
-function ensureSessionPositionsLoaded(storage?: Storage | null): void {
-  if (hydratedSessionPositions && !storage) return;
-  const store = storage ?? defaultSessionStore();
-  if (!storage) hydratedSessionPositions = true;
-  if (!store) return;
-  try {
-    const raw = store.getItem(IDE_CURSOR_POS_KEY);
-    if (!raw) return;
-    const parsed = safeJsonParse<
-      | Array<[string, [number, number, number]]>
-      | Record<string, { anchor?: number; head?: number; scrollTop?: number }>
-      | null
-    >(raw, null);
-    if (Array.isArray(parsed)) {
-      for (const entry of parsed) {
-        if (!Array.isArray(entry) || typeof entry[0] !== 'string' || !Array.isArray(entry[1])) continue;
-        const [a, h, s] = entry[1];
-        if (!keptViewPositions.has(entry[0])) {
-          keptViewPositions.set(entry[0], {
-            anchor: Math.max(0, Number(a) || 0),
-            head: Math.max(0, Number(h) || 0),
-            scrollTop: Math.max(0, Number(s) || 0),
-          });
-        }
-      }
-    } else if (parsed && typeof parsed === 'object') {
-      for (const [k, v] of Object.entries(parsed)) {
-        if (v && typeof v === 'object' && !keptViewPositions.has(k)) {
-          keptViewPositions.set(k, {
-            anchor: Math.max(0, Number(v.anchor) || 0),
-            head: Math.max(0, Number(v.head) || 0),
-            scrollTop: Math.max(0, Number(v.scrollTop) || 0),
-          });
-        }
-      }
-    }
-  } catch {
-    /* ignore malformed sessionStorage */
-  }
-}
-
-function flushSessionPositions(storage?: Storage | null): void {
-  const store = storage ?? defaultSessionStore();
-  if (!store) return;
-  try {
-    const compact: Array<[string, [number, number, number]]> = [];
-    for (const [k, v] of keptViewPositions) {
-      compact.push([k, [v.anchor, v.head, Math.round(v.scrollTop)]]);
-    }
-    store.setItem(IDE_CURSOR_POS_KEY, JSON.stringify(compact));
-  } catch {
-    /* ignore quota errors */
-  }
-}
-
-export function saveIdeViewPosition(
-  rootPath: string,
-  filePath: string,
-  pos: { anchor: number; head: number; scrollTop: number },
-  opts?: { immediate?: boolean; storage?: Storage | null },
-): void {
-  if (!filePath || filePath.startsWith('untitled:') || isSecretIdePath(filePath)) return;
-  ensureSessionPositionsLoaded(opts?.storage);
-  const key = viewPosKey(rootPath, filePath);
-  keptViewPositions.delete(key);
-  keptViewPositions.set(key, {
-    anchor: Math.max(0, Math.trunc(pos.anchor || 0)),
-    head: Math.max(0, Math.trunc(pos.head || 0)),
-    scrollTop: Math.max(0, pos.scrollTop || 0),
-  });
-  while (keptViewPositions.size > MAX_IDE_VIEW_POSITIONS) {
-    const oldest = keptViewPositions.keys().next().value;
-    if (oldest === undefined) break;
-    keptViewPositions.delete(oldest);
-  }
-  if (opts?.storage || opts?.immediate) {
-    if (cursorPersistTimer !== null) {
-      clearTimeout(cursorPersistTimer);
-      cursorPersistTimer = null;
-    }
-    flushSessionPositions(opts?.storage);
-    return;
-  }
-  if (cursorPersistTimer === null) {
-    cursorPersistTimer = setTimeout(() => {
-      cursorPersistTimer = null;
-      flushSessionPositions();
-    }, 180);
-  }
-}
-
-export function getIdeViewPosition(
-  rootPath: string,
-  filePath: string,
-  storage?: Storage | null,
-): { anchor: number; head: number; scrollTop: number } | null {
-  if (!filePath || filePath.startsWith('untitled:') || isSecretIdePath(filePath)) return null;
-  ensureSessionPositionsLoaded(storage);
-  const key = viewPosKey(rootPath, filePath);
-  const hit = keptViewPositions.get(key);
-  if (!hit) return null;
-  keptViewPositions.delete(key);
-  keptViewPositions.set(key, hit);
-  return { ...hit };
-}
-
-export function clearIdeViewPositions(storage?: Storage | null): void {
-  if (cursorPersistTimer !== null) {
-    clearTimeout(cursorPersistTimer);
-    cursorPersistTimer = null;
-  }
-  keptViewPositions.clear();
-  const store = storage ?? defaultSessionStore();
-  try {
-    store?.removeItem(IDE_CURSOR_POS_KEY);
-  } catch {
-    /* ignore */
-  }
 }
 
 export function attachScrollPositionTracker(
@@ -354,10 +265,4 @@ export function attachScrollPositionTracker(
   };
   view.scrollDOM.addEventListener('scroll', onScroll, { passive: true });
   return () => view.scrollDOM.removeEventListener('scroll', onScroll);
-}
-
-if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-  window.addEventListener('otto:ide-storage-cleared', () => {
-    keptViewPositions.clear();
-  });
 }

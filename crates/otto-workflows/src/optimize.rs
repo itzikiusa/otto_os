@@ -12,6 +12,8 @@
 //! order of outward steps and the never-change list); one that fails is
 //! listed under "Not offered" with the reason.
 
+mod observed;
+
 use crate::context::slug;
 use crate::graph::{ancestors, topo_order};
 use otto_core::workflows::{
@@ -71,6 +73,10 @@ pub struct OptimizeChange {
     pub preselected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saving_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excess_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparable_runs: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -159,7 +165,12 @@ pub fn plan(wf: &Workflow, history: &[WorkflowRun], opts: &Options<'_>) -> Optim
     let built = build(&wf.graph, history, opts);
     let est = estimate(&wf.graph, &built, history, opts.max_parallel_steps);
     let mut changes = built.offered.clone();
+    let observed = observed::excess_ms(wf, history);
     for c in &mut changes {
+        if let Some((ms, count)) = c.nodes.first().and_then(|id| observed.get(id)) {
+            c.excess_ms = Some(*ms);
+            c.comparable_runs = Some(*count);
+        }
         c.saving_ms = est.savings.get(&c.id).copied();
     }
     OptimizeDraft {
@@ -366,6 +377,8 @@ fn detect(
                     effect,
                     preselected,
                     saving_ms: None,
+                    excess_ms: None,
+                    comparable_runs: None,
                 },
                 edit,
             })
@@ -926,6 +939,8 @@ fn parallel_candidates(g: &WorkflowGraph) -> Vec<Candidate> {
                     effect: Effect::MayChangeOutput,
                     preselected: true,
                     saving_ms: None,
+                    excess_ms: None,
+                    comparable_runs: None,
                 },
                 edit: Edit::Parallel { node: id.clone() },
             })

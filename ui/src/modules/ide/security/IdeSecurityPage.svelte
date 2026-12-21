@@ -1,5 +1,6 @@
 <script lang="ts">
-  import SecurityFirstReport from './SecurityFirstReport.svelte'; import { formatDate, formatDateTime } from '../../../lib/intlCache';
+  import SecurityFirstReport from './SecurityFirstReport.svelte';
+  import { day, when } from './securityReportLabels';
   import { reportOpener, type ReportView } from './reportEditor';
   import { onMount, untrack } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
@@ -8,8 +9,6 @@
   import { pagePollWhileVisible } from '../../../lib/pagePoll.svelte'; import { usePageActive } from '../../../lib/pageActive.svelte'; import type { Poller } from '../../../lib/poll'; const isPageActive = usePageActive();
   import { announceShown } from '../../../lib/announce.svelte';
   import { toasts } from '../../../lib/toast.svelte';
-  import { lazyComponent } from '../../../lib/lazy-component.svelte';
-  import LazyMount from '../../../lib/components/LazyMount.svelte';
   import ReportNavigation from './ReportNavigation.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import type {
@@ -25,30 +24,28 @@
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import type { IdeDiagnostic } from '../store/ideTypes';
   import { EditorReportRefresh } from './editorReportRefresh.svelte';
-  import { linkReview } from './reviewLink';
   import { auth } from '../../../lib/stores/auth.svelte';
   import { ws } from '../../../lib/stores/workspace.svelte';
   import { chooseReport, latestFileScan, projectSecurityPath, readScanDetail, scanDetailChanged } from './projectSecurityData';
-  import { getSecurityUiState, setSecurityUiState, type SecurityGroupBy, type SecurityRelevanceFilter } from './projectSecurity.svelte';
+  import { findingPath, getSecurityUiState, setSecurityUiState, type SecurityGroupBy, type SecurityRelevanceFilter } from './projectSecurity.svelte';
   import {
     buildScannedScopeSummary, countActiveSecondaryFilters, filterFindings,
     groupFindings, summarizeFindings, type SecurityFilterState, type ReachFilter,
   } from './securityViewModel';
+  import SecurityReportContent from './SecurityReportContent.svelte';
   import SecurityTrend from './SecurityTrend.svelte';
   import { SeverityVisibility } from './severityVisibility.svelte';
   import { lookupCandidates } from './securityLookup';
   import { bulkReview, countOutside, promptSuppression, pruneSelection } from './bulkReview';
   import { reviewRows, reviewState, selectableIds, type ReviewFilter } from './securityReportActions';
   import SecurityImport from './SecurityImport.svelte';
-  import SecurityReviewCounts from './SecurityReviewCounts.svelte';
   import { clearSnippetCache } from './securitySnippet';
   import { reportExports } from './securityReportExport';
   import { activeDastPrompt, confirmPassivePrompt, owaspZapPrompt, scheduledActivePrompt } from './securityDastPrompts';
-  import SecurityResults from './SecurityResults.svelte';
+  import type SecurityResults from './SecurityResults.svelte';
   import { focusCollapsedControl, GROUP_PAGE_SIZE, ReportReturn, reportQuickFilters } from './reportReturn';
-  import SecurityFindingGroup from './SecurityFindingGroup.svelte';
-  import SecurityFindingsToolbar from './SecurityFindingsToolbar.svelte';
-  import SecurityReviewRules from './SecurityReviewRules.svelte';
+  import SecurityFindingsSection from './SecurityFindingsSection.svelte';
+  import SecurityPageModals from './SecurityPageModals.svelte';
   import SecurityRoutesPanel from './SecurityRoutesPanel.svelte';
   import SecurityReportBar from './SecurityReportBar.svelte';
   import SecurityScanScopePicker from './SecurityScanScopePicker.svelte';
@@ -56,6 +53,12 @@
   import SecuritySettingsPanel from './SecuritySettingsPanel.svelte';
   import SecurityReviewsLine from './SecurityReviewsLine.svelte';
   import { ide } from '../ideStore.svelte';
+  import {
+    loadRepoMoveMappings,
+    resolveAuthorizedTraceRoots,
+    subscribeReportQualityStore,
+  } from './reportQuality';
+  import { startSecurityExpiryMonitor } from './securityPageExpiryMonitor';
 
   interface Props {
     projectId: string;
@@ -64,18 +67,15 @@
     onBack: () => void;
     onOpen: (finding: SecurityFinding) => void;
     reportView: ReportView;
-    onDraft: (finding: SecurityFinding) => void;
+    onDraft: (draft: string) => void;
     onAudit?: () => void;
     onDiagnostics: (items: IdeDiagnostic[]) => void;
   }
 
   let { projectId, projectName, roots = [], onBack, onOpen, reportView, onDraft, onAudit, onDiagnostics }: Props = $props();
   const initialUi = untrack(() => getSecurityUiState(projectId));
-  const Compare = lazyComponent(() => import('./SecurityCompare.svelte'));
-  const Continuity = lazyComponent(() => import('./ReviewContinuity.svelte'));
   let comparing = $state('');
   let continuityOpen = $state(false);
-  const Handoff = lazyComponent(() => import('./SecurityHandoff.svelte'));
   let followUp = $state.raw<{ projectId: string; finding: SecurityFinding; scan: SecurityScanSummary } | null>(null);
   let overview = $state.raw<ProjectScans | null>(null);
   let detail = $state.raw<SecurityScanDetail | null>(null);
@@ -128,13 +128,22 @@
   let poller: Poller | undefined;
   const editorReport = new EditorReportRefresh();
 
+  let qualityRev = $state(0);
+  $effect(() => subscribeReportQualityStore(() => { qualityRev += 1; }));
+  const repoMoves = $derived.by(() => {
+    void qualityRev;
+    return loadRepoMoveMappings(projectId);
+  });
+
   const base = $derived(projectSecurityPath(projectId));
   const projectRoots = $derived(overview?.roots?.length ? overview.roots : roots);
   const excludedRootSet = $derived(new Set(overview?.settings.excluded_roots ?? []));
-  const traceRoots = $derived.by(() => {
-    const allowed = new Set(projectRoots);
-    return (detail?.scan.scanned_roots ?? []).map(root => allowed.has(root) ? root : null);
-  });
+  // Resolve verified/configured repository relocations BEFORE filtering against
+  // current authorized projectRoots so Reachability steps map cleanly while
+  // strictly retaining current project authorization (OT-18.21).
+  const traceRoots = $derived(
+    resolveAuthorizedTraceRoots(detail?.scan.scanned_roots ?? [], projectRoots, repoMoves),
+  );
   const activeProjectRoots = $derived(projectRoots.filter((r) => !excludedRootSet.has(r)));
   const validSelectedRoots = $derived(
     selectedScanRoots ? selectedScanRoots.filter((r) => projectRoots.includes(r)) : null,
@@ -149,14 +158,13 @@
   const active = $derived(overview?.scans.find((scan) => scan.status === 'running' || scan.status === 'queued'));
   const grant = $derived(passive?.active_schedule.grant ?? null);
   const scheduledActiveOn = $derived(!!grant && !grant.invalidated_at);
-  const day = (date: string) => formatDate(date, { day: 'numeric', month: 'short', year: 'numeric' });
   const scheduledActiveLine = $derived(scheduledActiveOn && grant ? `On for ${grant.target_url} until ${day(grant.expires_at)}`
     : grant?.invalid_reason ? `Paused: ${grant.invalid_reason}`
     : passive?.active_schedule.blocked ? `Off · ${passive.active_schedule.blocked}` : 'Off');
 
   const visibleDetail = $derived(levels.visible(detail));
   const allReviews = $derived(reviewState(detail));
-  const { inProgress, suppressions, falsePositives, counts } = $derived(allReviews);
+  const { inProgress, suppressions, falsePositives } = $derived(allReviews);
   const reviewMatches = $derived(reviewRows(visibleDetail?.findings ?? [], showSuppressed ? reviewFilter : 'all', allReviews));
   const existing = $derived(new Set(detail?.annotations.existing));
   const baseline = $derived(new Set(detail?.annotations.baseline));
@@ -184,7 +192,6 @@
   );
   const completed = $derived((overview?.scans ?? []).filter((scan) => scan.status === 'completed'));
   const hasHistory = $derived(existing.size > 0 || completed.some(s => s.created_at < (detail?.scan.created_at ?? '')));
-  const when = (date: string, timeZone?: string) => Number.isFinite(Date.parse(date)) ? formatDateTime(date, { timeZone }) : 'Date unavailable';
 
   $effect(() => {
     const q = search;
@@ -283,11 +290,18 @@
 
   onMount(() => {
     void refreshPassive();
+    const expiryMonitor = startSecurityExpiryMonitor({
+      projectId: () => projectId,
+      viewerIdentity: () => auth.me?.username || auth.me?.id || null,
+      onWarn: (title, message) => toasts.warn(title, message),
+      isPageActive,
+    });
     poller = pagePollWhileVisible(async (signal) => {
       if (!overview || (active || overview.schedule) && !acting) await refresh(undefined, signal);
     }, { get ms() { return scanPollMs(); } }, isPageActive);
     return () => {
       alive = false;
+      expiryMonitor.stop();
       editorReport.invalidate();
       exportNotice.clear();
       poller?.stop();
@@ -548,26 +562,12 @@
     });
   }
 
-  function toggleSelectFingerprints(fingerprints: string[], checked: boolean) {
-    for (let i = 0; i < fingerprints.length; i += 1) {
-      if (checked) selectedFingerprints.add(fingerprints[i]); else selectedFingerprints.delete(fingerprints[i]);
-    }
-  }
-  function selectAllVisibleFindings() {
-    for (const id of displayedIds) selectedFingerprints.add(id);
-  }
   async function bulkSuppressSelected() {
     if (acting || !detail) return;
     const reportId = detail.scan.id;
     const stillCurrent = () => alive && selected === reportId && detail?.scan.id === reportId && detail.scan.status === 'completed';
     await bulkReview({ selectedFingerprints, hiddenCount, projectName, reportId, suppressions,
       matchingIds: () => matchingIds, stillCurrent, action, manage, refresh: async () => { await refresh(); return !error; } });
-  }
-  async function linkPullRequest(repo_id: string, number: number, reconcile: boolean) {
-    const target = followUp;
-    if (!target) throw new Error('Reopen the report to finish linking.');
-    await linkReview(base, target.scan.id, target.finding.fingerprint, repo_id, number, reconcile,
-      () => alive && followUp === target && projectId === target.projectId && detail?.scan.id === target.scan.id, refresh);
   }
 
   const exportNotice = reportExports(toasts);
@@ -576,6 +576,15 @@
     const id = detail.scan.id;
     void action(() => exportNotice.download(format, base, id));
   }
+  function draftFinding(finding: SecurityFinding) {
+    onDraft([
+      `Review and propose a fix for ${finding.rule} from ${finding.engine}.`,
+      finding.check === 'dast' ? `URL ${finding.path}` : `File ${findingPath(finding)}${finding.line ? ` at line ${finding.line}` : ''}`,
+      finding.description,
+      finding.fix,
+    ].filter(Boolean).join('\n'));
+  }
+
   function openDiscoveredEndpoint(endpoint: DiscoveredEndpoint) {
     onOpen({ fingerprint: `route:${endpoint.root}:${endpoint.method}:${endpoint.path}`, engine: endpoint.framework, check: 'sast', severity: 'low', root: endpoint.root, path: endpoint.file, line: endpoint.line ?? 1, rule: `${endpoint.method} ${endpoint.path}`, title: `${endpoint.method} ${endpoint.path}`, description: '', fix: '' });
   }
@@ -636,52 +645,24 @@
 </script>
 
 {#snippet findingsSection()}
-  {#if counts.pending || counts.dismissed || reviewFilter !== 'all'}
-    <SecurityReviewCounts {counts} flagged={allReviews.flaggedCount} {showSuppressed} bind:reviewFilter
-      onToggle={() => { const show = !showSuppressed; resetViewFilters(); showSuppressed = show; if (show) relevanceFilter = 'all'; }} />
-  {/if}
-  {#if detail?.scan.status === 'completed'}
-    <SecurityReviewRules {projectId} scanId={detail.scan.id} reports={completed} findings={detail.findings} reviews={allReviews}
-      hidden={levels.hidden} filters={filterState} onApply={resetViewFilters} />
-  {/if}
-  <SecurityFindingsToolbar
-    {repoLabels} bind:search bind:metadata bind:groupBy bind:showFilters bind:severity={levels.priority} bind:checkFilter bind:engineFilter
-    bind:repoFilter bind:reachFilter bind:relevanceFilter bind:showSuppressed bind:fixAvailableOnly={quick.fixAvailableOnly} bind:hasCveOnly={quick.hasCveOnly} bind:comparisonFilter={quick.comparisonFilter}
-    hiddenSeverities={levels.hidden} onToggleHidden={(level) => levels.toggle(level, detail, selectedFingerprints)}
-    hasExistingHistory={hasHistory} {hasMultiGroups} allExpanded={Boolean(forceExpanded)}
-    selectedCount={selectedFingerprints.size} {hiddenCount}
-    onSelectMatching={groups.length > limit ? () => {
-      for (const id of matchingIds) selectedFingerprints.add(id);
-    } : undefined} {acting} {activeSecondaryFilters} summary={visibleSummary} hiddenBySeverity={(detail?.findings.length ?? 0) - (visibleDetail?.findings.length ?? 0)}
-    groupCount={groups.length} findings={filteredFindings} {detail} reviews={allReviews}
-    onReset={resetAllFilters} onToggleExpandAll={toggleExpandAllGroups}
-    onSelectAllVisible={selectAllVisibleFindings} onClearSelection={() => selectedFingerprints.clear()}
+  <SecurityFindingsSection
+    {projectId} {base} {detail} {completed} {allReviews} {filterState} {repoLabels} {scannedScope}
+    {visibleSummary} hiddenBySeverity={(detail?.findings.length ?? 0) - (visibleDetail?.findings.length ?? 0)}
+    hiddenSeverities={levels.hidden} {hasHistory} {hasMultiGroups} {isTruncated} {acting} {activeSecondaryFilters}
+    {groups} {visibleGroups} {filteredFindings} {limit} {displayedIds} {matchingIds} {selectedFingerprints} {hiddenCount}
+    {forceExpanded} {forceExpandedSeq} {existing} {baseline} {traceRoots} {reportReturn}
+    bind:search bind:metadata bind:groupBy bind:showFilters bind:severity={levels.priority} bind:checkFilter
+    bind:engineFilter bind:repoFilter bind:reachFilter bind:relevanceFilter bind:showSuppressed bind:reviewFilter
+    bind:fixAvailableOnly={quick.fixAvailableOnly} bind:hasCveOnly={quick.hasCveOnly}
+    bind:comparisonFilter={quick.comparisonFilter} bind:results
+    onToggleHidden={(level) => levels.toggle(level, detail, selectedFingerprints)}
+    onApplyRule={resetViewFilters} onResetAll={resetAllFilters} onToggleExpandAll={toggleExpandAllGroups}
     onBulkSuppress={detail?.scan.status === 'completed' ? () => void bulkSuppressSelected() : undefined}
+    onMoreGroups={() => { limit += GROUP_PAGE_SIZE; }}
+    onRefresh={() => refresh()}
+    onFollowUp={detail?.scan.status === 'completed' ? (finding) => { if (detail) followUp = { projectId, finding, scan: detail.scan }; } : undefined}
+    onOpen={reportOpener(ide, reportView)} onDraft={draftFinding} onSuppress={(finding) => void suppress(finding)}
   />
-  {#if groups.length === 0}
-    {@const filtered = !!detail?.findings.length && (activeSecondaryFilters > 0 || !!search.trim())}
-    {@const reviewed = !filtered && !!detail?.findings.length && counts.pending + counts.dismissed === detail.findings.length}
-    <EmptyState icon="shield"
-      title={reviewed ? 'No open findings among loaded results' : detail?.findings.length ? 'No matching findings' : scannedScope?.unavailable.size || isTruncated || detail?.scan.skipped?.length
-        ? 'No visible findings · Coverage incomplete' : 'No findings in this scan'}
-      body={reviewed ? 'Choose “Include reviewed findings” to see items in progress or marked not relevant.' : filtered ? 'Try clearing a filter or showing runtime-mitigated findings.' : undefined}
-      actionLabel={filtered ? 'Reset filters' : undefined} onaction={filtered ? resetAllFilters : undefined}
-    />
-  {:else}
-    <SecurityResults bind:this={results} reportId={detail?.scan.id} {visibleGroups} total={groups.length} onMore={() => { limit += GROUP_PAGE_SIZE; }}>
-      {#snippet children(group, registerDraft)}
-          <SecurityFindingGroup
-            {group} {repoLabels} {reportReturn} onlyGroup={groups.length === 1} {registerDraft} {suppressions} {falsePositives} {existing} {baseline} {acting} {forceExpanded} {forceExpandedSeq}
-            selectedSet={selectedFingerprints} onToggleSelect={toggleSelectFingerprints}
-            review={detail?.scan.status === 'completed' ? { base, projectId, scanId: detail.scan.id, outcomes: detail.annotations.outcomes, onchanged: () => refresh() } : undefined}
-            {inProgress} onFollowUp={detail?.scan.status === 'completed' ? (finding) => {
-              if (detail) followUp = { projectId, finding, scan: detail.scan };
-            } : undefined}
-            onOpen={reportOpener(ide, reportView)} {onDraft} {traceRoots} onSuppress={(finding) => void suppress(finding)}
-          />
-      {/snippet}
-    </SecurityResults>
-  {/if}
 {/snippet}
 
 <PageHeader title="Security" subtitle={projectName} icon={viewport.isPhone ? undefined : 'shield'} more={toolbarMenu}>
@@ -754,7 +735,7 @@
         <SecurityFirstReport {invalidScope} {acting} {showSettings} {scanNow} />
       {:else}
         {#if detail}
-          <SecurityScanStatus {detail} {scannedScope} {summary} {isTruncated} {liveProgress}
+          <SecurityScanStatus {detail} {projectId} {base} {scannedScope} {summary} {isTruncated} {liveProgress}
             severity={levels.priority} {engineFilter} {repoFilter} {relevanceFilter} {reachFilter}
             onReviewGaps={reviewGaps} onToggleSeverity={toggleSeverityChip} onToggleEngine={toggleEngineChip}
             onToggleRepo={(path) => { repoFilter = repoFilter === path ? 'all' : path; }}
@@ -762,21 +743,7 @@
             onContinuity={() => { exportNotice.clear(); continuityOpen = true; }} />
         {/if}
 
-        {#if !detail && error}
-          <EmptyState tone="error" title="Couldn’t load report" body={error} actionLabel="Retry" onaction={() => void refresh(selected)} />
-        {:else if !detail}
-          <LoadState what="report" loading empty />
-        {:else if detail.scan.status === 'failed'}
-          <EmptyState tone="error" title="Scan failed" body={detail.scan.error ?? 'Start a new scan to retry.'} />
-        {:else if detail?.scan.status === 'queued' || detail?.scan.status === 'running'}
-          {#if detail.findings.length > 0}
-            {@render findingsSection()}
-          {/if}
-        {:else if detail?.scan.status === 'cancelled'}
-          <p use:announceShown={'Scan canceled'}>Scan canceled</p>
-        {:else if detail}
-          {@render findingsSection()}
-        {/if}
+        <SecurityReportContent {detail} {error} {findingsSection} onretry={() => void refresh(selected)} />
 
         <SecurityTrend {completed} scan={detail?.scan} {isTruncated} {when} />
       {/if}
@@ -784,13 +751,10 @@
   </div>
 </PageBody>
 
-{#if comparing}
-  <LazyMount lazy={Compare} what="report comparison" quiet onerror={() => comparing = ''} props={{ base, scanId: comparing, onclose: () => comparing = '' }} />
-{:else if continuityOpen && detail?.scan.status === 'completed'}
-  <LazyMount lazy={Continuity} what="review continuity" quiet onerror={() => continuityOpen = false} props={{ base, detail, completed, onchanged: () => refresh(), onclose: () => continuityOpen = false }} />
-{:else if followUp && followUp.projectId === projectId && followUp.scan.id === detail?.scan.id}
-  <LazyMount lazy={Handoff} what="the follow-up draft" quiet onerror={() => followUp = null} props={{ ...followUp, onlink: linkPullRequest, onclose: () => followUp = null }} />
-{/if}
+<SecurityPageModals
+  {base} {projectId} {detail} {completed} alive={() => alive}
+  bind:comparing bind:continuityOpen bind:followUp onRefresh={() => refresh()}
+/>
 
 <style>
   .security { container: security / inline-size; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-5); min-inline-size: 0; max-inline-size: var(--list-col); margin-inline: auto; padding-block-end: var(--sp-8); }

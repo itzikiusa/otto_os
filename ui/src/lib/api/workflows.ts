@@ -3,7 +3,7 @@
 // They mirror crates/otto-server/src/routes/workflows.rs.
 
 import { api } from './client';
-import type { ActiveWorkflowRun, FsBrowse, FsRead, UpdateWorkflowReq, Workflow, WorkflowRun, WorkflowVersionSummary } from './types';
+import type { TransformCorrection, ActiveWorkflowRun, FsBrowse, FsRead, UpdateWorkflowReq, Workflow, WorkflowRun, WorkflowVersionSummary } from './types';
 
 /** Partial update (`PATCH /workflows/{id}`): only the fields present change; an unknown
  *  `on_restart` value answers 400. Returns the saved workflow. */
@@ -26,10 +26,12 @@ export function retryRunNode(
   runId: string,
   nodeId: string,
   includeDownstream = false,
+  correction?: TransformCorrection,
 ): Promise<WorkflowRun> {
   return api.post<WorkflowRun>(`/workflow-runs/${encodeURIComponent(runId)}/retry-node`, {
     node_id: nodeId,
     include_downstream: includeDownstream,
+    ...(correction ? { correction } : {}),
   });
 }
 

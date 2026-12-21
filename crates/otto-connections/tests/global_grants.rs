@@ -422,6 +422,7 @@ async fn governed_discovery_redacts_credentials_and_does_not_grant_configuration
             children: None,
             grantable_operations: vec![],
             credential_connection_id: None,
+            metadata: None,
         }],
     };
     repo.put_policy(
@@ -503,6 +504,7 @@ async fn delegated_configure_cannot_rebind_native_identity_or_disable_protection
         children: None,
         grantable_operations: vec![],
         credential_connection_id: None,
+        metadata: None,
     });
     repo.put_policy(
         &policy,

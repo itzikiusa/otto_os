@@ -10,7 +10,10 @@ const outline = (lines: number, complete = false) => ({
 const blocks = (lines: number) => ({ blocks: [{ id: 3, lines: [0, lines] }], total: 1 });
 const windowOf = (length: number) => ({ lines: Array.from({ length }, (_, i) => ({ text: String(i) })), total: length });
 
-function log(api: Record<string, unknown>) {
+function log(
+  api: Record<string, unknown>,
+  extraSource: Record<string, unknown> = {},
+) {
   let poll: (signal: AbortSignal) => Promise<boolean>;
   const mod = loadSource(new URL('../src/modules/ci/jenkins/log/logModel.svelte.ts', import.meta.url), {
     'lib/poll': { pollWhileVisible(fn: typeof poll) { poll = fn; return { stop() {}, now() {} }; } },
@@ -19,7 +22,7 @@ function log(api: Record<string, unknown>) {
     'lib/jenkins/replayModel': {}, 'lib/stores/git.svelte': {}, 'lib/hl': {},
     'modules/ci/jenkins/log/renderers': { renderBody: (rows: unknown) => rows },
   }, {}, { relative: true });
-  const model = new mod.LogModel({ key: 'job', api: { filter: () => ({ blocks: [] }), ...api } });
+  const model = new mod.LogModel({ key: 'job', api: { filter: () => ({ blocks: [] }), ...api }, ...extraSource });
   return { model, tick: () => poll(new AbortController().signal) };
 }
 
@@ -140,4 +143,52 @@ test('a search page cancelled by a new query exits without rejecting or moving t
   assert.equal(await wait, undefined);
   assert.equal(model.search.hits[0].line, 5);
   assert.equal(model.search.error, '');
+});
+
+test('reconnect during attempt 2 with continuous log growth marks seamless 0 B gap with exact revision', async () => {
+  const rev = '9999ffff8888eeee7777dddd6666cccc5555bbbb';
+  let step = 0;
+  const { model, tick } = log(
+    {
+      outline: () => {
+        step++;
+        if (step === 1) {
+          return {
+            lines: 312,
+            complete: false,
+            more: true,
+            fetched: 48_120,
+            stages: [{ id: 0, blocks: 1, status: 'running', lines: [0, 312] }],
+          };
+        }
+        if (step === 2) throw new Error('transient disconnect');
+        return {
+          lines: 320,
+          complete: false,
+          more: true,
+          fetched: 48_632,
+          stages: [{ id: 0, blocks: 1, status: 'running', lines: [0, 320] }],
+        };
+      },
+    },
+    {
+      key: 'composite|cache|key',
+      stem: 'CI-10-a2-test',
+      binding: { buildId: 'run-402', revision: rev, attempt: 2, provider: 'github_actions' },
+    },
+  );
+  model.start();
+  await tick();
+  await tick();
+  assert.ok(model.error);
+  await tick();
+  assert.equal(model.error, '');
+  assert.ok(model.reconnectMarker);
+  assert.equal(model.reconnectMarker.status, 'seamless');
+  assert.equal(model.reconnectMarker.gapBytes, 0);
+  assert.equal(model.reconnectMarker.attempt, 2);
+  assert.equal(model.reconnectMarker.revision, rev);
+  assert.ok(model.reconnectMarker.label.includes('attempt 2'));
+  assert.ok(model.reconnectMarker.label.includes('9999ffff'));
+  assert.ok(!model.reconnectMarker.label.includes('512 B gap'));
 });

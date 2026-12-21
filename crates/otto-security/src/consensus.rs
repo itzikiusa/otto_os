@@ -590,18 +590,34 @@ impl Cluster {
             return false;
         }
 
-        // Must share a canonical CWE, OR exact normalized rule + same Check.
-        if !self.cwes.is_empty()
-            && !cand_sig.cwes.is_empty()
-            && sets_intersect(&self.cwes, &cand_sig.cwes)
-        {
-            return true;
-        }
-
+        // Exact normalized rule + same Check always clusters.
         if !cand_sig.rule_norm.is_empty()
             && self.member_indices.iter().any(|&m| {
                 sigs[m].check == cand_sig.check && sigs[m].rule_norm == cand_sig.rule_norm
             })
+        {
+            return true;
+        }
+
+        // For Misconfiguration checks (e.g. Dockerfile directives or GitHub
+        // Actions workflow lines), distinct rules from the SAME engine (like
+        // `dockerfile-unpinned-image` vs `dockerfile-curl-pipe-sh`, or
+        // `dockerfile-expose-ssh` vs `dockerfile-root-user`, or
+        // `gha-env-injection` vs `gha-script-injection`) are independent
+        // findings and must not collapse purely on a shared broad CWE alias.
+        let same_engine_misconfig = cand_sig.check == Check::Misconfiguration
+            && self
+                .member_indices
+                .iter()
+                .any(|&m| sigs[m].engine == cand_sig.engine);
+        if same_engine_misconfig {
+            return false;
+        }
+
+        // Must share a canonical CWE.
+        if !self.cwes.is_empty()
+            && !cand_sig.cwes.is_empty()
+            && sets_intersect(&self.cwes, &cand_sig.cwes)
         {
             return true;
         }

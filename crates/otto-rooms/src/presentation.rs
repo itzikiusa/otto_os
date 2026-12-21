@@ -11,6 +11,19 @@ impl Room {
                     .ok_or_else(|| forbidden("Join the room first"))?;
                 member.view.presenter_requested = true;
             }
+            RoomAction::FreezePresent {
+                source_id,
+                generation,
+                frozen,
+            } => {
+                self.host(actor)?;
+                let source = self
+                    .presentations
+                    .iter_mut()
+                    .find(|s| s.id == source_id && s.generation == generation)
+                    .ok_or_else(|| invalid("Presentation no longer exists"))?;
+                source.frozen_by_host = frozen;
+            }
             RoomAction::GrantPresent { member_id, allowed } => {
                 self.host(actor)?;
                 self.admitted(&member_id)?;
@@ -63,6 +76,7 @@ impl Room {
                 }
                 let id = uuid::Uuid::new_v4().to_string();
                 let presentation = RoomPresentation {
+                    frozen_by_host: false,
                     id: id.clone(),
                     member_id: actor.into(),
                     generation: 1,

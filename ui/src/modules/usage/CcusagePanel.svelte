@@ -1,9 +1,6 @@
 <script lang="ts">
-  // Opt-in cross-check against ccusage (root only). Nothing runs until the
-  // user clicks: the daemon then runs a PINNED ccusage release through npx
-  // (`otto-usage` ccusage.rs `VERSION`) locally with a timeout and
-  // returns its numbers next to Otto's for the same dates, every session
-  // (external included) on both sides.
+  // Opt-in, root-only comparison. The daemon verifies the local release
+  // before granting it read access to supported transcripts.
   import { announceShown } from '../../lib/announce.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -12,7 +9,7 @@
 
   const RANGES = [7, 14, 30];
   /** What the daemon runs, shown before the click (ccusage.rs `args`). */
-  const COMMAND = 'npx --yes ccusage@20.0.26 daily --json --breakdown --since … --until …';
+  const COMMAND = 'ccusage@20.0.26 daily --json --breakdown --since … --until …';
   let days = $state(7);
 
   const check = $derived(usage.ccusage);
@@ -53,10 +50,9 @@
     </div>
   </div>
   <p class="dim small intro">
-    Runs <span class="mono">{COMMAND}</span> on this Mac and puts its numbers next to Otto’s for the same days, with
-    every session counted on both sides. The first run may download ccusage through npx and take up to 2 minutes.
-    Nothing is sent anywhere. ccusage also counts tools Otto doesn’t track (for example Hermes), so those rows only
-    appear on its side.
+    ccusage runs offline in the macOS sandbox. It can read full Claude and Codex transcripts,
+    including sessions outside Otto. The date range filters totals only.
+    {#if !check}<span class="mono">{COMMAND}</span>{/if}
   </p>
 
   {#if usage.ccusageRunning}
@@ -64,11 +60,11 @@
   {:else if usage.ccusageError}
     <LoadState what="the ccusage comparison" error={usage.ccusageError} empty onretry={() => usage.runCcusage(days)} />
   {:else if check && !check.ran}
-    <div class="cc-error" use:announceShown={{ text: `ccusage didn’t run: ${check.error ?? 'no output'}`, assertive: true }}>
+    <div class="cc-error" use:announceShown={{ text: `ccusage didn’t run. ${check.error ?? 'No output.'} You can still use the Otto report.`, assertive: true }}>
       <Icon name="warning" size={14} />
       <div>
-        <div>ccusage didn’t run: {check.error ?? 'no output'}</div>
-        {#if check.command}<div class="dim small">Command: <span class="mono">{check.command}</span></div>{/if}
+        <div>ccusage didn’t run. {check.error ?? 'No output.'} You can still use the Otto report.</div>
+        {#if check.command}<div class="dim small"><span class="mono">{check.command}</span></div>{/if}
       </div>
     </div>
   {:else if check}

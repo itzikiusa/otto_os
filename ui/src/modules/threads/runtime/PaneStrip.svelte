@@ -18,7 +18,8 @@
   import { threadsChrome } from '../threadsChrome.svelte';
   import { messagePanes } from '../threadRelay';
   import { threads } from '../threadsStore.svelte';
-  import { answerItems, askEverySeat, continueWithAnswer, copyAnswer, judgeChoices, keepSeat, seatNamer, stopSeats, synthesizeWith } from './councilStore.svelte';
+  import { answerItems, judgeChoices } from './councilMenu';
+  import { askEverySeat, continueWithAnswer, copyAnswer, keepSeat, seatNamer, stopSeats, synthesizeWith } from './councilStore.svelte';
   import { councilOf } from './council';
   import { mcpAsks } from './mcpAsksStore.svelte';
   import { PANE_STATE_LABEL, stoppable, stripModel, synthGate, type StripChip } from './paneStrip';

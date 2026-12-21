@@ -14,11 +14,14 @@
   import { pollWhileVisible } from '../../lib/poll';
   import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
   const isPageActive = usePageActive();
+  import { refreshDelay, widgetDuration } from './widget-query';
   import { widgetGate } from './widgetGate';
   import type { DbWidget, QueryResult } from '../../lib/api/types';
 
   interface Props {
     widget: DbWidget;
+    /** Home can apply its shared background refresh budget before DB admission. */
+    refreshGate?: <T>(task: () => Promise<T>, signal?: AbortSignal) => Promise<T>;
     /** Refresh interval in seconds (0/undefined = manual only). */
     refreshSecs?: number | null;
     /** Open the edit dialog for this widget (owned by the dashboard view). */
@@ -29,7 +32,7 @@
      *  however often it is shown again. */
     active?: boolean;
   }
-  let { widget, refreshSecs = null, onedit, active = true }: Props = $props();
+  let { widget, refreshGate, refreshSecs = null, onedit, active = true }: Props = $props();
   /** The widget id + query whose result is on screen (manual-only cards run
    *  once per that key), and when it last succeeded (auto-refresh resumes
    *  without an immediate re-run while that result is within its cadence). */
@@ -58,9 +61,11 @@
       // the failure inline instead. Auto runs share one dashboard-wide gate
       // (widgetGate: ≤ 2 queries at once across every tile) and ride the
       // background lane; unmount aborts the in-flight one.
+      const background = () => widgetGate(() => api.bg.post<QueryResult>(`/db/widgets/${widget.id}/run`, {}, signal), signal);
       const r = manual
         ? await database.runWidget(widget.id)
-        : await widgetGate(() => api.bg.post<QueryResult>(`/db/widgets/${widget.id}/run`, {}, signal), signal);
+        : await (refreshGate ? refreshGate(background, signal) : background());
+      if (token !== runToken || signal?.aborted) return 'aborted';
       if (r) {
         result = r; // only a SUCCESS replaces the data
         error = null;
@@ -72,7 +77,7 @@
       error = 'The query failed.';
       return 'failed';
     } catch (e) {
-      if (isAbortError(e) || signal?.aborted) return 'aborted';
+      if (token !== runToken || isAbortError(e) || signal?.aborted) return 'aborted';
       error = loadErrorText(e);
       return 'failed';
     } finally {
@@ -84,10 +89,11 @@
   // changes and stopped on unmount. `pollWhileVisible` supplies the rules the
   // old hand-rolled setTimeout chain lacked (r3-04-03): no ticks while the
   // window is hidden (one catch-up run on return), the in-flight query is
-  // ABORTED on unmount, ±15 % jitter so 20 tiles don't fire together, and a
+  // ABORTED on unmount, a shared phase per query, and a
   // ×2-per-failure backoff (capped ×16) so a dead connection isn't hammered.
   $effect(() => {
     const key = `${widget.id}\u0000${widget.connection_id}\u0000${widget.statement}`; // a swapped/edited widget re-runs
+    const phase = JSON.stringify([widget.workspace_id, widget.connection_id, widget.statement, widget.options]);
     const secs = refreshSecs ?? 0;
     if (!active) return;
     const fresh = key === ranKey && okAt > 0;
@@ -114,9 +120,9 @@
         return outcome !== 'failed';
       },
       {
-        ms: secs * 1000,
+        get ms() { return refreshDelay(phase, secs, Date.now()); },
         floorMs: 5000,
-        jitter: 0.15,
+        jitter: 0,
         maxBackoff: 16,
         lane: 'bg',
         immediate: !(fresh && Date.now() - okAt < secs * 1000),
@@ -164,6 +170,10 @@
 <div use:rowMenu class="widget-card" role="group" aria-label={widget.title} oncontextmenu={menu}>
   <div class="wc-head">
     <span class="wc-title ellipsis" title={widget.title}>{widget.title}</span>
+    {#if result}
+      {@const timing = widgetDuration(result.stats.duration_ms, refreshSecs ?? 0)}
+      <span class="timing" class:slow={timing.slow} title="Last successful query · {result.stats.duration_ms} ms · slow at 1 second">{timing.label}</span>
+    {/if}
     <span class="wc-conn ellipsis" title="Connection: {connName}"><Icon name="db" size={12} />{connName}</span>
     <button class="icon-btn" onclick={() => void run(true)} title="Refresh" aria-label="Refresh widget">
       {#if loading}<span class="spinner" style="--spinner-size: 12px" aria-hidden="true"></span>{:else}<Icon name="refresh" size={12} />{/if}
@@ -212,6 +222,8 @@
     font-weight: 600;
     min-width: 0;
   }
+  .timing { font-size: var(--fs-xs); font-variant-numeric: tabular-nums; color: var(--text-dim); }
+  .slow { color: var(--warning); }
   .wc-conn {
     display: inline-flex;
     align-items: center;

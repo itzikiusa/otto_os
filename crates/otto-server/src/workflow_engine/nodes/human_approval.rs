@@ -1,5 +1,5 @@
-//! The `human_approval` workflow node, moved verbatim out of
-//! `execute_node`'s match (see `nodes/mod.rs`).
+//! One versioned approval request per run. Expiry pauses the run durably.
+//! Only an explicit denial may take a configured rejection branch.
 
 use super::super::*;
 use super::NodeCall;
@@ -31,9 +31,19 @@ impl Drop for Waiting<'_> {
 pub(in crate::workflow_engine) async fn execute(
     call: NodeCall<'_>,
 ) -> Result<(Value, Vec<String>)> {
+    // Release the gate before competing for a slot, including on validation
+    // or polling errors. Dropping an unfinished driver still cancels the park.
+    let park = call.env.budget.park();
+    let decision = await_decision(call).await;
+    park.unpark().await;
+    decision
+}
+
+async fn await_decision(call: NodeCall<'_>) -> Result<(Value, Vec<String>)> {
     let NodeCall {
         ctx,
         ws,
+        user,
         node,
         input,
         env,
@@ -41,9 +51,39 @@ pub(in crate::workflow_engine) async fn execute(
     } = call;
     let run_id: &Id = &env.run_id;
     let p = &node.params;
-    let park = env.budget.park();
-    let slot = otto_workflows::approval::enter(run_id).await;
-    let exposed = product_publication::expose_pending(ctx, run_id, node, &input).await?;
+    let _slot = otto_workflows::approval::enter(run_id).await;
+    let repo = WorkflowsRepo::new(ctx.pool.clone());
+    let wf = repo
+        .definition_for_run(&repo.get_run(run_id).await?)
+        .await?;
+    let route_denial = p.get("route_rejection").and_then(Value::as_bool) == Some(true)
+        && wf.graph.edges.iter().any(|edge| {
+            edge.source == node.id
+                && otto_workflows::approval::denial_condition(edge.condition.as_deref())
+        });
+    let owner = match p.get("approval_owner_id") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let id = value.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
+                otto_core::Error::Invalid("Choose a valid approval owner.".into())
+            })?;
+            let owner = otto_state::UsersRepo::new(ctx.pool.clone())
+                .get(&id.to_owned())
+                .await?;
+            if owner.disabled {
+                return Err(otto_core::Error::Forbidden(
+                    "The approval owner is disabled.".into(),
+                ));
+            }
+            ctx.roles
+                .check(&owner, &ws.id, otto_core::domain::WorkspaceRole::Editor)
+                .await?;
+            Some(owner)
+        }
+    };
+    if let Some(preview) = input.get("publication_preview") {
+        product_publication::check_pending(ctx, ws, user, preview).await?;
+    }
     let prompt = p
         .get("prompt")
         .and_then(Value::as_str)
@@ -56,102 +96,66 @@ pub(in crate::workflow_engine) async fn execute(
     // Subscribe BEFORE the gate opens so a decision announced the moment
     // it does is never missed.
     let mut decisions = ctx.events.subscribe();
-    let pool = &ctx.pool;
-    // The board knows the gate before the row says "waiting": a sibling's
-    // publish in between would store the run as working again (CR2-007).
-    if let Ok(mut g) = gates().lock() {
-        g.insert(run_id.clone(), (node.id.clone(), exposed));
-    }
-    let waiting = Waiting(run_id);
     let timeout_s = p
         .get("timeout_s")
         .and_then(Value::as_u64)
         .unwrap_or(86_400)
         .max(60);
-    let timeout = Duration::from_secs(timeout_s);
-    let deadline = tokio::time::Instant::now()
-        .checked_add(timeout)
-        .ok_or_else(|| otto_core::Error::Invalid("approval timeout is too large".into()))?;
-    let deadline_ms = chrono::Utc::now()
-        .timestamp_millis()
-        .saturating_add(i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX));
-    let rev: i64 = sqlx::query_scalar(
-        "UPDATE workflow_runs
-                 SET waiting_approval = 1, approval_node_id = ?,
-                     approved_by = NULL, approval_note = NULL, approved_at = NULL,
-                     approval_deadline_ms = ?, rev = rev + 1
-                 WHERE id = ? AND status = 'running'
-                 RETURNING rev",
-    )
-    .bind(&node.id)
-    .bind(deadline_ms)
-    .bind(run_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| otto_core::Error::Internal(format!("human_approval mark: {e}")))?
-    .ok_or_else(|| otto_core::Error::Conflict("human_approval: run is no longer running".into()))?;
-    // The stored overview and the event say "needs you" at once.
-    let repo = WorkflowsRepo::new(pool.clone());
-    let wf = repo
-        .definition_for_run(&repo.get_run(run_id).await?)
+    let (generation, previous) = repo.approval_generation(run_id, &node.id).await?;
+    let deadline_ms = previous.unwrap_or_else(|| {
+        chrono::Utc::now()
+            .timestamp_millis()
+            .saturating_add(i64::try_from(timeout_s.saturating_mul(1000)).unwrap_or(i64::MAX))
+    });
+    let mut exposed = json!({"approval_request":{
+        "id":otto_core::new_id(), "generation":generation, "deadline_ms":deadline_ms,
+        "owner_id":owner.as_ref().map(|u| &u.id),
+        "owner_name":owner.as_ref().map(|u| &u.display_name),
+        "route_rejection":route_denial
+    }});
+    if let Some(preview) = input.get("publication_preview") {
+        exposed["publication_preview"] = preview.clone();
+    }
+    // Register before marking the row, so a concurrent board publish cannot
+    // discard the pending request. Patch only the gate in the current row.
+    let write = otto_workflows::approval::PUBLISH.lock(run_id).await;
+    if let Ok(mut g) = gates().lock() {
+        g.insert(run_id.clone(), (node.id.clone(), Some(exposed.clone())));
+    }
+    let _waiting = Waiting(run_id);
+    let rev = repo
+        .open_approval(run_id, &node.id, deadline_ms, &exposed)
         .await?;
+    drop(write);
+    // The stored overview and the event say "needs you" at once.
     let ov = super::super::run::finalize::store_overview(&repo, &wf, run_id, rev).await;
     let at = (&ws.id, run_id, "running", rev);
     emit_run_updated_with(ctx, at, Some(&node.id), None, &[], true, ov.as_ref());
 
-    let decision = loop {
+    loop {
         // Wake on THIS gate's decision (`approve_run` emits a
         // non-waiting update for the gate node), else re-read on the
         // safety cadence. It used to read the row every 2 s for up to
         // 24 h (~43 k reads per parked run).
-        let wake_at = (tokio::time::Instant::now() + APPROVAL_SAFETY_RECHECK).min(deadline);
+        let remaining = deadline_ms
+            .saturating_sub(chrono::Utc::now().timestamp_millis())
+            .max(0);
+        let wake_at = tokio::time::Instant::now()
+            + APPROVAL_SAFETY_RECHECK.min(Duration::from_millis(remaining as u64));
         wake_on_event(
             &mut decisions,
             |ev| is_gate_decision(ev, run_id, &node.id),
             wake_at,
         )
         .await;
-        // Read the current state of the run row.
-        let row = match sqlx::query(
-            "SELECT status, waiting_approval, approved_by, approval_note
-                     FROM workflow_runs WHERE id = ?",
-        )
-        .bind(run_id)
-        .fetch_optional(pool)
-        .await
-        {
-            Ok(row) => row,
-            Err(e) => {
-                break Err(otto_core::Error::Internal(format!(
-                    "human_approval poll: {e}"
-                )))
-            }
-        };
-
-        let Some(row) = row else {
-            break Err(otto_core::Error::Internal(
-                "human_approval: run row disappeared".into(),
-            ));
-        };
-
-        use sqlx::Row as _;
-        let status: String = row.get("status");
-        if status != "running" {
-            break Err(otto_core::Error::Conflict(
-                "human_approval: run is no longer running".into(),
-            ));
-        }
-        let still_waiting: i64 = row.get("waiting_approval");
-        if still_waiting == 0 {
-            // The resume handler cleared the flag; read the decision.
-            // We look for `approved_by` being non-null as "approved".
-            let approved_by: Option<String> = row.get("approved_by");
-            let note: Option<String> = row.get("approval_note");
-            // A null `approved_by` after the wait means the operator
-            // explicitly rejected (the resume handler only clears
-            // `approved_by` on rejection, leaving it NULL).  Check
-            // the `approved_at` column for the "approved" path.
+        if let Some((approved_by, note)) = repo.approval_decision(run_id, &node.id).await? {
             match approved_by {
+                None if route_denial => {
+                    break Ok((
+                        json!({"approved":false, "approved_by": null, "decision":"denied", "note":note, "prompt":prompt}),
+                        vec!["human_approval: denied, following the denial branch".into()],
+                    ));
+                }
                 None => {
                     break Err(otto_core::Error::Upstream(format!(
                         "human_approval: rejected — {}",
@@ -170,29 +174,17 @@ pub(in crate::workflow_engine) async fn execute(
                 }
             }
         }
-        if tokio::time::Instant::now() >= deadline {
-            // Race the approval CAS. If it won after our read, consume that
-            // decision on the next pass even though its deadline has elapsed.
-            let expired = sqlx::query(
-                "UPDATE workflow_runs SET waiting_approval=0
-                 WHERE id=? AND status='running' AND approval_node_id=? AND waiting_approval=1",
-            )
-            .bind(run_id)
-            .bind(&node.id)
-            .execute(pool)
-            .await
-            .map_err(|e| otto_core::Error::Internal(format!("human_approval expiry: {e}")))?;
-            if expired.rows_affected() == 1 {
-                break Err(otto_core::Error::Upstream(
-                    "human_approval: timed out waiting for operator decision".into(),
-                ));
-            }
+        if chrono::Utc::now().timestamp_millis() >= deadline_ms
+            && repo
+                .expire_approval(run_id, &node.id, deadline_ms)
+                .await?
+                .is_some()
+        {
+            // As with a manual pause, request_pause wakes the driver. Its
+            // finalizer retains completed work and queues the gate again.
+            break Err(otto_core::Error::Conflict(
+                "Approval expired. The run is paused.".into(),
+            ));
         }
-    };
-    // Decided: no sibling's publish says "waiting" while this step waits
-    // for the run's slot.
-    drop(waiting);
-    drop(slot);
-    park.unpark().await;
-    decision
+    }
 }

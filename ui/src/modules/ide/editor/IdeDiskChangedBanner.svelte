@@ -8,12 +8,20 @@
   import { announceShown } from '../../../lib/announce.svelte';
   import { confirmer } from '../../../lib/confirm.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
+  import LazyMount from '../../../lib/components/LazyMount.svelte';
+  import { lazyComponent } from '../../../lib/lazy-component.svelte';
   import { loadErrorText } from '../../../lib/loadError';
   import { git } from '../../../lib/stores/git.svelte';
+  import { plural } from '../../../lib/plural';
+  import { toasts } from '../../../lib/toast.svelte';
   import { usePageActive } from '../../../lib/pageActive.svelte';
   import { ide, type IdeOpenTab } from '../ideStore.svelte';
   import { subscribeIdeDiskConflict, subscribeIdeFileSaved } from '../store/ideBufferPerf';
+  import { conflictLeftLabel, threeWayMergeLines } from '../store/ideConflictMerge';
   import { ideDiskChange, type ConflictSet } from '../store/ideDiskChange.svelte';
+  import { ideRemoteRecovery } from '../store/ideRemoteRecoveryState.svelte';
+
+  const IdeRemoteRecoveryModalLazy = lazyComponent(() => import('./IdeRemoteRecoveryModal.svelte'));
 
   let { tab, watch = true }: { tab: IdeOpenTab; watch?: boolean } = $props();
   const isPageActive = usePageActive();
@@ -44,6 +52,29 @@
   const notice = $derived(ideDiskChange.notices[tab.path] ?? null);
   const recovery = $derived(tab.crashRecovery ?? null);
   const rel = $derived(ide.relativePath(tab.path));
+  const sshConnId = $derived(ide.target.kind === 'ssh' ? (ide.target.connection_id ?? null) : null);
+  const sshDisconnected = $derived(ideRemoteRecovery.isConnectionDisconnected(sshConnId));
+  const sshHostBlock = $derived(ideRemoteRecovery.blockedVerificationFor(sshConnId));
+  const remotePlanForTab = $derived(
+    sshConnId
+      ? (ideRemoteRecovery.plans.find((p) => p.draft.connectionId === sshConnId && p.draft.remotePath === tab.path) ?? null)
+      : null,
+  );
+
+  // Continuously journal dirty remote SSH drafts locally so disconnects never drop edits.
+  $effect(() => {
+    if (!watch || ide.target.kind !== 'ssh' || !ide.target.connection_id) return;
+    const live = tab.content;
+    if (!tab.loading && !tab.error && !tab.readOnly && !tab.truncated && live !== tab.savedContent) {
+      ideRemoteRecovery.journalRemoteTab(ide.target, tab, live);
+    }
+  });
+  const diskOrigin = $derived(ide.describeConflictOrigin(tab.path, notice?.diskSha ?? null));
+  const diskMerge = $derived(
+    notice
+      ? threeWayMergeLines(notice.baseContent ?? tab.savedContent, ide.getBuffer(tab.path), notice.diskContent, conflictLeftLabel(diskOrigin))
+      : null,
+  );
   let reloading = $state(false);
   let reloadError = $state<string | null>(null);
 
@@ -55,8 +86,32 @@
   function compare(): void {
     if (!notice) return;
     window.dispatchEvent(new CustomEvent('otto:ide-open-compare', {
-      detail: { mode: 'clipboard', path: tab.path, clipboardText: notice.diskContent, leftLabel: 'On disk' },
+      detail: {
+        mode: 'clipboard',
+        path: tab.path,
+        clipboardText: notice.diskContent,
+        leftLabel: conflictLeftLabel(diskOrigin),
+        baseText: notice.baseContent ?? tab.savedContent,
+        baseLabel: 'Last shared revision (base)',
+      },
     }));
+  }
+
+  function mergeBoth(): void {
+    const source = tab;
+    const disk = notice;
+    if (!disk || source.readOnly || !ide.canEditCollab) return;
+    const base = disk.baseContent ?? source.savedContent;
+    const live = ide.getBuffer(source.path);
+    const merged = threeWayMergeLines(base, live, disk.diskContent, conflictLeftLabel(diskOrigin));
+    if (merged.kind !== 'clean') {
+      compare();
+      return;
+    }
+    ideDiskChange.keepMine(source, conflicts());
+    ide.replaceBufferContent(source.path, merged.mergedText);
+    ide.updateBuffer(source.path, merged.mergedText);
+    toasts.info(`Merged ${diskOrigin.label.toLowerCase()} with your edits`, source.name);
   }
 
   function compareRecovery(): void {
@@ -130,6 +185,27 @@
   }
 </script>
 
+{#if sshHostBlock}
+  <div class="ide-disk-banner is-danger" use:announceShown={{ text: sshHostBlock.reason, assertive: true }} data-testid="ide-ssh-host-mismatch-banner">
+    <Icon name="shieldOff" size={12} />
+    <span class="msg recovery">SSH host identity mismatch — remote writes are blocked to prevent overwriting an untrusted host.</span>
+    <span class="grow"></span>
+    <button type="button" class="btn small" onclick={() => ideRemoteRecovery.openModalForPlan(tab.path)} data-testid="ide-ssh-inspect-mismatch">Inspect host &amp; draft</button>
+  </div>
+{:else if remotePlanForTab}
+  <div class="ide-disk-banner" use:announceShown={`Recovered remote draft ready to review for ${rel}`} data-testid="ide-ssh-recovery-banner">
+    <Icon name="merge" size={12} />
+    <span class="msg recovery">Remote SSH file <span class="mono path" dir="ltr">{rel}</span> changed while disconnected — review all 3 versions before saving.</span>
+    <span class="grow"></span>
+    <button type="button" class="btn small primary" onclick={() => ideRemoteRecovery.openModalForPlan(tab.path)} data-testid="ide-ssh-open-recovery">Review &amp; merge</button>
+  </div>
+{:else if sshDisconnected}
+  <div class="ide-disk-banner" use:announceShown={`SSH disconnected — local edits to ${rel} are preserved safely`} data-testid="ide-ssh-disconnected-banner">
+    <Icon name="warning" size={12} />
+    <span class="msg recovery">SSH disconnected — unsaved edits to <span class="mono path" dir="ltr">{rel}</span> are safely journaled locally until reconnect.</span>
+  </div>
+{/if}
+
 {#if recovery}
   <div class="ide-disk-banner" use:announceShown={`Recovered draft differs from disk for ${rel}`} data-testid="ide-crash-recovery-banner">
     <Icon name="warning" size={12} />
@@ -144,12 +220,26 @@
 {#if notice}
   <div class="ide-disk-banner" use:announceShown={`${rel} changed on disk`} data-testid="ide-disk-changed-banner">
     <Icon name="warning" size={12} />
-    <span class="msg"><span class="mono path" dir="ltr">{rel}</span> changed on disk.</span>
+    <span class="msg">
+      <span class="mono path" dir="ltr">{rel}</span>
+      {#if diskMerge?.kind === 'clean'}
+        changed on disk ({diskOrigin.label}) — edits don’t overlap.
+      {:else if diskMerge?.kind === 'conflict'}
+        conflicts with {diskOrigin.label} ({plural(diskMerge.conflicts.length, 'overlapping change')}).
+      {:else}
+        changed on disk ({diskOrigin.label}).
+      {/if}
+    </span>
     {#if reloadError}
       <span class="reload-err" use:announceShown={{ text: reloadError, assertive: true }}>{reloadError}</span>
     {/if}
     <span class="grow"></span>
-    <button type="button" class="btn small ghost" onclick={compare} data-testid="ide-disk-compare">Compare</button>
+    {#if diskMerge?.kind === 'clean' && !tab.readOnly && ide.canEditCollab}
+      <button type="button" class="btn small primary" onclick={mergeBoth} data-testid="ide-disk-merge">Merge both</button>
+    {/if}
+    <button type="button" class="btn small ghost" onclick={compare} data-testid="ide-disk-compare">
+      {diskMerge?.kind === 'conflict' ? 'Compare with base' : 'Compare'}
+    </button>
     {#if reloadError}
       <button type="button" class="btn small ghost" disabled={reloading} onclick={() => void reload(true)} data-testid="ide-disk-retry">Reload again</button>
     {:else}
@@ -159,6 +249,16 @@
   </div>
 {/if}
 
+{#if watch && ideRemoteRecovery.modalOpen}
+  <LazyMount
+    lazy={IdeRemoteRecoveryModalLazy}
+    what="remote SSH recovery"
+    quiet
+    props={{ open: true, onclose: () => ideRemoteRecovery.closeModal() }}
+    onerror={() => ideRemoteRecovery.closeModal()}
+  />
+{/if}
+
 <style>
   .ide-disk-banner {
     display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; flex-shrink: 0;
@@ -166,7 +266,12 @@
     background: var(--warning-soft); border-block-end: 1px solid var(--border);
     color: var(--text); font-size: var(--fs-xs);
   }
+  .ide-disk-banner.is-danger {
+    background: var(--danger-soft);
+    border-block-end-color: var(--danger);
+  }
   .ide-disk-banner :global(svg) { color: var(--warning); flex-shrink: 0; }
+  .ide-disk-banner.is-danger :global(svg) { color: var(--danger); }
   .msg { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .path { font-weight: 600; }
   .recovery { white-space: normal; overflow-wrap: anywhere; }

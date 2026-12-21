@@ -86,6 +86,10 @@ pub struct Findings {
     pub risks: Vec<String>,
     pub open_questions: Vec<FoundQuestion>,
     pub suggested_learnings: Vec<FoundLearning>,
+    /// Optional provenance entries separating `supported_requirement` (with
+    /// source ref) from `agent_assumption` (requiring owner confirmation).
+    #[serde(default)]
+    pub provenance: Vec<crate::provenance::RawProvenanceEntry>,
 }
 
 #[derive(serde::Deserialize, Clone)]

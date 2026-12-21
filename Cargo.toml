@@ -45,6 +45,8 @@ members = [
     "crates/otto-agent-run",
     "crates/otto-flows",
     "crates/otto-agent-protocol",
+    "crates/otto-events",
+    "crates/otto-plugins",
     "crates/otto-review",
     "crates/otto-rooms",
     "crates/otto-phone",
@@ -99,6 +101,8 @@ otto-telemetry = { path = "crates/otto-telemetry" }
 otto-telemetry-collector = { path = "crates/otto-telemetry-collector" }
 otto-agent-run = { path = "crates/otto-agent-run" }
 otto-agent-protocol = { path = "crates/otto-agent-protocol" }
+otto-events = { path = "crates/otto-events" }
+otto-plugins = { path = "crates/otto-plugins" }
 otto-review = { path = "crates/otto-review" }
 otto-server = { path = "crates/otto-server" }
 otto-product = { path = "crates/otto-product" }

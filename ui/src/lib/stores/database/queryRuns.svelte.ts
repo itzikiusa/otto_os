@@ -19,7 +19,7 @@ import type {
 import { toasts } from '../../toast.svelte';
 import { router } from '../../router.svelte';
 import { parkedEditCount, releaseGridResult } from '../../database/grid-tab-state';
-import { estimateResultBytes, evictGridCacheNow, isReleased, releasedStub, resultBudget } from '../db-result-budget';
+import { boundPage, priorPage, estimateResultBytes, evictGridCacheNow, isReleased, releasedStub, resultBudget } from '../db-result-budget';
 import { loadErrorText } from '../../loadError';
 import { sendQueryCancel } from './queryCancel';
 import { isReadOnlyRefusal, isWriteBlocked, newQueryId, rawResult } from './model';
@@ -34,6 +34,12 @@ import { parseExplicitLimit } from './statement';
 import { countStatements, isDdl, isSingleRead } from '../../database/sql-util';
 import { splitModeFor } from '../../database/sql-dialect';
 import type { DatabaseStore } from '../database.svelte';
+
+// Redis KEYS has a separate approval for blocking the server during a read.
+// A profile-level write refusal never offers an override, even to an agent.
+function blockingRedisRead(e: unknown): boolean {
+  return e instanceof ApiError && /^(write_blocked|read_only): KEYS blocks/.test(e.message);
+}
 
 /** The DatabaseStore members this part reads and calls (its whole contract with the façade). */
 export type QueryRunsHost = Pick<
@@ -93,12 +99,15 @@ export class DbQueryRunsStore {
    * it the least-recently-viewed results are released (rows dropped, columns
    * and stats kept) and the grid offers a Re-run.
    */
-  private installResult(t: QueryTab, result: QueryResult): void {
+  private installResult(t: QueryTab, incoming: QueryResult): QueryResult {
+    const offset = t.pending?.offset ?? 0;
+    const result = boundPage(incoming, resultBudget.budget, offset, t.result, t.offset);
     t.ranCurrent = t.pending?.targetCurrent;
-    t.offset = t.pending?.offset ?? 0;
+    t.offset = offset;
     t.result = rawResult(result);
     resultBudget.note(t.uid, estimateResultBytes(result));
     this.enforceResultBudget();
+    return result;
   }
 
   /** Release least-recently-viewed results until the total fits the budget. */
@@ -226,6 +235,7 @@ export class DbQueryRunsStore {
     // Results live in global connection tabs across workspace switches. Bind
     // them to the profile at issue time, even if the host changes mid-query.
     const targetCurrent = origin ? connectionList.captureRevision(origin, 'global') : undefined;
+    t.stopNotice = undefined;
     t.pending = { queryId, connId: id, sql, node: scopeNode, offset, targetCurrent, startedAt: Date.now() };
     this.db.persist.persistTabs();
     // Stop clears ownership immediately; its HTTP wait stays alive until the
@@ -244,7 +254,7 @@ export class DbQueryRunsStore {
       const tabMask = t.mask ?? false;
       // Dropped (below) once the human approves the write the read-only run
       // refused — the re-run is then an ordinary run under their own confirm.
-      let readOnly = opts?.readOnly === true;
+      let readOnly = opts?.readOnly === true || opts?.strictReadOnly === true;
       const post = (confirmWrite: boolean): Promise<QueryResult> => {
         const body: RunQueryReq = {
           statement: sql,
@@ -277,7 +287,8 @@ export class DbQueryRunsStore {
       try {
         result = await post(false);
       } catch (e) {
-        if (stopped()) throw e;
+        if (stopped() || opts?.strictReadOnly) throw e;
+        if (origin?.read_only && !(origin.kind === 'redis' && blockingRedisRead(e))) throw e;
         if (readOnly && isReadOnlyRefusal(e)) {
           // An agent's read-only run hit a write/DDL: the human decides. A
           // guarded connection always takes the typed confirm (and re-runs with
@@ -300,9 +311,7 @@ export class DbQueryRunsStore {
           readOnly = false;
           result = await post(guarded);
         } else if (isWriteBlocked(e)) {
-          // Production / read-only guardrail: the server refused a write/DDL on a
-          // guarded connection. Ask for a typed confirmation and, if granted,
-          // retry with the explicit confirm flag.
+          // A production write or blocking read can require explicit approval.
           opts?.awaitingHuman?.('Waiting for the typed write confirm');
           const answer = await this.confirmGuardedWrite(origin, e, opts?.agentLabel, destination);
           if (answer !== 'confirmed' || stopped() || targetChanged()) {
@@ -321,7 +330,7 @@ export class DbQueryRunsStore {
         return null;
       }
       this.db.conn.touchActivity?.(id);
-      this.installResult(t, result);
+      result = this.installResult(t, result);
       t.ran_statement = sql;
       t.ran_node = scopeNode;
       t.err_statement = null;
@@ -400,7 +409,8 @@ export class DbQueryRunsStore {
     const shown = t.result?.truncated_reason === 'bytes' ? t.result.rows.length : pageSize;
     // A typed page is absolute even if a byte cap left us between page boundaries.
     const next = typeof delta === 'number'
-      ? Math.max(0, t.offset + (delta === 1 && shown > 0 ? shown : delta * pageSize))
+      ? delta === -1 ? priorPage(t.result) ?? Math.max(0, t.offset - pageSize)
+        : Math.max(0, t.offset + (delta === 1 && shown > 0 ? shown : delta * pageSize))
       : (delta.page - 1) * pageSize;
     if (!Number.isSafeInteger(next) || next < 0 || next === t.offset) return null;
     const result = t.result;
@@ -427,8 +437,8 @@ export class DbQueryRunsStore {
   }
 
   /**
-   * Typed confirmation gate for a write on a guarded (prod / read-only)
-   * connection. The user must type the connection name verbatim, so a write to
+   * Typed confirmation for production writes and blocking Redis reads.
+   * The user must type the connection name verbatim, so a write to
    * production is a deliberate, explicit act. `'confirmed'` only on an exact,
    * case-insensitive match. A typed name that doesn't match is explained here
    * (the shared prod-gate wording) and answers `'mismatch'`, so callers don't
@@ -436,7 +446,7 @@ export class DbQueryRunsStore {
    * import dialog keeps an import-worded copy today) can take the same gate.
    */
   async confirmGuardedWrite(
-    conn: Pick<Connection, 'name' | 'environment'> | null,
+    conn: Pick<Connection, 'name' | 'environment'> & Partial<Pick<Connection, 'kind' | 'read_only'>> | null,
     blocked?: unknown,
     agentLabel?: string,
     destination = '',
@@ -449,7 +459,8 @@ export class DbQueryRunsStore {
     const who = agentLabel ? `${agentLabel} wants to run this. ` : '';
     // Redis `KEYS` is gated too — not a write, but it blocks the whole server
     // while it walks every key; say that instead of "can modify data".
-    const blockingKeys = blocked instanceof ApiError && blocked.message.includes('KEYS blocks');
+    const blockingKeys = blockingRedisRead(blocked);
+    if (conn.read_only && !(conn.kind === 'redis' && blockingKeys)) return 'declined';
     const body = blockingKeys
       ? `KEYS blocks the Redis server while it scans every key on the ${label} ` +
         `connection "${conn.name}" — prefer SCAN with MATCH/COUNT. Type the ` +
@@ -512,7 +523,7 @@ export class DbQueryRunsStore {
       this.db.conn.touchActivity?.(id);
       return res;
     } catch (e) {
-      if (isWriteBlocked(e)) {
+      if (isWriteBlocked(e) && (!origin?.read_only || (origin.kind === 'redis' && blockingRedisRead(e)))) {
         const answer = await this.confirmGuardedWrite(origin, e, undefined, destination);
         if (answer !== 'confirmed') return { canceled: answer };
         if (targetChanged() || accessEpoch !== this.db.accessEpoch || connEpoch !== this.db.epochs.of(id)) return { canceled: 'stale' };
@@ -648,7 +659,11 @@ export class DbQueryRunsStore {
     // Governed queries are owned by their HTTP request. Aborting that request
     // first removes the native cancellation handle before /cancel can use it.
     // Capture this controller: a new run may start before cancellation settles.
-    void sendQueryCancel(this.db.connBase(target.connId), target.queryId, report).finally(() => entry?.controller.abort());
+    const queryId = target.queryId;
+    if (report) t.stopNotice = { queryId, message: 'Stopped waiting. Checking whether the server stopped…' };
+    void sendQueryCancel(this.db.connBase(target.connId), queryId, report, (message) => {
+      if (t.stopNotice?.queryId === queryId) t.stopNotice = { queryId, message };
+    }).finally(() => entry?.controller.abort());
     // The result on screen belongs to another statement than the one stopped:
     // drop it rather than show it under the new statement. A stopped page of
     // the same statement (the pager) keeps the page still on screen.

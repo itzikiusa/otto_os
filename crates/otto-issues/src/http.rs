@@ -137,6 +137,7 @@ pub fn router(ctx: Arc<dyn IssuesCtx>) -> Router {
             "/issue/confluence/pages/{page_id}/comments",
             get(list_page_comments_cf).post(add_page_comment_cf),
         )
+        .route("/issue/preflight/format-loss", post(preflight_format_loss))
         .route("/issue/{account_id}/{key}", get(get_issue))
         // Static `issues` outranks `{key}` (no tracker key is a bare word).
         .route(
@@ -152,6 +153,10 @@ pub fn router(ctx: Arc<dyn IssuesCtx>) -> Router {
         .route(
             "/issue/{account_id}/{key}/transitions",
             get(list_transitions).post(do_transition),
+        )
+        .route(
+            "/issue/{account_id}/{key}/transitions/preflight",
+            post(preflight_transition),
         )
         .route("/issue/{account_id}/{key}/assignable", get(list_assignable))
         .route("/issue/{account_id}/{key}/assignee", put(assign_issue))
@@ -806,9 +811,83 @@ async fn list_transitions(
     Ok(Json(transitions))
 }
 
+/// `POST /issue/preflight/format-loss` (OT-32.09)
+///
+/// Local read-only preview of Jira ADF formatting degradations before
+/// publishing a rewrite. Never mutates local drafts or calls Jira.
+async fn preflight_format_loss(
+    Extension(_user): Extension<AuthUser>,
+    Json(body): Json<serde_json::Value>,
+) -> ApiResult<Json<crate::preflight::FormattingLossPreview>> {
+    let markdown = body
+        .get("markdown")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| Error::Invalid("markdown is required".into()))?;
+    let remote = body.get("remote_markdown").and_then(|v| v.as_str());
+    Ok(Json(crate::preflight::preview_jira_formatting_loss(
+        markdown, remote,
+    )))
+}
+
+/// `POST /issue/{account_id}/{key}/transitions/preflight` (OT-32.11)
+///
+/// Checks required transition fields locally without submitting a transition.
+/// If `transition` is supplied inline (e.g. fixture/cached transition), no
+/// outbound network call is made at all.
+async fn preflight_transition(
+    State(s): State<Arc<dyn IssuesCtx>>,
+    Extension(user): Extension<AuthUser>,
+    Path((account_id, key)): Path<(Id, String)>,
+    Json(body): Json<serde_json::Value>,
+) -> ApiResult<Json<crate::preflight::TransitionPreflightResult>> {
+    let current_fields: std::collections::BTreeMap<String, serde_json::Value> = body
+        .get("current_fields")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let pending_updates: std::collections::BTreeMap<String, serde_json::Value> = body
+        .get("fields")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+
+    let transition: JiraTransition = if let Some(inline) = body.get("transition") {
+        serde_json::from_value(inline.clone())
+            .map_err(|e| Error::Invalid(format!("invalid inline transition: {e}")))?
+    } else {
+        let transition_id = body
+            .get("transition_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                Error::Invalid("transition_id or inline transition is required".into())
+            })?;
+        let account = load_authorized_account(s.as_ref(), &account_id, &user).await?;
+        let token = otto_core::secrets::get_async(s.secrets(), &account.token_ref)
+            .await?
+            .ok_or_else(|| {
+                Error::Invalid(format!("token missing for issue account {}", account.id))
+            })?;
+        let client = Tracker::for_account(&account, &token);
+        let transitions = client.list_transitions(&key).await?;
+        transitions
+            .into_iter()
+            .find(|t| t.id == transition_id)
+            .ok_or_else(|| {
+                Error::NotFound(format!(
+                    "transition {transition_id} not available for {key}"
+                ))
+            })?
+    };
+
+    Ok(Json(crate::preflight::check_transition_required_fields(
+        &transition,
+        &current_fields,
+        &pending_updates,
+    )))
+}
+
 /// `POST /issue/{account_id}/{key}/transitions`
 ///
-/// Body: `{"transition_id": "21"}` — move the issue to the target status.
+/// Body: `{"transition_id": "21", "fields": {...}}` — move the issue to the
+/// target status, optionally forwarding transition screen fields (OT-32.11).
 /// Returns `204 No Content` on success.
 async fn do_transition(
     State(s): State<Arc<dyn IssuesCtx>>,
@@ -821,12 +900,15 @@ async fn do_transition(
         .and_then(|v| v.as_str())
         .ok_or_else(|| Error::Invalid("transition_id is required".into()))?
         .to_string();
+    let fields = body.get("fields").and_then(|v| v.as_object());
     let account = load_authorized_account(s.as_ref(), &account_id, &user).await?;
     let token = otto_core::secrets::get_async(s.secrets(), &account.token_ref)
         .await?
         .ok_or_else(|| Error::Invalid(format!("token missing for issue account {}", account.id)))?;
     let client = Tracker::for_account(&account, &token);
-    client.transition_issue(&key, &transition_id).await?;
+    client
+        .transition_issue_with_fields(&key, &transition_id, fields)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

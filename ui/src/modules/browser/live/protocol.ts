@@ -14,12 +14,24 @@ import type {
   BrowserLiveServerMsg,
   BrowserLiveSession,
 } from '../../../lib/api/types';
+import type { TabRecoverySnapshot } from '../recovery.ts';
 
 export type SetGuardClientMsg = { type: 'set_guard'; guard_spa_mutations: boolean };
 export type ClientMsg = BrowserLiveClientMsg | SetGuardClientMsg;
-export type ServerMsg = BrowserLiveServerMsg;
+export type RecoveryAvailableServerMsg = { type: 'recovery_available'; snapshot: TabRecoverySnapshot };
+export type ServerMsg = BrowserLiveServerMsg | RecoveryAvailableServerMsg;
 export type FrameHeader = BrowserLiveFrameHeader;
 export type PointerButton = 'left' | 'middle' | 'right' | 'back' | 'forward' | 'none';
+
+/** Extract a crash-recovery snapshot from a `recovery_available` WS frame. */
+export function extractRecoverySnapshot(msg: ServerMsg): TabRecoverySnapshot | null {
+  if ((msg as { type?: unknown }).type !== 'recovery_available') return null;
+  const snap = (msg as { snapshot?: unknown }).snapshot;
+  if (!snap || typeof snap !== 'object') return null;
+  const s = snap as Partial<TabRecoverySnapshot>;
+  if (typeof s.tab_id !== 'string' || typeof s.workspace_id !== 'string') return null;
+  return snap as TabRecoverySnapshot;
+}
 
 export interface ApprovalWireMeta {
   resourceType: string | null;

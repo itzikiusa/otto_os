@@ -16,6 +16,7 @@
   import SectionIntro from './SectionIntro.svelte';
   import ShortcutRow from './ShortcutRow.svelte';
 
+  let bundle = $state('');
   let status = $state<ClipStatus | null>(null);
   let loadError = $state('');
   let actionError = $state('');
@@ -60,6 +61,17 @@
     } finally {
       busy = false;
     }
+  }
+
+  const exclusions = $derived(status?.excluded_bundle_ids);
+  const candidate = $derived(bundle.trim());
+  const valid = $derived(/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(candidate) &&
+    !exclusions?.some(id => id.toLowerCase() === candidate.toLowerCase()));
+  async function addExclusion() {
+    if (!valid || !exclusions || busy) return;
+    const id = candidate;
+    await act(() => clip.set({ excludedBundleIds: [...(exclusions ?? []), id] }));
+    if (!actionError && candidate === id) bundle = '';
   }
 
   async function turnOff(): Promise<void> {
@@ -124,6 +136,25 @@
           {/if}
         </div>
       </div>
+      {#if exclusions}
+        <div class="row-text">
+          <strong>Excluded apps</strong>
+          <span class="row-desc">Skip future copies when these apps are in front or Otto can’t identify the app. Previously saved items stay in history. Pause capture before copying secrets.</span>
+          <form class="row-controls" onsubmit={(e) => { e.preventDefault(); void addExclusion(); }}>
+            <input class="input bundle-id" aria-label="App bundle identifier" dir="ltr" bind:value={bundle}
+              disabled={busy} placeholder="com.example.app" maxlength="255" spellcheck="false" />
+            <button type="submit" class="btn small" disabled={!valid || busy}>Exclude app</button>
+          </form>
+          {#if candidate && !valid}<span class="row-desc">Enter a unique bundle identifier such as com.example.app.</span>{/if}
+          {#each exclusions as id (id)}
+            <div class="row-controls">
+              <bdi class="bundle-id" dir="ltr">{id}</bdi>
+              <button class="btn small ghost" disabled={busy} aria-label={'Allow copies from ' + id}
+                onclick={() => void act(() => clip.set({ excludedBundleIds: exclusions?.filter(x => x !== id) }))}>Allow</button>
+            </div>
+          {/each}
+        </div>
+      {/if}
       {#if status.enabled && status.access !== 'allowed'}
         <div class="clip-row warn">
           <span class="row-desc">
@@ -194,7 +225,7 @@
     flex-direction: column;
     gap: 4px;
     flex: 1;
-    min-width: 240px;
+    min-width: min(240px, 100%);
   }
   .row-title {
     font-weight: 600;
@@ -205,6 +236,7 @@
     font-size: var(--fs-s);
     line-height: 1.5;
   }
+  .bundle-id { min-width: 0; flex: 1 1 150px; overflow-wrap: anywhere; }
   .row-controls {
     display: flex;
     align-items: center;

@@ -79,4 +79,32 @@ export interface LogSource {
   remote?: string;
   /** What the log's sections are called ("stage", or "step" for a GitHub job). */
   part?: string;
+  /** Exact selected build, attempt, and checkout revision provenance (OT-25.17, OT-25.18). */
+  binding?: {
+    readonly buildId: string;
+    readonly revision: string;
+    readonly attempt: number;
+    readonly provider?: 'github_actions' | 'jenkins';
+  };
+  /** Optional cross-attempt log search callback when multiple attempts exist for the same revision (OT-25.19). */
+  crossAttemptSearch?: (
+    query: string,
+    matchCase: boolean,
+    signal: AbortSignal,
+  ) => Promise<import('../../insights/logEvidence').CrossAttemptLogSearchResult>;
+  /** Optional 1-based line target to reveal once this log source's outline loads (OT-25.19). */
+  initialLine?: {
+    readonly line: number;
+    readonly stage?: number;
+    readonly block?: number;
+    readonly seq: number;
+  } | null;
+  /** Switch to an attempt and jump to a specific job and line when the user clicks a cross-attempt search hit (OT-25.19). */
+  onSelectAttemptHit?: (
+    attempt: number,
+    lineNumber: number,
+    jobId?: string | number,
+    stageId?: number,
+    blockId?: number,
+  ) => void;
 }

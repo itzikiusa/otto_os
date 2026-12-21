@@ -43,6 +43,7 @@ impl FlowAgentExecutor for Recorder {
             provider: Some("fake".into()),
             model: Some("flagship".into()),
             effort: a.effort.clone(),
+            account_id: a.account_id.clone(),
         })
     }
 

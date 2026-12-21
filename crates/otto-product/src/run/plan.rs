@@ -26,16 +26,17 @@ use crate::host::ProductRunHost;
 const PLAN_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Parsed response from the task-breakdown agent.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, Clone)]
 pub(super) struct PlanFindings {
     pub(super) plan_markdown: String,
+    #[serde(default)]
+    pub(super) provenance: Vec<crate::provenance::RawProvenanceEntry>,
 }
 
-/// The non-empty `plan_markdown` of an agent reply, if any.
-fn parse_plan(raw: Option<&str>) -> Option<String> {
+/// The non-empty `PlanFindings` of an agent reply, if any.
+fn parse_plan(raw: Option<&str>) -> Option<PlanFindings> {
     raw.and_then(extract_json_as::<PlanFindings>)
-        .map(|f| f.plan_markdown)
-        .filter(|m| !m.trim().is_empty())
+        .filter(|f| !f.plan_markdown.trim().is_empty())
 }
 
 /// Run the implementation-plan generation for a story. Spawned as a background
@@ -182,8 +183,11 @@ pub async fn run_generate_plan(
             }
         })
         .collect();
-    let summarize = |done: &[(usize, (String, String))]| {
-        let candidates: Vec<(String, String)> = done.iter().map(|(_, c)| c.clone()).collect();
+    let summarize = |done: &[(usize, (String, PlanFindings))]| {
+        let candidates: Vec<(String, String)> = done
+            .iter()
+            .map(|(_, (p, f))| (p.clone(), f.plan_markdown.clone()))
+            .collect();
         let out_path =
             std::env::temp_dir().join(format!("otto-product-plan-{plan_id}-summary.json"));
         let base =
@@ -203,7 +207,7 @@ pub async fn run_generate_plan(
     };
     // Fall back to the first candidate plan — better a single plan than none.
     let first_candidate =
-        |done: &[(usize, (String, String))]| done.first().map(|(_, (_, plan))| plan.clone());
+        |done: &[(usize, (String, PlanFindings))]| done.first().map(|(_, (_, plan))| plan.clone());
     let Some(outcome) = fanout::run_with_quorum(
         planners,
         || run_cancel.is_cancelled(),
@@ -374,23 +378,32 @@ async fn append_approved_tests(ctx: &dyn ProductRunHost, story_id: &Id, context_
 }
 
 /// Persist the final (consolidated, or single) plan as a new kind="plan"
-/// version, or record why there is none.
+/// version (preserving structured `provenance` entries in `raw_json` when
+/// emitted), or record why there is none.
 async fn persist_plan(
     ctx: &dyn ProductRunHost,
     ws_id: &Id,
     story: &otto_state::ProductStory,
-    final_plan: Option<String>,
+    final_plan: Option<PlanFindings>,
 ) {
     match final_plan {
-        Some(plan_markdown) => {
+        Some(findings) => {
+            let raw_json = if findings.provenance.is_empty() {
+                None
+            } else {
+                serde_json::to_string(&serde_json::json!({
+                    "provenance": findings.provenance
+                }))
+                .ok()
+            };
             if let Err(e) = ctx
                 .product_repo()
                 .add_version(otto_state::NewVersion {
                     story_id: story.id.clone(),
                     kind: "plan".into(),
                     title: "Implementation Plan".into(),
-                    body_md: plan_markdown,
-                    raw_json: None,
+                    body_md: findings.plan_markdown,
+                    raw_json,
                     change_notes: None,
                     created_by: story.created_by.clone(),
                 })

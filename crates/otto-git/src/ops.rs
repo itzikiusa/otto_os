@@ -774,17 +774,58 @@ impl LocalGit {
         head: &str,
         max: usize,
     ) -> Result<(String, bool)> {
+        self.range_diff_text_capped_paths(base, head, max, None)
+            .await
+    }
+
+    /// Like [`Self::range_diff_text_capped`], optionally restricting git's diff
+    /// to `paths` BEFORE applying the `max`-byte cap so oversized omitted files
+    /// cannot starve included files (OT-14.27).
+    pub async fn range_diff_text_capped_paths(
+        &self,
+        base: &str,
+        head: &str,
+        max: usize,
+        paths: Option<&[String]>,
+    ) -> Result<(String, bool)> {
         Self::guard_ref(base)?;
         Self::guard_ref(head)?;
         if !self.verify_commit_ref(head).await {
             return Err(Error::Invalid(format!("unknown source branch '{head}'")));
         }
         let range = format!("{base}...{head}");
-        let cmd = crate::local::GitCmd::diff("diff")
-            .args(["-M", "--end-of-options", range.as_str(), "--"])
+        let mut cmd = crate::local::GitCmd::diff("diff")
+            .args(["-M", "--end-of-options", range.as_str()])
             .truncate_stdout(max);
+        if let Some(ps) = paths.filter(|p| !p.is_empty()) {
+            for p in ps {
+                Self::guard_path(p)?;
+            }
+            cmd = cmd.paths(ps.iter().map(String::as_str));
+        } else {
+            cmd = cmd.args(["--"]);
+        }
         let (out, cut) = self.exec_truncated(&cmd, None).await?;
         Ok((String::from_utf8_lossy(&out).into_owned(), cut))
+    }
+
+    /// List all changed paths in `base...head` (`git diff --name-only`).
+    pub async fn range_diff_paths(&self, base: &str, head: &str) -> Result<Vec<String>> {
+        Self::guard_ref(base)?;
+        Self::guard_ref(head)?;
+        if !self.verify_commit_ref(head).await {
+            return Err(Error::Invalid(format!("unknown source branch '{head}'")));
+        }
+        let range = format!("{base}...{head}");
+        let raw = self
+            .run_read(&["diff", "--no-ext-diff", "--name-only", &range, "--"])
+            .await?;
+        Ok(raw
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(ToOwned::to_owned)
+            .collect())
     }
 }
 

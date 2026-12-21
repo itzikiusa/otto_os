@@ -220,6 +220,12 @@ fn argo(method: &Method, uri: &str, _body: &Value) -> (StatusCode, String) {
         ("GET", "/api/v1/applications/shop") | ("POST", "/api/v1/applications/shop/sync") | ("POST", "/api/v1/applications/shop/rollback") => ok(application()),
         ("DELETE", "/api/v1/applications/shop/operation") => ok(json!({})),
         ("POST", "/api/v1/applications/shop/resource/actions/v2") => ok(json!({})),
+        ("GET", "/api/v1/applications/shop/syncwindows") => ok(json!({"canSync": false, "assignedWindows": [{"kind":"allow", "schedule":"0 10 * * *","duration":"1h","timeZone":"UTC"}]})),
+        ("GET", "/api/v1/applications/shop/resource") if uri.contains("kind=Pod") => ok(json!({"manifest": json!({
+            "metadata":{"uid":"p1"},
+            "spec":{"private":"unrelated"},
+            "status":{"containerStatuses":[{"name":"shop","ready":true,"image":"shop:1.4.2","imageID":format!("shop@sha256:{}", "a".repeat(64))}]}
+        }).to_string()})),
         ("GET", "/api/v1/applications/shop/resource-tree") => ok(json!({
             "nodes": [
                 {"group": "argoproj.io", "version": "v1alpha1", "kind": "Rollout", "namespace": "shop", "name": "web", "uid": "r1", "health": {"status": "Suspended", "message": "Rollout is paused"}},
@@ -351,6 +357,19 @@ async fn reads_map_argo_cds_fields() {
     );
     assert!(nodes[2].get("group").is_none(), "core group");
 
+    assert!(t.get("observations").is_none());
+    let (_, sample) = get_json(&format!("{at}/apps/shop/tree?inspect=true")).await;
+    let pod = &sample["observations"][0];
+    assert_eq!(pod["uid"], "p1");
+    assert_eq!(
+        pod["containers"][0]["digest"],
+        format!("sha256:{}", "a".repeat(64))
+    );
+    assert!(!sample.to_string().contains("unrelated"));
+    let (_, policy) = get_json(&format!("{at}/apps/shop?windows=true")).await;
+    assert_eq!(policy["windows"]["can_sync"], false);
+    assert_eq!(policy["windows"]["assigned"][0]["timezone"], "UTC");
+
     let (_, ev) = get_json(&format!("{at}/apps/shop/events?resource_name=web")).await;
     assert!(f.last().uri.contains("resourceName=web"), "{:?}", f.last());
     assert_eq!(ev[0]["reason"], "SyncFailed", "newest first");
@@ -410,7 +429,7 @@ async fn reads_map_argo_cds_fields() {
             "namespace": "shop", "name": "web", "health": "Suspended", "health_message": "Rollout is paused",
             "strategy": "canary", "phase": "Paused", "message": "CanaryPauseStep", "paused": true, "aborted": false,
             "step": 1, "steps": 3, "stable_rs": "5c8", "current_rs": "6d4", "replicas": 3, "ready": 3,
-            "updated": 1, "available": 3,
+            "updated": 1, "available": 3, "next_weight": 100,
             "actions": [{"name": "resume", "disabled": false}, {"name": "promote-full", "disabled": false}, {"name": "retry", "disabled": true}]
         }])
     );
@@ -808,4 +827,29 @@ fn route_capabilities() {
         Some(Edit)
     );
     assert_eq!(cap("/jenkins/controllers", true), None);
+}
+
+#[tokio::test]
+async fn selective_sync_cannot_expand_an_empty_selection_to_every_resource() {
+    let f = fake(argo).await;
+    let (base, id, _ctx) = otto(f.port, Environment::Dev).await;
+    let url = format!("{base}/argocd/connections/{id}/apps/shop/sync");
+    for invalid in [json!([]), json!([{"kind":"Pod","name":"*"}])] {
+        let (status, _) = post(
+            &url,
+            json!({"confirm_name":"shop","resources":invalid}),
+            false,
+        )
+        .await;
+        assert_eq!(status, 400);
+    }
+    let selected = json!([{"group":"apps","kind":"Deployment","namespace":"shop","name":"web"}]);
+    let (status, _) = post(
+        &url,
+        json!({"confirm_name":"shop","resources":selected}),
+        false,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(f.last().body["resources"], selected);
 }

@@ -4,7 +4,7 @@
   // AI review panel: start review agents, refresh via WS reviewBus (no poll),
   // approve/decline individual draft comments. Supports live per-agent progress
   // cards, a configure-agents modal, and a merge-readiness panel.
-  import { onDestroy, tick, untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { summaryFallback, summaryFallbackTitle } from './reviewFallback';
   import { toastError } from '../../lib/toastError';
   import { api, ApiError, isAbortError } from '../../lib/api/client';
@@ -30,9 +30,15 @@
   import AgentChip from '../../lib/components/AgentChip.svelte';
   import { rel } from '../../lib/stores/now.svelte';
   import JiraIssuePicker from '../agents/JiraIssuePicker.svelte';
-  import { ws } from '../../lib/stores/workspace.svelte';
   import { git } from '../../lib/stores/git.svelte';
   import { confirmOutward } from '../../lib/confirmOutward';
+  import { confirmer } from '../../lib/confirm.svelte';
+  import {
+    buildApproveCommentPayload,
+    executeBulkPostWithReconcile,
+    type ApproveCommentResponseLike,
+    type CommentAnchorOverridePayload,
+  } from './reviewScopeHygiene';
   import ProviderIcon from '../../lib/components/ProviderIcon.svelte';
   import ReviewAgents from './ReviewAgents.svelte';
   import ReviewScope from './ReviewScope.svelte';
@@ -42,7 +48,8 @@
   import StatusBadge from '../../lib/components/StatusBadge.svelte';
   import { runStatus } from '../../lib/status';
   import FindingsBoard from './FindingsBoard.svelte';
-  import { reviewBus } from '../../lib/events.svelte';
+  import { findingBus, reviewBus } from '../../lib/events.svelte';
+  import { dedupeComments, dedupeReviews, resolveRepoOwnership, selectActivePrReview, upsertReviewInHistory } from './reviewRepoBinding';
   import { usePageActive } from '../../lib/pageActive.svelte'; import { watchPageActive } from '../../lib/pagePoll.svelte'; const isPageActive = usePageActive();
   import { appLive } from '../../lib/live';
   import { snippetLinesFor } from './reviewSnippetIndex';
@@ -51,6 +58,11 @@
   import { copyWithToast } from '../../lib/clipboard';
   import { prFilesBridge, prFilesKey } from './prFilesBridge.svelte';
   import { renderPrMarkdown } from './prMarkdown';
+  import { createReviewCoverage } from './reviewPanel/coverage.svelte';
+  import CoverageBar from './reviewPanel/CoverageBar.svelte';
+  import ReviewInputs from './reviewPanel/ReviewInputs.svelte';
+  import DiffSnippet from './reviewPanel/DiffSnippet.svelte';
+  import AnchorNotice from './reviewPanel/AnchorNotice.svelte';
 
   interface Props {
     repoId: string;
@@ -59,15 +71,15 @@
   let { repoId, prNumber }: Props = $props();
 
   // Server payloads, replaced wholesale (never mutated): `$state.raw`.
-  let review: Review | null = $state.raw(null);
+  let review = $state.raw<Review | null>(null);
   // History: all past runs (newest first); review is always history[0] when set
-  let history: Review[] = $state.raw([]);
+  let history = $state.raw<Review[]>([]);
   let lastAdopted: Review | null = null;
   function adoptReview(r: Review): boolean {
     if (review !== null && review === lastAdopted && sameReviewPayload(lastAdopted, r)) return false;
     lastAdopted = r;
     review = r;
-    history = history.length > 0 ? [r, ...history.slice(1)] : [r];
+    history = upsertReviewInHistory(history, r);
     return true;
   }
   let loading = $state(true);
@@ -101,13 +113,15 @@
   let pollPaused = $state(false);
   let pollStale = $state(false);
   // Merge-readiness data from the dedicated endpoint (fetched after a run completes).
-  let mergeReadiness: MergeReadiness | null = $state.raw(null);
+  let mergeReadiness = $state.raw<MergeReadiness | null>(null);
   let mergeReadinessLoading = $state(false);
   let readinessError = $state<string | null>(null);
   let readinessRequest = 0;
   // Each comment's finding + copies already on the PR (the board loads its own findings).
-  let triage: ReviewTriage | null = $state.raw(null);
-  const triageIx = $derived(triageIndex(triage));
+  let triage = $state.raw<ReviewTriage | null>(null);
+  const triageIx = $derived(triageIndex(triage, review?.id ?? null));
+  const uniqueComments = $derived(dedupeComments(review?.comments ?? []));
+  const pastHistory = $derived(review ? history.filter((r) => r.id !== review?.id) : history.slice(1));
 
   function pollDelay(count: number): number {
     // While the event socket is up, `review_changed` (reviewBus, below)
@@ -121,10 +135,10 @@
   // A child <ReviewAgents> retried one agent: adopt the refreshed review and
   // resume polling so we keep tracking the re-run.
   function onAgentRetried(r: Review): void {
-    if (disposed) return;
+    if (disposed || (r.repo_id && r.repo_id !== repoId)) return;
     reviewGeneration++;
     review = r;
-    history = history.length > 0 ? [r, ...history.slice(1)] : [r];
+    history = upsertReviewInHistory(history, r);
     pollCount = 0;
     pollStale = false;
     schedulePoll();
@@ -136,8 +150,7 @@
 
   let showJiraPicker = $state(false);
   // The currently attached issue (persists across re-runs within this component)
-  let attachedIssue: { account_id: string; key: string; summary: string } | null = $state.raw(null);
-  let attachStoryBtnEl = $state<HTMLButtonElement | null>(null);
+  let attachedIssue = $state.raw<{ account_id: string; key: string; summary: string } | null>(null);
 
   // Free-text guidance for the review agents (e.g. "what to focus on"). Optional;
   // persists across re-runs within this component.
@@ -146,7 +159,7 @@
   let rerunOptionsOpen = $state(false);
 
   let showConfig = $state(false);
-  let repoCfg: RepoReviewConfigResp | null = $state.raw(null);
+  let repoCfg = $state.raw<RepoReviewConfigResp | null>(null);
 
   // Diff state for per-comment snippets: ONLY the files that carry a comment,
   // fetched per file through the PR diff cache shared with the Files tab
@@ -201,40 +214,39 @@
     void refreshFromBus(evReviewId, evStatus);
   });
 
+  // Keep draft-comment triage badges & merge readiness synced on finding updates.
+  $effect(() => {
+    const _tick = findingBus.tick, evId = findingBus.reviewId;
+    if (_tick <= 0 || !evId) return;
+    const cur = untrack(() => review);
+    if (cur && cur.id === evId && cur.status === 'done') void loadFindingsAndReadiness(cur.id);
+  });
+
   async function fetchLatestReview(generation: number): Promise<Review | null> {
     if (reviewFetchInflight) return reviewFetchInflight;
-    const ctl = new AbortController();
+    const targetRepoId = repoId, targetPr = prNumber, ctl = new AbortController();
     reviewFetchAbort = ctl;
-    const p = api.get<Review>(`/repos/${encodeURIComponent(repoId)}/prs/${prNumber}/review`, ctl.signal)
-      .then((r) => (disposed || generation !== reviewGeneration || ctl.signal.aborted ? null : r))
-      .finally(() => {
-        if (reviewFetchAbort === ctl) reviewFetchAbort = null;
-        if (reviewFetchInflight === p) reviewFetchInflight = null;
-      });
+    const p = api.get<Review>(`/repos/${encodeURIComponent(targetRepoId)}/prs/${targetPr}/review`, ctl.signal)
+      .then((r) => (disposed || generation !== reviewGeneration || ctl.signal.aborted || repoId !== targetRepoId || prNumber !== targetPr ? null : r))
+      .finally(() => { if (reviewFetchAbort === ctl) reviewFetchAbort = null; if (reviewFetchInflight === p) reviewFetchInflight = null; });
     reviewFetchInflight = p;
     return p;
   }
 
   /** Re-fetch the review when the WS bus fires. */
   async function refreshFromBus(evReviewId: string, evStatus: string): Promise<void> {
-    const generation = reviewGeneration;
+    const generation = reviewGeneration, targetRepoId = repoId, targetPr = prNumber;
     try {
       const r = await fetchLatestReview(generation);
-      if (!r) return;
+      if (!r || disposed || generation !== reviewGeneration || repoId !== targetRepoId || prNumber !== targetPr) return;
       adoptReview(r);
       pollStale = false;
-      // Kill the fallback poll if the review is now terminal.
       if (r.status !== 'running') {
         if (pollTimer !== null) { clearTimeout(pollTimer); pollTimer = null; }
         pollCount = 0;
-        if (r.status === 'done') {
-          void loadDiff(repoId, prNumber);
-          void loadFindingsAndReadiness(r.id);
-        }
+        if (r.status === 'done') { void loadDiff(targetRepoId, targetPr); void loadFindingsAndReadiness(r.id); }
       }
-    } catch {
-      // If the fetch fails, fall through to the fallback poll.
-    }
+    } catch { /* fall through to fallback poll */ }
   }
 
   /** Load the merge readiness and the comment triage for a completed review. */
@@ -269,43 +281,29 @@
 
   async function load(rid: string, num: number): Promise<void> {
     const generation = ++reviewGeneration;
-    loading = true;
-    loadError = null;
-    pollCount = 0;
-    pollStale = false;
-    editingBody = {};
-    diffExpanded = {};
-    historyExpanded = {};
-    actionBusy = {};
-    cancelPendingPostConfirm();
-    resetSnippets();
-    mergeReadiness = null;
-    readinessError = null;
-    triage = null;
+    if (typeof reviewFetchAbort !== 'undefined' && reviewFetchAbort) { reviewFetchAbort.abort(); reviewFetchAbort = null; }
+    if (typeof reviewFetchInflight !== 'undefined') reviewFetchInflight = null;
+    loading = true; loadError = null; pollCount = 0; pollStale = false;
+    editingBody = {}; diffExpanded = {}; historyExpanded = {}; actionBusy = {};
+    cancelPendingPostConfirm(); resetSnippets();
+    review = null; history = []; lastAdopted = null; mergeReadiness = null; readinessError = null; triage = null;
+    const stale = () => disposed || generation !== reviewGeneration || (typeof repoId === 'string' && rid !== repoId) || (typeof prNumber === 'number' && num !== prNumber);
     try {
       const runs = await api.get<Review[]>(`/repos/${encodeURIComponent(rid)}/prs/${num}/reviews`);
-      if (disposed || generation !== reviewGeneration) return;
-      history = runs;
-      review = runs.length > 0 ? runs[0] : null;
-      if (review?.status === 'running') {
-        // Start the fallback poll while waiting for WS events.
-        schedulePoll();
-      }
-      lastAdopted = review;
-      historyLimit = 20;
+      if (stale()) return;
+      const deduped = typeof dedupeReviews === 'function' ? dedupeReviews(runs) : runs;
+      history = deduped;
+      review = typeof selectActivePrReview === 'function' ? selectActivePrReview(deduped) : (deduped.find((r) => r.status === 'running') ?? deduped[0] ?? null);
+      if (review?.status === 'running') schedulePoll();
+      lastAdopted = review; historyLimit = 20;
       if (review?.status === 'done') {
         if (review.comments.length > 0) void loadDiff(rid, num);
-        // Load persistent findings + merge-readiness for the done review.
         void loadFindingsAndReadiness(review.id);
       }
     } catch (e) {
-      if (disposed || generation !== reviewGeneration) return;
-      if (e instanceof ApiError && e.status === 404) {
-        review = null;
-        history = [];
-      } else {
-        loadError = loadErrorText(e);
-      }
+      if (stale()) return;
+      if (e instanceof ApiError && e.status === 404) { review = null; history = []; }
+      else loadError = loadErrorText(e);
     } finally {
       if (!disposed && generation === reviewGeneration) loading = false;
     }
@@ -384,103 +382,62 @@
   }
 
   async function poll(): Promise<void> {
-    const generation = reviewGeneration;
-    if (pollCount >= MAX_POLLS) {
-      pollStale = true;
-      return;
-    }
+    const generation = reviewGeneration, targetRepoId = repoId, targetPr = prNumber;
+    if (pollCount >= MAX_POLLS) { pollStale = true; return; }
     pollCount++;
     try {
-      const r = await api.get<Review>(`/repos/${encodeURIComponent(repoId)}/prs/${prNumber}/review`);
-      if (disposed || generation !== reviewGeneration) return;
+      const r = await api.get<Review>(`/repos/${encodeURIComponent(targetRepoId)}/prs/${targetPr}/review`);
+      if (disposed || generation !== reviewGeneration || repoId !== targetRepoId || prNumber !== targetPr) return;
       pollStale = false;
-      // Update the latest run within history (skipped when nothing changed).
       adoptReview(r);
-      // Keep polling while the review runs OR any agent is still in progress
-      // (covers a single agent retried after the overall review finished).
-      const anyActive = r.agents.some(
-        (a) => a.status === 'pending' || a.status === 'running' || a.status === 'waiting',
-      );
+      const anyActive = r.agents.some((a) => a.status === 'pending' || a.status === 'running' || a.status === 'waiting');
       if (r.status === 'running' || anyActive) {
-        if (pollCount >= MAX_POLLS) {
-          pollStale = true;
-        } else {
-          schedulePoll();
-        }
+        if (pollCount >= MAX_POLLS) pollStale = true; else schedulePoll();
       } else {
         pollCount = 0;
-        if (r.status === 'done') {
-          if (r.comments.length > 0) void loadDiff(repoId, prNumber);
-          void loadFindingsAndReadiness(r.id);
-        }
+        if (r.status === 'done') { if (r.comments.length > 0) void loadDiff(targetRepoId, targetPr); void loadFindingsAndReadiness(r.id); }
       }
     } catch {
-      // silently retry until MAX_POLLS
-      if (!disposed && generation === reviewGeneration) {
-        if (pollCount >= MAX_POLLS) {
-          pollStale = true;
-        } else {
-          schedulePoll();
-        }
+      if (!disposed && generation === reviewGeneration && repoId === targetRepoId && prNumber === targetPr) {
+        if (pollCount >= MAX_POLLS) pollStale = true; else schedulePoll();
       }
     }
   }
 
   async function startReview(): Promise<void> {
     if (starting) return;
-    const generation = ++reviewGeneration;
+    const targetRepoId = repoId, targetPr = prNumber, generation = ++reviewGeneration;
     if (pollTimer !== null) clearTimeout(pollTimer);
-    starting = true;
-    rerunOptionsOpen = false;
-    pollCount = 0;
-    pollStale = false;
-    resetSnippets();
-    mergeReadiness = null;
-    readinessError = null;
-    triage = null;
+    starting = true; rerunOptionsOpen = false; pollCount = 0; pollStale = false;
+    resetSnippets(); mergeReadiness = null; readinessError = null; triage = null;
     try {
       const body: StartReviewReq = {};
-      if (attachedIssue) {
-        body.issue_account_id = attachedIssue.account_id;
-        body.issue_key = attachedIssue.key;
-      }
+      if (attachedIssue) { body.issue_account_id = attachedIssue.account_id; body.issue_key = attachedIssue.key; }
       const trimmedContext = reviewContext.trim();
       if (trimmedContext) body.context = trimmedContext;
-      const newRun = await api.post<Review>(`/repos/${encodeURIComponent(repoId)}/prs/${prNumber}/review`, body);
-      if (disposed || generation !== reviewGeneration) return;
-      // Prepend new run; keep old runs in history
-      review = newRun;
-      history = [newRun, ...history];
-      // Start the fallback poll; the WS reviewBus will replace it when events arrive.
+      const newRun = await api.post<Review>(`/repos/${encodeURIComponent(targetRepoId)}/prs/${targetPr}/review`, body);
+      if (disposed || generation !== reviewGeneration || repoId !== targetRepoId || prNumber !== targetPr) return;
+      review = newRun; history = upsertReviewInHistory(history, newRun);
       if (review.status === 'running') schedulePoll();
     } catch (e) {
-      toastError('Couldn’t start review', e);
-    } finally {
-      if (!disposed) starting = false;
-    }
+      if (!disposed && generation === reviewGeneration && repoId === targetRepoId && prNumber === targetPr) toastError('Couldn’t start review', e);
+    } finally { if (!disposed && generation === reviewGeneration) starting = false; }
   }
 
-  /** Cancel the in-flight review: tears down the agent sessions server-side and
-   *  marks the run cancelled. The WS reviewBus then refreshes this panel. */
   async function cancelReview(): Promise<void> {
     if (cancelling || !review || review.status !== 'running') return;
-    reviewGeneration++;
+    const targetRepoId = repoId, targetPr = prNumber, targetReviewId = review.id, generation = ++reviewGeneration;
     if (pollTimer !== null) clearTimeout(pollTimer);
     cancelling = true;
     try {
-      const updated = await api.post<Review>(`/reviews/${encodeURIComponent(review.id)}/cancel`, {});
-      if (disposed) return;
-      reviewGeneration++;
-      review = updated;
-      history = history.map((r) => (r.id === updated.id ? updated : r));
+      const updated = await api.post<Review>(`/reviews/${encodeURIComponent(targetReviewId)}/cancel`, {});
+      if (disposed || generation !== reviewGeneration || repoId !== targetRepoId || prNumber !== targetPr) return;
+      reviewGeneration++; review = updated; history = upsertReviewInHistory(history, updated);
       toasts.info('Review stopped');
     } catch (e) {
-      toastError('Couldn’t stop the review', e);
+      if (!disposed && repoId === targetRepoId && prNumber === targetPr) toastError('Couldn’t stop the review', e);
     } finally {
-      if (!disposed) {
-        cancelling = false;
-        if (review?.status === 'running') schedulePoll();
-      }
+      if (!disposed && repoId === targetRepoId && prNumber === targetPr) { cancelling = false; if (review?.status === 'running') schedulePoll(); }
     }
   }
 
@@ -490,11 +447,6 @@
 
   function closeJiraPicker(): void {
     showJiraPicker = false;
-  }
-
-  function removeAttachedIssue(): void {
-    attachedIssue = null;
-    void tick().then(() => attachStoryBtnEl?.focus());
   }
 
   function patchCommentInReview(r: Review, updated: ReviewComment): Review {
@@ -507,182 +459,345 @@
   const currentRepo = $derived(
     git.allRepos.find((r) => r.id === repoId) ?? git.repos.find((r) => r.id === repoId) ?? null,
   );
+  const ownership = $derived(resolveRepoOwnership(repoId, git.allRepos, git.repos, review?.repo_id ?? null));
   const repoLabel = $derived(currentRepo?.name ?? 'this repository');
   const prWhere = $derived(`${repoLabel} · PR #${prNumber}`);
   const PR_WHO = "The PR author and reviewers see it, posted under your git account.";
 
+  const coverage = createReviewCoverage({
+    get repoId() { return repoId; },
+    get prNumber() { return prNumber; },
+    get review() { return review; },
+    get disposed() { return disposed; },
+    get snippetFiles() { return snippetFiles; },
+    get uniqueComments() { return uniqueComments; },
+    adoptReview,
+  });
+
+  // Per-comment anchor overrides (OT-15.26)
+  let anchorOverrides = $state.raw<Record<string, CommentAnchorOverridePayload>>({});
+  let commentPostNotice = $state.raw<
+    Record<string, { outdated?: boolean; needsFallback?: boolean; reason?: string; matchedExisting?: boolean }>
+  >({});
+  let reanchorInputs = $state.raw<Record<string, string>>({});
+
+  const reviewedHeadSha = $derived(review?.scope_plan?.head_sha?.trim() || null);
+  const reviewedBaseSha = $derived(review?.scope_plan?.base_sha?.trim() || null);
+
+  function setCommentSideOverride(cid: string, side: 'old' | 'new'): void {
+    anchorOverrides = {
+      ...anchorOverrides,
+      [cid]: { ...(anchorOverrides[cid] ?? {}), side },
+    };
+  }
+
+  async function applyReanchor(c: ReviewComment): Promise<void> {
+    const raw = (reanchorInputs[c.id] ?? '').trim();
+    const parsed = Number.parseInt(raw, 10);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      toasts.warn('Enter a valid line number to re-anchor');
+      return;
+    }
+    const ok = await editComment(c, { line: parsed });
+    if (ok) {
+      anchorOverrides = {
+        ...anchorOverrides,
+        [c.id]: { ...(anchorOverrides[c.id] ?? {}), line: parsed },
+      };
+      const nextNotice = { ...commentPostNotice };
+      delete nextNotice[c.id];
+      commentPostNotice = nextNotice;
+      toasts.success('Comment re-anchored', `${c.path ?? ''}:${parsed}`);
+    }
+  }
+
   function commentPreview(c: ReviewComment): string {
-    const loc = c.path !== null ? `${c.path}${c.line !== null ? `:${c.line}` : ''} — ` : '';
+    const ov = anchorOverrides[c.id];
+    const sideLabel = ov?.side ? ` [${ov.side === 'old' ? 'LEFT/old' : 'RIGHT/new'}]` : '';
+    const lineNum = ov?.line ?? c.line;
+    const loc = c.path !== null ? `${c.path}${lineNum !== null ? `:${lineNum}` : ''}${sideLabel} — ` : '';
     return `${loc}${c.body}`;
   }
 
   /** `quiet` (bulk post): no per-comment toasts — the caller reports one summary. */
   async function postComment(c: ReviewComment, confirmed = false, quiet = false): Promise<boolean> {
-    // An open edit is unsent text: posting now would send the STORED body,
-    // not what the box shows. Save (or cancel) the edit first.
     if (c.id in editingBody) {
       if (!quiet) toasts.warn('Save your edit first', 'The comment has unsaved edits — Save or Cancel them before posting.');
       return false;
     }
+    const tRepo = typeof repoId === 'string' ? repoId : '', tPr = typeof prNumber === 'number' ? prNumber : 0;
+    const tRev = typeof review !== 'undefined' ? review?.id : undefined, tWhere = typeof prWhere === 'string' ? prWhere : '';
+    const gen = typeof reviewGeneration === 'number' ? reviewGeneration : 0;
+    const bound = () => !(typeof disposed === 'boolean' && disposed) && (typeof reviewGeneration !== 'number' || reviewGeneration === gen) && (typeof repoId !== 'string' || repoId === tRepo) && (typeof prNumber !== 'number' || prNumber === tPr) && (typeof review === 'undefined' || tRev === undefined || review?.id === tRev);
     const retry = c.state === 'approved' && !c.posted;
-    if (retry) {
+    // Use server-side receipt + side/author-aware reconciliation for single retries
+    // (`POST /pr-review-comments/{id}/approve` with `reconcile: true`) instead of
+    // short-circuiting with a client-side `GET /prs` + `PATCH mark_posted` shortcut
+    // (OT-15.26). Keep `lookupOnPr` only as fallback when the server payload helper
+    // is absent in isolated unit harnesses.
+    if (retry && typeof buildApproveCommentPayload !== 'function') {
       const rec = { hit: false };
       if (await lookupOnPr(c, quiet, rec)) return rec.hit;
+      if (!bound()) return false;
     }
+
+    // Preview anchor + live-thread match before single-comment confirmation (OT-15.26).
+    let previewInfo = '';
     if (!confirmed) {
+      try {
+        const previewPayload = buildApproveCommentPayload({
+          comment: c,
+          override: anchorOverrides[c.id],
+          reviewedHeadSha,
+          preview: true,
+        });
+        const pv = await api.post<ApproveCommentResponseLike>(
+          `/pr-review-comments/${encodeURIComponent(c.id)}/approve`,
+          previewPayload,
+        );
+        if (!bound()) return false;
+        if (pv.outdated_needs_reanchor) {
+          commentPostNotice = {
+            ...commentPostNotice,
+            [c.id]: {
+              outdated: true,
+              reason: pv.anchor?.outdated_reason ?? 'Anchor line is outdated on the current PR diff.',
+            },
+          };
+          previewInfo = `\n\nWarning: ${pv.anchor?.outdated_reason ?? 'Anchor appears outdated — consider re-anchoring.'}`;
+        } else if (pv.matched_existing) {
+          previewInfo = '\n\nNote: A matching thread already exists on the PR and will be reconciled without duplicating.';
+        } else if (pv.anchor?.commit_id) {
+          previewInfo = `\n\nAnchor: ${pv.anchor.side ?? 'new'} side · commit ${pv.anchor.commit_id.slice(0, 10)}`;
+        }
+      } catch {
+        /* Preview is best-effort; posting still enforces fail-closed server checks. */
+      }
       const ok = await confirmOutward({
-        verb: 'Post to PR',
-        title: `Post comment to PR #${prNumber}?`,
-        where: prWhere,
-        what: retry
-          ? `${commentPreview(c)}\n\nA previous attempt failed — the provider may have created it anyway; no copy was found on the PR.`
-          : commentPreview(c),
-        who: PR_WHO,
+        verb: 'Post to PR', title: `Post comment to PR #${tPr}?`, where: tWhere, who: PR_WHO,
+        what: `${retry ? `${commentPreview(c)}\n\nRetrying with live-PR thread reconciliation.` : commentPreview(c)}${previewInfo}`,
       });
-      if (!ok) return false;
+      if (!ok || !bound()) return false;
     }
+
     actionBusy = { ...actionBusy, [c.id]: 'approve' };
     try {
-      const updated = await api.post<ReviewComment>(`/pr-review-comments/${encodeURIComponent(c.id)}/approve`);
-      if (review) {
-        review = patchCommentInReview(review, updated);
-        if (history.length > 0) history = [review, ...history.slice(1)];
-      }
-      // The daemon answers 200 even when the forge refused the comment (auth,
-      // network, 5xx — never retried, a 5xx may have created it): the comment
-      // is approved in Otto but `posted` stays false. Never report that as sent.
-      if (!updated.posted) {
-        if (!quiet) toasts.error("Couldn’t post the comment", `${prWhere} refused it — it’s approved in Otto but not on the PR. Check the repository’s git account.`);
+      const payload = buildApproveCommentPayload({
+        comment: c,
+        override: anchorOverrides[c.id],
+        reviewedHeadSha,
+        reconcile: retry,
+      });
+      const updated = await api.post<ReviewComment & ApproveCommentResponseLike>(
+        `/pr-review-comments/${encodeURIComponent(c.id)}/approve`,
+        payload,
+      );
+      if (!bound()) return !!updated.posted;
+      if (review) { review = patchCommentInReview(review, updated); if (history.length > 0) history = [review, ...history.slice(1)]; }
+
+      if (!updated.posted && updated.needs_fallback_confirmation) {
+        const reason = updated.post_error ?? 'The forge rejected the inline anchor for this comment.';
+        commentPostNotice = {
+          ...commentPostNotice,
+          [c.id]: { outdated: true, needsFallback: true, reason },
+        };
+        if (!quiet) {
+          const allowFallback = await confirmer.ask(
+            `${reason}\n\nPost as a general PR comment referencing ${c.path ?? 'the file'}:${c.line ?? ''} instead, or cancel to re-anchor the line?`,
+            {
+              title: 'Inline anchor rejected',
+              confirmLabel: 'Post as general PR comment',
+            },
+          );
+          if (allowFallback && bound()) {
+            const fbPayload = buildApproveCommentPayload({
+              comment: c,
+              override: anchorOverrides[c.id],
+              reviewedHeadSha,
+              reconcile: true,
+              allowGeneralFallback: true,
+            });
+            const fbUpdated = await api.post<ReviewComment & ApproveCommentResponseLike>(
+              `/pr-review-comments/${encodeURIComponent(c.id)}/approve`,
+              fbPayload,
+            );
+            if (bound() && review) {
+              review = patchCommentInReview(review, fbUpdated);
+              if (history.length > 0) history = [review, ...history.slice(1)];
+            }
+            if (fbUpdated.posted) {
+              const nextNotice = { ...commentPostNotice };
+              delete nextNotice[c.id];
+              commentPostNotice = nextNotice;
+              toasts.success('Posted as general PR comment', tWhere);
+              return true;
+            }
+          }
+        }
         return false;
       }
-      if (!confirmed) toasts.success('Comment posted', prWhere);
+
+      if (!updated.posted && updated.outdated_needs_reanchor) {
+        const reason = updated.post_error ?? 'Comment line is outdated — re-anchor before posting.';
+        commentPostNotice = {
+          ...commentPostNotice,
+          [c.id]: { outdated: true, reason },
+        };
+        if (!quiet) toasts.warn('Re-anchor required', reason);
+        return false;
+      }
+
+      if (!updated.posted) {
+        if (!quiet) toasts.error("Couldn’t post the comment", updated.post_error ?? `${tWhere} refused it — check the repository’s git account.`);
+        return false;
+      }
+
+      const nextNotice = { ...commentPostNotice };
+      delete nextNotice[c.id];
+      commentPostNotice = nextNotice;
+      if (!confirmed) {
+        toasts.success(
+          updated.matched_existing ? 'Reconciled with existing PR thread' : 'Comment posted',
+          tWhere,
+        );
+      }
       return true;
-    } catch (e) {
-      if (!quiet) toastError('Couldn’t post the comment', e);
-      return false;
-    } finally {
-      const next = { ...actionBusy };
-      delete next[c.id];
-      actionBusy = next;
-    }
+    } catch (e) { if (!quiet && bound()) toastError('Couldn’t post the comment', e); return false; }
+    finally { if (bound()) { const next = { ...actionBusy }; delete next[c.id]; actionBusy = next; } }
   }
 
   /** Retry guard: true when a copy of `c` is already on the PR (`reconciled.hit = true`) or lookup failed. */
   async function lookupOnPr(c: ReviewComment, quiet: boolean, reconciled?: { hit: boolean }): Promise<boolean> {
+    const tRepo = typeof repoId === 'string' ? repoId : '', tPr = typeof prNumber === 'number' ? prNumber : 0;
+    const tRev = typeof review !== 'undefined' ? review?.id : undefined, gen = typeof reviewGeneration === 'number' ? reviewGeneration : 0;
+    const bound = () => !(typeof disposed === 'boolean' && disposed) && (typeof reviewGeneration !== 'number' || reviewGeneration === gen) && (typeof repoId !== 'string' || repoId === tRepo) && (typeof prNumber !== 'number' || prNumber === tPr) && (typeof review === 'undefined' || tRev === undefined || review?.id === tRev);
     try {
-      const pr = await api.get<PrDetail>(`/repos/${encodeURIComponent(repoId)}/prs/${prNumber}`);
-      if (alreadyOnPr(c, pr.comments ?? [])) {
+      const pr = await api.get<PrDetail>(`/repos/${encodeURIComponent(tRepo)}/prs/${tPr}`);
+      if (!bound()) return true;
+      const ov = typeof anchorOverrides !== 'undefined' ? anchorOverrides[c.id] : undefined;
+      if (alreadyOnPr(c, pr.comments ?? [], {
+        side: ov?.side ?? null,
+        oldPath: ov?.old_path ?? null,
+        requireOwnership: true,
+      })) {
         if (reconciled) reconciled.hit = true;
         if (!quiet) toasts.info('Already on the PR', 'The earlier attempt did post this comment — not posting it again.');
-        // Record it posted (nothing is sent), or it stays "postable" forever
-        // and every Post-all re-runs this lookup (S15-302).
         try {
           const updated = await api.patch<ReviewComment>(`/pr-review-comments/${encodeURIComponent(c.id)}`, { mark_posted: true });
-          if (review) {
-            review = patchCommentInReview(review, updated);
-            if (history.length > 0) history = [review, ...history.slice(1)];
-          }
+          if (bound() && review) { review = patchCommentInReview(review, updated); if (history.length > 0) history = [review, ...history.slice(1)]; }
         } catch { /* Best effort: the guard above still blocks a duplicate next time. */ }
         return true;
       }
       return false;
-    } catch (e) {
-      if (!quiet) toastError('Couldn’t check the PR for this comment', e);
-      return true;
-    }
+    } catch (e) { if (!quiet && bound()) toastError('Couldn’t check the PR for this comment', e); return true; }
   }
 
   let postingAll = $state(false);
-  /** Any draft with an open (unsaved) edit — bulk post would send stale text. */
   const editingAny = $derived(Object.keys(editingBody).length > 0);
-  /** Drafts, plus approved comments the provider refused (re-post is safe:
-   *  the daemon claims `posted` atomically and never re-posts a posted one). */
-  function isPostable(c: ReviewComment): boolean {
-    return c.state === 'draft' || (c.state === 'approved' && !c.posted);
-  }
+  function isPostable(c: ReviewComment): boolean { return c.state === 'draft' || (c.state === 'approved' && !c.posted); }
 
-  /** "Post all" skips dismissed / already-posted comments and unverified
-   *  claims unless included; the confirm shows every body in full. */
-  const postPlan = $derived.by(() => postAllPlan((review?.comments ?? []).filter(isPostable), triageIx));
+  const postPlan = $derived.by(() => postAllPlan(uniqueComments.filter(isPostable), triageIx));
   let postConfirm: { plan: PostAllPlan; done: (send: ReviewComment[] | null) => void } | null = $state(null);
   const FORGE: Record<string, string> = { github: 'GitHub', gitlab: 'GitLab', bitbucket: 'Bitbucket' };
   const forgeName = $derived(FORGE[currentRepo?.provider ?? ''] ?? '');
   async function postAllDrafts(): Promise<void> {
-    if (editingAny) {
-      toasts.warn('Save your edits first', 'Some comments have unsaved edits — Save or Cancel them before posting.');
-      return;
-    }
+    if (editingAny) { toasts.warn('Save your edits first', 'Some comments have unsaved edits — Save or Cancel them before posting.'); return; }
+    const tRepo = typeof repoId === 'string' ? repoId : '', tPr = typeof prNumber === 'number' ? prNumber : 0;
+    const tRev = typeof review !== 'undefined' ? review?.id : undefined, tWhere = typeof prWhere === 'string' ? prWhere : '';
+    const gen = typeof reviewGeneration === 'number' ? reviewGeneration : 0;
+    const bound = () => !(typeof disposed === 'boolean' && disposed) && (typeof reviewGeneration !== 'number' || reviewGeneration === gen) && (typeof repoId !== 'string' || repoId === tRepo) && (typeof prNumber !== 'number' || prNumber === tPr) && (typeof review === 'undefined' || tRev === undefined || review?.id === tRev);
     const plan = postPlan;
     const drafts = await new Promise<ReviewComment[] | null>((done) => (postConfirm = { plan, done }));
     postConfirm = null;
-    if (!drafts || drafts.length === 0) return;
+    if (!drafts || drafts.length === 0 || !bound()) return;
     postingAll = true;
-    let posted = 0;
     try {
-      let indexedList = review?.comments, byId = new Map((indexedList ?? []).map((x) => [x.id, x]));
-      for (const d of drafts) {
-        if (typeof disposed !== 'undefined' && disposed) break;
-        if (review?.comments !== indexedList) { indexedList = review?.comments; byId = new Map((indexedList ?? []).map((x) => [x.id, x])); }
-        const c = byId.get(d.id); if (c && isPostable(c) && await postComment(c, true, true)) posted++;
+      const summary = await executeBulkPostWithReconcile(drafts, {
+        overrides: anchorOverrides,
+        reviewedHeadSha,
+        reconcile: true,
+        shouldStop: () => !bound(),
+        canPost: (cid) => {
+          const current = review?.comments.find((c) => c.id === cid);
+          const confirmed = drafts.find((c) => c.id === cid);
+          return !!current && !!confirmed && !current.posted && isPostable(current) &&
+            current.body === confirmed.body && current.path === confirmed.path && current.line === confirmed.line;
+        },
+        sendApprove: (cid, payload) =>
+          api.post<ReviewComment & ApproveCommentResponseLike>(
+            `/pr-review-comments/${encodeURIComponent(cid)}/approve`,
+            payload,
+          ),
+        confirmFallback: async (cid, reason) => {
+          const item = drafts.find((d) => d.id === cid);
+          return confirmer.ask(
+            `${reason}\n\nPost comment on ${item?.path ?? 'this PR'}:${item?.line ?? ''} as a general PR comment instead?`,
+            { title: 'Inline anchor rejected', confirmLabel: 'Post as general PR comment' },
+          );
+        },
+        onUpdated: (resp) => {
+          if (!bound() || !review) return;
+          review = patchCommentInReview(review, resp as ReviewComment);
+          if (history.length > 0) history = [review, ...history.slice(1)];
+          if (resp.outdated_needs_reanchor || resp.needs_fallback_confirmation) {
+            commentPostNotice = {
+              ...commentPostNotice,
+              [resp.id]: {
+                outdated: !!resp.outdated_needs_reanchor,
+                needsFallback: !!resp.needs_fallback_confirmation,
+                reason: resp.post_error ?? 'Anchor requires re-anchoring or fallback confirmation.',
+              },
+            };
+          }
+        },
+      });
+      if (!bound()) return;
+      const problemCount = summary.needs_reanchor.length + summary.needs_fallback.length + summary.failed.length;
+      if (problemCount === 0 && !summary.interrupted) {
+        toasts.success(
+          `${plural(summary.acknowledged, 'comment')} posted`,
+          summary.matched_existing > 0
+            ? `${tWhere} (${summary.matched_existing} reconciled with existing threads)`
+            : tWhere,
+        );
+      } else {
+        const parts: string[] = [];
+        if (summary.acknowledged > 0) parts.push(`${summary.acknowledged} posted`);
+        if (summary.needs_reanchor.length > 0) parts.push(`${summary.needs_reanchor.length} need re-anchoring`);
+        if (summary.needs_fallback.length > 0) parts.push(`${summary.needs_fallback.length} awaiting fallback confirmation`);
+        if (summary.failed.length > 0) parts.push(`${summary.failed.length} failed`);
+        if (summary.remaining_drafts.length > 0) parts.push(`${summary.remaining_drafts.length} kept as draft`);
+        toasts.warn('Partial PR post', parts.join(' · '));
       }
-    } finally {
-      postingAll = false;
-    }
-    const failed = drafts.length - posted;
-    if (failed === 0) toasts.success(`${plural(posted, 'comment')} posted`, prWhere);
-    else {
-      // ONE summary instead of a toast per failure; the failed comments stay
-      // in the list (not posted) so they can be retried individually.
-      toasts.error(
-        `${failed} of ${drafts.length} comments couldn’t be posted`,
-        `${posted > 0 ? `${posted} posted. ` : ''}${prWhere} refused the rest — check the repository’s git account, then post them again.`,
-      );
-    }
+    } finally { postingAll = false; }
   }
 
-  /** Decline asks once whether it is "Not a problem" or "Won't fix" — its
-   *  finding is dismissed the same way (it stops counting toward readiness). */
   async function declineComment(c: ReviewComment): Promise<void> {
+    const tRepo = repoId, tPr = prNumber, tRev = review?.id, gen = reviewGeneration;
+    const bound = () => !disposed && reviewGeneration === gen && repoId === tRepo && prNumber === tPr && review?.id === tRev;
     const req = await askDismissal(c);
-    if (!req) return;
+    if (!req || !bound()) return;
     actionBusy = { ...actionBusy, [c.id]: 'decline' };
     try {
       const updated = await api.post<ReviewComment>(`/pr-review-comments/${encodeURIComponent(c.id)}/decline`, req);
-      if (review) {
-        review = patchCommentInReview(review, updated);
-        if (history.length > 0) history = [review, ...history.slice(1)];
-        void loadFindingsAndReadiness(review.id);
-      }
+      if (!bound()) return;
+      if (review) { review = patchCommentInReview(review, updated); history = upsertReviewInHistory(history, review); void loadFindingsAndReadiness(review.id); }
       toasts.info(req.dismiss === 'waived' ? 'Declined — won’t fix' : 'Declined — not a problem');
-    } catch (e) {
-      toastError('Couldn’t decline comment', e);
-    } finally {
-      const next = { ...actionBusy };
-      delete next[c.id];
-      actionBusy = next;
-    }
+    } catch (e) { if (bound()) toastError('Couldn’t decline comment', e); }
+    finally { if (bound()) { const next = { ...actionBusy }; delete next[c.id]; actionBusy = next; } }
   }
 
-  /** PATCH a not-yet-posted comment: a draft's edited body and/or restoring a
-   *  declined comment to draft. Local only — nothing is sent to the PR. */
   async function editComment(c: ReviewComment, req: EditReviewCommentReq): Promise<boolean> {
+    const tRepo = repoId, tPr = prNumber, tRev = review?.id, gen = reviewGeneration;
+    const bound = () => !disposed && reviewGeneration === gen && repoId === tRepo && prNumber === tPr && review?.id === tRev;
     actionBusy = { ...actionBusy, [c.id]: 'edit' };
     try {
       const updated = await api.patch<ReviewComment>(`/pr-review-comments/${encodeURIComponent(c.id)}`, req);
-      if (review) {
-        review = patchCommentInReview(review, updated);
-        if (history.length > 0) history = [review, ...history.slice(1)];
-        if (req.restore_draft) void loadFindingsAndReadiness(review.id);
-      }
+      if (!bound()) return false;
+      if (review) { review = patchCommentInReview(review, updated); history = upsertReviewInHistory(history, review); if (req.restore_draft) void loadFindingsAndReadiness(review.id); }
       return true;
-    } catch (e) {
-      toastError(req.restore_draft ? 'Couldn’t restore the comment' : 'Couldn’t save the edit', e);
-      return false;
-    } finally {
-      const next = { ...actionBusy };
-      delete next[c.id];
-      actionBusy = next;
-    }
+    } catch (e) { if (bound()) toastError(req.restore_draft ? 'Couldn’t restore the comment' : 'Couldn’t save the edit', e); return false; }
+    finally { if (bound()) { const next = { ...actionBusy }; delete next[c.id]; actionBusy = next; } }
   }
 
   function stopEditing(id: string): void {
@@ -753,15 +868,13 @@
   }
 
   const approvedCount = $derived.by(() => {
-    const cs = review?.comments ?? [];
-    return cs.filter((c: ReviewComment) => c.state === 'approved' && c.posted).length;
+    return uniqueComments.filter((c: ReviewComment) => c.state === 'approved' && c.posted).length;
   });
   const draftCount = $derived.by(() => {
-    const cs = review?.comments ?? [];
-    return cs.filter((c: ReviewComment) => c.state === 'draft').length;
+    return uniqueComments.filter((c: ReviewComment) => c.state === 'draft').length;
   });
   const postableCount = $derived(postPlan.send.length + postPlan.unverified.length);
-  const totalCount = $derived.by(() => review?.comments?.length ?? 0);
+  const totalCount = $derived(uniqueComments.length);
   /** Who drafted the comments: the summarizer (last agent row) plus the lenses
    *  it merged. Null for reviews without agent rows. */
   const draftedBy = $derived.by(() => {
@@ -789,25 +902,7 @@
 </script>
 
 {#snippet reviewInputs()}
-      <div class="rp-jira-row">
-        {#if attachedIssue}
-          <span class="chip rp-jira-chip">
-            <Icon name="ticket" size={12} />
-            <span class="rp-jira-text" title="{attachedIssue.key} — {attachedIssue.summary}">{attachedIssue.key} — {attachedIssue.summary}</span>
-            <button class="rp-jira-remove" onclick={removeAttachedIssue} aria-label="Remove story {attachedIssue.key}" title="Remove story"><Icon name="x" size={12} /></button>
-          </span>
-        {:else}
-          <button class="btn small ghost" bind:this={attachStoryBtnEl} onclick={openJiraPicker}><Icon name="ticket" size={12} /> Attach story…</button>
-        {/if}
-      </div>
-      <div class="rp-context-row">
-        <textarea dir="auto" aria-label="Review focus"
-          class="rp-context-input"
-          rows={2}
-          placeholder="What should the reviewers focus on? (optional)"
-          bind:value={reviewContext}
-        ></textarea>
-      </div>
+  <ReviewInputs bind:attachedIssue bind:reviewContext {openJiraPicker} />
 {/snippet}
 {#snippet reviewLaunchControls()}
       {@render reviewInputs()}
@@ -862,7 +957,7 @@
     <!-- Live agent cards (shared with the local review) -->
     {#if review.agents && review.agents.length > 0}
       <ReviewScope {review} />
-      <ReviewAgents {review} view="running" onretried={onAgentRetried} />
+      <ReviewAgents {review} view="running" workspaceId={ownership.workspaceId ?? ''} onretried={onAgentRetried} />
     {:else}
       <p class="dim" style="font-size: var(--fs-s);padding:8px 0">Agents starting…</p>
     {/if}
@@ -874,7 +969,8 @@
     {@render reviewLaunchControls()}
   {:else if review.status === 'error'}
     <ReviewScope {review} />
-    <ReviewAgents {review} view="done" onretried={onAgentRetried} />
+    <CoverageBar {coverage} failed />
+    <ReviewAgents {review} view="done" workspaceId={ownership.workspaceId ?? ''} onretried={onAgentRetried} />
     <ReviewIncomplete {review} />
     {@render reviewLaunchControls()}
   {:else}
@@ -942,23 +1038,35 @@
     <ReviewMergeGate {review} readiness={mergeReadiness} loading={mergeReadinessLoading} error={readinessError}
       onretry={() => review && void loadFindingsAndReadiness(review.id)} />
 
-    <!-- Findings workflow board: persisted Finding rows with the 6-state status,
-         the 7 triage actions, and the Proof Pack. Appears once the review is done. -->
-    {#if ws.currentId}
-      <div class="rp-findings-section">
-        <h3 class="rp-findings-title">Findings</h3>
-        <FindingsBoard reviewId={review.id} workspaceId={ws.currentId} />
-      </div>
-    {/if}
+    <CoverageBar {coverage} />
+
+    <div class="rp-findings-section">
+      <h3 class="rp-findings-title">Findings</h3>
+      <FindingsBoard
+        reviewId={review.id}
+        {repoId}
+        workspaceId={ownership.workspaceId ?? ''}
+        actionsDisabled={!ownership.verified}
+        actionsDisabledReason={ownership.reason}
+        reviewedRevision={reviewedHeadSha ?? 'HEAD'}
+        reviewedBaseRevision={reviewedBaseSha}
+        sourceBranch={coverage.prSourceBranch}
+        diffPaths={coverage.reviewDiffPaths}
+        omittedPaths={coverage.reviewOmittedPaths}
+        fileLineBounds={coverage.reviewFileLineBounds}
+        baseFileLineBounds={coverage.reviewBaseFileLineBounds}
+        reviewAgents={review.agents}
+      />
+    </div>
 
     <!-- Per-agent breakdown: open each agent’s (archived) session + its own
          findings. Shared with the local review; excludes the summarizer. -->
     <ReviewScope {review} />
     {#if review.agents.length > 1}
-      <ReviewAgents {review} view="done" onretried={onAgentRetried} />
+      <ReviewAgents {review} view="done" workspaceId={ownership.workspaceId ?? ''} onretried={onAgentRetried} />
     {/if}
 
-    {#if review.comments.length === 0}
+    {#if uniqueComments.length === 0}
       <p class="dim" style="font-size: var(--fs-s); padding: 16px 0">No comments generated.</p>
     {:else}
       {#if draftedBy}
@@ -973,7 +1081,7 @@
         </p>
       {/if}
       <div class="rp-list">
-        {#each review.comments as c (c.id)}
+        {#each uniqueComments as c (c.id)}
           {@const snippetLines = getSnippetLines(c)}
           {@const defaultExpanded = isDiffExpandedDefault(c)}
           {@const expanded = isDiffExpanded(c.id, defaultExpanded)}
@@ -984,6 +1092,21 @@
               <span class="rp-comment-time dim" title={fmtLocalDateTime(review.created_at)}>{timeAgo(review.created_at)}</span>
               {#if c.path !== null}
                 <button type="button" class="mono rp-loc rp-loc-btn" dir="ltr" title="Open {c.path}{c.line !== null ? `:${c.line}` : ''} in Files tab (Shift-click to copy)" onclick={(e) => openLoc(e, c.path!, c.line)}>{c.path}{c.line !== null ? `:${c.line}` : ''}</button>
+                {#if c.line !== null && (c.state === 'draft' || (c.state === 'approved' && !c.posted))}
+                  <select
+                    class="input rp-side-select"
+                    aria-label={`Diff side for comment on ${c.path}:${c.line}`}
+                    value={anchorOverrides[c.id]?.side ?? 'new'}
+                    onchange={(e) =>
+                      setCommentSideOverride(
+                        c.id,
+                        (e.currentTarget as HTMLSelectElement).value as 'old' | 'new',
+                      )}
+                  >
+                    <option value="new">New (RIGHT)</option>
+                    <option value="old">Old (LEFT)</option>
+                  </select>
+                {/if}
               {/if}
               <ReviewCommentTriage comment={c} triage={triageIx.get(c.id)} />
               <span class="grow"></span>
@@ -1069,33 +1192,25 @@
               </div>
             {/if}
 
+            {#if commentPostNotice[c.id] && !c.posted}
+              <AnchorNotice
+                reason={commentPostNotice[c.id].reason}
+                canReanchor={c.path !== null}
+                line={reanchorInputs[c.id] ?? (c.line !== null ? String(c.line) : '')}
+                busy={!!actionBusy[c.id]}
+                onlinechange={(next) => (reanchorInputs = { ...reanchorInputs, [c.id]: next })}
+                onapply={() => void applyReanchor(c)}
+              />
+            {/if}
+
             <!-- Diff snippet -->
             {#if snippetLines !== null || (c.path !== null && c.line !== null && !snippetFiles.has(c.path) && !diffFailed.has(c.path))}
-              <div class="rp-diff-toggle-row">
-                <button
-                  class="rp-diff-toggle"
-                  onclick={() => toggleDiff(c.id, defaultExpanded, c.path)}
-                  aria-expanded={expanded}
-                >
-                  <Icon name={expanded ? 'chevronDown' : 'chevronRight'} size={12} /> {expanded ? 'Hide diff' : 'Show diff'}
-                </button>
-              </div>
-              {#if expanded && snippetLines !== null}
-                <div class="rp-diff-snippet" dir="ltr">
-                  {#each snippetLines as dl}
-                    {@const isTarget = (dl.new_line !== null && dl.new_line === c.line) || (dl.new_line === null && dl.old_line !== null && dl.old_line === c.line)}
-                    <div
-                      class="rp-diff-line rp-diff-{dl.origin}{isTarget ? ' rp-diff-target' : ''}"
-                    >
-                      <span class="rp-diff-gutter">
-                        {dl.origin === 'add' ? '+' : dl.origin === 'del' ? '-' : ' '}
-                      </span>
-                      <span class="rp-diff-linenum">{dl.new_line ?? dl.old_line ?? ''}</span>
-                      <span class="rp-diff-content">{dl.content}</span>
-                    </div>
-                  {/each}
-                </div>
-              {/if}
+              <DiffSnippet
+                line={c.line}
+                {snippetLines}
+                {expanded}
+                ontoggle={() => toggleDiff(c.id, defaultExpanded, c.path)}
+              />
             {/if}
           </div>
         {/each}
@@ -1103,8 +1218,8 @@
     {/if}
   {/if}
 
-  <!-- Past reviews history (runs index 1+) -->
-  {#if history.length > 1}
+  <!-- Past reviews history (excluding the active review) -->
+  {#if pastHistory.length > 0}
     {@const headerOpen = !!historyExpanded['_header' as unknown as number]}
     <div class="rp-history">
       <button
@@ -1112,11 +1227,11 @@
         onclick={() => { historyExpanded = { ...historyExpanded, ['_header' as unknown as number]: !headerOpen }; }}
         aria-expanded={headerOpen}
       >
-        <Icon name={headerOpen ? 'chevronDown' : 'chevronRight'} size={12} /> Past reviews ({history.length - 1})
+        <Icon name={headerOpen ? 'chevronDown' : 'chevronRight'} size={12} /> Past reviews ({pastHistory.length})
       </button>
       {#if headerOpen}
         <div class="rp-history-list">
-          {#each history.slice(1, 1 + historyLimit) as run, i (run.id)}
+          {#each pastHistory.slice(0, historyLimit) as run, i (run.id)}
             {@const isOpen = !!historyExpanded[i]}
             <div class="rp-history-run card">
               <button
@@ -1169,9 +1284,9 @@
               {/if}
             </div>
           {/each}
-          {#if history.length - 1 > historyLimit}
+          {#if pastHistory.length > historyLimit}
             <button type="button" class="btn small ghost" onclick={() => (historyLimit += 20)}>
-              Show older reviews ({history.length - 1 - historyLimit} more)
+              Show older reviews ({pastHistory.length - historyLimit} more)
             </button>
           {/if}
         </div>
@@ -1305,6 +1420,11 @@
     padding: 10px 14px;
     border-inline-start: 2px solid var(--border-strong);
   }
+  .rp-side-select {
+    font-size: var(--fs-xs);
+    padding-block: 2px;
+    padding-inline: 4px;
+  }
   .rp-comment-time {
     font-size: var(--fs-xs);
     white-space: nowrap;
@@ -1356,76 +1476,6 @@
     color: var(--danger);
   }
 
-  /* Diff snippet */
-  .rp-diff-toggle-row {
-    margin-top: 6px;
-  }
-  .rp-diff-toggle {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    background: none;
-    border: none;
-    cursor: pointer;
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    padding: 0;
-    line-height: 1.4;
-  }
-  .rp-diff-toggle:hover {
-    color: var(--text);
-  }
-  .rp-diff-snippet {
-    margin-top: 4px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    overflow-x: auto;
-    font-family: var(--font-mono);
-    font-size: var(--fs-xs);
-    line-height: 1.45;
-  }
-  .rp-diff-line {
-    display: flex;
-    align-items: baseline;
-    gap: 0;
-    padding: 0 6px;
-    white-space: pre;
-  }
-  .rp-diff-add {
-    background: var(--success-soft);
-    color: var(--text);
-  }
-  .rp-diff-del {
-    background: var(--danger-soft);
-    color: var(--text);
-  }
-  .rp-diff-context {
-    color: var(--text-dim);
-  }
-  .rp-diff-target {
-    outline: 1px solid color-mix(in srgb, var(--accent-text) 50%, transparent);
-    outline-offset: -1px;
-    font-weight: 600;
-  }
-  .rp-diff-gutter {
-    width: 12px;
-    flex-shrink: 0;
-    user-select: none;
-    opacity: 0.6;
-  }
-  .rp-diff-linenum {
-    width: 32px;
-    flex-shrink: 0;
-    text-align: end;
-    padding-inline-end: 8px;
-    opacity: 0.45;
-    user-select: none;
-  }
-  .rp-diff-content {
-    flex: 1;
-    min-width: 0;
-  }
-
   /* Override badge on the Configure buttons */
   .rp-cfg-chip {
     margin-inline-start: 6px;
@@ -1438,65 +1488,6 @@
     flex: 1;
   }
 
-  /* Jira attachment row */
-  .rp-jira-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-top: 8px;
-    margin-bottom: 4px;
-  }
-  .rp-jira-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: var(--fs-xs);
-    max-width: 100%;
-    min-width: 0;
-  }
-  .rp-jira-chip > :global(svg) {
-    flex-shrink: 0;
-  }
-  .rp-jira-text {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .rp-jira-remove {
-    display: inline-flex;
-    flex-shrink: 0;
-    background: none;
-    border: none;
-    cursor: pointer;
-    padding: 0 2px;
-    color: var(--text-dim);
-  }
-  .rp-jira-remove:hover {
-    color: var(--text);
-  }
-
-  /* Free-text reviewer-guidance input */
-  .rp-context-row {
-    margin-top: 6px;
-    margin-bottom: 4px;
-  }
-  .rp-context-input {
-    width: 100%;
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    color: var(--text);
-    font-size: var(--fs-s);
-    line-height: 1.5;
-    padding: 6px 8px;
-    box-sizing: border-box;
-    resize: vertical;
-  }
-  .rp-context-input::placeholder {
-    color: var(--text-dim);
-  }
-
   /* ── Mobile + tablet (≤1024px) ──────────────────────────────────────────────
      ReviewPanel is a single vertical flow inside the PR detail's own scroll
      container, so the work here is: (1) the per-comment diff snippet must WRAP
@@ -1506,32 +1497,11 @@
      Desktop (≥1025) keeps the compact 22px buttons + horizontally-scrolled
      diff snippet untouched. */
   @media (max-width: 1024px) {
-    /* Diff snippet: wrap long code lines instead of an inner side-scroll, so a
-       wide finding never overflows the viewport (HARD INVARIANT). */
-    .rp-diff-snippet { overflow-x: visible; }
-    .rp-diff-line { white-space: normal; }
-    .rp-diff-content {
-      white-space: pre-wrap;
-      overflow-wrap: anywhere;
-      word-break: break-word;
-    }
     /* Action .btn hit areas come from the global coarse-pointer rule (app.css). */
     .rp-loc { max-width: 100%; }
-    /* Tiny ✕ icon buttons (dismiss / remove-Jira / preset add+delete) are ~12px
-       on desktop — far below a tappable size; grow them to a real touch target
-       without changing their glyph. */
-    .rp-jira-remove {
-      min-width: var(--hit-min);
-      min-height: var(--hit-min);
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-    }
     /* The "Past reviews" disclosure is a zero-padding text button — give it real
        tap height. */
     .rp-history-toggle { padding: 6px 0; min-height: var(--hit-min); }
-    /* 16px input text prevents iOS Safari from auto-zooming on focus. */
-    .rp-context-input { font-size: 16px; } /* ui-guards: allow — 16px stops iOS zoom-on-focus */
   }
   @media (max-width: 640px) {
     /* The absolutely-positioned Configure button collides with the empty-state
@@ -1556,5 +1526,4 @@
   .rp-history-run-body { padding: 4px 8px 8px; display: flex; flex-direction: column; gap: 6px; }
   .rp-history-comment { padding: 8px 12px; opacity: 0.85; }
   .rp-launch-action { margin-block-start: 12px; }
-  @media (pointer: coarse), (max-width: 1024px) { .rp-diff-toggle { min-block-size: var(--hit-min); } }
 </style>

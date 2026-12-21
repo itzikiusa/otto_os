@@ -1,4 +1,6 @@
 <script lang="ts">
+  import SecurityFindingSnippet from './SecurityFindingSnippet.svelte';
+  import { producer, shortUrlLabel } from './securityReportLabels';
   import { pendingNumber } from './reviewLink';
   import type { OpenReportFile } from './reportEditor';
   import { onDestroy, tick, untrack } from 'svelte';
@@ -18,6 +20,12 @@
   import { loadErrorText } from '../../../lib/loadError';
   import { outcomeLabel, reviewDisposition } from './reviewOutcome';
   import type { ReviewOutcome, SecurityFinding } from '../../../lib/api/types';
+  import {
+    loadInternalGuidance,
+    loadRepoMoveMappings,
+    loadReviewerConfidence,
+    subscribeReportQualityStore,
+  } from './reportQualityStore';
   import {
     checkLabel,
     engineLabel,
@@ -52,6 +60,8 @@
     onFollowUp?: (finding: SecurityFinding) => void;
     onSuppress: (finding: SecurityFinding) => void;
     review?: { projectId: string; outcomes?: Record<string, ReviewOutcome>; base: string; scanId: string; onchanged: () => Promise<void> };
+    skipped?: readonly { engine: string; reason: string; failed: boolean }[];
+    scannedRoots?: readonly string[];
   }
 
   let {
@@ -69,7 +79,49 @@
     onOpen: openFile,
     onDraft, inProgress, onFollowUp,
     onSuppress, review,
+    skipped = [],
+    scannedRoots = [],
   }: Props = $props();
+
+  // React to persisted Report Quality updates (confidence, internal guidance, repo moves).
+  let qualityRev = $state(0);
+  $effect(() => subscribeReportQualityStore(() => { qualityRev += 1; }));
+  const repoMoves = $derived.by(() => {
+    void qualityRev;
+    return review?.projectId ? loadRepoMoveMappings(review.projectId) : [];
+  });
+  const confidenceByFp = $derived.by(() => {
+    void qualityRev;
+    const map = new Map<string, { level: string; rationale: string }>();
+    if (!review?.scanId) return map;
+    for (const item of loadReviewerConfidence(review.scanId)) {
+      map.set(item.finding_fingerprint, {
+        level: item.reviewer_confidence,
+        rationale: item.rationale,
+      });
+    }
+    return map;
+  });
+  const guidanceLibrary = $derived.by(() => {
+    void qualityRev;
+    return loadInternalGuidance(review?.projectId ?? 'default');
+  });
+  function guidanceForFinding(finding: SecurityFinding) {
+    return guidanceLibrary.filter((g) => {
+      if (!g.match_rule && !g.match_cwe && !g.match_package) return false;
+      const ruleOk =
+        !g.match_rule ||
+        finding.rule.toLowerCase() === g.match_rule.toLowerCase() ||
+        (finding.cve_ids ?? []).some((c) => c.toLowerCase() === g.match_rule!.toLowerCase());
+      const cweOk =
+        !g.match_cwe ||
+        (finding.cwe_ids ?? []).some((c) => c.toLowerCase() === g.match_cwe!.toLowerCase());
+      const pkgOk =
+        !g.match_package ||
+        finding.package_name?.toLowerCase() === g.match_package.toLowerCase();
+      return ruleOk && cweOk && pkgOk;
+    });
+  }
 
   // SecurityResults keys each group by report and group id.
   const position = untrack(() => reportReturn.take(group.key));
@@ -159,11 +211,6 @@
     group.engines.map(engineLabel).join(', '),
     group.checks.map(checkLabel).join(', '),
   ].filter(Boolean).join(' · '));
-
-  function producer(source: SecurityFinding['sarif_source']): string {
-    if (!source?.name && !source?.version) return '';
-    return [source.name || 'SARIF', source.version].filter(Boolean).join(' ');
-  }
 
   function copyFindingSummary(finding: SecurityFinding): void {
     const loc = finding.check === 'dast' || finding.check === 'edge'
@@ -258,66 +305,7 @@
     else snippetReveal.delete(fp);
     void fetchSnippet(finding, nextReveal);
   }
-
-  function shortUrlLabel(url: string): string {
-    try {
-      const parsed = new URL(url);
-      const path = parsed.pathname.length > 36 ? `${parsed.pathname.slice(0, 36)}…` : parsed.pathname;
-      return `${parsed.hostname}${path === '/' ? '' : path}`;
-    } catch {
-      return url;
-    }
-  }
 </script>
-
-{#snippet snippetViewer(finding: SecurityFinding)}
-  {@const fp = finding.fingerprint}
-  {@const commit = historyCommit(finding)}
-  {#if snippetOpen.has(fp)}
-    <div class="sec-snippet" data-testid="security-code-snippet">
-      {#if snippetLoading.has(fp)}
-        <LoadState what="code snippet" variant="compact" loading empty />
-      {:else if snippetErrors.get(fp)}
-        <LoadState variant="compact" what="current file" error={snippetErrors.get(fp)} empty
-          onretry={() => { snippetReveal.delete(fp); void fetchSnippet(finding, false); }} />
-      {:else}
-        {@const snip = snippets.get(fp)}
-        {#if snip}
-          {#if commit}
-            <p class="sec-muted">Current checkout · The reported line belongs to commit {commit}. Its contents may have changed.</p>
-          {/if}
-          <div class="sec-snippet-bar">
-            <span class="sec-muted" dir="ltr">
-              {repoDisplayName(finding.root, repoLabels)} · {finding.path}{snip.highlightStart ? `:${snip.highlightStart}` : ''}
-              {#if snip.inferredLine} (matched dependency){/if}
-            </span>
-            <div class="sec-inline-actions">
-              {#if snip.isSecret && !commit}
-                <button type="button" class="btn small ghost" onclick={() => toggleRevealSecret(finding)}>
-                  <Icon name={snippetReveal.has(fp) ? 'eyeOff' : 'eye'} size={12} />
-                  {snippetReveal.has(fp) ? 'Hide line' : 'Reveal line'}
-                </button>
-              {/if}
-              <button type="button" class="btn small ghost" onclick={() => onOpen(finding)}>
-                Open in IDE
-              </button>
-            </div>
-          </div>
-          {#if snip.binary}
-            <p class="sec-muted">Binary file preview is unavailable.</p>
-          {:else if snip.lines.length === 0}
-            <p class="sec-muted">File is empty.</p>
-          {:else}
-            <pre class="sec-code" dir="ltr">{#each snip.lines as line (line.lineNumber)}<span
-                  class="sec-code-line"
-                  class:sec-code-hit={line.highlighted}
-                ><span class="sec-code-ln">{line.lineNumber}</span><span class="sec-code-text">{line.text}</span></span>{/each}</pre>
-          {/if}
-        {/if}
-      {/if}
-    </div>
-  {/if}
-{/snippet}
 
 {#snippet occurrenceRow(finding: SecurityFinding, compact: boolean)}
   {@const fp = finding.fingerprint}
@@ -333,6 +321,8 @@
   {@const pkgDiff = finding.package_name && !samePackage
     ? formatPackageLabel(finding.package_name, finding.installed_version, finding.fixed_version)
     : ''}
+  {@const conf = confidenceByFp.get(fp)}
+  {@const matchedGuidance = guidanceForFinding(finding)}
   {@const curlTarget = dastCurlUrl(finding)}
   <div class="sec-occ" class:sec-occ-compact={compact} data-return-here={position?.fingerprint === fp || undefined}>
     <div class="sec-occ-head">
@@ -378,13 +368,33 @@
         {:else if rel === 'unreachable'}
           <Badge tone="neutral" label="Unreachable" />
         {/if}
+        {#if conf}
+          <Badge tone="info" variant="outline" label={`Confidence: ${conf.level}`} title={conf.rationale} />
+        {/if}
         <span class="sec-muted" data-testid="occurrence-status">{status}{baseline.has(fp) ? ' · In baseline' : ''}</span>
       </div>
     </div>
     {#if compact && !commonDescription && finding.description}<p class="sec-desc">{finding.description}</p>{/if}
     {#if compact && !commit}<SuggestionReview {finding} showGuidance={!commonFix} />{/if}
+    {#if matchedGuidance.length > 0}
+      <div class="sec-internal-guidance" data-testid="finding-internal-guidance">
+        {#each matchedGuidance as guide (guide.guidance_id)}
+          <div class="sec-guidance-item">
+            <strong>Internal guidance · {guide.title}</strong>
+            <ol>
+              {#each guide.steps as step, sIdx (sIdx)}
+                <li>{step}</li>
+              {/each}
+            </ol>
+            {#if guide.approved_alternative}
+              <p class="sec-muted">Approved alternative: <code dir="ltr">{guide.approved_alternative}</code></p>
+            {/if}
+          </div>
+        {/each}
+      </div>
+    {/if}
     {#if finding.check === 'vulnerability' || finding.check === 'sast'}
-      <Reachability {finding} {onOpen} {traceRoots} />
+      <Reachability {finding} {onOpen} {traceRoots} {skipped} {scannedRoots} {repoMoves} />
     {/if}
     {#if compact && finding.mitigation_reason && finding.mitigation_reason !== group.mitigationReason}
       <p class="sec-mitigation-note">{finding.mitigation_reason}</p>
@@ -448,7 +458,15 @@
           loading={opening === fp} empty onretry={() => void onOpen(failure?.target ?? finding)} />
       </div>
     {/if}
-    {@render snippetViewer(finding)}
+    {#if snippetOpen.has(fp)}
+      <SecurityFindingSnippet
+        {finding} {commit} {repoLabels} snip={snippets.get(fp)}
+        loading={snippetLoading.has(fp)} error={snippetErrors.get(fp)} revealed={snippetReveal.has(fp)}
+        onretry={() => { snippetReveal.delete(fp); void fetchSnippet(finding, false); }}
+        onreveal={() => toggleRevealSecret(finding)}
+        onopen={() => void onOpen(finding)}
+      />
+    {/if}
   </div>
 {/snippet}
 
@@ -698,8 +716,7 @@
   }
   .sec-occ-loc,
   .sec-occ-meta,
-  .sec-actions,
-  .sec-inline-actions {
+  .sec-actions {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -750,49 +767,21 @@
   .sec-suppressed-note {
     font-style: italic;
   }
-  .sec-snippet {
+  .sec-internal-guidance {
     display: grid;
-    gap: var(--sp-3);
-    padding: var(--sp-4);
-    border: 1px solid var(--border);
+    gap: var(--sp-2);
+    padding: var(--sp-3);
+    border-inline-start: 2px solid var(--info);
+    background: var(--info-soft);
     border-radius: var(--radius-s);
-    background: var(--bg);
-    min-inline-size: 0;
+    font-size: var(--fs-s);
   }
-  .sec-snippet-bar {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--sp-3);
+  .sec-guidance-item {
+    display: grid;
+    gap: var(--sp-1);
   }
-  .sec-code {
+  .sec-guidance-item ol {
     margin: 0;
-    padding: var(--sp-3) 0;
-    overflow-x: auto;
-    font-family: var(--font-mono);
-    font-size: var(--fs-xs);
-    line-height: 1.5;
-    color: var(--text);
-  }
-  .sec-code-line {
-    display: flex;
-    gap: var(--sp-4);
-    padding-inline: var(--sp-4);
-    white-space: pre;
-  }
-  .sec-code-hit {
-    background: var(--warning-soft);
-    border-inline-start: 2px solid var(--warning);
-  }
-  .sec-code-ln {
-    min-inline-size: 36px;
-    text-align: end;
-    color: var(--text-dim);
-    user-select: none;
-    flex-shrink: 0;
-  }
-  .sec-code-text {
-    color: var(--text);
+    padding-inline-start: var(--sp-6);
   }
 </style>

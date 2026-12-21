@@ -331,7 +331,8 @@ pub async fn run(ctx: &ServerCtx, cfg: &CliAutoUpdateConfig) {
             Some(p) => probe_version(p).await,
             None => None,
         };
-        let (ok, detail) = run_one_update(cmd).await;
+        let (ok, detail) =
+            run_provider_update_with_rehearsal(ctx, name, cmd, program.as_deref()).await;
         let after = match (&program, ok) {
             (Some(p), true) => probe_version(p).await,
             _ => before.clone(),
@@ -472,6 +473,95 @@ async fn probe_version(program: &str) -> Option<String> {
     let text = String::from_utf8_lossy(&out.stdout);
     let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
     Some(line.chars().take(200).collect())
+}
+
+/// Resolve a CLI program name to an on-disk path via the user's login shell so
+/// [`otto_agent_protocol::runtime::rehearsal::AdapterActivationGate::stage_and_rehearse_cli_update`]
+/// can snapshot and roll back the exact binary if protocol rehearsal fails.
+async fn resolve_program_path(program: &str) -> Option<std::path::PathBuf> {
+    let direct = std::path::PathBuf::from(program);
+    if direct.is_absolute() {
+        return direct.exists().then_some(direct);
+    }
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
+    let quoted = format!("command -v '{}'", program.replace('\'', "'\\''"));
+    let fut = tokio::process::Command::new(&shell)
+        .arg("-l")
+        .arg("-c")
+        .arg(&quoted)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(VERSION_TIMEOUT, fut)
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?
+        .to_string();
+    let path = std::path::PathBuf::from(line);
+    path.exists().then_some(path)
+}
+
+/// Execute a provider CLI update gated by the runtime's [`AdapterActivationGate`]
+/// when available (OT-04.03): snapshots the known-good executable, runs the
+/// updater, rehearses the staged CLI against protocol fixtures, and restores
+/// the known-good binary automatically if rehearsal rejects the upgrade.
+async fn run_provider_update_with_rehearsal(
+    ctx: &ServerCtx,
+    name: &str,
+    cmd: &str,
+    program: Option<&str>,
+) -> (bool, String) {
+    let gate = ctx.agent_runtime.activation_gate();
+    let rt_prov = otto_core::agent_runtime::RuntimeProvider::parse(name);
+    let resolved = match program {
+        Some(prog) => resolve_program_path(prog).await,
+        None => None,
+    };
+    let (Some(gate), Some(rt_prov), Some(resolved)) = (gate, rt_prov, resolved) else {
+        return run_one_update(cmd).await;
+    };
+
+    let gate = Arc::clone(gate);
+    let cmd_owned = cmd.to_string();
+    let version_label = format!("{name}-auto-update");
+    let handle = tokio::runtime::Handle::current();
+    match tokio::task::spawn_blocking(move || {
+        gate.stage_and_rehearse_cli_update(rt_prov, version_label, &resolved, |_| {
+            let (u_ok, u_detail) = handle.block_on(run_one_update(&cmd_owned));
+            if u_ok {
+                Ok(())
+            } else {
+                Err(u_detail)
+            }
+        })
+    })
+    .await
+    {
+        Ok(Ok((report, rolled_back))) => {
+            if report.passed() {
+                (true, String::new())
+            } else {
+                (
+                    false,
+                    format!(
+                        "rehearsal rejected (rolled_back={rolled_back}): {}",
+                        report.summary
+                    ),
+                )
+            }
+        }
+        Ok(Err(e)) => (false, e),
+        Err(e) => (false, format!("rehearsal task failed: {e}")),
+    }
 }
 
 /// Run ONE provider's update command via a login shell (so the user's

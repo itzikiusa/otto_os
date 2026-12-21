@@ -11,10 +11,8 @@ use serde::{Deserialize, Serialize};
 use crate::target::enforce_non_root_path;
 use crate::types::{IdeHistoryEntryResp, IdeHistoryRestoreResp, IdeLocalHistoryEntry};
 
-use super::{
-    LocalHistoryStore, DEFAULT_HISTORY_RETENTION_DAYS, MAX_HISTORY_ENTRIES_PER_ROOT,
-    MAX_HISTORY_FILE_BYTES,
-};
+use super::retention::PruneLedger;
+use super::{LocalHistoryStore, MAX_HISTORY_FILE_BYTES};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct StoredEntry {
@@ -34,6 +32,11 @@ pub(super) struct RootIndex {
     pub(super) retention_days: Option<u32>,
     #[serde(default)]
     pub(super) entries: Vec<StoredEntry>,
+    #[serde(default, skip_serializing_if = "PruneLedger::is_empty")]
+    pub(super) prune_ledger: PruneLedger,
+    /// Deterministic deduplication ledger for one-time legacy Workbench imports (OT-16.27).
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    pub(super) imported_legacy_keys: HashSet<String>,
 }
 
 pub(super) struct LoadedIndex {
@@ -219,38 +222,6 @@ fn write_atomic(dest: &Path, bytes: &[u8], create_only: bool) -> Result<()> {
         crate::target::map_io_err("commit atomic write", dest, e.error)
     })?;
     Ok(())
-}
-
-pub(super) fn prune_entries(
-    idx: &mut RootIndex,
-    now: u64,
-    retention_days: Option<u32>,
-) -> Vec<String> {
-    let days = retention_days
-        .or(idx.retention_days)
-        .unwrap_or(DEFAULT_HISTORY_RETENTION_DAYS)
-        .clamp(1, 365) as u64;
-    idx.retention_days = Some(days as u32);
-    let cutoff_ms = now.saturating_sub(days.saturating_mul(86_400_000));
-    let mut removed_shas = Vec::new();
-    idx.entries.retain(|s| {
-        if s.entry.timestamp_ms >= cutoff_ms {
-            true
-        } else {
-            removed_shas.push(s.entry.sha256.clone());
-            false
-        }
-    });
-    if idx.entries.len() > MAX_HISTORY_ENTRIES_PER_ROOT {
-        let excess = idx
-            .entries
-            .len()
-            .saturating_sub(MAX_HISTORY_ENTRIES_PER_ROOT);
-        for s in idx.entries.drain(0..excess) {
-            removed_shas.push(s.entry.sha256);
-        }
-    }
-    removed_shas
 }
 
 pub(super) fn gc_unreferenced_blobs_for_shas(

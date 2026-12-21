@@ -6,12 +6,19 @@
   import Icon from '../../lib/components/Icon.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import { product } from '../../lib/stores/product.svelte';
+  import { api } from '../../lib/api/client';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { renderMarkdown } from '../../lib/md';
   import { toasts } from '../../lib/toast.svelte';
-  import type { InjectBundle } from './types';
+  import type { InjectBundle, ProductAttachment } from './types';
   import { agentProviders, defaultAgentProvider } from '../../lib/providers';
   import { copyText } from '../../lib/clipboard';
+  import DeliveryIntelPanel from './intelligence/DeliveryIntelPanel.svelte';
+  import { extractLinkedSourceRefs, selectMockupRevisionPair } from './intelligence/deliveryIntel';
+  import type {
+    AttachmentSnapshot,
+    ReplacedAttachmentsReport,
+  } from './intelligence/types';
 
   // The rewrite/tests/inject run spawns an agent CLI session via the live
   // registry, so the provider must be a real registered agent (built-in or
@@ -29,13 +36,110 @@
   let collapsed = $state<Record<number, boolean>>({});
 
   const story = $derived(product.detail?.story ?? null);
+  let rawAttachments = $state.raw<ProductAttachment[]>([]);
+  let storyAttachments = $state.raw<AttachmentSnapshot[]>([]);
+  let baselineFullMd = $state('');
+  let revisedFullMd = $state('');
+  let serverReplacedAttachments = $state<ReplacedAttachmentsReport | null>(null);
 
-  // Reset when story changes.
+  const localDraftMd = $derived(revisedFullMd || product.detail?.source?.body_md || '');
+  const baselineMd = $derived(baselineFullMd);
+  const latestAnalysisAt = $derived(
+    product.analyses[0]?.finished_at ?? product.analyses[0]?.created_at ?? null,
+  );
+  const analyzedAttachments = $derived(
+    latestAnalysisAt
+      ? storyAttachments.filter((a) => !a.updated_at || a.updated_at <= latestAnalysisAt)
+      : [],
+  );
+
+  // OT-32.13: compare real before/after snapshots of the SAME mockup (in-place
+  // revision_history from mockup_assist/content saves, or same-family versioned
+  // rows) — never pair two unrelated images.
+  const mockupRevisionPair = $derived(selectMockupRevisionPair(rawAttachments));
+  const baseMockup = $derived(mockupRevisionPair?.base ?? null);
+  const latestMockup = $derived(mockupRevisionPair?.latest ?? null);
+
+  const sourceRefs = $derived.by(() => {
+    if (!story) return [];
+    const primary = {
+      kind: story.source_kind,
+      reference: story.source_key,
+      accessible: localDraftMd.trim().length > 0,
+      checked: true,
+      error_reason: localDraftMd.trim().length === 0 ? 'Story body has not been synced yet' : undefined,
+    };
+    const linked = extractLinkedSourceRefs(localDraftMd, story.source_key);
+    return [primary, ...linked];
+  });
+
+  // Reset & hydrate full version bodies, retained attachment drift, and mockups on story change.
+  let injectLoadSeq = 0;
   $effect(() => {
-    product.selectedId;
+    const sid = product.selectedId;
+    const seq = ++injectLoadSeq;
+    const owns = product.captureSelection();
+    const current = () => seq === injectLoadSeq && owns() && product.selectedId === sid;
     bundle = null;
     collapsed = {};
     cwd = story?.cwd ?? '';
+    rawAttachments = [];
+    storyAttachments = [];
+    baselineFullMd = '';
+    revisedFullMd = '';
+    serverReplacedAttachments = null;
+    if (!sid) return;
+
+    void product
+      .listAttachments()
+      .then((rows) => {
+        if (!current()) return;
+        rawAttachments = rows;
+        storyAttachments = rows.map((a) => ({
+          id: a.id,
+          filename: a.filename,
+          sha256: a.sha256 ?? null,
+          size_bytes: a.size_bytes,
+          updated_at: a.updated_at,
+        }));
+      })
+      .catch(() => {});
+
+    // OT-32.23: load versions and fetch FULL baseline & revised bodies by ID without requiring prior tab visits.
+    void product
+      .loadVersions()
+      .then(async () => {
+        if (!current()) return;
+        const bodyVersions = [...product.versions]
+          .filter((v) => v.kind === 'source' || v.kind === 'draft' || v.kind === 'suggested' || v.kind === 'published')
+          .sort((a, b) => a.version_no - b.version_no);
+        const earliest = bodyVersions[0];
+        const latest = bodyVersions[bodyVersions.length - 1];
+        if (earliest) {
+          const fullBase = await product.getVersion(earliest.id);
+          if (current()) baselineFullMd = fullBase.body_md ?? '';
+        }
+        if (latest && (!earliest || latest.id !== earliest.id)) {
+          const fullRev = await product.getVersion(latest.id);
+          if (current()) revisedFullMd = fullRev.body_md ?? '';
+        } else if (earliest && current()) {
+          revisedFullMd = baselineFullMd;
+        }
+      })
+      .catch(() => {});
+
+    // OT-32.12: load server retained attachment-snapshot drift report.
+    void api
+      .get<{ replaced_attachments?: ReplacedAttachmentsReport }>(
+        `/product/stories/${encodeURIComponent(sid)}/intelligence`,
+      )
+      .then((intel) => {
+        if (!current()) return;
+        if (intel.replaced_attachments) {
+          serverReplacedAttachments = intel.replaced_attachments;
+        }
+      })
+      .catch(() => {});
   });
 
   const renderedMarkdown = $derived(bundle ? renderMarkdown(bundle.markdown) : '');
@@ -95,6 +199,18 @@
   <div class="muted">No story selected.</div>
 {:else}
   <div class="inject-tab">
+    <DeliveryIntelPanel
+      storyKey={story.source_key}
+      {localDraftMd}
+      {baselineMd}
+      {latestAnalysisAt}
+      {analyzedAttachments}
+      currentAttachments={storyAttachments}
+      replacedAttachmentsOverride={serverReplacedAttachments}
+      {baseMockup}
+      {latestMockup}
+      {sourceRefs}
+    />
 
     <!-- ── Action bar ────────────────────────────────────────────────────── -->
     <div class="action-bar card">

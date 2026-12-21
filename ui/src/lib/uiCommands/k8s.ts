@@ -19,7 +19,7 @@ import { toasts } from '../toast.svelte';
 import { toastError } from '../toastError';
 import type { K8sAction, K8sCluster, K8sResourceKind, K8sRow } from '../api/types';
 import type { K8sDrawerTab } from '../stores/k8s.svelte';
-import { ACTIONS, typedConfirm } from '../k8s/actions';
+import { ACTIONS, availability, typedConfirm } from '../k8s/actions';
 import { clusterLabel, isKind, kindDef } from '../k8s/kinds';
 import { parseK8sRoute } from '../k8s/viewState';
 import {
@@ -269,10 +269,20 @@ registerUiCommands('kubernetes', {
 
     const singular = kindDef(kind).singular;
     const verb = def.label.replace(/…$/, '');
-    const what =
+    let what =
       def.id === 'scale'
         ? `Scale ${singular} “${args.name}” to ${Number(merged.replicas)} replicas`
         : `${verb} ${singular} “${args.name}”`;
+    const review = def.id === 'restart' || def.id === 'scale';
+    if (review) {
+      try {
+        const detail = await k8sApi.availability(c.id, kind, ns, args.name);
+        what += `\n${availability(detail, def.id === 'scale' ? Number(merged.replicas) : undefined)}`;
+      } catch {
+        what += '\nAvailability unknown. Check readiness and disruption budgets before continuing.';
+      }
+      if (ctx.signal.aborted) throw new UiCommandError('cancelled_by_user', 'Action canceled.');
+    }
     const destructive =
       def.confirm ||
       (def.id === 'scale' && Number(merged.replicas) === 0) ||
@@ -291,7 +301,7 @@ registerUiCommands('kubernetes', {
         }),
       );
       if (ok && (destructive || c.environment === 'prod')) merged.confirm_name = args.name;
-    } else if (def.danger) {
+    } else if (def.danger || review) {
       ctx.progress(`Waiting for you to confirm: ${what}`, true);
       ok = await dismissOnAbort(
         ctx.signal,

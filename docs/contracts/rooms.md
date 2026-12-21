@@ -20,7 +20,7 @@ No room route starts or resumes a process.
 | POST `/sessions/{id}/room` | `{name}` | `{room_id,member_id,token}` |
 | GET `/rooms` | — | admitted host `RoomSnapshot[]`, owned rooms only |
 | DELETE `/rooms/{id}` | — | 204 |
-| POST `/rooms/{id}/invites` | `{role:"viewer"\|"editor"}` | `{invite,url,expires_at}` |
+| POST `/rooms/{id}/invites` | `{role:"viewer"\|"editor"}` | `{id,invite,url,expires_at}` |
 | POST `/room-join` | `{room_id,invite,name}` | `{room_id,member_id,token}` |
 
 Join authenticates with a single-use invitation rather than an owner token.
@@ -53,9 +53,9 @@ Room events are discriminated by `type`. The initial and resync event is
 `room_id,member_id,admission:"pending"`. Admitted snapshots include session title,
 provider, host and driver member IDs, `grant_epoch`, expiration, members,
 messages, presentations and annotation grants. Only the host sees pending
-members. Credentials, filesystem paths, workspace metadata and invitations
+members. Credentials, filesystem paths, workspace metadata and invitation tokens
 never appear in a snapshot. Driver/epoch reflect the authoritative session
-manager, including deliberate host input from another terminal pane.
+manager, including deliberate session-owner input from another terminal pane.
 
 See canonical `RoomAction` for the complete exact client union and `RoomEvent`
 for server events. Unknown fields (including spoofed actor IDs), oversized
@@ -95,6 +95,11 @@ Unused grants expire after 60 seconds. `start_present` publishes metadata for
 one locally selected source/member (four total), never starts remote capture.
 Source IDs are unique across stop/restart. Each source carries its generation,
 dimensions and `clear_epoch`. Owner or host may stop an individual source.
+The host can send `{type:"freeze_present",source_id,generation,frozen}`.
+The snapshot flag `frozen_by_host` pauses redraw at the presenting client.
+The presenter can independently freeze their own canvas. Releasing the host
+freeze never clears the presenter's own freeze. These are live presentation
+controls, not an enforcement boundary against a modified publisher.
 Subscriptions carry source ID/generation and `hidden|preview|grid|full` tier;
 they are private events to the trusted host coordinator, never room snapshots.
 
@@ -194,3 +199,31 @@ An encoding quality tier change that preserves content geometry should not send
 this action. The source ID, and therefore the viewer's personal pin, is retained.
 
 Recap capture and durable owner archives: [room-recaps.md](room-recaps.md).
+
+## Delegation, permissions and invitation history
+
+Admitted snapshots carry `owner_member_id`, the immutable session principal.
+`host_member_id` determines moderation and WebRTC coordination. An admitted
+member's `role` governs terminal eligibility. Only the owner can promote
+viewers. The host can send `{type:"transfer_host",member_id,generation}` for
+another connected, admitted member while no recap is active. Media stops and
+must be rejoined. The current terminal lease and grant epoch are unchanged.
+The former host can leave. Default terminal authority still belongs to the
+session owner, including when that person is outside the room. A delegated
+host has guest scrollback limits and receives no archive or owner credentials.
+
+The snapshot lists control requests first in server arrival order. Disconnect,
+role change and grant remove that member's request. Granting clients include
+the target connection `generation` in `grant_control`. Older clients may omit
+it. This never replaces the mandatory input and resize `grant_epoch`.
+`{type:"microphone_error",failed:boolean}` updates the caller's own
+`microphone_error` while muted in audio. It conveys no device identity.
+
+Only the owner's full snapshot includes `invitations`. Each entry carries
+the opaque non-secret invitation `id`, `role`, `expires_at`, `opened_by`
+(member ID or null), and `opened_name` (self-reported name or null).
+Opening means redeeming the single-use link with a name. Visiting a URL alone
+is private. Up to 32 redemptions are retained in memory alongside unexpired
+unused links. `{type:"revoke_invite",id}` invalidates only an unused link,
+owner only. Pending or admitted members require separate rejection or removal.
+Closing a room invalidates all its invitations and member credentials.

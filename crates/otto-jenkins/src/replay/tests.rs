@@ -329,3 +329,78 @@ async fn a_failed_read_after_the_replay_is_not_an_error() {
     .expect("a failed read ends the search at once");
     assert_eq!(started, ReplayStarted::default());
 }
+
+#[test]
+fn stage_deploy_warnings_keep_all_executing_deploy_stages_even_with_target_stage_hint() {
+    let markers = deploy_markers(DEPLOYING);
+    // Replay submits the entire pipeline script, so target_stage=Build must NOT
+    // filter out Deploy or Image warnings.
+    let with_build_hint = stage_deploy_warnings(&markers, true, Some("Build"));
+    assert!(with_build_hint
+        .iter()
+        .any(|w| w.stage == "Deploy" && w.risk_level == "high" && w.requires_acknowledgement));
+    assert!(with_build_hint
+        .iter()
+        .any(|w| w.stage == "Image" && w.requires_acknowledgement));
+    assert!(with_build_hint
+        .iter()
+        .find(|w| w.stage == "Deploy")
+        .unwrap()
+        .summary
+        .contains("full script"));
+
+    // Omitted acknowledgement is rejected even when target_stage is None.
+    let no_hint = stage_deploy_warnings(&markers, false, None);
+    assert!(validate_replay_deploy_acknowledgements(&no_hint, &[]).is_err());
+    // Acknowledging all required stages passes.
+    let req_stages: Vec<String> = no_hint
+        .iter()
+        .filter(|w| w.requires_acknowledgement)
+        .map(|w| w.stage.clone())
+        .collect();
+    assert!(validate_replay_deploy_acknowledgements(&no_hint, &req_stages).is_ok());
+}
+
+#[test]
+fn shared_library_script_diffs_include_hunks_and_hidden_deploy_markers() {
+    let base = vec![
+        (
+            "deployService".to_string(),
+            "def call() {\n  sh 'echo dry-run'\n}\n".to_string(),
+        ),
+        (
+            "notifySlack".to_string(),
+            "def call() {\n  echo 'hi'\n}\n".to_string(),
+        ),
+    ];
+    let edited = vec![(
+        "deployService".to_string(),
+        "def call() {\n  sh 'helm upgrade --install shop ./chart -n prod'\n}\n".to_string(),
+    )];
+    let diffs = diff_shared_library_scripts(&base, &edited);
+    assert_eq!(diffs.len(), 2);
+    let changed = diffs
+        .iter()
+        .find(|d| d.name == "deployService")
+        .expect("deployService");
+    assert!(changed.changed);
+    assert_eq!(changed.added_lines, 1);
+    assert_eq!(changed.removed_lines, 1);
+    assert!(changed
+        .preview_hunks
+        .iter()
+        .any(|h| h.contains("helm upgrade")));
+    assert_eq!(changed.deploy_markers.len(), 1);
+    assert_eq!(changed.deploy_markers[0].kind, "deploy");
+    assert_eq!(
+        changed.deploy_markers[0].stage.as_deref(),
+        Some("library:deployService")
+    );
+
+    let unchanged = diffs
+        .iter()
+        .find(|d| d.name == "notifySlack")
+        .expect("notifySlack");
+    assert!(!unchanged.changed);
+    assert_eq!(unchanged.added_lines, 0);
+}

@@ -993,18 +993,29 @@ impl SchemaRegistry {
         })
     }
 
-    /// Check compatibility of a candidate schema against the latest registered
-    /// version of a subject. Calls the registry's `/compatibility/…/versions/latest`
-    /// endpoint and returns the is_compatible flag + any violation messages.
+    /// Ask the registry for compatibility with a historical version or latest.
+    /// Request verbose errors so the reader can identify the field in question.
     pub async fn check_compatibility(
         &self,
         subject: &str,
         req: &CompatCheckReq,
     ) -> Result<CompatCheckResp> {
+        if let Some(id) = req.avro_writer_id {
+            // The immutable ID was observed in a record, and may already
+            // be cached from its peek. FORWARD or NONE policy says nothing
+            // about a candidate's ability to read those older writer bytes.
+            let writer = self.parsed_schema_by_id(id).await?;
+            let candidate = req.schema.clone();
+            return tokio::task::spawn_blocking(move || check_avro_reader(&writer, &candidate))
+                .await
+                .map_err(|_| Error::Internal("Avro reader check interrupted".into()))?;
+        }
         let url = format!(
-            "{}/compatibility/subjects/{}/versions/latest",
+            "{}/compatibility/subjects/{}/versions/{}?verbose=true",
             self.base,
-            urlenc(subject)
+            urlenc(subject),
+            req.version
+                .map_or_else(|| "latest".into(), |v| v.to_string())
         );
         self.guard(&url).await?;
 
@@ -1038,10 +1049,30 @@ impl SchemaRegistry {
         }
         let r: CompatResp = read_json_capped(resp, MAX_SCHEMA_BODY_BYTES).await?;
         Ok(CompatCheckResp {
+            reader: None,
             compatible: r.is_compatible,
             messages: r.messages,
         })
     }
+}
+
+fn check_avro_reader(writer: &apache_avro::Schema, candidate: &str) -> Result<CompatCheckResp> {
+    use apache_avro::schema_compatibility::{Compatibility, SchemaCompatibility};
+    let reader = apache_avro::Schema::parse_str(candidate)
+        .map_err(|_| Error::Invalid("Enter a self-contained Avro reader schema.".into()))?;
+    let (result, messages) = match SchemaCompatibility::can_read(writer, &reader) {
+        Ok(Compatibility::Full) => ("full", Vec::new()),
+        Ok(Compatibility::Partial) => (
+            "partial",
+            vec!["Some writer values may be unreadable.".into()],
+        ),
+        Err(error) => ("incompatible", vec![error.to_string()]),
+    };
+    Ok(CompatCheckResp {
+        reader: Some(result),
+        compatible: result == "full",
+        messages,
+    })
 }
 
 /// URL-encode a schema subject name (subjects may contain `/`, `:` etc.).
@@ -1067,6 +1098,19 @@ fn up(e: reqwest::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_writer_is_checked_against_candidate_reader_independent_of_policy() {
+        let v1 = r#"{"type":"record","name":"Order","fields":[]}"#;
+        let v2 = r#"{"type":"record","name":"Order","fields":[{"name":"id","type":"long"}]}"#;
+        let old = apache_avro::Schema::parse_str(v1).unwrap();
+        let new = apache_avro::Schema::parse_str(v2).unwrap();
+        let result = check_avro_reader(&old, v2).unwrap();
+        assert_eq!(result.reader, Some("incompatible"));
+        assert!(result.messages[0].contains("'id'"));
+        assert_eq!(check_avro_reader(&new, v2).unwrap().reader, Some("full"));
+        assert_eq!(check_avro_reader(&new, v1).unwrap().reader, Some("full"));
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

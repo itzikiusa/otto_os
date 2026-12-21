@@ -61,12 +61,12 @@ class ApprovalFeed {
     const end = this.later[id];
     return typeof end === 'number' && end > nowMinute() ? end : 0;
   }
-  setLater(id: string, defer: boolean): boolean {
+  setLater(id: string, defer: boolean, end?: number): boolean {
     if (!this.user) return false;
     this.revision++;
     const now = Date.now();
     const next = Object.fromEntries(Object.entries(this.later).filter(([k, v]) => k !== id && v > now));
-    if (defer) next[id] = now + 15 * 60_000;
+    if (defer) next[id] = end ?? now + 15 * 60_000;
     const raw = JSON.stringify(next);
     lsSet(key(this.user), raw);
     this.revision++;

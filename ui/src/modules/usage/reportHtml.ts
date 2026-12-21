@@ -5,6 +5,8 @@ import { getNumberFormat } from '../../lib/intlCache.ts';
 // `node --test`; every interpolated string goes through `esc`.
 
 import type { SessionUsage, UsageReport } from '../../lib/api/usage.svelte';
+import { displayPrice } from './pricing.ts';
+import { analyze, coverage } from './reportBreakdown.ts';
 import { escapeHtml } from '../../lib/html.ts';
 
 /** HTML-escape text for element content and double-quoted attributes. */
@@ -28,6 +30,8 @@ export function fmtUsd(n: number): string {
 }
 
 type Row = {
+  price_bases?: string[];
+  pricing?: { price_basis: string }[];
   input_tokens: number;
   output_tokens: number;
   cache_read_tokens: number;
@@ -37,7 +41,7 @@ type Row = {
 };
 
 /** The five token columns + cost, in ccusage's order. */
-export const TOKEN_HEADERS = ['Input', 'Output', 'Cache write', 'Cache read', 'Total tokens', 'Cost (est.)'];
+export const TOKEN_HEADERS = ['Input', 'Output', 'Cache write', 'Cache read', 'Total tokens', 'Cost and basis'];
 
 /** A missing label says nothing about whether a provider ran inside Otto. */
 export function reportSessionName(s: SessionUsage): string {
@@ -47,6 +51,30 @@ export function reportSessionName(s: SessionUsage): string {
   return s.historical ? 'History · ' + name : name;
 }
 
+export function reportPrice(r: Row): string {
+  const bases = r.price_bases ?? [...new Set(r.pricing?.map(s => s.price_basis))];
+  return bases.length ? displayPrice(r.cost_usd, bases, fmtUsd) + ' · ' + bases.join(' + ') : fmtUsd(r.cost_usd);
+}
+
+/** Retain the authoritative rounded totals. Only their labels are derived. */
+export function reportPrices(report: UsageReport) {
+  const byMonth = new Map<string, Set<string>>();
+  const all = new Set<string>();
+  for (const day of report.daily) {
+    const month = day.day.slice(0, 7);
+    const bases = byMonth.get(month) ?? new Set<string>();
+    for (const basis of day.price_bases ?? []) {
+      all.add(basis);
+      bases.add(basis);
+    }
+    byMonth.set(month, bases);
+  }
+  return {
+    total: { ...report.totals, price_bases: [...all] },
+    monthly: report.monthly.map(m => ({ ...m, price_bases: [...(byMonth.get(m.month) ?? [])] })),
+  };
+}
+
 export function tokenCells(r: Row): string[] {
   return [
     fmtInt(r.input_tokens),
@@ -54,7 +82,7 @@ export function tokenCells(r: Row): string[] {
     fmtInt(r.cache_write_tokens),
     fmtInt(r.cache_read_tokens),
     fmtInt(r.total_tokens),
-    fmtUsd(r.cost_usd),
+    reportPrice(r),
   ];
 }
 
@@ -83,11 +111,42 @@ ${body}
 </tbody>${foot}</table></div></section>`;
 }
 
+function measurementTable(report: UsageReport): string {
+  const detail = report.breakdown;
+  const head = '<section><h2>Measurement coverage</h2>';
+  if (!detail) return head + '<p>Detailed measurements unavailable.</p></section>';
+  const { partial } = analyze(report, detail, { account: null, excludeBenchmarks: false });
+  const rows = coverage(report, detail);
+  const cells = rows.map(row => {
+    const spend = row.usd == null || (!row.usd && row.basis === 'unknown') ? '—' : fmtUsd(row.usd);
+    const values = [row.provider, row.surface, row.status, fmtInt(row.count), row.basis || '—', row.rate || '—', row.mode || '—', spend];
+    return '<tr>' + values.map(v => '<td>' + esc(v) + '</td>').join('') + '</tr>';
+  }).join('');
+  const history = report.unmetered_session_count == null ? 'Unmeasured history unavailable.'
+    : (report.unmetered_sessions?.length ?? 0) < report.unmetered_session_count ? 'Unmeasured session list is capped.' : '';
+  return head + '<p>Measured counts are events. Unmeasured counts are sessions. ' + history +
+    (partial ? ' Retained details cover only part of the report.' : '') + '</p>' +
+    '<div class="scroll"><table><thead><tr><th>Provider</th><th>Surface</th><th>Coverage</th><th>Count</th><th>Pricing</th><th>Rate date</th><th>Billing</th><th>Spend</th></tr></thead><tbody>' +
+    cells + '</tbody></table></div></section>';
+}
+
+function pricingTable(report: UsageReport): string {
+  const rows = report.models.flatMap(model => (model.pricing ?? []).map(slice => {
+    const values = [slice.day, model.provider, model.model, slice.account_id || 'Unknown', slice.billing_mode || 'Unknown',
+      slice.price_basis || 'unknown', slice.priced_as_of || '—', fmtInt(slice.events),
+      slice.price_basis === 'unknown' && !slice.cost_usd ? '—' : fmtUsd(slice.cost_usd)];
+    return '<tr>' + values.map(v => '<td>' + esc(v) + '</td>').join('') + '</tr>';
+  }));
+  if (!rows.length) return '';
+  return '<section><h2>Pricing by model</h2><div class="scroll"><table><thead><tr><th>Day</th><th>Provider</th><th>Model</th><th>Account</th><th>Billing</th><th>Basis</th><th>Rate date</th><th>Events</th><th>Spend</th></tr></thead><tbody>' +
+    rows.join('') + '</tbody></table></div></section>';
+}
+
 /** Build the downloadable report: one HTML file, inline CSS, no external
  *  assets, light/dark via `prefers-color-scheme`. */
 export function buildReportHtml(report: UsageReport): string {
   const scope = report.scope === 'own' ? 'Your sessions' : report.otto_only ? 'Otto sessions' : 'All sessions on this Mac';
-  const t = report.totals;
+  const { total: t, monthly } = reportPrices(report);
   const tiles: [string, number][] = [
     ['Total tokens', t.total_tokens],
     ['Input', t.input_tokens],
@@ -98,6 +157,8 @@ export function buildReportHtml(report: UsageReport): string {
   // Each full-range footer uses the same totals as the in-app report.
   // Re-summing rounded rows can put the estimate on the wrong side of a cent.
   const sections = [
+    measurementTable(report),
+    pricingTable(report),
     table(
       'Daily',
       ['Date'],
@@ -107,7 +168,7 @@ export function buildReportHtml(report: UsageReport): string {
     table(
       'Monthly',
       ['Month'],
-      report.monthly.map((m) => ({ lead: [m.month], r: m })),
+      monthly.map((m) => ({ lead: [m.month], r: m })),
       t,
     ),
     table(
@@ -169,10 +230,10 @@ footer { margin-top: 32px; font-size: 12px; }
 <p class="dim">${esc(scope)} · last ${esc(report.days)} days · generated ${esc(report.generated_at)}</p>
 <div class="tiles">
 ${tiles.map(([label, v]) => `<div class="tile"><span>${esc(label)}</span><b>${esc(fmtInt(v))}</b></div>`).join('\n')}
-<div class="tile"><span>Estimated cost</span><b>${esc(fmtUsd(t.cost_usd))}</b></div>
+<div class="tile"><span>Usage value</span><b>${esc(reportPrice(t))}</b></div>
 </div>
 ${sections}
-<footer class="dim">Token counts come from the agent CLIs' own transcripts. Cost is an estimate at published list prices as of ${esc(report.priced_as_of)}; subscription plans are not billed per token.</footer>
+<footer class="dim">Token counts come from transcripts and measured structured turns. Totals combine recorded and estimated amounts, including fallback rates where used. Unknown prices can leave totals incomplete. Current rate card · ${esc(report.priced_as_of)}.</footer>
 </main>
 </body>
 </html>

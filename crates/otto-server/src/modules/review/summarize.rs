@@ -210,7 +210,77 @@ pub(crate) async fn summarize_and_persist(
         cause,
         blocked,
     );
-    let settled = otto_review::verification::settle(summary.value, agent_findings, cause);
+    let run_ctx = ctx
+        .reviews_store
+        .get_run_context(review_id)
+        .await
+        .ok()
+        .flatten();
+    let reviewed_head = run_ctx
+        .as_ref()
+        .and_then(|rc| rc.head_sha.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            plan.as_ref()
+                .map(|p| p.head_sha.trim())
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_string);
+    let reviewed_base = plan
+        .as_ref()
+        .map(|p| p.base_sha.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let persisted_claim_meta = super::run::load_agent_claim_meta(ctx, review_id).await;
+    let batch_meta: Vec<otto_review::verification::BatchAttribution> = agent_states
+        [..summarizer_idx]
+        .iter()
+        .enumerate()
+        .map(|(idx, a)| {
+            let reviewer = if !a.name.trim().is_empty() {
+                a.name.trim().to_string()
+            } else if !a.provider.trim().is_empty() {
+                a.provider.trim().to_string()
+            } else {
+                "reviewer".to_string()
+            };
+            let lens = (!a.lens.trim().is_empty()).then(|| a.lens.trim().to_string());
+            let saved = persisted_claim_meta.get(&idx);
+            let claim_meta = saved
+                .map(|m| m.claims.clone())
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| super::run::read_agent_raw_claim_meta(review_id, idx));
+            otto_review::verification::BatchAttribution {
+                reviewer,
+                lens,
+                default_side: None,
+                reviewed_revision: reviewed_head.clone(),
+                base_revision: reviewed_base.clone(),
+                reported_at: saved.map(|m| m.reported_at.clone()),
+                ingestion_seq: saved.map(|m| m.ingestion_seq),
+                claim_meta,
+            }
+        })
+        .collect();
+    let reviewer_names: Vec<String> = batch_meta.iter().map(|b| b.reviewer.clone()).collect();
+
+    let mut settled = otto_review::verification::settle_with_context(
+        summary.value,
+        agent_findings,
+        &batch_meta,
+        cause,
+    );
+
+    // OT-15.03: Evaluate contradictory claims and apply the reproducible-evidence
+    // blocker gate BEFORE persistence and blocker counting.
+    let gate_notes = otto_review::evidence_gate::apply_evidence_gate_to_settled(
+        &mut settled.comments,
+        agent_findings,
+        &reviewer_names,
+    );
+    settled.notes.extend(gate_notes);
+
     if let Some(mut plan) = ctx.reviews_store.get_review(review_id).await?.scope_plan {
         otto_review::verification::set_notes(&mut plan, &settled.notes);
         ctx.reviews_store.set_scope_plan(review_id, &plan).await?;
@@ -230,6 +300,25 @@ pub(crate) async fn summarize_and_persist(
     ctx.reviews_store
         .set_agent_at(review_id, summarizer_idx, &agent_states[summarizer_idx])
         .await?;
+
+    // Refresh persisted coverage snapshot with finalized reviewer states & plan.
+    if let Ok(Some(diff_text)) = ctx.reviews_store.get_diff(review_id).await {
+        let updated_plan = ctx
+            .reviews_store
+            .get_review(review_id)
+            .await
+            .ok()
+            .and_then(|r| r.scope_plan);
+        let _ = super::run::persist_review_coverage_snapshot(
+            ctx,
+            review_id,
+            &diff_text,
+            &agent_states[..summarizer_idx],
+            updated_plan.as_ref(),
+            &[],
+        )
+        .await;
+    }
 
     let Some(seen) = persist_comments(
         ctx,
@@ -264,10 +353,11 @@ pub(crate) async fn summarize_and_persist(
 }
 
 /// Persist the summary's draft comments AND promote each into a tracked
-/// workflow Finding. Returns the fingerprints seen, or `None` when the review
-/// was cancelled mid-way.
+/// workflow Finding. Runs lineage carryover + selective reopening on prior
+/// scope findings BEFORE promotion (OT-15.01). Returns the fingerprints seen,
+/// or `None` when the review was cancelled mid-way.
 #[allow(clippy::too_many_arguments)]
-async fn persist_comments(
+pub(crate) async fn persist_comments(
     ctx: &ServerCtx,
     review_id: &Id,
     repo_path: &str,
@@ -300,6 +390,36 @@ async fn persist_comments(
         .frozen_prior(review_id)
         .await?
         .unwrap_or_default();
+
+    // OT-15.01: Compute lineage from the PREVIOUSLY REVIEWED HEAD to the
+    // CURRENT HEAD whenever both commits are available in the repository, so
+    // consecutive cumulative PR diffs (where Git still detects an earlier
+    // `old.rs -> new.rs` rename) evaluate exact per-increment edits on `new.rs`
+    // and selectively reopen only affected findings. Fall back to the stored
+    // diff when this is the first review or the incremental diff is unavailable.
+    let stored_diff = ctx
+        .reviews_store
+        .get_diff(review_id)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let lineage_diff =
+        resolve_incremental_lineage_diff(ctx, review_id, repo_path, repo_id, pr_number, plan)
+            .await
+            .unwrap_or(stored_diff);
+    let (_lineage_report, scope_findings) = otto_review::lineage::apply_review_lineage_from_diff(
+        &ctx.findings_store,
+        &ctx.finding_events_store,
+        workspace.id.as_str(),
+        repo_id.as_str(),
+        pr_number,
+        review_id.as_str(),
+        &lineage_diff,
+        "review-lineage",
+    )
+    .await?;
+
     for (n, c) in parsed.into_iter().enumerate() {
         // The flag per comment, the durable status once per batch: the loop
         // inserts comments, so a full review load per comment was O(N²).
@@ -334,7 +454,7 @@ async fn persist_comments(
             pr_number,
             repo_path,
         );
-        let prior = plan
+        let explicit_prior = plan
             .filter(|_| !c.suppressed() && !otto_review::verification::is_unverified(&c.body))
             .and_then(|plan| {
                 let mut matched = plan.prior_findings.iter().enumerate().filter(|(i, _)| {
@@ -345,8 +465,16 @@ async fn persist_comments(
                 if matched.next().is_some() {
                     return None;
                 }
-                frozen.iter().find(|f| f.id == first.finding_id)
+                frozen
+                    .iter()
+                    .find(|f| f.id == first.finding_id)
+                    .or_else(|| scope_findings.iter().find(|f| f.id == first.finding_id))
             });
+        // Fall back to lineage-carried-over / reopened scope finding match
+        // when the verifier omitted explicit prior source IDs (OT-15.01).
+        let prior = explicit_prior.or_else(|| {
+            otto_review::promote::match_carried_over_prior(&scope_findings, &c, &seen_fingerprints)
+        });
         let fp = otto_review::promote::promote_finding(
             stores,
             at,
@@ -578,6 +706,80 @@ impl SummarizerTurn<'_> {
         )
         .await
     }
+}
+
+/// Compute the incremental unified diff from the most recently reviewed head
+/// for `(repo_id, pr_number)` to the current review's head SHA (OT-15.01).
+///
+/// Using `prev_head..curr_head` instead of the cumulative `merge-base..curr_head`
+/// PR diff ensures that after a file rename (`old.rs -> new.rs`) has already
+/// carried findings over to `new.rs`, a subsequent edit in `new.rs` is diffed
+/// directly as `new.rs -> new.rs` even though `merge-base..curr_head` still
+/// detects the rename from `old.rs`.
+pub(crate) async fn resolve_incremental_lineage_diff(
+    ctx: &ServerCtx,
+    review_id: &Id,
+    repo_path: &str,
+    repo_id: &Id,
+    pr_number: u64,
+    plan: Option<&otto_core::domain::ReviewScopePlan>,
+) -> Option<String> {
+    if repo_path.trim().is_empty() {
+        return None;
+    }
+    let curr_head = ctx
+        .reviews_store
+        .get_run_context(review_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|rc| rc.head_sha)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            plan.map(|p| p.head_sha.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })?;
+
+    let prior_reviews = ctx
+        .reviews_store
+        .list_for_pr(repo_id, pr_number as i64)
+        .await
+        .ok()?;
+    let mut prev_head: Option<String> = None;
+    for r in prior_reviews {
+        if r.id == *review_id {
+            continue;
+        }
+        let candidate = ctx
+            .reviews_store
+            .get_run_context(&r.id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|rc| rc.head_sha)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                r.scope_plan
+                    .as_ref()
+                    .map(|p| p.head_sha.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(h) = candidate {
+            let same = otto_git::causal_diff::sha_matches(&h, &curr_head)
+                || otto_git::causal_diff::sha_matches(&curr_head, &h);
+            if !same {
+                prev_head = Some(h);
+                break;
+            }
+        }
+    }
+    let prev_head = prev_head?;
+    let git = otto_git::LocalGit::new(repo_path);
+    git.run(&["diff", "-M", "--no-color", &prev_head, &curr_head])
+        .await
+        .ok()
 }
 
 #[cfg(test)]

@@ -187,6 +187,15 @@ pub async fn tick(
 pub fn schedule_run_input(spec: &Value) -> Value {
     let mut input = serde_json::Map::new();
     input.insert("trigger".into(), json!("schedule"));
+    if let Some(age) = spec["max_queue_minutes"]
+        .as_i64()
+        .filter(|m| (1..=1440).contains(m))
+    {
+        input.insert(
+            "trigger_deadline".into(),
+            json!(Utc::now().timestamp() + age * 60),
+        );
+    }
     if let Some(p) = spec
         .get("prompt")
         .and_then(Value::as_str)

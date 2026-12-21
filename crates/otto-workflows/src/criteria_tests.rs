@@ -4,6 +4,7 @@ use serde_json::json;
 
 fn crit(id: &str, verify: VerifyKind) -> Criterion {
     Criterion {
+        advisory: false,
         id: id.into(),
         text: format!("criterion {id}"),
         verify,
@@ -701,4 +702,21 @@ fn resume_needs_room_above_what_is_used() {
         Some(5400),
         "earlier extensions are kept"
     );
+}
+
+#[test]
+fn advisory_failures_stay_visible_without_holding_required_outcomes() {
+    let mut optional = crit("docs", VerifyKind::Command);
+    optional.advisory = true;
+    let criteria = [crit("build", VerifyKind::Command), optional];
+    let items = eval(
+        Verdict::Continue,
+        json!([{"id":"build","met":true,"evidence":"exit 0"},{"id":"docs","met":false,"evidence":"style warning"}]),
+    );
+    let decision = decide(None, &criteria, &items.criteria, &[], Some(1));
+    assert_eq!(decision.eval.verdict, Verdict::Achieved);
+    let out = CheckOutput::new(&criteria, &decision.eval, (String::new(), 0), None);
+    assert_eq!((out.met, out.total, out.all_met), (1, 1, true));
+    assert!(out.criteria[1].advisory && !out.criteria[1].met);
+    assert!(!out.feedback_md.contains("style warning"));
 }

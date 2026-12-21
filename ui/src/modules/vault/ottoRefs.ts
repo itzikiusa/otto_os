@@ -1,11 +1,13 @@
 import type { MarkedExtension } from 'marked';
 import { escapeHtml } from '../../lib/html.ts';
 
-export type OttoRefKind = 'story' | 'design' | 'canvas';
+export type OttoRefKind = 'story' | 'design' | 'canvas' | 'vault' | 'memory';
 
 export interface OttoRef {
   kind: OttoRefKind;
   id: string;
+  vaultId?: number;
+  notePath?: string;
   selector: string | null;
   fragment: string | null;
   raw: string;
@@ -14,39 +16,95 @@ export interface OttoRef {
 }
 
 const OTTO_URI_RE =
-  /^otto:\/\/(story|design|canvas)\/([A-Za-z0-9._:-]+)(?:@([A-Za-z0-9._-]+))?(?:#([A-Za-z0-9._:/-]+))?$/;
+  /^otto:\/\/(story|design|canvas|memory)\/([A-Za-z0-9._:-]+)(?:@([A-Za-z0-9._-]+))?(?:#([A-Za-z0-9._:/-]+))?$/;
+
+const OTTO_VAULT_URI_RE =
+  /^otto:\/\/vault\/([0-9]+)\/([^#\s]+?)(?:#([A-Za-z0-9._:/\s^-]+))?$/;
 
 const OTTO_INLINE_RE =
-  /otto:\/\/(?:story|design|canvas)\/[A-Za-z0-9._:-]+(?:@[A-Za-z0-9._-]+)?(?:#[A-Za-z0-9._:/-]+)?/g;
+  /otto:\/\/(?:(?:story|design|canvas|memory)\/[A-Za-z0-9._:-]+(?:@[A-Za-z0-9._-]+)?(?:#[A-Za-z0-9._:/-]+)?|vault\/[0-9]+\/[^\s<>()[\]"'#]+(?:#[A-Za-z0-9._:/^-]+)?)/g;
 
 function targetAppName(kind: OttoRefKind): string {
   if (kind === 'story') return 'Product';
   if (kind === 'design') return 'Design Hall';
+  if (kind === 'vault') return 'Vault';
+  if (kind === 'memory') return 'Memory';
   return 'Canvas';
 }
 
 function kindBadgeLabel(kind: OttoRefKind): string {
   if (kind === 'story') return 'Story';
   if (kind === 'design') return 'Design';
+  if (kind === 'vault') return 'Vault';
+  if (kind === 'memory') return 'Memory';
   return 'Canvas';
 }
 
-/** Parse an `otto://story/<id>`, `otto://design/<id>[@sel][#node]`, or `otto://canvas/<id>` reference. */
+function isValidDesignSelector(selector: string): boolean {
+  if (selector === 'approved' || selector === 'latest') return true;
+  return /^v[1-9][0-9]*$/.test(selector);
+}
+
+function stripTrailingPunctuation(raw: string): string {
+  return raw.replace(/[.,;:]+$/, '');
+}
+
+/** Parse an `otto://vault/<id>/<path>[#heading]`, `otto://memory/<id>`,
+ *  `otto://story/<id>`, `otto://design/<id>[@approved|@latest|@v<N>][#node]`,
+ *  or `otto://canvas/<id>` reference. */
 export function parseOttoRef(raw: string): OttoRef | null {
   const trimmed = raw.trim();
+
+  const vm = OTTO_VAULT_URI_RE.exec(trimmed);
+  if (vm) {
+    const vaultId = Number(vm[1]);
+    if (!Number.isInteger(vaultId) || vaultId <= 0) return null;
+    const rawPath = vm[2].replace(/^\/+/, '');
+    if (!rawPath || rawPath.includes('\\')) return null;
+    const segs = rawPath.split('/');
+    if (segs.some((s) => !s || s === '.' || s === '..')) return null;
+    let decodedPath: string;
+    try {
+      decodedPath = segs.map((s) => decodeURIComponent(s)).join('/');
+    } catch {
+      return null;
+    }
+    if (decodedPath.split('/').some((s) => !s || s === '.' || s === '..')) return null;
+    const fragment = vm[3]?.trim() || null;
+    const encodedRoutePath = decodedPath.split('/').map((s) => encodeURIComponent(s)).join('/');
+    const base = decodedPath.split('/').pop() ?? decodedPath;
+    const labelBase = base.replace(/\.md$/i, '') || decodedPath;
+    return {
+      kind: 'vault',
+      id: `${vaultId}/${decodedPath}`,
+      vaultId,
+      notePath: decodedPath,
+      selector: null,
+      fragment,
+      raw: trimmed,
+      route: `vault/${vaultId}/${encodedRoutePath}`,
+      defaultLabel: fragment ? `${labelBase}#${fragment}` : labelBase,
+    };
+  }
+
   const m = OTTO_URI_RE.exec(trimmed);
   if (!m) return null;
-  const kind = m[1] as OttoRefKind;
+  const kind = m[1] as Exclude<OttoRefKind, 'vault'>;
   const id = m[2];
   if (id.includes('..')) return null;
   const selector = m[3] ?? null;
-  const fragment = m[4] ?? null;
+  if (selector !== null) {
+    if (kind !== 'design' || !isValidDesignSelector(selector)) return null;
+  }
+  const fragment = m[4] ? m[4].replace(/[.:]+$/, '') || null : null;
   const route =
     kind === 'story'
       ? `product/${encodeURIComponent(id)}`
       : kind === 'design'
         ? `design/a/${encodeURIComponent(id)}`
-        : 'canvas';
+        : kind === 'memory'
+          ? 'settings/context-soul'
+          : 'canvas';
   const suffix = selector ? `@${selector}` : '';
   return {
     kind,
@@ -73,7 +131,7 @@ export function renderOttoRefPill(ref: OttoRef, label?: string | null): string {
   );
 }
 
-/** Marked extension: renders `[text](otto://story|design|canvas/...)` links and bare `otto://...` URIs as pills. */
+/** Marked extension: renders `[text](otto://vault|memory|story|design|canvas/...)` links and bare `otto://...` URIs as pills. */
 export function ottoRefMarkedExtension(): MarkedExtension {
   return {
     extensions: [
@@ -85,11 +143,15 @@ export function ottoRefMarkedExtension(): MarkedExtension {
           return i >= 0 ? i : undefined;
         },
         tokenizer(src: string) {
-          const m = /^otto:\/\/(?:story|design|canvas)\/[A-Za-z0-9._:-]+(?:@[A-Za-z0-9._-]+)?(?:#[A-Za-z0-9._:/-]+)?/.exec(src);
+          const m =
+            /^otto:\/\/(?:(?:story|design|canvas|memory)\/[A-Za-z0-9._:-]+(?:@[A-Za-z0-9._-]+)?(?:#[A-Za-z0-9._:/-]+)?|vault\/[0-9]+\/[^\s<>()[\]"'#]+(?:#[A-Za-z0-9._:/^-]+)?)/.exec(
+              src,
+            );
           if (!m) return undefined;
-          const ref = parseOttoRef(m[0]);
+          const cleanRaw = stripTrailingPunctuation(m[0]);
+          const ref = parseOttoRef(cleanRaw);
           if (!ref) return undefined;
-          return { type: 'ottoRef', raw: m[0], ref };
+          return { type: 'ottoRef', raw: cleanRaw, ref };
         },
         renderer(token) {
           const ref = (token as { ref?: OttoRef }).ref;
@@ -222,11 +284,12 @@ export function upgradeOttoRefsInDom(host: HTMLElement): void {
     let replaced = false;
     let m: RegExpExecArray | null;
     while ((m = OTTO_INLINE_RE.exec(text))) {
-      const ref = parseOttoRef(m[0]);
+      const cleanRaw = stripTrailingPunctuation(m[0]);
+      const ref = parseOttoRef(cleanRaw);
       if (!ref) continue;
       if (m.index > last) frag.append(doc.createTextNode(text.slice(last, m.index)));
       frag.append(makePillElement(doc, ref));
-      last = m.index + m[0].length;
+      last = m.index + cleanRaw.length;
       replaced = true;
     }
     if (replaced) {

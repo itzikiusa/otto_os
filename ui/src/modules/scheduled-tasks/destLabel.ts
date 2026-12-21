@@ -3,6 +3,7 @@ import type { ScheduledTask } from '../../lib/api/types';
 /** Where a task's report goes, in words. */
 export function destLabel(t: Pick<ScheduledTask, 'destination'>): string {
   const d = t.destination ?? {};
+  if (Array.isArray(d.also) && d.also.length) return `Sends to ${d.also.length + 1} destinations`;
   switch (d.type as string) {
     case 'slack':
       return 'Sends to Slack';

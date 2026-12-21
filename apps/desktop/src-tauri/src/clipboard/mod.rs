@@ -46,10 +46,56 @@ const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 /// Upper bound so sustained copying still flushes periodically.
 const SAVE_MAX_WAIT: Duration = Duration::from_millis(2000);
 
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Settings {
     enabled: bool,
     paused: bool,
+    #[serde(default)]
+    excluded_bundle_ids: Vec<String>,
+}
+
+fn normalized_exclusions(ids: Vec<String>) -> Result<Vec<String>, String> {
+    if ids.len() > 256 {
+        return Err("Choose at most 256 excluded apps".into());
+    }
+    let mut result = Vec::new();
+    for raw in ids {
+        let id = raw.trim();
+        if id.len() > 255
+            || !id.contains('.')
+            || id.split('.').any(|part| {
+                part.is_empty() || !part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            })
+        {
+            return Err("Enter a valid app bundle identifier".into());
+        }
+        if !result
+            .iter()
+            .any(|old: &String| old.eq_ignore_ascii_case(id))
+        {
+            result.push(id.to_owned());
+        }
+    }
+    Ok(result)
+}
+
+impl Settings {
+    // A display name is not an identity. If we have a block list and can’t
+    // identify the frontmost app, skip the copy entirely.
+    fn captures(&self, source: Option<&history::Source>) -> bool {
+        self.enabled
+            && !self.paused
+            && (self.excluded_bundle_ids.is_empty()
+                || source
+                    .and_then(|s| s.bundle_id.as_deref())
+                    .is_some_and(|id| {
+                        !id.is_empty()
+                            && !self
+                                .excluded_bundle_ids
+                                .iter()
+                                .any(|e| e.eq_ignore_ascii_case(id))
+                    }))
+    }
 }
 
 struct Store {
@@ -166,7 +212,7 @@ fn schedule_save(s: &mut Store, history: bool, settings: bool, immediate: bool) 
 fn persist_snapshot(
     dir: &Path,
     entries: Option<&[Entry]>,
-    settings: Option<Settings>,
+    settings: Option<&Settings>,
 ) -> (bool, bool) {
     let mut history_ok = true;
     let mut settings_ok = true;
@@ -255,7 +301,7 @@ fn spawn_saver() {
             let Some(s) = g.as_mut() else { continue };
             let dir = s.dir.clone();
             let entries = s.history_dirty.then(|| s.entries.clone());
-            let settings = s.settings_dirty.then_some(s.settings);
+            let settings = s.settings_dirty.then(|| s.settings.clone());
             let target_gen = s.save_gen;
             s.history_dirty = false;
             s.settings_dirty = false;
@@ -263,7 +309,7 @@ fn spawn_saver() {
             (dir, entries, settings, target_gen)
         };
         // Serialize and write completely off-lock.
-        let (hist_ok, sett_ok) = persist_snapshot(&dir, entries.as_deref(), settings);
+        let (hist_ok, sett_ok) = persist_snapshot(&dir, entries.as_deref(), settings.as_ref());
         {
             let mut g = STORE.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(s) = g.as_mut() {
@@ -391,7 +437,9 @@ fn poll_once(app: &AppHandle) {
         let pb = NSPasteboard::generalPasteboard();
         let (count, access) = (pb.changeCount(), mac::access(&pb));
         let read = (capture && count != last && access == mac::Access::Allowed)
-            .then(|| (mac::read(&pb), mac::frontmost()));
+            .then(mac::frontmost)
+            .filter(|source| with_store(|s| s.settings.captures(source.as_ref())).unwrap_or(false))
+            .map(|source| (mac::read(&pb), source));
         (count, access, read)
     });
     let Some((count, access, read)) = tick else {
@@ -410,7 +458,10 @@ fn poll_once(app: &AppHandle) {
 
 /// Turn one read into an entry (storing a new image's files) and record it.
 fn capture_snapshot(snap: mac::Snapshot, source: Option<history::Source>) -> Result<bool, String> {
-    let dir = with_store(|s| s.dir.clone())?;
+    let Some(dir) = with_store(|s| s.settings.captures(source.as_ref()).then(|| s.dir.clone()))?
+    else {
+        return Ok(false);
+    };
     let now = now_ms();
     let base = |kind: Kind, id: String, text: String, size: u64| Entry {
         id,
@@ -473,7 +524,7 @@ fn capture_snapshot(snap: mac::Snapshot, source: Option<history::Source>) -> Res
     let (dir_for_forget, gone, recorded) = with_store(|s| {
         // Re-check active capture under the store lock so a concurrent
         // disable/pause never lets an in-flight snapshot slip into history.
-        if !(s.settings.enabled && !s.settings.paused) {
+        if !s.settings.captures(source.as_ref()) {
             return (s.dir.clone(), Vec::new(), false);
         }
         history::record(&mut s.entries, entry);
@@ -570,6 +621,7 @@ pub fn on_blur(app: &AppHandle) {
 pub struct Status {
     enabled: bool,
     paused: bool,
+    excluded_bundle_ids: Vec<String>,
     access: mac::Access,
     /// Accessibility granted (Return pastes; else it copies only).
     accessibility: bool,
@@ -582,6 +634,7 @@ fn status() -> Result<Status, String> {
     with_store(|s| Status {
         enabled: s.settings.enabled,
         paused: s.settings.paused,
+        excluded_bundle_ids: s.settings.excluded_bundle_ids.clone(),
         access: s.access,
         accessibility,
         count: s.entries.len(),
@@ -606,10 +659,8 @@ fn apply_settings_update(
     let was_active = s.settings.enabled && !s.settings.paused;
     let mut cleared_files = None;
     if let Some(on) = enabled {
-        s.settings = Settings {
-            enabled: on,
-            paused: false,
-        };
+        s.settings.enabled = on;
+        s.settings.paused = false;
         if !on {
             cleared_files = Some(take_entries_for_clear(s));
         }
@@ -636,7 +687,9 @@ pub async fn clipboard_set(
     app: AppHandle,
     enabled: Option<bool>,
     paused: Option<bool>,
+    excluded_bundle_ids: Option<Vec<String>>,
 ) -> Result<Status, String> {
+    let exclusions = excluded_bundle_ids.map(normalized_exclusions).transpose()?;
     // Snapshot the pasteboard changeCount BEFORE enabling/resuming capture so
     // anything copied while disabled or paused is never retroactively captured.
     let pb_snapshot = if enabled == Some(true) || paused == Some(false) {
@@ -647,8 +700,12 @@ pub async fn clipboard_set(
     } else {
         None
     };
-    let (save_gen, cleared_files) =
-        with_store(|s| apply_settings_update(s, enabled, paused, pb_snapshot))?;
+    let (save_gen, cleared_files) = with_store(|s| {
+        if let Some(ids) = exclusions {
+            s.settings.excluded_bundle_ids = ids;
+        }
+        apply_settings_update(s, enabled, paused, pb_snapshot)
+    })?;
     let cleared = cleared_files.is_some();
     tokio::task::spawn_blocking(move || {
         if let Some((dir, gone)) = cleared_files {
@@ -964,6 +1021,61 @@ mod tests {
     }
 
     #[test]
+    fn excluded_sources_never_reach_history_or_image_storage() {
+        let _test_guard = TEST_STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "otto-clip-exclusions-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        private_dir(&dir).unwrap();
+        private_dir(&dir.join("images")).unwrap();
+        let settings: Settings =
+            serde_json::from_str(r#"{"enabled":true,"paused":false}"#).unwrap();
+        assert!(settings.captures(None));
+        let mut settings = settings;
+        assert!(normalized_exclusions(vec!["bad id".into()]).is_err());
+        settings.excluded_bundle_ids = normalized_exclusions(vec![
+            " com.example.Editor ".into(),
+            "com.example.editor".into(),
+        ])
+        .unwrap();
+        assert_eq!(settings.excluded_bundle_ids.len(), 1);
+        assert!(!settings.captures(None));
+        let source = |id: &str| history::Source {
+            name: "Editor".into(),
+            bundle_id: Some(id.to_string()),
+        };
+        assert!(settings.captures(Some(&source("com.example.other"))));
+        init_test_store(&dir, settings, 1);
+        let excluded = source("COM.EXAMPLE.editor");
+        assert!(!capture_snapshot(
+            mac::Snapshot {
+                text: Some("private".into()),
+                ..Default::default()
+            },
+            Some(excluded.clone())
+        )
+        .unwrap());
+        assert!(!capture_snapshot(
+            mac::Snapshot {
+                image: Some(mac::Image {
+                    bytes: vec![1, 2],
+                    width: 1,
+                    height: 1,
+                    png: true
+                }),
+                ..Default::default()
+            },
+            Some(excluded)
+        )
+        .unwrap());
+        assert_eq!(fs::read_dir(dir.join("images")).unwrap().count(), 0);
+        assert!(with_store(|s| s.entries.is_empty() && !s.history_dirty).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn wait_for_save_blocks_until_generation_persists_and_surfaces_errors() {
         let _test_guard = TEST_STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let dir = std::env::temp_dir().join(format!("otto-clip-dur-{}", std::process::id()));
@@ -981,10 +1093,7 @@ mod tests {
             let mut g = STORE.lock().unwrap_or_else(|p| p.into_inner());
             *g = Some(Store {
                 dir: dir.clone(),
-                settings: Settings {
-                    enabled: false,
-                    paused: false,
-                },
+                settings: Settings::default(),
                 entries: Vec::new(),
                 access: mac::Access::Allowed,
                 change_count: 0,
@@ -1036,6 +1145,7 @@ mod tests {
             Settings {
                 enabled: true,
                 paused: true,
+                ..Settings::default()
             },
             1,
         );

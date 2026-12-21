@@ -28,7 +28,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   const InstallPanelLazy = lazyComponent(() => import('./InstallPanel.svelte'));
-  import AccountsOverview from './AccountsOverview.svelte';
+  const OverviewLazy = lazyComponent(() => import('./AccountsOverview.svelte'));
   import AccountRail from './AccountRail.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
@@ -55,6 +55,11 @@
   const SERVICES: readonly AwsService[] = ['s3', 'sqs', 'ec2', 'athena', 'eks', 'rds'];
 
   const routeAccountId = $derived(router.parts[1] ?? null);
+  // On the landing route load the cards alongside the status and accounts
+  // requests. A service deep link needs only the rail and its own view.
+  $effect(() => {
+    if (!routeAccountId) untrack(() => OverviewLazy.prefetch());
+  });
   const routeService = $derived.by<AwsService | null>(() => {
     const s = router.parts[2];
     return s && (SERVICES as readonly string[]).includes(s) ? (s as AwsService) : null;
@@ -251,7 +256,11 @@
     {/snippet}
       <section class="content">
         {#if !routeAccountId}
-          <AccountsOverview onadd={openCreate} onedit={openEdit} ondelete={(a) => void deleteAccount(a)} onsignin={(a) => void signIn(a)} />
+          <LazyMount lazy={OverviewLazy} what="the accounts overview" props={{
+            onadd: openCreate, onedit: openEdit,
+            ondelete: (a: AwsAccount) => void deleteAccount(a),
+            onsignin: (a: AwsAccount) => void signIn(a),
+          }} />
         {:else if aws.accountsError && !aws.accounts.length}
           <!-- A failed account list is not a stale link: say so, with Retry. -->
           <LoadState
@@ -277,7 +286,7 @@
           {#if !logsAllowed}
             <EmptyState variant="page" icon="lock" title="No access" body="Reading CloudWatch Logs needs the account’s CloudWatch (metrics) permission. Ask an administrator for a grant." />
           {:else}
-            {#key `${accountTarget(account)}/logs`}
+            {#key `${accountTarget(account)}/${account.target_revision ?? ""}/logs`}
               <LazyMount lazy={VIEWS.logs} what="CloudWatch Logs" props={{ account, onsignin: () => void signIn(account) }} />
             {/key}
           {/if}
@@ -291,7 +300,7 @@
             body={`You don’t have View on ${routeService.toUpperCase()} for the AWS console. Ask an administrator for a grant.`}
           />
         {:else}
-          {#key `${accountTarget(account)}/${routeService}`}
+          {#key `${accountTarget(account)}/${account.target_revision ?? ""}/${routeService}`}
             <LazyMount lazy={VIEWS[routeService]} what={`the ${SERVICE_LABEL[routeService]} view`} props={{ account, onsignin: () => void signIn(account) }} />
           {/key}
         {/if}

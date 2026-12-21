@@ -73,7 +73,7 @@
         toasts.success('Directories saved', 'Session restarted with the new directories.');
       } catch (e) {
         toasts.push('error', 'Directories saved, but the session didn’t restart', loadErrorText(e), 12000, {
-          action: { label: 'Restart', run: () => ws.requestRestart(sessionId) },
+          action: { label: 'Restart', run: async () => { await ws.requestRestart(sessionId); } },
         });
       }
     } finally {

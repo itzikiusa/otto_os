@@ -73,3 +73,27 @@ export function readingText(row: UnattendedWindow | undefined, timezone?: string
   const value = BUDGET_PCT_FMT.format(row.left_percent);
   return `${value}% left · ${budgetTime(row.observed_at, timezone)}${row.current ? '' : ' · Historical'}`;
 }
+
+/** Mirror the daemon's conservative projection at the last check. A single
+ * snapshot is enough to enforce the reserve, never to claim a future rate. */
+export function reserveOutlook(c: UnattendedBudget, rows: UnattendedWindow[], checkedAt: string): string {
+  const row = selectedWindow(c, rows);
+  const at = Date.parse(row?.observed_at ?? '');
+  const reset = Date.parse(row?.resets_at ?? '');
+  const now = Date.parse(checkedAt);
+  const interval = c.interval_minutes * 60_000;
+  if (!row?.current || row.left_percent == null || !Number.isFinite(now - at)
+    || at > now || now - at >= interval || reset <= now) {
+    return 'Hold new starts until a fresh reading arrives for this window.';
+  }
+  if (row.left_percent <= c.reserve_percent) return 'This window has reached its reserve.';
+  if (!row.pace || !Number.isFinite(reset)) return 'Pace unavailable. Only the measured reserve can be checked.';
+  const end = Math.min(now + interval, reset);
+  const projected = row.left_percent - row.pace.fast * (end - at) / 3_600_000;
+  const margin = projected - c.reserve_percent;
+  const horizon = end === reset ? 'by reset' : `in ${c.interval_minutes} min`;
+  const outcome = margin > 0
+    ? `${BUDGET_PCT_FMT.format(margin)} points above reserve`
+    : 'reserve at risk';
+  return `At up to ${BUDGET_PCT_FMT.format(row.pace.fast)} points/h across ${row.pace.samples} readings, estimate ${BUDGET_PCT_FMT.format(Math.max(0, projected))}% left ${horizon} · ${outcome}.`;
+}

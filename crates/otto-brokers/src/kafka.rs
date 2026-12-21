@@ -161,11 +161,38 @@ pub struct KafkaConnSpec {
     pub tls_skip_verify: bool,
 }
 
+fn broker_topic_key(name: &str, sensitive: bool) -> Option<&'static str> {
+    if sensitive {
+        return None;
+    }
+    Some(match name {
+        "log.retention.ms" => "retention.ms",
+        "log.retention.bytes" => "retention.bytes",
+        "log.cleanup.policy" => "cleanup.policy",
+        "log.segment.bytes" => "segment.bytes",
+        "log.message.timestamp.type" => "message.timestamp.type",
+        "message.max.bytes" => "max.message.bytes",
+        "min.insync.replicas" => "min.insync.replicas",
+        "compression.type" => "compression.type",
+        _ => return None,
+    })
+}
+
+fn timestamp_type(ts: rdkafka::message::Timestamp) -> &'static str {
+    use rdkafka::message::Timestamp;
+    match ts {
+        Timestamp::CreateTime(_) => "CreateTime",
+        Timestamp::LogAppendTime(_) => "LogAppendTime",
+        Timestamp::NotAvailable => "NotAvailable",
+    }
+}
+
 /// A raw consumed record (bytes not yet decoded).
 pub struct RawMessage {
     pub partition: i32,
     pub offset: i64,
     pub timestamp_ms: Option<i64>,
+    pub timestamp_type: &'static str,
     pub key: Option<Vec<u8>>,
     pub value: Option<Vec<u8>>,
     pub headers: Vec<(String, Option<Vec<u8>>)>,
@@ -671,8 +698,9 @@ fn group_offset(
     current: i64,
     wm: &HashMap<(String, i32), (i64, i64)>,
 ) -> Result<GroupOffset> {
-    let (_, high) = required_watermark(wm, topic, partition)?;
+    let (low, high) = required_watermark(wm, topic, partition)?;
     Ok(GroupOffset {
+        low_watermark: low,
         topic: topic.into(),
         partition,
         current_offset: current,
@@ -776,6 +804,7 @@ struct FilterCandidate {
     part: i32,
     offset: i64,
     timestamp_ms: Option<i64>,
+    timestamp_type: &'static str,
     key: Option<Vec<u8>>,
     value: Option<Vec<u8>>,
     headers: Vec<(String, Option<Vec<u8>>)>,
@@ -918,6 +947,7 @@ fn flush_filter_batch(
                 partition: cand.part,
                 offset: cand.offset,
                 timestamp_ms: cand.timestamp_ms,
+                timestamp_type: cand.timestamp_type,
                 key: cand.key,
                 value: cand.value,
                 headers: cand.headers,
@@ -1148,6 +1178,7 @@ impl KafkaClient {
             .brokers()
             .iter()
             .map(|b| BrokerNode {
+                tunnel_dial: None,
                 id: b.id(),
                 host: b.host().to_string(),
                 port: b.port(),
@@ -1402,6 +1433,7 @@ impl KafkaClient {
             starts,
             byte_budget,
             batch_wrapper.as_ref().map(|f| f as BatchValueFilter<'_>),
+            false,
         )?;
         // Legacy ValueMatch callers only need a match boolean, not pre-decoded values.
         for m in &mut raw.messages {
@@ -1537,6 +1569,7 @@ impl KafkaClient {
         starts: Option<&HashMap<i32, i64>>,
         byte_budget: Option<usize>,
         batch_filter: Option<BatchValueFilter<'_>>,
+        headers_only: bool,
     ) -> Result<RawConsume> {
         // Partition ids from the per-cluster cache (60 s TTL, invalidated on
         // create/delete): a live-tail tick every 3 s no longer pays a metadata
@@ -1709,6 +1742,7 @@ impl KafkaClient {
                             part,
                             offset,
                             timestamp_ms: m.timestamp().to_millis(),
+                            timestamp_type: timestamp_type(m.timestamp()),
                             key: m.key().map(|k| k.to_vec()),
                             value: m.payload().map(|v| v.to_vec()),
                             headers: collect_headers(m.headers()),
@@ -1738,8 +1772,17 @@ impl KafkaClient {
                         partition: part,
                         offset,
                         timestamp_ms: m.timestamp().to_millis(),
-                        key: m.key().map(|k| k.to_vec()),
-                        value: m.payload().map(|v| v.to_vec()),
+                        timestamp_type: timestamp_type(m.timestamp()),
+                        key: if headers_only {
+                            None
+                        } else {
+                            m.key().map(|k| k.to_vec())
+                        },
+                        value: if headers_only {
+                            None
+                        } else {
+                            m.payload().map(|v| v.to_vec())
+                        },
                         headers: collect_headers(m.headers()),
                         size,
                         decoded_value: None,
@@ -1945,6 +1988,7 @@ impl KafkaClient {
                                 partition: part,
                                 offset,
                                 timestamp_ms: m.timestamp().to_millis(),
+                                timestamp_type: timestamp_type(m.timestamp()),
                                 key: m.key().map(|k| k.to_vec()),
                                 value: m.payload().map(|v| v.to_vec()),
                                 headers,
@@ -2264,6 +2308,31 @@ impl KafkaClient {
         Ok(())
     }
 
+    /// Explicit comparison only. Never send arbitrary broker settings or
+    /// sensitive values to the viewer. Keys here have equivalent topic units.
+    pub async fn broker_defaults(&self, id: i32) -> Result<HashMap<String, String>> {
+        let spec = ResourceSpecifier::Broker(id);
+        let opts = AdminOptions::new().request_timeout(Some(Duration::from_secs(10)));
+        let res = self
+            .admin()?
+            .describe_configs([&spec], &opts)
+            .await
+            .map_err(kerr)?;
+        let mut defaults = HashMap::new();
+        for item in res {
+            let config = item.map_err(|code| Error::Upstream(kafka_code_text(code)))?;
+            for entry in config.entries {
+                if let (Some(key), Some(value)) = (
+                    broker_topic_key(&entry.name, entry.is_sensitive),
+                    entry.value,
+                ) {
+                    defaults.insert(key.to_owned(), value);
+                }
+            }
+        }
+        Ok(defaults)
+    }
+
     pub async fn topic_configs(&self, topic: &str) -> Result<Vec<TopicConfigEntry>> {
         let opts = AdminOptions::new().request_timeout(Some(Duration::from_secs(15)));
         let spec = ResourceSpecifier::Topic(topic);
@@ -2360,12 +2429,7 @@ impl KafkaClient {
     }
 
     pub async fn produce(&self, topic: &str, req: &ProduceReq) -> Result<ProduceResp> {
-        let value: Vec<u8> = if req.value_base64 {
-            B64.decode(req.value.as_bytes())
-                .map_err(|e| Error::Invalid(format!("value base64: {e}")))?
-        } else {
-            req.value.clone().into_bytes()
-        };
+        let value = req.value_bytes()?;
         let key: Option<Vec<u8>> = match &req.key {
             Some(k) if req.key_base64 => Some(
                 B64.decode(k.as_bytes())
@@ -2636,6 +2700,7 @@ mod tests {
         assert!(group_offset("orders", 0, 100, &wm).is_err());
         wm.insert(k("orders", 0), (0, 1000));
         let offset = group_offset("orders", 0, 100, &wm).unwrap();
+        assert_eq!(offset.low_watermark, 0);
         assert_eq!(offset.high_watermark, 1000);
         assert_eq!(offset.lag, 900);
         assert!(group_offset("orders", 1, 100, &wm).is_err());
@@ -3159,6 +3224,29 @@ mod tests {
             // SAFETY: created in `new`, destroyed exactly once, before `_owner`.
             unsafe { rdkafka::bindings::rd_kafka_mock_cluster_destroy(self.mock) };
         }
+    }
+
+    #[test]
+    fn broker_defaults_exclude_sensitive_settings_and_different_units() {
+        assert_eq!(
+            broker_topic_key("log.retention.ms", false),
+            Some("retention.ms")
+        );
+        assert_eq!(
+            broker_topic_key("message.max.bytes", false),
+            Some("max.message.bytes")
+        );
+        assert_eq!(broker_topic_key("log.retention.hours", false), None);
+        assert_eq!(broker_topic_key("log.retention.ms", true), None);
+        assert_eq!(broker_topic_key("ssl.key.password", false), None);
+    }
+
+    #[test]
+    fn timestamp_type_preserves_origin_even_at_the_same_instant() {
+        use rdkafka::message::Timestamp;
+        assert_eq!(timestamp_type(Timestamp::CreateTime(1)), "CreateTime");
+        assert_eq!(timestamp_type(Timestamp::LogAppendTime(1)), "LogAppendTime");
+        assert_eq!(timestamp_type(Timestamp::NotAvailable), "NotAvailable");
     }
 
     #[test]

@@ -26,6 +26,9 @@ export interface OptimizeChange {
   preselected: boolean;
   /** Absent under a second. */
   saving_ms?: number;
+  /** Observed work above the median of matching successful runs. */
+  excess_ms?: number;
+  comparable_runs?: number;
 }
 
 export interface OptimizeDraft {

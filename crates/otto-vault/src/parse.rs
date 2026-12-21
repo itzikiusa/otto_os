@@ -5,7 +5,9 @@
 //! Code exclusion: links/tags inside fenced code blocks (``` / ~~~) and inline
 //! code spans are NOT extracted, matching Obsidian and the OKF link rules.
 
-use crate::types::{Heading, OutgoingLink};
+use crate::types::{
+    Heading, OkfSourceClaim, OkfVerification, OttoUri, OttoUriKind, OutgoingLink, ParsedParagraph,
+};
 
 /// Everything the scanner needs from one note's content.
 #[derive(Debug, Default)]
@@ -23,6 +25,8 @@ pub struct ParsedNote {
     pub aliases: Vec<String>,
     pub headings: Vec<Heading>,
     pub links: Vec<OutgoingLink>,
+    pub sources: Vec<OkfSourceClaim>,
+    pub verified: Vec<OkfVerification>,
     pub word_count: usize,
 }
 
@@ -116,6 +120,8 @@ pub fn parse_note(content: &str) -> ParsedNote {
                 out.description = str_field(fm.get("description"));
                 out.tags = str_list(fm.get("tags"));
                 out.aliases = str_list(fm.get("aliases").or_else(|| fm.get("alias")));
+                out.sources = parse_okf_sources(&fm);
+                out.verified = parse_okf_verifications(&fm);
                 out.frontmatter = fm;
             }
             Ok(_) => {
@@ -434,17 +440,6 @@ fn md_link_from_parts(
 ) -> Option<(Option<OutgoingLink>, usize)> {
     let target_raw = target_raw.trim();
 
-    // External / non-file targets are ignored (not vault edges), zero-alloc.
-    let tb = target_raw.as_bytes();
-    if target_raw.is_empty()
-        || (tb.len() >= 7 && tb[..7].eq_ignore_ascii_case(b"http://"))
-        || (tb.len() >= 8 && tb[..8].eq_ignore_ascii_case(b"https://"))
-        || (tb.len() >= 7 && tb[..7].eq_ignore_ascii_case(b"mailto:"))
-        || (tb.len() >= 4 && tb[..4].eq_ignore_ascii_case(b"tel:"))
-        || target_raw.contains("://")
-    {
-        return Some((None, consumed));
-    }
     // Strip optional angle brackets and a title suffix (`path "title"`).
     let mut t = target_raw
         .trim_start_matches('<')
@@ -452,6 +447,41 @@ fn md_link_from_parts(
         .trim();
     if let Some(sp) = t.find(" \"") {
         t = t[..sp].trim();
+    }
+
+    // `otto://` cross-module / cross-vault links are first-class Vault edges
+    // rather than ignored external URLs.
+    if is_otto_uri_prefix(t) {
+        let (target_part, anchor) = match t.split_once('#') {
+            Some((p, a)) => (p, Some(a.trim().to_string()).filter(|a| !a.is_empty())),
+            None => (t, None),
+        };
+        let decoded = percent_decode(target_part);
+        if decoded.trim().is_empty() {
+            return Some((None, consumed));
+        }
+        return Some((
+            Some(OutgoingLink {
+                raw_target: decoded,
+                dst_path: None,
+                kind: "md".to_string(),
+                anchor,
+                alias: Some(text.to_string()).filter(|a| !a.is_empty()),
+            }),
+            consumed,
+        ));
+    }
+
+    // External / non-file targets are ignored (not vault edges), zero-alloc.
+    let tb = t.as_bytes();
+    if t.is_empty()
+        || (tb.len() >= 7 && tb[..7].eq_ignore_ascii_case(b"http://"))
+        || (tb.len() >= 8 && tb[..8].eq_ignore_ascii_case(b"https://"))
+        || (tb.len() >= 7 && tb[..7].eq_ignore_ascii_case(b"mailto:"))
+        || (tb.len() >= 4 && tb[..4].eq_ignore_ascii_case(b"tel:"))
+        || t.contains("://")
+    {
+        return Some((None, consumed));
     }
     // Anchor-only link (same file).
     if t.starts_with('#') {
@@ -691,6 +721,428 @@ fn rewrite_wikilink_inner(
 /// portability; other bytes are left as typed).
 pub fn percent_encode_spaces(s: &str) -> String {
     s.replace(' ', "%20")
+}
+
+/// Case-insensitive check for the `otto://` scheme prefix.
+#[inline]
+pub fn is_otto_uri_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"otto://")
+}
+
+fn valid_id_token(s: &str, max_len: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max_len
+        && !s.contains("..")
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+}
+
+fn valid_design_selector(sel: &str) -> bool {
+    match sel {
+        "approved" | "latest" => true,
+        _ => sel
+            .strip_prefix('v')
+            .and_then(|n| n.parse::<i64>().ok())
+            .is_some_and(|n| n >= 1),
+    }
+}
+
+/// Parse an `otto://(vault|memory|design|story|canvas)/...` URI.
+///
+/// Forms supported:
+/// - `otto://vault/<vault_id>/<path>[#anchor]`
+/// - `otto://vault/<path>[#anchor]` (same-vault relative target)
+/// - `otto://memory/<id>[#fragment]`
+/// - `otto://design/<id>[@approved|@latest|@v<N>][#<node>]`
+/// - `otto://story/<id>[#<fragment>]`
+/// - `otto://canvas/<id>[#<fragment>]`
+pub fn parse_otto_uri(raw: &str) -> Option<OttoUri> {
+    let trimmed = raw.trim();
+    if !is_otto_uri_prefix(trimmed) {
+        return None;
+    }
+    let after_scheme = &trimmed[7..];
+    let (kind_str, rest) = after_scheme.split_once('/')?;
+    let kind = match kind_str.to_ascii_lowercase().as_str() {
+        "vault" => OttoUriKind::Vault,
+        "memory" => OttoUriKind::Memory,
+        "design" => OttoUriKind::Design,
+        "story" => OttoUriKind::Story,
+        "canvas" => OttoUriKind::Canvas,
+        _ => return None,
+    };
+
+    let (body, fragment) = match rest.split_once('#') {
+        Some((b, f)) => {
+            let f = f.trim().trim_end_matches(['.', ':']);
+            if f.is_empty() || f.len() > 256 || f.contains("..") {
+                return None;
+            }
+            (b, Some(f.to_string()))
+        }
+        None => (rest, None),
+    };
+
+    match kind {
+        OttoUriKind::Vault => {
+            let decoded = percent_decode(body);
+            let clean = decoded.trim().trim_start_matches('/');
+            if clean.is_empty()
+                || clean.contains('\\')
+                || clean
+                    .split('/')
+                    .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+            {
+                return None;
+            }
+            let (vault_id, path) = match clean.split_once('/') {
+                Some((first, tail))
+                    if !tail.is_empty()
+                        && first.chars().all(|c| c.is_ascii_digit())
+                        && first.parse::<i64>().is_ok_and(|n| n > 0) =>
+                {
+                    (first.parse::<i64>().ok(), tail.to_string())
+                }
+                _ => (None, clean.to_string()),
+            };
+            let id = match vault_id {
+                Some(vid) => format!("{vid}/{path}"),
+                None => path.clone(),
+            };
+            Some(OttoUri {
+                kind,
+                id,
+                vault_id,
+                path: Some(path),
+                selector: None,
+                fragment,
+                raw: trimmed.to_string(),
+            })
+        }
+        OttoUriKind::Design => {
+            let (id_part, selector) = match body.split_once('@') {
+                Some((id_p, sel)) => {
+                    if !valid_design_selector(sel) {
+                        return None;
+                    }
+                    (id_p, Some(sel.to_string()))
+                }
+                None => (body, None),
+            };
+            if !valid_id_token(id_part, 128) {
+                return None;
+            }
+            Some(OttoUri {
+                kind,
+                id: id_part.to_string(),
+                vault_id: None,
+                path: None,
+                selector,
+                fragment,
+                raw: trimmed.to_string(),
+            })
+        }
+        OttoUriKind::Memory | OttoUriKind::Story | OttoUriKind::Canvas => {
+            if !valid_id_token(body, 128) {
+                return None;
+            }
+            Some(OttoUri {
+                kind,
+                id: body.to_string(),
+                vault_id: None,
+                path: None,
+                selector: None,
+                fragment,
+                raw: trimmed.to_string(),
+            })
+        }
+    }
+}
+
+/// Extract structured OKF `sources[]` claims from parsed frontmatter JSON.
+pub fn parse_okf_sources(fm: &serde_json::Value) -> Vec<OkfSourceClaim> {
+    let Some(arr) = fm.get("sources").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        match entry {
+            serde_json::Value::String(s) if !s.trim().is_empty() => {
+                out.push(OkfSourceClaim {
+                    resource: s.trim().to_string(),
+                    ..Default::default()
+                });
+            }
+            serde_json::Value::Object(_) => {
+                let Some(resource) =
+                    str_field(entry.get("resource")).or_else(|| str_field(entry.get("path")))
+                else {
+                    continue;
+                };
+                out.push(OkfSourceClaim {
+                    resource,
+                    title: str_field(entry.get("title")),
+                    id: str_field(entry.get("id")),
+                    author: str_field(entry.get("author")),
+                    last_modified: str_field(entry.get("last_modified")),
+                    section: str_field(
+                        entry
+                            .get("section")
+                            .or_else(|| entry.get("heading"))
+                            .or_else(|| entry.get("anchor")),
+                    ),
+                    claim: str_field(entry.get("claim")),
+                    revision: str_field(
+                        entry
+                            .get("revision")
+                            .or_else(|| entry.get("commit"))
+                            .or_else(|| entry.get("sha")),
+                    ),
+                });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Extract structured OKF `verified` / `verified[]` declarations from frontmatter JSON.
+pub fn parse_okf_verifications(fm: &serde_json::Value) -> Vec<OkfVerification> {
+    let Some(verified) = fm.get("verified") else {
+        return Vec::new();
+    };
+    let items: Vec<&serde_json::Value> = match verified {
+        serde_json::Value::Array(arr) => arr.iter().collect(),
+        serde_json::Value::Object(_) => vec![verified],
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(by) = str_field(item.get("by")) else {
+            continue;
+        };
+        let Some(at) = str_field(item.get("at")) else {
+            continue;
+        };
+        if chrono::DateTime::parse_from_rfc3339(&at).is_err() {
+            continue;
+        }
+        out.push(OkfVerification {
+            by,
+            at,
+            scope: str_field(
+                item.get("scope")
+                    .or_else(|| item.get("section"))
+                    .or_else(|| item.get("heading")),
+            ),
+        });
+    }
+    out
+}
+
+/// Extract inline source references from a paragraph block:
+/// - `<!-- source: path/to/file.rs -->` / `%%source: path/to/file.rs%%`
+/// - backtick code spans that look like repo file paths (`src/api/orders.rs`)
+/// - markdown links targeting code paths or `otto://` URIs
+fn extract_paragraph_source_refs(text: &str) -> Vec<String> {
+    let mut refs = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push_ref = |raw: &str| {
+        let cleaned = raw
+            .trim()
+            .trim_matches(|c| matches!(c, '`' | '"' | '\'' | '<' | '>' | ',' | ';'));
+        if !cleaned.is_empty() && seen.insert(cleaned.to_string()) {
+            refs.push(cleaned.to_string());
+        }
+    };
+
+    // 1. Explicit HTML / Obsidian source annotations: `<!-- source: ... -->` or `%%source: ...%%`
+    for line in text.lines() {
+        let mut cursor = line;
+        while let Some(idx) = cursor.find("source:") {
+            let tail = cursor[idx + 7..].trim_start();
+            let end = tail
+                .find("-->")
+                .or_else(|| tail.find("%%"))
+                .unwrap_or(tail.len());
+            for item in tail[..end].split([',', ';']) {
+                let candidate = item.trim();
+                if !candidate.is_empty() {
+                    push_ref(candidate);
+                }
+            }
+            cursor = &tail[end..];
+        }
+    }
+
+    // 2. Backtick tokens that look like repo file paths (`a/b.ext` or `crates/...`)
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let run = backtick_run(bytes, i);
+            if run == 1 {
+                if let Some(end) = code_span_end_with_run(bytes, i, 1) {
+                    let span = text[i + 1..end - 1].trim();
+                    if looks_like_source_path(span) {
+                        push_ref(span);
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+            i += run;
+            continue;
+        }
+        i += 1;
+    }
+
+    // 3. Markdown links `[label](target)` where target looks like a source path or otto://
+    let mut rest = text;
+    while let Some(open) = rest.find("](") {
+        let after = &rest[open + 2..];
+        if let Some(close) = after.find(')') {
+            let target = after[..close].trim();
+            if is_otto_uri_prefix(target) || looks_like_source_path(target) {
+                push_ref(target);
+            }
+            rest = &after[close + 1..];
+        } else {
+            break;
+        }
+    }
+
+    refs
+}
+
+fn looks_like_source_path(s: &str) -> bool {
+    if s.is_empty() || s.len() > 240 || s.contains(char::is_whitespace) {
+        return false;
+    }
+    if s.starts_with("http://") || s.starts_with("https://") {
+        return false;
+    }
+    let clean = s
+        .split('#')
+        .next()
+        .unwrap_or(s)
+        .split(':')
+        .next()
+        .unwrap_or(s);
+    let Some((dir_part, base)) = clean.rsplit_once('/') else {
+        return false;
+    };
+    if dir_part.is_empty() || base.is_empty() || !base.contains('.') {
+        return false;
+    }
+    let ext = base.rsplit('.').next().unwrap_or("");
+    !ext.is_empty() && ext.len() <= 10 && ext.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// Split a note body into heading-attributed paragraphs and example blocks,
+/// preserving 1-based line numbers relative to the body.
+pub fn extract_note_paragraphs(content: &str) -> Vec<ParsedParagraph> {
+    let (_yaml, body) = split_frontmatter(content);
+    let mut paragraphs = Vec::new();
+    let mut current_heading: Option<String> = None;
+    let mut buf: Vec<String> = Vec::new();
+    let mut start_line: u32 = 0;
+    let mut end_line: u32 = 0;
+    let mut has_fence = false;
+    let mut in_fence: Option<Fence> = None;
+
+    let flush = |paragraphs: &mut Vec<ParsedParagraph>,
+                 buf: &mut Vec<String>,
+                 heading: &Option<String>,
+                 start_line: u32,
+                 end_line: u32,
+                 has_fence: &mut bool| {
+        if buf.is_empty() {
+            return;
+        }
+        let text = buf.join("\n").trim().to_string();
+        buf.clear();
+        let fence_flag = *has_fence;
+        *has_fence = false;
+        if text.is_empty() {
+            return;
+        }
+        let heading_is_example = heading
+            .as_deref()
+            .is_some_and(|h| h.to_ascii_lowercase().contains("example"));
+        let source_refs = extract_paragraph_source_refs(&text);
+        let idx = paragraphs.len();
+        paragraphs.push(ParsedParagraph {
+            heading: heading.clone(),
+            paragraph_index: idx,
+            start_line,
+            end_line,
+            text,
+            source_refs,
+            is_example: fence_flag || heading_is_example,
+        });
+    };
+
+    for (i, line) in body.lines().enumerate() {
+        let line_no = i as u32 + 1;
+        let trimmed = line.trim_start();
+        if let Some(fence) = in_fence {
+            buf.push(line.to_string());
+            end_line = line_no;
+            if fence_closes(trimmed, fence) {
+                in_fence = None;
+            }
+            continue;
+        }
+        if let Some(fence) = fence_open(trimmed) {
+            if buf.is_empty() {
+                start_line = line_no;
+            }
+            buf.push(line.to_string());
+            end_line = line_no;
+            has_fence = true;
+            in_fence = Some(fence);
+            continue;
+        }
+        if let Some(h) = parse_heading(line, i as u32) {
+            flush(
+                &mut paragraphs,
+                &mut buf,
+                &current_heading,
+                start_line,
+                end_line,
+                &mut has_fence,
+            );
+            current_heading = Some(h.text);
+            continue;
+        }
+        if line.trim().is_empty() {
+            flush(
+                &mut paragraphs,
+                &mut buf,
+                &current_heading,
+                start_line,
+                end_line,
+                &mut has_fence,
+            );
+            continue;
+        }
+        if buf.is_empty() {
+            start_line = line_no;
+        }
+        buf.push(line.to_string());
+        end_line = line_no;
+    }
+    flush(
+        &mut paragraphs,
+        &mut buf,
+        &current_heading,
+        start_line,
+        end_line,
+        &mut has_fence,
+    );
+    paragraphs
 }
 
 /// Display title for a note: frontmatter `title`, else the first H1 heading,
@@ -997,5 +1449,106 @@ mod tests {
         assert_eq!(derive_title(&note, "services/INDEX.Md"), "services");
         assert_eq!(derive_title(&note, "services/LOG.mD"), "services log");
         assert_eq!(derive_title(&note, "services/Auth.Md"), "Auth");
+    }
+
+    #[test]
+    fn okf_sources_and_verified_claims_parse_from_frontmatter() {
+        let raw = r#"---
+type: Service
+title: Orders API
+sources:
+  - resource: crates/otto-server/src/routes/orders.rs
+    section: Response Schema
+    claim: Returns total_cents and currency fields
+    revision: abc1234
+  - crates/otto-server/src/routes/health.rs
+verified:
+  - by: human:alice
+    at: 2026-04-01T10:00:00Z
+    scope: Verified Examples
+---
+## Response Schema
+<!-- source: crates/otto-server/src/routes/orders.rs -->
+The `GET /api/orders` endpoint returns `total_cents`.
+
+## Verified Examples
+```json
+{"status": "ok"}
+```
+"#;
+        let parsed = parse_note(raw);
+        assert_eq!(parsed.sources.len(), 2);
+        assert_eq!(
+            parsed.sources[0].resource,
+            "crates/otto-server/src/routes/orders.rs"
+        );
+        assert_eq!(
+            parsed.sources[0].section.as_deref(),
+            Some("Response Schema")
+        );
+        assert_eq!(parsed.sources[0].revision.as_deref(), Some("abc1234"));
+        assert_eq!(
+            parsed.sources[1].resource,
+            "crates/otto-server/src/routes/health.rs"
+        );
+        assert_eq!(parsed.verified.len(), 1);
+        assert_eq!(parsed.verified[0].by, "human:alice");
+        assert_eq!(
+            parsed.verified[0].scope.as_deref(),
+            Some("Verified Examples")
+        );
+
+        let paras = extract_note_paragraphs(raw);
+        assert_eq!(paras.len(), 2);
+        assert_eq!(paras[0].heading.as_deref(), Some("Response Schema"));
+        assert!(!paras[0].is_example);
+        assert!(paras[0]
+            .source_refs
+            .contains(&"crates/otto-server/src/routes/orders.rs".to_string()));
+        assert_eq!(paras[1].heading.as_deref(), Some("Verified Examples"));
+        assert!(paras[1].is_example);
+    }
+
+    #[test]
+    fn otto_uri_parser_and_markdown_link_extraction() {
+        let v = parse_otto_uri("otto://vault/7/decisions/adr-012.md#Summary").unwrap();
+        assert_eq!(v.kind, OttoUriKind::Vault);
+        assert_eq!(v.vault_id, Some(7));
+        assert_eq!(v.path.as_deref(), Some("decisions/adr-012.md"));
+        assert_eq!(v.fragment.as_deref(), Some("Summary"));
+
+        let v_rel = parse_otto_uri("otto://vault/decisions/adr-012.md").unwrap();
+        assert_eq!(v_rel.vault_id, None);
+        assert_eq!(v_rel.path.as_deref(), Some("decisions/adr-012.md"));
+
+        let m = parse_otto_uri("otto://memory/mem-42").unwrap();
+        assert_eq!(m.kind, OttoUriKind::Memory);
+        assert_eq!(m.id, "mem-42");
+
+        let d = parse_otto_uri("otto://design/art_9@approved#hero").unwrap();
+        assert_eq!(d.kind, OttoUriKind::Design);
+        assert_eq!(d.id, "art_9");
+        assert_eq!(d.selector.as_deref(), Some("approved"));
+        assert_eq!(d.fragment.as_deref(), Some("hero"));
+
+        for bad in [
+            "otto://vault/7/../escape.md",
+            "otto://design/art_9@draft",
+            "otto://design/art_9@v0",
+            "otto://memory/",
+            "otto://unknown/123",
+            "https://example.com",
+        ] {
+            assert!(parse_otto_uri(bad).is_none(), "should reject {bad}");
+        }
+
+        let note = parse_note(
+            "See [ADR](otto://design/art_9@approved#hero) and [Note](otto://vault/7/decisions/adr.md) and [Mem](otto://memory/mem-1) and [Ext](https://example.com).\n",
+        );
+        assert_eq!(note.links.len(), 3, "otto:// links kept, https skipped");
+        assert_eq!(note.links[0].raw_target, "otto://design/art_9@approved");
+        assert_eq!(note.links[0].anchor.as_deref(), Some("hero"));
+        assert_eq!(note.links[1].raw_target, "otto://vault/7/decisions/adr.md");
+        assert_eq!(note.links[2].raw_target, "otto://memory/mem-1");
     }
 }

@@ -19,7 +19,7 @@
     cronFieldCount: number;
     tzOk: boolean;
     onIntervalInput: (event: Event) => void;
-    shownPreview: { times: string[]; tz: string; error: string } | null;
+    shownPreview: { times: string[]; transition?: string[]; tz: string; error: string } | null;
   }
   let {
     fCadence = $bindable(), fEveryMin = $bindable(), fRunAt = $bindable(),
@@ -96,7 +96,6 @@
       </label>
     {/if}
   {/if}
-  {#if fCadence !== 'interval'}
     <label class="field">
       <span>Timezone</span>
       <input id="sched-tz" dir="ltr" class="input" bind:value={fTimezone} placeholder="e.g. Europe/London" list="sched-tz-list"
@@ -106,7 +105,6 @@
         <datalist id="sched-tz-list">{#each tzNames as z (z)}<option value={z}></option>{/each}</datalist>
       {/if}
     </label>
-  {/if}
 </div>
 {#if shownPreview}
   <div class="fire-preview" data-testid="sched-next-fires">
@@ -117,6 +115,9 @@
       <ul>
         {#each shownPreview.times.slice(0, 3) as at (at)}<li>{fireLabel(at, shownPreview.tz)}</li>{/each}
       </ul>
+      {#if shownPreview.transition?.length}
+        <span>Clock change · {shownPreview.transition.map((at) => fireLabel(at, shownPreview!.tz)).join(' → ')}</span>
+      {/if}
     {:else}
       <span class="fp-h">This schedule has no upcoming run.</span>
     {/if}

@@ -11,6 +11,7 @@ import type {
 
 /** A scheduled task: a recurring agent job with a cadence + delivery. */
 export interface ScheduledTask {
+  pending_owner_id?: string | null;
   id: Id;
   workspace_id: Id;
   name: string;
@@ -54,6 +55,7 @@ export interface ScheduledTask {
 
 /** One execution of a scheduled task. */
 export interface ScheduledTaskRun {
+  occurrence_at?: string | null;
   id: Id;
   task_id: Id;
   workspace_id: Id;
@@ -84,6 +86,7 @@ export interface ScheduledTaskRun {
  *  unsaved schedule, RFC 3339 UTC — empty when it has none (a spent `once`). */
 export interface ScheduledTaskPreview {
   next_fire_times: string[];
+  offset_change?: string[];
 }
 
 /** A built-in template the create form can pre-fill from. */

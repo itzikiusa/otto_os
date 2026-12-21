@@ -60,18 +60,48 @@ pub(super) fn record_recovery(inner: &Inner, live: &Live, st: &mut State, model:
     } else {
         provider
     };
-    let block = handoff::build(
+    let target_model = model.or(st.session.model.as_deref());
+    let opts = super::fresh::handoff_options_for_state(
+        st,
+        provider,
+        target_model,
+        "",
+        true,
+        handoff::PinnedOverflowPolicy::TruncateWithStats,
+        &super::SwitchTransferOptions::default(),
+    );
+    let plan = handoff::build_with_options(
         st.proj.items.values(),
         st.proj.plans.values(),
         provider,
         name,
         provider,
-        handoff::BUDGET_TOKENS,
+        &opts,
     );
+    let block = plan.handoff;
+    let report = plan.report;
     let account = st.session.account_id().map(str::to_string);
     let message = if block.text.is_empty() {
         "The earlier conversation could not be resumed. This agent started a new conversation."
             .to_string()
+    } else if report.pinned_kept > 0 || report.pinned_omitted > 0 {
+        let mut msg = format!(
+            "The earlier conversation could not be resumed. Otto will include {} pinned decision(s) and {} recent turn(s) in the next message ({}/{} tokens).",
+            report.pinned_kept,
+            block.turns,
+            report.total_tokens,
+            report.allowance.handoff_tokens,
+        );
+        if report.pinned_omitted > 0 {
+            use std::fmt::Write as _;
+            let _ = write!(
+                msg,
+                " {} pinned decision(s) did not fit within the handoff allowance.",
+                report.pinned_omitted
+            );
+        }
+        msg.push_str(" Earlier images and tool output stay here.");
+        msg
     } else {
         format!(
             "The earlier conversation could not be resumed. Otto will include {} recent turn(s) in the next message. Earlier images and tool output stay here.",

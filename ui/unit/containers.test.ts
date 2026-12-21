@@ -550,6 +550,7 @@ describe('ContainersController behavioral flows', () => {
               ],
               stacks: [],
             }),
+            preview: async () => ({ fingerprint: 'reviewed', rows: [{ kind: 'containers', id: 'web', name: 'web', owner: 'app', keep: null }] }),
             ...apiOverrides,
           },
         },
@@ -589,12 +590,53 @@ describe('ContainersController behavioral flows', () => {
     return { ctrl: new mod.ContainersController(), remembered, toastCalls, confirmCalls };
   }
 
+  it('rejects confirmation on a replacement engine and restores the original selection after reconnect', async () => {
+    let engine = 'a';
+    let removed = 0;
+    const confirm = deferred<boolean>();
+    const { ctrl, confirmCalls } = loadController({
+      status: async () => ({ available: true, target: engine.repeat(64), active_context: engine, socket_path: '/' + engine, engine_kind: 'kiri' }),
+      list: async () => ({ containers: ['db', 'web'].map((name) => makeContainer({ id: engine + '-' + name, name })) }),
+      remove: async () => { removed++; },
+    }, {}, () => confirm.promise);
+    await ctrl.refreshActiveTab();
+    ctrl.selectContainer('a-web', false);
+    const operation = ctrl.handleContainerAction(ctrl.selectedContainer, 'remove');
+    assert.match(confirmCalls[0].body, /a-web/);
+    engine = 'b';
+    await ctrl.refreshActiveTab();
+    confirm.resolve(true);
+    await operation;
+    assert.equal(removed, 0);
+    assert.equal(ctrl.selectedContainer.id, 'b-db');
+    engine = 'a';
+    await ctrl.refreshActiveTab();
+    assert.equal(ctrl.selectedContainer.id, 'a-web');
+  });
+
+  it('does not begin a deferred prune review or stack recovery after leaving the page', async () => {
+    const reads: string[] = [];
+    const { ctrl, confirmCalls } = loadController({
+      list: async () => ({ containers: [makeContainer({ compose_project: 'app', state: 'exited' })] }),
+      preview: async () => { reads.push('preview'); return { rows: [] }; },
+      logs: async () => { reads.push('logs'); return { lines: [] }; },
+      start: async () => { reads.push('start'); },
+    });
+    await ctrl.refreshActiveTab();
+    const review = ctrl.handleSystemPrune();
+    const recovery = ctrl.handleStackAction('app', 'start');
+    ctrl.dispose();
+    await Promise.all([review, recovery]);
+    assert.deepEqual(reads, []);
+    assert.deepEqual(confirmCalls, []);
+  });
+
   it('system prune retires old inventory reads even on inactive tabs', async () => {
     const old = deferred<any>();
     let reads = 0;
     const { ctrl } = loadController({
       listImages: async () => ++reads === 1 ? old.promise : { images: [] },
-      systemPrune: async () => ({ containers_deleted: [], images_deleted: ['img'], networks_deleted: [], volumes_deleted: [] }),
+      apply: async () => ({ containers_deleted: [], images_deleted: ['img'], networks_deleted: [], volumes_deleted: [] }),
     });
     await ctrl.refreshActiveTab();
     const p = ctrl.loadImages();
@@ -747,7 +789,7 @@ describe('ContainersController behavioral flows', () => {
     const { ctrl } = loadController({
       list: async () => ({ containers: pruned ? [] : [makeContainer({ state: 'exited' })] }),
       listImages: async () => ({ images: [] }),
-      systemPrune: async () => {
+      apply: async () => {
         pruned = true;
         return { containers_deleted: ['web'], images_deleted: [], networks_deleted: [], volumes_deleted: [] };
       },
@@ -895,7 +937,7 @@ describe('ContainersController behavioral flows', () => {
             stacks: [],
           };
         },
-        systemPrune: async () => ({
+        apply: async () => ({
           containers_deleted: ['old-1'],
           images_deleted: [],
           networks_deleted: ['stale'],

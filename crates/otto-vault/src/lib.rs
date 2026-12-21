@@ -7,22 +7,33 @@
 
 mod attachments;
 mod created_dirs;
+pub mod doc_intelligence;
 pub mod engine;
 mod graph_build;
 pub mod http;
 mod index;
+pub mod knowledge_search;
+pub mod link_ops;
 mod local_graph;
+pub mod maintenance;
 pub mod okf;
 pub mod parse;
 mod prepare;
+pub mod reconcile;
 mod recovery;
+pub mod repo_coverage;
 pub mod resolve;
 pub mod scan;
 mod search_index;
+pub mod search_ops;
 pub mod store;
 pub mod types;
 mod watch;
 
+#[cfg(test)]
+mod p5_tests;
+
 pub use engine::VaultEngine;
 pub use http::{router, VaultCtx};
+pub use knowledge_search::KnowledgeAccess;
 pub use types::*;

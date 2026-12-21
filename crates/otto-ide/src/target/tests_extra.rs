@@ -191,6 +191,7 @@ async fn tracked_nested_target_and_build_packages_remain_searchable_while_genera
                 file_glob: Some("*.rs".into()),
                 scope_path: None,
                 limit: Some(50),
+                exclude_dependency_trees: false,
             },
         )
         .await
@@ -243,6 +244,7 @@ async fn crlf_line_anchors_and_utf16_columns_work_in_search_and_replace() {
                 file_glob: None,
                 scope_path: None,
                 limit: Some(20),
+                exclude_dependency_trees: false,
             },
         )
         .await
@@ -466,6 +468,7 @@ fn local_search_lists_a_file_once_across_overlapping_roots_and_keeps_every_line_
         file_glob: None,
         scope_path: None,
         limit: Some(50),
+        exclude_dependency_trees: false,
     };
     let files =
         search::collect_local_files_multi(&root, std::slice::from_ref(&link), false, None, 100)
@@ -514,6 +517,7 @@ async fn text_search_inline_budget_counts_all_files_once() {
                         file_glob: None,
                         scope_path: None,
                         limit: Some(limit),
+                        exclude_dependency_trees: false,
                     },
                 )
                 .await
@@ -550,6 +554,7 @@ async fn text_search_uses_document_context_for_multiline_matches_and_anchors() {
                     file_glob: None,
                     scope_path: None,
                     limit: Some(10),
+                    exclude_dependency_trees: false,
                 },
             )
             .await

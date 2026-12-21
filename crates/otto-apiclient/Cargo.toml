@@ -17,6 +17,7 @@ license.workspace = true
 # The axum handlers (auth, workspace lookups) stay in otto-server.
 
 [dependencies]
+tower = "0.5.3"
 otto-core.workspace = true
 otto-netguard.workspace = true
 tokio.workspace = true

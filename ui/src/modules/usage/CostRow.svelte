@@ -1,15 +1,16 @@
 <script lang="ts">
   import Icon from '../../lib/components/Icon.svelte';
+  import { displayPrice } from './pricing';
   import { formatCount, formatUsd } from '../../lib/metric-format';
   import { INT_FMT } from '../../lib/dateFmt';
   import { usageUi } from './usageUiState.svelte';
 
-  let { label, sub, cost, tokens, share, title, action }: {
-    label: string; sub: string; cost: number; tokens: number; share: number; title?: string; action?: () => void;
+  let { label, sub, cost, bases, tokens, share, title, action }: {
+    label: string; sub: string; cost: number; bases?: string[]; tokens: number; share: number; title?: string; action?: () => void;
   } = $props();
   const descriptionId = $props.id();
   const estimate = $derived(usageUi.chartMetric === 'cost');
-  const amount = $derived(estimate ? '≈ ' + formatUsd(cost) : formatCount(tokens) + ' tokens');
+  const amount = $derived(estimate ? displayPrice(cost, bases, formatUsd) : formatCount(tokens) + ' tokens');
   const percent = $derived((share > 0 && share < 0.1 ? '<0.1' : Number(share.toFixed(1))) + '%');
 </script>
 

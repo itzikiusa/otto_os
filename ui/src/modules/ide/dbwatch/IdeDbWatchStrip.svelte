@@ -2,15 +2,21 @@
   // The DB Watch line in the Debug panel: what the last stop wrote, readable
   // without leaving the Debug tab — "DB · session_info +1 · session_route ~1 ·
   // Open". A table opens DB Watch on it. Shown only while a watch is armed.
+  import Badge from '../../../lib/components/Badge.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { plural } from '../../../lib/plural';
   import { ide } from '../ideStore.svelte';
+  import { annotateDbWatchVisibility, deriveDbWatchTxContext } from '../debug/ideDebugRuntimeChecks';
   import { countsShort } from './ideDbWatchModel';
   import { ideDbWatch } from './ideDbWatchState.svelte';
 
   const items = $derived(ideDbWatch.read?.items ?? []);
   const changed = $derived(items.filter((i) => i.error || countsShort(i)));
   const waiting = $derived(!ideDbWatch.read || ideDbWatch.read.from_seq === null);
+  const txVis = $derived.by(() => {
+    const ctx = deriveDbWatchTxContext(ideDbWatch.watch, ide.activeDebug, ide.expandedVariables);
+    return ctx ? annotateDbWatchVisibility(ctx) : null;
+  });
 
   function open(object = ''): void {
     ideDbWatch.focusObject = object;
@@ -34,6 +40,9 @@
         {#if it.error}<span class="dbs-err">error</span>{:else}<span class="dbs-counts">{countsShort(it)}</span>{/if}
       </button>
     {/each}
+  {/if}
+  {#if txVis}
+    <Badge tone={txVis.warning ? 'warn' : 'neutral'} variant="outline" label={txVis.badgeLabel} title={txVis.warning ?? txVis.detail} testid="ide-dbw-strip-tx" />
   {/if}
   <button type="button" class="btn small ghost dbs-open" onclick={() => open()} data-testid="ide-dbw-strip-open">Open</button>
 </div>

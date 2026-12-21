@@ -1,17 +1,15 @@
-// Minimal Jira Cloud REST v3 client on node builtins — no dependencies.
+// Read-only Jira Cloud REST v3 client through Otto’s plugin-host broker.
 //
 // Pacing is a first-class concern: every call (after the first) waits
 // `paceMs`, and any 429 doubles the effective pace for the rest of the client's
-// life (capped) on top of honoring Retry-After — full-project scans must never
-// trip Jira's rate limits. All calls are serial with retry/backoff
-// (429/5xx: honor Retry-After, else 250ms×2ⁿ, 3 attempts); shared counters
+// life (capped). All calls are serial with retry/backoff for 429/5xx
+// (honor Retry-After when provided, else 250ms×2ⁿ, 3 attempts). Shared counters
 // report retries + the current pace for scan status.
 //
 // Notable API facts this client encodes (Jira Cloud, 2025+):
 //   * /rest/api/3/search/jql paginates by nextPageToken/isLast, returns NO
 //     `total`, ignores `startAt`, and defaults to id-only fields — pass an
 //     explicit fields list.
-//   * totals come from POST /rest/api/3/search/approximate-count (nullable).
 //   * an issue's embedded changelog is capped; page /issue/{key}/changelog
 //     when total > histories.length.
 'use strict';
@@ -61,23 +59,26 @@ function request(urlStr, { method = 'GET', headers = {}, body = null, signal } =
 
 const MAX_PACE = 4000;
 
-/**
- * makeClient({base_url, email, token}, {paceMs}) → Jira client.
- * Every method throws Error('<status> from <path>') after retries fail.
- */
-function makeClient(creds, opts = {}) {
-  const base = String(creds.base_url || '').replace(/\/$/, '');
-  const auth = 'Basic ' + Buffer.from(`${creds.email}:${creds.token}`).toString('base64');
+function makeClient({ hostApi, token, account }, opts = {}) {
+  if (!hostApi || !token || !account) throw new Error('Missing Otto Jira broker configuration');
+  const broker = String(hostApi).replace(/\/$/, '') + '/jira/proxy';
   const state = { retries: 0, paceMs: Math.max(0, Number(opts.paceMs) || 0), calls: 0 };
 
-  async function call(pathname, opts2 = {}) {
+  async function call(pathname) {
+    const [path, params] = pathname.split('?');
+    const query = Object.fromEntries(new URLSearchParams(params));
     let lastErr = null;
     for (let attempt = 0; attempt < 3; attempt++) {
       check(opts.signal);
       if (state.calls++ > 0 && state.paceMs > 0) await wait(state.paceMs, opts.signal);
       let res;
       try {
-        res = await request(base + pathname, { ...opts2, signal: opts.signal, headers: { Authorization: auth, ...(opts2.headers || {}) } });
+        res = await request(broker, {
+          method: 'POST',
+          signal: opts.signal,
+          headers: { Authorization: `Bearer ${token}` },
+          body: { account, method: 'GET', path, query },
+        });
       } catch (e) {
         check(opts.signal);
         lastErr = e;
@@ -86,25 +87,34 @@ function makeClient(creds, opts = {}) {
         continue;
       }
       check(opts.signal);
+      if (res.status >= 200 && res.status < 300) {
+        // The outer status belongs to Otto. Preserve Jira's own rate limits,
+        // transient errors and pagination inside the JSON envelope.
+        const upstream = JSON.parse(res.body);
+        if (!Number.isInteger(upstream?.status) || !Object.hasOwn(upstream, 'body')) {
+          throw new Error('Invalid Otto Jira broker response');
+        }
+        res = { ...upstream, headers: upstream.headers || {} };
+      } else if (res.status !== 429 && res.status < 500) {
+        // Revocation during a scan must stop the scan, even mid-changelog.
+        throw Object.assign(new Error(`${res.status} from Otto Jira broker`), { brokerDenied: true });
+      }
       if (res.status === 429 || res.status >= 500) {
         state.retries++;
         // Getting throttled means our pace is too hot — back off permanently.
         if (res.status === 429) state.paceMs = Math.min(MAX_PACE, Math.max(500, state.paceMs * 2));
         const ra = parseFloat(res.headers['retry-after']);
         await wait(Number.isFinite(ra) ? Math.min(ra * 1000, 30000) : 250 * 2 ** attempt, opts.signal);
-        lastErr = new Error(`${res.status} from ${pathname}`);
+        lastErr = new Error(`${res.status} from ${path}`);
         continue;
       }
       if (res.status >= 200 && res.status < 300) {
-        try {
-          return res.body ? JSON.parse(res.body) : null;
-        } catch {
-          throw new Error(`bad JSON from ${pathname}`);
-        }
+        if (res.body === null || typeof res.body !== 'object') throw new Error(`bad JSON from ${path}`);
+        return res.body;
       }
-      throw new Error(`${res.status} from ${pathname}: ${res.body.slice(0, 200)}`);
+      throw new Error(`${res.status} from ${path}`);
     }
-    throw lastErr || new Error(`request failed: ${pathname}`);
+    throw lastErr || new Error(`request failed: ${path}`);
   }
 
   return {
@@ -199,16 +209,6 @@ function makeClient(creds, opts = {}) {
         startAt += users.length;
       }
       return out;
-    },
-
-    /** Approximate issue count for a JQL (progress denominator; null on failure). */
-    async approxCount(jql) {
-      try {
-        const r = await call('/rest/api/3/search/approximate-count', { method: 'POST', body: { jql } });
-        return r && typeof r.count === 'number' ? r.count : null;
-      } catch {
-        return null;
-      }
     },
   };
 }

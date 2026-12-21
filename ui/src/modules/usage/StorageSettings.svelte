@@ -2,6 +2,7 @@
   // Storage and retention (root): how long usage history is kept, how often
   // system load is sampled, which ClickHouse binary runs the engine — a sheet
   // opened from the Usage details card or ⋯.
+  import { requestClickHouseInstall } from './clickhouseInstall';
   import Modal from '../../lib/components/Modal.svelte';
   import PathField from '../../lib/components/PathField.svelte';
   import { announceShown } from '../../lib/announce.svelte';
@@ -28,6 +29,11 @@
         : '',
   );
 
+  async function updateEngine(): Promise<void> {
+    const installed = await requestClickHouseInstall();
+    if (installed) chPath = installed;
+  }
+
   async function save(): Promise<void> {
     if (await usage.saveConfig({
       enabled: true, retention_days: retention, retain_session_titles: retainTitles,
@@ -52,8 +58,8 @@
   <p class="hint" id="title-policy">Titles can include part of the first message. Turning this off hides past titles and stops saving new ones.</p>
   {#if storageError}<p class="budget-error" use:announceShown={{ text: storageError, assertive: true }}>{storageError}</p>{/if}
   <div class="cfg-actions">
-    <button class="btn" disabled={usage.installing} onclick={() => usage.install()}>{usage.installing ? 'Updating…' : 'Update ClickHouse'}</button>
-    <button class="btn primary" disabled={usage.saving || !!storageError} title={storageError || undefined} onclick={() => void save()}>{usage.saving ? 'Saving…' : 'Save settings'}</button>
+    <button class="btn" disabled={usage.saving} onclick={updateEngine}>{usage.installing ? 'Cancel download' : 'Update ClickHouse'}</button>
+    <button class="btn primary" disabled={usage.saving || usage.installing || !!storageError} title={storageError || undefined} onclick={() => void save()}>{usage.saving ? 'Saving…' : 'Save settings'}</button>
   </div>
   <div class="engine-meta">
     <span>ClickHouse <span class="mono">{status.version ?? '—'}</span></span>

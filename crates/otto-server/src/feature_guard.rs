@@ -483,6 +483,8 @@ fn mcp_route_allowed(method: &Method, template: &str) -> bool {
         || (method == Method::GET && template == "/api/v1/mcp/otto-server/enabled")
         // The stdio bridge's own tool-call audit append (R7).
         || (method == Method::POST && template == "/api/v1/mcp/tool-calls")
+        // The handler can retire only this caller's matching helper lease.
+        || (method == Method::POST && template == "/api/v1/mcp/sessions/{id}/retire")
         || (template == "/api/v1/mcp/http" && (method == Method::POST || method == Method::GET))
 }
 
@@ -584,6 +586,18 @@ mod scope_tests {
         assert!(mcp_route_allowed(
             &Method::POST,
             "/api/v1/mcp/otto-tools/invoke",
+        ));
+    }
+
+    #[test]
+    fn restricted_helper_can_only_post_its_retirement() {
+        let path = "/api/v1/mcp/sessions/{id}/retire";
+        assert!(mcp_route_allowed(&Method::POST, path));
+        assert!(!mcp_route_allowed(&Method::DELETE, path));
+        assert!(!mcp_route_allowed(&Method::GET, path));
+        assert!(!mcp_route_allowed(
+            &Method::GET,
+            "/api/v1/mcp/sessions/stale-revisions"
         ));
     }
 

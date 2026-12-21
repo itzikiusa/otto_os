@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { componentFunctions } from './componentFunctions.ts';
 import { deferred } from './sourceHarness.ts';
+import { parseBatch } from '../src/modules/api/automationBatch.ts';
 import { savedSteps } from '../src/modules/api/automationInput.ts';
 
 function editor(apiClient: Record<string, unknown>) {
@@ -9,7 +10,7 @@ function editor(apiClient: Record<string, unknown>) {
     ['run','startRun','save','remove'], {
       apiClient,automation:{id:'a',name:'A'},automationId:'a',canEdit:true,
       steps:[{request_id:'r',extract:[],assertions:[]}],dirty:true,savedSteps,
-      preparing:false,disposed:false,validateExtractions:()=>true,
+      preparing:false,disposed:false,validateExtractions:()=>true,blocked:false,batch:parseBatch('', 'json', 1),
       toasts:{success(){}},datasetText:'',datasetError:'',environmentId:'',
       stopOnFailure:false,NO_ENV_SENTINEL:'none',req:()=>({url:'https://test.invalid'}),
       resolveTemplateUrl:(s:string)=>s,isProdApiEnv:()=>false,isProdApiUrl:()=>false,

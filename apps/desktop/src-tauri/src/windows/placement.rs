@@ -2,11 +2,29 @@
 //! display selection and positioning in the shared AppKit point space.
 use super::{clamp_frame, fit_frame, WinFrame};
 use crate::native::{AppHandle, LogicalPosition, LogicalSize, Window};
+use serde::{Deserialize, Serialize};
 
 type Bounds = (i32, i32, u32, u32);
 pub(crate) struct Displays {
     areas: Vec<Bounds>,
     scales: Vec<f64>,
+}
+
+/// One window whose coordinates were recovered after a monitor was removed (OT-38.20).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecoveredWindow {
+    pub label: String,
+    pub previous: WinFrame,
+    pub recovered: WinFrame,
+    pub reason: String,
+}
+
+/// Result of checking every open/saved window against currently attached displays (OT-38.20).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WindowRecoveryReport {
+    pub recovered: Vec<RecoveredWindow>,
+    pub unchanged: Vec<String>,
+    pub display_count: usize,
 }
 
 impl Displays {
@@ -80,6 +98,47 @@ impl Displays {
         }
         frame
     }
+
+    /// Recover any window left off-screen after a monitor is disconnected
+    /// (OT-38.20). Multiple recovered windows receive a gentle +28 px cascade
+    /// clamped inside the surviving display so none are hidden behind another.
+    pub(crate) fn recover_after_monitor_removal(
+        &self,
+        frames: &[WinFrame],
+    ) -> WindowRecoveryReport {
+        let mut recovered = Vec::new();
+        let mut unchanged = Vec::new();
+        let mut cascade_index: i32 = 0;
+
+        for saved in frames {
+            let logical = self.points(saved.clone());
+            let mut next = logical.clone();
+            clamp_frame(&mut next, &self.areas);
+            let moved_for_display = (next.x, next.y) != (logical.x, logical.y);
+            if moved_for_display {
+                if cascade_index > 0 {
+                    next.x = next.x.saturating_add(cascade_index * 28);
+                    next.y = next.y.saturating_add(cascade_index * 28);
+                }
+                fit_frame(&mut next, &self.areas);
+                cascade_index += 1;
+                recovered.push(RecoveredWindow {
+                    label: saved.label.clone(),
+                    previous: logical,
+                    recovered: next,
+                    reason: "Title bar was outside attached displays after monitor removal".into(),
+                });
+            } else {
+                unchanged.push(saved.label.clone());
+            }
+        }
+
+        WindowRecoveryReport {
+            recovered,
+            unchanged,
+            display_count: self.areas.len(),
+        }
+    }
 }
 
 pub(crate) fn place(win: &Window, frame: &WinFrame) {
@@ -147,5 +206,50 @@ mod tests {
             (restored.x, restored.y, restored.w, restored.h),
             (0, 24, 1440, 876)
         );
+    }
+
+    #[test]
+    fn monitor_removal_recovers_multiple_offscreen_windows_without_stacking_identically() {
+        let surviving = Displays {
+            areas: vec![(0, 24, 1440, 876)],
+            scales: vec![2.],
+        };
+        let frames = vec![
+            WinFrame {
+                label: "main".into(),
+                x: 80,
+                y: 80,
+                w: 1000,
+                h: 700,
+                fullscreen: false,
+                scale: Some(1.),
+            },
+            WinFrame {
+                label: "w2".into(),
+                x: 2200,
+                y: 120,
+                w: 1100,
+                h: 720,
+                fullscreen: false,
+                scale: Some(1.),
+            },
+            WinFrame {
+                label: "w3".into(),
+                x: 2400,
+                y: 160,
+                w: 1100,
+                h: 720,
+                fullscreen: false,
+                scale: Some(1.),
+            },
+        ];
+        let report = surviving.recover_after_monitor_removal(&frames);
+        assert_eq!(report.unchanged, vec!["main"]);
+        assert_eq!(report.recovered.len(), 2);
+        let r0 = &report.recovered[0].recovered;
+        let r1 = &report.recovered[1].recovered;
+        assert!(r0.x >= 0 && r0.x + r0.w as i32 <= 1440);
+        assert!(r1.x >= 0 && r1.x + r1.w as i32 <= 1440);
+        assert_ne!((r0.x, r0.y), (r1.x, r1.y), "cascaded so neither is hidden");
     }
 }

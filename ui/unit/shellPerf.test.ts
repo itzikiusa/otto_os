@@ -67,15 +67,15 @@ test('loadFrecency parses once per stored string and recordUsage never edits the
     setItem: (k: string, v: string) => void store.set(k, v),
   };
   try {
-    store.set(FRECENCY_KEY, JSON.stringify({ x: { count: 1, lastUsed: 1 } }));
+    store.set(FRECENCY_KEY + '.reader', JSON.stringify({ x: { count: 1, lastUsed: 1 } }));
     parses = 0;
-    const a = loadFrecency();
-    const b = loadFrecency();
+    const a = loadFrecency('reader');
+    const b = loadFrecency('reader');
     assert.equal(a, b, 'same stored string → the memoized map');
     assert.equal(parses, 1);
-    recordUsage('y', 5);
+    recordUsage('y', 5, 'reader');
     assert.equal(a.y, undefined, 'the memo handed out earlier is not mutated');
-    const c = loadFrecency();
+    const c = loadFrecency('reader');
     assert.notEqual(c, a, 'a new stored string re-parses');
     assert.deepEqual(c.y, { count: 1, lastUsed: 5 });
     assert.ok(gets >= 3);

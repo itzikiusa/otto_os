@@ -170,7 +170,110 @@ pub fn api_router(ctx: Arc<dyn ContainersCtx>) -> Router {
         .route("/containers/networks/prune", post(prune_networks))
         .route("/containers/networks/{id}", delete(remove_network))
         .route("/containers/system/prune", post(system_prune))
+        .route("/containers/system/preview", get(preview))
+        .route("/containers/system/apply", post(apply))
+        .route("/containers/events", get(events))
+        .route("/containers/disk", get(disk))
+        .route("/containers/{id}/insights", get(insights))
+        .route("/containers/images/{id}/sharing", get(sharing))
+        .route_layer(axum::middleware::from_fn_with_state(
+            ctx.clone(),
+            pin_target,
+        ))
         .with_state(ctx)
+}
+
+// Scope the verified endpoint to this handler. A second active-context lookup
+// after validation would let a different window redirect a pending action.
+tokio::task_local! { static PINNED: crate::ResolvedEndpoint; }
+
+#[derive(Deserialize)]
+struct Target {
+    target: Option<String>,
+}
+
+async fn pin_target(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
+    Query(q): Query<Target>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> ApiResult<Response> {
+    let Some(expected) = q.target else {
+        return Ok(next.run(req).await);
+    };
+    let fresh = req.method() != axum::http::Method::GET;
+    let ep = if fresh {
+        crate::contexts::active_endpoint_from_resp(&ctx.containers().discover_contexts(true).await)
+    } else {
+        ctx.containers().active_endpoint().await
+    };
+    let client = DockerClient::new(ep.socket_path.clone());
+    client
+        .verify_target(&ep.context_name, &expected, fresh)
+        .await?;
+    Ok(PINNED.scope(ep, next.run(req)).await)
+}
+
+async fn endpoint(ctx: &dyn ContainersCtx) -> crate::ResolvedEndpoint {
+    match PINNED.try_with(Clone::clone) {
+        Ok(ep) => ep,
+        Err(_) => ctx.containers().active_endpoint().await,
+    }
+}
+
+#[derive(Deserialize)]
+struct PreviewQuery {
+    scope: String,
+    target: String,
+}
+async fn preview(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
+    Query(q): Query<PreviewQuery>,
+) -> ApiResult<Json<crate::PrunePlan>> {
+    with_client(
+        &ctx,
+        |c| async move { c.preview(&q.scope, &q.target).await },
+    )
+    .await
+}
+async fn apply(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
+    Query(q): Query<Target>,
+    Json(body): Json<crate::ApplyPlan>,
+) -> ApiResult<Json<SystemPruneResp>> {
+    let target = q
+        .target
+        .ok_or_else(|| Error::Invalid("Review a Docker engine first.".into()))?;
+    with_client(
+        &ctx,
+        |c| async move { c.apply_preview(&body, &target).await },
+    )
+    .await
+}
+#[derive(Deserialize)]
+struct EventQuery {
+    since: u64,
+}
+async fn events(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
+    Query(q): Query<EventQuery>,
+) -> ApiResult<Json<crate::EngineEvents>> {
+    with_client(&ctx, |c| async move { c.events(q.since).await }).await
+}
+async fn disk(State(ctx): State<Arc<dyn ContainersCtx>>) -> ApiResult<Json<crate::DiskUsage>> {
+    with_client(&ctx, |c| async move { c.disk().await }).await
+}
+async fn insights(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<crate::ContainerInsights>> {
+    with_client(&ctx, |c| async move { c.insights(&id).await }).await
+}
+async fn sharing(
+    State(ctx): State<Arc<dyn ContainersCtx>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<crate::LayerSharing>> {
+    with_client(&ctx, |c| async move { c.layer_sharing(&id).await }).await
 }
 
 /// Run a Docker client operation against the cached active endpoint, evicting
@@ -180,7 +283,7 @@ where
     F: FnOnce(DockerClient) -> Fut,
     Fut: std::future::Future<Output = Result<T>>,
 {
-    let client = ctx.containers().active_client().await;
+    let client = DockerClient::new(endpoint(ctx).await.socket_path);
     match op(client).await {
         Ok(val) => Ok(Json(val)),
         Err(err) => {
@@ -529,7 +632,7 @@ async fn exec_container(
         .check(&user, &req.workspace_id, WorkspaceRole::Editor)
         .await?;
     validate_id("container id", &id)?;
-    let ep = ctx.containers().active_endpoint().await;
+    let ep = endpoint(&ctx).await;
     let client = DockerClient::new(ep.socket_path.clone());
     // Inspect first so we surface a clear 404/409 before spawning a PTY.
     let detail = client.inspect_container(&id, false).await?;
@@ -628,7 +731,7 @@ async fn pull_image_stream(
     Json(req): Json<PullImageReq>,
 ) -> ApiResult<Response> {
     crate::client::validate_image_ref(req.reference.trim())?;
-    let client = ctx.containers().active_client().await;
+    let client = DockerClient::new(endpoint(&ctx).await.socket_path);
     let (tx, rx) = tokio::sync::mpsc::channel(128);
     tokio::spawn(async move {
         client.pull_image_stream(&req, tx).await;

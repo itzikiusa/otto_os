@@ -13,6 +13,7 @@ pub mod linear;
 pub(crate) mod markdown;
 pub mod md_adf;
 pub mod md_storage;
+pub mod preflight;
 pub mod storage_check;
 pub mod tracker;
 
@@ -29,7 +30,7 @@ pub use jira::{
     build_create_issue_body, cmp_created, parse_issue_full, CommentRef, CreatedIssue, DevBranch,
     DevCommit, DevPr, DevStatus, EditableField, FieldOption, IssueComment, IssueFull,
     JiraAttachment, JiraChangeItem, JiraChangelogEntry, JiraClient, JiraField, JiraLink,
-    JiraTransition, JiraUser,
+    JiraTransition, JiraUser, TransitionField,
 };
 pub use linear::LinearClient;
 pub use md_adf::markdown_to_adf;

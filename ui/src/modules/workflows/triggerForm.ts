@@ -31,6 +31,7 @@ export function defaultTriggerForm() {
     timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC', cron: '0 9 * * 1-5', prompt: '',
     /** A one-shot's `run_at` as a local 'YYYY-MM-DDTHH:MM' in the timezone. */
     runAt: '',
+    queueIfBusy: false, limitQueue: false, maxQueueMinutes: 60,
     eventKind: 'review_changed', filter: '{}', chatChannel: 'slack', chatId: '', chatThread: '', chatMentionOnly: false,
     /** '' = one live message plus each step's file (the default); 'per_step' = as before. */
     chatUpdates: '',
@@ -48,6 +49,9 @@ export function formFromTrigger(trigger: WorkflowTrigger): TriggerForm {
     (form as unknown as Record<string, unknown>)[field] = spec[key];
   }
   form.kind = trigger.kind;
+  form.queueIfBusy = spec.queue_if_busy === true;
+  form.limitQueue = typeof spec.max_queue_minutes === 'number';
+  if (typeof spec.max_queue_minutes === 'number') form.maxQueueMinutes = spec.max_queue_minutes;
   form.atTime = pickerTime(spec.at);
   form.timezone = typeof spec.timezone === 'string' ? spec.timezone : 'UTC';
   form.everyMin = typeof spec.every_min === 'number' ? spec.every_min : 60;
@@ -61,6 +65,14 @@ export function formFromTrigger(trigger: WorkflowTrigger): TriggerForm {
 /** Preserve server-owned webhook tokens/cursors and unedited extension fields. */
 export function buildTriggerSpec(form: TriggerForm, original: Record<string, unknown> = {}): Record<string, unknown> {
   const spec = { ...original };
+  if (form.kind === 'event' || form.kind === 'schedule') {
+    if (form.limitQueue || (form.kind === 'event' && form.queueIfBusy)) spec.max_queue_minutes = form.maxQueueMinutes;
+    else delete spec.max_queue_minutes;
+    if (form.kind === 'event') {
+      if (form.queueIfBusy) spec.queue_if_busy = true;
+      else delete spec.queue_if_busy;
+    }
+  }
   if (form.kind === 'schedule') {
     Object.assign(spec, { cadence: form.cadence, timezone: form.timezone.trim() || 'UTC', enabled: true, prompt: form.prompt });
     if (form.cadence === 'interval') spec.every_min = form.everyMin;
@@ -114,6 +126,7 @@ export interface TriggerFieldErrors {
   everyMin?: string;
   filter?: string;
   runAt?: string;
+  maxQueueMinutes?: string;
 }
 
 export function isValidIanaTimezone(tz: string): boolean {
@@ -129,6 +142,10 @@ export function isValidIanaTimezone(tz: string): boolean {
 /** Local field-level validation for the trigger add/edit form. */
 export function validateTriggerForm(form: TriggerForm): TriggerFieldErrors {
   const errors: TriggerFieldErrors = {};
+  if ((form.kind === 'schedule' || form.kind === 'event') && (form.limitQueue || (form.kind === 'event' && form.queueIfBusy))
+    && (!Number.isInteger(form.maxQueueMinutes) || form.maxQueueMinutes < 1 || form.maxQueueMinutes > 1440)) {
+    errors.maxQueueMinutes = 'Enter a whole number of minutes from 1 to 1,440.';
+  }
   if (form.kind === 'schedule') {
     if (form.cadence === 'cron') {
       const parts = form.cron.trim().split(/\s+/).filter(Boolean);

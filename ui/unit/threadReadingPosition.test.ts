@@ -18,7 +18,7 @@ function reader() {
   const threads = 'owner\nthreads\nnull';
   const path = new URL('../src/modules/threads/runtime/RuntimeFollow.svelte', import.meta.url);
   const s = componentFunctions(path, ['trackScroll', 'jump', 'pin'], {
-    ...follow, scroller, window: win, performance, clearTimeout: (n: number) => timers.delete(n),
+    ...follow, reading: {pause:false}, scroller, window: win, performance, clearTimeout: (n: number) => timers.delete(n),
     runtimeViews: {
       saveScroll(_: string, top: number, pinned: boolean, scope: string) { panes.set(scope, { top, pinned }); },
       getSavedScrollState: () => null,

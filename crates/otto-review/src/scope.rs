@@ -489,33 +489,41 @@ pub fn documentation_plan(diff: &str, head: &str) -> Option<ReviewScopePlan> {
     })
 }
 
-/// Default changed-line thresholds (tests included).
+/// Default changed-line thresholds (tests included; lockfiles and generated
+/// files excluded so dependency bumps do not trip the large-PR bypass).
 pub const DEFAULT_LARGE_PR_LINES: u64 = 5_000;
 pub const DEFAULT_MEDIUM_PR_LINES: u64 = 1_000;
 
-/// Added + removed lines in a unified diff (file headers excluded).
-/// Single-pass `(changed_files, changed_lines)` over a unified diff
-/// (`changed_files` is clamped to at least 1 for prompt scale display).
-pub fn diff_scale(diff: &str) -> (usize, u64) {
-    let mut files = 0usize;
-    let mut lines = 0u64;
-    for l in diff.lines() {
-        if l.starts_with("+++ b/") {
-            files += 1;
-        } else if (l.starts_with('+') && !l.starts_with("+++"))
-            || (l.starts_with('-') && !l.starts_with("---"))
-        {
-            lines += 1;
-        }
-    }
-    (files.max(1), lines)
+/// Full scale breakdown of a unified diff, separating reviewable code lines
+/// from lockfiles, generated files, and binaries.
+pub fn diff_scale_breakdown(diff: &str) -> crate::diff::DiffScale {
+    crate::diff::diff_scale(diff)
 }
 
+/// Reviewable `(changed_files, changed_lines)` over a unified diff
+/// (`changed_files` is clamped to at least 1 for prompt scale display).
+///
+/// Lockfiles and machine-generated files are excluded from `changed_lines` so
+/// they cannot inflate the 5,000-line large-PR scope-bypass cliff; they remain
+/// explicitly accounted for in [`crate::coverage::ReviewCoverageMap`] as
+/// `generated_or_lockfile` omissions.
+pub fn diff_scale(diff: &str) -> (usize, u64) {
+    let s = crate::diff::diff_scale(diff);
+    (s.reviewable_files.max(1), s.reviewable_changed_lines)
+}
+
+/// Reviewable changed lines (lockfiles and generated files excluded).
 pub fn changed_lines(diff: &str) -> u64 {
     diff_scale(diff).1
 }
 
-/// `small` (< medium) | `medium` | `large` (> large threshold) by changed lines.
+/// Raw added + deleted lines across every file in the diff, including
+/// lockfiles and generated files.
+pub fn raw_changed_lines(diff: &str) -> u64 {
+    crate::diff::diff_scale(diff).total_changed_lines
+}
+
+/// `small` (<= medium) | `medium` | `large` (> large threshold) by changed lines.
 pub fn pr_size(lines: u64, cfg: &otto_core::api::ReviewConfig) -> &'static str {
     if lines > cfg.large_pr_lines.unwrap_or(DEFAULT_LARGE_PR_LINES) {
         "large"
@@ -524,6 +532,12 @@ pub fn pr_size(lines: u64, cfg: &otto_core::api::ReviewConfig) -> &'static str {
     } else {
         "small"
     }
+}
+
+/// Size tier directly from unified diff text, excluding lockfiles and
+/// generated files from inflating the large-PR threshold.
+pub fn pr_size_for_diff(diff: &str, cfg: &otto_core::api::ReviewConfig) -> &'static str {
+    pr_size(changed_lines(diff), cfg)
 }
 
 /// LARGE PR: no scope agent. Every configured lens runs on every configured
@@ -924,6 +938,54 @@ mod tests {
         let mut tuned = cfg.clone();
         tuned.large_pr_lines = Some(100);
         assert_eq!(pr_size(101, &tuned), "large");
+    }
+
+    #[test]
+    fn lockfiles_and_generated_files_do_not_inflate_large_pr_cliff() {
+        let cfg = crate::engine::default_review_config("claude");
+        let mut diff = String::from(
+            "diff --git a/src/auth.rs b/src/auth.rs\n\
+             --- a/src/auth.rs\n\
+             +++ b/src/auth.rs\n\
+             @@ -1,1 +1,4 @@\n\
+              fn check() {}\n\
+             +fn verify_a() {}\n\
+             +fn verify_b() {}\n\
+             +fn verify_c() {}\n\
+             diff --git a/Cargo.lock b/Cargo.lock\n\
+             --- /dev/null\n\
+             +++ b/Cargo.lock\n\
+             @@ -0,0 +1,6000 @@\n",
+        );
+        for i in 1..=6_000 {
+            use std::fmt::Write as _;
+            let _ = writeln!(diff, "+name = \"crate-{i}\"");
+        }
+        diff.push_str(
+            "diff --git a/api/v1/orders.pb.go b/api/v1/orders.pb.go\n\
+             --- /dev/null\n\
+             +++ b/api/v1/orders.pb.go\n\
+             @@ -0,0 +1,1200 @@\n",
+        );
+        for i in 1..=1_200 {
+            use std::fmt::Write as _;
+            let _ = writeln!(diff, "+var Field{i} = {i}");
+        }
+
+        let breakdown = diff_scale_breakdown(&diff);
+        assert_eq!(breakdown.total_files, 3);
+        assert_eq!(breakdown.reviewable_files, 1);
+        assert_eq!(breakdown.generated_or_lockfile_files, 2);
+        assert_eq!(breakdown.reviewable_changed_lines, 3);
+        assert_eq!(breakdown.generated_or_lockfile_lines, 7_200);
+        assert_eq!(breakdown.total_changed_lines, 7_203);
+
+        // Effective scale excludes the 7,200 lockfile/generated lines so this
+        // 3-line PR stays `small` instead of triggering the 5,000-line bypass.
+        assert_eq!(diff_scale(&diff), (1, 3));
+        assert_eq!(changed_lines(&diff), 3);
+        assert_eq!(raw_changed_lines(&diff), 7_203);
+        assert_eq!(pr_size_for_diff(&diff, &cfg), "small");
     }
 
     #[test]

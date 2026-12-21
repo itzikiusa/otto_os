@@ -14,8 +14,9 @@
 //! `settings.rs` and `auth_routes.rs` for the few additional high-value sites
 //! we wire without touching cross-cutting call sites.
 
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use otto_state::{NewAuditEntry, SettingsRepo};
 use serde::{Deserialize, Serialize};
@@ -475,7 +476,11 @@ mod tests {
 
 #[derive(Deserialize)]
 struct ArchivePreviewRequest {
-    archive: crate::state_archive::StateArchive,
+    archive: Option<crate::state_archive::StateArchive>,
+    #[serde(default)]
+    rehearse: bool,
+    check_bindings: Option<Vec<String>>,
+    #[serde(default)]
     conflicts: crate::state_archive::ConflictPolicy,
 }
 #[derive(Deserialize)]
@@ -484,33 +489,140 @@ struct ArchiveRestoreRequest {
     #[serde(flatten)]
     options: crate::state_archive::RestoreOptions,
 }
+#[derive(Deserialize, Default, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum ExportMode {
+    #[default]
+    Full,
+    Records,
+    Estimate,
+}
+#[derive(Deserialize)]
+struct ArchiveQuery {
+    #[serde(default)]
+    mode: ExportMode,
+}
+
 async fn full_archive(
     State(ctx): State<ServerCtx>,
     CurrentUser(user): CurrentUser,
-) -> ApiResult<Json<crate::state_archive::StateArchive>> {
+    Query(query): Query<ArchiveQuery>,
+) -> ApiResult<Response> {
     require_root(&user)?;
-    let archive = crate::state_archive::build_snapshot(&ctx, Default::default()).await?;
+    if query.mode == ExportMode::Estimate {
+        let estimate =
+            crate::state_archive::recovery::estimate(&ctx.pool, ctx.data_dir.clone(), &ctx.version)
+                .await?;
+        record_action(&ctx, &user.id, "state.archive.estimate", None, None).await;
+        return Ok(Json(estimate).into_response());
+    }
+    let (file, bytes) = crate::state_archive::download_snapshot(
+        &ctx.pool,
+        &ctx.data_dir,
+        &ctx.version,
+        query.mode != ExportMode::Records,
+    )
+    .await?;
     record_action(&ctx, &user.id, "state.archive.export", None, None).await;
-    Ok(Json(archive))
+    let stream =
+        tokio_util::io::ReaderStream::with_capacity(tokio::fs::File::from_std(file), 128 * 1024);
+    use axum::http::header;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/json".to_owned()),
+            (header::CACHE_CONTROL, "no-store".to_owned()),
+            (header::CONTENT_LENGTH, bytes.to_string()),
+        ],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response())
 }
+
+/// Stream authenticated uploads to an unnamed, private file. A dropped
+/// request can only discard this handle. No live DB access occurs during
+/// upload or decoding. Body extractors don't honor DefaultBodyLimit, so
+/// enforce the same limit over actual received bytes, including chunked IO.
+async fn read_upload<T: serde::de::DeserializeOwned + Send + 'static>(
+    request: axum::extract::Request,
+) -> ApiResult<T> {
+    use futures_util::StreamExt;
+    use otto_core::Error;
+    use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+    let media = request
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .unwrap_or_default();
+    if !media.trim().eq_ignore_ascii_case("application/json") {
+        return Err(Error::UnsupportedMedia("Expected a JSON archive request".into()).into());
+    }
+    let io_error = |e: std::io::Error| Error::Internal(format!("Temporary archive upload: {e}"));
+    let temp = crate::offload::blocking(tempfile::tempfile)
+        .await
+        .map_err(io_error)?;
+    let mut file = tokio::io::BufWriter::with_capacity(128 * 1024, tokio::fs::File::from_std(temp));
+    let mut stream = request.into_body().into_data_stream();
+    let mut remaining = crate::state_archive::MAX_ARCHIVE_BYTES + 1024 * 1024;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| {
+            Error::Invalid("Archive upload interrupted. Select the archive and retry.".into())
+        })?;
+        remaining = remaining
+            .checked_sub(chunk.len())
+            .ok_or_else(|| Error::PayloadTooLarge("Archive request exceeds 257 MiB".into()))?;
+        file.write_all(&chunk).await.map_err(io_error)?;
+    }
+    file.flush().await.map_err(io_error)?;
+    let mut file = file.into_inner();
+    file.rewind().await.map_err(io_error)?;
+    let file = file.into_std().await;
+    crate::offload::blocking(move || {
+        serde_json::from_reader(std::io::BufReader::with_capacity(128 * 1024, file)).map_err(|_| {
+            ApiError(Error::Invalid(
+                "Incomplete or invalid archive request. Check all parts and retry.".into(),
+            ))
+        })
+    })
+    .await
+}
+
 async fn archive_preview(
     State(ctx): State<ServerCtx>,
+    auth: crate::auth::CurrentAuthContext,
     CurrentUser(user): CurrentUser,
-    Json(req): Json<ArchivePreviewRequest>,
-) -> ApiResult<Json<crate::state_archive::RestorePreview>> {
+    request: axum::extract::Request,
+) -> ApiResult<Response> {
     require_root(&user)?;
-    let preview = crate::state_archive::preview_restore(&ctx, &req.archive, req.conflicts).await?;
+    let req: ArchivePreviewRequest = read_upload(request).await?;
+    if let Some(ids) = req.check_bindings {
+        crate::auth::require_human(&auth.0)?;
+        let verified =
+            crate::state_archive::recovery::verify_bindings(&ctx.pool, &ctx.secrets, &ids).await?;
+        record_action(&ctx, &user.id, "state.archive.bindings", None, None).await;
+        return Ok(Json(verified).into_response());
+    }
+    let archive = req
+        .archive
+        .ok_or_else(|| otto_core::Error::Invalid("Choose an archive".into()))?;
+    if req.rehearse {
+        let result = crate::state_archive::recovery::rehearse(archive).await?;
+        record_action(&ctx, &user.id, "state.archive.rehearse", None, None).await;
+        return Ok(Json(result).into_response());
+    }
+    let preview = crate::state_archive::preview_restore(&ctx, &archive, req.conflicts).await?;
     record_action(&ctx, &user.id, "state.archive.preview", None, None).await;
-    Ok(Json(preview))
+    Ok(Json(preview).into_response())
 }
 async fn archive_restore(
     State(ctx): State<ServerCtx>,
     auth: crate::auth::CurrentAuthContext,
     CurrentUser(user): CurrentUser,
-    Json(req): Json<ArchiveRestoreRequest>,
+    request: axum::extract::Request,
 ) -> ApiResult<Json<crate::state_archive::RestoreResult>> {
     require_root(&user)?;
     crate::auth::require_human(&auth.0)?;
+    let req: ArchiveRestoreRequest = read_upload(request).await?;
     tokio::spawn(async move {
         let fresh = otto_state::UsersRepo::new(ctx.pool.clone())
             .get(&user.id)
@@ -533,4 +645,119 @@ async fn archive_restore(
     })
     .await
     .map_err(|e| ApiError(otto_core::Error::Internal(format!("Restore task: {e}"))))?
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+    use axum::body::Body;
+
+    #[tokio::test]
+    async fn interrupted_upload_is_rejected_before_preview() {
+        let request = |body| {
+            axum::http::Request::builder()
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let response =
+            read_upload::<ArchivePreviewRequest>(request(r#"{"archive":{"archive_format":2"#))
+                .await;
+        assert!(matches!(
+            response,
+            Err(ApiError(otto_core::Error::Invalid(_)))
+        ));
+        let fresh = read_upload::<ArchivePreviewRequest>(request(r#"{"check_bindings":[]}"#))
+            .await
+            .unwrap();
+        assert!(fresh.check_bindings.is_some());
+    }
+
+    #[tokio::test]
+    async fn records_mode_excludes_assets_and_interrupted_download_can_restart() {
+        use futures_util::StreamExt;
+        let pool = otto_state::db::test_pool().await;
+        let user = otto_state::UsersRepo::new(pool.clone())
+            .create_first_root("local", "fixture", "Local")
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("library");
+        std::fs::create_dir_all(&library).unwrap();
+        let bytes = vec![b'x'; 400_000];
+        std::fs::write(library.join("large.md"), &bytes).unwrap();
+        let ctx = ServerCtx::for_tests(&pool, dir.path()).await;
+        let download = |uri: &str| {
+            let query = Query::<ArchiveQuery>::try_from_uri(&uri.parse().unwrap()).unwrap();
+            full_archive(State(ctx.clone()), CurrentUser(user.clone()), query)
+        };
+        let response = download("/state/archive?mode=full").await.unwrap();
+        let length = response.headers()["content-length"]
+            .to_str()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        let mut stream = response.into_body().into_data_stream();
+        let first = stream.next().await.unwrap().unwrap();
+        assert!(!first.is_empty() && first.len() < length);
+        drop(stream);
+        for mode in ["records", "full"] {
+            let response = download(&format!("/state/archive?mode={mode}"))
+                .await
+                .unwrap();
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            let encoded = axum::body::to_bytes(
+                response.into_body(),
+                crate::state_archive::MAX_ARCHIVE_BYTES,
+            )
+            .await
+            .unwrap();
+            let archive: crate::state_archive::StateArchive =
+                serde_json::from_slice(&encoded).unwrap();
+            assert!(!archive.records["users"].is_empty());
+            if mode == "records" {
+                assert!(archive.files.is_empty());
+                assert!(archive
+                    .excluded
+                    .iter()
+                    .any(|s| s.contains("File assets excluded")));
+            } else {
+                let asset = archive
+                    .files
+                    .iter()
+                    .find(|file| file.path == "large.md")
+                    .unwrap();
+                assert_eq!(asset.sha256, crate::state_archive::digest(&bytes));
+            }
+        }
+        assert_eq!(std::fs::read(library.join("large.md")).unwrap(), bytes);
+    }
+
+    #[tokio::test]
+    async fn credential_verification_rejects_root_owned_agent_token() {
+        let pool = otto_state::db::test_pool().await;
+        let user = otto_state::UsersRepo::new(pool.clone())
+            .create_first_root("local", "fixture", "Local")
+            .await
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = ServerCtx::for_tests(&pool, tmp.path()).await;
+        let mut auth = otto_core::auth::AuthContext::automation(&user, "workflow");
+        auth.managed_session_id = Some("agent".into());
+        let request = axum::http::Request::builder()
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"check_bindings":["connections/fixture"]}"#))
+            .unwrap();
+        let result = archive_preview(
+            State(ctx),
+            crate::auth::CurrentAuthContext(auth),
+            CurrentUser(user),
+            request,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(ApiError(otto_core::Error::Forbidden(_)))
+        ));
+    }
 }

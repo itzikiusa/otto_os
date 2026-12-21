@@ -1,7 +1,7 @@
 //! Daemon supervisor: installs ottod under launchd, health-checks it, and
 //! exposes status/restart commands to the SPA.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::{fs::File, io::Read};
 
@@ -15,6 +15,58 @@ const LAUNCHD_LABEL: &str = "com.otto.daemon";
 /// `ottod` binaries).
 const STAMP_MIN_BYTES: u64 = 65_536;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockHolderState {
+    None,
+    ActiveCurrent,
+    ActiveOtherBuild,
+    StaleDeadPid,
+    Draining,
+}
+
+/// Plain-English explanation of why the daemon lock file is still held (OT-38.08).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DaemonLockDiagnosis {
+    pub state: LockHolderState,
+    pub lock_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holder_pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holder_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holder_age_secs: Option<u64>,
+    pub process_alive: bool,
+    pub safe_to_recover: bool,
+    pub explanation: String,
+    pub recommended_action: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidecarStaleReason {
+    BinaryMismatch,
+    VersionSkew,
+    ForeignInstallPath,
+}
+
+/// Detection of a stale `ottod` sidecar installed or running from another
+/// build of Otto (OT-38.09).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SidecarStatus {
+    pub stale: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<SidecarStaleReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundled_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub running_version: Option<String>,
+    pub app_version: String,
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DaemonReport {
     pub healthy: bool,
@@ -22,6 +74,39 @@ pub struct DaemonReport {
     pub daemon_version: Option<String>,
     pub app_version: String,
     pub detail: String,
+    /// Daemon API contract version reported by `/api/v1/meta`, when known (OT-38.02).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<u32>,
+    /// API contract version expected by this desktop bundle (OT-38.02).
+    pub expected_api_version: u32,
+    /// Explanation of why a daemon lock file is held, when relevant (OT-38.08).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lock_diagnosis: Option<DaemonLockDiagnosis>,
+    /// Stale sidecar detection against the bundled build (OT-38.09).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sidecar_status: Option<SidecarStatus>,
+}
+
+impl DaemonReport {
+    fn make(
+        healthy: bool,
+        installed: bool,
+        daemon_version: Option<String>,
+        app_version: String,
+        detail: String,
+    ) -> Self {
+        Self {
+            healthy,
+            installed,
+            daemon_version,
+            app_version,
+            detail,
+            api_version: None,
+            expected_api_version: crate::updater::EXPECTED_API_VERSION,
+            lock_diagnosis: None,
+            sidecar_status: None,
+        }
+    }
 }
 
 fn data_dir() -> PathBuf {
@@ -123,18 +208,21 @@ async fn probe_health() -> (bool, Option<String>) {
     (true, version)
 }
 
-/// Best-effort asynchronous daemon version fetch from `/api/v1/meta`, run off
-/// the launch readiness critical path.
-async fn fetch_daemon_version() -> Option<String> {
+/// Best-effort asynchronous daemon version + API contract version fetch from
+/// `/api/v1/meta`, run off the launch readiness critical path (OT-38.02).
+async fn fetch_daemon_meta() -> Option<(Option<String>, Option<u32>)> {
     let client = http_client()?;
     let resp = client.get(META_URL).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    resp.json::<serde_json::Value>()
-        .await
-        .ok()
-        .and_then(|v| v.get("version")?.as_str().map(String::from))
+    let v = resp.json::<serde_json::Value>().await.ok()?;
+    let version = v.get("version").and_then(|x| x.as_str()).map(String::from);
+    let api_version = v
+        .get("api_version")
+        .and_then(|x| x.as_u64())
+        .and_then(|n| u32::try_from(n).ok());
+    Some((version, api_version))
 }
 
 /// Locate the ottod binary bundled beside the Rune desktop executable.
@@ -207,7 +295,7 @@ fn clonefile_or_copy(src: &std::path::Path, dst: &std::path::Path) -> std::io::R
 /// is left alone, and so is `ottod.prev`: a reinstall triggered by a slow or
 /// failed health probe must never overwrite the real rollback copy with the
 /// binary that is already running.
-fn install_binary(src: &PathBuf, dst: &PathBuf) -> Result<bool, String> {
+fn install_binary(src: &Path, dst: &Path) -> Result<bool, String> {
     if dst.exists() && !files_differ(src, dst).map_err(|e| format!("compare ottod: {e}"))? {
         return Ok(false);
     }
@@ -504,6 +592,26 @@ mod recovery_tests {
     }
 
     #[test]
+    fn cache_meta_surfaces_incompatible_ui_api_version() {
+        let mut state = Reports::default();
+        let mut report = state.pending(false).unwrap();
+        report.healthy = true;
+        let rev = state.record(&report);
+        assert!(state
+            .cache_meta(
+                rev,
+                Some("1.2.3".into()),
+                Some(crate::updater::EXPECTED_API_VERSION)
+            )
+            .is_none());
+        let bad = state
+            .cache_meta(rev, Some("1.2.3".into()), Some(99))
+            .expect("incompatible API version must produce an immediate alert report");
+        assert_eq!(bad.api_version, Some(99));
+        assert!(bad.detail.contains("incompatible UI API"), "{}", bad.detail);
+    }
+
+    #[test]
     fn upgrade_guard_marks_swap_in_progress_and_clears_on_drop() {
         assert!(!is_swap_in_progress());
         {
@@ -676,6 +784,10 @@ fn write_atomic_sync(path: &std::path::Path, data: &[u8]) -> std::io::Result<()>
 }
 
 fn write_install_stamp(src: &std::path::Path, dst: &std::path::Path) {
+    let _ = write_atomic_sync(
+        &dst.with_extension("origin"),
+        src.display().to_string().as_bytes(),
+    );
     let (Ok(a), Ok(b)) = (std::fs::metadata(src), std::fs::metadata(dst)) else {
         return;
     };
@@ -729,7 +841,7 @@ fn daemon_needs_install_fast() -> Option<bool> {
     None
 }
 
-fn files_differ(a: &PathBuf, b: &PathBuf) -> std::io::Result<bool> {
+fn files_differ(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<bool> {
     let a_meta = std::fs::metadata(a)?;
     let b_meta = std::fs::metadata(b)?;
     if a_meta.len() != b_meta.len() {
@@ -1105,12 +1217,38 @@ impl Reports {
         self.revision
     }
 
+    #[cfg(test)]
     fn cache_version(&mut self, revision: u64, version: String) {
-        if revision == self.revision {
-            if let Some(report) = &mut self.latest {
-                report.daemon_version = Some(version);
+        self.cache_meta(revision, Some(version), None);
+    }
+
+    /// Enrich the matching revision with version & API compatibility metadata
+    /// from `/api/v1/meta`. Returns the updated report when an incompatible API
+    /// version was detected so callers can publish the mismatch immediately.
+    fn cache_meta(
+        &mut self,
+        revision: u64,
+        version: Option<String>,
+        api_version: Option<u32>,
+    ) -> Option<DaemonReport> {
+        if revision != self.revision {
+            return None;
+        }
+        let report = self.latest.as_mut()?;
+        if let Some(v) = version {
+            report.daemon_version = Some(v);
+        }
+        if let Some(api) = api_version {
+            report.api_version = Some(api);
+            if api != report.expected_api_version {
+                report.detail = format!(
+                    "incompatible UI API: desktop expects v{}, daemon reported v{api}",
+                    report.expected_api_version
+                );
+                return Some(report.clone());
             }
         }
+        None
     }
 
     /// Before the supervisor compares the bundled and installed binaries,
@@ -1122,13 +1260,13 @@ impl Reports {
             Some(_) if swapping => "updating daemon…",
             Some(_) => return None,
         };
-        Some(DaemonReport {
-            healthy: false,
-            installed: installed_bin().exists(),
-            daemon_version: None,
-            app_version: env!("CARGO_PKG_VERSION").into(),
-            detail: detail.into(),
-        })
+        Some(DaemonReport::make(
+            false,
+            installed_bin().exists(),
+            None,
+            env!("CARGO_PKG_VERSION").into(),
+            detail.into(),
+        ))
     }
 
     fn after_probe(
@@ -1142,34 +1280,38 @@ impl Reports {
         }
         let Some(last) = self.latest.as_ref() else {
             let (healthy, version) = health;
-            return DaemonReport {
+            return DaemonReport::make(
                 healthy,
-                installed: installed_bin().exists(),
-                daemon_version: if healthy { version } else { None },
-                app_version: env!("CARGO_PKG_VERSION").into(),
-                detail: String::new(),
-            };
+                installed_bin().exists(),
+                if healthy { version } else { None },
+                env!("CARGO_PKG_VERSION").into(),
+                String::new(),
+            );
         };
         // The whole restart can fit inside a slow request to the old daemon.
         if revision != self.revision {
             return last.clone();
         }
         let (healthy, version) = health;
-        DaemonReport {
+        let mut rep = DaemonReport::make(
             healthy,
-            installed: installed_bin().exists(),
-            daemon_version: if healthy {
+            installed_bin().exists(),
+            if healthy {
                 version.or_else(|| last.daemon_version.clone())
             } else {
                 None
             },
-            app_version: env!("CARGO_PKG_VERSION").into(),
-            detail: if !healthy && !last.healthy {
+            env!("CARGO_PKG_VERSION").into(),
+            if !healthy && !last.healthy {
                 last.detail.clone()
             } else {
                 String::new()
             },
+        );
+        if healthy {
+            rep.api_version = last.api_version;
         }
+        rep
     }
 }
 
@@ -1250,12 +1392,16 @@ async fn wait_healthy_or_preempt(
 pub fn publish(app: &crate::native::AppHandle, report: &DaemonReport) {
     let revision = reports().record(report);
     let _ = app.emit("otto://daemon-state", report);
-    // Version metadata can arrive after another restart. Enrich only that
-    // snapshot, without emitting a second (potentially stale) ready event.
-    if report.healthy && report.daemon_version.is_none() {
+    // Version & API metadata can arrive after another restart. Enrich only that
+    // snapshot, re-emitting only if an incompatible UI API is discovered.
+    if report.healthy && (report.daemon_version.is_none() || report.api_version.is_none()) {
+        let app = app.clone();
         tokio::spawn(async move {
-            if let Some(version) = fetch_daemon_version().await {
-                reports().cache_version(revision, version);
+            if let Some((version, api_version)) = fetch_daemon_meta().await {
+                let mismatch = reports().cache_meta(revision, version, api_version);
+                if let Some(updated) = mismatch {
+                    let _ = app.emit("otto://daemon-state", &updated);
+                }
             }
         });
     }
@@ -1292,13 +1438,13 @@ async fn ensure_daemon(start_gen: u64, progress: impl Fn(&DaemonReport)) -> Daem
         probe_health().await
     };
     if can_fast_return_healthy(healthy, fast_check) {
-        return DaemonReport {
-            healthy: true,
-            installed: installed_bin().exists(),
+        return DaemonReport::make(
+            true,
+            installed_bin().exists(),
             daemon_version,
             app_version,
-            detail: "daemon healthy".into(),
-        };
+            "daemon healthy".into(),
+        );
     }
     let target = format!("gui/{}/{LAUNCHD_LABEL}", libc_getuid());
     let (needs_install, loaded) = tokio::join!(
@@ -1316,36 +1462,36 @@ async fn ensure_daemon(start_gen: u64, progress: impl Fn(&DaemonReport)) -> Daem
 
     match recovery_plan(&needs_install, healthy, loaded) {
         Recovery::Healthy => {
-            return DaemonReport {
-                healthy: true,
-                installed: installed_bin().exists(),
+            return DaemonReport::make(
+                true,
+                installed_bin().exists(),
                 daemon_version,
                 app_version,
-                detail: match needs_install {
+                match needs_install {
                     Err(e) => format!("daemon healthy; update check failed: {e}"),
                     Ok(_) => "daemon healthy".into(),
                 },
-            };
+            );
         }
         Recovery::WaitForBoot => {
-            progress(&DaemonReport {
-                healthy: false,
-                installed: installed_bin().exists(),
-                daemon_version: None,
-                app_version: app_version.clone(),
-                detail: format!(
+            progress(&DaemonReport::make(
+                false,
+                installed_bin().exists(),
+                None,
+                app_version.clone(),
+                format!(
                     "daemon loaded — waiting for it to finish booting (up to {} s)",
                     BOOT_WAIT.as_secs() + 10
                 ),
-            });
+            ));
             let Some(first) = wait_healthy_or_preempt(BOOT_WAIT, start_gen).await else {
-                return DaemonReport {
-                    healthy: false,
-                    installed: installed_bin().exists(),
-                    daemon_version: None,
+                return DaemonReport::make(
+                    false,
+                    installed_bin().exists(),
+                    None,
                     app_version,
-                    detail: "boot wait preempted by restart".into(),
-                };
+                    "boot wait preempted by restart".into(),
+                );
             };
             let (healthy, daemon_version) = match first {
                 (true, v) => (true, v),
@@ -1362,44 +1508,44 @@ async fn ensure_daemon(start_gen: u64, progress: impl Fn(&DaemonReport)) -> Daem
                     match wait_healthy_or_preempt(Duration::from_secs(10), start_gen).await {
                         Some(res) => res,
                         None => {
-                            return DaemonReport {
-                                healthy: false,
-                                installed: installed_bin().exists(),
-                                daemon_version: None,
+                            return DaemonReport::make(
+                                false,
+                                installed_bin().exists(),
+                                None,
                                 app_version,
-                                detail: "boot wait preempted by restart".into(),
-                            };
+                                "boot wait preempted by restart".into(),
+                            );
                         }
                     }
                 }
             };
-            return DaemonReport {
+            return DaemonReport::make(
                 healthy,
-                installed: installed_bin().exists(),
+                installed_bin().exists(),
                 daemon_version,
                 app_version,
-                detail: if healthy {
+                if healthy {
                     "daemon healthy (waited for boot)".into()
                 } else {
                     not_answering_detail(BOOT_WAIT + Duration::from_secs(10))
                 },
-            };
+            );
         }
         Recovery::Install => {}
     }
 
     let _swap_guard = SwapInProgressGuard::enter();
-    progress(&DaemonReport {
-        healthy: false,
-        installed: installed_bin().exists(),
-        daemon_version: None,
-        app_version: app_version.clone(),
-        detail: if healthy || (needs_install == Ok(true) && installed_bin().exists()) {
+    progress(&DaemonReport::make(
+        false,
+        installed_bin().exists(),
+        None,
+        app_version.clone(),
+        if healthy || (needs_install == Ok(true) && installed_bin().exists()) {
             "updating daemon…".into()
         } else {
             "starting daemon…".into()
         },
-    });
+    ));
 
     // spawn_blocking: install_daemon() prewarms the cloned binary BEFORE
     // bootout (keeping the old daemon alive during AMFI verification), then
@@ -1414,31 +1560,19 @@ async fn ensure_daemon(start_gen: u64, progress: impl Fn(&DaemonReport)) -> Daem
     let Some((healthy, daemon_version)) =
         wait_healthy_or_preempt(POST_INSTALL_WAIT, start_gen).await
     else {
-        return DaemonReport {
-            healthy: false,
-            installed: installed_bin().exists(),
-            daemon_version: None,
+        return DaemonReport::make(
+            false,
+            installed_bin().exists(),
+            None,
             app_version,
-            detail: "boot wait preempted by restart".into(),
-        };
+            "boot wait preempted by restart".into(),
+        );
     };
     if healthy {
-        return DaemonReport {
-            healthy: true,
-            installed: true,
-            daemon_version,
-            app_version,
-            detail,
-        };
+        return DaemonReport::make(true, true, daemon_version, app_version, detail);
     }
 
-    DaemonReport {
-        healthy: false,
-        installed: installed_bin().exists(),
-        daemon_version: None,
-        app_version,
-        detail,
-    }
+    DaemonReport::make(false, installed_bin().exists(), None, app_version, detail)
 }
 
 /// Health now; while the daemon is down, `detail` is the last published
@@ -1452,7 +1586,524 @@ pub async fn daemon_status() -> DaemonReport {
         state.revision
     };
     let health = probe_health().await;
-    reports().after_probe(revision, is_swap_in_progress(), health)
+    let mut report = reports().after_probe(revision, is_swap_in_progress(), health);
+    let lock = inspect_daemon_lock(&data_dir(), &report.app_version, process_is_alive);
+    if lock.state != LockHolderState::None {
+        report.lock_diagnosis = Some(lock);
+    }
+    let sidecar = inspect_sidecar(
+        bundled_ottod().as_deref(),
+        &installed_bin(),
+        report.daemon_version.as_deref(),
+        &report.app_version,
+    );
+    if sidecar.stale {
+        report.sidecar_status = Some(sidecar);
+    }
+    report
+}
+
+/// Non-mutating `flock(LOCK_EX | LOCK_NB)` probe on `path`: returns
+/// `Some(true)` if another process currently holds an exclusive flock,
+/// `Some(false)` if the file is unlocked (releasing immediately), or `None` if
+/// the probe could not open/inspect the file.
+#[cfg(unix)]
+fn probe_flock_held(path: &std::path::Path) -> Option<bool> {
+    use std::os::unix::io::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .or_else(|_| std::fs::OpenOptions::new().read(true).open(path))
+        .ok()?;
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is a valid open file descriptor owned by `file`.
+    let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        // SAFETY: We just acquired the lock on `fd`; release it immediately.
+        let _ = unsafe { libc::flock(fd, libc::LOCK_UN) };
+        return Some(false);
+    }
+    let err = std::io::Error::last_os_error().raw_os_error();
+    if err == Some(libc::EWOULDBLOCK) || err == Some(libc::EAGAIN) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(unix))]
+fn probe_flock_held(_path: &std::path::Path) -> Option<bool> {
+    None
+}
+
+/// Inspect the daemon lock in `dir` and explain why it is still held (OT-38.08).
+/// Combines a non-mutating `flock` probe (for `ottod`'s persistent empty
+/// `ottod.lock`) with PID/version metadata when present.
+pub fn inspect_daemon_lock(
+    dir: &std::path::Path,
+    app_version: &str,
+    is_alive: impl Fn(u32) -> bool,
+) -> DaemonLockDiagnosis {
+    inspect_daemon_lock_with_probe(dir, app_version, is_alive, probe_flock_held)
+}
+
+pub fn inspect_daemon_lock_with_probe(
+    dir: &std::path::Path,
+    app_version: &str,
+    is_alive: impl Fn(u32) -> bool,
+    is_flocked: impl Fn(&std::path::Path) -> Option<bool>,
+) -> DaemonLockDiagnosis {
+    let lock_file = ["ottod.lock", "ottod.pid"]
+        .into_iter()
+        .map(|name| dir.join(name))
+        .find(|p| p.exists());
+    let Some(path) = lock_file else {
+        return DaemonLockDiagnosis {
+            state: LockHolderState::None,
+            lock_path: dir.join("ottod.lock").display().to_string(),
+            holder_pid: None,
+            holder_version: None,
+            holder_age_secs: None,
+            process_alive: false,
+            safe_to_recover: true,
+            explanation: "No daemon lock file is held.".into(),
+            recommended_action: "No action needed.".into(),
+        };
+    };
+
+    let raw = std::fs::read_to_string(&path).unwrap_or_default();
+    let age_secs = std::fs::metadata(&path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+        .map(|d| d.as_secs());
+
+    let (holder_pid, holder_version, draining) = parse_lock_metadata(&raw);
+    let flocked = is_flocked(&path);
+    let pid_alive = holder_pid.is_some_and(&is_alive);
+    let lock_path = path.display().to_string();
+
+    // `ottod` holds an exclusive `flock` on an empty `ottod.lock` and never
+    // unlinks it on clean shutdown. Use the non-mutating flock probe whenever
+    // no PID metadata is recorded in the file.
+    if holder_pid.is_none() {
+        return match flocked {
+            Some(true) => DaemonLockDiagnosis {
+                state: LockHolderState::ActiveCurrent,
+                lock_path,
+                holder_pid: None,
+                holder_version,
+                holder_age_secs: age_secs,
+                process_alive: true,
+                safe_to_recover: false,
+                explanation:
+                    "Daemon lock is actively held via flock by a running ottod process (owner PID not recorded in lock file)."
+                        .into(),
+                recommended_action:
+                    "If the daemon is unresponsive, click Restart daemon to kickstart it.".into(),
+            },
+            Some(false) if raw.trim().is_empty() => DaemonLockDiagnosis {
+                state: LockHolderState::None,
+                lock_path,
+                holder_pid: None,
+                holder_version,
+                holder_age_secs: age_secs,
+                process_alive: false,
+                safe_to_recover: true,
+                explanation:
+                    "Daemon lock file remains on disk from a previous run but is currently unlocked (no active holder)."
+                        .into(),
+                recommended_action: "No action needed.".into(),
+            },
+            Some(false) => DaemonLockDiagnosis {
+                state: LockHolderState::StaleDeadPid,
+                lock_path,
+                holder_pid: None,
+                holder_version,
+                holder_age_secs: age_secs,
+                process_alive: false,
+                safe_to_recover: true,
+                explanation:
+                    "Unlocked stale daemon lock file with unreadable owner metadata.".into(),
+                recommended_action:
+                    "Click Restart daemon to clear the stale lock and start ottod.".into(),
+            },
+            None => DaemonLockDiagnosis {
+                state: LockHolderState::ActiveCurrent,
+                lock_path,
+                holder_pid: None,
+                holder_version,
+                holder_age_secs: age_secs,
+                process_alive: false,
+                safe_to_recover: false,
+                explanation:
+                    "Daemon lock file owner could not be verified (no PID metadata and flock probe unavailable)."
+                        .into(),
+                recommended_action:
+                    "Verify whether ottod is running before restarting to avoid colliding with an active profile."
+                        .into(),
+            },
+        };
+    }
+
+    let alive = pid_alive || flocked == Some(true);
+
+    if draining && alive {
+        return DaemonLockDiagnosis {
+            state: LockHolderState::Draining,
+            lock_path,
+            holder_pid,
+            holder_version,
+            holder_age_secs: age_secs,
+            process_alive: true,
+            safe_to_recover: false,
+            explanation: format!(
+                "Daemon lock is held while PID {} flushes SQLite WAL / shuts down{}.",
+                holder_pid.unwrap_or(0),
+                age_secs
+                    .map(|s| format!(" ({s}s elapsed)"))
+                    .unwrap_or_default()
+            ),
+            recommended_action:
+                "Wait a few seconds for shutdown to finish; restart if it stays stuck.".into(),
+        };
+    }
+
+    if !alive {
+        return DaemonLockDiagnosis {
+            state: LockHolderState::StaleDeadPid,
+            lock_path,
+            holder_pid,
+            holder_version,
+            holder_age_secs: age_secs,
+            process_alive: false,
+            safe_to_recover: true,
+            explanation: match holder_pid {
+                Some(pid) => format!(
+                    "Stale daemon lock left by exited PID {pid} (process is no longer running)."
+                ),
+                None => "Stale or unreadable daemon lock file with no live holder PID.".into(),
+            },
+            recommended_action: "Click Restart daemon to clear the stale lock and start ottod."
+                .into(),
+        };
+    }
+
+    let pid = holder_pid.unwrap_or(0);
+    let other_build = holder_version
+        .as_deref()
+        .is_some_and(|v| !v.is_empty() && v != app_version);
+    if other_build {
+        let explanation = format!(
+            "Daemon lock is held by PID {pid} from another Otto build (v{}, expected v{app_version}).",
+            holder_version.as_deref().unwrap_or("unknown")
+        );
+        return DaemonLockDiagnosis {
+            state: LockHolderState::ActiveOtherBuild,
+            lock_path,
+            holder_pid,
+            holder_version,
+            holder_age_secs: age_secs,
+            process_alive: true,
+            safe_to_recover: true,
+            explanation,
+            recommended_action: "Click Reinstall daemon to replace the older sidecar cleanly."
+                .into(),
+        };
+    }
+
+    let explanation = format!(
+        "Daemon lock is actively held by running ottod PID {pid}{}.",
+        holder_version
+            .as_deref()
+            .map(|v| format!(" (v{v})"))
+            .unwrap_or_default()
+    );
+    DaemonLockDiagnosis {
+        state: LockHolderState::ActiveCurrent,
+        lock_path,
+        holder_pid,
+        holder_version,
+        holder_age_secs: age_secs,
+        process_alive: true,
+        safe_to_recover: false,
+        explanation,
+        recommended_action: "If the daemon is unresponsive, click Restart daemon to kickstart it."
+            .into(),
+    }
+}
+
+fn parse_lock_metadata(raw: &str) -> (Option<u32>, Option<String>, bool) {
+    let trimmed = raw.trim();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        let pid = v
+            .get("pid")
+            .and_then(|x| x.as_u64())
+            .and_then(|n| u32::try_from(n).ok());
+        let version = v.get("version").and_then(|x| x.as_str()).map(String::from);
+        let draining = v.get("state").and_then(|x| x.as_str()).is_some_and(|s| {
+            s.eq_ignore_ascii_case("draining") || s.eq_ignore_ascii_case("stopping")
+        }) || v.get("draining").and_then(|x| x.as_bool()).unwrap_or(false);
+        return (pid, version, draining);
+    }
+    if let Ok(pid) = trimmed.parse::<u32>() {
+        return (Some(pid), None, false);
+    }
+    let mut pid = None;
+    let mut version = None;
+    let mut draining = false;
+    for token in trimmed.split_whitespace() {
+        if let Some(rest) = token.strip_prefix("pid=") {
+            pid = rest.parse::<u32>().ok();
+        } else if let Some(rest) = token.strip_prefix("version=") {
+            version = Some(rest.to_string());
+        } else if token == "state=draining" || token == "draining=true" {
+            draining = true;
+        }
+    }
+    (pid, version, draining)
+}
+
+fn process_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: `kill(pid, 0)` performs existence/permission check without delivering a signal.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Detect whether the installed or running `ottod` sidecar belongs to a stale
+/// or different Otto build (OT-38.09).
+pub fn inspect_sidecar(
+    bundled: Option<&std::path::Path>,
+    installed: &std::path::Path,
+    running_version: Option<&str>,
+    app_version: &str,
+) -> SidecarStatus {
+    let bundled_path = bundled.map(|p| p.display().to_string());
+    let installed_path = installed.exists().then(|| installed.display().to_string());
+
+    if let Some(running) = running_version {
+        if !running.is_empty() && running != app_version {
+            return SidecarStatus {
+                stale: true,
+                reason: Some(SidecarStaleReason::VersionSkew),
+                bundled_path,
+                installed_path,
+                running_version: Some(running.to_string()),
+                app_version: app_version.to_string(),
+                detail: format!(
+                    "Stale sidecar detected: running ottod is v{running}, but this desktop build is v{app_version}."
+                ),
+            };
+        }
+    }
+
+    if let (Some(src), true) = (bundled, installed.exists()) {
+        if let Ok(true) = files_differ(src, installed) {
+            return SidecarStatus {
+                stale: true,
+                reason: Some(SidecarStaleReason::BinaryMismatch),
+                bundled_path,
+                installed_path,
+                running_version: running_version.map(String::from),
+                app_version: app_version.to_string(),
+                detail: "Stale sidecar detected: installed ottod binary differs from this app bundle's sidecar."
+                    .into(),
+            };
+        }
+    }
+
+    if let (Some(src), Some(inst_meta)) = (
+        bundled,
+        installed
+            .exists()
+            .then(|| std::fs::read_to_string(installed.with_extension("origin")).ok())
+            .flatten(),
+    ) {
+        let origin = inst_meta.trim();
+        let expected = src.display().to_string();
+        if !origin.is_empty() && origin != expected {
+            return SidecarStatus {
+                stale: true,
+                reason: Some(SidecarStaleReason::ForeignInstallPath),
+                bundled_path,
+                installed_path,
+                running_version: running_version.map(String::from),
+                app_version: app_version.to_string(),
+                detail: format!(
+                    "Stale sidecar installed from another bundle ({origin}); expected {expected}."
+                ),
+            };
+        }
+    }
+
+    SidecarStatus {
+        stale: false,
+        reason: None,
+        bundled_path,
+        installed_path,
+        running_version: running_version.map(String::from),
+        app_version: app_version.to_string(),
+        detail: "Installed sidecar matches this desktop build.".into(),
+    }
+}
+
+pub fn daemon_lock_diagnosis() -> DaemonLockDiagnosis {
+    inspect_daemon_lock(&data_dir(), env!("CARGO_PKG_VERSION"), process_is_alive)
+}
+
+pub async fn daemon_sidecar_status() -> SidecarStatus {
+    let (_, running_version) = probe_health().await;
+    inspect_sidecar(
+        bundled_ottod().as_deref(),
+        &installed_bin(),
+        running_version.as_deref(),
+        env!("CARGO_PKG_VERSION"),
+    )
+}
+
+#[cfg(test)]
+mod lock_and_sidecar_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("otto-sup-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn explains_stale_dead_pid_other_build_and_draining_daemon_locks() {
+        let dir = temp_dir("lock");
+        let lock = dir.join("ottod.lock");
+
+        // Dead PID lock -> safe to recover.
+        std::fs::write(&lock, r#"{"pid":44444,"version":"0.8.6"}"#).unwrap();
+        let dead = inspect_daemon_lock(&dir, "0.8.6", |_| false);
+        assert_eq!(dead.state, LockHolderState::StaleDeadPid);
+        assert!(dead.safe_to_recover);
+        assert!(dead.explanation.contains("44444"), "{}", dead.explanation);
+
+        // Live PID from another build -> ActiveOtherBuild.
+        std::fs::write(&lock, r#"{"pid":55555,"version":"0.8.5"}"#).unwrap();
+        let foreign = inspect_daemon_lock(&dir, "0.8.6", |p| p == 55555);
+        assert_eq!(foreign.state, LockHolderState::ActiveOtherBuild);
+        assert!(
+            foreign.explanation.contains("v0.8.5"),
+            "{}",
+            foreign.explanation
+        );
+
+        // Live PID draining WAL -> Draining.
+        std::fs::write(
+            &lock,
+            r#"{"pid":66666,"version":"0.8.6","state":"draining"}"#,
+        )
+        .unwrap();
+        let draining = inspect_daemon_lock(&dir, "0.8.6", |p| p == 66666);
+        assert_eq!(draining.state, LockHolderState::Draining);
+        assert!(!draining.safe_to_recover);
+        assert!(draining.explanation.contains("flushes SQLite WAL"));
+
+        // Empty ottod.lock actively held via real exclusive flock -> ActiveCurrent, not stale!
+        std::fs::write(&lock, "").unwrap();
+        let held = inspect_daemon_lock_with_probe(&dir, "0.8.6", |_| false, |_| Some(true));
+        assert_eq!(held.state, LockHolderState::ActiveCurrent);
+        assert!(held.process_alive);
+        assert!(!held.safe_to_recover);
+        assert!(held.explanation.contains("flock"), "{}", held.explanation);
+
+        // Empty ottod.lock left behind after clean exit (unlocked) -> None, safe.
+        let released = inspect_daemon_lock_with_probe(&dir, "0.8.6", |_| false, |_| Some(false));
+        assert_eq!(released.state, LockHolderState::None);
+        assert!(!released.process_alive);
+        assert!(released.safe_to_recover);
+
+        // Empty ottod.lock where probe cannot determine ownership -> conservative safe_to_recover=false.
+        let unknown = inspect_daemon_lock_with_probe(&dir, "0.8.6", |_| false, |_| None);
+        assert!(!unknown.safe_to_recover);
+        assert!(unknown.explanation.contains("could not be verified"));
+
+        // Real OS flock probe test: open lock file, take LOCK_EX on another fd, verify inspect_daemon_lock sees it as held, then release.
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let holder = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock)
+                .unwrap();
+            assert_eq!(
+                unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                0
+            );
+            let live_probe = inspect_daemon_lock(&dir, "0.8.6", |_| false);
+            assert_eq!(live_probe.state, LockHolderState::ActiveCurrent);
+            assert!(live_probe.process_alive);
+            assert!(!live_probe.safe_to_recover);
+            assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_UN) }, 0);
+            drop(holder);
+            let after_release = inspect_daemon_lock(&dir, "0.8.6", |_| false);
+            assert_eq!(after_release.state, LockHolderState::None);
+            assert!(after_release.safe_to_recover);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_stale_sidecar_by_binary_mismatch_version_skew_and_foreign_origin() {
+        let dir = temp_dir("sidecar");
+        let bundled = dir.join("bundled-ottod");
+        let installed = dir.join("installed-ottod");
+        std::fs::write(&bundled, b"new-ottod-binary-bytes").unwrap();
+        std::fs::write(&installed, b"old-ottod-binary-bytes").unwrap();
+
+        let mismatch = inspect_sidecar(Some(&bundled), &installed, Some("0.8.6"), "0.8.6");
+        assert!(mismatch.stale);
+        assert_eq!(mismatch.reason, Some(SidecarStaleReason::BinaryMismatch));
+
+        // Same bytes, different running version -> VersionSkew.
+        std::fs::write(&installed, b"new-ottod-binary-bytes").unwrap();
+        let skew = inspect_sidecar(Some(&bundled), &installed, Some("0.8.4"), "0.8.6");
+        assert!(skew.stale);
+        assert_eq!(skew.reason, Some(SidecarStaleReason::VersionSkew));
+
+        // Same bytes & version, foreign origin marker -> ForeignInstallPath.
+        std::fs::write(
+            installed.with_extension("origin"),
+            "/Users/other/Applications/Otto.app/Contents/MacOS/ottod",
+        )
+        .unwrap();
+        let foreign = inspect_sidecar(Some(&bundled), &installed, Some("0.8.6"), "0.8.6");
+        assert!(foreign.stale);
+        assert_eq!(foreign.reason, Some(SidecarStaleReason::ForeignInstallPath));
+
+        // Matching origin -> clean.
+        std::fs::write(
+            installed.with_extension("origin"),
+            bundled.display().to_string(),
+        )
+        .unwrap();
+        let ok = inspect_sidecar(Some(&bundled), &installed, Some("0.8.6"), "0.8.6");
+        assert!(!ok.stale);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 pub async fn daemon_start(app: crate::native::AppHandle) -> Result<DaemonReport, String> {
@@ -1467,13 +2118,13 @@ pub async fn daemon_restart(app: crate::native::AppHandle) -> Result<String, Str
     let swap_guard = SwapInProgressGuard::enter();
     publish(
         &app,
-        &DaemonReport {
-            healthy: false,
-            installed: installed_bin().exists(),
-            daemon_version: None,
-            app_version: env!("CARGO_PKG_VERSION").to_string(),
-            detail: "restarting daemon…".into(),
-        },
+        &DaemonReport::make(
+            false,
+            installed_bin().exists(),
+            None,
+            env!("CARGO_PKG_VERSION").to_string(),
+            "restarting daemon…".into(),
+        ),
     );
     let uid = libc_getuid();
     let target = format!("gui/{uid}/{LAUNCHD_LABEL}");
@@ -1517,17 +2168,17 @@ pub async fn daemon_restart(app: crate::native::AppHandle) -> Result<String, Str
     // so every open window wakes on `otto://daemon-state` instead of racing the
     // restarting daemon and waiting on UI backoff timers.
     let (healthy, daemon_version) = wait_healthy(POST_INSTALL_WAIT).await;
-    let report = DaemonReport {
+    let report = DaemonReport::make(
         healthy,
-        installed: installed_bin().exists(),
+        installed_bin().exists(),
         daemon_version,
-        app_version: env!("CARGO_PKG_VERSION").to_string(),
-        detail: if healthy {
+        env!("CARGO_PKG_VERSION").to_string(),
+        if healthy {
             detail.clone()
         } else {
             not_answering_detail(POST_INSTALL_WAIT)
         },
-    };
+    );
     drop(swap_guard);
     publish(&app, &report);
     if !report.healthy {

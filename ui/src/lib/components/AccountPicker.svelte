@@ -5,12 +5,16 @@
   import { api } from '../api/client';
   import type { Session, ProviderAccount } from '../api/types';
   import { ws } from '../stores/workspace.svelte';
+  import ControlHelp from '../firstRun/ControlHelp.svelte';
   import LazyTerminal from './LazyTerminal.svelte';
   import { loadErrorText } from '../loadError';
-  let { provider, value = '', workspaceId, onchange, onchecked }: {
+  let { provider, value = '', workspaceId, onchange, onchecked, inlineLogin = false }: {
+    inlineLogin?: boolean;
     onchecked?: (id: string, signedIn: boolean) => void;
     provider: string; value?: string; workspaceId: string; onchange: (id: string) => void;
   } = $props();
+  const picker = $props.id();
+  let action = $state<'profile' | 'login' | 'check'>('profile');
   let accounts = $state.raw<ProviderAccount[]>([]);
   let adding = $state(false);
   let label = $state('');
@@ -49,6 +53,8 @@
     void provider;
     if (typeof actionSeq === 'number') ++actionSeq;
     busy = false;
+    error = status = '';
+    loginSession = null;
     accounts = [];
     void loadAccounts();
     return cancelAccountLoad;
@@ -85,9 +91,14 @@
       const sess = await api.post<Session>(`/auth/provider-accounts/${encodeURIComponent(selected)}/login`, { workspace_id: workspaceId });
       if (isDestroyed() || (hasActionSeq && seq !== actionSeq) || value !== selected) return;
       loginSession = sess;
-      ws.addSession(sess);
+      // addSession also navigates to Agents. A setup draft needs the terminal
+      // inline. The session-created event still registers it in the sidebar.
+      if (!inlineLogin) ws.addSession(sess);
     } catch (e) {
-      if (!isDestroyed() && (!hasActionSeq || seq === actionSeq) && value === selected) error = loadErrorText(e);
+      if (!isDestroyed() && (!hasActionSeq || seq === actionSeq) && value === selected) {
+        onchecked?.(selected, false);
+        error = loadErrorText(e);
+      }
     } finally {
       if (!isDestroyed() && (!hasActionSeq || seq === actionSeq)) busy = false;
     }
@@ -103,10 +114,14 @@
       const result = await api.get<{signed_in: boolean}>(`/auth/provider-accounts/${encodeURIComponent(selected)}/status`);
       if (isDestroyed() || (hasActionSeq && seq !== actionSeq) || value !== selected) return;
       status = result.signed_in ? 'Signed in' : 'Sign-in required';
+      if (result.signed_in) loginSession = null;
       onchecked?.(selected, result.signed_in);
       announce(status);
     } catch (e) {
-      if (!isDestroyed() && (!hasActionSeq || seq === actionSeq) && value === selected) error = loadErrorText(e);
+      if (!isDestroyed() && (!hasActionSeq || seq === actionSeq) && value === selected) {
+        onchecked?.(selected, false);
+        error = loadErrorText(e);
+      }
     } finally {
       if (!isDestroyed() && (!hasActionSeq || seq === actionSeq)) busy = false;
     }
@@ -127,22 +142,32 @@
     </label>
     <button class="btn small" type="button" disabled={busy} aria-expanded={adding} onclick={() => (adding = !adding)}>Add account…</button>
     {#if value}
-      <button class="btn small" type="button" disabled={busy} onclick={login}>Sign in</button>
-      <button class="btn small" type="button" disabled={busy} onclick={check}>Check sign-in</button>
+      <button class="btn small" type="button" disabled={busy} id={picker + "-login"} onclick={() => { action = 'login'; onchecked?.(value, false); void login(); }}>Sign in</button>
+      <button class="btn small" type="button" disabled={busy} id={picker + "-check"} onclick={() => { action = 'check'; void check(); }}>Check sign-in</button>
     {/if}
   </div>
   {#if listLoading}<LoadState what="accounts" variant="compact" loading empty />{/if}
-  {#if listError}<p class="error" use:announceShown={{ text: listError, assertive: true }}>{listError} <button class="btn small" type="button" onclick={loadAccounts} disabled={listLoading}>Retry accounts</button></p>{/if}
+  {#if listError}<p class="error" use:announceShown={{ text: listError, assertive: true }}>{listError} <button class="btn small" type="button" id={picker + "-retry"} onclick={loadAccounts} disabled={listLoading}>Retry accounts</button></p>{/if}
+  {#if listError}
+    <ControlHelp label="loading accounts" control={picker + '-retry'} text="Check your connection to Otto and retry. Retrying keeps the selected login and any draft." />
+  {/if}
   {#if adding}
     <div class="actions">
-      <input dir="auto" class="input" aria-label="Account label" placeholder="Personal, Work…" maxlength="80" bind:value={label} />
-      <button class="btn small" type="button" disabled={busy || !label.trim()} onclick={add}>Create profile</button>
+      <input dir="auto" class="input" id={picker + "-profile"} aria-label="Account label" placeholder="Personal, Work…" maxlength="80" bind:value={label} />
+      <button class="btn small" type="button" disabled={busy || !label.trim()} onclick={() => { action = 'profile'; void add(); }}>Create profile</button>
     </div>
     <p>Each profile has its own subscription login. Your default CLI account stays available.</p>
   {/if}
   <!-- Spoken through announce() where it's set; this is the visible copy. -->
   {#if status}<p>{status}</p>{/if}
   {#if error}<p class="error" use:announceShown={{ text: error, assertive: true }}>{error}</p>{/if}
+  {#if error && action === 'profile' && adding}
+    <ControlHelp label="the account label" control={picker + '-profile'} text="Choose a short, unique name such as Work. Keep credentials out of the label." />
+  {:else if value && (status === 'Sign-in required' || (error && action === 'check'))}
+    <ControlHelp label="agent sign-in" control={picker + '-check'} text="Use Sign in to open the provider terminal. Follow its instructions, then check this account again. Never paste a token into a request." />
+  {:else if value && error && action === 'login'}
+    <ControlHelp label="starting sign-in" control={picker + '-login'} text="Check that the provider CLI is installed on the Mac running Otto and that you have permission to start a session in this workspace." />
+  {/if}
   {#if loginSession}
     <p>Complete the provider’s sign-in below, then check sign-in.</p>
     <div class="login-terminal"><LazyTerminal sessionId={loginSession.id} /></div>

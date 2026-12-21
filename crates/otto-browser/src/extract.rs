@@ -7,7 +7,30 @@ use scraper::{Html, Node};
 
 /// Tags `readability` drops entirely (element + all descendants): noise that
 /// is never part of the article body.
-const NOISE_TAGS: &[&str] = &["script", "style", "nav", "footer", "header", "aside"];
+pub(crate) const NOISE_TAGS: &[&str] = &["script", "style", "nav", "footer", "header", "aside"];
+
+/// Shared omission predicate for hidden elements (OT-23.04): used by BOTH
+/// Reader extraction (`page_markdown` / `readability`) and diagnostics
+/// (`diagnostics::analyze_omitted_sections`) so the displayed Markdown and
+/// omitted-section report always agree on hidden vs visible blocks.
+pub(crate) fn is_hidden_element(el: &scraper::node::Element) -> bool {
+    if el.attr("hidden").is_some() {
+        return true;
+    }
+    if el
+        .attr("aria-hidden")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+    {
+        return true;
+    }
+    if let Some(style) = el.attr("style") {
+        let lower = style.to_ascii_lowercase().replace(' ', "");
+        if lower.contains("display:none") || lower.contains("visibility:hidden") {
+            return true;
+        }
+    }
+    false
+}
 
 /// Depth cap on the recursive tag walk. Untrusted HTML can nest thousands of
 /// elements deep (accidentally or to attack a naive recursive parser); this
@@ -49,17 +72,34 @@ impl Links {
 /// `<script>`/`<style>` content is always dropped, independent of whether the
 /// caller already ran `readability` first.
 pub fn html_to_markdown(html: &str) -> String {
-    markdown_with(html, &["script", "style"], &mut None)
+    markdown_with(html, &["script", "style"], false, &mut None)
 }
 
-fn markdown_with(html: &str, skip: &[&str], links: &mut Option<Links>) -> String {
+fn markdown_with(
+    html: &str,
+    skip: &[&str],
+    skip_hidden: bool,
+    links: &mut Option<Links>,
+) -> String {
     let document = Html::parse_document(html);
-    markdown_from_doc(&document, skip, links)
+    markdown_from_doc(&document, skip, skip_hidden, links)
 }
 
-fn markdown_from_doc(document: &Html, skip: &[&str], links: &mut Option<Links>) -> String {
+fn markdown_from_doc(
+    document: &Html,
+    skip: &[&str],
+    skip_hidden: bool,
+    links: &mut Option<Links>,
+) -> String {
     let mut writer = MarkdownWriter::with_capacity(16 * 1024);
-    walk_markdown(document.tree.root(), &mut writer, skip, 0, links);
+    walk_markdown(
+        document.tree.root(),
+        &mut writer,
+        skip,
+        skip_hidden,
+        0,
+        links,
+    );
     writer.finish()
 }
 
@@ -69,7 +109,7 @@ pub(crate) fn page_markdown_from_doc(document: &Html, page_url: &str) -> String 
     let mut links = reqwest::Url::parse(page_url)
         .ok()
         .map(|base| Links { base, kept: 0 });
-    markdown_from_doc(document, NOISE_TAGS, &mut links)
+    markdown_from_doc(document, NOISE_TAGS, true, &mut links)
 }
 
 /// The reader text of a page: [`readability`] then [`html_to_markdown`], but
@@ -84,7 +124,7 @@ pub fn page_markdown(html: &str, page_url: &str) -> String {
     let mut links = reqwest::Url::parse(page_url)
         .ok()
         .map(|base| Links { base, kept: 0 });
-    markdown_with(html, NOISE_TAGS, &mut links)
+    markdown_with(html, NOISE_TAGS, true, &mut links)
 }
 
 /// Streaming single-pass markdown writer that normalizes lines as they are
@@ -148,10 +188,164 @@ impl MarkdownWriter {
         }
     }
 
+    /// Emit a verbatim fenced code block (`<pre>` / `<pre><code>`) without
+    /// trimming indentation or collapsing internal blank lines. Chooses a
+    /// backtick fence longer than any run of backticks inside `code` so
+    /// embedded fences cannot escape the block.
+    fn push_fenced_code(&mut self, lang: Option<&str>, code: &str) {
+        self.flush_line();
+        if self.has_emitted {
+            self.out.push_str("\n\n");
+        }
+        let fence_len = max_backtick_run(code).max(2) + 1;
+        for _ in 0..fence_len {
+            self.out.push('`');
+        }
+        if let Some(lang) = lang.filter(|l| !l.is_empty()) {
+            self.out.push_str(lang);
+        }
+        self.out.push('\n');
+        self.out.push_str(code);
+        if !code.is_empty() && !code.ends_with('\n') {
+            self.out.push('\n');
+        }
+        for _ in 0..fence_len {
+            self.out.push('`');
+        }
+        self.has_emitted = true;
+        self.pending_blank = true;
+    }
+
     fn finish(mut self) -> String {
         self.flush_line();
         self.out
     }
+}
+
+/// Longest contiguous run of `` ` `` bytes in `s`.
+fn max_backtick_run(s: &str) -> usize {
+    let mut best = 0usize;
+    let mut cur = 0usize;
+    for b in s.bytes() {
+        if b == b'`' {
+            cur += 1;
+            if cur > best {
+                best = cur;
+            }
+        } else {
+            cur = 0;
+        }
+    }
+    best
+}
+
+/// Sanitize a language tag extracted from `class="language-..."` or
+/// `data-language="..."` so untrusted page attributes cannot inject whitespace,
+/// newlines, or markdown fence characters.
+fn sanitize_lang_tag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clean: String = trimmed
+        .chars()
+        .take(32)
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '#' | '.'))
+        .collect();
+    if clean.is_empty() || !clean.as_bytes()[0].is_ascii_alphanumeric() {
+        return None;
+    }
+    Some(clean.to_ascii_lowercase())
+}
+
+/// Extract a programming language identifier from a `<pre>` or `<code>`
+/// element's `data-language`, `data-lang`, or `class` attribute.
+fn extract_code_language(el: &scraper::node::Element) -> Option<String> {
+    for attr in ["data-language", "data-lang"] {
+        if let Some(val) = el.attr(attr).and_then(sanitize_lang_tag) {
+            return Some(val);
+        }
+    }
+    if let Some(classes) = el.attr("class") {
+        for token in classes.split_whitespace() {
+            let lower = token.to_ascii_lowercase();
+            let candidate = lower
+                .strip_prefix("language-")
+                .or_else(|| lower.strip_prefix("lang-"))
+                .or_else(|| lower.strip_prefix("highlight-source-"))
+                .or_else(|| lower.strip_prefix("brush:"));
+            if let Some(lang) = candidate.and_then(sanitize_lang_tag) {
+                return Some(lang);
+            }
+        }
+    }
+    None
+}
+
+/// Find the language tag on `<pre>` or on its first `<code>` child (preferring
+/// `<code>` since HTML5 convention puts `class="language-*"` on `<code>`).
+fn pre_block_language(pre_node: NodeRef<'_, Node>) -> Option<String> {
+    for child in pre_node.children() {
+        if let Node::Element(el) = child.value() {
+            if el.name() == "code" {
+                if let Some(lang) = extract_code_language(el) {
+                    return Some(lang);
+                }
+            }
+        }
+    }
+    pre_node
+        .value()
+        .as_element()
+        .and_then(extract_code_language)
+}
+
+/// Collect verbatim text inside a `<pre>` subtree without trimming whitespace
+/// or collapsing internal blank lines. Still drops `<script>` / `<style>`.
+fn collect_pre_text(
+    node: NodeRef<'_, Node>,
+    skip: &[&str],
+    skip_hidden: bool,
+    out: &mut String,
+    depth: usize,
+) {
+    if depth > MAX_WALK_DEPTH {
+        return;
+    }
+    match node.value() {
+        Node::Element(el) => {
+            let tag = el.name();
+            if skip.contains(&tag)
+                || matches!(tag, "script" | "style")
+                || (skip_hidden && is_hidden_element(el))
+            {
+                return;
+            }
+            if tag == "br" {
+                out.push('\n');
+                return;
+            }
+            for child in node.children() {
+                collect_pre_text(child, skip, skip_hidden, out, depth + 1);
+            }
+        }
+        Node::Text(text) => out.push_str(text),
+        _ => {
+            for child in node.children() {
+                collect_pre_text(child, skip, skip_hidden, out, depth + 1);
+            }
+        }
+    }
+}
+
+/// Normalize CRLF/CR to LF and strip at most one author-formatting newline
+/// immediately after `<pre>` and one immediately before `</pre>`, keeping all
+/// code indentation and internal blank lines intact.
+fn normalize_pre_code(raw: &str) -> String {
+    let lf = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let stripped = lf.strip_prefix('\n').unwrap_or(&lf);
+    let stripped = stripped.strip_suffix('\n').unwrap_or(stripped);
+    stripped.to_string()
 }
 
 /// Strip script/style/nav/footer/header/aside subtrees and reconstruct the
@@ -160,7 +354,7 @@ impl MarkdownWriter {
 pub fn readability(html: &str) -> String {
     let document = Html::parse_document(html);
     let mut out = String::with_capacity(html.len().min(64 * 1024));
-    walk_html(document.tree.root(), &mut out, NOISE_TAGS, 0);
+    walk_html(document.tree.root(), &mut out, NOISE_TAGS, true, 0);
     out.trim().to_string()
 }
 
@@ -168,6 +362,7 @@ fn walk_markdown(
     node: NodeRef<'_, Node>,
     out: &mut MarkdownWriter,
     skip: &[&str],
+    skip_hidden: bool,
     depth: usize,
     links: &mut Option<Links>,
 ) {
@@ -177,12 +372,24 @@ fn walk_markdown(
     match node.value() {
         Node::Element(el) => {
             let tag = el.name();
-            if skip.contains(&tag) {
+            if skip.contains(&tag) || (skip_hidden && is_hidden_element(el)) {
                 return;
             }
             if tag == "img" {
                 if let Some(alt) = el.attr("alt").filter(|alt| !alt.trim().is_empty()) {
                     out.push_str(alt);
+                }
+                return;
+            }
+            if tag == "pre" {
+                let lang = pre_block_language(node);
+                let mut raw = String::new();
+                for child in node.children() {
+                    collect_pre_text(child, skip, skip_hidden, &mut raw, depth + 1);
+                }
+                let code = normalize_pre_code(&raw);
+                if !code.trim().is_empty() {
+                    out.push_fenced_code(lang.as_deref(), &code);
                 }
                 return;
             }
@@ -195,7 +402,7 @@ fn walk_markdown(
                 // an image's alternative text can label the link.
                 let mut inner = MarkdownWriter::with_capacity(64);
                 for child in node.children() {
-                    walk_markdown(child, &mut inner, skip, depth + 1, links);
+                    walk_markdown(child, &mut inner, skip, skip_hidden, depth + 1, links);
                 }
                 let raw = inner.finish();
                 let mut words = raw.split_whitespace();
@@ -236,7 +443,7 @@ fn walk_markdown(
                 out.push_str(" | ");
             }
             for child in node.children() {
-                walk_markdown(child, out, skip, depth + 1, links);
+                walk_markdown(child, out, skip, skip_hidden, depth + 1, links);
             }
             if heading_level.is_some() || is_block(tag) {
                 out.push_char('\n');
@@ -248,7 +455,7 @@ fn walk_markdown(
         Node::Text(text) => out.push_str(text),
         _ => {
             for child in node.children() {
-                walk_markdown(child, out, skip, depth + 1, links);
+                walk_markdown(child, out, skip, skip_hidden, depth + 1, links);
             }
         }
     }
@@ -271,21 +478,34 @@ fn push_escaped_link_word(out: &mut MarkdownWriter, word: &str) {
     }
 }
 
-fn walk_html(node: NodeRef<'_, Node>, out: &mut String, skip: &[&str], depth: usize) {
+fn walk_html(
+    node: NodeRef<'_, Node>,
+    out: &mut String,
+    skip: &[&str],
+    skip_hidden: bool,
+    depth: usize,
+) {
     if depth > MAX_WALK_DEPTH {
         return;
     }
     match node.value() {
         Node::Element(el) => {
             let tag = el.name();
-            if skip.contains(&tag) {
+            if skip.contains(&tag) || (skip_hidden && is_hidden_element(el)) {
                 return;
             }
             out.push('<');
             out.push_str(tag);
+            if matches!(tag, "pre" | "code") {
+                if let Some(lang) = extract_code_language(el) {
+                    out.push_str(" class=\"language-");
+                    out.push_str(&lang);
+                    out.push('"');
+                }
+            }
             out.push('>');
             for child in node.children() {
-                walk_html(child, out, skip, depth + 1);
+                walk_html(child, out, skip, skip_hidden, depth + 1);
             }
             out.push_str("</");
             out.push_str(tag);
@@ -297,7 +517,7 @@ fn walk_html(node: NodeRef<'_, Node>, out: &mut String, skip: &[&str], depth: us
         Node::Text(text) => push_escaped(out, text),
         _ => {
             for child in node.children() {
-                walk_html(child, out, skip, depth + 1);
+                walk_html(child, out, skip, skip_hidden, depth + 1);
             }
         }
     }
@@ -482,5 +702,58 @@ mod tests {
         let _ = html_to_markdown(&html);
         let _ = readability(&html);
         let _ = page_markdown(&html, PAGE);
+    }
+
+    #[test]
+    fn pre_code_preserves_indentation_blank_lines_and_language_tag() {
+        let html = r#"<body>
+            <p>Example:</p>
+            <pre><code class="hljs language-rust">
+fn greet(name: &amp;str) {
+    if !name.is_empty() {
+        println!("hi {name}");
+    }
+
+    println!("done");
+}
+</code></pre>
+            <p>After.</p>
+        </body>"#;
+        let md = page_markdown(html, PAGE);
+        assert!(md.contains("```rust\n"), "missing language tag: {md}");
+        assert!(
+            md.contains("    if !name.is_empty() {\n        println!(\"hi {name}\");\n    }\n\n    println!(\"done\");"),
+            "indentation and internal blank line must stay verbatim: {md}"
+        );
+        assert!(md.contains("```\n\nAfter."), "closing fence missing: {md}");
+    }
+
+    #[test]
+    fn pre_code_uses_longer_fence_when_code_contains_triple_backticks() {
+        let html =
+            "<pre data-language=\"markdown\"><code>```rust\n    let x = 1;\n```</code></pre>";
+        let md = html_to_markdown(html);
+        assert!(md.starts_with("````markdown\n"), "got: {md}");
+        assert!(md.contains("```rust\n    let x = 1;\n```"), "got: {md}");
+        assert!(md.ends_with("\n````"), "got: {md}");
+    }
+
+    #[test]
+    fn pre_code_language_survives_readability_pass_and_sanitizes_untrusted_attrs() {
+        let html = r#"<article>
+            <pre><code class="lang-python&#10;injected">    def f():
+        return 42</code></pre>
+        </article>"#;
+        let cleaned = readability(html);
+        assert!(
+            cleaned.contains("class=\"language-python\""),
+            "got: {cleaned}"
+        );
+        assert!(!cleaned.contains("injected"), "got: {cleaned}");
+        let md = html_to_markdown(&cleaned);
+        assert!(
+            md.contains("```python\n    def f():\n        return 42\n```"),
+            "got: {md}"
+        );
     }
 }

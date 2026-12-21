@@ -1,7 +1,6 @@
 <script lang="ts">
-  import { environmentLabel } from './environmentLabels.svelte';
-  // The sidebar lists collections, automations and history. Open the
-  // corresponding editor in the main area only when the user selects it.
+  import { environmentLabel, environmentChoices } from './environmentLabels.svelte';
+  // Mount the selected collections, automations or history editor on demand.
   import { paneResizer, RESIZE_TITLE, RESIZE_TITLE_VERTICAL } from '../../lib/paneResizer';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import { pageNav } from '../../lib/components/side/pageNav.svelte';
@@ -17,7 +16,7 @@
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
   import { isProdApiEnv } from './prodGuard';
   import RequestBuilder from './RequestBuilder.svelte';
-  import ResponseViewer from './ResponseViewer.svelte';
+  import LazyResponse from './LazyResponse.svelte';
   import CollectionsTree from './CollectionsTree.svelte';
   import HistoryList from './HistoryList.svelte';
   import AutomationsView from './AutomationsView.svelte';
@@ -26,9 +25,11 @@
   const AutomationEditorLazy = lazyComponent(() => import('./AutomationEditor.svelte'));
   import EnvironmentsView from './EnvironmentsView.svelte';
   import ImportDialog from './LazyImport.svelte';
-  import { syncUrlToParams } from './urlParams';
+  import { syncUrlToParams } from '../../lib/api/urlParams.ts';
   import ApiStart from './ApiStart.svelte';
-  import GitSyncDialog from './GitSyncDialog.svelte';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
+  const GitSyncDialog = lazyComponent(() => import('./GitSyncDialog.svelte'));
+  import RequestEnvironmentPreview from './RequestEnvironmentPreview.svelte';
   import EnvQuickLookModal from './EnvQuickLookModal.svelte';
   import ApiTabBar from './ApiTabBar.svelte';
   import ResumeRequestDraft from './ResumeRequestDraft.svelte';
@@ -344,21 +345,19 @@
     if (saved && current()) openEnvironments(saved.id);
   }
   function envMenu(e: MouseEvent): void {
-    const canEdit = apiClient.home.canEdit;
-    const items: MenuItem[] = apiClient.environments.map((env) => ({
-      label: environmentLabel(env),
-      icon: env.is_active ? 'check' : 'dot',
-      disabled: !canEdit,
-      action: () => void apiClient.activateEnvironment(env.id),
-    }));
+    const items = environmentChoices();
     if (items.length) items.push({ separator: true });
+    if (view.kind === 'request' && apiClient.environments.some(e => !e.is_active)) {
+      items.push({ label: 'Compare environments…', pinned: true, icon: 'eye', action: () => (compareOpen = true) });
+    }
     items.push({ label: 'Manage environments…', pinned: true, icon: 'globe', action: () => openEnvironments() });
-    if (canEdit) items.push({ label: 'New environment…', pinned: true, icon: 'plus', action: () => void newEnvironment() });
+    if (apiClient.home.canEdit) items.push({ label: 'New environment…', pinned: true, icon: 'plus', action: () => void newEnvironment() });
     ctxMenu.show(e, items, { filter: apiClient.environments.length >= 8, filterPlaceholder: 'Find an environment', wide: true });
   }
 
   let importOpen = $state(false);
   let gitOpen = $state(false);
+  let compareOpen = $state(false);
   let envQuickLookOpen = $state(false);
 
   // ── split layout: vertical (stacked) vs horizontal (side-by-side), persisted ─
@@ -633,7 +632,7 @@
                       ></div>
                     {/if}
                     <section bind:this={responsePane} class="resp-pane" aria-label="Response">
-                      <ResponseViewer onsettings={showTimeoutSettings} onscripts={showScriptsTab} />
+                      <LazyResponse onsettings={showTimeoutSettings} onscripts={showScriptsTab} />
                     </section>
                   </div>
                 {/snippet}
@@ -650,8 +649,9 @@
   <ImportDialog initial="curl" onclose={() => (importOpen = false)} onimported={() => { started = true; showRequest(); }} />
 {/if}
 {#if gitOpen}
-  <GitSyncDialog onclose={() => (gitOpen = false)} />
+  <LazyMount lazy={GitSyncDialog} what="Git sync" quiet onerror={() => gitOpen = false} props={{ onclose: () => gitOpen = false }} />
 {/if}
+{#if compareOpen}<RequestEnvironmentPreview onclose={() => compareOpen = false} />{/if}
 {#if envQuickLookOpen}
   <EnvQuickLookModal onclose={() => (envQuickLookOpen = false)} onmanage={(id) => void openEnvironments(id)} />
 {/if}

@@ -138,7 +138,7 @@ pub(crate) fn http_client(wid: &Id, allow_local: bool) -> Result<reqwest::Client
         // + re-validated.
         otto_netguard::guarded_client_builder()
     };
-    let client = builder
+    let client = timing::instrument(builder, otto_netguard::Guard::for_fetch(false, allow_local))
         .user_agent("Otto-ApiClient/1.0")
         .cookie_provider(cookie_jar(wid))
         .tcp_keepalive(Duration::from_secs(30))
@@ -249,7 +249,7 @@ pub(crate) fn build_settings_client_uncached(
         otto_netguard::Guard::AllowLocal => otto_netguard::allow_local_client_builder(),
         otto_netguard::Guard::Tunnelled => reqwest::Client::builder(),
     };
-    let mut builder = base
+    let mut builder = timing::instrument(base, guarded)
         .user_agent("Otto-ApiClient/1.0")
         .cookie_provider(cookie_jar(wid))
         .tcp_keepalive(Duration::from_secs(30))

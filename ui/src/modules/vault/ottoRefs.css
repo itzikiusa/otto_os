@@ -1,4 +1,4 @@
-/* Clickable otto://story/, otto://design/, and otto://canvas/ pills + inline transclusion cards in Vault reading view. */
+/* Clickable otto://vault/, otto://memory/, otto://story/, otto://design/, and otto://canvas/ pills + inline transclusion cards in Vault reading view. */
 .md-body a.otto-ref {
   display: inline-flex;
   align-items: center;
@@ -41,6 +41,24 @@
 
 .md-body a.otto-ref-canvas:hover {
   border-color: var(--success);
+}
+
+.md-body a.otto-ref-vault {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.md-body a.otto-ref-vault:hover {
+  border-color: var(--accent);
+}
+
+.md-body a.otto-ref-memory {
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+
+.md-body a.otto-ref-memory:hover {
+  border-color: var(--warning);
 }
 
 .md-body a.otto-ref .otto-ref-kind {

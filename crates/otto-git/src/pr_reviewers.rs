@@ -28,6 +28,10 @@ pub struct EditPrReviewersReq {
     pub add: Vec<String>,
     #[serde(default)]
     pub remove: Vec<String>,
+    /// Optional reviewed head SHA pin (OT-14.09): when set, the server checks
+    /// the live PR head before updating reviewers and refuses drift with 409.
+    #[serde(default)]
+    pub expected_head_sha: Option<String>,
 }
 
 /// Routes owned by this module.
@@ -76,11 +80,17 @@ async fn edit(
     Path((id, number)): Path<(Id, u64)>,
     Json(req): Json<EditPrReviewersReq>,
 ) -> ApiResult<StatusCode> {
+    let expected_head = req
+        .expected_head_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let (add, remove) = normalize(req)?;
     let (repo, _) = repo_ctx(&s, &user, &id, WorkspaceRole::Editor).await?;
     let (provider, remote) = provider_ctx(&s, &user, &repo).await?;
     provider
-        .set_reviewers(&remote, number, &add, &remove)
+        .set_reviewers_pinned(&remote, number, &add, &remove, expected_head.as_deref())
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -93,6 +103,7 @@ mod tests {
         EditPrReviewersReq {
             add: add.iter().map(|s| s.to_string()).collect(),
             remove: remove.iter().map(|s| s.to_string()).collect(),
+            expected_head_sha: None,
         }
     }
 
@@ -118,6 +129,7 @@ mod tests {
         let too_many = EditPrReviewersReq {
             add: many,
             remove: Vec::new(),
+            expected_head_sha: None,
         };
         assert!(matches!(normalize(too_many), Err(Error::Invalid(_))));
     }

@@ -230,6 +230,81 @@ pub fn finding_anchor(line_text: Option<&str>, title: &str, body: &str) -> Strin
     format!("body:{}", normalized_body_cap(body))
 }
 
+/// Compute a lowercase hex SHA-256 digest over arbitrary bytes.
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hex::encode(hasher.finalize())
+}
+
+/// Normalize a code snippet for behavioral-change fingerprinting:
+/// - normalizes line endings (`\r\n` / `\r` -> `\n`),
+/// - drops blank / whitespace-only lines,
+/// - trims leading/trailing indentation on each line, and
+/// - collapses runs of horizontal whitespace (`' '`, `'\t'`) outside quoted
+///   string literals into a single space while preserving every operator,
+///   identifier, punctuation mark, and literal verbatim.
+///
+/// Pure re-indentation, trailing spaces, or blank-line churn keep the exact
+/// same normalized form; any behavioral edit (operator, condition, constant,
+/// call target, or string literal change) produces a distinct form.
+pub fn normalize_code_snippet(snippet: &str) -> String {
+    let mut normalized_lines: Vec<String> = Vec::new();
+    for raw_line in snippet.replace("\r\n", "\n").replace('\r', "\n").lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut line = String::with_capacity(trimmed.len());
+        let mut in_quote: Option<char> = None;
+        let mut escaped = false;
+        let mut pending_space = false;
+
+        for ch in trimmed.chars() {
+            if let Some(q) = in_quote {
+                line.push(ch);
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == q {
+                    in_quote = None;
+                }
+                continue;
+            }
+            if ch == '"' || ch == '\'' {
+                if pending_space && !line.is_empty() {
+                    line.push(' ');
+                }
+                pending_space = false;
+                in_quote = Some(ch);
+                line.push(ch);
+            } else if ch == ' ' || ch == '\t' {
+                pending_space = true;
+            } else {
+                if pending_space && !line.is_empty() {
+                    line.push(' ');
+                }
+                pending_space = false;
+                line.push(ch);
+            }
+        }
+        if !line.is_empty() {
+            normalized_lines.push(line);
+        }
+    }
+    normalized_lines.join("\n")
+}
+
+/// Compute a stable SHA-256 content hash over a normalized code snippet.
+pub fn normalized_snippet_hash(snippet: &str) -> String {
+    let normalized = normalize_code_snippet(snippet);
+    let mut hasher = Sha256::new();
+    hasher.update(b"snippet:v1|");
+    hasher.update(normalized.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
 /// Body normalization shared by [`compute_fingerprint`] and
 /// [`fallback_dedupe_key`]: trim, cap to 512 chars (unicode-safe via char
 /// boundary), lowercase — so tiny wording changes don't produce distinct keys.
@@ -1023,6 +1098,101 @@ impl ReviewFindingsRepo {
         .map_err(dberr("set finding fields"))?;
         self.get_full(id).await
     }
+
+    /// List all tracked findings in a `(workspace, repo, pr_number)` dedup scope
+    /// (`pr_number = None` selects local reviews stored under sentinel `0`).
+    pub async fn list_for_scope(
+        &self,
+        workspace_id: &str,
+        repo_id: &str,
+        pr_number: Option<u64>,
+    ) -> Result<Vec<Finding>> {
+        let pr_col = pr_number.unwrap_or(0) as i64;
+        let sql = format!(
+            "SELECT {} FROM review_findings \
+             WHERE workspace_id = ? AND repo_id = ? AND pr_number = ? \
+             ORDER BY created_at, id",
+            Self::FINDING_FULL_COLS
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(workspace_id)
+            .bind(repo_id)
+            .bind(pr_col)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("list findings for scope"))?;
+        rows.iter().map(Self::row_to_full).collect()
+    }
+
+    /// Relocate a finding to a new path / line range / fingerprint after a file
+    /// rename or non-behavioral hunk shift while strictly preserving the human
+    /// workflow `status`, detection `state`, approval fields, and reviewer.
+    pub async fn apply_rename_carryover(
+        &self,
+        id: &str,
+        new_path: &str,
+        new_line: Option<u32>,
+        new_line_end: Option<u32>,
+        new_fingerprint: &str,
+    ) -> Result<Finding> {
+        let norm_path = normalize_finding_path(new_path);
+        let (line, line_end) = otto_core::finding::normalize_line_range(new_line, new_line_end);
+        let now = fmt(Utc::now());
+        sqlx::query(
+            "UPDATE review_findings \
+             SET path = ?, line = ?, line_end = ?, fingerprint = ?, updated_at = ? \
+             WHERE id = ?",
+        )
+        .bind(norm_path)
+        .bind(line.map(i64::from))
+        .bind(line_end.map(i64::from))
+        .bind(new_fingerprint)
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(dberr("apply finding rename carryover"))?;
+        self.get_full(id).await
+    }
+
+    /// Relocate a finding and reopen it because its anchored code / behavioral
+    /// condition materially changed. Resets workflow `status` to `open`, clears
+    /// stale approval metadata, records `actor` as `reviewer`, and marks
+    /// previously closed detection states (`resolved` / `declined`) as
+    /// `regressed`.
+    pub async fn reopen_after_material_change(
+        &self,
+        id: &str,
+        new_path: &str,
+        new_line: Option<u32>,
+        new_line_end: Option<u32>,
+        new_fingerprint: &str,
+        actor: &str,
+    ) -> Result<Finding> {
+        let norm_path = normalize_finding_path(new_path);
+        let (line, line_end) = otto_core::finding::normalize_line_range(new_line, new_line_end);
+        let now = fmt(Utc::now());
+        sqlx::query(
+            "UPDATE review_findings \
+             SET path = ?, line = ?, line_end = ?, fingerprint = ?, \
+                 status = 'open', \
+                 state = CASE WHEN state IN ('resolved', 'declined') THEN 'regressed' ELSE state END, \
+                 approval_decision = NULL, approved_by = NULL, approved_at = NULL, \
+                 reviewer = ?, updated_at = ? \
+             WHERE id = ?",
+        )
+        .bind(norm_path)
+        .bind(line.map(i64::from))
+        .bind(line_end.map(i64::from))
+        .bind(new_fingerprint)
+        .bind(actor)
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(dberr("reopen finding after material change"))?;
+        self.get_full(id).await
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1781,5 +1951,116 @@ mod tests {
                 blockers: 1,
             }
         );
+    }
+
+    #[test]
+    fn normalized_snippet_hash_ignores_indentation_but_detects_behavioral_edits() {
+        let a = "    if user.age >= 18 {\n        allow(\"ok  spaced\");\n    }\n";
+        let b = "\t\tif   user.age >= 18 {\r\n\r\n  allow(\"ok  spaced\");\r\n}\r\n";
+        assert_eq!(normalized_snippet_hash(a), normalized_snippet_hash(b));
+
+        // Changing operator `>=` to `>` is a material behavioral change.
+        let op_changed = "    if user.age > 18 {\n        allow(\"ok  spaced\");\n    }\n";
+        assert_ne!(
+            normalized_snippet_hash(a),
+            normalized_snippet_hash(op_changed)
+        );
+
+        // Changing spaces INSIDE a string literal is preserved (material).
+        let literal_changed = "    if user.age >= 18 {\n        allow(\"ok spaced\");\n    }\n";
+        assert_ne!(
+            normalized_snippet_hash(a),
+            normalized_snippet_hash(literal_changed)
+        );
+    }
+
+    #[tokio::test]
+    async fn rename_carryover_preserves_decision_and_material_change_reopens_only_target() {
+        let repo = ReviewFindingsRepo::new(mem_pool().await);
+        let mut f1_in = sample("fp-unchanged", "high");
+        f1_in.path = Some("src/auth.rs");
+        f1_in.line = Some(10);
+        f1_in.line_end = Some(14);
+        let mut f2_in = sample("fp-changed", "high");
+        f2_in.path = Some("src/auth.rs");
+        f2_in.line = Some(30);
+        f2_in.line_end = Some(35);
+
+        let (f1, _) = repo.upsert(&f1_in).await.unwrap();
+        let (f2, _) = repo.upsert(&f2_in).await.unwrap();
+
+        repo.set_status(&f1.id, FindingStatus::FalsePositive, "alice")
+            .await
+            .unwrap();
+        repo.set_fields(
+            &f1.id,
+            &FindingPatch {
+                approval_decision: Some("approved".into()),
+                approved_by: Some("alice".into()),
+                approved_at: Some("2026-12-20T00:00:00Z".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        repo.set_status(&f2.id, FindingStatus::Waived, "bob")
+            .await
+            .unwrap();
+        repo.set_state(
+            &"rev1".to_string(),
+            "fp-changed",
+            FindingState::Resolved,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Carry over f1 across rename without behavioral change.
+        let carried = repo
+            .apply_rename_carryover(
+                &f1.id,
+                "./src/security/auth_guard.rs",
+                Some(15),
+                Some(19),
+                "fp-unchanged-v2",
+            )
+            .await
+            .unwrap();
+        assert_eq!(carried.path.as_deref(), Some("src/security/auth_guard.rs"));
+        assert_eq!(carried.line, Some(15));
+        assert_eq!(carried.line_end, Some(19));
+        assert_eq!(carried.fingerprint, "fp-unchanged-v2");
+        assert_eq!(carried.status, FindingStatus::FalsePositive);
+        assert_eq!(carried.approval_decision.as_deref(), Some("approved"));
+        assert_eq!(carried.approved_by.as_deref(), Some("alice"));
+
+        // Reopen ONLY f2 after a behavioral change in its anchor region.
+        let reopened = repo
+            .reopen_after_material_change(
+                &f2.id,
+                "src/security/auth_guard.rs",
+                Some(35),
+                Some(41),
+                "fp-changed-v2",
+                "lineage-engine",
+            )
+            .await
+            .unwrap();
+        assert_eq!(reopened.path.as_deref(), Some("src/security/auth_guard.rs"));
+        assert_eq!(reopened.line, Some(35));
+        assert_eq!(reopened.line_end, Some(41));
+        assert_eq!(reopened.fingerprint, "fp-changed-v2");
+        assert_eq!(reopened.status, FindingStatus::Open);
+        assert_eq!(reopened.state, "regressed");
+        assert!(reopened.regressed);
+        assert!(reopened.approval_decision.is_none());
+
+        // Confirm scope listing reflects both relocated rows with distinct statuses.
+        let scoped = repo.list_for_scope("ws1", "repo1", Some(7)).await.unwrap();
+        assert_eq!(scoped.len(), 2);
+        let s1 = scoped.iter().find(|f| f.id == f1.id).unwrap();
+        let s2 = scoped.iter().find(|f| f.id == f2.id).unwrap();
+        assert_eq!(s1.status, FindingStatus::FalsePositive);
+        assert_eq!(s2.status, FindingStatus::Open);
     }
 }

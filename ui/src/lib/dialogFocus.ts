@@ -129,8 +129,18 @@ function focusDestination(previous: HTMLElement | null): void {
   setTimeout(() => observer.disconnect(), 2000);
 }
 
+// Commands run while the palette is still mounted. Preserve its opener
+// instead of capturing a search field that disappears on the next flush.
+const dialogLaunchers = new WeakMap<HTMLElement, () => void>();
+export function launcherFocusReturn(): () => void {
+  const previous = dialogReturnTarget();
+  const dialog = previous?.closest<HTMLElement>(modal);
+  return (dialog && dialogLaunchers.get(dialog)) || dialogFocusReturn(previous);
+}
+
 export function dialogFocus(node: HTMLElement, onEscape: () => void) {
   const restoreFocus = dialogFocusReturn();
+  dialogLaunchers.set(node, restoreFocus);
   const topmost = () => {
     const dialogs = Array.from(document.querySelectorAll<HTMLElement>(modal))
       .filter((el) => el.getClientRects().length > 0);
@@ -154,6 +164,7 @@ export function dialogFocus(node: HTMLElement, onEscape: () => void) {
   const releaseBack = backCloses(onEscape);
   return {
     destroy() {
+      dialogLaunchers.delete(node);
       releaseBack();
       cancelAnimationFrame(frame);
       window.removeEventListener('keydown', onKey);

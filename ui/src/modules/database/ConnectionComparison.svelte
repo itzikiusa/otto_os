@@ -9,6 +9,8 @@
   import { database } from '../../lib/stores/database.svelte';
   import { registry } from '../../lib/commands.svelte';
   import { toasts } from '../../lib/toast.svelte';
+  import ResultComparison from './ResultComparison.svelte';
+  let compareOpen = $state(false);
   import ResultsGrid from './ResultsGrid.svelte';
   import { comparePin, compareScope, toggleCompare } from './comparePin.svelte';
 
@@ -53,6 +55,14 @@
           <span class="reference-title">Comparison</span>
           <EnvBadge env={connection.environment} readOnly={connection.read_only} />
           <span class="reference-grow"></span>
+          {#if source.tab.result && database.tab?.result && source.tab !== database.tab}
+            <button class="btn small ghost" onclick={() => (compareOpen = true)}>Compare keys…</button>
+            {#if compareOpen}
+              {#key source.tab.result}{#key database.tab.result}
+                <ResultComparison source={source.tab.result} current={database.tab.result} onclose={() => (compareOpen = false)} />
+              {/key}{/key}
+            {/if}
+          {/if}
           <button class="btn small ghost" onclick={() => void focusSource()} title="Open this source tab for editing">Focus source</button>
           <button class="icon-btn" onclick={() => (comparePin.value = null)} aria-label="Clear comparison" title="Clear comparison"><Icon name="x" size={13} /></button>
         </div>
@@ -104,7 +114,7 @@
     background: var(--surface);
     overflow: hidden;
   }
-  .reference-head { display: flex; align-items: center; gap: 8px; padding: 8px; flex-shrink: 0; }
+  .reference-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px; flex-shrink: 0; }
   .reference-title { font-size: var(--fs-m); font-weight: 600; }
   .reference-grow { flex: 1; }
   .source-label { display: flex; align-items: center; gap: 8px; padding: 0 8px 8px; font-size: var(--fs-s); }

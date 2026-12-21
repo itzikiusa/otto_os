@@ -15,14 +15,20 @@ export interface BudgetRowLike {
 }
 
 export interface DailySpendPoint {
+  price_bases?: readonly string[];
+  workspace_id?: string;
   day: string;
   cost_usd: number;
 }
 
-export interface ModelDailySpendPoint {
-  day: string;
+export interface ModelDailySpendPoint extends DailySpendPoint {
   provider: string;
-  cost_usd: number;
+}
+
+/** Legacy series did not carry a basis. In newer readings an empty array
+ *  means activity without prices, while an explicit recorded zero is valid. */
+export function hasPrice(p: DailySpendPoint): boolean {
+  return p.price_bases === undefined || (p.price_bases.length > 0 && !p.price_bases.includes('unknown'));
 }
 
 export interface BudgetForecast {
@@ -32,28 +38,37 @@ export interface BudgetForecast {
   daysUntilCap: number | null;
 }
 
-/** Average daily USD over the most recent up to `paceDays` distinct calendar
- *  days in `points` (divided by `paceDays` when `points` spans at least that
- *  window, else by the observed day count so sparse early days don't under-report). */
+/** Count only dates with a finite observed cost. In particular, a calendar
+ *  axis filled for display cannot be used as input to this function. */
+export function spendCoverage(points: readonly DailySpendPoint[], endDay: string, days: number) {
+  const end = parseUtcDay(endDay);
+  const byDay = new Map<string, number>();
+  const incomplete = new Set<string>();
+  if (end !== null) {
+    const start = end - (days - 1) * DAY_MS;
+    for (const point of points) {
+      const ms = parseUtcDay(point.day);
+      if (ms === null || ms < start || ms > end || !Number.isFinite(point.cost_usd) || point.cost_usd < 0) continue;
+      if (!hasPrice(point)) incomplete.add(point.day);
+      byDay.set(point.day, (byDay.get(point.day) ?? 0) + point.cost_usd);
+    }
+  }
+  const sum = [...byDay.values()].reduce((acc, n) => acc + n, 0);
+  return { sum, completeDays: byDay.size - incomplete.size, days };
+}
+
+/** When coverage is incomplete, paceUsd is a lower bound only. */
 export function recentDailyPace(
   points: readonly DailySpendPoint[],
   paceDays = 7,
   windowDays = 30,
-): { paceUsd: number; spanDays: number } | null {
-  if (points.length === 0) return null;
-  const byDay = new Map<string, number>();
-  for (const p of points) {
-    if (!p.day || !Number.isFinite(p.cost_usd)) continue;
-    byDay.set(p.day, (byDay.get(p.day) ?? 0) + Math.max(0, p.cost_usd));
-  }
-  if (byDay.size === 0) return null;
-  const sorted = [...byDay.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  asOf?: string,
+) {
+  const endDay = asOf ?? points.reduce((latest, p) => p.day > latest && parseUtcDay(p.day) !== null ? p.day : latest, '');
+  if (!endDay) return null;
   const spanDays = Math.min(paceDays, Math.max(1, windowDays));
-  const slice = sorted.slice(-spanDays);
-  const sum = slice.reduce((acc, [, v]) => acc + v, 0);
-  // Divide by the full pace window when we have a multi-week history, else by the observed days.
-  const denom = sorted.length >= spanDays ? spanDays : slice.length;
-  return { paceUsd: sum / Math.max(1, denom), spanDays: denom };
+  const { sum, completeDays } = spendCoverage(points, endDay, spanDays);
+  return { paceUsd: sum / spanDays, spanDays, completeDays };
 }
 
 /** Simulate a rolling `windowDays` budget day-by-day, subtracting spend that
@@ -65,18 +80,11 @@ function projectRollingDaysUntilCap(
   limitUsd: number,
   dailyPaceUsd: number,
   windowDays: number,
-  scopedDaily: readonly DailySpendPoint[] | null,
-  summaryDays?: number,
+  scopedDaily: readonly DailySpendPoint[],
 ): number | null {
   const spent = Math.max(0, spentUsd);
   if (spent >= limitUsd) return 0;
   if (dailyPaceUsd <= 0) return null;
-
-  // Without scoped daily history, `dailyPaceUsd` equals `spent / windowDays`,
-  // so an equal amount ages out each day and rolling spend stays flat at `spent`.
-  if (!scopedDaily || scopedDaily.length === 0) {
-    return null;
-  }
 
   const byDay = new Map<string, number>();
   let latestMs: number | null = null;
@@ -91,33 +99,23 @@ function projectRollingDaysUntilCap(
 
   const startMs = latestMs - (windowDays - 1) * DAY_MS;
   const expiring = new Array<number>(windowDays).fill(0);
+  const missing: number[] = [];
   let knownSum = 0;
   for (let i = 0; i < windowDays; i++) {
-    const cost = byDay.get(formatUtcDay(startMs + i * DAY_MS)) ?? 0;
-    expiring[i] = cost;
-    knownSum += cost;
+    const cost = byDay.get(formatUtcDay(startMs + i * DAY_MS));
+    if (cost === undefined) {
+      missing.push(i);
+    } else {
+      expiring[i] = cost;
+      knownSum += cost;
+    }
   }
 
-  // If the loaded summary covers fewer days than the budget window (e.g. a 7d
-  // summary while the budget tracks 30d), spread any older spend in `spent`
-  // evenly across the unobserved leading days that are about to age out.
-  const observedWindow = summaryDays != null && summaryDays > 0 ? Math.min(windowDays, Math.round(summaryDays)) : windowDays;
-  const olderDays = windowDays - observedWindow;
-  const unattributed = Math.max(0, spent - knownSum);
-  if (unattributed > 0 && olderDays > 0) {
-    const perOlderDay = unattributed / olderDays;
-    for (let i = 0; i < olderDays; i++) {
-      expiring[i] += perOlderDay;
-    }
-  } else if (unattributed > 0 && byDay.size < windowDays) {
-    // Even without an explicit `summaryDays`, if `spent` exceeds the observed
-    // trailing slice, attribute the remainder across leading empty days.
-    let leadingEmpty = 0;
-    while (leadingEmpty < windowDays && expiring[leadingEmpty] === 0) leadingEmpty++;
-    if (leadingEmpty > 0) {
-      const perOlderDay = unattributed / leadingEmpty;
-      for (let i = 0; i < leadingEmpty; i++) expiring[i] += perOlderDay;
-    }
+  // A shorter history can omit older spend. Allocate its measured balance
+  // only to unobserved dates, never to a confirmed zero.
+  if (missing.length && spent > knownSum) {
+    const perDay = (spent - knownSum) / missing.length;
+    for (const i of missing) expiring[i] = perDay;
   }
 
   let projected = spent;
@@ -145,118 +143,63 @@ export function computeBudgetForecast(
     dailyModels?: readonly ModelDailySpendPoint[];
   },
 ): BudgetForecast | null {
-  if (!Number.isFinite(row.limit_usd) || row.limit_usd <= 0) return null;
-  const windowDays = Math.max(1, Math.round(opts.windowDays || 30));
+  if (!Number.isFinite(row.limit_usd) || row.limit_usd <= 0 || !Number.isFinite(row.spent_usd)) return null;
+  const windowDays = Math.min(3650, Math.max(1, Math.round(opts.windowDays || 30)));
 
-  let dailyPaceUsd = 0;
-  let paceLabel = `${windowDays}d`;
-  let scopedDaily: readonly DailySpendPoint[] | null = null;
-
-  if (row.scope === 'provider' && opts.dailyModels?.length) {
-    let filtered = opts.dailyModels
-      .filter((m) => m.provider === row.key)
-      .map((m) => ({ day: m.day, cost_usd: m.cost_usd }));
-    // No events on a covered date means zero spend. Include those dates so a
-    // quiet week and rolling expiry both end today, even for an idle provider.
-    const end = opts.asOf ? parseUtcDay(opts.asOf) : null;
-    if (end !== null) {
-      const start = end - (windowDays - 1) * DAY_MS;
-      filtered = filtered.filter(point => {
-        const day = parseUtcDay(point.day);
-        return day !== null && day >= start && day <= end;
-      });
-      // The expiry projection already fills missing dates. Only the pace
-      // calculation needs explicit zeros, at most one week.
-      for (let day = Math.max(start, end - 6 * DAY_MS); day <= end; day += DAY_MS) {
-        filtered.push({ day: formatUtcDay(day), cost_usd: 0 });
-      }
-    }
-    const recent = recentDailyPace(filtered, 7, windowDays);
-    if (recent) {
-      dailyPaceUsd = recent.paceUsd;
-      paceLabel = `${recent.spanDays}d`;
-      scopedDaily = filtered;
-    } else {
-      dailyPaceUsd = Math.max(0, row.spent_usd) / windowDays;
-    }
-  } else if (row.scope === 'workspace' && opts.summaryWorkspaceId && opts.summaryWorkspaceId === row.key && opts.daily?.length) {
-    const recent = recentDailyPace(opts.daily, 7, windowDays);
-    if (recent) {
-      dailyPaceUsd = recent.paceUsd;
-      paceLabel = `${recent.spanDays}d`;
-      scopedDaily = opts.daily;
-    } else {
-      dailyPaceUsd = Math.max(0, row.spent_usd) / windowDays;
-    }
-  } else {
-    dailyPaceUsd = Math.max(0, row.spent_usd) / windowDays;
-  }
-
-  if (row.exceeded || row.spent_usd >= row.limit_usd) {
+  const matched = row.scope === 'provider'
+    ? opts.dailyModels?.filter(m => m.provider === row.key)
+    : row.scope === 'workspace' && opts.summaryWorkspaceId === row.key ? opts.daily?.filter(p => p.workspace_id == null || p.workspace_id === row.key) : undefined;
+  const scopedDaily = matched?.filter(p => !opts.asOf || p.day <= opts.asOf) ?? [];
+  const recent = recentDailyPace(scopedDaily, 7, windowDays, opts.asOf);
+  const completeDays = recent?.completeDays ?? 0;
+  const paceDays = Math.min(7, windowDays);
+  const coverage = `${completeDays} of ${paceDays} complete days`;
+  if (!matched?.length || !recent || completeDays < paceDays) {
+    // A balance is still authoritative without a usable series. A flat window
+    // average cannot tell us when spend expires, so never infer a cap date.
+    const average = Math.max(0, row.spent_usd) / windowDays;
+    const basis = row.scope === 'provider' && matched?.length && recent
+      ? `Recent pace unavailable · ${coverage}`
+      : `${windowDays}d window average ${formatUsd(average)}/day · ${coverage}`;
     return {
-      label: dailyPaceUsd > 0.0001 ? `Cap reached · ${formatUsd(dailyPaceUsd)}/day (${paceLabel} pace)` : 'Cap reached',
+      label: row.exceeded ? `Cap reached · ${basis}` : basis,
+      tone: row.exceeded ? 'bad' : 'dim',
+      dailyPaceUsd: row.scope === 'provider' && matched?.length && recent ? recent.paceUsd : average,
+      daysUntilCap: row.exceeded ? 0 : null,
+    };
+  }
+  const dailyPaceUsd = recent.paceUsd;
+  const paceLabel = `${paceDays}d`;
+
+  if (row.exceeded) {
+    return {
+      label: `Cap reached · ${formatUsd(dailyPaceUsd)}/day · ${coverage}`,
       tone: 'bad',
       dailyPaceUsd,
       daysUntilCap: 0,
     };
   }
-
-  if (dailyPaceUsd <= 0.0001) {
+  if (dailyPaceUsd === 0) {
     return {
-      label: 'On track · no recent spend',
+      label: `No recent spend · ${coverage}`,
       tone: 'dim',
-      dailyPaceUsd: 0,
+      dailyPaceUsd,
       daysUntilCap: null,
     };
   }
 
   const daysUntilCap = projectRollingDaysUntilCap(
-    row.spent_usd,
-    row.limit_usd,
-    dailyPaceUsd,
-    windowDays,
-    scopedDaily,
-    opts.summaryDays,
+    row.spent_usd, row.limit_usd, dailyPaceUsd, windowDays, scopedDaily,
   );
-  const paceStr = `${formatUsd(dailyPaceUsd)}/day`;
-
+  const pace = `${paceLabel} pace (${formatUsd(dailyPaceUsd)}/day)`;
   if (daysUntilCap === null) {
-    return {
-      label: `On track at ${paceLabel} pace (${paceStr})`,
-      tone: 'ok',
-      dailyPaceUsd,
-      daysUntilCap: null,
-    };
+    return { label: `On track at ${pace} · ${coverage}`, tone: 'ok', dailyPaceUsd, daysUntilCap };
   }
-  if (daysUntilCap < 1) {
-    return {
-      label: `At ${paceLabel} pace (${paceStr}), reaches cap in <1 day`,
-      tone: 'bad',
-      dailyPaceUsd,
-      daysUntilCap,
-    };
-  }
-  if (daysUntilCap <= 7) {
-    const whole = Math.ceil(daysUntilCap);
-    return {
-      label: `At ${paceLabel} pace (${paceStr}), reaches cap in ~${whole} ${whole === 1 ? 'day' : 'days'}`,
-      tone: 'warn',
-      dailyPaceUsd,
-      daysUntilCap,
-    };
-  }
-  if (daysUntilCap <= windowDays) {
-    const whole = Math.round(daysUntilCap);
-    return {
-      label: `At ${paceLabel} pace (${paceStr}), reaches cap in ~${whole} days`,
-      tone: 'ok',
-      dailyPaceUsd,
-      daysUntilCap,
-    };
-  }
+  const whole = Math.ceil(daysUntilCap);
+  const eta = daysUntilCap < 1 ? '<1 day' : `~${whole} ${whole === 1 ? 'day' : 'days'}`;
   return {
-    label: `On track at ${paceLabel} pace (${paceStr})`,
-    tone: 'ok',
+    label: `At ${pace}, reaches cap in ${eta} · ${coverage}`,
+    tone: daysUntilCap < 1 ? 'bad' : daysUntilCap <= 7 ? 'warn' : 'ok',
     dailyPaceUsd,
     daysUntilCap,
   };

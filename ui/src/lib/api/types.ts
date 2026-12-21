@@ -109,3 +109,17 @@ export interface PluginInstallRequest {
   source: string;
   expected_preview?: string;
 }
+export type * from './types/context-operations';
+export type * from './types/execution-operations';
+export type * from './types/mcp-operations';
+export type * from './types/phone-operations';
+export type * from './types/plugin-operations';
+export type * from './types/review-operations';
+export type * from './types/skill-operations';
+export type * from './types/vault-operations';
+export type * from './types/secret-leases';
+export type * from './types/context-actions';
+export type * from './types/creative-actions';
+export type * from './types/device-actions';
+export type * from './types/git-actions';
+export type * from './types/runtime-actions';

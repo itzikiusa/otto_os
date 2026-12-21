@@ -725,3 +725,20 @@ fn a_running_goal_says_its_iteration_and_its_criteria() {
     );
     assert_eq!(o.headline, "Iteration 2 of 6 — 1 of 3 criteria met");
 }
+
+#[test]
+fn loop_thread_is_counted_once_along_with_an_earlier_attempt() {
+    let mut a = done("n2");
+    let usage =
+        json!({"input_tokens": 8, "output_tokens": 2, "reasoning_tokens": 1, "cost_usd": 0.5});
+    a["thread"] = json!({"thread_id": "t2", "start_ordinal": 5, "runner": "threads", "provider": "claude", "usage": usage});
+    a["children"] = json!([
+        {"id":"c1","thread_id":"t1","label":"Retry","provider":"opencode","status":"error","usage":{"input_tokens": 5, "output_tokens": 1, "reasoning_tokens": 2}},
+        {"id":"c2","thread_id":"t2","label":"Second","provider":"claude","status":"success","usage": usage}
+    ]);
+    let out = ov(&run("success", json!([a])));
+    assert_eq!(out.usage.input_tokens, 13);
+    assert_eq!(out.usage.output_tokens, 5);
+    assert_eq!(out.usage.reasoning_tokens, Some(3));
+    assert_eq!(out.usage.cost_usd, Some(0.5));
+}

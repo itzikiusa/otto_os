@@ -57,6 +57,9 @@ the missing-recognizer error. Local recognition failures produce gap events.
 Summary status is `idle|queued|running|ready|error|cancelled`.
 
 `RecapDetail` is `{metadata,events:RecapEvent[],next_cursor:number|null,draft:RecapDraft|null}`.
+With `transcript_only=true`, each page includes speech, chat, capture transitions
+and gaps only. The draft is null. Pages may be empty because filtering occurs
+after pagination. Follow the cursor until it is null.
 Continue with `after=next_cursor`; this is an exclusive event sequence cursor.
 A sparse in-memory offset index seeks near the requested sequence (128-event
 spacing), rebuilt lazily from the journal on the first owner detail request.
@@ -104,7 +107,23 @@ its own single-job lane; it does not hold the local ASR/OCR processor.
 ## Consent and live projection
 
 Only admitted room snapshots have optional `recap`:
-`{id,state,epoch,pending_jobs:number,consented_member_ids:string[],reason:string|null,started_at:string|null}`.
+`{id,state,epoch,speech_only:boolean,pending_jobs:number,consented_member_ids:string[],reason:string|null,started_at:string|null}`.
+The owner-host may instead send `{type:"recap_speech_start",epoch}` after
+opting in. In this mode only separate microphones for members listed in
+`consented_member_ids` are eligible. A member can opt in during this interval.
+Shared chat, terminal, presentations and annotations are excluded, and screen
+uploads are refused. Changing membership or withdrawing consent invalidates the epoch. During
+speech-only capture, continuously connected approved tracks keep their permissions.
+A reconnecting track requires new consent. A change to the host pauses capture. Already archived speech stays
+in the journal. Active recaps must be finished before a host handoff.
+
+An admitted participant sends `{type:"recap_speaker",recap_id,label}` to
+correct their own speaker label during an approved interval or in review.
+The trimmed label is 1–120 UTF-8 bytes without control characters. It appears
+as `RoomMember.recap_speaker` for the current archive. New audio chunks use
+that name. Owners may apply suggestions to older events in the review copy.
+The original event journal and participant identity stay unchanged.
+
 Pending guests see no recap state or archive contents. Capture is off by default.
 Create establishes epoch 1; each connected admitted participant sends
 `{type:"recap_consent",epoch,allow:true}`. The host must then send
@@ -117,7 +136,7 @@ must reach zero before `stopped`; after 180 seconds, remaining work is cancelled
 with an explicit cutoff reason. Withdrawal/disconnect/removal during finalization
 still cancel immediately. The UI defers deliberate End room until finalization
 ends; forced room termination cancels capture immediately.
-Withdrawal (`allow:false`), admitted membership changes, disconnect/reconnect,
+During full capture, withdrawal (`allow:false`), admitted membership changes, disconnect/reconnect,
 and forced room end invalidate the epoch and clear consent. Stopped recaps cannot
 restart; an owner may create a new archive. Old archive callbacks are fenced
 by archive ID as well as epoch. Daemon restart finalizes live archives and marks

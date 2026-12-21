@@ -16,7 +16,10 @@ use otto_core::Id;
 use otto_state::{AgentRuntimeRepo, RawRuntimeEntityRow};
 use tokio::sync::{oneshot, Notify};
 
-use super::{admission, projection, QueuedRecord, K_QUEUE, MAX_QUEUED_BYTES};
+use super::{
+    admission, projection, PersistedSubmissionLedger, QueuedRecord, K_INFLIGHT_QUEUE, K_QUEUE,
+    K_SUBMISSIONS, MAX_QUEUED_BYTES,
+};
 
 const MAX_UPSERT_BATCH: usize = 128;
 /// Ceiling on queued (post-coalescing) upsert payload bytes per session.
@@ -48,6 +51,10 @@ pub(super) enum PersistOp {
     Access(RuntimeAccessMode),
     /// The whole queue row, serialized by the persister (off the session lock).
     Queue(u64, Vec<QueuedRecord>),
+    /// Durable submission idempotency ledger (`submission_receipts`, OT-03.01).
+    Submissions(u64, PersistedSubmissionLedger),
+    /// Durable in-flight prerequisite queue record bound to the running turn (OT-03.04).
+    InFlightQueue(u64, Option<QueuedRecord>),
     /// A dispatch must not touch the agent before this exact row is durable.
     /// One in flight per session, guarded by the prompt lock.
     ClaimQueue(u64, Vec<QueuedRecord>, oneshot::Sender<FlushResult>),
@@ -69,26 +76,41 @@ enum PendingRow {
         bytes: usize,
         attachments: usize,
     },
+    Submissions {
+        sequence: u64,
+        ledger: PersistedSubmissionLedger,
+        bytes: usize,
+    },
+    InFlightQueue {
+        sequence: u64,
+        record: Option<QueuedRecord>,
+        bytes: usize,
+    },
 }
 
 impl PendingRow {
     fn sequence(&self) -> u64 {
         match self {
             Self::Event { ev, .. } => ev.sequence,
-            Self::Queue { sequence, .. } => *sequence,
+            Self::Queue { sequence, .. }
+            | Self::Submissions { sequence, .. }
+            | Self::InFlightQueue { sequence, .. } => *sequence,
         }
     }
 
     fn bytes(&self) -> usize {
         match self {
-            Self::Event { bytes, .. } | Self::Queue { bytes, .. } => *bytes,
+            Self::Event { bytes, .. }
+            | Self::Queue { bytes, .. }
+            | Self::Submissions { bytes, .. }
+            | Self::InFlightQueue { bytes, .. } => *bytes,
         }
     }
 
     fn attachments(&self) -> usize {
         match self {
             Self::Queue { attachments, .. } => *attachments,
-            Self::Event { .. } => 0,
+            Self::Event { .. } | Self::Submissions { .. } | Self::InFlightQueue { .. } => 0,
         }
     }
 
@@ -103,7 +125,39 @@ impl PendingRow {
             Self::Queue {
                 sequence, queue, ..
             } => Some(queue_row(sequence, &queue)),
+            Self::Submissions {
+                sequence, ledger, ..
+            } => Some(submissions_row(sequence, &ledger)),
+            Self::InFlightQueue {
+                sequence, record, ..
+            } => Some(in_flight_queue_row(sequence, record.as_ref())),
         }
+    }
+}
+
+fn submissions_row(sequence: u64, ledger: &PersistedSubmissionLedger) -> RawRuntimeEntityRow {
+    let payload_json = serde_json::to_string(ledger).unwrap_or_else(|e| {
+        tracing::error!(error = %e, "persister: failed to serialize submission ledger");
+        "{}".into()
+    });
+    RawRuntimeEntityRow {
+        kind: K_SUBMISSIONS.into(),
+        entity_id: "submissions".into(),
+        sequence,
+        payload_json,
+    }
+}
+
+fn in_flight_queue_row(sequence: u64, record: Option<&QueuedRecord>) -> RawRuntimeEntityRow {
+    let payload_json = serde_json::to_string(&record).unwrap_or_else(|e| {
+        tracing::error!(error = %e, "persister: failed to serialize in-flight queue prereq");
+        "null".into()
+    });
+    RawRuntimeEntityRow {
+        kind: K_INFLIGHT_QUEUE.into(),
+        entity_id: "inflight".into(),
+        sequence,
+        payload_json,
     }
 }
 
@@ -193,6 +247,8 @@ impl UpsertSegment {
                         kind, entity_id, ..
                     } => (*kind, entity_id.clone()),
                     PendingRow::Queue { .. } => (K_QUEUE, "queue".into()),
+                    PendingRow::Submissions { .. } => (K_SUBMISSIONS, "submissions".into()),
+                    PendingRow::InFlightQueue { .. } => (K_INFLIGHT_QUEUE, "inflight".into()),
                 };
                 self.pos.remove(&key);
                 drained_bytes += row.bytes();
@@ -257,10 +313,10 @@ impl Drop for PersistSender {
 }
 
 impl PersistSender {
-    pub(super) fn send(&self, op: PersistOp) -> std::result::Result<(), PersistOp> {
+    pub(super) fn send(&self, op: PersistOp) -> std::result::Result<(), Box<PersistOp>> {
         let mut inbox = self.queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
         if inbox.receiver_dropped {
-            return Err(op);
+            return Err(Box::new(op));
         }
         match op {
             PersistOp::Event {
@@ -290,6 +346,26 @@ impl PersistSender {
                     queue,
                     bytes,
                     attachments,
+                };
+                Self::push_upsert(&mut inbox, key, row);
+            }
+            PersistOp::Submissions(sequence, ledger) => {
+                let bytes = 128 + ledger.receipts.len() * 192;
+                let key = (K_SUBMISSIONS, "submissions".into());
+                let row = PendingRow::Submissions {
+                    sequence,
+                    ledger,
+                    bytes,
+                };
+                Self::push_upsert(&mut inbox, key, row);
+            }
+            PersistOp::InFlightQueue(sequence, record) => {
+                let bytes = 128 + record.as_ref().map_or(0, |q| q.req.text.len());
+                let key = (K_INFLIGHT_QUEUE, "inflight".into());
+                let row = PendingRow::InFlightQueue {
+                    sequence,
+                    record,
+                    bytes,
                 };
                 Self::push_upsert(&mut inbox, key, row);
             }
@@ -541,7 +617,10 @@ pub(super) async fn persister(repo: AgentRuntimeRepo, id: Id, rx: PersistReceive
                         let _ = done.send(status);
                         Ok(())
                     }
-                    PersistOp::Event { .. } | PersistOp::Queue(_, _) => unreachable!(),
+                    PersistOp::Event { .. }
+                    | PersistOp::Queue(_, _)
+                    | PersistOp::Submissions(_, _)
+                    | PersistOp::InFlightQueue(_, _) => unreachable!(),
                 };
                 if let Err(e) = res {
                     tracing::warn!(session = %id, "agent runtime persistence failed: {e}");

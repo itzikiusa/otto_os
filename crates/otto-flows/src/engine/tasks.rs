@@ -1,16 +1,19 @@
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use otto_core::{Error, Id, Result, new_id};
 use serde_json::{Value, json};
 
 use super::agents::{Call, wait_for_human};
+use super::integration;
 use super::{
     CheckDraft, PlannedTask, QuestionDraft, Report, Stage, StageChoice, StageChoices, TaskDraft, at,
 };
 use crate::service::{checkpoint, skills_passed};
 use crate::token_opt::{
-    apply_slice, clip, context_file, diff_stat, is_owned, normalize_owned_path, owned_path,
+    apply_patch, clip, context_file, diff_stat, git, is_owned, normalize_owned_path, owned_path,
     prepare_worktree, slice_brief, stat_in, task_owned_path, tree,
 };
 use crate::types::*;
@@ -107,7 +110,7 @@ impl Stage<'_> {
             ""
         };
         let presets: Vec<_> = (snap.checks.iter())
-            .filter(|c| standing(c))
+            .filter(|c| standing(c) && !c.held_out)
             .map(|c| json!({"id": c.id, "title": c.title, "kind": c.kind, "command": c.command, "source": c.source}))
             .collect();
         let preset_rule = if presets.is_empty() {
@@ -121,11 +124,11 @@ impl Stage<'_> {
         let base_prompt = format!(
             "PLANNING ONLY — DO NOT edit, create, or delete any files. Write the blueprint for this run: its goal, the tasks for downstream implementer agents, the verification checklist, and the stages the run needs. Return one JSON object: \
              {{summary, goal: one sentence stating the outcome, \
-             tasks: [{{title, description (what to do and how to test it), owned_files: [string], read_first: [files to read before editing], notes: the part of the plan this task implements (decisions, interfaces, pitfalls), checks: [0-based indexes into checklist that this task must make pass], group: the service the task belongs to, or its feature slice when the work is in one service}}], \
+             tasks: [{{key: optional short slug for dependency references, title, description (what to do and how to test it), owned_files: [string], depends_on: [optional prerequisite task keys or 0-based task indexes that must integrate before this task starts], read_first: [files to read before editing], notes: the part of the plan this task implements (decisions, interfaces, pitfalls), checks: [0-based indexes into checklist that this task must make pass], group: the service the task belongs to, or its feature slice when the work is in one service}}], \
              checklist: [{{title: what must be true, detail: how to judge it, kind: command|api|ui|metric|inspect|human, priority: high|medium|low, command: one command whose exit code is the verdict (no pipes or chaining), how: the procedure, expect: the expected fields or look, skill: the skill it comes from, metric: {{name, baseline, target, unit, direction: lower|higher}}, {API_REQUESTS}, method: shape|static|test|formal|runtime|loop|judgment, why_judgment: for a judgment check, why no tool can decide it}}], \
              preset_checks: [{{id, tasks: [0-based task indexes], relevant: bool, reason}}], \
              stages: {{build: {{run: bool, reason}}, task_review: {{run: bool, reason}}, review: {{run: bool, reason}}, lenses: [string]}}}}.\n\
-             {path_rule} A file or subtree can be assigned to only one task. Scope prerequisite and shared work to the same owner. Tasks run at the same time from the same starting point and each task's own checks are verified on its worktree before it is merged, so no task may depend on another task's work: a check that needs several tasks' work is listed in the checks of every one of them (it is then verified after they are merged). Only set tasks to [] if there is genuinely no work to implement.\n\
+             {path_rule} A file or subtree can be assigned to only one task. Independent tasks run in parallel immediately. Use depends_on only when a task must start from another task's integrated changes (for example a consumer depending on a schema edit); cycles and unknown task references are rejected. Each task's own checks are verified on its worktree before it is merged; a check that needs several tasks' work is listed in the checks of every one of them (it is then verified after they are merged). Only set tasks to [] if there is genuinely no work to implement.\n\
              Write the checklist (at most 200 checks) from these sources:\n\
              1. The acceptance criteria in the request.\n\
              2. Proper behaviour in general: the repository builds and its existing tests and linters pass. Find the commands in the repository (manifests, AGENTS.md, scripts); never assume them.\n\
@@ -242,8 +245,15 @@ impl Stage<'_> {
                 let now = Utc::now();
                 let task_count = tasks.len();
                 let mut links = vec![Vec::new(); checklist.len()];
-                let mut ids = Vec::new();
+                let mut ids = Vec::with_capacity(task_count);
+                let mut raw_deps: Vec<Vec<usize>> = Vec::with_capacity(task_count);
                 for planned in tasks {
+                    let dep_indices: Vec<usize> = planned
+                        .task
+                        .depends_on
+                        .iter()
+                        .filter_map(|i| i.trim().parse::<usize>().ok())
+                        .collect();
                     let mut task = self.task(s.tasks.len() + 1, planned.task);
                     task.context = task_context(&planned.read_first, &planned.notes);
                     task.bet = planned.bet.as_ref().map(super::moonshot::bet_draft);
@@ -252,6 +262,7 @@ impl Stage<'_> {
                         task.group = planned.group.trim().to_string();
                     }
                     ids.push(task.id.clone());
+                    raw_deps.push(dep_indices);
                     for index in planned.checks.iter().filter_map(|i| i.trim().parse::<usize>().ok()) {
                         // A link to a check that does not exist is dropped.
                         if let Some(link) = links.get_mut(index) {
@@ -260,6 +271,15 @@ impl Stage<'_> {
                     }
                     s.tasks.push(task);
                 }
+                let start = s.tasks.len() - ids.len();
+                for (offset, dep_indices) in raw_deps.into_iter().enumerate() {
+                    let task = &mut s.tasks[start + offset];
+                    task.depends_on = dep_indices
+                        .into_iter()
+                        .filter_map(|dep_idx| ids.get(dep_idx).cloned())
+                        .collect();
+                }
+                validate_task_graph(&s.tasks)?;
                 // The coverage turn's links, by task index.
                 for (link, extra) in links.iter_mut().zip(extra_links) {
                     for id in extra.iter().filter_map(|t| ids.get(*t)) {
@@ -302,6 +322,7 @@ impl Stage<'_> {
                 let port = s.run.preset_id == crate::presets::PORT_PRESET;
                 for check in (s.checks.iter_mut()).filter(|c| {
                     !port
+                        && !c.held_out
                         && c.source == "record"
                         && c.kind == CheckKind::Command
                         && c.task_ids.is_empty()
@@ -528,6 +549,7 @@ impl Stage<'_> {
             detail,
             kind,
             method,
+            held_out: draft.held_out,
             priority,
             command,
             how: draft.how,
@@ -737,6 +759,7 @@ impl Stage<'_> {
             context: String::new(),
             bet: None,
             group,
+            depends_on: Vec::new(),
         }
     }
 
@@ -761,6 +784,11 @@ impl Stage<'_> {
                 "Implementation skipped for this read-only flow.".into(),
             ));
         }
+        // Reject cycles and unknown prerequisite IDs before launching any worker.
+        validate_task_graph(&snap.tasks)?;
+        // OT-06.03: reconstruct any interrupted per-task integration boundaries
+        // before launching or resuming workers so landed tasks are never
+        // applied twice and local edits stay preserved.
         let reviews_later = self
             .run
             .config
@@ -779,6 +807,9 @@ impl Stage<'_> {
                 .checkpoint(&self.run.id, "task-review")
                 .await?
                 == Some(json!(true));
+        self.reconcile_interrupted_integrations(reviews_later || review_here)
+            .await?;
+        let snap = self.service.store.snapshot(&self.run.id).await?;
         // Moonshot: the harness and other plain tasks first, then the bets.
         let (bets, tasks): (Vec<_>, Vec<_>) = snap
             .tasks
@@ -805,6 +836,7 @@ impl Stage<'_> {
 
     pub(super) async fn review_tasks(&self) -> Result<Option<String>> {
         let snap = self.service.store.snapshot(&self.run.id).await?;
+        validate_task_graph(&snap.tasks)?;
         let tasks = snap
             .tasks
             .into_iter()
@@ -819,32 +851,149 @@ impl Stage<'_> {
         Ok(settled.then(|| "Per-task reviews settled.".into()))
     }
 
+    /// Dependency-aware dynamic DAG scheduler: runs independent tasks immediately
+    /// up to the concurrency bound and releases dependent tasks only after all of
+    /// their prerequisites have integrated onto the base checkout.
     pub(super) async fn task_batch(
         &self,
         tasks: Vec<ThreadFlowTask>,
         review: bool,
         reviews_later: bool,
     ) -> Result<bool> {
+        if tasks.is_empty() {
+            return Ok(true);
+        }
+        let all_tasks = self.service.store.snapshot(&self.run.id).await?.tasks;
+        validate_task_graph(&all_tasks)?;
+
+        let is_satisfied = |status: TaskStatus| {
+            if review {
+                matches!(status, TaskStatus::Done | TaskStatus::Skipped)
+            } else {
+                matches!(
+                    status,
+                    TaskStatus::Done | TaskStatus::ReadyForReview | TaskStatus::Skipped
+                )
+            }
+        };
+
+        let batch_ids: HashSet<Id> = tasks.iter().map(|t| t.id.clone()).collect();
+        let mut completed: HashSet<Id> = all_tasks
+            .iter()
+            .filter(|t| !batch_ids.contains(&t.id) && is_satisfied(t.status))
+            .map(|t| t.id.clone())
+            .collect();
+
+        let mut ready = VecDeque::new();
+        let mut ready_since: HashMap<Id, std::time::Instant> = HashMap::new();
+        let mut waiting = Vec::new();
+        let now_instant = std::time::Instant::now();
+        for task in tasks {
+            if task.depends_on.iter().all(|dep| completed.contains(dep)) {
+                ready_since.insert(task.id.clone(), now_instant);
+                ready.push_back(task);
+            } else {
+                waiting.push(task);
+            }
+        }
+
         let worktrees = if !self.repo.repos.is_empty() {
             self.run.config.max_worktrees
         } else {
             1
         };
-        if tasks.is_empty() {
-            return Ok(true);
-        }
         for repo in self.repo.repos.values() {
             repo.check_branch().await?;
         }
-        let concurrent = self.linked_parallel_agents().await.min(worktrees.max(1));
-        let pending = tasks.into_iter().map(|task| async move {
-            if review {
-                Box::pin(self.review_task(&task.id)).await
-            } else {
-                Box::pin(self.run_task(&task.id, false, reviews_later)).await
+        let concurrent = self
+            .linked_parallel_agents()
+            .await
+            .min(worktrees.max(1))
+            .max(1);
+        let mut in_flight = FuturesUnordered::new();
+        let mut all_done = true;
+        let mut first_error: Option<Error> = None;
+        let mut initial_wave = true;
+
+        loop {
+            while all_done && first_error.is_none() && in_flight.len() < concurrent {
+                let Some(task) = ready.pop_front() else {
+                    break;
+                };
+                let id = task.id.clone();
+                if let Some(enqueued_at) = ready_since.remove(&id)
+                    && !initial_wave
+                {
+                    let waited_ms = enqueued_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    if waited_ms > 0 {
+                        let _ = self.record_scheduler_queue_wait(&id, waited_ms).await;
+                    }
+                }
+                in_flight.push(async move {
+                    let outcome = if review {
+                        Box::pin(self.review_task(&id)).await
+                    } else {
+                        Box::pin(self.run_task(&id, false, reviews_later)).await
+                    };
+                    (id, outcome)
+                });
             }
-        });
-        super::scheduling::run(pending, concurrent).await
+            initial_wave = false;
+
+            let Some((finished_id, outcome)) = in_flight.next().await else {
+                if let Some(err) = first_error {
+                    return Err(err);
+                }
+                if !all_done {
+                    return Ok(false);
+                }
+                if !waiting.is_empty() {
+                    let blocked: Vec<&str> = waiting.iter().map(|t| t.title.as_str()).collect();
+                    return Err(Error::Conflict(format!(
+                        "dependent tasks cannot start because prerequisites did not integrate: {}",
+                        blocked.join(", ")
+                    )));
+                }
+                return Ok(true);
+            };
+
+            match outcome {
+                Ok(true) => {
+                    let latest = self.service.store.snapshot(&self.run.id).await?;
+                    let finished_task = latest.tasks.iter().find(|t| t.id == finished_id);
+                    let integrated = finished_task.is_some_and(|t| is_satisfied(t.status));
+                    // Moonshot bets finish `run_task` after measurement while
+                    // staying `InProgress` until `settle_bets` keeps or discards them.
+                    let measured_bet = !review
+                        && self.measures_bets()
+                        && finished_task.is_some_and(|t| t.bet.is_some());
+                    if integrated {
+                        completed.insert(finished_id);
+                        let released_at = std::time::Instant::now();
+                        let mut still_waiting = Vec::with_capacity(waiting.len());
+                        for task in waiting.drain(..) {
+                            if task.depends_on.iter().all(|dep| completed.contains(dep)) {
+                                ready_since.insert(task.id.clone(), released_at);
+                                ready.push_back(task);
+                            } else {
+                                still_waiting.push(task);
+                            }
+                        }
+                        waiting = still_waiting;
+                    } else if !measured_bet {
+                        all_done = false;
+                    }
+                }
+                Ok(false) => {
+                    all_done = false;
+                }
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
+        }
     }
 
     pub(super) async fn run_task(&self, id: &Id, fix: bool, review_later: bool) -> Result<bool> {
@@ -885,80 +1034,17 @@ impl Stage<'_> {
         let (worktree, cwd, baseline) = self.checkout(&task, &key).await?;
         // The task's repository worktree inside its checkout.
         let worker = worktree.as_deref().map(|path| at(path, rel));
-        let mut prompt = slice_brief(self.run, &task, &flow_checks);
-        if let Some(notes) = &task.review_notes {
-            use std::fmt::Write as _;
-            let _ = write!(prompt, "\nReview changes requested: {}", clip(notes, 4000));
-        }
-        prompt.push_str("\nReturn skill_checks including concrete evidence for every required skill and its evaluation (if enabled). Use only the listed ownership.");
         let role = if fix {
             AgentRole::Fixer
         } else {
             AgentRole::Implementer
         };
-        let Some(receipt) = self
-            .call(
-                Call::new(role, &key, &prompt)
-                    .task(id, cwd.as_deref())
-                    .write(),
-            )
+        let Some((receipt, skill_checks)) = self
+            .run_task_worker(&task, &flow_checks, &key, role, cwd.as_deref())
             .await?
         else {
             return Ok(false);
         };
-        let latest = self.service.store.snapshot(&self.run.id).await?;
-        if !self.live(&latest) {
-            return Ok(false);
-        }
-        let current = latest
-            .tasks
-            .iter()
-            .find(|t| t.id == *id)
-            .ok_or_else(|| Error::NotFound("flow task".into()))?;
-        let mut checks = current.clone();
-        checks.skill_checks.clear();
-        merge_checks(&mut checks, receipt.report.skill_checks.clone());
-        let enforce = self.run.config.enforce_skill_evals;
-        let repair_key = format!("{key}-skills");
-        if !skills_passed(&checks, enforce) {
-            // One repair turn in the same thread, which still holds the work.
-            let repair = format!(
-                "{}\nSKILL CHECK CORRECTION: required skill evidence is missing or failed. Run the checks now and return skill_checks with one entry per skill (kind \"skill\"{}) for: {}. Each needs passed and a concrete detail.",
-                slice_brief(self.run, &task, &flow_checks),
-                if enforce { " and kind \"eval\"" } else { "" },
-                json!(task.required_skills),
-            );
-            let Some(fixed) = self
-                .call(
-                    Call::new(role, &repair_key, &repair)
-                        .task(id, cwd.as_deref())
-                        .write()
-                        .continue_thread(receipt.session.clone()),
-                )
-                .await?
-            else {
-                return Ok(false);
-            };
-            merge_checks(&mut checks, fixed.report.skill_checks);
-        }
-        if !skills_passed(&checks, enforce) {
-            // Invalidate the failed attempt's cached receipts so a subsequent
-            // Continue/retry runs a fresh agent instead of replaying them.
-            // Completed sibling tasks keep their checkpoints.
-            self.mark(&key, serde_json::Value::Null).await?;
-            self.mark(&repair_key, serde_json::Value::Null).await?;
-            self.edit_task(id, |row| {
-                row.skill_checks = checks.skill_checks;
-                row.status = TaskStatus::NeedsFixes;
-                row.review_notes =
-                    Some("Required skill or evaluation evidence is missing or failed.".into());
-            })
-            .await?;
-            return Err(Error::Conflict(format!(
-                "task {} did not pass its required skill checks",
-                task.seq
-            )));
-        }
         // A bet is measured now and integrated later, only if it wins.
         if task.bet.is_some()
             && self.measures_bets()
@@ -971,7 +1057,7 @@ impl Stage<'_> {
                 return Ok(false);
             };
             self.edit_task(id, |row| {
-                row.skill_checks = checks.skill_checks;
+                row.skill_checks = skill_checks;
                 row.review_notes = Some(receipt.report.summary);
                 if let Some(bet) = row.bet.as_mut() {
                     bet.measured = measured;
@@ -998,21 +1084,6 @@ impl Stage<'_> {
                 Some(passed) => review_later && passed,
             }
         };
-        let _integrate = match repo {
-            Some((_, repo)) => Some(self.service.integrate(&repo.root).await),
-            None => None,
-        };
-        let latest = self.service.store.snapshot(&self.run.id).await?;
-        if !self.live(&latest) {
-            return Ok(false);
-        }
-        if latest
-            .tasks
-            .iter()
-            .any(|t| t.id == *id && t.status == TaskStatus::Skipped)
-        {
-            return Ok(true);
-        }
         if let (Some((_, repo)), Some(path), Some(worker), Some(base)) = (
             repo,
             worktree.as_deref(),
@@ -1020,53 +1091,281 @@ impl Stage<'_> {
             baseline.as_deref(),
         ) {
             let root = repo.root.as_str();
+            let owned_repo_paths = self.repo_paths(rel, &task.owned_files);
+            let mut effective_base = base.to_string();
             // A private index and atomic git apply preserve the user's existing
             // staging area. Apply while holding the checkout's integration lock
             // so disjoint workers cannot race Git's worktree validation.
             if self.prior(&format!("{key}-integrated")).await?.is_none() {
-                repo.check_branch().await?;
-                let integrated = match apply_slice(
-                    Path::new(root),
-                    worker,
-                    base,
-                    &self.repo_paths(rel, &task.owned_files),
-                )
-                .await
+                let mut integrate_guard = Some(self.service.integrate(root).await);
+                let latest = self.service.store.snapshot(&self.run.id).await?;
+                if !self.live(&latest) {
+                    return Ok(false);
+                }
+                if latest
+                    .tasks
+                    .iter()
+                    .any(|t| t.id == *id && t.status == TaskStatus::Skipped)
                 {
-                    Ok(integrated) => integrated,
-                    Err(err) => {
-                        // Only discard the worker's receipt & worktree when the worker
-                        // itself violated ownership; preserve finished work for user-side
-                        // checkout conflicts so Continue can retry integration after cleanup.
-                        if err.public_message().contains("unowned path") {
-                            // The next attempt's own checks run afresh.
-                            let generation = self.prior(&format!("{key}-generation")).await?;
-                            let generation = generation.and_then(|v| v.as_u64()).unwrap_or(0);
-                            self.mark(&format!("{key}-generation"), json!(generation + 1))
-                                .await?;
-                            self.mark(&key, serde_json::Value::Null).await?;
-                            self.mark(&format!("{key}-checkout-ready"), serde_json::Value::Null)
-                                .await?;
-                            self.mark(&repair_key, serde_json::Value::Null).await?;
-                            self.remove_workspace(path).await;
-                            let note = format!(
-                                "Previous integration failed: {}. Keep all edits strictly inside your owned_files.",
-                                err.public_message()
-                            );
-                            let _ = self
-                                .edit_task(id, |row| {
-                                    row.review_notes = Some(note.clone());
-                                })
-                                .await;
-                        }
-                        return Err(err);
-                    }
+                    return Ok(true);
+                }
+                let max_semantic_fixes = if fix {
+                    0
+                } else {
+                    self.run.config.verify_fix_rounds.min(MAX_TASK_FIXES)
                 };
-                self.integrated(&key, rel, base, integrated).await?;
+                let mut semantic_round: u32 = 0;
+                loop {
+                    if integrate_guard.is_none() {
+                        integrate_guard = Some(self.service.integrate(root).await);
+                    }
+                    repo.check_branch().await?;
+                    let (worker_end, changed_paths) = match integration::inspect_worker_slice(
+                        worker,
+                        &effective_base,
+                        &owned_repo_paths,
+                    )
+                    .await
+                    {
+                        Ok(slice) => slice,
+                        Err(err) => {
+                            if err.public_message().contains("unowned path") {
+                                self.discard_unowned_attempt(id, &key, path, &err).await?;
+                            }
+                            return Err(err);
+                        }
+                    };
+                    let journal = self.load_integration_journal().await?;
+                    // Collect all direct and transitive declared prerequisites
+                    // of this task so explicitly dependent consumers built on
+                    // integrated prerequisites do not trigger sibling conflicts.
+                    let mut incoming_prereqs: HashSet<Id> = HashSet::new();
+                    let mut stack: Vec<Id> = task.depends_on.clone();
+                    while let Some(dep_id) = stack.pop() {
+                        if incoming_prereqs.insert(dep_id.clone())
+                            && let Some(dep_task) = latest.tasks.iter().find(|t| t.id == dep_id)
+                        {
+                            stack.extend(dep_task.depends_on.iter().cloned());
+                        }
+                    }
+                    // OT-06.02: detect cross-task semantic contract overlaps
+                    // across disjoint files and hold integration until a joint
+                    // contract check passes on a staged combined tree.
+                    let overlaps = integration::detect_semantic_overlaps(
+                        Path::new(root),
+                        worker,
+                        rel,
+                        &journal,
+                        &task.id,
+                        &task.title,
+                        &incoming_prereqs,
+                        &effective_base,
+                        &worker_end,
+                        &changed_paths,
+                    )
+                    .await?;
+                    if !overlaps.is_empty() {
+                        let current_tree = tree(Path::new(root)).await?;
+                        let staging_path = self
+                            .service
+                            .worktrees
+                            .join(&self.run.id)
+                            .join(format!("semantic-{key}-{semantic_round}"));
+                        let joint_tree = integration::stage_joint_tree(
+                            Path::new(root),
+                            &staging_path,
+                            &current_tree,
+                            worker,
+                            &effective_base,
+                            &worker_end,
+                            &changed_paths,
+                        )
+                        .await?;
+                        // OT-06.02: Key the joint verification receipt by the
+                        // staged combined tree and check inputs so if a third
+                        // task lands while the repo lock is released, re-checking
+                        // runs fresh against the latest combined tree instead of
+                        // reusing a stale receipt.
+                        let snap_for_key = self.service.store.snapshot(&self.run.id).await?;
+                        let check_inputs: Vec<String> = snap_for_key
+                            .checks
+                            .iter()
+                            .filter(|c| {
+                                !c.held_out
+                                    && matches!(c.kind, CheckKind::Command | CheckKind::Metric)
+                                    && !matches!(
+                                        c.status,
+                                        CheckStatus::NotRelevant | CheckStatus::Skipped
+                                    )
+                            })
+                            .map(|c| format!("{}:{}", c.id, super::check_inputs_digest(c)))
+                            .collect();
+                        let joint_fingerprint = crate::insights::sha256_str(&format!(
+                            "{joint_tree}|{}|{}",
+                            json!(&overlaps),
+                            check_inputs.join(",")
+                        ));
+                        // Release repo lock during the async joint verification turn.
+                        drop(integrate_guard.take());
+                        let verify_key = format!(
+                            "{key}-semantic-{semantic_round}-{}",
+                            &joint_fingerprint[..16]
+                        );
+                        let verdict = self
+                            .verify_joint_semantic_contract(
+                                &task,
+                                &overlaps,
+                                &staging_path,
+                                &verify_key,
+                            )
+                            .await;
+                        self.remove_checkout(Path::new(root), &staging_path).await;
+                        let Some((passed, detail)) = verdict? else {
+                            return Ok(false);
+                        };
+                        self.record_semantic_conflict_report(SemanticConflictReport {
+                            incoming_task_id: task.id.clone(),
+                            incoming_task_title: task.title.clone(),
+                            overlaps: overlaps.clone(),
+                            passed,
+                            summary: detail.clone(),
+                            at: Utc::now(),
+                        })
+                        .await?;
+                        if !passed {
+                            let attribution = integration::format_semantic_conflict_attribution(
+                                &overlaps, &detail,
+                            );
+                            if semantic_round < max_semantic_fixes {
+                                // Rebase the worker's worktree onto the current
+                                // integrated tree + its own edits so the worker can
+                                // see the colliding task's contract and fix it.
+                                let mut own_diff = vec![
+                                    "diff",
+                                    "--binary",
+                                    "--full-index",
+                                    "--no-ext-diff",
+                                    "--no-textconv",
+                                    "--no-renames",
+                                    &effective_base,
+                                    &worker_end,
+                                    "--",
+                                ];
+                                own_diff.extend(changed_paths.iter().map(String::as_str));
+                                let own_patch = git(worker, &own_diff).await?;
+                                prepare_worktree(Path::new(root), worker, &current_tree).await?;
+                                if !own_patch.is_empty() {
+                                    apply_patch(worker, &[], own_patch).await?;
+                                }
+                                effective_base = current_tree;
+                                self.mark(&format!("{key}-base"), json!(&effective_base))
+                                    .await?;
+                                self.edit_task(id, |row| {
+                                    row.status = TaskStatus::NeedsFixes;
+                                    row.review_notes = Some(attribution.clone());
+                                })
+                                .await?;
+                                let fix_prompt = format!(
+                                    "{attribution}\nYour worktree has been updated with the integrated changes from the colliding task(s). Update ONLY your owned files ({}) so the joint contract passes, then return your JSON report.",
+                                    json!(task.owned_files)
+                                );
+                                let fix_key = format!("{key}-semantic-fix-{semantic_round}");
+                                let call = Call::new(role, &fix_key, &fix_prompt)
+                                    .task(id, cwd.as_deref())
+                                    .write()
+                                    .continue_thread(receipt.session.clone());
+                                if self.call(call).await?.is_none() {
+                                    return Ok(false);
+                                }
+                                let (row, ()) = self
+                                    .edit_task(id, |row| {
+                                        if row.status == TaskStatus::NeedsFixes {
+                                            row.status = TaskStatus::InProgress;
+                                        }
+                                    })
+                                    .await?;
+                                if row.status == TaskStatus::Skipped {
+                                    return Ok(true);
+                                }
+                                semantic_round += 1;
+                                continue;
+                            }
+                            let mut held_record = integration::plan_integration_record(
+                                Path::new(root),
+                                worker,
+                                0,
+                                task.id.clone(),
+                                task.title.clone(),
+                                self.step.step_key.clone(),
+                                key.clone(),
+                                rel.to_string(),
+                                effective_base.clone(),
+                                worker_end.clone(),
+                                changed_paths.clone(),
+                            )
+                            .await?;
+                            held_record.state = TaskIntegrationState::Held;
+                            self.append_integration_record(held_record).await?;
+                            self.record_file_blocks(&task, &changed_paths, &attribution)
+                                .await?;
+                            self.edit_task(id, |row| {
+                                row.status = TaskStatus::NeedsFixes;
+                                row.review_notes = Some(attribution.clone());
+                            })
+                            .await?;
+                            return Err(Error::Conflict(attribution));
+                        }
+                        // Re-acquire integration lock; if another task landed
+                        // while we verified, re-check against the newer tree.
+                        integrate_guard = Some(self.service.integrate(root).await);
+                        if tree(Path::new(root)).await? != current_tree {
+                            continue;
+                        }
+                    }
+                    // OT-06.03: Two-phase per-task integration boundary journal,
+                    // serialized per run across simultaneous multi-repo writes.
+                    let planned_record = integration::plan_integration_record(
+                        Path::new(root),
+                        worker,
+                        0,
+                        task.id.clone(),
+                        task.title.clone(),
+                        self.step.step_key.clone(),
+                        key.clone(),
+                        rel.to_string(),
+                        effective_base.clone(),
+                        worker_end.clone(),
+                        changed_paths.clone(),
+                    )
+                    .await?;
+                    let mut record = self.append_integration_record(planned_record).await?;
+                    let post_tree =
+                        integration::apply_journaled_slice(Path::new(root), worker, &record)
+                            .await?;
+                    record.post_tree = Some(post_tree);
+                    record.state = TaskIntegrationState::Landed;
+                    record.updated_at = Utc::now();
+                    self.upsert_integration_record(record).await?;
+                    self.integrated(&key, rel, &effective_base, (worker_end, changed_paths))
+                        .await?;
+                    break;
+                }
+            }
+        } else {
+            let latest = self.service.store.snapshot(&self.run.id).await?;
+            if !self.live(&latest) {
+                return Ok(false);
+            }
+            if latest
+                .tasks
+                .iter()
+                .any(|t| t.id == *id && t.status == TaskStatus::Skipped)
+            {
+                return Ok(true);
             }
         }
         self.edit_task(id, |row| {
-            row.skill_checks = checks.skill_checks;
+            row.skill_checks = skill_checks;
             row.status = if review_later {
                 TaskStatus::ReadyForReview
             } else {
@@ -1081,6 +1380,153 @@ impl Stage<'_> {
         Ok(true)
     }
 
+    /// Run the assigned worker and the optional skill correction on the same
+    /// thread. Only return the original receipt once all skill checks pass.
+    async fn run_task_worker(
+        &self,
+        task: &ThreadFlowTask,
+        flow_checks: &[ThreadFlowCheck],
+        key: &str,
+        role: AgentRole,
+        cwd: Option<&Path>,
+    ) -> Result<Option<(super::Receipt, Vec<SkillCheckResult>)>> {
+        let id = &task.id;
+        let mut prompt = slice_brief(self.run, task, flow_checks);
+        if let Some(notes) = &task.review_notes {
+            use std::fmt::Write as _;
+            let _ = write!(prompt, "\nReview changes requested: {}", clip(notes, 4000));
+        }
+        prompt.push_str("\nReturn skill_checks including concrete evidence for every required skill and its evaluation (if enabled). Use only the listed ownership.");
+        let Some(receipt) = self
+            .call(Call::new(role, key, &prompt).task(id, cwd).write())
+            .await?
+        else {
+            return Ok(None);
+        };
+        let latest = self.service.store.snapshot(&self.run.id).await?;
+        if !self.live(&latest) {
+            return Ok(None);
+        }
+        let current = latest
+            .tasks
+            .iter()
+            .find(|t| t.id == *id)
+            .ok_or_else(|| Error::NotFound("flow task".into()))?;
+        let mut checks = current.clone();
+        checks.skill_checks.clear();
+        merge_checks(&mut checks, receipt.report.skill_checks.clone());
+        let enforce = self.run.config.enforce_skill_evals;
+        let repair_key = format!("{key}-skills");
+        if !skills_passed(&checks, enforce) {
+            // One repair turn in the same thread, which still holds the work.
+            let repair = format!(
+                "{}\nSKILL CHECK CORRECTION: required skill evidence is missing or failed. Run the checks now and return skill_checks with one entry per skill (kind \"skill\"{}) for: {}. Each needs passed and a concrete detail.",
+                slice_brief(self.run, task, flow_checks),
+                if enforce { " and kind \"eval\"" } else { "" },
+                json!(task.required_skills),
+            );
+            let Some(fixed) = self
+                .call(
+                    Call::new(role, &repair_key, &repair)
+                        .task(id, cwd)
+                        .write()
+                        .continue_thread(receipt.session.clone()),
+                )
+                .await?
+            else {
+                return Ok(None);
+            };
+            merge_checks(&mut checks, fixed.report.skill_checks);
+        }
+        if !skills_passed(&checks, enforce) {
+            // Invalidate the failed attempt's cached receipts so a subsequent
+            // Continue/retry runs a fresh agent instead of replaying them.
+            // Completed sibling tasks keep their checkpoints.
+            self.mark(key, serde_json::Value::Null).await?;
+            self.mark(&repair_key, serde_json::Value::Null).await?;
+            self.edit_task(id, |row| {
+                row.skill_checks = checks.skill_checks;
+                row.status = TaskStatus::NeedsFixes;
+                row.review_notes =
+                    Some("Required skill or evaluation evidence is missing or failed.".into());
+            })
+            .await?;
+            return Err(Error::Conflict(format!(
+                "task {} did not pass its required skill checks",
+                task.seq
+            )));
+        }
+        Ok(Some((receipt, checks.skill_checks)))
+    }
+
+    /// A retry after an ownership violation needs a clean checkout and fresh
+    /// worker, skill correction and task check receipts.
+    async fn discard_unowned_attempt(
+        &self,
+        id: &Id,
+        key: &str,
+        path: &Path,
+        err: &Error,
+    ) -> Result<()> {
+        let generation = self.prior(&format!("{key}-generation")).await?;
+        let generation = generation.and_then(|v| v.as_u64()).unwrap_or(0);
+        self.mark(&format!("{key}-generation"), json!(generation + 1))
+            .await?;
+        self.mark(key, serde_json::Value::Null).await?;
+        self.mark(&format!("{key}-checkout-ready"), serde_json::Value::Null)
+            .await?;
+        self.mark(&format!("{key}-skills"), serde_json::Value::Null)
+            .await?;
+        self.remove_workspace(path).await;
+        let note = format!(
+            "Previous integration failed: {}. Keep all edits strictly inside your owned_files.",
+            err.public_message()
+        );
+        let _ = self
+            .edit_task(id, |row| {
+                row.review_notes = Some(note.clone());
+            })
+            .await;
+        Ok(())
+    }
+
+    async fn record_file_blocks(
+        &self,
+        task: &ThreadFlowTask,
+        changed_paths: &[String],
+        attribution: &str,
+    ) -> Result<()> {
+        // OT-06.23: Record file block events so repeated hotspot
+        // blockers generate task-split suggestions.
+        let mut blocks: Vec<crate::insights::FileBlockEvent> = self
+            .service
+            .store
+            .checkpoint(&self.run.id, crate::insights::FILE_BLOCKS_KEY)
+            .await?
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        for f in changed_paths {
+            blocks.push(crate::insights::FileBlockEvent {
+                file: f.clone(),
+                task_id: task.id.clone(),
+                task_title: task.title.clone(),
+                reason: attribution.to_owned(),
+                at: Utc::now(),
+            });
+        }
+        let _ = self
+            .service
+            .store
+            .change(&self.run.id, |s, out| {
+                if self.live(s) {
+                    checkpoint(out, crate::insights::FILE_BLOCKS_KEY, &blocks);
+                }
+                Ok(())
+            })
+            .await;
+        Ok(())
+    }
+
     /// The task's worktree, the agent's folder inside it, and its base tree.
     async fn checkout(
         &self,
@@ -1091,6 +1537,47 @@ impl Stage<'_> {
             return Ok((None, None, None));
         };
         let root = repo.root.as_str();
+        // OT-06.05: Estimate peak disk usage before provisioning a new worktree
+        // and persist the estimate for operator visibility and capacity checks.
+        {
+            let root_path = PathBuf::from(root);
+            let planned = self.run.config.max_worktrees.max(1);
+            let min_free = self.run.config.min_free_disk_gb;
+            let sampled_free = match self
+                .service
+                .store
+                .snapshot(&self.run.id)
+                .await
+                .ok()
+                .and_then(|s| s.run.metrics.resources.map(|r| r.free_disk_gb))
+            {
+                Some(gb) => gb,
+                None => crate::watchdog::sample(root, &self.service.worktrees, &self.run.config)
+                    .await
+                    .map_or(min_free + 10.0, |r| r.free_disk_gb),
+            };
+            let repo_bytes = tokio::task::spawn_blocking(move || {
+                crate::insights::measure_repo_working_bytes(&root_path)
+            })
+            .await
+            .unwrap_or(0);
+            let estimate = crate::insights::estimate_worktree_disk_usage(
+                repo_bytes,
+                planned,
+                sampled_free,
+                min_free,
+            );
+            let _ = self
+                .service
+                .store
+                .change(&self.run.id, |s, out| {
+                    if self.live(s) {
+                        checkpoint(out, crate::insights::DISK_ESTIMATE_KEY, &estimate);
+                    }
+                    Ok(())
+                })
+                .await;
+        }
         // Store the private tree identity before creating or touching the
         // worktree. On resume the same checkout is retained for the same
         // attempt. A new fix attempt gets fresh source. With several
@@ -1261,6 +1748,116 @@ impl Stage<'_> {
         }
     }
 
+    async fn remove_checkout(&self, root: &Path, path: &Path) {
+        if path.is_dir() {
+            self.service.remove_checkout(root, path).await;
+        }
+    }
+
+    /// OT-06.03: Reconcile any interrupted (`InFlight`) per-task integrations
+    /// left by a crash or pause before resuming, promoting already-landed
+    /// patches without applying them twice and rolling back partial writes
+    /// strictly inside the interrupted task's files while preserving local edits.
+    async fn reconcile_interrupted_integrations(&self, review_later: bool) -> Result<()> {
+        let _journal_guard = self.service.journal_locks.lock(&self.run.id).await;
+        let mut journal = self.load_integration_journal().await?;
+        if journal.is_empty() {
+            return Ok(());
+        }
+        let mut recovered_records = Vec::new();
+        let mut reset_records = Vec::new();
+        let mut diverged_paths = Vec::new();
+        for (rel, repo) in &self.repo.repos {
+            let _lock = self.service.integrate(&repo.root).await;
+            let report = integration::reconstruct_repo_integrations(
+                Path::new(&repo.root),
+                rel,
+                &mut journal,
+            )
+            .await?;
+            if report.needs_reconciliation {
+                for p in report.diverged_paths {
+                    let full = if rel.is_empty() {
+                        p
+                    } else {
+                        format!("{rel}/{p}")
+                    };
+                    if !diverged_paths.contains(&full) {
+                        diverged_paths.push(full);
+                    }
+                }
+            }
+            for task_id in &report.recovered_already_applied {
+                if let Some(rec) = journal
+                    .iter()
+                    .rev()
+                    .find(|r| r.repo_rel == *rel && &r.task_id == task_id)
+                    .cloned()
+                {
+                    recovered_records.push(rec);
+                }
+            }
+            for task_id in &report.rolled_back_partial {
+                if let Some(rec) = journal
+                    .iter()
+                    .rev()
+                    .find(|r| r.repo_rel == *rel && &r.task_id == task_id)
+                    .cloned()
+                {
+                    reset_records.push(rec);
+                }
+            }
+        }
+        self.service
+            .store
+            .change(&self.run.id, |snap, out| {
+                if self.live(snap) {
+                    checkpoint(out, super::INTEGRATION_JOURNAL, &journal);
+                }
+                Ok(())
+            })
+            .await?;
+        drop(_journal_guard);
+        for rec in recovered_records {
+            self.integrated(
+                &rec.attempt_key,
+                &rec.repo_rel,
+                &rec.worker_base_tree,
+                (rec.worker_end_tree.clone(), rec.paths.clone()),
+            )
+            .await?;
+            let _ = self
+                .edit_task(&rec.task_id, |row| {
+                    if !matches!(row.status, TaskStatus::Done | TaskStatus::Skipped) {
+                        row.status = if review_later {
+                            TaskStatus::ReadyForReview
+                        } else {
+                            TaskStatus::Done
+                        };
+                    }
+                })
+                .await;
+        }
+        for rec in reset_records {
+            self.mark(&format!("{}-integrated", rec.attempt_key), Value::Null)
+                .await?;
+            let _ = self
+                .edit_task(&rec.task_id, |row| {
+                    if row.status == TaskStatus::InProgress {
+                        row.status = TaskStatus::Pending;
+                    }
+                })
+                .await;
+        }
+        if !diverged_paths.is_empty() {
+            return Err(Error::Conflict(format!(
+                "Interrupted integration recovery preserved local edits on diverged path(s) and stopped for reconciliation: {}",
+                diverged_paths.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
     pub(super) async fn edit_task<T: Send>(
         &self,
         id: &Id,
@@ -1374,7 +1971,203 @@ pub(super) fn valid_drafts(
         }
         planned.repo = repo;
     }
+    resolve_and_validate_draft_deps(&mut drafts)?;
     Ok(drafts)
+}
+
+/// Resolve planner `depends_on` entries (by `key`, 0-based index, or unique
+/// title) into canonical 0-based index strings, rejecting unknown references,
+/// self-dependencies, and dependency cycles before launch.
+fn resolve_and_validate_draft_deps(drafts: &mut [PlannedTask]) -> Result<()> {
+    let mut by_key: HashMap<String, usize> = HashMap::new();
+    let mut by_title: HashMap<String, Option<usize>> = HashMap::new();
+    for (idx, planned) in drafts.iter().enumerate() {
+        let key = planned.task.key.trim();
+        if !key.is_empty() && by_key.insert(key.to_string(), idx).is_some() {
+            return Err(Error::Invalid(format!("duplicate task key '{key}'")));
+        }
+        let title = planned.task.title.trim().to_string();
+        by_title
+            .entry(title)
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(idx));
+    }
+
+    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); drafts.len()];
+    for (idx, planned) in drafts.iter().enumerate() {
+        let mut resolved = Vec::new();
+        for raw in &planned.task.depends_on {
+            let token = raw.trim();
+            if token.is_empty() {
+                continue;
+            }
+            let dep_idx = if let Some(&k) = by_key.get(token) {
+                k
+            } else if let Some(i) = token.parse::<usize>().ok().filter(|&i| i < drafts.len()) {
+                i
+            } else {
+                match by_title.get(token) {
+                    Some(Some(i)) => *i,
+                    Some(None) => {
+                        return Err(Error::Invalid(format!(
+                            "task '{}' depends on ambiguous task title '{token}'; reference a key or index",
+                            planned.task.title.trim()
+                        )));
+                    }
+                    None => {
+                        return Err(Error::Invalid(format!(
+                            "task '{}' depends on unknown task '{token}'",
+                            planned.task.title.trim()
+                        )));
+                    }
+                }
+            };
+            if dep_idx == idx {
+                return Err(Error::Invalid(format!(
+                    "task '{}' cannot depend on itself",
+                    planned.task.title.trim()
+                )));
+            }
+            if !resolved.contains(&dep_idx) {
+                resolved.push(dep_idx);
+            }
+        }
+        edges[idx] = resolved;
+    }
+
+    topological_order(drafts.len(), &edges, |i| {
+        let key = drafts[i].task.key.trim();
+        if key.is_empty() {
+            drafts[i].task.title.trim().to_string()
+        } else {
+            key.to_string()
+        }
+    })?;
+
+    for (planned, deps) in drafts.iter_mut().zip(edges) {
+        planned.task.depends_on = deps.into_iter().map(|i| i.to_string()).collect();
+    }
+    Ok(())
+}
+
+/// Validate a persisted task dependency graph before launch.
+/// Rejects unknown prerequisite IDs, self-dependencies, and cycles via Kahn's
+/// topological sort, returning a deterministic topological ordering of task IDs.
+pub(crate) fn validate_task_graph(tasks: &[ThreadFlowTask]) -> Result<Vec<Id>> {
+    let mut by_id: HashMap<&str, usize> = HashMap::with_capacity(tasks.len());
+    for (idx, task) in tasks.iter().enumerate() {
+        if by_id.insert(task.id.as_str(), idx).is_some() {
+            return Err(Error::Invalid(format!("duplicate task id '{}'", task.id)));
+        }
+    }
+    let mut prereqs: Vec<Vec<usize>> = vec![Vec::new(); tasks.len()];
+    for (idx, task) in tasks.iter().enumerate() {
+        for dep_id in &task.depends_on {
+            if dep_id == &task.id {
+                return Err(Error::Invalid(format!(
+                    "task '{}' cannot depend on itself",
+                    task.title
+                )));
+            }
+            let Some(&dep_idx) = by_id.get(dep_id.as_str()) else {
+                return Err(Error::Invalid(format!(
+                    "task '{}' depends on unknown task '{dep_id}'",
+                    task.title
+                )));
+            };
+            if !prereqs[idx].contains(&dep_idx) {
+                prereqs[idx].push(dep_idx);
+            }
+        }
+    }
+    let order = topological_order(tasks.len(), &prereqs, |i| tasks[i].title.clone())?;
+    Ok(order.into_iter().map(|i| tasks[i].id.clone()).collect())
+}
+
+/// Compute a deterministic topological ordering from `prereqs[node] = [prerequisites]`,
+/// or return `Error::Invalid` naming a cycle when one exists.
+fn topological_order(
+    len: usize,
+    prereqs: &[Vec<usize>],
+    label: impl Fn(usize) -> String,
+) -> Result<Vec<usize>> {
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); len];
+    let mut in_degree: Vec<usize> = vec![0; len];
+    for (node, deps) in prereqs.iter().enumerate() {
+        in_degree[node] = deps.len();
+        for &dep in deps {
+            dependents[dep].push(node);
+        }
+    }
+    let mut ready: BTreeSet<usize> = (0..len).filter(|&i| in_degree[i] == 0).collect();
+    let mut order = Vec::with_capacity(len);
+    while let Some(u) = ready.pop_first() {
+        order.push(u);
+        for &v in &dependents[u] {
+            in_degree[v] -= 1;
+            if in_degree[v] == 0 {
+                ready.insert(v);
+            }
+        }
+    }
+    if order.len() != len {
+        let cycle = trace_cycle(prereqs, &in_degree)
+            .into_iter()
+            .map(label)
+            .collect::<Vec<_>>()
+            .join(" -> ");
+        return Err(Error::Invalid(format!(
+            "task dependency cycle detected: {cycle}"
+        )));
+    }
+    Ok(order)
+}
+
+/// Trace one concrete cycle among nodes still blocked after Kahn's pass.
+fn trace_cycle(prereqs: &[Vec<usize>], in_degree: &[usize]) -> Vec<usize> {
+    let n = prereqs.len();
+    let mut state = vec![0u8; n]; // 0 = unvisited, 1 = on stack, 2 = done
+    let mut stack = Vec::new();
+
+    fn dfs(
+        u: usize,
+        prereqs: &[Vec<usize>],
+        in_degree: &[usize],
+        state: &mut [u8],
+        stack: &mut Vec<usize>,
+    ) -> Option<Vec<usize>> {
+        state[u] = 1;
+        stack.push(u);
+        for &v in &prereqs[u] {
+            if in_degree[v] == 0 {
+                continue;
+            }
+            if state[v] == 1 {
+                let pos = stack.iter().position(|&x| x == v).unwrap_or(0);
+                let mut cycle = stack[pos..].to_vec();
+                cycle.push(v);
+                return Some(cycle);
+            }
+            if state[v] == 0
+                && let Some(cycle) = dfs(v, prereqs, in_degree, state, stack)
+            {
+                return Some(cycle);
+            }
+        }
+        stack.pop();
+        state[u] = 2;
+        None
+    }
+
+    for i in 0..n {
+        if in_degree[i] > 0
+            && state[i] == 0
+            && let Some(cycle) = dfs(i, prereqs, in_degree, &mut state, &mut stack)
+        {
+            return cycle;
+        }
+    }
+    (0..n).filter(|&i| in_degree[i] > 0).collect()
 }
 
 /// What a worker should know beyond its task: the files to read first and
@@ -1388,4 +2181,144 @@ pub(super) fn task_context(read_first: &[String], notes: &str) -> String {
         parts.push(format!("Plan notes: {}", notes.trim()));
     }
     clip(&parts.join("\n"), 8_000).to_string()
+}
+
+#[cfg(test)]
+mod dependency_tests {
+    use super::{valid_drafts, validate_task_graph};
+    use crate::engine::{PlannedTask, TaskDraft};
+    use crate::types::{TaskStatus, ThreadFlowTask};
+    use chrono::Utc;
+
+    fn draft(key: &str, title: &str, file: &str, deps: &[&str]) -> PlannedTask {
+        PlannedTask {
+            task: TaskDraft {
+                key: key.into(),
+                title: title.into(),
+                description: format!("work on {file}"),
+                owned_files: vec![file.into()],
+                depends_on: deps.iter().map(|s| (*s).into()).collect(),
+            },
+            ..PlannedTask::default()
+        }
+    }
+
+    fn task(id: &str, seq: usize, title: &str, deps: &[&str]) -> ThreadFlowTask {
+        let now = Utc::now();
+        ThreadFlowTask {
+            id: id.into(),
+            run_id: "run-1".into(),
+            seq,
+            title: title.into(),
+            description: String::new(),
+            owned_files: vec![format!("{id}.rs")],
+            status: TaskStatus::Pending,
+            assigned_provider: None,
+            assigned_model: None,
+            assigned_session_id: None,
+            worktree_path: None,
+            required_skills: Vec::new(),
+            skill_checks: Vec::new(),
+            review_notes: None,
+            fix_attempts: 0,
+            tokens_used: 0,
+            created_at: now,
+            updated_at: now,
+            context: String::new(),
+            bet: None,
+            group: String::new(),
+            depends_on: deps.iter().map(|s| (*s).into()).collect(),
+        }
+    }
+
+    #[test]
+    fn valid_drafts_resolves_keys_indexes_and_titles_and_rejects_cycles() {
+        // Schema, consumer depending on schema by key, and independent docs.
+        let drafts = vec![
+            draft("schema", "Edit schema", "schema.sql", &[]),
+            draft("consumer", "Update consumer", "consumer.rs", &["schema"]),
+            draft("docs", "Update docs", "docs.md", &[]),
+        ];
+        let valid = valid_drafts(drafts, false, false, &[]).unwrap();
+        assert!(valid[0].task.depends_on.is_empty());
+        assert_eq!(valid[1].task.depends_on, vec!["0"]);
+        assert!(valid[2].task.depends_on.is_empty());
+
+        // 2-node cycle rejected before launch.
+        let cycle_2 = vec![
+            draft("a", "Task A", "a.rs", &["b"]),
+            draft("b", "Task B", "b.rs", &["a"]),
+        ];
+        let err = valid_drafts(cycle_2, false, false, &[]).unwrap_err();
+        assert!(
+            err.public_message().contains("cycle"),
+            "{}",
+            err.public_message()
+        );
+
+        // 3-node cycle rejected before launch.
+        let cycle_3 = vec![
+            draft("a", "Task A", "a.rs", &["c"]),
+            draft("b", "Task B", "b.rs", &["a"]),
+            draft("c", "Task C", "c.rs", &["b"]),
+        ];
+        let err = valid_drafts(cycle_3, false, false, &[]).unwrap_err();
+        assert!(
+            err.public_message().contains("cycle"),
+            "{}",
+            err.public_message()
+        );
+
+        // Self-dependency rejected.
+        let self_dep = vec![draft("a", "Task A", "a.rs", &["a"])];
+        let err = valid_drafts(self_dep, false, false, &[]).unwrap_err();
+        assert!(
+            err.public_message().contains("itself"),
+            "{}",
+            err.public_message()
+        );
+
+        // Unknown dependency rejected.
+        let unknown = vec![draft("a", "Task A", "a.rs", &["missing"])];
+        let err = valid_drafts(unknown, false, false, &[]).unwrap_err();
+        assert!(
+            err.public_message().contains("unknown task"),
+            "{}",
+            err.public_message()
+        );
+    }
+
+    #[test]
+    fn validate_task_graph_orders_dag_and_rejects_cycles_and_unknown_ids() {
+        let tasks = vec![
+            task("t-consumer", 1, "Consumer", &["t-schema"]),
+            task("t-schema", 2, "Schema", &[]),
+            task("t-docs", 3, "Docs", &[]),
+        ];
+        let order = validate_task_graph(&tasks).unwrap();
+        let pos = |id: &str| order.iter().position(|x| x == id).unwrap();
+        assert!(pos("t-schema") < pos("t-consumer"));
+        assert_eq!(order.len(), 3);
+
+        // Cycle rejected.
+        let cyclic = vec![
+            task("t-1", 1, "Schema", &["t-2"]),
+            task("t-2", 2, "Consumer", &["t-1"]),
+        ];
+        let err = validate_task_graph(&cyclic).unwrap_err();
+        assert!(
+            err.public_message().contains("cycle"),
+            "{}",
+            err.public_message()
+        );
+
+        // Unknown prerequisite ID rejected.
+        let bad = vec![task("t-1", 1, "Consumer", &["t-ghost"])];
+        let err = validate_task_graph(&bad).unwrap_err();
+        assert!(
+            err.public_message().contains("unknown task"),
+            "{}",
+            err.public_message()
+        );
+    }
 }

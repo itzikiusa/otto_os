@@ -243,6 +243,7 @@ test('sidePane close and promote ask iframe guest with to: null so same-module g
     new URL('../src/lib/stores/sidePane.svelte.ts', import.meta.url),
     {
       svelte: { untrack: (fn: () => unknown) => fn() },
+      '../dialogFocus': { launcherFocusReturn: () => () => {} },
       '../router.svelte': {
         router: {
           parts: ['agents'],
@@ -314,6 +315,11 @@ test('sidePane close and promote ask native desktop guest over Rune events with 
   const listeners = new Map<string, (e: { payload: unknown }) => void>();
   const emitted: Array<{ target: unknown; event: string; payload: unknown }> = [];
   let nativeClosed = 0;
+  let restored = 0;
+  let failedDetach = false;
+  let returned = 0;
+  let updatePane!: (state: unknown) => void;
+  let receive!: (payload: unknown) => void;
   let guestAllows = false;
   const approvedRoutes: string[] = [];
 
@@ -321,6 +327,7 @@ test('sidePane close and promote ask native desktop guest over Rune events with 
     new URL('../src/lib/stores/sidePane.svelte.ts', import.meta.url),
     {
       svelte: { untrack: (fn: () => unknown) => fn() },
+      '../dialogFocus': { launcherFocusReturn: () => () => { restored++; } },
       '../router.svelte': {
         router: {
           parts: ['agents'],
@@ -336,8 +343,14 @@ test('sidePane close and promote ask native desktop guest over Rune events with 
       '../nativePaneMenu': { paneWindowMenuItems: () => [] },
       '../nativePane': {
         nativePaneAvailable: true,
-        nativePane: { close: async () => { nativeClosed += 1; } },
-        observeNativePane: () => () => {},
+        nativePane: {
+          close: async () => { nativeClosed += 1; },
+          detach: async () => { if (failedDetach) throw Error('Detached support unavailable'); },
+          return: async () => { returned++; },
+          toGuest: async () => {},
+          onHost: async (f: typeof receive) => { receive = f; return () => {}; },
+        },
+        observeNativePane: (f: typeof updatePane) => { updatePane = f; return () => {}; },
         startNativePaneState: async () => {},
       },
       '../win': { winKey: (k: string) => k },
@@ -373,7 +386,8 @@ test('sidePane close and promote ask native desktop guest over Rune events with 
         },
       },
     },
-    { window: { location: { origin: 'tauri://localhost' }, addEventListener() {}, removeEventListener() {} } },
+    { requestAnimationFrame: (f: () => void) => f(), document: {addEventListener() {}, removeEventListener() {}},
+      window: { location: { origin: 'tauri://localhost' }, addEventListener() {}, removeEventListener() {} } },
   );
 
   sidePane.route = 'vault/doc';
@@ -387,6 +401,44 @@ test('sidePane close and promote ask native desktop guest over Rune events with 
     visible: true,
   };
 
+  const stop = sidePane.listen({});
+  await flushMicro();
+  sidePane.detachPane('side');
+  await flushMicro();
+  updatePane({...sidePane.nativeState, mode: 'detached'});
+  receive({ns:SIDE_NS, type:'commands', target:'before-crash', title:'Original document', list:[{id:'save',title:'Save'}]});
+  assert.equal(sidePane.commands.length, 1);
+  assert.equal(sidePane.documentTitle, 'Original document');
+  // Lose the guest while detached. The replacement must publish its own
+  // bindings before a command can act on the recovered document.
+  updatePane({...sidePane.nativeState, child:'recovered'});
+  assert.equal(sidePane.commands.length, 0);
+  assert.equal(sidePane.documentTitle, '');
+  assert.equal(sidePane.commandTarget, '');
+  receive({ns:SIDE_NS, type:'ready', route:'vault/doc'});
+  updatePane({...sidePane.nativeState, child:'pane-child-1', mode:'attached'});
+  assert.equal(restored, 1);
+
+  const attached = sidePane.nativeState;
+  sidePane.detachPane('primary');
+  await flushMicro();
+  updatePane({...attached, mode: 'primary'});
+  sidePane.close();
+  await flushMicro();
+  assert.equal(returned, 1);
+  assert.equal(restored, 1, 'native close has not published the return yet');
+  updatePane(null);
+  updatePane(null);
+  assert.equal(restored, 2, 'restore once even with a delayed null observation');
+
+  updatePane(attached);
+  failedDetach = true;
+  sidePane.detachPane('side');
+  await flushMicro();
+  assert.equal(sidePane.returnFocus, null, 'failed detach disarms its callback');
+  assert.equal(restored, 2);
+  assert.equal(sidePane.commandTarget, '');
+  stop();
   // Declined close keeps native pane open.
   sidePane.close();
   await flushMicro();
@@ -405,4 +457,5 @@ test('sidePane close and promote ask native desktop guest over Rune events with 
   assert.equal(nativeClosed, 1);
   assert.equal(sidePane.route, null);
   assert.deepEqual(approvedRoutes, ['vault/doc']);
+  assert.equal(restored, 2, 'closing an attached pane cannot replay a failed detach');
 });

@@ -4,7 +4,7 @@
   // from the forge's collaborators; free text when that lookup fails), then
   // one confirm that names who is added and who is removed before anything is
   // sent — the forge notifies the people added (outward-facing).
-  import { onDestroy } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -16,6 +16,8 @@
   import { focusFirstField } from '../../lib/inlineEdit';
   import { announceShown } from '../../lib/announce.svelte';
   import { reviewerEdit, reviewerEditWhat, reviewerEditWho } from './pr-reviewers-edit';
+  import PrReviewerRecipientsPreview from './PrReviewerRecipientsPreview.svelte';
+  import { getForgeReviewCapabilities, previewReviewerNotificationRecipients, verifyReviewerUpdateRevision } from './prForgeGovernance';
 
   interface Props {
     repoId: string;
@@ -25,10 +27,15 @@
     /** "repo on GitHub · PR #N “title”" */
     where: string;
     providerName: string;
+    provider?: string | null;
+    remoteUrl?: string | null;
+    gitlabApiBaseUrl?: string | null;
+    prAuthor?: string | null;
+    headSha?: string | null;
     onsaved: () => void;
     onclose: () => void;
   }
-  let { repoId, number, current, where, providerName, onsaved, onclose }: Props = $props();
+  let { repoId, number, current, where, providerName, provider = null, remoteUrl = null, gitlabApiBaseUrl = null, prAuthor = null, headSha = null, onsaved, onclose }: Props = $props();
 
   let removed = $state.raw<string[]>([]);
   const removedSet = $derived(new Set(removed));
@@ -71,24 +78,83 @@
     removed = removedSet.has(name) ? removed.filter((r) => r !== name) : [...removed, name];
   };
   const edit = $derived(reviewerEdit(current, added, removed));
+  const initialHeadSha = untrack(() => headSha);
+  const forgeCaps = $derived(
+    getForgeReviewCapabilities({
+      provider: provider ?? providerName.toLowerCase(),
+      remoteUrl,
+      gitlabApiBaseUrl,
+      headSha,
+    }),
+  );
+  const recipientsPreview = $derived(
+    previewReviewerNotificationRecipients({ requestedReviewers: edit?.add ?? [], prAuthor, headSha: initialHeadSha }),
+  );
 
   async function save(): Promise<void> {
     if (!edit || busy) return;
+    if (!forgeCaps.reviewRequestsAvailable) return;
     const targetRepo = repoId;
     const targetNum = number;
     const snapshot = edit;
-    const ok = await confirmOutward({
-      verb: 'Update reviewers',
-      title: `Update the reviewers of PR #${targetNum}?`,
-      where,
-      what: reviewerEditWhat(snapshot),
-      who: reviewerEditWho(snapshot, providerName),
-    });
-    if (!ok || destroyed || busy || repoId !== targetRepo || number !== targetNum) return;
+    let confirmedHead = headSha ?? initialHeadSha ?? null;
+
+    // Loop confirmation if the PR head moves while the dialog is open (OT-14.09).
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const revCheck =
+        confirmedHead
+          ? verifyReviewerUpdateRevision(
+              previewReviewerNotificationRecipients({
+                requestedReviewers: snapshot.add ?? [],
+                prAuthor,
+                headSha: attempt === 0 ? initialHeadSha : confirmedHead,
+              }),
+              headSha,
+            )
+          : null;
+      const revNote = revCheck?.needsReconfirmation ? `\n${revCheck.headline}: ${revCheck.detail}` : '';
+      const whoSuffix =
+        recipientsPreview.summary
+          ? ` (${recipientsPreview.summary})`
+          : '';
+      const ok = await confirmOutward({
+        verb: revCheck?.needsReconfirmation ? revCheck.confirmLabel : 'Update reviewers',
+        title: `Update the reviewers of PR #${targetNum}?`,
+        where,
+        what: `${reviewerEditWhat(snapshot)}${revNote}`,
+        who: `${reviewerEditWho(snapshot, providerName)}${whoSuffix}`,
+      });
+      if (!ok || destroyed || busy || repoId !== targetRepo || number !== targetNum) return;
+
+      // Revalidate headSha AFTER awaiting confirmation (OT-14.09): if a push
+      // landed while the dialog was open, repeat confirmation against the new SHA.
+      const liveAfterConfirm = headSha ?? null;
+      if (
+        confirmedHead &&
+        liveAfterConfirm &&
+        confirmedHead.trim().toLowerCase() !== liveAfterConfirm.trim().toLowerCase()
+      ) {
+        if (attempt === 2) {
+          error = 'The pull request keeps changing. Review the latest revision and try again.';
+          return;
+        }
+        confirmedHead = liveAfterConfirm;
+        continue;
+      }
+      confirmedHead = liveAfterConfirm ?? confirmedHead;
+      break;
+    }
+
     busy = true;
     error = null;
     try {
-      await api.put(`/repos/${encodeURIComponent(targetRepo)}/prs/${encodeURIComponent(String(targetNum))}/reviewers`, snapshot);
+      await api.put(
+        `/repos/${encodeURIComponent(targetRepo)}/prs/${encodeURIComponent(String(targetNum))}/reviewers`,
+        {
+          ...snapshot,
+          ...(confirmedHead ? { expected_head_sha: confirmedHead } : {}),
+        },
+      );
       if (destroyed) return;
       toasts.success('Reviewers updated', `PR #${targetNum}`);
       onsaved();
@@ -137,12 +203,20 @@
         {/each}
       </div>
     {/if}
+    <PrReviewerRecipientsPreview
+      requestedReviewers={edit?.add ?? []}
+      {prAuthor}
+      provider={provider ?? providerName.toLowerCase()}
+      {remoteUrl}
+      {gitlabApiBaseUrl}
+      {headSha}
+    />
     {#if error}<p class="err" use:announceShown={{ text: `Couldn’t update the reviewers. ${error}`, assertive: true }}>Couldn’t update the reviewers. {error}</p>{/if}
   </div>
   {#snippet footer()}
     <div class="rv-foot">
       <button class="btn ghost" disabled={busy} onclick={onclose}>Cancel</button>
-      <button class="btn primary" disabled={busy || !edit} onclick={save} data-testid="pr-reviewers-save">
+      <button class="btn primary" disabled={busy || !edit || !forgeCaps.reviewRequestsAvailable} onclick={save} data-testid="pr-reviewers-save">
         {busy ? 'Saving…' : 'Save to ' + providerName}
       </button>
     </div>

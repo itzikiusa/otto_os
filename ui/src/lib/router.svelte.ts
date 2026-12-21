@@ -12,7 +12,8 @@ import { winKey } from './win';
 import { lsGet, lsSet } from './storage';
 import { isEmbedded, isNativePane, nativePaneContext, paneModule } from './desktop';
 import { captureRoomInvite } from './rooms/invites';
-import { parsePairRoute, savePairState } from './phonePair';
+import { capturePhoneRoute } from './phoneRoute';
+import { savePairState, type HandoffBinding } from './phone/pairState';
 import { activeNavId, moduleHome } from './sidebar';
 import { ephemeralHash as ephemeralRoute, knownHash, knownRoute, parseResumePoints, renamedRoute } from './routeKeys';
 
@@ -176,6 +177,8 @@ export type RoutePrepare = (parts: readonly string[]) => Promise<void> | null;
 class Router {
   /** path segments after '#/', e.g. ['git', '01H...', 'pr', '7'] */
   parts: string[] = $state([]);
+  /** Task coordinates for the current landing only. Never a source of authority. */
+  phoneHandoff: HandoffBinding | null = $state.raw(null);
   /** The route the router is holding for while its page chunk loads (see
    *  {@link setPrepare}), else null. The sidebar shows it as pending after a
    *  short delay (perf F7) — on a slow link a tap otherwise did nothing
@@ -340,15 +343,12 @@ class Router {
       }
     }
 
-    // Phone pairing `#/pair/<code>[/<next…>]`: keep the one-time code (and
-    // the validated landing route) tab-scoped, then strip both from the URL
-    // and history like a share token. A malformed code leaves `#/pair`, whose
-    // page explains that the QR must be scanned again.
-    if (parts[0] === 'pair' && parts.length >= 2) {
-      const pair = parsePairRoute(parts);
-      if (pair) savePairState({ code: pair.code, next: pair.next });
-      history.replaceState(null, '', '#/pair');
-      parts = ['pair'];
+    // Strip QR credentials and task metadata before session lookup and history.
+    const phone = capturePhoneRoute(raw, parts, savePairState);
+    this.phoneHandoff = phone?.handoff ?? null;
+    if (phone) {
+      history.replaceState(null, '', '#/' + phone.route);
+      parts = phone.route.split('/');
     }
 
     // Task 3.1: share route `#/s/<sessionId>/<token>` — capture the token
@@ -736,6 +736,10 @@ class Router {
     const here = this.aligned && (history.state as { ottoIdx?: unknown } | null)?.ottoIdx === this.index;
     if (here && this.index > 0 && this.stack[this.index - 1] === this.toHash(path)) history.back();
     else this.replace(path);
+  }
+
+  get canGoForward(): boolean {
+    return this.stack.some((route, index) => index > this.index && !this.claimed(route));
   }
 
   forward(): void {

@@ -10,6 +10,8 @@ pub mod jupyter_kernel;
 pub mod kernelspecs;
 #[cfg(test)]
 mod live_tests;
+pub mod notebook_diagnostics;
+pub mod reproducibility;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -30,6 +32,20 @@ use self::kernelspecs::{JupyterSpec, KernelLaunch};
 use crate::types::{IdeMlAcceleratorInfo, IdeTargetSpec};
 
 pub use self::kernelspecs::{discover_kernels, record_kernel_trust, DiscoveredKernel};
+pub use self::notebook_diagnostics::{
+    analyze_notebook_cell_dependencies, find_invalidated_notebook_cells,
+    preview_embedded_output_size, strip_selected_notebook_outputs,
+    summarize_kernel_ownership_and_pressure, ActiveKernelOwnershipInput, ActiveKernelOwnershipRow,
+    CellOutputSizeEntry, CellSymbolDependency, InvalidatedCellEntry, KernelMemoryPressureLevel,
+    KernelOwnershipPressureReport, NotebookInvalidationReport, NotebookOutputSizePreview,
+    NotebookOutputStripResult, OutputBloatRisk, OutputStripSelection, DEFAULT_OVERSIZED_CELL_BYTES,
+};
+pub use self::reproducibility::{
+    analyze_execution_order_from_ipynb, verify_reproducibility,
+    verify_reproducibility_with_factory, CellReplayResult, CellReplayStatus, CleanReplayFactory,
+    CleanReplaySession, ExecutionOrderIssue, ReplayCellOutput, ReplayFuture,
+    ReproducibilityOptions, ReproducibilityReport, ReproducibilityVerdict,
+};
 
 const MAX_ACTIVE_KERNELS: usize = 12;
 const DEFAULT_CELL_TIMEOUT_SECS: u64 = 120;
@@ -828,6 +844,126 @@ impl NotebookManager {
         Ok(proc.session_id.clone())
     }
 
+    /// Verify notebook reproducibility top-to-bottom in a fresh, isolated clean
+    /// kernel before sharing/exporting. Never mutates the original `.ipynb`, its
+    /// saved outputs, or any live interactive kernel slot held by this manager.
+    pub async fn verify_reproducibility(
+        &self,
+        raw_ipynb: &str,
+        cwd: &str,
+        interpreter: &str,
+        env: &BTreeMap<String, String>,
+        options: ReproducibilityOptions,
+    ) -> Result<ReproducibilityReport> {
+        verify_reproducibility(raw_ipynb, cwd, interpreter, env, options).await
+    }
+
+    /// Collect live ownership, idle age, and observed process RSS for every active
+    /// notebook kernel slot (OT-17.23).
+    pub fn active_kernel_ownership(
+        &self,
+        filter_owner: Option<&str>,
+    ) -> Vec<notebook_diagnostics::ActiveKernelOwnershipInput> {
+        let entries: Vec<(KernelKey, KernelSlot)> = {
+            let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .iter()
+                .filter(|(k, _)| filter_owner.is_none_or(|o| k.owner == o))
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect()
+        };
+        let mut out = Vec::with_capacity(entries.len());
+        for (key, slot) in entries {
+            let idle_secs = slot.last_used().elapsed().as_secs();
+            if let Ok(j_guard) = slot.jupyter.try_lock() {
+                if let Some(jk) = j_guard.as_ref() {
+                    let st = jk.status();
+                    let pid = jk.pid();
+                    let rss_bytes = if pid > 0 {
+                        read_process_rss_bytes(pid)
+                    } else {
+                        0
+                    };
+                    // Use the unique runtime session ID (not the shared kernelspec ID) so two
+                    // notebooks using the same kernelspec never collide (OT-17.23).
+                    let unique_kernel_id = if jk.session_id.trim().is_empty() {
+                        format!(
+                            "{}:{}:{}:{}",
+                            jk.kernel_id, key.owner, key.project_key, key.notebook_path
+                        )
+                    } else {
+                        jk.session_id.clone()
+                    };
+                    out.push(notebook_diagnostics::ActiveKernelOwnershipInput {
+                        kernel_id: unique_kernel_id,
+                        owner: key.owner.clone(),
+                        project_key: key.project_key.clone(),
+                        notebook_path: key.notebook_path.clone(),
+                        config_id: jk.kernel_id.clone(),
+                        config_name: jk.display_name.clone(),
+                        language: "python".to_string(),
+                        interpreter: jk.display_name.clone(),
+                        state: st.state,
+                        pid: (pid > 0).then_some(pid),
+                        rss_bytes,
+                        idle_secs,
+                    });
+                    continue;
+                }
+            }
+            let pid = slot.pid.load(Ordering::Acquire);
+            let (config_id, config_name, interpreter, state) = match slot.proc.try_lock() {
+                Ok(p_guard) => match p_guard.as_ref() {
+                    Some(kp) => (
+                        kp.session_id.clone(),
+                        format!("Built-in ({})", kp.interpreter),
+                        kp.interpreter.clone(),
+                        "idle".to_string(),
+                    ),
+                    None if pid > 0 => (
+                        format!(
+                            "builtin:{pid}:{}:{}:{}",
+                            key.owner, key.project_key, key.notebook_path
+                        ),
+                        "Built-in Python".to_string(),
+                        "python3".to_string(),
+                        "starting".to_string(),
+                    ),
+                    None => continue,
+                },
+                Err(_) => (
+                    format!(
+                        "builtin:{pid}:{}:{}:{}",
+                        key.owner, key.project_key, key.notebook_path
+                    ),
+                    "Built-in Python".to_string(),
+                    "python3".to_string(),
+                    "busy".to_string(),
+                ),
+            };
+            let rss_bytes = if pid > 0 {
+                read_process_rss_bytes(pid)
+            } else {
+                0
+            };
+            out.push(notebook_diagnostics::ActiveKernelOwnershipInput {
+                kernel_id: config_id.clone(),
+                owner: key.owner,
+                project_key: key.project_key,
+                notebook_path: key.notebook_path,
+                config_id,
+                config_name,
+                language: "python".to_string(),
+                interpreter,
+                state,
+                pid: (pid > 0).then_some(pid),
+                rss_bytes,
+                idle_secs,
+            });
+        }
+        out
+    }
+
     pub async fn shutdown_session(&self, owner: &str, project_key: &str, notebook_path: &str) {
         let key = KernelKey::new(owner, project_key, notebook_path);
         if let Some(slot) = self.remove_slot(&key) {
@@ -884,6 +1020,43 @@ impl NotebookManager {
         guard.insert(key.clone(), Arc::clone(&fresh));
         Ok(fresh)
     }
+}
+
+#[allow(clippy::disallowed_methods)] // lightweight RSS probe for active kernel pressure telemetry
+fn read_process_rss_bytes(pid: u32) -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(statm) = std::fs::read_to_string(format!("/proc/{pid}/statm")) {
+            if let Some(pages) = statm
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                return pages.saturating_mul(4096);
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(output) = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid.to_string()])
+            .output()
+        {
+            if output.status.success() {
+                if let Ok(kb) = String::from_utf8_lossy(&output.stdout)
+                    .trim()
+                    .parse::<u64>()
+                {
+                    return kb.saturating_mul(1024);
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
+    0
 }
 
 fn clear_slot_kernel(slot: &KernelSlotInner, slot_guard: &mut Option<KernelProc>) {

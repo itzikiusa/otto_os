@@ -1,8 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { test, expect, type Page } from '@playwright/test';
 import { apiCtx } from './seed';
 
@@ -19,6 +19,9 @@ const FILES = [
   'AGENTS.md', 'CLAUDE.md', 'Cargo.toml', 'ui/package.json', 'ui/vite.config.ts', 'crates/ottod/src/main.rs',
   'docs/RELEASE.md', 'ui/src/App.svelte', 'scripts/check.sh', 'rust-toolchain.toml', 'deny.toml',
 ];
+// Keep cleanup bound to the exact directory created here. beforeAll can
+// fail at any point, including before Git has created the project folder.
+let fixtureDir = '';
 let root = '';
 let projectId = '';
 let otherRoot = '';
@@ -28,14 +31,16 @@ const OTTO = `Otto clone ${stamp}`;
 const OTHER = `Other clone ${stamp}`;
 
 test.beforeAll(async () => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), 'otto-e2e-named-tabs-')));
-  execFileSync('git', ['clone', '--quiet', '--depth', '1', `file://${fileURLToPath(new URL('../..', import.meta.url))}`, join(root, 'otto')]);
-  root = join(root, 'otto');
+  const source = fileURLToPath(new URL('../..', import.meta.url));
+  const checkout = execFileSync('git', ['-C', source, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim();
+  fixtureDir = mkdtempSync(join(realpathSync(tmpdir()), 'otto-e2e-named-tabs-'));
+  root = join(fixtureDir, 'otto');
+  execFileSync('git', ['clone', '--quiet', '--depth', '1', pathToFileURL(checkout).href, root]);
   const { ctx, base } = await apiCtx();
   projectId = `proj-e2e-tabs-${stamp}`;
   const resp = await ctx.post(`${base}/api/v1/ide/projects`, { data: { id: projectId, name: OTTO, primary_root: root, folders: [root], pinned: true } });
   expect(resp.ok()).toBe(true);
-  otherRoot = join(root, '..', 'other');
+  otherRoot = join(fixtureDir, 'other');
   mkdirSync(otherRoot);
   writeFileSync(join(otherRoot, 'README.md'), '# other\n');
   const other = await ctx.post(`${base}/api/v1/ide/projects`, { data: { name: OTHER, primary_root: otherRoot, folders: [otherRoot], pinned: true } });
@@ -44,7 +49,8 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(() => {
-  if (root) rmSync(resolve(root, '..'), { recursive: true, force: true });
+  if (fixtureDir) rmSync(fixtureDir, { recursive: true, force: true });
+  fixtureDir = '';
 });
 
 test.beforeEach(async ({ page }, info) => {
@@ -94,8 +100,8 @@ async function expectRestored(page: Page, want: Strip, reads: string[]): Promise
   expect(hidden[0] ?? '').toMatch(/main\.rs$/);
 }
 
-/** A tree row (the IDE shows `/private/var` as `/var`). */
-const row = (page: Page, path: string) => page.locator(`[data-tree-key="${path.replace(/^\/private(?=\/var\/)/, '')}"]`);
+/** A tree row (the IDE folds the macOS /private aliases for var and tmp). */
+const row = (page: Page, path: string) => page.locator(`[data-tree-key="${path.replace(/^\/private(?=\/(?:var|tmp)\/)/, '')}"]`);
 
 async function pickProject(page: Page, name: string): Promise<void> {
   await page.getByTestId('ide-target-switcher').click();
@@ -157,6 +163,9 @@ test('the tree keeps its scroll after a switch back and a reload (no auto-reveal
   await page.evaluate((p) => { location.hash = `#/ide?file=${encodeURIComponent(p)}`; }, join(root, 'crates/ottod/src/main.rs'));
   await expect(tab(page, 'main.rs')).toHaveClass(/active/, { timeout: 15_000 });
   await expect(editor(page)).toContainText(firstLine('crates/ottod/src/main.rs'));
+  // Automatic reveal defaults to off. Reveal main.rs once so closing its
+  // directory and restoring the saved scroll are deliberate user actions.
+  await page.getByTestId('ide-tree-select-opened-file').click();
   const ottod = row(page, join(root, 'crates/ottod'));
   // The new tab's reveal may still be opening folders: retry until crates/ is open, ottod/ shut.
   await expect(async () => {
@@ -173,6 +182,7 @@ test('the tree keeps its scroll after a switch back and a reload (no auto-reveal
   await page.waitForTimeout(500); // ui-guards: allow — let the scroll offset be recorded
 
   await pickProject(page, OTHER);
+  await page.getByTestId('ide-tree-select-opened-file').click();
   await expect(row(page, join(otherRoot, 'README.md'))).toBeVisible({ timeout: 15_000 });
   await pickProject(page, OTTO);
   await expect(tab(page, 'main.rs')).toHaveClass(/active/, { timeout: 15_000 });

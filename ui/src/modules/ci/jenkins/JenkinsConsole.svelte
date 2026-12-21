@@ -8,7 +8,9 @@
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import EnvBadge from '../../../lib/components/EnvBadge.svelte';
-  import Icon from '../../../lib/components/Icon.svelte';
+  import { JobRename } from './jobRename.svelte';
+  import JenkinsJobError from './JenkinsJobError.svelte';
+  import JenkinsJobNotices from './JenkinsJobNotices.svelte';
   import ListDetail from '../../../lib/components/side/ListDetail.svelte';
   import type { MenuItem } from '../../../lib/contextmenu.svelte';
   import { auth } from '../../../lib/stores/auth.svelte';
@@ -20,7 +22,7 @@
   import { toastError } from '../../../lib/toastError';
   import { copyWithToast } from '../../../lib/clipboard';
   import { openExternal } from '../../../lib/external';
-  import { announce, announceShown } from '../../../lib/announce.svelte';
+  import { announce } from '../../../lib/announce.svelte';
   import { pollWhileVisible, type Poller } from '../../../lib/poll';
   import { usePageActive } from '../../../lib/pageActive.svelte';
   const isPageActive = usePageActive();
@@ -85,6 +87,7 @@
   let selected = $state<string | null>(null);
   let jobView = $state.raw<JenkinsJobViewExt | null>(null);
   let jobError = $state('');
+  const rename = new JobRename();
   const freshJob = (id: string, full: string) => (p: Promise<JenkinsJobViewExt>) => treeStore.follow(p, (v) => { if (mounted && ctrl.id === id && selected === full) { jobView = v; keepJob(mem, full, v); } }); // a saved copy's Jenkins answer, in place
   let canBuildRetrying = $state(false);
   let buildTab = $state<JenkinsBuildTab>('log');
@@ -148,6 +151,12 @@
       { id: 'ci.find-builds', title: 'Find builds…', group: 'CI/CD', keywords: 'jenkins search build version branch commit parameter person', run: () => (findQuery = pane.filter.trim()) },
     ]),
   );
+
+  $effect(() => {
+    void selected;
+    void ctrlKey;
+    untrack(() => rename.clear());
+  });
 
   // Mount or a controller switch restores its kept view: from page memory (painted at once, refreshed after the frame), else the saved place, else landing.
   $effect(() => {
@@ -294,7 +303,12 @@
         void openBuild(n, true, restoring);
       }
     } catch (e) {
-      if (mounted && ctrl.id === id && selected === full) jobError = loadErrorText(e);
+      if (mounted && ctrl.id === id && selected === full) {
+        jobError = loadErrorText(e);
+        const revision = buildStore.view?.detail.revision ?? historyStore.recent?.rows.find((r) => r.commit)?.commit;
+        const savedBuild = pick ?? buildStore.number ?? undefined;
+        void rename.probe(id, full, revision, () => mounted && ctrl.id === id && selected === full, savedBuild);
+      }
     }
   }
 
@@ -655,37 +669,19 @@
         {:else if !selected}
           <EmptyState variant="page" icon="pipeline" title="Pick a job" body="Choose a job in the list to see its builds." />
         {:else if jobError && !buildStore.view}
-          <LoadState variant="page" empty what={selected} error={jobError} onretry={() => void loadJob(buildStore.number ?? undefined, false, false)} />
+          <JenkinsJobError
+            {rename} {selected} {jobError} {selectJob}
+            onretry={() => void loadJob(buildStore.number ?? undefined, false, false)}
+          />
         {:else if !jobView && !buildStore.view}
           <LoadState variant="page" empty what={selected} loading />
         {:else}
-          {#if note}
-            <p class="queued" data-testid="jk-note"><Icon name="info" size={13} /> <span>{note}</span></p>
-          {/if}
-          {#if jobError && buildStore.view}
-            <div class="inline-banner" data-testid="jk-job-error-banner">
-              <LoadState variant="compact" what="the build list" error={jobError} empty={false} onretry={() => void loadJob(buildStore.number ?? undefined, false, true)} />
-            </div>
-          {/if}
-          {#if canEdit && jobView?.can_build_error}
-            <div class="inline-banner" data-testid="jk-canbuild-error">
-              <LoadState variant="compact" what="Build permission" loading={canBuildRetrying} error={canBuildRetrying ? '' : jobView.can_build_error} empty={false} onretry={() => void retryCanBuild()} />
-            </div>
-          {/if}
-          {#if buildStore.missed > 0 && buildStore.view}
-            <p class="queued" title={buildStore.missedError} use:announceShown={{ text: `Reconnecting to ${ctrl.name}` }} data-testid="jk-reconnecting"><span class="spinner" style:--spinner-size="12px" aria-hidden="true"></span> Reconnecting to {ctrl.name}… The build below is as of the last answer.</p>
-          {/if}
-          {#if visibleQueued}
-            <p class="queued" data-testid="jk-queued">
-              <Icon name="clock" size={13} />
-              {#if visibleQueued.timedOut}
-                <span>Still queued after 10 min ({visibleQueued.state.why ?? 'waiting for an executor'}).</span>
-                <button type="button" class="btn link small" onclick={() => follow(visibleQueued.job, visibleQueued.queueId, visibleQueued.controllerId)}>Check again</button>
-              {:else}
-                <span>Queued: {visibleQueued.state.why ?? 'waiting for an executor'}</span>
-              {/if}
-            </p>
-          {/if}
+          <JenkinsJobNotices
+            {note} {jobError} {jobView} {ctrl} {buildStore}
+            {canEdit} {canBuildRetrying} {retryCanBuild}
+            {visibleQueued} {follow}
+            onretry={() => void loadJob(buildStore.number ?? undefined, false, true)}
+          />
           {#if jobView && jobView.builds.length === 0 && buildStore.number === null}
             {#if !visibleQueued}
               <EmptyState
@@ -774,10 +770,15 @@
 {/if}
 {#if popAnchor && (statusStore.status || statusStore.error)}
   <QueuePopover
+    controller={ctrl.id}
+    controllerName={ctrl.name}
+    controllerEnv={ctrl.environment}
     status={statusStore.status}
     loading={statusStore.loading}
     error={statusStore.error}
     onretry={() => void statusStore.load(ctrl.id, true, isCtrl(ctrl.id))}
+    onopenbuild={(j, n) => void selectJob(j, n)}
+    oncancelled={() => void statusStore.load(ctrl.id, true, isCtrl(ctrl.id))}
     onmorequeue={() => void statusStore.loadMore(ctrl.id, 'queue', isCtrl(ctrl.id))}
     onmoreagents={() => void statusStore.loadMore(ctrl.id, 'agents', isCtrl(ctrl.id))}
     loadingMore={statusStore.loadingMore}
@@ -789,7 +790,5 @@
 <style>
   .jk { display: flex; flex-direction: column; height: 100%; min-height: 0; }
   .jk.prod :global(.jk-topbar) { box-shadow: inset 0 2px 0 color-mix(in srgb, var(--danger) 60%, transparent); }
-  .inline-banner { padding: 4px 16px; border-bottom: 1px solid var(--separator); }
-  .queued { display: flex; align-items: center; gap: 6px; margin: 0; padding: 8px 16px; font-size: var(--fs-s); color: var(--text-dim); border-bottom: 1px solid var(--separator); }
   .jk :global(.bottom .action .btn) { min-block-size: 44px; }
 </style>

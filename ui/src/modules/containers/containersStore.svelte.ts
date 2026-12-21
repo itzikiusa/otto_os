@@ -1,13 +1,14 @@
 // Reactive state & actions controller for the Containers module.
 // Keeps `ContainersPage.svelte` focused on layout/chrome (<400 LOC).
 
+import type { StackProgress } from './stack-recovery';
+import { loadPruneReview, syncLifecycle } from './engine-actions';
 import { containersApi } from '../../lib/api/containers';
 import { ApiError, isAbortError, postNdjsonStream } from '../../lib/api/client';
 import { confirmer } from '../../lib/confirm.svelte';
 import { toasts } from '../../lib/toast.svelte';
 import { toastError } from '../../lib/toastError';
 import { loadErrorText } from '../../lib/loadError';
-import { formatBytes } from '../../lib/metric-format';
 import { plural } from '../../lib/plural';
 import { recallSelection, rememberSelection } from '../../lib/lastSelection';
 import type {
@@ -17,6 +18,7 @@ import type {
   ImageSummary,
   NetworkSummary,
   RuntimeStatusResp,
+  PruneScope,
   VolumeSummary,
 } from '../../lib/api/types/containers';
 import {
@@ -106,6 +108,9 @@ export class ContainersController {
   switchingContext = $state(false);
   detailRefreshTick = $state(0);
 
+  recovery = $state.raw<StackProgress | null>(null);
+  private readonly recoveries = new Map<string, AbortController>();
+
   private statusSeq = 0;
   private contextEpoch = 0;
   private containersSeq = 0;
@@ -154,6 +159,9 @@ export class ContainersController {
 
   private clearContextResources(): void {
     this.contextEpoch += 1;
+    for (const ac of this.recoveries.values()) ac.abort();
+    this.recoveries.clear();
+    this.recovery = null;
     this.busyIds = new Set();
     this.busyStacks = new Set();
     this.abortResourceLoads();
@@ -182,6 +190,9 @@ export class ContainersController {
   dispose(): void {
     this.statusSeq += 1;
     this.contextEpoch += 1;
+    for (const ac of this.recoveries.values()) ac.abort();
+    this.recoveries.clear();
+    this.recovery = null;
     this.statusAbort?.abort();
     this.statusAbort = null;
     this.pullAbort?.abort();
@@ -205,7 +216,11 @@ export class ContainersController {
   }
 
   get activeContextKey(): string {
-    return this.status ? `${this.status.active_context}::${this.status.socket_path}` : '';
+    return this.status ? this.status.target || `${this.status.active_context}::${this.status.socket_path}` : '';
+  }
+
+  get selectionKey(): string {
+    return this.status?.target ? `${SELECTION_KEY}.${this.status.target}` : SELECTION_KEY;
   }
 
   get activeContextLabel(): string {
@@ -228,7 +243,7 @@ export class ContainersController {
 
   private applyStatus(st: ContainersStatusResp): void {
     const prevKey = this.activeContextKey;
-    const nextKey = `${st.active_context}::${st.socket_path}`;
+    const nextKey = st.target || `${st.active_context}::${st.socket_path}`;
     if (prevKey && prevKey !== nextKey) {
       this.clearContextResources();
     }
@@ -270,23 +285,25 @@ export class ContainersController {
     }
   }
 
-  async loadContainers(): Promise<void> {
+  async loadContainers(background = false): Promise<void> {
     this.containersAbort?.abort();
     const ac = new AbortController();
     this.containersAbort = ac;
     const seq = ++this.containersSeq;
     const epoch = this.contextEpoch;
-    this.containersLoading = true;
+    this.containersLoading = !background || this.containers.length === 0;
     this.containersError = null;
     try {
-      const resp = await containersApi.list({ all: true }, ac.signal);
+      const resp = await containersApi.list({ all: true }, ac.signal, this.activeContextKey);
       if (seq !== this.containersSeq || epoch !== this.contextEpoch || ac.signal.aborted) return;
       this.containers = resp.containers;
       this.containersTruncated = Boolean(resp.truncated);
-      const picked = pickInitialContainer(resp.containers, this.selectedId ?? recallSelection(SELECTION_KEY));
+      const picked = pickInitialContainer(resp.containers, this.selectedId ?? recallSelection(this.selectionKey));
       this.selectedId = picked;
       savedViewState.selectedId = picked;
-      if (picked) rememberSelection(SELECTION_KEY, picked);
+      // A concurrent status refresh may still reject this inventory. Never
+      // overwrite an explicit choice with a transient fallback.
+      if (picked && !recallSelection(this.selectionKey)) rememberSelection(this.selectionKey, picked);
       this.detailRefreshTick += 1;
     } catch (e) {
       if (seq !== this.containersSeq || epoch !== this.contextEpoch || ac.signal.aborted) return;
@@ -307,7 +324,7 @@ export class ContainersController {
     this.imagesLoading = true;
     this.imagesError = null;
     try {
-      const resp = await containersApi.listImages(ac.signal);
+      const resp = await containersApi.listImages(ac.signal, this.activeContextKey);
       if (seq !== this.imagesSeq || epoch !== this.contextEpoch || ac.signal.aborted) return;
       this.images = resp.images;
       this.imagesUsageUnknown = Boolean(resp.usage_unknown);
@@ -331,7 +348,7 @@ export class ContainersController {
     this.volumesLoading = true;
     this.volumesError = null;
     try {
-      const resp = await containersApi.listVolumes(ac.signal);
+      const resp = await containersApi.listVolumes(ac.signal, this.activeContextKey);
       if (seq !== this.volumesSeq || epoch !== this.contextEpoch || ac.signal.aborted) return;
       this.volumes = resp.volumes;
       this.volumesLoaded = true;
@@ -354,7 +371,7 @@ export class ContainersController {
     this.networksLoading = true;
     this.networksError = null;
     try {
-      const resp = await containersApi.listNetworks(ac.signal);
+      const resp = await containersApi.listNetworks(ac.signal, this.activeContextKey);
       if (seq !== this.networksSeq || epoch !== this.contextEpoch || ac.signal.aborted) return;
       this.networks = resp.networks;
       this.networksLoaded = true;
@@ -409,7 +426,7 @@ export class ContainersController {
   selectContainer(id: string, isPhone: boolean, tab?: ContainerDetailTab): void {
     this.selectedId = id;
     savedViewState.selectedId = id;
-    rememberSelection(SELECTION_KEY, id);
+    rememberSelection(this.selectionKey, id);
     if (tab) this.setDetailTab(tab);
     if (isPhone) this.setPhoneDetailOpen(true);
   }
@@ -419,14 +436,23 @@ export class ContainersController {
     action: ContainerLifecycleAction,
   ): Promise<void> {
     const epoch = this.contextEpoch;
+    const target = this.activeContextKey;
+    if (this.status?.target && !this.containers.some((item) => item.id === c.id)) {
+      toasts.warn('Container changed', 'Refresh and review the target again.');
+      return;
+    }
     const prompt = containerActionConfirm(c, action, this.activeContextLabel);
     if (prompt) {
-      const ok = await confirmer.ask(prompt.body, {
+      const ok = await confirmer.ask(prompt.body + `\n\nContainer ID · ${c.id}`, {
         title: prompt.title,
         confirmLabel: prompt.confirmLabel,
         danger: prompt.danger,
       });
-      if (!ok || epoch !== this.contextEpoch) return;
+      if (!ok) return;
+      if (epoch !== this.contextEpoch) {
+        toasts.warn('Docker context changed', 'Review the target again before continuing.');
+        return;
+      }
     }
 
     const nextBusy = new Set(this.busyIds);
@@ -434,26 +460,26 @@ export class ContainersController {
     this.busyIds = nextBusy;
     try {
       if (action === 'start') {
-        await containersApi.start(c.id);
+        await containersApi.start(c.id, target);
         toasts.success('Container started', c.name);
       } else if (action === 'stop') {
-        await containersApi.stop(c.id);
+        await containersApi.stop(c.id, {}, target);
         toasts.success('Container stopped', c.name);
       } else if (action === 'restart') {
-        await containersApi.restart(c.id);
+        await containersApi.restart(c.id, {}, target);
         toasts.success('Container restarted', c.name);
       } else if (action === 'pause') {
-        await containersApi.pause(c.id);
+        await containersApi.pause(c.id, target);
         toasts.success('Container paused', c.name);
       } else if (action === 'unpause') {
-        await containersApi.unpause(c.id);
+        await containersApi.unpause(c.id, target);
         toasts.success('Container resumed', c.name);
       } else if (action === 'kill') {
-        await containersApi.kill(c.id, { signal: 'SIGKILL' });
+        await containersApi.kill(c.id, { signal: 'SIGKILL' }, target);
         toasts.success('Container killed', c.name);
       } else if (action === 'remove') {
         const isRunning = c.state.toLowerCase() === 'running';
-        await containersApi.remove(c.id, { force: isRunning });
+        await containersApi.remove(c.id, { force: isRunning }, target);
         toasts.success('Container removed', c.name);
         if (epoch !== this.contextEpoch) return;
         this.invalidateUsage();
@@ -479,8 +505,17 @@ export class ContainersController {
     }
   }
 
+  cancelRecovery(project: string): void {
+    this.recoveries.get(project)?.abort();
+    this.recovery = null;
+    void this.refreshActiveTab();
+  }
+
   async handleStackAction(project: string, action: 'start' | 'stop' | 'restart'): Promise<void> {
     const epoch = this.contextEpoch;
+    if (this.busyStacks.has(project) || this.recovery) return;
+    const target = this.activeContextKey;
+    const members = this.containers.filter((c) => c.compose_project === project);
     const prompt = stackActionConfirm(
       project,
       action,
@@ -499,13 +534,18 @@ export class ContainersController {
     nextBusy.add(project);
     this.busyStacks = nextBusy;
     try {
-      const res =
-        action === 'start'
-          ? await containersApi.stackStart(project)
-          : action === 'stop'
-            ? await containersApi.stackStop(project)
-            : await containersApi.stackRestart(project);
+      const ordered = action !== 'stop' && members.length && (action === 'start' || members.some((c) => c.labels['com.docker.compose.depends_on']));
+      if (ordered && this.containersTruncated) throw new Error('Incomplete stack inventory. Refresh before starting.');
+      const ac = new AbortController();
+      this.recoveries.set(project, ac);
+      const res = ordered
+        ? await (await import('./stack-recovery')).recoverStack(containersApi, members, project, target, action === 'restart', ac.signal,
+          (progress) => { if (epoch === this.contextEpoch) this.recovery = progress; })
+        : action === 'start' ? await containersApi.stackStart(project, target)
+          : action === 'stop' ? await containersApi.stackStop(project, target)
+            : await containersApi.stackRestart(project, target);
       if (epoch !== this.contextEpoch) return;
+      if (ordered && !res.failed.length) this.recovery = null;
       this.invalidateNetworks();
       if (res.failed.length > 0) {
         toasts.warn(
@@ -520,11 +560,13 @@ export class ContainersController {
       }
       await Promise.all([this.refreshStatusOnly(), this.loadContainers()]);
     } catch (e) {
-      if (epoch === this.contextEpoch) {
+      if (epoch === this.contextEpoch && !this.recoveries.get(project)?.signal.aborted) {
+        this.recovery = null;
         toastError(`Couldn’t ${action} stack`, e);
       }
     } finally {
       if (epoch === this.contextEpoch) {
+        this.recoveries.delete(project);
         const done = new Set(this.busyStacks);
         done.delete(project);
         this.busyStacks = done;
@@ -565,7 +607,7 @@ export class ContainersController {
     };
     try {
       await postNdjsonStream(
-        '/containers/images/pull/stream',
+        `/containers/images/pull/stream?target=${encodeURIComponent(this.activeContextKey)}`,
         { reference },
         (raw) => {
           if (epoch !== this.contextEpoch || !this.pullJob) return;
@@ -597,7 +639,7 @@ export class ContainersController {
       }
       if (e instanceof ApiError && e.status === 404) {
         try {
-          const res = await containersApi.pullImage({ reference });
+          const res = await containersApi.pullImage({ reference }, this.activeContextKey);
           if (epoch !== this.contextEpoch) return;
           this.pullJob = {
             reference: res.reference,
@@ -641,55 +683,14 @@ export class ContainersController {
     this.pullJob = null;
   }
 
-  async handleSystemPrune(): Promise<void> {
+  async handleSystemPrune(scope: PruneScope = 'system'): Promise<void> {
     const epoch = this.contextEpoch;
-    const ctxLabel = this.activeContextLabel;
-    const ok = await confirmer.ask(
-      `Remove all stopped containers, unused networks, and dangling images on ${ctxLabel}? Running containers and named volumes are kept.`,
-      {
-        title: 'Prune unused container resources',
-        confirmLabel: 'Prune resources',
-        danger: true,
-      },
-    );
-    if (!ok || epoch !== this.contextEpoch) return;
-    try {
-      const res = await containersApi.systemPrune({ include_volumes: false, all_unused_images: false });
-      if (epoch !== this.contextEpoch) return;
-      const total =
-        res.containers_deleted.length +
-        res.images_deleted.length +
-        res.networks_deleted.length +
-        res.volumes_deleted.length;
-      const errors = res.errors ?? [];
-      if (errors.length > 0) {
-        const deletedNote =
-          total > 0
-            ? `Removed ${plural(total, 'item')}${res.space_reclaimed_bytes > 0 ? ` (${formatBytes(res.space_reclaimed_bytes)})` : ''}. `
-            : '';
-        toasts.warn(
-          'System prune partially completed',
-          `${deletedNote}Failed: ${errors.map((e) => `${e.phase} (${e.error})`).join(' · ')}`,
-        );
-      } else {
-        toasts.success(
-          total > 0 ? `Pruned ${plural(total, 'item')}` : 'Nothing to prune',
-          res.space_reclaimed_bytes > 0 ? `Reclaimed ${formatBytes(res.space_reclaimed_bytes)}` : undefined,
-        );
-      }
-    } catch (e) {
-      if (epoch === this.contextEpoch) {
-        toastError('Couldn’t prune container resources', e);
-      }
-    } finally {
-      if (epoch === this.contextEpoch) {
-        this.invalidateUsage(false);
-        // The container tab reuses any nonempty list on return. A prune
-        // elsewhere can remove stopped containers even on a partial failure.
-        const containers = this.activeTab !== 'containers' ? this.loadContainers() : null;
-        await Promise.all([containers, this.refreshActiveTab()]);
-      }
-    }
+    return loadPruneReview(this, scope, () => this.contextEpoch === epoch);
+  }
+
+  async updateLifecycle(since: number, refreshed: number, signal: AbortSignal) {
+    const epoch = this.contextEpoch;
+    return syncLifecycle(this, () => this.contextEpoch === epoch, since, refreshed, signal);
   }
 
   async installRuntime(startAfterInstall = true): Promise<void> {

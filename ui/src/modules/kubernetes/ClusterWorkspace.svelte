@@ -478,7 +478,7 @@
   {#snippet actions()}
     {#if pinnedActions.includes('refresh')}<button class="icon-btn" onclick={refresh} title="Refresh (r)" aria-label="Refresh" data-icon="refresh" data-label="Refresh" data-overflow="2"><Icon name="refresh" size={14} /></button>{/if}
     {#if canK9s && pinnedActions.includes('k9s')}
-      <button class="btn small" onclick={(e) => chooseK9sMode(e, cluster, (m) => void openK9s(m))} disabled={k9sOpening} title="Open k9s in a terminal (read-only on production)" data-testid="k8s-k9s-btn" data-icon="terminal" data-label="Open k9s">
+      <button class="btn small" onclick={(e) => chooseK9sMode(e, cluster, (m) => void openK9s(m))} disabled={k9sOpening} title="Open k9s with cluster-wide access (read-only on production)" data-testid="k8s-k9s-btn" data-icon="terminal" data-label="Open k9s">
         <Icon name="terminal" size={12} /> k9s
       </button>
     {/if}

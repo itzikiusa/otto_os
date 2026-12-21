@@ -16,6 +16,28 @@ import type {
 import { base64ToBytes } from '../b64';
 import { withInOrderReset } from './termFlow';
 
+export interface WsTermOverflowGap {
+  dropped_bytes: number;
+  retained_bytes: number;
+  overflow_count: number;
+}
+
+export interface WsTermWriterLease {
+  client_id: string;
+  label: string;
+  attached_at_ms: number;
+}
+
+export interface WsTermInputTrailEntry {
+  seq: number;
+  session_id: string;
+  origin: 'desktop' | 'phone' | 'room' | 'agent';
+  device_label: string | null;
+  byte_count: number;
+  preview: string;
+  timestamp_ms: number;
+}
+
 /** One decoded `/ws/term` frame. Binary frames are live PTY output or a
  *  snapshot payload; the JSON control frames keep the contract's own types
  *  (`lib/api/types`) where the contract defines one. */
@@ -24,23 +46,56 @@ export type TermFrame =
   | { type: 'output'; bytes: Uint8Array }
   /** A full rebuild: base64 `scrollback`, or a binary header's payload. A
    *  null/empty `bytes` still moves the snapshot epoch. */
-  | { type: 'snapshot'; epoch: number | null; bytes: Uint8Array | null; grid?: WsTermSnapshotGrid }
+  | {
+      type: 'snapshot';
+      epoch: number | null;
+      bytes: Uint8Array | null;
+      grid?: WsTermSnapshotGrid;
+      overflowGap?: WsTermOverflowGap;
+    }
   /** Flow-control window grant (`window` undefined = the default). */
   | { type: 'credit'; window: number | undefined }
   | { type: 'status'; status: SessionStatus | undefined }
   | { type: 'exit'; code: number }
-  | { type: 'error'; code: unknown; message: string }
+  | { type: 'error'; code: unknown; message: string; seqs?: number[]; silent?: boolean }
   /** Room relay only: this terminal stream is over for good (the shared
    *  process exited or was replaced, or this member lost access). */
   | { type: 'ended'; reason: string }
-  | WsTermGridFrame
+  /** Server write acknowledgement tied to explicit input sequence ids (OT-05.01). */
+  | { type: 'input_ack'; seq: number; seqs?: number[]; bytes: number }
+  /** Single-writer reattach offer / authority transition (OT-05.17). */
+  | {
+      type: 'writer_authority';
+      mode: 'read_write' | 'offer_read_only';
+      active_writer: WsTermWriterLease | null;
+      allow_explicit_takeover: boolean;
+    }
+  /** Single live input-origin entry broadcast across viewers (OT-05.14). */
+  | { type: 'input_origin'; entry: WsTermInputTrailEntry }
+  /** Replay of recent input-origin entries on attach/reconnect (OT-05.14). */
+  | { type: 'input_trail'; entries: WsTermInputTrailEntry[] }
+  | (WsTermGridFrame & { owner_id?: number; owner_label?: string })
   | WsTermProbeAckFrame
   | WsSearchResultFrame;
 
 /** Binary snapshot headers (perf 01 N3) waiting for their payload — the NEXT
  *  binary frame on that socket. Keyed by socket, not by component: a
  *  park/adopt can swap the handler between the header and its payload. */
-const binarySnapHeaders = new WeakMap<object, { epoch?: number; grid?: WsTermSnapshotGrid }>();
+const binarySnapHeaders = new WeakMap<
+  object,
+  { epoch?: number; grid?: WsTermSnapshotGrid; overflowGap?: WsTermOverflowGap }
+>();
+
+function parseOverflowGap(raw: unknown): WsTermOverflowGap | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const g = raw as Record<string, unknown>;
+  if (typeof g.dropped_bytes !== 'number' || g.dropped_bytes <= 0) return undefined;
+  return {
+    dropped_bytes: g.dropped_bytes,
+    retained_bytes: typeof g.retained_bytes === 'number' ? g.retained_bytes : 0,
+    overflow_count: typeof g.overflow_count === 'number' ? g.overflow_count : 1,
+  };
+}
 
 /** Decode one message from `sock`. Null for a frame with nothing to apply: a
  *  binary-snapshot header (its payload is the next binary frame, recorded
@@ -52,7 +107,13 @@ export function decodeTermFrame(ev: { data: unknown }, sock: object): TermFrame 
     const hdr = binarySnapHeaders.get(sock);
     if (hdr) {
       binarySnapHeaders.delete(sock);
-      return { type: 'snapshot', epoch: hdr.epoch ?? null, bytes, ...(hdr.grid && { grid: hdr.grid }) };
+      return {
+        type: 'snapshot',
+        epoch: hdr.epoch ?? null,
+        bytes,
+        ...(hdr.grid && { grid: hdr.grid }),
+        ...(hdr.overflowGap && { overflowGap: hdr.overflowGap }),
+      };
     }
     return { type: 'output', bytes };
   }
@@ -71,19 +132,65 @@ export function decodeTermFrame(ev: { data: unknown }, sock: object): TermFrame 
       const { cols, rows, grid_revision } = msg;
       const grid = typeof cols === 'number' && cols > 0 && typeof rows === 'number' && rows > 0 && typeof grid_revision === 'number'
         ? { cols, rows, grid_revision } : undefined;
+      const overflowGap = parseOverflowGap(msg.overflow_gap);
       if (msg.binary) {
         // Header only; the bytes are the next (binary) frame.
-        binarySnapHeaders.set(sock, { epoch, grid });
+        binarySnapHeaders.set(sock, { epoch, grid, overflowGap });
         return null;
       }
-      return { type: 'snapshot', epoch: epoch ?? null, ...(grid && { grid }), bytes: msg.data ? base64ToBytes(msg.data as string) : null };
+      return {
+        type: 'snapshot',
+        epoch: epoch ?? null,
+        ...(grid && { grid }),
+        ...(overflowGap && { overflowGap }),
+        bytes: msg.data ? base64ToBytes(msg.data as string) : null,
+      };
     }
+    case 'input_ack': {
+      if (typeof msg.seq !== 'number') return null;
+      const seqs = Array.isArray(msg.seqs)
+        ? (msg.seqs as unknown[]).filter((n): n is number => typeof n === 'number' && Number.isFinite(n) && n > 0)
+        : undefined;
+      return {
+        type: 'input_ack',
+        seq: msg.seq,
+        ...(seqs && seqs.length > 0 ? { seqs } : {}),
+        bytes: typeof msg.bytes === 'number' ? msg.bytes : 0,
+      };
+    }
+    case 'writer_authority':
+      return msg.mode === 'offer_read_only' || msg.mode === 'read_write'
+        ? {
+            type: 'writer_authority',
+            mode: msg.mode,
+            active_writer: (msg.active_writer as WsTermWriterLease | null) ?? null,
+            allow_explicit_takeover: msg.allow_explicit_takeover === true,
+          }
+        : null;
+    case 'input_origin':
+      return msg.entry && typeof msg.entry === 'object'
+        ? { type: 'input_origin', entry: msg.entry as WsTermInputTrailEntry }
+        : null;
+    case 'input_trail':
+      return Array.isArray(msg.entries)
+        ? { type: 'input_trail', entries: msg.entries as WsTermInputTrailEntry[] }
+        : null;
     case 'status':
       return { type: 'status', status: msg.status as SessionStatus | undefined };
     case 'exit':
       return { type: 'exit', code: (msg.code as number | undefined) ?? 0 };
-    case 'error':
-      return { type: 'error', code: msg.code, message: (msg.message as string | undefined) ?? '' };
+    case 'error': {
+      const seqs = Array.isArray(msg.seqs)
+        ? (msg.seqs as unknown[]).filter((n): n is number => typeof n === 'number' && Number.isFinite(n) && n > 0)
+        : undefined;
+      return {
+        type: 'error',
+        code: msg.code,
+        message: (msg.message as string | undefined) ?? '',
+        ...(seqs && seqs.length > 0 ? { seqs } : {}),
+        ...(msg.silent === true ? { silent: true } : {}),
+      };
+    }
     case 'ended':
       return { type: 'ended', reason: typeof msg.reason === 'string' ? msg.reason : 'Terminal sharing ended' };
     case 'grid':

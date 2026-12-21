@@ -29,12 +29,20 @@ it with RBAC. Plugins can be written in **any language**.
   "icon": "gauge",
   "version": "0.1.0",
   "description": "…",
-  "exec": ["node", "server.js"],   // run from the plugin dir; bind $OTTO_PLUGIN_PORT
-  "ui": "ui",                       // iframe assets dir (index.html). Omit for backend-only.
-  "health": "/health",              // health path on your server (default /health)
-  "agent_tools": false              // optional; see "Agent runs" below (default false)
+  "exec": ["node", "server.js"],
+  "ui": "ui",
+  "health": "/health",
+  "capabilities": [
+    "repos:read", "repos:prs:read", "jira:accounts:read",
+    "jira:proxy:read", "agents:run"
+  ],
+  "agent_tools": false
 }
 ```
+
+Otto runs `exec` from the plugin directory. Bind to `$OTTO_PLUGIN_PORT`.
+The `health` path defaults to `/health`. Omit `ui` for a backend-only plugin.
+Request only the host operations you use. Agent tools default to disabled.
 
 ## 2. Install / lifecycle (runtime)
 
@@ -88,13 +96,17 @@ JSON from a sidecar.
 
 ## 4. The host API (capabilities)
 
-Call back with `Authorization: Bearer $OTTO_PLUGIN_TOKEN`:
+Call back with `Authorization: Bearer $OTTO_PLUGIN_TOKEN`. List every needed
+host operation in `otto-plugin.json`. An absent or empty `capabilities` list
+grants no access. See [plugin operations](../contracts/plugin-operations.md) for the
+capability names, revocation rules and Jira request examples.
 
 | Method & path | Returns |
 |---|---|
 | `GET  $OTTO_HOST_API/repos` | `[{id,name,path,remote_url}]` (run git yourself on `path`) |
 | `GET  $OTTO_HOST_API/jira/accounts` | `[{id,label,base_url,email}]` |
-| `GET  $OTTO_HOST_API/jira/credentials?account=<id>` | `{base_url,email,token}` (call Jira yourself) |
+| `POST $OTTO_HOST_API/jira/proxy` | Send `{account,path,method?,query?,body?}` to get `{status,content_type,body}`. Otto supplies Jira authentication. |
+| `GET  $OTTO_HOST_API/jira/credentials?account=<id>` | Exports `{base_url,email,token}` only with explicit `jira:credentials`. |
 | `POST $OTTO_HOST_API/agents/run` | `{prompt,provider?,model?,cwd?}` → `{text}` (one agent turn; `provider` is `claude` or `codex`) |
 
 Store your own state under `$OTTO_PLUGIN_DATA_DIR` (files / sqlite — your choice).
@@ -127,7 +139,8 @@ window.addEventListener('message', (ev) => {
   const m = ev.data;
   if (m?.type !== 'otto:init') return;
   // m.apiBase  -> call your backend: fetch(`${m.apiBase}/metrics`, {headers:{Authorization:`Bearer ${m.token}`}})
-  // m.token    -> the user's bearer (for the gated /api/v1/plugins/<slug>/* calls)
+  // m.token    -> short-lived bearer scoped to this plugin and m.apiBase
+  // m.tokenScope is 'view' or 'edit'. m.tokenExpiresAt is the RFC 3339 expiry.
   // m.theme    -> { '--bg', '--text', '--accent', ... } CSS vars to match Otto
   // m.scheme   -> 'light' | 'dark'
   // Once the controls are mounted, before any slow requests finish:
@@ -146,14 +159,15 @@ Send only the message type. Never echo the initialization object or include
 any user data. Display loading and retry states inside the plugin while its
 own requests run.
 
-Your iframe's API calls go to `${apiBase}/<rest>` = `/api/v1/plugins/<slug>/<rest>`,
-which Otto authorizes (RBAC) and proxies to your sidecar.
+Use the supplied `apiBase` for iframe requests. It points to
+`/plugins/<slug>/api` at the daemon origin. The scoped bearer permits
+GET, HEAD and OPTIONS with view scope. All other methods require edit.
 
 ## 6. RBAC & sharing
 
-- Every `/api/v1/plugins/<slug>/*` request is gated by a **per-slug** permission:
-  **GET ⇒ view, other methods ⇒ edit**; **root bypasses**. The sidebar entry shows
-  only if the user has ≥ view.
+- The user proxy and iframe token issuer check per-plugin grants. GET needs
+  view and other methods need edit. Root bypasses the grant check. Logs and
+  sidecar restart remain root-only. The sidebar requires at least view.
 - Grant non-root users in **Settings → Users**, or:
   `PUT /api/v1/users/{id}/plugin-grants` with
   `{ "grants": [ { "feature": "<slug>", "capability": "view|edit|admin" } ] }`.

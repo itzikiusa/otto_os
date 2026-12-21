@@ -19,7 +19,19 @@
   import { buildNavTree, nextUnviewed as nextUnviewedOf, type NavDir } from './diff-pr';
   import { prFilesBridge, prFilesKey } from './prFilesBridge.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
+  import { confirmer } from '../../lib/confirm.svelte';
   import { prAgentBridge } from './pr-agent-bridge.svelte';
+  import Badge from '../../lib/components/Badge.svelte';
+  import type { FileDiff } from '../../lib/api/types';
+  import {
+    groupFilesBySubsystem,
+    identifyGeneratedAndSourcePairs,
+    loadFileGroupMode,
+    saveFileGroupMode,
+    verifySubsystemActionRevision,
+    type FileGroupMode,
+    type SubsystemGroupingResult,
+  } from './prFileGrouping';
 
   interface Props {
     repoId: string;
@@ -37,6 +49,11 @@
   function toggleHideViewed(): void {
     hideViewed = !hideViewed;
     try { localStorage.setItem(HIDE_KEY, hideViewed ? '1' : '0'); } catch { /* not persisted */ }
+  }
+  let groupMode = $state<FileGroupMode>(loadFileGroupMode());
+  function toggleGroupMode(): void {
+    groupMode = groupMode === 'subsystem' ? 'path' : 'subsystem';
+    saveFileGroupMode(groupMode);
   }
   let filter = $state('');
   const commentedOnly = $derived(prFilesBridge.commentedKey === key);
@@ -78,6 +95,21 @@
   const scoped = $derived(shown ? files.filter((f) => shown?.has(f.path)) : files);
   const limited = $derived((feed?.unfilteredCount ?? files.length) !== scoped.length);
   const viewedCount = $derived(feed ? scoped.reduce((n, f) => n + (feed.viewed.has(f.path) ? 1 : 0), 0) : 0);
+  const subsystemGrouping = $derived(
+    groupMode === 'subsystem'
+      ? groupFilesBySubsystem(scoped, {
+          headSha: feed?.headSha ?? null,
+          viewed: feed?.viewed,
+          commentCounts: feed?.commentCounts,
+        })
+      : null,
+  );
+  const generatedReport = $derived(
+    identifyGeneratedAndSourcePairs(scoped, { headSha: feed?.headSha ?? null }),
+  );
+  const generatedPairByPath = $derived(
+    new Map(generatedReport.pairs.map((p) => [p.generatedPath, p])),
+  );
 
   function open(path: string): void {
     void prFilesBridge.open(key, path);
@@ -115,22 +147,71 @@
   }
   /** The ✦ button: the picked files, else the file the reader is on. */
   const explainTarget = $derived(picked.size > 0 ? [...picked] : feed?.current ? [feed.current] : []);
-  function setAllViewed(viewed: boolean): void {
-    if (!feed) return;
-    if (feed.setAllViewed) {
-      feed.setAllViewed(viewed, scoped);
+  async function applyScopedViewed(
+    viewed: boolean,
+    capturedScope: readonly FileDiff[],
+    capturedGrouping: SubsystemGroupingResult | null,
+    capturedHead: string | null,
+  ): Promise<void> {
+    const liveFeed = feed;
+    if (!liveFeed) return;
+    const liveHead = liveFeed.headSha ?? null;
+    // OT-14.12: Check revision pin captured when the actions menu opened so a
+    // push to H2 that added new unreviewed files is never silently marked viewed.
+    const groupingToCheck =
+      capturedGrouping ??
+      groupFilesBySubsystem(capturedScope, { headSha: capturedHead });
+    if (capturedHead && liveHead && capturedHead !== liveHead) {
+      const verdict = verifySubsystemActionRevision(
+        groupingToCheck,
+        liveHead,
+        viewed ? 'marking files viewed' : 'resetting viewed marks',
+      );
+      if (verdict.needsReconfirmation) {
+        const ok = await confirmer.ask(
+          `${verdict.detail} Only the ${plural(capturedScope.length, 'file')} present at ${capturedHead.slice(0, 7)} will be updated.`,
+          {
+            title: verdict.headline,
+            confirmLabel: verdict.confirmLabel,
+            cancelLabel: 'Cancel',
+          },
+        );
+        if (!ok) return;
+      }
+    }
+    const latestFeed = feed;
+    if (!latestFeed) return;
+    const capturedPaths = new Set(capturedScope.map((f) => f.path));
+    const targetFiles = latestFeed.files.filter((f) => capturedPaths.has(f.path));
+    if (targetFiles.length === 0) return;
+    if (latestFeed.setAllViewed) {
+      latestFeed.setAllViewed(viewed, targetFiles);
       return;
     }
-    for (const f of scoped) {
-      if (feed.viewed.has(f.path) !== viewed) feed.toggleViewed(f.path);
+    for (const f of targetFiles) {
+      if (latestFeed.viewed.has(f.path) !== viewed) latestFeed.toggleViewed(f.path);
     }
   }
   function headerMenu(e: MouseEvent): void {
     if (!feed) return;
-    const allViewed = scoped.length > 0 && viewedCount === scoped.length;
+    // Snapshot scope, grouping, and revision when opening the menu (OT-14.12).
+    const capturedScope = [...scoped];
+    const capturedGrouping = subsystemGrouping;
+    const capturedHead = feed.headSha ?? null;
+    const allViewed = capturedScope.length > 0 && viewedCount === capturedScope.length;
     ctxMenu.show(e, [
-      { label: limited ? 'Mark filtered files viewed' : 'Mark all viewed', icon: 'check', disabled: scoped.length === 0 || allViewed, action: () => setAllViewed(true) },
-      { label: limited ? 'Reset viewed in filter' : 'Reset viewed', icon: 'undo', disabled: viewedCount === 0, action: () => setAllViewed(false) },
+      {
+        label: limited ? 'Mark filtered files viewed' : 'Mark all viewed',
+        icon: 'check',
+        disabled: capturedScope.length === 0 || allViewed,
+        action: () => void applyScopedViewed(true, capturedScope, capturedGrouping, capturedHead),
+      },
+      {
+        label: limited ? 'Reset viewed in filter' : 'Reset viewed',
+        icon: 'undo',
+        disabled: viewedCount === 0,
+        action: () => void applyScopedViewed(false, capturedScope, capturedGrouping, capturedHead),
+      },
     ]);
   }
   function fileMenu(e: MouseEvent, path: string): void {
@@ -175,6 +256,10 @@
         title={picked.size > 0 ? `Explain the ${plural(picked.size, 'selected file')} with the PR’s agent` : 'Explain the current file with the PR’s agent (⌘-click files to pick several)'}>
         <Icon name="sparkle" size={13} />
       </button>
+      <button class="pfp-icon" aria-pressed={groupMode === 'subsystem'} aria-label={groupMode === 'subsystem' ? 'Group files by path' : 'Group files by subsystem'}
+        title={groupMode === 'subsystem' ? 'Switch to path tree' : 'Group files by subsystem'} onclick={toggleGroupMode}>
+        <Icon name="layers" size={13} />
+      </button>
       <button class="pfp-icon" aria-pressed={hideViewed} aria-label={hideViewed ? 'Show viewed files' : 'Hide viewed files'}
         title={hideViewed ? 'Show viewed files' : 'Hide viewed files'} onclick={toggleHideViewed}>
         <Icon name={hideViewed ? 'eyeOff' : 'eye'} size={13} />
@@ -213,6 +298,34 @@
       <div class="pfp-list">
         {#if shown?.size === 0 || (commentedOnly && !files.length)}
           <p class="pfp-note">{filter ? 'No file matches.' : commentedOnly ? 'No commented files match.' : 'Every file is viewed.'}</p>
+        {:else if groupMode === 'subsystem' && subsystemGrouping}
+          <div class="pfp-subsystems" data-testid="pr-files-by-subsystem">
+            {#each subsystemGrouping.groups as grp (grp.id)}
+              <div class="pfp-sub-group">
+                <div class="pfp-sub-head">
+                  <span class="pfp-sub-name">{grp.name}</span>
+                  <span class="pfp-count">{grp.viewedCount}/{grp.files.length}</span>
+                </div>
+                {#each grp.files as f (f.path)}
+                  {@const genPair = generatedPairByPath.get(f.path) ?? null}
+                  {@const srcHint = genPair ? (genPair.matchedSourcesInPr.length > 0 ? genPair.matchedSourcesInPr.join(', ') : genPair.sourcePaths.join(', ')) : ''}
+                  <button
+                    type="button"
+                    class="pfp-sub-file"
+                    class:current={feed.current === f.path}
+                    class:viewed={feed.viewed.has(f.path)}
+                    onclick={() => open(f.path)}
+                    oncontextmenu={(e) => { e.preventDefault(); fileMenu(e, f.path); }}
+                  >
+                    <span class="pfp-sub-path mono" dir="ltr" title={srcHint ? `${f.path} ← ${srcHint}` : f.path}>
+                      {f.path}{#if srcHint}<span class="pfp-sub-src"> ← {srcHint}</span>{/if}
+                    </span>
+                    {#if genPair}<Badge tone={genPair.status === 'paired' ? 'ok' : 'warn'} label="Gen" title={srcHint ? `${genPair.status === 'paired' ? 'Source' : 'Expected source'}: ${srcHint}` : 'Generated file'} />{/if}
+                  </button>
+                {/each}
+              </div>
+            {/each}
+          </div>
         {:else}
           <DiffFileTree {tree} matchSet={shown} viewed={feed.viewed} commentCounts={feed.commentCounts} current={feed.current}
             showStatus onjump={open} ontoggleviewed={(p) => feed.toggleViewed(p)} {picked} onpick={togglePick} onfilemenu={fileMenu} />
@@ -296,6 +409,16 @@
   .pfp-filter { flex: none; padding: 0 8px 6px; display: flex; flex-direction: column; gap: 6px; }
   .pfp-commented { align-self: flex-start; }
   .pfp-list { flex: 1; min-height: 0; overflow-y: auto; padding-block-end: 6px; }
+  .pfp-subsystems { display: flex; flex-direction: column; gap: 8px; padding-inline: 8px; }
+  .pfp-sub-group { display: flex; flex-direction: column; gap: 2px; }
+  .pfp-sub-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding-block: 2px; font-size: var(--fs-xs); font-weight: 600; color: var(--text-dim); text-transform: uppercase; letter-spacing: .06em; }
+  .pfp-sub-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pfp-sub-file { display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; border: none; background: none; padding: 4px 6px; border-radius: var(--radius-s); color: var(--text); font-size: var(--fs-xs); text-align: start; cursor: pointer; }
+  .pfp-sub-file:hover { background: var(--hover); }
+  .pfp-sub-file.current { background: var(--accent-soft); color: var(--accent-text); }
+  .pfp-sub-file.viewed { color: var(--text-dim); }
+  .pfp-sub-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pfp-sub-src { color: var(--text-dim); }
   .pfp-note { margin: 0; padding: 8px 12px; font-size: var(--fs-s); color: var(--text-dim); }
   @media (pointer: coarse) {
     .pfp-head { flex-wrap: wrap; }

@@ -31,7 +31,7 @@ pub(super) fn record_settled_turn(inner: &Inner, st: &State, turn: &ProviderTurn
         return;
     };
     if let Some(usage) = settled_usage(&st.session, turn) {
-        engine.record_runtime_turn(&usage);
+        engine.record_runtime_turn_with_meta(&usage, st.session.meta.as_ref());
     }
 }
 

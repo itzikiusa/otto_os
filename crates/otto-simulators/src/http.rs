@@ -11,6 +11,7 @@ use base64::Engine;
 use otto_core::api::Problem;
 use serde::Deserialize;
 
+use crate::evidence::{SimEvidenceCaptureReq, SimReplayFixtureReq};
 use crate::types::{
     AppearanceReq, BootSimDeviceReq, CreatePortForwardReq, CreateSimDeviceReq, DeviceState,
     InputAction, InstallAppReq, LaunchAppReq, OpenSimUrlReq, OrientationReq, Platform, PortsResp,
@@ -37,6 +38,8 @@ pub fn api_router(ctx: Arc<dyn SimulatorsCtx>) -> Router {
         .route("/simulators/devices/{id}/restart", post(restart_device))
         .route("/simulators/devices/{id}/open-url", post(open_url))
         .route("/simulators/devices/{id}/screenshot", get(screenshot))
+        .route("/simulators/devices/{id}/evidence", post(capture_evidence))
+        .route("/simulators/devices/{id}/replay", post(replay_fixture))
         .route("/simulators/devices/{id}/logs", get(recent_logs))
         .route("/simulators/devices/{id}/input", post(send_input))
         .route(
@@ -270,6 +273,29 @@ async fn screenshot(
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
+}
+
+async fn capture_evidence(
+    State(ctx): State<Arc<dyn SimulatorsCtx>>,
+    Path(id): Path<String>,
+    body: Option<Json<SimEvidenceCaptureReq>>,
+) -> Response {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    match ctx.simulators().capture_evidence(&id, &req).await {
+        Ok(ev) => Json(ev).into_response(),
+        Err(e) => err_resp(e),
+    }
+}
+
+async fn replay_fixture(
+    State(ctx): State<Arc<dyn SimulatorsCtx>>,
+    Path(id): Path<String>,
+    Json(req): Json<SimReplayFixtureReq>,
+) -> Response {
+    match ctx.simulators().replay_fixture(&id, &req).await {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => err_resp(e),
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]

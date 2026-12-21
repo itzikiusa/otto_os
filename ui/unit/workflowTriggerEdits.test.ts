@@ -40,6 +40,7 @@ function panel() {
   const send = (path: string, body: any) => { requests.push({ path, body }); return result.promise; };
   const ctx = componentFunctions(new URL('../src/modules/workflows/TriggersPanel.svelte', import.meta.url),
     ['load', 'edit', 'cancelForm', 'addTrigger', 'submitTrigger', 'receiveTrigger', 'toggle', 'buildSpec', 'outwardDeliveryInfo', 'clearServerErrors', 'mapServerValidationError'], {
+      toggling: null, pendingApprovalWarning: async () => '',
       ...triggerForm, alive: true, workflowId: 'wf', editingId: null, adding: true, saving: false, draftDirty: false,
       serverFieldErrors: {}, preview: null, saveError: null, saveTransportError: null, previewTransportError: null,
       loading: false, loadError: null, ontriggers: undefined, ondraftdirty: undefined, originalRevision: undefined, baselineSig: '',

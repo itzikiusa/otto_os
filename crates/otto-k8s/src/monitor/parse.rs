@@ -260,16 +260,28 @@ fn json_path<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
 /// Apply JSON mappings to a body. A mapping whose path is missing or whose
 /// value does not parse under its unit counts as one parse error.
 pub fn parse_json(body: &str, mappings: &[Mapping]) -> Parsed {
+    parse_json_report(body, mappings, |_| {})
+}
+
+pub(super) fn parse_json_report(
+    body: &str,
+    mappings: &[Mapping],
+    mut failed: impl FnMut(&str),
+) -> Parsed {
     let mut p = Parsed::default();
     let root: Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(_) => {
             p.parse_errors += 1;
+            for m in mappings {
+                failed(&m.field);
+            }
             return p;
         }
     };
     for m in mappings {
         let Some(v) = json_path(&root, &m.field) else {
+            failed(&m.field);
             p.parse_errors += 1;
             continue;
         };
@@ -288,7 +300,10 @@ pub fn parse_json(body: &str, mappings: &[Mapping]) -> Parsed {
                     labels: BTreeMap::new(),
                     value,
                 }),
-                None => p.parse_errors += 1,
+                None => {
+                    failed(&m.field);
+                    p.parse_errors += 1;
+                }
             }
         }
     }
@@ -599,6 +614,28 @@ nan_metric NaN
         );
         assert_eq!(p.samples.len(), 0);
         assert_eq!(p.parse_errors, 3);
+    }
+
+    #[test]
+    fn json_report_marks_unreadable_fields_and_preserves_valid_samples() {
+        let mappings = ["payload.size", "missing", "ok"].map(|name| Mapping {
+            field: name.to_owned(),
+            metric: Some(name.to_owned()),
+            label: None,
+            unit: Unit::Number,
+        });
+        let mut failed = Vec::new();
+        let parsed = parse_json_report("{", &mappings, |key| failed.push(key.to_owned()));
+        assert_eq!(failed, ["payload.size", "missing", "ok"]);
+        assert_eq!(parsed.parse_errors, 1);
+        failed.clear();
+        let parsed = parse_json_report(r#"{"payload":{"size":"oops"},"ok":0}"#, &mappings, |key| {
+            failed.push(key.to_owned())
+        });
+        assert_eq!(failed, ["payload.size", "missing"]);
+        assert_eq!(parsed.parse_errors, 2);
+        assert_eq!(parsed.samples.len(), 1);
+        assert_eq!(parsed.samples[0].value, 0.0);
     }
 
     #[test]

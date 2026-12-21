@@ -32,6 +32,7 @@ pub(crate) mod rust_build_cache;
 mod rust_build_depinfo;
 pub mod session;
 pub(crate) mod session_children;
+pub mod session_diagnostics;
 pub(crate) mod session_entry;
 pub(crate) mod session_inline;
 pub(crate) mod session_inspect;
@@ -42,6 +43,7 @@ pub(crate) mod shell_bridge;
 #[cfg(unix)]
 mod shell_bridge_eval;
 mod shell_prelude;
+pub mod source_binding;
 pub(crate) mod start_error;
 pub mod wire;
 
@@ -62,7 +64,23 @@ pub use java_bridge::JavaJdwpBridgeSpec;
 pub type JavaJdbBridgeSpec = JavaJdwpBridgeSpec;
 pub use node_bridge::NodeInspectorBridgeSpec;
 pub use session::{DapManager, DapSessionResourceMetrics, DapStartContext, DapStopSignal};
+pub use session_diagnostics::{
+    annotate_db_watch_visibility, compare_stop_variables, evaluate_watch_pause_freshness,
+    explain_skipped_breakpoints, group_exceptions_by_project_frame, highlight_blocked_lock_owners,
+    link_log_line_to_stop, plan_watch_evaluation_for_step, retain_selected_watches_for_restart,
+    AdapterBreakpointResponse, AutoStepWatchBudget, BlockedLockHighlight, CapturedExceptionEvent,
+    ChangedVariableEntry, DbIsolationLevel, DbWatchTxContext, DbWatchVisibilityAnnotation,
+    DebuggerStopMarker, ExceptionFrameGroup, LogStopLink, SkippedBreakpointCategory,
+    SkippedBreakpointExplanation, StopVariableComparison, ThreadLockReport,
+    UnityDomainReloadReport, UnityDomainReloadTracker, UnityFailedBreakpointBinding,
+    WatchEvalAction, WatchEvalPlanItem, WatchExpressionItem, WatchPauseFreshness,
+};
 pub use shell_bridge::ShellBridgeSpec;
+pub use source_binding::{
+    check_before_step, load_source_at_revision, verify_source_bindings, BuildArtifactFingerprint,
+    FileBindingCheck, RebuildPrompt, SourceBindingAction, SourceBindingReport, SourceBindingStatus,
+    SourceMismatchReason, StepPreflightVerdict,
+};
 pub use wire::{DapEvent, DapMessage, DapReader, DapRequest, DapResponse, DapWriter};
 
 /// Owns background child processes, Unix process-group IDs, temp IPC dirs, and SSH tunnels.

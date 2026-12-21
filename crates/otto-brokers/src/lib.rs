@@ -14,6 +14,7 @@ mod replay;
 pub mod schema_registry;
 pub mod service;
 pub mod types;
+mod validation;
 
 pub use http::{api_router, BrokersCtx};
 pub use service::BrokersService;

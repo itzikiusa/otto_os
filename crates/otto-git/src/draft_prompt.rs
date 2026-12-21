@@ -256,6 +256,17 @@ pub fn parse_commit_draft(text: &str) -> String {
     trimmed.to_string()
 }
 
+/// Scoped result from [`pr_draft_base_scoped`] carrying the exact included and
+/// omitted path lists derived from the pinned diff before byte limits (OT-14.27).
+#[derive(Debug, Clone)]
+pub struct ScopedPrDraftBase {
+    pub prompt: String,
+    pub source: String,
+    pub base: String,
+    pub included_paths: Vec<String>,
+    pub omitted_paths: Vec<String>,
+}
+
 /// Build the base prompt from a pull request's diff. The host can add a skill
 /// before invoking the drafting provider. Returns (prompt, source, target).
 pub async fn pr_draft_base(
@@ -263,6 +274,24 @@ pub async fn pr_draft_base(
     base: Option<&str>,
     head: Option<&str>,
 ) -> otto_core::Result<(String, String, String)> {
+    let scoped = pr_draft_base_scoped(repo_path, base, head, None, None, None).await?;
+    Ok((scoped.prompt, scoped.source, scoped.base))
+}
+
+/// Build a revision-pinned, path-scoped PR draft base prompt (OT-14.27).
+///
+/// Filters the pinned diff by `included_paths` at the `git diff` layer BEFORE
+/// applying the 320 KB stdout cap and 40 KB prompt budget so an oversized
+/// omitted file alphabetically ahead of a small included file never starves the
+/// included patch. Returns the actual included and omitted path lists.
+pub async fn pr_draft_base_scoped(
+    repo_path: &str,
+    base: Option<&str>,
+    head: Option<&str>,
+    head_pin: Option<&str>,
+    included_paths: Option<&[String]>,
+    omitted_paths: Option<&[String]>,
+) -> otto_core::Result<ScopedPrDraftBase> {
     let git = crate::LocalGit::new(repo_path);
     let source = match head {
         Some(h) => h.to_string(),
@@ -270,18 +299,39 @@ pub async fn pr_draft_base(
     };
     let resolved = git.resolve_base(base).await?;
     let base = resolved.branch.as_str();
+    let diff_head = head_pin.map(str::trim).filter(|s| !s.is_empty()).or(head);
+
+    let clean_included: Vec<String> = included_paths
+        .unwrap_or(&[])
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    let path_filter = (!clean_included.is_empty()).then_some(clean_included.as_slice());
+
+    // Capture the full changed-path list on the pinned revision so actual
+    // omissions reflect every changed file excluded from the scoped diff.
+    let all_changed_paths: Vec<String> = match diff_head {
+        Some(h) => git
+            .range_diff_paths(&resolved.diff_ref, h)
+            .await
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+
     // Cap the diff fed to the drafting agent — a title/description doesn't need
-    // every line, and a huge prompt is slow + can exceed input limits. git is
-    // stopped at a bounded multiple of the cap instead of the whole patch being
-    // buffered; [`prompt_diff`] then shares the cap across files.
+    // every line, and a huge prompt is slow + can exceed input limits. Filtering
+    // by `path_filter` BEFORE the cap guarantees oversized omitted files never
+    // consume the 8 * MAX_DIFF (320 KB) budget ahead of included files.
     const MAX_DIFF: usize = 40_000;
-    let (diff, git_cut) = match head {
+    let (diff, git_cut) = match diff_head {
         Some(h) => {
-            git.range_diff_text_capped(&resolved.diff_ref, h, 8 * MAX_DIFF)
+            git.range_diff_text_capped_paths(&resolved.diff_ref, h, 8 * MAX_DIFF, path_filter)
                 .await?
         }
         None => {
-            git.diff_text_capped(Some(&resolved.diff_ref), 8 * MAX_DIFF)
+            git.diff_text_capped_paths(Some(&resolved.diff_ref), 8 * MAX_DIFF, path_filter)
                 .await?
         }
     };
@@ -305,6 +355,40 @@ pub async fn pr_draft_base(
     }
     let (diff_slice, cut, summarised) = prompt_diff(&diff, MAX_DIFF);
     let truncated = cut || git_cut;
+
+    // Extract actual paths that made it into the budgeted diff slice.
+    let mut actual_included: Vec<String> = Vec::new();
+    let mut included_seen = std::collections::HashSet::new();
+    for line in diff_slice.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            if let Some((_, b_part)) = rest.split_once(" b/") {
+                let p = b_part.trim().to_string();
+                if !p.is_empty() && !summarised.contains(&p) && included_seen.insert(p.clone()) {
+                    actual_included.push(p);
+                }
+            }
+        }
+    }
+
+    // Actual omissions = caller-omitted paths + any changed paths not included
+    // + any files summarised/withheld by `prompt_diff`.
+    let mut actual_omitted: Vec<String> = Vec::new();
+    let mut omitted_seen = std::collections::HashSet::new();
+    for p in omitted_paths
+        .unwrap_or(&[])
+        .iter()
+        .map(|s| s.trim().to_string())
+        .chain(
+            all_changed_paths
+                .into_iter()
+                .filter(|p| !included_seen.contains(p)),
+        )
+        .chain(summarised.iter().cloned())
+    {
+        if !p.is_empty() && !included_seen.contains(&p) && omitted_seen.insert(p.clone()) {
+            actual_omitted.push(p);
+        }
+    }
 
     // Seed the Jira key from the branch (best-effort). It belongs in the PR
     // TITLE only — a key in the body auto-links in some clients (GitKraken) and
@@ -339,7 +423,13 @@ pub async fn pr_draft_base(
         },
         diff = diff_slice,
     );
-    Ok((base_prompt, source, base.to_string()))
+    Ok(ScopedPrDraftBase {
+        prompt: base_prompt,
+        source,
+        base: base.to_string(),
+        included_paths: actual_included,
+        omitted_paths: actual_omitted,
+    })
 }
 
 /// Build the base prompt from the staged or working diff. Returns the prompt,
@@ -551,5 +641,73 @@ mod tests {
         assert!(rule.starts_with("a subject line in the style"), "{rule}");
         assert!(rule.contains("Fix crash on save"), "{rule}");
         assert!(commit_subject_rule(&[]).starts_with("a Conventional Commits"));
+    }
+
+    #[tokio::test]
+    async fn ot_14_27_oversized_omitted_file_before_small_included_file_preserves_included_patch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap().join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let git_run = |args: &[&str]| {
+            let out = otto_git_cmd::test_git()
+                .current_dir(&dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git_run(&["init", "-q", "-b", "main"]);
+        git_run(&["config", "user.email", "otto@test.local"]);
+        git_run(&["config", "user.name", "Otto Test"]);
+        git_run(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.join("README.md"), "base\n").unwrap();
+        git_run(&["add", "README.md"]);
+        git_run(&["commit", "-qm", "initial"]);
+
+        git_run(&["checkout", "-qb", "feat/scoped"]);
+        // Put an omitted file larger than 320 KB alphabetically BEFORE a small included file.
+        let huge_payload = "omitted_huge_line_payload_0123456789abcdef\n".repeat(9_000);
+        assert!(huge_payload.len() > 350_000);
+        std::fs::write(dir.join("a_huge_omitted.txt"), &huge_payload).unwrap();
+        std::fs::write(
+            dir.join("z_small_included.rs"),
+            "pub fn real_included_change() -> u32 { 42 }\n",
+        )
+        .unwrap();
+        git_run(&["add", "."]);
+        git_run(&["commit", "-qm", "add huge omitted and small included"]);
+        let pinned_sha = git_run(&["rev-parse", "HEAD"]);
+
+        let included = vec!["z_small_included.rs".to_string()];
+        let omitted = vec!["a_huge_omitted.txt".to_string()];
+        let scoped = pr_draft_base_scoped(
+            dir.to_str().unwrap(),
+            Some("main"),
+            Some("feat/scoped"),
+            Some(&pinned_sha),
+            Some(&included),
+            Some(&omitted),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            scoped.prompt.contains("real_included_change"),
+            "provider prompt MUST receive the small included patch even after a >320KB omitted file"
+        );
+        assert!(
+            !scoped.prompt.contains("omitted_huge_line_payload"),
+            "oversized omitted file content MUST NOT consume the provider diff"
+        );
+        assert_eq!(
+            scoped.included_paths,
+            vec!["z_small_included.rs".to_string()]
+        );
+        assert_eq!(scoped.omitted_paths, vec!["a_huge_omitted.txt".to_string()]);
     }
 }

@@ -6,6 +6,7 @@ license.workspace = true
 description = "Confined, resource-governed security scans for local IDE projects"
 
 [dependencies]
+otto-git-cmd.workspace = true
 aho-corasick = "1.1.5"
 memchr = "2.8.4"
 base64 = { workspace = true }

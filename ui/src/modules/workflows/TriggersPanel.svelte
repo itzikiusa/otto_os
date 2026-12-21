@@ -9,6 +9,7 @@
   import { liveQuery, type LiveEvent } from '../../lib/live';
   import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
   const isPageActive = usePageActive();
+  import { pendingApprovalWarning } from './approvalWarning';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -20,8 +21,6 @@
     chatBindingHow,
     clearTriggerDraft,
     defaultTriggerForm,
-    EVENT_FIELDS,
-    EVENT_KINDS,
     formFromTrigger,
     getTriggerDraft,
     pendingTriggerSave,
@@ -32,7 +31,6 @@
     type TriggerFieldErrors,
   } from './triggerForm';
   import {
-    CRON_PRESETS,
     describeTriggerSpec,
     isLoopbackBase,
     mapTriggerServerError,
@@ -41,9 +39,10 @@
     webhookUrlFor,
   } from './triggerHelpers';
   import { copyTextOrThrow } from '../../lib/clipboard';
-  import { cronHuman } from '../../lib/cadence';
   import TriggerChatSnippet from './TriggerChatSnippet.svelte';
   import TriggerStatus from './TriggerStatus.svelte';
+  import TriggerFields from './TriggerFields.svelte';
+  import { deliveryNotes } from './triggerDelivery';
   import ScheduledByTasks from './ScheduledByTasks.svelte';
 
   interface Props {
@@ -56,8 +55,6 @@
 
   let { workflowId, workflowName = '', triggers = $bindable([]), ontriggers, ondraftdirty }: Props = $props();
 
-  const uid = $props.id();
-  const errId = (field: keyof TriggerFieldErrors) => (fieldErrors[field] ? `${uid}-${field}` : undefined);
   let alive = true;
   onDestroy(() => {
     alive = false;
@@ -194,6 +191,8 @@
       cron: form.cron,
       runAt: form.runAt,
       timezone: form.timezone,
+      filter: form.filter, eventKind: form.eventKind,
+      queue: form.queueIfBusy, limit: form.limitQueue, maxAge: form.maxQueueMinutes,
     });
     void sig;
     previewAc?.abort();
@@ -290,7 +289,7 @@
     const poller = liveQuery({
       on: ['workflow_run_updated'],
       match: (ev: LiveEvent) =>
-        ev.workspace_id === wid && (ev.status === 'pending' || (ev.status === 'running' && ev.nodes_done === 0 && Number(ev.nodes_total) > 0)),
+        ev.workspace_id === wid && (ev.status === 'success' || ev.status === 'pending' || (ev.status === 'running' && ev.nodes_done === 0 && Number(ev.nodes_total) > 0)),
       fallbackMs: 60_000,
       minIntervalMs: 5_000,
       immediate: false,
@@ -363,6 +362,11 @@
       if (!Object.keys(serverFieldErrors).length) saveError = msg;
       return;
     }
+    if (editingId && form.kind === 'event' && originalSpec.queue_if_busy === true) {
+      const ok = await confirmer.ask('Saving these settings clears any events waiting in the inbox. Admitted runs can finish.',
+        { title: 'Save trigger settings?', danger: true, confirmLabel: 'Save trigger' });
+      if (!ok || !alive) return;
+    }
     const nextOut = outwardDeliveryInfo(spec);
     const prevOut = editingId ? outwardDeliveryInfo(originalSpec) : null;
     if (nextOut && nextOut.key !== prevOut?.key) {
@@ -420,8 +424,20 @@
     }
   }
 
+  let toggling = $state<string | null>(null);
   async function toggle(t: WorkflowTrigger): Promise<void> {
+    if (toggling) return;
+    const id = workflowId;
+    toggling = t.id;
     try {
+      if (t.enabled) {
+        const inbox = t.kind === 'event' && t.spec.queue_if_busy === true;
+        const warning = await pendingApprovalWarning(id) + (inbox ? ' Waiting events in this inbox will be discarded.' : '');
+        if (!alive || id !== workflowId) return;
+        if (warning && !await confirmer.ask(`Pause the ${(KIND_LABEL[t.kind] ?? t.kind).toLowerCase()} trigger for “${workflowName || 'this workflow'}”?${warning}`,
+          { title: 'Pause trigger', danger: inbox, confirmLabel: 'Pause trigger' })) return;
+        if (!alive || id !== workflowId) return;
+      }
       const updated = await api.patch<WorkflowTrigger>(`/workflow-triggers/${encodeURIComponent(t.id)}`, {
         enabled: !t.enabled, expected_revision: t.revision,
       });
@@ -432,13 +448,19 @@
     } catch (e) {
       if (alive && e instanceof ApiError && e.status === 409) void load();
       toastError('Couldn’t update the trigger', e);
+    } finally {
+      toggling = null;
     }
   }
 
   // Deleting a webhook also retires its token.
   async function remove(t: WorkflowTrigger): Promise<void> {
+    const id = workflowId;
+    const warning = (t.enabled ? await pendingApprovalWarning(id) : '')
+      + (t.kind === 'event' && t.spec.queue_if_busy === true ? ' Waiting events in this inbox will be discarded.' : '');
+    if (!alive || id !== workflowId) return;
     const ok = await confirmer.ask(
-      `Delete this ${(KIND_LABEL[t.kind] ?? t.kind).toLowerCase()} trigger (${describeSpec(t)})?${t.kind === 'webhook' ? ' Its webhook URL stops working.' : ''} To pause it instead, switch it off.`,
+      `Delete this ${(KIND_LABEL[t.kind] ?? t.kind).toLowerCase()} trigger (${describeSpec(t)})?${t.kind === 'webhook' ? ' Its webhook URL stops working.' : ''} To pause it instead, switch it off.${warning}`,
       { title: 'Delete trigger', danger: true, confirmLabel: 'Delete trigger' },
     );
     if (!ok) return;
@@ -454,6 +476,39 @@
     }
   }
 
+  const enabledRows = $derived(triggers.filter(t => t.enabled));
+  async function pauseAll(): Promise<void> {
+    if (toggling || !enabledRows.length) return;
+    const id = workflowId, selected = [...enabledRows];
+    toggling = 'all';
+    try {
+      const warning = await pendingApprovalWarning(id);
+      if (!alive || id !== workflowId) return;
+      const hasInbox = selected.some(t => t.kind === 'event' && t.spec.queue_if_busy === true);
+      const discard = hasInbox ? ' Waiting events in the inbox will be discarded.' : '';
+      const accepted = await confirmer.ask(
+        `Pause ${selected.length === 1 ? 'the enabled trigger' : 'all ' + selected.length + ' enabled triggers'} for “${workflowName || 'this workflow'}”? Admitted runs can finish.${discard} Manual runs and separate scheduled tasks remain available.${warning}`,
+        { title: 'Pause all triggers', danger: hasInbox, confirmLabel: 'Pause triggers' });
+      if (!accepted || !alive || id !== workflowId) return;
+      let failed = 0;
+      for (const row of selected) {
+        try {
+          await api.patch<WorkflowTrigger>(`/workflow-triggers/${encodeURIComponent(row.id)}`, {
+            enabled: false, expected_revision: row.revision,
+          });
+        } catch { failed++; }
+      }
+      if (alive && workflowId === id) {
+        mutationSeq++;
+        await load();
+      }
+      if (failed) toasts.error(`Couldn’t pause ${failed} of ${selected.length} triggers`, 'Refresh and check which triggers are still enabled.');
+      else toasts.success('Triggers paused', 'Admitted runs can finish. Turn individual triggers back on when ready.');
+    } finally {
+      toggling = null;
+    }
+  }
+
   const describeSpec = describeTriggerSpec;
   const kindIcon = triggerKindIcon;
 </script>
@@ -461,7 +516,10 @@
 <div class="tp">
   <div class="tp-head">
     <span class="tp-title">Triggers</span>
-    <button class="btn ghost small" disabled={saving} onclick={() => edit()}>
+    {#if enabledRows.length && !adding}
+      <button class="btn ghost small" disabled={loading || saving || !!toggling} onclick={pauseAll}>Pause all…</button>
+    {/if}
+    <button class="btn ghost small" disabled={saving || !!toggling} onclick={() => edit()}>
       <Icon name="plus" size={12} /> Add
     </button>
   </div>
@@ -484,95 +542,8 @@
         </select>
       </label>
 
-      {#if form.kind === 'schedule'}
-        <label class="fl">
-          <span>Cadence</span>
-          <select bind:value={form.cadence}>
-            <option value="interval">Interval</option>
-            <option value="daily">Daily</option>
-            <option value="weekly">Weekly</option>
-            <option value="cron">Cron</option>
-            <option value="once">Once</option>
-          </select>
-        </label>
-        {#if form.cadence === 'interval'}
-          <label class="fl">
-            <span>Every (minutes, min 5)</span>
-            <input type="number" min="5" max="525600" aria-invalid={fieldErrors.everyMin ? 'true' : undefined} aria-describedby={errId('everyMin')} bind:value={form.everyMin} />
-          </label>
-          {#if fieldErrors.everyMin}<p class="field-err" id={errId('everyMin')}>{fieldErrors.everyMin}</p>{/if}
-        {:else if form.cadence === 'once'}
-          <label class="fl"><span>On (in the timezone below)</span><input type="datetime-local" aria-invalid={fieldErrors.runAt ? 'true' : undefined} aria-describedby={errId('runAt')} bind:value={form.runAt} /></label>
-          {#if fieldErrors.runAt}<p class="field-err" id={errId('runAt')}>{fieldErrors.runAt}</p>{/if}
-        {:else if form.cadence === 'cron'}
-          <label class="fl"><span>Cron (5 fields)</span><input dir="ltr" aria-invalid={fieldErrors.cron ? 'true' : undefined} aria-describedby={errId('cron')} bind:value={form.cron} placeholder="0 9 * * 1-5" /></label>
-          {#if fieldErrors.cron}<p class="field-err" id={errId('cron')}>{fieldErrors.cron}</p>{/if}
-          <div class="preset-row" role="group" aria-label="Cron presets">
-            {#each CRON_PRESETS as p (p.expr)}
-              <button type="button" class="chip" aria-pressed={form.cron.trim() === p.expr} onclick={() => (form.cron = p.expr)}>{p.label}</button>
-            {/each}
-          </div>
-          {#if !fieldErrors.cron && cronHuman(form.cron)}<p class="hint">{cronHuman(form.cron)}</p>{/if}
-        {:else}
-          <label class="fl">
-            <span>At (HH:MM, in the timezone below)</span>
-            <input dir="ltr" type="text" placeholder="09:00" aria-invalid={fieldErrors.atTime ? 'true' : undefined} aria-describedby={errId('atTime')} bind:value={form.atTime} />
-          </label>
-          {#if fieldErrors.atTime}<p class="field-err" id={errId('atTime')}>{fieldErrors.atTime}</p>{/if}
-          {#if form.cadence === 'weekly'}
-            <label class="fl">
-              <span>Weekday</span>
-              <select bind:value={form.weekday}>
-                {#each ['Mon','Tue','Wed','Thu','Fri','Sat','Sun'] as d, i (i)}
-                  <option value={i}>{d}</option>
-                {/each}
-              </select>
-            </label>
-          {/if}
-        {/if}
-        <label class="fl"><span>Timezone (IANA)</span><input dir="auto" aria-invalid={fieldErrors.timezone ? 'true' : undefined} aria-describedby={errId('timezone')} bind:value={form.timezone} placeholder="Asia/Jerusalem" /></label>
-        {#if fieldErrors.timezone}<p class="field-err" id={errId('timezone')}>{fieldErrors.timezone}</p>{/if}
-        <label class="fl"><span>Run prompt</span><textarea dir="auto" bind:value={form.prompt} rows="3"></textarea></label>
-      {:else if form.kind === 'event'}
-        <label class="fl">
-          <span>Event kind</span>
-          <select bind:value={form.eventKind}>{#each EVENT_KINDS as [value, label] (value)}<option {value}>{label}</option>{/each}</select>
-        </label>
-        <label class="fl"><span>Match fields (JSON)</span><textarea dir="ltr" rows="3" aria-invalid={fieldErrors.filter ? 'true' : undefined} aria-describedby={errId('filter')} bind:value={form.filter}></textarea></label>
-        {#if fieldErrors.filter}<p class="field-err" id={errId('filter')}>{fieldErrors.filter}</p>{/if}
-        <p class="hint">All specified fields must match the event. Fields: {(EVENT_FIELDS[form.eventKind] ?? []).join(', ')}.</p>
-      {:else if form.kind === 'chat'}
-        <label class="fl">
-          <span>Channel</span>
-          <select bind:value={form.chatChannel}>
-            <option value="slack">Slack</option>
-            <option value="telegram">Telegram</option>
-          </select>
-        </label>
-        <label class="fl">
-          <span>Chat id</span>
-          <input dir="auto" type="text" placeholder="C0123456 (Slack) / -100987654321 (Telegram)" bind:value={form.chatId} />
-        </label>
-        <label class="fl">
-          <span>Thread (optional)</span>
-          <input dir="auto" type="text" placeholder="thread ts — leave blank to match any thread" bind:value={form.chatThread} />
-        </label>
-        <label class="chk-row" class:disabled={form.chatChannel === 'telegram'}>
-          <input
-            type="checkbox"
-            bind:checked={form.chatMentionOnly}
-            disabled={form.chatChannel === 'telegram'}
-          />
-          <span>Only when the bot is @mentioned{form.chatChannel === 'telegram' ? ' (Slack only)' : ''}</span>
-        </label>
-        <p class="hint">Any message in this channel/chat starts the workflow — no keyword needed.</p>
-        <label class="fl">
-          <span>Updates in the chat thread</span>
-          <select bind:value={form.chatUpdates} data-testid="trigger-chat-updates">
-            <option value="">One live message, plus each step’s file</option>
-            <option value="per_step">A message and a file per step, as before</option>
-          </select>
-        </label>
+      {#if form.kind !== 'webhook'}
+        <TriggerFields bind:form {fieldErrors} />
       {:else}
         <p class="hint">
           A unique token will be auto-generated. Call
@@ -619,29 +590,38 @@
       {#if !adding}<p class="empty">No triggers — the workflow only runs manually.</p>{/if}
     {/snippet}
   {#each triggers as t (t.id)}
+    {@const notes = deliveryNotes(t)}
     <div class="trig-row" class:disabled={!t.enabled}>
-      <span class="trig-ic"><Icon name={kindIcon(t.kind)} size={13} /></span>
-      <div class="trig-body">
-        <span class="trig-kind">{KIND_LABEL[t.kind] ?? t.kind}</span>
-        <span class="trig-spec" title={describeSpec(t)}>{describeSpec(t)}</span>
-        {#if t.kind === 'chat'}<span class="trig-how">{chatBindingHow(t.spec)}</span>{/if}
-        <TriggerStatus trigger={t} />
+      <div class="trig-main">
+        <span class="trig-ic"><Icon name={kindIcon(t.kind)} size={13} /></span>
+        <div class="trig-body">
+          <span class="trig-kind">{KIND_LABEL[t.kind] ?? t.kind}</span>
+          <span class="trig-spec" title={describeSpec(t)}>{describeSpec(t)}</span>
+          {#if t.kind === 'chat'}<span class="trig-how">{chatBindingHow(t.spec)}</span>{/if}
+          <TriggerStatus trigger={t} />
+        </div>
+        <Switch
+          checked={t.enabled}
+          disabled={!!toggling || saving}
+          onchange={() => toggle(t)}
+          tone="success"
+          label={`Enable ${KIND_LABEL[t.kind] ?? t.kind} trigger`}
+          title={t.enabled ? 'On — click to pause this trigger' : 'Off — click to enable this trigger'}
+        />
+        {#if t.kind === 'webhook' && webhookUrl(t)}
+          <button class="icon-btn" title="Copy the webhook URL (POST a JSON body to start a run)" aria-label="Copy webhook URL" onclick={() => copyWebhook(t)}><Icon name="copy" size={12} /></button>
+          <button class="icon-btn" title="Copy webhook curl command" aria-label="Copy webhook curl" onclick={() => copyWebhookCurl(t)}><Icon name="terminal" size={12} /></button>
+        {/if}
+        <button class="icon-btn" title="Edit trigger" aria-label="Edit trigger" disabled={saving || !!toggling} onclick={() => edit(t)}><Icon name="edit" size={12} /></button>
+        <button class="row-del" title="Delete trigger…" aria-label="Delete trigger…" disabled={saving || !!toggling} onclick={() => remove(t)}>
+          <Icon name="trash" size={12} />
+        </button>
       </div>
-      <Switch
-        checked={t.enabled}
-        onchange={() => toggle(t)}
-        tone="success"
-        label={`Enable ${KIND_LABEL[t.kind] ?? t.kind} trigger`}
-        title={t.enabled ? 'On — click to pause this trigger' : 'Off — click to enable this trigger'}
-      />
-      {#if t.kind === 'webhook' && webhookUrl(t)}
-        <button class="icon-btn" title="Copy the webhook URL (POST a JSON body to start a run)" aria-label="Copy webhook URL" onclick={() => copyWebhook(t)}><Icon name="copy" size={12} /></button>
-        <button class="icon-btn" title="Copy webhook curl command" aria-label="Copy webhook curl" onclick={() => copyWebhookCurl(t)}><Icon name="terminal" size={12} /></button>
+      {#if notes.length}
+        <ul class="delivery-notes">
+          {#each notes as note (note)}<li>{note}</li>{/each}
+        </ul>
       {/if}
-      <button class="icon-btn" title="Edit trigger" aria-label="Edit trigger" disabled={saving} onclick={() => edit(t)}><Icon name="edit" size={12} /></button>
-      <button class="row-del" title="Delete trigger…" aria-label="Delete trigger…" disabled={saving} onclick={() => remove(t)}>
-        <Icon name="trash" size={12} />
-      </button>
     </div>
   {/each}
   </LoadState>
@@ -690,8 +670,7 @@
     font-weight: 600;
   }
   .fl input,
-  .fl select,
-  .fl textarea {
+  .fl select {
     font: inherit;
     font-size: var(--fs-m);
     padding: 4px 6px;
@@ -699,21 +678,6 @@
     border-radius: var(--radius-s);
     background: var(--surface-2);
     color: var(--text);
-  }
-  .chk-row {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    font-size: var(--fs-s);
-    color: var(--text);
-    cursor: pointer;
-  }
-  .chk-row.disabled {
-    color: var(--text-dim);
-    cursor: default;
-  }
-  .chk-row input {
-    margin: 0;
   }
   .add-btns {
     display: flex;
@@ -723,6 +687,7 @@
   .hint {
     font-size: var(--fs-xs);
     color: var(--text-dim);
+    overflow-wrap: anywhere;
     margin: 0;
   }
   .field-err {
@@ -730,7 +695,6 @@
     color: var(--danger);
     margin: 0;
   }
-  .preset-row { display: flex; flex-wrap: wrap; gap: 4px; }
   code {
     font-family: var(--font-mono);
     font-size: var(--fs-xs);
@@ -738,11 +702,24 @@
     padding: 1px 4px;
     border-radius: var(--radius-s);
   }
-  .trig-row {
+  .trig-main {
     display: flex;
     align-items: center;
     gap: 6px;
-    padding: 4px 6px;
+  }
+  .delivery-notes {
+    margin: 6px 0 0;
+    padding: 6px 0 0;
+    border-block-start: 1px solid var(--border);
+    list-style: none;
+    display: grid;
+    gap: 4px;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+    overflow-wrap: anywhere;
+  }
+  .trig-row {
+    padding: 6px 8px;
     border-radius: var(--radius-s);
     border: 1px solid var(--border);
     background: var(--surface);

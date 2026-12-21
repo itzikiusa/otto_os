@@ -5,6 +5,12 @@ import { loadSource } from './sourceHarness.ts';
 import { CompactQueue } from '../src/lib/components/termCompactQueue.ts';
 import { resizeDecision } from '../src/lib/components/termFlow.ts';
 import * as memo from '../src/lib/components/termFindMemo.ts';
+import {
+  PARK_SCROLLBACK,
+  captureOrPreserveParkAnchor,
+  parkScrollbackTarget,
+  resolveParkAnchorRestore,
+} from '../src/lib/components/termPark.ts';
 
 const src = new URL('../src/lib/components/Terminal.svelte', import.meta.url);
 const grid = loadSource(new URL('termGridSync.ts', src), {}, {}, { relative: true });
@@ -171,7 +177,7 @@ test('parking a mirror keeps parsing at the other device’s PTY grid', () => {
     localReflowed: false, compactDeferred: false, connectedSid: 'a', compactPending: false,
     connected: true, snapshotEpoch: 1, resyncPending: false, gpuClient: {lastFocus: 0}, autoFocus: false,
     flow: {hold() {}}, writes: {}, fit: {}, search: {}, sock: {}, exitCode: null, preferDom: true,
-    dropWebgl() {}, RUNTIME_PARK_SCROLLBACK: 1000, onTermBlur() {}, onselection: null,
+    dropWebgl() {}, captureOrPreserveParkAnchor, parkScrollbackTarget, pendingParkAnchor: null, parkGap: null, onTermBlur() {}, onselection: null,
     compactQueue: {cancel() {}}, compactClient: {}, wireParked() {}, termPark: {put() {}},
     TermFlow: class {}, flowSink() {}, WriteQueue: class {}, writeSink() {}, canSendNow() {}, invalidateFitCache() {},
   });
@@ -262,4 +268,124 @@ test('socket replacement releases the previous compact slot, while resize waits 
   assert.equal(p.compactQueue.active, p.compactClient);
   p.cancelResizeCompact(true);
   assert.equal(p.compactQueue.active, null);
+});
+
+test('OT-05.07: Terminal parkEngine preserves 4,000-line scrollback and anchor; lost anchor surfaces gap and Restore history requests 4,000-line snapshot', () => {
+  const lines = Array.from({ length: 4000 }, (_, i) => `Line ${i + 1}`);
+  let viewportY = 795;
+  let selection: { start: { x: number; y: number }; end: { x: number; y: number }; text: string } | null = {
+    start: { x: 0, y: 799 },
+    end: { x: 8, y: 799 },
+    text: 'Line 800',
+  };
+  let curLines = [...lines];
+  const term: Record<string, any> = {
+    cols: 120,
+    rows: 24,
+    options: { scrollback: 4000 },
+    textarea: { value: '' },
+    buffer: {
+      get active() {
+        return {
+          type: 'normal',
+          get length() { return curLines.length; },
+          get baseY() { return Math.max(0, curLines.length - 24); },
+          get viewportY() { return viewportY; },
+          getLine: (y: number) => (y >= 0 && y < curLines.length ? { length: 120, isWrapped: false, translateToString: () => curLines[y] } : undefined),
+        };
+      },
+    },
+    hasSelection: () => selection !== null,
+    getSelection: () => selection?.text ?? '',
+    getSelectionPosition: () => selection,
+    scrollToLine: (y: number) => { viewportY = y; },
+    select: (x: number, y: number, len: number) => {
+      selection = { start: { x, y }, end: { x: x + len, y }, text: curLines[y]?.slice(x, x + len) ?? '' };
+    },
+    clearSelection: () => { selection = null; },
+    resize() {},
+    element: { remove() {} },
+  };
+
+  let parkedEntry: any = null;
+  const sent: any[] = [];
+  const p = componentFunctions(src, ['parkEngine', 'mirroring', 'applyPendingParkAnchor', 'restoreTrimmedHistory', 'dismissParkGap', 'rebuildFromServer'], {
+    term,
+    lastCols: 120,
+    lastRows: 24,
+    gridSync: { owner: 'self', owed: false, pty: { cols: 120, rows: 24 }, snapshotAsked: false },
+    localReflowed: false,
+    compactDeferred: false,
+    connectedSid: 'sess-1',
+    compactPending: false,
+    connected: true,
+    snapshotEpoch: 1,
+    resyncPending: false,
+    gpuClient: { lastFocus: 10 },
+    autoFocus: false,
+    flow: { hold() {} },
+    writes: {},
+    fit: {},
+    search: {},
+    sock: {},
+    exitCode: null,
+    preferDom: true,
+    scrollback: 4000,
+    composing: false,
+    restoringSelection: false,
+    pendingParkAnchor: null,
+    parkGap: null,
+    parkGapRestoring: false,
+    PARK_SCROLLBACK,
+    captureOrPreserveParkAnchor,
+    parkScrollbackTarget,
+    resolveParkAnchorRestore,
+    dropWebgl() {},
+    onTermBlur() {},
+    onselection: () => {},
+    updateScrollState() {},
+    cancelResizeCompact() {},
+    compactQueue: { cancel() {} },
+    compactClient: {},
+    wireParked() {},
+    termPark: { put(_k: string, v: any) { parkedEntry = v; } },
+    TermFlow: class {},
+    flowSink() {},
+    WriteQueue: class {},
+    writeSink() {},
+    canSendNow() {},
+    invalidateFitCache() {},
+    sendJson(frame: any) { sent.push(frame); },
+  });
+
+  // Parking keeps full 4,000-line scrollback (never shrinks to 500) and captures the line 800 anchor.
+  p.parkEngine();
+  assert.equal(term.options.scrollback, 4000);
+  assert.ok(parkedEntry.parkAnchor);
+  assert.equal(parkedEntry.parkAnchor.selection.text, 'Line 800');
+
+  // Simulate budget trim dropping lines 1..3500 while parked, then adopting back.
+  curLines = lines.slice(3500);
+  p.term = term;
+  p.connected = true;
+  p.pendingParkAnchor = parkedEntry.parkAnchor;
+  p.parkGap = { reason: 'budget', trimmedLines: 3500, lostSelection: false, lostViewport: false, anchorPreview: 'Line 800' };
+  p.applyPendingParkAnchor(term, false);
+  assert.equal(p.parkGap.lostSelection, true);
+  assert.equal(p.parkGap.trimmedLines, 3500);
+  assert.ok(p.pendingParkAnchor, 'anchor kept pending so Restore history can re-anchor after snapshot');
+
+  // Clicking "Restore history" requests a 4,000-line snapshot from the daemon.
+  p.restoreTrimmedHistory();
+  assert.equal(p.parkGapRestoring, true);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].type, 'scrollback');
+  assert.equal(sent[0].lines, 4000);
+
+  // Snapshot arrives with full ordered 4,000 lines + new tail: line 800 recovers and gap clears.
+  curLines = [...lines.slice(50), ...Array.from({ length: 50 }, (_, i) => `Line ${4001 + i}`)];
+  p.applyPendingParkAnchor(term, true);
+  assert.equal(p.parkGap, null);
+  assert.equal(p.pendingParkAnchor, null);
+  assert.equal(term.getSelection(), 'Line 800');
 });

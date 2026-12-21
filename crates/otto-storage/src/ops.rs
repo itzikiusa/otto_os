@@ -77,6 +77,7 @@ pub async fn clean_confirmed(
         detail: Some(serde_json::json!({
             "older_than_days": report.older_than_days,
             "items": report.items.len(),
+            "count":report.items.iter().map(|i|i.count).sum::<u64>(),
             "total_bytes": report.total_bytes,
         })),
         ip: None,
@@ -170,6 +171,7 @@ pub async fn run_retention(ctx: &dyn StorageCtx) {
                         "automatic": true,
                         "older_than_days": d,
                         "items": r.items.len(),
+                        "count":r.items.iter().map(|i|i.count).sum::<u64>(),
                         "total_bytes": r.total_bytes,
                     })),
                     ip: None,

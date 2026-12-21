@@ -9,6 +9,7 @@ import { runAtLocal } from '../src/lib/cadence.ts';
 import { groupVoicesByLocale, localeLabel } from '../src/modules/design-hall/tts/ttsPresets.ts';
 import { broadcastScope } from '../src/modules/agents/viewFilters.ts';
 import { loadSource } from './sourceHarness.ts';
+import * as cmIdeHoverFast from '../src/lib/components/cm-ide-hover-fast.ts';
 import type { McpProfile, McpToolGroup } from '../src/lib/api/types';
 
 test('cm-ide-hover: extractCleanSymbolHoverFromSource hoists RegExps outside line scan (0 per-line RegExp churn)', () => {
@@ -26,6 +27,7 @@ test('cm-ide-hover: extractCleanSymbolHoverFromSource hoists RegExps outside lin
       '@codemirror/view': { EditorView: { baseTheme: () => [] }, hoverTooltip: () => [] },
       './cm-ide-quickfix.ts': { applyConcreteEditsToView() {}, computeDeterministicQuickFixes: () => [] },
       './cm-ide-drafts.ts': { isSecretIdePath: () => false },
+      './cm-ide-hover-fast.ts': cmIdeHoverFast,
       './cm-ide-semantic.ts': {
         applyClientQuickFix() {},
         classifySemanticTokens: () => [],

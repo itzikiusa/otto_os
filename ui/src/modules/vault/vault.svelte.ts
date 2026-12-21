@@ -1,6 +1,7 @@
 import { safeJsonParseArray, safeJsonParseObject } from '../../lib/safeJson';
 import { vaultConflictKind } from './vaultConflict';
 import { passages } from './passages.svelte';
+import { p5VaultApi } from './p5Api';
 import {
   collapseAllNodes,
   findTreeNode,
@@ -40,14 +41,8 @@ import { pollWhileVisible, type Poller } from '../../lib/poll';
 
 export type { VaultNoteViewMode };
 
-export type LeftMode = 'files' | 'search' | 'tags';
-export type CenterMode = 'note' | 'graph' | 'empty' | 'docs-agents' | 'file' | 'trash' | 'history';
-
-/** One open page in the vault center pane (persisted per vault). */
-export interface VaultTab {
-  kind: 'note' | 'file';
-  path: string;
-}
+import type { CenterMode, LeftMode, VaultTab } from './vaultNavigationTypes';
+export type { CenterMode, LeftMode, VaultTab } from './vaultNavigationTypes';
 
 /** Text files bigger than this lose the rich views (pretty JSON, OpenAPI,
  * syntax highlight) and render in the virtualized plain-text viewer instead. */
@@ -639,6 +634,11 @@ class VaultStore {
     this.claimTab({ kind: 'note', path }, opts.newTab);
     passages.open(path, opts.fromHistory);
     this.persistView();
+    // OT-31.06 — Record one readership event per successful user view so orphan
+    // audits accurately surface recently read notes without manual injection.
+    if (this.wsId && this.current) {
+      void p5VaultApi.recordRead(this.wsId, this.current.id, path).catch(() => {});
+    }
     return true;
   }
 

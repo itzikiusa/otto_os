@@ -12,17 +12,18 @@
   import Tabs, { type TabItem } from '../../lib/components/Tabs.svelte';
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
-  import EmptyState from '../../lib/components/EmptyState.svelte';
   import { recallSelection, rememberSelection } from '../../lib/lastSelection';
-  import { api } from '../../lib/api/client';
+  import { connectionCheck } from './connectionCheck.svelte';
+  import TunnelBadge from './TunnelBadge.svelte';
   import { brokers } from '../../lib/stores/brokers.svelte';
   import { brokersPagePort } from '../../lib/uiCommands/brokers';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { connectionLabels } from '../../lib/connectionLabels';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
-  import type { BrokerCluster, ConnectionSection, TestClusterResp } from '../../lib/api/types';
+  import type { BrokerCluster, ConnectionSection } from '../../lib/api/types';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
+  const EmptyStateLazy = lazyComponent(() => import('../../lib/components/EmptyState.svelte'));
   const OverviewTabLazy = lazyComponent(() => import('./OverviewTab.svelte'));
   const ClusterFormLazy = lazyComponent(() => import('./ClusterForm.svelte'));
   const TopicsTabLazy = lazyComponent(() => import('./TopicsTab.svelte'));
@@ -47,9 +48,10 @@
   let topicJumpSeq = 0;
   let formOpen = $state(false);
   let editTarget = $state.raw<BrokerCluster | null>(null);
-  let testing = $state(false), topicOpen = $state(false); // reading a topic: cluster actions move to ⋯
+  let topicOpen = $state(false); // reading a topic: cluster actions move to ⋯
 
   function setTab(next: Tab): void {
+    if (next !== 'topics') topicJump = null;
     tab = next;
     if (brokers.selectedId) brokers.setTab(brokers.selectedId, next);
   }
@@ -161,13 +163,10 @@
   const isEmpty = $derived(noRows && !waiting && !brokers.loadError);
 
 
-  async function testConn(c: BrokerCluster) {
-    testing = true;
-    try {
-      await manage(m => m.testConn(c));
-    } finally {
-      testing = false;
-    }
+  const check = connectionCheck(() => selected);
+  function testConn(c: BrokerCluster) {
+    if (selected?.id === c.id) check.test();
+    else if (brokers.clusters.includes(c)) void manage(m => m.testConn(c));
   }
 
   const removeCluster = (target: BrokerCluster) => manage(m => m.removeCluster(target));
@@ -180,29 +179,6 @@
       toastError('Couldn’t open that action', e);
     }
   }
-
-  // ---- warm tunnel on cluster select ----------------------------------------
-  // When a cluster with an SSH tunnel is opened, fire the /test endpoint in the
-  // background so the SOCKS proxy warms up and the tunnel pill shows quickly.
-  let warmingId = $state<string | null>(null);
-  let tunnelReady = $state(false);
-  $effect(() => {
-    const c = brokers.selected;
-    tunnelReady = false;
-    warmingId = null;
-    if (!c?.ssh) return;
-    const id = c.id;
-    warmingId = id;
-    let stale = false;
-    void api.post<TestClusterResp>(`/brokers/clusters/${encodeURIComponent(id)}/test`, {})
-      .then((r) => {
-        if (!stale && warmingId === id) tunnelReady = r.ok;
-      })
-      .catch(() => {
-        // silent — tunnel pill stays grey until a real op succeeds
-      });
-    return () => { stale = true; };
-  });
 
   function clusterActions(): MenuItem[] {
     const cluster = selected;
@@ -325,7 +301,7 @@
       <EnvBadge env={selected.environment} />
       {#if selected.read_only}<Badge variant="outline" label="Read-only" />{/if}
       {#if selected.ssh}
-        <Badge tone={tunnelReady ? 'ok' : 'neutral'} dot live={!tunnelReady} title={tunnelReady ? 'SSH tunnel connected' : 'SSH tunnel warming…'} label={tunnelReady ? 'Tunnel' : 'Connecting…'} />
+        <TunnelBadge status={check.status} retry={check.test} />
       {/if}
     {/if}
   {/snippet}
@@ -333,7 +309,7 @@
     {#if selected && !topicOpen}
       <button class="btn small danger" data-overflow="-1" onclick={() => removeCluster(selected)} title="Remove this cluster profile from Otto (topics on the broker are untouched)">Remove…</button>
       <button class="btn small" onclick={() => openEdit(selected)}>Edit</button>
-      <button class="btn small" data-keep onclick={() => testConn(selected)} disabled={testing}>{testing ? 'Testing…' : 'Test'}</button>
+      <button class="btn small" data-keep onclick={() => testConn(selected)} disabled={check.status.phase === 'connecting'}>{check.status.phase === 'connecting' ? 'Testing…' : 'Test'}</button>
     {/if}
   {/snippet}
 </PageHeader>
@@ -432,7 +408,7 @@
             {:else if tab === 'groups'}
               <LazyMount lazy={GroupsTabLazy} what="consumer groups" variant="panel" props={{ cluster: selected, onjumptopic: jumpToTopic }} />
             {:else if tab === 'schema'}
-              <LazyMount lazy={SchemaTabLazy} what="schemas" variant="panel" props={{ cluster: selected }} />
+              <LazyMount lazy={SchemaTabLazy} what="schemas" variant="panel" props={{ cluster: selected, onjumptopic: jumpToTopic }} />
             {:else if tab === 'replay'}
               <LazyMount lazy={ReplayPanelLazy} what="replay" variant="panel" props={{ cluster: selected, prefill: replayPrefill }} />
             {:else if tab === 'alerts'}
@@ -441,19 +417,19 @@
           {/key}
         </div>
       {:else if noWorkspace}
-        <EmptyState variant="page" icon="folder" title="No workspace selected" body="Choose a workspace in the sidebar to browse Kafka clusters." />
+        <LazyMount lazy={EmptyStateLazy} what="workspace selection" props={{
+          variant: 'page', icon: 'folder', title: 'No workspace selected', body: 'Choose a workspace in the sidebar to browse Kafka clusters.',
+        }} />
       {:else if isEmpty}
-        <EmptyState
-          variant="page"
-          icon="box"
-          title="Connect a Kafka cluster"
-          body="Browse topics, peek messages, inspect consumer-group lag, and watch broker CPU / RAM."
-          actionLabel="Add a cluster"
-          actionIcon="plus"
-          onaction={openAdd}
-        />
+        <LazyMount lazy={EmptyStateLazy} what="cluster setup" props={{
+          variant: 'page', icon: 'box', title: 'Connect a Kafka cluster',
+          body: 'Browse topics, peek messages, inspect consumer-group lag, and watch broker CPU / RAM.',
+          actionLabel: 'Add a cluster', actionIcon: 'plus', onaction: openAdd,
+        }} />
       {:else if !waiting && brokers.clusters.length}
-        <EmptyState variant="page" icon="box" title="Cluster unavailable" body="Choose a cluster from the list to continue." />
+        <LazyMount lazy={EmptyStateLazy} what="cluster selection" props={{
+          variant: 'page', icon: 'box', title: 'Cluster unavailable', body: 'Choose a cluster from the list to continue.',
+        }} />
       {/if}
     </main>
   </ListDetail>

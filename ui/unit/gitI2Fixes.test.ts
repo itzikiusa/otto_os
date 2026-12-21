@@ -1,3 +1,4 @@
+import { peekPendingPrScopeSelection, validatePrScopeTransition } from '../src/lib/prScopeSelection.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { componentFunctions } from './componentFunctions.ts';
@@ -13,9 +14,14 @@ test('#38 CreatePr.create uses the pushed source branch even if Source changes d
   let releasePush!: () => void;
   const pushWait = new Promise<void>((r) => (releasePush = r));
   const s = componentFunctions(git('CreatePr.svelte'), ['create'], {
+    peekPendingPrScopeSelection,
+    validatePrScopeTransition,
+    localRefs: [],
+    pinnedHead: null,
     repoId: 'r1',
     prRepo: { provider: 'github' },
     canOpenPrs: () => true,
+    forgeCaps: { reviewRequestsAvailable: true },
     revQuery: '',
     addReviewer() {},
     source: 'feat-a',
@@ -57,6 +63,7 @@ test('#38 CreatePr.create uses the pushed source branch even if Source changes d
   assert.equal(created.length, 1);
   assert.equal(created[0].source_branch, 'feat-a');
   assert.equal(created[0].target_branch, 'main');
+  assert.deepEqual(Array.from(created[0].reviewers as string[]), ['alice']);
   assert.deepEqual(resolved, ['this-composer']);
 });
 
@@ -81,7 +88,12 @@ test('#39 CreatePr.draftWithAgent discards draft when Target changes mid-draft',
     AbortController,
     setInterval,
     clearInterval,
-    api: { post: async () => draftWait },
+    draftingProvider: 'claude',
+    localRefs: [],
+    api: {
+      bg: { get: async () => ({ local: [{ name: 'feat-a', sha: 'abc1234' }] }) },
+      post: async () => draftWait,
+    },
     toasts: { warn: (t: string) => warns.push(t), info() {} },
     toastError() {},
     confirmer: { ask: async () => true },

@@ -10,6 +10,7 @@ import type {ApiAssertion, ApiAutomationStep, ApiExtract} from '../../lib/api/ty
 export type EditableAssertion = ApiAssertion & {key: string};
 export type EditableExtract = ApiExtract & {key: string};
 export interface EditableStep {
+  timeout_ms?: number;
   key: string;
   request_id: ApiAutomationStep['request_id'];
   assertions: EditableAssertion[];
@@ -35,6 +36,7 @@ export function editableSteps(steps: ApiAutomationStep[]): EditableStep[] {
   return steps.map(step => ({
     key: rowKey(),
     request_id: step.request_id,
+    timeout_ms: step.timeout_ms,
     assertions: (step.assertions ?? []).map(editableAssertion),
     extract: (step.extract ?? []).map(editableExtract),
   }));
@@ -45,6 +47,7 @@ export function editableSteps(steps: ApiAutomationStep[]): EditableStep[] {
 export function savedSteps(steps: EditableStep[]): ApiAutomationStep[] {
   return steps.map(s => ({
     request_id: s.request_id,
+    ...(s.timeout_ms != null ? {timeout_ms: s.timeout_ms} : {}),
     assertions: s.assertions.map(({key: _key, ...a}) => a),
     extract: s.extract
       .filter(e => e.path.trim() !== '' && e.var.trim() !== '')

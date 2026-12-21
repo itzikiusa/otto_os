@@ -224,6 +224,8 @@ pub struct LspPool {
     owner_privileges: Arc<DashMap<String, bool>>,
     pub(super) go_build_tags_by_root: DashMap<String, Vec<String>>,
     pub(super) project_go_tag_roots: DashMap<String, Vec<String>>,
+    pub(super) root_mismatches:
+        DashMap<(String, String), super::servers_root::ProjectRootMismatchReport>,
     pub(super) rss_probe_override: Option<RssProbe>,
 }
 
@@ -233,6 +235,7 @@ pub struct Attached {
     client: u64,
     pub root: String,
     pub lang: String,
+    pub root_mismatch: Option<super::servers_root::ProjectRootMismatchReport>,
     pub rx: mpsc::Receiver<Utf8Bytes>,
     ctl: mpsc::UnboundedSender<Ctl>,
     data: mpsc::Sender<Data>,
@@ -367,6 +370,7 @@ impl LspPool {
             owner_privileges,
             go_build_tags_by_root: DashMap::new(),
             project_go_tag_roots: DashMap::new(),
+            root_mismatches: DashMap::new(),
             rss_probe_override: None,
         })
     }
@@ -395,8 +399,84 @@ impl LspPool {
             owner_privileges: Arc::new(DashMap::new()),
             go_build_tags_by_root: DashMap::new(),
             project_go_tag_roots: DashMap::new(),
+            root_mismatches: DashMap::new(),
             rss_probe_override,
         })
+    }
+
+    /// Compare `file_path` against `active_lsp_root` using
+    /// [`super::servers_root::inspect_file_project_root_mismatch`], record any verified
+    /// mismatch on the pool (clearing resolved ones), and return the diagnostic report (OT-16.07).
+    pub fn check_file_root_mismatch(
+        &self,
+        lang: &str,
+        file_path: &str,
+        active_lsp_root: &str,
+        allowed_roots: &[PathBuf],
+    ) -> std::io::Result<super::servers_root::ProjectRootMismatchReport> {
+        let norm_lang = servers::normalize_lsp_lang(lang).to_string();
+        let report = super::servers_root::inspect_file_project_root_mismatch(
+            &norm_lang,
+            file_path,
+            active_lsp_root,
+            allowed_roots,
+        )?;
+        let map_key = (norm_lang.clone(), report.file_path.clone());
+        if report.is_mismatched {
+            tracing::warn!(
+                lang = norm_lang.as_str(),
+                file = report.file_path.as_str(),
+                active_root = report.active_lsp_root.as_str(),
+                expected_root = report.expected_project_root.as_str(),
+                kind = ?report.mismatch_kind,
+                "LSP file analyzed under mismatched project root"
+            );
+            self.root_mismatches.insert(map_key, report.clone());
+        } else {
+            self.root_mismatches.remove(&map_key);
+        }
+        Ok(report)
+    }
+
+    pub fn active_root_mismatches(&self) -> Vec<super::servers_root::ProjectRootMismatchReport> {
+        self.root_mismatches
+            .iter()
+            .map(|r| r.value().clone())
+            .collect()
+    }
+
+    /// Return the actual attached local LSP server root currently serving `file_path`
+    /// for `(owner, lang)`, choosing the deepest (most specific) ancestor root when
+    /// multiple pooled servers exist (OT-16.07).
+    #[allow(clippy::disallowed_methods)]
+    pub fn attached_root_for_file(
+        &self,
+        owner: &str,
+        lang: &str,
+        file_path: &str,
+    ) -> Option<String> {
+        let norm_lang = servers::normalize_lsp_lang(lang);
+        let file_canon =
+            std::fs::canonicalize(file_path).unwrap_or_else(|_| PathBuf::from(file_path));
+        let entries = self.lock();
+        let mut best: Option<(usize, String)> = None;
+        for key in entries.keys() {
+            if key.ssh.is_some() || key.lang != norm_lang {
+                continue;
+            }
+            if !owner.is_empty() && key.owner != owner {
+                continue;
+            }
+            let root_canon =
+                std::fs::canonicalize(&key.root).unwrap_or_else(|_| PathBuf::from(&key.root));
+            if file_canon == root_canon || file_canon.starts_with(&root_canon) {
+                let depth = root_canon.components().count();
+                if best.as_ref().is_none_or(|(d, _)| depth > *d) {
+                    best = Some((depth, root_canon.to_string_lossy().into_owned()));
+                }
+            }
+        }
+        best.map(|(_, r)| r)
     }
 
     pub fn record_owner_privilege(&self, owner: &str, is_root: bool) {
@@ -569,6 +649,15 @@ impl LspPool {
         if key.ssh.is_none() && !launch.root_resolved {
             key.root = servers::resolve_lsp_module_root(&key.lang, &key.root, file_hint, &[])?;
         }
+        let root_mismatch = if key.ssh.is_none() {
+            file_hint.and_then(|fh| {
+                self.check_file_root_mismatch(&key.lang, fh, &key.root, &[])
+                    .ok()
+                    .filter(|r| r.is_mismatched)
+            })
+        } else {
+            None
+        };
         let go_tags = if key.lang == "go" && key.ssh.is_none() {
             let resolved = if key.go_build_tags.is_empty() {
                 self.go_build_tags(&key.root)
@@ -612,6 +701,7 @@ impl LspPool {
                             client,
                             root: key.root,
                             lang: key.lang,
+                            root_mismatch,
                             rx,
                             ctl,
                             data,
@@ -717,6 +807,7 @@ impl LspPool {
             client,
             root: resolved_root,
             lang: resolved_lang,
+            root_mismatch,
             rx,
             ctl,
             data,
@@ -741,6 +832,11 @@ impl LspPool {
         key.lang = servers::normalize_lsp_lang(&key.lang).to_string();
         if key.ssh.is_none() && !launch.root_resolved {
             key.root = servers::resolve_lsp_module_root(&key.lang, &key.root, file_hint, &[])?;
+        }
+        if key.ssh.is_none() {
+            if let Some(fh) = file_hint {
+                let _ = self.check_file_root_mismatch(&key.lang, fh, &key.root, &[]);
+            }
         }
         let go_tags = if key.lang == "go" && key.ssh.is_none() {
             let resolved = if key.go_build_tags.is_empty() {

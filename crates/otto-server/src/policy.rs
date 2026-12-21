@@ -60,6 +60,49 @@ fn is_mcp_rules_path(p: &str) -> bool {
         || p.starts_with("/mcp/profiles")
 }
 
+/// These MCP snapshots and controls are daemon-wide. Unlike server and
+/// audit views they have no workspace or caller filter. Guard both axes,
+/// including reads made with a root owner's agent credential.
+fn is_mcp_global_control(p: &str) -> bool {
+    matches!(
+        p,
+        "/mcp/catalog/refresh-queue"
+            | "/mcp/catalog/refresh-queue/boundary"
+            | "/mcp/clients/verification"
+            | "/mcp/clients/verify-all"
+            | "/mcp/clients/{id}/verify"
+            | "/mcp/clients/transport-health"
+            | "/mcp/clients/cert-rotation-preview"
+            | "/mcp/clients/external-inventory"
+            | "/mcp/clients/external-inventory/{id}/ack"
+            | "/mcp/diagnostics/latency"
+            | "/mcp/diagnostics/costs"
+            | "/mcp/sessions/stale-revisions"
+            | "/mcp/ui-control/activity-trail"
+            | "/mcp/ui-control/driven-panes"
+            | "/mcp/ui-control/focus-intent"
+            | "/mcp/ui-control/reclaim-all"
+            | "/mcp/ui-control/selection-state"
+    )
+}
+
+/// These POSTs inspect the library without changing it.
+fn is_library_preview(method: &Method, p: &str) -> bool {
+    method == Method::POST
+        && matches!(
+            p,
+            "/library/skills/explain-selection" | "/library/skills/preview-collisions"
+        )
+}
+
+/// Preflights never submit a transition or publish to a tracker.
+fn is_issue_preflight(p: &str) -> bool {
+    matches!(
+        p,
+        "/issue/preflight/format-loss" | "/issue/{account_id}/{key}/transitions/preflight"
+    )
+}
+
 /// Reads with no per-user data, safe for any signed-in user: static catalogs,
 /// and the machine-load snapshot behind the status-bar chip (load, queue and
 /// free disk of this Mac — not secret).
@@ -127,6 +170,7 @@ fn workflows_tier(method: &Method, p: &str) -> Capability {
 pub fn policy_for(method: &Method, matched_path: &str) -> PolicyDecision {
     let p = matched_path.strip_prefix("/api/v1").unwrap_or(matched_path);
     let get = method == Method::GET;
+    let post = method == Method::POST;
     let put = method == Method::PUT;
     let write = !get && method != Method::HEAD && method != Method::OPTIONS;
     let rw = if get { View } else { Edit };
@@ -223,6 +267,8 @@ pub fn policy_for(method: &Method, matched_path: &str) -> PolicyDecision {
                     matches!(
                         a,
                         "validate"
+                            | "rehearse"
+                            | "review"
                             | "submit"
                             | "approve"
                             | "reject"
@@ -236,12 +282,41 @@ pub fn policy_for(method: &Method, matched_path: &str) -> PolicyDecision {
             Require(Database, View)
         }
         "mcp-servers" if p == "/mcp-servers/{id}" => Require(Mcp, if get { View } else { Admin }),
+        "mcp"
+            if post
+                && matches!(
+                    p,
+                    "/mcp/clients/diagnose-connectivity"
+                        | "/mcp/servers/{id}/catalog-compare"
+                        | "/mcp/servers/{id}/tools/{name}/validate-args"
+                ) =>
+        {
+            Require(Mcp, View)
+        }
+        // The handler binds the process lease to this credential and verifies
+        // local transport. Disconnecting does not edit server configuration.
+        "mcp" if p == "/mcp/sessions/{id}/retire" => {
+            if post {
+                Require(Mcp, View)
+            } else {
+                Deny
+            }
+        }
         "mcp" => mcp_policy(p, get),
         "self-improvement" => match p {
             "/self-improvement" => Require(SelfImprovement, if put { Admin } else { View }),
             "/self-improvement/run" => Require(SelfImprovement, Edit),
             _ => Deny,
         },
+        "improvement"
+            if get
+                && matches!(
+                    p,
+                    "/improvement/edits/{eid}/hunks" | "/improvement/edits/{eid}/provenance"
+                ) =>
+        {
+            Require(SelfImprovement, View)
+        }
         "improvement" => {
             if p.contains("/improvement/runs") || p == "/improvement/edits" {
                 Require(SelfImprovement, View)
@@ -251,9 +326,20 @@ pub fn policy_for(method: &Method, matched_path: &str) -> PolicyDecision {
                 Deny
             }
         }
+        "library" if is_library_preview(method, p) => Require(Skills, View),
         "library" if p.starts_with("/library/bundled") => Require(Skills, rw),
         "library" if p == "/library" || p.starts_with("/library/") => {
             Require(Skills, if get { View } else { Admin })
+        }
+        "skill-evaluations"
+            if post
+                && matches!(
+                    p,
+                    "/skill-evaluations/{id}/export-recipe"
+                        | "/skill-evaluations/{id}/iterations/{iter_id}/minimal-failure"
+                ) =>
+        {
+            Require(SkillEval, View)
         }
         "skill-evaluations" if p == "/skill-evaluations/{id}/promote" => Require(SkillEval, Admin),
         "skill-evaluations" | "golden-tasks" | "eval-matrices" | "skill-reviews"
@@ -271,6 +357,7 @@ pub fn policy_for(method: &Method, matched_path: &str) -> PolicyDecision {
             if matches!(
                 p,
                 "/access/groups"
+                    | "/access/groups/review"
                     | "/access/groups/{id}"
                     | "/access/groups/{id}/members"
                     | "/access/groups/{id}/members/{uid}"
@@ -295,65 +382,19 @@ pub fn policy_for(method: &Method, matched_path: &str) -> PolicyDecision {
             Require(Database, rw)
         }
         "sessions" => sessions_policy(p, get),
+        "thread-flows" if post && p == "/thread-flows/{run_id}/direction-change/preview" => {
+            Require(Agents, View)
+        }
         "thread-flows" => Require(Agents, rw),
         "snips" | "scratches" | "projects" | "runtime-sessions" | "providers"
-        | "secret-requests" | "app" | "name-themes" => match p {
-            "/providers/models" => Require(Agents, View),
-            "/providers/models/refresh" | "/app/kill-sessions" => Require(Agents, Edit),
-            "/snips"
-            | "/scratches"
-            | "/secret-requests"
-            | "/secret-requests/{id}"
-            | "/name-themes" => Require(Agents, rw),
-            _ if p.starts_with("/snips/")
-                || p.starts_with("/scratches/")
-                || p.starts_with("/projects/")
-                || p.starts_with("/runtime-sessions")
-                || p.starts_with("/name-themes/") =>
-            {
-                Require(Agents, rw)
-            }
-            _ => Deny,
-        },
-        "git" | "repos" | "pr-review-comments" | "reviews" | "findings" => match p {
-            "/git/repos" | "/git/repos/directory" | "/git/repos/resolve" => Require(Git, View),
-            _ if p.starts_with("/pr-review-comments/") => Require(Git, Edit),
-            "/git/accounts" | "/git/focus/prs" => Require(Git, rw),
-            _ if p.starts_with("/git/accounts/")
-                || p.starts_with("/repos/")
-                || p.starts_with("/reviews/")
-                || p.starts_with("/findings/") =>
-            {
-                Require(Git, rw)
-            }
-            _ => Deny,
-        },
+        | "secret-requests" | "app" | "name-themes" => agent_tools_policy(method, p, rw),
+        "git" | "repos" | "pr-review-comments" | "reviews" | "findings" => {
+            git_policy(method, p, rw)
+        }
         "repo-rules" if p == "/repo-rules" || p.starts_with("/repo-rules/") => Require(Context, rw),
+        "issue" if post && is_issue_preflight(p) => Require(Issues, View),
         "issue" if p == "/issue" || p.starts_with("/issue/") => Require(Issues, rw),
-        "product"
-            if matches!(
-                p,
-                "/product/tts/providers"
-                    | "/product/tts/providers/{id}"
-                    | "/product/tts/providers/{id}/test"
-            ) =>
-        {
-            Require(Product, if get { View } else { Admin })
-        }
-        "product" if p.starts_with("/product/") => Require(Product, rw),
-        "design" if p.starts_with("/design/admin/") => Require(Design, Admin),
-        "design"
-            if matches!(
-                p,
-                "/design/3d/providers"
-                    | "/design/3d/providers/{id}"
-                    | "/design/3d/providers/{id}/test"
-            ) =>
-        {
-            Require(Design, if get { View } else { Admin })
-        }
-        "design" if p.starts_with("/design/") => Require(Design, rw),
-        "canvas" if p.starts_with("/canvas/") => Require(Canvas, rw),
+        "product" | "design" | "canvas" => creative_policy(method, p, rw),
         "vault" if p.starts_with("/vault/docs-agents/") => Require(Product, rw),
         "brokers" if p.starts_with("/brokers/cluster") => {
             let read = get || p.ends_with("/test") || p.ends_with("/consume");
@@ -450,10 +491,14 @@ pub fn policy_for(method: &Method, matched_path: &str) -> PolicyDecision {
         "scheduled-tasks" => match p {
             "/scheduled-tasks/presets"
             | "/scheduled-tasks/{id}/runs"
+            | "/scheduled-tasks/runs/{run_id}/deliveries"
             | "/scheduled-tasks/runs/{run_id}/report" => Require(ScheduledTasks, View),
             "/scheduled-tasks/preview" | "/scheduled-tasks/{id}" => Require(ScheduledTasks, rw),
             "/scheduled-tasks/{id}/run"
             | "/scheduled-tasks/runs/{run_id}/cancel"
+            | "/scheduled-tasks/runs/{run_id}/deliveries/{index}/retry"
+            | "/scheduled-tasks/{id}/stewardship"
+            | "/scheduled-tasks/redactions"
             | "/scheduled-tasks/{id}/convert-to-workflow" => Require(ScheduledTasks, Edit),
             _ => Deny,
         },
@@ -479,6 +524,134 @@ pub fn policy_for(method: &Method, matched_path: &str) -> PolicyDecision {
     }
 }
 
+/// Host-wide adapter state, quotas, account profiles and login diagnostics
+/// are shared by the daemon. Even the workspace settings diff includes a
+/// global profile. Apply the same protection to the feature and identity axes.
+fn runtime_host_control(p: &str) -> bool {
+    matches!(
+        p,
+        "/runtime-sessions/adapters/active"
+            | "/runtime-sessions/adapters/executables"
+            | "/runtime-sessions/adapters/rehearse"
+            | "/runtime-sessions/providers/latency"
+            | "/runtime-sessions/accounts/by-alias/{alias}"
+            | "/runtime-sessions/accounts/quotas"
+            | "/runtime-sessions/accounts/quotas/probe"
+            | "/runtime-sessions/accounts/{account_id}/billing"
+            | "/runtime-sessions/accounts/{account_id}/impact"
+            | "/runtime-sessions/accounts/{account_id}/login-failure"
+            | "/runtime-sessions/accounts/{account_id}/rename"
+            | "/runtime-sessions/accounts/{account_id}/retire"
+            | "/workspaces/{id}/runtime-sessions/accounts/{account_id}/settings-diff"
+    )
+}
+
+fn agent_tools_policy(method: &Method, p: &str, rw: Capability) -> PolicyDecision {
+    match p {
+        _ if runtime_host_control(p) => Require(Settings, Admin),
+        "/providers/models" => Require(Agents, View),
+        "/providers/models/refresh" | "/app/kill-sessions" => Require(Agents, Edit),
+        "/runtime-sessions/{id}/switch-check"
+        | "/runtime-sessions/{id}/switch-preview"
+        | "/runtime-sessions/{id}/children/compare-tools"
+        | "/runtime-sessions/{id}/fallback-billing"
+        | "/runtime-sessions/models/suggest-equivalent"
+            if method == Method::POST =>
+        {
+            Require(Agents, View)
+        }
+        "/snips" | "/scratches" | "/secret-requests" | "/secret-requests/{id}" | "/name-themes" => {
+            Require(Agents, rw)
+        }
+        _ if p.starts_with("/snips/")
+            || p.starts_with("/scratches/")
+            || p.starts_with("/projects/")
+            || p.starts_with("/runtime-sessions")
+            || p.starts_with("/name-themes/") =>
+        {
+            Require(Agents, rw)
+        }
+        _ => Deny,
+    }
+}
+
+fn git_policy(method: &Method, p: &str, rw: Capability) -> PolicyDecision {
+    match p {
+        "/git/repos" | "/git/repos/directory" | "/git/repos/resolve" => Require(Git, View),
+        // A rehearsal can write Git objects. Apply writes
+        // to the caller's repositories and requires a person's confirmation.
+        "/git/multi-repo/rehearse" | "/git/multi-repo/apply" => Require(Git, Edit),
+        "/repos/{id}/recovery/plan" | "/repos/{id}/worktrees/delegated-inspect"
+            if method == Method::POST =>
+        {
+            Require(Git, View)
+        }
+        _ if p.starts_with("/pr-review-comments/") => Require(Git, Edit),
+        "/git/accounts" | "/git/focus/prs" => Require(Git, rw),
+        _ if p.starts_with("/git/accounts/")
+            || p.starts_with("/repos/")
+            || p.starts_with("/reviews/")
+            || p.starts_with("/findings/") =>
+        {
+            Require(Git, rw)
+        }
+        _ => Deny,
+    }
+}
+
+/// Product, Design Hall and Canvas share the read/write split. Only named
+/// previews and diagnostics use View on POST. Provider setup remains Admin.
+fn creative_policy(method: &Method, p: &str, rw: Capability) -> PolicyDecision {
+    let post = method == Method::POST;
+    let manage = if method == Method::GET { View } else { Admin };
+    match p {
+        "/product/tts/providers"
+        | "/product/tts/providers/{id}"
+        | "/product/tts/providers/{id}/test" => Require(Product, manage),
+        "/product/stories/{sid}/format-preview"
+        | "/product/stories/{sid}/intelligence"
+        | "/product/stories/{sid}/plan/impact"
+        | "/product/stories/{sid}/redacted-preview"
+        | "/product/stories/{sid}/release-notes-trace"
+        | "/product/stories/{sid}/terminology-check"
+        | "/product/versions/{vid}/merge-preview"
+        | "/product/tts/diagnostics/loudness"
+        | "/product/tts/diagnostics/viseme-coverage"
+            if post =>
+        {
+            Require(Product, View)
+        }
+        _ if p.starts_with("/product/") => Require(Product, rw),
+        _ if p.starts_with("/design/admin/") => Require(Design, Admin),
+        "/design/3d/providers" | "/design/3d/providers/{id}" | "/design/3d/providers/{id}/test" => {
+            Require(Design, manage)
+        }
+        "/design/artifacts/{id}/evidence/compare"
+        | "/design/artifacts/{id}/review/mirror-divergence"
+        | "/design/artifacts/{id}/review/reanchor-pins"
+        | "/design/artifacts/{id}/review/sample-compare"
+        | "/design/artifacts/{id}/review/sync-scroll"
+        | "/design/artifacts/{id}/checks/colors"
+        | "/design/artifacts/{id}/checks/component-spec"
+        | "/design/artifacts/{id}/checks/contrast"
+        | "/design/artifacts/{id}/checks/fonts"
+        | "/design/artifacts/{id}/checks/i18n-clip"
+        | "/design/3d/diagnostics/budget"
+        | "/design/3d/diagnostics/export-preview"
+        | "/design/3d/diagnostics/foot-slide"
+        | "/design/3d/diagnostics/silhouette"
+        | "/design/3d/diagnostics/usage"
+            if post =>
+        {
+            Require(Design, View)
+        }
+        _ if p.starts_with("/design/") => Require(Design, rw),
+        "/canvas/scenes/{id}/d2-preview" if post => Require(Canvas, View),
+        _ if p.starts_with("/canvas/") => Require(Canvas, rw),
+        _ => Deny,
+    }
+}
+
 fn mcp_policy(p: &str, get: bool) -> PolicyDecision {
     if p == "/mcp/tool-calls" {
         return Exempt;
@@ -490,7 +663,8 @@ fn mcp_policy(p: &str, get: bool) -> PolicyDecision {
         return Require(Mcp, View);
     }
     if p.starts_with("/mcp/") || p.starts_with("/workspaces/{wid}/mcp/") {
-        if p == "/mcp/tokens"
+        if is_mcp_global_control(p)
+            || p == "/mcp/tokens"
             || p == "/mcp/tokens/{id}"
             || p == "/mcp/policies"
             || p.starts_with("/mcp/policies/")
@@ -557,6 +731,9 @@ fn sessions_policy(p: &str, get: bool) -> PolicyDecision {
         "/sessions/{id}/network" => Require(Connections, if get { View } else { Edit }),
         "/sessions/{id}/evolve" => Require(SelfImprovement, Edit),
         "/sessions/{id}"
+        | "/sessions/{id}/input-trail"
+        | "/sessions/{id}/processes"
+        | "/sessions/{id}/stay-awake"
         | "/sessions/{id}/shares"
         | "/sessions/{id}/files/browse"
         | "/sessions/{id}/files/read" => Require(Agents, if get { View } else { Edit }),
@@ -581,8 +758,10 @@ fn sessions_policy(p: &str, get: bool) -> PolicyDecision {
 fn browser_policy(p: &str, get: bool) -> PolicyDecision {
     match p {
         "/workspaces/{wid}/browser/tabs"
+        | "/workspaces/{wid}/browser/live/recovery"
         | "/workspaces/{wid}/browser/annotations"
         | "/browser/tabs/{id}/live" => Require(Browser, if get { View } else { Edit }),
+        "/workspaces/{wid}/browser/auth-preflight" if get => Require(Browser, View),
         "/browser/live/status" | "/workspaces/{wid}/browser/live" => Require(Browser, View),
         "/browser/live/settings" | "/browser/live/install" => Require(Browser, Admin),
         "/browser/tabs/{id}"
@@ -592,6 +771,9 @@ fn browser_policy(p: &str, get: bool) -> PolicyDecision {
         | "/workspaces/{wid}/browser/query"
         | "/workspaces/{wid}/browser/summarize"
         | "/workspaces/{wid}/browser/vault-save"
+        | "/workspaces/{wid}/browser/annotations/{id}/verify"
+        | "/workspaces/{wid}/browser/live/contain"
+        | "/browser/tabs/{id}/live/recover"
         | "/workspaces/{wid}/browser/annotations/{id}/send"
         | "/workspaces/{wid}/browser/ask"
         | "/workspaces/{wid}/browser/credentials"
@@ -600,6 +782,7 @@ fn browser_policy(p: &str, get: bool) -> PolicyDecision {
         | "/workspaces/{wid}/browser/login"
         | "/browser/tabs/{id}/live/nav"
         | "/browser/tabs/{id}/live/control"
+        | "/browser/tabs/{id}/live/selection"
         | "/browser/tabs/{id}/live/screenshot"
         | "/browser/tabs/{id}/live/emulate" => Require(Browser, Edit),
         _ => Deny,
@@ -625,6 +808,12 @@ fn workspaces_policy(
     ) {
         return Exempt;
     }
+    if p == "/workspaces/{id}/self-improvement/privacy" {
+        return Require(SelfImprovement, if get { View } else { Admin });
+    }
+    if p == "/workspaces/{id}/improvement/rejected-memory" {
+        return Require(SelfImprovement, if get { View } else { Edit });
+    }
     if p.ends_with("/self-improvement") {
         return Require(SelfImprovement, if put { Admin } else { View });
     }
@@ -639,12 +828,57 @@ fn workspaces_policy(
         "mcp-servers" if p == "/workspaces/{id}/mcp-servers" => {
             Require(Mcp, if get { View } else { Admin })
         }
+        "self-improvement"
+            if matches!(
+                p,
+                "/workspaces/{id}/self-improvement/threads"
+                    | "/workspaces/{id}/self-improvement/threads/{thread_id}/opt-in"
+            ) =>
+        {
+            Require(SelfImprovement, if get { View } else { Edit })
+        }
         "context" => match p {
+            "/workspaces/{id}/context/request-budget" => {
+                Require(Context, if get { View } else { Admin })
+            }
+            "/workspaces/{id}/context/launches"
+            | "/workspaces/{id}/context/references/reads"
+            | "/workspaces/{id}/context/sessions/{sid}/decision-delta/history"
+            | "/workspaces/{id}/context/sessions/{sid}/omit-next-turn" => {
+                Require(Context, if get { View } else { Edit })
+            }
+            // Reading a reference records a ledger entry. A delta check
+            // can replace an outstanding approval packet. Rendering
+            // consumes the pending one-turn omission.
+            "/workspaces/{id}/context/references/read"
+            | "/workspaces/{id}/context/conflicts/resolve"
+            | "/workspaces/{id}/context/sessions/{sid}/decision-delta/approve"
+            | "/workspaces/{id}/context/sessions/{sid}/decision-delta/check"
+            | "/workspaces/{id}/context/sessions/{sid}/decision-delta/defer"
+            | "/workspaces/{id}/context/sessions/{sid}/decision-delta/deliver-turn"
+            | "/workspaces/{id}/context/sessions/{sid}/render-turn" => Require(Context, Edit),
             "/workspaces/{id}/context" => Require(Context, if put { Admin } else { View }),
             "/workspaces/{id}/context/materialize" => Require(Context, Edit),
+            "/workspaces/{id}/context/audit"
+            | "/workspaces/{id}/context/conflicts/check"
+            | "/workspaces/{id}/context/compare-providers"
+            | "/workspaces/{id}/context/cost-estimate"
+            | "/workspaces/{id}/context/drift" => Require(
+                Context,
+                if method == Method::POST || get {
+                    View
+                } else {
+                    Admin
+                },
+            ),
             "/workspaces/{id}/context/preview" => Require(Context, View),
             _ => Deny,
         },
+        "skill-evaluations"
+            if method == Method::POST && p == "/workspaces/{id}/skill-evaluations/diagnostics" =>
+        {
+            Require(SkillEval, View)
+        }
         "skill-evaluations" | "skill-sources" | "golden-tasks" | "eval-matrices"
         | "skill-reviews"
             if p.starts_with("/workspaces/{id}/") =>
@@ -694,6 +928,7 @@ fn workspaces_policy(
         "security-targets" if p == "/workspaces/{wid}/security-targets" => {
             Require(Agents, if get { View } else { Edit })
         }
+        "runtime-sessions" if runtime_host_control(p) => Require(Settings, Admin),
         "runtime-sessions" if p.starts_with("/workspaces/{id}/runtime-sessions") => {
             Require(Agents, if get { View } else { Edit })
         }
@@ -731,7 +966,9 @@ fn workspaces_policy(
             Require(Canvas, if get { View } else { Edit })
         }
         s if s.starts_with("memories") || s == "memory" => {
-            if p == "/workspaces/{ws}/memory/search" {
+            if p == "/workspaces/{ws}/memory/search"
+                || (method == Method::POST && p == "/workspaces/{ws}/memory/rehearse")
+            {
                 Require(Product, View)
             } else if p.starts_with("/workspaces/{ws}/memories")
                 || p.starts_with("/workspaces/{ws}/memory/")
@@ -742,7 +979,25 @@ fn workspaces_policy(
             }
         }
         "vault" if p.starts_with("/workspaces/{ws}/vault/") => {
-            if p.ends_with("/search") || p.ends_with("/okf/validate") {
+            // Only pure queries. Recording readership writes a timestamp,
+            // and template/upgrade also accepts apply requests.
+            let query = method == Method::POST
+                && matches!(
+                    p,
+                    "/workspaces/{ws}/vault/vaults/{id}/api-diff"
+                        | "/workspaces/{ws}/vault/vaults/{id}/coverage/packages"
+                        | "/workspaces/{ws}/vault/vaults/{id}/export/offline-bundle"
+                        | "/workspaces/{ws}/vault/vaults/{id}/export/validate-assets"
+                        | "/workspaces/{ws}/vault/vaults/{id}/frontmatter/repair-preview"
+                        | "/workspaces/{ws}/vault/vaults/{id}/graph/expand"
+                        | "/workspaces/{ws}/vault/vaults/{id}/graph/move-impact"
+                        | "/workspaces/{ws}/vault/vaults/{id}/okf/config-audit"
+                        | "/workspaces/{ws}/vault/vaults/{id}/okf/impact"
+                        | "/workspaces/{ws}/vault/vaults/{id}/rename/preview"
+                        | "/workspaces/{ws}/vault/vaults/{id}/scan/classify-files"
+                        | "/workspaces/{ws}/vault/vaults/{id}/search/scoped"
+                );
+            if query || p.ends_with("/search") || p.ends_with("/okf/validate") {
                 Require(Product, View)
             } else {
                 Require(Product, if get { View } else { Edit })
@@ -1053,7 +1308,7 @@ fn containers_policy(p: &str, get: bool) -> Option<PolicyDecision> {
 
 /// The credential class of `(method, matched_path)`, or `None` for an
 /// ordinary route. `matched_path` is the same `/api/v1`-prefixed template
-/// [`policy_for`] takes. Reads stay untagged unless they return secrets.
+/// [`policy_for`] takes. Credential minting and global controls can also be GETs.
 pub fn route_class(method: &Method, matched_path: &str) -> Option<RouteClass> {
     use RouteClass::{Admin as A, Outward as O, Secret as S};
     let p = matched_path.strip_prefix("/api/v1").unwrap_or(matched_path);
@@ -1064,6 +1319,7 @@ pub fn route_class(method: &Method, matched_path: &str) -> Option<RouteClass> {
     if matches!(
         p,
         "/browser/credentials/{id}/reveal"
+            | "/plugins/{slug}/iframe-token"
             | "/containers/{id}/secrets/reveal"
             | "/state/connections/export"
             | "/state/archive"
@@ -1075,6 +1331,20 @@ pub fn route_class(method: &Method, matched_path: &str) -> Option<RouteClass> {
             | "/ide/environments"
     ) {
         return Some(S);
+    }
+    // Process listings can contain command arguments. The input trail
+    // contains private keystrokes. A live selection may include unsubmitted
+    // form text. Reserve all three reads for human callers.
+    if is_mcp_global_control(p)
+        || runtime_host_control(p)
+        || matches!(
+            p,
+            "/sessions/{id}/processes"
+                | "/sessions/{id}/input-trail"
+                | "/browser/tabs/{id}/live/selection"
+        )
+    {
+        return Some(A);
     }
     // An agent debug start's `ready_port`: a loopback port probe, people only.
     if p == "/ide/debug/sessions/{id}/port" {
@@ -1180,6 +1450,9 @@ pub fn route_class(method: &Method, matched_path: &str) -> Option<RouteClass> {
                     | "/ide/runs"
                     | "/ide/debug/sessions"
                     | "/ide/spring/devtools-restart"
+                    | "/ide/notebooks/verify-reproducibility"
+                    | "/ide/environments/ci-repro/save"
+                    | "/ide/history/recover-folder"
                     | "/ide/notebooks/execute"
                     | "/ide/notebooks/input"
                     | "/ide/notebooks/interrupt"
@@ -1199,9 +1472,41 @@ pub fn route_class(method: &Method, matched_path: &str) -> Option<RouteClass> {
                     | "/workspaces/{id}/mcp-servers"
                     // Human approval gates: the agent the gate supervises
                     // must never pass it itself (S3-01).
+                    // Session policy, evidence consent and decisions that may
+                    // override or consume a pending human instruction.
+                    | "/sessions/{id}/stop-processes"
+                    | "/sessions/{id}/stay-awake"
+                    | "/sessions/{id}/stay-awake/build-exit"
+                    | "/workspaces/{id}/runtime-sessions/account-pins"
+                    | "/workspaces/{id}/self-improvement/threads/{thread_id}/opt-in"
+                    | "/workspaces/{id}/context/request-budget"
+                    | "/workspaces/{id}/context/conflicts/resolve"
+                    | "/workspaces/{id}/context/sessions/{sid}/decision-delta/check"
+                    | "/workspaces/{id}/context/sessions/{sid}/decision-delta/defer"
+                    | "/workspaces/{id}/context/sessions/{sid}/decision-delta/deliver-turn"
+                    | "/workspaces/{id}/context/sessions/{sid}/omit-next-turn"
+                    | "/workspaces/{id}/context/sessions/{sid}/render-turn"
+                    | "/workspaces/{ws}/memories/{id}/quarantine/release"
+                    // An untrusted caller cannot confirm a restore, suppress
+                    // future review coverage, or post a reviewed batch.
+                    | "/git/multi-repo/apply"
+                    | "/repos/{id}/recovery/restore"
+                    | "/repos/{id}/review-scope-hygiene"
+                    | "/reviews/{review_id}/post/batch"
+                    | "/improvement/edits/{eid}/approve-hunks"
+                    | "/product/stories/{sid}/provenance/confirm"
+                    | "/design/artifacts/{id}/brand/exceptions/{artifact_id}"
+                    | "/design/artifacts/{id}/brand/propagate"
+                    | "/thread-flows/{run_id}/checks/{cid}/defer"
+                    | "/thread-flows/{run_id}/contest-verdict"
+                    // Nomination counts as the first endorsement and may promote immediately.
+                    | "/workspaces/{ws}/memories/{id}/canonical/nominate"
+                    | "/workspaces/{ws}/memories/{id}/canonical/endorse"
+                    | "/workspaces/{ws}/memories/{id}/transcript-correction/accept"
                     | "/mcp/approvals/{id}/decide"
                     | "/workflow-runs/{id}/approve"
                     | "/database-changes/{id}/approve"
+                    | "/database-changes/{id}/review"
                     | "/runtime-sessions/{id}/requests/{request_id}"
             )
             // Every DAST write — confirm a target, start an active scan, allow
@@ -1253,6 +1558,7 @@ pub fn route_class(method: &Method, matched_path: &str) -> Option<RouteClass> {
             || matches!(
                 p,
                 "/workspaces/{id}/self-improvement" | "/self-improvement"
+                    | "/workspaces/{id}/self-improvement/privacy"
                     | "/email-sender"
                     | "/email-sender/verify"
                     | "/notifications/settings"
@@ -1266,7 +1572,8 @@ pub fn route_class(method: &Method, matched_path: &str) -> Option<RouteClass> {
             // remote that the `otto-pr` skill performs with its own token.
             || (is_gate_decision(p) && !p.starts_with("/repos/{id}/prs/"))
             // The shared skill/soul library is loaded into every session.
-            || (p.starts_with("/library/") && !p.starts_with("/library/bundled"))
+            || (p.starts_with("/library/") && !p.starts_with("/library/bundled")
+                && !is_library_preview(method, p))
             || p == "/skill-evaluations/{id}/promote";
         if admin {
             return Some(A);
@@ -1289,6 +1596,7 @@ pub fn route_class(method: &Method, matched_path: &str) -> Option<RouteClass> {
                     p,
                     "/issue/search" | "/issue/confluence/search" | "/issue/my-work"
                 )
+                && !is_issue_preflight(p)
                 && !p.starts_with("/issue/accounts"))
             || p == "/findings/{id}/jira"
             || p.starts_with("/product/stories/{sid}/publish")
@@ -1305,6 +1613,7 @@ pub fn route_class(method: &Method, matched_path: &str) -> Option<RouteClass> {
                     | "/aws/accounts/{id}/sqs/queues/delete-message"
                     | "/aws/accounts/{id}/sqs/queues/purge"
                     | "/aws/accounts/{id}/sqs/queues/redrive"
+                    | "/aws/accounts/{id}/sqs/queues/redrive/cancel"
                     | "/aws/accounts/{id}/ec2/instances/{instance_id}/reboot"
                     | "/aws/accounts/{id}/ec2/instances/{instance_id}/start"
                     | "/aws/accounts/{id}/ec2/instances/{instance_id}/stop"
@@ -1540,6 +1849,613 @@ mod tests {
     // Helper: every test path carries the `/api/v1` nest prefix the guard sees.
     fn pol(m: Method, path: &str) -> PolicyDecision {
         policy_for(&m, path)
+    }
+
+    // Exercise the feature and credential axes together on the actual methods.
+    // Outward would also restore agent root authority, including on a preview.
+    fn assert_routes(
+        method: Method,
+        expected: PolicyDecision,
+        class: Option<RouteClass>,
+        paths: &[&str],
+    ) {
+        for path in paths {
+            let p = format!("/api/v1{path}");
+            assert_eq!(policy_for(&method, &p), expected, "{method} {p}");
+            assert_eq!(route_class(&method, &p), class, "{method} {p}");
+            assert!(!agent_root_write_allowed(&method, &p), "{method} {p}");
+        }
+    }
+
+    #[test]
+    fn design_diagnostics_and_canvas_edits_have_distinct_tiers() {
+        assert_routes(
+            Method::DELETE,
+            Require(Canvas, Edit),
+            None,
+            &["/canvas/scenes/{id}/region-links/{link_id}"],
+        );
+        assert_routes(
+            Method::GET,
+            Require(Canvas, View),
+            None,
+            &["/canvas/scenes/{id}/region-links"],
+        );
+        assert_routes(
+            Method::GET,
+            Require(Design, View),
+            None,
+            &["/design/artifacts/{id}/export/preflight"],
+        );
+        assert_routes(
+            Method::POST,
+            Require(Canvas, View),
+            None,
+            &["/canvas/scenes/{id}/d2-preview"],
+        );
+        assert_routes(
+            Method::POST,
+            Require(Canvas, Edit),
+            None,
+            &[
+                "/canvas/scenes/{id}/merge-layout",
+                "/canvas/scenes/{id}/region-links",
+            ],
+        );
+        assert_routes(
+            Method::POST,
+            Require(Design, View),
+            None,
+            &[
+                "/design/3d/diagnostics/budget",
+                "/design/3d/diagnostics/export-preview",
+                "/design/3d/diagnostics/foot-slide",
+                "/design/3d/diagnostics/silhouette",
+                "/design/3d/diagnostics/usage",
+                "/design/artifacts/{id}/checks/colors",
+                "/design/artifacts/{id}/checks/component-spec",
+                "/design/artifacts/{id}/checks/contrast",
+                "/design/artifacts/{id}/checks/fonts",
+                "/design/artifacts/{id}/checks/i18n-clip",
+                "/design/artifacts/{id}/review/reanchor-pins",
+                "/design/artifacts/{id}/review/sample-compare",
+                "/design/artifacts/{id}/review/sync-scroll",
+            ],
+        );
+        assert_routes(
+            Method::POST,
+            Require(Product, View),
+            None,
+            &[
+                "/product/tts/diagnostics/loudness",
+                "/product/tts/diagnostics/viseme-coverage",
+            ],
+        );
+    }
+
+    #[test]
+    fn ide_requires_edit_and_protects_execution_and_restore() {
+        assert_routes(
+            Method::GET,
+            Require(Agents, Edit),
+            None,
+            &[
+                "/ide/debug/sessions/{id}/source-binding",
+                "/ide/debug/sessions/{id}/source-revision",
+            ],
+        );
+        assert_routes(
+            Method::POST,
+            Require(Agents, Edit),
+            Some(RouteClass::Admin),
+            &[
+                "/ide/debug/sessions/{id}/source-binding/ack",
+                "/ide/environments/ci-repro/save",
+                "/ide/history/recover-folder",
+                "/ide/notebooks/verify-reproducibility",
+            ],
+        );
+        assert_routes(
+            Method::POST,
+            Require(Agents, Edit),
+            None,
+            &[
+                "/ide/environments/ci-repro/plan",
+                "/ide/lsp/check-root",
+                "/ide/lsp/format-config",
+                "/ide/notebooks/active-kernels",
+            ],
+        );
+    }
+
+    #[test]
+    fn helper_retirement_and_browser_status_are_method_scoped() {
+        assert_routes(
+            Method::POST,
+            Require(Mcp, View),
+            None,
+            &["/mcp/sessions/{id}/retire"],
+        );
+        assert_routes(
+            Method::GET,
+            Require(Browser, View),
+            None,
+            &["/workspaces/{wid}/browser/auth-preflight"],
+        );
+        assert_eq!(pol(Method::GET, "/api/v1/mcp/sessions/{id}/retire"), Deny);
+    }
+
+    #[test]
+    fn phone_uses_owner_or_device_authentication() {
+        assert_routes(
+            Method::GET,
+            Exempt,
+            None,
+            &["/phone/uploads/{id}/content", "/phone/handoffs/by-entity"],
+        );
+        assert_routes(
+            Method::POST,
+            Exempt,
+            None,
+            &["/phone/handoffs/resolve", "/phone/notification-preview"],
+        );
+    }
+
+    #[test]
+    fn git_inspection_and_reviewed_changes_are_separate() {
+        assert_routes(
+            Method::GET,
+            Require(Git, View),
+            None,
+            &[
+                "/repos/{id}/bisect/insights",
+                "/repos/{id}/branches/squash-matches",
+                "/repos/{id}/commit-identity",
+                "/repos/{id}/compare/cherry-aware",
+                "/repos/{id}/conflicts/ancestor",
+                "/repos/{id}/file-history/renames",
+                "/repos/{id}/issues/{number}",
+                "/repos/{id}/recovery/interrupted",
+                "/repos/{id}/reflog/reachability",
+                "/repos/{id}/remote-ref",
+                "/repos/{id}/review-scope-hygiene",
+                "/repos/{id}/staged-patch",
+                "/repos/{id}/stashes/{sha}/analysis",
+                "/repos/{id}/submodules/checkout-preflight",
+                "/repos/{id}/submodules/pointer-preview",
+                "/repos/{id}/worktrees/disk-usage",
+                "/reviews/{review_id}/coverage",
+                "/reviews/{review_id}/source-branch-status",
+            ],
+        );
+        assert_routes(
+            Method::POST,
+            Require(Git, Edit),
+            None,
+            &[
+                "/findings/{id}/link-test",
+                "/findings/{id}/reopen",
+                "/git/multi-repo/rehearse",
+                "/reviews/{review_id}/post/preview",
+                "/reviews/{review_id}/resume-gaps",
+            ],
+        );
+        assert_routes(
+            Method::POST,
+            Require(Git, Edit),
+            Some(RouteClass::Admin),
+            &[
+                "/git/multi-repo/apply",
+                "/repos/{id}/recovery/restore",
+                "/reviews/{review_id}/post/batch",
+            ],
+        );
+        assert_routes(
+            Method::POST,
+            Require(Git, View),
+            None,
+            &[
+                "/repos/{id}/recovery/plan",
+                "/repos/{id}/worktrees/delegated-inspect",
+            ],
+        );
+        assert_routes(
+            Method::PUT,
+            Require(Git, Edit),
+            Some(RouteClass::Admin),
+            &["/repos/{id}/review-scope-hygiene"],
+        );
+    }
+
+    #[test]
+    fn provider_controls_and_session_inspection() {
+        assert_routes(
+            Method::GET,
+            Require(Settings, Admin),
+            Some(RouteClass::Admin),
+            &[
+                "/runtime-sessions/accounts/by-alias/{alias}",
+                "/runtime-sessions/accounts/quotas",
+                "/runtime-sessions/accounts/{account_id}/login-failure",
+                "/runtime-sessions/adapters/active",
+                "/runtime-sessions/adapters/executables",
+                "/runtime-sessions/providers/latency",
+                "/workspaces/{id}/runtime-sessions/accounts/{account_id}/settings-diff",
+            ],
+        );
+        assert_routes(
+            Method::GET,
+            Require(Agents, View),
+            None,
+            &[
+                "/runtime-sessions/{id}/in-place-selection",
+                "/runtime-sessions/{id}/lineage",
+                "/runtime-sessions/{id}/reasoning-acks",
+                "/workspaces/{id}/runtime-sessions/account-pins",
+            ],
+        );
+        assert_routes(
+            Method::POST,
+            Require(Settings, Admin),
+            Some(RouteClass::Admin),
+            &[
+                "/runtime-sessions/accounts/quotas/probe",
+                "/runtime-sessions/accounts/{account_id}/impact",
+                "/runtime-sessions/accounts/{account_id}/login-failure",
+                "/runtime-sessions/accounts/{account_id}/rename",
+                "/runtime-sessions/accounts/{account_id}/retire",
+                "/runtime-sessions/adapters/rehearse",
+            ],
+        );
+        assert_routes(
+            Method::POST,
+            Require(Agents, View),
+            None,
+            &[
+                "/runtime-sessions/models/suggest-equivalent",
+                "/runtime-sessions/{id}/children/compare-tools",
+                "/runtime-sessions/{id}/fallback-billing",
+                "/runtime-sessions/{id}/switch-check",
+                "/runtime-sessions/{id}/switch-preview",
+            ],
+        );
+        assert_routes(
+            Method::PUT,
+            Require(Settings, Admin),
+            Some(RouteClass::Admin),
+            &[
+                "/runtime-sessions/accounts/{account_id}/billing",
+                "/workspaces/{id}/runtime-sessions/accounts/{account_id}/settings-diff",
+            ],
+        );
+        assert_routes(
+            Method::PUT,
+            Require(Agents, Edit),
+            Some(RouteClass::Admin),
+            &["/workspaces/{id}/runtime-sessions/account-pins"],
+        );
+    }
+
+    #[test]
+    fn session_observation_and_control() {
+        assert_routes(
+            Method::GET,
+            Require(Agents, View),
+            Some(RouteClass::Admin),
+            &["/sessions/{id}/input-trail", "/sessions/{id}/processes"],
+        );
+        assert_routes(
+            Method::GET,
+            Require(Agents, View),
+            None,
+            &["/sessions/{id}/stay-awake"],
+        );
+        assert_routes(
+            Method::POST,
+            Require(Agents, Edit),
+            Some(RouteClass::Admin),
+            &[
+                "/sessions/{id}/stay-awake",
+                "/sessions/{id}/stay-awake/build-exit",
+                "/sessions/{id}/stop-processes",
+            ],
+        );
+    }
+
+    #[test]
+    fn context_inspection_ledger_and_consent() {
+        assert_routes(
+            Method::GET,
+            Require(Context, View),
+            None,
+            &[
+                "/workspaces/{id}/context/launches",
+                "/workspaces/{id}/context/references/reads",
+                "/workspaces/{id}/context/request-budget",
+                "/workspaces/{id}/context/sessions/{sid}/decision-delta/history",
+                "/workspaces/{id}/context/sessions/{sid}/omit-next-turn",
+            ],
+        );
+        assert_routes(
+            Method::POST,
+            Require(Context, View),
+            None,
+            &["/workspaces/{id}/context/conflicts/check"],
+        );
+        assert_routes(
+            Method::POST,
+            Require(Context, Edit),
+            Some(RouteClass::Admin),
+            &[
+                "/workspaces/{id}/context/conflicts/resolve",
+                "/workspaces/{id}/context/sessions/{sid}/decision-delta/approve",
+                "/workspaces/{id}/context/sessions/{sid}/decision-delta/check",
+                "/workspaces/{id}/context/sessions/{sid}/decision-delta/defer",
+                "/workspaces/{id}/context/sessions/{sid}/decision-delta/deliver-turn",
+                "/workspaces/{id}/context/sessions/{sid}/omit-next-turn",
+                "/workspaces/{id}/context/sessions/{sid}/render-turn",
+            ],
+        );
+        assert_routes(
+            Method::POST,
+            Require(Context, Edit),
+            None,
+            &["/workspaces/{id}/context/references/read"],
+        );
+        assert_routes(
+            Method::PUT,
+            Require(Context, Admin),
+            Some(RouteClass::Admin),
+            &["/workspaces/{id}/context/request-budget"],
+        );
+    }
+
+    #[test]
+    fn memory_release_correction_and_evidence_consent() {
+        assert_routes(
+            Method::GET,
+            Require(Product, View),
+            None,
+            &["/workspaces/{ws}/memory/quarantined"],
+        );
+        assert_routes(
+            Method::GET,
+            Require(SelfImprovement, View),
+            None,
+            &["/workspaces/{id}/self-improvement/threads"],
+        );
+        assert_routes(
+            Method::POST,
+            Require(Product, Edit),
+            Some(RouteClass::Admin),
+            &[
+                "/workspaces/{ws}/memories/{id}/quarantine/release",
+                "/workspaces/{ws}/memories/{id}/transcript-correction/reject",
+            ],
+        );
+        assert_routes(
+            Method::POST,
+            Require(Product, Edit),
+            None,
+            &["/workspaces/{ws}/memory/freshness/sweep"],
+        );
+        assert_routes(
+            Method::PUT,
+            Require(SelfImprovement, Edit),
+            Some(RouteClass::Admin),
+            &["/workspaces/{id}/self-improvement/threads/{thread_id}/opt-in"],
+        );
+    }
+
+    #[test]
+    fn new_previews_do_not_grant_writes_or_open_unknown_siblings() {
+        for path in [
+            "/git/multi-repo/anything",
+            "/workspaces/{id}/context/sessions/{sid}/decision-delta/anything",
+            "/workspaces/{id}/self-improvement/threads/{thread_id}/anything",
+        ] {
+            assert_eq!(policy_for(&Method::POST, path), Deny, "{path}");
+        }
+        for (path, feature) in [
+            ("/design/3d/diagnostics/usage", Design),
+            ("/product/tts/diagnostics/loudness", Product),
+            ("/canvas/scenes/{id}/d2-preview", Canvas),
+            ("/runtime-sessions/{id}/switch-preview", Agents),
+            ("/repos/{id}/recovery/plan", Git),
+        ] {
+            assert_eq!(
+                policy_for(&Method::PUT, path),
+                Require(feature, Edit),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn browser_recovery_reads_and_mutations_are_separate() {
+        let recovery = "/api/v1/workspaces/{wid}/browser/live/recovery";
+        assert_eq!(pol(Method::GET, recovery), Require(Browser, View));
+        assert_eq!(pol(Method::DELETE, recovery), Require(Browser, Edit));
+        for p in [
+            "/api/v1/workspaces/{wid}/browser/live/contain",
+            "/api/v1/workspaces/{wid}/browser/annotations/{id}/verify",
+            "/api/v1/browser/tabs/{id}/live/recover",
+            "/api/v1/simulators/devices/{id}/evidence",
+            "/api/v1/simulators/devices/{id}/replay",
+        ] {
+            assert_eq!(pol(Method::POST, p), Require(Browser, Edit), "{p}");
+        }
+        assert_eq!(
+            pol(Method::POST, "/api/v1/browser/tabs/{id}/live/unknown"),
+            Deny
+        );
+    }
+
+    #[test]
+    fn context_inspection_and_improvement_review_are_reads() {
+        for action in ["audit", "compare-providers", "cost-estimate", "drift"] {
+            let p = format!("/api/v1/workspaces/{{id}}/context/{action}");
+            assert_eq!(pol(Method::POST, &p), Require(Context, View), "{p}");
+        }
+        assert_eq!(
+            pol(Method::POST, "/api/v1/workspaces/{id}/context/unknown"),
+            Deny
+        );
+        for p in [
+            "/api/v1/workspaces/{id}/improvement/rejected-memory",
+            "/api/v1/workspaces/{id}/self-improvement/privacy",
+            "/api/v1/improvement/edits/{eid}/hunks",
+            "/api/v1/improvement/edits/{eid}/provenance",
+        ] {
+            assert_eq!(pol(Method::GET, p), Require(SelfImprovement, View), "{p}");
+            assert_eq!(route_class(&Method::GET, p), None, "{p}");
+        }
+    }
+
+    #[test]
+    fn read_only_posts_neither_publish_nor_grant_agent_root() {
+        for (feature, path) in [
+            (Skills, "/library/skills/preview-collisions"),
+            (Skills, "/library/skills/explain-selection"),
+            (SkillEval, "/skill-evaluations/{id}/export-recipe"),
+            (
+                SkillEval,
+                "/skill-evaluations/{id}/iterations/{iter_id}/minimal-failure",
+            ),
+            (SkillEval, "/workspaces/{id}/skill-evaluations/diagnostics"),
+            (Issues, "/issue/preflight/format-loss"),
+            (Issues, "/issue/{account_id}/{key}/transitions/preflight"),
+            (Agents, "/thread-flows/{run_id}/direction-change/preview"),
+            (Design, "/design/artifacts/{id}/evidence/compare"),
+            (Product, "/product/versions/{vid}/merge-preview"),
+            (Product, "/workspaces/{ws}/memory/rehearse"),
+            (Product, "/workspaces/{ws}/vault/vaults/{id}/search/scoped"),
+            (
+                Product,
+                "/workspaces/{ws}/vault/vaults/{id}/frontmatter/repair-preview",
+            ),
+            (Mcp, "/mcp/servers/{id}/tools/{name}/validate-args"),
+        ] {
+            let p = format!("/api/v1{path}");
+            assert_eq!(pol(Method::POST, &p), Require(feature, View), "{p}");
+            assert_eq!(route_class(&Method::POST, &p), None, "{p}");
+            assert!(!agent_root_write_allowed(&Method::POST, &p), "{p}");
+        }
+        for (feature, path) in [
+            (SkillEval, "/workspaces/{id}/skill-evaluations/blinded-pair"),
+            (Agents, "/thread-flows/{run_id}/replan"),
+            (Design, "/design/artifacts/{id}/trace/compare"),
+            (
+                Product,
+                "/workspaces/{ws}/vault/vaults/{id}/frontmatter/repair-apply",
+            ),
+            (
+                Product,
+                "/workspaces/{ws}/vault/vaults/{id}/template/upgrade",
+            ),
+            (Product, "/workspaces/{ws}/vault/vaults/{id}/note/read"),
+        ] {
+            let p = format!("/api/v1{path}");
+            assert_eq!(pol(Method::POST, &p), Require(feature, Edit), "{p}");
+        }
+    }
+
+    #[test]
+    fn approvals_and_privacy_require_the_person_even_for_root_owned_sessions() {
+        for (method, path, feature, level) in [
+            (
+                Method::PUT,
+                "/workspaces/{id}/self-improvement/privacy",
+                SelfImprovement,
+                Admin,
+            ),
+            (
+                Method::POST,
+                "/improvement/edits/{eid}/approve-hunks",
+                SelfImprovement,
+                Edit,
+            ),
+            (
+                Method::POST,
+                "/library/skills/{name}/rollback",
+                Skills,
+                Admin,
+            ),
+            (
+                Method::POST,
+                "/workspaces/{ws}/memories/{id}/canonical/nominate",
+                Product,
+                Edit,
+            ),
+            (
+                Method::POST,
+                "/workspaces/{ws}/memories/{id}/canonical/endorse",
+                Product,
+                Edit,
+            ),
+            (
+                Method::POST,
+                "/workspaces/{ws}/memories/{id}/transcript-correction/accept",
+                Product,
+                Edit,
+            ),
+            (
+                Method::POST,
+                "/product/stories/{sid}/provenance/confirm",
+                Product,
+                Edit,
+            ),
+            (
+                Method::POST,
+                "/design/artifacts/{id}/brand/propagate",
+                Design,
+                Edit,
+            ),
+            (
+                Method::PUT,
+                "/design/artifacts/{id}/brand/exceptions/{artifact_id}",
+                Design,
+                Edit,
+            ),
+            (
+                Method::POST,
+                "/thread-flows/{run_id}/checks/{cid}/defer",
+                Agents,
+                Edit,
+            ),
+            (
+                Method::POST,
+                "/thread-flows/{run_id}/contest-verdict",
+                Agents,
+                Edit,
+            ),
+        ] {
+            let p = format!("/api/v1{path}");
+            assert_eq!(policy_for(&method, &p), Require(feature, level), "{p}");
+            assert_eq!(route_class(&method, &p), Some(RouteClass::Admin), "{p}");
+            assert!(!agent_root_write_allowed(&method, &p), "{p}");
+        }
+    }
+
+    #[test]
+    fn global_mcp_controls_and_plugin_minting_guard_reads_too() {
+        for (method, p) in [
+            (Method::GET, "/api/v1/mcp/clients/external-inventory"),
+            (Method::POST, "/api/v1/mcp/clients/{id}/verify"),
+            (Method::GET, "/api/v1/mcp/sessions/stale-revisions"),
+            (Method::POST, "/api/v1/mcp/catalog/refresh-queue/boundary"),
+            (Method::GET, "/api/v1/mcp/ui-control/activity-trail"),
+            (Method::POST, "/api/v1/mcp/ui-control/reclaim-all"),
+        ] {
+            assert_eq!(policy_for(&method, p), Require(Mcp, Admin), "{p}");
+            assert_eq!(route_class(&method, p), Some(RouteClass::Admin), "{p}");
+        }
+        for method in [Method::GET, Method::HEAD, Method::POST] {
+            let p = "/api/v1/plugins/{slug}/iframe-token";
+            assert_eq!(route_class(&method, p), Some(RouteClass::Secret));
+            // Only the plugin-specific branch may authorize these requests.
+            assert_eq!(policy_for(&method, p), Deny);
+        }
     }
 
     #[test]
@@ -2990,6 +3906,12 @@ mod tests {
         assert_eq!(
             pol(Method::DELETE, "/api/v1/browser/tabs/{id}/live"),
             Require(Browser, Edit)
+        );
+        let selection = "/api/v1/browser/tabs/{id}/live/selection";
+        assert_eq!(pol(Method::GET, selection), Require(Browser, Edit));
+        assert_eq!(
+            route_class(&Method::GET, selection),
+            Some(RouteClass::Admin)
         );
         for p in ["nav", "control", "screenshot", "emulate"] {
             assert_eq!(

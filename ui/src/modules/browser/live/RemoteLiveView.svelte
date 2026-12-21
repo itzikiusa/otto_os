@@ -11,6 +11,7 @@
   import { untrack } from 'svelte';
   import { copyText } from '../../../lib/clipboard';
   import Icon from '../../../lib/components/Icon.svelte';
+  import RemoteLiveStatus from './RemoteLiveStatus.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import { auth } from '../../../lib/stores/auth.svelte';
   import * as liveApi from '../../../lib/api/browserLive';
@@ -29,8 +30,20 @@
   import { coalesce, mergeWheel, wheelPixels, type Clock, type WheelDelta } from './throttle';
   import { EMPTY_METER, INITIAL, isStale, latencySample, meterFps,
     meterFrame, meterLatency, reduce, type ConnEvent, type ConnState } from './connection';
-  import { approvalWireMeta, blockedCopy, buttonName, closedReason, driverFor, encode, parseBinaryFrame,
+  import { approvalWireMeta, blockedCopy, buttonName, closedReason, driverFor, encode, extractRecoverySnapshot, parseBinaryFrame,
     parseServer, safeCursor, type ApprovalWireMeta, type ClientMsg, type FrameHeader, type LiveViewState, type ServerMsg } from './protocol';
+  import LiveEndedCard from './LiveEndedCard.svelte';
+  import { identityScopeKey } from '../identityScope';
+  import {
+    acknowledgeRecoveredTab,
+    isSafeRestoreUrl,
+    makeFallbackCrashSnapshot,
+    planTabRecovery,
+    recoverDaemonLiveTab,
+    upsertRecoverySnapshot,
+    type TabRecoveryDecision,
+    type TabRecoverySnapshot,
+  } from '../recovery';
   import { makeSetGuardMsg } from './spaGuard';
   import { armFrameDeadline, clampToFit, FIRST_FRAME_DEADLINE_MS, watchOnScreen } from './liveHelpers';
 
@@ -46,6 +59,8 @@
     onnewtab?: (url: string) => void;
     /** "Switch to Reader" from the ended state. */
     onreader?: () => void;
+    /** Emitted when a renderer crash produces a safe recovery snapshot (OT-23.03). */
+    oncrashrecovery?: (snapshot: TabRecoverySnapshot) => void;
     emulation?: DeviceEmulationState;
     inspectorOpen?: boolean;
     inspectPicking?: boolean;
@@ -55,7 +70,7 @@
     oninspected?: (el: BrowserInspectedElement | null) => void;
   }
   let {
-    tab, onnav, onstate, onfocusurl, onnewtab, onreader,
+    tab, onnav, onstate, onfocusurl, onnewtab, onreader, oncrashrecovery,
     emulation = DEFAULT_EMULATION_STATE, inspectorOpen = false, inspectPicking = false,
     onconsole, onnetwork, onsnapshot, oninspected,
   }: Props = $props();
@@ -85,6 +100,7 @@
   let banner = $state<{ tone: 'warn' | 'info'; text: string; action?: { label: string; run: () => void } } | null>(null);
   let pageDialog = $state<Extract<ServerMsg, { type: 'dialog' }> | null>(null);
   let approval = $state.raw<{ id: string; title: string; detail: McpApproval | null; resourceType: string | null; bodyPreview: string | null } | null>(null);
+  let crashDecision = $state.raw<TabRecoveryDecision | null>(null);
   let deciding = $state(false);
   let decideError = $state('');
   let lastEmulationKey = '';
@@ -161,22 +177,48 @@
   }
   export function clearDevtools(): void { send({ type: 'clear_devtools' }); }
 
-  async function connect(t: BrowserTab): Promise<void> {
+  async function connect(t: BrowserTab, opts: { useRecovery?: boolean } = {}): Promise<boolean> {
     const mine = ++gen;
     pendingFrame = null; // an old connection's queued frame is never drawn/acked here
     dispatch({ type: 'connect' }); stalled = false;
     try {
       const vp = currentViewport();
-      // Opens the session, or re-attaches to this user's existing one.
-  // The daemon uses the saved tab URL for a NEW session; sending an explicit
-  // URL while re-attaching would discard form/scroll state on reconnect.
-      const s = await liveApi.openLive(t.id, { viewport: vp });
-      if (mine !== gen) return;
+      // When recovering from a crash, invoke `POST /browser/tabs/{id}/live/recover`
+      // so the daemon opens the replacement session at the saved safe GET URL
+      // without replaying any pending form submission (OT-23.03).
+      let s: BrowserLiveSession;
+      if (opts.useRecovery) {
+        try {
+          const recovered = await recoverDaemonLiveTab(t.id, { viewport: vp });
+          s = recovered.session;
+        } catch (recErr) {
+          // If the daemon had no stored crash record (e.g. local-only fallback),
+          // open explicitly at the validated safe GET URL if available, else surface the error.
+          const safeUrl = crashDecision?.restore_url;
+          if (safeUrl && isSafeRestoreUrl(safeUrl)) {
+            s = await liveApi.openLive(t.id, { viewport: vp, url: safeUrl });
+          } else {
+            throw recErr;
+          }
+        }
+      } else {
+        // Opens the session, or re-attaches to this user's existing one.
+        // The daemon uses the saved tab URL for a NEW session; sending an explicit
+        // URL while re-attaching would discard form/scroll state on reconnect.
+        s = await liveApi.openLive(t.id, { viewport: vp });
+      }
+      if (mine !== gen) return false;
       lastViewport = vp;
       session = s;
       knownUrl = s.url || t.url;
+      if (opts.useRecovery) {
+        // Acknowledge ONLY AFTER the safe recovery session opened successfully (OT-23.03).
+        acknowledgeRecoveredTab(t.workspace_id, auth.me?.id ?? '', t.id);
+        crashDecision = null;
+        if (s.url) onnav?.(s.url, s.title || s.url);
+      }
     } catch (e) {
-      if (mine !== gen) return;
+      if (mine !== gen) return false;
       const err = classifyConnectError(e);
       if (err.kind === 'not_installed') {
         void browserLive.load();
@@ -187,7 +229,7 @@
         errorNote = err.note;
         dispatch({ type: 'close', code: 1006, reason: err.reason });
       }
-      return;
+      return false;
     }
     const s = liveApi.openLiveSocket(t.id);
     sock = s;
@@ -227,6 +269,7 @@
       releaseKeys();
       dispatch({ type: 'close', code: ev.code, reason: ev.reason });
     };
+    return true;
   }
 
   function disconnect(): void {
@@ -247,17 +290,19 @@
     }
   }
 
-  // (Re)connect whenever the tab changes; tear down on unmount. The session
-  // itself stays on the daemon (idle-reaped) so coming back re-attaches.
-  // Keyed on the id — the tab OBJECT is replaced on every navigation
-  // (trackLiveNav), which must not look like a tab switch.
+  // (Re)connect whenever the tab OR `(workspace_id, user_id)` identity scope
+  // changes; tear down on unmount so switching workspaces or users never leaks
+  // authenticated live sessions, frames, or approvals (OT-23.02).
   const tabId = $derived(tab.id);
+  const scopeKey = $derived(identityScopeKey(tab.workspace_id, auth.me?.id ?? null));
   $effect(() => {
     const id = tabId;
+    const _scope = scopeKey;
     untrack(() => {
       conn = INITIAL;
       session = null;
       approval = null;
+      crashDecision = null;
       pageDialog = null;
       banner = null;
       watchOnly = false;
@@ -270,12 +315,7 @@
       header = null;
       void connect(tab);
     });
-    return () => {
-      void id;
-      disconnect();
-      bitmap?.close();
-      bitmap = null;
-    };
+    return () => { void id; void _scope; disconnect(); bitmap?.close(); bitmap = null; };
   });
 
   // Backoff: schedule the retry the reducer asked for.
@@ -289,9 +329,17 @@
   });
 
   function retryNow(): void {
+    const useRecovery = !!crashDecision || session?.state === 'crashed';
+    disconnect(); conn = INITIAL;
+    void connect(tab, { useRecovery });
+  }
+
+  /** Explicit crash-recovery reconnect callable from BrowserView / RecoveryBanner
+   *  even when the crashed tab is already selected (OT-23.03). */
+  export async function recover(): Promise<boolean> {
     disconnect();
     conn = INITIAL;
-    void connect(tab);
+    return await connect(tab, { useRecovery: true });
   }
 
   // 1 s fps/latency readout clock; pauses while tab/window is hidden.
@@ -377,7 +425,16 @@
         // not_driver: the drive bar already says an agent is driving;
         // input_failed / bad_frame: transient, nothing for a person to do.
         break;
+      case 'recovery_available': {
+        const snap = extractRecoverySnapshot(msg);
+        if (snap) { upsertRecoverySnapshot(snap); crashDecision = planTabRecovery(snap); oncrashrecovery?.(snap); }
+        break;
+      }
       case 'closed':
+        if (msg.reason === 'crashed' && !crashDecision && isSafeRestoreUrl(knownUrl || tab.url)) {
+          const snap = makeFallbackCrashSnapshot({ tabId: tab.id, workspaceId: tab.workspace_id, ownerId: auth.me?.id ?? '', url: knownUrl || tab.url, title: session?.title || tab.title, scrollX: header?.scroll_x, scrollY: header?.scroll_y });
+          upsertRecoverySnapshot(snap); crashDecision = planTabRecovery(snap); oncrashrecovery?.(snap);
+        }
         dispatch({ type: 'ended', reason: closedReason(msg.reason) });
         disconnect();
         break;
@@ -941,29 +998,9 @@
     ></textarea>
   </div>
 
-  <div class="live-status" class:warn={conn.status !== 'live'} data-testid="live-badge">
-    <span class="dot" aria-hidden="true"></span>
-    <span>{statusText}</span>
-    {#if conn.status === 'live' && engineLabel}<span class="dim">· {engineLabel}</span>{/if}
-    {#if conn.status === 'live' && session && session.viewers > 1}<span class="dim">· {session.viewers} watching</span>{/if}
-    {#if conn.status === 'live' && hasFrame}
-      <span class="dim meter" data-testid="live-meter" title="Frames per second · input-to-frame latency">
-        · {fps > 0 ? `${fps} fps` : 'idle'}{#if meter.latencyMs !== null}{' · '}{meter.latencyMs} ms{/if}
-      </span>
-    {/if}
-  </div>
-
-  {#if inspectPicking}
-    <div class="hint">Inspect mode · click any element · <kbd>Esc</kbd> cancels</div>
-  {:else if kbdFocused}
-    <div class="hint">Typing goes to the page · <kbd>Esc</kbd> releases · <kbd>⇧Esc</kbd> sends Esc</div>
-  {/if}
-
-  {#if isTouch && inputLive}
-    <button class="icon-btn kbd-btn" onclick={captureKeyboard} aria-label="Show keyboard" title="Show keyboard">
-      <Icon name="edit" size={14} />
-    </button>
-  {/if}
+  <RemoteLiveStatus live={conn.status === 'live'} {statusText} {engineLabel} viewers={session?.viewers ?? 0}
+    {hasFrame} {fps} latencyMs={meter.latencyMs} {inspectPicking} {kbdFocused}
+    showKeyboard={isTouch && inputLive} {captureKeyboard} />
 
   {#if stalled && !conn.hasFrame && conn.status === 'live'}
     <div class="center ended" data-testid="live-stalled">
@@ -998,14 +1035,7 @@
   {/if}
 
   {#if conn.status === 'ended'}
-    <div class="center ended" data-testid="live-ended">
-      <h2>The live session ended</h2>
-      <p>{conn.reason || closedReason('closed')}</p>
-      <div class="rl-row">
-        <button class="btn primary" onclick={retryNow}><Icon name="refresh" size={13} /> Reconnect</button>
-        {#if onreader}<button class="btn ghost" onclick={onreader}>Switch to Reader</button>{/if}
-      </div>
-    </div>
+    <LiveEndedCard reason={conn.reason} {crashDecision} onretry={retryNow} {onreader} />
   {/if}
 
   {#if approval || pageDialog}
@@ -1080,42 +1110,9 @@
        the element is invisible, nothing is read at this size. */
     font-size: 16px; /* ui-guards: allow — iOS no-zoom size (invisible sink) */
   }
-  /* The HUD status line over the live frame (absolutely placed, several
-     segments) — not a Badge. */
-  .live-status {
-    position: absolute;
-    inset-inline-end: 10px;
-    bottom: 10px;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    height: 22px;
-    padding: 0 8px;
-    border-radius: 999px;
-    border: 1px solid var(--border);
-    background: var(--surface);
-    color: var(--text);
-    font-size: var(--fs-xs);
-    pointer-events: none;
-  }
-  .live-status .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--status-working); }
-  .live-status.warn .dot { background: var(--status-warn); }
   .dim { color: var(--text-dim); }
-  .meter { font-variant-numeric: tabular-nums; }
-  .hint { position: absolute; inset-inline: 0; top: 10px; width: fit-content; max-width: calc(100% - 120px); margin-inline: auto; padding: 2px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface); color: var(--text-dim); font-size: var(--fs-xs); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; }
-  kbd { font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--text); }
-  .kbd-btn { position: absolute; inset-inline-end: 10px; top: 10px; width: 36px; height: 36px; background: var(--surface); border: 1px solid var(--border); }
   .center { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; color: var(--text-dim); font-size: var(--fs-m); pointer-events: none; }
-  .center.ended {
-    pointer-events: auto;
-    background: color-mix(in srgb, var(--bg) 88%, transparent);
-    color: var(--text);
-    text-align: center;
-    padding: 16px;
-  }
-  .ended h2 { margin: 0; font-size: var(--fs-l); font-weight: 600; }
-  .ended p { margin: 0; color: var(--text-dim); max-width: 44ch; }
-  .ended .rl-row { display: flex; gap: 6px; margin-block-start: 4px; }
+  .center.ended { pointer-events: auto; background: color-mix(in srgb, var(--bg) 88%, transparent); color: var(--text); text-align: center; padding: 16px; }
   .banner {
     position: absolute; inset-inline: 12px; top: 12px;
     display: flex; align-items: center; gap: 8px;

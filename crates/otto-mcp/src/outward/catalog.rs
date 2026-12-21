@@ -1920,10 +1920,14 @@ fn approval_specs() -> [Value; 4] {
                 "workspace_id":{"type":"string"},"title":{"type":"string"},
                 "detail":{"type":"string"},"wait_seconds":{"type":"integer"}}}}),
         json!({"name":"otto.request_secret","mutating":false,"category":"Approvals",
-            "description":"Ask the person for a secret (token, password) in a private Otto card, never the chat. Waits ≤3 min: `{status: provided, value}` (only here; don't echo it), `declined` or `no_answer`.",
+            "description":"Ask the person for a secret (token, password) in a private Otto card, never the chat. Waits ≤3 min. When `purpose` is set, delivery is always an opaque single-use handle (`delivery: \"handle\"` → `{status: \"provided\", delivery: \"handle\", handle, lease_id, purpose, expires_in_secs, max_uses}`), never the raw secret value; `purpose: \"otto.verify_own_api_token\"` performs automatic single-use local verification on approval and returns only the handle and outcome. Without `purpose`, defaults to legacy `{status: \"provided\", value}` (only here; don't echo it), `declined`, or `no_answer`.",
             "inputSchema":{"type":"object","required":["prompt"],"properties":{
                 "prompt":{"type":"string","description":"What it is for."},
-                "name":{"type":"string"}}}}),
+                "name":{"type":"string"},
+                "purpose":{"type":"string","description":"Scoped purpose for the secret (e.g. \"otto.verify_own_api_token\" for automatic single-use local verification on approval, \"http:api.example.com\", or \"deploy:prod\"). Purpose-scoped requests always return a single-use opaque handle (`delivery: \"handle\"`), never raw secret bytes."},
+                "delivery":{"type":"string","enum":["handle","value"],"description":"Delivery mode: `handle` returns a short-lived opaque handle redeemable only by trusted host tools; `value` is rejected whenever `purpose` is set."},
+                "ttl_seconds":{"type":"integer","minimum":1,"description":"Optional handle lease TTL in seconds."},
+                "max_uses":{"type":"integer","minimum":1,"description":"Optional maximum trusted redemptions for the handle (defaults to 1)."}}}}),
     ]
 }
 

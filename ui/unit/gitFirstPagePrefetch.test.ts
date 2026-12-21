@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { deferred, loadSource } from './sourceHarness.ts';
+import * as graphWipInsights from '../src/modules/git/gitWorktreeGraphWipInsights.ts';
 
 // The cold-mount log prefetch (graph/graphData.svelte.ts): a page asked for
 // while the overview is in flight, taken once by the graph. It must not
@@ -23,7 +24,7 @@ function load() {
     '../graph-cache': { graphCache: { get: () => undefined } },
     '../graph-splice': { spliceHistory() {} },
     '../ref-menus': { headShaOf() {}, withoutRemoteHeads: (r: unknown) => r },
-    './historyScope': loadSource(new URL('../src/modules/git/graph/historyScope.ts', import.meta.url), {}),
+    './historyScope': loadSource(new URL('../src/modules/git/graph/historyScope.ts', import.meta.url), { '../gitWorktreeGraphWipInsights': graphWipInsights }),
     './graphSync.svelte': { createGraphSync() {} },
   }, { Date: { now: () => now }, setTimeout: (f: () => void) => { timers.push(f); return timers.length; }, clearTimeout() {} });
   return { mod, calls, git, timers, advance: (ms: number) => { now += ms; }, flush: async () => { for (let i = 0; i < 5; i++) await Promise.resolve(); } };

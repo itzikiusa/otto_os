@@ -1,7 +1,9 @@
 //! SessionManager — owns live PTYs, the sessions DB rows and per-session
 //! status tasks (working/idle/exited detection + events).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -979,6 +981,14 @@ pub struct AttachGuard {
 }
 
 impl AttachGuard {
+    /// Called only after a paired device has passed the terminal socket gates.
+    pub(crate) fn bind_device(&self, owner: &Id, device: &Id) {
+        self.manager.device_viewers.insert(
+            self.conn_id,
+            (owner.clone(), device.clone(), self.id.clone()),
+        );
+    }
+
     /// This connection's daemon-unique id, passed to the size-authority calls.
     pub fn conn_id(&self) -> u64 {
         self.conn_id
@@ -1038,8 +1048,16 @@ pub(crate) enum ViewerGrid {
     Take,
 }
 
+/// The daemon's opt-in workspace and selected-provider spend policy. Both
+/// identifiers come from the resolved launch, never from the prompt.
+pub type SpendCheck =
+    dyn Fn(&str, &str) -> otto_core::auth::BoxFuture<'static, Result<()>> + Send + Sync;
+
+type WriterWatch = tokio::sync::watch::Sender<Option<(u64, crate::session_p5::WriterLeaseInfo)>>;
+
 /// Owns live sessions: PTY handles keyed by session id plus persistence.
 pub struct SessionManager {
+    spend_check: std::sync::OnceLock<Arc<SpendCheck>>,
     /// Holders [`Self::adopt_holders`] could not decide on (a transient DB
     /// error on the session lookup), by session id → socket. Left running,
     /// and kept out of the boot dormant pass and credential sweep; retried
@@ -1058,6 +1076,8 @@ pub struct SessionManager {
     attached: Arc<DashMap<Id, usize>>,
     /// Attached WS connection ids per session (see [`Self::may_resize`]).
     attached_conns: Arc<DashMap<Id, Vec<u64>>>,
+    /// Live phone socket → (owner, device, session). Never retain bearer tokens.
+    device_viewers: DashMap<u64, (Id, Id, Id)>,
     /// Last chat keep-alive ping per session (see [`VIEW_HOLD`]): a mounted
     /// conversation view is a viewer even though it holds no terminal WS.
     viewed: Arc<DashMap<Id, std::time::Instant>>,
@@ -1071,6 +1091,19 @@ pub struct SessionManager {
     engine_turns: Arc<DashMap<Id, usize>>,
     /// Size-authority owner per session: the conn that most recently typed.
     size_owner: Arc<DashMap<Id, u64>>,
+    /// Human-readable label per attached WS connection (OT-05.08).
+    conn_labels: Arc<DashMap<u64, String>>,
+    /// Active writer lease per session for read-only reattach guard (OT-05.17).
+    active_writers: Arc<DashMap<Id, (u64, crate::session_p5::WriterLeaseInfo)>>,
+    /// Per-session active-writer watch so attached sockets learn when write
+    /// control transfers or releases (OT-05.17).
+    writer_watches: Arc<DashMap<Id, WriterWatch>>,
+    /// Bounded per-session input activity trail with trusted origin attribution (OT-05.14).
+    input_trails: Arc<DashMap<Id, std::sync::Mutex<crate::session_p5::SessionInputTrail>>>,
+    input_trail_seq: AtomicU64,
+    input_trail_watches: Arc<DashMap<Id, broadcast::Sender<crate::session_p5::InputTrailEntry>>>,
+    /// Build-scoped stay-awake holds per session (OT-05.15).
+    build_stay_awake: Arc<DashMap<Id, std::sync::Mutex<crate::session_p5::BuildStayAwakeState>>>,
     /// Grid feed for terminal viewers (crate::grid, the WS `grid` frame).
     grids: Arc<crate::grid::GridFeeds>,
     /// Per-session authority locks issue epochs rechecked by the PTY writer.
@@ -1234,6 +1267,17 @@ pub struct SessionManager {
 }
 
 impl SessionManager {
+    pub fn set_spend_check(&self, check: Arc<SpendCheck>) {
+        let _ = self.spend_check.set(check);
+    }
+
+    async fn check_agent_spend(&self, workspace: &str, provider: &str) -> Result<()> {
+        if let Some(check) = self.spend_check.get().filter(|_| provider != "shell") {
+            check(workspace, provider).await?;
+        }
+        Ok(())
+    }
+
     pub fn new(
         repo: SessionsRepo,
         events: broadcast::Sender<Event>,
@@ -1244,9 +1288,17 @@ impl SessionManager {
             live: Arc::new(DashMap::new()),
             attached: Arc::new(DashMap::new()),
             attached_conns: Arc::new(DashMap::new()),
+            device_viewers: DashMap::new(),
             viewed: Arc::new(DashMap::new()),
             engine_turns: Arc::new(DashMap::new()),
             size_owner: Arc::new(DashMap::new()),
+            conn_labels: Arc::new(DashMap::new()),
+            active_writers: Arc::new(DashMap::new()),
+            writer_watches: Arc::new(DashMap::new()),
+            input_trails: Arc::new(DashMap::new()),
+            input_trail_seq: AtomicU64::new(1),
+            input_trail_watches: Arc::new(DashMap::new()),
+            build_stay_awake: Arc::new(DashMap::new()),
             grids: Default::default(),
             room_authority: Default::default(),
             suspend_cpu: Arc::new(DashMap::new()),
@@ -1268,6 +1320,7 @@ impl SessionManager {
             providers,
             pre_spawn_hook: None,
             terminal_env: std::sync::OnceLock::new(),
+            spend_check: std::sync::OnceLock::new(),
             mcp_servers: None,
             output_scanner: None,
             ingest_base: std::env::var("OTTO_INGEST_BASE")
@@ -2208,6 +2261,10 @@ impl SessionManager {
             }
         };
 
+        if req.kind == SessionKind::Agent {
+            self.check_agent_spend(&ws.id, &provider).await?;
+        }
+
         // Auto-name from the creating user's active name theme when no explicit
         // title was given (themed agent sessions only). Falls back to the legacy
         // "{provider} #N" numbering when no theme is active or the store is absent.
@@ -2310,7 +2367,7 @@ impl SessionManager {
                 .await;
             spec.args.extend(codex_user_args);
             if let Some(hook) = &self.pre_spawn_hook {
-                runtime_spawn::inject(
+                if let Err(error) = runtime_spawn::inject(
                     hook,
                     ws,
                     &session,
@@ -2319,7 +2376,12 @@ impl SessionManager {
                     account.as_ref().map(|(_, home)| home.as_path()),
                     project_context.as_deref(),
                 )
-                .await;
+                .await
+                {
+                    self.retire_credentials(&session).await;
+                    let _ = self.repo.delete(&session.id).await;
+                    return Err(error);
+                }
             }
             spec.env.extend(self.ingest_env(&session.id));
             ide_env
@@ -2786,159 +2848,106 @@ impl SessionManager {
         self.live_and_holder(id).1
     }
 
-    /// Register a WS terminal viewer for `id` (called on attach). Returns an
-    /// [`AttachGuard`] that decrements the count on drop, so every WS exit path
-    /// (clean close, error, drop) releases the attachment. Each guard carries a
-    /// daemon-unique connection id used by the SIZE-AUTHORITY policy below.
-    pub fn attach(self: &Arc<Self>, id: &Id) -> AttachGuard {
-        static CONN_SEQ: AtomicU64 = AtomicU64::new(1);
-        let conn_id = CONN_SEQ.fetch_add(1, Ordering::Relaxed);
-        self.touch(id);
-        let first = {
-            let mut n = self.attached.entry(id.clone()).or_insert(0);
-            *n += 1;
-            *n == 1
+    /// Inspect live OS processes belonging to (or sharing the workspace of)
+    /// session `id` using verified PID/PGID/SID ancestry and `OTTO_SESSION_ID`
+    /// markers (OT-05.03).
+    pub async fn inspect_process_tree(
+        &self,
+        id: &Id,
+    ) -> Result<(
+        crate::process_tree::SessionTreeTarget,
+        Vec<crate::process_tree::ProcessSnapshot>,
+        crate::process_tree::SessionStopPlan,
+    )> {
+        let session = self.repo.get(id).await?;
+        let root_pid = self
+            .live
+            .get(id)
+            .and_then(|h| h.pid())
+            .or_else(|| {
+                session
+                    .meta
+                    .get("pid")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| u32::try_from(v).ok())
+            })
+            .unwrap_or(0);
+        #[cfg(unix)]
+        let (root_pgid, root_sid) = if root_pid > 0 {
+            let pg = unsafe { libc::getpgid(root_pid as libc::pid_t) };
+            let sd = unsafe { libc::getsid(root_pid as libc::pid_t) };
+            (
+                if pg > 0 { pg as u32 } else { root_pid },
+                if sd > 0 { Some(sd as u32) } else { None },
+            )
+        } else {
+            (0, None)
         };
-        if first {
-            // A long-unviewed session may run with a shallow history cap
-            // (see UNVIEWED_HISTORY_AFTER): let it grow again from now.
-            if let Some(h) = self.live_handle(id) {
-                h.set_history_cap(otto_pty::EMULATOR_SCROLLBACK_LINES);
-            }
-        }
-        self.attached_conns
-            .entry(id.clone())
-            .or_default()
-            .push(conn_id);
-        self.publish_grid(id);
-        AttachGuard {
-            manager: Arc::clone(self),
-            id: id.clone(),
-            conn_id,
-        }
+        #[cfg(not(unix))]
+        let (root_pgid, root_sid) = (root_pid, None);
+
+        let created_ms = Some(session.created_at.timestamp_millis().max(0) as u64);
+        let target = crate::process_tree::SessionTreeTarget {
+            session_id: session.id.to_string(),
+            root_pid,
+            root_pgid,
+            root_sid,
+            session_start_time: created_ms,
+            workspace_cwd: Some(session.cwd.clone()),
+        };
+        let target_clone = target.clone();
+        let snapshots = tokio::task::spawn_blocking(move || {
+            crate::process_tree::inspect_live_process_snapshots(&target_clone)
+        })
+        .await
+        .unwrap_or_default();
+        let plan = crate::process_tree::plan_session_stop(&target, &snapshots, None);
+        Ok((target, snapshots, plan))
     }
 
-    /// Decrement the attached-viewer count for `id`, removing the entry at zero.
-    fn detach(&self, id: &Id, conn_id: u64) {
-        // Leaving a pane is the last moment it was used (the cap's LRU clock).
-        self.touch(id);
-        if let Some(mut e) = self.attached.get_mut(id) {
-            *e = e.saturating_sub(1);
-            if *e == 0 {
-                drop(e);
-                self.attached.remove_if(id, |_, &v| v == 0);
-            }
-        }
-        if let Some(mut conns) = self.attached_conns.get_mut(id) {
-            conns.retain(|&c| c != conn_id);
-            if conns.is_empty() {
-                drop(conns);
-                self.attached_conns.remove_if(id, |_, v| v.is_empty());
-            }
-        }
-        // The owner leaving un-owns the grid for the viewers that remain (the
-        // leaving socket dropped its receiver before this guard).
-        self.publish_grid(id);
-        self.grids.forget_if_unwatched(id);
-        // Authority is STICKY: a departing owner does NOT release it. While
-        // the user is away from the pane the session must keep the pane's
-        // grid — releasing let a passive tile/preview re-pin the PTY narrow
-        // and everything the agent printed meanwhile stayed hard-wrapped at
-        // that width forever (the "old parts of the transcript are half
-        // width" damage). The next claim/typing (pane re-attach claims on
-        // open) simply takes authority over; a daemon restart clears the map.
-    }
+    /// Re-inspect live OS ownership and selectively signal ONLY the verified
+    /// owned PIDs listed in `selected_pids` (OT-05.03). Never touches unrelated
+    /// or deselected processes, and only tears down the session PTY when its
+    /// verified root PID is explicitly selected.
+    pub async fn stop_selected_processes(
+        &self,
+        id: &Id,
+        selected_pids: &[u32],
+    ) -> Result<crate::process_tree::SelectiveStopReport> {
+        let (target, snapshots, _) = self.inspect_process_tree(id).await?;
+        let plan = crate::process_tree::plan_session_stop(&target, &snapshots, Some(selected_pids));
+        let root_selected = target.root_pid > 0 && plan.selected_pids.contains(&target.root_pid);
+        let plan_for_exec = plan.clone();
+        let report = tokio::task::spawn_blocking(move || {
+            crate::process_tree::execute_selective_stop(
+                &plan_for_exec,
+                crate::process_tree::signal_pid_sigterm,
+            )
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("selective process stop failed: {e}")))?;
 
-    /// SIZE AUTHORITY: the connection that most recently TYPED into a session
-    /// owns its PTY size while attached. Multiple viewers share one PTY
-    /// (open pane + tiled-overview tile + a phone/share tab), each fitting to
-    /// its own box — last-writer-wins let a passive small viewer pin a wide
-    /// desktop pane's TUI to ~80 cols (observed live: working sessions stuck
-    /// at 80×48/60×47 while their pane was 150 cols). Typing claims the size;
-    /// resizes from non-owners are ignored while the owner stays attached.
-    pub fn note_input_authority(&self, id: &Id, conn_id: u64) {
-        self.claim_input_authority(id, conn_id);
-    }
-
-    /// Optimistic [`Self::note_input_authority`] for the terminal socket
-    /// (perf 01 N7): typing claims the size the moment the keystroke is
-    /// QUEUED, so a `resize` right behind the first keystroke is not judged
-    /// against stale authority while the PTY write is still pending. Returns
-    /// the previous owner for [`Self::revert_input_authority`].
-    pub fn claim_input_authority(&self, id: &Id, conn_id: u64) -> Option<u64> {
-        let prev = self
-            .grids
-            .with_authority(id, || self.size_owner.insert(id.clone(), conn_id));
-        if prev != Some(conn_id) {
-            self.publish_grid(id);
-        }
-        prev
-    }
-
-    /// Undo an optimistic claim whose write failed — only while `conn_id`
-    /// still holds it (a newer claim by someone else stands).
-    pub fn revert_input_authority(&self, id: &Id, conn_id: u64, prev: Option<u64>) {
-        let reverted = self.grids.with_authority(id, || {
-            let mut reverted = false;
-            if let dashmap::mapref::entry::Entry::Occupied(mut e) =
-                self.size_owner.entry(id.clone())
-            {
-                if *e.get() == conn_id {
-                    reverted = true;
-                    match prev {
-                        Some(p) => {
-                            e.insert(p);
-                        }
-                        None => {
-                            e.remove();
-                        }
-                    }
+        // Only remove/mark the session exited when the root PID itself was
+        // explicitly selected and signaled. If only a detached build was
+        // selected, keep the session PTY alive. When any owned process was
+        // deselected, NEVER call `handle.kill()` (which signals the whole
+        // process group / foreground job); `execute_selective_stop` already
+        // delivered `SIGTERM` directly to the selected PIDs (OT-05.03).
+        if root_selected && report.stopped_pids.contains(&target.root_pid) {
+            let any_owned_deselected = !plan.skipped_owned_detached_pids.is_empty()
+                || plan.processes.iter().any(|p| {
+                    p.ownership != crate::process_tree::ProcessOwnership::Unrelated
+                        && !plan.selected_pids.contains(&p.snapshot.pid)
+                });
+            if let Some((_, handle)) = self.live.remove(id) {
+                if !any_owned_deselected {
+                    let _ = handle.kill();
                 }
             }
-            reverted
-        });
-        if reverted {
+            let _ = self.repo.update_status(id, SessionStatus::Exited).await;
             self.publish_grid(id);
         }
-    }
-
-    /// `id`'s grid + ATTACHED size owner as viewers see it (crate::grid).
-    pub fn grid_state(&self, id: &Id) -> crate::grid::GridState {
-        crate::grid::grid_state(&self.live, &self.attached_conns, &self.size_owner, id)
-    }
-
-    /// Subscribe to `id`'s grid feed (the WS loop sends each change).
-    pub fn grid_watch(&self, id: &Id) -> tokio::sync::watch::Receiver<crate::grid::GridState> {
-        self.grids.watch(id, || self.grid_state(id))
-    }
-
-    /// Push `id`'s grid to its viewers when it changed (every resize and
-    /// size-authority change calls this).
-    pub fn publish_grid(&self, id: &Id) {
-        self.grids.publish(id, || self.grid_state(id));
-    }
-
-    /// Whether `conn_id` may resize `id` under the size-authority policy:
-    /// yes when it IS the owner, or when nobody has ever claimed/typed (a
-    /// session only ever watched by claim-less embeds — e.g. a vault-run or
-    /// workflow panel — is sized by whoever views it). Once claimed, only a
-    /// newer claim/typing transfers the right — never a passive viewer, not
-    /// even while the owner is detached (see the sticky note in `detach`).
-    pub fn may_resize(&self, id: &Id, conn_id: u64) -> bool {
-        match self.size_owner.get(id).map(|e| *e) {
-            None => true,
-            Some(owner) => owner == conn_id,
-        }
-    }
-
-    /// Number of WS terminal viewers currently attached to `id`.
-    pub fn attached_count(&self, id: &Id) -> usize {
-        self.attached.get(id).map(|e| *e).unwrap_or(0)
-    }
-
-    /// True when at least one WS viewer is attached to `id`.
-    pub fn is_attached(&self, id: &Id) -> bool {
-        self.attached_count(id) > 0
+        Ok(report)
     }
 
     /// Bump `last_active_at` to now without changing the status. The channel
@@ -3605,6 +3614,11 @@ impl SessionManager {
     /// The live PTY handle, when the session has one in this daemon.
     pub fn live_handle(&self, id: &Id) -> Option<Arc<PtyHandle>> {
         self.live.get(id).map(|h| Arc::clone(&h))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_test_handle(&self, id: &Id, handle: Arc<PtyHandle>) {
+        self.live.insert(id.clone(), handle);
     }
 
     /// Begin exclusive room authority, pinned to the current process.
@@ -4442,6 +4456,10 @@ impl SessionManager {
                 self.note_hold(&id, "engine turn", "");
                 continue;
             }
+            if self.has_build_stay_awake(&id) {
+                self.note_hold(&id, "build_stay_awake", "");
+                continue;
+            }
             if self.is_watched(&id) {
                 continue;
             }
@@ -4601,7 +4619,10 @@ impl SessionManager {
                 break;
             }
             let id = session.id.clone();
-            if last_output.elapsed() < min_quiet || self.is_watched(&id) {
+            if last_output.elapsed() < min_quiet
+                || self.is_watched(&id)
+                || self.has_build_stay_awake(&id)
+            {
                 continue;
             }
             // Same descendant-CPU rule as the idle pass — and the SAME
@@ -5055,6 +5076,11 @@ impl SessionManager {
         self.last_touch.remove(id);
         self.viewed.remove(id);
         self.size_owner.remove(id);
+        self.active_writers.remove(id);
+        self.writer_watches.remove(id);
+        self.input_trails.remove(id);
+        self.input_trail_watches.remove(id);
+        self.build_stay_awake.remove(id);
         self.size_persist_pending.remove(id);
         self.spawn_watches.remove(id);
         self.grids.remove(id);
@@ -5142,6 +5168,10 @@ impl SessionManager {
                 return Err(Error::Conflict(msg));
             }
         }
+        if is_agent {
+            self.check_agent_spend(&session.workspace_id, &session.provider)
+                .await?;
+        }
         let mut assigned_provider_id = None;
         let mut spec = match spec_override {
             Some(s) => s,
@@ -5208,7 +5238,7 @@ impl SessionManager {
                 account.as_ref().map(|(_, home)| home.as_path()),
                 project_context.as_deref(),
             )
-            .await;
+            .await?;
         }
 
         if let Some((account, _)) = &account {
@@ -6069,6 +6099,8 @@ mod shutdown_guard;
 mod status_classify;
 #[path = "manager/status_task.rs"]
 mod status_task;
+#[path = "manager/terminal_viewers.rs"]
+mod terminal_viewers;
 #[path = "manager/trail.rs"]
 mod trail;
 #[path = "manager/transcript_roots.rs"]

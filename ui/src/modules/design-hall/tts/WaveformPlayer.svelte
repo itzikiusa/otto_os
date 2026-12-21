@@ -7,15 +7,88 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { formatDurationMs } from './ttsPresets';
+  import {
+    downsampleMultichannelLoudnessPcm,
+    type MouthCueCoverageReport,
+    type SpokenWordTiming,
+  } from './voiceQa';
 
   interface Props {
     src: string | null;
     title?: string;
     subtitle?: string;
+    /** Optional non-destructive loudness match gain in dB (OT-34.21). Supports both
+     *  positive boost and negative attenuation via a Web Audio GainNode. */
+    gainDb?: number | null;
+    matchedLufs?: number | null;
+    /** Optional decoded-sample callback so parent Voice Studio can compute live LUFS. */
+    onDecodedSamples?: (samples: Float32Array, durationSec: number) => void;
+    /** Optional spoken word timings & viseme coverage report for gap highlighting (OT-34.22). */
+    transcriptWords?: readonly SpokenWordTiming[];
+    visemeCoverage?: MouthCueCoverageReport | null;
     onexport?: () => void;
     ondownload?: () => void;
   }
-  let { src, title = 'Audio clip', subtitle = '', onexport, ondownload }: Props = $props();
+  let {
+    src,
+    title = 'Audio clip',
+    subtitle = '',
+    gainDb = null,
+    matchedLufs = null,
+    onDecodedSamples,
+    transcriptWords = [],
+    visemeCoverage = null,
+    onexport,
+    ondownload,
+  }: Props = $props();
+
+  let audioCtx: AudioContext | null = null;
+  let sourceNode: MediaElementAudioSourceNode | null = null;
+  let gainNode: GainNode | null = null;
+
+  function ensureGainPipeline(a: HTMLAudioElement): GainNode | null {
+    if (gainNode && audioCtx) return gainNode;
+    try {
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return null;
+      audioCtx = new AudioCtx();
+      sourceNode = audioCtx.createMediaElementSource(a);
+      gainNode = audioCtx.createGain();
+      sourceNode.connect(gainNode);
+      gainNode.connect(audioCtx.destination);
+      return gainNode;
+    } catch {
+      return null;
+    }
+  }
+
+  $effect(() => {
+    const a = audioEl;
+    if (!a) return;
+    if (gainDb == null || !Number.isFinite(gainDb)) {
+      if (gainNode) gainNode.gain.value = 1;
+      a.volume = 1;
+      return;
+    }
+    const clampedDb = Math.min(24, Math.max(-24, gainDb));
+    const lin = Math.pow(10, clampedDb / 20);
+    const node = ensureGainPipeline(a);
+    if (node) {
+      // Real Web Audio GainNode supports both positive boost (>1.0) and attenuation (<1.0).
+      a.volume = 1;
+      node.gain.value = lin;
+    } else {
+      a.volume = Math.min(1, Math.max(0.05, lin));
+    }
+  });
+
+  const unmatchedByIndex = $derived.by(() => {
+    const m = new Map<number, string>();
+    if (visemeCoverage) {
+      for (const u of visemeCoverage.unmatchedWords) m.set(u.index, u.reason);
+    }
+    return m;
+  });
 
   let audioEl = $state<HTMLAudioElement | null>(null);
   let canvasEl = $state<HTMLCanvasElement | null>(null);
@@ -34,7 +107,7 @@
   const PEAKS_CACHE_MAX = 32;
   const MAX_WAVEFORM_DECODE_BYTES = 16 * 1024 * 1024;
   // Module-level bounded peak cache shared across WaveformPlayer re-selections.
-  const peaksCache = (globalThis as unknown as { __ottoWavePeaks?: Map<string, { peaks: number[]; durationSec: number }> }).__ottoWavePeaks ??= new Map();
+  const peaksCache = (globalThis as unknown as { __ottoWavePeaks?: Map<string, { peaks: number[]; durationSec: number; samples?: Float32Array }> }).__ottoWavePeaks ??= new Map();
 
   // Cached canvas layout, theme colours, and pre-rendered bar layers so 60Hz playhead
   // ticks only composite two cached layers instead of rebuilding 96 roundRect paths.
@@ -87,6 +160,7 @@
       peaksCache.set(url, cached);
       peaks = cached.peaks;
       if (cached.durationSec > 0) durationSec = cached.durationSec;
+      if (cached.samples) onDecodedSamples?.(cached.samples, cached.durationSec);
       decoding = false;
       return;
     }
@@ -120,25 +194,35 @@
       const decoded = await ctx.decodeAudioData(buf);
       if (seq !== decodeSeq || signal.aborted) return;
       durationSec = decoded.duration;
-      const ch = decoded.getChannelData(0);
+      const numChannels = Math.max(1, decoded.numberOfChannels || 1);
+      const channels: Float32Array[] = [];
+      for (let c = 0; c < numChannels; c++) {
+        channels.push(decoded.getChannelData(c));
+      }
+      // Downsample and interleave ALL channels (~16k frames max) for true multi-channel LUFS & peak comparison.
+      const compactPcm = downsampleMultichannelLoudnessPcm(channels, 16_384);
+      onDecodedSamples?.(compactPcm, decoded.duration);
+      const ch0 = channels[0];
       const bars = 96;
-      const step = Math.max(1, Math.floor(ch.length / bars));
+      const step = Math.max(1, Math.floor(ch0.length / bars));
       const out: number[] = [];
       let max = 0.01;
       for (let i = 0; i < bars; i++) {
         let peak = 0;
         const start = i * step;
-        const end = Math.min(ch.length, start + step);
+        const end = Math.min(ch0.length, start + step);
         for (let j = start; j < end; j++) {
-          const v = Math.abs(ch[j]);
-          if (v > peak) peak = v;
+          for (let c = 0; c < channels.length; c++) {
+            const v = Math.abs(channels[c][j] ?? 0);
+            if (v > peak) peak = v;
+          }
         }
         out.push(peak);
         if (peak > max) max = peak;
       }
       const normalized = out.map((v) => Math.max(0.08, v / max));
       peaks = normalized;
-      peaksCache.set(url, { peaks: normalized, durationSec: decoded.duration });
+      peaksCache.set(url, { peaks: normalized, durationSec: decoded.duration, samples: compactPcm });
       while (peaksCache.size > PEAKS_CACHE_MAX) {
         const oldest = peaksCache.keys().next().value;
         if (oldest !== undefined) peaksCache.delete(oldest);
@@ -299,6 +383,9 @@
     const a = audioEl;
     if (!a || !src) return;
     playbackError = null;
+    if (audioCtx && audioCtx.state === 'suspended') {
+      void audioCtx.resume().catch(() => {});
+    }
     void a.play().catch((err: unknown) => {
       if (err instanceof Error && err.name === 'AbortError') return;
       playing = false;
@@ -355,6 +442,12 @@
     decodeCtl?.abort();
     decodeCtl = null;
     cancelAnimationFrame(rafId);
+    if (audioCtx) {
+      void audioCtx.close().catch(() => {});
+      audioCtx = null;
+      sourceNode = null;
+      gainNode = null;
+    }
   });
 </script>
 
@@ -363,6 +456,11 @@
     <div class="wp-meta">
       <strong class="wp-title">{title}</strong>
       {#if subtitle}<span class="wp-sub">{subtitle}</span>{/if}
+      {#if matchedLufs != null && gainDb != null}
+        <span class="wp-lufs mono" data-testid="tts-matched-loudness">
+          Matched {matchedLufs.toFixed(1)} LUFS ({gainDb >= 0 ? '+' : ''}{gainDb.toFixed(1)} dB)
+        </span>
+      {/if}
     </div>
     <div class="wp-actions">
       {#if ondownload}
@@ -424,6 +522,37 @@
       <Icon name="refresh" size={16} />
     </button>
   </div>
+
+  {#if visemeCoverage && transcriptWords.length > 0}
+    <div class="wp-visemes" data-testid="tts-viseme-coverage" aria-label="Mouth cue word coverage">
+      <div class="wp-vis-head">
+        <strong>Lip-sync coverage</strong>
+        <span class="mono" class:warn-txt={visemeCoverage.unmatchedWords.length > 0}>
+          {visemeCoverage.coveragePct}% ({visemeCoverage.matchedWords}/{visemeCoverage.totalWords} words)
+        </span>
+      </div>
+      <div class="wp-words">
+        {#each transcriptWords as w (w.index)}
+          {@const missReason = unmatchedByIndex.get(w.index)}
+          <button
+            type="button"
+            class="wp-word"
+            class:missing={Boolean(missReason)}
+            data-testid={missReason ? 'tts-viseme-missing-word' : 'tts-viseme-word'}
+            title={missReason ? `${w.word} (${w.startSec}s–${w.endSec}s): ${missReason}` : `${w.word} (${w.startSec}s–${w.endSec}s) — mouth cue covered`}
+            onclick={() => {
+              if (audioEl) {
+                audioEl.currentTime = w.startSec;
+                currentSec = w.startSec;
+              }
+            }}
+          >
+            {w.word}
+          </button>
+        {/each}
+      </div>
+    </div>
+  {/if}
 
   {#if playbackError}
     <div class="wp-err" data-testid="tts-playback-error">
@@ -504,6 +633,16 @@
     font-size: var(--fs-xs);
     color: var(--text-dim);
   }
+  .wp-lufs {
+    display: inline-flex;
+    align-items: center;
+    padding-block: 2px;
+    padding-inline: 6px;
+    border-radius: var(--radius-s);
+    background: var(--info-soft);
+    color: var(--info);
+    font-size: var(--fs-xs);
+  }
   .wp-actions {
     display: flex;
     align-items: center;
@@ -581,6 +720,49 @@
     background: var(--danger-soft);
     color: var(--danger);
     font-size: var(--fs-xs);
+  }
+  .wp-visemes {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-block-start: 8px;
+    border-block-start: 1px solid var(--border);
+  }
+  .wp-vis-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+  }
+  .wp-vis-head .warn-txt {
+    color: var(--warning);
+    font-weight: 600;
+  }
+  .wp-words {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .wp-word {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-s);
+    background: var(--surface-2);
+    color: var(--text);
+    padding-block: 2px;
+    padding-inline: 6px;
+    font-size: var(--fs-xs);
+    cursor: pointer;
+  }
+  .wp-word:hover {
+    border-color: var(--accent-solid);
+  }
+  .wp-word.missing {
+    border-color: var(--warning);
+    background: var(--warning-soft);
+    color: var(--warning);
+    font-weight: 600;
   }
   @media (pointer: coarse) {
     .play-btn,

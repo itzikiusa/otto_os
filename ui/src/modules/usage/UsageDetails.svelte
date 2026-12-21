@@ -10,7 +10,7 @@
   import { pluralNoun } from '../../lib/plural';
   import { usage } from '../../lib/api/usage.svelte';
   import { ws, SCRATCH_WORKSPACE_ID } from '../../lib/stores/workspace.svelte';
-  import { localDay } from './usageOutlook';
+  import { budgetMeter, budgetMode, localDay } from './usageOutlook';
   import { outageTime } from './usageHealth';
   import { computeBudgetForecast } from './budgetForecast';
   import LazyMount from '../../lib/components/LazyMount.svelte';
@@ -45,21 +45,19 @@
     {#if budgets && budgets.rows.length > 0}
       {#if spendUnavailable}<p class="dc-note dc-warn">Spend unavailable: the usage engine couldn’t report spend for this window.</p>{/if}
       {#each budgets.rows as r (r.scope + ':' + r.key)}
-        {@const name = r.scope === 'workspace' ? wsName(r.key) : (r.label ?? r.key)}
+        {@const name = r.label ?? (r.scope === 'workspace' ? wsName(r.key) : r.key)}
         {@const fc = spendUnavailable || stale || (r.scope === 'provider' && !usage.budgetHistory) ? null : computeBudgetForecast(r, {
-          windowDays: budgets.config.window_days,
+          windowDays: budgets.window_days ?? budgets.config.window_days,
           dailyModels: usage.budgetHistory,
-          asOf: localDay(new Date(usage.budgetsAt ?? Date.now())),
+          summaryWorkspaceId: r.scope === 'workspace' ? r.key : null,
+          daily: r.daily?.filter(day => day.workspace_id === r.key),
+          asOf: budgets.as_of || localDay(new Date(usage.budgetsAt ?? Date.now())),
         })}
-        {@const pct = Math.max(0, Math.round(r.used_fraction * 100))}
-        {@const meterVal = Math.min(100, pct)}
-        {@const overBudget = r.exceeded || pct > 100}
-        {@const valueText = overBudget
-          ? `${pct}% of budget (${formatUsd(r.spent_usd)} of ${formatUsd(r.limit_usd)}, over budget)`
-          : `${pct}% of budget (${formatUsd(r.spent_usd)} of ${formatUsd(r.limit_usd)})`}
+        {@const meter = budgetMeter(r)}
+        {@const valueText = `${meter.used}% of budget (${formatUsd(r.spent_usd)} of ${formatUsd(r.limit_usd)}${r.exceeded ? ', ' + meter.over : ''}) · ${budgetMode(budgets.config)}`}
         <div class="dc-row dc-static budget" class:warn={!stale && !spendUnavailable && r.warning && !r.exceeded} class:over={!stale && !spendUnavailable && r.exceeded}>
           <span class="dc-label" title="{r.scope === 'workspace' ? 'Workspace' : 'Provider'}: {name}">{name}</span>
-          <span class="dc-end">{spendUnavailable ? 'Unavailable' : formatUsd(r.spent_usd)} of {formatUsd(r.limit_usd)}{#if !stale && !spendUnavailable && (r.exceeded || r.warning)} · {r.exceeded ? (pct > 100 ? `${pct - 100}% over` : 'over') : `${pct}%`}{/if}</span>
+          <span class="dc-end">{spendUnavailable ? 'Unavailable' : formatUsd(r.spent_usd)} of {formatUsd(r.limit_usd)}{#if !stale && !spendUnavailable && (r.exceeded || r.warning)} · {meter.over}{/if}</span>
         </div>
         {#if spendUnavailable}
           <p class="dc-note meter-unavailable" data-testid="budget-spend-unavailable">Spend unavailable — cap {formatUsd(r.limit_usd)}</p>
@@ -70,16 +68,19 @@
             aria-label="{name} spend"
             aria-valuemin={0}
             aria-valuemax={100}
-            aria-valuenow={meterVal}
+            aria-valuenow={meter.value}
             aria-valuetext={stale ? 'Last known: ' + valueText : valueText}
           >
-            <span class:warn={!stale && r.warning && !r.exceeded} class:over={!stale && r.exceeded} style="inline-size: {Math.min(100, Math.max(0, r.used_fraction * 100))}%"></span>
+            <span class:warn={!stale && r.warning && !r.exceeded} class:over={!stale && r.exceeded} style="inline-size: {meter.value}%"></span>
           </div>
+        {/if}
+        {#if !spendUnavailable && !stale && r.historical_crossing}
+          <p class="dc-note" data-testid="budget-historical">Earlier activity arrived late and brought this window to its cap.{r.today_usd != null ? ' Today so far ' + formatUsd(r.today_usd) + '.' : ' No reading today.'}</p>
         {/if}
         {#if fc}<p class="dc-note fc-{fc.tone}" data-testid="budget-forecast">{fc.label}</p>{/if}
       {/each}
-      {#if !stale && budgets.config.enforce}
-        <p class="dc-note">{budgets.config.block_on_exceed ? 'Enforced: new work in an over-budget scope is refused.' : 'Enforced as a warning: over-budget scopes are flagged, not blocked.'}</p>
+      {#if !stale}
+        <p class="dc-note" data-testid="budget-mode">{budgetMode(budgets.config)}</p>
       {/if}
       {#if admin}<button class="dc-row" onclick={() => (usageUi.budgetsOpen = true)}><Icon name="edit" size={13} /><span class="dc-label">Edit budgets</span></button>{/if}
     {:else if usage.budgetsError}
@@ -118,7 +119,10 @@
 {#if usageUi.configOpen && admin && status}<LazyMount lazy={StorageSettings} what="storage settings" quiet onerror={() => (usageUi.configOpen = false)} props={{ status, onclose: () => (usageUi.configOpen = false) }} />{/if}
 
 <style>
+  .budget { flex-wrap: wrap; }
   .budget .dc-end {
+    max-inline-size: 100%;
+    overflow-wrap: anywhere;
     color: var(--text);
   }
   .budget.warn .dc-end {

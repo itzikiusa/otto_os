@@ -241,6 +241,15 @@ impl Collector {
         if recover {
             recover_unlocked(dir, owner_lock.clone()).await?;
         }
+        // Reserve disk headroom for otto.db WAL and drafts before downloading
+        // or starting the collector sidecar (OT-38.03).
+        let headroom_dir = dir.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            crate::headroom::DiskHeadroomGuard::for_critical_state(headroom_dir)
+                .check(crate::headroom::FLUSH_WRITE_BYTES)
+        })
+        .await
+        .context("disk headroom check worker panicked")??;
         let bin = install(dir).await?;
         if recover {
             recover_unlocked(dir, owner_lock.clone()).await?;
@@ -513,6 +522,15 @@ async fn install(dir: &Path) -> Result<std::path::PathBuf> {
             return Ok(bin);
         }
     }
+    // Pre-check disk headroom before starting a large (~400 MiB) collector
+    // archive download + extraction (OT-38.03).
+    let install_guard_dir = install_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::headroom::DiskHeadroomGuard::for_critical_state(install_guard_dir)
+            .check(crate::headroom::COLLECTOR_INSTALL_WRITE_BYTES)
+    })
+    .await
+    .context("collector install disk headroom check panicked")??;
     let archive = install_dir.join("download.tar.gz");
     let client = download_client()?;
     let url = format!("https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v{VERSION}/otelcol-contrib_{VERSION}_{platform}.tar.gz");

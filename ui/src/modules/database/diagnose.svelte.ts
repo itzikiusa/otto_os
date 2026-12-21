@@ -20,6 +20,7 @@
 
 import { loadErrorText } from '../../lib/loadError';
 import { loadIdeRuntimeSessionPort, type RuntimeEmbedStatus } from '../../lib/runtimeThreadPort';
+import { connectionList } from '../../lib/stores/connectionList.svelte';
 import { ws } from '../../lib/stores/workspace.svelte';
 import type { Connection, RuntimeSession } from '../../lib/api/types';
 import { DIAGNOSE_SOURCE, diagnosePrompt, type DiagnoseProbe } from './diagnose-prompt';
@@ -29,7 +30,25 @@ import { DIAGNOSE_SOURCE, diagnosePrompt, type DiagnoseProbe } from './diagnose-
  *  this panel started · failed: the lookup or a send failed. */
 export type DiagnosePhase = 'looking' | 'ready' | 'running' | 'finished' | 'failed';
 
+// Never serialize a profile into a divider. Only name the changed categories,
+// including credential replacements behind an unchanged destination.
+export function changedSettings(previous: Connection, next: Connection): string[] {
+  const changes: string[] = [];
+  const different = (...keys: string[]) => keys.some(k => JSON.stringify(previous.params[k]) !== JSON.stringify(next.params[k]));
+  if (previous.kind !== next.kind || different('host', 'port', 'db', 'database', 'conn_string')) changes.push('destination');
+  if (different('ssh', 'jump')) changes.push('SSH route');
+  if (different('tls', 'secure')) changes.push('TLS');
+  if (different('user', 'identity_file') || previous.secret_ref !== next.secret_ref) changes.push('credentials');
+  if (previous.environment !== next.environment || previous.read_only !== next.read_only) changes.push('environment or access');
+  if (!changes.length && different(...Object.keys(previous.params), ...Object.keys(next.params))) changes.push('driver settings');
+  return changes;
+}
+
 interface Active {
+  generation: number;
+  current: () => boolean;
+  changes: string[];
+  at: number;
   conn: Connection;
   probe: DiagnoseProbe | null;
   workspaceId: string;
@@ -48,11 +67,25 @@ class ConnDiagnose {
   maximized = $state(false);
   /** The embed was seen working since the diagnosis started. */
   private sawWork = false;
+  private generation = 0;
+
+  get outdated(): boolean {
+    return !!this.active && (!this.active.current() || ws.currentId !== this.active.workspaceId);
+  }
+
+  prompt(a: Active): string {
+    const divider = '## Connection check · ' + new Date(a.at).toISOString();
+    const note = a.changes.length
+      ? 'Earlier evidence is outdated. Changed settings (values omitted) — ' + a.changes.join(', ') + '. Check only the current target below.'
+      : 'Use only the current target below. Recheck any earlier evidence.';
+    return [divider, note, diagnosePrompt(a.conn, a.probe)].join('\n\n');
+  }
 
   /** An entry point's "Diagnose with an agent…". The same connection's
    *  diagnosis that is already shown just shows again. */
   request(conn: Connection, probe: DiagnoseProbe | null): void {
-    if (this.active?.conn.id === conn.id && this.active.phase !== 'failed') {
+    if (this.active?.conn.id === conn.id && !this.outdated && this.active.phase !== 'failed' &&
+        !changedSettings(this.active.conn, conn).length && JSON.stringify(this.active.probe) === JSON.stringify(probe)) {
       this.shown = true;
       return;
     }
@@ -68,14 +101,15 @@ class ConnDiagnose {
     const c = this.consent;
     this.consent = null;
     const a = this.active;
-    if (c && a?.conn.id === c.conn.id && a.sessionId) await this.sendAgain(a.sessionId, c.conn, c.probe);
+    if (c && a?.conn.id === c.conn.id && a.sessionId && !this.outdated) await this.sendAgain(a.sessionId);
   }
 
   /** Retry after a failure: the lookup again (or the send, with a thread). */
   async retry(): Promise<void> {
     const a = this.active;
     if (!a) return;
-    if (a.sessionId) await this.sendAgain(a.sessionId, a.conn, a.probe);
+    if (this.outdated) return;
+    if (a.sessionId) await this.sendAgain(a.sessionId);
     else await this.open(a.conn, a.probe);
   }
 
@@ -85,9 +119,9 @@ class ConnDiagnose {
   }
 
   /** The draft composer started the thread (its first message is sent). */
-  started(session: RuntimeSession): void {
+  started(session: RuntimeSession, generation: number): void {
     const a = this.active;
-    if (!a) return;
+    if (!a || a.generation !== generation || this.outdated) return;
     this.sawWork = false;
     this.active = { ...a, sessionId: session.id, phase: 'running', error: null };
   }
@@ -102,7 +136,7 @@ class ConnDiagnose {
       if (port.runtimeThreads.get(id)?.status !== 'closed') await port.runtimeThreads.close(id);
       if (this.active?.sessionId === id) this.active = { ...this.active, sessionId: null, phase: 'ready', error: null };
     } catch (e) {
-      if (this.active?.sessionId === id) this.active = { ...this.active, phase: 'failed', error: loadErrorText(e) };
+      if (this.active?.sessionId === id && a.generation === this.active.generation) this.active = { ...this.active, phase: 'failed', error: loadErrorText(e) };
     }
   }
 
@@ -120,7 +154,14 @@ class ConnDiagnose {
 
   private async open(conn: Connection, probe: DiagnoseProbe | null): Promise<void> {
     const workspaceId = ws.currentId ?? conn.workspace_id ?? '';
-    this.active = { conn, probe, workspaceId, sessionId: null, phase: 'looking', error: null };
+    const previous = this.active;
+    const generation = ++this.generation;
+    this.consent = null;
+    const changes = previous?.conn.id === conn.id && previous.workspaceId === workspaceId
+      ? changedSettings(previous.conn, conn) : [];
+    if (previous?.conn.id === conn.id && this.outdated && !changes.length) changes.push('profile revision');
+    this.active = { conn, probe, workspaceId, generation, changes, at: Date.now(),
+      current: connectionList.captureRevision(conn), sessionId: null, phase: 'looking', error: null };
     this.shown = true;
     this.sawWork = false;
     try {
@@ -128,27 +169,30 @@ class ConnDiagnose {
       const port = await loadIdeRuntimeSessionPort();
       // The lookup is a convenience: when it fails, a new thread works too.
       const found = await port.runtimeThreads.findByOrigin(workspaceId, DIAGNOSE_SOURCE, conn.id).catch(() => null);
-      if (this.active?.conn.id !== conn.id) return;
+      if (this.active?.generation !== generation || this.outdated) return;
       this.active = { ...this.active, sessionId: found?.id ?? null, phase: 'ready' };
       if (found) this.consent = { conn, probe };
     } catch (e) {
-      if (this.active?.conn.id === conn.id) this.active = { ...this.active, phase: 'failed', error: loadErrorText(e) };
+      if (this.active?.generation === generation) this.active = { ...this.active, phase: 'failed', error: loadErrorText(e) };
     }
   }
 
   /** The checks again in `id`: reopened when closed, queued behind a running turn. */
-  private async sendAgain(id: string, conn: Connection, probe: DiagnoseProbe | null): Promise<void> {
+  private async sendAgain(id: string): Promise<void> {
     const a = this.active;
-    if (!a) return;
+    if (!a || this.outdated) return;
+    const current = () => a.generation === this.active?.generation && !this.outdated;
     this.active = { ...a, phase: 'running', error: null };
     this.sawWork = false;
     try {
       const port = await loadIdeRuntimeSessionPort();
       const row = port.runtimeThreads.get(id) ?? (await port.runtimeThreads.loadOne(id));
+      if (!current()) return;
       if (row.status === 'closed') await port.runtimeThreads.reopen(id);
-      await port.runtimeThreads.prompt(id, { text: diagnosePrompt(conn, probe), access_mode: 'approval-required', delivery: 'queue' });
+      if (!current()) return;
+      await port.runtimeThreads.prompt(id, { text: this.prompt(a), access_mode: 'approval-required', delivery: 'queue' });
     } catch (e) {
-      if (this.active?.sessionId === id) this.active = { ...this.active, phase: 'failed', error: loadErrorText(e) };
+      if (this.active?.sessionId === id && a.generation === this.active.generation) this.active = { ...this.active, phase: 'failed', error: loadErrorText(e) };
     }
   }
 }

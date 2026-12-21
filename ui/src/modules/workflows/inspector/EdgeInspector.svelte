@@ -3,8 +3,9 @@
   // presets for condition/check steps, a custom condition expression input,
   // and Remove connection.
   import type { WorkflowEdge, WorkflowGraph } from '../../../lib/api/types';
+  import { paramBool } from './util';
   import Icon from '../../../lib/components/Icon.svelte';
-  import { BRANCH_CONDITIONS, branchSide } from '../editor/canvasViewport';
+  import { BRANCH_CONDITIONS, branchSide, edgeSuggestions, needsEdgeReview } from '../editor/canvasViewport';
 
   interface Props {
     edge: WorkflowEdge;
@@ -25,22 +26,8 @@
   const isAlways = $derived(!normalized);
   const side = $derived(branchSide(source?.kind, normalized));
 
-  const fieldChips = $derived.by(() => {
-    switch (source?.kind) {
-      case 'condition':
-        return [...BRANCH_CONDITIONS.condition];
-      case 'check':
-        return [...BRANCH_CONDITIONS.check, 'all_met == true'];
-      case 'script':
-        return ['exit_code == 0', 'exit_code != 0'];
-      case 'review_run':
-        return ['outcome == "approve"', 'outcome != "approve"', 'blocking.length == 0'];
-      case 'human_approval':
-        return ['approved == true', 'approved == false'];
-      default:
-        return ['output.ok == true', 'output.status == "done"', 'result == true'];
-    }
-  });
+  const routeRejection = $derived(source?.kind === 'human_approval' && paramBool(source, 'route_rejection'));
+  const fieldChips = $derived(edgeSuggestions(source?.kind, routeRejection));
 
   function setCondition(value: string): void {
     const trimmed = value.trim();
@@ -62,32 +49,49 @@
   <div class="ei-sec">
     <span class="ei-label">When to follow</span>
     <div class="ei-presets" role="group" aria-label="Branch condition presets">
-      <button type="button" class="btn small" class:active={isAlways} aria-pressed={isAlways} data-testid="wf-edge-preset-always" onclick={() => setCondition('')}>Always</button>
+      <button type="button" class="btn small" class:active={isAlways} aria-pressed={isAlways} data-testid="wf-edge-preset-always" onclick={() => setCondition('')}>{routeRejection ? 'On approval' : 'Always'}</button>
       {#if branch}
-        <button type="button" class="btn small" class:active={side === 'yes'} aria-pressed={side === 'yes'} data-testid="wf-edge-preset-yes" onclick={() => setCondition(branch[0])}>Yes ({branch[0]})</button>
-        <button type="button" class="btn small" class:active={side === 'no'} aria-pressed={side === 'no'} data-testid="wf-edge-preset-no" onclick={() => setCondition(branch[1])}>No ({branch[1]})</button>
+        <button type="button" class="btn small" class:active={side === 'yes'} aria-pressed={side === 'yes'} data-testid="wf-edge-preset-yes" onclick={() => setCondition(branch[0])} title={branch[0]}>Yes</button>
+        <button type="button" class="btn small" class:active={side === 'no'} aria-pressed={side === 'no'} data-testid="wf-edge-preset-no" onclick={() => setCondition(branch[1])} title={branch[1]}>No</button>
       {/if}
     </div>
+    {#if source?.kind === 'check'}
+      <p class="ei-hint">Yes follows an achieved verdict. No follows continue or blocked. A missing verdict follows neither.</p>
+    {:else if routeRejection}
+      <p class="ei-hint">Only <code>output.approved == false</code> runs after rejection.</p>
+    {/if}
   </div>
 
   <div class="ei-sec">
     <label class="ei-label" for="{ids}-cond">Condition expression</label>
-    <input
+    <textarea
       dir="ltr"
       id="{ids}-cond"
       class="ei-input"
-      type="text"
-      placeholder="Leave blank to always run"
+      rows="2"
+      spellcheck="false"
+      placeholder={routeRejection ? 'Leave blank to run on approval' : 'Leave blank to always run'}
       value={edge.condition ?? ''}
       data-testid="wf-edge-condition"
       oninput={(e) => setCondition(e.currentTarget.value)}
-    />
-    <p class="ei-hint">Evaluated against the source step’s output (for example <code>result == true</code>).</p>
-    <div class="ei-chips" role="group" aria-label="Quick output fields">
-      {#each fieldChips as chip (chip)}
-        <button type="button" class="chip" aria-pressed={normalized === chip} onclick={() => setCondition(chip)}><span class="mono">{chip}</span></button>
-      {/each}
-    </div>
+    ></textarea>
+    {#if needsEdgeReview(normalized)}
+      <p class="ei-hint review" data-testid="wf-edge-review">
+        {#if normalized.startsWith('output.verdict')}
+          Review this condition. A missing verdict also matches. Choose No to require a known negative verdict.
+        {:else}
+          Review this condition. Bare fields resolve to null. Select a preset or specify the intended scope.
+        {/if}
+      </p>
+    {/if}
+    <p class="ei-hint">Use <code>output</code> for the source step’s result, <code>input</code> for its input, <code>node</code> for step details or <code>run</code> for run data.</p>
+    {#if fieldChips.length}
+      <div class="ei-chips" role="group" aria-label="Quick output fields">
+        {#each fieldChips as chip (chip)}
+          <button type="button" class="btn small ghost" aria-pressed={normalized === chip} onclick={() => setCondition(chip)}><span class="mono" dir="ltr">{chip}</span></button>
+        {/each}
+      </div>
+    {/if}
   </div>
 
   <div class="ei-foot">
@@ -154,6 +158,9 @@
     color: var(--accent-text);
   }
   .ei-input {
+    resize: vertical;
+    line-height: 1.5;
+    min-block-size: 4em;
     inline-size: 100%;
     font-family: var(--font-mono);
     font-size: var(--fs-s);
@@ -177,6 +184,18 @@
     display: flex;
     flex-wrap: wrap;
     gap: var(--sp-1);
+  }
+  .review {
+    padding: var(--sp-3);
+    background: var(--warning-soft);
+    color: var(--warning);
+    border-radius: var(--radius-s);
+  }
+  .ei-chips button {
+    max-inline-size: 100%;
+    block-size: auto;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
   .ei-foot {
     padding-block-start: var(--sp-3);

@@ -26,10 +26,11 @@ mod claude;
 mod cli;
 mod codex;
 mod logins;
+mod pace;
 mod probes;
+pub mod recovery;
 mod scan;
 mod snapshots;
-
 pub use claude::claude_config_dir;
 pub use logins::{
     run_claude_check, run_claude_check_filtered, set_claude_check, set_claude_check_filtered,
@@ -256,6 +257,8 @@ pub struct ClaudeCheck {
 /// One window of a login's allowance.
 #[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub struct WindowLimit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pace: Option<otto_core::api::QuotaPace>,
     /// Passive Claude events report one window at a time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_at: Option<DateTime<Utc>>,
@@ -642,6 +645,11 @@ impl ActiveLimitProviders {
                 r.provider.clone()
             },
             |a, b| {
+                for basis in &b.price_bases {
+                    if !a.price_bases.contains(basis) {
+                        a.price_bases.push(basis.clone());
+                    }
+                }
                 a.events += b.events;
                 a.input_tokens += b.input_tokens;
                 a.output_tokens += b.output_tokens;
@@ -661,6 +669,7 @@ impl ActiveLimitProviders {
                 (m.provider.clone(), m.model.clone())
             },
             |a, b| {
+                a.pricing.extend_from_slice(&b.pricing);
                 a.events += b.events;
                 a.input_tokens += b.input_tokens;
                 a.output_tokens += b.output_tokens;
@@ -680,6 +689,11 @@ impl ActiveLimitProviders {
                 (dm.day.clone(), dm.provider.clone(), dm.model.clone())
             },
             |a, b| {
+                for basis in &b.price_bases {
+                    if !a.price_bases.contains(basis) {
+                        a.price_bases.push(basis.clone());
+                    }
+                }
                 a.input_tokens += b.input_tokens;
                 a.output_tokens += b.output_tokens;
                 a.cache_read_tokens += b.cache_read_tokens;
@@ -822,6 +836,7 @@ async fn collect_limits(
         (env.default_codex_root(&home), home)
     });
     let snapshot_dir = data_dir.clone();
+    let codex_root = env.default_codex_root(&home_dir());
     let mut rows = tokio::task::spawn_blocking(move || {
         build_filtered(
             &accounts,
@@ -848,6 +863,7 @@ async fn collect_limits(
             save_pending = true;
         }
     }
+    pace::observe(&snapshot_dir, &codex_root, user_id, &mut rows, now);
     Ok(LimitsResp {
         save_pending,
         accounts: rows,
@@ -1198,7 +1214,8 @@ fn limit_hit_window(h: scan::LimitHit, now: DateTime<Utc>) -> WindowLimit {
     let reset = h.resets_at.is_some_and(|r| r <= now);
     let used = (!reset).then_some(100.0);
     WindowLimit {
-        observed_at: None,
+        pace: None,
+        observed_at: Some(h.at),
         id: "usage_limit".into(),
         name: "Usage limit".into(),
         window_minutes: None,
@@ -1229,7 +1246,8 @@ fn codex_windows(s: &LimitSnapshot, bucket: Option<&str>, now: DateTime<Utc>) ->
             let reset = w.resets_at.is_some_and(|r| r <= now);
             let used = (!reset).then_some(w.used_percent);
             WindowLimit {
-                observed_at: None,
+                pace: None,
+                observed_at: Some(s.taken_at),
                 id: match bucket {
                     Some(_) => format!("{}:{}", s.limit_id.as_deref().unwrap_or("bucket"), w.slot),
                     None => w.slot.clone(),
@@ -1903,6 +1921,7 @@ mod tests {
     fn reset_for_reads_the_logins_exhausted_window() {
         let at = |h: i64| Utc::now() + chrono::TimeDelta::hours(h);
         let window = |id: &str, left: f64, resets: DateTime<Utc>| WindowLimit {
+            pace: None,
             observed_at: None,
             id: id.into(),
             name: id.into(),

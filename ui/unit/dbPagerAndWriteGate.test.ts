@@ -32,12 +32,14 @@ function setup(opts: { typed?: string | null; fastTimers?: boolean; ask?: boolea
   let nextQuery: () => Promise<unknown> = async () => ({ columns: [], rows: [] });
   const queries: any[] = [];
   const posts: { path: string; body: any }[] = [];
+  let nextCancel: () => Promise<unknown> = async () => ({});
   let nextPlan: () => Promise<unknown> = async () => ({});
   let nextStatus: () => Promise<unknown> = async () => ({ status: 'unknown' });
   const api = {
     get: async () => [],
     post: async (path: string, body: any) => {
       posts.push({ path, body });
+      if (path.endsWith('/cancel')) return nextCancel();
       if (path.endsWith('/query-plan')) return nextPlan();
       if (path.endsWith('/query-status')) return nextStatus();
       if (path.endsWith('/query')) {
@@ -150,6 +152,7 @@ function setup(opts: { typed?: string | null; fastTimers?: boolean; ask?: boolea
   return {
     db, t, toasts, prompts, queries, posts, asked, connectionList: library.connectionList,
     setNext: (fn: () => Promise<unknown>) => (nextQuery = fn),
+    setCancel: (fn: () => Promise<unknown>) => (nextCancel = fn),
     setPlan: (fn: () => Promise<unknown>) => (nextPlan = fn),
     setStatus: (fn: () => Promise<unknown>) => (nextStatus = fn),
   };
@@ -368,10 +371,13 @@ test('a detached page restores its own offset through tab persistence', async ()
   const run = h.db.runPage(3);
   h.db.persist.flushPersistTabs();
   const restored = h.db.persist.restoreTabs('a').tabs[0];
+  restored.statement = 'SELECT id FROM another_table';
   query.resolve({ columns: ['id'], rows: [[151]] });
   await run;
   h.setStatus(async () => ({ status: 'done', result: { columns: ['id'], rows: [[151]] } }));
   await h.db.runs.reattach(restored);
+  assert.equal(restored.ran_statement, 'SELECT * FROM orders');
+  assert.equal(restored.statement, 'SELECT id FROM another_table');
   assert.equal(restored.offset, 150);
   assert.equal(restored.result.rows[0][0], 151);
 });
@@ -476,6 +482,43 @@ test('a slow plan cannot replace a newer plan, reopen a closed plan or cancel a 
   }
 });
 
+test('read-only profiles return rows but never offer or retry denied writes for people or agents', async () => {
+  for (const [agent, refusal] of [
+    [false, 'read_only_connection: orders refuses writes'],
+    [true, 'read_only: statement would write'],
+    [false, 'write_blocked: read-only'],
+  ] as const) {
+    const h = setup({ typed: 'orders' });
+    h.db.selectedConn.read_only = true;
+    h.db.selectedConn.environment = 'prod';
+    const opts = agent ? { readOnly: true, agentLabel: 'Agent', confirmWrite: async () => true } : {};
+    h.setNext(async () => ({ columns: ['id'], rows: [[42]] }));
+    const result = await h.db.runQuery('SELECT id FROM orders', null, opts);
+    assert.equal(result.rows[0][0], 42);
+    h.setNext(async () => { throw new ApiError(refusal); });
+    assert.equal(await h.db.runQuery('DELETE FROM orders', null, opts), null);
+    assert.ok(h.t.error.includes(refusal));
+    assert.equal(h.prompts.length, 0);
+    assert.equal(h.queries.length, 2);
+    assert.ok(h.queries.every(q => q.confirm_write === false));
+    if (agent) assert.ok(h.queries.every(q => q.read_only === true));
+  }
+});
+
+test('read-only Redis can still approve a blocking read', async () => {
+  const h = setup({ typed: 'orders' });
+  h.db.selectedConn.kind = 'redis';
+  h.db.selectedConn.read_only = true;
+  h.setNext(async () => {
+    h.setNext(async () => ({ columns: ['key'], rows: [['fixture']] }));
+    throw new ApiError('write_blocked: KEYS blocks the Redis server');
+  });
+  const result = await h.db.runQuery('KEYS *');
+  assert.equal(result.rows[0][0], 'fixture');
+  assert.deepEqual(h.prompts.map(p => p.title), ['Confirm blocking command']);
+  assert.deepEqual(h.queries.map(q => q.confirm_write), [false, true]);
+});
+
 test('confirmed retries keep the issuing tab batch options and limit', async () => {
   const h = setup({ typed: 'orders' });
   h.db.rowLimit = 100;
@@ -551,4 +594,137 @@ test('assistant Run stops when the editor changed between insert and dispatch', 
   h.db.newTab('SELECT private FROM internal');
   await running;
   assert.deepEqual(h.queries, []);
+});
+
+test('Stop immediately releases paging, keeps page 1 and reports the engine response', async () => {
+  for (const [status, expected] of [
+    ['aborted', /may still finish/], ['not_stoppable', /continues running/],
+    ['cancelled', /confirmed cancellation/], ['not_running', /no running query/],
+    ['unknown', /did not confirm/],
+  ] as const) {
+    const h = setup();
+    const pending = deferred<unknown>();
+    h.setNext(() => pending.promise);
+    h.setCancel(async () => ({ status }));
+    const page = h.db.runPage(1);
+    await new Promise((r) => setTimeout(r, 0));
+    const id = h.t.pending.queryId;
+    h.db.abortQuery(h.t.id, {report:true});
+    assert.equal(h.t.running, false);
+    assert.equal(h.t.offset, 0);
+    pending.resolve({ columns: ['id'], rows: [[51]] });
+    await page;
+    assert.equal(h.t.result.rows[0][0], 1);
+    assert.equal(h.t.stopNotice.queryId, id);
+    assert.match(h.t.stopNotice.message, expected);
+  }
+});
+
+test('a late server cancel reply cannot overwrite a new run', async () => {
+  const h = setup();
+  const cancel = deferred<unknown>();
+  const page = deferred<unknown>();
+  h.setCancel(() => cancel.promise);
+  h.setNext(() => page.promise);
+  const pending = h.db.runPage(1);
+  await new Promise((r) => setTimeout(r, 0));
+  h.db.abortQuery(h.t.id, {report:true});
+  h.setNext(async () => ({ columns:['id'], rows:[[10]] }));
+  await h.db.runQuery('SELECT id FROM products');
+  cancel.resolve({status:'not_stoppable'});
+  page.resolve({columns:['id'], rows:[[51]]});
+  await pending;
+  assert.equal(h.t.stopNotice, undefined);
+  assert.equal(h.t.result.rows[0][0],10);
+});
+
+test('million-row fixture uses the real pager with a bounded resident result and aborts its final wait', async () => {
+  const h = setup();
+  const n = 1000;
+  const makePage = (offset:number) => ({
+    columns:[{name:'id'},{name:'status'},{name:'payload'}],
+    rows:Array.from({length:n}, (_,i) => [offset+i+1, null, {items:['',i]}]),
+    auto_limited:n, truncated:offset+n<1_000_000, stats:{duration_ms:2,row_count:n},
+  });
+  h.t.result = makePage(0);
+  let peak = 0;
+  let pages = 1;
+  const budget = resultBudgetMod.resultBudget;
+  const original = budget.budget;
+  try {
+    budget.budget = 1024*1024;
+    for (let offset=n; offset<1_000_000; offset+=n) {
+      h.setNext(async () => makePage(offset));
+      const result = await h.db.runPage(1);
+      assert.equal(h.queries.at(-1).offset,offset);
+      assert.equal(result.rows[0][0],offset+1);
+      assert.equal(h.t.offset, offset);
+      peak = Math.max(peak, budget.total);
+      pages++;
+    }
+    assert.equal(pages,1000);
+    assert.ok(peak > 0 && peak < budget.budget);
+    const pending = deferred<unknown>();
+    h.setNext(() => pending.promise);
+    h.setCancel(async () => ({status:'cancelled'}));
+    const back = h.db.runPage(-1);
+    await new Promise((r) => setTimeout(r, 0));
+    const start = performance.now();
+    h.db.abortQuery(h.t.id, {report:true});
+    assert.equal(h.t.running,false);
+    console.log('Database pager fixture', {pages, estimatedPeakBytes:peak, budget:budget.budget, releaseMs:performance.now()-start});
+    pending.resolve(makePage(998_000));
+    await back;
+    assert.equal(h.t.offset,999_000);
+  } finally {
+    budget.forget(h.t.uid);
+    budget.budget = original;
+  }
+});
+
+test('an oversized page respects the cache budget and resumes before the skipped cursor', async () => {
+  const h = setup();
+  const budget = resultBudgetMod.resultBudget;
+  const original = budget.budget;
+  try {
+    budget.budget=512;
+    h.setNext(async () => {
+      const start = h.queries.at(-1).offset ?? 0;
+      return {
+        columns:[{name:'id'},{name:'name'}], stats:{row_count:50,duration_ms:2},
+        rows:Array.from({length:50},(_,i) => [i+start,'x'.repeat(48)]),
+        auto_limited:50,truncated:true,next_cursor:{_id:start+49},
+      };
+    });
+    const first = await h.db.runQuery('SELECT * FROM orders ORDER BY id');
+    assert.equal(first.rows.length,3);
+    assert.equal(first.stats.row_count,3);
+    assert.ok(resultBudgetMod.isCacheClipped(first));
+    assert.equal(resultBudgetMod.estimateResultBytes(first),480);
+    await h.db.runPage(1);
+    assert.equal(h.queries.at(-1).cursor,undefined);
+    assert.equal(h.t.offset,3);
+    await h.db.runPage(1);
+    assert.equal(h.t.offset,6);
+    await h.db.runPage(-1);
+    assert.equal(h.t.offset,3);
+    budget.budget=8;
+    const tooBig = await h.db.runPage(1);
+    assert.equal(tooBig.rows.length,0);
+    assert.match(tooBig.message,/exceeds the result cache/);
+    assert.equal(tooBig.truncated,false);
+  } finally {
+    budget.forget(h.t.uid);
+    budget.budget=original;
+  }
+});
+
+test('FK navigation never escalates a rejected read-only lookup into a write retry', async () => {
+  const h = setup({ typed: 'orders' });
+  h.db.selectedConn.environment = 'prod';
+  h.setNext(async () => { throw new ApiError('write_blocked: read-only'); });
+  await h.db.runQuery('SELECT * FROM staff WHERE id = 1 LIMIT 1', null, { readOnly: true, strictReadOnly: true });
+  assert.equal(h.queries.length, 1);
+  assert.equal(h.queries[0].read_only, true);
+  assert.equal(h.prompts.length, 0);
 });

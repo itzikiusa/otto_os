@@ -16,6 +16,7 @@
   import { pendingSourceVersion, sourceNoun, syncErrorOf } from './mirrorSync';
   import { originOf } from './nav';
   import { mirrorLabel } from './designGrid';
+  import { assessMirrorDivergence } from './review/reviewTools';
 
   interface Props {
     artifact: DesignArtifact;
@@ -29,8 +30,13 @@
     versions?: readonly DesignVersion[];
     /** Show one version on its own (the view's Versions "View"). */
     onview?: (v: DesignVersion) => void;
+    /** Optional working & source text for live mirror divergence detection (OT-34.08). */
+    workingText?: string | null;
+    sourceText?: string | null;
+    revertLabel?: string;
+    onrevertEdit?: () => void;
   }
-  let { artifact, canEdit, refused = false, adopting = false, onadopt, versions = [], onview }: Props = $props();
+  let { artifact, canEdit, refused = false, adopting = false, onadopt, versions = [], onview, workingText = null, sourceText = null, revertLabel = 'Cancel edit', onrevertEdit }: Props = $props();
 
   const mirrored = $derived(isMirrored(artifact) || refused);
   const from = $derived(mirrorSourceLabel(artifact.source_kind));
@@ -43,6 +49,9 @@
   /** Taken over ("Edit here") and its source still lives. */
   const adoptedLive = $derived(!!artifact.source_kind && artifact.meta?.adopted === true && !missing);
   const fromSource = $derived(adoptedLive ? pendingSourceVersion(versions, artifact) : null);
+  const divergence = $derived(
+    workingText != null && sourceText != null ? assessMirrorDivergence(artifact, workingText, sourceText) : null,
+  );
 </script>
 
 {#if mirrored}
@@ -52,12 +61,17 @@
       <strong>{badge} · This design mirrors {from}.</strong>
       {#if missing}
         <span class="dim">The original is gone; its versions are kept here.</span>
+      {:else if divergence?.divergesFromSource && divergence.warning}
+        <span class="behind" data-testid="design-mirror-divergence">{divergence.warning}</span>
       {:else if behind}
         <span class="behind" data-testid="design-mirror-behind">This copy is behind its {noun}: {behind.reason}.</span>
       {:else}
         <span class="dim">It updates when the original changes. Edit here to take it over — later changes there arrive as a version you can accept.</span>
       {/if}
     </span>
+    {#if divergence?.divergesFromSource && onrevertEdit}
+      <button class="btn small ghost" onclick={onrevertEdit} data-testid="design-mirror-cancel-edit">{revertLabel}</button>
+    {/if}
     {#if origin && !missing}<button class="btn small ghost" onclick={origin.open}>{origin.label}</button>{/if}
     {#if canEdit}
       <button class="btn small primary" onclick={onadopt} disabled={adopting} data-testid="design-adopt">{adopting ? 'Taking over…' : 'Edit here'}</button>
@@ -65,11 +79,13 @@
       <span class="dim"><Icon name="lock" size={12} /> Read-only</span>
     {/if}
   </div>
-{:else if adoptedLive && (behind || fromSource || artifact.source_kind === 'canvas_scene')}
-  <p class="quiet" data-testid="design-adopted-source" use:announceShown={behind ? `This copy is behind its ${noun}.` : ''}>
-    <Icon name={behind || fromSource ? 'info' : 'link'} size={12} />
+{:else if adoptedLive && (divergence?.divergesFromSource || behind || fromSource || artifact.source_kind === 'canvas_scene')}
+  <p class="quiet" class:warn-row={divergence?.divergesFromSource} data-testid="design-adopted-source" use:announceShown={divergence?.divergesFromSource && divergence.warning ? divergence.warning : behind ? `This copy is behind its ${noun}.` : ''}>
+    <Icon name={divergence?.divergesFromSource || behind || fromSource ? 'info' : 'link'} size={12} />
     <span class="grow">
-      {#if behind}
+      {#if divergence?.divergesFromSource && divergence.warning}
+        <span data-testid="design-mirror-divergence">{divergence.warning}</span>
+      {:else if behind}
         This copy is behind its {noun}: {behind.reason}.
       {:else if fromSource}
         The {noun} changed after you took this design over.
@@ -77,6 +93,9 @@
         You took this design over from a Canvas board. Agents working on that board still change the board; their changes arrive here as versions.
       {/if}
     </span>
+    {#if divergence?.divergesFromSource && onrevertEdit}
+      <button class="btn small ghost" onclick={onrevertEdit} data-testid="design-mirror-cancel-edit">{revertLabel}</button>
+    {/if}
     {#if fromSource && onview}
       <button class="btn small ghost" onclick={() => fromSource && onview?.(fromSource)} data-testid="design-view-source-version">View that version (v{fromSource.seq})</button>
     {/if}
@@ -135,5 +154,9 @@
     font-size: var(--fs-xs);
     color: var(--text-dim);
     background: var(--bg);
+  }
+  .quiet.warn-row {
+    background: var(--warning-soft);
+    color: var(--text);
   }
 </style>

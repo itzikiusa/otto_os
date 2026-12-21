@@ -44,6 +44,7 @@
     supervisorErrorText,
     type DaemonReport,
   } from './daemonState';
+  import DesktopReliabilityPanel from './DesktopReliabilityPanel.svelte';
 
   const POLL_MS = 20_000;
   const TODAY_MAX = 6;
@@ -145,6 +146,13 @@
   // The supervisor's diagnosis + Restart, mirrored from the offline screen
   // (error-handling-5-01): a wedged daemon is recoverable from the menu bar.
   let daemonReport = $state.raw<DaemonReport | null>(null);
+  let showReliability = $state(false);
+  let activeSock: TopicSocket | null = null;
+  $effect(() => {
+    if (showReliability && sockUp) {
+      activeSock?.requestDiagnosticsSnapshot();
+    }
+  });
   const daemonDetail = $derived(offlineDetail(daemonReport));
   let restarting = $state(false);
   let restartError = $state('');
@@ -276,7 +284,7 @@
         title: a.title,
         detail: a.server_name ? `Approval · ${a.server_name}` : 'Approval',
         icon: 'shield' as const,
-        route: 'mcp/activity',
+        route: `mcp/home/${encodeURIComponent(a.id)}`,
       })),
       ...waiting.map((n) => {
         const route = noticeRouteOf(n) ?? 'agents';
@@ -360,6 +368,7 @@
     // reads silently ride out transient daemon startup / alt-loopback races.
     daemonReads.warming();
     const sock = new TopicSocket(TOPICS);
+    activeSock = sock;
     sock.start();
     // The tray has its own socket — its dots go stale when THAT one drops.
     sockUp = sock.registry.connected();
@@ -387,6 +396,7 @@
       offConn();
       traySource.dispose();
       sock.stop();
+      if (activeSock === sock) activeSock = null;
       // A decision may have been taken elsewhere, or a different user
       // may open the tray next. Revalidate before rendering any old rows.
       working = workspaces = notices = approvals = null;
@@ -469,6 +479,14 @@
   </button>
 
   <div class="body">
+    {#if showReliability}
+      <div class="tray-reliability">
+        <DesktopReliabilityPanel
+          {daemonReport}
+          onNavigate={(route) => open(route)}
+        />
+      </div>
+    {:else}
     {#if loadError}
       <LoadState
         what="your work"
@@ -551,15 +569,26 @@
         {/each}
       </section>
     {/if}
+    {/if}
   </div>
 
   <footer class="foot">
     <button class="btn small primary" onclick={() => open()}>
       <Icon name="external" size={12} /> Open Otto
     </button>
-    <button class="btn small ghost" onclick={() => open('settings/appearance')}>
-      <Icon name="gear" size={12} /> Settings
-    </button>
+    <div class="foot-end">
+      <button
+        class="btn small ghost"
+        type="button"
+        aria-pressed={showReliability}
+        onclick={() => (showReliability = !showReliability)}
+      >
+        {showReliability ? 'Activity' : 'Health'}
+      </button>
+      <button class="btn small ghost" onclick={() => open('settings/appearance')}>
+        <Icon name="gear" size={12} /> Settings
+      </button>
+    </div>
   </footer>
 </div>
 
@@ -710,9 +739,19 @@
   .foot {
     display: flex;
     justify-content: space-between;
+    align-items: center;
     gap: 8px;
     padding-block: 10px;
     padding-inline: 12px;
     border-block-start: 1px solid var(--separator);
+  }
+  .foot-end {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .tray-reliability {
+    padding-block: 4px;
+    padding-inline: 4px;
   }
 </style>

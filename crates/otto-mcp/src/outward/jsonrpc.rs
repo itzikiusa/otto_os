@@ -28,6 +28,12 @@ use otto_core::auth::AuthContext;
 use otto_core::Error;
 use serde_json::{json, Value};
 
+use crate::client_verify::{
+    derive_client_instance_id, ClientIdentity, ClientProbeOutcome, ClientTransport,
+    ClientVerificationTracker,
+};
+use crate::outward::{tool_category, tool_is_dangerous};
+
 /// What the JSON-RPC transport needs from the server: the caller's visible
 /// tool list and the governed call. Implemented by `otto-server` over its
 /// `ServerCtx`.
@@ -71,6 +77,21 @@ pub async fn post_response<T: OutwardTools + ?Sized>(
     body: &Value,
     server_version: &str,
 ) -> Response {
+    post_response_tracked(tools, auth, body, server_version, None, None).await
+}
+
+/// [`post_response`] with optional per-client post-upgrade verification
+/// tracking (OT-24.01). When `tracker` is provided, every `initialize`,
+/// `tools/list`, `ping`, and read-only `tools/call` updates that client's
+/// independent verification status against the active daemon generation.
+pub async fn post_response_tracked<T: OutwardTools + ?Sized>(
+    tools: &T,
+    auth: &AuthContext,
+    body: &Value,
+    server_version: &str,
+    tracker: Option<&ClientVerificationTracker>,
+    client_hint: Option<&ClientIdentity>,
+) -> Response {
     // A JSON-RPC batch is an array of messages; a single message is an object.
     if let Some(arr) = body.as_array() {
         // An empty batch is itself an invalid request (one error, not 202).
@@ -79,7 +100,9 @@ pub async fn post_response<T: OutwardTools + ?Sized>(
         }
         let mut out = Vec::new();
         for msg in arr {
-            if let Some(resp) = handle_one(tools, auth, msg, server_version).await {
+            if let Some(resp) =
+                handle_one(tools, auth, msg, server_version, tracker, client_hint).await
+            {
                 out.push(resp);
             }
         }
@@ -89,10 +112,60 @@ pub async fn post_response<T: OutwardTools + ?Sized>(
         }
         return Json(Value::Array(out)).into_response();
     }
-    match handle_one(tools, auth, body, server_version).await {
+    match handle_one(tools, auth, body, server_version, tracker, client_hint).await {
         Some(resp) => Json(resp).into_response(),
         // A notification (no `id`) gets no body — 202 Accepted per the transport.
         None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+/// Actively probe an outward MCP client path using `initialize`, `tools/list`,
+/// and a harmless `ping` (never mutating) over [`OutwardTools`], returning a
+/// [`ClientProbeOutcome`] suitable for [`ClientVerificationTracker::apply_probe_outcome`].
+pub async fn probe_outward_client<T: OutwardTools + ?Sized>(
+    tools: &T,
+    auth: &AuthContext,
+    server_version: &str,
+) -> ClientProbeOutcome {
+    let start = std::time::Instant::now();
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": DEFAULT_PROTOCOL_VERSION }
+    });
+    let Some(init_resp) = handle_one(tools, auth, &init_req, server_version, None, None).await
+    else {
+        return ClientProbeOutcome::failed("initialize returned no response");
+    };
+    let Some(proto) = init_resp
+        .pointer("/result/protocolVersion")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return ClientProbeOutcome::failed("initialize response missing protocolVersion");
+    };
+    let list_req = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
+    let list_resp = handle_one(tools, auth, &list_req, server_version, None, None).await;
+    let catalog_count = list_resp
+        .as_ref()
+        .and_then(|r| r.pointer("/result/tools"))
+        .and_then(Value::as_array)
+        .map(|a| a.len());
+    let ping_req = json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" });
+    let ping_ok = handle_one(tools, auth, &ping_req, server_version, None, None)
+        .await
+        .is_some_and(|r| r.get("result").is_some() && r.get("error").is_none());
+    let elapsed = start.elapsed().as_millis() as u64;
+    ClientProbeOutcome {
+        handshake_ok: true,
+        protocol_version: Some(proto),
+        catalog_ok: catalog_count.is_some(),
+        catalog_tool_count: catalog_count,
+        read_ok: ping_ok,
+        read_tool_name: ping_ok.then(|| "ping".to_string()),
+        latency_ms: Some(elapsed),
+        error: None,
     }
 }
 
@@ -113,6 +186,8 @@ async fn handle_one<T: OutwardTools + ?Sized>(
     auth: &AuthContext,
     msg: &Value,
     server_version: &str,
+    tracker: Option<&ClientVerificationTracker>,
+    client_hint: Option<&ClientIdentity>,
 ) -> Option<Value> {
     // Not a JSON-RPC object at all (`5`, `"x"`, a nested array): an invalid
     // request answered with id null — it used to read as a notification and
@@ -144,6 +219,46 @@ async fn handle_one<T: OutwardTools + ?Sized>(
                     .and_then(|p| p.get("protocolVersion"))
                     .and_then(Value::as_str),
             );
+            if let Some(t) = tracker {
+                let identity = match client_hint {
+                    Some(h) => h.clone(),
+                    None => {
+                        let name = msg
+                            .pointer("/params/clientInfo/name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("mcp-client")
+                            .to_string();
+                        let version = msg
+                            .pointer("/params/clientInfo/version")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        let transport = if auth.mcp_internal {
+                            ClientTransport::LocalStdio
+                        } else {
+                            ClientTransport::DirectHttp
+                        };
+                        let instance_id = msg
+                            .pointer("/params/clientInfo/instanceId")
+                            .and_then(Value::as_str)
+                            .or(auth.managed_session_id.as_deref())
+                            .or(auth.mcp_session_id.as_deref())
+                            .or(auth.device_id.as_deref());
+                        ClientIdentity {
+                            client_id: derive_client_instance_id(
+                                &name,
+                                transport,
+                                None,
+                                instance_id,
+                            ),
+                            client_name: name,
+                            client_version: version,
+                            transport,
+                            peer_label: None,
+                        }
+                    }
+                };
+                t.record_handshake(identity, &requested);
+            }
             Some(rpc_ok(
                 id,
                 json!({
@@ -154,9 +269,17 @@ async fn handle_one<T: OutwardTools + ?Sized>(
             ))
         }
         "notifications/initialized" | "initialized" => None,
-        "ping" => Some(rpc_ok(id, json!({}))),
+        "ping" => {
+            if let (Some(t), Some(hint)) = (tracker, client_hint) {
+                t.record_harmless_read(&hint.client_id, "ping");
+            }
+            Some(rpc_ok(id, json!({})))
+        }
         "tools/list" => {
             let list = tools.list(auth).await;
+            if let (Some(t), Some(hint)) = (tracker, client_hint) {
+                t.record_catalog_read(&hint.client_id, list.len());
+            }
             Some(rpc_ok(id, json!({ "tools": list })))
         }
         "tools/call" => {
@@ -186,6 +309,11 @@ async fn handle_one<T: OutwardTools + ?Sized>(
                             .get("is_error")
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
+                    if let (Some(t), Some(hint)) = (tracker, client_hint) {
+                        if !is_error && verified_read(&name, &envelope) {
+                            t.record_harmless_read(&hint.client_id, &name);
+                        }
+                    }
                     tool_result(&envelope, is_error)
                 }
                 Err(e) => tool_result(&json!({ "error": e.to_string() }), true),
@@ -194,6 +322,20 @@ async fn handle_one<T: OutwardTools + ?Sized>(
         }
         _ => Some(rpc_err(id, -32601, format!("method not found: {method}"))),
     }
+}
+
+/// Pending approvals and previews can return successful JSON-RPC responses
+/// without executing anything. Only count known read operations. Code Mode's
+/// execution wrapper can contain writes, regardless of the outer decision.
+fn verified_read(name: &str, envelope: &Value) -> bool {
+    let bare = name.strip_prefix("otto.").unwrap_or(name);
+    envelope["executed"] == true
+        && matches!(
+            envelope["decision"].as_str(),
+            Some("allowed" | "approved" | "auto_approved")
+        )
+        && (name == crate::code_mode::SEARCH
+            || (tool_category(bare).is_some() && !tool_is_dangerous(bare)))
 }
 
 /// MCP protocol revisions this server speaks, newest first.
@@ -251,6 +393,24 @@ mod framing_tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+
+    #[test]
+    fn only_executed_known_reads_count_for_verification() {
+        let ok = json!({"decision":"allowed","executed":true});
+        assert!(verified_read("otto.list_workspaces", &ok));
+        assert!(verified_read(crate::code_mode::SEARCH, &ok));
+        for name in ["otto.create_pr", "otto.unknown", crate::code_mode::EXECUTE] {
+            assert!(!verified_read(name, &ok));
+        }
+        assert!(!verified_read(
+            "otto.list_workspaces",
+            &json!({"decision":"allowed","executed":false})
+        ));
+        assert!(!verified_read(
+            "otto.list_workspaces",
+            &json!({"decision":"pending_approval","executed":true})
+        ));
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@
   /** The API client's home workspace: stable across workspace switches. */
   const homeWs = $derived(apiClient.wsId());
   import RequestBuilder from './RequestBuilder.svelte';
-  import ResponseViewer from './ResponseViewer.svelte';
+  import LazyResponse from './LazyResponse.svelte';
   import EnvSelector from './EnvSelector.svelte';
   import MethodTag from './MethodTag.svelte';
   import { router } from '../../lib/router.svelte';
@@ -84,7 +84,7 @@
   </details>
 
   <div class="resp-wrap">
-    <ResponseViewer compact />
+    <LazyResponse compact />
   </div>
 </div>
 

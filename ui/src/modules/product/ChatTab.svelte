@@ -27,6 +27,8 @@
   import { loadErrorText } from '../../lib/loadError';
   import { confirmer } from '../../lib/confirm.svelte';
   import type { DiscoveryChat, RefinementThread } from './types';
+  import DiscoveryIntelPanel from './intelligence/DiscoveryIntelPanel.svelte';
+  import type { DiscoveryMessage } from './intelligence/types';
 
   // ── State ──────────────────────────────────────────────────────────────────
   let threads = $state.raw<RefinementThread[]>([]);
@@ -35,6 +37,11 @@
   let open = $state<{ kind: 'thread' | 'earlier'; id: string } | null>(null);
   let showEarlier = $state(false);
   let phoneOpen = $state(false);
+  let openConversationMessages = $state.raw<DiscoveryMessage[]>([]);
+  let reviewedBaselineMd = $state('');
+  let reviewedBaselineLabel = $state('Last stakeholder review');
+  let latestSuggestedMd = $state('');
+  let remoteRevisionMd = $state<string | null>(null);
   function pick(next: { kind: 'thread' | 'earlier'; id: string }): void {
     open = next;
     phoneOpen = true;
@@ -55,6 +62,35 @@
   // The empty rule: no conversation and no earlier chat → no list pane; the
   // start state below owns the page.
   const empty = $derived(!loading && !loadError && !earlierError && threads.length === 0 && earlier.length === 0);
+  const draftMd = $derived(product.detail?.source?.body_md ?? '');
+  // Match `chat.rs:333-351` precedence for candidate delegated context (OT-32.22):
+  // latest suggested rewrite first, else draft/source.
+  const candidateDelegationMd = $derived(latestSuggestedMd.trim() ? latestSuggestedMd : draftMd);
+  const candidateSourceLabel = $derived(latestSuggestedMd.trim() ? 'Suggested rewrite' : 'Story draft');
+  const noteExtraSections = $derived(
+    product.notes
+      .filter((n) => n.section !== '__provenance_owner_decision__')
+      .map((n) => ({
+        title: n.section ? `Note (${n.section})` : 'Note',
+        body: n.body,
+      })),
+  );
+  const discoveryMessages = $derived.by(() => {
+    const combined: DiscoveryMessage[] = [...openConversationMessages];
+    const seen = new Set(combined.map((m) => m.id));
+    for (const n of product.notes) {
+      if (n.section === '__provenance_owner_decision__' || seen.has(n.id)) continue;
+      seen.add(n.id);
+      combined.push({
+        id: n.id,
+        source_kind: n.section ?? 'note',
+        author: n.author_id,
+        created_at: n.created_at,
+        body: n.body,
+      });
+    }
+    return combined;
+  });
 
   // ── Load on mount / story change ──────────────────────────────────────────
   $effect(() => {
@@ -67,9 +103,101 @@
       open = null;
       showEarlier = false;
       creating = false;
+      openConversationMessages = [];
+      reviewedBaselineMd = '';
+      reviewedBaselineLabel = 'Last stakeholder review';
+      latestSuggestedMd = '';
+      remoteRevisionMd = null;
     });
     void load();
   });
+
+  // Load the selected conversation's messages whenever `open` changes so
+  // OT-32.04 (answer linking) and OT-32.19 (discussion summary) reflect the
+  // active thread, preserving author and stable message IDs.
+  let convoSeq = 0;
+  $effect(() => {
+    const cur = open;
+    const seq = ++convoSeq;
+    const owned = product.captureSelection();
+    if (!cur) {
+      openConversationMessages = [];
+      return;
+    }
+    const fetchConvo = async () => {
+      try {
+        if (cur.kind === 'thread') {
+          const detail = await product.getRefinementThread(cur.id);
+          if (destroyed || seq !== convoSeq || !owned()) return;
+          openConversationMessages = detail.messages.map((m) => ({
+            id: m.id,
+            source_kind: 'refinement_thread',
+            author: m.role === 'user' ? 'You' : 'Agent',
+            created_at: m.created_at,
+            body: m.body,
+          }));
+        } else {
+          const detail = await product.getDiscoveryChat(cur.id);
+          if (destroyed || seq !== convoSeq || !owned()) return;
+          openConversationMessages = detail.messages.map((m) => ({
+            id: m.id,
+            source_kind: 'discovery_chat',
+            author: m.role === 'user' ? 'You' : 'Agent',
+            created_at: m.created_at,
+            body: m.body,
+          }));
+        }
+      } catch {
+        if (!destroyed && seq === convoSeq && owned()) openConversationMessages = [];
+      }
+    };
+    void fetchConvo();
+  });
+
+  async function loadReviewedAndSuggestedBodies(owned: () => boolean): Promise<void> {
+    const sorted = [...product.versions].sort((a, b) => a.version_no - b.version_no);
+    const bodyVersions = sorted.filter((v) =>
+      v.kind === 'source' || v.kind === 'draft' || v.kind === 'suggested' || v.kind === 'published',
+    );
+    const reviewed =
+      [...bodyVersions].reverse().find(
+        (v) =>
+          v.kind === 'published' ||
+          (v.change_notes ?? '').toLowerCase().includes('review'),
+      ) ?? bodyVersions.find((v) => v.kind === 'source' || v.kind === 'draft');
+    const latestSuggested = [...bodyVersions].reverse().find((v) => v.kind === 'suggested');
+    const latestSource = [...bodyVersions].reverse().find((v) => v.kind === 'source');
+
+    const fetches: Promise<void>[] = [];
+    if (reviewed) {
+      fetches.push(
+        product.getVersion(reviewed.id).then((full) => {
+          if (!owned() || destroyed) return;
+          reviewedBaselineMd = full.body_md ?? '';
+          reviewedBaselineLabel = full.change_notes?.trim()
+            ? `${full.change_notes.trim()} (v${full.version_no})`
+            : `v${full.version_no} (${full.kind})`;
+        }),
+      );
+    }
+    if (latestSuggested) {
+      fetches.push(
+        product.getVersion(latestSuggested.id).then((full) => {
+          if (!owned() || destroyed) return;
+          latestSuggestedMd = full.body_md ?? '';
+        }),
+      );
+    }
+    if (latestSource && reviewed && latestSource.id !== reviewed.id) {
+      fetches.push(
+        product.getVersion(latestSource.id).then((full) => {
+          if (!owned() || destroyed) return;
+          remoteRevisionMd = full.body_md || null;
+        }),
+      );
+    }
+    await Promise.allSettled(fetches);
+  }
 
   let loadSeq = 0;
   const archivingIds = new Set<string>();
@@ -90,12 +218,24 @@
     loadError = null;
     earlierError = null;
     try {
-      const [t, e] = await Promise.allSettled([product.listRefinementThreads(), product.listDiscoveryChats()]);
+      const [t, e] = await Promise.allSettled([
+        product.listRefinementThreads(),
+        product.listDiscoveryChats(),
+        // Ensure questions, notes & versions are loaded on direct entry to Chat
+        // (OT-32.04, OT-32.08, OT-32.14, OT-32.22) so redacted previews and
+        // stakeholder diffs include notes without opening the Notes tab first.
+        typeof product.loadQuestions === 'function' ? product.loadQuestions() : Promise.resolve(),
+        typeof product.loadNotes === 'function' ? product.loadNotes() : Promise.resolve(),
+        typeof product.loadVersions === 'function' ? product.loadVersions() : Promise.resolve(),
+      ]);
       if ((typeof destroyed === 'boolean' && destroyed) || (typeof loadSeq === 'number' && seq !== loadSeq) || !current()) return;
       if (t.status === 'fulfilled') threads = t.value;
       else loadError = loadErrorText(t.reason);
       if (e.status === 'fulfilled') earlier = [...e.value].sort((a, b) => CHAT_COLLATOR.compare(b.created_at, a.created_at));
       else earlierError = loadErrorText(e.reason);
+      if (typeof loadReviewedAndSuggestedBodies === 'function') {
+        void loadReviewedAndSuggestedBodies(current);
+      }
       // Open on an item: newest active refinement thread, else newest earlier chat.
       if (!open) {
         if (threads.length > 0) {
@@ -222,6 +362,18 @@
 
     <!-- ── The open conversation, an earlier chat, or the start state ── -->
     <div class="chat-pane">
+      {#if candidateDelegationMd || product.questions.length > 0 || discoveryMessages.length > 0 || noteExtraSections.length > 0}
+        <DiscoveryIntelPanel
+          localDraftMd={candidateDelegationMd}
+          {candidateSourceLabel}
+          extraSections={noteExtraSections}
+          reviewedBodyMd={reviewedBaselineMd}
+          reviewedLabel={reviewedBaselineLabel}
+          remoteFixtureMd={remoteRevisionMd}
+          questions={product.questions}
+          messages={discoveryMessages}
+        />
+      {/if}
       {#if open?.kind === 'thread'}
         <RefineChat tid={open.id} />
       {:else if open?.kind === 'earlier'}

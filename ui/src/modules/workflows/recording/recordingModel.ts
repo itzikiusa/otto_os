@@ -15,15 +15,18 @@ export type WorkflowStartAction = { kind: 'workflow.start'; workflow: string };
 export type JiraCommentAction = { kind: 'jira.comment'; issue: string };
 export type PrReviewAction = { kind: 'pr.review'; verdict: 'approve' | 'decline' | 'changes'; repo: string; number: number };
 
+export type ApiReadAction = { kind: 'api.read'; request: string };
+
 export type ActionBody =
-  | NavigateAction | BuildOpenAction | BuildQueueAction | WorkflowStartAction | JiraCommentAction | PrReviewAction;
+  | NavigateAction | ApiReadAction | BuildOpenAction | BuildQueueAction | WorkflowStartAction | JiraCommentAction | PrReviewAction;
 export type RecordedAction = ActionBody & { at: number };
 export type ActionKind = ActionBody['kind'];
 
-export const ACTION_KINDS: readonly ActionKind[] = ['navigate', 'build.open', 'build.queue', 'workflow.start', 'jira.comment', 'pr.review'];
+export const ACTION_KINDS: readonly ActionKind[] = ['navigate', 'api.read', 'build.open', 'build.queue', 'workflow.start', 'jira.comment', 'pr.review'];
 
 /** What the opt-in explains, in the order shown. */
 export const ALLOWLIST: readonly { kind: ActionKind; label: string }[] = [
+  { kind: 'api.read', label: 'Sending a saved GET request (request ID only, without edits or response)' },
   { kind: 'build.open', label: 'Opening a Jenkins build (controller, job and build number)' },
   { kind: 'build.queue', label: 'Queueing a Jenkins build — recorded, never repeated without approval' },
   { kind: 'workflow.start', label: 'Starting a workflow run — recorded, never repeated without approval' },
@@ -55,6 +58,8 @@ export function actionOf(value: unknown): RecordedAction | null {
   const at = positive(r.at) ? r.at : null;
   if (!at) return null;
   switch (r.kind) {
+    case 'api.read':
+      return id(r.request) ? { kind: 'api.read', request: r.request, at } : null;
     case 'navigate':
       return typeof r.module === 'string' && MODULE.test(r.module) ? { kind: 'navigate', module: r.module, at } : null;
     case 'build.open':
@@ -144,6 +149,7 @@ export function storedOf(raw: string | null): StoredRecording | null {
 
 export function describeAction(a: ActionBody): string {
   switch (a.kind) {
+    case 'api.read': return 'Read saved request ' + a.request;
     case 'navigate': return 'Opened ' + a.module;
     case 'build.open': return 'Opened build #' + a.number + ' of ' + a.job;
     case 'build.queue': return 'Queued a build of ' + a.job;

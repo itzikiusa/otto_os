@@ -404,7 +404,7 @@
     </div>
     <label class="check">
       <input type="checkbox" bind:checked={readOnly} />
-      <span>Read-only (block produce / delete / config edits without confirm)</span>
+      <span>Read-only (block all broker writes, even with confirmation)</span>
     </label>
     {#if activeTestResult}
       <div class="test-status" class:ok={activeTestResult.ok} class:err={!activeTestResult.ok}>

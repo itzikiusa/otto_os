@@ -38,6 +38,10 @@
     {@const presenterName = membersById.get(source.member_id)}
     <article class:focused={pin === source.id}>
       <div class="source-head"><strong>{presenterName ?? 'Participant'} · {source.title}</strong><button class="btn small pin" aria-pressed={pin === source.id} aria-label={`Pin ${presenterName ?? 'participant'}’s screen`} title={pin === source.id ? 'Unpin this screen' : 'Pin this screen'} onclick={() => pin = pin === source.id ? null : source.id}>Pin</button>
+        {#if source.frozen_by_host}<span>Frozen by host</span>{/if}
+        {#if room.member_id === room.host_member_id && room.member_id !== source.member_id}
+          <button class="btn small" disabled={!connected} aria-pressed={!!source.frozen_by_host} onclick={() => send({type:'freeze_present', source_id:source.id, generation:source.generation, frozen:!source.frozen_by_host})}>{source.frozen_by_host ? 'Release freeze' : 'Freeze frame'}</button>
+        {/if}
         {#if room.member_id === room.host_member_id || room.member_id === source.member_id}<button class="btn small" onclick={() => send({type: 'stop_present', source_id: source.id})}>Stop</button>{/if}
       </div>
       <div class="source-body">

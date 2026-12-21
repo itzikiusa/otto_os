@@ -23,3 +23,5 @@ pub mod screen;
 pub mod session_turn;
 pub mod step;
 pub mod turn_oracle;
+
+pub mod transcript_tail;

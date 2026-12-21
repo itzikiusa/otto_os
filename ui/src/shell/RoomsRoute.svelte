@@ -7,12 +7,15 @@
   const room = lazyComponent(() => import('../modules/rooms/RoomPage.svelte'));
   const recaps = lazyComponent(() => import('../modules/rooms/RoomRecapsPage.svelte'));
   const lobby = lazyComponent(() => import('../modules/rooms/RoomLobby.svelte'));
+
+  const roomId = $derived(router.parts[1]);
+  const destination = $derived(roomId === 'recaps'
+    ? { lazy: recaps, what: 'room recaps' }
+    : roomId
+      ? { lazy: room, what: 'room', props: { roomId } }
+      : { lazy: lobby, what: 'rooms' });
 </script>
 
-{#if router.parts[1] === 'recaps'}
-  <LazyMount lazy={recaps} what="room recaps" />
-{:else if router.parts[1]}
-  {#key router.parts[1]}<LazyMount lazy={room} what="room" props={{roomId:router.parts[1]}} />{/key}
-{:else}
-  <LazyMount lazy={lobby} what="rooms" />
-{/if}
+{#key roomId}
+  <LazyMount {...destination} />
+{/key}

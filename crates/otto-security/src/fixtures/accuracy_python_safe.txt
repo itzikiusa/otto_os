@@ -1,0 +1,29 @@
+import yaml
+import hashlib
+import requests
+from flask import Flask, jsonify, request, render_template
+
+app = Flask(__name__)
+
+@app.route("/safe-sql")
+def py_safe_sql(cursor):
+    name = request.args.get("name")
+    cursor.execute("SELECT * FROM users WHERE name = %s", (name,))
+
+@app.route("/safe-tpl")
+def py_safe_tpl():
+    name = request.args.get("name")
+    return render_template("profile.html", name=name)
+
+@app.route("/safe-yaml", methods=["POST"])
+def py_safe_yaml():
+    a = yaml.safe_load(request.data)
+    return jsonify({"a": a})
+
+def py_safe_tls():
+    r = requests.get("https://api.example.com/health", verify=True)
+    return r
+
+def py_safe_hash(data):
+    digest = hashlib.sha256(data).hexdigest()
+    return digest

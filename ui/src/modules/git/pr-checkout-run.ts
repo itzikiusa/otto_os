@@ -9,12 +9,23 @@ import { confirmer } from '../../lib/confirm.svelte';
 import { toastError } from '../../lib/toastError';
 import type { RepoStatusResp } from '../../lib/api/types';
 import { checkoutToast, checkoutVerdict, updateConfirm } from './pr-checkout';
+import { confirmDirtySubmodulesBeforeCheckout, followSubmodules } from './submoduleFollow';
 
 /** Throws on a failed fetch / checkout (the caller toasts it). `quiet()` true
- *  = the view went away: the work still lands, only the toast is skipped. */
+ *  = the view went away: the work still lands, only the toast is skipped.
+ *  Runs the shared nested-submodule preflight before switching branches so
+ *  dirty nested worktrees (including untracked files at unchanged gitlinks)
+ *  warn consistently with graph checkout (OT-13.08). */
 export async function checkoutPrBranch(repoId: string, branch: string, quiet: () => boolean): Promise<void> {
   await api.post(`/repos/${repoId}/fetch`);
+  if (typeof confirmDirtySubmodulesBeforeCheckout === 'function') {
+    const proceed = await confirmDirtySubmodulesBeforeCheckout(repoId, branch, (msg, opts) =>
+      confirmer.ask(msg, opts),
+    );
+    if (!proceed) return;
+  }
   const v = checkoutVerdict(await git.checkout(repoId, { branch, auto_stash: true }));
+  if (typeof followSubmodules === 'function') void followSubmodules(repoId);
   if (quiet()) return;
   const t = checkoutToast(branch, v);
   if (v.kind === 'diverged') {

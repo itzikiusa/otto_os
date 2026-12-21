@@ -108,11 +108,21 @@ pub(super) fn discover(
         // did not yet have one. Only inspect the documented bundle depth.
         let context =
             process_dir(home, "OTTO_CONTEXT_ROOT").unwrap_or_else(|| home.join(".otto/context"));
-        let mut bundles = super::read_subdirs(&context.join("codex"));
-        // Project-scoped spawns use Provisioner::before_spawn_session's
-        // sessions/<namespace> prefix instead of the ordinary shared bundle.
-        for scope in super::read_subdirs(&context.join("sessions")) {
+        // Keep legacy bundles discoverable after an upgrade. Viewer-scoped
+        // bundles add users/<id>/workspaces/<id> or shared/workspaces/<id>.
+        // A directory name never establishes a transcript's owner.
+        let mut scopes = vec![context.clone()];
+        let mut viewers = super::read_subdirs(&context.join("users"));
+        viewers.push(context.join("shared"));
+        for viewer in viewers {
+            scopes.extend(super::read_subdirs(&viewer.join("workspaces")));
+        }
+        let mut bundles = Vec::new();
+        for scope in scopes {
             bundles.extend(super::read_subdirs(&scope.join("codex")));
+            for session in super::read_subdirs(&scope.join("sessions")) {
+                bundles.extend(super::read_subdirs(&session.join("codex")));
+            }
         }
         bundles.sort();
         for bundle in bundles {
@@ -144,6 +154,37 @@ mod tests {
         let token = json!({"type":"event_msg", "timestamp":"2026-11-13T10:00:05Z", "payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":80,"output_tokens":10}}}});
         fs::write(&file, format!("{meta}\n{token}\n")).unwrap();
         file
+    }
+
+    #[test]
+    fn viewer_scoped_shadows_preserve_legacy_discovery_and_fixture_isolation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let data = home.join("data");
+        let mut expected = Vec::new();
+        for prefix in [
+            "sessions/legacy",
+            "users/alice/workspaces/w",
+            "users/bob/workspaces/w/sessions/s",
+            "shared/workspaces/w/sessions/r",
+        ] {
+            let shadow = home
+                .join(".otto/context")
+                .join(prefix)
+                .join("codex/-repo/codex-home");
+            rollout(&shadow, "example", None);
+            expected.push(shadow.join("sessions"));
+        }
+        let (roots, _) = discover(&RootsEnv::default(), home, &data, json!({}));
+        let isolated = RootsEnv {
+            isolated: true,
+            ..Default::default()
+        };
+        let (fixtures, _) = discover(&isolated, home, &data, json!({}));
+        for dir in expected {
+            assert!(roots.codex_dirs().any(|root| root == dir));
+            assert!(!fixtures.codex_dirs().any(|root| root == dir));
+        }
     }
 
     #[test]

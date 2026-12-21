@@ -12,6 +12,7 @@ pub mod apps;
 pub mod client;
 pub mod connections;
 pub mod http;
+mod inspection;
 
 use std::sync::Arc;
 

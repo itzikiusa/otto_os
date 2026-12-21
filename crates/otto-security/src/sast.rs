@@ -42,6 +42,13 @@ pub(crate) struct Rules {
     descriptions: BTreeMap<String, Description>,
 }
 
+impl Rules {
+    /// Sorted, deduplicated active rule IDs compiled into this rule pack.
+    pub(crate) fn rule_ids(&self) -> Vec<String> {
+        self.descriptions.keys().cloned().collect()
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Description {
     message: String,

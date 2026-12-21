@@ -11,13 +11,13 @@
   import { threadRepos } from '../threadRepos.svelte';
   import { threadsChrome } from '../threadsChrome.svelte';
   import RuntimeRecovery from './RuntimeRecovery.svelte';
-  import RuntimeSendError from './RuntimeSendError.svelte';
+  import RuntimePinnedRef from './RuntimePinnedRef.svelte';
+  import RuntimeThreadBanners from './RuntimeThreadBanners.svelte';
+  import RuntimeThreadStream from './RuntimeThreadStream.svelte';
+  import RuntimeComposerBox from './RuntimeComposerBox.svelte';
+  import type RuntimeComposerFooter from './RuntimeComposerFooter.svelte';
   import { ApiError, baseUrl } from '../../../lib/api/client';
   import type { ApprovalDecision, MessageAttachment, PromptDelivery, RuntimeAccessMode, RuntimeDraftContent } from '../../../lib/api/types';
-  import EmptyState from '../../../lib/components/EmptyState.svelte';
-  import Icon from '../../../lib/components/Icon.svelte';
-  import LazyMount from '../../../lib/components/LazyMount.svelte';
-  import LoadState from '../../../lib/components/LoadState.svelte';
   import { enterSends, isTouchFirst } from '../../../lib/enterSends';
   import { isMacPlatform } from '../../../lib/keys';
   import { confirmer } from '../../../lib/confirm.svelte';
@@ -25,92 +25,63 @@
   import { lazyComponent } from '../../../lib/lazy-component.svelte';
   import { PATH_LINK_CTX } from '../../../lib/pathLinks/open';
   import { personalAgentOf } from '../../../lib/personalAgentBadges';
-  import { harnessLabel, sessionProviderSlug } from '../../../lib/providers';
+  import { displayProvider, harnessLabel, sessionProviderSlug } from '../../../lib/providers';
   import { INTERACTIVE_SLASH_COMMANDS, isImmediateSlashCommand, parseInteractiveSlashInput, type ComposerSlashCommand } from '../../../lib/slashActions';
   import { auth } from '../../../lib/stores/auth.svelte';
   import { now } from '../../../lib/stores/now.svelte';
   import { acknowledgeComposer, canRetryDraft, snapshotDraft } from '../../../lib/stores/runtimeDraftPersistence';
-  import { composerViewState } from '../../../lib/stores/runtimeDraftCursor';
   import { runtimeDrafts } from '../../../lib/stores/runtimeDrafts.svelte';
   import { ui } from '../../../lib/stores/ui.svelte';
   import { uiControl } from '../../../lib/stores/uiControl.svelte';
   import { toastError } from '../../../lib/toastError';
   import { loadErrorText } from '../../../lib/loadError';
-  import { EmojiAssistView } from '../../../lib/components/emojiAssistLazy.svelte';
   import { sharedAgentTasks } from './agentTasks';
   import { askFromComposer, askTargets } from './askTargets.svelte';
   import { runtimeModeCommands, sendBlock, targetCaps } from './composerTarget';
-  import RuntimeSendBlock from './RuntimeSendBlock.svelte';
-  import { addComposerContext, assembleComposerMessage } from './composerContext';
+  import { assembleComposerMessage } from './composerContext';
   import { availableSlash, slashSuggestions } from './hostCommands';
-  import RuntimeAccessChip from './RuntimeAccessChip.svelte';
-  import RuntimeAskAgent from './RuntimeAskAgent.svelte';
   import { attentionItems, attentionPillText } from './attentionDock';
+  import { collectChildAttention, parseChildAttentionId, waitingChildIdsKey } from './childAttention';
+  import { waitingChildViews } from './childThreads';
+  import { councilOf, linkedChildren } from './council';
+  import { threads } from '../threadsStore.svelte';
+  import { detectSteeringConflicts } from './steeringConflict';
+  import { derivePlanSupersessionMap } from './planSupersession';
+  import { buildRefusalPlanForSend, createAttachmentRefusalHandlers } from './attachmentRefusal';
+  import { canReuseFailedSubmissionId, failedSendStore, reconcileStoredFailedSend, submissionPayloadFingerprint, type FailedSendState, type SendSource } from './failedSendStore.svelte';
   import RuntimeAttentionDock from './RuntimeAttentionDock.svelte';
   import RuntimeChildApprovals from './RuntimeChildApprovals.svelte';
   import { mcpAsks, RuntimeMcpChanged } from './mcpAsks.svelte';
-  import RuntimeComposerActions from './RuntimeComposerActions.svelte';
-  import RuntimeComposerPlus from './RuntimeComposerPlus.svelte';
   import { MinimapView, QuestionCardView, StageSlashView } from '../threadLazy.svelte';
   import { threadAccessDefault } from '../threadAccessDefault.svelte';
   import { canSteerTurn, isAltSend, midTurnDelivery, primaryAction } from './composerSend';
   import { threadPrefs } from './threadPrefs.svelte';
   import { recallPrompt, sentPrompts, type HistoryState } from './promptHistory';
-  import { addFiles, fileDrop, pasteFiles } from './composerDrop';
+  import { addFiles, fileDrop } from './composerDrop';
   import { OPEN_CHILD_CTX, READ_ONLY_CTX } from './childNav';
-  import RuntimeModelControl from './RuntimeModelControl.svelte';
   import { armedSwitchLabel, armSwitch, hasArmedSwitch, switchPromptFields } from './providerSwitch';
-  import { displayProvider } from '../../../lib/providers';
+  import RuntimeSwitchConfirmModal from './RuntimeSwitchConfirmModal.svelte'; import { collectSwitchableTurns, type PendingSwitchDispatch, type SwitchTransferPayload } from './switchPreviewFlow';
   import { providerAccounts } from '../../../lib/stores/providerAccounts.svelte';
-  import RuntimeNextLine from './RuntimeNextLine.svelte';
-  import RuntimeBannerStack from './RuntimeBannerStack.svelte';
-  import {
-    buildOptimisticUserMessage, buildRuntimeBanners, collectMessageIds,
-    composerPlaceholderText, deriveActivePlan, deriveSessionError, handleSlashMenuKey, isPlanToggleKey, mapChildThreadSummaries,
-    resolvePromptModelOverride, restoreOptimisticDraft,
-    runViewSlash, withOptimisticItem, type OptimisticMessageState,
-  } from './runtimeComposer';
+  import { buildOptimisticUserMessage, buildRuntimeBanners, collectMessageIds, composerPlaceholderText, deriveActivePlan, deriveSessionError, handleSlashMenuKey, isPlanToggleKey, mapChildThreadSummaries, resolvePromptModelOverride, restoreOptimisticDraft, runViewSlash, withOptimisticItem, type OptimisticMessageState } from './runtimeComposer';
   import { buildFailedTurnResendDraft, restoreFailedTurnToDraft, restorePoppedQueuedMessageToDraft } from './runtimeRetryRestore';
-  import RuntimeComposerImages from './RuntimeComposerImages.svelte';
-  import RuntimeContextChips from './RuntimeContextChips.svelte';
-  import RuntimeDraftStatus from './RuntimeDraftStatus.svelte';
-  import RuntimeFollow from './RuntimeFollow.svelte';
+  import type RuntimeContextChips from './RuntimeContextChips.svelte';
+  import type RuntimeFollow from './RuntimeFollow.svelte';
   import RuntimeStreamTools from './RuntimeStreamTools.svelte';
-  import RuntimeFreshStop from './RuntimeFreshStop.svelte';
   import { interruptTurn } from './taskStops.svelte';
-  import RuntimeHistoryBar, {
-    showRequest, inferMinimapClickTarget, inferMinimapKeyTarget,
-  } from './RuntimeHistoryBar.svelte';
+  import { showRequest, inferMinimapClickTarget, inferMinimapKeyTarget } from './RuntimeHistoryBar.svelte';
   import RuntimeLinkedThreads from './RuntimeLinkedThreads.svelte';
   import RuntimeGoal from './RuntimeGoal.svelte';
-  import RuntimePlan from './RuntimePlan.svelte';
-  import RuntimePlanToggle from './RuntimePlanToggle.svelte';
-  import RuntimeQueueBar from './RuntimeQueueBar.svelte';
-  import { linkedChildren } from './council';
   import { secretRequests } from '../../../lib/stores/secretRequests.svelte';
   import { confirmsEffort, runtimeThreads } from './runtimeThreads.svelte';
-  import { reviewNotes } from './reviewNotes.svelte';
-  import RuntimeTimelineRows from './RuntimeTimelineRows.svelte';
-  import RuntimeTurnStatus from './RuntimeTurnStatus.svelte';
-  import RuntimeUiControl from './RuntimeUiControl.svelte';
+  import { reviewNotes } from './reviewNotes.svelte'; import { reviewClarifications } from './reviewClarificationStore.svelte';
   import { runtimeViews } from './runtimeView.svelte';
   import { formatLiveElapsed } from './liveStatus';
-  import { timelineRowKey } from './follow';
-  import { timelineWindow } from './timelineWindow.svelte';
-  import { sendRefusal } from './queueRows';
-  import { isRunning, latestTurn, pendingApprovals, timelineRows, turnOutcome } from './timeline';
-  import { composerStopKey, isStopChord } from './stopKeys';
-  import { failureView, turnErrorItem } from './turnFailure';
-
-  const FlowStoryView = lazyComponent(() => import('../flows/FlowStory.svelte'));
-  const RuntimeQuestions = lazyComponent(() => import('./RuntimeQuestions.svelte'));
-
-  let {
-    sessionId, focused, onswitch, onopenchild, agentChat, hostCommands, compact = false, readOnly = false, accessModeOverride = null,
-    onaccessmodechange, fallbackCwd = null, hasExternalContext = false, transformOutgoingText,
-    transformRestoredQueuedText, onExternalContextConsumed, onopenpath, formatAssistantText,
-    assistantFooter, composerTopSlot, composerFootLeadSlot, contextItems, testIds,
-  }: RuntimeThreadProps = $props();
+  import { timelineWindow } from './timelineWindow.svelte'; import { runtimeTurnFocus } from './runtimeTurnFocus.svelte'; import { applyRuntimeRowReveal, focusRuntimeTurnElement } from './runtimeTurnFocus';
+  import { firstFailedRequiredPrompt, isRequiredQueuedPrompt, sendRefusal } from './queueRows'; import { checkSubmissionStatus } from './queueApi'; import { pausedQueue } from './pausedQueue.svelte'; import { newId } from '../../../lib/id';
+  import { classifySendFailure, evaluatePendingUnknownSubmit, reconcileUnknownSend, sendFailureMessage, type SendFailureKind } from '../../../lib/threadDelivery';
+  import { isRunning, latestTurn, pendingApprovals, timelineRows, turnOutcome } from './timeline'; import { composerStopKey, isStopChord } from './stopKeys'; import { failureView, turnErrorItem } from './turnFailure';
+  const FlowStoryView = lazyComponent(() => import('../flows/FlowStory.svelte')); const RuntimeQuestions = lazyComponent(() => import('./RuntimeQuestions.svelte'));
+  let { sessionId, focused, onswitch, onopenchild, agentChat, hostCommands, compact = false, readOnly = false, accessModeOverride = null, onaccessmodechange, fallbackCwd = null, hasExternalContext = false, transformOutgoingText, transformRestoredQueuedText, onExternalContextConsumed, onopenpath, formatAssistantText, assistantFooter, composerTopSlot, composerFootLeadSlot, contextItems, testIds }: RuntimeThreadProps = $props();
 
   const ownerId = untrack(() => sessionId);
   const draft = untrack(() => runtimeDrafts.for(ownerId));
@@ -157,12 +128,12 @@
       runtimeViews.trimHistoryToLiveTail(sessionId, task?.sessionId === sessionId ? task.itemId : undefined, positionScope);
     },
   });
-  const visibleRows = $derived(reading.visible);
+  const visibleRows = $derived(reading.visible); runtimeTurnFocus({ get sessionId() { return sessionId; }, get projection() { return p; }, get rows() { return rows; }, get loadingOlder() { return loadingOlder; }, get streamEl() { return streamEl; }, rowChoices: () => runtimeViews.rowChoices(sessionId, readingScope), reveal: (idx) => { followRef?.releaseBottom(); reading.center(idx); }, loadOlder: () => void runtimeViews.loadOlder(sessionId) });
   function expandForMinimap(explicitTargetId?: string): void {
-    followRef?.releaseBottom();
     const targetId = explicitTargetId ?? pendingMinimapTargetId;
     pendingMinimapTargetId = null;
-    reading.center(targetId ? rows.findIndex((r) => r.kind === 'message' && r.item.id === targetId) : -1);
+    const target = applyRuntimeRowReveal({ rows, targetId, rowChoices: runtimeViews.rowChoices(sessionId, readingScope), center: (i) => reading.center(i), releaseBottom: () => followRef?.releaseBottom() });
+    if (target) void tick().then(() => focusRuntimeTurnElement(streamEl, target));
   }
   const captureMinimapTarget = (e: MouseEvent): void => {
     const id = inferMinimapClickTarget(e.target, p?.items ?? [], p?.turns ?? []);
@@ -172,12 +143,27 @@
   const messageIds = $derived.by(() => (prevMsgIds = collectMessageIds(rows, prevMsgIds)));
   // A run update must not drag the operator to the end of the root chat.
   const showInlineFlow = $derived(isFlowRoot && flowRunState.viewFor(flowRun?.runId) !== 'chat');
-  const approvals = $derived(new Map([...(p ? pendingApprovals(p) : []), ...mcpAsks.rows(sessionId)].map((a) => [a.requestId, a] as const)));
   const turn = $derived(p ? latestTurn(p) : null);
   const closed = $derived(session?.status === 'closed');
   const dormant = $derived(session?.status === 'dormant');
   const needsRevive = $derived(closed || (dormant && !isFlowRoot));
   const childThreads = $derived(mapChildThreadSummaries(linkedChildren(runtimeThreads.allChildrenOf(sessionId), sessionId)));
+  const waitingChildIds = $derived(waitingChildIdsKey({
+    sessionId, session, children: runtimeThreads.childrenOf(sessionId), paneIds: threads.paneIds,
+    getSession: (id) => runtimeThreads.get(id), councilOf, hasMcpWaiting: (id) => mcpAsks.waiting(id),
+  }));
+  const waitingChildren = $derived(waitingChildIds ? waitingChildIds.split(',').flatMap((id) => runtimeThreads.get(id) ?? []) : []);
+  const openWaitingChildren = waitingChildViews((id) => runtimeViews.open(id));
+  $effect(() => { const ids = waitingChildIds ? waitingChildIds.split(',') : []; untrack(() => openWaitingChildren(ids)); });
+  $effect(() => () => openWaitingChildren([]));
+  let manualClarificationOrder = $state.raw<string[]>([]);
+  const childAttention = $derived(collectChildAttention({
+    parentSessionId: sessionId, children: waitingChildren, projections: runtimeViews.projections,
+    mcpRowsFor: (childId) => mcpAsks.rows(childId), escalated: session?.status !== 'working', manualClarificationOrder,
+  }));
+  const approvals = $derived(new Map([
+    ...(p ? pendingApprovals(p) : []), ...mcpAsks.rows(sessionId), ...childAttention.approvalsByDockId.values(),
+  ].map((a) => [a.requestId, a] as const)));
   // What the composer opens on demand (slash list, a question) loads while idle.
   $effect(() => { const t = setTimeout(() => { StageSlashView.prefetch(); QuestionCardView.prefetch(); }, 1200); return () => clearTimeout(t); });
   // Shared with the details card (sharedAgentTasks): computed once per change.
@@ -185,18 +171,23 @@
   const background = $derived(tasks.running.filter((t) => t.background));
   const sessionError = $derived(deriveSessionError(draft.startError, p));
   const plan = $derived(deriveActivePlan(p, turn));
+  const supersededByStep = $derived(derivePlanSupersessionMap(sessionId, plan, p?.items ?? [], p?.turns ?? []));
   const uiAsk = $derived(!!session && !closed && !auth.isImpersonating && session.created_by === auth.me?.id && !!uiControl.promptFor(sessionId));
   // The owner's own sign-in answers a private secret request.
   const secretAsk = $derived(session && !auth.isImpersonating && session.created_by === auth.me?.id ? (secretRequests.bySession[sessionId] ?? null) : null);
   $effect(() => void secretRequests.load());
-  // What the agent waits on the person for: answered in the attention dock.
-  const attention = $derived(attentionItems(p?.requests ?? [], secretAsk, mcpAsks.pending(sessionId)));
+  // What the agent waits on the person for: answered in the unified attention dock (Agent + Child + MCP).
+  const attention = $derived(attentionItems(p?.requests ?? [], secretAsk, mcpAsks.pending(sessionId), childAttention.inputs));
   const composerFolded = $derived((attention.length > 0 || (showInlineFlow && !draft.context.length)) && !draft.text.trim() && !draft.images.length);
 
   let composerBoxEl = $state<HTMLDivElement | null>(null);
   let composerEl = $state<HTMLTextAreaElement | null>(null);
-  type SendSource = 'composer' | 'history' | 'direct';
-  let failedSend = $state.raw<{ text: string; delivery?: PromptDelivery; sent: RuntimeDraftContent; usedExternal: boolean; finalPrompt: string; source: SendSource; restored: string } | null>(null);
+  let failedSend = $state.raw<FailedSendState | null>(untrack(() => failedSendStore.get(ownerId)));
+  const setFailedSend = (next: FailedSendState | null): void => {
+    failedSend = next;
+    if (typeof failedSendStore !== 'undefined') failedSendStore.set(ownerId, next);
+  };
+  let queueIndependent = $state(false); let pendingSwitch = $state.raw<PendingSwitchDispatch | null>(null);
 
   const running = $derived((p ? isRunning(p) : false) || draft.sending || (draft.awaitSeq !== null && (p?.lastSequence ?? 0) < draft.awaitSeq));
   const outcome = $derived.by(() => {
@@ -221,12 +212,9 @@
   const lastError = $derived(p?.session?.last_error ? { class: '', message: p.session.last_error } : null);
   const failure = $derived(outcome?.kind === 'failed' ? failureView(failedError?.failure ?? lastError, harnessLabel(provider)) : null);
   const failedQuiet = $derived(!!failure && dormant);
-  const queueShown = $derived((background.length > 0 && !closed) || (p?.queued.length ?? 0) > 0 || (needsRevive && !failedQuiet));
-  const banners = $derived(buildRuntimeBanners({
-    sessionError, uiAsk, queueShown, needsRevive, freshContext: draft.freshContext, switchTo: switchInfo?.targetProvider ?? null, limited: failure?.cause === 'usage_limit' && !closed, readOnly,
-    hasQuestions: Boolean(p?.requests.some((r) => r.kind === 'question' && r.status !== 'pending')),
-    hasPlan: Boolean(plan),
-  }));
+  const pausedLocal = $derived(pausedQueue.forSession(sessionId));
+  const hasQueuedPrompts = $derived((p?.queued.length ?? 0) > 0 || pausedLocal.length > 0);
+  const queueShown = $derived((background.length > 0 && !closed) || hasQueuedPrompts || (needsRevive && !failedQuiet));
   const accessMode = $derived(accessModeOverride ?? draft.pickedMode ?? session?.access_mode ?? 'approval-required');
   // The access chip hides only for a calm default (Supervised / Auto-accept edits); Full access always shows (threadAccessDefault).
   const defaultAccess = $derived(threadAccessDefault.skipPermissions ? 'full-access' : 'approval-required');
@@ -237,6 +225,16 @@
   const caps = $derived(targetCaps(nextProvider, switchArmed, p?.session, session, auth.meta));
   $effect(() => { if (p?.session?.capabilities && confirmsEffort(session?.provider) && !switchArmed && !draft.sending && draft.effort && !caps.efforts?.includes(draft.effort)) draft.effort = null; });
   const canSteer = $derived(!switchArmed && canSteerTurn(!!caps.steer, session?.provider, ownTurn));
+  const steeringConflict = $derived(
+    running && canSteer && draft.text.trim() && (p?.queued.length ?? 0) > 0
+      ? detectSteeringConflicts(sessionId, draft.text, (p?.queued ?? []).map((q) => ({ id: q.id, threadId: sessionId, text: q.text, error: q.error })))
+      : null,
+  );
+  const banners = $derived(buildRuntimeBanners({
+    sessionError, uiAsk, queueShown, needsRevive, freshContext: draft.freshContext, switchTo: switchInfo?.targetProvider ?? null, limited: failure?.cause === 'usage_limit' && !closed, readOnly,
+    hasQuestions: Boolean(p?.requests.some((r) => r.kind === 'question' && r.status !== 'pending')),
+    hasPlan: Boolean(plan), hasSteeringConflict: Boolean(steeringConflict?.hasConflict),
+  }));
   const canImages = $derived(caps.images);
   const canFiles = $derived(caps.files);
   const planOn = $derived(draft.plan);
@@ -256,10 +254,50 @@
     if (optimisticMessage && p && effectiveItems === p.items) optimisticMessage = null;
   });
 
+  // Auto-reconcile an unknown send outcome if a live event or background replay
+  // proves the daemon actually received the prompt.
+  $effect(() => {
+    const f = failedSend;
+    const proj = p;
+    if (!f || f.outcome !== 'unknown' || f.reconciled !== 'pending' || !proj) return;
+    const result = reconcileUnknownSend(f, proj);
+    if (result.status === 'delivered') {
+      untrack(() => applyReconciledDelivery(f, result.detail));
+    }
+  });
+
+  function clearRestoredCopy(f: FailedSendState): void {
+    if (f.source !== 'composer') return;
+    const sent = { ...f.sent };
+    acknowledgeComposer(draft, sent);
+    if (sent.text && draft.text.startsWith(sent.text + '\n')) {
+      draft.text = draft.text.slice(sent.text.length + 1);
+    }
+  }
+
+  function applyReconciledDelivery(f: FailedSendState, detail: string): void {
+    if (!runtimeDrafts.owns(ownerId, draft)) return;
+    if (typeof failedSend !== 'undefined') failedSend = null;
+    if (typeof failedSendStore !== 'undefined') failedSendStore.set(ownerId, null);
+    clearRestoredCopy(f);
+    if (f.usedExternal && typeof onExternalContextConsumed === 'function') {
+      const assembled = assembleComposerMessage(f.text, f.sent.context);
+      const currentPrompt = typeof transformOutgoingText === 'function' ? transformOutgoingText(assembled, f.sent.fresh_context) : assembled;
+      if (currentPrompt === f.finalPrompt) onExternalContextConsumed();
+    }
+    draft.startError = null;
+    draft.flushSave?.();
+    if (typeof toasts !== 'undefined' && typeof toasts.info === 'function') {
+      toasts.info('Message already delivered', detail);
+    }
+  }
+
   async function send(t: string, delivery?: PromptDelivery, sent = snapshotDraft(draft),
-    usedExternal = false, source: SendSource = 'direct', originalPrompt?: string): Promise<void> {
+    usedExternal = false, source: SendSource = 'direct', originalPrompt?: string,
+    submissionId?: string, dependsOn?: readonly string[], switchTransfer?: SwitchTransferPayload): Promise<void> {
     if (!runtimeDrafts.owns(ownerId, draft) || draft.recovered === false) return;
     draft.sending = true;
+    const sid = submissionId || (typeof newId === 'function' ? newId() : `sub-${Date.now()}`);
     const pics = sent.images.filter((f) => f.mime.startsWith('image/'));
     const docs = sent.images.filter((f) => !f.mime.startsWith('image/'));
     const build = () => {
@@ -271,9 +309,15 @@
     const sessionModel = typeof session !== 'undefined' ? session?.model : null;
     const modelOverride = typeof resolvePromptModelOverride === 'function'
       ? resolvePromptModelOverride(sent.model, sessionModel) : sent.model || undefined;
+    const proj = typeof p !== 'undefined' ? p : null;
+    const baselineUserIds = (proj?.items ?? []).filter((it) => it.type === 'user_message').map((it) => it.id);
+    const baselineQueueIds = (proj?.queued ?? []).map((q) => q.id);
+    const baselineSeq = proj?.lastSequence ?? 0;
     try {
       const resp = await runtimeThreads.prompt(ownerId, {
           text: finalPrompt,
+          submission_id: sid,
+          ...(dependsOn !== undefined ? { depends_on: [...dependsOn] } : {}),
           ...(sent.plan ? { plan: true } : {}),
           ...(modelOverride !== undefined ? { model: modelOverride } : {}),
           ...(sent.effort != null ? { effort: sent.effort } : {}),
@@ -282,13 +326,16 @@
           ...(effectiveAccess ? { access_mode: effectiveAccess } : {}),
           ...(sent.fresh_context ? { fresh_context: true, ...(typeof freshStopBg !== 'undefined' && freshStopBg === 'next' ? { stop_background: true } : {}) } : {}),
           ...(typeof switchPromptFields === 'function' ? switchPromptFields(sent, typeof provider === 'string' ? provider : '', typeof homeAccountId === 'string' ? homeAccountId : '') : {}),
+          ...(switchTransfer ?? {}),
           ...(delivery ? { delivery } : {}),
       }, sent.images);
+      if (resp.queued_id && dependsOn !== undefined && typeof pausedQueue !== 'undefined') pausedQueue.setDependencies(ownerId, resp.queued_id, dependsOn);
       draft.awaitSeq = resp.queued_id ? null : resp.sequence;
       if (delivery === 'steer' && resp.queued_id) toasts.info('Queued instead', 'The agent couldn’t take it mid-turn; it goes when this turn ends.');
       if (resp.queued_id && typeof optimisticMessage !== 'undefined') optimisticMessage = null;
       if (!runtimeDrafts.owns(ownerId, draft)) return;
       if (source !== 'history' && sent.context.some(c => c.id.startsWith('notes:'))) reviewNotes.accepted(ownerId, sent.context);
+      if (typeof reviewClarifications !== 'undefined') reviewClarifications.markSubmittedFromPrompt(ownerId, { promptText: finalPrompt, baselineTurnIds: (proj?.turns ?? []).map((tr) => tr.id) });
       if (source !== 'history') acknowledgeComposer(draft, sent);
       // The session now owns these picks. Retaining them on the draft
       // masks a refusal or reset, and silently replays it on every turn.
@@ -300,18 +347,40 @@
       if (usedExternal && typeof onExternalContextConsumed === 'function' && build() === finalPrompt) onExternalContextConsumed();
       draft.flushSave();
       draft.startError = null;
-      if (typeof failedSend !== 'undefined') failedSend = null;
+      const curFailed = typeof failedSendStore !== 'undefined' ? failedSendStore.get(ownerId) : (typeof failedSend !== 'undefined' ? failedSend : null);
+      if (curFailed && (curFailed.outcome !== 'unknown' || curFailed.submissionId === sid)) {
+        if (typeof failedSend !== 'undefined') failedSend = null;
+        if (typeof failedSendStore !== 'undefined') failedSendStore.set(ownerId, null);
+      }
       if (typeof freshStopBg !== 'undefined') freshStopBg = '';
     } catch (e) {
       if (typeof optimisticMessage !== 'undefined') optimisticMessage = null;
       if (!runtimeDrafts.owns(ownerId, draft)) return;
       if (source === 'composer' && typeof restoreOptimisticDraft === 'function') restoreOptimisticDraft(draft, sent);
-      if (typeof failedSend !== 'undefined') failedSend = { text: t, delivery, sent, usedExternal, finalPrompt, source, restored: draft.text };
-      if (e instanceof ApiError && (e.status === 400 || e.status === 409 || e.status === 413)) {
-        draft.startError = typeof sendRefusal === 'function' ? sendRefusal(e.status, e.message) : e.message;
-      } else {
-        draft.startError = typeof loadErrorText === 'function' ? loadErrorText(e) : String(e);
-        toastError('Couldn’t send message', e);
+      const isInlineRefusal = e instanceof ApiError && (e.status === 400 || e.status === 409 || e.status === 413 || e.status === 415 || e.status === 422);
+      const reason = isInlineRefusal
+        ? (typeof sendRefusal === 'function' ? sendRefusal(e.status, e.message) : e.message)
+        : (typeof loadErrorText === 'function' ? loadErrorText(e) : String(e));
+      const classified = typeof classifySendFailure === 'function'
+        ? classifySendFailure(e, reason)
+        : { kind: (isInlineRefusal || (typeof (e as { status?: unknown })?.status === 'number' && (e as { status: number }).status >= 400 && (e as { status: number }).status < 500 && (e as { status: number }).status !== 408) ? 'refused' : 'unknown') as SendFailureKind, reason };
+      const replacementPlan = e instanceof ApiError && typeof buildRefusalPlanForSend === 'function'
+        ? buildRefusalPlanForSend({ threadId: ownerId, submissionId: sid, sent, errorStatus: e.status, errorMessage: reason })
+        : null;
+      const nextFailed: FailedSendState = {
+        submissionId: sid,
+        payloadFingerprint: typeof submissionPayloadFingerprint === 'function' ? submissionPayloadFingerprint(sent, finalPrompt) : finalPrompt,
+        text: t, delivery, sent, usedExternal, finalPrompt, source, restored: draft.text,
+        outcome: classified.kind, reason: classified.reason, reconciled: 'pending',
+        baselineUserIds, baselineQueueIds, baselineSeq, replacementPlan,
+      };
+      if (typeof failedSend !== 'undefined') failedSend = nextFailed;
+      if (typeof failedSendStore !== 'undefined') failedSendStore.set(ownerId, nextFailed);
+      draft.startError = typeof sendFailureMessage === 'function'
+        ? sendFailureMessage(classified.kind, classified.reason, 'pending')
+        : classified.reason;
+      if (!isInlineRefusal) {
+        toastError(classified.kind === 'unknown' ? 'Couldn’t confirm message delivery' : 'Couldn’t send message', e);
       }
     } finally {
       draft.sending = false;
@@ -330,10 +399,48 @@
     finally { draft.sending = false; }
   }
 
+  function canReconcile(f: FailedSendState | null): boolean { return !!f && f.outcome === 'unknown' && f.reconciled !== 'not_found'; }
+  async function reconcileSend(): Promise<void> {
+    if (typeof reconcileStoredFailedSend === 'function' && typeof failedSendStore !== 'undefined') {
+      await reconcileStoredFailedSend({
+        ownerId, stillOwned: () => runtimeDrafts.owns(ownerId, draft), setStartError: (msg) => { draft.startError = msg; },
+        refreshProjection: () => runtimeViews.refreshNow(ownerId), checkReceipt: (sid) => checkSubmissionStatus(ownerId, sid),
+        onDelivered: (f, detail) => applyReconciledDelivery(f, detail),
+      });
+      failedSend = failedSendStore.get(ownerId);
+      return;
+    }
+    const f = typeof failedSend !== 'undefined' ? failedSend : null;
+    if (!f || f.outcome !== 'unknown' || f.reconciled === 'checking' || !runtimeDrafts.owns(ownerId, draft)) return;
+    failedSend = { ...f, reconciled: 'checking' };
+    draft.startError = typeof sendFailureMessage === 'function' ? sendFailureMessage('unknown', f.reason, 'checking') : 'Checking whether your message reached the thread…';
+    try {
+      const [fresh, receipt] = await Promise.all([
+        typeof runtimeViews !== 'undefined' && typeof runtimeViews.refreshNow === 'function' ? runtimeViews.refreshNow(ownerId).catch(() => null) : Promise.resolve(typeof p !== 'undefined' ? p : null),
+        typeof checkSubmissionStatus === 'function' && f.submissionId ? checkSubmissionStatus(ownerId, f.submissionId).catch(() => null) : Promise.resolve(null),
+      ]);
+      if (!runtimeDrafts.owns(ownerId, draft) || failedSend?.submissionId !== f.submissionId) return;
+      if (!fresh && !receipt) { failedSend = { ...f, reconciled: 'pending' }; draft.startError = 'Still couldn’t reach the daemon to confirm delivery. Try checking again once connected.'; return; }
+      const res = typeof reconcileUnknownSend === 'function' ? reconcileUnknownSend(f, fresh, receipt) : { status: 'pending' as const, detail: 'Still awaiting authoritative confirmation.' };
+      if (res.status === 'delivered') applyReconciledDelivery(f, res.detail);
+      else if (res.status === 'not_found') { failedSend = { ...f, reconciled: 'not_found' }; draft.startError = typeof sendFailureMessage === 'function' ? sendFailureMessage('unknown', f.reason, 'not_found') : `Checked the thread — your message wasn’t delivered (${f.reason}). Safe to send again.`; }
+      else { failedSend = { ...f, reconciled: 'pending' }; draft.startError = res.detail; }
+    } catch {
+      if (!runtimeDrafts.owns(ownerId, draft)) return;
+      failedSend = { ...f, reconciled: 'pending' }; draft.startError = 'Still couldn’t reach the daemon to confirm delivery. Try checking again once connected.';
+    }
+  }
+  const refusalHandlers = createAttachmentRefusalHandlers({
+    ownerId, getFailed: () => failedSendStore.get(ownerId), setFailed: setFailedSend,
+    setDraftImages: (files) => { draft.images = files; }, isSending: () => draft.sending,
+    acknowledgeComposerDraft: (sent) => acknowledgeComposer(draft, sent),
+    resend: (f, sent) => void send(f.text, f.delivery, sent, f.usedExternal, f.source, f.finalPrompt, f.submissionId),
+  });
+
   function canResend(f: NonNullable<typeof failedSend>): boolean {
+    if (f.outcome === 'unknown' && f.reconciled !== 'not_found') return false;
     if (!canRetryDraft(draft, f)) return false;
     if (f.source !== 'composer') return true;
-    // IDE chips live outside the draft. Never replay a removed selection.
     const text = assembleComposerMessage(f.text, f.sent.context);
     return (transformOutgoingText?.(text, f.sent.fresh_context) ?? text) === f.finalPrompt;
   }
@@ -342,13 +449,13 @@
     if (!f || draft.sending || draft.pendingAttachments || draft.restoringTurn || draft.reopening ||
         !runtimeDrafts.owns(ownerId, draft) || draft.recovered === false || !canResend(f)) return;
     failedSend = null;
-    // A fresh acknowledgement removes the restored copy exactly once per attempt.
+    if (typeof failedSendStore !== 'undefined') failedSendStore.set(ownerId, null);
     const sent = { ...f.sent }, source = f.source;
     if (source === 'composer') {
       acknowledgeComposer(draft, sent);
       if (sent.text && draft.text.startsWith(sent.text + '\n')) draft.text = draft.text.slice(sent.text.length + 1);
     }
-    void send(f.text, f.delivery, sent, f.usedExternal, source, f.finalPrompt);
+    void send(f.text, f.delivery, sent, f.usedExternal, source, f.finalPrompt, f.submissionId);
   }
 
   async function reopen(): Promise<boolean> {
@@ -362,10 +469,9 @@
     return ok;
   }
 
-  let modelControl = $state<ReturnType<typeof RuntimeModelControl>>();
-  let plus = $state<ReturnType<typeof RuntimeComposerPlus>>();
+  let footerRef = $state<ReturnType<typeof RuntimeComposerFooter>>();
   let workspacePicker = $state<ReturnType<typeof RuntimeContextChips>>();
-  function submit(chosen?: PromptDelivery): void {
+  function submit(chosen?: PromptDelivery, opts?: { independent?: boolean }): void {
     let t = draft.text.trim();
     const extCtx = typeof hasExternalContext !== 'undefined' && Boolean(hasExternalContext);
     if ((!t && !draft.images.length && !draft.context.length && !extCtx) || draft.pendingAttachments || draft.restoringTurn || draft.reopening || draft.sending || draft.recovered === false) return;
@@ -378,18 +484,31 @@
       if (!t) return;
     } else if (canPickAccess && (intent?.kind === 'open-mode-picker' || intent?.kind === 'set-mode')) {
       draft.text = '';
-      plus?.chooseAccess();
+      footerRef?.chooseAccess();
       return;
-    } else if (intent && ['open-model-picker', 'open-effort-picker', 'set-model', 'set-effort'].includes(intent.kind) && modelControl) {
-      void modelControl.command(intent);
+    } else if (intent && ['open-model-picker', 'open-effort-picker', 'set-model', 'set-effort'].includes(intent.kind) && footerRef) {
+      void footerRef.command(intent);
       return;
     } else if (intent && runViewSlash(intent, sessionId, hostCommands)) {
       draft.text = '';
       return;
     }
     if (blocked) return;
+    const pendingUnknown = typeof failedSendStore !== 'undefined' ? (failedSendStore.get(ownerId) ?? (typeof failedSend !== 'undefined' ? failedSend : null)) : (typeof failedSend !== 'undefined' ? failedSend : null);
+    if (pendingUnknown?.outcome === 'unknown' && pendingUnknown.reconciled !== 'not_found') {
+      const decision = typeof evaluatePendingUnknownSubmit === 'function'
+        ? evaluatePendingUnknownSubmit(pendingUnknown, draft)
+        : 'block_and_reconcile';
+      if (decision === 'block_and_reconcile') {
+        if (typeof reconcileSend === 'function') void reconcileSend();
+        return;
+      }
+    }
     if (!t && extCtx) t = 'Inspect the attached context and propose improvements.';
-    if (typeof failedSend !== 'undefined') failedSend = null;
+    if (pendingUnknown && pendingUnknown.outcome !== 'unknown') {
+      if (typeof failedSend !== 'undefined') failedSend = null;
+      if (typeof failedSendStore !== 'undefined') failedSendStore.set(ownerId, null);
+    }
     const assembled = assembleComposerMessage(t, draft.context);
     const freshContext = draft.freshContext;
     const build = () => typeof transformOutgoingText === 'function' ? transformOutgoingText(assembled, freshContext) : assembled;
@@ -400,10 +519,53 @@
       return void askFromComposer(ownerId, draft, finalPrompt, effectiveAccess, () => { if (submitted.some(c => c.id.startsWith('notes:'))) reviewNotes.accepted(ownerId, submitted); if (extCtx && build() === finalPrompt) onExternalContextConsumed?.(); });
     }
     const submitted = snapshotDraft(draft);
+    let reuseSubmissionId: string | undefined;
+    if (pendingUnknown && pendingUnknown.outcome === 'unknown' && pendingUnknown.reconciled === 'not_found') {
+      const canReuse = typeof canReuseFailedSubmissionId === 'function'
+        ? canReuseFailedSubmissionId(pendingUnknown, submitted, finalPrompt)
+        : (draft.text.trim() === pendingUnknown.restored.trim() && submitted.images.length === pendingUnknown.sent.images.length);
+      if (canReuse) reuseSubmissionId = pendingUnknown.submissionId;
+      if (typeof failedSend !== 'undefined') failedSend = null;
+      if (typeof failedSendStore !== 'undefined') failedSendStore.set(ownerId, null);
+    }
+    const independent = Boolean(opts?.independent ?? (typeof queueIndependent === 'boolean' ? queueIndependent : false));
+    if (typeof queueIndependent === 'boolean' && queueIndependent) queueIndependent = false;
     // A provider or account switch is a fresh start on another target: never queued.
     const sw = typeof switchPromptFields === 'function' ? switchPromptFields(submitted, typeof provider === 'string' ? provider : '', typeof homeAccountId === 'string' ? homeAccountId : '') : {};
+    if ((!!sw.provider || sw.account_id !== undefined) && typeof pendingSwitch !== 'undefined') {
+      const sessionModel = typeof session !== 'undefined' ? session?.model : null;
+      const modelOverride = typeof resolvePromptModelOverride === 'function' ? resolvePromptModelOverride(submitted.model, sessionModel) : submitted.model || undefined;
+      pendingSwitch = { text: t, submitted, usedExternal: extCtx, finalPrompt, reuseSubmissionId, provider: sw.provider, accountId: sw.account_id, model: modelOverride, effort: submitted.effort ?? null };
+      return;
+    }
     const fresh = submitted.fresh_context || !!sw.provider || sw.account_id !== undefined;
     const delivery: PromptDelivery | undefined = !fresh ? (chosen ?? 'queue') : undefined;
+    const failedRequired =
+      !independent && delivery === 'queue' && typeof pausedQueue !== 'undefined' && typeof firstFailedRequiredPrompt === 'function' && typeof p !== 'undefined' && p
+        ? firstFailedRequiredPrompt(p.queued)
+        : null;
+    if (failedRequired) {
+      const effectiveAccess = (typeof accessModeOverride !== 'undefined' && accessModeOverride) || submitted.access_mode;
+      const sessionModel = typeof session !== 'undefined' ? session?.model : null;
+      const modelOverride = typeof resolvePromptModelOverride === 'function'
+        ? resolvePromptModelOverride(submitted.model, sessionModel) : submitted.model || undefined;
+      pausedQueue.enqueue(ownerId, {
+        text: finalPrompt, draftText: t, attachments: submitted.images, pausedBy: failedRequired, dependsOn: [failedRequired.id],
+        settings: { ...(modelOverride !== undefined ? { model: modelOverride } : {}), ...(submitted.effort != null ? { effort: submitted.effort } : {}), ...(effectiveAccess ? { access_mode: effectiveAccess } : {}), ...(submitted.plan ? { plan: true } : {}) },
+      });
+      acknowledgeComposer(draft, submitted);
+      if (extCtx && typeof onExternalContextConsumed === 'function' && build() === finalPrompt) onExternalContextConsumed();
+      if (typeof composerEl !== 'undefined' && composerEl) composerEl.style.height = '';
+      draft.flushSave?.();
+      if (typeof toasts !== 'undefined' && typeof toasts.info === 'function') {
+        toasts.info('Prompt paused behind failed message', `Resolve #${failedRequired.index} or click Resume in the queue bar to run it.`);
+      }
+      return;
+    }
+    const lastQueuedPrereq = !independent && delivery === 'queue' && typeof p !== 'undefined' && p?.queued?.length
+      ? [...p.queued].reverse().find((q) => (typeof isRequiredQueuedPrompt === 'function' ? isRequiredQueuedPrompt(q) : true))?.id
+      : undefined;
+    const dependsOn = independent && delivery === 'queue' ? [] : lastQueuedPrereq ? [lastQueuedPrereq] : undefined;
     acknowledgeComposer(draft, submitted);
     if (typeof isFlowRoot !== 'undefined' && isFlowRoot && flowRun) flowRunState.show(flowRun.runId, 'chat');
     if (typeof composerEl !== 'undefined' && composerEl) composerEl.style.height = '';
@@ -414,14 +576,12 @@
     const mustReopenFirst = (typeof closed === 'boolean' ? closed : needsRevive) && !fresh;
     if (mustReopenFirst) {
       void reopen().then((ok) => {
-        if (ok) return send(t, delivery, submitted, extCtx, 'composer', finalPrompt);
+        if (ok) return send(t, delivery, submitted, extCtx, 'composer', finalPrompt, reuseSubmissionId, dependsOn);
         if (typeof optimisticMessage !== 'undefined') optimisticMessage = null;
-        if (typeof restoreOptimisticDraft === 'function' && runtimeDrafts.owns(ownerId, draft)) {
-          restoreOptimisticDraft(draft, submitted);
-        }
+        if (typeof restoreOptimisticDraft === 'function' && runtimeDrafts.owns(ownerId, draft)) restoreOptimisticDraft(draft, submitted);
       });
     } else {
-      void send(t, delivery, submitted, extCtx, 'composer', finalPrompt);
+      void send(t, delivery, submitted, extCtx, 'composer', finalPrompt, reuseSubmissionId, dependsOn);
     }
   }
 
@@ -435,24 +595,12 @@
   const composerStateArg = $derived({ key: `rt:${runtimeDrafts.epoch}:${readingScope}:${ownerId}`, hasText: draft.text.length > 0 });
   // Otto's view commands, then the agent's own (`commands.updated`, hostCommands.ts).
   const suggestions = $derived(cmdDismissed ? [] : slashSuggestions(draft.text, SLASH, switchArmed ? NO_COMMANDS : p?.commands ?? NO_COMMANDS, agentName, hostCommands));
-  $effect(() => {
-    void suggestions.length;
-    if (untrack(() => cmdIdx) !== 0) cmdIdx = 0;
-  });
-  $effect(() => {
-    void draft.text;
-    if (untrack(() => cmdDismissed)) cmdDismissed = false;
-  });
+  $effect(() => { void suggestions.length; if (untrack(() => cmdIdx) !== 0) cmdIdx = 0; });
+  $effect(() => { void draft.text; if (untrack(() => cmdDismissed)) cmdDismissed = false; });
 
   function acceptCmd(c: ComposerSlashCommand): void {
-    if (c.source !== 'agent' && isImmediateSlashCommand(c.name)) {
-      draft.text = `/${c.name}`;
-      submit();
-    } else {
-      draft.text = `/${c.name} `;
-      cmdDismissed = true;
-      composerEl?.focus();
-    }
+    if (c.source !== 'agent' && isImmediateSlashCommand(c.name)) { draft.text = `/${c.name}`; submit(); }
+    else { draft.text = `/${c.name} `; cmdDismissed = true; composerEl?.focus(); }
   }
 
   /** While a turn runs: the person's mid-turn delivery, or (`alt`, ⌘↵) the other one (composerSend.ts). */
@@ -466,17 +614,14 @@
   async function stop(): Promise<void> {
     if (draft.stopping) return;
     draft.stopping = true;
-    try {
-      await interruptTurn(ownerId);
-    } catch (e) {
-      toastError('Couldn’t stop the turn', e);
-    } finally {
-      draft.stopping = false;
-    }
+    try { await interruptTurn(ownerId); } catch (e) { toastError('Couldn’t stop the turn', e); } finally { draft.stopping = false; }
   }
 
-  const respond = (requestId: string, decision: ApprovalDecision): Promise<void> =>
-    mcpAsks.respond(requestId, decision, () => runtimeThreads.respond(ownerId, requestId, decision)).catch((e: unknown) => void toastError('Couldn’t answer the approval', e));
+  const respond = (requestId: string, decision: ApprovalDecision): Promise<void> => {
+    const child = parseChildAttentionId(requestId);
+    const tid = child ? child.childId : ownerId, rawId = child ? child.rawRequestId : requestId;
+    return mcpAsks.respond(rawId, decision, () => runtimeThreads.respond(tid, rawId, decision)).catch((e: unknown) => void toastError('Couldn’t answer the approval', e));
+  };
 
   let askEl = $state<{ onKey: (e: KeyboardEvent) => boolean } | null>(null);
   let mentionAria = $state<{ listId: string | null; activeId: string | null }>({ listId: null, activeId: null });
@@ -559,241 +704,89 @@
     <RuntimeGoal goal={p.thread.goal} provider={agentName} {plan} waiting={attentionPillText(attention)} />
   {/if}
   {#if onswitch}<RuntimeLinkedThreads {sessionId} {onswitch} />{/if}
-  <div class="rt-viewport">
-  <div class="rt-scroll" class:isolated={!ui.overlayOpen} bind:this={scroller}>
-    <div class="rt-stream" bind:this={streamEl} data-runtime-stream>
-      <div class="rt-col" style:max-inline-size={showInlineFlow ? '1140px' : undefined}>
-        <LoadState what="conversation" loading={!p && !loadError} error={p ? staleError : loadError} empty={!p} onretry={() => runtimeViews.retry(sessionId)}>
-          {#if isFlowRoot}<LazyMount lazy={FlowStoryView} what="the flow’s story" variant="panel" props={{ sessionId, workspaceId: session?.workspace_id ?? null }} />{/if}
-          {#if rows.length === 0}
-            {#if !isFlowRoot}<EmptyState
-              icon="threads"
-              title="Start the conversation"
-              body="Replies, tool calls and approvals stream here as the agent works."
-            />{/if}
-          {:else if p && (!showInlineFlow || !flowRun || approvals.size)}
-            <RuntimeHistoryBar
-              {sessionId} hasOlder={p.hasOlder} olderTurns={p.olderTurns} {loadingOlder} totalRows={rows.length}
-              windowStart={reading.start} mountedRows={visibleRows.length} {scroller} {streamEl}
-              onreleasebottom={() => followRef?.releaseBottom()}
-              onprepended={reading.prepended}
-              onshowearlier={reading.showEarlierWindow} onjumptostart={reading.jumpToStartWindow}
-            />
-            {#key readingScope}
-              <RuntimeTimelineRows
-                {sessionId} {readingScope} projection={p} rows={visibleRows} liveItems={runtimeViews.liveItems.get(sessionId)} {isFlowSession} {agentName} {agentChatId} cwd={effectiveCwd}
-                workspaceId={session?.workspace_id} onrespond={respond} hideItemId={failedError?.id ?? null}
-                onedituser={closed || readOnly ? undefined : (m) => restore(m.text, m.attachments, !!p?.turns.find(t => t.id === m.turn_id)?.input?.plan)}
-                {onopenpath} onopendiff={hostCommands?.openDiff ? (path) => hostCommands.openDiff!(sessionId, path) : undefined}
-                {formatAssistantText} {assistantFooter}
-              />
-            {/key}
-            {#if reading.newer > 0}
-              <div class="rt-newer">
-                <span class="rt-newer-meta">Showing {reading.start + 1}–{reading.end} of {rows.length}</span>
-                <button type="button" class="btn small ghost" onclick={reading.showNewerWindow}><Icon name="arrowDown" size={12} /> Show newer ({reading.newer})</button>
-                <button type="button" class="btn small ghost" onclick={reading.returnToLiveTail}>Jump to latest</button>
-              </div>
-            {/if}
-          {/if}
-          <RuntimeTurnStatus
-            projection={p} {workingFor} {ownTurn}
-            background={closed ? [] : flowRunState.footerTasks(background, showInlineFlow ? flowRun : null, runtimeThreads)}
-            {sessionId}
-            {outcome}
-            {failure}
-            {agentName}
-            revive={failedQuiet && !draft.reopening && !readOnly ? () => void reopen() : undefined}
-            disabled={closed || readOnly || draft.recovered === false || draft.reopening || !!draft.restoringTurn}
-            onedit={restore} onrecover={recover}
-            onresend={switchArmed || draft.freshContext || delegating || blocked ? undefined : resendHistory}
-          />
-        </LoadState>
-      </div>
-    </div>
-  </div>
-  <RuntimeFollow bind:this={followRef} {sessionId} readingScope={positionScope} onlatest={reading.returnToLiveTail} hasNewer={reading.newer > 0} scroller={showInlineFlow ? null : scroller} seq={Math.max(p?.lastSequence ?? 0, liveSeq)} {messageIds} needs={attentionPillText(attention)} firstRow={visibleRows[0] ? timelineRowKey(visibleRows[0]) : null} bind:holdFrom={reading.holdFrom} />
-  </div>
+  <RuntimeThreadStream
+    {sessionId} workspaceId={session?.workspace_id} {readingScope} {positionScope}
+    projection={p} {rows} {visibleRows} windowStart={reading.start} windowEnd={reading.end}
+    newerCount={reading.newer} {loadError} {staleError} {loadingOlder}
+    {isFlowRoot} {isFlowSession} {showInlineFlow} showTimeline={!showInlineFlow || !flowRun || approvals.size > 0} {agentName} {agentChatId} cwd={effectiveCwd}
+    hideItemId={failedError?.id ?? null} {closed} {readOnly} {workingFor} {ownTurn}
+    background={flowRunState.footerTasks(background, showInlineFlow ? flowRun : null, runtimeThreads)} {outcome} {failure} {failedQuiet} reopening={draft.reopening}
+    statusDisabled={closed || readOnly || draft.recovered === false || draft.reopening || !!draft.restoringTurn}
+    {liveSeq} {messageIds} needsText={attentionPillText(attention)}
+    bind:holdFrom={reading.holdFrom} flowStoryView={FlowStoryView}
+    bind:scroller bind:streamEl bind:followRef
+    onrespond={respond}
+    onedituser={closed || readOnly ? undefined : (m) => restore(m.text, m.attachments, !!p?.turns.find(t => t.id === m.turn_id)?.input?.plan)}
+    {onopenpath} onopendiff={hostCommands?.openDiff ? (path) => hostCommands.openDiff!(sessionId, path) : undefined}
+    {formatAssistantText} {assistantFooter}
+    onprepended={reading.prepended} onshowearlier={reading.showEarlierWindow} onjumptostart={reading.jumpToStartWindow}
+    onshownewer={reading.showNewerWindow} onlatest={reading.returnToLiveTail}
+    onrevive={() => void reopen()} onedit={restore} onrecover={recover}
+    onresend={switchArmed || draft.freshContext || delegating || blocked ? undefined : resendHistory}
+  />
   {#if !showInlineFlow && MinimapView.component}<MinimapView.component {sessionId} {focused} items={p?.items ?? []} turns={p?.turns ?? []} {messageIds} {scroller} {paneEl} onexpand={expandForMinimap} />{/if}
   <RuntimeStreamTools root={streamEl} {rows} rowCap={visibleRows.length} reveal={reading.revealSearchHit} bind:text={draft.text} composer={composerEl} />
 
   <RuntimeRecovery bind:this={recovery} {sessionId} {draft} projection={p} agent={agentName} {ready}
     onrestore={failure && (outcome?.retryText || outcome?.retryAttachments?.length) ? () => restore(outcome?.retryText ?? '', outcome?.retryAttachments) : undefined}
-    onprepared={() => { failedSend = null; focusComposer(); }} />
+    onprepared={() => { setFailedSend(null); focusComposer(); }} />
+  {#if pendingSwitch}<RuntimeSwitchConfirmModal {sessionId} pending={pendingSwitch} turnOptions={collectSwitchableTurns(p?.items ?? [], p?.turns ?? [])} oncancel={() => { pendingSwitch = null; focusComposer(); }} onconfirm={(tr) => { const ps = pendingSwitch!; pendingSwitch = null; acknowledgeComposer(draft, ps.submitted); if (composerEl) composerEl.style.height = ''; void send(ps.text, undefined, ps.submitted, ps.usedExternal, 'composer', ps.finalPrompt, ps.reuseSubmissionId, undefined, tr); }} />{/if}
   <div class="rt-dock">
-    <RuntimeBannerStack blocks={banners} limit={failure?.cause === 'usage_limit' ? { sessionId, provider, detail: failure.detail, completedAt: turn?.completed_at, draft, onfocus: focusComposer, retryText: outcome?.retryText ?? '', retryPlan: turn?.input?.plan, retryAttachments: outcome?.retryAttachments } : null}>
-      {#snippet block(key: string)}
-        {#if key === 'error' && sessionError}
-          <RuntimeSendError message={sessionError} agent={agentName} onrecover={recover}
-            onretry={readOnly || blocked || draft.sending || draft.reopening || draft.pendingAttachments || draft.restoringTurn ? undefined
-              : failedSend ? !switchArmed && !draft.freshContext && !delegating && canResend(failedSend) ? resend : undefined
-              : draft.startError && canSendOrQueue ? () => submit() : undefined} />
-          <RuntimeFreshStop show={draft.freshContext && background.some((b) => b.stopId) && freshStopBg === ''} count={background.length} onstop={() => { freshStopBg = 'next'; submit(); }} />
-        {:else if key === 'ui'}
-          <RuntimeUiControl {sessionId} />
-        {:else if key === 'questions' && p}
-          <LazyMount lazy={RuntimeQuestions} what="the questions" variant="compact" props={{ requests: p.requests, sessionId, agent: agentName, onanswered: focusComposer }} />
-        {:else if key === 'plan' && plan}
-          <RuntimePlan {plan} />
-        {:else if key === 'queue'}
-          <RuntimeQueueBar
-            {sessionId} {background}
-            onshowtasks={hostCommands?.showTasks ? () => hostCommands.showTasks!(sessionId) : undefined}
-            queued={p?.queued ?? []}
-            {running} {canSteer} {closed}
-            dormant={dormant && !isFlowRoot && !failedQuiet}
-            reopening={draft.reopening}
-            onreopen={() => void reopen()}
-            waiting={attention.length > 0}
-            onedit={(text, restoredAtts, editedSessionId, settings) => restorePoppedQueuedMessageToDraft({
-              activeSessionId: sessionId, editedSessionId, text, restoredAtts, settings, transformText: transformRestoredQueuedText, focusComposer })}
-          />
-        {:else if (key === 'switch' && switchInfo) || key === 'fresh'}
-          <RuntimeNextLine provider={key === 'switch' ? switchInfo!.parent : null} accountLabel={key === 'switch' ? switchInfo!.accountLabel : null} oncancel={() => { if (key === 'switch') armSwitch(draft, provider, provider, { homeAccountId, toAccountId: homeAccountId }); else draft.freshContext = false; focusComposer(); }} />
-        {/if}
-      {/snippet}
-    </RuntimeBannerStack>
+    <RuntimeThreadBanners
+      {sessionId} {provider} {agentName} {banners} projection={p} {draft} {plan} {turn} {failure} {outcome}
+      {sessionError} {failedSend} {steeringConflict} {supersededByStep} onjumpsupersession={(s) => expandForMinimap(s.supersededByEditId)}
+      replacementPlan={failedSend?.replacementPlan ?? null} onreplaceattachment={(id, file) => void refusalHandlers.replace(id, file)} onremoveattachment={refusalHandlers.remove} onresendplan={refusalHandlers.resendPlan}
+      {background} {freshStopBg} {running} {canSteer} {closed} {dormant}
+      {isFlowRoot} {failedQuiet} waiting={attention.length > 0} {switchInfo} runtimeQuestions={RuntimeQuestions}
+      onrecover={recover}
+      onreconcile={!readOnly && failedSend && canReconcile(failedSend) && !draft.sending && !draft.reopening ? () => void reconcileSend() : undefined}
+      onretry={readOnly || blocked || draft.sending || draft.reopening || draft.pendingAttachments || draft.restoringTurn ? undefined
+        : failedSend ? !switchArmed && !draft.freshContext && !delegating && canResend(failedSend) ? resend : undefined
+        : draft.startError && canSendOrQueue ? () => submit() : undefined}
+      onstopfresh={() => { freshStopBg = 'next'; submit(); }}
+      onfocuscomposer={focusComposer}
+      onshowtasks={hostCommands?.showTasks ? () => hostCommands.showTasks!(sessionId) : undefined}
+      onreopen={() => void reopen()}
+      oneditqueued={(text, restoredAtts, editedSessionId, settings) => restorePoppedQueuedMessageToDraft({
+        activeSessionId: sessionId, editedSessionId, text, restoredAtts, settings, transformText: transformRestoredQueuedText, focusComposer })}
+      oncancelnext={(key) => { if (key === 'switch') armSwitch(draft, provider, provider, { homeAccountId, toAccountId: homeAccountId }); else draft.freshContext = false; focusComposer(); }}
+    />
 
-    {#if p && attention.length > 0}
-      <RuntimeAttentionDock
-        bind:this={dockEl}
-        {sessionId}
-        cwd={session?.cwd}
-        items={attention}
-        requests={p.requests}
-        {approvals}
-        secret={secretAsk}
-        agent={agentName}
-        onrespond={respond}
-        onanswered={focusComposer}
-        onjump={jumpTo}
-      />
+    {#if attention.length > 0}
+      <RuntimeAttentionDock bind:this={dockEl} {sessionId} cwd={session?.cwd} items={attention} requests={p?.requests ?? []} {approvals} childQuestions={childAttention.questionsByDockId} secret={secretAsk} agent={agentName} onrespond={respond} onanswered={focusComposer} onjump={jumpTo} />
     {/if}
-    <RuntimeChildApprovals {sessionId} onanswered={focusComposer} />{#if p && session && !closed}<RuntimeMcpChanged {sessionId} workspaceId={session?.workspace_id} idle={!running} />{/if}
+    <RuntimeChildApprovals {sessionId} onanswered={focusComposer} dockHandlesApprovals={attention.length > 0} bind:manualPriorityOrder={manualClarificationOrder} />
+    {#if p && session && !closed}<RuntimeMcpChanged {sessionId} workspaceId={session?.workspace_id} idle={!running} />{/if}
     {#if composerTopSlot}{@render composerTopSlot({ focusComposer })}{/if}
+    {#if !readOnly}<RuntimePinnedRef {sessionId} draftText={draft.text} oninsert={(nextText) => { draft.text = nextText; focusComposer(); }} onjump={jumpTo} />{/if}
 
     {#if !readOnly}
-    <div class="rt-composer" class:rt-folded={composerFolded} style:border-color={planOn ? 'color-mix(in srgb, var(--warning) 42%, var(--border))' : undefined} bind:this={composerBoxEl}>
-      {#if suggestions.length > 0 && StageSlashView.component}
-        <StageSlashView.component id={popId} items={suggestions} active={cmdIdx} onaccept={acceptCmd} onhover={(i) => (cmdIdx = i)} />
-      {/if}
-      {#if EmojiAssistView.component}<EmojiAssistView.component bind:this={emojiEl} textareaEl={composerEl} onaria={(s) => (emojiAria = s)} />{/if}
-      <RuntimeContextChips bind:this={workspacePicker} workspaceId={agentChat ? undefined : session?.workspace_id} {sessionId} owner={ownerId} cwd={effectiveCwd}
-        onpick={(item, change) => {
-          if (change && draft.text === change.from) draft.text = change.to;
-          draft.context = addComposerContext(draft.context, item);
-        }} context={draft.context} onremove={(id) => { draft.context = draft.context.filter((c) => c.id !== id); }} onfocus={focusComposer} />
-      <RuntimeAskAgent
-        bind:this={askEl}
-        part="chips"
-        {sessionId}
-        {provider}
-        access={accessMode}
-        cwd={effectiveCwd}
-        textareaEl={composerEl}
-        anchorEl={composerBoxEl}
-        allowAgents={!agentChat}
-        readOnly={!!session?.meta?.read_only}
-        text={draft.text}
-        onreplace={(t) => { draft.text = t; focusComposer(); }}
-        onaddcontext={(ctx) => { draft.context = addComposerContext(draft.context, ctx); }}
-        onaria={(s) => (mentionAria = s)}
-      />
-      <textarea
-        bind:this={composerEl}
-        bind:value={draft.text}
-        use:composerViewState={composerStateArg}
-        dir="auto"
-        rows={composerFolded ? 1 : 2}
-        spellcheck="false"
-        {...{ autocorrect: 'off' }}
-        autocapitalize="off"
-        autocomplete="off"
-        disabled={draft.reopening}
+      <RuntimeComposerBox
+        {sessionId} {ownerId} {provider} {session} {draft} agentChat={!!agentChat} {agentName} {nextAgent}
+        {effectiveCwd} {closed} {running} {canSteer} {canImages} {canFiles} {canPickAccess}
+        {canSendOrQueue} {planOn} {delegating} {switchArmed} {conflict} {blocked} waiting={attention.length > 0}
+        {composerFolded} {accessMode} {defaultAccess} {accessModeOverride} {caps}
+        hasQueued={hasQueuedPrompts} {queueIndependent} onToggleIndependent={() => (queueIndependent = !queueIndependent)}
+        action={primaryAction({ running, canSend: canSendOrQueue || draft.sending, pref: threadPrefs.midTurn, canSteer })}
+        {popId} {suggestions} {cmdIdx}
         placeholder={showInlineFlow && !closed && !approvals.size && !running ? 'Message the root thread' : composerPlaceholderText(closed, approvals, running, agentChat, planOn, threadPrefs.midTurn === 'steer' && canSteer)}
-        aria-label="Message"
-        aria-autocomplete="list"
-        aria-controls={mentionAria.listId ?? emojiAria.listId ?? (suggestions.length > 0 ? `${popId}-list` : undefined)}
-        aria-activedescendant={mentionAria.activeId ?? emojiAria.activeId ?? (suggestions.length > 0 && suggestions[cmdIdx] ? `${popId}-opt-${cmdIdx}` : undefined)}
-        data-testid={testIds?.composer ?? 'runtime-composer'}
-        onkeydown={onKeydown}
-        onpaste={(e) => pasteFiles(e, ownerId, draft, caps, nextAgent)}
-      ></textarea>
-      {#if draft.images.length > 0}
-        <RuntimeComposerImages images={draft.images} onremove={(i) => (draft.images = draft.images.filter((_, j) => j !== i))} />
-      {/if}
-      {#if blocked}
-        <RuntimeSendBlock message={blocked}
-          onhistory={conflict ? () => { draft.freshContext = false; focusComposer(); } : undefined}
-          onleave={planOn && (!caps.plan || delegating) ? () => { draft.plan = false; focusComposer(); } : undefined} />
-      {/if}
-      <div class="rt-foot">
-        {#if composerFootLeadSlot}{@render composerFootLeadSlot({ focusComposer })}{/if}
-        <RuntimeComposerPlus
-          bind:this={plus} onrecover={recover}
-          extraItems={contextItems ? () => contextItems?.(focusComposer) ?? [] : undefined}
-          oncontext={!agentChat && session?.workspace_id ? () => { workspacePicker?.choose(); } : undefined}
-          {canImages} {canFiles} canPlan={!!caps.plan && !!session && !agentChat && !delegating} {planOn}
-          access={canPickAccess ? accessMode : null} agent={nextAgent}
-          cwd={effectiveCwd ?? 'this folder'} disabled={draft.reopening || closed} attachTestId={testIds?.attach ?? 'runtime-attach'}
-          onfiles={(f) => void addFiles(ownerId, draft, f, caps, nextAgent)}
-          onemoji={() => void emojiEl?.openPicker()}
-          onmention={() => { composerEl?.focus(); composerEl?.setRangeText('@', composerEl.selectionStart, composerEl.selectionEnd, 'end'); composerEl?.dispatchEvent(new Event('input', { bubbles: true })); }}
-          onplan={(on) => (draft.plan = on)} onaccess={pickAccess}
-        />
-        {#if !agentChat}<RuntimeAskAgent part="button" {sessionId} {provider} access={accessMode} disabled={closed || !session} />{/if}
-        <RuntimeDraftStatus {draft} onrefocus={focusComposer} />
-        {#if planOn && caps.plan}<RuntimePlanToggle id={ownerId} on={planOn} disabled={closed || !session} />{/if}
-        {#if !agentChat && (session?.meta?.read_only || accessModeOverride || accessMode !== defaultAccess || accessMode === 'full-access')}
-          <RuntimeAccessChip readOnly={!!session?.meta?.read_only} mode={accessMode} agent={nextAgent} cwd={effectiveCwd ?? 'this folder'} disabled={closed || !session || !canPickAccess} onpick={pickAccess} />
-        {/if}
-        <span class="rt-grow"></span>
-        {#if !agentChat}<RuntimeModelControl bind:this={modelControl} {provider} {session} {ownerId} efforts={caps.efforts ?? []} disabled={closed || !session} testId={testIds?.model ?? 'runtime-model'} oncompact={handleCompact} />{/if}
-        <RuntimeComposerActions
-          action={canSendOrQueue && (draft.freshContext || switchArmed) ? 'send' : primaryAction({ running, canSend: canSendOrQueue || draft.sending, pref: threadPrefs.midTurn, canSteer })}
-          pending={draft.sending}
-          {canSteer} agent={agentName} {running}
-          sendDisabled={!!blocked || !draft.recovered || draft.reopening || draft.sending || !!draft.pendingAttachments || !!draft.restoringTurn || !canSendOrQueue}
-          stopping={draft.stopping} waiting={attention.length > 0}
-          stopTestId={testIds?.stop ?? 'runtime-stop'} sendTestId={testIds?.send ?? 'runtime-send'}
-          onstop={() => void stop()} onsend={() => submit(midTurn(false))} onalt={() => submit(midTurn(true))}
-        />
-      </div>
-    </div>
+        {composerStateArg} {composerFootLeadSlot} {contextItems} {testIds}
+        bind:composerBoxEl bind:composerEl bind:workspacePicker bind:askEl bind:emojiEl bind:footerRef
+        bind:mentionAria bind:emojiAria
+        onacceptcmd={acceptCmd} onhovercmd={(i) => (cmdIdx = i)} onkeydown={onKeydown}
+        onrecover={recover} onfiles={(f) => void addFiles(ownerId, draft, f, caps, nextAgent)}
+        onplan={(on) => (draft.plan = on)} onaccess={pickAccess} onfocuscomposer={focusComposer}
+        oncompact={handleCompact} onstop={() => void stop()}
+        onsend={() => submit(midTurn(false))} onalt={() => submit(midTurn(true))}
+      />
     {/if}
   </div>
 </section>
 
 <style>
   .rt { display: flex; flex-direction: column; min-block-size: 0; block-size: 100%; min-inline-size: 0; container-type: size; position: relative; background: var(--bg); }
-  .rt-viewport { position: relative; display: flex; flex: 1; flex-direction: column; min-block-size: 0; }
-  .rt-scroll { flex: 1; min-block-size: 0; overflow-y: auto; scrollbar-gutter: stable both-edges; overflow-x: hidden; overflow-anchor: none; }
-  .rt-scroll.isolated { contain: layout style paint; }
-  .rt-col, .rt-dock { inline-size: 100%; max-inline-size: calc(var(--read-col) + 2 * var(--sp-6)); margin-inline: auto; padding-inline: var(--sp-6); }
-  .rt.compact .rt-col, .rt.compact .rt-dock { padding-inline: 8px; }
-  .rt.compact .rt-col { padding-block: 8px 12px; }
-  .rt.compact .rt-dock { padding-block-end: 8px; }
-  .rt-col { display: flow-root; padding-block: 16px 24px; }
-  .rt-dock { display: flex; flex-direction: column; gap: 6px; padding-block: 0 12px; }
-  .rt-newer { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 6px; padding-block: 12px 4px; }
-  .rt-newer-meta { font-size: var(--fs-xs); color: var(--text-dim); font-variant-numeric: tabular-nums; }
-  .rt-composer { position: relative; display: flex; flex-direction: column; gap: var(--sp-3); padding-block: var(--sp-4) var(--sp-3); padding-inline: var(--sp-5) var(--sp-3); border: 1px solid var(--border); border-radius: var(--radius-l); background: var(--surface); box-shadow: var(--shadow-card); flex-shrink: 0; }
-  .rt-composer.rt-folded { flex-direction: row; align-items: center; padding-block: var(--sp-2); }
-  .rt-composer.rt-folded textarea { flex: 1; min-inline-size: 0; min-block-size: 1lh; } .rt-folded .rt-foot > :global(:not(:first-child):not(:last-child)) { display: none; }
-  .rt-composer:global([data-drop]) { border-color: var(--accent-line-strong); background: var(--accent-faint); }
-  .rt-composer:focus-within { border-color: var(--accent-line); box-shadow: 0 0 0 1px var(--accent-line); }
-  .rt-composer textarea { inline-size: 100%; min-block-size: calc(2lh); max-block-size: 40cqb; resize: none; border: 0; padding: 0; background: transparent; color: var(--text); font: inherit; font-size: var(--fs-l); line-height: 1.6; unicode-bidi: plaintext; text-align: start; outline: none; field-sizing: content; }
-  @container (max-block-size: 420px) {
-    .rt-composer { gap: var(--sp-1); padding-block: var(--sp-2) var(--sp-1); }
-    .rt-composer textarea { min-block-size: 1lh; } .rt-composer textarea:placeholder-shown { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .rt-dock { padding-block-end: var(--sp-2); }
-  }
-  .rt-foot { display: flex; align-items: center; gap: var(--sp-2); min-inline-size: 0; margin-inline-start: calc(-1 * var(--sp-2)); }
-  .rt-grow { flex: 1; min-inline-size: 0; }
-  @container (max-inline-size: 380px) {
-    .rt-foot { flex-wrap: wrap; gap: 4px 2px; }
-    .rt-foot > :global(.rt-send:last-child) { margin-inline-start: auto; }
-  }
-  @media (max-width: 640px) { .rt-col, .rt-dock { padding-inline: 10px; } }
-  @media (max-width: 1024px) and (pointer: coarse) { .rt-composer textarea { font-size: 16px; /* ui-guards: allow — 16px stops iOS zoom-on-focus */ } }
+  .rt-dock { inline-size: 100%; max-inline-size: calc(var(--read-col) + 2 * var(--sp-6)); margin-inline: auto; padding-inline: var(--sp-6); display: flex; flex-direction: column; gap: 6px; padding-block: 0 12px; }
+  .rt.compact .rt-dock { padding-inline: 8px; padding-block-end: 8px; }
+  @container (max-block-size: 420px) { .rt-dock { padding-block-end: var(--sp-2); } }
+  @media (max-width: 640px) { .rt-dock { padding-inline: 10px; } }
 </style>

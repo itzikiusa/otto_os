@@ -11,7 +11,11 @@ function createState(preflightOk: boolean) {
   const state = componentFunctions(createPr, ['create'], {
     repoId: 'r1', prRepo: {}, revQuery: '', source: 'feat', target: 'main', title: 'T', description: '',
     openAsDraft: false, reviewers: [], busy: false, phase: '',
+    initialSource: undefined, initialTarget: undefined, pinnedHead: undefined, localRefs: [],
+    peekPendingPrScopeSelection: () => null,
+    validatePrScopeTransition: () => ({ valid: true, requiresRecomparison: false, reason: null, baseChanged: false, headChanged: false, sourceChanged: false }),
     canOpenPrs: () => true,
+    forgeCaps: { reviewRequestsAvailable: true },
     addReviewer: () => {},
     runPushPreflight: async (_id: string, req: { branch: string }) => { calls.push(`preflight ${req.branch}`); return { ok: preflightOk }; },
     git: { push: async (_id: string, body: object) => { calls.push(`push ${JSON.stringify(body)}`); } },

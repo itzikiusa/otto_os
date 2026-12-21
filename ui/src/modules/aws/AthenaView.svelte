@@ -1,4 +1,8 @@
 <script lang="ts">
+  import AthenaSaved from './AthenaSaved.svelte';
+  import AthenaHistory from './AthenaHistory.svelte';
+  import AthenaPolicy from './AthenaPolicy.svelte';
+  import { sqlPosition } from './operations';
   import { announce } from '../../lib/announce.svelte';
   import { rowMenu } from '../../lib/rowMenu';
   import { toastError } from '../../lib/toastError';
@@ -29,7 +33,7 @@
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import ResultsGrid from '../database/ResultsGrid.svelte';
   import RegionPicker from './RegionPicker.svelte';
-  import { athenaCostUsd, fmtAgo, fmtBytes, fmtMs, awsErrorText } from './util';
+  import { athenaCostUsd, fmtBytes, fmtMs, awsErrorText } from './util';
   import { awsLoadText } from './loadText';
   import Tabs from '../../lib/components/Tabs.svelte';
   import { statusPollMs } from '../../lib/pollBackoff';
@@ -102,7 +106,10 @@
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   const running = $derived(qstate === 'QUEUED' || qstate === 'RUNNING' || submitting);
   /** Lazily loaded workgroup details (`${account.id}:${rq}:${wgName}`) so catalog startup skips 20 GetWorkGroup calls. */
-  let wgDetails = $state.raw<Record<string, { output_location?: string | null; loaded: boolean }>>({});
+  let wgDetails = $state.raw<Record<string, AthenaWorkgroup & { loaded: boolean }>>({});
+  let editor: { goToLine: (line: number, col?: number) => void };
+  let limit = $state<number | undefined>();
+  const errorPos = $derived(resultError ? sqlPosition(resultError, ranSql, sql) : null);
   const wgDetailKey = (name: string): string => `${account.id}:${rq}:${name}`;
   function workgroupLabel(w: AthenaWorkgroup): string {
     const d = wgDetails[wgDetailKey(w.name)];
@@ -118,19 +125,19 @@
       const r = await api.get<AthenaWorkgroup>(
         `/aws/accounts/${encodeURIComponent(targetAcct)}/athena/workgroups/${encodeURIComponent(name)}${targetRegion ? `?region=${encodeURIComponent(targetRegion)}` : ''}`,
       );
-      if (account.id === targetAcct) wgDetails = { ...wgDetails, [key]: { output_location: r.output_location ?? null, loaded: true } };
+      if (account.id === targetAcct) wgDetails = { ...wgDetails, [key]: { ...r, loaded: true } };
     } catch {
       /* best-effort metadata; start_query validates server-side */
     }
   }
 
-  type Tab = 'results' | 'history';
+  type Tab = 'results' | 'history' | 'saved';
   let tab = $state<Tab>('results');
   let history = $state.raw<AthenaExecution[]>([]);
   let historyLoading = $state(false);
   let historyError = $state('');
-  let historyRegion = '';
-  let historyWorkgroup = '';
+  let historyRegion = $state('');
+  let historyWorkgroup = $state('');
   let historyGeneration = 0;
   let catalogGeneration = 0;
 
@@ -199,7 +206,7 @@
       historyLoading = false;
       historyRegion = r;
       historyWorkgroup = wg;
-      if (tab === 'history') void loadHistory();
+      if (tab !== 'results') void loadHistory();
     });
   });
 
@@ -246,7 +253,10 @@
 
   // ── completion from the tree (memoized) ──
   const unqualifiedCompletions = $derived(buildAthenaCompletions(catalog, database));
+  // CodeMirror can finish a queued completion after navigation has disposed the catalog.
+  let disposed = false;
   function completionSource(ctx: CompletionContext): CompletionResult | null {
+    if (disposed) return null;
     return resolveAthenaCompletion(ctx, catalog, database, unqualifiedCompletions);
   }
 
@@ -260,6 +270,11 @@
     if (!canRun || running || (!catalog && catLoading)) return;
     const text = (editorSel.text.trim() || sql).trim();
     if (!text) return;
+    const requestedLimit = account.target_revision ? limit : undefined;
+    if (requestedLimit != null && (!Number.isInteger(requestedLimit) || requestedLimit < 1 || requestedLimit > 8589934591)) {
+      toasts.warn('Enter a positive whole number of MiB in Scan limits.');
+      return;
+    }
     // DDL / DML (DROP, INSERT, CTAS, ALTER, MSCK…) runs through the same call
     // as a SELECT: confirm where and what first — typed on a prod account —
     // and tell the daemon it was confirmed (it refuses an unconfirmed write
@@ -273,7 +288,7 @@
         env: account.environment,
         verb: `Run ${athenaLeadKeyword(text) || 'statement'}`,
         title: prod ? 'Run a write on production?' : 'Run a write statement?',
-        where: `Athena · ${account.name} · ${rq || account.region}${workgroup ? ` · workgroup ${workgroup}` : ''}${database ? ` · ${database}` : ''}`,
+        where: `Athena · ${account.name}${account.identity ? ` · ${account.identity.account} · ${account.identity.arn}` : ''} · ${rq || account.region}${workgroup ? ` · workgroup ${workgroup}` : ''}${database ? ` · ${database}` : ''}`,
         what: text,
         typed: prod ? account.name : undefined,
         danger: true,
@@ -305,14 +320,15 @@
       const started = rq;
       const r = await awsApi.athenaQuery(account.id, {
         sql: text,
+        max_scan_bytes: requestedLimit == null ? undefined : requestedLimit * 1048576,
         database: database || undefined,
         workgroup: workgroup || undefined,
         ...(write ? { confirm: true } : {}),
-      }, started || undefined);
+      }, started || undefined, account.target_revision);
       if (seq !== executionGeneration) {
         // UX #82: never orphan a billable query if cancelled, unmounted, or
         // superseded while starting.
-        void awsApi.athenaCancel(account.id, r.query_execution_id, started || undefined).catch(() => {});
+        void awsApi.athenaCancel(account.id, r.query_execution_id, started || undefined, account.target_revision).catch(() => {});
         return;
       }
       qRegion = started;
@@ -442,7 +458,7 @@
       return;
     }
     try {
-      await awsApi.athenaCancel(account.id, targetId, targetRegion || undefined);
+      await awsApi.athenaCancel(account.id, targetId, targetRegion || undefined, account.target_revision);
       toasts.info('Cancel requested');
     } catch (e) {
       toastError('Couldn’t cancel', e);
@@ -484,7 +500,7 @@
       if (!ok || !current()) return;
       if (qid && (qstate === 'QUEUED' || qstate === 'RUNNING')) {
         try {
-          await awsApi.athenaCancel(account.id, qid, qRegion || undefined);
+          await awsApi.athenaCancel(account.id, qid, qRegion || undefined, account.target_revision);
           if (!current()) return;
         } catch (e) {
           toastError('Couldn’t cancel the running query', e);
@@ -538,11 +554,12 @@
   }
 
   onDestroy(() => {
+    disposed = true;
     flushDraft();
     // Leaving the view cancels a still-running query: nothing would poll it,
     // and Athena bills for every byte it keeps scanning.
     if (qid && (qstate === 'QUEUED' || qstate === 'RUNNING')) {
-      void awsApi.athenaCancel(account.id, qid, qRegion || undefined).catch(() => {});
+      void awsApi.athenaCancel(account.id, qid, qRegion || undefined, account.target_revision).catch(() => {});
     }
     executionGeneration++;
     historyGeneration++;
@@ -646,6 +663,7 @@
           {#each catalog?.databases ?? [] as d (d)}<option value={d}>{d}</option>{/each}
         </select>
       </label>
+      <AthenaPolicy {account} {region} group={workgroup} detail={wgDetails[wgDetailKey(workgroup)]} bind:limit />
       <span class="spacer"></span>
       {#if running}
         {#if statusUnknown && qid}
@@ -670,7 +688,7 @@
     </div>
 
     <div class="editor">
-      <CodeEditor
+      <CodeEditor bind:this={editor}
         path={`athena-${account.id}.sql`}
         content={sql}
         root=""
@@ -690,6 +708,10 @@
     <span class="sr-only" role="status">{qstate ? `Query ${qstate.toLowerCase()}` : ''}</span>
     <div class="status">
       {#if qstate}
+        {#if errorPos}
+          {@const pos = errorPos}
+          <button class="btn small" onclick={() => editor.goToLine(pos.line, pos.col)}>Show SQL error · {pos.line}:{pos.col}</button>
+        {/if}
         <span class="st {qstate.toLowerCase()}">{qstate}</span>
         <span class="dim">scanned <strong>{fmtBytes(scanned)}</strong></span>
         <span class="dim">≈ <strong>{athenaCostUsd(scanned)}</strong> <span title="$5 per TB scanned, 10 MB minimum">@ $5/TB</span></span>
@@ -714,11 +736,11 @@
       <div class="out-tabs">
         <Tabs
           label="Query output"
-          tabs={[{ id: 'results', label: 'Results' }, { id: 'history', label: 'History' }]}
+          tabs={[{ id: 'results', label: 'Results' }, { id: 'history', label: 'History' }, { id: 'saved', label: 'Saved' }]}
           value={tab}
           onchange={(id) => {
             tab = id;
-            if (id === 'history') void loadHistory();
+            if (id !== 'results') void loadHistory();
           }}
         />
       </div>
@@ -731,6 +753,11 @@
         {:else}
           <ResultsGrid {result} error={resultError} statement={ranSql} connectionId={null} running={running} oncancel={() => void cancel()} />
         {/if}
+      {:else if tab === 'saved'}
+        {#if historyError}
+          <LoadState what="recent scan totals" variant="compact" empty error={awsErrorText(historyError)} onretry={() => void loadHistory()} />
+        {:else if historyLoading}<div class="pad dim">Checking recent scan totals…</div>{/if}
+        <AthenaSaved accountId={account.id} {region} group={workgroup} {sql} history={historyRegion === rq && historyWorkgroup === workgroup ? history : []} load={v => sql = v} />
       {:else if historyLoading && history.length === 0}
         <div class="pad"><Skeleton rows={6} label="query history" /></div>
       {:else if historyError}
@@ -738,25 +765,7 @@
       {:else if history.length === 0}
         <EmptyState icon="clock" title="No recent executions" body={`Nothing has run in workgroup ${workgroup || '—'} lately.`} />
       {:else}
-        <table class="hist">
-          <thead><tr><th>State</th><th>Query</th><th class="hide-sm">Submitted</th><th class="num hide-sm">Scanned</th><th class="num hide-sm">Time</th></tr></thead>
-          <tbody>
-            {#each history as x (x.id)}
-              <tr use:rowMenu class="trow" tabindex="0" onclick={() => void openExecution(x)} onkeydown={(e) => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); void openExecution(x); } }} oncontextmenu={(e) => ctxMenu.show(e, [
-                { label: 'Load into editor', icon: 'edit', action: () => { sql = x.query; } },
-                { label: 'Open result', icon: 'play', action: () => void openExecution(x) },
-                { label: 'Copy SQL', icon: 'copy', action: () => void copy(x.query, 'SQL') },
-                { label: 'Copy execution id', icon: 'copy', action: () => void copy(x.id, 'id') },
-              ])}>
-                <td><span class="st {x.state.toLowerCase()}">{x.state}</span></td>
-                <td class="q mono" title={x.query}>{x.query.replace(/\s+/g, ' ').slice(0, 160)}</td>
-                <td class="dim hide-sm">{fmtAgo(x.submitted_at)}</td>
-                <td class="num mono hide-sm">{fmtBytes(x.data_scanned_bytes)}</td>
-                <td class="num mono hide-sm">{fmtMs(x.execution_ms)}</td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
+        <AthenaHistory {history} {openExecution} {copy} load={v => sql = v} />
       {/if}
     </div>
   </section>
@@ -783,14 +792,5 @@
   .st.failed, .st.cancelled { color: var(--danger); background: color-mix(in srgb, var(--status-exited) 16%, transparent); }
   .out-tabs :global(.otabs) { border-block-end: 0; padding-inline: 0; }
   .results { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; }
-  .hist { width: 100%; border-collapse: collapse; font-size: var(--fs-m); }
-  .hist th { position: sticky; top: 0; z-index: 1; background: var(--surface); text-align: start; font-weight: 600; font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: .06em; color: var(--text-dim); padding: 6px 10px; border-bottom: 1px solid var(--border); }
-  .hist td { padding: 6px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 480px; }
-  .hist .num { text-align: end; }
-  .trow { cursor: pointer; }
-  .trow:hover { background: var(--hover); }
-  .trow:focus-visible { background: var(--surface-2); outline: none; box-shadow: inset 0 0 0 2px var(--accent-text); }
-  .q { font-size: var(--fs-s); }
   .link { border: 0; background: transparent; color: var(--accent-text); cursor: pointer; padding: 0; font: inherit; font-size: var(--fs-s); }
-  @media (max-width: 640px) { .hide-sm { display: none; } }
 </style>

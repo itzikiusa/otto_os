@@ -24,6 +24,7 @@ mod room_trust;
 mod rooms;
 mod shortcuts;
 mod snip;
+mod startup;
 mod supervisor;
 mod throttle;
 mod tray;
@@ -87,6 +88,9 @@ fn menu_event(app: &native::AppHandle, id: &str) {
             }
         }
         "quit" => quit::quit_app(app, "menu quit"),
+        "recover-offscreen-windows" => {
+            let _ = windows::recover_offscreen_windows(app);
+        }
         updater::MENU_ID => updater::on_menu(app),
         updater::RESTART_MENU_ID => updater::on_restart_menu(app),
         "emoji-palette" => {
@@ -155,9 +159,11 @@ fn menu_event(app: &native::AppHandle, id: &str) {
 }
 
 fn setup(app: &native::AppHandle) -> Result<(), String> {
+    startup::begin_phase("primary_window_lookup", true);
     let window = app
         .get_webview_window("main")
         .ok_or_else(|| String::from("main window missing"))?;
+    startup::end_phase("primary_window_lookup", None);
 
     // Sidebar vibrancy behind the whole window; the SPA keeps content
     // opaque and lets it show through the sidebar/titlebar chrome only
@@ -168,16 +174,27 @@ fn setup(app: &native::AppHandle) -> Result<(), String> {
         window.vibrancy(NSVisualEffectMaterial::Sidebar, None);
     }
 
+    startup::begin_phase("menu_build", true);
     build_menu(app).map_err(|e| e.to_string())?;
+    startup::end_phase("menu_build", None);
     // SIGTERM (deploy.sh) now asks this app to quit, under a deadline.
     quit::register(app);
 
     // Kick off daemon health-check / install BEFORE restoring windows so
     // daemon startup overlaps primary window framing and never waits on
     // secondary WebViews.
+    startup::begin_phase("daemon_health", true);
     let handle = app.clone();
     tokio::spawn(async move {
-        supervisor::ensure_and_publish(&handle).await;
+        let report = supervisor::ensure_and_publish(&handle).await;
+        startup::end_phase(
+            "daemon_health",
+            Some(if report.healthy {
+                "healthy".into()
+            } else {
+                "offline".into()
+            }),
+        );
     });
 
     // Heartbeat: bounds when a silent death (SIGKILL, memory
@@ -187,14 +204,17 @@ fn setup(app: &native::AppHandle) -> Result<(), String> {
 
     // Frame the primary window immediately and defer secondary window
     // recreation until after the primary window is shown and focused.
+    startup::begin_phase("primary_window_restore", true);
     windows::restore(app);
     // Ensure WKWebView is explicitly first responder so AppKit's text
     // input context routes arrow/function keys to navigation selectors.
     let _ = window.set_focus();
+    startup::end_phase("primary_window_restore", None);
 
     // Menu-bar status icon only (both the assistant bar and the tray
     // popover build lazily on first summon so boot avoids spare
     // WebContent processes).
+    startup::begin_phase("tray_and_companion_init", false);
     tray::init(app);
     // Clipboard history: its store + pasteboard watcher (reads
     // nothing until the person turns it on); the panel builds lazily.
@@ -208,6 +228,24 @@ fn setup(app: &native::AppHandle) -> Result<(), String> {
     // Updates: finish an interrupted install, then (release builds
     // only) check 60 s after launch and every 30 min.
     updater::init(app);
+    // Defer real background indexing & plugin/space warm producers until first
+    // user interaction settles (or the unattended timeout fires) so cold boot
+    // stays responsive (OT-38.07).
+    let _ = startup::schedule_deferred_indexing("plugin-compat-index", || {
+        let _ = updater::update_plugin_compatibility(None);
+    });
+    let warm_app = app.clone();
+    let _ = startup::schedule_deferred_indexing("workspace-index-warm", move || {
+        let _ = updater::update_space_requirements();
+        let _ = warm_app.emit(
+            "otto://indexing-released",
+            serde_json::json!({
+                "released": true,
+                "tasks": ["plugin-compat-index", "workspace-index-warm"]
+            }),
+        );
+    });
+    startup::end_phase("tray_and_companion_init", None);
 
     Ok(())
 }
@@ -265,6 +303,12 @@ fn run_event(app: &crate::native::AppHandle, event: crate::native::RunEvent) {
                 lifecycle::destroyed(&label, remaining);
                 panes::destroyed(app, &label);
                 host_rooms::destroyed(&label);
+                if label.starts_with("room-") || label.starts_with("host-room-") {
+                    let any_room = app.windows().keys().any(|k| {
+                        k != &label && (k.starts_with("room-") || k.starts_with("host-room-"))
+                    });
+                    updater::set_active_call_from_host(app, any_room);
+                }
                 if windows::is_popout(&label) {
                     popout::on_destroyed(&label);
                 }
@@ -432,6 +476,13 @@ fn build_menu(app: &crate::native::AppHandle) -> muda::Result<()> {
         &[
             &PredefinedMenuItem::minimize(None),
             &PredefinedMenuItem::maximize(None),
+            &PredefinedMenuItem::separator(),
+            &crate::menu_item(
+                "recover-offscreen-windows",
+                "Recover Off-Screen Windows",
+                true,
+                None::<&str>,
+            )?,
         ],
     )?;
 

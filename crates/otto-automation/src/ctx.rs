@@ -69,6 +69,11 @@ pub trait AutomationCtx: Send + Sync + 'static {
     fn scheduled_tasks(&self) -> &ScheduledTasksRepo;
     /// Check immediately before each new scheduled agent attempt.
     fn admit_unattended(&self) -> BoxFut<'_, Result<()>>;
+    fn admit_scheduled<'a>(
+        &'a self,
+        workspace_id: &'a str,
+        provider: &'a str,
+    ) -> BoxFut<'a, Result<()>>;
     fn security_scan_tick(&self) -> BoxFut<'_, Result<()>> {
         Box::pin(async { Ok(()) })
     }

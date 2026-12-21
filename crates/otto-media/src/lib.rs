@@ -4,6 +4,8 @@
 //! / Custom HTTP), and Workspace-Confined Asset Export.
 
 pub mod audio;
+pub mod checkpoints;
+pub mod diagnostics;
 pub mod export;
 pub mod gen3d;
 pub mod http;
@@ -2049,6 +2051,418 @@ mod tests {
         assert_eq!(get_json(&app, &voices(&ids[0])).await[0]["id"], "af_forge");
         assert_eq!(get_json(&app, &voices(&ids[1])).await[0]["id"], "af_heart");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn resumes_multistage_3d_job_from_verified_checkpoints_and_reconciles_provider_job_id() {
+        struct CountingStageDriver {
+            valid_glb: Vec<u8>,
+            calls: Mutex<Vec<String>>,
+            fail_rig_once: AtomicBool,
+        }
+
+        #[async_trait]
+        impl Gen3dDriver for CountingStageDriver {
+            async fn generate(
+                &self,
+                req: &Gen3dRequest,
+                _provider: &Media3dProviderRecord,
+                _api_key: Option<&str>,
+                _cancel: &AtomicBool,
+            ) -> Result<Gen3dOutput> {
+                self.calls.lock().unwrap().push(req.pipeline_stage.clone());
+                if req.pipeline_stage == "rig"
+                    && self
+                        .fail_rig_once
+                        .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(Error::Upstream("transient rig worker crash".into()));
+                }
+                let mut bytes = self.valid_glb.clone();
+                bytes.extend_from_slice(req.pipeline_stage.as_bytes());
+                if let Some(pb) = req.poly_budget {
+                    bytes.extend_from_slice(&pb.to_le_bytes());
+                }
+                Ok(Gen3dOutput {
+                    bytes,
+                    format: req.output_format.clone(),
+                    manifest: Some(json!({
+                        "stage": req.pipeline_stage,
+                        "provider_job_id": format!("remote-{}-001", req.pipeline_stage),
+                    })),
+                })
+            }
+
+            async fn test_connection(
+                &self,
+                _provider: &Media3dProviderRecord,
+                _api_key: Option<&str>,
+            ) -> Result<ProviderTestResult> {
+                Ok(ProviderTestResult {
+                    ok: true,
+                    latency_ms: Some(1),
+                    message: "ok".into(),
+                    detected_version: None,
+                    details: None,
+                })
+            }
+        }
+
+        let driver = Arc::new(CountingStageDriver {
+            valid_glb: minimal_glb(),
+            calls: Mutex::new(Vec::new()),
+            fail_rig_once: AtomicBool::new(true),
+        });
+        let (mut ctx, ws_id, _dd, ws_dir, _secrets) = setup_test(false).await;
+        let svc = MediaService::new(
+            ctx.pool.clone(),
+            ctx.data_dir.clone(),
+            Arc::new(MemSecrets::default()),
+            None,
+        )
+        .with_gen3d_driver(driver.clone());
+        ctx.media = Arc::new(svc);
+        let app = api_router(Arc::new(ctx.clone())).layer(Extension(AuthUser(test_user("u1"))));
+
+        // 1. Run generate -> gameready -> rig; rig fails on first attempt after
+        //    generate & gameready complete and persist verified checkpoints.
+        let (st, job) = call_json(
+            &app,
+            Method::POST,
+            "/design/3d/jobs",
+            Some(json!({
+                "workspace_id": ws_id,
+                "provider_id": BUILTIN_OTTO_FORGE_ID,
+                "prompt": "Resumable lantern",
+                "output_format": "glb",
+                "poly_budget": 10000,
+                "seed": 11,
+                "then_stages": ["gameready", "rig"],
+                "export_relative_path": "assets/lantern.glb"
+            })),
+            false,
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{job}");
+        let jid = job["id"].as_str().unwrap().to_string();
+        let failed = wait_job(&app, &jid).await;
+        assert_eq!(failed["status"], "failed", "{failed}");
+        assert_eq!(
+            *driver.calls.lock().unwrap(),
+            vec!["generate", "gameready", "rig"]
+        );
+
+        // Inspect persisted checkpoints via HTTP: generate + gameready are verified.
+        let (st, ledger) = call_json(
+            &app,
+            Method::GET,
+            &format!("/design/3d/jobs/{jid}/checkpoints"),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{ledger}");
+        assert_eq!(
+            ledger["stages"]["generate"]["provider_job_id"],
+            "remote-generate-001"
+        );
+        assert!(ledger["stages"]["gameready"]["output_sha256"].is_string());
+        assert!(ledger["stages"].get("rig").is_none());
+
+        // 2. Resume the interrupted job: generate & gameready are reused without
+        //    calling the driver again; only rig + workspace export execute!
+        driver.calls.lock().unwrap().clear();
+        let (st, resumed) = call_json(
+            &app,
+            Method::POST,
+            &format!("/design/3d/jobs/{jid}/resume"),
+            Some(json!({
+                "provider_job_id": "remote-generate-001",
+                "export_relative_path": "assets/lantern.glb"
+            })),
+            false,
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{resumed}");
+        let rjid = resumed["id"].as_str().unwrap().to_string();
+        let done = wait_job(&app, &rjid).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(*driver.calls.lock().unwrap(), vec!["rig"]);
+        assert_eq!(
+            done["manifest"]["_checkpoints"]["reused_stages"],
+            json!(["generate", "gameready"])
+        );
+        assert!(ws_dir.path().join("assets/lantern.glb").is_file());
+
+        // 3. Reconcile a remote provider job ID explicitly onto an interrupted job,
+        //    then resume with a changed poly_budget so only invalidated stages rerun.
+        let (st, rec_cp) = call_json(
+            &app,
+            Method::POST,
+            &format!("/design/3d/jobs/{jid}/reconcile"),
+            Some(json!({
+                "provider_job_id": "remote-generate-001",
+                "stage": "generate"
+            })),
+            false,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{rec_cp}");
+        assert_eq!(rec_cp["provider_job_id"], "remote-generate-001");
+
+        driver.calls.lock().unwrap().clear();
+        let (st, changed) = call_json(
+            &app,
+            Method::POST,
+            &format!("/design/3d/jobs/{rjid}/resume"),
+            Some(json!({
+                "poly_budget": 4000
+            })),
+            false,
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{changed}");
+        let changed_done = wait_job(&app, changed["id"].as_str().unwrap()).await;
+        assert_eq!(changed_done["status"], "succeeded", "{changed_done}");
+        // Changed poly_budget invalidated generate (and cascaded to gameready & rig).
+        assert_eq!(
+            *driver.calls.lock().unwrap(),
+            vec!["generate", "gameready", "rig"]
+        );
+    }
+
+    #[tokio::test]
+    async fn tts_resumable_reuses_verified_checkpoint_without_double_synthesis() {
+        struct CountingTtsDriver(std::sync::atomic::AtomicUsize);
+
+        #[async_trait]
+        impl TtsDriver for CountingTtsDriver {
+            async fn list_voices(
+                &self,
+                provider: &TtsProviderRecord,
+                _api_key: Option<&str>,
+            ) -> Result<Vec<TtsVoice>> {
+                Ok(vec![TtsVoice {
+                    id: "Samantha".into(),
+                    name: "Samantha".into(),
+                    locale: Some("en_US".into()),
+                    gender: None,
+                    preview_text: None,
+                    provider_id: provider.id.clone(),
+                }])
+            }
+
+            async fn synthesize(
+                &self,
+                req: &TtsSynthRequest,
+                _provider: &TtsProviderRecord,
+                _api_key: Option<&str>,
+            ) -> Result<TtsSynthOutput> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(TtsSynthOutput {
+                    bytes: tiny_wav(),
+                    format: req.format.clone(),
+                    mime: "audio/wav".into(),
+                    duration_ms: Some(12),
+                    visemes: None,
+                })
+            }
+
+            async fn test_connection(
+                &self,
+                _provider: &TtsProviderRecord,
+                _api_key: Option<&str>,
+            ) -> Result<ProviderTestResult> {
+                Ok(ProviderTestResult {
+                    ok: true,
+                    latency_ms: Some(1),
+                    message: "ok".into(),
+                    detected_version: None,
+                    details: None,
+                })
+            }
+        }
+
+        let driver = Arc::new(CountingTtsDriver(std::sync::atomic::AtomicUsize::new(0)));
+        let (ctx, ws_id, _dd, _ws_dir, _secrets) = setup_test(false).await;
+        let svc = MediaService::new(
+            ctx.pool.clone(),
+            ctx.data_dir.clone(),
+            Arc::new(MemSecrets::default()),
+            None,
+        )
+        .with_tts_driver(driver.clone());
+
+        let mk = |text: &str| crate::types::SynthesizeTtsReq {
+            workspace_id: ws_id.clone(),
+            story_id: None,
+            artifact_id: None,
+            provider_id: Some(BUILTIN_MACOS_SAY_ID.into()),
+            voice_id: "Samantha".into(),
+            text: text.into(),
+            speed: Some(1.0),
+            format: Some("wav".into()),
+            title: None,
+            character_name: None,
+            model: None,
+            voice_settings: None,
+        };
+
+        let (_c1, reused1) = svc
+            .synthesize_tts_resumable(mk("Checkpoint voice line"), "u1", true)
+            .await
+            .unwrap();
+        assert!(!reused1);
+        assert_eq!(driver.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Retry with identical inputs reuses verified checkpoint (driver not called twice).
+        let (_c2, reused2) = svc
+            .synthesize_tts_resumable(mk("Checkpoint voice line"), "u1", true)
+            .await
+            .unwrap();
+        assert!(reused2);
+        assert_eq!(driver.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Changed text invalidates checkpoint and runs synthesis once more.
+        let (_c3, reused3) = svc
+            .synthesize_tts_resumable(mk("Changed voice line"), "u1", true)
+            .await
+            .unwrap();
+        assert!(!reused3);
+        assert_eq!(driver.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn resumes_image_preset_job_after_failed_export_with_zero_extra_provider_calls() {
+        use base64::Engine as _;
+        use std::sync::atomic::AtomicUsize;
+
+        struct ImagePresetDriver {
+            valid_glb: Vec<u8>,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl Gen3dDriver for ImagePresetDriver {
+            async fn generate(
+                &self,
+                req: &Gen3dRequest,
+                _provider: &Media3dProviderRecord,
+                _api_key: Option<&str>,
+                _cancel: &AtomicBool,
+            ) -> Result<Gen3dOutput> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut bytes = self.valid_glb.clone();
+                bytes.extend_from_slice(b"img-preset-out");
+                Ok(Gen3dOutput {
+                    bytes,
+                    format: req.output_format.clone(),
+                    manifest: Some(json!({
+                        "provider_job_id": "remote-img-preset-77",
+                    })),
+                })
+            }
+
+            async fn test_connection(
+                &self,
+                _provider: &Media3dProviderRecord,
+                _api_key: Option<&str>,
+            ) -> Result<ProviderTestResult> {
+                Ok(ProviderTestResult {
+                    ok: true,
+                    latency_ms: Some(1),
+                    message: "ok".into(),
+                    detected_version: None,
+                    details: None,
+                })
+            }
+        }
+
+        let driver = Arc::new(ImagePresetDriver {
+            valid_glb: minimal_glb(),
+            calls: AtomicUsize::new(0),
+        });
+        let (mut ctx, ws_id, _dd, ws_dir, _secrets) = setup_test(false).await;
+        let svc = MediaService::new(
+            ctx.pool.clone(),
+            ctx.data_dir.clone(),
+            Arc::new(MemSecrets::default()),
+            None,
+        )
+        .with_gen3d_driver(driver.clone());
+        ctx.media = Arc::new(svc);
+        let app = api_router(Arc::new(ctx.clone())).layer(Extension(AuthUser(test_user("u1"))));
+
+        // Pre-create a regular file at `assets` so initial export to `assets/hero.glb` fails!
+        std::fs::write(ws_dir.path().join("assets"), b"blocking-file").unwrap();
+
+        let ref_img_b64 = base64::engine::general_purpose::STANDARD
+            .encode(b"\x89PNG\r\n\x1a\nfake-reference-image-bytes");
+
+        // 1. Start an image + preset job with auto_save_artifact=false and export_relative_path.
+        //    Generation finishes (1 provider call), checkpoint is persisted, export fails!
+        let (st, job) = call_json(
+            &app,
+            Method::POST,
+            "/design/3d/jobs",
+            Some(json!({
+                "workspace_id": ws_id,
+                "provider_id": BUILTIN_OTTO_FORGE_ID,
+                "image_b64": ref_img_b64,
+                "image_mime": "image/png",
+                "preset": "low_poly_prop",
+                "output_format": "glb",
+                "auto_save_artifact": false,
+                "export_relative_path": "assets/hero.glb"
+            })),
+            false,
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{job}");
+        let jid = job["id"].as_str().unwrap().to_string();
+        let failed = wait_job(&app, &jid).await;
+        assert_eq!(failed["status"], "failed", "{failed}");
+        assert!(failed["exported_path"].is_null());
+        assert_eq!(driver.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Remove the blocking file so export can now succeed.
+        std::fs::remove_file(ws_dir.path().join("assets")).unwrap();
+
+        // 2. Default resume (empty body: no image re-upload, no params, no export path)
+        //    MUST restore preset params + image SHA + requested_export_path, make ZERO
+        //    additional provider calls, and complete the pending export!
+        let (st, resumed) = call_json(
+            &app,
+            Method::POST,
+            &format!("/design/3d/jobs/{jid}/resume"),
+            Some(json!({ "provider_job_id": "remote-img-preset-77" })),
+            false,
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{resumed}");
+        let rjid = resumed["id"].as_str().unwrap().to_string();
+        let done = wait_job(&app, &rjid).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(
+            driver.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "resuming interrupted export of image/preset job must make ZERO additional provider calls"
+        );
+        assert_eq!(done["exported_path"], "assets/hero.glb");
+        assert!(ws_dir.path().join("assets/hero.glb").exists());
+
+        // 3. Resuming directly without a workspace_root when an export destination is pending
+        //    must explicitly report the missing destination error instead of silently skipping.
+        let missing_ws_err = ctx
+            .media
+            .resume_3d_job(
+                &jid,
+                crate::checkpoints::ResumeMedia3dJobReq::default(),
+                "u1",
+                None,
+            )
+            .await;
+        assert!(missing_ws_err.is_err());
     }
 
     mod audio_flows;

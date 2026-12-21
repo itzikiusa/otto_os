@@ -12,6 +12,13 @@ export interface BuildReference {
   stage: string;
   anchor?: { line: number; offset: number };
   origin?: string;
+  /** Optional failed assertion location to open directly in a revision-pinned source viewer (OT-25.07). */
+  assertion?: {
+    path: string;
+    line: number;
+    column?: number;
+    message?: string;
+  };
 }
 
 export function fullRevision(raw?: string): string | null {

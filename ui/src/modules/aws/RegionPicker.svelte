@@ -17,6 +17,7 @@
   }
   let { account, service, region = $bindable(), allowAll = false }: Props = $props();
 
+  let origin = $state('Account default');
   const key = (a: AwsAccount) => `otto.aws.region.${a.id}.${service}`;
 
   // Restore once per mount (AwsPage remounts the view per account + service).
@@ -25,7 +26,10 @@
       void aws.loadRegions();
       try {
         const saved = localStorage.getItem(key(account));
-        if (saved && (saved !== ALL_REGIONS || allowAll)) region = saved;
+        if (saved && (saved !== ALL_REGIONS || allowAll)) {
+          region = saved;
+          origin = 'Last used for this service';
+        }
       } catch {
         // storage blocked (private window / preview) — keep the default
       }
@@ -34,6 +38,7 @@
 
   function pick(v: string): void {
     region = v;
+    origin = v === account.region ? 'Account default' : 'Selected for this service';
     try {
       if (v === account.region) localStorage.removeItem(key(account));
       else localStorage.setItem(key(account), v);
@@ -44,12 +49,12 @@
 </script>
 
 <label class="sel">
-  <span class="lbl">Region</span>
+  <span class="lbl" title={`${origin} · ${account.name} · account default ${account.region}`}>Region</span>
   {#if aws.regions.length}
-    <select value={region} onchange={(e) => pick((e.currentTarget as HTMLSelectElement).value)} aria-label="Region" title="Region">
+    <select value={region} onchange={(e) => pick((e.currentTarget as HTMLSelectElement).value)} aria-label="Region" title={`${origin} · ${account.name} · account default ${account.region}`}>
       {#if allowAll}<option value={ALL_REGIONS}>All enabled regions</option>{/if}
       {#each aws.regions as r (r.code)}
-        <option value={r.code}>{r.code}{r.code === account.region ? ' (default)' : ''}</option>
+        <option value={r.code}>{r.code}{r.code === account.region ? ' (account default)' : r.code === region ? ' (service)' : ''}</option>
       {/each}
     </select>
   {:else}

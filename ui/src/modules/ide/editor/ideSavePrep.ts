@@ -32,6 +32,18 @@ export async function saveEditorFile(
 ): Promise<boolean> {
   const tab = requestedTab(host, path);
   if (!tab) return false;
+  if (host.target.kind === 'ssh' && host.target.connection_id) {
+    const recMod = await import('../store/ideRemoteRecoveryState.svelte').catch(() => null);
+    const guard = recMod?.ideRemoteRecovery.isRemoteWriteBlocked(host.target.connection_id, tab.path);
+    if (guard?.blocked) {
+      if (!opts.silent) {
+        const toastMod = await import('../../../lib/toast.svelte').catch(() => null);
+        toastMod?.toasts.error('Remote save blocked', guard.reason ?? 'Verify SSH host identity before overwriting.');
+        recMod?.ideRemoteRecovery.openModalForPlan(tab.path);
+      }
+      return false;
+    }
+  }
   if (!opts.silent && tab.path === host.activePath && !tab.loading && !tab.readOnly && !tab.error && !tab.crashRecovery) {
     const active = () => host.activePath === tab.path && host.tabs.includes(tab);
     if (idePreferences.current.eslintFixOnSave) {

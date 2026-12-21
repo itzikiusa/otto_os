@@ -730,6 +730,7 @@ async fn a_server_bound_approval_needs_approve_access_on_the_server() {
                             children: None,
                             grantable_operations: vec![],
                             credential_connection_id: None,
+                            metadata: None,
                         }],
                     },
                     current.revision,
@@ -1211,6 +1212,7 @@ async fn an_enforced_audit_page_and_stats_read_the_caller_once() {
             children,
             grantable_operations: vec![],
             credential_connection_id: None,
+            metadata: None,
         };
         access
             .put_policy(

@@ -18,15 +18,14 @@ export interface ArgoLive {
 }
 
 const TTL_MS = 30_000;
-let cache: { at: number; value: Promise<{ connection: ArgoCdConnection; apps: ArgoCdApp[] }[]> } | null = null;
+let cache: { at: number; value: Promise<{ connection: ArgoCdConnection; apps: ArgoCdApp[]; failed?: boolean }[]> } | null = null;
 
-/** Every connection's applications (a connection that fails to answer is left out). */
-function allApps(): Promise<{ connection: ArgoCdConnection; apps: ArgoCdApp[] }[]> {
+/** Every connection's applications (failed connections retain an empty list and a flag). */
+function allApps(): Promise<{ connection: ArgoCdConnection; apps: ArgoCdApp[]; failed?: boolean }[]> {
   if (cache && Date.now() - cache.at < TTL_MS) return cache.value;
   const value = argocdApi
     .listConnections()
-    .then((conns) => Promise.all(conns.map((connection) => argocdApi.apps(connection.id).then((apps) => ({ connection, apps }), () => null))))
-    .then((rows) => rows.filter((r) => r !== null));
+    .then((conns) => Promise.all(conns.map((connection) => argocdApi.apps(connection.id).then((apps) => ({ connection, apps }), () => ({ connection, apps: [], failed: true })))));
   cache = { at: Date.now(), value };
   value.catch(() => (cache = null));
   return value;
@@ -94,4 +93,68 @@ export async function openInArgoCd(name: string, connectionId?: string): Promise
   if (!hit) return false;
   argoOpen.open({ connection: hit.connection.id, app: hit.app.name, ns: hit.app.app_namespace });
   return true;
+}
+
+/** Resolve presets without guessing across duplicate names or treating an
+ * unavailable connection as proof an app was deleted. */
+export async function envReport(rows: readonly (EnvRowLike & { name: string; branch: string; path: string })[]) {
+  const all = await allApps();
+  const down = all.filter(r => r.failed).map(r => r.connection.name);
+  const apps = all.flatMap(({connection,apps}) => apps.map(app => ({ connection, app, version:appVersion(app) })));
+  const states = new Map<string, ArgoLive>();
+  const notes: string[] = [];
+  const clusters = new Map<string,string[]>();
+  for (const row of rows) {
+    const name = row.argocd_app;
+    if (!name) continue;
+    const hits = apps.filter(x => x.app.name === name);
+    if (down.length) notes.push(row.name + ' · incomplete refresh on ' + down.join(', '));
+    if (hits.length !== 1) {
+      if (hits.length) notes.push(row.name + ' · multiple applications named ' + name);
+      else if (!down.length) {
+        const aliases = apps.filter(x => x.app.previous_names?.includes(name));
+        if (aliases.length === 1) {
+          notes.push(row.name + ' · ' + name + ' was renamed to ' + aliases[0].app.name + ' according to Argo metadata. Check the preset.');
+          continue;
+        }
+        const candidates = apps.filter(x => x.app.target_revision === row.branch && !!x.app.target_revision &&
+          x.app.path && x.app.path === row.path);
+        notes.push(row.name + ' · ' + name + ' missing or renamed. Check the preset' +
+          (candidates.length === 1 ? ' · same path and branch as ' + candidates[0].app.name : ''));
+      }
+      continue;
+    }
+    const hit = hits[0];
+    states.set(row.name, hit);
+    const d = hit.app.destination;
+    const server = d.server?.replace(/\/$/,'');
+    // In-cluster and named destinations have meaning only on that server.
+    const key = server && server !== 'https://kubernetes.default.svc' ? server
+      : server || d.name ? JSON.stringify([hit.connection.id, server, d.name]) : undefined;
+    if (key) clusters.set(key,[...(clusters.get(key) ?? []),row.name]);
+  }
+  for (const group of clusters.values()) if (group.length > 1) notes.push('Shared cluster · ' + group.join(', '));
+  return {notes, cell: (r: EnvRowLike & {name:string}) => liveState(r, states.get(r.name))};
+}
+
+/** Only relate deployments from the same source at the same full revision.
+ * Use the last preceding staging deployment for each production event. */
+export async function promotionHistory(from:string, to:string) {
+  const all = await allApps();
+  if (all.some(c => c.failed)) throw new Error('Refresh all Argo CD connections before comparing history.');
+  async function read(name:string) {
+    const hits = all.flatMap(({connection,apps}) => apps.filter(a=>a.name===name).map(a=>({connection:connection.id,app:name,ns:a.app_namespace})));
+    if (hits.length !== 1) throw new Error('Check the linked application name for ' + name);
+    return argocdApi.app(hits[0]);
+  }
+  const [left,right] = await Promise.all([read(from),read(to)]);
+  if (!left.repo || left.repo !== right.repo || left.name === right.name) return null;
+  for (const target of right.history) {
+    if (!/^[0-9a-f]{40}$/i.test(target.revision)) continue;
+    const end = Date.parse(target.deployed_at ?? '');
+    const source = left.history.find(h => h.revision === target.revision &&
+      (h.source?.repo ?? left.repo) === (target.source?.repo ?? right.repo) && Date.parse(h.deployed_at ?? '') <= end);
+    if (source) return {revision:target.revision, from:source.id, to:target.id, minutes:Math.round((end-Date.parse(source.deployed_at!))/60000)};
+  }
+  return null;
 }

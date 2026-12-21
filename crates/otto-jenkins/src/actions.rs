@@ -78,6 +78,147 @@ pub async fn abort(c: &JenkinsClient, job: &str, number: u64) -> JResult<()> {
     Ok(())
 }
 
+/// Outcome of cancelling a queued Jenkins item by queue ID (OT-25.27),
+/// explicitly surfacing the race where an executor already started the build
+/// before `queue/cancelItem` arrived.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum QueueCancelOutcome {
+    /// The queued item was cleanly removed before it started executing.
+    Cancelled {
+        queue_id: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        task: Option<String>,
+    },
+    /// Race handled: the queued item had already started executing as a build
+    /// before cancellation arrived. Callers can navigate to or abort `build_number`.
+    AlreadyStarted {
+        queue_id: u64,
+        task: String,
+        build_number: u64,
+        abort_available: bool,
+        message: String,
+    },
+    /// The queued item was already cancelled prior to this request.
+    AlreadyCancelled {
+        queue_id: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        task: Option<String>,
+    },
+    /// Unconfirmed cancellation: the probe still shows the item queued with
+    /// `cancelled=false` and no build number yet (OT-25.27).
+    StillQueued {
+        queue_id: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        task: Option<String>,
+        message: String,
+    },
+    /// Cancellation could not be confirmed (e.g. 404 on cancel and unavailable probe).
+    PendingRecheck {
+        queue_id: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        task: Option<String>,
+        message: String,
+    },
+}
+
+/// Classify a queue item's post-cancel state after `POST queue/cancelItem`.
+pub fn classify_queue_cancel_race(
+    queue_id: u64,
+    post_succeeded: bool,
+    state: Option<&crate::nodes::QueueState>,
+) -> QueueCancelOutcome {
+    if let Some(st) = state {
+        if let Some(build_number) = st.build_number {
+            let task = st.item.task.clone();
+            let message = format!(
+                "Queue item #{queue_id} ({task}) already started as build #{build_number}; abort the running build instead."
+            );
+            return QueueCancelOutcome::AlreadyStarted {
+                queue_id,
+                task,
+                build_number,
+                abort_available: true,
+                message,
+            };
+        }
+        let task = (!st.item.task.is_empty()).then(|| st.item.task.clone());
+        if st.cancelled {
+            return if post_succeeded {
+                QueueCancelOutcome::Cancelled { queue_id, task }
+            } else {
+                QueueCancelOutcome::AlreadyCancelled { queue_id, task }
+            };
+        }
+        // Item is still queued (`cancelled == false` and no `build_number`):
+        // NEVER claim Cancelled — report StillQueued so the caller rechecks.
+        let who = task
+            .as_deref()
+            .map(|t| format!(" ({t})"))
+            .unwrap_or_default();
+        return QueueCancelOutcome::StillQueued {
+            queue_id,
+            task,
+            message: format!(
+                "Queue item #{queue_id}{who} still appears queued (cancellation not yet confirmed); recheck queue status."
+            ),
+        };
+    }
+    if post_succeeded {
+        QueueCancelOutcome::Cancelled {
+            queue_id,
+            task: None,
+        }
+    } else {
+        QueueCancelOutcome::PendingRecheck {
+            queue_id,
+            task: None,
+            message: format!(
+                "Queue item #{queue_id} returned 404 and its status could not be confirmed; recheck queue and recent builds."
+            ),
+        }
+    }
+}
+
+/// Cancel a queued Jenkins item by its queue ID (`POST queue/cancelItem?id=<id>`),
+/// probing `queue/item/<id>` afterwards (with one bounded recheck if still queued)
+/// so the race where an executor already started the build returns
+/// [`QueueCancelOutcome::AlreadyStarted`] and an unconfirmed cancel returns
+/// [`QueueCancelOutcome::StillQueued`] instead of falsely claiming success (OT-25.27).
+pub async fn cancel_queue_item(c: &JenkinsClient, queue_id: u64) -> JResult<QueueCancelOutcome> {
+    let post_res = c
+        .post_form(&format!("queue/cancelItem?id={queue_id}"), &[])
+        .await;
+    let post_ok = match post_res {
+        Ok(_) | Err(JenkinsError::Redirected(_)) => true,
+        // Jenkins returns 404 (or occasionally 500/409) when the item already
+        // left the queue to start executing or was already cancelled.
+        Err(JenkinsError::NotFound(_)) => false,
+        Err(e) => return Err(e),
+    };
+    let mut state = match crate::nodes::queue_item(c, queue_id).await {
+        Ok(s) => Some(s),
+        Err(JenkinsError::NotFound(_)) if post_ok => None,
+        Err(e) if !post_ok => return Err(e),
+        Err(_) => None,
+    };
+    // Bounded recheck when the first probe still reports `cancelled=false` without a build number.
+    if state
+        .as_ref()
+        .is_some_and(|st| !st.cancelled && st.build_number.is_none())
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        if let Ok(rechecked) = crate::nodes::queue_item(c, queue_id).await {
+            state = Some(rechecked);
+        }
+    }
+    Ok(classify_queue_cancel_race(
+        queue_id,
+        post_ok,
+        state.as_ref(),
+    ))
+}
+
 /// Rebuild `number` the way Jenkins' own Rebuild button does
 /// (`{build}/replay/rebuild`, workflow-cps: every Pipeline has it and it needs
 /// only Job/Build): the same script and the same parameters, passwords
@@ -256,5 +397,74 @@ mod tests {
         let rebuild = parse_replay_page(r#"<form method="POST" name="rebuild" action="rebuild">"#);
         assert!(!rebuild.can_replay);
         assert_eq!(html_unescape("a & b &bogus; &#x41;"), "a & b &bogus; A");
+    }
+
+    #[test]
+    fn queue_cancel_race_classification_distinguishes_started_vs_cancelled() {
+        let started_state = crate::nodes::QueueState {
+            item: crate::nodes::QueueItem {
+                id: 91,
+                task: "team/payments".into(),
+                why: None,
+                blocked: false,
+                stuck: false,
+                in_queue_since: 1_700_000_000_000,
+            },
+            cancelled: false,
+            build_number: Some(142),
+        };
+        let race = classify_queue_cancel_race(91, false, Some(&started_state));
+        assert_eq!(
+            race,
+            QueueCancelOutcome::AlreadyStarted {
+                queue_id: 91,
+                task: "team/payments".into(),
+                build_number: 142,
+                abort_available: true,
+                message: "Queue item #91 (team/payments) already started as build #142; abort the running build instead.".into(),
+            }
+        );
+
+        let clean_state = crate::nodes::QueueState {
+            item: started_state.item.clone(),
+            cancelled: true,
+            build_number: None,
+        };
+        assert_eq!(
+            classify_queue_cancel_race(91, true, Some(&clean_state)),
+            QueueCancelOutcome::Cancelled {
+                queue_id: 91,
+                task: Some("team/payments".into()),
+            }
+        );
+        assert_eq!(
+            classify_queue_cancel_race(91, false, Some(&clean_state)),
+            QueueCancelOutcome::AlreadyCancelled {
+                queue_id: 91,
+                task: Some("team/payments".into()),
+            }
+        );
+
+        // 404 + probe showing cancelled=false without a build_number must NOT claim Cancelled.
+        let still_queued = crate::nodes::QueueState {
+            item: started_state.item.clone(),
+            cancelled: false,
+            build_number: None,
+        };
+        let sq = classify_queue_cancel_race(91, false, Some(&still_queued));
+        assert!(
+            matches!(sq, QueueCancelOutcome::StillQueued { queue_id: 91, .. }),
+            "expected StillQueued, got {sq:?}"
+        );
+
+        // 404 + no probe state must return PendingRecheck, not Cancelled.
+        let unknown = classify_queue_cancel_race(91, false, None);
+        assert!(
+            matches!(
+                unknown,
+                QueueCancelOutcome::PendingRecheck { queue_id: 91, .. }
+            ),
+            "expected PendingRecheck, got {unknown:?}"
+        );
     }
 }

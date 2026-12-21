@@ -7,6 +7,15 @@ export interface StagedTaskDraft {
   prompt: string;
 }
 
+export function hasTaskDraft(): boolean {
+  try {
+    const raw = sessionStorage.getItem(KEY);
+    return !!raw && safeJsonParseObject<{target?:unknown}>(raw,{}).target === 'scheduled_task';
+  } catch {
+    return false;
+  }
+}
+
 export function takeStagedTaskDraft(): StagedTaskDraft | null {
   try {
     const raw = sessionStorage.getItem(KEY);

@@ -20,6 +20,14 @@
   import { copyWithToast } from '../../lib/clipboard';
   // Dialogs & on-demand panels: off the workbench's first paint.
   const MultiRunLazy = lazyComponent(() => import('./MultiRunDialog.svelte'));
+  const PgWorkspaceLazy = lazyComponent(() => import('./PgWorkspace.svelte'));
+  let pgWorkspace = $state.raw<{ mode: 'measure' | 'transaction'; initial: string; target: ReturnType<typeof captureTarget> } | null>(null);
+  function openPgWorkspace(mode: 'measure' | 'transaction') {
+    const active = queryVars.filter(n => !tab.vars[n]?.skip);
+    const values = Object.fromEntries(active.map(n => [n, renderVar(tab.vars[n] ?? defaultVarSpec(), splitMode)]));
+    const sql = currentStatement();
+    pgWorkspace = { mode, initial: active.length ? substituteVars(sql, values, splitMode) : sql, target: captureTarget() };
+  }
   const PlanViewLazy = lazyComponent(() => import('./PlanView.svelte'));
   const QueryBuilderLazy = lazyComponent(() => import('./QueryBuilder.svelte'));
   const VarsPromptLazy = lazyComponent(() => import('./VarsPrompt.svelte'));
@@ -353,7 +361,6 @@
     });
     database.switchTab(database.activeTab); // same-index no-op → persists tabs
   }
-
   // Tab strip right-click: pin/unpin, rename, close / close others / close to the right / close all.
   function tabMenu(e: MouseEvent, i: number, t: QueryTab): void {
     const anyPinned = database.tabs.some((x) => x.pinned);
@@ -373,7 +380,6 @@
       { label: 'Reopen closed tab', hint: '⇧⌥⌘W', disabled: closedTabCount(database.selectedConnId ?? '') === 0, action: reopenClosedTab },
     ]);
   }
-
   // Word boundary the completion replaces (identifiers, incl. dotted prefixes).
   const TOKEN_RE = /[\w$.]*$/;
   /** Quiet time after the last keystroke before a completion request goes out
@@ -388,7 +394,6 @@
   function inInertNode(state: EditorState, pos: number): boolean {
     return isInertAt(state, pos, database.queryLanguage === 'mongo');
   }
-
   /**
    * The span sent to the daemon: the top-level statement around the cursor
    * (lang-sql `Statement`, JS `ExpressionStatement`; the line for redis),
@@ -422,7 +427,6 @@
     }
     return { from, to };
   }
-
   // Server-driven completion source. Each query waits COMPLETION_DELAY_MS, then
   // asks the daemon once. It is NOT aborted by ordinary typing (no
   // `onDocChange`): CodeMirror keeps a pending query alive while the word grows
@@ -451,7 +455,6 @@
     // An explicit Ctrl-Space still completes there (a column name inside a
     // Mongo `$expr` string, a dynamic-SQL string, a mis-tokenized region).
     if (!ctx.explicit && (/^\d/.test(word) || inInertNode(ctx.state, ctx.pos))) return null;
-
     // Where the accepted completion is inserted, and what text the popup filters
     // against. A leading qualifier is NOT part of the identifier, so only the
     // segment after the last dot is replaced/matched (the qualifier stays, labels
@@ -470,7 +473,6 @@
         if (dot >= 0) from = before.from + dot + 1;
       }
     }
-
     const { state, pos } = ctx;
     return new Promise((resolve) => {
       inflight?.abort();
@@ -484,9 +486,19 @@
         // Text after the cursor lets the server resolve the FROM table list even
         // when the cursor sits in the SELECT list before it.
         const suffix = state.sliceDoc(pos, span.to);
-        const { items, truncated } = await database.complete(prefix, suffix, undefined, ac.signal);
+        const schema = database.schemaRoot;
+        const issued = captureTarget();
+        const valid = database.completions.capture(issued.conn?.id ?? '');
+        const current = () => {
+          if (!issued.current()) return false;
+          if (valid() && schema === database.schemaRoot && !database.schemaLoading) return true;
+          toasts.info('Schema changed', 'Discarded an outdated suggestion. Refresh the schema and try again.');
+          return false;
+        };
+        const { items, truncated } = valid() ? await database.complete(prefix, suffix, undefined, ac.signal) : {items:[], truncated:false};
         if (inflight === ac) inflight = null;
-        const options = [...(word ? snippetCompletions(database.savedQueries) : []), ...toCompletions(items)];
+        if (ac.signal.aborted || !issued.current()) return resolve(null);
+        const options = [...(word ? snippetCompletions(database.savedQueries) : []), ...(items.length && current() ? toCompletions(items, current) : [])];
         if (ac.signal.aborted || options.length === 0) {
           resolve(null);
           return;
@@ -502,7 +514,6 @@
       ctx.addEventListener('abort', () => ac.abort());
     });
   }
-
   const DDL_STMT_RE = /^\s*(?:CREATE|ALTER|DROP|RENAME|TRUNCATE)\b/i;
   function runAndTrack(sql?: string, transient = false): void {
     const connId = database.selectedConnId;
@@ -513,7 +524,6 @@
       if (DDL_STMT_RE.test(sql ?? tab.statement)) database.objects?.invalidateCache?.(connId);
     });
   }
-
   // Substitute query-level variables into `base` and execute it (transient — never overwrites the tab).
   function execBase(base: string): void {
     if (!canQuery) return;
@@ -533,7 +543,6 @@
       runAndTrack(finalSql, true);
     });
   }
-
   const canQuery = $derived(!!database.selectedConnId && ['db_query','db_data','db_schema'].some(op=>resourceAccess.can('connection',database.selectedConnId!,op,'database','edit',databaseAccessChild(database.activeDb))));
   // Why Run is disabled — a disabled button must say why (the normal tooltip
   // describes what Run WOULD do, which reads as a dead button here).
@@ -563,7 +572,6 @@
     execBase(stmt);
   }
   const currentStatement = (): string => visual ? tab.statement : editorSel.text.trim() ? editorSel.text : statementAtCursor(tab.statement, editorSel.cursor, splitMode);
-
   // Run the WHOLE buffer as one multi-statement batch (the backend splits it and
   // returns one result set per statement — the grid shows a result switcher).
   const stmtCount = $derived(analysis.count);
@@ -574,7 +582,6 @@
     if (!canQuery) return;
     execBase(tab.statement);
   }
-
   // "Run on…": the selection (else the whole buffer) on several targets and/or
   // once per placeholder value — MultiRunDialog owns the whole flow.
   let multiRun = $state.raw<{ statement: string } | null>(null);
@@ -582,7 +589,6 @@
     if (!canQuery || !hasStatement) return;
     multiRun = { statement: editorSel.text.trim() ? editorSel.text : tab.statement };
   }
-
   // Workbench "Send to → Database — Run on…": once this connection can query,
   // open the parked script in a NEW tab with its placeholder values and show
   // the Run on… sheet (setup stage — nothing runs without the user).
@@ -598,17 +604,14 @@
       multiRun = { statement: p.statement };
     });
   });
-
   // Draggable per-tab split between editor and results.
   const perTabH = new Map<number, number>();
   let editorH = $state(240);
   let resizing = $state(false);
   // Height to restore when collapsing the maximize toggle.
   let prevEditorH = $state(0);
-
   /** Fraction of the pane the editor gets before a tab has any result. */
   const UNRUN_FRACTION = 0.85;
-
   function defaultEditorH(hasResult: boolean): number {
     const max = maxEditorH();
     if (!hasResult) return max;
@@ -618,9 +621,9 @@
     // gets up to ~42% of the window.
     const lines = (tab?.statement ?? '').split('\n').length;
     const fit = 56 + Math.min(lines, 30) * 19;
-    return Math.max(132, Math.min(max, Math.round(vh * 0.42), fit));
+    // Preserve four visible lines for short queries and return 32 px to the grid.
+    return Math.max(100, Math.min(max, Math.round(vh * 0.42), fit));
   }
-
   // Adopt this tab's remembered height whenever the active tab changes, and
   // shrink the editor off its "nothing to show yet" size the first time the tab
   // RUNS — not when its result lands. Shrinking on arrival moved the whole
@@ -648,7 +651,6 @@
       lastHadResult = false;
     }
   });
-
   function loadEditorH(hasResult: boolean): number {
     if (!hasResult) return defaultEditorH(false);
     try {
@@ -684,7 +686,6 @@
       /* ignore */
     }
   }
-
   function persistEditorH(): void {
     // Per-tab in memory (the tab itself is session state), plus one global
     // fallback on disk so a fresh tab opens at a size you already liked.
@@ -740,7 +741,6 @@
   function toggleMaxEditor(): void {
     toggleExpand();
   }
-
   // ── Save query ──────────────────────────────────────────────────────────
   let saving = $state.raw<QueryTab | null>(null);
   let saveName = $state('');
@@ -778,9 +778,7 @@
       if (saved) { saving = null; saveName = ''; }
     } finally { savePending = false; }
   }
-
   const canEdit = $derived(ws.myRole !== 'viewer');
-
   // ── DB Assistant entry point ─────────────────────────────────────────────────
   // ONE "Ask AI" button. Its menu picks the assistant's task — draft a query
   // from English (`nl`), a free-form question (`ask`), or explain / optimize
@@ -848,6 +846,13 @@
         action: openMultiRun,
       },
     ];
+    if (database.selectedConn?.kind === 'postgres' && !database.isGuarded && !tab.mask &&
+      resourceAccess.get('connection', database.selectedConn.id)?.mode === 'legacy') {
+      items.push(
+        { label: 'Compare estimated and measured plans…', icon: 'eye', disabled: !canQuery || !hasStatement || tab.running, action: () => openPgWorkspace('measure') },
+        { label: 'Open transaction editor…', icon: 'clock', disabled: !canQuery || tab.running, action: () => openPgWorkspace('transaction') },
+      );
+    }
     if (database.capabilities?.explain !== false) {
       items.push({
         label: 'Query plan (EXPLAIN)',
@@ -919,7 +924,6 @@
       if (editorBar.cur === bar) editorBar.cur = null;
     };
   });
-
   // Keep both surfaces mounted so switching away preserves the cursor,
   // undo history, filters and scroll. A fresh tab always opens for writing.
   const hasResult = $derived(!!tab.result || !!tab.error);
@@ -936,7 +940,6 @@
       resultsOpen = output;
     }
   });
-
   // Scroll only the tab rail. scrollIntoView also moves outer panes when
   // the keyboard is up and the selected tab sits outside the visual viewport.
   $effect(() => {
@@ -956,7 +959,6 @@
   // A first Explain is itself the output. The idle grid's empty-state sizing
   // must not compete with it; real rows/errors/loading still share the pane.
   const planOnly = $derived(planShown && !tab.result && !tab.error && !tab.running);
-
   // ── Keyboard shortcuts (active only while the DB query view owns focus) ───────
   // Registered on window but gated to fire only when focus is inside this editor
   // (or nowhere), so they never hijack another module's inputs. The component is
@@ -981,14 +983,12 @@
     { keys: '⇧⌥⌘W', label: 'Reopen closed tab' },
     { keys: '⌥⌘V', label: 'Paste from Otto clipboard history' },
   ];
-
   function switchRelative(dir: 1 | -1): void {
     const n = database.tabs.length;
     if (n < 2) return;
     const cur = database.activeTab;
     database.switchTab(dir === 1 ? (cur + 1) % n : (cur - 1 + n) % n);
   }
-
   function handleShortcut(e: KeyboardEvent): void {
     const cmd = e.metaKey || e.ctrlKey; // ⌘ on macOS, Ctrl elsewhere
     // Letter chords match on e.code (physical key) so macOS Option-key character
@@ -1085,7 +1085,6 @@
       switchRelative(-1);
     }
   }
-
   $effect(() => {
     const onKey = (e: KeyboardEvent): void => {
       const ae = document.activeElement;
@@ -1101,7 +1100,6 @@
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
   });
-
   // ── Shortcuts popover (⌨) ─────────────────────────────────────────────────────
   let shortcutsOpen = $state(false);
   let kbdWrapEl = $state<HTMLElement | null>(null);
@@ -1158,7 +1156,10 @@
     return () => window.removeEventListener('resize', clamp);
   });
 </script>
-
+{#if pgWorkspace && pgWorkspace.target.current() && !tab.mask}
+  <LazyMount lazy={PgWorkspaceLazy} what="the PostgreSQL editor" quiet onerror={() => (pgWorkspace = null)}
+    props={{ mode: pgWorkspace.mode, initial: pgWorkspace.initial, onclose: () => (pgWorkspace = null) }} />
+{/if}
 <div class="query-editor" bind:this={rootEl}>
   <div class="qe-tabs scroll-thin" class:single={database.tabs.length === 1} style:--columns={database.tabs.length}>
     <div class="qe-tablist" role="tablist" aria-label="Query tabs"><!-- ui-guards: allow — closable document tabs with drag and rename -->
@@ -1265,7 +1266,6 @@
       <Icon name="plus" size={12} />
     </button>
   </div>
-
   {#if shortcutsOpen}
     <!-- Opened from the header's ⋯ (Keyboard shortcuts): a reference card,
          not a menu, pinned to the editor's top end. -->
@@ -1281,7 +1281,6 @@
       </div>
     </div>
   {/if}
-
   {#if queryVars.length > 0}
     <div class="qe-vars" bind:this={varsBarEl}>
       <Icon name="tag" size={12} />
@@ -1337,7 +1336,6 @@
       </div>
     </div>
   {/if}
-
   {#if isMongoshScript}
     <div class="qe-script" class:missing={mongoshInfo?.available === false || mongoshProbeError !== null} data-testid="mongosh-script-bar">
       <Icon name="zap" size={12} />
@@ -1370,7 +1368,6 @@
       {/if}
     </div>
   {/if}
-
   {#if saving === tab}
     <div class="save-bar">
       <input dir="auto" aria-label="Query name"
@@ -1394,7 +1391,6 @@
       <button class="btn small" onclick={() => (saving = null)}>Cancel</button>
     </div>
   {/if}
-
   {#if viewport.navDrawer && output}
     <div class="desk-modes" role="group" aria-label="Query panes">
       <button class="qe-acc-head" onclick={() => { editorOpen = !editorOpen; if (!editorOpen) resultsOpen = true; }}
@@ -1442,7 +1438,6 @@
     />
     </div>
   </div>
-
   <!-- A focusable separator is the ARIA window-splitter widget (paneResizer adds ↑/↓, Home/End). -->
   <div
     class="qe-splitter"
@@ -1459,7 +1454,6 @@
     <span class="qe-grip"></span>
     <span class="resize-label">Resize</span>
   </div>
-
   <div class="qe-results" class:qe-collapsed={viewport.navDrawer && !resultsOpen}>
     {#if planShown && database.queryPlan}
       <div class="qe-plan" class:standalone={planOnly}>
@@ -1470,6 +1464,13 @@
          or the error (err_statement) — never the live buffer: the grid, ErrorPanel and "Ask
          AI to fix" describe what RAN (the buffer re-ran the grid's effects per keystroke). -->
     {#if !planOnly}
+      {#if tab.stopNotice}
+        <div class="run-notice">{tab.stopNotice.message}
+          <button class="btn small ghost" onclick={() => (tab.stopNotice = undefined)}>Dismiss</button>
+        </div>
+      {:else if tab.running && !tab.mask && tab.pending?.sql && tab.pending.sql !== tab.statement}
+        <details class="run-notice"><summary>Running a different query revision</summary><code dir="ltr">{tab.pending.sql}</code></details>
+      {/if}
       <TxSessionNotice statement={tab.error ? tab.err_statement : tab.ran_statement} engine={database.capabilities?.engine} bufferCount={stmtCount} running={tab.running} onrunall={runAll} />
       <ResultsGrid
         result={tab.result}
@@ -1489,11 +1490,9 @@
     {/if}
   </div>
 </div>
-
 {#if multiRun}
   <LazyMount lazy={MultiRunLazy} what="Run on…" quiet onerror={() => (multiRun = null)} props={{ statement: multiRun.statement, onclose: () => (multiRun = null) }} />
 {/if}
-
 {#if varsPrompt}
   <LazyMount
     lazy={VarsPromptLazy}
@@ -1516,8 +1515,9 @@
     }}
   />
 {/if}
-
 <style>
+  .run-notice { padding: 4px 8px; font-size: var(--fs-s); background: var(--info-soft); max-height: 18dvh; overflow: auto; overflow-wrap: anywhere; }
+  .run-notice code { white-space: pre-wrap; }
   .query-editor {
     display: flex;
     flex-direction: column;
@@ -1675,7 +1675,6 @@
     gap: var(--sp-1);
     margin-inline-start: auto;
   }
-  
   .qe-tab-close {
     display: inline-flex;
     align-items: center;
@@ -1715,11 +1714,9 @@
     border-color: var(--border);
     color: var(--accent-text);
   }
-
   /* Too narrow for actions + settings on one row: the settings wrap to a
      second row that starts at the leading edge (a right-floated half row
      read as orphaned). */
-
   /* Query-level variables bar — shown only when the statement references
      :name / {name}. One labelled input per variable, values remembered per tab. */
   .qe-vars {
@@ -1949,7 +1946,6 @@
   .grow {
     flex: 1;
   }
-
   .desk-modes { display: flex; gap: var(--sp-1); border-block-end: 1px solid var(--separator); }
   .qe-acc-head {
     flex: 1 0 auto; display: inline-flex; justify-content: center; align-items: center;

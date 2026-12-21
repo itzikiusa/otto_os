@@ -80,6 +80,21 @@ export function logViewKey(controller: string, job: string, number: number): str
   return `${controller}|${job}|${number}`;
 }
 
+/** Attempt- and revision-scoped log view key so rerunning a matrix entry keeps
+ *  every attempt's log state isolated (OT-25.09). */
+export function attemptLogViewKey(
+  provider: 'github_actions' | 'jenkins',
+  connectionId: string,
+  repoOrJob: string,
+  runId: string | number,
+  attempt: number,
+  matrixJobId: string | number,
+  revision?: string | null,
+): string {
+  const rev = revision?.trim().slice(0, 12) || 'norev';
+  return `${provider}|${connectionId}|${repoOrJob}|${runId}|a${attempt}|${matrixJobId}|${rev}`;
+}
+
 let builds: Map<string, LogViewState> | null = null;
 let prefs: LogPrefs = { wrap: null, steps: false };
 let timer: ReturnType<typeof setTimeout> | null = null;

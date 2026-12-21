@@ -2,6 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { componentFunctions } from './componentFunctions.ts';
+import { TermInputRecoveryController } from '../src/lib/components/termInputRecovery.ts';
+import { inputFrames } from '../src/lib/components/termRoom.ts';
+import { terminalReply } from '../src/lib/components/terminalInput.ts';
 
 const src = new URL('../src/lib/components/Terminal.svelte', import.meta.url);
 const require = createRequire(import.meta.url);
@@ -86,15 +89,26 @@ test('parking another split preserves terminal keyboard ownership', () => {
 
 test('Shift+Enter confirming an IME candidate does not send a standalone terminal newline', () => {
   const inputs: string[] = [];
-  const p = componentFunctions(src, ['termKeyHandler'], {
+  const p = componentFunctions(src, ['termKeyHandler', 'onTermData', 'sendTrackedUserInput'], {
     readOnly: false, noteTerminalKey() {}, optionMetaHintDeps: {}, composing: false,
-    textToBase64: (s: string) => s, sendJson: (f: {data:string}) => inputs.push(f.data),
+    dormantView: false, keyLat: null, terminalReply, inputFrames, resyncOnInput() {},
+    inputRecovery: new TermInputRecoveryController(), sock: {readyState: 1}, WebSocket: {OPEN: 1}, socketFactory: null,
+    sendJson(frame: {data: string; seq: number; user: boolean}) {
+      assert.equal(frame.user, true);
+      assert.equal(frame.seq, 1);
+      inputs.push(Buffer.from(frame.data, 'base64').toString());
+      return true;
+    },
   });
-  const key = {type: 'keydown', key: 'Enter', shiftKey: true, preventDefault() {}, stopPropagation() {}};
+  let prevented = 0;
+  const key = {type: 'keydown', key: 'Enter', shiftKey: true, preventDefault() { prevented++; }, stopPropagation() {}};
   // false prevents xterm's Enter mapping; leave the IME's native default intact.
   assert.equal(p.termKeyHandler({...key, isComposing: true}), false);
   assert.equal(p.termKeyHandler({...key, keyCode: 229}), false);
-  p.termKeyHandler(key);
+  assert.equal(prevented, 0);
+  assert.deepEqual(inputs, []);
+  assert.equal(p.termKeyHandler(key), false);
+  assert.equal(prevented, 1);
   assert.deepEqual(inputs, ['\x1b\r']);
 });
 

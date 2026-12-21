@@ -36,11 +36,11 @@ pub const NOT_ASSESSED: &str = "not assessed";
 pub const UNKNOWN_CHECK: &str = "not met: unknown check";
 /// The repeated-failure stop's hold reason.
 pub const REPEATED_FAILURE: &str =
-    "Two checks in a row failed the same way — a new approach is needed";
+    "The same failure returned. Compare the attempts and add new evidence or a different approach before resuming.";
 
 /// The independent evaluator's instructions (Goal Loops' evaluator prompt,
 /// reworded for the check's own JSON shape).
-pub const EVALUATOR_PROMPT: &str = "You are the independent checker of a workflow's work. The work was just done in this working directory. For EACH criterion below decide met=true/false with concrete EVIDENCE (run a command, read the file, check the behaviour). Be skeptical: do not mark a criterion met without evidence; do not edit anything. Then give a verdict (achieved only if ALL criteria are met; continue if more work remains; blocked if progress needs a person) and feedback for the next attempt.";
+pub const EVALUATOR_PROMPT: &str = "You are the independent checker of a workflow's work. The work was just done in this working directory. For EACH criterion below decide met=true/false with concrete EVIDENCE (run a command, read the file, check the behaviour). Be skeptical: do not mark a criterion met without evidence; do not edit anything. Then give a verdict (achieved only if ALL required criteria are met, advisory observations never block completion; continue if more work remains; blocked if progress needs a person) and feedback for the next attempt.";
 /// The completion review (`final_review: true`), on its own fresh thread.
 pub const COMPLETION_REVIEW_PROMPT: &str = "Independently review the final work against the goal. Report concrete unresolved defects. Return JSON {\"approved\":true|false,\"findings\":[string]}. Approve only when no material issue remains.";
 
@@ -188,7 +188,13 @@ pub fn evaluator_prompt(
     p.push_str(EVALUATOR_PROMPT);
     p.push_str("\n\nCriteria to judge:\n");
     for c in criteria.iter().filter(|c| c.verify == VerifyKind::Agent) {
-        let _ = write!(p, "- {}: {}", c.id, c.text);
+        let _ = write!(
+            p,
+            "- {}: {}{}",
+            c.id,
+            if c.advisory { "Advisory: " } else { "" },
+            c.text
+        );
         if !c.how.trim().is_empty() {
             let _ = write!(p, " (inspect: {})", c.how.trim());
         }
@@ -414,15 +420,30 @@ pub fn decide(
     });
     require_evidence(&mut eval);
     reconcile(criteria, decided, records, iteration, &mut eval);
-    complete_when_all_met(&mut eval);
+    // Keep observations in the evidence, but decide and request human review
+    // using the required subset alone.
+    if criteria.iter().any(|c| c.advisory) {
+        let mut required = eval.clone();
+        required
+            .criteria
+            .retain(|a| criteria.iter().any(|c| !c.advisory && c.id == a.id));
+        if complete_when_all_met(&mut required) {
+            eval.verdict = required.verdict;
+            eval.rationale = required.rationale;
+        }
+    } else {
+        complete_when_all_met(&mut eval);
+    }
     let others_met = criteria
         .iter()
         .zip(&eval.criteria)
-        .all(|(c, a)| c.verify == VerifyKind::Human || a.met);
+        .all(|(c, a)| c.advisory || c.verify == VerifyKind::Human || a.met);
     let park_on = others_met
         .then(|| {
             criteria.iter().find(|c| {
-                c.verify == VerifyKind::Human && human_record(c, records, iteration).is_none()
+                !c.advisory
+                    && c.verify == VerifyKind::Human
+                    && human_record(c, records, iteration).is_none()
             })
         })
         .flatten()
@@ -461,6 +482,8 @@ pub fn record_progress(previous: Option<(&str, u32)>, eval: &Evaluation) -> (Str
 /// One row of the check's output.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CriterionRow {
+    #[serde(default)]
+    pub advisory: bool,
     pub id: String,
     pub text: String,
     pub verify: VerifyKind,
@@ -503,6 +526,7 @@ impl CheckOutput {
             .iter()
             .zip(&eval.criteria)
             .map(|(c, a)| CriterionRow {
+                advisory: c.advisory,
                 id: c.id.clone(),
                 text: c.text.clone(),
                 verify: c.verify,
@@ -512,10 +536,11 @@ impl CheckOutput {
                 progress: a.progress.clone(),
             })
             .collect();
-        let (met, total) = (rows.iter().filter(|r| r.met).count(), rows.len());
+        let required = rows.iter().filter(|r| !r.advisory);
+        let (met, total) = (required.clone().filter(|r| r.met).count(), required.count());
         use std::fmt::Write as _;
         let mut md = String::with_capacity(256);
-        for r in rows.iter().filter(|r| !r.met) {
+        for r in rows.iter().filter(|r| !r.advisory && !r.met) {
             let _ = writeln!(
                 md,
                 "- Not met: {} — {}",

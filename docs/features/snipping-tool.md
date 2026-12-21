@@ -76,9 +76,12 @@ the bytes last placed on the clipboard are mirrored to
   `osascript`. On another OS the endpoints exist but capture fails.
 - The global shortcut fires only while the **desktop app is running**; the
   browser-only setup still has ⌘⇧S / palette / API triggers.
-- Editor state is **in-memory per editing session**: reopening a snip shows the
-  original image plus a fresh canvas (the flattened PNG is the durable
-  artifact and stays on `GET /snips/{id}/annotated`).
+- On this device, the editor keeps editable layers in local IndexedDB under
+  the signed-in account and snip ID. It restores them only when the saved
+  PNG still matches. A legacy flattened image becomes the background for
+  new layers. Clearing site data removes this editing history. Sharing,
+  copying and `GET /snips/{id}/annotated` use the flattened PNG alone.
+  If local storage fails, Otto warns that only the flattened copy was saved.
 - One interactive capture at a time (a concurrent request gets a 409).
 - Clipboard writes are best-effort: on failure the snip is still saved and the
   response carries `copied:false` (the editor chip shows “Copy failed”).

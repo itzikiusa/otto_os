@@ -194,7 +194,8 @@ const headingTags = new Set(
   [...wsEvents.matchAll(/^#+ .*$/gm)].flatMap((h) => [...h[0].matchAll(/`([a-z0-9_]+)`/g)].map((m) => m[1])),
 );
 /** /ws/events protocol frames that are not `Event` variants. */
-const PROTOCOL_FRAMES = new Set(['hello', 'hello_ack', 'presence', 'resync', 'subscribe', 'subscribe_ack', 'ui_command', 'ui_command_cancel']);
+// Socket-level inputs and acknowledgements do not enter the domain Event enum.
+const PROTOCOL_FRAMES = new Set(['view_memory_sample', 'diagnostics_snapshot', 'resume', 'reconnect_timing', 'hello', 'hello_ack', 'presence', 'resync', 'subscribe', 'subscribe_ack', 'ui_command', 'ui_command_cancel']);
 
 test('ws.md documents no stale event tags', () => {
   assert.ok(wsEvents.length > 1000, 'the "## 2. Event stream" section was found');
@@ -223,4 +224,12 @@ test('each event\'s fields match its OttoEvent member (names + omitted-when-empt
   }
   assert.deepEqual(problems, []);
   assert.ok(nullable >= 5, `the Option→null check saw ${nullable} fields (scanner sanity)`);
+});
+
+
+test('resume and reconnect timing are WebSocket control frames', () => {
+  const source = readFileSync(new URL('../../crates/otto-server/src/ws_events.rs', import.meta.url), 'utf8');
+  assert.match(source, /r\.kind == "resume"/);
+  assert.match(source, /"type": "reconnect_timing"/);
+  for (const tag of ['resume', 'reconnect_timing']) assert.ok(docTags.has(tag));
 });

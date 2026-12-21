@@ -74,6 +74,7 @@ fn assemble_claims_each_table_and_path_once_and_puts_the_rest_in_other() {
         ("otto_telemetry.operation_minutes".to_string(), 40),
     ];
     let fs = files::FsSizes {
+        incomplete: Default::default(),
         top: vec![
             ("otto.db".into(), 600),
             ("clickhouse".into(), 1_200),
@@ -147,7 +148,19 @@ fn old_entries_takes_only_entries_with_nothing_newer_inside_and_nothing_elsewher
     put(&d.join("lightpanda.log.1"), "log", 3);
 
     let paths = ["tmp", "lightpanda.log", "lightpanda.log.1", "missing"];
-    let found = files::old_entries(d, &paths, days_ago(30));
+    let mut oldest = None;
+    let found = files::inspect_entries(d, &paths, days_ago(30), Some(&mut oldest));
+    assert_eq!(
+        oldest,
+        Some(
+            d.join("lightpanda.log.1")
+                .metadata()
+                .unwrap()
+                .modified()
+                .unwrap()
+        )
+    );
+    assert_eq!(found, files::old_entries(d, &paths, days_ago(30)));
     let what: Vec<_> = found.iter().map(|g| (g.kind, g.what.as_str())).collect();
     assert_eq!(
         what,
@@ -316,6 +329,8 @@ async fn flow_clean_previews_then_removes_rows_and_evidence_of_runs_whose_worktr
     let cat = category("flows").unwrap();
 
     let preview = clean(&ctx, cat, 30, false).await.unwrap();
+    assert!(preview.survivors.oldest.is_some());
+    assert_eq!(preview.survivors.exceptions_total, 2);
     let what: Vec<_> = preview
         .items
         .iter()
@@ -418,6 +433,16 @@ async fn automatic_retention_is_off_until_switched_on_and_then_cleans_only_that_
             .await
             .unwrap();
     assert_eq!(audited, ["caches"], "an automatic clean-up is audited");
+    let detail: String =
+        sqlx::query_scalar("SELECT detail FROM audit_log WHERE action='storage.clean'")
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
+    assert_eq!(detail["count"], 1);
+    assert_eq!(detail["older_than_days"], 30);
+    assert_eq!(detail["automatic"], true);
+    assert!(!detail.to_string().contains("old-download.zip"));
 }
 
 #[tokio::test]
@@ -668,4 +693,49 @@ fn perf_old_entries_early_exit_beats_full_walk_by_over_10x() {
             "expected >=10x speedup from old_tree early-exit, got {speedup:.1}x"
         );
     }
+}
+
+#[test]
+fn unreadable_data_root_is_not_measured_as_an_empty_category() {
+    let temp = tempfile::tempdir().unwrap();
+    let fs = files::measure(&temp.path().join("absent"), &claimed_paths());
+    let report = assemble(
+        &[("sessions".into(), 99)],
+        &[("default.k8s_samples".into(), 88)],
+        &fs,
+    );
+    let category = |id: &str| report.iter().find(|c| c.id == id).unwrap();
+    for id in ["logs", "files-other", "usage"] {
+        assert!(
+            category(id).measurement_note.is_some(),
+            "{id} includes files"
+        );
+    }
+    for (id, bytes) in [("db-other", 99), ("k8s-monitoring", 88)] {
+        assert_eq!(category(id).bytes, bytes);
+        assert!(
+            category(id).measurement_note.is_none(),
+            "{id} is table-only"
+        );
+    }
+}
+
+#[test]
+fn oldest_partition_excludes_dropped_and_unrelated_rows() {
+    let row = |table: &str, id: &str, oldest: &str, eligible: u8| {
+        serde_json::json!({
+            "database":"default", "table": table, "oldest":oldest, "partition_id":id, "eligible":eligible
+        })
+    };
+    let rows = vec![
+        row("usage_events", "drop", "2025-01-01", 1),
+        row("k8s_events", "foreign", "2025-01-02", 0),
+        row("usage_events", "later", "2026-02-01", 0),
+        row("usage_events", "unknown", "1970-01-01", 0),
+        row("usage_events", "first", "2026-01-08", 0),
+    ];
+    let (selected, oldest) = ch::partition_plan(rows, &["default.usage_"]);
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].id, "drop");
+    assert_eq!(oldest.as_deref(), Some("2026-01-08"));
 }

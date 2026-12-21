@@ -2288,6 +2288,7 @@ async fn namespace_workloads_do_not_grant_secrets_metrics_exec_or_mutation() {
             operations: operations.into_iter().map(str::to_string).collect(),
             children: children.map(|c| c.into_iter().map(str::to_string).collect()),
             credential_connection_id: None,
+            metadata: None,
             grantable_operations: vec![],
         });
     }
@@ -2430,6 +2431,7 @@ async fn delegated_cluster_admin_cannot_attach_repoint_or_read_hidden_configurat
         ],
         children: None,
         credential_connection_id: None,
+        metadata: None,
         grantable_operations: vec![],
     });
     repo.put_policy(&policy, policy.revision, &actor)
@@ -2552,6 +2554,7 @@ async fn limited_user(
             operations: ops.iter().map(|s| s.to_string()).collect(),
             children: children.map(|c| c.iter().map(|s| s.to_string()).collect()),
             credential_connection_id: None,
+            metadata: None,
             grantable_operations: vec![],
         });
     }

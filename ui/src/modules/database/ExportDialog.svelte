@@ -68,7 +68,7 @@
   // overwrite confirmation must still describe the source that opened it.
   const source = untrack(() => {
     const conn = database.connections.find((c) => c.id === connectionId);
-    return { id: connectionId, node: node === undefined ? database.activeDb : node,
+    return { id: connectionId, engine: conn?.kind, node: node === undefined ? database.activeDb : node,
       statement, mask, current: conn && connectionList.captureRevision(conn) };
   });
   let closed = false;
@@ -166,6 +166,7 @@
   }
   const limitError = $derived(rowLimitError(exportLimit));
   let exportingPath = $state(false);
+  let diskWarning = $state('');
   // Live progress for the streaming export (bytes written so far). Null when no
   // export is running; drives the dialog's progress bar.
   let exportProgress = $state.raw<{ bytes: number } | null>(null);
@@ -205,6 +206,7 @@
     ).showSaveFilePicker;
     let writable: WritableStream<Uint8Array> | null = null;
     const format = exportFormat;
+    diskWarning = '';
     exportingPath = true;
     exportProgress = { bytes: 0 };
     exportAbort = new AbortController();
@@ -299,6 +301,7 @@
     const maxRows = rawLimit ? Number(rawLimit) : undefined;
     const format = exportFormat;
     const exportNode = (node === undefined ? database.activeDb : node) ?? undefined;
+    diskWarning = '';
     exportingPath = true;
     exportProgress = { bytes: 0 };
     exportAbort = new AbortController();
@@ -357,6 +360,9 @@
     } catch (e) {
       if (e instanceof DOMException && e.name === 'AbortError') {
         toasts.info('Export canceled');
+      } else if (e instanceof Error && e.message.startsWith('Export stopped.')) {
+        diskWarning = e.message;
+        announce(diskWarning, { assertive: true });
       } else {
         toastError('Couldn’t export', e);
       }
@@ -395,8 +401,14 @@
       </p>
     {/if}
     <p class="exp-hint">
-      Re-runs the statement and <strong>streams</strong> every row (not just the rows on screen).
-      Download it, or — for sets too large for the browser — write it straight to a file on the Otto host.
+      Re-runs the statement and <strong>streams</strong> rows directly from the database.
+      {#if source.engine === 'postgres'}
+        PostgreSQL uses one read-only snapshot per export. Changes committed after that snapshot
+        won’t affect later rows. Restarting the export takes a new snapshot.
+      {:else}
+        <strong>Live data.</strong> This export may include concurrent changes.
+        For a consistent copy, export from a snapshot or pause updates first.
+      {/if}
     </p>
     {#if mask}
       <p class="exp-mask" data-testid="export-mask-note">
@@ -457,6 +469,14 @@
     {#if limitError}<p class="exp-err" id="exp-limit-err">{limitError}</p>{/if}
 
     {#if destination === 'host'}
+    {#if diskWarning}
+      <p class="exp-err">
+        {diskWarning}
+        {#if database.tabs.some(t => t.savedQueryId && t.savedBase !== undefined && t.statement !== t.savedBase)}
+          You have unsaved query changes. Keep the editor open until you can save them.
+        {/if}
+      </p>
+    {/if}
     <div class="exp-dest mono" title="Resolved destination on the daemon host">
       → {joinPath(exportDir.trim() || '~/Downloads', exportName.trim() || defaultExportName())}
     </div>

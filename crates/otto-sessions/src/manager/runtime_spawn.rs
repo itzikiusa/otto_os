@@ -9,6 +9,7 @@
 //! child is retired).
 
 use super::*;
+use otto_core::hooks::SessionSpawnContext;
 
 /// A missing or invalid fixture is a failed spawn. Never fall back to a
 /// PATH lookup or splice a custom executable into the isolated directory.
@@ -80,6 +81,34 @@ fn carries_persona(meta: &serde_json::Value) -> bool {
         .is_some_and(|a| !a.is_empty())
 }
 
+/// Before viewer scoping, a first-ever Codex launch could create the only
+/// copy of a rollout in a shadow home. Retain that login for an exact resume
+/// only, never the old instructions. Normal symlinks to ~/.codex/sessions
+/// need no fallback and must not trigger a scan of the whole history.
+#[allow(clippy::disallowed_methods)] // Called on the spawn blocking pool.
+fn legacy_rollout_home(
+    root: &std::path::Path,
+    cwd: &str,
+    namespace: Option<&str>,
+    native_id: &str,
+) -> Option<std::path::PathBuf> {
+    let scope = match namespace {
+        Some(id) => root
+            .join("sessions")
+            .join(otto_core::paths::safe_component(id)?),
+        None => root.to_path_buf(),
+    };
+    let home = scope
+        .join("codex")
+        .join(otto_transcript::roots::encode_cwd(cwd))
+        .join("codex-home");
+    let sessions = home.join("sessions");
+    if !std::fs::symlink_metadata(&sessions).ok()?.is_dir() {
+        return None;
+    }
+    codex_rollout_path_under(&sessions, native_id).map(|_| home)
+}
+
 /// Shared by terminal create/restart and structured launches. A Codex
 /// override's expanded CODEX_HOME selects its login just as a named account
 /// does. Pass that home to the provisioner so the default login's shadow
@@ -92,7 +121,7 @@ pub(super) async fn inject(
     spec: &mut CommandSpec,
     account_home: Option<&std::path::Path>,
     project_context: Option<&str>,
-) {
+) -> Result<()> {
     let persona = carries_persona(&session.meta);
     let configured_home = spec
         .env
@@ -104,27 +133,59 @@ pub(super) async fn inject(
     let preserve_home = configured_home.is_some();
     // A personal agent's provisioned persona bundle still takes priority
     // over generic workspace context, including on a custom Codex command.
-    let context = (account_home.is_some()
-        || project_context.is_some()
-        || (preserve_home && !persona))
-        .then(|| otto_core::hooks::SessionSpawnContext {
-            namespace: session.id.clone(),
-            provider_home: account_home
-                .map(std::path::Path::to_path_buf)
-                .or(configured_home),
-            extra_context_md: project_context.unwrap_or_default().to_string(),
-        });
+    let keep_persona = persona && account_home.is_none() && project_context.is_none();
+    // Inbound channel sessions run under the daemon's root account, which
+    // does not identify the person sending the message. Untrusted reviewers
+    // must not receive personal notes either. Never take a user id from meta.
+    let untrusted = session.meta.get("read_only").and_then(|v| v.as_bool()) == Some(true)
+        && session
+            .meta
+            .get("project_settings")
+            .and_then(|v| v.as_bool())
+            == Some(false);
+    let channel = session.meta.get("source").and_then(|v| v.as_str()) == Some("channel");
+    let viewer = otto_core::paths::safe_component(&session.created_by)
+        .filter(|id| !untrusted && !channel && id.trim() == *id)
+        .map(str::to_owned);
+    let mut context = SessionSpawnContext {
+        workspace_id: session.workspace_id.clone(),
+        viewer,
+        namespace: session.id.clone(),
+        provider_home: account_home
+            .map(std::path::Path::to_path_buf)
+            .or(configured_home),
+        extra_context_md: project_context
+            .filter(|_| !untrusted)
+            .unwrap_or_default()
+            .to_string(),
+    };
     let hook = Arc::clone(hook);
     let ws = ws.clone();
     let cwd = session.cwd.clone();
     let codex = provider == "codex";
+    let old_project = project_context.is_some();
+    let resume = session
+        .provider_session_id
+        .clone()
+        .filter(|id| codex && !id.is_empty() && !keep_persona && context.provider_home.is_none());
     let provider = provider.to_string();
-    let mut injection = tokio::task::spawn_blocking(move || match context {
-        Some(context) => hook.before_spawn_session(&ws, &cwd, &provider, &context),
-        None => context_injection(hook.as_ref(), &ws, &cwd, &provider, persona),
+    let mut injection = tokio::task::spawn_blocking(move || {
+        if let Some(id) = resume {
+            let root = std::env::var_os("OTTO_CONTEXT_ROOT")
+                .filter(|root| !root.is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| otto_transcript::roots::home_dir().join(".otto/context"));
+            context.provider_home = legacy_rollout_home(
+                &root,
+                &cwd,
+                old_project.then_some(context.namespace.as_str()),
+                &id,
+            );
+        }
+        context_injection(hook.as_ref(), &ws, &cwd, &provider, keep_persona, &context)
     })
     .await
-    .unwrap_or_default();
+    .map_err(|_| Error::Internal("context preflight worker failed".into()))??;
     if preserve_home {
         // Persona bundles and older hooks can still supply a shadow home.
         // Named accounts are applied last and keep their normal precedence.
@@ -136,6 +197,7 @@ pub(super) async fn inject(
         spec.args.extend(injection.args);
     }
     spec.env.extend(injection.env);
+    Ok(())
 }
 
 /// The context injection of a structured spawn. A persona session launches
@@ -149,14 +211,15 @@ fn context_injection(
     cwd: &str,
     provider: &str,
     persona: bool,
-) -> otto_core::hooks::SpawnInjection {
+    context: &SessionSpawnContext,
+) -> Result<otto_core::hooks::SpawnInjection> {
     if persona {
         let kept = hook.resume_injection(cwd, provider);
         if !kept.args.is_empty() || !kept.env.is_empty() {
-            return kept;
+            return Ok(kept);
         }
     }
-    hook.before_spawn(ws, cwd, provider)
+    hook.try_before_spawn_session(ws, cwd, provider, context)
 }
 
 /// Rewrite a structured driver's `spec` when `session.provider` resolves to a
@@ -597,16 +660,21 @@ impl SessionManager {
             RuntimeMcpDelivery::Protocol => self.protocol_mcp_servers(session).await,
         };
         if let Some(hook) = &self.pre_spawn_hook {
-            inject(
+            if let Err(error) = inject(
                 hook,
                 ws,
                 session,
                 &cli_family,
                 spec,
                 account.as_ref().map(|(_, home)| home.as_path()),
-                project_context.as_deref().filter(|_| !untrusted),
+                project_context.as_deref(),
             )
-            .await;
+            .await
+            {
+                // The MCP step above may already have issued a session token.
+                self.retire_credentials(session).await;
+                return Err(error);
+            }
         }
         // A read-only session's tool list (claude: no shell, no subagents) and
         // the extra folders it may read — what its terminal spawn adds.
@@ -813,6 +881,20 @@ mod persona_tests {
     use serde_json::json;
 
     #[test]
+    fn only_an_exact_resume_can_reuse_a_legacy_shadow_with_local_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = tmp.path().join("sessions/one/codex/-repo/codex-home");
+        let day = old.join("sessions/2025/09/01");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(day.join("rollout-stamp-thread-id.jsonl"), "{}").unwrap();
+        let lookup = |ns, id| legacy_rollout_home(tmp.path(), "/repo", ns, id);
+        assert_eq!(lookup(Some("one"), "thread-id"), Some(old));
+        assert_eq!(lookup(Some("two"), "thread-id"), None);
+        assert_eq!(lookup(Some("one"), "different-id"), None);
+        assert_eq!(lookup(None, "thread-id"), None);
+    }
+
+    #[test]
     fn isolated_agent_launch_uses_only_absolute_shims_for_each_family() {
         let root = std::path::Path::new("/fixtures/agent bin");
         for provider in otto_core::agent_runtime::RuntimeProvider::ALL {
@@ -878,7 +960,15 @@ mod persona_tests {
             &json!({"source": "personal_agent", "personal_agent": "a1"})
         ));
         let h = hook(true);
-        let inj = context_injection(&h, &ws(), "/agents/a1", "claude", true);
+        let inj = context_injection(
+            &h,
+            &ws(),
+            "/agents/a1",
+            "claude",
+            true,
+            &SessionSpawnContext::default(),
+        )
+        .unwrap();
         assert_eq!(inj.args, vec!["--persona-bundle=/agents/a1".to_string()]);
         assert!(
             !*h.rematerialized.lock().unwrap(),
@@ -896,11 +986,27 @@ mod persona_tests {
             assert!(!carries_persona(&meta), "{meta}");
         }
         let h = hook(true);
-        let inj = context_injection(&h, &ws(), "/repo", "claude", false);
+        let inj = context_injection(
+            &h,
+            &ws(),
+            "/repo",
+            "claude",
+            false,
+            &SessionSpawnContext::default(),
+        )
+        .unwrap();
         assert_eq!(inj.args, vec!["--workspace-only".to_string()]);
         assert!(*h.rematerialized.lock().unwrap());
         let h = hook(false);
-        let inj = context_injection(&h, &ws(), "/agents/a1", "codex", true);
+        let inj = context_injection(
+            &h,
+            &ws(),
+            "/agents/a1",
+            "codex",
+            true,
+            &SessionSpawnContext::default(),
+        )
+        .unwrap();
         assert_eq!(inj.args, vec!["--workspace-only".to_string()]);
     }
 

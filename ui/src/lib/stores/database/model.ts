@@ -260,6 +260,8 @@ export interface QueryTab {
    * result. Persisted so a full reload can still re-attach; cleared when the
    * result lands, the user stops the query, or the server no longer knows the id.
    */
+  /** Transient evidence of Stop. A new run supersedes a late cancellation reply. */
+  stopNotice?: { queryId: string; message: string };
   pending?: PendingRun | null;
   /**
    * The user's explicit result view for this tab (segmented control / ⇧⌘V);
@@ -375,6 +377,8 @@ export interface QueryRunOptions {
    * before touching the driver. What an agent's UI-control run always sends —
    * the human's token must never quietly upgrade the agent to writes.
    */
+  /** A generated drilldown may never be promoted to a write. */
+  strictReadOnly?: boolean;
   readOnly?: boolean;
   /**
    * Asked when a `readOnly` run was refused as a write on an UNGUARDED

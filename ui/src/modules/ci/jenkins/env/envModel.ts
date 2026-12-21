@@ -77,3 +77,40 @@ export interface EnvLiveState {
   tone: BadgeTone;
 }
 export type EnvLiveProvider = (row: JenkinsEnvRow) => EnvLiveState | null | undefined;
+
+export function deploymentNotes(rows: readonly JenkinsEnvRow[]) {
+  const out: string[] = [];
+  const branches = new Map<string, JenkinsEnvRow[]>();
+  for (const row of rows) {
+    branches.set(row.branch, [...(branches.get(row.branch) ?? []), row]);
+    if (row.version_note) out.push(row.name + ' · ' + row.version_note + (row.version ? ' · using commit subject' : ''));
+    if (row.error && !row.commit) out.push(row.name + ' · refresh failed');
+  }
+  for (const [branch, group] of branches) {
+    if (group.length < 2) continue;
+    const same = new Set(group.map(r => r.version_path)).size < group.length;
+    out.push(group.map(r => r.name).join(', ') + ' share branch ' + branch + (same ? ' · check duplicate version paths' : ' · distinct version paths'));
+  }
+  return out;
+}
+
+export function promotion(from: JenkinsEnvRow, to: JenkinsEnvRow) {
+  if (!from.version || from.version !== to.version || !from.introduced || !to.introduced) return '';
+  const ms = Date.parse(to.introduced.date) - Date.parse(from.introduced.date);
+  if (!Number.isFinite(ms) || ms < 0) return '';
+  const minutes = Math.round(ms / 60000);
+  return from.name + ' → ' + to.name + ' · ' + Math.floor(minutes / 60) + 'h ' + minutes % 60 + 'm between Git promotions';
+}
+
+export function byIssue<T extends {subject:string}>(commits: readonly T[]) {
+  const groups = new Map<string, T[]>();
+  for (const c of commits) {
+    const keys = new Set(c.subject.match(/\b[A-Z][A-Z0-9_]+-\d+\b/g) ?? ['No issue key']);
+    for (const key of keys) {
+      const group = groups.get(key) ?? [];
+      group.push(c);
+      groups.set(key, group);
+    }
+  }
+  return [...groups];
+}

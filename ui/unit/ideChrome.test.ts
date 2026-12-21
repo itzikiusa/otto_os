@@ -148,6 +148,7 @@ test('I1-05: the strip scrolls just enough to show the active tab', () => {
 function moreMenuModule({ scratch = false, canEdit = true } = {}) {
   const calls: string[] = [];
   const ide = {
+    target: { kind: 'local', root: '/repo' },
     splitSelectionToLines: () => calls.push('split'),
     formatActiveFile: async () => { calls.push('format'); },
     organizeImportsActiveFile: async () => { calls.push('imports'); },
@@ -156,7 +157,7 @@ function moreMenuModule({ scratch = false, canEdit = true } = {}) {
   const mod = loadSource(new URL('../src/modules/ide/editor/ideEditorMoreMenu.ts', import.meta.url), {
     '../../../lib/contextmenu.svelte': { ctxMenu: { showAt() {} } },
     '../../../lib/stores/auth.svelte': { auth: { can: (feature: string, level: string) => canEdit && feature === 'agents' && level === 'edit' } },
-    '../shell/ideScratches.svelte': { onScratches: () => scratch },
+    '../shell/ideScratches.svelte': { onScratches: () => scratch, isScratchesRoot: () => false },
     '../ideStore.svelte': { ide },
     './ideEditorStoreBridge.svelte': { flushAutoLocalHistorySnapshot() {}, toggleFormatOnSave() {} },
   }, {}, { relative: true });

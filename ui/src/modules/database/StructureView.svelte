@@ -1,6 +1,7 @@
 <script lang="ts">
   import { formatBytes } from '../../lib/metric-format'; import { formatNumber } from '../../lib/intlCache';
   import { pluralNoun } from '../../lib/plural';
+  import SchemaComparison from './SchemaComparison.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   // Object structure: a columns table (name/type/nullable/default/key), primary
   // key, indexes, foreign keys, and a collapsible DDL block. For Redis keys /
@@ -715,6 +716,7 @@
       </div>
     </div>
 
+    {#if isSql && detail.kind === 'table'}{#key detail}<SchemaComparison {detail} />{/key}{/if}
     {#if detail.columns.length > 0}
       <div class="block">
         <div class="block-title">
@@ -1142,7 +1144,6 @@
         <div class="extra-tree mono"><JsonTree value={detail.extra} /></div>
       </div>
     {/if}
-
     {#if detail.ddl}
       <div class="block">
         <div class="ddl-head">
@@ -1176,7 +1177,6 @@
     {/if}
   {/if}
 </div>
-
 {#if designerOpen && detail && detail.kind === 'table'}
   <LazyMount
     lazy={TableDesignerLazy}
@@ -1186,7 +1186,6 @@
     props={{ table: detail.name, columns: detail.columns, pkName: detail.indexes.find(backsPrimaryKey)?.name ?? null, onclose: () => (designerOpen = false) }}
   />
 {/if}
-
 <style>
   .structure {
     height: 100%;

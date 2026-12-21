@@ -4,6 +4,7 @@ import { getCollator } from '../../../lib/intlCache.ts';
 // the status letters. Pure — no Svelte state — so the row shapes are
 // unit-tested without mounting the panel.
 import type { DiffResp, FileChange } from '../../../lib/api/types';
+import { groupManifestAndLockfileChanges, type SemanticWipGrouping } from '../gitWorktreeGraphWipInsights.ts';
 
 /** One section of the panel. Untracked files are their own section (git
  *  can't diff them hunk by hunk, and "Discard" deletes them), but they stage
@@ -96,6 +97,31 @@ export function buildTree(changes: FileChange[]): TNode[] {
   sortLevel(rootChildren);
   compressChains(rootChildren);
   return rootChildren;
+}
+
+/** OT-13.15: Build a semantically grouped view separating manifest+lockfile
+ *  dependency pairs from regular code changes. */
+export function buildSemanticTree(changes: FileChange[]): {
+  grouping: SemanticWipGrouping;
+  nodes: TNode[];
+} {
+  const grouping = groupManifestAndLockfileChanges(changes);
+  const nodes: TNode[] = buildTree(grouping.codeChanges);
+  for (const g of grouping.dependencyGroups) {
+    const files = [...g.manifests, ...g.lockfiles];
+    const children: TFile[] = files.map((c) => {
+      const { name, dir } = splitPath(c.path);
+      return { type: 'file', name, dir, change: c };
+    });
+    nodes.push({
+      type: 'folder',
+      name: g.label,
+      path: `__deps__/${g.id}`,
+      children,
+      files,
+    });
+  }
+  return { grouping, nodes };
 }
 
 /** A folder whose only child is a folder merges into it (`src/main/java` is

@@ -15,13 +15,15 @@
   const CUSTOM_PREFIX = 'provider:';
 
   let {
-    provider = $bindable(''),
+    provider = $bindable(''), defaultProvider, initialAccount,
     hidden,
     disabled,
     value = $bindable(''),
     onchange,
   }: {
     provider: string;
+    defaultProvider?: string;
+    initialAccount?: string;
     hidden: boolean;
     disabled: boolean;
     value?: string;
@@ -46,7 +48,8 @@
       value = '';
       return;
     }
-    const raw = picks[parent] ?? readStartAccount(startPickStore(), parent);
+    const seed = defaultProvider === parent ? initialAccount : undefined;
+    const raw = picks[parent] ?? seed ?? readStartAccount(startPickStore(), parent);
     if (raw.startsWith(CUSTOM_PREFIX)) {
       const slug = raw.slice(CUSTOM_PREFIX.length);
       if (customAccounts.includes(slug) && providerReadiness(slug).available) {

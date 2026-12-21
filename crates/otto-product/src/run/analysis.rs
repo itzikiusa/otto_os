@@ -48,7 +48,7 @@ struct LensDone {
 
 /// The canonical findings JSON stored on a lens's agent row.
 pub(super) fn findings_json(findings: &Findings) -> String {
-    serde_json::to_string(&serde_json::json!({
+    let mut obj = serde_json::json!({
         "summary": findings.summary,
         "related_repos": findings.related_repos,
         "functionalities": findings.functionalities,
@@ -56,8 +56,11 @@ pub(super) fn findings_json(findings: &Findings) -> String {
         "risks": findings.risks,
         "open_questions": findings.open_questions.iter().map(|q| serde_json::json!({"text": q.text, "rationale": q.rationale, "category": q.category})).collect::<Vec<_>>(),
         "suggested_learnings": findings.suggested_learnings.iter().map(|l| serde_json::json!({"kind": l.kind, "title": l.title, "body": l.body})).collect::<Vec<_>>(),
-    }))
-    .unwrap_or_default()
+    });
+    if !findings.provenance.is_empty() {
+        obj["provenance"] = serde_json::to_value(&findings.provenance).unwrap_or_default();
+    }
+    serde_json::to_string(&obj).unwrap_or_default()
 }
 
 /// Run the full analysis fan-out for a story.  Spawned as a background tokio
@@ -473,8 +476,8 @@ fn lens_summaries(done: &[(usize, LensDone)]) -> String {
     }
 }
 
-/// The deterministic fallback: every lens's questions and suggested
-/// learnings (deduped when they are persisted) and their joined summaries.
+/// The deterministic fallback: every lens's questions, suggested learnings,
+/// and provenance entries (deduped when persisted) and their joined summaries.
 fn merge_lens_findings(done: &[(usize, LensDone)]) -> SummaryFindings {
     let findings = || done.iter().map(|(_, l)| &l.findings);
     SummaryFindings {
@@ -484,6 +487,9 @@ fn merge_lens_findings(done: &[(usize, LensDone)]) -> SummaryFindings {
             .collect(),
         suggested_learnings: findings()
             .flat_map(|f| f.suggested_learnings.iter().cloned())
+            .collect(),
+        provenance: findings()
+            .flat_map(|f| f.provenance.iter().cloned())
             .collect(),
         ..Default::default()
     }

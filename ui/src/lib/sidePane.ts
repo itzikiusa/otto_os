@@ -248,6 +248,7 @@ export interface RemoteCommand {
   detail?: string;
   keywords?: string;
   shortcut?: string;
+  disabled?: boolean;
 }
 
 /** Side pane → host. */
@@ -261,7 +262,7 @@ export type GuestMsg =
   | { ns: typeof SIDE_NS; type: 'promote' }
   | { ns: typeof SIDE_NS; type: 'focus' }
   | { ns: typeof SIDE_NS; type: 'workspace'; id: string }
-  | { ns: typeof SIDE_NS; type: 'commands'; list: RemoteCommand[] }
+  | { ns: typeof SIDE_NS; type: 'commands'; list: RemoteCommand[]; target?: string; title?: string }
   | { ns: typeof SIDE_NS; type: 'open-external'; url: string };
 
 /** Host → side pane. */
@@ -269,7 +270,7 @@ export type HostMsg =
   | { ns: typeof SIDE_NS; type: 'navigate'; route: string }
   | { ns: typeof SIDE_NS; type: 'host'; primary: string; padTraffic: boolean }
   | { ns: typeof SIDE_NS; type: 'workspace'; id: string }
-  | { ns: typeof SIDE_NS; type: 'run-command'; id: string }
+  | { ns: typeof SIDE_NS; type: 'run-command'; id: string; target: string }
   | { ns: typeof SIDE_NS; type: 'menu'; id: string };
 
 type Obj = Record<string, unknown>;
@@ -286,7 +287,7 @@ function readCommand(v: unknown): RemoteCommand | null {
   const c = v as Obj;
   if (!str(c.id, 256) || !str(c.title, 256)) return null;
   const opt = (k: string): string | undefined => (str(c[k], 512) ? (c[k] as string) : undefined);
-  return { id: c.id, title: c.title, group: opt('group'), detail: opt('detail'), keywords: opt('keywords'), shortcut: opt('shortcut') };
+  return { id: c.id, title: c.title, group: opt('group'), detail: opt('detail'), keywords: opt('keywords'), shortcut: opt('shortcut'), ...(c.disabled === true ? { disabled: true } : {}) };
 }
 
 /** Validate a message the HOST received (from its side pane frame). */
@@ -318,6 +319,8 @@ export function readGuestMsg(data: unknown): GuestMsg | null {
       return {
         ns,
         type: 'commands',
+        ...(str(o.target, 4096) ? { target: o.target } : {}),
+        ...(str(o.title, 256) && o.title.trim() ? { title: o.title.trim() } : {}),
         list: o.list.slice(0, 2000).map(readCommand).filter((c): c is RemoteCommand => c !== null),
       };
     case 'open-external':
@@ -340,7 +343,7 @@ export function readHostMsg(data: unknown): HostMsg | null {
     case 'workspace':
       return str(o.id, 256) ? { ns, type: 'workspace', id: o.id } : null;
     case 'run-command':
-      return str(o.id, 256) ? { ns, type: 'run-command', id: o.id } : null;
+      return str(o.id, 256) && str(o.target, 4096) && o.target ? { ns, type: 'run-command', id: o.id, target: o.target } : null;
     case 'menu':
       return str(o.id, 64) ? { ns, type: 'menu', id: o.id } : null;
     default:

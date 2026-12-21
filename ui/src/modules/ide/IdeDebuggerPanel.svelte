@@ -30,6 +30,7 @@
   import { ideLayout } from './shell/ideLayout.svelte';
   import { ideChordLabel, ideKeymapPresetOf, ideShortcutChords, type IdeShortcutId } from './shell/ideShortcuts';
   import IdeConsoleView, { type ConsoleLineInput } from './debug/IdeConsoleView.svelte';
+  import IdeDebugDiagnosticsStrip from './debug/IdeDebugDiagnosticsStrip.svelte';
   import IdeDebugErrorCard from './debug/IdeDebugErrorCard.svelte';
   import IdeAgentStoppedDriving from './agentDebug/IdeAgentStoppedDriving.svelte';
   import IdeDebuggerInspector from './debug/IdeDebuggerInspector.svelte';
@@ -38,6 +39,17 @@
   import { chordAria, debugErrorCard, withKeyHint } from './debug/ideDebugPanelModel';
   import IdeDebugSessionSwitcher from './debug/IdeDebugSessionSwitcher.svelte';
   import { isEndedDebug } from './debug/ideDebugSessions';
+  import { selectDebugThread } from './debug/ideDebugThread';
+  import {
+    annotateDbWatchVisibility, deriveDbWatchTxContext,
+    extractThreadLockReports,
+    linkLogLineToStop,
+    type AdapterBreakpointResponse,
+    type LogStopLink,
+    type VariableSnapshotEntry,
+  } from './ideRunDebugSession';
+  import { setWatchRetain, subscribeWatchMeta, toWatchExpressionItems } from './debug/ideWatchMeta';
+  import { createPauseHistory } from './debug/idePauseHistory.svelte';
   import { lsGet, lsSet } from '../../lib/storage';
   import { ideDockPrefs } from './debug/ideDockPrefs.svelte';
   import { ideCollabNotices } from './store/ideCollabNotices.svelte';
@@ -57,7 +69,14 @@
   let replAt = $state<Record<string, number>>({});
   /** A session failure the person dismissed (by session id). */
   let dismissedErrorFor = $state('');
-
+  let diagnosticsOpen = $state(false);
+  let watchMetaRev = $state(0);
+  let varDiffState = $state.raw<{
+    previousStopSeq: number;
+    currentStopSeq: number;
+    previousVariables: Record<string, VariableSnapshotEntry>;
+    currentVariables: Record<string, VariableSnapshotEntry>;
+  }>({ previousStopSeq: 0, currentStopSeq: 0, previousVariables: {}, currentVariables: {} });
   const dbg = $derived(ide.activeDebug);
   const compact = $derived(ideLayout.stack);
   // A phone: the Frames list is the tool until a frame is opened (the inspector pushes;
@@ -172,8 +191,75 @@
   onMount(() => {
     const ctl = new AbortController();
     void ide.debugHub.followLive(ctl.signal);
-    return () => ctl.abort();
+    const unsubWatch = subscribeWatchMeta(() => { watchMetaRev += 1; });
+    return () => { ctl.abort(); unsubWatch(); };
   });
+
+  const pauses = createPauseHistory(() => lastSeq);
+  const { inspectMatchingSourceRevision, acknowledgeStaleSource } = pauses;
+  const recordedStops = $derived(pauses.recordedStops);
+  const capturedExceptions = $derived(pauses.capturedExceptions);
+  const unityReloadReport = $derived(pauses.unityReloadReport);
+  const staleSourceReport = $derived(pauses.staleSourceReport);
+
+  const adapterBreakpointResponses = $derived.by((): AdapterBreakpointResponse[] => {
+    if (!dbg) return [];
+    const adapterName = dbg.adapter || 'Debug adapter';
+    const src = dbg.breakpoints.length > 0 ? dbg.breakpoints : ide.allBreakpoints;
+    return src.map((bp) => ({
+      path: bp.path,
+      requestedLine: bp.line,
+      boundLine: bp.verified ? bp.line : null,
+      verified: bp.verified !== false,
+      adapterMessage: bp.message ?? null,
+      adapterName,
+    }));
+  });
+
+  const lockReports = $derived(
+    dbg ? extractThreadLockReports(dbg.threads, dbg.output) : [],
+  );
+
+  const watchItemsForDiagnostics = $derived.by(() => {
+    void watchMetaRev;
+    return toWatchExpressionItems(ide.watches);
+  });
+
+  const dbWatchTx = $derived(
+    deriveDbWatchTxContext(ideDbWatch.watch, dbg, ide.expandedVariables),
+  );
+
+  const logStopLinks = $derived.by((): LogStopLink[] => {
+    if (recordedStops.length === 0 || consoleLines.length === 0) return [];
+    const links: LogStopLink[] = [];
+    const recent = consoleLines.slice(-60);
+    for (let i = 0; i < recent.length; i++) {
+      const line = recent[i];
+      const seq = line.seq ?? i + 1;
+      const link = linkLogLineToStop({ seq, text: line.text, configId: dbg?.config_id ?? dbg?.id ?? null }, recordedStops);
+      if (link && link.matchBasis === 'file_line_and_sequence') links.push(link);
+    }
+    return links.slice(-10);
+  });
+
+  const projectRootPaths = $derived(ide.projectRoots.map((r) => r.path));
+
+  const hasDiagnosticsContent = $derived(
+    Boolean(
+      staleSourceReport ||
+        unityReloadReport ||
+        lockReports.length > 0 ||
+        capturedExceptions.length > 0 ||
+        adapterBreakpointResponses.some((b) => !b.verified) ||
+        logStopLinks.length > 0 ||
+        (dbWatchTx && annotateDbWatchVisibility(dbWatchTx).warning) ||
+        varDiffState.previousStopSeq > 0,
+    ),
+  );
+
+  function handleJumpToStop(_stopSeq: number, file: string | null, line: number | null): void {
+    if (file) void ide.openFile(file, { line: line ?? 1, preview: false });
+  }
 
   $effect(() => {
     if (!dbg || dbg.state === 'terminated' || dbg.state === 'error' || ide.debugStreamActive) return;
@@ -430,6 +516,18 @@
 
     <span class="grow"></span>
 
+    {#if dbg}
+      <button
+        type="button"
+        class="dbg-pane-btn"
+        class:is-on={diagnosticsOpen}
+        aria-pressed={diagnosticsOpen}
+        title="Show debugger diagnostics (locks, exceptions, variable diff, log-stop links, Unity reloads)"
+        onclick={() => (diagnosticsOpen = !diagnosticsOpen)}
+        data-testid="ide-debug-diagnostics-toggle"
+      >Diagnostics{#if hasDiagnosticsContent} •{/if}</button>
+    {/if}
+
     {#if dbg && ideDockPrefs.debuggerLayout === 'tabbed'}
       <div class="segmented dbg-subtabs" role="group" aria-label="Debugger sub-views">
         <button type="button" class:active={activeSubTab === 'debugger'} aria-pressed={activeSubTab === 'debugger'} onclick={() => (activeSubTab = 'debugger')} data-testid="ide-debug-subtab-debugger">Debugger</button>
@@ -448,6 +546,48 @@
     {/await}
   {/if}
   {#if dbg && (ideDbWatch.watch || ideDbWatch.prodWaiting)}<IdeDbWatchStrip />{/if}
+
+  <div role="alert">
+  {#if dbg && staleSourceReport}
+    {@const matchRev = staleSourceReport.rebuild_prompt?.matching_revision ?? null}
+    <div class="dbg-stale-banner" data-testid="ide-debug-stale-source-banner">
+      <Icon name="warning" size={13} />
+      <span class="dbg-stale-msg">{staleSourceReport.rebuild_prompt?.message ?? `Stale source detected: ${staleSourceReport.stale_files.join(', ')}`}</span>
+      {#if matchRev && staleSourceReport.stale_files[0]}
+        <button type="button" class="btn small ghost" onclick={() => void inspectMatchingSourceRevision(staleSourceReport!.stale_files[0], matchRev)}>Inspect {matchRev.slice(0, 8)}</button>
+      {/if}
+      <button type="button" class="btn small" onclick={() => void acknowledgeStaleSource()} data-testid="ide-debug-ack-stale-source">Step anyway</button>
+    </div>
+  {/if}
+
+  </div>
+  {#if dbg && (diagnosticsOpen || Boolean(unityReloadReport) || lockReports.length > 0 || capturedExceptions.length > 0)}
+    <div class="dbg-diag-wrap">
+      <IdeDebugDiagnosticsStrip
+        breakpointResponses={adapterBreakpointResponses}
+        exceptions={capturedExceptions}
+        projectRoots={projectRootPaths}
+        watches={watchItemsForDiagnostics}
+        autoStepping={dbg.stopped_reason === 'step'}
+        currentStopSeq={dbg.stop_seq ?? 0}
+        currentFrameId={dbg.active_frame_id ?? null}
+        previousStopSeq={varDiffState.previousStopSeq}
+        previousVariables={varDiffState.previousVariables}
+        currentVariables={varDiffState.currentVariables}
+        {lockReports}
+        {logStopLinks}
+        {dbWatchTx}
+        {unityReloadReport}
+        onselectthread={(tid) => void selectDebugThread(tid)}
+        onjumptostop={handleJumpToStop}
+        ontogglewatchretain={(wid, retain) => {
+          const w = ide.watches.find((x) => x.id === wid);
+          if (w) setWatchRetain(wid, w.expression, retain);
+        }}
+        onopenframe={(p, line) => void ide.openFile(p, { line, preview: false })}
+      />
+    </div>
+  {/if}
 
   {#if errorCard}
     <IdeDebugErrorCard card={errorCard} onshowoutput={showConsole} ondismiss={dismissError} onretry={retryLaunch} />
@@ -483,6 +623,9 @@
           lines={consoleLines}
           {replEntries}
           cwd={dbg.launch?.cwd ?? null}
+          stopMarkers={recordedStops}
+          configId={dbg.config_id ?? dbg.id}
+          onjumptostop={handleJumpToStop}
           emptyText="Program output and evaluated expressions appear here."
           clearLabel="Clear debug console and evaluate history"
           onclear={() => ide.clearRepl()}
@@ -498,6 +641,7 @@
           showFrames={ideDockPrefs.dbgShowFrames}
           showVariables={true}
           hasTrailingConsole={false}
+          onvardiffchange={(payload) => (varDiffState = payload)}
         >
           {#snippet quickEvalSlot()}{@render evalBar(true)}{/snippet}
         </IdeDebuggerInspector>
@@ -511,6 +655,7 @@
         showFrames={ideDockPrefs.dbgShowFrames}
         showVariables={ideDockPrefs.dbgShowVariables}
         hasTrailingConsole={ideDockPrefs.dbgShowConsole}
+        onvardiffchange={(payload) => (varDiffState = payload)}
       >
         {#snippet quickEvalSlot()}
           {#if !ideDockPrefs.dbgShowConsole}{@render evalBar(true)}{/if}
@@ -524,6 +669,9 @@
             lines={consoleLines}
             {replEntries}
             cwd={dbg.launch?.cwd ?? null}
+            stopMarkers={recordedStops}
+            configId={dbg.config_id ?? dbg.id}
+            onjumptostop={handleJumpToStop}
             title="Console"
             emptyText="Program output and evaluated expressions appear here."
             clearLabel="Clear debug console and evaluate history"
@@ -564,6 +712,13 @@
     background: var(--surface-2); color: var(--text-dim); font-size: var(--fs-xs); white-space: nowrap; cursor: pointer;
   }
   .dbg-pane-btn:hover { background: var(--hover); color: var(--text); }
+  .dbg-pane-btn.is-on { border-color: var(--accent-line); background: var(--accent-soft); color: var(--accent-text); }
+  .dbg-diag-wrap { padding: 6px 8px; border-block-end: 1px solid var(--border); background: var(--surface); max-block-size: 36%; overflow-y: auto; flex-shrink: 0; }
+  .dbg-stale-banner {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 10px;
+    border-block-end: 1px solid var(--warning); background: var(--warning-soft); color: var(--text); font-size: var(--fs-xs); flex-shrink: 0;
+  }
+  .dbg-stale-msg { flex: 1; min-inline-size: 0; }
   .dbg-warn-pill {
     display: inline-flex; align-items: center; gap: 4px; block-size: 22px; padding-inline: 8px;
     border: 1px solid var(--warning); border-radius: var(--radius-s);

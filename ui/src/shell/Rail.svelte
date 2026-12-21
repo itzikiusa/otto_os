@@ -218,7 +218,7 @@
     {#if kind !== 'text'}<Icon name={m.icon} size={16} />{/if}
     {#if labeled}<span class="rail-label ellipsis">{m.label}</span>{/if}
     {#if b?.tone === 'needs'}
-      <span class="rail-badge" aria-hidden="true">{b.count}</span>
+      <span class="rail-badge" aria-hidden="true">!{b.count}</span>
     {:else if b}
       <span class="rail-dot" aria-hidden="true"></span>
     {/if}

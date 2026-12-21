@@ -148,6 +148,8 @@ async fn a_reply_the_loop_guard_holds_below_the_step_ends_it_as_loop_guard() {
             req: Arc::new(RuntimePromptReq::of("the grandchild's reply")),
             wake: None,
             error: Some(loop_guard::PAUSED_QUEUED.into()),
+            depends_on: Vec::new(),
+            submission_id: None,
         });
     let root = rt.live(&step).await.unwrap();
     let look = rt.look(&step, &root, 0);
@@ -225,6 +227,8 @@ async fn a_held_reply_waits_for_an_announced_wake_and_the_auto_turn_grace() {
         req: Arc::new(RuntimePromptReq::of("the held reply")),
         wake: None,
         error: Some(loop_guard::PAUSED_QUEUED.into()),
+        depends_on: Vec::new(),
+        submission_id: None,
     });
     let root = rt.live(&step).await.unwrap();
     let due = || {

@@ -1,7 +1,8 @@
 // Structured OKF/frontmatter search predicates for Vault `search_filtered`.
 // Mirrors crates/otto-vault/src/engine.rs operators:
 //   status:<val>, type:<val>, tag:<val>, path:<prefix>,
-//   stale:true, orphan:true, links-to:<note>.
+//   stale:true, orphan:true, links-to:<note>,
+//   verified:<human|machine|unverified|stale|changed>, in:<headings|code|prose>.
 
 export interface TogglePredicate {
   id: string;
@@ -46,6 +47,34 @@ export const AUDIT_PREDICATES: readonly TogglePredicate[] = [
     title: 'Filter to draft OKF notes (status:draft)',
     exclusivePrefix: 'status:',
   },
+  {
+    id: 'verified-human',
+    label: 'Human verified',
+    token: 'verified:human',
+    title: 'Filter to human-verified notes (verified:human)',
+    exclusivePrefix: 'verified:',
+  },
+  {
+    id: 'verified-unverified',
+    label: 'Unverified',
+    token: 'verified:unverified',
+    title: 'Filter to unverified notes (verified:unverified)',
+    exclusivePrefix: 'verified:',
+  },
+  {
+    id: 'in-headings',
+    label: 'Headings',
+    token: 'in:headings',
+    title: 'Search headings only, excluding code blocks (in:headings)',
+    exclusivePrefix: 'in:',
+  },
+  {
+    id: 'in-code',
+    label: 'Code blocks',
+    token: 'in:code',
+    title: 'Search code blocks only, excluding headings (in:code)',
+    exclusivePrefix: 'in:',
+  },
 ];
 
 export const PREFIX_OPERATORS: readonly PrefixOperator[] = [
@@ -53,9 +82,10 @@ export const PREFIX_OPERATORS: readonly PrefixOperator[] = [
   { id: 'tag', label: 'tag:', prefix: 'tag:', title: 'Filter by tag (e.g. tag:product/rfc)' },
   { id: 'links-to', label: 'links-to:', prefix: 'links-to:', title: 'Find notes linking to a target note (e.g. links-to:index)' },
   { id: 'path', label: 'path:', prefix: 'path:', title: 'Filter by folder prefix (e.g. path:rfcs/)' },
+  { id: 'verified', label: 'verified:', prefix: 'verified:', title: 'Filter by verification status (human, machine, unverified, stale, changed)' },
 ];
 
-const STRUCTURED_TOKEN_RE = /^(?:status|type|tag|path|stale|orphan|links-to):[^\s]+$/i;
+const STRUCTURED_TOKEN_RE = /^(?:status|type|tag|path|stale|orphan|links-to|verified|verification|in|scope):[^\s]+$/i;
 
 function splitTerms(query: string): string[] {
   return query.trim().split(/\s+/).filter(Boolean);

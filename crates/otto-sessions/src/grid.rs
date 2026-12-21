@@ -117,14 +117,31 @@ pub(crate) fn grid_state(
 
 /// The `grid` frame for one viewer: owner `"self"` (this connection),
 /// `"other"` (another attached one) or `"none"`.
-pub(crate) fn grid_frame(g: GridState, conn_id: u64) -> String {
+/// When known, include the controller label and connection id so mirrors
+/// and read-only viewers can identify it even at matching sizes (OT-05.08).
+pub(crate) fn grid_frame_with_label(
+    g: GridState,
+    conn_id: u64,
+    owner_label: Option<&str>,
+) -> String {
     let owner = match g.owner {
         Some(o) if o == conn_id => "self",
         Some(_) => "other",
         None => "none",
     };
-    serde_json::json!({ "type": "grid", "cols": g.cols, "rows": g.rows, "owner": owner })
-        .to_string()
+    match (g.owner, owner_label) {
+        (Some(owner_id), Some(label)) if !label.trim().is_empty() => serde_json::json!({
+            "type": "grid",
+            "cols": g.cols,
+            "rows": g.rows,
+            "owner": owner,
+            "owner_id": owner_id,
+            "owner_label": label.trim(),
+        })
+        .to_string(),
+        _ => serde_json::json!({ "type": "grid", "cols": g.cols, "rows": g.rows, "owner": owner })
+            .to_string(),
+    }
 }
 
 /// Next change; `None` once the feed is gone (never ready while `rx` is None).
@@ -140,17 +157,20 @@ pub(crate) async fn next_grid(rx: &mut Option<watch::Receiver<GridState>>) -> Op
 
 /// Extract the grid frame text (`force`, or only if pending change) without
 /// performing network I/O, for the decoupled WS writer path.
-pub(crate) fn take_grid_frame(
+/// Resolve the label for the current size owner when present (OT-05.08).
+pub(crate) fn take_grid_frame_with_label(
     rx: &mut Option<watch::Receiver<GridState>>,
     conn_id: u64,
     force: bool,
+    resolve_label: impl FnOnce(u64) -> Option<String>,
 ) -> Option<String> {
     let r = rx.as_mut()?;
     if !force && !r.has_changed().unwrap_or(false) {
         return None;
     }
     let g = *r.borrow_and_update();
-    Some(grid_frame(g, conn_id))
+    let label = g.owner.and_then(resolve_label);
+    Some(grid_frame_with_label(g, conn_id, label.as_deref()))
 }
 
 #[cfg(test)]
@@ -215,7 +235,7 @@ mod tests {
     }
 
     fn frame(g: GridState, conn: u64) -> serde_json::Value {
-        serde_json::from_str(&grid_frame(g, conn)).unwrap()
+        serde_json::from_str(&grid_frame_with_label(g, conn, None)).unwrap()
     }
 
     /// docs/contracts/ws.md "Grid feed": `owner` is relative to the viewer.

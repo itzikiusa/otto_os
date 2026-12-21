@@ -22,14 +22,41 @@
   import { normPath } from './ref-menus';
   import { worktreeFacts, worktreeName, worktreeRemovePlan, worktreeSummary } from './gitopsPlan';
   import { loadSeen, markSeen, reduceSeen, saveSeen } from './worktreeSeen';
+  import {
+    correlateLockedWorktreeOwner,
+    formatDiskBytes,
+    type AgentWorktreeOwnerSession,
+  } from './gitWorktreeSubmoduleWorktree';
 
   interface Props {
     repoId: string;
     repoPath: string;
+    /** Optional active agent sessions for linking locked worktrees (OT-13.10). */
+    agentSessions?: readonly AgentWorktreeOwnerSession[];
+    /** Optional per-worktree build-output disk usage bytes keyed by path (OT-13.09). */
+    buildDiskBytesByPath?: Readonly<Record<string, number>>;
   }
-  let { repoId, repoPath }: Props = $props();
+  let { repoId, repoPath, agentSessions, buildDiskBytesByPath }: Props = $props();
+
+  interface DaemonWorktreeDiskUsage {
+    path: string;
+    total_build_bytes: number;
+    categories: { name: string; bytes: number }[];
+  }
+  interface DaemonRuntimeSession {
+    id: string;
+    title?: string;
+    provider?: string;
+    status?: string;
+    cwd?: string;
+    meta?: { delegated_worktree?: { worktree_path?: string } } | null;
+  }
 
   let worktrees = $state.raw<WorktreeInfo[]>([]);
+  let measuredDiskByPath = $state.raw<Record<string, number>>({});
+  let measuredBreakdownByPath = $state.raw<Record<string, string>>({});
+  let liveSessions = $state.raw<AgentWorktreeOwnerSession[]>([]);
+  let sessionsKnown = $state(false);
   let open = $state(true);
   let busyPath = $state('');
   let loadError = $state<string | null>(null);
@@ -39,6 +66,18 @@
   let loadAbort: AbortController | null = null;
   /** Worktrees that moved since you last opened them on this device (G-291). */
   let unseen = $state(new Set<string>());
+
+  const effectiveSessions = $derived(agentSessions ?? liveSessions);
+  const effectiveSessionsKnown = $derived(agentSessions !== undefined ? true : sessionsKnown);
+  function diskBytesFor(wtPath: string): number {
+    if (buildDiskBytesByPath) {
+      return buildDiskBytesByPath[wtPath] ?? buildDiskBytesByPath[normPath(wtPath)] ?? 0;
+    }
+    return measuredDiskByPath[wtPath] ?? measuredDiskByPath[normPath(wtPath)] ?? 0;
+  }
+  function diskBreakdownFor(wtPath: string): string {
+    return measuredBreakdownByPath[wtPath] ?? measuredBreakdownByPath[normPath(wtPath)] ?? '';
+  }
 
   onDestroy(() => {
     loadSeq++;
@@ -66,6 +105,53 @@
       const seen = reduceSeen(loadSeen(id), list, list.find((w) => normPath(w.path) === currentNorm)?.path ?? '');
       saveSeen(id, seen.seen);
       unseen = seen.unseen;
+      // OT-13.09: Fetch per-worktree build-output disk usage totals.
+      if (!buildDiskBytesByPath && list.length > 0) {
+        void api.bg
+          .get<DaemonWorktreeDiskUsage[]>(`/repos/${encodeURIComponent(id)}/worktrees/disk-usage`, ctl.signal)
+          .then((rows) => {
+            if (seq !== loadSeq || ctl.signal.aborted || repoId !== id) return;
+            const byPath: Record<string, number> = {};
+            const breaks: Record<string, string> = {};
+            for (const r of rows ?? []) {
+              byPath[r.path] = r.total_build_bytes;
+              byPath[normPath(r.path)] = r.total_build_bytes;
+              const top = (r.categories ?? [])
+                .filter((c) => c.bytes > 0)
+                .slice(0, 3)
+                .map((c) => `${c.name} ${formatDiskBytes(c.bytes)}`)
+                .join(' · ');
+              if (top) {
+                breaks[r.path] = top;
+                breaks[normPath(r.path)] = top;
+              }
+            }
+            measuredDiskByPath = byPath;
+            measuredBreakdownByPath = breaks;
+          })
+          .catch(() => { /* best-effort disk usage */ });
+      }
+      // OT-13.10: Fetch live runtime agent sessions when not explicitly supplied.
+      if (agentSessions === undefined && list.some((w) => w.locked)) {
+        void api.bg
+          .get<DaemonRuntimeSession[]>('/runtime-sessions', ctl.signal)
+          .then((rows) => {
+            if (seq !== loadSeq || ctl.signal.aborted || repoId !== id) return;
+            liveSessions = (rows ?? []).map((s) => ({
+              sessionId: s.id,
+              agentName: s.title || s.provider || s.id,
+              provider: s.provider || 'agent',
+              status: s.status || 'running',
+              worktreePath: s.meta?.delegated_worktree?.worktree_path || s.cwd || '',
+            }));
+            sessionsKnown = true;
+          })
+          .catch(() => {
+            if (seq === loadSeq && !ctl.signal.aborted && repoId === id) {
+              sessionsKnown = false;
+            }
+          });
+      }
     } catch (e) {
       if (seq === loadSeq && !ctl.signal.aborted && repoId === id) loadError = loadErrorText(e);
     } finally {
@@ -286,6 +372,9 @@
           {#each worktrees as w (w.path)}
             {@const isHere = currentNorm !== '' && normPath(w.path) === currentNorm}
             {@const f = worktreeFacts(w)}
+            {@const lockLink = correlateLockedWorktreeOwner(w, effectiveSessions, effectiveSessionsKnown)}
+            {@const buildBytes = diskBytesFor(w.path)}
+            {@const buildBreakdown = diskBreakdownFor(w.path)}
             <li
               class="gp-wt-row"
               oncontextmenu={(e) => rowMenu(e, w)}
@@ -295,7 +384,7 @@
                   type="button"
                   class="gp-wt-meta gp-wt-open"
                   disabled={busyPath !== ''}
-                  title={`Open ${worktreeName(w)} in Git\n${w.path}${w.branch ? ` · ${w.branch}` : ''} — ${worktreeSummary(w)}`}
+                  title={`Open ${worktreeName(w)} in Git\n${w.path}${w.branch ? ` · ${w.branch}` : ''} — ${worktreeSummary(w)}${lockLink ? `\n${lockLink.guidance}` : ''}${buildBytes > 0 ? `\nBuild outputs: ${formatDiskBytes(buildBytes)}${buildBreakdown ? ` (${buildBreakdown})` : ''}` : ''}`}
                   onclick={() => void openWorktree(w)}
                 >
                   <bdi class="gp-wt-name">{worktreeName(w)}</bdi>
@@ -303,6 +392,12 @@
                   <span class="gp-wt-badges">
                     {#if unseen.has(w.path)}
                       <span class="gp-wt-new" role="img" aria-label="Changed since you last opened it" title="Changed since you last opened it"></span>
+                    {/if}
+                    {#if lockLink}
+                      <span class="gp-wt-flag" data-testid="worktree-lock-owner" title={lockLink.guidance}>{lockLink.badgeLabel}</span>
+                    {/if}
+                    {#if buildBytes > 0}
+                      <span class="gp-wt-flag" data-testid="worktree-build-disk" title={`Build outputs in ${worktreeName(w)}: ${formatDiskBytes(buildBytes)}${buildBreakdown ? ` (${buildBreakdown})` : ''}`}>{formatDiskBytes(buildBytes)}</span>
                     {/if}
                     {#if f.changes + f.untracked > 0}
                       <span class="gp-wt-dirty" title={`${plural(f.changes, 'uncommitted change')}, ${plural(f.untracked, 'untracked file')}`}>●{f.changes + f.untracked}</span>

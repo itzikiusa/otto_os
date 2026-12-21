@@ -33,16 +33,21 @@
     searchHaystack: string;
   }
 
+  import StackJournal from './StackJournal.svelte';
+  import type { ContainerSummary } from '../../lib/api/types/containers';
   import { diagnosticsFor } from './diagnostics';
 
   interface Props {
     contextKey: string;
+    members: ContainerSummary[];
     containerId: string;
     containerName: string;
     running?: boolean;
   }
-  let { contextKey, containerId, containerName, running = false }: Props = $props();
+  let { contextKey, members, containerId, containerName, running = false }: Props = $props();
 
+  let stackOpen = $state(false);
+  let previouslyRunning = false;
   const TAILS = [100, 200, 500, 1000, 5000] as const;
 
   const session = untrack(() => diagnosticsFor(contextKey, containerId));
@@ -135,7 +140,7 @@
     if (vp) vp.scrollTop = vp.scrollHeight;
   }
 
-  async function loadLogs(opts: { background?: boolean; signal?: AbortSignal } = {}): Promise<boolean> {
+  async function loadLogs(opts: { background?: boolean; signal?: AbortSignal; target?: string } = {}): Promise<boolean> {
     const targetId = containerId;
     const isBg = !!opts.background;
     if (isBg && activeAbort) return true; // An explicit tail load owns the window.
@@ -160,7 +165,7 @@
       const resp = await containersApi.logs(
         targetId,
         sinceSec !== null ? { tail, since: sinceSec, timestamps: true } : { tail, timestamps: true },
-        signal,
+        signal, opts.target,
       );
       if (seq !== loadSeq || signal?.aborted || containerId !== targetId) return true;
       const unknownBoundary = Boolean(resp.boundary_unknown);
@@ -257,11 +262,26 @@
   $effect(() => {
     void containerId;
     void tail;
-    untrack(() => void loadLogs());
+    untrack(() => void loadLogs({ target: contextKey }));
     return () => {
       activeAbort?.abort();
       activeAbort = null;
     };
+  });
+
+  // A short-lived process can exit between two Follow ticks. Fetch the
+  // final fragment once even when Follow is off, keeping prior lines on error.
+  $effect(() => {
+    const exited = previouslyRunning && !running;
+    previouslyRunning = running;
+    if (!exited) return;
+    const ac = new AbortController();
+    untrack(() => {
+      activeAbort?.abort();
+      activeAbort = null;
+      void loadLogs({ background: true, signal: ac.signal, target: contextKey });
+    });
+    return () => ac.abort();
   });
 
   // Live Follow polling while running + follow toggled on + page visible.
@@ -275,7 +295,7 @@
       return;
     }
     const p = pollWhileVisible(
-      async (signal) => loadLogs({ background: true, signal }),
+      async (signal) => loadLogs({ background: true, signal, target: contextKey }),
       { ms: 2000, floorMs: 1200, maxBackoff: 6, hidden: 'pause', immediate: false },
     );
     followPoller = p;
@@ -362,6 +382,9 @@
       </button>
     </div>
 
+    {#if members.length > 1}
+      <button type="button" class="btn small" onclick={() => stackOpen = true}>Stack logs…</button>
+    {/if}
     <select class="input ct-tail-select" aria-label="Tail line limit" bind:value={tail}>
       {#each TAILS as n (n)}
         <option value={n}>Last {n}</option>
@@ -425,7 +448,7 @@
       disabled={loading}
       aria-label="Refresh logs"
       title="Refresh logs"
-      onclick={() => void loadLogs()}
+      onclick={() => void loadLogs({ target: contextKey })}
     >
       <Icon name="refresh" size={13} />
     </button>
@@ -437,7 +460,7 @@
         variant="compact"
         what="container logs"
         error={staleError}
-        onretry={() => void loadLogs()}
+        onretry={() => void loadLogs({ target: contextKey })}
       />
     </div>
   {/if}
@@ -448,7 +471,7 @@
       {loading}
       {error}
       empty={lines.length === 0}
-      onretry={() => void loadLogs()}
+      onretry={() => void loadLogs({ target: contextKey })}
     >
       {#snippet emptyView()}
         <EmptyState
@@ -458,7 +481,7 @@
           actionLabel="Refresh logs"
           actionIcon="refresh"
           actionKind="secondary"
-          onaction={() => void loadLogs()}
+          onaction={() => void loadLogs({ target: contextKey })}
         />
       {/snippet}
 
@@ -526,6 +549,8 @@
     {/if}
   </div>
 </div>
+
+{#if stackOpen}<StackJournal {members} target={contextKey} onclose={() => stackOpen = false} />{/if}
 
 <style>
   .ct-logs {

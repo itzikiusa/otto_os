@@ -19,8 +19,8 @@ The Pinned widgets are a **general dashboard** that fronts the rest of the app: 
 each a **12-column grid of up to 8 live boxes** (Agents, Mission Control, a DB
 dashboard, Kubernetes, Insights, Usage, Classrooms). Views **slide** — arrows, dots, `←`/`→`,
 swipe — and can **auto-rotate every 30 seconds** (opt-in); every box can be **resized** in
-grid units and **zoomed** to fill the page. The layout is a per-device preference
-(localStorage), not workspace data: nothing about Home goes through the daemon.
+grid units and **zoomed** to fill the page. The layout is saved on this device. Home checks
+the daemon for the current workspace's requests, jobs and provider information.
 
 ## Setup
 
@@ -41,9 +41,41 @@ to you. If another reviewer decides it, Otto removes the request and updates
 the badges when it receives the decision. A request that expires or closes
 while you are deciding shows a message explaining why the decision failed.
 
+**Needs you** puts requests with more waiting workers first, then orders
+them by expiry. Counts include explicitly linked waiting children and
+workflow steps. Deadlines before 09:00 on the next local weekday are
+highlighted. **Waiting on others** contains requests that require another
+reviewer. **Recently decided** keeps an answer visible until its session
+advances or the request is consumed. When no linked session is available,
+the answer stays for up to a day. On reconnect Home checks pending requests
+again before enabling decisions.
+
+Open a request from Home or the tray to review that request in MCP.
+A pending self-improvement edit opens its proposed diff. To select a row
+without leaving Home, focus it with Tab or Shift-click it. Press ⌘K to
+open the selection or snooze a pending request. **Group by ticket** combines
+runs with the same ticket and sessions linked to a story through saved tasks.
+
+**Check session activity** shows the last recorded text, tool outcome or
+artifact from 12 recent turns, oldest output first. It reads up to 20 sessions
+at first. Choose **Check 20 more sessions** for more coverage. It also shows
+idle workers when the daemon reports a capacity limit and unfinished board
+tasks from stopped sessions. In Recent or a failed scheduled task, **First
+failed tool** opens the earliest failed tool call found. Long histories
+offer **Include earlier turns**.
+
 **Work updates** lists unread workspace notices, including failed tasks and
 blocked workflows. Open an update to inspect the original work. **Mark read**
 acknowledges the notice. It leaves the task and its outcome unchanged.
+
+Scheduled-task failures with identical sign-in diagnostics and provider
+share a **Check sign-in** group. Expand it for the individual jobs and
+the link to Agent accounts.
+
+Choose **Until build…** to snooze an item until a specific running Jenkins
+build finishes. Choose from your pinned jobs. While Home is open, it checks
+the selected build number every minute. A failed check leaves the snooze in
+place until a later check succeeds, you restore it or 24 hours pass.
 
 Choose **Snooze 15 min** on a request or update to set it aside on this
 device. Expand **Snoozed** and choose **Show now** to bring it back earlier.
@@ -65,6 +97,10 @@ Otto blocks another submission to the same destination until you check.
 Choose **Record result** in the form, the notification or Home. If you
 verified delivery, choose **It arrived**. If you verified nothing was sent,
 choose **It wasn’t sent**, edit and submit when ready. Cancel if unsure.
+
+On a saved, settled receipt, choose **Observed outcome** to record what
+happened afterward. The label stays on this device, separately from the
+recorded delivery status, and never sends another request.
 
 This history is local to your browser or app on this device, account and
 workspace. It keeps the latest 50 settled receipts plus unresolved attempts,
@@ -129,6 +165,26 @@ timezone and quiet-hours marker on this device. Preferences, visit timestamps,
 snoozes and dismissals are stored per account and workspace in `localStorage`
 (`otto.briefing.v1.*`) using only opaque IDs, revisions and timestamps — never
 titles, payloads or secrets.
+
+After signing out on this device, choose **Since sign-out** for a compact
+list of changes since that time. For routine session and scheduled-task
+completions that match a registered repository, choose **Mute** to hide
+that repository's completions from the briefing until local midnight.
+Use **Unmute** to restore them sooner. Requests and failures remain visible.
+
+### Pinned widget options
+
+Under **Space options**, set the **Background refresh limit** for Home
+widgets. The default is three simultaneous refreshes. A lower limit lets
+in-flight refreshes finish. The database query limit still applies.
+Use **Compare trend windows** to align the current space's Usage and
+Kubernetes charts to 24 hours or 7 days. Hover or focus a widget to pause
+space cycling while you read it.
+
+**Save layout** bookmarks all spaces for the current display dimensions.
+**Restore layout** replaces the current arrangement after confirmation.
+**Restore removed widget** returns the latest removed widget to its original
+space with its size, position and filters intact, if the space still has room.
 
 ### Work timeline (on-demand)
 

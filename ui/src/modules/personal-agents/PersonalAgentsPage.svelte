@@ -53,6 +53,8 @@
   const SidePanelLazy = lazyComponent(() => import('./AgentSidePanel.svelte'));
   // The conversation's intro and composer load separately from the header.
   const ConversationLazy = lazyComponent(() => import('./AgentConversation.svelte'));
+  const ChannelHistoryLazy = lazyComponent(() => import('./ChannelHistory.svelte'));
+  let showChannels = $state(false);
   const RoomsLazy = lazyComponent(() => import('./RoomsView.svelte'));
   const QuickCreateLazy = lazyComponent(() => import('./AgentQuickCreate.svelte'));
 
@@ -290,6 +292,9 @@
           <button type="button" class="icon-btn" aria-label="Settings for {agent.name}" title="Settings" data-icon="gear" data-label="Settings" data-overflow="-1" onclick={() => router.go(`personal-agents/${agent.id}/about`)}><Icon name="gear" size={14} /></button>
         {/if}
       {:else}
+        {#if rooms && ws.currentId && auth.can('agents', 'view')}
+          <button type="button" class="btn small ghost" data-icon="clock" data-label="Relay history" onclick={() => showChannels = true}>Relay history</button>
+        {/if}
         <AutomateGuideButton current="personal-agents" />
       {/if}
       {#if ws.currentId && !rooms && agents.length > 0 && pinned.includes('new')}
@@ -382,6 +387,11 @@
       </LoadState>
     {/if}
 
+    {#if rooms && ws.currentId && showChannels && auth.can('agents', 'view')}
+      <Modal title="Slack and Telegram relay history" width={680} onclose={() => showChannels = false}>
+        {#key ws.currentId}<LazyMount lazy={ChannelHistoryLazy} what="relay history" variant="compact" props={{ workspace: ws.currentId }} />{/key}
+      </Modal>
+    {/if}
     {#if !rooms && deepTab && selected && !routinesOpen}
       <Modal title={`${historyOpen ? 'History' : 'Settings'} · ${selected.name}`} width={820} onclose={closeSheet}>
         {#if AgentPageLazy.component}

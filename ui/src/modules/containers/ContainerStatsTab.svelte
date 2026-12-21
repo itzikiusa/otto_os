@@ -15,15 +15,18 @@
   import { formatBytes, formatCount } from '../../lib/metric-format';
   import type { ContainerStatsResp } from '../../lib/api/types/containers';
 
+  import { diskRows } from './engine-review';
+  import type { DiskUsage } from '../../lib/api/types/containers';
   import { diagnosticsFor } from './diagnostics';
 
   interface Props {
     contextKey: string;
+    volumes: string[];
     containerId: string;
     containerName: string;
     running: boolean;
   }
-  let { contextKey, containerId, containerName, running }: Props = $props();
+  let { contextKey, volumes, containerId, containerName, running }: Props = $props();
 
   const MAX_POINTS = 30;
   const session = untrack(() => diagnosticsFor(contextKey, containerId));
@@ -91,6 +94,7 @@
   $effect(() => {
     const id = containerId;
     const isRunning = running;
+    const target = contextKey;
     const isPaused = paused;
     const pageActive = isPageActive();
 
@@ -106,8 +110,9 @@
     const p = pollWhileVisible(
       async (signal) => {
         try {
-          const snap = await containersApi.stats(id, signal);
+          const snap = await containersApi.stats(id, signal, target);
           if (signal.aborted) return;
+          if (snap.container_id !== id) throw new Error('Container changed. Refresh the inventory.');
           const nowMs = Date.now();
           if (prevSnap && prevAtMs > 0) {
             const dt = (nowMs - prevAtMs) / 1000;
@@ -141,6 +146,36 @@
       p.stop();
       if (poller === p) poller = null;
     };
+  });
+
+  let cpuLimit = $state<number | null>(null);
+  let disk = $state.raw<DiskUsage | null>(null);
+  let baseline = $state.raw<DiskUsage | undefined>();
+  let diskError = $state('');
+  let sampling = $state(false);
+  let sampleNumber = $state(0);
+
+  $effect(() => {
+    const ac = new AbortController();
+    void containersApi.inspect(containerId, ac.signal, contextKey).then(
+      (d) => { if (!ac.signal.aborted) cpuLimit = d.cpu_limit ?? null; },
+      () => { if (!ac.signal.aborted) cpuLimit = null; },
+    );
+    return () => ac.abort();
+  });
+
+  $effect(() => {
+    if (!sampleNumber) return;
+    const ac = new AbortController();
+    sampling = true;
+    diskError = '';
+    void containersApi.disk(contextKey, ac.signal).then((usage) => {
+      if (ac.signal.aborted) return;
+      untrack(() => { baseline ??= usage; });
+      disk = usage;
+    }, (e) => { if (!ac.signal.aborted) diskError = loadErrorText(e); })
+      .finally(() => { if (!ac.signal.aborted) sampling = false; });
+    return () => ac.abort();
   });
 
   const cpuMax = $derived(Math.max(100, ...cpuHistory));
@@ -193,6 +228,7 @@
               <span class="ct-stat-label">CPU</span>
               <span class="ct-stat-val">{latest.cpu_percent.toFixed(1)}%</span>
             </div>
+            <div class="ct-stat-sub">Peak {Math.max(...cpuHistory).toFixed(1)}% · {cpuLimit ? `Limit ${(cpuLimit * 100).toFixed(1)}%` : 'No CPU quota reported'}</div>
             <svg class="ct-spark" viewBox="0 0 220 44" preserveAspectRatio="none" aria-hidden="true">
               <polyline class="ct-spark-cpu" points={cpuLine} />
             </svg>
@@ -204,7 +240,7 @@
               <span class="ct-stat-val">{latest.memory_percent.toFixed(1)}%</span>
             </div>
             <div class="ct-stat-sub">
-              {formatBytes(latest.memory_usage_bytes)} / {formatBytes(latest.memory_limit_bytes)}
+              {formatBytes(latest.memory_usage_bytes)} / {formatBytes(latest.memory_limit_bytes)} · Peak {Math.max(...memHistory).toFixed(1)}%
             </div>
             <svg class="ct-spark" viewBox="0 0 220 44" preserveAspectRatio="none" aria-hidden="true">
               <polyline class="ct-spark-mem" points={memLine} />
@@ -260,6 +296,21 @@
       {/if}
     </LoadState>
   {/if}
+  <div class="ct-stat-card">
+    <div class="ct-stat-head">
+      <span class="ct-stat-label">Disk growth</span>
+      <button type="button" class="btn small" disabled={sampling} onclick={() => sampleNumber++}>{sampling ? 'Measuring…' : disk ? 'Measure again' : 'Measure disk'}</button>
+    </div>
+    <LoadState variant="compact" what="disk usage" error={diskError} empty={!!diskError && !disk} onretry={() => sampleNumber++}>
+      {#if disk}
+        {#each diskRows(containerId, volumes, disk, baseline) as item}
+          <div class="ct-stat-head"><span>{item.name}</span><span>{item.bytes != null ? formatBytes(item.bytes) : 'Unavailable'}
+            {#if item.delta != null && sampleNumber > 1} · {item.delta < 0 ? '−' : '+'}{formatBytes(Math.abs(item.delta))}{/if}</span></div>
+        {/each}
+        <div class="ct-stat-sub">Changes since the first measurement in this tab. Shared volumes include all writers.</div>
+      {/if}
+    </LoadState>
+  </div>
 </div>
 
 <style>

@@ -106,6 +106,31 @@ pub struct AccessRule {
     /// Keychain; this stores only the existing connection profile id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_connection_id: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<RuleMetadata>,
+}
+
+/// Optional policy annotations. Only `expires_at` changes authorization.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleMetadata {
+    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub change_freeze: bool,
+    pub preset_id: Option<Id>,
+    pub review_on: Option<chrono::NaiveDate>,
+    pub note: Option<String>,
+}
+
+impl AccessRule {
+    /// A deny can never lapse. Expiry is a closed boundary in daemon time.
+    pub fn active_at(&self, now: DateTime<Utc>) -> bool {
+        self.effect == RuleEffect::Deny
+            || self
+                .metadata
+                .as_ref()
+                .and_then(|m| m.expires_at)
+                .is_none_or(|end| now < end)
+    }
 }
 
 /// Current version of a resource's policy.
@@ -323,6 +348,32 @@ pub fn validate_policy(policy: &AccessPolicy) -> Result<()> {
                 rule.id
             )));
         }
+        if let Some(meta) = &rule.metadata {
+            if meta.change_freeze
+                && (policy.kind != ResourceKind::Connection
+                    || rule.effect != RuleEffect::Deny
+                    || !rule.operations.iter().any(|op| op == "change_execute"))
+            {
+                return Err(Error::Invalid(
+                    "a change freeze must deny execution of reviewed changes".into(),
+                ));
+            }
+            if meta.expires_at.is_some()
+                && (rule.effect != RuleEffect::Allow
+                    || !rule.grantable_operations.is_empty()
+                    || rule.operations.iter().any(|op| op == "manage_access"))
+            {
+                return Err(Error::Invalid(
+                    "temporary access must be an allow without delegation or access management"
+                        .into(),
+                ));
+            }
+            if meta.note.as_ref().is_some_and(|s| s.chars().count() > 500)
+                || meta.preset_id.as_ref().is_some_and(|s| s.len() > 128)
+            {
+                return Err(Error::Invalid("access annotation is too long".into()));
+            }
+        }
         if rule.subject_id.trim().is_empty() {
             return Err(Error::Invalid(format!(
                 "rule '{}' has an empty subject id",
@@ -383,4 +434,28 @@ pub fn validate_policy(policy: &AccessPolicy) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Administrative effective access and policy preview response contracts.
+#[derive(Serialize)]
+pub struct EffectiveAccess {
+    pub kind: ResourceKind,
+    pub resource_id: Id,
+    pub user_id: Id,
+    pub child: Option<String>,
+    pub mode: AccessMode,
+    pub operations: std::collections::BTreeMap<String, AccessDecision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub membership: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct AccessPreview {
+    pub token: String,
+    pub revision: i64,
+    pub changes: Vec<serde_json::Value>,
+    pub issues: Vec<String>,
+    pub destination: String,
+    pub history: Vec<serde_json::Value>,
+    pub credential_scope: Vec<serde_json::Value>,
 }

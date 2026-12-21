@@ -38,6 +38,8 @@ use crate::http::ChannelsCtx;
 use crate::slack_api::{self, HistoryReq, Hit, SlackApi};
 use crate::slack_user_tokens::{self as store, AsMe, SlackMe, SlackMeView};
 
+#[path = "slack_audience.rs"]
+mod audience;
 #[path = "slack_upload.rs"]
 mod upload;
 
@@ -202,6 +204,16 @@ pub struct SlackWrite {
     pub arguments: Value,
     pub display: String,
     pub bot_channel_id: Option<String>,
+}
+
+/// Bind the reviewed content to a current audience. Called for governed
+/// sends only. Policy previews continue to perform no audience reads.
+pub async fn bind_audience(
+    s: &dyn ChannelsCtx,
+    auth: &AuthContext,
+    write: &mut SlackWrite,
+) -> Result<(), Error> {
+    audience::capture(s, auth, write).await
 }
 
 pub async fn bind_write(
@@ -877,6 +889,7 @@ async fn check_sender(
 
 #[derive(Deserialize)]
 pub struct PostReq {
+    slack_audience: Option<audience::Audience>,
     pub slack_member_id: Option<String>,
     #[serde(rename = "as", default)]
     pub as_: Option<String>,
@@ -919,6 +932,9 @@ async fn post_message(
     let (api, me) = identity(&s, &ws_id, &user, &auth, as_user, req.team.as_deref()).await?;
     check_sender(&api, me.as_ref(), req.slack_member_id.as_deref()).await?;
     let channel = api.resolve_channel(as_user, &req.channel).await?;
+    if let Some(expected) = req.slack_audience {
+        expected.recheck(&api, &channel).await?;
+    }
     let posted = api.post_message(&channel, &req.text, thread).await?;
     Ok(Json(with_actor(to_value(&posted), &me)))
 }

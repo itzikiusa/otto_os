@@ -256,6 +256,10 @@ and records nothing.
 
 ## Dashboard
 
+Workloads report the number of pods with metrics-server and probe results in the last cycle and memory readings in the last 15 minutes. The overview compares usage to limits only on pods with both readings and limits. Known probe failures remain visible during a metrics outage. In a workload’s context menu, choose **Mute my monitor and watchdog alerts for 30 minutes**. A maintenance window applies to your workload badges and the alert calculations in your watchdog digest. Select **Resume alerts** to end it early. Reloading the page keeps the window. Restarting the daemon clears it. Other users, raw counts, collector errors, deployment context and scheduled report delivery are unchanged. Otto checks the owner, cluster and namespace before excluding a workload.
+
+In a pod’s **Metrics** tab, the sustained peak is the highest minimum across three consecutive buckets in the past hour. Compare the pod total with the sum of app container requests. Missing buckets interrupt the calculation. Probe charts show aggregate response size and the slowest response per cycle. In **Settings → Test probes**, choose a namespace and pod and enable three samples to compare missing and invalid mapping fields. Save & test saves the configuration once and reads the same named pod three times.
+
 Reads are cached per (cluster, window, namespace) and invalidated by the
 collector's cycle timestamp, so a tab switch or the watchdog's poll never
 re-runs ClickHouse aggregations for unchanged data; Fleet answers are reused

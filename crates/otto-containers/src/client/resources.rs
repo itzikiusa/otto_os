@@ -387,8 +387,9 @@ impl DockerClient {
     /// Delete an image by ID (`DELETE /containers/images/{id}`).
     pub async fn remove_image(&self, id: &str, force: bool) -> Result<ContainerActionResp> {
         validate_id("image id", id)?;
+        // An untagged parent may be outside the user's reviewed selection.
         let path = format!(
-            "{API_PREFIX}/images/{}?force={force}",
+            "{API_PREFIX}/images/{}?force={force}&noprune=true",
             encode_query_component(id)
         );
         let resp = self

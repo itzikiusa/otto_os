@@ -14,6 +14,7 @@
   import type { ClientDiagQuickFix } from '../../../lib/components/cm-ide-semantic';
   import type { PooledLspAction } from '../../../lib/components/cm-ide-lsp-actions';
   import { plural } from '../../../lib/plural';
+  import { getRepoGoBuildTags } from '../store/ideRepoTestAndBuildTags';
   import { ide } from '../ideStore.svelte';
   import type { IdeCodeAction } from '../store/ideTypes';
 
@@ -175,7 +176,7 @@
     const serverSources: IntentionRow[] = [];
     if (filePath.toLowerCase().endsWith('.go')) {
       const fileTags = extractGoBuildTagsFromSource(docText);
-      const activeTags = ide.getRepoGoBuildTags(filePath);
+      const activeTags = getRepoGoBuildTags(ide, filePath);
       const activeTagSet = new Set(activeTags);
       const missingTags = fileTags.filter((t) => !activeTagSet.has(t));
       if (missingTags.length > 0) {

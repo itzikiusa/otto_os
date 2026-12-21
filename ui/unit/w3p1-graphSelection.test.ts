@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
+import * as graphWipInsights from '../src/modules/git/gitWorktreeGraphWipInsights.ts';
 
 // architecture-1-09: GraphView's selection (git/graph/graphSelection.svelte.ts)
 // and viewport (git/graph/graphViewport.svelte.ts) behind narrow hosts. The
@@ -29,6 +30,7 @@ function viewport(n: number) {
     svelte,
     '../../../lib/listWindow.svelte': listWindow,
     '../graph-lanes': lanes,
+    '../gitWorktreeGraphWipInsights': graphWipInsights,
     '../gitDensity.svelte': { gitDensity: { compact: true } },
     // Compact desktop history with the normal two-line metadata layout.
     '../../../lib/stores/viewport.svelte': { viewport: { isDesktop: true } },

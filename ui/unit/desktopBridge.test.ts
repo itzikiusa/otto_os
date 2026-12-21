@@ -19,7 +19,7 @@ test('the documented desktop commands and argument keys match the Rust bridge', 
   assert.ok(start >= 0 && end > start);
   const dispatch = rust.slice(start, end);
   const argumentsOf = (body: string) =>
-    [...body.matchAll(/(?:\(&args, |&args\[)"(\w+)"/g)].map(([, key]) => key).join(', ');
+    [...body.matchAll(/(?:\(\s*&args,\s*|&args\[)"(\w+)"/g)].map(([, key]) => key).join(', ');
   // The close guard is synchronous so it is applied in WebKit delivery order.
   const guard = rust.match(/if command == "(window_guard)"[^{}]*\{([\s\S]+?)\n    \}/);
   assert.ok(guard);

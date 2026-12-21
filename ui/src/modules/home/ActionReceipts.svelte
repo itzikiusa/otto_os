@@ -10,6 +10,13 @@
   import { usePageActive } from '../../lib/pageActive.svelte';
   import { today } from './today.svelte';
 
+  import { outcomesObserved, readObservations, saveObservation } from './preferences';
+  function record(row: Receipt, value: string) {
+    if (!scope || !allowed(row) || unsettled(row)) return;
+    const ok = saveObservation(scope, row.id, value, rows.map(r => r.id));
+    error = ok ? '' : 'Couldn’t save your observation. Check device storage.';
+    revision++;
+  }
   let rows = $state.raw<Receipt[]>([]);
   let busy = $state('');
   let unavailable = $state(false);
@@ -17,6 +24,7 @@
   let error = $state('');
   let revision = $state(0);
   const scope = $derived(receiptScope());
+  const observed = $derived.by(() => { void revision; return readObservations(scope); });
   const isPageActive = usePageActive();
   function allowed(row: Receipt) {
     const kind = row.target.kind;
@@ -88,6 +96,13 @@
           <button class="btn small" disabled={!!busy} onclick={() => open(row)}>Open destination</button>
           {#if unsettled(row)}
             <button class="btn small" disabled={!!busy} onclick={() => reconcile(row)}>Record result…</button>
+          {:else if !unavailable && !temporary}
+            <label>Observed outcome
+              <select class="input" value={observed[row.id] ?? ''} onchange={e => record(row, e.currentTarget.value)}>
+                <option value="">Not recorded</option>
+                {#each outcomesObserved as label (label)}<option value={label}>{label}</option>{/each}
+              </select>
+            </label>
           {/if}
         </div>
       </div>
@@ -96,6 +111,7 @@
 {/if}
 
 <style>
+  label { font-size: var(--fs-s); display: grid; gap: var(--sp-1); }
   .receipts { background: var(--surface); border-radius: var(--radius-l); padding: var(--sp-4); }
   summary { cursor: pointer; font-weight: 600; font-size: var(--fs-m); }
   .entry, .actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); }

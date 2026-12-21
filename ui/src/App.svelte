@@ -5,15 +5,8 @@
   import { toasts } from './lib/toast.svelte';
   import Announcer from './lib/components/Announcer.svelte';
   import { announceShown } from './lib/announce.svelte';
-  // The tray / bar pages are their own chunks (below); the stores they share
-  // with the main window stay in this boot chunk, so moving their UI out
-  // shrinks first paint without reshuffling what the shell loads.
+  // Shared with the shell and the tray. Only the tray starts TopicSocket.
   import './lib/stores/workspace.svelte';
-  import './lib/topicSocket';
-  import './lib/status';
-  import './lib/live';
-  import './lib/components/Icon.svelte';
-  import './lib/components/StatusDot.svelte';
   import './lib/components/Badge.svelte';
   import { daemonOrigin, getToken } from './lib/api/client';
   import { auth } from './lib/stores/auth.svelte';
@@ -35,7 +28,9 @@
   // One promise per chunk, so re-renders never re-import.
   function once<T>(load: () => Promise<T>) {
     let pending: Promise<T> | undefined;
-    return () => (pending ??= load().catch((e) => { pending = undefined; throw e; }));
+    // A tray or guest transition can start this loader inside {#await}.
+    // Keep route reads and synchronous page-cache writes outside that reaction.
+    return () => (pending ??= untrack(load).catch((e) => { pending = undefined; throw e; }));
   }
   let Remote = $state.raw<typeof import('./modules/settings/RemoteComputers.svelte').default | null>(null);
   async function openRemote(event: MouseEvent): Promise<void> {
@@ -50,7 +45,7 @@
   }
   // Keep route changes out of the await block so the shell stays mounted.
   const shell = once(() => {
-    void preloadRoute(untrack(() => router.parts)).catch(() => {});
+    void preloadRoute(router.parts).catch(() => {});
     return import('./shell/App.svelte');
   });
   const onboarding = once(() => import('./modules/settings/Onboarding.svelte'));

@@ -180,6 +180,25 @@ impl ResourceAccess {
             ));
         }
 
+        // Evaluate discover and the requested operation at the same instant,
+        // even when a caller reuses a policy loaded at session start.
+        let now = chrono::Utc::now();
+        let filtered;
+        let policy = if policy.rules.iter().all(|r| r.active_at(now)) {
+            policy
+        } else {
+            filtered = AccessPolicy {
+                rules: policy
+                    .rules
+                    .iter()
+                    .filter(|r| r.active_at(now))
+                    .cloned()
+                    .collect(),
+                ..policy.clone()
+            };
+            &filtered
+        };
+
         let requested = if operation == "discover" && resource.child.is_none() {
             parent_discovery(user_id, group_ids, policy, resource)
         } else {

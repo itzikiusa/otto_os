@@ -26,18 +26,6 @@ import {
 /** How long `open` waits for a fresh side pane to boot. */
 const PANE_BOOT_MS = 15_000;
 
-/** Same-origin hook: the main document reads its side pane's state through it
- *  (the pane is another document with its own stores). */
-type StateHook = () => { document: ReturnType<typeof describeDocument>; view: unknown };
-declare global {
-  interface Window {
-    __ottoUiState?: StateHook;
-  }
-}
-if (typeof window !== 'undefined') {
-  window.__ottoUiState = () => ({ document: describeDocument(), view: localModuleState() });
-}
-
 function sideFrame(): HTMLIFrameElement | null {
   return document.querySelector<HTMLIFrameElement>('[data-testid="side-pane-frame"]');
 }

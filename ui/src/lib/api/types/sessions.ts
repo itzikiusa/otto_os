@@ -16,6 +16,17 @@ export interface McpSkippedServer {
 export type SessionMeta = Record<string, unknown> & {
   /** Set at each spawn; absent when every enabled server attached. */
   mcp_skipped?: McpSkippedServer[];
+  /** Latest automatically relayed reply for this channel conversation. */
+  channel_receipt?: {
+    chat: string; thread: string | null; source_id: string | null; at: string;
+    response_ms: number; relay_ms: number; retries: number;
+  };
+  channel_sources?: {
+    source_id: string | null; at: string; response_ms: number; relay_ms: number; retries: number;
+  }[];
+  channel_outdated?: { source_id: string; deleted: boolean; at: string; reply_times: string[] };
+  channel_detached_at?: string;
+  channel_detached_reason?: 'new_conversation' | 'session_replaced';
   /** An IDE Terminal shell (stamped on create by the IDE). */
   ide_terminal?: boolean;
   /** Client-owned: list this IDE terminal in Agents (default: hidden). */

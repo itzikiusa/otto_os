@@ -18,8 +18,12 @@ export const scratches = $state({ root: null as string | null });
 setRecentsExclusion((root) => Boolean(scratches.root) && sameRootKey(root) === sameRootKey(scratches.root));
 
 /** The IDE shows the Scratches project right now (reactive). */
+export function isScratchesRoot(root: string): boolean {
+  return !!scratches.root && normalizeRootPath(root) === normalizeRootPath(scratches.root);
+}
+
 export function onScratches(): boolean {
-  return ide.target.kind === 'local' && !!scratches.root && normalizeRootPath(ide.target.root) === normalizeRootPath(scratches.root);
+  return ide.target.kind === 'local' && isScratchesRoot(ide.target.root);
 }
 
 let rootP: Promise<string> | null = null;

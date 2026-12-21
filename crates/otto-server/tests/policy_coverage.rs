@@ -18,11 +18,12 @@
 //!
 //! ## Methods tested
 //! For each path template we probe with GET (read path) **and** POST (write
-//! path).  Both must be non-`Deny`.  For the small number of routes where the
+//! path).  Both normally have policy entries.  For the small number of routes where the
 //! method matters for the capability tier (e.g. GET=View vs PUT=Admin), both
 //! must still be non-`Deny` (either `Exempt` or `Require(...)`).  We add PUT
 //! and DELETE probes as well because a few routes allow only those methods and
-//! the policy must cover them.
+//! the policy must cover them. For intentionally single-method policies we
+//! also verify the registered verb and require Deny on every other probe.
 //!
 //! ## Exclusions
 //! - `/ws/*` and `/browser/proxy` — WebSocket / proxy routes that
@@ -150,7 +151,21 @@ fn every_protected_route_has_a_policy_entry() {
         Method::DELETE,
     ];
 
-    // For each `(method, template)` pair, assert the policy is not `Deny`.
+    // A newly mounted verb must fail here even if policy still denies it.
+    let inventory = super::route_inventory::registered_routes(&root);
+    let single_method = [
+        ("/mcp/sessions/{id}/retire", Method::POST),
+        ("/workspaces/{wid}/browser/auth-preflight", Method::GET),
+    ];
+    for (path, allowed) in &single_method {
+        let methods: BTreeSet<_> = inventory
+            .iter()
+            .filter(|(_, template)| template.as_str() == *path)
+            .map(|((method, _), _)| method.as_str())
+            .collect();
+        assert_eq!(methods, BTreeSet::from([allowed.as_str()]), "{path}");
+    }
+
     // Collect all failures so the developer sees the full list in one run.
     let mut uncovered: Vec<(String, String)> = Vec::new();
 
@@ -174,7 +189,13 @@ fn every_protected_route_has_a_policy_entry() {
         };
 
         for method in &probe_methods {
-            if policy_for(method, &full_path) == PolicyDecision::Deny {
+            let decision = policy_for(method, &full_path);
+            if single_method
+                .iter()
+                .any(|(path, allowed)| *path == path_template && method != allowed)
+            {
+                assert_eq!(decision, PolicyDecision::Deny, "{method} {full_path}");
+            } else if decision == PolicyDecision::Deny {
                 uncovered.push((method.to_string(), full_path.clone()));
             }
         }

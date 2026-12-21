@@ -11,7 +11,7 @@ pub(in crate::workflow_engine) struct RunBoard {
     states: std::sync::Mutex<Vec<NodeRunState>>,
     /// Held across persist + emit: two nodes publishing at once must not
     /// leave an older `nodes_json` in the row under a newer `rev`.
-    write: tokio::sync::Mutex<()>,
+    write: std::sync::Arc<tokio::sync::Mutex<()>>,
     /// The run row as the run started; every publish computes its overview
     /// from it and the current node states (engine.md §2.3).
     base: Option<WorkflowRun>,
@@ -27,7 +27,10 @@ impl RunBoard {
     ) -> Self {
         Self {
             states: std::sync::Mutex::new(states),
-            write: tokio::sync::Mutex::new(()),
+            write: base
+                .as_ref()
+                .map(|r| otto_workflows::approval::PUBLISH.handle(&r.id))
+                .unwrap_or_default(),
             base,
             goal_checkpoints: std::sync::Mutex::new(None),
         }
@@ -86,10 +89,7 @@ impl RunBoard {
         let waiting = super::super::nodes::human_approval::waiting_gate(cx.run_id);
         let gate = waiting.as_ref().map(|(id, _)| id.clone());
         if let Some((id, Some(out))) = &waiting {
-            if let Some(s) = states
-                .iter_mut()
-                .find(|s| &s.node_id == id && s.output.is_none())
-            {
+            if let Some(s) = states.iter_mut().find(|s| &s.node_id == id) {
                 s.output = Some(out.clone());
             }
         }

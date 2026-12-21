@@ -1,6 +1,7 @@
 //! otto-pty — portable-pty wrapper: spawn, resize, ring-buffer scrollback,
 //! broadcast of output chunks, kill, exit watch.
 
+pub mod resize_coalesce;
 pub mod ring;
 
 pub mod input_authority;

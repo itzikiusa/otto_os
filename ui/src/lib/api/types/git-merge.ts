@@ -282,11 +282,18 @@ export interface DraftPrReq {
   base: string;
   /** The PR's Source branch. When set the draft describes
    *  `merge-base(base, head)..head` and `DraftPrResp.source_branch` echoes it;
-   *  absent ⇒ the checked-out branch (+ working tree). */
+   *  absent ⇒ committed changes on the checked-out branch. */
   head?: string;
+  provider?: 'claude' | 'codex';
+  expected_head_sha?: string;
+  included_paths?: string[];
+  omitted_paths?: string[];
 }
 
 export interface DraftPrResp {
+  included_paths?: string[];
+  omitted_paths?: string[];
+  pinned_head_sha?: string;
   title: string;
   description: string;
   source_branch: string;
@@ -415,6 +422,8 @@ export interface PrReadiness {
 }
 
 export interface Problem {
+  /** A 502 credential_store_locked means an authorized operation needs
+   * Keychain interaction. A missing grant still returns 403 or 404. */
   code: string;
   message: string;
 }

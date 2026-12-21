@@ -57,6 +57,13 @@ export function isExternalHref(v: string): boolean {
   return /^https?:/.test(squash(v)) || isNetworkPath(v);
 }
 
+/** Strict allow-list for Otto's internal thread/turn navigation links
+ *  (`otto://thread/<encodedThreadId>[?turn=<encodedTurnId>]`). */
+export function isInternalThreadHref(v: string): boolean {
+  const t = v.trim();
+  return /^otto:\/\/thread\/[A-Za-z0-9._~%-]+(?:\?turn=[A-Za-z0-9._~%-]+)?$/i.test(t);
+}
+
 /** Scheme allow-list. Control chars / whitespace are stripped BEFORE the scheme
  *  check so `java\tscript:` (and entity-decoded variants) can't slip through;
  *  a URL with no scheme (relative, `#anchor`, `?q`) is fine, and a
@@ -69,6 +76,7 @@ export function urlOk(v: string, tag: string): boolean {
   if (!m) return true; // relative / fragment / query — no scheme
   const scheme = m[1];
   if (scheme === 'http' || scheme === 'https' || scheme === 'mailto') return true;
+  if (scheme === 'otto') return tag === 'a' && isInternalThreadHref(v);
   if (scheme === 'data') {
     return tag === 'img' && t.startsWith('data:image/') && !t.startsWith('data:image/svg');
   }

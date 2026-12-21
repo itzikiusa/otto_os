@@ -132,13 +132,100 @@ pub fn render_markdown(
             .scan
             .engines
             .iter()
-            .map(|e| format!("{} ({})", e.name, e.version.version))
+            .map(|e| {
+                let mut extras = Vec::new();
+                if let Some(prov) = &e.provenance {
+                    if let Some(rev) = &prov.rule_pack_revision {
+                        extras.push(format!("rules:{rev}"));
+                    }
+                    if let Some(db_ts) = &prov.db_updated_at {
+                        extras.push(format!("db:{db_ts}"));
+                    }
+                }
+                if extras.is_empty() {
+                    format!("{} ({})", e.name, e.version.version)
+                } else {
+                    format!("{} ({}; {})", e.name, e.version.version, extras.join(", "))
+                }
+            })
             .collect();
         md.push_str(&format!("- **Scanners run:** {}\n", engines.join(", ")));
     }
+    if !scan.scan.vcs_provenance.is_empty() {
+        let revs: Vec<String> = scan
+            .scan
+            .vcs_provenance
+            .iter()
+            .filter_map(|v| {
+                let rev = v.revision_id.as_deref()?;
+                let short = &rev[..rev.len().min(12)];
+                let wt = match v.effective_working_tree_status() {
+                    crate::WorkingTreeStatus::Dirty => Some("dirty"),
+                    crate::WorkingTreeStatus::Unavailable => {
+                        Some("working-tree status unavailable")
+                    }
+                    crate::WorkingTreeStatus::Clean => None,
+                };
+                let suffix = match (&v.branch, wt) {
+                    (Some(b), Some(w)) => format!(" ({b}, {w})"),
+                    (Some(b), None) => format!(" ({b})"),
+                    (None, Some(w)) => format!(" ({w})"),
+                    (None, None) => String::new(),
+                };
+                Some(format!("`{short}`{suffix}"))
+            })
+            .collect();
+        if !revs.is_empty() {
+            md.push_str(&format!("- **Git provenance:** {}\n", revs.join(", ")));
+        }
+    }
+    let db_summary = crate::report_quality::extract_database_snapshots(scan, 72);
+    let db_snapshots: Vec<String> = db_summary
+        .engines
+        .iter()
+        .filter_map(|e| {
+            let db_ts = e.db_snapshot_date.as_deref()?;
+            Some(format!("{} ({db_ts})", e.engine))
+        })
+        .collect();
+    if !db_snapshots.is_empty() {
+        md.push_str(&format!(
+            "- **Advisory database snapshot:** {}\n",
+            db_snapshots.join(", ")
+        ));
+    }
     md.push('\n');
+    let uncommitted = crate::report_quality::assess_uncommitted_report(scan);
+    if uncommitted.has_uncommitted_changes {
+        md.push_str(&format!(
+            "> **Uncommitted changes.** {}\n\n",
+            uncommitted.banner_detail
+        ));
+    } else if !uncommitted.eligible_for_clean_release_proof && !scan.scan.vcs_provenance.is_empty()
+    {
+        md.push_str(&format!(
+            "> **Working-tree status unavailable.** {}\n\n",
+            uncommitted.banner_detail
+        ));
+    }
     if let Some(warning) = incomplete_notice(scan) {
         md.push_str(&format!("> **Incomplete scan.** {warning}\n\n"));
+    }
+    let root_paths: Vec<std::path::PathBuf> = scan
+        .scan
+        .scanned_roots
+        .iter()
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_dir())
+        .collect();
+    let partial_remediations =
+        crate::remediation_proof::assess_partial_dependency_remediations(&root_paths, scan);
+    if partial_remediations.iter().any(|p| p.keep_open) {
+        md.push_str("## Partial Dependency Remediations Still Open\n\n");
+        for proof in partial_remediations.iter().filter(|p| p.keep_open) {
+            md.push_str(&format!("- {}\n", proof.summary));
+        }
+        md.push('\n');
     }
 
     md.push_str("## Executive Summary\n\n");
@@ -389,12 +476,68 @@ pub fn render_json(
         }
     }
 
+    let uncommitted = crate::report_quality::assess_uncommitted_report(scan);
+    let has_uncommitted_changes = uncommitted.has_uncommitted_changes;
+    let working_tree_status = if has_uncommitted_changes {
+        "dirty"
+    } else if uncommitted.eligible_for_clean_release_proof {
+        "clean"
+    } else {
+        "unavailable"
+    };
+    let db_summary = crate::report_quality::extract_database_snapshots(scan, 72);
+    let database_snapshots: Vec<Value> = db_summary
+        .engines
+        .iter()
+        .filter_map(|e| {
+            let db_ts = e.db_snapshot_date.as_deref()?;
+            Some(json!({
+                "engine": e.engine,
+                "version": e.engine_version,
+                "db_snapshot_date": db_ts,
+                "db_digest": e.db_digest,
+                "engine_updated_at": e.engine_updated_at,
+                "stale": e.stale,
+            }))
+        })
+        .collect();
+    let reachability_certainty = crate::report_quality::assess_reachability_certainty(scan);
+    let root_paths: Vec<std::path::PathBuf> = scan
+        .scan
+        .scanned_roots
+        .iter()
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_dir())
+        .collect();
+    let manifest_health = if !scan.scan.manifest_health.is_empty() {
+        scan.scan.manifest_health.clone()
+    } else {
+        crate::report_quality::collect_manifest_health(&root_paths)
+    };
+    let partial_inventory = if manifest_health.is_empty() {
+        None
+    } else {
+        Some(crate::report_quality::expose_incomplete_manifests(
+            scan,
+            &manifest_health,
+        ))
+    };
+    let partial_remediations =
+        crate::remediation_proof::assess_partial_dependency_remediations(&root_paths, scan);
+
     json!({
         "format": "otto-security-report/v1",
         "generated_at": crate::store::now(),
         "project_name": project_name,
         "complete": incomplete_notice(scan).is_none(),
         "incomplete_reason": incomplete_notice(scan),
+        "has_uncommitted_changes": has_uncommitted_changes,
+        "working_tree_status": working_tree_status,
+        "eligible_for_clean_release_proof": uncommitted.eligible_for_clean_release_proof,
+        "database_snapshots": database_snapshots,
+        "reachability_certainty": reachability_certainty,
+        "partial_inventory": partial_inventory,
+        "partial_remediations": partial_remediations,
         "scan": scan.scan,
         "summary": {
             "total_findings": scan.findings.len(),
@@ -410,6 +553,18 @@ pub fn render_json(
         "findings": scan.findings,
         "annotations": scan.annotations,
         "routes": routes,
+    })
+}
+
+/// Render the exact sanitized JSON export matching [`crate::report_quality::preview_sanitized_export`]
+/// so the downloaded sanitized report never diverges from the previewed redactions (OT-18.20).
+pub fn render_sanitized_json(scan: &ScanDetail) -> Value {
+    let preview = crate::report_quality::preview_sanitized_export(scan);
+    json!({
+        "format": "otto-security-report-sanitized/v1",
+        "generated_at": crate::store::now(),
+        "total_removed": preview.total_removed,
+        "payload": preview.sanitized_payload,
     })
 }
 
@@ -542,6 +697,7 @@ mod tests {
             },
             metrics: Default::default(),
             mode: crate::ScanMode::Full,
+            provenance: None,
         });
         let roots = [std::path::PathBuf::from("/ws/gateway")];
         let sarif = crate::sarif::export(&failed, &roots);
@@ -700,6 +856,11 @@ mod tests {
                 scanned_roots: vec!["/ws/gateway".into()],
                 truncated: false,
                 progress: None,
+                vcs_provenance: Vec::new(),
+                workspace_graph_digest: None,
+                manifest_health: Vec::new(),
+                workspaces: Vec::new(),
+                installed_packages: None,
             },
             findings: vec![finding],
             annotations: FindingAnnotations::default(),
@@ -707,6 +868,7 @@ mod tests {
             truncated: false,
             by_severity: None,
             finding_count: Some(1),
+            remediation_proofs: Vec::new(),
         }
     }
 

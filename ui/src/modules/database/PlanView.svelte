@@ -2,6 +2,7 @@
   // Normalized query-plan tree (from POST …/db/query-plan). Renders the engine's
   // EXPLAIN as a collapsible op·object·est-rows tree with red badges on costly
   // patterns (full scans, filesort, temp tables), plus a raw-JSON toggle.
+  import PlanTask from './PlanTask.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { copyWithToast } from '../../lib/clipboard';
   import { INT_FMT } from '../../lib/dateFmt';
@@ -14,6 +15,7 @@
   }
   let { plan, onclose }: Props = $props();
 
+  let sharing = $state(false);
   let rawMode = $state(false);
   // Node paths the user has collapsed (default: all expanded).
   const collapsed = new SvelteSet<string>();
@@ -52,6 +54,9 @@
   }
 </script>
 
+{#if sharing}
+  {#key plan}<PlanTask {plan} onclose={() => (sharing = false)} />{/key}
+{/if}
 <div class="plan-panel">
   <div class="plan-head">
     <Icon name="zap" size={13} />
@@ -66,6 +71,7 @@
         <Icon name="fold" size={12} />Collapse all
       </button>
     {/if}
+    <button class="plan-btn" onclick={() => (sharing = true)} title="Preview a sanitized plan before sharing it as a task comment">Share with task…</button>
     <button class="plan-btn" onclick={copyPlanJson} title="Copy raw EXPLAIN JSON">
       <Icon name="copy" size={12} />Copy JSON
     </button>
@@ -148,6 +154,7 @@
     overflow: hidden;
   }
   .plan-head {
+    flex-wrap: wrap; max-height: 40%; overflow-y: auto;
     display: flex;
     align-items: center;
     gap: 8px;

@@ -1,3 +1,4 @@
+import type { MenuItem } from '../../lib/contextmenu.svelte';
 import { apiClient } from '../../lib/stores/apiClient.svelte';
 import { connectionLabels } from '../../lib/connectionLabels';
 
@@ -9,4 +10,14 @@ const labels = $derived.by(() => {
 });
 export function environmentLabel(row: { id: string; name: string }) {
   return labels.get(row.id) ?? row.name;
+}
+
+export function environmentChoices(): MenuItem[] {
+  const canEdit = apiClient.home.canEdit;
+  return apiClient.environments.map((env) => ({
+    label: environmentLabel(env),
+    icon: env.is_active ? 'check' : 'dot',
+    disabled: !canEdit,
+    action: () => void apiClient.activateEnvironment(env.id),
+  }));
 }

@@ -26,6 +26,9 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
+#[path = "ui_control/lease.rs"]
+mod lease;
+
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 // ---------------------------------------------------------------------------
@@ -94,6 +97,7 @@ async fn test_ctx(pool: &DbPool, base_url: String, tmp: &std::path::Path) -> Ser
 }
 
 struct Daemon {
+    runtime: otto_agent_protocol::AgentRuntime,
     base: String,
     ws_base: String,
     human: String,
@@ -220,11 +224,13 @@ async fn boot_with_revoke_during_auth(
     otto_server::ui_bridge::spawn_session_watch(ctx.clone());
     // The production module composition (sessions, connections, dbviewer, …).
     let (api_extras, root_extras) = otto_server::modules::module_routers(&ctx);
+    let runtime = ctx.agent_runtime.clone();
     let app = otto_server::build_router(ctx, api_extras, root_extras);
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
     Daemon {
+        runtime,
         ws_base: format!("ws://{addr}"),
         handshake_auth_attempts,
         base,
@@ -1570,7 +1576,10 @@ async fn a_thread_asks_its_owner_for_a_secret_privately() {
                     .json()
                     .await
                     .unwrap();
-                if let Some(first) = v["items"].as_array().and_then(|a| a.first()) {
+                if let Some(first) = v["items"]
+                    .as_array()
+                    .and_then(|a| a.iter().find(|it| it["session_id"] == "thr-secret"))
+                {
                     return first.clone();
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;

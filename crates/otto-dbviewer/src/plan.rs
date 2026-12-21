@@ -225,6 +225,32 @@ fn ch_node(v: &Value) -> PlanNode {
         .get("Description")
         .and_then(Value::as_str)
         .map(str::to_string);
+    if let Some(indexes) = v.get("Indexes").and_then(Value::as_array) {
+        let mut parts = Vec::new();
+        for index in indexes {
+            let Some(kind) = index.get("Type").and_then(Value::as_str) else {
+                continue;
+            };
+            for unit in ["Parts", "Granules"] {
+                let count = |prefix: &str| {
+                    index
+                        .get(format!("{prefix} {unit}"))
+                        .and_then(Value::as_u64)
+                };
+                if let (Some(total), Some(kept)) = (count("Initial"), count("Selected")) {
+                    if let Some(pruned) = total.checked_sub(kept) {
+                        parts.push(format!(
+                            "{kind} · {pruned}/{total} {} pruned",
+                            unit.to_lowercase()
+                        ));
+                    }
+                }
+            }
+        }
+        if !parts.is_empty() {
+            n.detail = Some(parts.join(" · "));
+        }
+    }
     if let Some(kids) = v.get("Plans").and_then(Value::as_array) {
         n.children = kids.iter().map(ch_node).collect();
     }
@@ -406,6 +432,21 @@ mod tests {
         assert_eq!(root.object.as_deref(), Some("customers"));
         assert!(root.warnings.is_empty());
         assert_eq!(root.detail.as_deref(), Some("(id = 1)"));
+    }
+
+    #[test]
+    fn clickhouse_reports_pruning_per_stage_without_guessing_missing_counts() {
+        let plan = from_clickhouse_json(
+            &serde_json::json!({"Node Type":"ReadFromMergeTree","Indexes":[
+                {"Type":"Partition","Initial Parts":10,"Selected Parts":3},
+                {"Type":"PrimaryKey","Initial Granules":8,"Selected Granules":8},
+                {"Type":"Skip","Selected Parts":1}
+            ]}),
+        );
+        assert_eq!(
+            plan.detail.as_deref(),
+            Some("Partition · 7/10 parts pruned · PrimaryKey · 0/8 granules pruned")
+        );
     }
 
     #[test]

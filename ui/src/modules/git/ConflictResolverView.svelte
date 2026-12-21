@@ -25,6 +25,11 @@
   import ConflictFilePane from './ConflictFilePane.svelte';
   import { gitPhoneMenu } from './gitPhoneMenu.svelte';
   import { canCompleteOperation, conflictChoices, conflictSides, dropConflictChoices, pauseText, sideLabel } from './operationState';
+  import {
+    clearLastUnresolvedConflict,
+    pickReopenUnresolvedFile,
+    saveLastUnresolvedConflict,
+  } from './gitWorktreeRecoveryInsights';
 
   interface Props {
     repoId: string;
@@ -71,9 +76,14 @@
   // Phone: a picked file is pushed over the list (ListDetail ignores it elsewhere).
   let phoneOpen = $state(false);
 
+  let currentOpKey = $state('');
+
   function selectFile(f: string): void {
     selected = f;
     phoneOpen = true;
+    if (!resolved.has(f) && currentOpKey) {
+      saveLastUnresolvedConflict(repoId, currentOpKey, f);
+    }
   }
   const baseName = (p: string): string => p.split('/').pop() ?? p;
   const dirName = (p: string): string | undefined => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : undefined);
@@ -105,13 +115,18 @@
         // Prefer the daemon's authoritative list; fall back to the seed.
         const files = s.conflicted_files;
         const fileSet = new Set(files);
-        choicesByFile = conflictChoices(id, `${s.op}\0${s.source}\0${s.step?.sha}`);
+        const opKey = `${s.op}\0${s.source}\0${s.step?.sha}`;
+        currentOpKey = opKey;
+        choicesByFile = conflictChoices(id, opKey);
         for (const f of [...choicesByFile.keys()]) if (!fileSet.has(f)) choicesByFile.delete(f);
         pending = [...files];
         resolved = new Set();
-        selected = files[0] ?? null;
+        const reopened = pickReopenUnresolvedFile(id, opKey, files);
+        selected = reopened.path;
+        if (reopened.path) saveLastUnresolvedConflict(id, opKey, reopened.path);
         // No merge in progress and nothing to resolve → bounce out.
         if (!s.merging && files.length === 0) {
+          clearLastUnresolvedConflict(id);
           onleave();
         }
       })
@@ -152,6 +167,8 @@
     // The last file: clear the pane — leaving it mounted invited a second
     // "Mark resolved" that 409'd (the file is no longer conflicted).
     selected = next ?? null;
+    if (next && currentOpKey) saveLastUnresolvedConflict(repoId, currentOpKey, next);
+    else clearLastUnresolvedConflict(repoId);
     // Quietly reconcile against the daemon: a second pull / an agent / the CLI
     // may have added or resolved conflicts since this view seeded its list.
     void reconcile();
@@ -197,6 +214,7 @@
     try {
       const s = await git.abortMerge(targetRepo);
       dropConflictChoices(targetRepo);
+      clearLastUnresolvedConflict(targetRepo);
       if (git.primary?.id === targetRepo) git.primaryStatus = s;
       if ((typeof disposed === 'boolean' && disposed) || repoId !== targetRepo) return;
       toasts.info(`${label[0].toUpperCase()}${label.slice(1)} aborted`);
@@ -237,6 +255,7 @@
         toasts.info('Operation paused', result.note ?? 'Amend the current commit, then continue.');
       } else {
         dropConflictChoices(repoId);
+        clearLastUnresolvedConflict(repoId);
         const done = opName ?? 'merge';
         toasts.success(`${done[0].toUpperCase()}${done.slice(1)} completed`, result.commit ? result.commit.slice(0, 8) : undefined);
         onleave();
@@ -263,6 +282,9 @@
       const next = new Set(resolved);
       next.delete(path);
       resolved = next;
+      if (selected === path && currentOpKey) {
+        saveLastUnresolvedConflict(targetRepo, currentOpKey, path);
+      }
     } catch (e) {
       if (!(typeof disposed === 'boolean' && disposed)) toastError('Couldn’t reopen the conflict', e);
     } finally {
@@ -347,6 +369,7 @@
             <ConflictFilePane
               {repoId}
               path={selected}
+              operation={op}
               oursLabel={sideLabel(sides.ours)}
               theirsLabel={sideLabel(sides.theirs)}
               oursName={sides.ours.name}

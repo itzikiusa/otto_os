@@ -263,6 +263,28 @@ export function wrapTextLines(
   return out;
 }
 
+// Committing and rendering must agree on font, wrapping and line height.
+function measureTextBlock(ctx: CanvasRenderingContext2D, a: Anno) {
+  ctx.font = `600 ${a.font}px ui-sans-serif, system-ui, sans-serif`;
+  const lines = wrapTextLines(ctx, a.text ?? '', a.maxW);
+  let width = 0;
+  for (const line of lines) width = Math.max(width, ctx.measureText(line).width);
+  return { lines, width, lh: a.font * 1.25 };
+}
+
+export function fitTextInImage(ctx: CanvasRenderingContext2D, img: { width: number; height: number }, a: Anno): Anno {
+  const maxW = Math.max(80, Math.min(img.width - 8, a.maxW ?? img.width - 8));
+  const text = { ...a, maxW };
+  ctx.save();
+  try {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    const { lines, width, lh } = measureTextBlock(ctx, text);
+    const x = Math.max(4, Math.min(a.x1, img.width - width - 4));
+    const y = Math.max(4, Math.min(a.y1, img.height - lh * lines.length - 4));
+    return moveAnno(text, x - a.x1, y - a.y1);
+  } finally { ctx.restore(); }
+}
+
 function drawAnno(
   ctx: CanvasRenderingContext2D,
   img: CanvasImageSource & { width: number; height: number },
@@ -310,13 +332,9 @@ function drawAnno(
       break;
     }
     case 'text': {
-      ctx.font = `600 ${a.font}px ui-sans-serif, system-ui, sans-serif`;
-      const lines = wrapTextLines(ctx, a.text ?? '', a.maxW);
+      const { lines, width: maxW, lh } = measureTextBlock(ctx, a);
       ctx.textBaseline = 'top';
       // Subtle contrast halo so text reads on any background.
-      let maxW = 0;
-      for (const line of lines) maxW = Math.max(maxW, ctx.measureText(line).width);
-      const lh = a.font * 1.25;
       textBoxes.set(a.id, { x: a.x1, y: a.y1, w: maxW, h: lh * lines.length });
       ctx.lineWidth = Math.max(3, a.font / 6);
       ctx.strokeStyle = a.color === '#ffffff' ? 'rgba(0,0,0,.75)' : 'rgba(255,255,255,.85)';
@@ -661,4 +679,23 @@ export function flatten(
       canvas.height = 0;
     }
   });
+}
+
+export function renderCache(
+  existing: HTMLCanvasElement | null,
+  reuse: boolean,
+  image: HTMLImageElement,
+  list: Anno[],
+  cw: number,
+  ch: number,
+  scale: number,
+): HTMLCanvasElement | null {
+  if (existing && reuse && existing.width === cw && existing.height === ch) return existing;
+  const c = existing ?? document.createElement('canvas');
+  c.width = cw;
+  c.height = ch;
+  const bctx = c.getContext('2d');
+  if (!bctx) return null;
+  render(bctx, image, list, scale);
+  return c;
 }

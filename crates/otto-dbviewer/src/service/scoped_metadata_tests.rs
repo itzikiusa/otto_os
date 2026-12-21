@@ -167,6 +167,7 @@ async fn fixture() -> (DbViewerService, Id, Id, Arc<MongoMetadata>) {
         children: Some(vec!["shop".into()]),
         grantable_operations: vec![],
         credential_connection_id: None,
+        metadata: None,
     }];
     policies
         .put_policy(

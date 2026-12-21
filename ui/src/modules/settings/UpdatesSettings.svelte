@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { announceShown } from '../../lib/announce.svelte';
   import { getDateTimeFormat } from '../../lib/intlCache';
   const UPD_TIME_FMT = getDateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
   // Settings ▸ Updates (desktop app, root): the running version, the last
@@ -13,6 +14,7 @@
   import SettingToggle from './SettingToggle.svelte';
 
   const s = $derived(updates.state);
+  const history = $derived(s?.failure_history);
   const source = $derived(s?.channel === 'source');
   const busy = $derived(updates.restarting || updates.checkingBeforeRestart || s?.phase === 'restarting');
   const lastCheck = $derived.by(() => {
@@ -68,6 +70,14 @@
       {/if}
       {#if s?.blocked}<div class="upd-blocked">{s.blocked}</div>{/if}
       {#if !source}
+        {#if history && history.consecutive_failures > 0}
+          {@const explanation = history.explanation || 'Otto couldn’t check for updates in the background.'}
+          <div class="upd-failure" data-testid="updates-background-failure"
+            use:announceShown={[explanation, history.remediation].filter(Boolean).join(' ')}>
+            <div class="row-title">{explanation}</div>
+            {#if history.remediation}<div class="row-desc">{history.remediation}</div>{/if}
+          </div>
+        {/if}
         <SettingToggle
           label="Install updates automatically"
           hint="Downloads and prepares a new version in the background. Otto never restarts on its own."
@@ -139,6 +149,9 @@
   }
   .row-title {
     font-weight: 500;
+  }
+  .upd-failure {
+    overflow-wrap: anywhere;
   }
   .upd-blocked {
     color: var(--warning);

@@ -1,17 +1,40 @@
-//! A finished run's pull request: the run's own changes, committed on a new
-//! branch cut from the checkout's HEAD in a temporary worktree. The
-//! person's checkout is never committed in or switched.
+//! A finished run's pull request: the run's own changes (or a coherent
+//! dependency-closed subset of completed tasks), committed on a new branch
+//! cut from the checkout's HEAD in a temporary worktree. The person's
+//! checkout — including any excluded tasks' work — is never committed in or
+//! switched.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use chrono::Utc;
-use otto_core::{Error, Result, api::CreatePrReq, domain::User};
+use otto_core::{Error, Id, Result, api::CreatePrReq, domain::User};
 
 use crate::api::FlowsCtx;
-use crate::engine::{FINAL_TREE, RepoCheckpoint, at, split_stamp, written_blobs};
+use crate::engine::{
+    FINAL_TREE, HELD_OUT_BASELINE_KEY, HELD_OUT_SUBDIR, INTEGRATION_JOURNAL, REPLAY_BASELINE_KEY,
+    RepoCheckpoint, at, is_replay_check, split_stamp, validate_evidence_binding,
+    verify_recording_dir_against_fingerprint, written_blobs,
+};
 use crate::token_opt::{apply_patch, blobs, clip, git, remove_worktree};
 use crate::types::*;
+
+#[derive(Debug, Clone)]
+pub(crate) struct TaskPatchSlice {
+    pub(crate) base_tree: String,
+    pub(crate) end_tree: String,
+    pub(crate) paths: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SubsetValidation {
+    pub(crate) selected_task_ids: Vec<Id>,
+    pub(crate) excluded_task_ids: Vec<Id>,
+    pub(crate) missing_dependencies: Vec<MissingTaskDependency>,
+    pub(crate) error: Option<String>,
+    pub(crate) slices: Vec<TaskPatchSlice>,
+}
 
 struct Plan {
     preview: FlowPullRequestPreview,
@@ -20,6 +43,168 @@ struct Plan {
     root: PathBuf,
     base: String,
     end: String,
+    subset_slices: Option<Vec<TaskPatchSlice>>,
+}
+
+/// Validate a requested subset of completed tasks for dependency closure
+/// (`depends_on` prerequisites and sequential same-file write dependencies in
+/// the integration journal) and build their ordered isolated patch slices.
+pub(crate) fn validate_task_subset(
+    tasks: &[ThreadFlowTask],
+    journal: &[TaskIntegrationRecord],
+    rel: &str,
+    requested: &[Id],
+) -> Result<SubsetValidation> {
+    let mut selected = Vec::new();
+    let mut selected_set = HashSet::new();
+    for tid in requested {
+        let trimmed = tid.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if selected_set.insert(trimmed.to_string()) {
+            selected.push(trimmed.to_string());
+        }
+    }
+    if selected.is_empty() {
+        return Ok(SubsetValidation {
+            selected_task_ids: Vec::new(),
+            excluded_task_ids: tasks
+                .iter()
+                .filter(|t| t.status == TaskStatus::Done)
+                .map(|t| t.id.clone())
+                .collect(),
+            missing_dependencies: Vec::new(),
+            error: Some("select at least one completed task for the pull request".into()),
+            slices: Vec::new(),
+        });
+    }
+
+    let by_id: HashMap<&str, &ThreadFlowTask> = tasks.iter().map(|t| (t.id.as_str(), t)).collect();
+    let mut incomplete = Vec::new();
+    for tid in &selected {
+        let Some(task) = by_id.get(tid.as_str()) else {
+            return Err(Error::Invalid(format!("unknown task id '{tid}'")));
+        };
+        if task.status != TaskStatus::Done {
+            incomplete.push(format!(
+                "'{}' ({}) has status {:?}",
+                task.title, task.id, task.status
+            ));
+        }
+    }
+
+    let mut missing = Vec::new();
+    let mut seen_missing = HashSet::new();
+    // 1. Transitive `depends_on` dependency closure check.
+    for tid in &selected {
+        let Some(root_task) = by_id.get(tid.as_str()) else {
+            continue;
+        };
+        let mut stack: Vec<&str> = root_task.depends_on.iter().map(String::as_str).collect();
+        let mut visited = HashSet::new();
+        while let Some(dep_id) = stack.pop() {
+            if !visited.insert(dep_id) {
+                continue;
+            }
+            if !selected_set.contains(dep_id) {
+                let dep_title = by_id
+                    .get(dep_id)
+                    .map(|t| t.title.clone())
+                    .unwrap_or_else(|| dep_id.to_string());
+                if seen_missing.insert((root_task.id.clone(), dep_id.to_string())) {
+                    missing.push(MissingTaskDependency {
+                        task_id: root_task.id.clone(),
+                        task_title: root_task.title.clone(),
+                        missing_dep_id: dep_id.to_string(),
+                        missing_dep_title: dep_title.clone(),
+                        reason: format!(
+                            "task '{}' depends on '{}' ({dep_id}), which was omitted from the subset",
+                            root_task.title, dep_title
+                        ),
+                    });
+                }
+            }
+            if let Some(dep_task) = by_id.get(dep_id) {
+                for next in &dep_task.depends_on {
+                    stack.push(next.as_str());
+                }
+            }
+        }
+    }
+
+    // 2. Write-order coherence check across landed journal slices in `rel`:
+    // if a selected task modified a path previously edited by an omitted task,
+    // the selected task's patch was built on top of the omitted task's edits.
+    let mut landed: Vec<&TaskIntegrationRecord> = journal
+        .iter()
+        .filter(|r| r.repo_rel == rel && r.state == TaskIntegrationState::Landed)
+        .collect();
+    landed.sort_by_key(|r| r.seq);
+
+    let mut prior_writers: HashMap<&str, Vec<&TaskIntegrationRecord>> = HashMap::new();
+    let mut slices = Vec::new();
+    for rec in &landed {
+        if selected_set.contains(&rec.task_id) {
+            for path in &rec.paths {
+                if let Some(writers) = prior_writers.get(path.as_str()) {
+                    for writer in writers {
+                        if !selected_set.contains(&writer.task_id)
+                            && seen_missing.insert((rec.task_id.clone(), writer.task_id.clone()))
+                        {
+                            missing.push(MissingTaskDependency {
+                                task_id: rec.task_id.clone(),
+                                task_title: rec.task_title.clone(),
+                                missing_dep_id: writer.task_id.clone(),
+                                missing_dep_title: writer.task_title.clone(),
+                                reason: format!(
+                                    "task '{}' modified '{path}' after omitted task '{}' ({})",
+                                    rec.task_title, writer.task_title, writer.task_id
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            slices.push(TaskPatchSlice {
+                base_tree: rec.worker_base_tree.clone(),
+                end_tree: rec.worker_end_tree.clone(),
+                paths: rec.paths.clone(),
+            });
+        }
+        for path in &rec.paths {
+            prior_writers.entry(path.as_str()).or_default().push(rec);
+        }
+    }
+
+    let excluded_task_ids: Vec<Id> = tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::Done && !selected_set.contains(&t.id))
+        .map(|t| t.id.clone())
+        .collect();
+
+    let error = if !incomplete.is_empty() {
+        Some(format!(
+            "cannot open pull request subset with incomplete task(s): {}",
+            incomplete.join("; ")
+        ))
+    } else if !missing.is_empty() {
+        let reasons: Vec<&str> = missing.iter().map(|m| m.reason.as_str()).collect();
+        Some(format!(
+            "incoherent task subset — missing prerequisite task(s): {}",
+            reasons.join("; ")
+        ))
+    } else {
+        None
+    };
+
+    Ok(SubsetValidation {
+        selected_task_ids: selected,
+        excluded_task_ids,
+        missing_dependencies: missing,
+        error,
+        slices,
+    })
 }
 
 /// What a pull request of run `id` would hold, before anything is sent.
@@ -75,11 +260,11 @@ async fn plan(ctx: &dyn FlowsCtx, user: &User, id: &str, req: &FlowPullRequestRe
         &state.clean_head,
     );
     // Never the live checkout: it holds whatever else changed since.
-    let Some(end) = store.checkpoint(id, FINAL_TREE).await? else {
+    let Some(end_val) = store.checkpoint(id, FINAL_TREE).await? else {
         return Err(Error::Conflict("this run has no recorded end tree".into()));
     };
-    let end: String = serde_json::from_value(end)?;
-    let Some(end) = split_stamp(&end).remove(&rel) else {
+    let end_stamp: String = serde_json::from_value(end_val)?;
+    let Some(end) = split_stamp(&end_stamp).remove(&rel) else {
         return Err(Error::Conflict("this run has no recorded end tree".into()));
     };
     // Only what the run's integrations wrote, never other edits in the checkout.
@@ -92,8 +277,54 @@ async fn plan(ctx: &dyn FlowsCtx, user: &User, id: &str, req: &FlowPullRequestRe
         }
         None => BTreeMap::new(),
     };
-    let paths: Vec<String> = written.keys().cloned().collect();
-    let files = changed(&root, &base, &end, &paths).await?;
+
+    let (
+        files,
+        selected_task_ids,
+        excluded_task_ids,
+        missing_dependencies,
+        subset_error,
+        subset_slices,
+        branch,
+    ) = if let Some(requested_tasks) = req.task_ids.as_deref() {
+        let journal: Vec<TaskIntegrationRecord> = store
+            .checkpoint(id, INTEGRATION_JOURNAL)
+            .await?
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default();
+        let validation = validate_task_subset(&snap.tasks, &journal, &rel, requested_tasks)?;
+        let mut subset_paths = BTreeSet::new();
+        for slice in &validation.slices {
+            for p in &slice.paths {
+                subset_paths.insert(p.clone());
+            }
+        }
+        let subset_files: Vec<String> = subset_paths.into_iter().collect();
+        let branch = branch_name_for_subset(&snap.run, &validation.selected_task_ids);
+        (
+            subset_files,
+            validation.selected_task_ids,
+            validation.excluded_task_ids,
+            validation.missing_dependencies,
+            validation.error,
+            Some(validation.slices),
+            branch,
+        )
+    } else {
+        let paths: Vec<String> = written.keys().cloned().collect();
+        let files = changed(&root, &base, &end, &paths).await?;
+        (
+            files,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+            branch_name(&snap.run),
+        )
+    };
+
     // A changed file mixes the person's edits with the run's when its start
     // already differed from HEAD, or when its end is not what the run last
     // wrote there (the person edited it afterwards, or the run built on
@@ -126,6 +357,136 @@ async fn plan(ctx: &dyn FlowsCtx, user: &User, id: &str, req: &FlowPullRequestRe
     let head = String::from_utf8_lossy(&git(&root, &["rev-parse", "HEAD"]).await?)
         .trim()
         .to_string();
+    // OT-06.01: Revalidate passed verification claims against the proposed PR
+    // tree, current check inputs, and current on-disk kept replay/held-out
+    // fingerprints so post-completion drift invalidates affected claims while
+    // preserving independent proven claims.
+    let mut stale_claims = Vec::new();
+    let mut proven_claims = Vec::new();
+    let replay_fp: Option<ReplayBaselineFingerprint> = store
+        .checkpoint(id, REPLAY_BASELINE_KEY)
+        .await?
+        .map(serde_json::from_value)
+        .transpose()?;
+    let held_out_fp: Option<ReplayBaselineFingerprint> = store
+        .checkpoint(id, HELD_OUT_BASELINE_KEY)
+        .await?
+        .map(serde_json::from_value)
+        .transpose()?;
+    let current_base = repo.baseline();
+    let recording_dir = ctx.flows().recording(id);
+    let replay_disk_check = match &replay_fp {
+        Some(fp) => Some(
+            verify_recording_dir_against_fingerprint(
+                &recording_dir,
+                "cases.jsonl",
+                current_base.as_deref(),
+                fp,
+            )
+            .await,
+        ),
+        None => None,
+    };
+    let held_out_disk_check = match &held_out_fp {
+        Some(fp) => Some(
+            verify_recording_dir_against_fingerprint(
+                &recording_dir.join(HELD_OUT_SUBDIR),
+                "held-out.jsonl",
+                current_base.as_deref(),
+                fp,
+            )
+            .await,
+        ),
+        None => None,
+    };
+    let is_changed_subset = subset_slices.is_some() && !excluded_task_ids.is_empty();
+    for check in snap
+        .checks
+        .iter()
+        .filter(|c| c.kind != CheckKind::Human && c.status == CheckStatus::Passed)
+    {
+        if is_changed_subset
+            && !check.task_ids.is_empty()
+            && !check
+                .task_ids
+                .iter()
+                .any(|tid| selected_task_ids.contains(tid))
+        {
+            continue;
+        }
+        let expected_fp = if check.held_out {
+            held_out_fp.as_ref()
+        } else {
+            replay_fp.as_ref()
+        };
+        if let Err(reason) = validate_evidence_binding(check, Some(&end_stamp), expected_fp) {
+            stale_claims.push(format!("{}: {reason}", check.title));
+            continue;
+        }
+        if is_replay_check(check) {
+            let disk_res = if check.held_out {
+                held_out_disk_check.as_ref()
+            } else {
+                replay_disk_check.as_ref()
+            };
+            match disk_res {
+                Some(Ok(())) => proven_claims.push(check.title.clone()),
+                Some(Err(why)) => {
+                    stale_claims.push(format!("{}: replay baseline drifted ({why})", check.title));
+                }
+                None => {
+                    stale_claims.push(format!(
+                        "{}: locked replay baseline fingerprint is missing",
+                        check.title
+                    ));
+                }
+            }
+        } else {
+            proven_claims.push(check.title.clone());
+        }
+    }
+
+    // OT-06.30: Determine isolated recheck commands for a changed task subset.
+    let derived_recheck_commands: Vec<String> = if let Some(explicit) = req
+        .recheck_command
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+    {
+        vec![explicit.to_string()]
+    } else if is_changed_subset {
+        let mut cmds = Vec::new();
+        for check in &snap.checks {
+            if check.held_out
+                || !matches!(check.kind, CheckKind::Command | CheckKind::Metric)
+                || matches!(
+                    check.status,
+                    CheckStatus::NotRelevant | CheckStatus::Skipped
+                )
+            {
+                continue;
+            }
+            let relevant = check.task_ids.is_empty()
+                || check
+                    .task_ids
+                    .iter()
+                    .any(|tid| selected_task_ids.contains(tid));
+            if relevant
+                && let Some(cmd) = check
+                    .command
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                && !cmds.iter().any(|existing: &String| existing == cmd)
+            {
+                cmds.push(cmd.to_string());
+            }
+        }
+        cmds
+    } else {
+        Vec::new()
+    };
+
     let preview = FlowPullRequestPreview {
         repo: rel.clone(),
         repos: (wrote.iter())
@@ -138,13 +499,20 @@ async fn plan(ctx: &dyn FlowsCtx, user: &User, id: &str, req: &FlowPullRequestRe
         commits_ahead: ahead.unwrap_or_default(),
         head,
         target_branch: target,
-        branch: branch_name(&snap.run),
+        branch,
         commit_message: title.clone(),
         description: given(&req.description).unwrap_or_else(|| describe(&snap.run)),
         title,
         draft: req.draft.unwrap_or(false),
         files,
         blocked_files: blocked,
+        selected_task_ids,
+        excluded_task_ids,
+        missing_dependencies,
+        subset_error,
+        stale_claims,
+        proven_claims,
+        derived_recheck_commands,
     };
     Ok(Plan {
         preview,
@@ -153,6 +521,7 @@ async fn plan(ctx: &dyn FlowsCtx, user: &User, id: &str, req: &FlowPullRequestRe
         root,
         base,
         end,
+        subset_slices,
     })
 }
 
@@ -175,12 +544,51 @@ pub(crate) async fn create(
         root,
         base,
         end,
+        subset_slices,
     } = plan(ctx, user, id, req).await?;
     let refuse = |why: String| Err(Error::Conflict(why));
     if run.status != RunStatus::Completed {
         return refuse("only a finished flow can open a pull request".into());
     }
-    if run.pull_requests.iter().any(|pr| pr.repo == rel) {
+    if let Some(err) = &p.subset_error {
+        return refuse(err.clone());
+    }
+    if !p.missing_dependencies.is_empty() {
+        let reasons: Vec<&str> = p
+            .missing_dependencies
+            .iter()
+            .map(|m| m.reason.as_str())
+            .collect();
+        return refuse(format!(
+            "incoherent task subset — missing prerequisite task(s): {}",
+            reasons.join("; ")
+        ));
+    }
+    if subset_slices.is_some() {
+        if run
+            .pull_requests
+            .iter()
+            .any(|pr| pr.repo == rel && pr.task_ids.is_empty())
+        {
+            return refuse("this flow already has a full pull request".into());
+        }
+        let already_shipped: Vec<Id> = p
+            .selected_task_ids
+            .iter()
+            .filter(|tid| {
+                run.pull_requests
+                    .iter()
+                    .any(|pr| pr.repo == rel && pr.task_ids.contains(tid))
+            })
+            .cloned()
+            .collect();
+        if !already_shipped.is_empty() {
+            return refuse(format!(
+                "task(s) already included in an existing pull request: {}",
+                already_shipped.join(", ")
+            ));
+        }
+    } else if run.pull_requests.iter().any(|pr| pr.repo == rel) {
         return refuse(if rel.is_empty() {
             "this flow already has a pull request".into()
         } else {
@@ -208,6 +616,19 @@ pub(crate) async fn create(
             clip(&p.blocked_files.join(", "), 1000)
         ));
     }
+    if !p.stale_claims.is_empty() {
+        return refuse(format!(
+            "cannot open pull request: verification claim(s) drifted since completion and must be re-verified: {}",
+            clip(&p.stale_claims.join("; "), 1000)
+        ));
+    }
+    let is_changed_subset = subset_slices.is_some() && !p.excluded_task_ids.is_empty();
+    if is_changed_subset && p.derived_recheck_commands.is_empty() {
+        return refuse(
+            "cannot open a changed task subset pull request without an isolated recheck_command or runnable flow check command"
+                .into(),
+        );
+    }
     let path = at(&ctx.flows().worktrees.join(id).join("pull-request"), &rel);
     let checkout = path
         .to_str()
@@ -226,20 +647,50 @@ pub(crate) async fn create(
     )
     .await?;
     let opened = async {
-        let mut diff = vec![
-            "diff",
-            "--binary",
-            "--full-index",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-renames",
-            &base,
-            &end,
-            "--",
-        ];
-        diff.extend(p.files.iter().map(String::as_str));
-        let patch = git(&root, &diff).await?;
-        apply_patch(&path, &["--index"], patch).await?;
+        if let Some(slices) = &subset_slices {
+            // Apply ONLY the selected tasks' isolated patches from their
+            // recorded base->end trees in integration order; excluded tasks'
+            // changes stay untouched in the person's checkout.
+            for slice in slices {
+                if slice.paths.is_empty() || slice.base_tree == slice.end_tree {
+                    continue;
+                }
+                let mut diff = vec![
+                    "diff",
+                    "--binary",
+                    "--full-index",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-renames",
+                    &slice.base_tree,
+                    &slice.end_tree,
+                    "--",
+                ];
+                diff.extend(slice.paths.iter().map(String::as_str));
+                let patch = git(&root, &diff).await?;
+                if !patch.is_empty() {
+                    apply_patch(&path, &["--index"], patch).await?;
+                }
+            }
+            for cmd in &p.derived_recheck_commands {
+                recheck_subset_checkout(&path, cmd).await?;
+            }
+        } else {
+            let mut diff = vec![
+                "diff",
+                "--binary",
+                "--full-index",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                &base,
+                &end,
+                "--",
+            ];
+            diff.extend(p.files.iter().map(String::as_str));
+            let patch = git(&root, &diff).await?;
+            apply_patch(&path, &["--index"], patch).await?;
+        }
         git(
             &path,
             &["commit", "--no-verify", "-q", "-m", &p.commit_message],
@@ -273,6 +724,7 @@ pub(crate) async fn create(
                 branch: p.branch,
                 title: p.title,
                 created_at: Utc::now(),
+                task_ids: p.selected_task_ids,
             };
             ctx.flows()
                 .store
@@ -290,6 +742,36 @@ pub(crate) async fn create(
         tracing::warn!(%error, "removing the pull-request worktree");
     }
     recorded
+}
+
+/// Execute `command` inside the isolated subset worktree before committing and
+/// pushing the subset pull request. Fails closed with `Error::Conflict` on any
+/// non-zero exit or timeout.
+async fn recheck_subset_checkout(worktree: &Path, command: &str) -> Result<()> {
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.arg("-c")
+        .arg(command)
+        .current_dir(worktree)
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(180), cmd.output())
+        .await
+        .map_err(|_| Error::Conflict("subset pull request recheck timed out".into()))?
+        .map_err(|e| Error::Upstream(format!("running subset recheck: {e}")))?;
+    if !out.status.success() {
+        let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+        if !out.stderr.is_empty() {
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(&String::from_utf8_lossy(&out.stderr));
+        }
+        return Err(Error::Conflict(format!(
+            "subset pull request recheck failed (exit {:?}): {}",
+            out.status.code(),
+            clip(combined.trim(), 1_000)
+        )));
+    }
+    Ok(())
 }
 
 /// Files that differ between trees `a` and `b` within `paths`.
@@ -343,6 +825,16 @@ fn branch_name(run: &ThreadFlowRun) -> String {
     let slug = slug.trim_end_matches('-');
     let slug = if slug.is_empty() { "run" } else { slug };
     format!("flow/{slug}-{}", tail.to_lowercase())
+}
+
+/// Deterministic subset branch name: `flow/<title slug>-<run tail>-<subset hash>`.
+fn branch_name_for_subset(run: &ThreadFlowRun, task_ids: &[Id]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut sorted: Vec<&str> = task_ids.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    let hash = Sha256::digest(sorted.join(",").as_bytes());
+    let tag: String = hash.iter().take(4).map(|b| format!("{b:02x}")).collect();
+    format!("{}-{tag}", branch_name(run))
 }
 
 /// The PR description drafted from the run: its goal and its final report.

@@ -7,6 +7,8 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import { askTokenName, tokenMenu } from './edit';
   import { FONT_ROLES, fontRoleForStyle, renameKey, tokenLabel, uniqueName } from './tokens';
+  import { analyzeFontFallbacks, type FontMetrics } from '../review/fontChecks';
+  import { detectAvailableAndMeasuredFonts } from '../review/fontMeasurement';
 
   interface Props {
     doc: BrandDoc;
@@ -16,6 +18,38 @@
 
   const ROLE_LABEL: Record<BrandFontRole, string> = { display: 'Display', body: 'Body', mono: 'Mono' };
   const styles = $derived(Object.entries(doc.type ?? {}));
+  // OT-34.09: detect installed fonts and measure actual glyph metrics in the live rendering context.
+  const declaredStacks = $derived(
+    FONT_ROLES.filter((role) => Boolean(doc.font?.[role]?.$value)).map((role) => ({
+      role,
+      stack: doc.font[role]!.$value,
+    })),
+  );
+  let detectedAvailable = $state<string[]>([]);
+  let detectedMeasured = $state<Record<string, FontMetrics>>({});
+
+  $effect(() => {
+    const fams = declaredStacks.flatMap((s) => s.stack.split(',').map((p) => p.trim()).filter(Boolean));
+    const runDetect = () => {
+      const res = detectAvailableAndMeasuredFonts(fams);
+      detectedAvailable = res.available;
+      detectedMeasured = res.measured;
+    };
+    runDetect();
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      let alive = true;
+      void document.fonts.ready.then(() => {
+        if (alive) runDetect();
+      });
+      return () => {
+        alive = false;
+      };
+    }
+  });
+
+  const fallbackReport = $derived(
+    analyzeFontFallbacks(declaredStacks, detectedAvailable, null, detectedMeasured),
+  );
 
   function stackFor(style: string): string {
     const role = fontRoleForStyle(style);
@@ -131,6 +165,32 @@
       </div>
     {/each}
   </div>
+
+  {#if fallbackReport.findings.length > 0}
+    <div class="card fb-metrics" data-testid="brand-font-fallbacks" aria-label="Font fallback metrics preview">
+      <div class="fb-head">
+        <strong>Fallback metrics preview</strong>
+        <span class="dim">
+          {fallbackReport.missingCount === 0
+            ? 'All primary fonts available locally'
+            : `${fallbackReport.missingCount} ${fallbackReport.missingCount === 1 ? 'font falls back' : 'fonts fall back'} on systems without custom installs`}
+        </span>
+      </div>
+      {#each fallbackReport.findings as f (f.role)}
+        <div class="fb-row">
+          <span class="mono fb-role">{f.role}</span>
+          <span class="fb-fam">{f.primaryFamily} → {f.resolvedFallback}</span>
+          {#if f.measurementStatus === 'unavailable'}
+            <span class="mono dim">Metrics unavailable</span>
+          {:else}
+            <span class="mono dim">width {f.widthDeltaPct >= 0 ? '+' : ''}{f.widthDeltaPct}% · line {f.lineHeightDeltaPct >= 0 ? '+' : ''}{f.lineHeightDeltaPct}% ({f.measurementStatus})</span>
+            <span class="mono dim">size-adjust: {f.cssSizeAdjustPct}%</span>
+          {/if}
+          <span class="fb-risk {f.reflowRisk}">{f.reflowRisk === 'none' ? 'installed' : f.reflowRisk === 'unknown' ? 'unmeasured' : `${f.reflowRisk} reflow`}</span>
+        </div>
+      {/each}
+    </div>
+  {/if}
 
   <div class="card tspec" data-testid="brand-type-scale">
     {#each styles as [name, s] (name)}
@@ -299,6 +359,59 @@
   .foot {
     padding: 10px 14px;
     border-block-start: 1px solid var(--border);
+  }
+  .fb-metrics {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-block: 10px;
+    padding-inline: 12px;
+  }
+  .fb-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: var(--fs-s);
+  }
+  .fb-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    font-size: var(--fs-xs);
+    padding-block-start: 6px;
+    border-block-start: 1px solid var(--border);
+  }
+  .fb-role {
+    text-transform: uppercase;
+    font-weight: 600;
+    color: var(--text-dim);
+  }
+  .fb-fam {
+    font-weight: 500;
+    color: var(--text);
+  }
+  .fb-risk {
+    margin-inline-start: auto;
+    padding-block: 2px;
+    padding-inline: 6px;
+    border-radius: var(--radius-s);
+    font-weight: 600;
+  }
+  .fb-risk.none,
+  .fb-risk.low {
+    background: var(--success-soft);
+    color: var(--success);
+  }
+  .fb-risk.medium {
+    background: var(--warning-soft);
+    color: var(--warning);
+  }
+  .fb-risk.high {
+    background: var(--danger-soft);
+    color: var(--danger);
   }
   @media (max-width: 640px) {
     .frow {

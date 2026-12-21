@@ -4,6 +4,8 @@
 //
 // Import-free (type-only imports), so Node runs it directly in unit tests.
 
+import { explainSkippedBreakpoints, type SkippedBreakpointExplanation } from '../ideRunDebugSession.ts';
+
 export interface BpLike {
   path: string;
   line: number;
@@ -22,6 +24,8 @@ export interface BpRow<B extends BpLike> {
   chip: { kind: 'condition' | 'hit' | 'log'; label: string } | null;
   /** The adapter said it could not bind this breakpoint. */
   unbound: boolean;
+  /** Actionable adapter explanation when a breakpoint was skipped or moved (OT-17.08). */
+  skipExplanation?: SkippedBreakpointExplanation | null;
 }
 
 export interface BpGroup<B extends BpLike> {
@@ -43,6 +47,7 @@ function chipFor(bp: BpLike): BpRow<BpLike>['chip'] {
 export function groupBreakpoints<B extends BpLike>(
   list: readonly B[],
   contentOf: (path: string) => string | null | undefined,
+  adapterName = 'Debug adapter',
 ): BpGroup<B>[] {
   const byPath = new Map<string, B[]>();
   for (const bp of list) {
@@ -59,11 +64,24 @@ export function groupBreakpoints<B extends BpLike>(
       .sort((a, b) => a.line - b.line)
       .map((bp) => {
         const raw = lines?.[bp.line - 1]?.trim() ?? '';
+        const unbound = bp.verified === false;
+        const skipExplanation = unbound
+          ? (explainSkippedBreakpoints([
+              {
+                path: bp.path,
+                requestedLine: bp.line,
+                verified: false,
+                adapterMessage: bp.message ?? null,
+                adapterName,
+              },
+            ])[0] ?? null)
+          : null;
         return {
           bp,
           preview: raw.length > PREVIEW_MAX ? `${raw.slice(0, PREVIEW_MAX - 1)}…` : raw,
           chip: chipFor(bp),
-          unbound: bp.verified === false,
+          unbound,
+          skipExplanation,
         };
       });
     groups.push({ path, rows });

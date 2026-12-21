@@ -72,6 +72,7 @@ impl SessionManager {
         let attached = Arc::clone(&self.attached);
         let grid_maps = (Arc::clone(&self.grids), Arc::clone(&self.attached_conns));
         let size_owner = Arc::clone(&self.size_owner);
+        let build_stay_awake = Arc::clone(&self.build_stay_awake);
         let ingest_tokens = Arc::clone(&self.ingest_tokens);
         let confirmed_exits = Arc::clone(&self.confirmed_exits);
         tokio::spawn(async move {
@@ -178,6 +179,15 @@ impl SessionManager {
                             suspend_hold.remove(&id);
                             passive_resume.remove(&id);
                             ingest_tokens.remove(&id);
+                            if let Some(state) = build_stay_awake.get(&id) {
+                                let now_ms = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as u64)
+                                    .unwrap_or(0);
+                                if let Ok(mut g) = state.lock() {
+                                    g.on_build_exited(None, code.unwrap_or(0), now_ms);
+                                }
+                            }
                             // Its MCP credential has no live holder any more
                             // (a resume mints a fresh one).
                             if let Ok(s) = repo.get(&id).await {

@@ -48,6 +48,9 @@
   const StartRoomView = lazyComponent(() => import('../rooms/StartRoomModal.svelte'));
   const McpProfilesView = lazyComponent(() => import('./SessionMcpProfiles.svelte'));
   const ExtraDirsView = lazyComponent(() => import('./ExtraDirsModal.svelte'));
+  const StopTreeView = lazyComponent(() => import('./SessionStopTreeModal.svelte'));
+  import { sessionP5, createStopTreeController, toggleBuildStayAwakeHold } from './sessionP5Store.svelte';
+  import { isShellProvider } from '../../lib/components/termShellTelemetry';
   // The transcript view of a PTY agent (agents/conversation, bound by the shell).
   const ChatView = lazyComponent(() => loadPtyConversationView());
   import type { AttachedIssue, SessionStatus } from '../../lib/api/types';
@@ -56,6 +59,10 @@
   import { moduleLabel, routeAllowed } from '../../lib/sidebar';
   import { announceShown } from '../../lib/announce.svelte';
   import ApprovalActions from '../../lib/components/ApprovalActions.svelte';
+  import TakeoverAccountabilityStrip from './TakeoverAccountabilityStrip.svelte';
+  import SessionP5Bar from './SessionP5Bar.svelte';
+  import { splitRoleRegistry } from './splitRolePresets';
+  import { subscribeTurnFocus } from './turnFocus';
 
   interface Props {
     sessionId: string;
@@ -77,10 +84,12 @@
     ondragpane?: (phase: 'start' | 'end') => void;
     scrollback?: number;
     resumeOnOpen?: boolean;
+    /** Non-null when 2+ split panes mirror this same live session (OT-05.33). */
+    mirrorInfo?: { paneIndex: number; totalMirrors: number } | null;
     /** Tiled view: release a pinned live tile back to the auto budget. */
     onunpin?: () => void;
   }
-  let { sessionId, focused, showClose, onfocus, onclosepane, showZoom = false, showGrip = false, dragKey, ondragpane, onunpin, closeTitle = 'Close pane (keeps running)', scrollback = PRIMARY_SCROLLBACK, resumeOnOpen = true }: Props = $props();
+  let { sessionId, focused, showClose, onfocus, onclosepane, showZoom = false, showGrip = false, dragKey, ondragpane, onunpin, mirrorInfo = null, closeTitle = 'Close pane (keeps running)', scrollback = PRIMARY_SCROLLBACK, resumeOnOpen = true }: Props = $props();
 
   const maximized = $derived(ws.maximizedId === sessionId);
 
@@ -165,6 +174,9 @@
     else lsRemove(viewKey);
     viewTick++;
   }
+  $effect(() => subscribeTurnFocus((req) => {
+    if (req.sessionId === sessionId && chatOk && view !== 'chat') setView('chat');
+  }));
 
   function chatProps(workspaceId: string): PtyConversationViewProps {
     return { sessionId, workspaceId, resumeOnOpen, surface: 'agents', readonly: readOnly, ontoggleterminal: () => setView('terminal') };
@@ -223,6 +235,12 @@
     }
   }
   let roomOpen = $state(false);
+  const stopTree = createStopTreeController(() => sessionId);
+  $effect(() => sessionP5.retainClock());
+  $effect(() => { if (!sessionId) return; if (session?.cwd) sessionP5.setSessionRoot(sessionId, session.cwd); void sessionP5.syncSession(sessionId); });
+  const keepAlive = $derived(session?.meta?.keep_alive === true);
+  const stayAwakeSnap = $derived(sessionP5.stayAwake(sessionId, keepAlive));
+  const toggleBuildStayAwake = () => void toggleBuildStayAwakeHold(sessionId, stayAwakeSnap.scope.mode === 'until_build_exits');
   /** ⋯ → Network profile…: show the network strip for a session without a
    *  profile (it is hidden then — see the markup). */
   let netOpen = $state(false);
@@ -361,11 +379,9 @@
 
   // Asks first when the agent is working (it loses its in-flight turn); the
   // store bumps the restart nonce the Terminal below reconnects on.
-  function restart(): Promise<void> {
+  function restart(): Promise<boolean> {
     return ws.requestRestart(sessionId);
   }
-
-  const keepAlive = $derived(session?.meta?.keep_alive === true);
 
   async function toggleKeepAlive(): Promise<void> {
     try {
@@ -459,7 +475,10 @@
   /** The details as menu rows: disabled label rows, plus the two things you
    *  can DO with them (copy the folder, jump to the handover source). */
   function detailItems(): MenuItem[] {
-    const rows: MenuItem[] = detailRows.map(([k, v]) => ({ label: `${k}: ${v}`, disabled: true, title: v }) as MenuItem);
+    const paneModeRow: MenuItem = mirrorInfo
+      ? { label: `Pane: Mirrored view ${mirrorInfo.paneIndex}/${mirrorInfo.totalMirrors} (same session)`, disabled: true, title: `Shared session ID ${sessionId}` }
+      : { label: 'Pane: Independent session', disabled: true, title: `Session ID ${sessionId}` };
+    const rows: MenuItem[] = [paneModeRow, ...detailRows.map(([k, v]) => ({ label: `${k}: ${v}`, disabled: true, title: v }) as MenuItem)];
     if (session?.cwd) {
       const cwd = session.cwd;
       rows.push({
@@ -520,6 +539,12 @@
     }
     if (!readOnly) {
       items.push(...sessionHandoffItems(session));
+      if (!viewport.isPhone) {
+        items.push({ label: 'Split pane', icon: 'split', children: [
+          { label: 'Split with fresh session…', icon: 'plus', hint: '⌘D', title: 'Open a new independent session beside this pane', action: () => { onfocus(); ws.split('col', 'fresh', dragKey); } },
+          { label: 'Mirror this session beside', icon: 'split', title: 'Show a second view of this same PTY session — closing one mirror keeps the session running', action: () => { onfocus(); ws.split('col', 'mirror', dragKey); } },
+        ] });
+      }
       share.push({ label: 'Share…', icon: 'share', action: () => void openShare() });
       if (isAgent) {
         share.push(
@@ -537,7 +562,10 @@
       }
       if (ws.sessions.length > 1) share.push({ label: 'Broadcast to all sessions…', icon: 'send', hint: '⌘⇧B', action: () => ui.openBroadcast() });
       if (auth.can('connections', 'view') && !networkProfileId) settings.push({ label: netOpen ? 'Hide network profile' : 'Network profile…', icon: 'globe', action: () => (netOpen = !netOpen) });
+      const buildAwakeOn = typeof stayAwakeSnap !== 'undefined' && stayAwakeSnap.scope.mode === 'until_build_exits';
       manage.push(
+        { label: buildAwakeOn ? 'Release stay-awake until build exits' : 'Stay awake until build exits', icon: 'zap', action: () => { if (typeof toggleBuildStayAwake === 'function') toggleBuildStayAwake(); } },
+        { label: 'Stop process tree…', icon: 'stop', danger: true, title: 'Inspect verified owned vs unrelated processes before stopping', action: () => { if (typeof stopTree !== 'undefined') void stopTree.inspect(); } },
         { label: 'Archive', icon: 'archive', action: () => void archive() },
         { label: 'Delete…', icon: 'trash', danger: true, action: () => void del() },
       );
@@ -568,6 +596,7 @@
     return items;
   }
   function openPaneMenu(e: MouseEvent | KeyboardEvent): void {
+    onfocus();
     // Usage shows under Details: read it now (once a minute at most, A7a),
     // and put the figure in the menu that is open when the read lands.
     const before = usageLabel;
@@ -650,6 +679,9 @@
         >{session?.title ?? sessionId}</button>
       {/if}
     </PaneIdentity>
+    {#if mirrorInfo}
+      <span class="pane-mirror"><Badge tone="info" label="Mirror {mirrorInfo.paneIndex}/{mirrorInfo.totalMirrors}" title="Mirrored view of the same live session ({sessionId.slice(0, 8)}) — closing this pane keeps the session running" /></span>
+    {/if}
     {#if summary && summary.total > 0}
       <span class="pane-tasks num"><Badge
         tone={summary.done === summary.total ? 'ok' : summary.in_progress != null ? 'accent' : 'neutral'}
@@ -748,6 +780,10 @@
     </div>
   {/if}
   {#if session?.meta?.handover}<HandoverDeliveryPanel {session} readonly={readOnly} />{/if}
+  <TakeoverAccountabilityStrip {sessionId} onhandover={openHandover} readonly={readOnly} />
+  {#if session}
+    <SessionP5Bar {sessionId} sessionName={session.title} cwdStatus={sessionP5.cwdStatus(sessionId)} phoneEntry={sessionP5.latestPhoneEntry(sessionId)} stayAwake={stayAwakeSnap} shellHealth={isShellProvider(session.provider) ? sessionP5.shellHealth(sessionId, status === 'idle') : null} silentPrompt={sessionP5.silentPrompt(sessionId)} roleLabel={splitRoleRegistry.roleForSession(sessionId)} lastExit={sessionP5.lastExit(sessionId)} onclearstayawake={() => { if (stayAwakeSnap.scope.mode === 'until_build_exits') void toggleBuildStayAwake(); else if (keepAlive) void toggleKeepAlive(); }} />
+  {/if}
   <div class="pane-body" data-view={view}>
     {#if view === 'chat' && session}
       <div class="pane-chat" data-testid="pane-chat">
@@ -772,6 +808,7 @@
 
 {#if mcpOpen && session}<LazyMount lazy={McpProfilesView} what="MCP tools" quiet onerror={() => (mcpOpen = false)} props={{ sessionId, meta: session.meta, onclose: () => (mcpOpen = false) }} />{/if}
 {#if dirsOpen}<LazyMount lazy={ExtraDirsView} what="additional directories" quiet onerror={() => (dirsOpen = false)} props={{ sessionId, session, onclose: () => (dirsOpen = false) }} />{/if}
+{#if stopTree.open && session}<LazyMount lazy={StopTreeView} what="the process tree" quiet onerror={() => stopTree.close()} props={{ sessionTitle: session.title, target: stopTree.data?.target ?? { session_id: session.id, root_pid: 0, root_pgid: 0, root_sid: null, workspace_cwd: session.cwd }, snapshots: stopTree.data?.snapshots ?? [], loading: stopTree.loading, loadError: stopTree.error, busy: stopTree.busy, onconfirm: (plan: import('./processTreeStop').SessionStopPlan) => stopTree.confirm(plan), onclose: () => stopTree.close() }} />{/if}
 
 <style>
   /* Agent UI control: the header toggle (accent while on — it is a selected
@@ -939,77 +976,19 @@
     inline-size: 44px;
     block-size: 44px;
   }
-  .pane-head > :is(.segmented, .pane-tasks) { flex-shrink: 0; }
+  .pane-head > :is(.segmented, .pane-tasks, .pane-mirror) { flex-shrink: 0; }
   .pane-head > .segmented { border-color: var(--separator); }
   .pane-head .segmented button[aria-pressed='true'] { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent-line); }
   .pane-head.touch .segmented button { min-block-size: var(--hit-min); }
-  .handover-crumb {
-    flex: 0 100 auto;
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    min-width: 22px;
-    max-width: 130px;
-    height: 18px;
-    overflow: hidden;
-    white-space: nowrap;
-    border: 1px solid var(--border);
-    background: var(--surface-2);
-    color: var(--text-dim);
-    font-size: var(--fs-xs);
-    padding: 0 6px;
-    border-radius: 999px;
-    cursor: pointer;
-  }
-  .crumb-text {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .handover-crumb:hover {
-    color: var(--text);
-    border-color: var(--accent-line-strong);
-  }
-  .handover-pending {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    flex-shrink: 0;
-    height: 18px;
-    font-size: var(--fs-xs);
-    color: var(--accent-text);
-    background: var(--accent-soft);
-    padding: 0 6px;
-    border-radius: 999px;
-    white-space: nowrap;
-  }
-  .pane-head > :is(.ui-ctl, .pane-zoom, .pane-more, .pane-close) {
-    flex-shrink: 0;
-  }
-  .pane-body {
-    flex: 1;
-    min-height: 0;
-    display: flex;
-    flex-direction: row;
-    min-width: 0;
-  }
-  .pane-chat {
-    flex: 1;
-    min-width: 0;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-  }
-  .pane-chat > :global(*) {
-    flex: 1;
-    min-height: 0;
-  }
-  .pane-term {
-    flex: 1;
-    min-height: 0;
-    min-width: 0;
-    contain: layout style;
-  }
+  .handover-crumb { flex: 0 100 auto; display: inline-flex; align-items: center; gap: 4px; min-width: 22px; max-width: 130px; height: 18px; overflow: hidden; white-space: nowrap; border: 1px solid var(--border); background: var(--surface-2); color: var(--text-dim); font-size: var(--fs-xs); padding: 0 6px; border-radius: 999px; cursor: pointer; }
+  .crumb-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .handover-crumb:hover { color: var(--text); border-color: var(--accent-line-strong); }
+  .handover-pending { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; height: 18px; font-size: var(--fs-xs); color: var(--accent-text); background: var(--accent-soft); padding: 0 6px; border-radius: 999px; white-space: nowrap; }
+  .pane-head > :is(.ui-ctl, .pane-zoom, .pane-more, .pane-close) { flex-shrink: 0; }
+  .pane-body { flex: 1; min-height: 0; display: flex; flex-direction: row; min-width: 0; }
+  .pane-chat { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+  .pane-chat > :global(*) { flex: 1; min-height: 0; }
+  .pane-term { flex: 1; min-height: 0; min-width: 0; contain: layout style; }
   /* Additional directories editor (mirrors New Session). */
 
   /* ── Adaptive pane header ────────────────────────────────────────────────

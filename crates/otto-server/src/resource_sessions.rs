@@ -380,6 +380,7 @@ mod tests {
             children,
             grantable_operations: vec![],
             credential_connection_id: None,
+            metadata: None,
         };
         p.rules = vec![
             rule(&["discover"], None),

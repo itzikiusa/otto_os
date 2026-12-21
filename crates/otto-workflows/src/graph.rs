@@ -276,7 +276,7 @@ pub fn condition_root(input: &Value, run: &Value) -> Value {
 /// Evaluate the conditions on a node's outgoing edges against its output.
 /// Returns `(inactive_edge_ids, log_lines)`. The context is `{output, input,
 /// node, run}` with `run` from [`run_data`]. An edge with no condition is
-/// always active; a condition that fails to parse/evaluate is treated as
+/// active except on an explicitly routed rejection. A failed evaluation is
 /// *not taken* (and logged).
 pub fn eval_outgoing(
     graph: &WorkflowGraph,
@@ -288,12 +288,93 @@ pub fn eval_outgoing(
     let cond_edges: Vec<&WorkflowEdge> = graph
         .edges
         .iter()
-        .filter(|e| e.source == node.id && e.condition.is_some())
+        .filter(|e| e.source == node.id && needs_decision(node, e))
         .collect();
     if cond_edges.is_empty() {
         return (Vec::new(), Vec::new());
     }
     eval_outgoing_edges(&cond_edges, node, output, node_input, run)
+}
+
+fn routes_rejection(node: &WorkflowNode) -> bool {
+    node.kind == "human_approval" && node.params.get("route_rejection") == Some(&Value::Bool(true))
+}
+
+fn needs_decision(node: &WorkflowNode, edge: &WorkflowEdge) -> bool {
+    edge.condition.is_some() || routes_rejection(node)
+}
+
+/// Keep arbitrary values out of the log. Show only booleans and bounded,
+/// known status fields. Never resolve dynamic indices into key names.
+/// These are *references*, including any skipped by short-circuit evaluation.
+fn edge_fields(cond: &str, ctx: &Value, kind: &str) -> String {
+    let Ok(paths) = otto_core::expr::referenced_paths(cond) else {
+        return String::new();
+    };
+    let mut fields = Vec::new();
+    for path in paths {
+        if fields.len() == 4 {
+            break;
+        }
+        let name = path.join(".");
+        if name.len() > 100 || name.chars().any(char::is_control) {
+            continue;
+        }
+        let mut current = Some(ctx);
+        for key in &path {
+            current = current.and_then(|v| match v {
+                Value::Array(a) => a.get(key.parse::<usize>().ok()?),
+                _ => v.get(key),
+            });
+        }
+        let status;
+        let description = match current {
+            _ if path.iter().any(|part| part == "[*]") => "dynamic index",
+            None => "missing",
+            Some(Value::Null) => "null",
+            Some(Value::Bool(true)) => "true",
+            Some(Value::Bool(false)) => "false",
+            Some(Value::String(s))
+                if kind == "check"
+                    && name == "output.verdict"
+                    && matches!(s.as_str(), "achieved" | "continue" | "blocked") =>
+            {
+                s
+            }
+            Some(Value::String(s))
+                if kind == "review_run"
+                    && name == "output.outcome"
+                    && matches!(s.as_str(), "passed" | "failed" | "pending" | "incomplete") =>
+            {
+                s
+            }
+            Some(Value::Number(n))
+                if matches!(
+                    (kind, name.as_str(), n.as_u64()),
+                    ("api_run" | "http_request", "output.status", Some(100..=599))
+                        | ("script", "output.exit_code", Some(0..=255))
+                        | ("review_run", "output.score", Some(0..=100))
+                ) =>
+            {
+                status = n.to_string();
+                &status
+            }
+            Some(Value::String(s)) if s.is_empty() => "empty text",
+            Some(Value::String(_)) => "text",
+            Some(Value::Number(_)) => "number",
+            Some(Value::Array(_)) => "array",
+            Some(Value::Object(_)) => "object",
+        };
+        let entry = format!("{name} is {description}");
+        if !fields.contains(&entry) {
+            fields.push(entry);
+        }
+    }
+    if fields.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", fields.join(", "))
+    }
 }
 
 fn eval_outgoing_edges(
@@ -311,13 +392,58 @@ fn eval_outgoing_edges(
         "node": { "id": node.id, "kind": node.kind, "name": node.name },
         "run": run,
     });
+    let partial = crate::http::contains_partial(&ctx);
     for e in cond_edges {
-        if let Some(cond) = &e.condition {
-            if !otto_core::expr::eval_bool(cond, &ctx) {
+        if routes_rejection(node) && output.get("approved") != Some(&Value::Bool(true)) {
+            let rejected = output.get("approved") == Some(&Value::Bool(false));
+            if !rejected || !crate::approval::denial_condition(e.condition.as_deref()) {
                 inactive.push(e.id.clone());
-                logs.push(format!("edge → {} not taken ({cond})", e.target));
+                let reason = if rejected {
+                    "approval denied"
+                } else {
+                    "missing approval decision"
+                };
+                logs.push(format!("edge → {} not taken ({reason})", e.target));
             }
+            continue;
         }
+        let Some(cond) = &e.condition else { continue };
+        if partial && crate::http::partial_body_read(cond, &ctx) {
+            inactive.push(e.id.clone());
+            logs.push(format!(
+                "Inconclusive · response body incomplete. Held edge to {} ({cond})",
+                e.target
+            ));
+            continue;
+        }
+        let result = otto_core::expr::eval(cond, &ctx);
+        // Standard condition nodes already store an unambiguous boolean.
+        let binary = matches!(
+            cond.as_str(),
+            "output.result == true" | "output.result == false"
+        ) && output.get("result").is_some_and(Value::is_boolean);
+        if result.as_ref().is_ok_and(otto_core::expr::truthy) {
+            if !binary {
+                logs.push(format!("edge → {} matched [{}]", e.target, e.id));
+            }
+            continue;
+        }
+        inactive.push(e.id.clone());
+        let mut message = format!("edge → {} not taken ({cond})", e.target);
+        // Keep the standard binary decision's legacy transcript stable. Its
+        // boolean is already in the source output and shown in run details.
+        if !binary {
+            let reason = match result {
+                Ok(_) => "condition evaluated false",
+                Err(otto_core::expr::ExprError::Parse(_)) => "invalid expression",
+                Err(otto_core::expr::ExprError::Eval(_)) => "evaluation failed",
+            };
+            message.push_str(&format!(
+                " · {reason}{}",
+                edge_fields(cond, &ctx, &node.kind)
+            ));
+        }
+        logs.push(message);
     }
     (inactive, logs)
 }
@@ -346,7 +472,10 @@ pub fn reconstruct_branches(
             .entry(e.target.as_str())
             .or_default()
             .push(e);
-        if e.condition.is_some() {
+        if node_by_id
+            .get(e.source.as_str())
+            .is_some_and(|n| needs_decision(n, e))
+        {
             cond_outgoing_by_source
                 .entry(e.source.as_str())
                 .or_default()
@@ -602,6 +731,136 @@ mod tests {
         g.edges.clear();
         let (inactive, _) = eval_outgoing(&g, &cnode, &json!({}), &Value::Null, &run);
         assert!(inactive.is_empty(), "no edges → nothing pruned");
+    }
+
+    #[test]
+    fn saved_presets_route_only_matching_outputs() {
+        for (kind, yes, no, cases) in [
+            (
+                "condition",
+                "output.result == true",
+                "output.result == false",
+                vec![
+                    (json!({"result": true}), vec!["c-f"]),
+                    (json!({"result": false}), vec!["c-t"]),
+                    (json!({"result": "false"}), vec!["c-t", "c-f"]),
+                ],
+            ),
+            (
+                "check",
+                r#"output.verdict == "achieved""#,
+                r#"output.verdict == "continue" || output.verdict == "blocked""#,
+                vec![
+                    (json!({"verdict": "achieved"}), vec!["c-f"]),
+                    (json!({"verdict": "continue"}), vec!["c-t"]),
+                    (json!({"verdict": "blocked"}), vec!["c-t"]),
+                    (json!({"verdict": "unknown"}), vec!["c-t", "c-f"]),
+                ],
+            ),
+        ] {
+            let mut g = branch_graph();
+            g.nodes[0].kind = kind.into();
+            g.edges[0].condition = Some(yes.into());
+            g.edges[1].condition = Some(no.into());
+            let saved = serde_json::to_string(&g).unwrap();
+            let g: WorkflowGraph = serde_json::from_str(&saved).unwrap();
+            for (output, expected) in cases.into_iter().chain([(json!({}), vec!["c-t", "c-f"])]) {
+                let (inactive, logs) =
+                    eval_outgoing(&g, &g.nodes[0], &output, &Value::Null, &Value::Null);
+                assert_eq!(inactive, expected);
+                if output == json!({}) {
+                    assert!(logs.iter().all(|line| line.contains("missing")));
+                }
+                for id in ["t", "f"] {
+                    let views = edge_views(
+                        &g,
+                        id,
+                        |_| true,
+                        &HashSet::new(),
+                        |_| true,
+                        &inactive.iter().cloned().collect(),
+                    );
+                    assert_eq!(
+                        decide_node(&views) == NodeDecision::BranchSkip,
+                        inactive.contains(&format!("c-{id}"))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_response_holds_the_body_test_and_keeps_status_routing() {
+        let mut g = branch_graph();
+        g.edges[0].condition = Some("output.status == 200".into());
+        g.edges[1].condition = Some("output.body.missing == null".into());
+        let (inactive, logs) = eval_outgoing(
+            &g,
+            &g.nodes[0],
+            &json!({"status":200,"truncated":true,"body":{}}),
+            &Value::Null,
+            &Value::Null,
+        );
+        assert_eq!(inactive, vec!["c-f"]);
+        assert!(logs[0].contains("matched"));
+        assert!(logs[1].contains("Inconclusive"));
+        g.nodes[0].kind = "api_run".into();
+        let (_, logs) = eval_outgoing(
+            &g,
+            &g.nodes[0],
+            &json!({"status":403}),
+            &Value::Null,
+            &Value::Null,
+        );
+        assert!(logs[0].contains("output.status is 403"));
+    }
+
+    #[test]
+    fn failure_explains_missing_null_and_error_without_logging_values() {
+        let mut g = branch_graph();
+        g.edges[0].condition =
+            Some("output.records[input.key] == true || output.state == true".into());
+        g.edges[1].condition = Some("len(output.records[0]) > 0".into());
+        let (_, logs) = eval_outgoing(
+            &g,
+            &g.nodes[0],
+            &json!({"records":[null],"state":"sensitive value"}),
+            &json!({"key":"secret index"}),
+            &Value::Null,
+        );
+        assert!(
+            logs[0].contains("condition evaluated false")
+                && logs[0].contains("output.state is text")
+        );
+        assert!(logs[1].contains("evaluation failed") && logs[1].contains("is null"));
+        assert!(logs
+            .iter()
+            .all(|l| !l.contains("sensitive value") && !l.contains("secret index")));
+    }
+
+    #[test]
+    fn rejection_prunes_defaults_on_resume_and_never_treats_missing_as_denial() {
+        let mut g = branch_graph();
+        g.nodes[0].kind = "human_approval".into();
+        g.nodes[0].params = json!({"route_rejection":true});
+        g.edges[0].condition = None;
+        g.edges[1].condition = Some("output.approved == false".into());
+        let outputs = HashMap::from([("c".to_string(), json!({"approved":false}))]);
+        let mut inactive = HashSet::new();
+        reconstruct_branches(
+            &topo_order(&g).unwrap(),
+            &g,
+            &Value::Null,
+            &[],
+            &outputs,
+            &mut inactive,
+            &mut HashSet::new(),
+        );
+        assert_eq!(inactive, HashSet::from(["c-t".to_string()]));
+        assert_eq!(
+            eval_outgoing(&g, &g.nodes[0], &json!({}), &Value::Null, &Value::Null).0,
+            vec!["c-t", "c-f"]
+        );
     }
 
     fn repo(name: &str) -> RepoEntry {

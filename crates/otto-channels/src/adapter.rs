@@ -153,6 +153,11 @@ pub trait Adapter: Send + Sync {
     /// Which channel this adapter is for.
     fn channel(&self) -> Channel;
 
+    /// Source of this turn. Never infer it from a thread root for replies.
+    fn source_message_id(&self) -> Option<&str> {
+        None
+    }
+
     /// Upload a file attachment to the conversation.
     ///
     /// `content` is the file's raw bytes — passed verbatim so binary files

@@ -17,6 +17,7 @@ pub(crate) async fn review_threads(
         resets: None,
     });
     let runner = Arc::new(ThreadStepRunner::new(rt.clone(), host));
+    let runner = crate::budget::runner::wrap(ctx.pool.clone(), ctx.usage.clone(), runner);
     let has_driver = Arc::new(move |p: &str| rt.resolve_runtime_provider(p).is_some());
     let settings = otto_state::SettingsRepo::new(ctx.pool.clone());
     otto_review::thread_run::threads(runner, has_driver, cfg, &settings).await

@@ -136,6 +136,8 @@
             cache_write_tokens: m.cache_write_tokens,
             total_tokens: m.total_tokens,
             cost_usd: m.cost_usd,
+            pricing_json: JSON.stringify(m.pricing ?? []),
+            rate_cards_json: JSON.stringify(m.rate_cards ?? []),
           })),
           file,
         );
@@ -155,7 +157,7 @@
       case 'work': {
         if (!attrRows.length) return null;
         const file = usage.exportName(`attribution-${attrDim}`);
-        const saved = exportCsv(attrRows.map((r) => ({ [DIM_LABELS[attrDim]]: r.key, cost_usd: r.cost_usd, tokens: r.tokens, sessions: r.sessions })), file);
+        const saved = exportCsv(attrRows.map((r) => ({ [DIM_LABELS[attrDim]]: r.key || 'Unassigned', cost_usd: r.cost_usd, price_bases: r.price_bases?.join(' | ') || 'unknown', tokens: r.tokens, sessions: r.sessions })), file);
         return { file, saved };
       }
     }
@@ -176,7 +178,7 @@
 
   {#if activeWhere === 'provider'}
     {#each providerRows as r (r.key)}
-      <CostRow label={r.label} tokens={r.item.total_tokens} cost={r.item.cost_usd} share={r.percent} title={breakdownTitle(r.item)} action={() => openHistory({ provider: r.item.provider })} sub="{formatCount(r.item.events)} {pluralNoun(r.item.events, 'event', 'events')}" />
+      <CostRow label={r.label} tokens={r.item.total_tokens} cost={r.item.cost_usd} bases={r.item.price_bases} share={r.percent} title={breakdownTitle(r.item)} action={() => openHistory({ provider: r.item.provider })} sub="{usageUi.chartMetric === 'cost' ? (r.item.price_bases?.join(' + ') || 'unknown') + ' · ' : ''}{formatCount(r.item.events)} {pluralNoun(r.item.events, 'event', 'events')}" />
     {:else}
       <EmptyState variant="panel" icon="chart" title="No provider usage in this window" body="Providers appear here as agents run." headingLevel={4} />
     {/each}
@@ -187,8 +189,8 @@
   {:else if activeWhere === 'feature'}
     <p class="dim small">Select a feature to see its session history.</p>
     {#each featureRows as r (r.key)}
-      <CostRow label={r.label} tokens={r.item.total_tokens} cost={r.item.cost_usd} share={r.percent} title={breakdownTitle(r.item)} action={() => openHistory({ feature: r.item.feature })}
-        sub="{formatCount(r.item.sessions)} {pluralNoun(r.item.sessions, 'session', 'sessions')}{['deleted','unmatched'].includes(r.item.feature) ? ' · No matching session record' : ''}" />
+      <CostRow label={r.label} tokens={r.item.total_tokens} cost={r.item.cost_usd} bases={r.item.price_bases} share={r.percent} title={breakdownTitle(r.item)} action={() => openHistory({ feature: r.item.feature })}
+        sub="{usageUi.chartMetric === 'cost' ? (r.item.price_bases?.join(' + ') || 'unknown') + ' · ' : ''}{formatCount(r.item.sessions)} {pluralNoun(r.item.sessions, 'session', 'sessions')}{['deleted','unmatched'].includes(r.item.feature) ? ' · No matching session record' : ''}" />
     {:else}
       <EmptyState variant="panel" icon="chart" title="No feature usage in this window" body="Usage by feature appears here as work runs." headingLevel={4} />
     {/each}

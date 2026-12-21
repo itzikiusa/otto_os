@@ -13,9 +13,10 @@
   import { toasts } from '../../lib/toast.svelte';
   import { downloadText } from '../../lib/components/exporters';
   import { usage } from '../../lib/api/usage.svelte';
-  import { buildReportHtml, reportFileName, reportSessionName, tokenCells, TOKEN_HEADERS } from './reportHtml';
+  import { buildReportHtml, reportFileName, reportSessionName, reportPrices, tokenCells, TOKEN_HEADERS } from './reportHtml';
   import { outageTime } from './usageHealth';
   import { scrollFocus, focusSection } from './scrollFocus';
+  import ReportActivity from './ReportActivity.svelte';
   import CcusagePanel from './CcusagePanel.svelte';
 
   let { admin }: { admin: boolean } = $props();
@@ -58,12 +59,13 @@
     lead: string[];
     cells: string[];
   }
-  const totalCells = $derived(report ? tokenCells(report.totals) : undefined);
+  const prices = $derived(report && reportPrices(report));
+  const totalCells = $derived(prices ? tokenCells(prices.total) : undefined);
   const dailyRows = $derived<TableRow[]>(
     report ? report.daily.map((d) => ({ key: d.day, lead: [d.day], cells: tokenCells(d) })) : [],
   );
   const monthlyRows = $derived<TableRow[]>(
-    report ? report.monthly.map((m) => ({ key: m.month, lead: [m.month], cells: tokenCells(m) })) : [],
+    prices ? prices.monthly.map((m) => ({ key: m.month, lead: [m.month], cells: tokenCells(m) })) : [],
   );
   const modelRows = $derived<TableRow[]>(
     report
@@ -123,18 +125,35 @@
 <div class="report" data-testid="usage-report">
   <div class="report-bar">
     <span class="dim small">
-      {#if report}{scopeLabel()} · last {report.days} days · generated {outageTime(report.generated_at)} · API estimates at {report.priced_as_of} rates{/if}
+      {#if report}{scopeLabel()} · last {report.days} days · generated {outageTime(report.generated_at)} · Current rate card · {report.priced_as_of}{/if}
     </span>
     <button class="btn small" disabled={!report || usage.reportLoading || !!usage.reportError} onclick={() => void download()} title={report ? 'Save this report as one HTML file' : 'Load the report first'}>
       <Icon name="download" size={12} /> Download HTML
     </button>
   </div>
 
+  {#if report}
+    {#if report.breakdown}
+      {#key JSON.stringify([report.days, report.scope, report.otto_only])}
+        <ReportActivity {report} detail={report.breakdown} stale={usage.reportLoading || !!usage.reportError} />
+      {/key}
+    {:else if usage.reportFull}
+      <LoadState what="task activity" variant="compact" empty loading={usage.reportLoading}
+        error={usage.reportError || 'The summary is still available.'} onretry={() => void usage.loadReport(true)} />
+    {:else}
+      <div class="report-bar">
+        <button class="btn small" disabled={usage.reportLoading} onclick={() => void usage.loadReport(true)}>
+          {usage.reportLoading ? 'Loading report…' : 'Show task activity and coverage'}
+        </button>
+      </div>
+    {/if}
+  {/if}
+
   {#if usage.reportError && !report}
     <LoadState what="the usage report" error={usage.reportError} empty onretry={() => void usage.loadReport()} loading={usage.reportLoading} />
   {:else if !report}
     <LoadState what="the usage report" loading empty rows={6} />
-  {:else if report.totals.total_tokens === 0 && report.daily.length === 0}
+  {:else if report.totals.total_tokens === 0 && report.daily.length === 0 && !report.unmetered_session_count}
     <EmptyState icon="chart" title="No usage in this window" body={admin && usage.ottoOnly ? 'Choose a longer window or turn off Otto sessions only in More actions.' : 'Choose a longer window.'} />
   {:else}
     <nav aria-label="Report sections">

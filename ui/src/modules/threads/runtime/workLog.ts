@@ -203,3 +203,5 @@ export function liveSummary(entries: readonly WorkEntry[], cwd: string | null | 
   const rest = entries.length - 1;
   return `${rowLabel(live[live.length - 1].item, cwd)}${rest > 0 ? ` +${rest} more` : ''}`;
 }
+
+export { groupRepeatedToolRetries, toolRetrySignature, type GroupedWorkItem, type ToolRetryGroup } from './toolRetryGroups.ts';

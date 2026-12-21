@@ -14,7 +14,7 @@
   // inline "Couldn’t load" + Retry instead of an empty/raw daemon page in the
   // frame; a skeleton covers the frame until it fires `load`.
   import { untrack } from 'svelte';
-  import { api, baseUrl, getToken } from '../../lib/api/client';
+  import { api, baseUrl } from '../../lib/api/client';
   import { pollWhileVisible } from '../../lib/poll';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
@@ -26,7 +26,13 @@
   import { auth } from '../../lib/stores/auth.svelte';
   import { router } from '../../lib/router.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
-  import { pluginContentMounted, pluginFrameAction, pluginSlugOk, postPluginInit } from './pluginFrame';
+  import {
+    fetchScopedPluginToken,
+    pluginContentMounted,
+    pluginFrameAction,
+    pluginSlugOk,
+    postScopedPluginInit,
+  } from './pluginFrame';
 
   let { slug }: { slug: string } = $props();
 
@@ -200,48 +206,6 @@
     }
   }
 
-  const emptyMeta = $derived.by(() => {
-    if (probe === 'stopped') {
-      return auth.isRoot
-        ? {
-            title: `${name}’s service stopped`,
-            body: probeError ?? 'Its page is here, but the service behind it isn’t running, so nothing in it would work. Restart it, or check its logs in Settings → Plugins.',
-            actionLabel: starting ? 'Restarting…' : 'Restart service',
-            actionIcon: 'refresh' as const,
-            onaction: () => void startAgain(),
-            showCheckAgain: true,
-          }
-        : {
-            title: `${name}’s service stopped`,
-            body: 'Its page is here, but the service behind it isn’t running. Ask an Otto admin to restart it in Settings → Plugins.',
-            actionLabel: 'Check again',
-            actionIcon: 'refresh' as const,
-            onaction: () => void check(true),
-            showCheckAgain: false,
-          };
-    }
-    if (probe === 'missing') {
-      return auth.isRoot
-        ? {
-            title: `${name} isn’t available`,
-            body: 'It’s disabled, uninstalled, or ships no page of its own. Enable or reinstall it in Settings → Plugins.',
-            actionLabel: 'Open plugin settings',
-            actionIcon: 'gear' as const,
-            onaction: () => router.go('settings/plugins'),
-            showCheckAgain: false,
-          }
-        : {
-            title: `${name} isn’t available`,
-            body: 'It’s disabled, uninstalled, or ships no page of its own. Ask an Otto admin to enable it.',
-            actionLabel: undefined,
-            actionIcon: undefined,
-            onaction: undefined,
-            showCheckAgain: false,
-          };
-    }
-    return null;
-  });
-
   const THEME_KEYS = [
     'bg', 'surface', 'surface-2', 'surface-3', 'hover', 'text', 'text-dim', 'border',
     'accent', 'accent-solid', 'accent-contrast', 'accent-text', 'accent-soft',
@@ -308,6 +272,41 @@
     return pluginContentMounted(frame, origin !== location.origin);
   }
 
+  async function initScopedFrame(seq: number): Promise<void> {
+    try {
+      // OT-24.27: mint a short-lived, slug-scoped iframe token instead of
+      // handing the viewer's master Otto bearer token to the plugin iframe.
+      const session = await fetchScopedPluginToken(slug, api);
+      if (seq !== probeSeq) return;
+      postScopedPluginInit(
+        slug,
+        origin,
+        (extra) => postTheme('otto:init', extra),
+        session,
+        agentProviders(),
+      );
+    } catch (e) {
+      if (seq !== probeSeq) return;
+      clearBootTimer();
+      probeError = `Couldn’t start a scoped session for ${name}: ${loadErrorText(e)}`;
+      probe = 'error';
+      return;
+    }
+    if (frameHasMountedContent()) {
+      markAppReady();
+    } else {
+      bootTimer = setTimeout(() => {
+        if (seq !== probeSeq || appReady) return;
+        if (frameHasMountedContent()) {
+          markAppReady();
+        } else {
+          probeError = `${name}’s page loaded but did not finish starting.`;
+          probe = 'error';
+        }
+      }, BOOT_TIMEOUT_MS);
+    }
+  }
+
   function onload() {
     frameLoaded = true;
     frameKeyAbort?.abort();
@@ -336,25 +335,7 @@
         { signal: controller.signal },
       );
     } catch { /* cross-origin */ }
-    postPluginInit(slug, (extra) => postTheme('otto:init', extra), {
-      baseUrl: baseUrl(),
-      token: getToken(),
-      providers: agentProviders(),
-    });
-    if (frameHasMountedContent()) {
-      markAppReady();
-    } else {
-      const seq = probeSeq;
-      bootTimer = setTimeout(() => {
-        if (seq !== probeSeq || appReady) return;
-        if (frameHasMountedContent()) {
-          markAppReady();
-        } else {
-          probeError = `${name}’s page loaded but did not finish starting.`;
-          probe = 'error';
-        }
-      }, BOOT_TIMEOUT_MS);
-    }
+    void initScopedFrame(probeSeq);
   }
 
   $effect(() => {
@@ -413,25 +394,14 @@
         <div class="pf-loading"><LoadState what={name} variant="page" loading empty /></div>
       {/if}
     </div>
-  {:else if emptyMeta}
-    {#await import('../../lib/components/EmptyState.svelte')}
+  {:else if probe === 'missing' || probe === 'stopped'}
+    {#await import('./PluginUnavailable.svelte')}
       <LoadState what={name} variant="page" loading empty />
-    {:then { default: EmptyState }}
-      <EmptyState
-        variant="page"
-        icon="box"
-        title={emptyMeta.title}
-        body={emptyMeta.body}
-        actionLabel={emptyMeta.actionLabel}
-        actionIcon={emptyMeta.actionIcon}
-        onaction={emptyMeta.onaction}
-      >
-        {#if emptyMeta.showCheckAgain}
-          <button class="btn ghost" disabled={starting} onclick={() => void check(true)}>Check again</button>
-        {/if}
-      </EmptyState>
+    {:then { default: PluginUnavailable }}
+      <PluginUnavailable {name} stopped={probe === 'stopped'} {starting} {probeError}
+        restart={startAgain} retry={() => void check(true)} />
     {:catch}
-      <LoadState what={name} variant="page" error={emptyMeta.body} empty onretry={() => void check(true)} />
+      <LoadState what={name} variant="page" error="Couldn’t load plugin recovery options." empty onretry={() => void check(true)} />
     {/await}
   {:else}
     <LoadState

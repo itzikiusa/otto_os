@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { announceShown } from '../../../lib/announce.svelte';
   // One Argo CD application (DESIGN §8, mockups 6 and phone 10): the status
   // row, then the tabs Resources (the resource tree as foldable rows with the
   // health of each node, a Rollout's steps above it), History (each sync, with
@@ -28,6 +29,9 @@
   import { RESTARTABLE, appVersion, healthTone, nodeFacts, rolloutProgress, shortRev, syncOf, syncTone, treeRows, type TreeRow } from './argoModel';
   import { RESOURCE_ACTIONS, resourceActionLabel, rollbackBlocked, type ArgoTarget } from './argoActions';
   import type { ArgoTab } from './argoViewState';
+  import DeploymentEvidence from './DeploymentEvidence.svelte';
+  import { chronology, compareHealth, failures, traffic } from './deployment';
+  import { copyWithToast } from '../../../lib/clipboard';
   import { keepScroll } from './keepScroll';
 
   const Reads = lazyComponent(() => import('./ArgoReads.svelte'));
@@ -41,6 +45,8 @@
     tree: ArgoCdTree | null;
     rollouts: readonly ArgoCdRollout[];
     error: string;
+    verification: {state:string; message:string} | null;
+    ondismiss: () => void;
     canEdit: boolean;
     tab: ArgoTab;
     closed: ReadonlySet<string>;
@@ -62,6 +68,7 @@
   const a = $derived(p.detail ?? p.app);
   const rows = $derived(p.tree ? treeRows(p.tree.nodes, p.closed) : []);
   const sync = $derived(syncOf(p.detail?.resources ?? []));
+  const issues = $derived(p.detail ? failures(p.detail, p.tree?.nodes ?? []) : []);
   const pods = $derived((p.tree?.nodes ?? []).filter((n) => n.kind === 'Pod'));
   const phone = $derived(viewport.navDrawer);
   const rowH = $derived(phone ? 48 : 34);
@@ -110,13 +117,23 @@
   <header class="status">
     {#if !phone}<h2 class="title mono" dir="ltr">{a.name}</h2>{/if}
     <StatusBadge tone={syncTone(a.sync)} label={a.sync} />
-    <StatusBadge tone={healthTone(a.health)} label={a.health} title={a.health_message} />
+    {#if p.verification && (p.verification.state !== 'healthy' || p.error)}
+      <StatusBadge tone="warning" label={p.verification.state === 'blocked' ? 'Blocked' : 'Unverified'} />
+    {:else}
+      <StatusBadge tone={healthTone(a.health)} label={a.health} title={a.health_message} />
+    {/if}
     {#if appVersion(a)}<span class="ver mono" dir="ltr" title={a.images.join('\n')}>{appVersion(a)}</span>{/if}
     {#if a.revision && shortRev(a.revision) !== appVersion(a)}<span class="dim mono" dir="ltr" title={a.revision}><Icon name="commit" size={12} /> {shortRev(a.revision)}</span>{/if}
     {#if lastAt}<span class="dim"><Icon name="clock" size={12} /> synced <RelTime iso={lastAt} /></span>{/if}
     {#if a.destination.namespace}<span class="dim mono" dir="ltr" title={a.destination.server ?? a.destination.name}>→ {a.destination.name ?? ''}{a.destination.name ? '/' : ''}{a.destination.namespace}</span>{/if}
     {#if a.auto_sync}<span class="dim">auto-sync</span>{/if}
   </header>
+  {#if p.verification}
+    <div class="line" class:warning={p.verification.state !== 'healthy' || !!p.error} use:announceShown={p.verification.message}>
+      {p.error ? 'Verification unavailable · retry the read' : p.verification.message}
+      <button type="button" class="btn small" onclick={p.ondismiss}>Dismiss</button>
+    </div>
+  {/if}
   {#if running}
     <p class="line info"><span class="spinner" style:--spinner-size="12px" aria-hidden="true"></span> {a.operation?.phase === 'Terminating' ? 'Stopping the sync…' : 'Sync running'}{a.operation?.message ? ` — ${a.operation.message}` : ''}</p>
   {:else if failedOp}
@@ -136,6 +153,15 @@
       {#if !p.tree}
         <LoadState what="the resource tree" loading={!p.error} error={p.error} empty onretry={p.onretry} />
       {:else}
+        <div class="diagnostics">
+        {#if issues.length}
+          <details class="issues">
+            <summary>{issues[0].wave !== undefined ? 'First failing wave ' + issues[0].wave : 'Blocked'} · {issues[0].path} · {issues.length} affected</summary>
+            {#each issues as issue}
+              <p>Wave {issue.wave ?? 'unknown'} · {issue.path} · {issue.why}</p>
+            {/each}
+          </details>
+        {/if}
         {#each p.rollouts as r (r.namespace + '/' + r.name)}
           <div class="rollout" data-testid="argo-rollout">
             <span class="kind">Rollout</span>
@@ -150,9 +176,13 @@
               </span>
             {/if}
             {#if r.replicas !== undefined}<span class="dim">{r.ready ?? 0}/{r.replicas} ready</span>{/if}
+            {#if r.strategy === 'canary'}<span>{traffic(r)}</span>{/if}
+            <span class="dim msg">{compareHealth(r, p.tree?.nodes ?? [])}</span>
             {#if r.message}<span class="dim msg">{r.message}</span>{/if}
           </div>
         {/each}
+        <DeploymentEvidence r={p.ref} revision={a.revision} rollouts={p.rollouts} />
+        </div>
         {#if rows.length === 0}
           <p class="none">No resources.</p>
         {:else}
@@ -199,6 +229,7 @@
       {:else if p.detail.history.length === 0}
         <p class="none">No sync yet.</p>
       {:else}
+        <div class="line"><button type="button" class="btn small" onclick={() => void copyWithToast(chronology(p.detail?.history ?? []), 'Redacted chronology')}>Copy redacted chronology</button></div>
         <ol class="history" use:keepScroll={{ top: p.tabScroll.history ?? 0, ready: true, onscroll: (t) => p.onscroll('history', t) }} data-testid="argo-history">
           {#each p.detail.history as h, i (h.id)}
             {@const who = h.initiated_by?.automated ? 'auto-sync' : (h.initiated_by?.username ?? '')}
@@ -302,6 +333,9 @@
     font-size: var(--fs-s);
     color: var(--text-dim);
   }
+  .diagnostics { max-block-size:42%; overflow:auto; }
+  .issues { margin:8px 16px; font-size:var(--fs-s); overflow-wrap:anywhere; }
+  .issues summary { cursor:pointer; color:var(--warning); }
   .rollout {
     display: flex;
     flex-wrap: wrap;

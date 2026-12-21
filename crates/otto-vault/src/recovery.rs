@@ -32,10 +32,13 @@ use sha2::{Digest, Sha256};
 
 use crate::{types::*, VaultEngine};
 
-fn hash(bytes: &[u8]) -> String {
+pub(crate) fn hash_bytes(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
-fn valid_id(id: &str) -> Result<()> {
+fn hash(bytes: &[u8]) -> String {
+    hash_bytes(bytes)
+}
+pub(crate) fn valid_id(id: &str) -> Result<()> {
     if id.is_empty()
         || id.len() > 100
         || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
@@ -46,7 +49,7 @@ fn valid_id(id: &str) -> Result<()> {
 }
 
 /// Content-addressed blob names must be 64 lowercase ASCII hex digits (SHA-256).
-fn valid_sha256(sha: &str) -> Result<()> {
+pub(crate) fn valid_sha256(sha: &str) -> Result<()> {
     if sha.len() != 64 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return Err(Error::Invalid("invalid revision blob hash".into()));
     }
@@ -61,7 +64,7 @@ const MAX_RECOVERY_READ_BYTES: u64 = 32 * 1024 * 1024;
 const PATH_INDEX: &str = ".path-index.jsonl";
 /// Content-addressed revision bodies (F1). Hidden + not a valid revision id,
 /// so neither the index nor the revision listing ever sees it.
-const BLOBS: &str = ".otto-history/.blobs";
+pub(crate) const BLOBS: &str = ".otto-history/.blobs";
 /// User autosaves of one path inside this window share one revision (F1),
 /// mirroring the canvas `USER_SNAPSHOT_EVERY_SECS` cadence.
 pub(crate) const COALESCE_SECS: u64 = 300;
@@ -236,13 +239,21 @@ fn tracked_cache() -> &'static TrackedCache {
 /// How long a tracked-recovery probe answer is reused.
 const TRACKED_PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// The recovery dirs among `.otto-history` / `.trash` with at least one file
-/// in git's index (blocking). Not a repo, no git, or nothing tracked → empty.
+/// The recovery dirs among `.otto-history` / `.otto-revisions` / `.trash` with
+/// at least one file in git's index (blocking). Not a repo, no git, or nothing
+/// tracked → empty.
 fn probe_tracked_recovery(root: &str) -> Vec<String> {
     let out = otto_git::hardened_std_command()
         .arg("-C")
         .arg(root)
-        .args(["ls-files", "-z", "--", ".otto-history", ".trash"])
+        .args([
+            "ls-files",
+            "-z",
+            "--",
+            ".otto-history",
+            ".otto-revisions",
+            ".trash",
+        ])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .output();
@@ -323,7 +334,7 @@ impl VaultEngine {
 
     /// [`Self::ignore_recovery_dir`] off the runtime, skipped without a
     /// task hop once the dir is known ignored.
-    async fn ignore_recovery_dir_async(root: &str, dir: &'static str) {
+    pub(crate) async fn ignore_recovery_dir_async(root: &str, dir: &'static str) {
         let key = (root.to_string(), dir);
         let cached = ignored_dirs().lock().is_ok_and(|d| d.contains(&key));
         if cached {
@@ -519,7 +530,7 @@ impl VaultEngine {
         Self::atomic_replace_at(&parent, &name, bytes).await
     }
 
-    async fn recovery_read(root: &str, path: &str) -> Result<Vec<u8>> {
+    pub(crate) async fn recovery_read(root: &str, path: &str) -> Result<Vec<u8>> {
         let (root_s, path_s) = (root.to_string(), path.to_string());
         blocking(move || Self::recovery_read_sync(&root_s, &path_s))
             .await?
@@ -544,7 +555,7 @@ impl VaultEngine {
 
     /// [`Self::recovery_names`] off the async runtime: the history directory
     /// grows by one entry per save and is listed with blocking `read_dir`.
-    async fn recovery_names_off_runtime(root: &str, dir: &str) -> Result<Vec<String>> {
+    pub(crate) async fn recovery_names_off_runtime(root: &str, dir: &str) -> Result<Vec<String>> {
         let (root, dir) = (root.to_string(), dir.to_string());
         tokio::task::spawn_blocking(move || Self::recovery_names(&root, &dir))
             .await
@@ -711,7 +722,7 @@ impl VaultEngine {
 
     /// Blocking create-or-replace of a hidden revision file: owner-only
     /// parent, temp + rename, plain `fsync` (not F_FULLFSYNC).
-    fn write_light(root: &str, rel: &str, bytes: &[u8]) -> Result<()> {
+    pub(crate) fn write_light(root: &str, rel: &str, bytes: &[u8]) -> Result<()> {
         let (parent, name) = Self::text_parent(root, rel)?;
         rustix::fs::fchmod(&parent, rustix::fs::Mode::RWXU)
             .map_err(|e| Error::Internal(format!("protect recovery directory: {e}")))?;
@@ -749,7 +760,12 @@ impl VaultEngine {
 
     /// Content-addressed blob: no-op when present, else a hard link from
     /// `link_from` (same content, verified by its name) or a fresh write.
-    fn write_blob(root: &str, sha: &str, bytes: &[u8], link_from: Option<&str>) -> Result<()> {
+    pub(crate) fn write_blob(
+        root: &str,
+        sha: &str,
+        bytes: &[u8],
+        link_from: Option<&str>,
+    ) -> Result<()> {
         valid_sha256(sha)?;
         let rel = format!("{BLOBS}/{sha}");
         let (parent, name) = Self::text_parent(root, &rel)?;

@@ -77,10 +77,11 @@ pub struct LiveSettings {
     /// Permit the live engine to reach development servers on the host and LAN.
     #[serde(default = "default_allow_local")]
     pub allow_local: bool,
-    /// Opt-in SPA outward mutation guard: when `true`, agent-driven
+    /// SPA outward mutation guard (OT-23.02): enabled by default so agent-driven
     /// non-idempotent `Fetch`/`XHR` requests (excluding analytics/beacons)
     /// require human approval alongside form-submit `Document` requests.
-    #[serde(default)]
+    /// Human-driven browsing is never gated.
+    #[serde(default = "default_guard_spa_mutations")]
     pub guard_spa_mutations: bool,
 }
 
@@ -93,7 +94,7 @@ impl Default for LiveSettings {
             idle_timeout_secs: 900,
             downloads: DownloadPolicy::Quarantine,
             allow_local: default_allow_local(),
-            guard_spa_mutations: false,
+            guard_spa_mutations: default_guard_spa_mutations(),
         }
     }
 }
@@ -157,6 +158,10 @@ impl LiveSettings {
 }
 
 fn default_allow_local() -> bool {
+    true
+}
+
+fn default_guard_spa_mutations() -> bool {
     true
 }
 

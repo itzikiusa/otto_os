@@ -2,6 +2,7 @@
 // Signature Help, Dot-Triggered Auto-Imports (`additionalTextEdits`), `semanticTokens/full`,
 // and Direct JSON-RPC WS Fallback.
 
+import { canonicalModuleRootByDir, parentDirOf, recordCanonicalModuleRoot } from './cm-ide-module-roots.ts';
 import { EditorView, ViewPlugin, type ViewUpdate } from '@codemirror/view';
 import { linter } from '@codemirror/lint';
 import { marimoExtensions, type MarimoMod } from './cm-ide-marimo.ts';
@@ -63,6 +64,8 @@ import {
   type IdeLspJumpTarget,
 } from './cm-ide-lsp-dive.ts';
 import { appLive } from '../live.ts';
+import { clearLspClientVersions, clearLspDocumentVersion, getTrackedLspDocumentVersion, trackLspDocumentVersion } from './cm-ide-lsp-workspace-edit.ts';
+export { getTrackedLspDocumentVersion as pooledLspDocumentVersionFor };
 import { answerLspApplyEdit } from './cm-ide-lsp-actions.ts';
 import { clearLspTransportStates, closeTransportSilently, setLspTransportState, setLspTransportStates } from './cm-ide-lsp-transport.ts';
 import { createLspInlayExtension } from './cm-ide-lsp-inlay.ts';
@@ -139,7 +142,6 @@ const MODULE_SCOPED_LSP_LANGS = new Set(['go', 'rust', 'zig', 'cpp', 'csharp', '
 let marimoPromise: Promise<MarimoMod> | null = null;
 let marimoCache: MarimoMod | null = null;
 const clientPool = new Map<string, PooledClientEntry>();
-const canonicalModuleRootByDir = new Map<string, string>();
 const unavailableLangUntil = new Map<string, number>();
 /** URIs of tabs currently open in the IDE tab bar: switching away does not send `didClose`. */
 const ideOpenTabUris = new Set<string>();
@@ -164,6 +166,7 @@ export function notifyIdeTabClosed(rootPath: string, filePath: string): void {
     if (entry.disposed) continue;
     if (entry.openedUris.delete(uri)) {
       entry.lastOpenedText.delete(uri);
+      clearLspDocumentVersion(entry.client, uri);
       const notify = (entry.client as unknown as { notify: (m: string, p: unknown) => Promise<void> }).notify;
       void notify.call(entry.client, 'textDocument/didClose', { textDocument: { uri } });
     }
@@ -174,29 +177,6 @@ export function notifyIdeTabClosed(rootPath: string, filePath: string): void {
 export function preloadMarimo(): Promise<MarimoMod> {
   return loadMarimo();
 }
-function parentDirOf(absPath: string): string {
-  const clean = absPath.replace(/\\/g, '/').replace(/\/+$/, '');
-  const idx = clean.lastIndexOf('/');
-  return idx > 0 ? clean.slice(0, idx) : '/';
-}
-
-function recordCanonicalModuleRoot(
-  serverLang: string,
-  connKey: string,
-  fileDir: string,
-  canonRoot: string,
-): void {
-  const normCanon = canonRoot.replace(/\\/g, '/').replace(/\/+$/, '') || '/';
-  let cur = fileDir.replace(/\\/g, '/').replace(/\/+$/, '') || '/';
-  for (let depth = 0; depth < 32; depth++) {
-    canonicalModuleRootByDir.set(`${serverLang}::${connKey}::${cur}`, normCanon);
-    if (cur === normCanon || !cur.startsWith(`${normCanon}/`)) break;
-    const next = parentDirOf(cur);
-    if (next === cur) break;
-    cur = next;
-  }
-}
-
 function resolvePoolKeyForFile(
   serverLang: string,
   connId: string | null | undefined,
@@ -249,23 +229,16 @@ function disposePooledEntry(entry: PooledClientEntry): void {
   entry.openViews.clear();
   entry.openedUris.clear();
   entry.lastOpenedText.clear();
+  clearLspClientVersions(entry.client);
   for (const waiters of entry.didOpenWaiters.values()) {
     for (const resolve of waiters) resolve();
   }
   entry.didOpenWaiters.clear();
   entry.progressIdleListeners.clear();
   entry.semanticRefreshListeners.clear();
-  try {
-    entry.offTransportClose?.();
-  } catch {
-    /* ignore */
-  }
+  try { entry.offTransportClose?.(); } catch { /* ignore */ }
   entry.offTransportClose = null;
-  try {
-    (entry.client as unknown as { close?: () => void }).close?.();
-  } catch {
-    /* ignore */
-  }
+  try { (entry.client as unknown as { close?: () => void }).close?.(); } catch { /* ignore */ }
   closeTransportSilently(entry.transport);
 }
 
@@ -436,6 +409,7 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
         return Promise.resolve(false);
       }
       lastOpenedText.set(uri, text);
+      if (typeof params.textDocument.version === 'number') trackLspDocumentVersion(this, uri, params.textDocument.version);
       return super.textDocumentDidOpen(params).then((sent) => {
         resolveDidOpenWaiters(uri);
         return sent;
@@ -463,13 +437,10 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
           // Tab is still open in the IDE tab bar: keep it open in the LSP server.
           return Promise.resolve();
         }
-        if (uri) {
-          openedUris.delete(uri);
-          lastOpenedText.delete(uri);
-        }
+        if (uri) { openedUris.delete(uri); lastOpenedText.delete(uri); clearLspDocumentVersion(this, uri); }
       } else if (method === 'textDocument/didChange') {
-        const uri = (params as { textDocument?: { uri?: string } } | null)?.textDocument?.uri;
-        if (uri) lastOpenedText.delete(uri);
+        const td = (params as { textDocument?: { uri?: string; version?: number } } | null)?.textDocument;
+        if (td?.uri) { lastOpenedText.delete(td.uri); if (typeof td.version === 'number') trackLspDocumentVersion(this, td.uri, td.version); }
       }
       return super.notify(method as never, params as never).catch(() => {});
     }
@@ -506,14 +477,14 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
       window: { ...defaults?.window, workDoneProgress: true },
       // rust-analyzer makes its usage lenses only for a client that can show references.
       experimental: { ...defaults?.experimental, commands: { commands: ['rust-analyzer.showReferences'] } },
-      // A command-only code action's edit comes back as `workspace/applyEdit` (a new file as `create`).
+      // A command-only code action's edit comes back as `workspace/applyEdit` (ordered create/edit/rename; abort on failure).
       workspace: {
         ...defaults?.workspace,
         inlayHint: { refreshSupport: true },
         codeLens: { refreshSupport: true },
         semanticTokens: { refreshSupport: true },
         applyEdit: true,
-        workspaceEdit: { documentChanges: true, resourceOperations: ['create'] },
+        workspaceEdit: { documentChanges: true, resourceOperations: ['create', 'rename'], failureHandling: 'abort' },
       },
       textDocument: {
         ...defaults?.textDocument,
@@ -640,6 +611,10 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
       recordCanonicalModuleRoot(serverLang, connKey, fileDir, canonRoot);
       const canonKey = `${serverLang}::${connKey}::${canonRoot}`;
       if (canonKey !== entry.key) { entry.aliasKeys.add(canonKey); const curCanon = clientPool.get(canonKey); if (!curCanon || curCanon.disposed) clientPool.set(canonKey, entry); }
+      const rawMismatch = (rawNotif.params as { rootMismatch?: unknown }).rootMismatch;
+      if (rawMismatch && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('otto:ide-lsp-root-mismatch', { detail: { lang: serverLang, root: canonRoot, report: rawMismatch } }));
+      }
       return;
     }
     if (n.method !== 'textDocument/publishDiagnostics' || !n.params?.uri) return;
@@ -667,6 +642,15 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
         isBuildTagDiag = rw.isBuildTagDiag;
         message = rw.message;
       }
+      const relatedInfo = (d as { relatedInformation?: Array<{ location?: { uri?: string } }> }).relatedInformation;
+      const relatedPaths = Array.isArray(relatedInfo)
+        ? Array.from(new Set(
+            relatedInfo
+              .map((ri) => ri?.location?.uri)
+              .filter((u): u is string => typeof u === 'string' && u.length > 0)
+              .map((u) => lspUriToPath(u)),
+          ))
+        : [];
       return {
         path: fPath,
         line: d.range.start.line + 1,
@@ -680,6 +664,7 @@ function acquirePooledClient(mod: MarimoMod, opts: AttachPooledLspOptions, resol
         source: isBuildTagDiag && d.source === 'go list' ? 'gopls (build tags)' : (d.source ?? null),
         code: isBuildTagDiag ? 'otto_go_build_tag' : (d.code != null ? String(d.code) : null),
         href: (d as { codeDescription?: { href?: string } }).codeDescription?.href ?? null,
+        ...(relatedPaths.length > 0 ? { related_paths: relatedPaths, relatedPaths } : {}),
       };
     });
     // No mounted editor listens (a background tab, a split-only view, a file that isn't

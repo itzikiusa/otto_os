@@ -112,6 +112,7 @@ impl FlowAgentExecutor for MockFlowExecutor {
                     .unwrap_or_else(|| "flagship".into()),
             ),
             effort: assignment.effort.clone(),
+            account_id: assignment.account_id.clone(),
         })
     }
 
@@ -169,6 +170,9 @@ impl FlowAgentExecutor for MockFlowExecutor {
     }
 }
 
+mod atlas_flows;
+mod atlas_flows_p4;
+mod atlas_flows_p5;
 mod capacity;
 mod factory;
 mod multirepo;
@@ -2288,6 +2292,7 @@ impl FlowAgentExecutor for FailingThenRecoveringExecutor {
             provider: Some(a.provider.clone().unwrap_or_else(|| "fake".into())),
             model: Some(a.model.clone().unwrap_or_else(|| "flagship".into())),
             effort: a.effort.clone(),
+            account_id: a.account_id.clone(),
         })
     }
     async fn root(&self, run: &ThreadFlowRun) -> Result<Option<Id>> {
@@ -2897,6 +2902,7 @@ async fn performance_optimization_multi_repo_external_paths_and_wrapped_gate_com
                 provider: Some(a.provider.clone().unwrap_or_else(|| "fake".into())),
                 model: Some(a.model.clone().unwrap_or_else(|| "flagship".into())),
                 effort: a.effort.clone(),
+                account_id: a.account_id.clone(),
             })
         }
         async fn root(&self, run: &ThreadFlowRun) -> Result<Option<Id>> {
@@ -3245,6 +3251,7 @@ async fn self_healing_repairs_prose_overlaps_missing_approved_and_skeptic_omissi
                 provider: Some(a.provider.clone().unwrap_or_else(|| "fake".into())),
                 model: Some(a.model.clone().unwrap_or_else(|| "flagship".into())),
                 effort: a.effort.clone(),
+                account_id: a.account_id.clone(),
             })
         }
         async fn root(&self, run: &ThreadFlowRun) -> Result<Option<Id>> {
@@ -3581,6 +3588,7 @@ impl FlowAgentExecutor for OutputExecutor {
             provider: Some(a.provider.clone().unwrap_or_else(|| "fake".into())),
             model: Some(a.model.clone().unwrap_or_else(|| "flagship".into())),
             effort: a.effort.clone(),
+            account_id: a.account_id.clone(),
         })
     }
 
@@ -5137,6 +5145,7 @@ fn check_row(run_id: &str, seq: usize, kind: CheckKind) -> ThreadFlowCheck {
         metric: None,
         requests: Vec::new(),
         method: CheckMethod::Test,
+        held_out: false,
         source: "plan".into(),
         task_ids: Vec::new(),
         status: CheckStatus::Pending,
@@ -5164,6 +5173,8 @@ fn add_req(title: &str, kind: CheckKind) -> AddFlowCheckReq {
         requests: Vec::new(),
         method: None,
         task_ids: Vec::new(),
+        held_out: false,
+        question_id: None,
     }
 }
 
@@ -5212,6 +5223,7 @@ async fn checks_and_new_run_and_task_fields_round_trip_through_the_store() {
         session_id: Some("verifier-1".into()),
         at: now,
         api: None,
+        binding: None,
     }];
     check.triage = Some(CheckTriage {
         why: "a synchronous read".into(),
@@ -5238,6 +5250,7 @@ async fn checks_and_new_run_and_task_fields_round_trip_through_the_store() {
                 branch: "flow/p95".into(),
                 title: "Cache the ledger read".into(),
                 created_at: now,
+                task_ids: Vec::new(),
             }];
             let task = ThreadFlowTask {
                 id: "task-1".into(),
@@ -5269,6 +5282,7 @@ async fn checks_and_new_run_and_task_fields_round_trip_through_the_store() {
                     note: "discarded".into(),
                 }),
                 group: "ledger".into(),
+                depends_on: Vec::new(),
             };
             snap.tasks = vec![task.clone()];
             snap.checks.push(check);
@@ -6017,11 +6031,9 @@ async fn the_coverage_turn_adds_replaces_and_flags_checks_once_across_a_restart(
                 .contains("checks that share a command name the same command verbatim")
         );
         assert!(calls[0].prompt.contains("Walk the verification ladder"));
-        assert!(
-            calls[0]
-                .prompt
-                .contains("no task may depend on another task's work")
-        );
+        assert!(calls[0].prompt.contains(
+            "Use depends_on only when a task must start from another task's integrated changes"
+        ));
         assert!(
             calls[0]
                 .prompt
@@ -7851,7 +7863,15 @@ async fn review_on_a_checklist_run_uses_the_chosen_lenses_and_rechecks_fixes() {
     let command = &done.checks[0];
     let rounds: Vec<_> = command.evidence.iter().map(|e| e.passed).collect();
     assert_eq!(command.status, CheckStatus::Passed);
-    assert!(rounds.ends_with(&[false, true, true]), "{rounds:?}");
+    // With OT-06.01 evidence binding, the closing inspect fix edits `a.txt` and
+    // triggers a final re-verification of `Tests pass` on the final tree
+    // (attempt 5), so the retained 3-round evidence window ends with passes
+    // while `check_fix` above already proved the mid-review failure & recovery.
+    assert!(
+        command.attempts >= 5 && rounds.ends_with(&[true, true, true]),
+        "attempts={} rounds={rounds:?}",
+        command.attempts
+    );
     // The closing verification caught the inspect regression; its fix got a
     // per-task review and the check passed again.
     let inspect = &done.checks[1];
@@ -8064,6 +8084,16 @@ async fn review_fixes_run_one_at_a_time_and_may_write_their_tests() {
                 }
                 _ => json!({"summary":"report","findings":[]}),
             };
+            if turn.prompt.contains("JOINT SEMANTIC CONTRACT VERIFICATION") {
+                return AgentOutput {
+                    session_id: Some(turn.thread.clone().unwrap_or_else(|| format!("worker-{n}"))),
+                    model: turn.assignment.model.clone(),
+                    reply: json!({"summary":"joint contract passed","approved":true,"checks":[]})
+                        .to_string(),
+                    commands: ran(&["cargo test"]),
+                    ..AgentOutput::default()
+                };
+            }
             turn_output(turn, n, reply.to_string())
         }
     });
@@ -9644,4 +9674,26 @@ async fn an_api_check_url_stays_on_base_url() {
     for ok in ["{{base_url}}/path?x=1", "{{base_url}}", "{{base_url}}?q=1"] {
         svc.add_check(&id, with_url(ok)).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_task_budget_refusal_pauses_the_flow_without_retrying_the_worker() {
+    let executor = OutputExecutor::new(|turn, n| AgentOutput {
+        error: Some("Task budget paused. Select a priced model.".into()),
+        error_class: Some("admission".into()),
+        ..turn_output(turn, n, "")
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let run = svc
+        .start(
+            "w".into(),
+            "u".into(),
+            request(fs.path(), vec![step("plan", StepKind::Plan)], json!({})),
+        )
+        .await
+        .unwrap();
+    let paused = until(&svc, &run.run.id, RunStatus::Paused).await;
+    assert!(paused.run.error_message.unwrap().contains("priced model"));
+    assert_eq!(paused.steps[0].status, StepStatus::Pending);
+    assert_eq!(executor.calls.lock().unwrap().len(), 1);
 }

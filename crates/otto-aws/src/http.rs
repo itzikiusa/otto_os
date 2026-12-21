@@ -129,7 +129,14 @@ pub fn api_router(ctx: Arc<dyn AwsCtx>) -> Router {
             post(sqs_delete_message),
         )
         .route("/aws/accounts/{id}/sqs/queues/purge", post(sqs_purge))
-        .route("/aws/accounts/{id}/sqs/queues/redrive", post(sqs_redrive))
+        .route(
+            "/aws/accounts/{id}/sqs/queues/redrive",
+            post(sqs_redrive).get(sqs_moves),
+        )
+        .route(
+            "/aws/accounts/{id}/sqs/queues/redrive/cancel",
+            post(sqs_stop),
+        )
         // --- EC2 ---
         .route("/aws/accounts/{id}/ec2/instances", get(ec2_instances))
         .route(
@@ -226,6 +233,15 @@ fn tag<T>(per_region: Vec<(String, Vec<T>)>) -> Vec<Regional<T>> {
 fn attach_session(index: &crate::creds::SsoIndex, account: &mut AwsAccount) {
     if account.auth_mode == crate::accounts::AuthMode::Profile {
         account.session = index.session_info(&account.id, account.profile.as_deref());
+    }
+    if let Some(exp) = crate::accounts::assumed_expiry(&account.id) {
+        if account.session.as_ref().is_none_or(|s| s.expires_at > exp) {
+            account.session = Some(crate::creds::SessionInfo {
+                expires_at: exp,
+                source: "credentials",
+                refreshable: true,
+            });
+        }
     }
 }
 
@@ -512,6 +528,7 @@ async fn test_account(
 
 #[derive(Debug, Deserialize, Default)]
 struct RefreshQuery {
+    region: Option<String>,
     refresh: Option<bool>,
 }
 
@@ -525,7 +542,7 @@ async fn permissions(
     crate::access::check(&ctx.pool(), &user, &id, "configure", None).await?;
     Ok(Json(
         AwsService::from_ctx(&ctx)
-            .permissions(&id, q.refresh.unwrap_or(false))
+            .permissions_in(&id, q.refresh.unwrap_or(false), q.region.as_deref())
             .await?,
     ))
 }
@@ -548,6 +565,11 @@ async fn login(
 // ---------------------------------------------------------------------------
 // S3
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, Default)]
+struct TargetQ {
+    target_revision: Option<String>,
+}
 
 #[derive(Debug, Deserialize, Default)]
 struct RegionQ {
@@ -695,6 +717,7 @@ fn s3_content_disposition(inline: bool, key: &str) -> String {
 async fn s3_download(
     State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
+    Query(target): Query<TargetQ>,
     Path((id, bucket)): Path<(Id, String)>,
     Query(q): Query<s3::KeyQuery>,
 ) -> ApiResult<Response> {
@@ -702,6 +725,17 @@ async fn s3_download(
     let svc = AwsService::from_ctx(&ctx);
     let a = svc.get_row(&id).await?;
     let inline = q.inline.unwrap_or(false);
+    let svc = if inline {
+        svc
+    } else {
+        svc.verified_for(
+            &a,
+            q.region.as_deref(),
+            target.target_revision.as_deref(),
+            &user,
+        )
+        .await?
+    };
     let mut dl = s3::download_with_cap(
         &svc,
         &a,
@@ -760,6 +794,7 @@ async fn s3_download(
 async fn s3_upload(
     State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
+    Query(target): Query<TargetQ>,
     Path((id, bucket)): Path<(Id, String)>,
     Query(q): Query<s3::UploadQuery>,
     headers: axum::http::HeaderMap,
@@ -770,6 +805,14 @@ async fn s3_upload(
     s3::validate_key(&q.key)?;
     let svc = AwsService::from_ctx(&ctx);
     let a = svc.get_row(&id).await?;
+    let svc = svc
+        .verified_for(
+            &a,
+            q.region.as_deref(),
+            target.target_revision.as_deref(),
+            &user,
+        )
+        .await?;
     let overwrite = q.overwrite.unwrap_or(false);
     // HEAD only when the answer matters: a plain upload refuses an existing
     // key, and an agent replacing one on a production account needs a person.
@@ -905,12 +948,21 @@ async fn spool_and_upload(
 async fn s3_delete(
     State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
+    Query(target): Query<TargetQ>,
     Path((id, bucket)): Path<(Id, String)>,
     Query(q): Query<s3::DeleteQuery>,
 ) -> ApiResult<StatusCode> {
     crate::access::check(&ctx.pool(), &user, &id, "s3_delete", Some(&bucket)).await?;
     let svc = AwsService::from_ctx(&ctx);
     let a = svc.get_row(&id).await?;
+    let svc = svc
+        .verified_for(
+            &a,
+            q.region.as_deref(),
+            target.target_revision.as_deref(),
+            &user,
+        )
+        .await?;
     let result = match s3::check_delete_confirm(a.environment, &a.name, &q) {
         Ok(()) => s3::delete_object(&svc, &a, &bucket, &q.key, q.region.as_deref()).await,
         Err(e) => Err(e),
@@ -934,6 +986,7 @@ async fn s3_delete(
 async fn s3_presign(
     State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
+    Query(target): Query<TargetQ>,
     Path((id, bucket)): Path<(Id, String)>,
     Query(rq): Query<RegionQ>,
     Json(req): Json<s3::PresignReq>,
@@ -941,6 +994,14 @@ async fn s3_presign(
     crate::access::check(&ctx.pool(), &user, &id, "s3_read", Some(&bucket)).await?;
     let svc = AwsService::from_ctx(&ctx);
     let a = svc.get_row(&id).await?;
+    let svc = svc
+        .verified_for(
+            &a,
+            rq.region.as_deref(),
+            target.target_revision.as_deref(),
+            &user,
+        )
+        .await?;
     let resp = s3::presign(&svc, &a, &bucket, &req, rq.region.as_deref()).await?;
     audit(
         &ctx,
@@ -959,6 +1020,7 @@ async fn s3_presign(
 async fn s3_download_to(
     State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
+    Query(target): Query<TargetQ>,
     Path((id, bucket)): Path<(Id, String)>,
     Json(req): Json<crate::s3_download::DownloadToReq>,
 ) -> ApiResult<Json<crate::s3_download::DownloadJob>> {
@@ -966,6 +1028,14 @@ async fn s3_download_to(
     crate::access::check(&ctx.pool(), &user, &id, "s3_read", Some(&bucket)).await?;
     let svc = AwsService::from_ctx(&ctx);
     let a = svc.get_row(&id).await?;
+    let svc = svc
+        .verified_for(
+            &a,
+            req.region.as_deref(),
+            target.target_revision.as_deref(),
+            &user,
+        )
+        .await?;
     Ok(Json(
         crate::s3_download::start(&svc, &a, &bucket, &req).await?,
     ))
@@ -1036,6 +1106,7 @@ async fn sqs_attributes(
 async fn sqs_peek(
     State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
+    Query(target): Query<TargetQ>,
     Path(id): Path<Id>,
     Query(rq): Query<sqs::RegionQuery>,
     Json(req): Json<sqs::PeekReq>,
@@ -1043,6 +1114,14 @@ async fn sqs_peek(
     crate::access::check(&ctx.pool(), &user, &id, sqs::PEEK_OPERATION, None).await?;
     let svc = AwsService::from_ctx(&ctx);
     let a = svc.get_row(&id).await?;
+    let svc = svc
+        .verified_for(
+            &a,
+            rq.region.as_deref(),
+            target.target_revision.as_deref(),
+            &user,
+        )
+        .await?;
     Ok(Json(sqs::peek(&svc, &a, &req, rq.region.as_deref()).await?))
 }
 
@@ -1050,6 +1129,7 @@ async fn sqs_peek(
 async fn sqs_send(
     State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
+    Query(target): Query<TargetQ>,
     Path(id): Path<Id>,
     Query(rq): Query<sqs::RegionQuery>,
     Json(req): Json<sqs::SendReq>,
@@ -1057,6 +1137,14 @@ async fn sqs_send(
     crate::access::check(&ctx.pool(), &user, &id, "sqs_send", None).await?;
     let svc = AwsService::from_ctx(&ctx);
     let a = svc.get_row(&id).await?;
+    let svc = svc
+        .verified_for(
+            &a,
+            rq.region.as_deref(),
+            target.target_revision.as_deref(),
+            &user,
+        )
+        .await?;
     let result = sqs::send(&svc, &a, &req, rq.region.as_deref()).await;
     let message_id = result.as_ref().ok().map(|r| r.message_id.clone());
     audit_outcome(
@@ -1075,6 +1163,7 @@ async fn sqs_send(
 async fn sqs_delete_message(
     State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
+    Query(target): Query<TargetQ>,
     Path(id): Path<Id>,
     Query(rq): Query<sqs::RegionQuery>,
     Json(req): Json<sqs::DeleteMessageReq>,
@@ -1082,6 +1171,14 @@ async fn sqs_delete_message(
     crate::access::check(&ctx.pool(), &user, &id, "sqs_delete", None).await?;
     let svc = AwsService::from_ctx(&ctx);
     let a = svc.get_row(&id).await?;
+    let svc = svc
+        .verified_for(
+            &a,
+            rq.region.as_deref(),
+            target.target_revision.as_deref(),
+            &user,
+        )
+        .await?;
     let result = sqs::delete_message(&svc, &a, &req, rq.region.as_deref()).await;
     audit_outcome(
         &ctx,
@@ -1100,6 +1197,7 @@ async fn sqs_delete_message(
 async fn sqs_purge(
     State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
+    Query(target): Query<TargetQ>,
     Path(id): Path<Id>,
     Query(rq): Query<sqs::RegionQuery>,
     Json(req): Json<sqs::PurgeReq>,
@@ -1107,6 +1205,14 @@ async fn sqs_purge(
     crate::access::check(&ctx.pool(), &user, &id, "sqs_purge", None).await?;
     let svc = AwsService::from_ctx(&ctx);
     let a = svc.get_row(&id).await?;
+    let svc = svc
+        .verified_for(
+            &a,
+            rq.region.as_deref(),
+            target.target_revision.as_deref(),
+            &user,
+        )
+        .await?;
     let result = sqs::purge(&svc, &a, &req, rq.region.as_deref()).await;
     audit_outcome(
         &ctx,
@@ -1121,10 +1227,57 @@ async fn sqs_purge(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn sqs_moves(
+    State(ctx): State<Arc<dyn AwsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(id): Path<Id>,
+    Query(q): Query<sqs::MoveQuery>,
+) -> ApiResult<Json<Vec<sqs::Move>>> {
+    crate::access::check(&ctx.pool(), &user, &id, "sqs_redrive", None).await?;
+    let svc = AwsService::from_ctx(&ctx);
+    let a = svc.get_row(&id).await?;
+    Ok(Json(
+        sqs::moves(&svc, &a, &q.source_arn, q.region.as_deref()).await?,
+    ))
+}
+
+async fn sqs_stop(
+    State(ctx): State<Arc<dyn AwsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(id): Path<Id>,
+    Query(q): Query<sqs::RegionQuery>,
+    Query(target): Query<TargetQ>,
+    Json(req): Json<sqs::StopReq>,
+) -> ApiResult<Json<Option<u64>>> {
+    crate::access::check(&ctx.pool(), &user, &id, "sqs_redrive", None).await?;
+    let svc = AwsService::from_ctx(&ctx);
+    let a = svc.get_row(&id).await?;
+    let svc = svc
+        .verified_for(
+            &a,
+            q.region.as_deref(),
+            target.target_revision.as_deref(),
+            &user,
+        )
+        .await?;
+    let result = sqs::stop(&svc, &a, &req, q.region.as_deref()).await;
+    audit_outcome(
+        &ctx,
+        &user.id,
+        "aws.sqs.redrive.cancel",
+        req.source_arn,
+        serde_json::json!({"account_id":id,"region":q.region}),
+        &result,
+    )
+    .await;
+    Ok(Json(result?))
+}
+
 /// POST /aws/accounts/{id}/sqs/queues/redrive — AwsSqs:Edit
 async fn sqs_redrive(
     State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
+    Query(target): Query<TargetQ>,
     Path(id): Path<Id>,
     Query(rq): Query<sqs::RegionQuery>,
     Json(req): Json<sqs::RedriveReq>,
@@ -1132,6 +1285,14 @@ async fn sqs_redrive(
     crate::access::check(&ctx.pool(), &user, &id, "sqs_redrive", None).await?;
     let svc = AwsService::from_ctx(&ctx);
     let a = svc.get_row(&id).await?;
+    let svc = svc
+        .verified_for(
+            &a,
+            rq.region.as_deref(),
+            target.target_revision.as_deref(),
+            &user,
+        )
+        .await?;
     let result = sqs::redrive(&svc, &a, &req, rq.region.as_deref()).await;
     let task_handle = result.as_ref().ok().map(|r| r.task_handle.clone());
     audit_outcome(
@@ -1232,7 +1393,7 @@ async fn ec2_instance(
 
 async fn ec2_power(
     ctx: &dyn AwsCtx,
-    user: &Id,
+    user: &otto_core::domain::User,
     id: &Id,
     instance_id: &str,
     action: ec2::PowerAction,
@@ -1241,6 +1402,8 @@ async fn ec2_power(
 ) -> ApiResult<Json<ec2::StateChangeResp>> {
     let svc = AwsService::from_ctx(ctx);
     let a = svc.get_row(id).await?;
+    let revision = body.as_ref().and_then(|b| b.target_revision.as_deref());
+    let svc = svc.verified_for(&a, region, revision, user).await?;
     let confirm = body.and_then(|Json(b)| b.confirm_id);
     let result = ec2::power(&svc, &a, instance_id, action, confirm.as_deref(), region).await;
     // The next all-regions refresh must show the new state, not a cached one.
@@ -1254,7 +1417,7 @@ async fn ec2_power(
     };
     audit_outcome(
         ctx,
-        user,
+        &user.id,
         &format!("aws.ec2.{}", action.as_str()),
         instance_id.to_string(),
         serde_json::json!({ "account_id": id, "region": region, "previous_state": previous, "current_state": current }),
@@ -1275,7 +1438,7 @@ async fn ec2_start(
     crate::access::check(&ctx.pool(), &user, &id, "ec2_start", None).await?;
     ec2_power(
         &ctx,
-        &user.id,
+        &user,
         &id,
         &instance_id,
         ec2::PowerAction::Start,
@@ -1296,7 +1459,7 @@ async fn ec2_stop(
     crate::access::check(&ctx.pool(), &user, &id, "ec2_stop", None).await?;
     ec2_power(
         &ctx,
-        &user.id,
+        &user,
         &id,
         &instance_id,
         ec2::PowerAction::Stop,
@@ -1317,7 +1480,7 @@ async fn ec2_reboot(
     crate::access::check(&ctx.pool(), &user, &id, "ec2_reboot", None).await?;
     ec2_power(
         &ctx,
-        &user.id,
+        &user,
         &id,
         &instance_id,
         ec2::PowerAction::Reboot,
@@ -1404,6 +1567,7 @@ async fn athena_history(
 async fn athena_query(
     State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
+    Query(target): Query<TargetQ>,
     Path(id): Path<Id>,
     Query(rq): Query<athena::RegionQuery>,
     Json(req): Json<athena::QueryReq>,
@@ -1411,6 +1575,14 @@ async fn athena_query(
     crate::access::check(&ctx.pool(), &user, &id, "athena_query", None).await?;
     let svc = AwsService::from_ctx(&ctx);
     let a = svc.get_row(&id).await?;
+    let svc = svc
+        .verified_for(
+            &a,
+            rq.region.as_deref(),
+            target.target_revision.as_deref(),
+            &user,
+        )
+        .await?;
     let resp = athena::start_query(&svc, &a, &req, rq.region.as_deref()).await?;
     audit(
         &ctx,
@@ -1445,12 +1617,21 @@ async fn athena_status(
 async fn athena_cancel(
     State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
+    Query(target): Query<TargetQ>,
     Path((id, qid)): Path<(Id, String)>,
     Query(q): Query<athena::RegionQuery>,
 ) -> ApiResult<StatusCode> {
     crate::access::check(&ctx.pool(), &user, &id, "athena_query", None).await?;
     let svc = AwsService::from_ctx(&ctx);
     let a = svc.get_row(&id).await?;
+    let svc = svc
+        .verified_for(
+            &a,
+            q.region.as_deref(),
+            target.target_revision.as_deref(),
+            &user,
+        )
+        .await?;
     athena::cancel(&svc, &a, &qid, q.region.as_deref()).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1519,6 +1700,7 @@ async fn eks_cluster(
 async fn eks_import_kubeconfig(
     State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
+    Query(target): Query<TargetQ>,
     Path((id, name)): Path<(Id, String)>,
     Query(q): Query<eks::RegionQuery>,
     body: Option<Json<eks::ImportReq>>,
@@ -1534,6 +1716,14 @@ async fn eks_import_kubeconfig(
         .await?;
     let svc = AwsService::from_ctx(&ctx);
     let a = svc.get_row(&id).await?;
+    let svc = svc
+        .verified_for(
+            &a,
+            q.region.as_deref(),
+            target.target_revision.as_deref(),
+            &user,
+        )
+        .await?;
     let req = body.map(|Json(b)| b).unwrap_or_default();
     let pool = ctx.pool();
     let cluster =
@@ -1687,6 +1877,7 @@ async fn logs_events(
 async fn logs_insights_start(
     State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
+    Query(target): Query<TargetQ>,
     Path(id): Path<Id>,
     Query(rq): Query<logs::RegionQuery>,
     Json(req): Json<logs::InsightsReq>,
@@ -1694,6 +1885,14 @@ async fn logs_insights_start(
     crate::access::check(&ctx.pool(), &user, &id, "metrics", None).await?;
     let svc = AwsService::from_ctx(&ctx);
     let a = svc.get_row(&id).await?;
+    let svc = svc
+        .verified_for(
+            &a,
+            rq.region.as_deref(),
+            target.target_revision.as_deref(),
+            &user,
+        )
+        .await?;
     Ok(Json(
         logs::start_insights(&svc, &a, &req, rq.region.as_deref()).await?,
     ))
@@ -1718,12 +1917,21 @@ async fn logs_insights_results(
 async fn logs_insights_stop(
     State(ctx): State<Arc<dyn AwsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
+    Query(target): Query<TargetQ>,
     Path((id, qid)): Path<(Id, String)>,
     Query(rq): Query<logs::RegionQuery>,
 ) -> ApiResult<StatusCode> {
     crate::access::check(&ctx.pool(), &user, &id, "metrics", None).await?;
     let svc = AwsService::from_ctx(&ctx);
     let a = svc.get_row(&id).await?;
+    let svc = svc
+        .verified_for(
+            &a,
+            rq.region.as_deref(),
+            target.target_revision.as_deref(),
+            &user,
+        )
+        .await?;
     logs::stop_insights(&svc, &a, &qid, rq.region.as_deref()).await?;
     Ok(StatusCode::NO_CONTENT)
 }

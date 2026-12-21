@@ -18,7 +18,10 @@ pub(crate) struct BoundWrite {
 }
 
 fn validate(args: &Value) -> Result<(), Error> {
-    if args.get(aa::SLACK_BOT_CHANNEL).is_some() || args.get(aa::SLACK_MEMBER).is_some() {
+    if args.get("slack_audience").is_some()
+        || args.get(aa::SLACK_BOT_CHANNEL).is_some()
+        || args.get(aa::SLACK_MEMBER).is_some()
+    {
         return Err(Error::Invalid(
             "Otto supplies the resolved Slack channel and member.".into(),
         ));
@@ -32,6 +35,15 @@ fn rule_args(args: &Value, channel: Option<&str>) -> Value {
         input[aa::SLACK_BOT_CHANNEL] = json!(id);
     }
     input
+}
+
+/// Use only the server-resolved account, never a caller's requested alias.
+fn sender_label(arguments: &Value) -> &'static str {
+    if arguments["slack_member_id"].is_string() {
+        "Posts as your connected Slack account. "
+    } else {
+        "Posts as the workspace bot. "
+    }
 }
 
 /// Freeze the team and member before hashing and audit the same destination.
@@ -48,7 +60,14 @@ pub(crate) async fn bind_call(
     ) {
         return Ok(None);
     }
-    let bound = bind(ctx, auth, tool, args, false).await?;
+    let mut bound = bind(ctx, auth, tool, args, false).await?;
+    if matches!(tool, "slack_post_message" | "slack_upload_file") {
+        bound
+            .write
+            .display
+            .push_str(sender_label(&bound.write.arguments));
+        otto_channels::slack_tools::bind_audience(ctx, auth, &mut bound.write).await?;
+    }
     audit.args_redacted_json = otto_core::redact::redact_json(&bound.write.arguments)
         .value
         .to_string();
@@ -64,8 +83,7 @@ async fn bind(
 ) -> Result<BoundWrite, Error> {
     // Reject any caller-supplied derived field before touching Slack.
     validate(args)?;
-    // Do not add a conversations.list request for every bot post. Resolve
-    // names only for a channel-bound rule or an explicit policy preview.
+    // Pin a send to the channel whose roster was read, even for names.
     let personal = matches!(args["as"].as_str().map(str::trim), Some("user" | "me"));
     let key = if personal {
         aa::SLACK_MEMBER
@@ -73,7 +91,7 @@ async fn bind(
         aa::SLACK_BOT_CHANNEL
     };
     let resolve_channel = preview
-        || tool == "slack_upload_file"
+        || matches!(tool, "slack_upload_file" | "slack_post_message")
         || (tool != "slack_mark_unread"
             && repo(ctx).cached_list().await.is_ok_and(|rules| {
                 rules.iter().any(|r| {
@@ -252,6 +270,24 @@ pub async fn preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mcp_slack_only_the_daemon_binds_the_audience_and_sender() {
+        assert!(
+            validate(&json!({"slack_audience":{"count":1,"channel":"C1","digest":"fake"}}))
+                .is_err()
+        );
+        assert!(validate(&json!({"slack_audience":null})).is_err());
+        assert!(validate(&json!({"slack_member_id":"U1"})).is_err());
+        assert_eq!(
+            sender_label(&json!({"slack_member_id":"U1"})).trim(),
+            "Posts as your connected Slack account."
+        );
+        assert_eq!(
+            sender_label(&json!({"channel":"C1","as":"bot"})).trim(),
+            "Posts as the workspace bot."
+        );
+    }
+
     #[test]
     fn only_the_resolver_can_supply_a_bot_channel() {
         assert!(validate(&json!({"slack_bot_channel_id":"C00000001"})).is_err());

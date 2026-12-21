@@ -2,6 +2,7 @@
 // outward/mutating steps (live product_publish, git_pr, post_review_comments,
 // http_request / api_run, prod db_query, db_execute, channel_notify — including loop inner steps) for canvas badges and the
 // RunInputPanel "What this run will touch" summary.
+import { effectiveRetry } from './retryPolicy.ts';
 import type { Connection, WorkflowGraph, WorkflowNode } from '../../lib/api/types';
 
 export interface NodeSideEffect {
@@ -14,6 +15,8 @@ export interface NodeSideEffect {
   summary: string;
   /** True for mutating/irreversible/prod effects; false for informational outward calls. */
   danger: boolean;
+  /** Graph-level preflight only. Counts step invocations, before provider fan-out. */
+  bound?: OperationBound;
 }
 
 type Params = Record<string, unknown>;
@@ -28,9 +31,9 @@ function strParam(params: Params | undefined, key: string): string {
 function urlHost(raw: string): string {
   if (!raw) return '';
   try {
-    return new URL(raw).host || raw;
+    return new URL(raw).host || '';
   } catch {
-    return raw.slice(0, 48);
+    return '';
   }
 }
 
@@ -73,8 +76,9 @@ function classifyStep(
       };
     case 'channel_notify': {
       const ch = strParam(params, 'channel');
-      const target = strParam(params, 'chat_id') || strParam(params, 'target');
-      const where = ch ? `${ch}${target ? ` (${target})` : ''}` : 'every enabled channel (Slack and Telegram)';
+      const where = ch === 'slack' || ch === 'telegram'
+        ? `each enabled ${ch === 'slack' ? 'Slack' : 'Telegram'} integration (origin or default chat)`
+        : 'every enabled channel (Slack and Telegram)';
       return {
         nodeId,
         nodeName,
@@ -88,13 +92,14 @@ function classifyStep(
     case 'api_run': {
       const method = (strParam(params, 'method') || 'GET').toUpperCase();
       const host = urlHost(strParam(params, 'url'));
+      const saved = strParam(params, 'request_id');
       const danger = MUTATING_HTTP.has(method);
       return {
         nodeId,
         nodeName,
         kind,
         badge: danger ? method : 'HTTP',
-        summary: `${method} request to ${host || 'external HTTP endpoint'}`,
+        summary: `${method} request to ${saved ? 'saved request ' + saved : host || 'external HTTP endpoint'}`,
         danger,
       };
     }
@@ -111,7 +116,9 @@ function classifyStep(
     }
     case 'db_query': {
       const connId = strParam(params, 'connection_id');
-      if (!connId || !dbConnections?.length) return null;
+      if (!dbConnections?.length) {
+        return { nodeId, nodeName, kind, badge: 'Reads DB', summary: 'Queries a saved database (environment unknown)', danger: false };
+      }
       const conn = dbConnections.find((c) => c.id === connId);
       if (conn?.environment !== 'prod') return null;
       return {
@@ -147,6 +154,45 @@ export function nodeSideEffect(
   return classifyStep(node.id, name, node.kind, params, dbConnections);
 }
 
+export interface OperationBound {
+  beforeRetries: number;
+  withRetries: number;
+  transientCeiling: number;
+  loop: boolean;
+  // PRs, comments, messages, etc. can fan out to several destinations.
+  fanOut: boolean;
+}
+
+type InnerStep = Pick<WorkflowNode, 'kind' | 'name' | 'params' | 'retry'>;
+
+/** Match LoopBudget::new, RetryPolicy::clamped and retry_backoff. This is
+ * one admission, before any manual budget increases or follow-up runs. */
+function operationBound(node: WorkflowNode, step?: InnerStep): OperationBound {
+  const params = node.params as Params | null;
+  const unsigned = (n: unknown): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0;
+  const cap = unsigned(params?.max_active_s) ? 50 : 10;
+  const limit = params?.max_iterations;
+  const beforeRetries = step ? Math.min(cap, Math.max(1, unsigned(limit) ? limit : 3)) : 1;
+  const attempts = (n: WorkflowNode, transient: boolean) => {
+    const extra = effectiveRetry(n).max_attempts;
+    return 1 + (unsigned(extra) && extra > 0 ? Math.min(5, Math.max(transient ? 4 : 0, extra)) : 0);
+  };
+  const total = (transient: boolean) => beforeRetries * attempts(node, transient)
+    * (step ? attempts({ ...node, ...step, retry: step.retry }, transient) : 1);
+  return {
+    beforeRetries, withRetries: total(false), transientCeiling: total(true), loop: !!step,
+    fanOut: ['git_pr', 'post_review_comments', 'channel_notify', 'product_publish'].includes((step ?? node).kind),
+  };
+}
+
+export function describeBound(b: OperationBound, kind?: string): string {
+  const unit = kind === 'http_request' || kind === 'api_run' ? 'request' : 'operation';
+  const count = b.beforeRetries === 1 ? `1 ${unit}` : `Up to ${b.beforeRetries} ${unit}s before retries`;
+  const retry = b.withRetries === b.beforeRetries ? 'no retries'
+    : `${b.withRetries} with retries` + (b.transientCeiling > b.withRetries ? `, up to ${b.transientCeiling} for transient errors` : '');
+  return `${count} · ${retry}` + (b.fanOut ? ' · total sends unknown (multiple targets possible)' : '');
+}
+
 /** Collect every outward/mutating step across a workflow graph (expanding loop
  *  inner steps), sorted with high-severity/prod effects first. */
 export function graphSideEffects(
@@ -159,15 +205,15 @@ export function graphSideEffects(
     const name = n.name?.trim() || n.kind;
     const params = n.params as Params | undefined;
     if (n.kind === 'loop') {
-      const steps = Array.isArray(params?.steps) ? (params.steps as { name?: string; kind?: string; params?: Params }[]) : [];
+      const steps = Array.isArray(params?.steps) ? (params.steps as InnerStep[]) : [];
       for (let i = 0; i < steps.length; i++) {
         const s = steps[i];
-        const hit = classifyStep(n.id, `${name} → ${s?.name?.trim() || `step ${i + 1}`}`, s?.kind ?? '', s?.params, dbConnections);
-        if (hit) out.push(hit);
+        const hit = classifyStep(n.id, `${name} → ${s?.name?.trim() || `step ${i + 1}`}`, s?.kind ?? '', s?.params as Params | undefined, dbConnections);
+        if (hit) out.push({ ...hit, bound: operationBound(n, s) });
       }
     } else {
       const hit = classifyStep(n.id, name, n.kind, params, dbConnections);
-      if (hit) out.push(hit);
+      if (hit) out.push({ ...hit, bound: operationBound(n) });
     }
   }
   return out.sort((a, b) => Number(b.danger) - Number(a.danger));

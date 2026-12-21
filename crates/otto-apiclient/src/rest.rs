@@ -680,13 +680,25 @@ fn split_url_query(raw: &str) -> (String, Vec<Value>) {
 /// percent-decoded best-effort.
 fn parse_form_pairs(s: &str) -> Vec<Value> {
     s.split('&')
-        .filter(|p| !p.is_empty())
         .map(|pair| {
-            let (k, v) = match pair.split_once('=') {
-                Some((k, v)) => (percent_decode(k), percent_decode(v)),
-                None => (percent_decode(pair), String::new()),
-            };
-            header_entry(&k, &v)
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let mut row = header_entry(&percent_decode(key), &percent_decode(value));
+            let mut format = Map::new();
+            if !pair.contains('=') {
+                format.insert("bare".into(), Value::Bool(true));
+            }
+            for (field, raw) in [("key", key), ("value", value)] {
+                if !raw
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._*".contains(&b))
+                {
+                    format.insert(field.into(), Value::String(raw.into()));
+                }
+            }
+            if key.is_empty() || !format.is_empty() {
+                row["query_format"] = Value::Object(format);
+            }
+            row
         })
         .collect()
 }
@@ -694,33 +706,52 @@ fn parse_form_pairs(s: &str) -> Vec<Value> {
 /// Minimal percent-decoder (handles `%XX` and `+` → space). Leaves malformed
 /// sequences untouched.
 pub fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
+    // Decode a scalar at a time. A broken escape or invalid UTF-8 lead
+    // must stay visible without corrupting subsequent valid code points.
+    let mut out = String::with_capacity(s.len());
+    let mut remaining = s;
+    while let Some(i) = remaining.find(['%', '+']) {
+        out.push_str(&remaining[..i]);
+        remaining = &remaining[i..];
+        if remaining.starts_with('+') {
+            out.push(' ');
+            remaining = &remaining[1..];
+            continue;
+        }
+        let mut bytes = [0u8; 4];
+        let mut decoded = false;
+        for n in 0..4 {
+            let Some(triple) = remaining.get(n * 3..n * 3 + 3) else {
+                break;
+            };
+            let Some(hex) = triple.strip_prefix('%') else {
+                break;
+            };
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                break;
             }
-            b'%' if i + 2 < bytes.len() => {
-                let hi = (bytes[i + 1] as char).to_digit(16);
-                let lo = (bytes[i + 2] as char).to_digit(16);
-                if let (Some(h), Some(l)) = (hi, lo) {
-                    out.push((h * 16 + l) as u8);
-                    i += 3;
-                } else {
-                    out.push(bytes[i]);
-                    i += 1;
+            let Ok(byte) = u8::from_str_radix(hex, 16) else {
+                break;
+            };
+            bytes[n] = byte;
+            match std::str::from_utf8(&bytes[..=n]) {
+                Ok(scalar) => {
+                    out.push_str(scalar);
+                    remaining = &remaining[(n + 1) * 3..];
+                    decoded = true;
+                    break;
                 }
-            }
-            b => {
-                out.push(b);
-                i += 1;
+                Err(err) if err.error_len().is_some() => break,
+                Err(_) => {}
             }
         }
+        if !decoded {
+            out.push('%');
+            remaining = &remaining[1..];
+        }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out.push_str(remaining);
+    out
 }
 
 /// True when `s` parses as a JSON object or array.

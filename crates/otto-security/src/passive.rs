@@ -399,6 +399,7 @@ pub async fn run_with_routes(
                 ..Default::default()
             },
             mode: ScanMode::Full,
+            provenance: None,
         },
         findings,
     ))

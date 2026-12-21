@@ -503,3 +503,258 @@ fn a_real_payload_with_one_broken_element_keeps_the_rest() {
     // batch:5:claim:2 was in the unreadable item: carried forward, not lost.
     assert_eq!((s.accounted, s.total, s.unverified), (5, 6, 1));
 }
+
+#[test]
+fn ot15_21_and_03_and_06_settle_with_context_and_evidence_gate() {
+    // 1. Opposite sides of the same path/line with identical claim body must NOT collapse.
+    let batches = vec![
+        vec![finding(
+            "src/auth.rs",
+            42,
+            "high",
+            "Missing expiry check [side:old] [rev:base-111]",
+        )],
+        vec![finding(
+            "src/auth.rs",
+            42,
+            "high",
+            "Missing expiry check [side:new] [rev:head-222]",
+        )],
+    ];
+    let meta = vec![
+        BatchAttribution {
+            reviewer: "claude-security".into(),
+            lens: Some("security".into()),
+            default_side: Some("old".into()),
+            reviewed_revision: Some("base-111".into()),
+            ..Default::default()
+        },
+        BatchAttribution {
+            reviewer: "codex-correctness".into(),
+            lens: Some("correctness".into()),
+            default_side: Some("new".into()),
+            reviewed_revision: Some("head-222".into()),
+            ..Default::default()
+        },
+    ];
+
+    // Verifier accounts for old side only -> new side recovered separately.
+    let v_old: DraftComment = serde_json::from_value(json!({
+        "source_ids": [raw_claim_id(0, 0)],
+        "disposition": "verified",
+        "path": "src/auth.rs",
+        "line": 42,
+        "severity": "high",
+        "body": "Missing expiry check [side:old] [rev:base-111]",
+        "evidence": "Prose-only suspicion without reproducible fixture"
+    }))
+    .unwrap();
+    let mut s_one = settle_with_context(vec![v_old], &batches, &meta, None);
+    assert_eq!(s_one.comments.len(), 2);
+    assert_eq!(s_one.unverified, 1);
+    assert_eq!(
+        s_one.comments[0].produced_by_agent.as_deref(),
+        Some("claude-security")
+    );
+    assert_eq!(s_one.comments[1].diff_side.as_deref(), Some("new"));
+    assert_eq!(
+        s_one.comments[1].reviewed_revision.as_deref(),
+        Some("head-222")
+    );
+    assert_eq!(
+        s_one.comments[1].produced_by_agent.as_deref(),
+        Some("codex-correctness")
+    );
+
+    // Evidence gate downgrades prose-only high-severity draft out of blocking severity!
+    let notes = crate::evidence_gate::apply_evidence_gate_to_settled(
+        &mut s_one.comments,
+        &batches,
+        &["claude-security".into(), "codex-correctness".into()],
+    );
+    assert_eq!(notes.len(), 1);
+    assert_eq!(s_one.comments[0].severity, "medium");
+    assert!(s_one.comments[0].body.starts_with("[unconfirmed] "));
+
+    // Reproducible failing fixture stays a confirmed critical blocker even with contradiction.
+    let mut fixture_draft: DraftComment = serde_json::from_value(json!({
+        "source_ids": [raw_claim_id(0, 0)],
+        "disposition": "verified",
+        "path": "src/auth.rs",
+        "line": 42,
+        "severity": "critical",
+        "body": "Empty JWT bypasses auth",
+        "evidence": "command: cargo test auth::empty_jwt\nexit_code=1\nexpected Err, got Ok",
+        "produced_by_agent": "claude-security"
+    }))
+    .unwrap();
+    let contra_batches = vec![
+        vec![finding(
+            "src/auth.rs",
+            42,
+            "critical",
+            "Empty JWT bypasses auth",
+        )],
+        vec![finding(
+            "src/auth.rs",
+            42,
+            "info",
+            "Safe: already guarded, not a bug",
+        )],
+    ];
+    let mut one = vec![fixture_draft.clone()];
+    let _ = crate::evidence_gate::apply_evidence_gate_to_settled(
+        &mut one,
+        &contra_batches,
+        &["claude-security".into(), "codex-correctness".into()],
+    );
+    fixture_draft = one.remove(0);
+    assert_eq!(fixture_draft.severity, "critical");
+    assert!(fixture_draft
+        .evidence
+        .as_deref()
+        .is_some_and(|e| e.contains("Confirmed blocker")));
+
+    // Verifier omits BOTH opposite sides -> BOTH restored separately (NOT collapsed).
+    let s_both = settle_with_context(vec![], &batches, &meta, None);
+    assert_eq!(s_both.comments.len(), 2);
+    assert_eq!(s_both.unverified, 2);
+    assert!(s_both
+        .comments
+        .iter()
+        .any(|c| c.diff_side.as_deref() == Some("old")));
+    assert!(s_both
+        .comments
+        .iter()
+        .any(|c| c.diff_side.as_deref() == Some("new")));
+}
+
+/// OT-15.21: Omitting two identical plain-text opposite-side claims (NO magic
+/// text tags) via structured `RawClaimMeta` preserves both distinct drafts and
+/// source IDs; omitting two claims with ambiguous side/revision ALSO preserves
+/// both distinct source IDs instead of collapsing them.
+#[test]
+fn ot15_21_plain_same_text_omissions_without_magic_tags_never_collapse() {
+    let raw_json_a = r#"[{"path":"src/auth.rs","line":42,"severity":"high","side":"old","reviewed_revision":"base-B","body":"Missing expiry check"}]"#;
+    let raw_json_b = r#"[{"path":"src/auth.rs","line":42,"severity":"high","side":"new","reviewed_revision":"head-C","body":"Missing expiry check"}]"#;
+    let (batch_a, meta_a, u_a) = crate::session::read_findings_with_metadata(raw_json_a).unwrap();
+    let (batch_b, meta_b, u_b) = crate::session::read_findings_with_metadata(raw_json_b).unwrap();
+    assert_eq!((u_a, u_b), (0, 0));
+
+    let batches = vec![batch_a, batch_b];
+    let attrs = vec![
+        BatchAttribution {
+            reviewer: "reviewer-a".into(),
+            lens: Some("security".into()),
+            base_revision: Some("base-B".into()),
+            reviewed_revision: Some("head-C".into()),
+            claim_meta: meta_a,
+            ..Default::default()
+        },
+        BatchAttribution {
+            reviewer: "reviewer-b".into(),
+            lens: Some("security".into()),
+            base_revision: Some("base-B".into()),
+            reviewed_revision: Some("head-C".into()),
+            claim_meta: meta_b,
+            ..Default::default()
+        },
+    ];
+    let settled = settle_with_context(vec![], &batches, &attrs, None);
+    assert_eq!(
+        settled.comments.len(),
+        2,
+        "structured opposite sides must not collapse"
+    );
+    let old_c = settled
+        .comments
+        .iter()
+        .find(|c| c.diff_side.as_deref() == Some("old"))
+        .unwrap();
+    let new_c = settled
+        .comments
+        .iter()
+        .find(|c| c.diff_side.as_deref() == Some("new"))
+        .unwrap();
+    assert_eq!(old_c.source_ids, vec![raw_claim_id(0, 0)]);
+    assert_eq!(old_c.reviewed_revision.as_deref(), Some("base-B"));
+    assert_eq!(new_c.source_ids, vec![raw_claim_id(1, 0)]);
+    assert_eq!(new_c.reviewed_revision.as_deref(), Some("head-C"));
+
+    // Ambiguous identity (no side supplied at all, common head only, plain body):
+    // distinct omitted source IDs MUST still stay separate.
+    let ambig_attrs = vec![
+        BatchAttribution {
+            reviewer: "reviewer-a".into(),
+            lens: Some("security".into()),
+            reviewed_revision: Some("head-C".into()),
+            ..Default::default()
+        },
+        BatchAttribution {
+            reviewer: "reviewer-b".into(),
+            lens: Some("security".into()),
+            reviewed_revision: Some("head-C".into()),
+            ..Default::default()
+        },
+    ];
+    let settled_ambig = settle_with_context(vec![], &batches, &ambig_attrs, None);
+    assert_eq!(
+        settled_ambig.comments.len(),
+        2,
+        "ambiguous omitted claims with distinct source IDs must not collapse"
+    );
+    assert!(settled_ambig
+        .comments
+        .iter()
+        .any(|c| c.source_ids == vec![raw_claim_id(0, 0)]));
+    assert!(settled_ambig
+        .comments
+        .iter()
+        .any(|c| c.source_ids == vec![raw_claim_id(1, 0)]));
+}
+
+/// OT-15.06: Reviewer B at batch index 1 reports first (earlier ingestion
+/// timestamp / sequence) while Reviewer A sits at batch index 0. First-finder
+/// attribution on the merged draft must pick Reviewer B, not batch index 0.
+#[test]
+fn ot15_06_actual_report_time_and_ingestion_seq_beat_batch_index() {
+    let batches = vec![
+        vec![finding("src/auth.rs", 10, "high", "Null token deref")],
+        vec![finding("src/auth.rs", 10, "high", "Null token deref")],
+    ];
+    let attrs = vec![
+        BatchAttribution {
+            reviewer: "Reviewer-A".into(),
+            lens: Some("correctness".into()),
+            reviewed_revision: Some("head-C".into()),
+            reported_at: Some("2026-12-20T10:05:00Z".into()),
+            ingestion_seq: Some(2),
+            ..Default::default()
+        },
+        BatchAttribution {
+            reviewer: "Reviewer-B".into(),
+            lens: Some("security".into()),
+            reviewed_revision: Some("head-C".into()),
+            reported_at: Some("2026-12-20T10:01:00Z".into()),
+            ingestion_seq: Some(1),
+            ..Default::default()
+        },
+    ];
+    let merged = verdict(
+        &[&raw_claim_id(0, 0), &raw_claim_id(1, 0)],
+        "verified",
+        Some("src/auth.rs:10"),
+    );
+    let settled = settle_with_context(vec![merged], &batches, &attrs, None);
+    assert_eq!(settled.comments.len(), 1);
+    assert_eq!(
+        settled.comments[0].produced_by_agent.as_deref(),
+        Some("Reviewer-B"),
+        "earlier-reporting Reviewer-B must win over batch index 0 Reviewer-A"
+    );
+    assert_eq!(
+        settled.comments[0].reported_at.as_deref(),
+        Some("2026-12-20T10:01:00Z")
+    );
+    assert_eq!(settled.comments[0].source_lens.as_deref(), Some("security"));
+}

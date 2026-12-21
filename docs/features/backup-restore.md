@@ -25,21 +25,29 @@ individually; the archive is not a filesystem-wide snapshot of simultaneous
 external edits. An unreadable/missing registered root, unsupported special file,
 or size overflow fails explicitly instead of silently returning a complete-looking
 partial archive. Individual files are limited to 64 MiB and encoded archives to
-256 MiB. Import currently requires the same migration level as the source daemon.
+256 MiB. A known older format-2 schema must pass a rehearsal against the installed database schema.
+
+**Estimate size** checks managed file metadata, highlights files over 64 MiB and flags document paths that may contain private history. The document check treats uppercase and lowercase extensions alike. If a file exceeds the limit, **Other download options** opens automatically. **Download records only** omits all managed files. Keep a separate copy of your originals.
+
+Under **Other download options**, choose **Download in parts** for individual files up to 8 MiB and an ordered manifest. Keep the manifest and all the matching files together. To save an incremental backup, select your previous manifest with its parts first. Once verified, it becomes the base for **Save changes since…** until you leave the page. Keep the base. A later restore needs both sets of parts. Select the base first, then select the newer manifest with the new parts. Missing or damaged files stop verification before preview.
 
 ### Restore
 
 1. Choose a data archive.
-2. Choose **Keep existing; restore only new items**, or stop on any conflict.
-3. Select **Preview restore**. Review included records, conflicting items,
+2. Open **Restore options** to map saved paths between Mac home folders, or recover selected documents under new names in `library/Recovered`. Document recovery excludes all other records and files.
+3. **Rehearse offline** reconstructs into a fresh temporary database and folder. Check the reported references, file read-back, missing credentials and disabled schedules. Rehearsal issues no approval token.
+4. Choose **Keep existing; restore only new items**, or stop on any conflict.
+5. Select **Preview restore**. Review included records, conflicting items,
    exclusions, and reconnect requirements.
-4. Confirm that you reviewed the preview, then select **Restore new items**.
+6. Confirm that you reviewed the preview, then select **Restore new items**.
 
 Existing records and files are preserved. This is an additive restore, so it is
 suitable for recovering missing data or moving it to a new installation; it does
 not overwrite an existing workflow with an older version. Preview tokens bind
 apply to the reviewed archive and relevant target conflicts. Changes that affect
 the preview require another preview.
+
+The preview follows database relationships to group records by workspace and compares matching record names, dates and status fields. Changing the selection clears approval. The after-restore checklist groups follow-up by feature. The Keychain check verifies local presence for [supported accounts](../contracts/storage-recovery.md). Check other accounts and external access manually. No schedule starts during verification.
 
 Imported automatic activity stays inactive. Reconnect accounts and connection
 credentials, review paths, and explicitly enable schedules/services you want to
@@ -129,7 +137,7 @@ install (one real `otto.db` reached 514 MB). The daemon prunes them **hourly**
 | `mcp_tool_calls` (first-party MCP tool ledger) | **90 days** |
 | `mcp_call_log` (MCP control-plane call log) | **90 days** |
 | `audit_log` (security audit trail) | **90 days** |
-| `review_agent_prompts` + `review_diffs` (per-agent review retry data) | **14 days** after the artifact was written, and only for a finished review (`done` / `error` / `cancelled`, or the review row is gone). A running review keeps them. Past the window, retrying a review agent falls back to "prompt unavailable" |
+| `review_agent_prompts` + `review_diffs` (per-agent review retry data) | **14 days** after the artifact was written, and only for a finished review (`done` / `error` / `cancelled`, or the review row is gone). A running review keeps them. A review linked to a finding or observation keeps all retry evidence. Other expired retries fall back to "prompt unavailable" |
 | `notifications` (notification center) | read notices **30 days**, unread notices **90 days**, and never more than the newest **5 000** rows overall |
 | `agent_room_messages` (Agent rooms) — **off by default** (`room_messages_keep_per_room: 0` = keep every message). Opt in with a per-room cap, floored at 500 | When enabled: each room keeps its newest N messages; over-cap rooms are found from the stored `agent_rooms.message_count` (no hourly count over every message), and the count is recomputed after a trim |
 | Run history (`run_history_days`) — **off by default** (`0` = keep forever). Opt in by setting a window; values are floored at 14 days | When enabled: `otto_runs` + `otto_run_events` (Run with Otto): terminal runs (`completed` / `failed` / `rejected` / `cancelled`) last updated before the window, unless a Proof Pack is attached. `swarm_runs`: terminal runs (`done` / `error` / `stopped`) finished before the window — first added to the swarm's `pruned_runs` / `pruned_cost_usd` rollup (migration `0161`), so `max_total_runs` / `max_cost_usd` budgets still count them. `swarm_messages`: older than the window. `goal_loop_iterations`: every iteration but the last of a loop that finished (terminal) before the window. Live runs and loops are never touched |
@@ -288,7 +296,6 @@ Implementation: `crates/otto-state/src/retention.rs` (policy + prune),
 `crates/otto-state/src/mcp_audit.rs` (`cap_args_json`), the hourly task in
 `crates/otto-server/src/boot/tasks.rs` (`spawn_data_retention`).
 
-Implementation: `crates/otto-server/src/state_archive.rs`,
-`state_archive/{schema,files}.rs`, and the backup/Git/connection export routes.
+The archive engine lives in `crates/otto-storage/src/archive.rs` and `archive/{files,recovery}.rs`. The daemon owns publication and service refresh in `crates/otto-server/src/state_archive.rs`. See [recovery options](../contracts/storage-recovery.md).
 The authoritative HTTP shapes are in [API contracts](../contracts/api.md).
 The [archive inventory](state-archive.md) describes included tables and file roots.

@@ -1,6 +1,7 @@
 //! The improvement engine: run a self-reflection pass for one workspace, then
 //! apply / approve / reject / rollback individual edits through the version log.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -14,12 +15,15 @@ use otto_core::domain::{
 use otto_core::event::Event;
 use otto_core::{Error, Id, Result};
 use otto_state::convert::fmt as fmt_ts;
-use otto_state::{ImprovementsRepo, NewEdit, SessionsRepo, WorkspacesRepo};
+use otto_state::{AgentRuntimeRepo, ImprovementsRepo, NewEdit, SessionsRepo, WorkspacesRepo};
 use tokio::sync::broadcast;
 
 use crate::classify::{decide, Disposition};
 use crate::config::{effective_config, next_run, write_config};
 use crate::digest::SessionDigest;
+use crate::evidence::{
+    collect_runtime_thread, content_fingerprint, is_runtime_thread_eligible, SourceCoverage,
+};
 use crate::library_write;
 use crate::pathsafe::resolve_target;
 use crate::producer::ProposalProducer;
@@ -52,6 +56,22 @@ fn label_provider(provider: &str, rationale: &str) -> String {
 
 /// Max runs/edits we read back for the UI list endpoints.
 pub const RUN_LIST_LIMIT: i64 = 50;
+
+pub(crate) fn durable_partial_edit_key(edit_id: &str) -> String {
+    format!("improvement_partial_edit:{edit_id}")
+}
+
+pub(crate) async fn load_durable_partial_edit(
+    pool: &otto_state::DbPool,
+    edit_id: &str,
+) -> Option<crate::governance::AppliedPartialEditRecord> {
+    let repo = otto_state::SettingsRepo::new(pool.clone());
+    repo.get(&durable_partial_edit_key(edit_id))
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_value(v).ok())
+}
 
 pub struct ImprovementEngine {
     pub improvements: ImprovementsRepo,
@@ -133,7 +153,7 @@ impl ImprovementEngine {
         &self,
         run_id: &Id,
         ws_id: &Id,
-        _trigger: ImprovementTrigger,
+        trigger: ImprovementTrigger,
         autonomy_override: Option<otto_core::domain::Autonomy>,
         providers_override: Option<Vec<String>>,
     ) -> Result<()> {
@@ -143,25 +163,91 @@ impl ImprovementEngine {
         });
         let ws = self.workspaces.get(ws_id).await?;
         let mut cfg = effective_config(&ws.settings);
+        let privacy = crate::governance::effective_privacy_config(&ws.settings);
 
-        // Gather recent sessions.
-        let since = fmt_ts(crate::config::lookback_since(
-            cfg.lookback_hours,
-            Utc::now(),
-        ));
-        let sessions = self.sessions.list_active_since(ws_id, &since).await?;
-
-        // Always advance the schedule, even on skip/fail, so a broken run
-        // doesn't busy-loop the scheduler.
-        let advance_schedule = |engine_cfg: &mut otto_core::api::SelfImprovementConfig| {
+        // Only scheduled runs advance `next_run_at`; manual runs record
+        // `last_run_at` without clobbering the configured schedule slot.
+        let advance_next = trigger == ImprovementTrigger::Scheduled;
+        let record_run_timing = |engine_cfg: &mut otto_core::api::SelfImprovementConfig| {
             let now = Utc::now();
             engine_cfg.last_run_at = Some(now);
-            engine_cfg.next_run_at = Some(next_run(engine_cfg, now));
+            if advance_next {
+                engine_cfg.next_run_at = Some(next_run(engine_cfg, now));
+            }
         };
 
-        // Build digests; skip cheaply if nothing to review.
+        // OT-33.21: Exclude selected private projects from improvement sampling.
+        if crate::governance::is_project_excluded(&privacy, &ws.id, &ws.name, &ws.root_path) {
+            record_run_timing(&mut cfg);
+            self.persist_config_for_trigger(ws_id, &ws.settings, &cfg, advance_next)
+                .await?;
+            let cov = SourceCoverage {
+                excluded_private_projects: 1,
+                ..Default::default()
+            };
+            let skip_summary = format!(
+                "workspace excluded as private project\n{}",
+                cov.format_summary_line()
+            );
+            self.improvements
+                .finish_run(
+                    run_id,
+                    ImprovementRunStatus::Skipped,
+                    &skip_summary,
+                    0,
+                    0,
+                    0,
+                    None,
+                )
+                .await?;
+            self.emit_finished(ws_id, run_id, "skipped", 0, 0);
+            return Ok(());
+        }
+
+        // Gather recent PTY sessions and structured Threads (`agent_runtime_sessions`).
+        let since_dt = crate::config::lookback_since(cfg.lookback_hours, Utc::now());
+        let since = fmt_ts(since_dt);
+        let sessions = self.sessions.list_active_since(ws_id, &since).await?;
+        let runtime_repo = AgentRuntimeRepo::new(self.sessions.pool());
+        let runtime_threads = runtime_repo.list(ws_id, None).await.unwrap_or_default();
+
+        // Build digests from PTY sessions + opted-in structured Threads,
+        // tracking explicit source coverage and deduplicating mirrored activity.
         let mut digests = Vec::new();
+        let mut coverage = SourceCoverage::default();
+        let mut seen_native_ids: HashSet<String> = HashSet::new();
+        let mut seen_linked_ids: HashSet<String> = HashSet::new();
+        let mut seen_content_hashes: HashSet<String> = HashSet::new();
+
         for session in &sessions {
+            if crate::governance::is_project_excluded(&privacy, &ws.id, &ws.name, &session.cwd) {
+                coverage.excluded_private_projects += 1;
+                continue;
+            }
+            if session.meta.get("private").and_then(|v| v.as_bool()) == Some(true)
+                || session.meta.get("evolve").and_then(|v| v.as_bool()) == Some(false)
+                || session.meta.get("self_improve").and_then(|v| v.as_bool()) == Some(false)
+            {
+                coverage.skipped_unopted += 1;
+                continue;
+            }
+            let linked_thread = session
+                .meta
+                .get("runtime_session_id")
+                .or_else(|| session.meta.get("thread_id"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            let native_id = session
+                .provider_session_id
+                .as_deref()
+                .filter(|s| !s.is_empty());
+            if native_id.is_some_and(|id| seen_native_ids.contains(id))
+                || linked_thread.is_some_and(|id| seen_linked_ids.contains(id))
+                || seen_linked_ids.contains(&session.id)
+            {
+                coverage.deduplicated += 1;
+                continue;
+            }
             if let Some(digest) = crate::evidence::collect(
                 session,
                 &self.sessions,
@@ -173,17 +259,101 @@ impl ImprovementEngine {
             .await?
             .digest
             {
+                if let Some(fp) = content_fingerprint(&digest.text) {
+                    if !seen_content_hashes.insert(fp) {
+                        coverage.deduplicated += 1;
+                        continue;
+                    }
+                }
+                if let Some(id) = native_id {
+                    seen_native_ids.insert(id.to_string());
+                }
+                seen_linked_ids.insert(session.id.clone());
+                if let Some(tid) = linked_thread {
+                    seen_linked_ids.insert(tid.to_string());
+                }
+                coverage.pty_sessions += 1;
+                coverage
+                    .contributed_sources
+                    .push(format!("session:{}", session.id));
                 digests.push(digest);
             }
         }
+
+        for record in &runtime_threads {
+            let thread = &record.session;
+            if crate::governance::is_project_excluded(&privacy, &ws.id, &ws.name, &thread.cwd) {
+                coverage.excluded_private_projects += 1;
+                continue;
+            }
+            if thread.last_active_at < since_dt {
+                continue;
+            }
+            if !is_runtime_thread_eligible(thread) {
+                continue;
+            }
+            if !crate::governance::is_runtime_thread_opted_in_for_workspace(thread, &ws.settings) {
+                coverage.skipped_unopted += 1;
+                continue;
+            }
+            let linked_pty = thread
+                .meta
+                .as_ref()
+                .and_then(|m| {
+                    m.get("pty_session_id")
+                        .or_else(|| m.get("session_id"))
+                        .and_then(|v| v.as_str())
+                })
+                .filter(|s| !s.is_empty());
+            let native_id = thread.native_thread_id.as_deref().filter(|s| !s.is_empty());
+            if native_id.is_some_and(|id| seen_native_ids.contains(id))
+                || linked_pty.is_some_and(|id| seen_linked_ids.contains(id))
+                || seen_linked_ids.contains(&thread.id)
+            {
+                coverage.deduplicated += 1;
+                continue;
+            }
+            if let Some(digest) = collect_runtime_thread(
+                thread,
+                &runtime_repo,
+                &serde_json::Value::Null,
+                Some(since_dt),
+            )
+            .await?
+            .digest
+            {
+                if let Some(fp) = content_fingerprint(&digest.text) {
+                    if !seen_content_hashes.insert(fp) {
+                        coverage.deduplicated += 1;
+                        continue;
+                    }
+                }
+                if let Some(id) = native_id {
+                    seen_native_ids.insert(id.to_string());
+                }
+                seen_linked_ids.insert(thread.id.clone());
+                if let Some(pid) = linked_pty {
+                    seen_linked_ids.insert(pid.to_string());
+                }
+                coverage.structured_threads += 1;
+                coverage
+                    .contributed_sources
+                    .push(format!("thread:{}", thread.id));
+                digests.push(digest);
+            }
+        }
+
+        let coverage_line = coverage.format_summary_line();
         if digests.is_empty() {
-            advance_schedule(&mut cfg);
-            self.persist_config(ws_id, &ws.settings, &cfg).await?;
+            record_run_timing(&mut cfg);
+            self.persist_config_for_trigger(ws_id, &ws.settings, &cfg, advance_next)
+                .await?;
+            let skip_summary = format!("no sessions in window\n{coverage_line}");
             self.improvements
                 .finish_run(
                     run_id,
                     ImprovementRunStatus::Skipped,
-                    "no sessions in window",
+                    &skip_summary,
                     0,
                     0,
                     0,
@@ -200,7 +370,16 @@ impl ImprovementEngine {
         let current_memory = self.read_memory(&ws.root_path).await;
 
         let skill_instructions = load_skill_instructions(&ws.root_path);
-        let prompt = build_prompt(
+        // OT-33.19: Collect previously rejected suggestions so the reflection
+        // prompt avoids repeating them and any duplicate proposal is suppressed.
+        let rejected_db = self
+            .improvements
+            .list_edits_by_status(ws_id, ImprovementEditStatus::Rejected)
+            .await
+            .unwrap_or_default();
+        let (rejected_fps, rejected_entries) =
+            crate::governance::collect_rejected_fingerprints(&ws.settings, &rejected_db);
+        let mut prompt = build_prompt(
             &skill_instructions,
             &ws.name,
             &digests,
@@ -208,6 +387,10 @@ impl ImprovementEngine {
             &current_memory,
             &cfg.skill_allowlist,
         );
+        let rejected_guard = crate::governance::format_rejected_guard_section(&rejected_entries);
+        if !rejected_guard.is_empty() {
+            prompt.push_str(&rejected_guard);
+        }
 
         // Run the analysis on every configured provider; each contributes its
         // own suggestions (labeled by provider). One provider failing never
@@ -248,14 +431,15 @@ impl ImprovementEngine {
 
         // Every provider failed → the run failed.
         if edits.is_empty() && summaries.is_empty() && !errors.is_empty() {
-            advance_schedule(&mut cfg);
-            self.persist_config(ws_id, &ws.settings, &cfg).await?;
+            record_run_timing(&mut cfg);
+            self.persist_config_for_trigger(ws_id, &ws.settings, &cfg, advance_next)
+                .await?;
             let msg = errors.join("; ");
             self.improvements
                 .finish_run(
                     run_id,
                     ImprovementRunStatus::Failed,
-                    "",
+                    &coverage_line,
                     digests.len() as i64,
                     0,
                     0,
@@ -266,9 +450,18 @@ impl ImprovementEngine {
             return Ok(());
         }
 
+        let (filtered_edits, suppressed_rejected) =
+            crate::governance::filter_rejected_proposals(edits, &rejected_fps);
+        if !suppressed_rejected.is_empty() {
+            summaries.push(format!(
+                "(suppressed {} previously rejected suggestion(s))",
+                suppressed_rejected.len()
+            ));
+        }
+
         let proposal = ImprovementProposal {
             run_summary: summaries.join("\n"),
-            edits,
+            edits: filtered_edits,
         };
 
         let (applied, pending) = self
@@ -282,13 +475,19 @@ impl ImprovementEngine {
             )
             .await;
 
-        advance_schedule(&mut cfg);
-        self.persist_config(ws_id, &ws.settings, &cfg).await?;
-        // Surface any provider that was skipped (failed) in the run summary.
+        record_run_timing(&mut cfg);
+        self.persist_config_for_trigger(ws_id, &ws.settings, &cfg, advance_next)
+            .await?;
+        // Surface any provider that was skipped (failed) and exact source coverage
+        // in the run summary.
         let mut summary = proposal.run_summary.clone();
         if !errors.is_empty() {
             summary.push_str(&format!("\n\n(skipped: {})", errors.join("; ")));
         }
+        if !summary.trim().is_empty() {
+            summary.push_str("\n\n");
+        }
+        summary.push_str(&coverage_line);
         self.improvements
             .finish_run(
                 run_id,
@@ -328,6 +527,25 @@ impl ImprovementEngine {
             return Err(Error::Forbidden(
                 "session belongs to another workspace".into(),
             ));
+        }
+        // OT-33.21: Enforce effective project privacy before any evidence
+        // collection or producer call, including explicit manual session evolve.
+        let ws_check = self.workspaces.get(ws_id).await?;
+        let privacy = crate::governance::effective_privacy_config(&ws_check.settings);
+        if crate::governance::is_project_excluded(
+            &privacy,
+            &ws_check.id,
+            &ws_check.name,
+            &ws_check.root_path,
+        ) || crate::governance::is_project_excluded(
+            &privacy,
+            &ws_check.id,
+            &ws_check.name,
+            &session.cwd,
+        ) {
+            return self
+                .skip_evolve(run_id, ws_id, "excluded by private project settings")
+                .await;
         }
         let source = format!("session:{session_id}");
         let Some(claim) = self.improvements.claim_evidence(&source).await? else {
@@ -376,11 +594,28 @@ impl ImprovementEngine {
         ws: &otto_core::domain::Workspace,
         digest: SessionDigest,
     ) -> Result<()> {
+        // OT-33.21 defense in depth: never invoke producer for excluded projects.
+        let privacy = crate::governance::effective_privacy_config(&ws.settings);
+        if crate::governance::is_project_excluded(&privacy, &ws.id, &ws.name, &ws.root_path) {
+            return self
+                .skip_evolve(run_id, &ws.id, "excluded by private project settings")
+                .await;
+        }
         let cfg = effective_config(&ws.settings);
         let _ = self.events.send(Event::ImprovementRunStarted {
             workspace_id: ws.id.clone(),
             run_id: run_id.clone(),
         });
+
+        // OT-33.19: Load rejection memory for live/manual session evolution too.
+        let rejected_db = self
+            .improvements
+            .list_edits_by_status(&ws.id, ImprovementEditStatus::Rejected)
+            .await
+            .unwrap_or_default();
+        let (rejected_fps, rejected_entries) =
+            crate::governance::collect_rejected_fingerprints(&ws.settings, &rejected_db);
+        let rejected_guard = crate::governance::format_rejected_guard_section(&rejected_entries);
 
         let used = digest.skills_used.clone();
         let current_skills = self.read_candidate_skills(&ws.root_path, &used).await;
@@ -394,6 +629,9 @@ impl ImprovementEngine {
             &current_memory,
             &cfg.skill_allowlist,
         );
+        if !rejected_guard.is_empty() {
+            prompt.push_str(&rejected_guard);
+        }
         prompt.push_str(
             "\n\nNOTE: This is a LIVE review of NEW recent evidence since the last successful analysis. Focus \
              narrowly on improving the skill(s) THIS one session used. Be conservative — only \
@@ -411,7 +649,23 @@ impl ImprovementEngine {
         .await
         .unwrap_or_else(|_| Err(Error::Internal("learning analysis timed out".into())))
         {
-            Ok(proposal) => {
+            Ok(raw_proposal) => {
+                let (filtered_edits, suppressed) =
+                    crate::governance::filter_rejected_proposals(raw_proposal.edits, &rejected_fps);
+                let mut run_summary = raw_proposal.run_summary;
+                if !suppressed.is_empty() {
+                    if !run_summary.trim().is_empty() {
+                        run_summary.push('\n');
+                    }
+                    run_summary.push_str(&format!(
+                        "(suppressed {} previously rejected suggestion(s))",
+                        suppressed.len()
+                    ));
+                }
+                let proposal = ImprovementProposal {
+                    run_summary,
+                    edits: filtered_edits,
+                };
                 let (applied, pending) = self
                     .process_edits(
                         &ws.id,
@@ -550,6 +804,51 @@ impl ImprovementEngine {
         batch: crate::evidence::EvidenceBatch,
     ) -> Result<Option<Id>> {
         let source = format!("session:{session_id}");
+        let Some(digest) = batch.digest else {
+            self.improvements
+                .finish_evidence(&source, &claim.token, None)
+                .await?;
+            return Ok(None);
+        };
+        let run = match self
+            .improvements
+            .create_run(&ws.id, ImprovementTrigger::Live)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = self
+                    .improvements
+                    .finish_evidence(&source, &claim.token, None)
+                    .await;
+                return Err(e);
+            }
+        };
+        let res = self.execute_evolve_digest(&run.id, ws, digest).await;
+        let settled = self.settle_unfinished(&ws.id, &run.id, res).await;
+        let advance = settled.is_ok()
+            && self
+                .improvements
+                .get_run(&run.id)
+                .await
+                .is_ok_and(|r| r.status != ImprovementRunStatus::Failed);
+        self.improvements
+            .finish_evidence(&source, &claim.token, advance.then_some(&batch.checkpoint))
+            .await?;
+        settled?;
+        Ok(Some(run.id))
+    }
+
+    /// Execute a live-evolve pass using an already-claimed [`EvidenceBatch`]
+    /// and [`Workspace`] for an opted-in structured Thread (`agent_runtime_sessions`).
+    pub(crate) async fn evolve_runtime_thread_with_evidence(
+        &self,
+        thread_id: &Id,
+        ws: &otto_core::domain::Workspace,
+        claim: otto_state::improvements::EvidenceClaim,
+        batch: crate::evidence::EvidenceBatch,
+    ) -> Result<Option<Id>> {
+        let source = format!("thread:{thread_id}");
         let Some(digest) = batch.digest else {
             self.improvements
                 .finish_evidence(&source, &claim.token, None)
@@ -840,23 +1139,217 @@ impl ImprovementEngine {
             .ok_or_else(|| Error::Invalid(format!("edit is no longer {}", from.as_str())))
     }
 
-    /// Reject a pending edit (no file change).
+    /// Reject a pending edit (no file change) and record its canonical
+    /// fingerprint in workspace settings so future runs avoid repeating it
+    /// (OT-33.19).
     pub async fn reject_edit(&self, edit_id: &Id, actor: &str) -> Result<ImprovementEdit> {
         let edit = self.improvements.get_edit(edit_id).await?;
         if edit.status != ImprovementEditStatus::Pending {
             return Err(Error::Invalid("edit is not pending".into()));
         }
-        self.decide(
-            edit_id,
-            ImprovementEditStatus::Pending,
-            ImprovementEditStatus::Rejected,
-            actor,
-        )
-        .await
+        let rejected = self
+            .decide(
+                edit_id,
+                ImprovementEditStatus::Pending,
+                ImprovementEditStatus::Rejected,
+                actor,
+            )
+            .await?;
+        let fp = crate::governance::suggestion_fingerprint(
+            &rejected.target_ref,
+            rejected.kind,
+            rejected.before_content.as_deref(),
+            &rejected.after_content,
+        );
+        let entry = crate::governance::RejectedSuggestionEntry {
+            fingerprint: fp,
+            target_ref: rejected.target_ref.clone(),
+            kind: rejected.kind.as_str().to_string(),
+            rationale_summary: rejected.rationale.chars().take(160).collect(),
+            edit_id: rejected.id.clone(),
+            rejected_by: actor.to_string(),
+            rejected_at: Utc::now().to_rfc3339(),
+        };
+        let _ = self
+            .workspaces
+            .edit_settings(&rejected.workspace_id, |settings| {
+                *settings = crate::governance::record_rejected_suggestion(settings, entry);
+            })
+            .await;
+        Ok(rejected)
+    }
+
+    /// Approve a reviewer-selected subset of instruction hunks from a pending
+    /// edit (OT-33.18), writing only the approved hunks cleanly while keeping
+    /// unselected hunks untouched.
+    pub async fn approve_edit_hunks(
+        &self,
+        edit_id: &Id,
+        approved_hunk_ids: &[String],
+        actor: &str,
+    ) -> Result<(ImprovementEdit, crate::governance::PartialApprovalResult)> {
+        self.approve_edit_hunks_with_plan(edit_id, approved_hunk_ids, None, actor)
+            .await
+    }
+
+    /// Variant of [`Self::approve_edit_hunks`] that binds approval to the
+    /// authoritative server `plan_sha256` from `GET /improvement/edits/{eid}/hunks`.
+    pub async fn approve_edit_hunks_with_plan(
+        &self,
+        edit_id: &Id,
+        approved_hunk_ids: &[String],
+        expected_plan_sha256: Option<&str>,
+        actor: &str,
+    ) -> Result<(ImprovementEdit, crate::governance::PartialApprovalResult)> {
+        if approved_hunk_ids.is_empty() {
+            return Err(Error::Invalid(
+                "select at least one instruction hunk to approve".into(),
+            ));
+        }
+        let edit = self.improvements.get_edit(edit_id).await?;
+        if edit.status != ImprovementEditStatus::Pending {
+            return Err(Error::Invalid("edit is not pending".into()));
+        }
+        let ws = self.workspaces.get(&edit.workspace_id).await?;
+        let raw_target = Path::new(&edit.target_path);
+        let target =
+            validate_edit_target(&ws.root_path, &self.library_root, edit.target, raw_target)?;
+        let current = read_edit_target(&target).await?;
+        if current != edit.before_content {
+            let conflict = self
+                .decide(
+                    edit_id,
+                    ImprovementEditStatus::Pending,
+                    ImprovementEditStatus::Conflict,
+                    actor,
+                )
+                .await?;
+            return Err(Error::Conflict(format!(
+                "target changed since proposal was generated (status: {})",
+                conflict.status.as_str()
+            )));
+        }
+        let before_str = edit.before_content.as_deref().unwrap_or("");
+        let server_plan = crate::governance::split_instruction_hunks(
+            &edit.id,
+            &edit.target_ref,
+            before_str,
+            &edit.after_content,
+        );
+        let Some(expected) = expected_plan_sha256
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(Error::Invalid(
+                "authoritative server hunk plan hash (plan_sha256) is required — reload hunks before approving"
+                    .into(),
+            ));
+        };
+        if expected != server_plan.plan_sha256 {
+            return Err(Error::Conflict(
+                "hunk plan no longer matches server diff — reload hunks before approving".into(),
+            ));
+        }
+        let partial = crate::governance::apply_selected_hunks(
+            &edit.id,
+            &edit.target_ref,
+            before_str,
+            &edit.after_content,
+            approved_hunk_ids,
+        );
+        if partial.approved_hunk_ids.is_empty() {
+            return Err(Error::Invalid(
+                "none of the requested hunk ids matched this edit".into(),
+            ));
+        }
+        let mut applied = self
+            .decide(
+                edit_id,
+                ImprovementEditStatus::Pending,
+                ImprovementEditStatus::Applied,
+                actor,
+            )
+            .await?;
+        if let Some(parent) = target.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        let is_lib = is_lexically_under_library_skills(&self.library_root, raw_target);
+        let library_skill = is_lib
+            .then(|| library_write::skill_target(&self.library_root, &target))
+            .flatten();
+        let written = if let Some(t) = library_skill {
+            match library_write::apply(t, current.clone(), Some(partial.merged_content.clone()))
+                .await
+            {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(Error::Conflict(format!(
+                    "{} changed while partial edit was applied",
+                    edit.target_path
+                ))),
+                Err(e) => Err(e),
+            }
+        } else {
+            backup_and_replace(&target, current.as_deref(), &partial.merged_content).await
+        };
+        if let Err(e) = written {
+            let _ = self
+                .improvements
+                .set_edit_status(
+                    edit_id,
+                    ImprovementEditStatus::Applied,
+                    ImprovementEditStatus::Pending,
+                    None,
+                )
+                .await;
+            return Err(e);
+        }
+        // Durably persist the actual approved bytes in a non-evicting per-edit
+        // SQLite `settings` row (never capped at 200 entries!) so BOTH history
+        // endpoints (`get_run`, `list_edits`) and rollback always compare against
+        // what was really written. If durable persistence fails, roll back the
+        // file and edit status rather than swallowing the error (OT-33.18).
+        let rec = crate::governance::AppliedPartialEditRecord {
+            edit_id: edit.id.clone(),
+            approved_hunk_ids: partial.approved_hunk_ids.clone(),
+            skipped_hunk_ids: partial.skipped_hunk_ids.clone(),
+            merged_content: partial.merged_content.clone(),
+            merged_sha256: partial.merged_sha256.clone(),
+            applied_by: actor.to_string(),
+            applied_at: Utc::now().to_rfc3339(),
+        };
+        let pool = self.sessions.pool();
+        let db_persist: Result<()> = async {
+            let settings_repo = otto_state::SettingsRepo::new(pool.clone());
+            let key = durable_partial_edit_key(&edit.id);
+            let val = serde_json::to_value(&rec)
+                .map_err(|e| Error::Internal(format!("serialize partial edit record: {e}")))?;
+            settings_repo.put(&key, &val).await
+        }
+        .await;
+        if let Err(e) = db_persist {
+            // Roll back the file and status so we never leave an unrecorded applied write.
+            let _ = self
+                .restore_for_rollback(&edit, &target, Some(partial.merged_content.as_str()))
+                .await;
+            let _ = self
+                .improvements
+                .set_edit_status(
+                    edit_id,
+                    ImprovementEditStatus::Applied,
+                    ImprovementEditStatus::Pending,
+                    None,
+                )
+                .await;
+            return Err(e);
+        }
+        applied.after_content = partial.merged_content.clone();
+        Ok((applied, partial))
     }
 
     /// Roll back an applied edit, restoring `before_content` (deletes the file
-    /// if it was newly created). Conflict-checks against `after_content`.
+    /// if it was newly created). Conflict-checks against the actual applied
+    /// bytes (durable per-edit partial record / `edit.after_content`, falling
+    /// back to legacy workspace settings record).
     pub async fn rollback_edit(&self, edit_id: &Id, actor: &str) -> Result<ImprovementEdit> {
         let edit = self.improvements.get_edit(edit_id).await?;
         if edit.status != ImprovementEditStatus::Applied {
@@ -865,6 +1358,11 @@ impl ImprovementEngine {
             ));
         }
         let ws = self.workspaces.get(&edit.workspace_id).await?;
+        let durable_rec = load_durable_partial_edit(&self.sessions.pool(), &edit.id).await;
+        let expected_after = durable_rec.map(|r| r.merged_content).or_else(|| {
+            crate::governance::get_applied_partial_edit(&ws.settings, &edit.id)
+                .map(|r| r.merged_content)
+        });
         let raw_target = Path::new(&edit.target_path);
         let target =
             validate_edit_target(&ws.root_path, &self.library_root, edit.target, raw_target)?;
@@ -880,7 +1378,10 @@ impl ImprovementEngine {
                 actor,
             )
             .await?;
-        match self.restore_for_rollback(&edit, &target).await {
+        match self
+            .restore_for_rollback(&edit, &target, expected_after.as_deref())
+            .await
+        {
             Ok(true) => Ok(claimed),
             // The file changed since we wrote it: nothing was clobbered.
             // Only our own claim is turned into the conflict.
@@ -913,13 +1414,18 @@ impl ImprovementEngine {
     /// The file half of [`Self::rollback_edit`], run under its claim.
     /// `Ok(false)` = conflict (the file is not what the edit wrote, or a
     /// removed file was recreated) and nothing was written.
-    async fn restore_for_rollback(&self, edit: &ImprovementEdit, target: &Path) -> Result<bool> {
+    async fn restore_for_rollback(
+        &self,
+        edit: &ImprovementEdit,
+        target: &Path,
+        expected_after_override: Option<&str>,
+    ) -> Result<bool> {
         let current = read_edit_target(target).await?;
         // If the file changed since we wrote it, don't clobber — flag conflict.
         let expected = if edit.kind == ImprovementEditKind::Remove {
             None
         } else {
-            Some(edit.after_content.as_str())
+            Some(expected_after_override.unwrap_or(edit.after_content.as_str()))
         };
         if current.as_deref() != expected {
             return Ok(false);
@@ -984,17 +1490,31 @@ impl ImprovementEngine {
     /// ONLY, merged onto the workspace's settings as they are NOW. A run can
     /// take minutes; writing back its start-of-run config copy used to undo
     /// any Settings → Self-improvement save made while it ran.
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn persist_config(
+        &self,
+        ws_id: &Id,
+        start_settings: &serde_json::Value,
+        cfg: &otto_core::api::SelfImprovementConfig,
+    ) -> Result<()> {
+        self.persist_config_for_trigger(ws_id, start_settings, cfg, true)
+            .await
+    }
+
+    async fn persist_config_for_trigger(
         &self,
         ws_id: &Id,
         _start_settings: &serde_json::Value,
         cfg: &otto_core::api::SelfImprovementConfig,
+        advance_next_run: bool,
     ) -> Result<()> {
         self.workspaces
             .edit_settings(ws_id, |settings| {
                 let mut fresh = effective_config(settings);
                 fresh.last_run_at = cfg.last_run_at;
-                fresh.next_run_at = cfg.last_run_at.map(|at| next_run(&fresh, at));
+                if advance_next_run {
+                    fresh.next_run_at = cfg.last_run_at.map(|at| next_run(&fresh, at));
+                }
                 *settings = write_config(settings, &fresh);
             })
             .await?;
@@ -3141,6 +3661,258 @@ mod tests {
             values,
             vec!["v3", "v4", "v5", "v6", "v7"],
             "expected newest 5 backups to remain"
+        );
+    }
+
+    #[tokio::test]
+    async fn structured_threads_opt_in_privacy_dedup_and_source_coverage() {
+        use otto_core::agent_runtime::{
+            RuntimeAccessMode, RuntimeProvider, TurnItem, TurnItemKind, TurnItemStatus,
+        };
+        use otto_state::{NewRuntimeSession, RuntimeEntityRow};
+
+        struct CapturingProducer(Arc<std::sync::Mutex<Vec<String>>>);
+        impl ProposalProducer for CapturingProducer {
+            fn produce<'a>(
+                &'a self,
+                prompt: &'a str,
+                _ws_root: &'a str,
+                _provider: &'a str,
+            ) -> otto_core::auth::BoxFuture<'a, Result<ImprovementProposal>> {
+                let seen = Arc::clone(&self.0);
+                let prompt = prompt.to_string();
+                Box::pin(async move {
+                    seen.lock().unwrap().push(prompt);
+                    Ok(ImprovementProposal {
+                        run_summary: "analyzed mixed sources".into(),
+                        edits: vec![],
+                    })
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let pool = otto_state::open(&dir.path().join("t.db")).await.unwrap();
+        let workspaces = WorkspacesRepo::new(pool.clone());
+        let users = otto_state::UsersRepo::new(pool.clone());
+        let uid = users.create("root", "pw", "root", true).await.unwrap().id;
+        let ws = workspaces
+            .create("mixed", dir.path().to_str().unwrap(), &uid)
+            .await
+            .unwrap();
+        let sessions = SessionsRepo::new(pool.clone());
+        let runtime = AgentRuntimeRepo::new(pool.clone());
+        let activity = otto_state::ActivityRepo::new(pool.clone());
+
+        // 1. Terminal (PTY) task
+        let pty = sessions
+            .create(otto_state::NewSession {
+                workspace_id: ws.id.clone(),
+                kind: otto_core::domain::SessionKind::Agent,
+                provider: "agy".into(),
+                title: "terminal task".into(),
+                cwd: dir.path().to_string_lossy().into_owned(),
+                provider_session_id: Some("native-pty-1".into()),
+                connection_id: None,
+                created_by: uid.clone(),
+                meta: serde_json::json!({}),
+            })
+            .await
+            .unwrap();
+        activity
+            .append_trail(otto_state::NewTrail {
+                session_id: pty.id.clone(),
+                workspace_id: ws.id.clone(),
+                source: otto_core::domain::TrailSource::User,
+                kind: otto_core::domain::TrailKind::Prompt,
+                level: otto_core::domain::TrailLevel::Info,
+                summary: "Terminal correction: always run fmt before test".into(),
+                detail: None,
+            })
+            .await
+            .unwrap();
+
+        let add_thread_turn = |thread_id: &str, seq: u64, text: &str| {
+            let runtime = runtime.clone();
+            let tid = thread_id.to_string();
+            let msg = text.to_string();
+            async move {
+                let item = TurnItem {
+                    id: format!("item-{seq}"),
+                    turn_id: Some("turn-1".into()),
+                    ordinal: seq as u32,
+                    status: TurnItemStatus::Completed,
+                    title: None,
+                    started_at: Some(Utc::now()),
+                    completed_at: Some(Utc::now()),
+                    updated_at: Utc::now(),
+                    error: None,
+                    parent_item_id: None,
+                    detail_omitted: false,
+                    kind: TurnItemKind::UserMessage {
+                        text: msg,
+                        attachments: vec![],
+                    },
+                };
+                runtime
+                    .upsert_entities(
+                        &tid,
+                        &[RuntimeEntityRow {
+                            kind: "turn_item".into(),
+                            entity_id: item.id.clone(),
+                            sequence: seq,
+                            payload: serde_json::to_value(item).unwrap(),
+                        }],
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+
+        // 2. Opted-in structured Thread
+        let opted = runtime
+            .create(NewRuntimeSession {
+                id: "thread-opted".into(),
+                workspace_id: ws.id.clone(),
+                provider: RuntimeProvider::Claude,
+                title: "Opted thread".into(),
+                cwd: dir.path().to_string_lossy().into_owned(),
+                model: None,
+                access_mode: RuntimeAccessMode::default(),
+                created_by: uid.clone(),
+                parent_id: None,
+                meta: Some(serde_json::json!({ "evolve": true })),
+            })
+            .await
+            .unwrap();
+        add_thread_turn(
+            &opted.session.id,
+            1,
+            "Thread insight: check /deploy-checklist before shipping",
+        )
+        .await;
+
+        // 3. Private thread (must be excluded and counted in skipped_unopted)
+        let private = runtime
+            .create(NewRuntimeSession {
+                id: "thread-private".into(),
+                workspace_id: ws.id.clone(),
+                provider: RuntimeProvider::Claude,
+                title: "Private thread".into(),
+                cwd: dir.path().to_string_lossy().into_owned(),
+                model: None,
+                access_mode: RuntimeAccessMode::default(),
+                created_by: uid.clone(),
+                parent_id: None,
+                meta: Some(serde_json::json!({ "private": true, "evolve": true })),
+            })
+            .await
+            .unwrap();
+        add_thread_turn(&private.session.id, 1, "SECRET_PRIVATE_THREAD_PAYLOAD").await;
+
+        // 4. Mirrored opted-in thread duplicating the terminal task content
+        let mirrored = runtime
+            .create(NewRuntimeSession {
+                id: "thread-mirrored".into(),
+                workspace_id: ws.id.clone(),
+                provider: RuntimeProvider::Claude,
+                title: "Mirrored thread".into(),
+                cwd: dir.path().to_string_lossy().into_owned(),
+                model: None,
+                access_mode: RuntimeAccessMode::default(),
+                created_by: uid,
+                parent_id: None,
+                meta: Some(serde_json::json!({ "evolve": true })),
+            })
+            .await
+            .unwrap();
+        add_thread_turn(
+            &mirrored.session.id,
+            1,
+            "Terminal correction: always run fmt before test",
+        )
+        .await;
+
+        let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (events, _) = broadcast::channel(16);
+        let engine = ImprovementEngine {
+            improvements: ImprovementsRepo::new(pool.clone()),
+            sessions,
+            workspaces,
+            producer: Arc::new(CapturingProducer(Arc::clone(&prompts))),
+            events,
+            library_root: dir.path().join("library"),
+        };
+
+        let run_id = engine
+            .run_for_workspace(&ws.id, ImprovementTrigger::Manual)
+            .await
+            .unwrap();
+        let run = engine.improvements.get_run(&run_id).await.unwrap();
+        assert_eq!(run.status, ImprovementRunStatus::Done);
+        assert_eq!(run.sessions_reviewed, 2);
+
+        let coverage = SourceCoverage::parse_from_summary(&run.summary)
+            .expect("run summary must carry explicit source coverage");
+        assert_eq!(coverage.pty_sessions, 1);
+        assert_eq!(coverage.structured_threads, 1);
+        assert_eq!(coverage.skipped_unopted, 1);
+        assert_eq!(coverage.deduplicated, 1);
+        assert_eq!(
+            coverage.contributed_sources,
+            vec![format!("session:{}", pty.id), "thread:thread-opted".into()]
+        );
+
+        let captured = prompts.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert!(captured[0].contains("Terminal correction: always run fmt before test"));
+        assert!(captured[0].contains("Thread insight: check /deploy-checklist before shipping"));
+        assert!(
+            !captured[0].contains("SECRET_PRIVATE_THREAD_PAYLOAD"),
+            "private thread must never enter analysis prompt"
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_run_does_not_clobber_next_run_at() {
+        let (engine, ws, _root, _dir) = harness().await;
+        let pinned_next = Utc::now() + ChronoDuration::hours(6);
+        let settings = serde_json::json!({
+            "self_improvement": {
+                "enabled": true,
+                "cadence_minutes": 60,
+                "next_run_at": pinned_next,
+            }
+        });
+        engine
+            .workspaces
+            .update(&ws, None, None, Some(&settings), None)
+            .await
+            .unwrap();
+
+        // Manual run must record last_run_at while preserving pinned next_run_at.
+        let _ = engine
+            .run_for_workspace(&ws, ImprovementTrigger::Manual)
+            .await
+            .unwrap();
+        let after_manual = effective_config(&engine.workspaces.get(&ws).await.unwrap().settings);
+        assert!(after_manual.last_run_at.is_some());
+        assert_eq!(
+            after_manual.next_run_at,
+            Some(pinned_next),
+            "manual run must not clobber scheduled next_run_at"
+        );
+
+        // Scheduled run MUST advance next_run_at.
+        let _ = engine
+            .run_for_workspace(&ws, ImprovementTrigger::Scheduled)
+            .await
+            .unwrap();
+        let after_sched = effective_config(&engine.workspaces.get(&ws).await.unwrap().settings);
+        assert_ne!(
+            after_sched.next_run_at,
+            Some(pinned_next),
+            "scheduled run must advance next_run_at"
         );
     }
 }

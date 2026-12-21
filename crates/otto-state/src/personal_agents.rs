@@ -2402,6 +2402,17 @@ impl AgentRoomsRepo {
     /// transaction (the rooms list reads `agent_rooms.message_count` /
     /// `last_message_at` instead of scanning messages).
     pub async fn add_message(&self, m: NewRoomMessage) -> Result<AgentRoomMessage> {
+        self.add_message_checked(m, None).await
+    }
+
+    /// Require the agent roster that the author reviewed. Hold SQLite's
+    /// writer lock across both checks so concurrent posters share one budget
+    /// and membership changes cannot slip between the check and the commit.
+    pub async fn add_message_checked(
+        &self,
+        m: NewRoomMessage,
+        expected_members: Option<&[String]>,
+    ) -> Result<AgentRoomMessage> {
         let id = new_id();
         let now = fmt(Utc::now());
         let mut tx = self
@@ -2422,6 +2433,55 @@ impl AgentRoomsRepo {
         .execute(&mut *tx)
         .await
         .map_err(dberr("add agent room message"))?;
+
+        if let Some(expected) = expected_members {
+            let members = sqlx::query_scalar::<_, String>(
+                "SELECT agent_id FROM agent_room_members WHERE room_id = ? ORDER BY agent_id",
+            )
+            .bind(&m.room_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(dberr("check room audience"))?;
+            let mut expected = expected.to_vec();
+            expected.sort();
+            if members != expected {
+                let added = members
+                    .iter()
+                    .filter(|id| expected.binary_search(id).is_err())
+                    .count();
+                let removed = expected
+                    .iter()
+                    .filter(|id| members.binary_search(id).is_err())
+                    .count();
+                return Err(otto_core::Error::Conflict(format!(
+                    "Channel audience changed ({added} joined, {removed} left). Review members before posting again."
+                )));
+            }
+        }
+
+        // The just-inserted message owns the write lock but is invisible
+        // outside this transaction. A seventh agent turn rolls it back.
+        if m.author_kind == "agent" {
+            let tail = sqlx::query_as::<_, (String, String)>(
+                "SELECT author_kind, author_id FROM agent_room_messages WHERE room_id = ? ORDER BY rowid DESC LIMIT 7",
+            )
+            .bind(&m.room_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(dberr("check shared agent room budget"))?;
+            if tail.len() == 7 && tail.iter().all(|(kind, _)| kind == "agent") {
+                let chain = tail
+                    .iter()
+                    .skip(1)
+                    .rev()
+                    .map(|(_, id)| id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" → ");
+                return Err(otto_core::Error::Conflict(format!(
+                    "Channel paused after six agent posts ({chain}). Wait for a person to post before continuing."
+                )));
+            }
+        }
         sqlx::query(
             "UPDATE agent_rooms SET message_count = message_count + 1, last_message_at = ? \
               WHERE id = ?",
@@ -3829,6 +3889,48 @@ mod tests {
             .unwrap();
         assert_eq!(repo.reap_running().await.unwrap(), 1);
         assert_eq!(repo.get_run(&r.id).await.unwrap().status, "error");
+    }
+
+    #[tokio::test]
+    async fn circular_room_posts_share_one_budget_and_audience_is_checked_at_commit() {
+        let p = pool().await;
+        seed_ws(&p, "ws1").await;
+        let rooms = AgentRoomsRepo::new(p.clone());
+        let room = rooms.create("ws1", "standup", Some("u1")).await.unwrap();
+        let message = |kind: &str, who: &str| NewRoomMessage {
+            room_id: room.id.clone(),
+            author_kind: kind.into(),
+            author_id: who.into(),
+            text: "Please follow up".into(),
+        };
+        for id in ["A", "B", "C", "A", "B", "C"] {
+            rooms.add_message(message("agent", id)).await.unwrap();
+        }
+        let err = rooms.add_message(message("agent", "A")).await.unwrap_err();
+        assert!(err.to_string().contains("A → B → C → A → B → C"));
+        let guest = PersonalAgentsRepo::new(p)
+            .create(new_agent("ws1", "Guest"))
+            .await
+            .unwrap();
+        rooms.add_member(&room.id, &guest.id).await.unwrap();
+        let held = rooms
+            .add_message_checked(message("user", "u1"), Some(&[]))
+            .await
+            .unwrap_err();
+        assert!(held.to_string().contains("1 joined"));
+        assert_eq!(
+            rooms.list_messages(&room.id, None, 50).await.unwrap().len(),
+            6
+        );
+        rooms
+            .add_message_checked(message("user", "u1"), Some(&[guest.id]))
+            .await
+            .unwrap();
+        rooms.add_message(message("agent", "A")).await.unwrap();
+        assert_eq!(
+            rooms.activity_by_workspace("ws1").await.unwrap()[&room.id].message_count,
+            8
+        );
     }
 
     #[tokio::test]

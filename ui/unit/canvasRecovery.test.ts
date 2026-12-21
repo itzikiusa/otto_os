@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { componentFunctions } from './componentFunctions.ts';
 import { deferred } from './sourceHarness.ts';
+import { mergeExcalidrawRegeneration } from '../src/modules/canvas/canvasOps.ts';
 import { docFromAssist } from '../src/modules/canvas/assistDoc.ts';
 
 const panelPath = new URL('../src/modules/canvas/ConversationPanel.svelte', import.meta.url);
@@ -14,6 +15,7 @@ for (const name of ['Excalidraw', 'Mermaid', 'D2']) {
       assistKeptSaved: () => false, finishAssistTurn() {},
     };
     const editor = componentFunctions(editorPath(name), ['generate'], {
+      manuallyMovedIds: new Set<string>(), mergeExcalidrawRegeneration,
       canvas, sceneId: 'scene-A', saveContext: undefined, generating: false, userAdjusted: false,
       docFromAssist, toastAgentEdit() {}, toastError() {}, toasts: { info() {}, success() {} },
     });
@@ -32,6 +34,7 @@ for (const name of ['Excalidraw', 'Mermaid', 'D2']) {
       pushConvo() {}, ingestDoc() { applied++; return true; }, refreshSession: async () => {},
       assistKeptSaved: () => false, finishAssistTurn() {} };
     const editor = componentFunctions(editorPath(name), ['generate'], {
+      manuallyMovedIds: new Set<string>(), mergeExcalidrawRegeneration,
       canvas, sceneId: 'scene-A', saveContext: 'visit-A', generating: false, userAdjusted: false, sketch: false,
       docFromAssist, toastAgentEdit() {}, toastError() {}, toasts: { info() {}, success() {} },
     });
@@ -65,6 +68,7 @@ for (const name of ['Excalidraw', 'Mermaid', 'D2']) {
       finishAssistTurn() { finished += 1; },
     };
     const editor = componentFunctions(editorPath(name), ['generate'], {
+      manuallyMovedIds: new Set<string>(), mergeExcalidrawRegeneration,
       canvas, sceneId: 'scene-A', saveContext: 'visit-A', generating: false, userAdjusted: false, sketch: false,
       docFromAssist, toastAgentEdit() { undos += 1; }, toastError() {},
       toasts: { info(title: string) { infos.push(title); }, success(title: string) { successes.push(title); } },
@@ -93,6 +97,7 @@ test('Mermaid and D2 apply res.format instead of the editor that started the tur
       refreshSession: async () => {}, assistKeptSaved: () => false, finishAssistTurn() {},
     };
     const editor = componentFunctions(editorPath(item.name), ['generate'], {
+      manuallyMovedIds: new Set<string>(), mergeExcalidrawRegeneration,
       canvas, sceneId: 'scene-A', saveContext: 'visit-A', generating: false, userAdjusted: false, sketch: true,
       docFromAssist, toastAgentEdit() {}, toastError() {}, toasts: { info() {}, success() {} },
     });
@@ -137,6 +142,7 @@ test('Excalidraw restore applies persisted background and grid before the next s
     scrollToContent() {}, getAppState: () => appState, getSceneElements: () => elements, getFiles: () => ({}),
   };
   const editor = componentFunctions(editorPath('Excalidraw'), ['loadScene', 'snapshotDoc', 'persistedAppState'], {
+    manuallyMovedIds: new Set<string>(),
     liveApi: api, excaliApi: api, suppressSave: false, suppressTimer: null, lastApplied: '',
     parseError: null, failedFileIds: [], lastRawFiles: null,
     loadErrorText: (e: unknown) => (e instanceof Error ? e.message : String(e)),
@@ -173,7 +179,8 @@ for (const change of [{gridModeEnabled: true}, {gridSize: 40}]) {
     const timers: (() => void)[] = [];
     const staged: any[] = [];
     const canvas = {saveContext: 'visit-A', currentId: 'A', dirty: false, stageDoc: (_id: string, doc: any) => staged.push(doc)};
-    const editor = componentFunctions(editorPath('Excalidraw'), ['onSceneChange', 'commitPending', 'snapshotDoc'], {
+    const editor = componentFunctions(editorPath('Excalidraw'), ['onSceneChange', 'commitPending', 'snapshotDoc', 'recordElementPositions'], {
+      manuallyMovedIds: new Set<string>(), knownNodePositions: new Map(),
       sceneVersionOf: () => 1, lastFingerprint: null, canvas, saveContext: 'visit-A', sceneId: 'A',
       readonly: false, suppressSave: false, changePending: false, saveTimer: null, pendingDoc: null,
       setTimeout: (fn: () => void) => {timers.push(fn); return timers.length;}, clearTimeout() {}, saveNow() {},
@@ -196,3 +203,27 @@ for (const change of [{gridModeEnabled: true}, {gridSize: 40}]) {
     assert.equal(saved.gridSize, appState.gridSize);
   });
 }
+
+test('Excalidraw pins moved nodes and keeps unmoved nodes free during regeneration', () => {
+  const before = [
+    { id: 'A', type: 'rectangle', x: 10, y: 20, width: 40, height: 40 },
+    { id: 'B', type: 'rectangle', x: 210, y: 20, width: 40, height: 40 },
+  ];
+  const moved = [{ ...before[0], x: 60 }, before[1]];
+  const editor = componentFunctions(editorPath('Excalidraw'), ['recordElementPositions', 'snapshotDoc'], {
+    manuallyMovedIds: new Set<string>(), knownNodePositions: new Map(),
+    excaliApi: { getAppState: () => ({}), getSceneElements: () => moved, getFiles: () => ({}) },
+    filesForSave: () => ({ files: {}, inline: [] }), knownFiles: new Map(), inlineOf: new WeakMap(),
+  });
+  editor.recordElementPositions(before, false);
+  editor.recordElementPositions(moved, true);
+  const doc = editor.snapshotDoc();
+  assert.deepEqual(Array.from(doc.manual_positions), ['A']);
+  const next = JSON.stringify({ elements: [before[0], { ...before[1], x: 310 }] });
+  const result = mergeExcalidrawRegeneration(doc.source, next, doc.manual_positions);
+  assert.deepEqual(result.merge.preservedIds, ['A']);
+  const { elements } = JSON.parse(result.source);
+  assert.equal(elements[0].x, 60);
+  assert.equal(elements[1].x, 310);
+  assert.equal(mergeExcalidrawRegeneration(doc.source, 'invalid', ['A']).source, 'invalid');
+});

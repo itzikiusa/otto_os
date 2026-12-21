@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -7,11 +7,28 @@ use otto_core::{Error, Id, Result, new_id};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, watch};
 
+/// Default machine capacity slot count for concurrent heavy checks across
+/// independent repositories.
+pub const DEFAULT_HEAVY_MAX_SLOTS: usize = 2;
+
+const DEFAULT_REPO_KEY: &str = "default";
+
+fn normalize_repo_key(repo_key: Option<&str>) -> String {
+    repo_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_REPO_KEY)
+        .to_string()
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct HeavyLockWaiter {
     pub run_id: Id,
     pub agent_id: Id,
     pub command_label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_key: Option<String>,
+    pub slots: usize,
     pub enqueued_at: DateTime<Utc>,
 }
 
@@ -21,12 +38,22 @@ pub struct HeavyLockHolder {
     pub run_id: Id,
     pub agent_id: Id,
     pub command_label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_key: Option<String>,
+    pub slots: usize,
     pub acquired_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct HeavyLockStatus {
+    /// First active holder (kept for backward compatibility with single-holder views).
     pub holder: Option<HeavyLockHolder>,
+    /// All active holders currently scheduled across repositories.
+    pub holders: Vec<HeavyLockHolder>,
+    /// Configured machine capacity slot pool size.
+    pub max_slots: usize,
+    /// Machine capacity slots currently occupied by active holders.
+    pub used_slots: usize,
     pub queue_depth: usize,
     pub waiting: Vec<HeavyLockWaiter>,
 }
@@ -37,6 +64,12 @@ pub struct AcquireHeavyLockReq {
     pub agent_id: Id,
     pub command_label: String,
     pub timeout_secs: Option<u64>,
+    /// Target repository key for per-repository write/build serialization.
+    #[serde(default)]
+    pub repo_key: Option<String>,
+    /// Machine capacity slots required by this job (defaults to 1, clamped to `1..=max_slots`).
+    #[serde(default)]
+    pub slots: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -50,27 +83,119 @@ pub struct HeavyLockLease {
     pub wait_secs: u64,
 }
 
-#[derive(Default)]
 struct State {
-    holder: Option<HeavyLockHolder>,
-    expiry: Option<tokio::task::AbortHandle>,
+    max_slots: usize,
+    holders: Vec<HeavyLockHolder>,
+    expiries: HashMap<Id, tokio::task::AbortHandle>,
     waiting: VecDeque<(Id, HeavyLockWaiter)>,
 }
 
-impl State {
-    fn clear_holder(&mut self) {
-        self.holder = None;
-        if let Some(expiry) = self.expiry.take() {
-            expiry.abort();
-        }
+impl Default for State {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_HEAVY_MAX_SLOTS)
     }
 }
 
-#[derive(Default)]
+impl State {
+    fn with_capacity(max_slots: usize) -> Self {
+        Self {
+            max_slots: max_slots.max(1),
+            holders: Vec::new(),
+            expiries: HashMap::new(),
+            waiting: VecDeque::new(),
+        }
+    }
+
+    fn used_slots(&self) -> usize {
+        self.holders.iter().map(|h| h.slots.max(1)).sum()
+    }
+
+    fn remove_holder_by_id(&mut self, lease_id: &str) -> bool {
+        let before = self.holders.len();
+        self.holders.retain(|h| h.lease_id != lease_id);
+        if let Some(expiry) = self.expiries.remove(lease_id) {
+            expiry.abort();
+        }
+        self.holders.len() != before
+    }
+
+    fn clear_holders_matching(&mut self, pred: impl Fn(&HeavyLockHolder) -> bool) -> bool {
+        let mut removed = Vec::new();
+        self.holders.retain(|h| {
+            if pred(h) {
+                removed.push(h.lease_id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for lease_id in &removed {
+            if let Some(expiry) = self.expiries.remove(lease_id) {
+                expiry.abort();
+            }
+        }
+        !removed.is_empty()
+    }
+
+    /// Whether the queued waiter at `pos` may be admitted right now without
+    /// violating machine capacity, per-repository exclusion, per-repository
+    /// FIFO ordering, or starving an older capacity-blocked waiter.
+    fn can_admit(&self, pos: usize) -> bool {
+        let Some((_, waiter)) = self.waiting.get(pos) else {
+            return false;
+        };
+        let target_repo = normalize_repo_key(waiter.repo_key.as_deref());
+        let needed = waiter.slots.clamp(1, self.max_slots);
+        let used = self.used_slots();
+
+        // 1. Machine capacity bound.
+        if used + needed > self.max_slots {
+            return false;
+        }
+
+        // 2. Per-repository exclusive conflict lock.
+        let held_repos: HashSet<String> = self
+            .holders
+            .iter()
+            .map(|h| normalize_repo_key(h.repo_key.as_deref()))
+            .collect();
+        if held_repos.contains(&target_repo) {
+            return false;
+        }
+
+        // 3. Per-repository FIFO + anti-starvation capacity reservation for
+        // older jobs whose repository is free: reserve their needed slots
+        // regardless of current `available` capacity so a younger small job
+        // waking up first when capacity frees cannot cut ahead of an older
+        // larger job.
+        let mut seen_earlier_repos = HashSet::new();
+        let mut reserved_slots = 0usize;
+        for (_, earlier) in self.waiting.iter().take(pos) {
+            let earlier_repo = normalize_repo_key(earlier.repo_key.as_deref());
+            if earlier_repo == target_repo {
+                return false;
+            }
+            let is_first_for_repo = seen_earlier_repos.insert(earlier_repo.clone());
+            if is_first_for_repo && !held_repos.contains(&earlier_repo) {
+                let earlier_needed = earlier.slots.clamp(1, self.max_slots);
+                reserved_slots = reserved_slots.saturating_add(earlier_needed);
+            }
+        }
+
+        used.saturating_add(reserved_slots).saturating_add(needed) <= self.max_slots
+    }
+}
+
 pub struct HeavyLockManager {
     state: Mutex<State>,
     changed: Notify,
     revision: watch::Sender<u64>,
+}
+
+impl Default for HeavyLockManager {
+    fn default() -> Self {
+        Self::new(DEFAULT_HEAVY_MAX_SLOTS)
+    }
 }
 
 pub(crate) struct Ticket {
@@ -95,6 +220,25 @@ impl Drop for Ticket {
 }
 
 impl HeavyLockManager {
+    pub fn new(max_slots: usize) -> Self {
+        Self {
+            state: Mutex::new(State::with_capacity(max_slots)),
+            changed: Notify::new(),
+            revision: watch::Sender::new(0),
+        }
+    }
+
+    pub fn max_slots(&self) -> usize {
+        self.state().max_slots
+    }
+
+    pub fn set_max_slots(&self, max_slots: usize) {
+        let mut st = self.state();
+        st.max_slots = max_slots.max(1);
+        drop(st);
+        self.notify();
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state
             .lock()
@@ -114,7 +258,10 @@ impl HeavyLockManager {
     pub fn status(&self) -> HeavyLockStatus {
         let st = self.state();
         HeavyLockStatus {
-            holder: st.holder.clone(),
+            holder: st.holders.first().cloned(),
+            holders: st.holders.clone(),
+            max_slots: st.max_slots,
+            used_slots: st.used_slots(),
             queue_depth: st.waiting.len(),
             waiting: st
                 .waiting
@@ -128,9 +275,9 @@ impl HeavyLockManager {
         let same_agent = |run: &Id, agent: &Id| run == &req.run_id && agent == &req.agent_id;
         let mut st = self.state();
         if st
-            .holder
-            .as_ref()
-            .is_some_and(|h| same_agent(&h.run_id, &h.agent_id))
+            .holders
+            .iter()
+            .any(|h| same_agent(&h.run_id, &h.agent_id))
             || st
                 .waiting
                 .iter()
@@ -141,12 +288,19 @@ impl HeavyLockManager {
             ));
         }
         let id = new_id();
+        let slots = req.slots.unwrap_or(1).max(1);
+        let repo_key = req
+            .repo_key
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
         st.waiting.push_back((
             id.clone(),
             HeavyLockWaiter {
                 run_id: req.run_id,
                 agent_id: req.agent_id,
                 command_label: req.command_label,
+                repo_key,
+                slots,
                 enqueued_at: Utc::now(),
             },
         ));
@@ -162,31 +316,21 @@ impl HeavyLockManager {
 
     pub fn release(&self, id: &str) -> bool {
         let mut st = self.state();
-        if st
-            .holder
-            .as_ref()
-            .is_none_or(|holder| holder.lease_id != id)
-        {
+        if !st.remove_holder_by_id(id) {
             return false;
         }
-        st.clear_holder();
         self.notify();
         true
     }
 
     pub(crate) fn holds(&self, id: &str) -> bool {
-        self.state()
-            .holder
-            .as_ref()
-            .is_some_and(|holder| holder.lease_id == id)
+        self.state().holders.iter().any(|h| h.lease_id == id)
     }
 
     pub(crate) fn remove_run(&self, id: &str) {
         let mut st = self.state();
         st.waiting.retain(|(_, w)| w.run_id != id);
-        if st.holder.as_ref().is_some_and(|h| h.run_id == id) {
-            st.clear_holder();
-        }
+        st.clear_holders_matching(|h| h.run_id == id);
         self.notify();
     }
 
@@ -194,13 +338,7 @@ impl HeavyLockManager {
         let mut state = self.state();
         let before = state.waiting.len();
         state.waiting.retain(|(_, waiter)| waiter.agent_id != agent);
-        let was_holder = state
-            .holder
-            .as_ref()
-            .is_some_and(|holder| holder.agent_id == agent);
-        if was_holder {
-            state.clear_holder();
-        }
+        let was_holder = state.clear_holders_matching(|h| h.agent_id == agent);
         if was_holder || state.waiting.len() != before {
             self.notify();
         }
@@ -232,15 +370,17 @@ impl Ticket {
                     .iter()
                     .position(|(id, _)| id == &self.id)
                     .ok_or_else(|| Error::Conflict("heavy lock request was cancelled".into()))?;
-                if position == 0
-                    && st.holder.is_none()
-                    && let Some((_, request)) = st.waiting.pop_front()
+                if st.can_admit(position)
+                    && let Some((_, request)) = st.waiting.remove(position)
                 {
-                    st.holder = Some(HeavyLockHolder {
+                    let granted_slots = request.slots.clamp(1, st.max_slots);
+                    st.holders.push(HeavyLockHolder {
                         lease_id: self.id.clone(),
                         run_id: request.run_id,
                         agent_id: request.agent_id,
                         command_label: request.command_label,
+                        repo_key: request.repo_key,
+                        slots: granted_slots,
                         acquired_at: Utc::now(),
                     });
                     self.granted = true;
@@ -253,7 +393,7 @@ impl Ticket {
                                 lock.release(&id);
                             }
                         });
-                        st.expiry = Some(expiry.abort_handle());
+                        st.expiries.insert(self.id.clone(), expiry.abort_handle());
                     }
                     lock.notify();
                     return Ok(HeavyLockLease {
@@ -277,6 +417,8 @@ mod tests {
             agent_id: agent.into(),
             command_label: "build".into(),
             timeout_secs: None,
+            repo_key: None,
+            slots: None,
         })
         .unwrap()
     }
@@ -342,5 +484,79 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(lock.status().holder.unwrap().agent_id, "next");
+    }
+
+    /// OT-06.29: Explicit reverse-polling anti-starvation test.
+    /// With 2 slots (1 held on repo-a), enqueue older 2-slot `gamma` (repo-c)
+    /// then newer 1-slot `delta` (repo-d). Release the holder, then explicitly
+    /// poll `delta` FIRST before polling `gamma`. `delta` must NOT cut ahead of
+    /// `gamma` even though `available == 2`.
+    #[tokio::test]
+    async fn reverse_polled_younger_small_job_cannot_starve_older_large_job() {
+        let lock = Arc::new(HeavyLockManager::new(2));
+        let mut holder = lock
+            .enqueue(AcquireHeavyLockReq {
+                run_id: "r1".into(),
+                agent_id: "holder".into(),
+                command_label: "build-a".into(),
+                timeout_secs: None,
+                repo_key: Some("repo-a".into()),
+                slots: Some(1),
+            })
+            .unwrap();
+        let holder_lease = holder.acquire(None).await.unwrap();
+        holder.deliver();
+
+        let mut gamma = lock
+            .enqueue(AcquireHeavyLockReq {
+                run_id: "r2".into(),
+                agent_id: "gamma".into(),
+                command_label: "heavy-2slot".into(),
+                timeout_secs: None,
+                repo_key: Some("repo-c".into()),
+                slots: Some(2),
+            })
+            .unwrap();
+        let mut delta = lock
+            .enqueue(AcquireHeavyLockReq {
+                run_id: "r3".into(),
+                agent_id: "delta".into(),
+                command_label: "small-1slot".into(),
+                timeout_secs: None,
+                repo_key: Some("repo-d".into()),
+                slots: Some(1),
+            })
+            .unwrap();
+
+        // Release holder: available == 2.
+        assert!(lock.release(&holder_lease.lease_id));
+
+        // Explicitly poll `delta` FIRST with a bounded timeout: it must NOT acquire
+        // because all 2 slots are reserved for the older eligible `gamma`.
+        let delta_cut_ahead =
+            tokio::time::timeout(Duration::from_millis(60), delta.acquire(None)).await;
+        assert!(
+            delta_cut_ahead.is_err(),
+            "newer 1-slot delta must not cut ahead of older 2-slot gamma on reverse poll"
+        );
+
+        // Now poll `gamma`: it must acquire immediately with both slots.
+        let gamma_lease = tokio::time::timeout(Duration::from_secs(1), gamma.acquire(None))
+            .await
+            .expect("gamma must acquire promptly")
+            .unwrap();
+        gamma.deliver();
+        assert_eq!(lock.status().used_slots, 2);
+        assert_eq!(lock.status().holders[0].agent_id, "gamma");
+
+        // Once gamma releases, delta acquires cleanly.
+        assert!(lock.release(&gamma_lease.lease_id));
+        let delta_lease = tokio::time::timeout(Duration::from_secs(1), delta.acquire(None))
+            .await
+            .expect("delta must acquire after gamma releases")
+            .unwrap();
+        delta.deliver();
+        assert_eq!(lock.status().holders[0].agent_id, "delta");
+        assert!(lock.release(&delta_lease.lease_id));
     }
 }

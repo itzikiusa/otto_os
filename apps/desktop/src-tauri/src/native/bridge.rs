@@ -453,6 +453,41 @@ async fn dispatch(
             Ok(Value::Null)
         }),
         "windows_registry" => json(crate::windows::windows_registry()),
+        "windows_recover_offscreen" => json(crate::windows::recover_offscreen_windows(&app)),
+        "startup_summary" => json(crate::startup::snapshot_summary()),
+        "startup_mark_interactive" => json(crate::startup::mark_first_interaction(arg(
+            &args,
+            "elapsedMs",
+        )?)),
+        "startup_record_active_pane" => {
+            crate::startup::record_active_pane(
+                &arg::<String>(&args, "windowLabel")?,
+                &arg::<String>(&args, "paneId")?,
+                &arg::<String>(&args, "route")?,
+            )?;
+            Ok(Value::Null)
+        }
+        "startup_last_active_pane" => json(crate::startup::last_active_pane()),
+        "startup_enqueue_indexing" => json(crate::startup::enqueue_indexing_task(&arg::<String>(
+            &args, "taskId",
+        )?)),
+        "startup_poll_indexing" => json(crate::startup::poll_indexing_gate()),
+        "startup_get_diagnostics_opt_in" => json(crate::startup::startup_get_diagnostics_opt_in()),
+        "startup_set_diagnostics_opt_in" => json(crate::startup::startup_set_diagnostics_opt_in(
+            arg(&args, "enabled")?,
+        )?),
+        "startup_diagnostics_bundle" => json(crate::startup::startup_diagnostics_bundle()?),
+        "daemon_lock_diagnosis" => json(crate::supervisor::daemon_lock_diagnosis()),
+        "daemon_sidecar_status" => json(crate::supervisor::daemon_sidecar_status().await),
+        "quit_blockers" => json(crate::quit::inspect_quit_blockers()),
+        "quit_register_blocker" => {
+            crate::quit::register_blocker(arg(&args, "blocker")?);
+            json(crate::quit::inspect_quit_blockers())
+        }
+        "quit_clear_blocker" => {
+            crate::quit::clear_blocker(&arg::<String>(&args, "id")?);
+            json(crate::quit::inspect_quit_blockers())
+        }
         "snip_get_shortcut" => json(crate::snip::snip_get_shortcut(app)),
         "snip_set_shortcut" => {
             crate::snip::snip_set_shortcut(app, arg(&args, "accel")?)?;
@@ -511,8 +546,13 @@ async fn dispatch(
         "keep_awake_stop" => json(crate::keep_awake::keep_awake_stop(app)),
         "clipboard_status" => json(crate::clipboard::clipboard_status()?),
         "clipboard_set" => json(
-            crate::clipboard::clipboard_set(app, arg(&args, "enabled")?, arg(&args, "paused")?)
-                .await?,
+            crate::clipboard::clipboard_set(
+                app,
+                arg(&args, "enabled")?,
+                arg(&args, "paused")?,
+                arg(&args, "excludedBundleIds")?,
+            )
+            .await?,
         ),
         "clipboard_clear" => json(crate::clipboard::clipboard_clear().await?),
         "clipboard_open_settings" => {
@@ -630,15 +670,17 @@ async fn dispatch(
             crate::remote_otto::pane::close_remote_pane(webview, arg(&args, "instance")?).await?;
             Ok(Value::Null)
         }
-        "open_host_room_window" => json(
-            crate::host_rooms::open_host_room_window(
-                app,
+        "open_host_room_window" => {
+            let res = crate::host_rooms::open_host_room_window(
+                app.clone(),
                 webview,
                 arg(&args, "origin")?,
                 arg(&args, "credential")?,
             )
-            .await?,
-        ),
+            .await?;
+            crate::updater::set_active_call_from_host(&app, true);
+            json(res)
+        }
         "get_host_room_context" => json(crate::host_rooms::get_host_room_context(webview)?),
         "update_state" => json(crate::updater::update_state()),
         "update_check" => json(crate::updater::update_check(app, arg(&args, "quick")?).await),
@@ -648,6 +690,28 @@ async fn dispatch(
             crate::updater::update_restart(app, arg(&args, "expectedVersion")?)?;
             Ok(Value::Null)
         }
+        "update_restart_forced" => {
+            crate::updater::update_restart_forced(
+                app,
+                arg(&args, "expectedVersion")?,
+                arg(&args, "force")?,
+            )?;
+            Ok(Value::Null)
+        }
+        "update_readiness" => json(crate::updater::update_readiness()),
+        "update_report_work" => json(crate::updater::update_report_work(arg(&args, "item")?)),
+        "update_mark_checkpointed" => {
+            json(crate::updater::update_mark_checkpointed(arg(&args, "id")?))
+        }
+        "update_clear_work" => json(crate::updater::update_clear_work(arg(&args, "id")?)),
+        "update_checkpoint_ack" => json(crate::updater::update_checkpoint_ack(
+            arg(&args, "requestId")?,
+            webview.label().to_string(),
+            arg(&args, "ok")?,
+            arg(&args, "error")?,
+            arg(&args, "checkpointedIds")?,
+        )),
+        "update_disk_headroom" => json(crate::updater::update_disk_headroom()),
         "update_set_auto" => json(crate::updater::update_set_auto(app, arg(&args, "on")?)),
         "update_set_prereleases" => json(crate::updater::update_set_prereleases(
             app,
@@ -655,6 +719,27 @@ async fn dispatch(
         )),
         "update_skip" => json(crate::updater::update_skip(app, arg(&args, "version")?)),
         "update_result_seen" => json(crate::updater::update_result_seen(app)),
+        "update_plugin_compatibility" => json(crate::updater::update_plugin_compatibility(arg(
+            &args,
+            "targetVersion",
+        )?)),
+        "update_set_bandwidth_cap" => json(crate::updater::update_set_bandwidth_cap(
+            app,
+            arg(&args, "manualKbps")?,
+            arg(&args, "activeCallKbps")?,
+            arg(&args, "activeCall")?,
+        )),
+        "update_space_requirements" => json(crate::updater::update_space_requirements()),
+        "update_defer_restart" => json(crate::updater::update_defer_restart(
+            app,
+            arg(&args, "version")?,
+            arg(&args, "hours")?,
+            arg(&args, "reason")?,
+        )),
+        "update_filtered_notes" => json(crate::updater::update_filtered_notes(
+            arg(&args, "enabledModules")?,
+            arg(&args, "notes")?,
+        )),
         _ => Err("Unknown desktop command".into()),
     }
 }

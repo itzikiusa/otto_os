@@ -827,7 +827,7 @@ describe('3. Missing-device cases', () => {
       let calls = 0;
       const { phoneDevice } = loadSource(
         new URL('../src/lib/stores/phoneDevice.svelte.ts', import.meta.url),
-        { '../api/phone': { phoneApi: { me: () => { calls++; return meImpl(); } } } },
+        { '../api/phoneDevice': { currentPhoneDevice: () => { calls++; return meImpl(); } } },
       );
       return { phoneDevice, calls: () => calls };
     }
@@ -927,8 +927,13 @@ describe('3. Missing-device cases', () => {
           creating: false,
           createError: '',
           deciding: false,
+          closed: false,
+          machine: { machineId: 'mac', origin: 'https://mac.ts.net', fingerprint: null },
+          handoff: null,
+          phoneTask: async () => null,
+          nameCheck: { valid: true, cleaned: '' },
           ApiError: FakeApiError,
-          phoneApi,
+          phoneApi: { identity: async () => ({ machineId: 'mac', origin: 'https://mac.ts.net', fingerprint: null }), ...phoneApi },
           loadErrorText: (e: unknown) => (e instanceof Error ? e.message : String(e)),
           toasts: {
             success: (a: string, b?: string) => void toastsLog.push(['success', a, b]),
@@ -1166,6 +1171,9 @@ describe('3. Missing-device cases', () => {
         {
           pairState: { code: CODE, next: 'threads/T1' },
           phase: 'claiming',
+          failedStage: null,
+          hadPollSecretAtFailure: false,
+          lastHttpStatus: null,
           errorText: '',
           reconnecting: false,
           stopped: false,
@@ -1222,6 +1230,9 @@ describe('3. Missing-device cases', () => {
       assert.equal(dead.ctx.phase, 'invalid', `status ${status} -> invalid`);
       assert.equal(dead.ctx.pairState, null);
       assert.equal(dead.clearedNonce(), 1);
+      assert.equal(dead.ctx.failedStage, 'claim');
+      assert.equal(dead.ctx.lastHttpStatus, status);
+      assert.equal(dead.ctx.hadPollSecretAtFailure, false);
     }
 
     // 3. Transient network error / 403 off-tailnet / 429 throttled preserves one-time code for Try again.
@@ -1252,6 +1263,9 @@ describe('3. Missing-device cases', () => {
       assert.equal(gone.ctx.phase, 'expired');
       assert.equal(gone.ctx.pairState, null);
       assert.equal(gone.savedToken(), null);
+      assert.equal(gone.ctx.failedStage, 'approval');
+      assert.equal(gone.ctx.hadPollSecretAtFailure, true);
+      assert.equal(gone.ctx.lastHttpStatus, status);
     }
 
     const denied = pairFixture(

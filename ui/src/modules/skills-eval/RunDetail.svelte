@@ -27,20 +27,24 @@
   import Badge from '../../lib/components/Badge.svelte';
   import { severityLabel } from '../../lib/labels';
   import { sentenceCase } from '../../lib/status';
-  import Modal from '../../lib/components/Modal.svelte';
   import DiffView from '../../lib/components/DiffView.svelte';
-  import PromoteDiffPreview from './PromoteDiffPreview.svelte';
+  import PromoteModal from './PromoteModal.svelte';
   import Scorecard from './Scorecard.svelte';
+  import { classifyGateReasons, fetchPromoteGateForCandidate } from './blindedPair';
+  import { classifyEvalFailure, extractCriteriaStatusFromEval, type MinimalFailingInput } from './evalAnalytics';
   import { copyTextOrThrow, copyWithToast } from '../../lib/clipboard';
   import { latestOnly } from '../../lib/latest';
   import { pollWhileVisible } from '../../lib/poll';
   import {
+    buildMinimalFailureForIteration,
+    buildRecipeJsonForRun,
     computeRegression,
     evalStatus,
     findingCount,
     runSignature,
     scoreTone,
     skillContent,
+    toggleRunSection as toggle,
     triggerSkillDownload,
     unifiedDiffLineClass,
     valKey,
@@ -212,13 +216,6 @@
     return task;
   }
 
-  function toggle(set: Set<string>, key: string): Set<string> {
-    const next = new Set(set);
-    if (next.has(key)) next.delete(key);
-    else next.add(key);
-    return next;
-  }
-
   function regression(idx: number) {
     return computeRegression(run, idx);
   }
@@ -328,23 +325,39 @@
     promoteName.trim() && !/^[A-Za-z0-9_-]+$/.test(promoteName.trim()) ? "Use letters, digits, '-' or '_' only." : '',
   );
 
-  async function openPromote(it: EvalIteration, source: 'tested' | 'improved'): Promise<void> {
+  async function refreshPromoteGate(
+    evalIdToCheck: string,
+    iterId: string,
+    source: 'tested' | 'improved',
+    targetName: string,
+  ): Promise<void> {
     const seq = ++gateSeq;
-    promoteIterId = it.id; promoteSource = source; promoteName = run?.source_skill ?? it.skill_name;
-    promoteForce = false; promoteGate = null; gateError = false; promoteOpen = true;
-    if (!run) return;
+    promoteGate = null;
+    gateError = false;
     gateLoading = true;
     try {
-      const gate = await skillsEvalApi.promoteGate(run.id, it.id);
+      const gate = await fetchPromoteGateForCandidate(evalIdToCheck, iterId, source, targetName);
       if (seq !== gateSeq || disposed || !promoteOpen) return;
       promoteGate = gate;
     } catch {
       if (seq !== gateSeq || disposed || !promoteOpen) return;
-      promoteGate = null; gateError = true;
+      promoteGate = null;
+      gateError = true;
     } finally {
       if (seq === gateSeq && !disposed) gateLoading = false;
     }
   }
+
+  async function openPromote(it: EvalIteration, source: 'tested' | 'improved'): Promise<void> {
+    promoteIterId = it.id; promoteSource = source; promoteName = run?.source_skill ?? it.skill_name;
+    promoteForce = false; promoteOpen = true;
+    if (!run) return;
+    await refreshPromoteGate(run.id, it.id, source, promoteName);
+  }
+
+  const categorizedGateReasons = $derived(
+    promoteGate ? classifyGateReasons(promoteGate.reasons) : null,
+  );
   function promoteWinner(): void {
     if (!run || run.best_iteration == null) return;
     const it = run.iterations.find((i) => i.iter === run!.best_iteration);
@@ -424,8 +437,35 @@
       savingReg = next;
     }
   }
+  let capturedFailures = $state.raw<Record<string, MinimalFailingInput>>({});
+
+  async function captureMinimalFailure(it: EvalIteration): Promise<void> {
+    if (!run) return;
+    const captured = buildMinimalFailureForIteration(run, it);
+    if (!captured) {
+      toasts.info('No failing check found on this iteration');
+      return;
+    }
+    capturedFailures = { ...capturedFailures, [it.id]: captured };
+    await copyWithToast(
+      `Input: ${captured.input_id} (${captured.revision_id})\nFailing check: ${captured.failing_check}\nPrompt:\n${captured.minimal_prompt}${captured.repro_command ? `\nRepro: ${captured.repro_command}` : ''}`,
+      'minimal failing input',
+    );
+  }
+
+  async function exportRecipe(): Promise<void> {
+    if (!run) return;
+    await copyWithToast(buildRecipeJsonForRun(run), 'reproducible recipe');
+  }
+
   function moreRunActions(e: MouseEvent): void {
     ctxMenu.show(e, [
+      {
+        label: 'Copy reproducible recipe',
+        icon: 'copy',
+        action: () => void exportRecipe(),
+      },
+      { separator: true },
       {
         label: 'Delete evaluation…',
         icon: 'trash',
@@ -436,6 +476,7 @@
     ]);
   }
   const runError = $derived(run?.error ?? '');
+  const criteriaStatus = $derived(run ? extractCriteriaStatusFromEval(run) : null);
   $effect(() => { if (runError) announce(runError, { assertive: true }); });
 </script>
 
@@ -469,6 +510,14 @@
       </div>
 
       <p class="rd-task">{run.task}</p>
+      {#if criteriaStatus?.invalidated}
+        <p class="rd-stale" data-testid="criteria-invalidated-banner">
+          <Icon name="warning" size={12} />
+          <span>
+            Stale evaluation ({criteriaStatus.revision_id}): {criteriaStatus.reason}
+          </span>
+        </p>
+      {/if}
       <div class="rd-meta">
         {#if run.best_score != null}
           <Badge tone={scoreTone(run.best_score)} title="Best composite score">
@@ -500,17 +549,28 @@
 
     {#each run.iterations as it, idx (it.id)}
       {@const reg = regression(idx)}
+      {@const failureCls = classifyEvalFailure(run.golden_task_id ?? run.id, `iter-${it.iter}`, it.status, it.note ?? '', it.scoring)}
       <section class="iter card">
         <div class="iter-head">
           <span class="iter-num">Iteration {it.iter}</span>
           {#if it.base_iter}<Badge label={`Improved from iteration ${it.base_iter}`} />{/if}
           <span class="mono"><Badge label={it.skill_name} /></span>
+          {#if failureCls.failure_class === 'infrastructure'}
+            <Badge tone="warn" label={`Infra failure (${failureCls.category})${failureCls.retryable ? ' · retryable' : ''}`} title={failureCls.evidence} />
+          {:else if failureCls.failure_class === 'quality'}
+            <Badge tone="bad" label={`Quality failure (${failureCls.category})`} title={failureCls.evidence} />
+          {/if}
           {#if reg}
             <span class="reg" class:bad={reg.introduced > reg.fixed}>
               fixed {reg.fixed} · introduced {reg.introduced}
             </span>
           {/if}
           <span class="grow"></span>
+          {#if failureCls.failure_class !== 'none'}
+            <button type="button" class="btn small ghost" onclick={() => void captureMinimalFailure(it)}>
+              Capture minimal failure
+            </button>
+          {/if}
           {#if it.scoring?.proof_status === 'pending'}
             <Badge label="Score update pending" />
           {:else if it.status === 'done'}
@@ -518,6 +578,14 @@
           {/if}
           <StatusBadge status={evalStatus(it.status)} />
         </div>
+        {#if capturedFailures[it.id]}
+          {@const mf = capturedFailures[it.id]}
+          <div class="rd-minfail" data-testid="minimal-failing-input">
+            <span class="lbl">Minimal failing input</span>
+            <span class="mono">{mf.input_id} · {mf.revision_id}</span>
+            <span>{mf.failing_check}</span>
+          </div>
+        {/if}
 
         <!-- Implementation -->
         <div class="impl">
@@ -717,72 +785,28 @@
   </div>
 {/if}
 
-{#if promoteOpen && canPromote}
-  <Modal title="Promote skill to library" width={640} onclose={() => (promoteOpen = false)}>
-    {#snippet children()}
-      <p class="modal-lede">
-        Saves this {promoteSource === 'improved' ? 'improved' : 'tested'} skill into the Otto library
-        under the name below (overwrites an existing skill of that name).
-      </p>
-      <label class="field-label" for="promote-name">Library skill name</label>
-      <input dir="auto" id="promote-name" class="input" bind:value={promoteName} placeholder="my-skill" aria-invalid={!!promoteNameError} aria-describedby="promote-name-err" />
-      {#if promoteNameError}<p class="field-err" id="promote-name-err">{promoteNameError}</p>{/if}
-      {#if promoteIter?.skill_after}
-        <div class="src-toggle">
-          <label class="chip-toggle" class:on={promoteSource === 'tested'}>
-            <input type="radio" name="promote-src" checked={promoteSource === 'tested'} onchange={() => (promoteSource = 'tested')} />
-            Tested version
-          </label>
-          <label class="chip-toggle" class:on={promoteSource === 'improved'}>
-            <input type="radio" name="promote-src" checked={promoteSource === 'improved'} onchange={() => (promoteSource = 'improved')} />
-            Improved version
-          </label>
-        </div>
-      {/if}
-
-      {#if promoteIter}
-        <PromoteDiffPreview name={promoteName} candidate={skillContent(promoteIter, promoteSource)} invalidName={!!promoteNameError} />
-      {/if}
-
-      <!-- Promote gate: score + proof must pass, else show why. -->
-      <div class="gate" data-testid="promote-gate">
-        {#if gateLoading}
-          <p class="muted"><span class="spinner" style="--spinner-size: 10px" aria-hidden="true"></span> Checking the promote gate…</p>
-        {:else if gateError}
-          <p class="muted">Couldn’t check the promote gate here — Otto checks it again when you promote.</p>
-        {:else if promoteGate}
-          {#if promoteGate.allowed}
-            <p class="gate-ok" data-testid="gate-ok">
-              <Icon name="check" size={12} /> Gate passed — score {promoteGate.score.toFixed(0)} ≥ {promoteGate.threshold.toFixed(0)}, proof {promoteGate.proof_status || 'n/a'}.
-            </p>
-          {:else}
-            <p class="gate-bad" data-testid="gate-blocked"><Icon name="warning" size={12} /> Promote gate not met:</p>
-            <ul class="gate-reasons">
-              {#each promoteGate.reasons as r, ri (ri)}<li>{r}</li>{/each}
-            </ul>
-            {#if canPromote}
-              <label class="force-row">
-                <input type="checkbox" bind:checked={promoteForce} data-testid="promote-force" />
-                Force promote anyway (root override — audited, waives proof)
-              </label>
-            {/if}
-          {/if}
-        {/if}
-      </div>
-    {/snippet}
-    {#snippet footer()}
-      <button class="btn" onclick={() => (promoteOpen = false)}>Cancel</button>
-      <button
-        class="btn primary"
-        disabled={promoting || !promoteName.trim() || !!promoteNameError || (promoteGate != null && !promoteGate.allowed && !promoteForce)}
-        onclick={doPromote}
-        data-testid="promote-confirm"
-      >
-        {promoting ? 'Saving…' : promoteGate && !promoteGate.allowed && promoteForce ? 'Force promote' : 'Promote'}
-      </button>
-    {/snippet}
-  </Modal>
-{/if}
+<PromoteModal
+  open={promoteOpen}
+  {canPromote}
+  {promoteIter}
+  {promoteSource}
+  {promoteName}
+  {promoteNameError}
+  {promoteForce}
+  {promoteGate}
+  {categorizedGateReasons}
+  {gateLoading}
+  {gateError}
+  {promoting}
+  onclose={() => (promoteOpen = false)}
+  onnamechange={(v) => (promoteName = v)}
+  onsourcechange={(src) => {
+    promoteSource = src;
+    if (run) void refreshPromoteGate(run.id, promoteIterId, src, promoteName);
+  }}
+  onforcechange={(v) => (promoteForce = v)}
+  onconfirm={() => void doPromote()}
+/>
 
 <style>
   .rd {
@@ -842,42 +866,19 @@
     margin-inline-start: 4px;
     font-variant-numeric: tabular-nums;
   }
-  .field-err {
-    margin: 4px 0 0;
-    font-size: var(--fs-xs);
-    color: var(--danger);
-  }
   .star:disabled {
     cursor: default;
   }
-  .gate {
-    margin-top: 12px;
-    border-top: 1px solid var(--border);
-    padding-top: 10px;
-  }
-  .gate-ok {
-    color: var(--success);
-    font-size: var(--fs-s);
-    margin: 0;
-  }
-  .gate-bad {
-    color: var(--danger);
-    font-size: var(--fs-s);
-    margin: 0 0 4px;
-    font-weight: 600;
-  }
-  .gate-reasons {
-    margin: 0 0 8px;
-    padding-inline-start: 18px;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-  .force-row {
+  .rd-minfail {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 6px;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
+    gap: 8px;
+    padding: 6px 10px;
+    border-radius: var(--radius-s);
+    background: var(--warning-soft);
+    font-size: var(--fs-xs);
+    color: var(--text);
   }
   .rd-loading,
   .muted {
@@ -1131,12 +1132,17 @@
   }
   .pf.pass { background: var(--success-soft); color: var(--success); }
   .pf.fail { background: var(--danger-soft); color: var(--danger); }
-  .modal-lede { margin: 0 0 10px; font-size: var(--fs-s); color: var(--text-dim); line-height: 1.5; }
-  /* Same field-label style as every other Otto form (app.css .field > label). */
-  .field-label { font-size: var(--fs-s); font-weight: 500; color: var(--text-dim); display: block; margin-block-end: 4px; }
-  .src-toggle { display: flex; gap: 8px; margin-block-start: 10px; }
-  .chip-toggle { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border: 1px solid var(--border); border-radius: 999px; font-size: var(--fs-xs); cursor: pointer; }
-  .chip-toggle.on { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent-text); }
+  .rd-stale {
+    margin: 6px 0 0;
+    padding: 6px 10px;
+    border-radius: var(--radius-s);
+    background: var(--warning-soft);
+    color: var(--warning);
+    font-size: var(--fs-xs);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
   .grow { flex: 1; }
   .mono { font-family: var(--font-mono); }
 </style>

@@ -44,12 +44,22 @@
   } from './timeline';
   import RuntimeTurnChanges from './RuntimeTurnChanges.svelte';
   import { turnChangesByTurn, type FileDelta } from './turnChanges';
-  import { earlierSteps, formatDuration, ROW_CHOICES, shouldFold, stretchDone, visibleTools } from './workLog';
+  import { earlierSteps, formatDuration, groupRepeatedToolRetries, ROW_CHOICES, shouldFold, stretchDone, visibleTools } from './workLog';
   import { threadPrefs } from './threadPrefs.svelte';
   import { turnUsageText } from './turnUsage';
   import { handoffSummary, handoffTitle } from './providerSwitch';
   import { providerAccounts } from '../../../lib/stores/providerAccounts.svelte';
   import { runtimeViews } from './runtimeView.svelte';
+  import { runtimeThreads } from './runtimeThreads.svelte';
+  import { proposalCompare } from './proposalCompareStore.svelte';
+  import { reviewClarifications } from './reviewClarificationStore.svelte';
+  import { deriveAttachmentAuditByItemId, deriveToolAccessDiffByTurnId } from './timelineInsights';
+  import { splitTurnToSiblingThread, threadLinkClicks } from './runtimeMessageActions';
+  import { requestTurnFocus } from '../../../lib/turnFocus';
+  import { threads } from '../threadsStore.svelte';
+  import RuntimeFromRow from './RuntimeFromRow.svelte';
+  import RuntimeMessageExtras from './RuntimeMessageExtras.svelte';
+  import RuntimeRetryGroup from './RuntimeRetryGroup.svelte';
   import { tapMeta } from './tapMeta';
 
   // Memoized per-item/per-items helpers so 200-turn timelines avoid redundant scans per delta.
@@ -72,6 +82,7 @@
 
   // A sent review is rare: its block loads with the first one shown.
   const ReviewBlock = lazyComponent(() => import('./RuntimeReviewBlock.svelte'));
+  const ProposalCompareModal = lazyComponent(() => import('./RuntimeProposalCompareModal.svelte'));
 
   interface Props {
     sessionId: string;
@@ -254,6 +265,14 @@
    *  recomputed only when a subagent item changed, not per stream event. */
   const subagentsMemo = memoTurnSubagents();
   const subagents = $derived(subagentsMemo.get(projection.items));
+  const sessionRow = $derived(runtimeThreads.get(sessionId));
+  const attachmentAudits = $derived(deriveAttachmentAuditByItemId(sessionId, sessionRow?.provider ?? agentName, projection.items));
+  const accessDiffByTurn = $derived(deriveToolAccessDiffByTurnId(sessionId, sessionRow?.access_mode, projection.items, turns, projection.requests));
+  $effect(() => {
+    if (reviewClarifications.openForTarget(sessionId).length === 0) return;
+    const items = projection.items;
+    untrack(() => reviewClarifications.reconcileProjection(sessionId, items));
+  });
 
   function handleBadgeClick(b: ParsedContextBadge): void {
     if (!b.path) return;
@@ -287,6 +306,7 @@
       {sessionId}
       item={liveItems?.[item.id] ?? item}
       output={liveOutput?.[item.id] ?? outputMap[item.id]}
+      approvalId={ask?.id ?? null}
       pending={gate}
       note={ask && !gate ? approvalOutcome(ask, requests.get(ask.request_id), agentName) : null}
       {onrespond}
@@ -331,30 +351,20 @@
     <!-- A routine's report handed to the agent: its result card and the agent's reply show it. -->
   {:else if row.kind === 'message' && row.item.type === 'user_message' && memoAttr(row.item)}
     {@const a = memoAttr(row.item)!}
-    {@const peerIso = row.item.started_at ?? row.item.updated_at}
-    {@const peerClock = formatMessageClock(peerIso)}
     {@const foldable = longBody(a.body)}
     {@const folded = foldable && !openedFrom.has(row.item.id)}
-    <div class="rt-from" class:reply={a.reply} data-testid="rt-from" data-reply={a.reply ? 'true' : undefined} data-rt-msg={row.item.id}>
-      <span class="rt-from-h">
-        <Icon name="send" size={12} /> {a.reply ? 'Reply from' : a.task ? 'Task from' : 'From'} {a.from}
-        {#if peerClock && peerIso}
-          <time class="rt-msg-time" datetime={peerIso} title={formatMessageTooltip(peerIso)}>{peerClock}</time>
-        {/if}
-      </span>
-      <div class="rt-from-body" class:folded><Markdown md={a.body} /></div>
-      {#if foldable}
-        <button type="button" class="rt-more" aria-expanded={!folded} onclick={() => (folded ? openedFrom.add(row.item.id) : openedFrom.delete(row.item.id))}>{folded ? 'More' : 'Less'}</button>
-      {/if}
-    </div>
+    <RuntimeFromRow {sessionId} item={row.item} attribution={a} {foldable} {folded} ontogglefold={() => (folded ? openedFrom.add(row.item.id) : openedFrom.delete(row.item.id))} />
   {:else if row.kind === 'message' && row.item.type === 'user_message'}
     {@const parsed = memoParseUser(row.item)}
     {@const userIso = row.item.started_at ?? row.item.updated_at}
     {@const userClock = formatMessageClock(userIso)}
     {@const review = row.item.text.includes(REVIEW_HEADER) ? sentReview(row.item.text) : null}
     {@const userCopy = (parsed.badges.length > 0 ? parsed.prose : row.item.text).trim()}
-    <div class="rt-user" data-rt-msg={row.item.id} use:tapMeta>
+    {@const attAudit = attachmentAudits.get(row.item.id) ?? null}
+    {@const turnDiff = row.item.turn_id ? (accessDiffByTurn.get(row.item.turn_id) ?? null) : null}
+    <div class="rt-user" data-rt-msg={row.item.id} data-rt-turn={row.item.turn_id ?? undefined} use:tapMeta use:threadLinkClicks>
       {#if row.item.attachments?.length}<RuntimeAttachments {sessionId} attachments={row.item.attachments} />{/if}
+      {#if attAudit || turnDiff}<RuntimeMessageExtras part="user-meta" {sessionId} {attAudit} {turnDiff} />{/if}
       {#if parsed.badges.length > 0}
         <div class="rt-ctx-badges">
           {#each parsed.badges as b, bi (`${bi}:${b.label}`)}
@@ -382,13 +392,20 @@
         {#if review.prose}<div class="rt-bubble" dir="auto">{review.prose}</div>{/if}
         {#if ReviewBlock.component}<ReviewBlock.component label={review.label} notes={review.notes} />{/if}
       {:else if parsed.prose || (parsed.badges.length === 0 && row.item.text)}
-        <div class="rt-bubble" dir="auto">{#if userCopy.includes('`')}<Markdown md={parsed.badges.length > 0 ? parsed.prose : row.item.text} literalPaths emoji={false} />{:else}{parsed.badges.length > 0 ? parsed.prose : row.item.text}{/if}</div>
+        {@const rawUserText = parsed.badges.length > 0 ? parsed.prose : row.item.text}
+        <div class="rt-bubble" dir="auto">{#if userCopy.includes('`') || rawUserText.includes('otto://thread/')}<Markdown md={rawUserText} literalPaths emoji={false} />{:else}{rawUserText}{/if}</div>
       {/if}
       {#if row.item.status !== 'completed'}<RuntimeDelivery item={row.item} {onedituser} />{/if}
       <div class="rt-msg-foot">
         {#if userCopy}
           <button type="button" class="rt-msg-act" aria-label="Copy message" title="Copy message" onclick={() => void copyWithToast(userCopy, 'message')}>
             <Icon name="copy" size={12} /><span>Copy</span>
+          </button>
+        {/if}
+        {#if row.item.status === 'completed'}
+          {@const splitItemId = row.item.id}
+          <button type="button" class="rt-msg-act" title="Split this question into a new sibling thread" data-testid="runtime-split-turn" onclick={() => void splitTurnToSiblingThread({ sessionId, items: projection.items, turns, selectedItemId: splitItemId })}>
+            <Icon name="split" size={12} /><span>Split</span>
           </button>
         {/if}
         {#if onedituser && row.item.status === 'completed' && (row.item.text || row.item.attachments?.length)}
@@ -413,7 +430,8 @@
     {@const activeIso = msgItem.streaming ? startIso : endIso}
     {@const assistantClock = formatMessageClock(activeIso)}
     {@const elapsedMs = !msgItem.streaming && msgItem.started_at && msgItem.completed_at ? Date.parse(msgItem.completed_at) - Date.parse(msgItem.started_at) : 0}
-    <div class="rt-assistant" class:streaming={msgItem.streaming} dir="auto" data-rt-msg={msgItem.id} use:tapMeta>
+    {@const msgTurnId = msgItem.turn_id ?? msgItem.id}
+    <div class="rt-assistant" class:streaming={msgItem.streaming} dir="auto" data-rt-msg={msgItem.id} data-rt-turn={msgItem.turn_id ?? undefined} use:tapMeta use:threadLinkClicks>
       {#if mdText || !assistantFooter}<Markdown md={mdText} streaming={msgItem.streaming} />{/if}
       {#if !msgItem.streaming && mdText !== assistantText}
         <details class="rt-raw-json"><summary>Raw JSON</summary><pre dir="ltr">{msgItem.text}</pre></details>
@@ -432,16 +450,23 @@
           <button type="button" class="rt-msg-act" aria-label="Copy reply" title="Copy reply" data-testid="runtime-copy-reply" onclick={() => void copyWithToast(msgItem.text, 'reply')}>
             <Icon name="copy" size={12} /><span>Copy</span>
           </button>
+          <RuntimeMessageExtras part="assistant-actions" {sessionId} {agentName} itemId={msgItem.id} turnId={msgTurnId} text={msgItem.text} />
         {/if}
       </div>
     </div>
   {:else if row.kind === 'work'}
     {@const flat = workRowEntries(row)}
+    {@const retryGrouped = groupRepeatedToolRetries(flat, cwd)}
+    {@const hasRetries = retryGrouped.some((g) => g.kind === 'retry-group')}
     {@const fold = shouldFold(flat, turns, pendingIds, turnById)}
-    {@const earlier = fold ? 0 : earlierSteps(row.parts, pendingIds, !stretchDone(flat, turns, turnById), keptOpen)}
+    {@const earlier = fold || hasRetries ? 0 : earlierSteps(row.parts, pendingIds, !stretchDone(flat, turns, turnById), keptOpen)}
     <div class="rt-work" data-rt-work={row.id}>
       <RuntimeWorkFold id={row.id} entries={flat} {fold} keepOpen={row.parts.some(keptOpen)} tokens={tokensByRow.get(row.id) ?? ''}>
-        {#if earlier > 0}
+        {#if hasRetries}
+          {#each retryGrouped as g (g.kind === 'retry-group' ? g.id : g.entry.item.id)}
+            {#if g.kind === 'single'}{@render entryRow(g.entry)}{:else}<RuntimeRetryGroup group={g} {entryRow} />{/if}
+          {/each}
+        {:else if earlier > 0}
           {@const earlierOpen = openedEarlier.has(row.id)}
           {@const earlierCap = earlierCaps.get(row.id) ?? 40}
           {@const earlierHidden = Math.max(0, earlier - earlierCap)}
@@ -465,6 +490,9 @@
     <RuntimeTurnChanges files={changesByRow.get(row.kind === 'message' ? row.item.id : row.id)!} {onopendiff} />
   {/if}
 {/each}
+{#if proposalCompare.modalOpen && ProposalCompareModal.component}
+  <ProposalCompareModal.component onopenorigin={(tid, turnId) => { proposalCompare.close(); requestTurnFocus(tid, turnId); threads.selectThread(tid); }} onclose={() => proposalCompare.close()} />
+{/if}
 
 <style>
   .rt-raw-json { margin-block-start: 8px; color: var(--text-dim); font-size: var(--fs-xs); }
@@ -623,78 +651,13 @@
     max-inline-size: 80%;
     overflow-wrap: anywhere;
   }
-  .rt-from {
-    margin-block: 12px;
-    padding: 8px 12px;
-    border-inline-start: 3px solid var(--accent-solid);
-    border-radius: var(--radius-m);
-    background: var(--surface-2);
-    min-inline-size: 0;
-  }
-  .rt-from-h {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: var(--fs-s);
-    font-weight: 600;
-    color: var(--accent-text);
-  }
-  .rt-msg-time {
-    color: var(--text-dim);
-    font-size: var(--fs-xs);
-    font-weight: 400;
-    line-height: 1.2;
-    font-variant-numeric: tabular-nums;
-    align-self: flex-start;
-  }
-  .rt-msg-foot > .rt-msg-time {
-    align-self: center;
-    padding-inline: 4px;
-  }
-  .rt-from-h > .rt-msg-time {
-    align-self: center;
-    margin-inline-start: 4px;
-  }
-  .rt-from-body.folded {
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 3;
-    line-clamp: 3;
-    overflow: hidden;
-  }
-  .rt-more,
-  .rt-msg-act {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 2px 6px;
-    border: 0;
-    border-radius: var(--radius-s);
-    background: transparent;
-    color: var(--text-dim);
-    font: inherit;
-    font-size: var(--fs-xs);
-    cursor: pointer;
-  }
-  .rt-more:hover,
-  .rt-msg-act:hover {
-    background: var(--hover);
-    color: var(--text);
-  }
-  .rt-more:focus-visible,
-  .rt-msg-act:focus-visible {
-    outline: 2px solid var(--accent-text);
-    outline-offset: -2px;
-  }
-  .rt-msg-foot {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-block-size: 20px;
-  }
-  .rt-user > .rt-msg-foot {
-    align-self: flex-end;
-  }
+  .rt-msg-time { color: var(--text-dim); font-size: var(--fs-xs); font-weight: 400; line-height: 1.2; font-variant-numeric: tabular-nums; align-self: flex-start; }
+  .rt-msg-foot > .rt-msg-time { align-self: center; padding-inline: 4px; }
+  .rt-more, .rt-msg-act { display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border: 0; border-radius: var(--radius-s); background: transparent; color: var(--text-dim); font: inherit; font-size: var(--fs-xs); cursor: pointer; }
+  .rt-more:hover, .rt-msg-act:hover { background: var(--hover); color: var(--text); }
+  .rt-more:focus-visible, .rt-msg-act:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
+  .rt-msg-foot { display: flex; align-items: center; gap: 6px; min-block-size: 20px; }
+  .rt-user > .rt-msg-foot { align-self: flex-end; }
   /* The reading column's answers read as prose, not a tool panel: headings a
      step up with air above, lists with breathing room, tables borderless at
      body size with hairline rows, code blocks framed by one hairline with a
@@ -786,13 +749,13 @@
     padding-block-end: var(--sp-4);
   }
   /* Virtualize the live tail. Measure paged windows once to avoid WebKit resize feedback. */
-  :is(.rt-user, .rt-assistant, .rt-work, .rt-from) {
+  :is(.rt-user, .rt-assistant, .rt-work, :global(.rt-from)) {
     content-visibility: auto;
     contain-intrinsic-size: auto 120px;
     contain: layout style;
   }
-  :global(.rt-scroll[data-paged]) :is(.rt-user, .rt-assistant, .rt-work, .rt-from),
-  :is(.rt-user, .rt-assistant, .rt-work, .rt-from):nth-last-child(-n+4),
+  :global(.rt-scroll[data-paged]) :is(.rt-user, .rt-assistant, .rt-work, :global(.rt-from)),
+  :is(.rt-user, .rt-assistant, .rt-work, :global(.rt-from)):nth-last-child(-n+4),
   .rt-assistant.streaming {
     content-visibility: visible;
   }

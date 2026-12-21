@@ -38,6 +38,7 @@ async fn invalidate_provider_models_cache_forces_immediate_rediscovery() {
         .await
         .contains_key("cached-only"));
 
+    let _tools = crate::tool_probe::CACHE_TESTS.lock().await;
     invalidate_caches_after_login(Some("claude"));
     assert!(
         probe_provider_models_cached(&ModelProbe::default())
@@ -183,6 +184,7 @@ async fn unauthenticated_cli_stays_provisional_and_refreshes_after_login() {
 
     // Simulate login completing and calling the post-login invalidation hook.
     std::fs::write(&state_file, "ok").unwrap();
+    let _tools = crate::tool_probe::CACHE_TESTS.lock().await;
     invalidate_caches_after_login(None);
 
     // The post-login read waits MODELS_COLD_BUDGET (250 ms) for the refresh;

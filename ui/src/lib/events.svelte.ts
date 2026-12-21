@@ -6,10 +6,13 @@ import { inLane } from './api/lane';
 import { safeJsonParseResult } from './safeJson';
 import { auth } from './stores/auth.svelte';
 import { appLive, type LiveEvent } from './live';
-import type { EventsResyncFrame, NodeRunState, OttoEvent, RunOverview, UiHelloAckFrame } from './api/types';
+import type { EventsResyncFrame, OttoEvent, UiHelloAckFrame } from './api/types';
 import { ws } from './stores/workspace.svelte';
 import { toasts } from './toast.svelte';
 import { restartSummaryText } from './status';
+import { resolveEmbeddedClientVersion, wsReliability, type ObservedWsFrame } from './wsReliability';
+import { startViewMemorySamples } from './viewMemorySamples';
+import { getBoundRemoteTransport } from './remoteTransportBinding';
 
 /** localStorage key holding the boot id the restart toast was shown for. */
 const RESTART_TOAST_KEY = 'otto_restart_toast_boot';
@@ -36,213 +39,13 @@ import {
   uiSocketClosed,
 } from './uiCommands';
 
-export class ImprovementUpdateBus {
-  tick: number = $state(0);
-  apply(): void { this.tick += 1; }
-}
-export const improvementBus = new ImprovementUpdateBus();
+import {
+  improvementBus, workflowRunBus, skillEvalBus, skillReviewBus, reviewBus, findingBus,
+} from './events/runBuses.svelte';
+export * from './events/runBuses.svelte';
 
-export class WorkflowRunBus {
-  tick: number = $state(0);
-  runId: string = $state('');
-  workspaceId: string = $state('');
-  status: string = $state('');
-  nodeId: string | null = $state(null);
-  rev: number = $state(0);
-  node: NodeRunState | null = $state.raw(null);
-  waitingApproval: boolean = $state(false);
-  overview: RunOverview | null = $state.raw(null);
-  apply(ev: { workspace_id: string; run_id: string; status: string; node_id?: string | null; rev?: number; node?: NodeRunState | null; waiting_approval?: boolean; overview?: RunOverview | null }): void {
-    this.workspaceId = ev.workspace_id; this.runId = ev.run_id; this.status = ev.status;
-    this.nodeId = ev.node_id ?? null; this.rev = ev.rev ?? 0; this.node = ev.node ?? null;
-    this.waitingApproval = ev.waiting_approval ?? false; this.overview = ev.overview ?? null;
-    this.tick += 1;
-  }
-}
-export const workflowRunBus = new WorkflowRunBus();
-
-export class SkillEvalBus {
-  tick: number = $state(0);
-  runId: string = $state('');
-  workspaceId: string = $state('');
-  status: string = $state('');
-  apply(workspaceId: string, runId: string, status: string): void {
-    this.workspaceId = workspaceId; this.runId = runId; this.status = status; this.tick += 1;
-  }
-}
-export const skillEvalBus = new SkillEvalBus();
-
-export class SkillReviewBus {
-  tick: number = $state(0);
-  reviewId: string = $state('');
-  workspaceId: string = $state('');
-  status: string = $state('');
-  apply(workspaceId: string, reviewId: string, status: string): void {
-    this.workspaceId = workspaceId; this.reviewId = reviewId; this.status = status; this.tick += 1;
-  }
-}
-export const skillReviewBus = new SkillReviewBus();
-
-export class ReviewBus {
-  tick: number = $state(0);
-  reviewId: string = $state('');
-  workspaceId: string = $state('');
-  status: string = $state('');
-  apply(workspaceId: string, reviewId: string, status: string): void {
-    this.workspaceId = workspaceId; this.reviewId = reviewId; this.status = status; this.tick += 1;
-  }
-}
-export const reviewBus = new ReviewBus();
-
-export class FindingBus {
-  tick: number = $state(0);
-  reviewId: string = $state('');
-  workspaceId: string = $state('');
-  status: string = $state('');
-  action: string = $state('');
-  sessionId: string | null = $state(null);
-  apply(workspaceId: string, reviewId: string, status: string, action: string, sessionId?: string | null): void {
-    this.workspaceId = workspaceId; this.reviewId = reviewId; this.status = status;
-    this.action = action; this.sessionId = sessionId ?? null; this.tick += 1;
-  }
-}
-export const findingBus = new FindingBus();
-
-export class BudgetBus {
-  tick: number = $state(0);
-  provider: string = $state('');
-  spendUsd: number = $state(0);
-  capUsd: number = $state(0);
-  direction: string = $state('');
-  apply(provider: string, spendUsd: number, capUsd: number, direction: string): void {
-    this.provider = provider; this.spendUsd = spendUsd; this.capUsd = capUsd; this.direction = direction; this.tick += 1;
-  }
-}
-export const budgetBus = new BudgetBus();
-
-// ---------------------------------------------------------------------------
-// canvas_updated — live canvas-document push. The server broadcasts the scene's
-// source doc on every file change while an agent edits (and once committed); the
-// open Canvas editor subscribes and re-renders the matching scene in place.
-// ---------------------------------------------------------------------------
-
-/** Holds the most-recent canvas-document update. The Canvas editor subscribes,
- *  renders `doc` when `sceneId` matches the open scene, and ignores the rest. */
-export class CanvasDocBus {
-  tick: number = $state(0);
-  sceneId: string = $state('');
-  /** The opaque canvas doc (`{type:'otto-canvas',format,source,…}`). */
-  doc: unknown = $state.raw(null);
-
-  apply(sceneId: string, doc: unknown): void {
-    this.sceneId = sceneId;
-    this.doc = doc;
-    this.tick += 1;
-  }
-}
-
-export const canvasDocBus = new CanvasDocBus();
-
-// ---------------------------------------------------------------------------
-// canvas_refs_changed — a session's referenced Canvas scenes changed. The
-// session's Canvas panel subscribes and re-fetches when `sessionId` matches
-// the open session.
-// ---------------------------------------------------------------------------
-
-export class CanvasRefsBus {
-  tick: number = $state(0);
-  sessionId: string = $state('');
-
-  apply(sessionId: string): void {
-    this.sessionId = sessionId;
-    this.tick += 1;
-  }
-}
-
-export const canvasRefsBus = new CanvasRefsBus();
-
-// ---------------------------------------------------------------------------
-// design_artifact_updated / design_link_updated / design_learning_update —
-// the Design Hall graph. Events land in a short, sequenced log (several can
-// arrive in one tick — a save emits artifact + link events together) so every
-// open view processes each one exactly once: it remembers the last `seq` it
-// handled and reads `since(lastSeq)` when `seq` changes. A WS reconnect bumps
-// `resyncTick` (events were lost → views reload).
-// ---------------------------------------------------------------------------
-
-export type DesignBusEvent = Extract<
-  OttoEvent,
-  { type: 'design_artifact_updated' } | { type: 'design_link_updated' } | { type: 'design_learning_update' }
->;
-
-export class DesignBus {
-  /** Sequence number of the newest event (0 = none yet). */
-  seq: number = $state(0);
-  /** Bumped when events may have been missed (WS reconnect). */
-  resyncTick: number = $state(0);
-  private log: { seq: number; ev: DesignBusEvent }[] = [];
-
-  apply(ev: DesignBusEvent): void {
-    const seq = this.seq + 1;
-    this.log.push({ seq, ev });
-    if (this.log.length > 200) this.log.splice(0, this.log.length - 200);
-    // Only the newest few entries keep their inline `content` (views consume
-    // events within a tick); older ones drop it so the log can't pin
-    // 200 document bodies — a late reader falls back to re-fetching.
-    const old = this.log.length - 1 - DesignBus.KEEP_CONTENT;
-    if (old >= 0) {
-      const e = this.log[old];
-      if (e.ev.type === 'design_artifact_updated' && e.ev.content != null) {
-        e.ev = { ...e.ev, content: null };
-      }
-    }
-    this.seq = seq;
-  }
-  private static readonly KEEP_CONTENT = 16;
-
-  /** Events newer than `after`, oldest first. */
-  since(after: number): DesignBusEvent[] {
-    return this.log.filter((e) => e.seq > after).map((e) => e.ev);
-  }
-
-  resync(): void {
-    this.resyncTick += 1;
-  }
-}
-
-export const designBus = new DesignBus();
-
-// design_assist_updated / design_variants_ready — the design-assist pipeline
-// (agent turns + variant runs). Same sequenced-log shape as `designBus`, kept
-// separate so graph views don't refresh on every turn state change; the Otto
-// panel and the lobby hand-off read it.
-export type DesignAssistBusEvent = Extract<
-  OttoEvent,
-  { type: 'design_assist_updated' } | { type: 'design_variants_ready' }
->;
-
-export class DesignAssistBus {
-  seq: number = $state(0);
-  resyncTick: number = $state(0);
-  private log: { seq: number; ev: DesignAssistBusEvent }[] = [];
-
-  apply(ev: DesignAssistBusEvent): void {
-    const seq = this.seq + 1;
-    this.log.push({ seq, ev });
-    if (this.log.length > 200) this.log.splice(0, this.log.length - 200);
-    this.seq = seq;
-  }
-
-  since(after: number): DesignAssistBusEvent[] {
-    return this.log.filter((e) => e.seq > after).map((e) => e.ev);
-  }
-
-  resync(): void {
-    this.resyncTick += 1;
-  }
-}
-
-export const designAssistBus = new DesignAssistBus();
+import { budgetBus, canvasDocBus, canvasRefsBus, designBus, designAssistBus } from './events/buses.svelte';
+export * from './events/buses.svelte';
 
 // ---------------------------------------------------------------------------
 // The route table: one typed handler per event type (architecture-2-04). The
@@ -281,7 +84,7 @@ const busRoutes: EventRoutes = {
   finding_action_started: (parsed) =>
     findingBus.apply(parsed.workspace_id, parsed.review_id, '', parsed.action, parsed.session_id),
   // Surface a budget cap crossing/recovery to any subscribed banner.
-  budget_exceeded: (parsed) => budgetBus.apply(parsed.provider, parsed.spend_usd, parsed.cap_usd, parsed.direction),
+  budget_exceeded: (parsed) => budgetBus.apply(parsed.provider, parsed.spend_usd, parsed.cap_usd, parsed.direction, parsed.workspace_id),
   // Live canvas edits: the open Canvas editor re-renders the matching scene.
   canvas_updated: (parsed) => canvasDocBus.apply(parsed.scene_id, parsed.doc),
   // A scene was attached/detached to a session — the session's Canvas panel
@@ -419,15 +222,27 @@ class EventsClient {
   }
 
   /** Send a client frame on the open socket (dropped while disconnected —
-   *  the next `hello` carries the current state anyway). */
+   *  the next `hello` carries the current state anyway). Enforces verified
+   *  target machine identity when a remote computer is bound (OT-36.02). */
   private sendFrame(frame: object): void {
     if (this.sock?.readyState !== WebSocket.OPEN) return;
     try {
-      this.sock.send(JSON.stringify(frame));
+      const transport = typeof getBoundRemoteTransport === 'function' ? getBoundRemoteTransport() : null;
+      const outgoing = transport && (transport.guard.activeIdentity || transport.guard.requiresReselection)
+        ? transport.prepareWsSend(frame as Record<string, unknown>)
+        : frame;
+      this.sock.send(JSON.stringify(outgoing));
     } catch {
-      /* closing */
+      /* blocked by machine identity mismatch or closing */
     }
   }
+
+  /** Request a fresh live diagnostics snapshot over `/ws/events` (OT-38.21..28). */
+  requestDiagnosticsSnapshot(): void {
+    this.sendFrame({ type: 'diagnostics_snapshot' });
+  }
+
+  private stopViewSamples?: () => void;
 
   private sendHello(): void {
     const hello = helloFrame();
@@ -493,7 +308,9 @@ class EventsClient {
   private onAuthChanged(): void {
     if (this.stopped || getToken() === this.socketToken) return;
     this.everConnected = false;
+    budgetBus.dismissed = budgetBus.tick;
     this.identityPending = true;
+    wsReliability?.resetCursor?.();
     if (this.sock === null) return;
     if (this.state === 'connecting') this.state = 'offline';
     this.reconnectNow();
@@ -523,6 +340,8 @@ class EventsClient {
   }
 
   private detach(sock: WebSocket | null): void {
+    this.stopViewSamples?.();
+    this.stopViewSamples = undefined;
     if (!sock) return;
     sock.onopen = sock.onmessage = sock.onclose = sock.onerror = null;
   }
@@ -562,12 +381,65 @@ class EventsClient {
     this.resyncAfterReconnect(true);
   }
 
+  private restoredSessionIds(): string[] {
+    const ids: string[] = [];
+    if (typeof ws.activeSessionId === 'string' && ws.activeSessionId) {
+      ids.push(ws.activeSessionId);
+    }
+    if (Array.isArray(ws.otherWsSessions)) {
+      for (const s of ws.otherWsSessions) {
+        if (s && typeof s.id === 'string' && s.id && !ids.includes(s.id)) {
+          ids.push(s.id);
+        }
+      }
+    }
+    return ids.slice(0, 64);
+  }
+
+  /** Wait for any visible restored session's transcript snapshot to finish
+   *  loading (or surface an error) before reporting reconnect completion (OT-38.21). */
+  private async awaitVisibleTranscriptRestore(sessionIds: readonly string[], timeoutMs = 10_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    const watched = sessionIds
+      .map((id) => transcript.peek?.(id))
+      .filter((c): c is NonNullable<typeof c> => Boolean(c));
+    if (watched.length === 0) return;
+    while (Date.now() < deadline) {
+      if (this.stopped) throw new Error('Events client stopped during reconnect');
+      const errored = watched.find((c) => typeof c.error === 'string' && c.error.trim().length > 0);
+      if (errored?.error) throw new Error(errored.error);
+      if (watched.every((c) => !c.loading)) return;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error('Timed out restoring visible transcripts');
+  }
+
   private resyncStores(immediateBg = false): void {
     // Active interactive state FIRST so the user's open screen gets 100% of
     // loopback sockets and daemon CPU immediately after restart.
-    void ws.refreshSessions().catch(() => {});
+    const restoredIds = this.restoredSessionIds();
+    const socket = this.sock;
+    const sessionsRefreshed = Promise.resolve(ws.refreshSessions?.());
     liveEvents.resync();
     transcript.resyncVisible();
+    // OT-38.21: Await BOTH session list AND visible transcript snapshot recovery
+    // without swallowing rejections. Distinguish failed reconnects from completed
+    // ones so bogus fast completions are never reported.
+    void Promise.all([
+      sessionsRefreshed,
+      this.awaitVisibleTranscriptRestore(restoredIds),
+    ]).then(
+      () => {
+        if (this.stopped || socket !== this.sock || this.state !== 'connected') return;
+        const done = wsReliability?.completeReconnect?.();
+        if (done) this.sendFrame(done);
+      },
+      (err) => {
+        if (this.stopped || socket !== this.sock) return;
+        const reason = err instanceof Error ? err.message : String(err);
+        wsReliability?.failReconnect?.(reason);
+      },
+    );
     const resyncBackground = () => {
       if (this.stopped) return;
       void activity.resync();
@@ -595,9 +467,13 @@ class EventsClient {
   bootId = $state<string | null>(null);
   private noteBoot(boot: string | undefined, restore?: UiHelloAckFrame['boot_restore']): void {
     if (!boot) return;
-    const changed = this.bootId !== null && this.bootId !== boot;
+    const trackerChanged = wsReliability?.noteBootId?.(boot) ?? false;
+    const changed = trackerChanged || (this.bootId !== null && this.bootId !== boot);
     this.bootId = boot;
     if (!changed) return;
+    // OT-38.25: Boot generation changed — cursor was reset to 0 by noteBootId;
+    // trigger immediate snapshot resync before accepting fresh 1..N sequence IDs.
+    this.resyncAfterReconnect(true);
     void auth.refreshMeta();
     // Every DB pool/tunnel died with the old daemon: mark open connections
     // stale and re-warm them (selected first) instead of showing "ready".
@@ -634,7 +510,16 @@ class EventsClient {
       // Bearer token travels in Sec-WebSocket-Protocol, not the URL query.
       this.socketToken = getToken();
       sockToken = this.socketToken;
-      this.sock = wsConnect('/ws/events');
+      // OT-38.10: Send this web build's own independent client version (NEVER
+      // `auth.meta.version`, which comes from the connected daemon and would mask skew).
+      if (typeof resolveEmbeddedClientVersion === 'function') {
+        wsReliability?.setClientVersion?.(resolveEmbeddedClientVersion());
+      }
+      const restored = this.everConnected ? this.restoredSessionIds() : [];
+      if (this.everConnected) wsReliability?.beginReconnect?.(restored);
+      const qs = wsReliability?.buildHandshakeQuery?.(restored);
+      const path = typeof qs === 'string' && qs.length > 0 ? `/ws/events?${qs}` : '/ws/events';
+      this.sock = wsConnect(path);
     } catch {
       this.scheduleReconnect();
       return;
@@ -650,6 +535,8 @@ class EventsClient {
       this.reconnectAttempt = 0;
       liveEvents.setConnected(true);
       this.sendHello();
+      this.stopViewSamples?.();
+      this.stopViewSamples = startViewMemorySamples('main', (frame) => this.sendFrame(frame));
       // The daemon answers again: probe the alias host now (it was suspended
       // on close) and wake every open terminal, runtime thread, and live panel
       // immediately. A RESTARTED daemon is re-read from /meta on `hello_ack`.
@@ -670,9 +557,29 @@ class EventsClient {
       if (!parsed.ok) return; // malformed frame — ignore
       const data = parsed.value;
       try {
+        // Track monotonic `bus_seq` cursor, deduplicate replayed vs live frames,
+        // capture `version_mismatch` notices, and advance cursor on `resync`
+        // (`latest_bus_seq`) (OT-38.10, OT-38.21, OT-38.25).
+        const reliabilityAction =
+          data && typeof data === 'object'
+            ? wsReliability?.observeFrame?.(data as ObservedWsFrame)
+            : undefined;
+        if (reliabilityAction?.kind === 'duplicate') return;
+        if (reliabilityAction?.kind === 'version_mismatch') {
+          if (reliabilityAction.mismatch.severity === 'breaking') {
+            toasts.error?.('Web client version mismatch', `${reliabilityAction.mismatch.detail} ${reliabilityAction.mismatch.action}`);
+          } else {
+            toasts.info?.('Web client out of sync', `${reliabilityAction.mismatch.detail} ${reliabilityAction.mismatch.action}`);
+          }
+          return;
+        }
+        if (reliabilityAction?.kind === 'reconnect_timing' || reliabilityAction?.kind === 'diagnostics_snapshot') return;
         // Per-connection `resync` (ws.md): the daemon's bounded bus dropped
         // events for this socket — refetch like after a reconnect.
-        if ((data as Partial<EventsResyncFrame> | null)?.type === 'resync') {
+        if (
+          reliabilityAction?.kind === 'resync' ||
+          (data as Partial<EventsResyncFrame> | null)?.type === 'resync'
+        ) {
           this.scheduleLagResync();
           return;
         }
@@ -700,6 +607,8 @@ class EventsClient {
       }
     };
     this.sock.onclose = (ev?: CloseEvent) => {
+      this.stopViewSamples?.();
+      this.stopViewSamples = undefined;
       this.state = 'offline';
       liveEvents.setConnected(false);
       // 4401 = the daemon re-validated this socket's credential and it no

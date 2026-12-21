@@ -182,7 +182,7 @@ test('ExportDialog encodes connectionId and cancels/releases fallback stream rea
     writeVerb: false,
     connectionId: 'conn/1?x=2',
     statement: 'SELECT 1',
-    exportingPath: false,
+    exportingPath: false, diskWarning: '',
     exportName: 'out.csv',
     defaultExportName: () => 'out.csv',
     limitError: null,
@@ -298,15 +298,20 @@ test('connections module encodes connection, section, and workspace IDs in API p
     del: async (p: string) => { routes.push(p); },
   };
 
-  const page = componentFunctions(src('modules/connections/ConnectionsPage.svelte'), ['test', 'moveTo', 'moveSection'], {
-    testing: {},
+  const page = componentFunctions(src('modules/connections/ConnectionsPage.svelte'), ['moveTo', 'moveSection'], {
     connectionList: { captureRevision: () => () => true, recordCheck() {}, upsert() {}, sections: [] },
     isDb: () => false,
     api: mockApi,
     loadErrorText: String,
     toastError() {},
   });
-  await page.test({ id: 'c/1?a=b', kind: 'ssh' });
+  const { manualChecks } = loadSource(src('modules/connections/connectionChecks.svelte.ts'), {
+    '../../lib/api/client': { api: mockApi },
+    '../../lib/stores/connectionList.svelte': { connectionList: { captureRevision: () => () => true, recordCheck() {} } },
+    '../../lib/stores/brokers.svelte': {}, '../../lib/stores/workspace.svelte': { ws: { currentId: 'ws/1' } },
+    '../../lib/announce.svelte': { announce() {} }, './connectionRows': { DATABASE_KINDS: [] },
+  });
+  await manualChecks().test({ id: 'c/1?a=b', conn: { id: 'c/1?a=b', kind: 'ssh' } });
   await page.moveTo({ id: 'c/1', section_id: null, name: 'n', kind: 'ssh', params: {}, first_command: null, environment: 'dev', read_only: false }, 'sec-2');
   await page.moveSection({ id: 'sec/1', parent_id: null }, 'sec-2');
 

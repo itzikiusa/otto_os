@@ -46,6 +46,7 @@
     type StepItem,
     type WaitingThreadRef,
   } from './stepOrder';
+  import { identicalResults } from './runEvidence';
   import StepTimelineView from './StepTimelineView.svelte';
 
   interface Props {
@@ -83,6 +84,7 @@
     limits = null,
   }: Props = $props();
 
+  let expandedGroups = $state<Record<string, boolean>>({});
   let foldOpen = $state(false);
   let viewMode = $state<'list' | 'timeline'>('list');
   let openDone = $state<Record<string, boolean>>({});
@@ -482,9 +484,18 @@
   {/if}
   {#each shown as e, i (e.type === 'step' ? e.step.id : `g${i}-${e.steps[0].id}`)}
     {#if e.type === 'group'}
+        {@const groupKey = JSON.stringify([runId, ...e.steps.map(s => s.id)])}
+        {@const same = identicalResults(e.steps.map(s => s.node))}
+        {@const expanded = !same || (expandedGroups[groupKey] ?? e.steps.some(s => s.id === selected.node))}
       <li class="group" data-testid="wf-step-group">
-        <span class="glabel">In parallel</span>
-        <ol>{#each e.steps as s (s.id)}<li>{@render stepRow(s)}</li>{/each}</ol>
+        {#if same}
+          <button type="button" class="kfold" data-nav {onkeydown} aria-expanded={expanded} onclick={() => expandedGroups[groupKey] = !expanded}>
+            <Icon name={expanded ? 'chevronDown' : 'chevronRight'} size={12} />{e.steps.length} parallel steps · Identical results
+          </button>
+        {:else}
+          <span class="glabel">In parallel</span>
+        {/if}
+        {#if expanded}<ol>{#each e.steps as s (s.id)}<li>{@render stepRow(s)}</li>{/each}</ol>{/if}
       </li>
     {:else}
       <li>{@render stepRow(e.step)}</li>

@@ -162,6 +162,10 @@ async fn explicit_codex_home_survives_workspace_context_on_terminal_and_thread_l
         ) -> SpawnInjection {
             SpawnInjection {
                 args: vec![
+                    format!(
+                        "--context-owner={}",
+                        context.viewer.as_deref().unwrap_or_default()
+                    ),
                     "--context-added".into(),
                     "-c".into(),
                     "developer_instructions=WORKSPACE".into(),
@@ -228,6 +232,7 @@ async fn explicit_codex_home_survives_workspace_context_on_terminal_and_thread_l
             .split_terminator('\0')
             .map(str::to_string)
             .collect();
+        assert!(actual.iter().any(|arg| arg == "--context-owner=u1"));
         assert!(actual
             .iter()
             .any(|a| a == "--config=developer_instructions='CUSTOM'"));
@@ -256,6 +261,7 @@ async fn explicit_codex_home_survives_workspace_context_on_terminal_and_thread_l
         (format!("{home}\n{home}\n"), home)
     );
     assert!(cmd.args.iter().any(|arg| arg == "--context-added"));
+    assert!(cmd.args.iter().any(|arg| arg == "--context-owner=u1"));
     assert_eq!(
         otto_sessions::manager::codex_developer_instructions(&cmd.program, &cmd.args).as_deref(),
         Some("CUSTOM\n\nWORKSPACE")
@@ -283,7 +289,11 @@ async fn structured_project_context_is_checked_and_scoped_to_the_thread() {
             context: &SessionSpawnContext,
         ) -> SpawnInjection {
             SpawnInjection {
-                args: vec![context.namespace.clone(), context.extra_context_md.clone()],
+                args: vec![
+                    context.namespace.clone(),
+                    context.extra_context_md.clone(),
+                    format!("viewer={}", context.viewer.as_deref().unwrap_or("shared")),
+                ],
                 env: Vec::new(),
             }
         }
@@ -313,10 +323,29 @@ async fn structured_project_context_is_checked_and_scoped_to_the_thread() {
         .await
         .unwrap();
     assert!(cmd.args.contains(&s.id));
+    assert!(cmd.args.iter().any(|a| a == "viewer=u1"));
     assert!(cmd
         .args
         .iter()
         .any(|a| a.contains("Check the test matrix first")));
+
+    // The ordinary launch path has no project, named account or custom home.
+    // Metadata supplied by a client must never choose the viewer.
+    for (owner, meta, expected) in [
+        ("u2", json!({"viewer":"u1","created_by":"u1"}), "viewer=u2"),
+        ("u1", json!({}), "viewer=u1"),
+        ("", json!({}), "viewer=shared"),
+        (" u1 ", json!({}), "viewer=shared"),
+        ("root", json!({"source":"channel"}), "viewer=shared"),
+    ] {
+        let mut plain = session("pi", &cwd, meta);
+        plain.created_by = owner.into();
+        let mut cmd = spec("pi", &["--mode", "rpc"]);
+        mgr.prepare_runtime_spawn(&ws, &plain, &mut cmd, vec![], RuntimeMcpDelivery::Protocol)
+            .await
+            .unwrap();
+        assert!(cmd.args.iter().any(|arg| arg == expected), "{:?}", cmd.args);
+    }
 
     // Reuse the same cwd for an untrusted reviewer and a different workspace.
     s.meta["read_only"] = json!(true);
@@ -325,6 +354,7 @@ async fn structured_project_context_is_checked_and_scoped_to_the_thread() {
     mgr.prepare_runtime_spawn(&ws, &s, &mut cmd, vec![], RuntimeMcpDelivery::Protocol)
         .await
         .unwrap();
+    assert!(cmd.args.iter().any(|a| a == "viewer=shared"));
     assert!(!cmd
         .args
         .iter()

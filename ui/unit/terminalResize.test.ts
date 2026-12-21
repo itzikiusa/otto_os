@@ -5,10 +5,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
 import * as termGrid from '../src/lib/components/termGrid.ts';
+import * as termRuntimeGuards from '../src/lib/components/termRuntimeGuards.ts';
 
 const { shouldDeferLocalResize, resizeSendStep } = loadSource(
   new URL('../src/lib/components/termGridSync.ts', import.meta.url),
-  { './termGrid': termGrid },
+  { './termGrid': termGrid, './termRuntimeGuards': termRuntimeGuards },
   { document: { visibilityState: 'visible' } },
 );
 

@@ -49,8 +49,10 @@ test('a failed scope change keeps the old session label with its totals', async 
   await scope.selectOption('all');
   await all.pending;
   await expect(scope).toHaveValue('otto');
-  await all.fail(503, 'Unavailable');
-  await expect(page.getByTestId('usage-scope-status')).toContainText('failed');
+  // Keep automatic startup retries unavailable through the failed state.
+  await all.failUntil(503, 'Unavailable', async () => {
+    await expect(page.getByTestId('usage-scope-status')).toContainText('failed');
+  });
   await expect(scope).toHaveValue('otto');
 });
 

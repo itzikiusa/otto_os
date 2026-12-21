@@ -33,6 +33,7 @@
 //! result in daemon memory). In flight at most [`EXPORT_CHANNEL_CHUNKS`] ×
 //! [`EXPORT_CHUNK_BYTES`] plus the chunk being filled.
 
+pub(crate) mod disk;
 use std::io::Write;
 
 use serde_json::Value;
@@ -761,10 +762,7 @@ fn publish_no_clobber_sync(stage: &std::path::Path, dest: &std::path::Path) -> s
                 std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
             ) =>
         {
-            let mut dst = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(dest)?;
+            let mut dst = disk::create(dest, true)?;
             let mut src = match std::fs::File::open(stage) {
                 Ok(f) => f,
                 Err(open_err) => {
@@ -830,10 +828,7 @@ pub async fn finalize_staged_export_with_overwrite(
                                 dest.display()
                             ))
                         } else {
-                            otto_core::Error::Internal(format!(
-                                "finalize export '{}': {e}",
-                                dest.display()
-                            ))
+                            disk::write_error(e)
                         },
                     )
                 }
@@ -857,7 +852,7 @@ fn flush_stage_sync(stage: &std::path::Path, dest: &std::path::Path) -> std::io:
 }
 
 /// Drain an export channel into a fresh file at `dest` on the BLOCKING pool:
-/// `File::create` and every `write(2)` happen here, never on a runtime worker
+/// `file creation` and every `write(2)` happen here, never on a runtime worker
 /// (a slow, external or network volume stalls this thread, not the runtime).
 /// Defers opening/creating `dest` until the first chunk arrives so an export
 /// that errors before emitting any bytes never truncates an existing file (#63).
@@ -870,8 +865,7 @@ pub async fn drain_to_file(
         let Some(first) = rx.blocking_recv() else {
             return Ok(());
         };
-        let file = std::fs::File::create(&dest)?;
-        let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
+        let mut writer = disk::create(&dest, false)?;
         writer.write_all(&first)?;
         while let Some(chunk) = rx.blocking_recv() {
             writer.write_all(&chunk)?;

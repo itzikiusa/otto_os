@@ -16,9 +16,118 @@
 //!
 //! Closing a window that is not the last one never arms anything.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+static EXTRA_BLOCKERS: LazyLock<Mutex<BTreeMap<String, QuitBlocker>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// Register an active background blocker (workflow write, export, etc.) that
+/// should be surfaced during quit inspection even when the updater is idle
+/// (OT-38.19).
+pub fn register_blocker(blocker: QuitBlocker) {
+    EXTRA_BLOCKERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(blocker.id.clone(), blocker);
+}
+
+/// Remove a completed/aborted quit blocker (OT-38.19).
+pub fn clear_blocker(id: &str) -> bool {
+    EXTRA_BLOCKERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(id)
+        .is_some()
+}
+
+/// One piece of background work preventing or delaying normal quit (OT-38.19).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuitBlocker {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub cancellable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Summary of background work preventing normal quit (OT-38.19).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuitBlockerReport {
+    pub can_quit_cleanly: bool,
+    pub blockers: Vec<QuitBlocker>,
+    pub summary: String,
+}
+
+/// Assemble a [`QuitBlockerReport`] from active readiness items plus optional
+/// active updater/background descriptions (pure helper for deterministic tests).
+pub fn build_quit_blocker_report(
+    inventory: &crate::updater::ReadinessInventory,
+    updater_busy: Option<&str>,
+    extra_blockers: &[QuitBlocker],
+) -> QuitBlockerReport {
+    let mut blockers = Vec::new();
+    for item in &inventory.items {
+        if item.is_blocking() {
+            blockers.push(QuitBlocker {
+                id: item.id.clone(),
+                kind: format!("{:?}", item.kind).to_ascii_lowercase(),
+                label: item.label.clone(),
+                cancellable: true,
+                detail: item.detail.clone(),
+            });
+        }
+    }
+    if let Some(desc) = updater_busy {
+        blockers.push(QuitBlocker {
+            id: "updater-active".into(),
+            kind: "updater".into(),
+            label: desc.to_string(),
+            cancellable: false,
+            detail: Some("Wait for staging/handover to finish or force quit.".into()),
+        });
+    }
+    blockers.extend(extra_blockers.iter().cloned());
+    let can_quit_cleanly = blockers.is_empty();
+    let summary = if can_quit_cleanly {
+        "No background work is blocking normal quit.".into()
+    } else {
+        let labels: Vec<&str> = blockers.iter().map(|b| b.label.as_str()).collect();
+        format!(
+            "{} background {} delaying normal quit: {}",
+            blockers.len(),
+            if blockers.len() == 1 {
+                "task is"
+            } else {
+                "tasks are"
+            },
+            labels.join(", ")
+        )
+    };
+    QuitBlockerReport {
+        can_quit_cleanly,
+        blockers,
+        summary,
+    }
+}
+
+/// Live snapshot of background work currently preventing normal quit (OT-38.19).
+pub fn inspect_quit_blockers() -> QuitBlockerReport {
+    let inv = crate::updater::update_readiness();
+    let upd = crate::updater::is_busy_for_quit();
+    let extras: Vec<QuitBlocker> = EXTRA_BLOCKERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    build_quit_blocker_report(&inv, upd.as_deref(), &extras)
+}
 
 /// How long a requested quit may take before the process is ended. Short
 /// enough to fit inside deploy.sh's waits (6 s after AppleScript, 5 s after
@@ -56,6 +165,11 @@ pub fn on_signal(app_ready: bool, already_quitting: bool) -> OnSignal {
 /// window set as quitting (so per-window close bookkeeping doesn't forget
 /// open windows) and snapshot it BEFORE exiting.
 pub fn quit_app(app: &crate::native::AppHandle, reason: &str) {
+    let blockers = inspect_quit_blockers();
+    if !blockers.can_quit_cleanly {
+        crate::lifecycle::durable(&format!("exit blockers: {}", blockers.summary));
+        let _ = app.emit("otto://quit-blockers", &blockers);
+    }
     crate::lifecycle::durable(&format!("exit: {reason}"));
     arm(reason);
     crate::windows::mark_quitting();
@@ -67,8 +181,14 @@ pub fn quit_app(app: &crate::native::AppHandle, reason: &str) {
 pub fn arm(reason: &str) {
     let reason = reason.to_string();
     arm_with(&ARMED, DEADLINE, move || {
+        let blockers = inspect_quit_blockers();
+        let suffix = if blockers.can_quit_cleanly {
+            String::new()
+        } else {
+            format!(" ({})", blockers.summary)
+        };
         crate::lifecycle::clean_exit(&format!(
-            "exit forced: still running {}s after {reason}",
+            "exit forced: still running {}s after {reason}{suffix}",
             DEADLINE.as_secs()
         ));
         // `_exit`, not `exit`: the hang may be in the atexit work itself.
@@ -153,6 +273,66 @@ mod tests {
         });
         let waited = rx.recv_timeout(Duration::from_secs(5)).expect("fired");
         assert!(waited >= Duration::from_millis(50), "{waited:?}");
+    }
+
+    #[test]
+    fn identifies_background_work_preventing_normal_quit() {
+        use crate::updater::{ActiveWorkItem, ReadinessInventory, WorkDisposition, WorkKind};
+        let inv = ReadinessInventory {
+            items: vec![
+                ActiveWorkItem {
+                    id: "wf-write".into(),
+                    kind: WorkKind::WorkflowWrite,
+                    label: "workflow export".into(),
+                    disposition: WorkDisposition::UncheckpointedWrite,
+                    checkpointed: false,
+                    detail: Some("writing checkpoint".into()),
+                },
+                ActiveWorkItem {
+                    id: "build-bg".into(),
+                    kind: WorkKind::ActiveBuild,
+                    label: "cargo build".into(),
+                    disposition: WorkDisposition::KeepRunning,
+                    checkpointed: false,
+                    detail: None,
+                },
+            ],
+            detached_panes: Vec::new(),
+            blocking_count: 1,
+            safe_to_restart: false,
+            captured_at: 100,
+        };
+        let report = build_quit_blocker_report(&inv, Some("Downloading Otto 0.8.7"), &[]);
+        assert!(!report.can_quit_cleanly);
+        assert_eq!(report.blockers.len(), 2);
+        assert!(
+            report.summary.contains("workflow export"),
+            "{}",
+            report.summary
+        );
+        assert!(
+            report.summary.contains("Downloading Otto 0.8.7"),
+            "{}",
+            report.summary
+        );
+
+        let clean = build_quit_blocker_report(&ReadinessInventory::default(), None, &[]);
+        assert!(clean.can_quit_cleanly);
+        assert!(clean.blockers.is_empty());
+
+        // Live extra blocker registration works even when the updater is completely idle.
+        let id = format!("delayed-wf-write-{}", std::process::id());
+        register_blocker(QuitBlocker {
+            id: id.clone(),
+            kind: "workflow_write".into(),
+            label: "workflow write: nightly-etl".into(),
+            cancellable: true,
+            detail: Some("flushing node output".into()),
+        });
+        let live = inspect_quit_blockers();
+        assert!(!live.can_quit_cleanly);
+        assert!(live.blockers.iter().any(|b| b.id == id));
+        assert!(clear_blocker(&id));
     }
 
     #[test]

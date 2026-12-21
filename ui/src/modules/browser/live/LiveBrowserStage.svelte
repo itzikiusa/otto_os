@@ -21,6 +21,7 @@
     type DeviceEmulationState,
   } from './devicePresets';
   import type { LiveViewState } from './protocol';
+  import type { TabRecoverySnapshot } from '../recovery';
 
   interface Props {
     tab: BrowserTab;
@@ -34,6 +35,7 @@
     onfocusurl?: () => void;
     onnewtab?: (url: string) => void;
     onreader?: () => void;
+    oncrashrecovery?: (snapshot: TabRecoverySnapshot) => void;
   }
 
   let {
@@ -48,6 +50,7 @@
     onfocusurl,
     onnewtab,
     onreader,
+    oncrashrecovery,
   }: Props = $props();
 
   let remoteView = $state<ReturnType<typeof RemoteLiveView> | null>(null);
@@ -135,6 +138,10 @@
   export function back(): void {
     remoteView?.back();
   }
+
+  export async function recover(): Promise<boolean> {
+    return (await remoteView?.recover()) ?? false;
+  }
   export function forward(): void {
     remoteView?.forward();
   }
@@ -194,6 +201,7 @@
       {onfocusurl}
       {onnewtab}
       {onreader}
+      {oncrashrecovery}
     />
   </div>
 

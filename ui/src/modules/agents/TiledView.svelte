@@ -64,6 +64,9 @@
     return () => { mounted = false; };
   });
   const ordered = $derived.by(() => {
+    if (ws.workingReveal) {
+      return allOrdered.filter((s) => s.id === routedTile || ws.workingSessionIds.has(s.id));
+    }
     const q = agentsInboxState.query.trim().toLowerCase();
     const needsOnly = ws.needsYouFilter;
     if (!needsOnly && !q) return allOrdered;
@@ -91,6 +94,11 @@
     });
   });
   function clearFilters(): void {
+    if (ws.workingReveal) {
+      ws.restoreWorkingReveal();
+      void focusAppContent();
+      return;
+    }
     agentsInboxState.query = '';
     ws.needsYouFilter = false;
     void focusAppContent();

@@ -12,6 +12,7 @@
   import { router } from '../../../lib/router.svelte';
   import type { InsightReport } from '../../../lib/api/types';
   import type { HomeBox } from '../home.svelte';
+  import { refreshWidget } from './widgetQueue';
   import { freshness, livePoll, type Poller } from './poll';
   import LoadState from '../../../lib/components/LoadState.svelte';
 
@@ -46,7 +47,7 @@
   }
 
   let poller: Poller | null = null;
-  const fresh = freshness(load);
+  const fresh = freshness(signal => refreshWidget(() => load(signal), signal));
   $effect(() => {
     if (!active) return;
     // A finished report arrives as `insight_ready`; 300 s only while offline.

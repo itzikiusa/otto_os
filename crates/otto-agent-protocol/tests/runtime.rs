@@ -2526,6 +2526,7 @@ async fn a_child_interrupted_by_restart_reports_to_its_parent() {
         started_at: Some(now),
         completed_at: None,
         turn_token_usage: None,
+        context_used_tokens: None,
         origin: otto_core::agent_runtime::TurnOrigin::User,
         model: None,
         effort: None,
@@ -5691,6 +5692,7 @@ async fn the_agents_own_commands_title_and_cost_reach_the_thread() {
         })
         .unwrap();
     assert_eq!((ctx.used_tokens, ctx.max_tokens), (1200, Some(1048576)));
+    assert_eq!(turn.context_used_tokens, Some(1200));
     assert_eq!(rt.get(&g.id).await.unwrap().title, "Named by the agent");
     // The snapshot (a reconnecting client) carries the commands too.
     match rt.replay(&g.id, 0).await.unwrap() {

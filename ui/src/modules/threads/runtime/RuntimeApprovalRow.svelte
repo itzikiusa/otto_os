@@ -9,12 +9,16 @@
   // ComposerPendingApprovalActions.tsx (accept / decline as buttons, every
   // other offered decision under "More"). `inline`: folded into the tool's
   // own row (TimelineWorkEntryRow), which already says what it runs.
+  import { announceShown } from '../../../lib/announce.svelte';
   import { copyWithToast } from '../../../lib/clipboard';
   import Icon from '../../../lib/components/Icon.svelte';
   import { ctxMenu } from '../../../lib/contextmenu.svelte';
+  import MobileApprovalCard from '../../../lib/phone/MobileApprovalCard.svelte';
+  import type { MachineIdentity } from '../../../lib/remoteComputer';
   import type { ApprovalDecision, ApprovalOption, RequestKind } from '../../../lib/api/types';
   import { keyHint } from './attentionDock';
   import { approvalButtons, approvalWord } from './approvalOptions';
+  import { mobileApprovalDecision } from './runtimePhoneHandoff';
   import { isMcpAsk } from './mcpAsks';
   import type { PendingApproval } from './timeline';
 
@@ -27,8 +31,25 @@
     /** Show the ⌘↵ / ⌘⌫ hints (desktop; the dock decides). */
     hints?: boolean;
     mac?: boolean;
+    /** Narrow/coarse viewport or active phone handoff: mount MobileApprovalCard (OT-36). */
+    mobileCard?: boolean;
+    machine?: MachineIdentity | null;
+    idempotencyKey?: string;
+    draft?: string;
+    draftSaving?: boolean;
+    draftNotice?: string | null;
+    divergentDraftNotice?: string | null;
+    reconnectEpoch?: number;
+    onSaveDraft?: (note: string) => void;
+    onMobileApprove?: (payload: { idempotencyKey: string; note: string; decision?: string }) => Promise<void>;
+    onMobileDeny?: () => Promise<void>;
   }
-  let { approval, onrespond, inline = false, docked = false, hints = false, mac = true }: Props = $props();
+  let {
+    approval, onrespond, inline = false, docked = false, hints = false, mac = true,
+    mobileCard = false, machine = null, idempotencyKey = '', draft = $bindable<string | undefined>(),
+    draftSaving = false, draftNotice = null, divergentDraftNotice = null, reconnectEpoch = 0,
+    onSaveDraft, onMobileApprove, onMobileDeny,
+  }: Props = $props();
 
   const LABELS: Record<RequestKind, string> = {
     command: 'Command approval',
@@ -54,13 +75,48 @@
   const buttons = $derived(approvalButtons(options));
   const primary = $derived(buttons.primary);
   const more = $derived(buttons.more);
+  // No provider decision may escape the hold via the desktop More menu.
+  const holdOptions = $derived([...primary, ...more]
+    .filter(o => mobileApprovalDecision(options, o.decision) !== null)
+    .map(o => ({ decision: o.decision, label: o.decision === 'accept' ? 'Approve' : word(o) })));
+  const canDeny = $derived(options.some(o => o.decision === 'decline'));
+  const resolvedIdempotencyKey = $derived(idempotencyKey || approval.requestId);
 
   /** Also the dock's keyboard answer (one request in flight at a time). */
   export async function respond(decision: ApprovalDecision): Promise<void> {
-    if (responding || !approval.canRespond || !onrespond) return;
+    if (mobileCard || responding || !approval.canRespond || !onrespond) return;
     responding = true;
     try {
       await onrespond(approval.requestId, decision);
+    } finally {
+      responding = false;
+    }
+  }
+
+  async function handleMobileApprove(payload: { idempotencyKey: string; note: string; decision?: string }): Promise<void> {
+    const decision = mobileApprovalDecision(options, payload.decision);
+    if (!decision || responding || draftSaving || !approval.canRespond) return;
+    responding = true;
+    try {
+      if (onMobileApprove) {
+        await onMobileApprove(payload);
+      } else {
+        await onrespond?.(approval.requestId, decision);
+      }
+    } finally {
+      responding = false;
+    }
+  }
+
+  async function handleMobileDeny(): Promise<void> {
+    if (!canDeny || responding || draftSaving || !approval.canRespond) return;
+    responding = true;
+    try {
+      if (onMobileDeny) {
+        await onMobileDeny();
+      } else {
+        await onrespond?.(approval.requestId, 'decline');
+      }
     } finally {
       responding = false;
     }
@@ -79,7 +135,38 @@
   }
 </script>
 
-{#if docked}
+{#if docked && mobileCard && approval.canRespond}
+  <div class="ra ra-docked ra-mobile-wrap" role="group" aria-label={LABELS[approval.kind]} data-testid="runtime-approval-dock-{approval.requestId}">
+    {#if machine && holdOptions.length}
+    <MobileApprovalCard
+      title={LABELS[approval.kind]}
+      prompt={approval.reason || 'Review the excerpt below and press and hold to approve.'}
+      diff={approval.prompt ?? ''}
+      {machine}
+      approveOptions={holdOptions}
+      idempotencyKey={resolvedIdempotencyKey}
+      bind:draft
+      disabled={responding || draftSaving}
+      {reconnectEpoch}
+      {divergentDraftNotice}
+      {onSaveDraft}
+      onapprove={(payload) => void handleMobileApprove(payload)}
+      ondeny={canDeny ? () => void handleMobileDeny() : undefined}
+    />
+    {:else if machine && canDeny}
+      <button type="button" class="btn danger" disabled={responding || draftSaving} onclick={() => void handleMobileDeny()}>Deny</button>
+    {/if}
+    {#if draftSaving || draftNotice}
+      <div class="ra-mobile-foot">
+        {#if draftSaving}
+          <span class="ra-draft-status" use:announceShown={'Saving draft…'}>Saving draft…</span>
+        {:else if draftNotice}
+          <span class="ra-draft-status" use:announceShown={draftNotice}>{draftNotice}</span>
+        {/if}
+      </div>
+    {/if}
+  </div>
+{:else if docked}
   <div class="ra ra-docked" role="group" aria-label={LABELS[approval.kind]} data-testid="runtime-approval-dock-{approval.requestId}">
     {#if approval.folded}
       {#if approval.reason}<p class="ra-reason" dir="auto">{approval.reason}</p>{/if}
@@ -185,6 +272,26 @@
   }
   .ra-docked .ra-actions {
     flex: none;
+  }
+  .ra-mobile-wrap {
+    flex: none;
+    gap: var(--sp-2);
+  }
+  .ra-mobile-foot {
+    position: sticky;
+    inset-block-end: 0;
+    padding-block: var(--sp-1);
+    overflow-wrap: anywhere;
+    background: var(--surface);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-2);
+    flex-wrap: wrap;
+  }
+  .ra-draft-status {
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
   }
   .ra-detail-wrap {
     display: flex;

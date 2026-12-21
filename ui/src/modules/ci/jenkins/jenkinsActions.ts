@@ -9,6 +9,7 @@ import { jenkinsApi } from '../../../lib/api/jenkins';
 import type { JenkinsController, JenkinsParamDef } from '../../../lib/api/types';
 import { jenkinsExtApi } from './jenkinsExtApi';
 import { jobLabel } from './jenkinsModel';
+import { evaluateRerunGuard, type RunRerunAdvisory } from '../ciAnalysisModel';
 
 export function whereText(full: string, ctrlName: string, n?: number): string {
   return `${jobLabel(full)}${n ? ` #${n}` : ''} on ${ctrlName}`;
@@ -74,13 +75,16 @@ export async function runRebuild(opts: {
    *  confirm dialog) so a run started meanwhile isn't taken for ours. */
   onQueued: (queueId: number | undefined, beforeBuild: number) => void;
   latestBuild: () => number;
+  advisory?: RunRerunAdvisory | null;
 }): Promise<void> {
-  const { targetCtrl, full, number: n } = opts;
+  const { targetCtrl, full, number: n, advisory } = opts;
+  const guard = evaluateRerunGuard(advisory);
+  const baseWhat = `Run #${n} again with the same script and parameters.`;
   const ok = await confirmProd({
     env: targetCtrl.environment,
     where: whereText(full, targetCtrl.name, n),
     verb: 'Rebuild',
-    what: `Run #${n} again with the same script and parameters.`,
+    what: guard.warning ? `${guard.warning}\n\n${baseWhat}` : baseWhat,
     typed: isProdEnv(targetCtrl.environment) ? jobLabel(full) : undefined,
   });
   if (!ok || !opts.stillTarget()) return;

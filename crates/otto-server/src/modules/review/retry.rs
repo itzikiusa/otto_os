@@ -198,6 +198,19 @@ pub(crate) async fn retry_review_agent(
     review_budget_gate(&ctx, &repo.workspace_id)
         .await
         .map_err(crate::error::ApiError)?;
+    // Check the actual provider before claiming the row or archiving the
+    // previous session. The runner rechecks when its queued slot opens.
+    crate::budget::admit_spend(
+        &ctx.pool,
+        &ctx.usage,
+        &workspace.id,
+        &review.agents[index].provider,
+    )
+    .await
+    .map_err(crate::error::ApiError)?;
+    let frozen = super::resume::workflow_retry_config(&ctx, &review_id)
+        .await
+        .map_err(crate::error::ApiError)?;
     // DB-first (durable across reboot / temp-sweep / redeploy); the temp file
     // is the legacy fallback for reviews that predate migration 0100.
     let prompt = match ctx.reviews_store.get_agent_prompt(&review_id, index).await {
@@ -306,7 +319,7 @@ pub(crate) async fn retry_review_agent(
     // bundle and re-read the lens method inline from the persisted prompt.
     let review_skills_dir = stage_all_review_skills(&ctx.context_library).await;
     let agent_cancels_reg = ctx.review_agent_cancels.clone();
-    let threads = review_threads(&ctx, None).await;
+    let threads = review_threads(&ctx, frozen.as_ref().map(|(cfg, _)| cfg)).await;
     let (slots, ctx_bg) = (threads.is_none().then(reviewer_slots), ctx.clone());
     claim.disarm(); // the spawned task owns the row now
     otto_core::supervise::spawn_boxed(async move {
@@ -358,6 +371,20 @@ pub(crate) async fn retry_review_agent(
             threads.as_ref(),
         )
         .await;
+        // Record ingestion-order claim metadata (OT-15.06/21) and close
+        // pending targeted-resume omitted-range coverage on the pinned
+        // revision ONLY when the retried agent settled cleanly (OT-15.02).
+        let retry_succeeded = {
+            let g = states.lock().await;
+            g.get(index)
+                .is_some_and(|a| a.status == "done" && !a.note.starts_with("partial"))
+        };
+        if retry_succeeded {
+            super::run::record_single_agent_claim_meta(&ctx_bg, &review_id_bg, index).await;
+            super::run::record_completed_resume_coverage(&ctx_bg, &review_id_bg, index).await;
+        } else {
+            super::run::clear_pending_resume_coverage(&ctx_bg, &review_id_bg, index).await;
+        }
         if let Some(wt) = pr_wt {
             teardown_pr_worktree(&repo.path, wt).await;
         }

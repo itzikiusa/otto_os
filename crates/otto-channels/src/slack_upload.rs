@@ -65,6 +65,7 @@ pub(super) struct Upload {
     thread_ts: Option<String>,
     initial_comment: Option<String>,
     slack_member_id: Option<String>,
+    slack_audience: Option<audience::Audience>,
     sha256: Option<String>,
     #[serde(rename = "as")]
     actor: Option<String>,
@@ -145,6 +146,9 @@ pub(super) async fn send(
     let (api, me) = identity(&s, &ws, &user, &auth, true, req.team.as_deref()).await?;
     check_sender(&api, me.as_ref(), req.slack_member_id.as_deref()).await?;
     let channel = api.resolve_channel(true, &req.channel).await?;
+    if let Some(expected) = req.slack_audience {
+        expected.recheck(&api, &channel).await?;
+    }
     let id = api
         .upload_adapter()
         .upload_external(

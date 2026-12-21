@@ -146,6 +146,19 @@ pub fn rollup_retention_days(retention_days: u32) -> u32 {
     retention_days.max(MIN_ROLLUP_RETENTION_DAYS)
 }
 
+/// Add to both event tables before updating the view, and to the rollup
+/// without reprocessing expired source rows. Old prices remain unattributed.
+fn price_columns(table: &str) -> String {
+    format!(
+        "ALTER TABLE {table}
+        ADD COLUMN IF NOT EXISTS price_basis LowCardinality(String) DEFAULT 'unknown',
+        ADD COLUMN IF NOT EXISTS priced_as_of LowCardinality(String) DEFAULT '',
+        ADD COLUMN IF NOT EXISTS cache_write_1h_tokens UInt64 DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS account_id LowCardinality(String) DEFAULT '',
+        ADD COLUMN IF NOT EXISTS billing_mode LowCardinality(String) DEFAULT ''"
+    )
+}
+
 /// Pre-aggregated daily rollup table over `usage_accounted` (zero `FINAL` on
 /// dashboard/budget/report reads), with a 6-month minimum TTL so historical
 /// aggregates survive shorter raw-event retention windows.
@@ -170,7 +183,10 @@ pub fn rollup_schema_sql(retention_days: u32) -> String {
 PARTITION BY toYYYYMM(event_date)
 ORDER BY (event_date, provider, session_id, model, workspace_id)
 TTL event_date + INTERVAL {rollup_ttl} DAY
-SETTINGS ttl_only_drop_parts = 1, old_parts_lifetime = 60;"
+SETTINGS ttl_only_drop_parts = 1, old_parts_lifetime = 60;
+{};
+ALTER TABLE usage_rollup_daily ADD COLUMN IF NOT EXISTS long_prompt UInt8 DEFAULT 0;",
+        price_columns("usage_rollup_daily")
     )
 }
 
@@ -240,7 +256,11 @@ pub fn ingestion_schema_sql(retention_days: u32) -> String {
             "ORDER BY (event_date, provider, session_id, ts)",
             "ORDER BY (event_date, session_id, event_id)",
         );
-    format!("{durable};\nCREATE VIEW IF NOT EXISTS usage_accounted AS SELECT * FROM usage_events UNION ALL SELECT * EXCEPT(event_id) FROM usage_events_durable FINAL")
+    format!(
+        "{durable};\n{};\n{};\nCREATE OR REPLACE VIEW usage_accounted AS SELECT * FROM usage_events UNION ALL SELECT * EXCEPT(event_id) FROM usage_events_durable FINAL",
+        price_columns("usage_events"),
+        price_columns("usage_events_durable")
+    )
 }
 
 #[cfg(test)]

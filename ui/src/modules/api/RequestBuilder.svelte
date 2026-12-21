@@ -1,9 +1,11 @@
 <script lang="ts" module>
   import type { ApiAuth as ModuleApiAuth, ApiBodyMode as ModuleApiBodyMode } from '../../lib/api/types';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
+  const JsonDiagnostic = lazyComponent(() => import('./RequestJsonDiagnostic.svelte'));
+  const GenerateCode = lazyComponent(() => import('./RequestCodeDialog.svelte'));
+  const SessionModal = lazyComponent(() => import('./RequestSessionModal.svelte'));
   const LazyApiDocsTab = lazyComponent(() => import('./ApiDocsTab.svelte'));
-  interface GrpcMethod { name: string; full: string; input_type: string; output_type: string; input_schema: string; client_streaming: boolean; server_streaming: boolean; }
-  interface GrpcService { name: string; methods: GrpcMethod[]; }
+  import type { GrpcMethod, GrpcService } from '../../lib/api/types';
   const grpcServicesCache = new Map<string, GrpcService[]>();
   const lastGrpcTemplateByTab = new Map<string, string>();
   const wsSavedBody = new Map<string, { method: string; body_mode: ModuleApiBodyMode; body: string; ssh_connection_id?: string | null }>();
@@ -20,6 +22,7 @@
   import { AUTH_TYPES, AUTH_SHORT, REQUEST_KINDS } from './requestChoices';
   import { formCodec, type FieldType, type FormRow } from './formRows';
   import { untrack, type Snippet } from 'svelte';
+  import { plural } from '../../lib/plural';
   import { announceShown } from '../../lib/announce.svelte';
   import { toastError } from '../../lib/toastError';
   import { loadErrorText } from '../../lib/loadError';
@@ -30,14 +33,17 @@
   import Icon from '../../lib/components/Icon.svelte';
   import RequestFields from './RequestFields.svelte';
   import { environmentLabel } from './environmentLabels.svelte';
-  import LoadState from '../../lib/components/LoadState.svelte';
-  import Modal from '../../lib/components/Modal.svelte';
+  import MultipartChanges from './MultipartChanges.svelte';
+  import GrpcValidation from './GrpcValidation.svelte';
+  import { authConflict, compareMethods } from './requestReview';
   import LazyCodeEditor from '../../lib/components/LazyCodeEditor.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import SaveRequestDialog from './SaveRequestDialog.svelte';
   import ImportDialog from './LazyImport.svelte';
   import VarChipsBar from './VarChipsBar.svelte';
-  import { composeDisplayUrl, syncUrlToParams } from './urlParams';
+  import type { requestJsonError } from './requestJson';
+  import { streamRequest } from './streamRequest';
+  import { composeDisplayUrl, syncUrlToParams } from '../../lib/api/urlParams.ts';
   import { buildMoveToMenuItems, moveSavedRequest } from './requestActions';
   import {
     beautifyXml, BODY_CHOICES, contentTypeFor, fileToBase64,
@@ -49,7 +55,7 @@
   import { api, baseUrl, isAbortError, newHostConfirmHost } from '../../lib/api/client';
   import { confirmProd } from '../../lib/confirmProd';
   import { classifyProdTarget } from './prodGuard';
-  import { generateCode, CODE_LANGS, type CodeLang } from '../../lib/api/codegen';
+  import type { CodeLang } from '../../lib/api/codegen';
   import { collectionPaths, fullRequestUrl, requestVarNames, resolveVarForSend, splitVars, varNames } from '../../lib/api/apiVars';
   import type { ApiAuth, ApiBodyMode, ApiKeyVal, ApiSecretable, GrpcReflectReq } from '../../lib/api/types';
   import { isSecretRef } from '../../lib/api/types';
@@ -142,16 +148,17 @@
     if (!parsed.ok) return void toasts.error('Couldn’t minify JSON', 'The body isn’t valid JSON.');
     setField('body', JSON.stringify(parsed.value));
   }
-  const JSON_LINT_MAX = 256 * 1024;
-  const jsonSyntaxError = $derived.by((): string => {
-    const isJsonBody = draft.kind === 'grpc' || draft.body_mode === 'json';
-    if (!isJsonBody) return '';
-    const b = draft.body;
-    if (!b.trim() || b.length > JSON_LINT_MAX || b.includes('{{')) return '';
-    const parsed = safeJsonParseResult(b);
-    if (parsed.ok) return '';
-    return parsed.error instanceof Error ? parsed.error.message : 'Invalid JSON';
-  });
+  let bodyEditor = $state<ReturnType<typeof LazyCodeEditor>>();
+  let compactBody = $state<HTMLTextAreaElement>();
+  function locateSyntaxError(problem: NonNullable<ReturnType<typeof requestJsonError>>): void {
+    if (compact && compactBody) {
+      compactBody.focus();
+      compactBody.setSelectionRange(problem.offset, problem.offset + 1);
+    } else {
+      bodyEditor?.goToLine(problem.line, problem.column);
+      bodyEditor?.focus();
+    }
+  }
 
   // ── Bidirectional URL <-> Params + {{variables}} ───────────────────────────
   let editingUrl = $state<string | null>(null);
@@ -187,6 +194,7 @@
   }
 
   const envForVars = $derived(apiClient.activeEnv);
+  const conflict = $derived(draft.kind === 'grpc' ? '' : authConflict(draft, apiClient.runtimeVars, envForVars));
   // History replay destination environment mismatch warning (UX #82).
   let noticeVersion = $state(0);
   const recordedEnvId = $derived((void noticeVersion, apiClient.recordedHistoryEnv(draft.tabId)));
@@ -417,7 +425,7 @@
   // on each URL keystroke. Only these primitive values change its labels.
   const tabKind = $derived(draft.kind);
   const authType = $derived(draft.auth.type);
-  const queryCount = $derived(liveCount(draft.query));
+  const queryCount = $derived(draft.query.filter(r => r.enabled !== false && (r.key.trim() || r.query_format)).length);
   const headerCount = $derived(liveCount(draft.headers));
   const tabs = $derived.by((): { id: Tab; label: string; count?: string }[] => {
     const n = (v: number) => (v ? String(v) : undefined);
@@ -499,7 +507,7 @@
       setGrpcServices(owner.tabId, res.services);
       const first = firstSupportedGrpcMethod(res.services);
       if (first && !draft.grpc_method) selectGrpcMethod(first);
-      toasts.success('Read the .proto file', `${res.services.length} service(s)`);
+      toasts.success('Read the .proto file', plural(res.services.length, 'service'));
     } catch (e) {
       if (current()) toastError('Couldn’t read the .proto file', e);
     } finally {
@@ -507,6 +515,8 @@
     }
   }
   let grpcReflecting = $state(false);
+  let comparison = $state.raw<{tab: string | undefined; changes: ReturnType<typeof compareMethods>}>();
+  const methodChanges = $derived(comparison && comparison.tab === draft.tabId && !draft.proto ? comparison.changes : null);
   async function reflectGrpc(): Promise<void> {
     const wid = apiClient.wsId();
     if (!wid) return;
@@ -530,12 +540,22 @@
         res = await api.long.post<{services:GrpcService[]}>(`/workspaces/${wid}/api-client/grpc/reflect`, {...body,confirm_new_host:true});
       }
       if (!current()) return;
+      const previous = grpcServices;
       const first = firstSupportedGrpcMethod(res.services);
       if (!first) { toasts.error('The server has no supported gRPC methods'); return; }
-      if (owner.proto?.trim()) apiClient.draft = { ...apiClient.draft, proto: '' };
+      const selected = res.services.flatMap(s => s.methods).find(m => m.full === owner.grpc_method && !m.client_streaming);
+      if (owner.proto?.trim()) {
+        const replace = await confirmer.ask('Using reflection unpins the uploaded .proto for this draft. Save a copy first if you need to keep it.', {
+          title: 'Switch to server reflection?', danger: false, confirmLabel: 'Use reflection',
+        });
+        if (!replace || !current()) return;
+        apiClient.draft = { ...owner, proto: '' };
+      }
+      comparison = previous.length ? { tab: owner.tabId, changes: compareMethods(previous, res.services) } : undefined;
       setGrpcServices(owner.tabId, res.services);
-      selectGrpcMethod(first);
-      toasts.success('Loaded services from the server', `${res.services.length} service(s)`);
+      if (selected || !owner.grpc_method) selectGrpcMethod(selected ?? first);
+      else apiClient.draft = { ...apiClient.draft, grpc_method: '' };
+      toasts.success('Loaded services from the server', plural(res.services.length, 'service'));
     } catch (e) {
       if (current()) toastError('Couldn’t read server reflection', e);
     } finally {
@@ -550,6 +570,7 @@
       apiStream.reconcileTabs(wid, openIds, activeTabId);
       if (grpcCacheWorkspace !== wid) {
         grpcCacheWorkspace = wid;
+        comparison = undefined;
         lastGrpcTemplateByTab.clear();
         wsSavedBody.clear();
         authBackupByTab.clear();
@@ -639,16 +660,9 @@
       case 'grpc': void apiClient.executeGrpc(); break;
       case 'sse':
       case 'websocket':
-        if (apiClient.wsId()) apiStream.connect(apiClient.wsId()!, draft.kind, {
-          method: draft.method, url: draft.url, headers: draft.headers, query: draft.query,
-          body: draft.body, body_mode: draft.body_mode, auth: draft.auth,
-          environment_id: apiClient.activeEnv?.id ?? null, vars: { ...apiClient.runtimeVars },
-          timeout_ms: draft.settings?.timeout_ms ?? null,
-          follow_redirects: draft.settings?.follow_redirects ?? true,
-          verify_ssl: draft.settings?.verify_ssl ?? true,
-          // WebSocket relay does not support SSH tunnels; omit any leftover tunnel id.
-          ssh_connection_id: draft.kind === 'websocket' ? null : (draft.ssh_connection_id ?? null),
-        }, draft.tabId);
+        if (apiClient.wsId()) apiStream.connect(apiClient.wsId()!, draft.kind,
+          streamRequest(draft, apiClient.activeEnv, apiClient.runtimeVars), draft.tabId,
+          { envName, resolvedUrl: prod.resolvedUrl, isProd: prod.isProd, reason: prod.reason });
         break;
     }
   }
@@ -691,21 +705,9 @@
     }
   }
 
-  // Session variables (in-memory).
-  let varsOpen = $state(false);
-  const varEntries = $derived(Object.entries(apiClient.runtimeVars));
-  let newVarKey = $state('');
-  let newVarVal = $state('');
-  function addVar(): void {
-    if (!newVarKey.trim()) return;
-    if (Object.hasOwn(apiClient.runtimeVars, newVarKey.trim())) { toasts.error('Variable name already in use'); return; }
-    apiClient.setRuntimeVar(newVarKey.trim(), newVarVal);
-    newVarKey = newVarVal = '';
-  }
-
-  let cookiesOpen = $state(false);
+  let sessionModal = $state<'cookies' | 'variables' | null>(null);
   function openCookies(): void {
-    cookiesOpen = true;
+    sessionModal = 'cookies';
     void apiClient.loadCookies();
   }
   /** Turning this on relaxes the guard for every API request, so ask first. */
@@ -722,14 +724,8 @@
       toasts.error('Couldn’t change the setting', loadErrorText(e) || 'Only an admin can change it.');
     }
   }
-  async function clearCookies(): Promise<void> {
-    if (!(await confirmer.ask('Delete every cookie Otto has collected for the API client? Later requests won’t send them.', { title: 'Clear cookies', confirmLabel: 'Clear cookies' }))) return;
-    await apiClient.clearCookies();
-  }
-
   let codeOpen = $state(false);
   let codeLang = $state<CodeLang>('curl');
-  const codeSnippet = $derived(codeOpen ? generateCode(draft, codeLang) : '');
 
   let importOpen = $state(false);
 
@@ -783,7 +779,7 @@
       { label: 'Generate code…', icon: 'function', action: () => (codeOpen = true) },
       { label: 'Import from curl…', icon: 'download', action: () => (importOpen = true) },
       { separator: true },
-      { label: 'Session variables…', icon: 'key', action: () => (varsOpen = true) },
+      { label: 'Session variables…', icon: 'key', action: () => (sessionModal = 'variables') },
       { label: 'Cookie jar…', icon: 'archive', action: openCookies },
     ];
     if (saved && canEdit) items.push({ separator: true }, { label: 'Delete request…', icon: 'trash', danger: true, action: () => void deleteSaved() });
@@ -924,6 +920,7 @@
         {/if}
         {#if grpcServices.length > 0}
           <select class="input grpc-method" value={draft.grpc_method} onchange={(e) => onGrpcMethodChange((e.currentTarget as HTMLSelectElement).value)} aria-label="gRPC method">
+            {#if !draft.grpc_method}<option value="" disabled>Choose a method</option>{/if}
             {#each grpcServices as svc (svc.name)}
               <optgroup label={svc.name}>
                 {#each svc.methods as m (m.full)}
@@ -938,18 +935,35 @@
           <span class="dim-text">Method: <code>{draft.grpc_method}</code></span>
         {/if}
       </div>
+      {#if methodChanges}
+        <details class="gql-schema">
+          <summary>{methodChanges.length ? `${methodChanges.length} changes since the last method list` : 'Method list unchanged'}</summary>
+          {#each methodChanges as change (change.path)}
+            <p class="tab-help"><code>{change.path}</code> · {change.change}</p>
+          {/each}
+        </details>
+      {/if}
     </div>
   {/if}
 
   {#if draft.kind === 'websocket'}<p class="tab-help">WebSocket connections support query parameters, headers, auth and a connection timeout. They can’t send a body, use an SSH tunnel, follow redirects or skip TLS verification.</p>{/if}
   {#if isStreaming && scriptCount}<p class="tab-help">Scripts only run for HTTP requests; this streaming connection ignores them.</p>{/if}
 
+  {#if conflict || draft.auth_override}
+    <div class="env-mismatch" role="note">
+      <span>
+        {#if draft.auth_override}On import, request auth ({draft.auth_override.request}) overrode collection auth ({draft.auth_override.collection}).{/if}
+        {conflict}
+      </span>
+      <button class="btn small" onclick={() => tab = 'auth'}>Review auth</button>
+    </div>
+  {/if}
   <Tabs label="Request parts" {tabs} value={tab} onchange={(id) => (tab = id)} idBase="api-req" />
 
   <div class="tabbody" role="tabpanel" id="api-req-panel-{tab}" aria-labelledby="api-req-tab-{tab}">
     {#if tab === 'params'}
       <RequestFields which="query" rows={draft.query} onchange={rows => { editingUrl = null; setField('query', rows); }} />
-      {#if draft.query.length > 0}<p class="tab-help">Only checked parameters with a name are included in the URL.</p>{/if}
+      {#if draft.query.length > 0}<p class="tab-help">Checked parameters are included. Pasted flags and empty keys keep their original spelling.</p>{/if}
       {#if draft.url.trim() && sentUrl !== draft.url.trim()}
         <div class="full-url">
           <div class="full-url-head">
@@ -975,6 +989,7 @@
         </div>
       {/if}
     {:else if tab === 'body' && draft.kind === 'grpc'}
+      {#if draft.proto?.trim()}<GrpcValidation />{/if}
       <div class="bodybar">
         <span class="tab-help inline">The request message, as JSON.</span>
         <span class="grow"></span>
@@ -984,11 +999,13 @@
         <button type="button" class="btn ghost small" onclick={minifyJson} title="Minify JSON">Minify</button>
         <button type="button" class="btn ghost small" onclick={beautify}>Format JSON</button>
       </div>
-      {#if jsonSyntaxError}<p class="json-err mono">{jsonSyntaxError}</p>{/if}
+      {#if draft.body}
+        <LazyMount lazy={JsonDiagnostic} what="JSON diagnostics" quiet props={{body: draft.body, locateSyntaxError}} />
+      {/if}
       {#if compact}
-        <textarea dir="ltr" class="input body-area mono" aria-label="Request message" value={draft.body} oninput={(e) => setField('body', (e.currentTarget as HTMLTextAreaElement).value)} placeholder={'{ }'} spellcheck="false"></textarea>
+        <textarea bind:this={compactBody} dir="ltr" class="input body-area mono" aria-label="Request message" value={draft.body} oninput={(e) => setField('body', (e.currentTarget as HTMLTextAreaElement).value)} placeholder={'{ }'} spellcheck="false"></textarea>
       {:else}
-        <div class="body-editor"><LazyCodeEditor lsp={false} wrap highlightLineLimit={LONG_LINE_PLAIN} path="message.json" content={draft.body} root={ws.current?.root_path ?? ''} language="json" readOnly={false} onchange={(v) => setField('body', v)} /></div>
+        <div class="body-editor"><LazyCodeEditor bind:this={bodyEditor} lsp={false} wrap highlightLineLimit={LONG_LINE_PLAIN} path="message.json" content={draft.body} root={ws.current?.root_path ?? ''} language="json" readOnly={false} onchange={(v) => setField('body', v)} /></div>
       {/if}
     {:else if tab === 'body'}
       <div class="bodybar">
@@ -1015,10 +1032,13 @@
         {/if}
       </div>
       <p class="tab-help">{BODY_CHOICES.find((c) => c.id === bodyChoice)?.help}</p>
-      {#if jsonSyntaxError}<p class="json-err mono">{jsonSyntaxError}</p>{/if}
+      {#if draft.body_mode === 'json' && draft.body}
+        <LazyMount lazy={JsonDiagnostic} what="JSON diagnostics" quiet props={{body: draft.body, locateSyntaxError}} />
+      {/if}
       {#if draft.body_mode === 'none'}
         <!-- nothing to edit -->
       {:else if formActive}
+        {#if multipartActive}<MultipartChanges rows={formRows} />{/if}
         <div class="kv-list">
           <div class="kv-head" aria-hidden="true"><span>Key</span>{#if multipartActive}<span class="kv-type-h">Type</span>{/if}<span>Value</span><span class="kv-x-h"></span></div>
           {#each formRows as row, i (row.id)}
@@ -1044,7 +1064,7 @@
           <button class="btn small ghost add-row" onclick={addFormRow}><Icon name="plus" size={12} />Add field</button>
         </div>
       {:else if compact}
-        <textarea dir="ltr" class="input body-area mono" aria-label="Request body" value={draft.body} oninput={(e) => setField('body', (e.currentTarget as HTMLTextAreaElement).value)}
+        <textarea bind:this={compactBody} dir="ltr" class="input body-area mono" aria-label="Request body" value={draft.body} oninput={(e) => setField('body', (e.currentTarget as HTMLTextAreaElement).value)}
           placeholder={draft.body_mode === 'json' ? '{ "name": "value" }' : draft.body_mode === 'graphql' ? 'query { viewer { id } }' : 'Hello, world'} spellcheck="false"></textarea>
       {:else if draft.body_mode === 'graphql'}
         <div class="gql-bar">
@@ -1056,7 +1076,7 @@
         </div>
         <div class="body-editor gql-query"><LazyCodeEditor lsp={false} path="query.graphql" content={draft.body} root={ws.current?.root_path ?? ''} language="" readOnly={false} onchange={(v) => setField('body', v)} /></div>
         <div class="gql-bar"><span class="sub-label">Variables (JSON)</span></div>
-        <div class="body-editor gql-vars"><LazyCodeEditor lsp={false} wrap highlightLineLimit={LONG_LINE_PLAIN} path="variables.json" content={draft.graphql_variables ?? ''} root={ws.current?.root_path ?? ''} language="json" readOnly={false} onchange={(v) => setField('graphql_variables', v)} /></div>
+        <div class="body-editor gql-vars"><LazyCodeEditor bind:this={bodyEditor} lsp={false} wrap highlightLineLimit={LONG_LINE_PLAIN} path="variables.json" content={draft.graphql_variables ?? ''} root={ws.current?.root_path ?? ''} language="json" readOnly={false} onchange={(v) => setField('graphql_variables', v)} /></div>
         {#if apiClient.graphqlSchema}
           <div class="gql-schema">
             <div class="sub-label">Schema: {apiClient.graphqlSchema.length} types</div>
@@ -1070,7 +1090,7 @@
         {/if}
       {:else}
         <div class="body-editor">
-          <LazyCodeEditor lsp={false} wrap highlightLineLimit={LONG_LINE_PLAIN} path={editorPath} content={draft.body} root={ws.current?.root_path ?? ''} language={editorLang} readOnly={false} onchange={(v) => setField('body', v)} />
+          <LazyCodeEditor bind:this={bodyEditor} lsp={false} wrap highlightLineLimit={LONG_LINE_PLAIN} path={editorPath} content={draft.body} root={ws.current?.root_path ?? ''} language={editorLang} readOnly={false} onchange={(v) => setField('body', v)} />
         </div>
       {/if}
     {:else if tab === 'auth'}
@@ -1281,72 +1301,14 @@
 {/if}
 
 {#if codeOpen}
-  <Modal title="Generate code" width={640} onclose={() => (codeOpen = false)}>
-    <div class="code-head">
-      <p class="tab-help">This request as code you can paste into a script. Stored secrets appear as <code>***</code>.</p>
-      <select class="input" value={codeLang} onchange={(e) => (codeLang = (e.currentTarget as HTMLSelectElement).value as CodeLang)} aria-label="Language">
-        {#each CODE_LANGS as l (l.id)}<option value={l.id}>{l.label}</option>{/each}
-      </select>
-    </div>
-    <pre class="code-snippet mono" dir="ltr">{codeSnippet}</pre>
-    {#snippet footer()}
-      <button class="btn" onclick={() => (codeOpen = false)}>Close</button>
-      <button class="btn primary" onclick={() => void copyApiText(codeSnippet, 'code')}><Icon name="copy" size={13} />Copy code</button>
-    {/snippet}
-  </Modal>
+  <LazyMount lazy={GenerateCode} what="code generation" quiet onerror={() => codeOpen = false}>
+    {#snippet children(Dialog)}<Dialog {draft} bind:codeLang onclose={() => codeOpen = false} />{/snippet}
+  </LazyMount>
 {/if}
 
-{#if cookiesOpen}
-  <Modal title="Cookie jar" width={620} onclose={() => (cookiesOpen = false)}>
-    <p class="tab-help">Cookies that responses set. Otto sends them back on later requests to the same site, like a browser. They’re kept in memory until the daemon restarts.</p>
-    <LoadState
-      what="cookies"
-      variant="compact"
-      loading={apiClient.cookiesLoading}
-      error={apiClient.cookiesError}
-      empty={apiClient.cookies.length === 0}
-      onretry={() => void apiClient.loadCookies()}
-    >
-      {#snippet emptyView()}<p class="dim-text">No cookies yet.</p>{/snippet}
-      <table class="cookie-table">
-        <thead><tr><th>Site</th><th>Name</th><th>Value</th></tr></thead>
-        <tbody>
-          {#each apiClient.cookies as c (`${c.domain}|${c.path}|${c.name}`)}
-            <tr><td class="mono">{c.domain}</td><td class="mono">{c.name}</td><td class="mono cookie-val" title={c.value}>{c.value}</td></tr>
-          {/each}
-        </tbody>
-      </table>
-    </LoadState>
-    {#snippet footer()}
-      <button class="btn danger" onclick={clearCookies} disabled={apiClient.cookies.length === 0}>Clear cookies…</button>
-      <span class="grow"></span>
-      <button class="btn" onclick={() => void apiClient.loadCookies()}>Refresh</button>
-      <button class="btn primary" onclick={() => (cookiesOpen = false)}>Done</button>
-    {/snippet}
-  </Modal>
-{/if}
-
-{#if varsOpen}
-  <Modal title="Session variables" width={560} onclose={() => (varsOpen = false)}>
-    <p class="tab-help">Temporary values for this session only. They override the environment’s values of the same name and are cleared when Otto restarts. Scripts set them with <code>pm.environment.set()</code>.</p>
-    <div class="kv-list">
-      {#each varEntries as [k, v] (k)}
-        <div class="kv-row">
-          <input dir="ltr" class="input kv-key mono" aria-label="Variable name" value={k} onchange={(e) => { e.currentTarget.value = apiClient.renameRuntimeVar(k, e.currentTarget.value); }} />
-          <input dir="ltr" class="input kv-val mono" aria-label="Value of {k}" value={v} oninput={(e) => apiClient.setRuntimeVar(k, (e.currentTarget as HTMLInputElement).value)} />
-          <button class="icon-btn" title="Remove variable" aria-label="Remove variable" onclick={() => apiClient.removeRuntimeVar(k)}><Icon name="x" size={12} /></button>
-        </div>
-      {/each}
-      <div class="kv-row">
-        <input dir="ltr" class="input kv-key mono" placeholder="base_url" aria-label="New variable name" bind:value={newVarKey} onkeydown={(e) => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) addVar(); }} />
-        <input dir="ltr" class="input kv-val mono" placeholder="https://api.example.com" aria-label="New variable value" bind:value={newVarVal} onkeydown={(e) => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) addVar(); }} />
-        <button class="icon-btn" title="Add variable" aria-label="Add variable" onclick={addVar}><Icon name="plus" size={12} /></button>
-      </div>
-    </div>
-    {#snippet footer()}
-      <button class="btn primary" onclick={() => (varsOpen = false)}>Done</button>
-    {/snippet}
-  </Modal>
+{#if sessionModal}
+  <LazyMount lazy={SessionModal} what={sessionModal === 'cookies' ? 'the cookie jar' : 'session variables'} quiet
+    onerror={() => sessionModal = null} props={{ kind: sessionModal, onclose: () => sessionModal = null }} />
 {/if}
 
 <style>
@@ -1415,7 +1377,6 @@
   .compact .body-editor { height: 160px; }
   .auth { display: flex; flex-direction: column; gap: 8px; }
   .field-error { display: block; margin: 2px 0 0; font-size: var(--fs-s); color: var(--danger); }
-  .json-err { margin: 0; padding: 4px 8px; border-radius: var(--radius-s); background: var(--danger-soft); color: var(--danger); font-size: var(--fs-xs); }
   .env-mismatch { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 10px; border-radius: var(--radius-s); border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent); background: var(--warning-soft); color: var(--text); font-size: var(--fs-xs); }
   .env-mismatch :global(svg) { color: var(--warning); flex-shrink: 0; }
   .env-mismatch > span { flex: 1; min-width: 0; }
@@ -1445,12 +1406,6 @@
   .set-select { min-width: 200px; max-width: 300px; }
   .set-unit { font-size: var(--fs-xs); color: var(--text-dim); }
   .ws-setting .section-title { margin: 6px 0 8px; }
-  .code-head { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 8px; }
-  .code-head .tab-help { flex: 1; }
-  .code-snippet { margin: 0; max-height: 360px; overflow: auto; white-space: pre; line-height: 1.5; padding: 10px; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-s); color: var(--text); user-select: text; }
-  .cookie-table { width: 100%; border-collapse: collapse; font-size: var(--fs-s); margin-top: 8px; }
-  .cookie-table th { text-align: start; color: var(--text-dim); font-weight: 600; font-size: var(--fs-xs); padding: 4px 6px; border-bottom: 1px solid var(--border); }
-  .cookie-table td { padding: 4px 6px; border-bottom: 1px solid var(--border); max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   @container (max-width: 560px) {
     .kv-key, .kv-val { flex: 1 1 0; min-width: 0; }
     .kv-head > span:not(.kv-type-h):not(.kv-x-h) { flex: 1 1 0; min-width: 0; }

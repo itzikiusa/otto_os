@@ -4,6 +4,7 @@
 
 import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
 import { ide, type IdeOpenTab } from '../ideStore.svelte';
+import { isScratchesRoot } from '../shell/ideScratches.svelte';
 import { flushAutoLocalHistorySnapshot, toggleFormatOnSave } from './ideEditorStoreBridge.svelte';
 import { isCppHeaderOrSourcePath } from './ideHeaderSwitch';
 import { ideEditorActionsFor } from './ideStatusModel';
@@ -129,6 +130,53 @@ export function ideEditorMoreRows(c: IdeEditorMoreCtx, appearance: MenuItem[]): 
         window.dispatchEvent(new CustomEvent('otto:ide-open-local-history', { detail: { path: c.tab.path } }));
       },
     },
+    {
+      label: 'Editor insights…',
+      icon: 'info',
+      action: () => {
+        void import('./ideEditingInsightsState.svelte').then((m) => m.ideEditingInsights.open('overview'));
+      },
+    },
+    {
+      label: 'Save named selection…',
+      icon: 'tag',
+      action: () => {
+        void Promise.all([
+          import('../../../lib/confirm.svelte'),
+          import('./ideEditingInsightsState.svelte'),
+        ]).then(async ([{ confirmer }, { ideEditingInsights }]) => {
+          const line = Math.max(1, ide.cursorInfo.line || 1);
+          const col = Math.max(1, ide.cursorInfo.col || 1);
+          const label = await confirmer.promptText('Name for this selection (follows file renames):', {
+            title: 'Save named selection',
+            confirmLabel: 'Save',
+            initial: `${c.tab.name}:${line}`,
+          });
+          if (!label?.trim()) return;
+          const doc = ide.getBuffer(c.tab.path);
+          const selText = doc.split('\n')[line - 1] ?? '';
+          ideEditingInsights.saveNamedSelection({
+            name: label.trim(),
+            path: c.tab.path,
+            documentText: doc,
+            fromLine: line,
+            fromCol: col,
+            toLine: line,
+            toCol: col + selText.length,
+            selectedText: selText,
+          });
+        });
+      },
+    },
+    ...(ide.target.kind === 'local' && isScratchesRoot(ide.target.root)
+      ? [{
+          label: 'Promote scratch to project…',
+          icon: 'share' as const,
+          action: () => {
+            void import('./ideEditingInsightsState.svelte').then((m) => m.ideEditingInsights.openScratchPromote(c.tab.path));
+          },
+        }]
+      : []),
     { label: 'Send to', icon: 'share', children: sendToItems(c.tab, c.onsendsession) },
     { separator: true },
     { label: 'Appearance', icon: 'palette', children: appearance },

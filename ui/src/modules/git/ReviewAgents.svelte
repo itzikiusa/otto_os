@@ -27,11 +27,13 @@
      *  summarizer — hiding the summarizer when done left a wiped run (agents
      *  done, 0 comments) with nothing to inspect or retry. */
     view: 'running' | 'done';
+    /** Owning workspace of the reviewed repository (bound instead of ws.currentId). */
+    workspaceId?: string;
     /** Called after a successful retry with the refreshed review, so the parent
      *  can update its state and resume polling. */
     onretried?: (review: Review) => void;
   }
-  let { review, view, onretried }: Props = $props();
+  let { review, view, workspaceId = '', onretried }: Props = $props();
 
   const rows = $derived(review.agents);
   // The summarizer is the last entry; it retries via its own endpoint (below).
@@ -215,7 +217,7 @@
           <div class="rp-thread">
             <ThreadView
               sessionId={sid}
-              workspaceId={ws.currentId ?? ''}
+              workspaceId={workspaceId || ws.currentId || ''}
               readOnly
               hideEmbedBarWhenUnlinked
               onunavailable={() => (removedThreads = new Set([...removedThreads, sid]))}

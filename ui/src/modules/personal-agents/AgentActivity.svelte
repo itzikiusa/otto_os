@@ -15,6 +15,12 @@
   import { openAgentSession } from '../../lib/openAgentSession';
   import { personalAgents } from '../../lib/stores/personalAgents.svelte';
   import { router } from '../../lib/router.svelte';
+  import FolderPicker from '../../lib/components/FolderPicker.svelte';
+  import { ws } from '../../lib/stores/workspace.svelte';
+  import { toasts } from '../../lib/toast.svelte';
+  import { copyText } from '../../lib/clipboard';
+  import { runtimeDrafts } from '../../lib/stores/runtimeDrafts.svelte';
+  import { replacementDraft, stageReplacement } from './attachmentReplacement';
   import { confirmer } from '../../lib/confirm.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { toastError } from '../../lib/toastError';
@@ -196,6 +202,59 @@
   let deciding = $state<string | null>(null);
   let decidingAs = $state<'approve' | 'deny' | null>(null);
   let stopping = $state(false);
+  let picker = $state<McpApproval | null>(null);
+  let replacement = $state<{agent: string; workspace: string; chat: string; text: string} | null>(null);
+  function openReplacement() {
+    const request = replacement;
+    const agent = personalAgents.agent(agentId);
+    if (!request || !agent || agent.workspace_id !== ws.currentId || !agent.chat_session_id
+      || !runtimeDrafts.held(agent.chat_session_id)
+      || !stageReplacement(request, {agent: agent.id, workspace: agent.workspace_id, chat: agent.chat_session_id}, runtimeDrafts.for(agent.chat_session_id))) {
+      toasts.warn('The chat changed or already has a draft. Copy this request to review it separately.');
+      return;
+    }
+    replacement = null;
+    router.go(`personal-agents/${agent.id}`);
+  }
+
+  async function chooseReplacement(path: string) {
+    const approval = picker;
+    picker = null;
+    const workspace = ws.current;
+    const agent = agentId;
+    const chat = personalAgents.agent(agent)?.chat_session_id ?? '';
+    if (!approval || !workspace || deciding) return;
+    const draft = replacementDraft(approval, workspace.id, workspace.root_path, path);
+    if (!draft) {
+      toasts.warn('Choose a different file in this workspace. The original request must still show the complete Slack destination.');
+      return;
+    }
+    const target = draft.arguments;
+    if (!await confirmer.ask(
+      `Decline the original upload by ${agentName} and draft ${path} for ${target.team} · ${target.channel}${target.thread_ts ? ' · thread ' + target.thread_ts : ''} as ${draft.sender}? The original comment is omitted. Nothing is sent. The new file requires a separate approval.`,
+      {title: 'Replace Slack attachment?', confirmLabel: 'Decline and draft replacement'})) return;
+    if (agent !== agentId || workspace.id !== ws.currentId || deciding || !waiting.some(a => a.approval_id === approval.id)) return;
+    deciding = approval.id;
+    decidingAs = 'deny';
+    try {
+      const result = await mcpCpApi.cpDecide(approval.id, {approved: false, note: 'Attachment declined. Replacement requires fresh approval.'});
+      if (result.status !== 'denied' || agent !== agentId || workspace.id !== ws.currentId) return;
+      const text = `Request a new approval from Slack member ${draft.sender}. Use ${draft.tool} with ${JSON.stringify(target)}. Stop if the account or recipient differs.`;
+      replacement = {agent, workspace: workspace.id, chat, text};
+      await load();
+    } catch (e) {
+      toastError('Couldn’t replace the attachment', e);
+    } finally {
+      deciding = null;
+      decidingAs = null;
+    }
+  }
+
+  async function copyDraft(text: string) {
+    if (await copyText(text)) toasts.info('Replacement request copied');
+    else toasts.warn('Select and copy the request manually.');
+  }
+
 
   /** `slack_post` → "Slack post": tool ids stay out of the primary text. */
   const toolName = (tool: string): string => tool.replace(/^otto\./, '').replace(/[_.]+/g, ' ').replace(/^./, (c) => c.toUpperCase());
@@ -261,6 +320,17 @@
       {:else}
         <p class="muted">Idle — no run in progress.</p>
       {/if}
+      {#if replacement && replacement.agent === agentId && replacement.workspace === ws.currentId}
+        {@const draft = replacement.text}
+        <h3>Unsent replacement for {agentName}</h3>
+        <p class="detail">Original declined. Review this draft in the agent conversation before requesting a fresh approval.</p>
+        <pre class="args" dir="ltr">{draft}</pre>
+        {#if replacement.chat}
+          <button class="btn small" type="button" onclick={openReplacement}>Review in {agentName}’s chat</button>
+        {/if}
+        <button class="btn small ghost" type="button" onclick={() => copyDraft(draft)}>Copy request</button>
+        <button class="btn small ghost" type="button" onclick={() => replacement = null}>Dismiss</button>
+      {/if}
       {#if waiting.length > 0}
         <h3>Waiting for you</h3>
         <ul class="list">
@@ -290,6 +360,9 @@
                     ondeny={(reason) => void decide(a, false, reason)}
                   >
                     {#snippet extra()}
+                      {#if full && full.workspace_id === ws.currentId && toolName(a.tool) === 'Slack upload file'}
+                        <button class="link" type="button" disabled={!!deciding} onclick={() => picker = full}>Replace attachment…</button>
+                      {/if}
                       <button class="link" onclick={() => router.go('mcp/activity')}>Open approval</button>
                     {/snippet}
                   </ApprovalActions>
@@ -334,6 +407,10 @@
     </section>
   {/if}
 </LoadState>
+
+{#if picker && ws.current && ws.currentId === picker.workspace_id}
+  <FolderPicker title="Choose replacement in this workspace" start={ws.current.root_path} files onpick={chooseReplacement} onclose={() => picker = null} />
+{/if}
 
 <style>
   .pa-panel { border: 1px solid var(--border); background: var(--surface); border-radius: var(--radius-m); padding: 12px 14px; color: var(--text); min-width: 0; margin-bottom: 12px; }

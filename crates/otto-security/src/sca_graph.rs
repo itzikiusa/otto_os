@@ -20,6 +20,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::report::text;
 use crate::{Check, Finding, ReachState, ReachStep, Reachability};
@@ -78,6 +79,17 @@ pub struct DependencyPath {
     pub is_direct: bool,
 }
 
+/// A distinct packaged copy of a dependency resolved in a lockfile graph,
+/// together with its lockfile location and all root-to-copy dependency paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackagedCopy {
+    pub node: PackageNode,
+    /// Ecosystem-specific install path inside the lockfile (e.g. `node_modules/pkg-b/node_modules/lodash`).
+    pub packaged_location: Option<String>,
+    /// Distinct simple dependency paths reaching this exact packaged copy.
+    pub paths: Vec<DependencyPath>,
+}
+
 /// Summary metrics returned by [`enrich_sca_findings`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScaEnrichStats {
@@ -96,6 +108,7 @@ pub struct LockfileGraph {
     pub edges: Vec<Vec<usize>>,
     pub roots: Vec<usize>,
     by_name: HashMap<String, Vec<usize>>,
+    install_locations: Vec<Option<String>>,
 }
 
 impl LockfileGraph {
@@ -107,6 +120,7 @@ impl LockfileGraph {
             edges: Vec::new(),
             roots: Vec::new(),
             by_name: HashMap::new(),
+            install_locations: Vec::new(),
         }
     }
 
@@ -137,6 +151,7 @@ impl LockfileGraph {
             is_direct,
         });
         self.edges.push(Vec::new());
+        self.install_locations.push(None);
         if !key.is_empty() {
             self.by_name.entry(key).or_default().push(id);
         }
@@ -359,6 +374,183 @@ impl LockfileGraph {
         })
     }
 
+    /// Return every packaged copy of `pkg_name` present in this lockfile graph,
+    /// along with up to `max_paths_per_copy` distinct simple installation paths
+    /// from workspace roots to each copy.
+    pub fn packaged_copies(&self, pkg_name: &str, max_paths_per_copy: usize) -> Vec<PackagedCopy> {
+        let targets = self.find_target_nodes(pkg_name, None);
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        let max_paths = max_paths_per_copy.max(1);
+
+        // Build reverse adjacency list so we can enumerate all simple root->target
+        // paths cleanly without scanning irrelevant branches of large lockfiles.
+        let mut reverse_edges: Vec<Vec<usize>> = vec![Vec::new(); self.nodes.len()];
+        for (from, adj) in self.edges.iter().enumerate() {
+            for &to in adj {
+                if to < reverse_edges.len() {
+                    reverse_edges[to].push(from);
+                }
+            }
+        }
+        let root_set: HashSet<usize> = self.roots.iter().copied().collect();
+
+        let mut copies = Vec::with_capacity(targets.len());
+        for target_id in targets {
+            let mut chains: Vec<Vec<usize>> = Vec::new();
+            let mut stack: Vec<(usize, Vec<usize>)> = vec![(target_id, vec![target_id])];
+            while let Some((cur, path_rev)) = stack.pop() {
+                if chains.len() >= max_paths {
+                    break;
+                }
+                if root_set.contains(&cur) {
+                    let mut fwd = path_rev;
+                    fwd.reverse();
+                    chains.push(fwd);
+                    continue;
+                }
+                if path_rev.len() >= MAX_CHAIN_STEPS {
+                    continue;
+                }
+                for &prev in &reverse_edges[cur] {
+                    if !path_rev.contains(&prev) {
+                        let mut next_path = path_rev.clone();
+                        next_path.push(prev);
+                        stack.push((prev, next_path));
+                    }
+                }
+            }
+
+            let mut paths = Vec::new();
+            let mut seen_labels = HashSet::new();
+            for chain_ids in chains {
+                let start_idx = chain_ids
+                    .iter()
+                    .rposition(|&id| self.nodes[id].is_root)
+                    .unwrap_or(0);
+                let trimmed = &chain_ids[start_idx..];
+                let nodes: Vec<PackageNode> =
+                    trimmed.iter().map(|&id| self.nodes[id].clone()).collect();
+                if nodes.is_empty() {
+                    continue;
+                }
+                let target_node = nodes.last().expect("non-empty path");
+                let target_line = target_node.line;
+                let direct_parent = if nodes.len() >= 3 {
+                    nodes
+                        .iter()
+                        .take(nodes.len() - 1)
+                        .find(|n| !n.is_root)
+                        .cloned()
+                } else {
+                    None
+                };
+                let is_direct = direct_parent.is_none() && target_node.is_direct;
+                let chain_label =
+                    if self.ecosystem == LockfileEcosystem::Go && !is_direct && nodes.len() == 2 {
+                        format!("{} -> (indirect) -> {}", nodes[0].label(), nodes[1].label())
+                    } else {
+                        nodes
+                            .iter()
+                            .map(PackageNode::label)
+                            .collect::<Vec<_>>()
+                            .join(" -> ")
+                    };
+                if seen_labels.insert(chain_label.clone()) {
+                    paths.push(DependencyPath {
+                        nodes,
+                        chain_label,
+                        direct_parent,
+                        target_line,
+                        is_direct,
+                    });
+                }
+            }
+            paths.sort_by(|a, b| {
+                a.nodes
+                    .len()
+                    .cmp(&b.nodes.len())
+                    .then_with(|| a.chain_label.cmp(&b.chain_label))
+            });
+            if paths.is_empty() {
+                let node = self.nodes[target_id].clone();
+                let chain_label = node.label();
+                let target_line = node.line;
+                let is_direct = node.is_direct;
+                paths.push(DependencyPath {
+                    nodes: vec![node],
+                    chain_label,
+                    direct_parent: None,
+                    target_line,
+                    is_direct,
+                });
+            }
+
+            copies.push(PackagedCopy {
+                node: self.nodes[target_id].clone(),
+                packaged_location: self.install_locations.get(target_id).cloned().flatten(),
+                paths,
+            });
+        }
+
+        copies.sort_by(|a, b| {
+            a.node
+                .version
+                .cmp(&b.node.version)
+                .then_with(|| a.packaged_location.cmp(&b.packaged_location))
+                .then_with(|| a.node.line.cmp(&b.node.line))
+        });
+        copies
+    }
+
+    /// Deterministic SHA-256 digest of the canonicalized dependency graph
+    /// (ecosystem, lockfile path, sorted package nodes with versions and
+    /// install locations, and sorted dependency edges).
+    pub fn canonical_graph_digest(&self) -> String {
+        let node_desc = |id: usize| -> String {
+            let n = &self.nodes[id];
+            let loc = self
+                .install_locations
+                .get(id)
+                .and_then(|o| o.as_deref())
+                .unwrap_or("");
+            format!(
+                "{}|{}|{}|{}|{}",
+                n.name.to_ascii_lowercase(),
+                n.version,
+                loc,
+                u8::from(n.is_root),
+                u8::from(n.is_direct)
+            )
+        };
+        let mut node_rows: Vec<String> = (0..self.nodes.len()).map(node_desc).collect();
+        node_rows.sort();
+        let mut edge_rows: Vec<String> = Vec::new();
+        for (from, adj) in self.edges.iter().enumerate() {
+            let f = node_desc(from);
+            for &to in adj {
+                edge_rows.push(format!("{f}=>{}", node_desc(to)));
+            }
+        }
+        edge_rows.sort();
+
+        let mut hasher = Sha256::new();
+        hasher.update(
+            format!("{:?}\0{}\0nodes\0", self.ecosystem, self.lockfile_rel_path).as_bytes(),
+        );
+        for row in &node_rows {
+            hasher.update(row.as_bytes());
+            hasher.update(b"\n");
+        }
+        hasher.update(b"edges\0");
+        for row in &edge_rows {
+            hasher.update(row.as_bytes());
+            hasher.update(b"\n");
+        }
+        hex::encode(hasher.finalize())
+    }
+
     // -----------------------------------------------------------------------
     // 1. Cargo.lock (v3 & v4)
     // -----------------------------------------------------------------------
@@ -549,6 +741,9 @@ impl LockfileGraph {
                     .to_owned();
                 let line = line_map.get(pkg_key.as_str()).copied();
                 let id = graph.add_node(name, version, line, is_root, false);
+                if !pkg_key.is_empty() {
+                    graph.install_locations[id] = Some(pkg_key.clone());
+                }
                 key_to_id.insert(pkg_key.clone(), id);
                 entries.push((pkg_key.as_str(), obj));
             }
@@ -1822,7 +2017,7 @@ pub fn format_upgrade_guidance(
     text(&raw, MAX_FIX_LEN)
 }
 
-fn lockfile_kind_for_name(file_name: &str) -> Option<LockfileEcosystem> {
+pub(crate) fn lockfile_kind_for_name(file_name: &str) -> Option<LockfileEcosystem> {
     let lower = file_name.to_ascii_lowercase();
     if lower == "cargo.lock" {
         Some(LockfileEcosystem::Cargo)
@@ -1873,7 +2068,7 @@ fn contained_regular_file(
     Some((file_canon, sym_meta))
 }
 
-fn safe_read_contained_lockfile(root_canon: &Path, abs_path: &Path) -> Option<String> {
+pub(crate) fn safe_read_contained_lockfile(root_canon: &Path, abs_path: &Path) -> Option<String> {
     let (file_canon, sym_meta) = contained_regular_file(root_canon, abs_path)?;
     if sym_meta.len() == 0 || sym_meta.len() > MAX_LOCKFILE_BYTES {
         return None;
@@ -1948,7 +2143,7 @@ fn resolve_lockfile_for_finding(
     None
 }
 
-fn load_lockfile_graph(
+pub(crate) fn load_lockfile_graph(
     root_canon: &Path,
     rel_path: &str,
     abs_path: &Path,

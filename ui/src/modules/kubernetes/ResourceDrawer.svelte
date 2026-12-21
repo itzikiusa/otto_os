@@ -6,6 +6,11 @@
 </script>
 
 <script lang="ts">
+  import { resourceFacts } from './resourceFacts';
+  import { announceShown } from '../../lib/announce.svelte';
+  import { nowMinute } from '../../lib/stores/now.svelte';
+  import { accessWarning, scopeKey } from './investigation';
+  import Investigation from './Investigation.svelte';
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
@@ -31,7 +36,7 @@
   import { actionsFor } from './actions';
   import { isPending, pendingActionLabel } from './actionPending.svelte';
   import { clusterContext, kubectlDescribeCmd, kubectlExecCmd, kubectlGetCmd, kubectlLogsCmd } from './cliSnippet';
-  import { clipLongScalars, formatAge, formatBytes, formatMillicores, healthTone, kindDef, podContainers, rowAge } from './k8s-util';
+  import { clipLongScalars, healthTone, kindDef, podContainers } from './k8s-util';
   import { workloadKindFor } from './podHttp';
   import { resolveHttpWorkload, resolveRelatedResource, resolveWorkloadSelector, scaledDownPodStatus } from './resourceRelations';
   import { logsInstanceMismatchNote, parsePodDiagnostics, splitSelectorTerms } from './podDiagnostics';
@@ -467,23 +472,7 @@
 
   const actions = $derived(row ? actionsFor(kind, row).filter(a => a.id.startsWith('argocd_') ? resourceAccess.can('k8s_cluster', clusterId, actionOperation(a.id), 'kubernetes', 'edit') : canOperation(actionOperation(a.id))) : []);
 
-  /** Overview facts: normalized row fields first, then kind-specific extras. */
-  const facts = $derived.by(() => {
-    const out: [string, string][] = [];
-    if (!row) return out;
-    out.push(['Status', row.status]);
-    if (row.ready) out.push(['Ready', row.ready]);
-    if (row.restarts != null) out.push(['Restarts', String(row.restarts)]);
-    out.push(['Age', formatAge(rowAge(row))]);
-    if (row.node) out.push(['Node', row.node]);
-    if (row.ip) out.push(['IP', row.ip]);
-    if (row.cpu != null) out.push(['CPU', formatMillicores(row.cpu)]);
-    if (row.mem != null) out.push(['Memory', formatBytes(row.mem)]);
-    // Extras a fixed fact / section already covers.
-    const skip = new Set(['ready', 'selector', 'phase', 'key_count']);
-    for (const [k, v] of Object.entries(row.extra ?? {})) if (v && !skip.has(k)) out.push([k.replace(/_/g, ' '), v]);
-    return out;
-  });
+  const facts = $derived(resourceFacts(row));
 
   let runningReady = $state<number | null>(null);
   let refreshingList = false;
@@ -516,6 +505,9 @@
     <h2 class="dr-name" title={name}>{name}</h2>
     {#if row}<Badge tone={statusTone} label={podStatus ?? (kind === 'rollouts' && row.status === 'Healthy' ? 'Rollout Healthy' : row.status)} dot live={statusTone === 'info'} />{/if}
     {#if ns}<span class="dr-ns mono">{ns}</span>{/if}
+    {#if accessWarning(detail, nowMinute())}
+      <span class="dr-ns" use:announceShown={accessWarning(detail, nowMinute())}>{accessWarning(detail, nowMinute())}</span>
+    {/if}
   </div>
 
   <div class="dr-body" role="tabpanel" id="k8s-panel-{activeTab}" aria-labelledby="k8s-tab-{activeTab}">
@@ -526,6 +518,14 @@
             diag: podDiag, canLogs, onopenlogs: openPodLogs,
             onopenwarnings: () => ontab('events'), oncopy: (text: string, what: string) => void copyOrSay(text, what),
           }} />
+        {/if}
+        {#if ns && (isPod || selector || kind === 'hpas' || kind === 'services')}
+          {#key scopeKey({clusterId, ns, kind, name})}
+            <Investigation {clusterId} {ns} {name} {kind} {selector} {canLogs} {onopenresource} manifest={detail?.manifest} />
+          {/key}
+        {/if}
+        {#if kind === 'applications'}
+          <div class="ro-note">Sync, restart and other Argo actions require cluster-wide access and can affect the application’s destination namespace.</div>
         {/if}
         {#if kind === 'deployments' && row?.extra?.managed_by_rollout}
           <div class="ro-note" data-testid="k8s-rollout-managed-note">
@@ -654,7 +654,7 @@
     {:else if activeTab === 'terminal' && canExec}
       <LazyMount lazy={ExecLazy} what="the terminal" variant="panel" props={{ clusterId, ns, pod: name, containers, autoOpen: autoExec, onautoopened: onautoexec }} />
     {:else if activeTab === 'metrics' && canOperation('metrics')}
-      <LazyMount lazy={MetricsLazy} what="the metrics" variant="panel" props={{ clusterId, ns, pod: name, workload: httpWorkload?.name ?? '' }} />
+      <LazyMount lazy={MetricsLazy} what="the metrics" variant="panel" props={{ clusterId, ns, pod: name, manifest: detail?.manifest, workload: httpWorkload?.name ?? '' }} />
     {:else if activeTab === 'http' && canHttp}
       {#if detailLoading && !detail}<div class="pad"><Skeleton rows={4} height={22} /></div>
       {:else}

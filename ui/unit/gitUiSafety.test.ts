@@ -4,6 +4,7 @@ import { componentFunctions } from './componentFunctions.ts';
 import { deferred, loadSource } from './sourceHarness.ts';
 import { splitRemoteRef } from '../src/modules/git/refTracking.ts';
 import { editLines, editSeed, isCrlfBlock } from '../src/modules/git/conflictEdit.ts';
+import { executeBulkPostWithReconcile } from '../src/modules/git/reviewScopeHygiene.ts';
 import { alreadyOnPr } from '../src/modules/git/reviewPost.ts';
 import { carryViewState, carryViewed } from '../src/lib/diff/diff-viewstate.ts';
 import { ROW_KEY_SEP, buildFileRows } from '../src/lib/diff/diff-model.ts';
@@ -152,7 +153,16 @@ function createPrFixture(reply: Record<string, unknown>) {
     setInterval: () => 0,
     clearInterval: () => {},
     Date,
-    api: { post: async (url: string, body: Record<string, unknown>) => (posts.push({ url, body }), reply) },
+    draftingProvider: 'codex',
+    localRefs: [],
+    lastAgentDraftDesc: null,
+    lastAgentDraftHeadSha: '',
+    lastRefreshMerge: null,
+    draftTick: null,
+    api: {
+      bg: { get: async () => ({ local: [{ name: 'main', sha: '2222222' }, { name: 'feature-x', sha: '1111111' }] }) },
+      post: async (url: string, body: Record<string, unknown>) => (posts.push({ url, body }), reply),
+    },
     toasts: { warn: (t: string) => warns.push(t), info() {} },
     toastError() {},
     confirmer: { ask: async () => true },
@@ -164,9 +174,21 @@ test('Draft sends the selected Source as head and never re-points Source', async
   const f = createPrFixture({ title: 'T', description: 'D', source_branch: 'develop', target_branch: 'main' });
   const s = componentFunctions(git('CreatePr.svelte'), ['draftWithAgent'], f.state);
   await s.draftWithAgent();
-  assert.deepEqual({ ...f.posts[0].body }, { base: 'main', head: 'feature-x' });
+  assert.deepEqual({ ...f.posts[0].body }, {
+    base: 'main', head: 'feature-x', provider: 'codex', expected_head_sha: '1111111',
+  });
   assert.equal(s.source, 'feature-x', 'the PR head must stay what the user picked');
   assert.equal(f.warns.length, 1, 'a draft of another branch is called out');
+});
+
+test('Draft stops if the source branch disappeared before the refs refresh', async () => {
+  const f = createPrFixture({});
+  f.state.api.bg.get = async () => ({ local: [{ name: 'main', sha: '2222222' }] });
+  const s = componentFunctions(git('CreatePr.svelte'), ['draftWithAgent'], f.state);
+  await s.draftWithAgent();
+  assert.equal(f.posts.length, 0);
+  assert.deepEqual(f.warns, ['Source branch unavailable']);
+  assert.equal(s.drafting, false);
 });
 
 test('a draft landing after the sheet closed touches nothing', async () => {
@@ -208,7 +230,7 @@ test('the draft request is abortable: closing the sheet mid-draft stops the agen
   // The headless agent dies with its request (kill_on_drop); the sheet's unmount aborts it.
   const f = createPrFixture({ title: 'T', description: 'D', source_branch: 'feature-x' });
   let signal: AbortSignal | undefined;
-  f.state.api = { post: async (_u: string, _b: unknown, sig: AbortSignal) => ((signal = sig), { title: 'T', description: 'D', source_branch: 'feature-x' }) };
+  f.state.api = { ...f.state.api, post: async (_u: string, _b: unknown, sig: AbortSignal) => ((signal = sig), { title: 'T', description: 'D', source_branch: 'feature-x' }) };
   const s = componentFunctions(git('CreatePr.svelte'), ['draftWithAgent'], f.state);
   await s.draftWithAgent();
   assert.ok(signal && !signal.aborted);
@@ -255,7 +277,7 @@ test('a comment declined mid "Post all" is skipped', async () => {
       { id: 'b', state: 'draft', posted: false, body: 'b', path: null, line: null },
     ],
   };
-  const s = componentFunctions(git('ReviewPanel.svelte'), ['postAllDrafts', 'isPostable'], {
+  const s = componentFunctions(git('ReviewPanel.svelte'), ['postAllDrafts', 'isPostable', 'patchCommentInReview'], {
     editingAny: false,
     postingAll: false,
     review,
@@ -268,11 +290,18 @@ test('a comment declined mid "Post all" is skipped', async () => {
     postPlan: {},
     postConfirm: null,
     toasts: { success() {}, error() {}, warn() {} },
-    postComment: async (c: { id: string }) => {
-      posted.push(c.id);
-      // The user declines `b` while `a` posts.
-      review.comments = review.comments.map((x) => (x.id === 'b' ? { ...x, state: 'declined' } : x));
-      return true;
+    executeBulkPostWithReconcile,
+    anchorOverrides: {},
+    reviewedHeadSha: 'abc1234',
+    history: [],
+    api: {
+      post: async (path: string) => {
+        const id = path.split('/')[2];
+        posted.push(id);
+        // The user declines `b` while `a` posts.
+        review.comments = review.comments.map((x) => (x.id === 'b' ? { ...x, state: 'declined' } : x));
+        return { ...review.comments.find((c) => c.id === id), state: 'approved', posted: true };
+      },
     },
   });
   // The full-body confirm (PostCommentsConfirm) opens; answer "post them all".

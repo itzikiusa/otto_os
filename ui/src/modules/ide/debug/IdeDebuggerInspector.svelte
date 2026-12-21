@@ -3,7 +3,8 @@
   // (two list panes in the Debug tool window, on the shared rows).
   // Variables keep their expansion across steps (open state keyed by path and
   // re-applied after every stop) and mark values that changed since the last stop.
-  import { untrack, type Snippet } from 'svelte';
+  import { onMount, untrack, type Snippet } from 'svelte';
+  import Badge from '../../../lib/components/Badge.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import PaneDivider from '../../../lib/components/PaneDivider.svelte';
   import ListPane from '../../../lib/components/side/ListPane.svelte';
@@ -28,6 +29,18 @@
   import { activeThreadTitle, FRAMES_PANE, threadOptionLabel } from './ideDebugPanelModel';
   import { selectDebugThread } from './ideDebugThread';
   import { collectValues, reexpandOpenPaths, VarChangeTracker } from './ideVarTree';
+  import {
+    evaluateWatchPauseFreshness,
+    highlightBlockedLockOwners,
+    extractThreadLockReports,
+    type VariableSnapshotEntry,
+  } from '../ideRunDebugSession';
+  import {
+    getWatchMeta,
+    setWatchRetain,
+    subscribeWatchMeta,
+    toWatchExpressionItems,
+  } from './ideWatchMeta';
 
   interface Props {
     dbg: IdeDebugSessionSnapshot;
@@ -37,6 +50,13 @@
     quickEvalSlot?: Snippet;
     /** A phone: a frame's variables are pushed over the Frames list (bound: the panel hides its console with them). */
     phoneOpen?: boolean;
+    /** Callback exposing consecutive-stop variable snapshots to parent diagnostics (OT-17.11). */
+    onvardiffchange?: (payload: {
+      previousStopSeq: number;
+      currentStopSeq: number;
+      previousVariables: Record<string, VariableSnapshotEntry>;
+      currentVariables: Record<string, VariableSnapshotEntry>;
+    }) => void;
   }
 
   let {
@@ -46,6 +66,7 @@
     hasTrailingConsole,
     quickEvalSlot,
     phoneOpen = $bindable(false),
+    onvardiffchange,
   }: Props = $props();
 
   // Frames is a list pane (the shared list range, FRAMES_PANE); Variables keeps its own wider range. Old keys read once.
@@ -64,6 +85,39 @@
   let varFilter = $state('');
   let editingWatchId = $state<string | null>(null);
   let editingWatchDraft = $state('');
+  let watchMetaRev = $state(0);
+  function watchMetaForRow(id: string | undefined, expression: string) {
+    void watchMetaRev;
+    return getWatchMeta(id, expression);
+  }
+  onMount(() => subscribeWatchMeta(() => { watchMetaRev += 1; }));
+
+  // OT-17.12: derive blocked lock highlights from live threads & output.
+  const lockHighlights = $derived(
+    highlightBlockedLockOwners(extractThreadLockReports(dbg.threads, dbg.output)),
+  );
+  const lockOwnerByThreadId = $derived.by(() => {
+    const map = new Map<number, { ownerThreadId: number; ownerThreadName: string; lockLabel: string; deadlock: boolean }>();
+    for (const h of lockHighlights) {
+      for (const blockedId of h.blockedThreadIds) {
+        map.set(blockedId, {
+          ownerThreadId: h.ownerThreadId,
+          ownerThreadName: h.ownerThreadName,
+          lockLabel: h.lockLabel,
+          deadlock: h.partOfDeadlockCycle,
+        });
+      }
+    }
+    return map;
+  });
+
+  // OT-17.16: watch pause freshness annotations keyed by watch id.
+  const watchFreshnessById = $derived.by(() => {
+    void watchMetaRev;
+    const items = toWatchExpressionItems(ide.watches);
+    const list = evaluateWatchPauseFreshness(items, dbg.stop_seq ?? 0, dbg.active_frame_id ?? null);
+    return new Map(list.map((f) => [f.watchId, f]));
+  });
 
   const projectRootPrefixes = $derived(
     ide.projectRoots.map((r) => {
@@ -132,19 +186,42 @@
   // Values by `frame|path`, rotated into "previous" when the stop changes.
   const tracker = new VarChangeTracker();
   let lastTrackedStop = '';
+  let lastTrackedStopSeq = 0;
+  let prevStopSeq = 0;
   const visibleValues = $derived(collectValues(dbg.scopes, openScopes, openPaths, known));
   $effect(() => {
     const key = stopKey;
     const vals = visibleValues;
     const fn = frameName;
+    const curSeq = dbg.stop_seq ?? 0;
     if (!key) return;
     untrack(() => {
       const prefixed: Record<string, string> = {};
       for (const [p, v] of Object.entries(vals)) prefixed[`${fn}|${p}`] = v;
       tracker.observe(key, prefixed);
       if (lastTrackedStop !== key) {
+        if (lastTrackedStop && lastTrackedStopSeq > 0) prevStopSeq = lastTrackedStopSeq;
         lastTrackedStop = key;
+        lastTrackedStopSeq = curSeq;
         previousValues = tracker.previous;
+      }
+      if (onvardiffchange && prevStopSeq > 0) {
+        const toMap = (rec: Record<string, string>): Record<string, VariableSnapshotEntry> => {
+          const out: Record<string, VariableSnapshotEntry> = {};
+          for (const [k, v] of Object.entries(rec)) {
+            const label = k.includes('|') ? k.slice(k.indexOf('|') + 1) : k;
+            const cleanPath = label.split('␟').join('/');
+            const name = cleanPath.split('/').pop() ?? cleanPath;
+            out[cleanPath] = { name, value: v };
+          }
+          return out;
+        };
+        onvardiffchange({
+          previousStopSeq: prevStopSeq,
+          currentStopSeq: curSeq,
+          previousVariables: toMap(tracker.previous),
+          currentVariables: toMap(prefixed),
+        });
       }
     });
   });
@@ -152,6 +229,11 @@
   function isChanged(path: string, value: string): boolean {
     const k = `${frameName}|${path}`;
     return Object.prototype.hasOwnProperty.call(previousValues, k) && previousValues[k] !== value;
+  }
+
+  function previousValueFor(path: string): string | undefined {
+    const k = `${frameName}|${path}`;
+    return Object.prototype.hasOwnProperty.call(previousValues, k) ? previousValues[k] : undefined;
   }
 
   function setOpen(path: string, open: boolean): void {
@@ -182,7 +264,18 @@
     const ctx = { id: dbg.active_thread_id, reason: isPaused ? dbg.stopped_reason : null };
     // The thread only: the daemon picks that thread's top frame (a frame id of
     // the current thread does not exist on another one).
-    ctxMenu.show(e, dbg.threads.map((th) => ({ label: threadOptionLabel(th, ctx), checked: th.id === (dbg.active_thread_id ?? dbg.threads[0]?.id), action: () => void selectDebugThread(th.id) })), { filter: dbg.threads.length > 8, filterPlaceholder: 'Find a thread' });
+    ctxMenu.show(e, dbg.threads.map((th) => {
+      const lockInfo = lockOwnerByThreadId.get(th.id);
+      const baseLabel = threadOptionLabel(th, ctx);
+      const label = lockInfo
+        ? `${baseLabel} · blocked by #${lockInfo.ownerThreadId} (${lockInfo.ownerThreadName})`
+        : baseLabel;
+      return {
+        label,
+        checked: th.id === (dbg.active_thread_id ?? dbg.threads[0]?.id),
+        action: () => void selectDebugThread(th.id),
+      };
+    }), { filter: dbg.threads.length > 8, filterPlaceholder: 'Find a thread' });
   }
 
   function onAddWatch(e: SubmitEvent): void {
@@ -330,7 +423,7 @@
                   <div class="dbg-var-empty dim">No variables in {scope.name}</div>
                 {:else}
                   <div role="list" aria-label={`${scope.name} variables`}>
-                    <IdeVarRows vars={vars} root={scope.name} parentRef={scope.variables_reference} {openPaths} onsetopen={setOpen} changed={isChanged} filter={varFilter} depth={1} />
+                    <IdeVarRows vars={vars} root={scope.name} parentRef={scope.variables_reference} {openPaths} onsetopen={setOpen} changed={isChanged} previousValue={previousValueFor} filter={varFilter} depth={1} />
                   </div>
                 {/if}
               {/if}
@@ -356,7 +449,9 @@
                 </form>
               {/if}
               {#each ide.watches as w (w.id)}
-                <div class="side-row has-acts reveal-host">
+                {@const meta = watchMetaForRow(w.id, w.expression)}
+                {@const fresh = watchFreshnessById.get(w.id)}
+                <div class="side-row has-acts reveal-host" data-testid="ide-debug-watch-row">
                   {#if editingWatchId === w.id}
                     <form class="dbg-inline-form dbg-watch-edit-form" onsubmit={(e) => { e.preventDefault(); commitEditWatch(w); }}>
                       <input
@@ -370,11 +465,20 @@
                       />
                     </form>
                   {:else}
+                    <input
+                      type="checkbox"
+                      class="dbg-watch-retain"
+                      checked={meta.selectedToRetain}
+                      aria-label={`Retain watch ${w.expression} across debug restarts`}
+                      title={meta.selectedToRetain ? 'Retained across restarts (uncheck to clear on restart)' : 'Cleared on restart (check to retain)'}
+                      onchange={(e) => setWatchRetain(w.id, w.expression, (e.currentTarget as HTMLInputElement).checked)}
+                      data-testid="ide-watch-retain-toggle"
+                    />
                     <button
                       type="button"
                       class="side-row-main dbg-watch-main"
                       data-side-row
-                      title={`${w.error || w.value} (double-click to edit)`}
+                      title={`${w.error || w.value}${fresh?.badgeLabel ? ` (${fresh.badgeLabel})` : ''} (double-click to edit)`}
                       onclick={(e) => ctxMenu.showAt(e.currentTarget as HTMLElement, watchMenu(w))}
                       ondblclick={() => startEditWatch(w)}
                       oncontextmenu={(e) => { e.preventDefault(); ctxMenu.show(e, watchMenu(w)); }}
@@ -386,6 +490,12 @@
                         <span class="dbg-watch-err mono ellipsis" dir="ltr">{w.error}</span>
                       {:else}
                         <span class="dbg-var-val mono ellipsis" dir="ltr">{w.value}</span>
+                      {/if}
+                      {#if fresh?.badgeLabel}
+                        <Badge tone="warn" variant="outline" label={fresh.badgeLabel} title={fresh.tooltip} testid="ide-watch-prior-pause-badge" />
+                      {/if}
+                      {#if meta.deferredReason}
+                        <Badge tone="info" variant="outline" label="Deferred" title={meta.deferredReason} testid="ide-watch-deferred-badge" />
                       {/if}
                       {#if w.var_type}<span class="side-row-trailing mono" dir="ltr">{w.var_type}</span>{/if}
                     </button>
@@ -471,6 +581,7 @@
   .dbg-var-name { color: var(--accent-text); font-size: var(--fs-s); flex-shrink: 0; }
   .dbg-var-val { flex: 1; min-inline-size: 0; color: var(--text); font-size: var(--fs-s); }
   .dbg-watch-main { gap: 4px; }
+  .dbg-watch-retain { margin-inline-start: 6px; flex-shrink: 0; cursor: pointer; }
   .dbg-var-empty { display: flex; align-items: center; gap: 6px; padding-block: 4px; padding-inline: 32px 8px; font-size: var(--fs-xs); }
   .dbg-inline-form { display: flex; align-items: center; gap: 6px; padding: 4px 8px; }
   .dbg-inline-input { flex: 1; min-inline-size: 0; block-size: 24px; font-size: var(--fs-xs); }

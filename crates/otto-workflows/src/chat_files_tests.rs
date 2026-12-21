@@ -15,14 +15,14 @@ use crate::attachments;
 use crate::WorkflowCtx;
 
 #[derive(Clone)]
-struct Ctx {
+pub(crate) struct Ctx {
     pool: otto_state::DbPool,
     data: std::path::PathBuf,
     events: tokio::sync::broadcast::Sender<Event>,
     workspaces: otto_state::WorkspacesRepo,
     issues: otto_state::IssuesRepo,
     outbound: Arc<dyn otto_channels::improve_notify::OutboundAdapterFactory>,
-    spawned: Arc<Mutex<Vec<(String, Value)>>>,
+    pub(crate) spawned: Arc<Mutex<Vec<(String, Value)>>>,
 }
 
 impl WorkflowCtx for Ctx {
@@ -82,7 +82,7 @@ impl otto_core::secrets::SecretStore for NoSecrets {
 
 /// A state DB with one workspace, a workflow "PR Reviewer" and, when
 /// a spec is given, a chat binding with it.
-async fn fixture(
+pub(crate) async fn fixture(
     binding: Option<Value>,
 ) -> (tempfile::TempDir, WorkflowChatTriggerImpl<Ctx>, String) {
     let dir = tempfile::tempdir().unwrap();

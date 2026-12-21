@@ -25,6 +25,7 @@
   import { ws } from '../../../lib/stores/workspace.svelte';
   import type { GitAccount, PrListResp, Repo, Review } from '../../../lib/api/types';
   import type { HomeBox } from '../home.svelte';
+  import { refreshWidget } from './widgetQueue';
   import { freshness, livePoll, type Poller } from './poll';
   import {
     DEFAULT_BOX_ROW_LIMIT,
@@ -215,7 +216,7 @@
   }
 
   let poller: Poller | null = null;
-  const fresh = freshness(load);
+  const fresh = freshness(signal => refreshWidget(() => load(signal), signal));
   let lastWs: string | null | undefined;
   $effect(() => {
     const wsKey = ws.currentId ?? '';

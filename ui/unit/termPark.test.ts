@@ -1,10 +1,26 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { parkedTerminalBytes, RUNTIME_PARK_BUDGET_BYTES, RUNTIME_PARK_CAP, RUNTIME_PARK_CELL_BYTES } from '../src/lib/components/termPark.ts';
+import {
+  captureOrPreserveParkAnchor,
+  captureParkAnchor,
+  createRuntimeTermPark,
+  parkScrollbackTarget,
+  parkedTerminalBytes,
+  resolveParkAnchorRestore,
+  restoreParkAnchor,
+  RUNTIME_PARK_BUDGET_BYTES,
+  RUNTIME_PARK_CAP,
+  RUNTIME_PARK_CELL_BYTES,
+  RUNTIME_PARK_SCROLLBACK,
+  trimParkedTerminalScrollback,
+  type AnchorTerminalLike,
+  type ParkHistoryGap,
+} from '../src/lib/components/termPark.ts';
 import { PARK_BUDGET_BYTES, PARK_CAP, PARK_CELL_BYTES, PARK_SCROLLBACK, PARK_TTL_MS, TermPark } from '../src/lib/components/termPark.ts';
 import { TermFlow, WriteQueue } from '../src/lib/components/termFlow.ts';
 import type { WsTermFlowFrame } from '../src/lib/api/types.ts';
+import { componentFunctions } from './componentFunctions.ts';
 
 /** Fake timers: `advance(ms)` fires what came due. */
 function timers() {
@@ -201,4 +217,451 @@ test('runtime parking holds 8-12 wide agent panes without evicting active panes 
   park.enforceBudget('grow');
   assert.equal(park.size, 0);
   assert.equal(t.live(), 0);
+});
+
+/** Lightweight fake xterm buffer that mirrors xterm's ring-buffer scrollback,
+ *  viewportY, and selection semantics for deterministic park/adopt tests. */
+function makeFakeTerminal(cols = 120, rows = 24, initialScrollback = PARK_SCROLLBACK) {
+  let scrollback = initialScrollback;
+  let lines: string[] = [];
+  let viewportY = 0;
+  let selection: { start: { x: number; y: number }; end: { x: number; y: number }; text: string } | null = null;
+
+  function enforceLimit() {
+    const max = scrollback + rows;
+    if (lines.length > max) {
+      const dropped = lines.length - max;
+      lines = lines.slice(dropped);
+      viewportY = Math.max(0, Math.min(viewportY - dropped, Math.max(0, lines.length - rows)));
+    }
+  }
+
+  const buffer = {
+    normal: {
+      get type() { return 'normal'; },
+      get length() { return lines.length; },
+      get baseY() { return Math.max(0, lines.length - rows); },
+      get viewportY() { return viewportY; },
+      getLine(y: number) {
+        if (y < 0 || y >= lines.length) return undefined;
+        const text = lines[y];
+        return {
+          length: cols,
+          isWrapped: false,
+          translateToString: () => text,
+        };
+      },
+    },
+    alternate: { length: 0 },
+    get active() { return this.normal; },
+  };
+
+  const options = {
+    get scrollback() { return scrollback; },
+    set scrollback(next: number) {
+      scrollback = next;
+      enforceLimit();
+    },
+  };
+
+  const term: AnchorTerminalLike & {
+    rows: number;
+    options: { scrollback: number };
+    buffer: typeof buffer;
+    appendLines: (more: string[]) => void;
+    lines: () => string[];
+  } = {
+    cols,
+    rows,
+    options,
+    buffer,
+    hasSelection: () => selection !== null,
+    getSelection: () => selection?.text ?? '',
+    getSelectionPosition: () => selection ? { start: { ...selection.start }, end: { ...selection.end } } : undefined,
+    scrollToLine(line: number) {
+      viewportY = Math.max(0, Math.min(line, Math.max(0, lines.length - rows)));
+    },
+    select(col: number, row: number, length: number) {
+      if (row < 0 || row >= lines.length || length <= 0) {
+        selection = null;
+        return;
+      }
+      const endOffset = col + length;
+      const endRow = row + Math.floor(endOffset / cols);
+      const endCol = endOffset % cols;
+      const text = endRow === row
+        ? (lines[row] ?? '').slice(col, endCol)
+        : [
+            (lines[row] ?? '').slice(col),
+            ...lines.slice(row + 1, endRow),
+            (lines[endRow] ?? '').slice(0, endCol),
+          ].join('\n');
+      selection = { start: { x: col, y: row }, end: { x: endCol, y: endRow }, text };
+    },
+    clearSelection() { selection = null; },
+    appendLines(more: string[]) {
+      const wasBottom = buffer.normal.baseY - viewportY <= 1;
+      lines.push(...more);
+      enforceLimit();
+      if (wasBottom) viewportY = buffer.normal.baseY;
+    },
+    lines: () => [...lines],
+  };
+
+  return term;
+}
+
+test('OT-05.07: 4,000 numbered lines with line 800 selected survive park, new output, and adopt in order within budget', () => {
+  const term = makeFakeTerminal(120, 24, PARK_SCROLLBACK);
+  term.appendLines(Array.from({ length: 4000 }, (_, i) => `Line ${String(i + 1).padStart(4, '0')}`));
+
+  // Scroll to line 795 and select line 800 (0-based row 799).
+  term.scrollToLine(795);
+  term.select(0, 799, 'Line 0800'.length);
+  assert.equal(term.getSelection(), 'Line 0800');
+
+  // Capture anchor before parking and keep full daemon scrollback (NOT shrunk to 500).
+  const anchor = captureParkAnchor(term);
+  assert.ok(anchor);
+  assert.equal(anchor.atBottom, false);
+  assert.equal(anchor.selection?.text, 'Line 0800');
+  term.options.scrollback = parkScrollbackTarget(term.options.scrollback);
+  assert.equal(term.options.scrollback, PARK_SCROLLBACK);
+  term.clearSelection();
+
+  // Park inside runtime budget (64 MiB): fits easily without trimming or eviction.
+  const t = timers();
+  const disposed: string[] = [];
+  let trimmedCount = 0;
+  const park = new TermPark<typeof term>(
+    (_v, k) => disposed.push(k),
+    RUNTIME_PARK_CAP,
+    PARK_TTL_MS,
+    t.setT,
+    t.clearT,
+    parkedTerminalBytes,
+    RUNTIME_PARK_BUDGET_BYTES,
+    undefined,
+    true,
+    (v) => {
+      const n = trimParkedTerminalScrollback(v, RUNTIME_PARK_SCROLLBACK);
+      trimmedCount += n;
+      return n > 0;
+    },
+  );
+  park.put('s1', term);
+  assert.equal(trimmedCount, 0);
+  assert.deepEqual(disposed, []);
+  assert.ok(park.bytes <= RUNTIME_PARK_BUDGET_BYTES);
+
+  // New output arrives while parked (120 lines), rolling lines 1..96 off the 4024-line buffer.
+  term.appendLines(Array.from({ length: 120 }, (_, i) => `Line ${String(4001 + i).padStart(4, '0')}`));
+  park.enforceBudget('s1');
+  assert.ok(park.bytes <= RUNTIME_PARK_BUDGET_BYTES);
+
+  // Adopt back and restore inspected line + selection.
+  const adopted = park.take('s1');
+  assert.equal(adopted, term);
+  const res = restoreParkAnchor(adopted!, anchor);
+  assert.equal(res.selectionRestored, true);
+  assert.equal(res.viewportRestored, true);
+  assert.equal(res.lostSelection, false);
+  assert.equal(res.lostViewport, false);
+  assert.equal(adopted!.getSelection(), 'Line 0800');
+
+  // Verify chronological ordering around line 800 and newly arrived tail.
+  const selPos = adopted!.getSelectionPosition()!;
+  const all = adopted!.lines();
+  assert.equal(all[selPos.start.y - 1], 'Line 0799');
+  assert.equal(all[selPos.start.y], 'Line 0800');
+  assert.equal(all[selPos.start.y + 1], 'Line 0801');
+  assert.equal(all.at(-1), 'Line 4120');
+});
+
+test('OT-05.07: duplicate line text disambiguates by surrounding context when shifting across park', () => {
+  const term = makeFakeTerminal(80, 20, PARK_SCROLLBACK);
+  const lines = [
+    ...Array.from({ length: 199 }, (_, i) => `head-${i}`),
+    'marker-before-200',
+    '---',
+    'marker-after-200',
+    ...Array.from({ length: 597 }, (_, i) => `mid-${i}`),
+    'marker-before-800',
+    '---',
+    'marker-after-800',
+    ...Array.from({ length: 200 }, (_, i) => `tail-${i}`),
+  ];
+  term.appendLines(lines);
+  const targetRow = lines.indexOf('marker-before-800') + 1;
+  term.scrollToLine(targetRow - 2);
+  term.select(0, targetRow, 3);
+  const anchor = captureParkAnchor(term);
+  term.clearSelection();
+
+  // Append more output so row indices shift.
+  term.appendLines(Array.from({ length: 100 }, (_, i) => `extra-${i}`));
+  const res = restoreParkAnchor(term, anchor);
+  assert.equal(res.selectionRestored, true);
+  const pos = term.getSelectionPosition()!;
+  assert.equal(term.lines()[pos.start.y - 1], 'marker-before-800');
+  assert.equal(term.lines()[pos.start.y + 1], 'marker-after-800');
+});
+
+test('OT-05.07: budget pressure trims lowest-priority parked pane first, stays within 64 MiB, and flags lost selection explicitly', () => {
+  const t = timers();
+  const disposed: string[] = [];
+  const trimmedByKey = new Map<string, number>();
+
+  interface Entry {
+    term: ReturnType<typeof makeFakeTerminal>;
+    lastFocus: number;
+    anchor: ReturnType<typeof captureParkAnchor>;
+  }
+
+  const park = new TermPark<Entry>(
+    (_v, k) => disposed.push(k),
+    RUNTIME_PARK_CAP,
+    PARK_TTL_MS,
+    t.setT,
+    t.clearT,
+    (e) => parkedTerminalBytes(e.term),
+    RUNTIME_PARK_BUDGET_BYTES,
+    (e) => e.lastFocus,
+    true,
+    (e, k) => {
+      const n = trimParkedTerminalScrollback(e.term, RUNTIME_PARK_SCROLLBACK);
+      if (n > 0) trimmedByKey.set(k, (trimmedByKey.get(k) ?? 0) + n);
+      return n > 0;
+    },
+  );
+
+  // 6 wide 200-col × 4,000-line panes (~77 MiB raw) exceed the 64 MiB budget.
+  for (let i = 0; i < 6; i++) {
+    const term = makeFakeTerminal(200, 24, PARK_SCROLLBACK);
+    term.appendLines(Array.from({ length: 4000 }, (_, n) => `P${i}-Line ${n + 1}`));
+    term.scrollToLine(795);
+    term.select(0, 799, `P${i}-Line 800`.length);
+    const anchor = captureParkAnchor(term);
+    term.clearSelection();
+    park.put(`p${i}`, { term, lastFocus: (i + 1) * 100, anchor });
+  }
+
+  assert.ok(park.bytes <= RUNTIME_PARK_BUDGET_BYTES, `budget ${park.bytes} must stay <= 64 MiB`);
+  assert.deepEqual(disposed, [], 'trimming scrollback avoids evicting live panes');
+  assert.ok((trimmedByKey.get('p0') ?? 0) > 3000, 'lowest-priority pane p0 was trimmed');
+  assert.equal(trimmedByKey.has('p5'), false, 'most recently focused pane p5 keeps full 4,000 lines');
+
+  // Adopting p0 explicitly reports the lost selection rather than selecting a wrong line.
+  const p0 = park.take('p0')!;
+  const p0Res = restoreParkAnchor(p0.term, p0.anchor);
+  assert.equal(p0Res.lostSelection, true);
+  assert.equal(p0Res.lostViewport, true);
+  assert.equal(p0.term.hasSelection(), false);
+
+  // Adopting p5 still recovers line 800 intact.
+  const p5 = park.take('p5')!;
+  const p5Res = restoreParkAnchor(p5.term, p5.anchor);
+  assert.equal(p5Res.selectionRestored, true);
+  assert.equal(p5.term.getSelection(), 'P5-Line 800');
+});
+
+test('OT-05.07 (R2): production createRuntimeTermPark trims nonnumeric session IDs with numeric scrollback, actionable gap, and byte limit', () => {
+  const t = timers();
+  const disposed: string[] = [];
+  interface ProdEntry {
+    term: ReturnType<typeof makeFakeTerminal>;
+    lastFocus: number;
+    parkAnchor: ReturnType<typeof captureParkAnchor>;
+    historyGap: ParkHistoryGap | null;
+  }
+
+  const park = createRuntimeTermPark<ProdEntry>((_v, k) => disposed.push(k), {
+    setT: t.setT,
+    clearT: t.clearT,
+  });
+
+  // 6 nonnumeric session IDs with 4,024-line buffers (200 cols × 4,024 lines ≈ 12.88 MiB each; 6 ≈ 77.3 MiB > 64 MiB).
+  const ids = ['sid-A', 'sid-B', 'sid-C', 'sid-D', 'sid-E', 'sid-F'];
+  for (let i = 0; i < ids.length; i++) {
+    const sid = ids[i];
+    const term = makeFakeTerminal(200, 24, PARK_SCROLLBACK);
+    term.appendLines(Array.from({ length: 4024 }, (_, n) => `${sid}-Line ${String(n + 1).padStart(4, '0')}`));
+    term.scrollToLine(795);
+    term.select(0, 799, `${sid}-Line 0800`.length);
+    const parkAnchor = captureParkAnchor(term);
+    assert.equal(parkAnchor?.selection?.text, `${sid}-Line 0800`);
+    term.clearSelection();
+    park.put(sid, { term, lastFocus: (i + 1) * 1000, parkAnchor, historyGap: null });
+  }
+
+  // New output arrives while parked on the highest-priority pane.
+  const latestEntry = park.take('sid-F')!;
+  latestEntry.term.appendLines(Array.from({ length: 40 }, (_, n) => `sid-F-New ${n + 1}`));
+  park.put('sid-F', latestEntry);
+
+  assert.ok(park.bytes <= RUNTIME_PARK_BUDGET_BYTES, `final bytes ${park.bytes} must stay <= ${RUNTIME_PARK_BUDGET_BYTES}`);
+  assert.deepEqual(disposed, [], 'trimming avoids evicting live panes');
+
+  // Lowest-priority nonnumeric session sid-A was trimmed with NUMERIC scrollback and recorded a budget gap.
+  const a = park.take('sid-A')!;
+  assert.equal(typeof a.term.options.scrollback, 'number', 'scrollback must stay numeric, never sid-A');
+  assert.equal(a.term.options.scrollback, RUNTIME_PARK_SCROLLBACK);
+  assert.ok(a.historyGap, 'trimmed pane must record an actionable historyGap');
+  assert.equal(a.historyGap.reason, 'budget');
+  assert.ok(a.historyGap.trimmedLines > 3000);
+  assert.equal(a.historyGap.anchorPreview, 'sid-A-Line 0800');
+
+  const resolvedA = resolveParkAnchorRestore(a.term, a.parkAnchor!, a.historyGap, false);
+  assert.equal(resolvedA.selectionRestored, false);
+  assert.ok(resolvedA.nextGap);
+  assert.equal(resolvedA.nextGap.reason, 'budget');
+  assert.equal(resolvedA.nextGap.lostSelection, true);
+  assert.ok(resolvedA.nextGap.trimmedLines > 3000);
+  assert.ok(resolvedA.nextAnchor, 'anchor preserved so user can trigger full-history restore');
+
+  // Highest-priority session sid-F stayed untrimmed and restores line 800 cleanly despite new output.
+  const f = park.take('sid-F')!;
+  assert.equal(f.term.options.scrollback, PARK_SCROLLBACK);
+  assert.equal(f.historyGap, null);
+  const resolvedF = resolveParkAnchorRestore(f.term, f.parkAnchor!, f.historyGap, false);
+  assert.equal(resolvedF.selectionRestored, true);
+  assert.equal(resolvedF.nextGap, null);
+  assert.equal(f.term.getSelection(), 'sid-F-Line 0800');
+});
+
+test('OT-05.07 (R2-fix): normal → parked → alternate → adopted → normal retains and restores line 800 selection (and surfaces recovery if evicted)', () => {
+  // Build a 4,000-line terminal supporting normal <-> alternate buffer switching and onBufferChange.
+  const base = makeFakeTerminal(120, 24, PARK_SCROLLBACK);
+  base.appendLines(Array.from({ length: 4000 }, (_, i) => `Line ${String(i + 1).padStart(4, '0')}: payload`));
+
+  let activeKind: 'normal' | 'alternate' = 'normal';
+  const bufferListeners = new Set<(buf: { type: string }) => void>();
+  const altLines = Array.from({ length: 24 }, (_, i) => `ALT-${i}`);
+  const altBuffer = {
+    get type() { return 'alternate'; },
+    get length() { return altLines.length; },
+    get baseY() { return 0; },
+    get viewportY() { return 0; },
+    getLine(y: number) {
+      if (y < 0 || y >= altLines.length) return undefined;
+      return { length: 120, isWrapped: false, translateToString: () => altLines[y] };
+    },
+  };
+  const dualBuffer = {
+    normal: base.buffer.normal,
+    alternate: altBuffer,
+    get active() { return activeKind === 'normal' ? this.normal : this.alternate; },
+    onBufferChange(fn: (buf: { type: string }) => void) {
+      bufferListeners.add(fn);
+      return { dispose: () => { bufferListeners.delete(fn); } };
+    },
+  };
+  const setBuffer = (next: 'normal' | 'alternate') => {
+    activeKind = next;
+    for (const fn of [...bufferListeners]) fn(dualBuffer.active);
+  };
+
+  const term = Object.assign({}, base, {
+    buffer: dualBuffer,
+    textarea: { value: '', addEventListener() {}, removeEventListener() {} },
+    registerLinkProvider: () => ({ dispose() {} }),
+    attachCustomKeyEventHandler() {},
+    onData: () => ({ dispose() {} }),
+    onSelectionChange: () => ({ dispose() {} }),
+    onBinary: () => ({ dispose() {} }),
+    onScroll: () => ({ dispose() {} }),
+    onBell: () => ({ dispose() {} }),
+    onRender: () => ({ dispose() {} }),
+  });
+
+  // 1. Select line 800 in normal buffer and park.
+  term.scrollToLine(795);
+  term.select(0, 799, 'Line 0800: payload'.length);
+  assert.equal(term.getSelection(), 'Line 0800: payload');
+  const captured = captureOrPreserveParkAnchor(term, null);
+  assert.equal(captured?.selection?.text, 'Line 0800: payload');
+  term.clearSelection();
+  assert.equal(term.hasSelection(), false);
+
+  // 2. While parked, the running program enters the alternate screen.
+  setBuffer('alternate');
+  assert.equal(term.buffer.active.type, 'alternate');
+
+  // 3. Adopt while alternate screen is still active via Terminal.svelte's real bindTerm + applyPendingParkAnchor.
+  const selections: string[] = [];
+  let scrollUpdates = 0;
+  const ctx = componentFunctions(
+    new URL('../src/lib/components/Terminal.svelte', import.meta.url),
+    ['applyPendingParkAnchor', 'bindTerm'],
+    {
+      term,
+      pendingParkAnchor: captured,
+      parkGap: null,
+      restoringSelection: false,
+      composing: false,
+      claimOnAttach: false,
+      search: null,
+      keyLat: null,
+      commands: undefined,
+      hasMarks: false,
+      hoveredLink: null,
+      termBindings: null,
+      keyContext: { terminalFocused: false, openFind: null },
+      document: { activeElement: null },
+      resolveParkAnchorRestore,
+      onselection: (text: string) => selections.push(text),
+      updateScrollState: () => { scrollUpdates++; },
+      makeLinkProvider: () => ({}),
+      termKeyHandler: () => true,
+      onTermData: () => {},
+      onTermSelection: () => {},
+      onTermBinary: () => {},
+      triggerBellPulse: () => {},
+      guardSelection: () => () => {},
+      bindLinkOwner: () => ({ dispose() {} }),
+      localFileContext: () => ({ allowed: false }),
+      activateLink: () => {},
+      hoverTerminalLink: () => {},
+      claimUrlPress: () => () => {},
+      onCompStart: () => {},
+      onCompEnd: () => {},
+      onTermFocus: () => {},
+      onTermBlur: () => {},
+      cancelHoverProbe: () => {},
+      openFind: () => {},
+    },
+  );
+
+  const readParkGap = (): ParkHistoryGap | null => ctx.parkGap;
+  ctx.bindTerm();
+  ctx.applyPendingParkAnchor(term, false);
+
+  // Alternate screen is active: anchor MUST be retained, not discarded or falsely flagged lost.
+  assert.ok(ctx.pendingParkAnchor, 'normal-buffer anchor must be retained while alternate screen is active');
+  assert.equal(readParkGap(), null);
+  assert.equal(term.hasSelection(), false);
+
+  // Re-parking again while still on alternate screen preserves the deferred normal-buffer anchor.
+  assert.equal(captureOrPreserveParkAnchor(term, ctx.pendingParkAnchor), ctx.pendingParkAnchor);
+
+  // 4. Program exits alternate screen and returns to normal buffer: onBufferChange restores line 800!
+  setBuffer('normal');
+  assert.equal(term.getSelection(), 'Line 0800: payload');
+  assert.equal(ctx.pendingParkAnchor, null, 'anchor clears once normal buffer restores it');
+  assert.equal(readParkGap(), null);
+  assert.equal(selections.at(-1), 'Line 0800: payload');
+  assert.ok(scrollUpdates >= 2);
+
+  // 5. Recovery path: if line 800 was evicted while in alternate screen, returning to normal flags lostSelection.
+  term.clearSelection();
+  ctx.pendingParkAnchor = captured;
+  setBuffer('alternate');
+  ctx.applyPendingParkAnchor(term, false);
+  assert.ok(ctx.pendingParkAnchor, 'still deferred while on alternate');
+  // Evict line 800 from the normal buffer before returning.
+  base.options.scrollback = RUNTIME_PARK_SCROLLBACK;
+  setBuffer('normal');
+  assert.equal(term.hasSelection(), false);
+  assert.ok(readParkGap()?.lostSelection, 'returning to normal after eviction surfaces recovery gap');
+  assert.ok(ctx.pendingParkAnchor, 'anchor kept until user triggers Restore history');
 });

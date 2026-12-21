@@ -400,7 +400,7 @@ pub(super) async fn history_snapshot(
         authorize_history_root(&ctx, &user, req.effective_root(), true).await?;
     let store = ctx.ide().history.clone();
     let is_root = has_root_auth;
-    let entry = tokio::task::spawn_blocking(move || -> Result<_> {
+    let (entry, retention) = tokio::task::spawn_blocking(move || -> Result<_> {
         let raw_path = req.path.trim();
         let target_candidate = if raw_path.is_empty() || raw_path == "." {
             canon_root.clone()
@@ -475,10 +475,13 @@ pub(super) async fn history_snapshot(
                 }
             }
             if let Some(e) = first {
-                return Ok(e);
+                let retention = store
+                    .retention_info(&canon_root, &extra_roots, is_root)
+                    .ok();
+                return Ok((e, retention));
             }
             let marker = resolved_path.join(".otto-folder-snapshot");
-            return store
+            let e = store
                 .record_bytes_with_retention_sync(
                     matched_root,
                     &marker,
@@ -488,7 +491,11 @@ pub(super) async fn history_snapshot(
                     false,
                     retention_days,
                 )?
-                .ok_or_else(|| Error::Invalid("unable to record folder snapshot".into()));
+                .ok_or_else(|| Error::Invalid("unable to record folder snapshot".into()))?;
+            let retention = store
+                .retention_info(&canon_root, &extra_roots, is_root)
+                .ok();
+            return Ok((e, retention));
         }
 
         let bytes = match req.content {
@@ -513,7 +520,7 @@ pub(super) async fn history_snapshot(
         };
         // The editor's idle "Change" snapshot often lands right after the save already logged
         // the same bytes: skip it then. A labelled snapshot of the same bytes is still kept.
-        store
+        let e = store
             .record_bytes_with_retention_sync(
                 matched_root,
                 &resolved_path,
@@ -525,10 +532,272 @@ pub(super) async fn history_snapshot(
             )?
             .ok_or_else(|| {
                 Error::Invalid("snapshot skipped (binary content or exceeds 2 MiB limit)".into())
-            })
+            })?;
+        let retention = store
+            .retention_info(&canon_root, &extra_roots, is_root)
+            .ok();
+        Ok((e, retention))
     })
     .await
     .map_err(|e| Error::Internal(format!("history snapshot worker failed: {e}")))??;
 
-    Ok(Json(IdeHistorySnapshotResp { entry }))
+    Ok(Json(IdeHistorySnapshotResp { entry, retention }))
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub(super) struct IdeHistoryRecoverFolderReq {
+    #[serde(default)]
+    pub root: String,
+    #[serde(default)]
+    pub target: Option<IdeTargetSpec>,
+    pub folder_rel_prefix: String,
+    #[serde(default)]
+    pub selected_rel_paths: Option<Vec<String>>,
+    #[serde(default)]
+    pub force_overwrite_rel_paths: Vec<String>,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+impl IdeHistoryRecoverFolderReq {
+    fn effective_root(&self) -> &str {
+        if !self.root.trim().is_empty() {
+            self.root.trim()
+        } else {
+            self.target
+                .as_ref()
+                .map(|t| t.root.trim())
+                .unwrap_or_default()
+        }
+    }
+}
+
+/// Preview or selectively recover deleted files under a folder prefix from Local History (OT-16.12).
+pub(super) async fn history_recover_folder(
+    State(ctx): State<Arc<dyn IdeCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Json(req): Json<IdeHistoryRecoverFolderReq>,
+) -> ApiResult<Json<crate::local_history::DeletedFolderRecoveryReport>> {
+    if req
+        .target
+        .as_ref()
+        .is_some_and(|t| t.kind == crate::types::IdeTargetKind::Ssh)
+    {
+        return Err(Error::Invalid("local history requires a local target".into()).into());
+    }
+    let has_root_auth = otto_core::auth::root_authority(&user);
+    let (canon_root, extra_roots) =
+        authorize_history_root(&ctx, &user, req.effective_root(), !req.dry_run).await?;
+    let store = ctx.ide().history.clone();
+    let selected: Option<std::collections::HashSet<String>> = req.selected_rel_paths.map(|v| {
+        v.into_iter()
+            .map(|p| p.replace('\\', "/").trim_start_matches('/').to_string())
+            .collect()
+    });
+    let force_overwrite: std::collections::HashSet<String> = req
+        .force_overwrite_rel_paths
+        .into_iter()
+        .map(|p| p.replace('\\', "/").trim_start_matches('/').to_string())
+        .collect();
+    let prefix = req.folder_rel_prefix;
+    let dry_run = req.dry_run;
+    let resp = tokio::task::spawn_blocking(move || {
+        store.recover_deleted_folder_selective(
+            &canon_root,
+            &extra_roots,
+            has_root_auth,
+            &prefix,
+            selected.as_ref(),
+            &force_overwrite,
+            dry_run,
+        )
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("history folder recovery worker failed: {e}")))??;
+    Ok(Json(resp))
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub(super) struct IdeLspCheckRootReq {
+    pub target: IdeTargetSpec,
+    pub lang: String,
+    pub file_path: String,
+    #[serde(default)]
+    pub active_lsp_root: Option<String>,
+}
+
+/// Compare an open file against its active LSP root and report nested/sibling root mismatches (OT-16.07).
+pub(super) async fn lsp_check_root(
+    State(ctx): State<Arc<dyn IdeCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Json(req): Json<IdeLspCheckRootReq>,
+) -> ApiResult<Json<crate::lsp_host::ProjectRootMismatchReport>> {
+    if req.target.kind != crate::types::IdeTargetKind::Local {
+        return Err(
+            Error::Invalid("root mismatch inspection requires a local target".into()).into(),
+        );
+    }
+    let resolved = ctx.ide().targets.resolve(&ctx, &user, &req.target).await?;
+    let (root, extra_roots) = match resolved {
+        crate::target::ResolvedTarget::Local {
+            root,
+            additional_roots,
+            ..
+        } => (root, additional_roots),
+        crate::target::ResolvedTarget::Ssh { .. } => {
+            return Err(
+                Error::Invalid("root mismatch inspection requires a local target".into()).into(),
+            );
+        }
+    };
+    let requested_active_root = req
+        .active_lsp_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let fallback_root = root.to_string_lossy().into_owned();
+    let mut allowed = vec![root];
+    allowed.extend(extra_roots);
+    let pool = Arc::clone(&ctx.ide().lsp_pool);
+    let owner_id = user.id.clone();
+    let lang = req.lang;
+    let file_path = req.file_path;
+    let report = tokio::task::spawn_blocking(move || {
+        // Prefer the actual live attached LSP root for this file (OT-16.07). If no live
+        // server is attached yet and the caller omitted `active_lsp_root`, resolve the
+        // module root the pool would attach rather than falsely assuming the workspace root.
+        let active_root = pool
+            .attached_root_for_file(&owner_id, &lang, &file_path)
+            .or(requested_active_root)
+            .unwrap_or_else(|| {
+                let norm_lang = crate::lsp_host::servers::normalize_lsp_lang(&lang);
+                crate::lsp_host::servers::resolve_lsp_module_root(
+                    norm_lang,
+                    &fallback_root,
+                    Some(&file_path),
+                    &allowed,
+                )
+                .unwrap_or_else(|_| fallback_root.clone())
+            });
+        pool.check_file_root_mismatch(&lang, &file_path, &active_root, &allowed)
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("lsp check root worker failed: {e}")))?
+    .map_err(|e| Error::Invalid(e.to_string()))?;
+    Ok(Json(report))
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub(super) struct IdeFormatConfigReq {
+    pub target: IdeTargetSpec,
+    pub path: String,
+    #[serde(default)]
+    pub user_tab_size: Option<u32>,
+    #[serde(default)]
+    pub user_indent_style: Option<String>,
+    #[serde(default)]
+    pub user_eol: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub(super) struct IdeFormatConfigResp {
+    pub layers: Vec<crate::lsp_service::FormatterScopeLayer>,
+    pub conflicts: Vec<crate::lsp_service::FormatterScopeConflict>,
+}
+
+/// Inspect real on-disk formatter configuration layers (`.editorconfig`, `.prettierrc*`,
+/// `biome.json`, `rustfmt.toml`, user IDE settings) and report scope conflicts (OT-16.14).
+pub(super) async fn lsp_format_config(
+    State(ctx): State<Arc<dyn IdeCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Json(req): Json<IdeFormatConfigReq>,
+) -> ApiResult<Json<IdeFormatConfigResp>> {
+    if req.target.kind != crate::types::IdeTargetKind::Local {
+        return Ok(Json(IdeFormatConfigResp {
+            layers: Vec::new(),
+            conflicts: Vec::new(),
+        }));
+    }
+    let resolved = ctx.ide().targets.resolve(&ctx, &user, &req.target).await?;
+    let (root, file_path) = formatter_target_path(&ctx.ide().targets, &resolved, &req.path).await?;
+    let (layers, conflicts) = tokio::task::spawn_blocking(move || {
+        crate::lsp_service::inspect_file_formatter_layers(
+            &root,
+            &file_path,
+            req.user_tab_size,
+            req.user_indent_style.as_deref(),
+            req.user_eol.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("format config worker failed: {e}")))?;
+    Ok(Json(IdeFormatConfigResp { layers, conflicts }))
+}
+
+/// Keep formatter discovery in the containing project, even for a new buffer
+/// under an attached folder. SDK roots are outside this search.
+async fn formatter_target_path(
+    targets: &crate::target::TargetManager,
+    target: &crate::target::ResolvedTarget,
+    raw: &str,
+) -> Result<(PathBuf, PathBuf)> {
+    let file = PathBuf::from(targets.resolve_path(target, raw, false).await?);
+    let root = target
+        .local_project_roots()
+        .into_iter()
+        .filter(|root| file.starts_with(root))
+        .max_by_key(|root| root.components().count())
+        .ok_or_else(|| Error::Forbidden("formatter path escapes workspace roots".into()))?;
+    if file == root {
+        return Err(Error::Invalid(
+            "formatter inspection requires a file path".into(),
+        ));
+    }
+    Ok((root, file))
+}
+
+#[cfg(test)]
+mod formatter_target_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn formatter_target_confines_absolute_and_prospective_paths() {
+        let parent = tempfile::tempdir().unwrap();
+        let project = parent.path().join("project");
+        let attached = parent.path().join("attached");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir(&attached).unwrap();
+        let outside = parent.path().join("outside.ts");
+        std::fs::write(&outside, "").unwrap();
+        let mut spec = IdeTargetSpec::local(project.to_string_lossy().into_owned());
+        spec.additional_roots = vec![attached.to_string_lossy().into_owned()];
+        let targets = crate::target::TargetManager::new();
+        let target = targets.resolve_local(&spec, false).unwrap();
+
+        for path in [
+            outside.to_str().unwrap(),
+            "../outside.ts",
+            "../missing.ts",
+            ".",
+        ] {
+            assert!(formatter_target_path(&targets, &target, path)
+                .await
+                .is_err());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(parent.path(), project.join("link")).unwrap();
+            assert!(formatter_target_path(&targets, &target, "link/new.ts")
+                .await
+                .is_err());
+        }
+        let new_file = attached.join("src/new.ts");
+        let (root, file) = formatter_target_path(&targets, &target, new_file.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(root, attached.canonicalize().unwrap());
+        assert_eq!(file, root.join("src/new.ts"));
+        assert!(!attached.join("src").exists());
+    }
 }

@@ -454,6 +454,7 @@ async fn prune_keeps_held_runs_drops_old_goal_runs_and_names_their_threads() {
             started_at: None,
             ended_at: None,
             note: None,
+            turns: None,
             usage: Default::default(),
         }],
         ..Default::default()
@@ -666,6 +667,7 @@ fn progress_projection_carries_the_bounded_run_view_fields() {
         started_at: None,
         ended_at: None,
         note: None,
+        turns: None,
         usage: Default::default(),
     }];
     let v = crate::workflow_progress::node_summary(&node).unwrap();

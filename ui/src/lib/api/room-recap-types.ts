@@ -1,6 +1,6 @@
 import type {RoomAnnotation, RoomMember, RoomMessage, RoomPresentation} from './room-types';
 export type RecapState = 'awaiting_consent' | 'ready' | 'capturing' | 'finalizing' | 'paused' | 'stopped';
-export interface RecapCapture {id: string; state: RecapState; epoch: number; pending_jobs: number; consented_member_ids: string[]; reason: string | null; started_at: string | null}
+export interface RecapCapture {speech_only?: boolean; id: string; state: RecapState; epoch: number; pending_jobs: number; consented_member_ids: string[]; reason: string | null; started_at: string | null}
 export interface RecapEngineSettings {whisper_executable: string; whisper_model: string; language: string; threads: number}
 export interface RecapCapabilities {speech_ready: boolean; executable_ready: boolean; model_ready: boolean; configuration_error: string | null; codex_subscription_ready: boolean; screen_text_ready: boolean; languages: string[]; setup: string}
 export type RecapSummaryStatus = 'idle' | 'queued' | 'running' | 'ready' | 'error' | 'cancelled';

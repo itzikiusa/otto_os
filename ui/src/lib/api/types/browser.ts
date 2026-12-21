@@ -81,6 +81,7 @@ export interface BrowserAnnotation {
   comment: string;
   color: string;
   created_at: string;
+  provenance?: SourceProvenance;
 }
 
 /** `GET /workspaces/{wid}/browser/page?url=…` response — a fetched page,
@@ -95,6 +96,15 @@ export interface BrowserPage {
   engine: string;
   /** `true` when the plain-fetch fallback ran (no JS execution). */
   degraded: boolean;
+  fetched_at?: string;
+  content_sha256?: string;
+  provenance?: SourceProvenance;
+  from_cache?: boolean;
+  last_successful_at?: string;
+  preserved_cache?: boolean;
+  canonical_url?: string;
+  diagnostics?: BrowserPageDiagnostics;
+  auth_status?: BrowserAuthExpiryStatus;
 }
 
 /** One CSS-selector match returned by `GET /workspaces/{wid}/browser/query`.
@@ -109,6 +119,8 @@ export interface BrowserMatchedNode {
  *  netguard-checked and fetched the same way as `/page`, but returns only
  *  the nodes matching `selector` instead of the whole page. */
 export interface BrowserQueryResp {
+  /** Final document URL after redirects. Omitted by older servers. */
+  resolved_url?: string;
   matches: BrowserMatchedNode[];
 }
 
@@ -280,6 +292,8 @@ export interface BrowserLiveSettings {
   downloads: 'block' | 'quarantine';
   /** Let live pages reach development servers on the host and LAN (metadata and Otto's own ports stay blocked). */
   allow_local?: boolean;
+  /** Hold eligible agent-driven Fetch/XHR writes for approval. Defaults to true. */
+  guard_spa_mutations?: boolean;
 }
 
 /** One pinned Chromium build as seen by `GET /browser/live/status`. */
@@ -436,6 +450,7 @@ export interface BrowserLiveSession {
   controller_user_id: Id | null;
   /** Attached WS viewers. */
   viewers: number;
+  guard_spa_mutations?: boolean;
   created_at: string;
   last_activity_at: string;
 }
@@ -461,6 +476,13 @@ export interface BrowserLiveNavReq {
 /** `POST /browser/tabs/{id}/live/control` body. */
 export interface BrowserLiveControlReq {
   action: 'take_over' | 'hand_back';
+}
+
+/** `GET /browser/tabs/{id}/live/selection` returns 204 when nothing is selected. */
+export interface BrowserLiveSelection {
+  text: string;
+  url: string;
+  title: string;
 }
 
 /** `POST /browser/tabs/{id}/live/screenshot` body — responds with the image
@@ -531,6 +553,7 @@ export type BrowserLiveClientMsg =
   | { type: 'emulate'; viewport?: BrowserViewport; emulation: BrowserLiveEmulation }
   | { type: 'devtools'; enabled: boolean }
   | { type: 'clear_devtools' }
+  | { type: 'set_guard'; guard_spa_mutations: boolean }
   | { type: 'inspect'; x: number; y: number }
   | { type: 'visibility'; visible: boolean };
 
@@ -550,7 +573,15 @@ export type BrowserLiveServerMsg =
   | { type: 'blocked'; host: string; reason: 'ssrf' }
   | { type: 'popup'; url: string }
   | { type: 'download'; status: 'blocked' | 'quarantined'; filename: string; bytes: number | null }
-  | { type: 'approval'; approval_id: Id; status: 'pending' | 'approved' | 'denied'; title: string }
+  | {
+      type: 'approval';
+      approval_id: Id;
+      status: 'pending' | 'approved' | 'denied';
+      title: string;
+      resource_type?: string;
+      body_preview?: string;
+    }
+  | { type: 'recovery_available'; snapshot: TabRecoverySnapshot }
   | { type: 'console'; entry: BrowserConsoleEntry }
   | { type: 'network'; entry: BrowserNetworkEntry }
   | { type: 'devtools_snapshot'; snapshot: BrowserDevtoolsSnapshot }
@@ -567,3 +598,9 @@ export type BrowserLiveServerMsg =
       message: string;
     }
   | { type: 'closed'; reason: 'closed' | 'idle' | 'crashed' | 'revoked' | 'replaced' };
+
+/** GET /workspaces/{wid}/browser/auth-preflight */
+export type BrowserAuthPreflightResp = BrowserAuthExpiryStatus;
+
+import type { SourceProvenance, BrowserPageDiagnostics, BrowserAuthExpiryStatus, TabRecoverySnapshot } from './browser-recovery';
+export type * from './browser-recovery';

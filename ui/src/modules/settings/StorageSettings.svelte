@@ -18,7 +18,8 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { api } from '../../lib/api/client';
-  import type { StorageCategory, StorageCleanReport, StorageReport } from '../../lib/api/types';
+  import { downloadBlob } from '../../lib/downloadBlob';
+  import type { AuditLogResp, StorageCategory, StorageCleanReport, StorageReport } from '../../lib/api/types';
   import { confirmer } from '../../lib/confirm.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { formatBytes } from '../../lib/metric-format';
@@ -30,7 +31,7 @@
   import SettingsGroup from './SettingsGroup.svelte';
   import {
     CLEAN_DAYS, GROUPS, RETENTION_DAYS, cleanSummary, daysFor, groupCategories, groupSummary, incompleteCategory,
-    loadStorageView, saveStorageView, storageCache, unlistedBytes,
+    loadStorageView, saveStorageView, storageCache, unlistedBytes, growth, cleanupSpace, sanitizedAudit, isSearchIndex,
   } from './storageView';
 
   let report = $state<StorageReport | null>(storageCache.report);
@@ -39,7 +40,7 @@
   const view = $state(loadStorageView());
   /** The preview of the open category (cleared when it or its window changes). */
   let preview = $state<StorageCleanReport | null>(null);
-  let previewFor = $state<{ id: string; days: number } | null>(null);
+  let previewFor = $state<{ id: string; days: number; forecast: boolean } | null>(null);
   let previewSeq = 0;
   let busy = $state(false);
   let root = $state<HTMLElement | null>(null);
@@ -47,6 +48,19 @@
   $effect(() => saveStorageView({ open: view.open, days: { ...view.days }, scroll: view.scroll }));
 
   let loadSeq = 0;
+  let auditBusy = $state(false);
+  async function exportAudit() {
+    if (auditBusy || !report) return;
+    auditBusy = true;
+    try {
+      const {entries,total} = await api.get<AuditLogResp>('/audit-log?action=storage.clean&limit=500');
+      const events = sanitizedAudit(entries, report.categories.map(c => c.id));
+      if (await downloadBlob(new Blob([JSON.stringify({ total, events }, null, 2)], { type: 'application/json' }), 'otto-cleanup-audit.json')) {
+        toasts.success('Cleanup audit exported', `${events.length} of ${total} events. Usernames, paths and addresses are excluded.`);
+      }
+    } catch(e) { toastError('Couldn’t export the cleanup audit',e); }
+    finally { auditBusy = false; }
+  }
   async function load(refresh = false): Promise<void> {
     if (loading) return;
     const seq = typeof loadSeq === 'number' ? ++loadSeq : 0;
@@ -58,8 +72,9 @@
     try {
       const next = await api.get<StorageReport>(refresh ? '/admin/storage?refresh=true' : '/admin/storage');
       if (typeof loadSeq === 'number' && seq !== loadSeq) return;
+      if (report && next.computed_at !== report.computed_at) storageCache.previous = report;
       report = next;
-      storageCache.report = next;
+      storageCache.report = report;
     } catch (e) {
       if (typeof loadSeq === 'number' && seq !== loadSeq) return;
       // The stale notice is local to this view. A new mount must retry.
@@ -104,6 +119,10 @@
     };
   });
 
+  // Read the reactive report before the session cache. The cache alone
+  // cannot invalidate this label after the first successful refresh.
+  const previous = $derived(report && report.computed_at !== storageCache.previous?.computed_at
+    ? storageCache.previous : null);
   const total = $derived(report?.data_dir_bytes ?? 0);
   const share = (bytes: number): string => `${total > 0 ? Math.max(0.5, (bytes / total) * 100) : 0}%`;
   const measuredAt = $derived(
@@ -124,9 +143,10 @@
     if (typeof previewFor !== 'undefined') previewFor = null;
   }
 
-  async function runPreview(c: StorageCategory): Promise<void> {
+  async function runPreview(c: StorageCategory, policy = false): Promise<void> {
     const seq = typeof previewSeq === 'number' ? ++previewSeq : 0;
-    const days = daysFor(view, c.id);
+    const days = policy ? c.retention_days : daysFor(view, c.id);
+    preview = null;
     busy = true;
     try {
       const next = await api.post<StorageCleanReport>(`/admin/storage/${encodeURIComponent(c.id)}/clean`, {
@@ -134,9 +154,9 @@
         dry_run: true,
       });
       if (typeof previewSeq === 'number' && seq !== previewSeq) return;
-      if (view.open !== c.id || daysFor(view, c.id) !== days) return;
+      if (view.open !== c.id || (policy ? c.retention_days : daysFor(view, c.id)) !== days) return;
       preview = next;
-      if (typeof previewFor !== 'undefined') previewFor = { id: c.id, days };
+      if (typeof previewFor !== 'undefined') previewFor = { id: c.id, days, forecast: policy };
     } catch (e) {
       if (typeof previewSeq === 'number' && seq !== previewSeq) return;
       toastError('Couldn’t preview the clean-up', e);
@@ -146,7 +166,8 @@
   }
 
   async function apply(c: StorageCategory): Promise<void> {
-    if (!preview) return;
+    if (!preview || previewFor?.forecast) return;
+    const reviewed = preview;
     if (typeof previewFor !== 'undefined' && previewFor && previewFor.id !== c.id) return;
     const days = preview.older_than_days;
     const ok = await confirmer.ask(
@@ -155,7 +176,7 @@
         'Deleted data can’t be recovered.',
       { title: `Clean up ${c.label}`, confirmLabel: 'Delete', danger: true },
     );
-    if (!ok) return;
+    if (!ok || reviewed !== preview || previewFor?.forecast) return;
     if (typeof previewFor !== 'undefined' && previewFor && previewFor.id !== c.id) return;
     busy = true;
     try {
@@ -166,7 +187,7 @@
         r.compaction === 'next_restart'
           ? ' The database file shrinks at the next restart.'
           : r.compaction === 'reclaimed'
-            ? ' The database space was given back.'
+            ? ' Remaining free pages can be reused by SQLite.'
             : '';
       toasts.success(`Cleaned up ${c.label}`, `Otto selected ${cleanSummary(r.items)} for deletion, about ${formatBytes(r.total_bytes)}.${after}`);
       await load(true);
@@ -199,6 +220,7 @@
     try {
       await api.put(`/admin/storage/${encodeURIComponent(c.id)}/retention`, { days });
       c.retention_days = days;
+      preview = null;
       toasts.success(days > 0 ? `${c.label}: kept for ${days} days` : `${c.label}: automatic clean-up off`);
     } catch (e) {
       select.value = String(c.retention_days);
@@ -216,6 +238,10 @@
   <PageHeader title={sectionLabel('storage')} subtitle="What Otto keeps on this Mac">
     {#snippet actions()}
       {#if !loadError}
+      <button class="btn" data-overflow="1" data-icon="download" disabled={!report || auditBusy || busy || loading}
+        title="Download the latest 500 cleanup events without paths, IPs or user details" onclick={exportAudit}>
+        <Icon name="download" size={13} />{auditBusy ? 'Exporting…' : 'Export cleanup audit'}
+      </button>
       <button class="btn" onclick={() => load(true)} disabled={loading || busy} data-keep title="Measure again">
         <Icon name="refresh" size={13} />
         {loading ? 'Measuring…' : 'Refresh'}
@@ -235,6 +261,10 @@
       <p class="summary" data-testid="storage-summary">
         {#if loadError}<strong>Stale measurement</strong> · {/if}
         {formatBytes(report.data_dir_bytes)} in Otto’s data folder · measured {measuredAt}
+        {#if previous}
+          · changes since {fmtStorTime(previous.computed_at)}
+        {/if}
+        {#if report.categories.some(c=>c.measurement_note)}<strong> · Measurement incomplete. Expand unknown categories for details.</strong>{/if}
         {#if report.usage_store_note}<strong> · Partial breakdown. Usage tables are unavailable.</strong>{/if}
       </p>
       {#if loadError}
@@ -247,11 +277,13 @@
           {/if}
           {#each groupCategories(report, g.id) as c (c.id)}
             {@const open = view.open === c.id}
+            {@const delta = growth(report, previous, c)}
             {@const incomplete = incompleteCategory(c, report.usage_store_note)}
             <div class="cat" class:open data-testid={`storage-cat-${c.id}`}>
-              <button class="cat-row" aria-expanded={open} onclick={() => toggle(c.id)}>
+              <button class="cat-row" aria-expanded={open} disabled={busy || loading} onclick={() => toggle(c.id)}>
                 <Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} />
                 <span class="cat-label">{c.label}</span>
+                {#if delta}<span class="delta">{delta > 0 ? '+' : '−'}{formatBytes(Math.abs(delta))}</span>{/if}
                 {#if c.retention_days > 0}<span class="auto" title="Automatic clean-up">{c.retention_days} d</span>{/if}
                 {#if !incomplete}<span class="bar" aria-hidden="true"><span style:inline-size={share(c.bytes)}></span></span>
                 <span class="size">{formatBytes(c.bytes)}</span>{:else}<span class="size">Unknown</span>{/if}
@@ -261,6 +293,13 @@
                   <p class="hint">{c.id === 'usage-other' && report.usage_store_note
                     ? 'Includes the entire usage store folder while table sizes are unavailable.'
                     : c.hint}</p>
+                  {#if delta === 0}<p class="dim">No change since the previous measurement.</p>{/if}
+                  {#if c.id === 'vault-index'}
+                    <p class="note">Search indexes can be rebuilt from saved notes and repositories. Rescan when idle. Vault settings and source files must be kept.</p>
+                    {#each c.parts.filter(p => isSearchIndex(p.label)) as part}
+                      <span class="mono">{part.label} · {formatBytes(part.bytes)} rebuildable</span>
+                    {/each}
+                  {/if}
                   {#if c.parts.length}
                     {@const other = unlistedBytes(c)}
                     <ul class="parts" aria-label={`What ${c.label} holds`}>
@@ -273,7 +312,8 @@
                     </ul>
                   {/if}
                   {#if incomplete}
-                    <p class="note">Skipped in cleanup until the usage store can be measured.</p>
+                    <p class="note">{c.measurement_note ?? report.usage_store_note}
+                      {#if !c.measurement_note}Partial bytes stay in Usage store files. Check the store, then refresh to retry.{/if}</p>
                   {:else if c.cleanable}
                     <div class="controls">
                       <label for={`older-${c.id}`}>Clean up older than</label>
@@ -283,14 +323,31 @@
                       <button class="btn" disabled={busy || loading} onclick={() => runPreview(c)}>Preview</button>
                     </div>
                     {#if preview && preview.category === c.id}
+                      {@const space = cleanupSpace(preview.items)}
                       <div class="preview" data-testid="storage-preview">
                         {#if report.usage_store_note}<p class="note">Only {c.label} is included. Usage tables could not be measured.</p>{/if}
+                        {#if previewFor?.forecast}<strong>Next hourly cleanup · {preview.older_than_days} days</strong><p>Estimate using the saved policy now. New activity may change these totals.</p>{/if}
+                        {#if preview.survivors?.oldest}
+                          <p>Oldest retained {c.group === 'files' ? 'entry by last change' : c.group === 'usage' ? 'partition date' : 'record'} · {fmtStorTime(preview.survivors.oldest)}</p>
+                        {:else if preview.survivors}
+                          <p>No retained date is available for this selection.</p>
+                        {/if}
+                        {#if preview.survivors?.exceptions.length}
+                          <details>
+                            <summary>Protected evidence ({preview.survivors.exceptions_total})</summary>
+                            <p>{preview.survivors.exceptions_total > 100 ? 'Oldest 100 shown. ' : ''}Holds expire when the listed condition is met.</p>
+                            <ul class="holds">{#each preview.survivors.exceptions as hold}
+                              <li><strong>{hold.owner}</strong> · {hold.id} · {hold.reason} · Until {hold.until.toLowerCase()}</li>
+                            {/each}</ul>
+                          </details>
+                        {/if}
                         {#if preview.items.length === 0}
-                          <p class="dim">Nothing in {c.label} is older than {preview.older_than_days} days.</p>
+                          <p class="dim">Nothing eligible in {c.label} is older than {preview.older_than_days} days.</p>
                         {:else}
                           <p>
                             Otto would delete {cleanSummary(preview.items)}, about <strong>{formatBytes(preview.total_bytes)}</strong>.
                           </p>
+                          <p>Potential disk recovery · {formatBytes(space.disk)}. Database pages available for reuse · {formatBytes(space.pages)} before compaction.</p>
                           <ul class="parts">
                             {#each preview.items.slice(0, PREVIEW_ROWS) as it, i (i)}
                               <li>
@@ -302,9 +359,9 @@
                           {#if preview.items.length > PREVIEW_ROWS}
                             <p class="dim">…and {plural(preview.items.length - PREVIEW_ROWS, 'more item')}.</p>
                           {/if}
-                          <div class="controls">
+                          {#if !previewFor?.forecast}<div class="controls">
                             <button class="btn danger" disabled={busy || loading} onclick={() => apply(c)}>Delete…</button>
-                          </div>
+                          </div>{/if}
                         {/if}
                       </div>
                     {/if}
@@ -313,6 +370,9 @@
                       <select id={`auto-${c.id}`} class="input" value={String(c.retention_days)} disabled={busy || loading} onchange={(e) => setRetention(c, e)}>
                         {#each RETENTION_DAYS as d (d)}<option value={String(d)}>{d === 0 ? 'Off' : `Keep ${d} days`}</option>{/each}
                       </select>
+                      {#if c.retention_days > 0}
+                        <button class="btn" disabled={busy || loading} onclick={() => runPreview(c,true)}>Forecast cleanup</button>
+                      {/if}
                     </div>
                   {:else}
                     <p class="dim">Shown for its size only.</p>
@@ -374,6 +434,8 @@
     white-space: nowrap;
     font-weight: 500;
   }
+  .delta { font-size: var(--fs-xs); color: var(--text-dim); font-variant-numeric: tabular-nums; }
+  .holds { max-block-size: 220px; overflow: auto; overflow-wrap: anywhere; padding-inline-start: 18px; }
   .auto {
     font-size: var(--fs-xs);
     color: var(--text-dim);

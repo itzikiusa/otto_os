@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { trackDocument } from '../../lib/openDocument.svelte';
   import { onDestroy, untrack } from 'svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import { registry } from '../../lib/commands.svelte';
@@ -46,7 +47,6 @@
   import { attachDialog } from './debug/ideAttachState.svelte';
 
   const loadShellMenus = () => import('./shell/ideShellMenus');
-
   const ReviewTaskRoute = lazyComponent(() => import('./security/ReviewTaskRoute.svelte'));
   const MockupHost = lazyComponent(() => import('./mockups/MockupHost.svelte'));
   const IdeSecurityPageLazy = lazyComponent(() => import('./security/IdeSecurityPage.svelte'));
@@ -124,15 +124,10 @@
     void ide.openFile(findingPath(finding), { line: finding.line ?? 1, preview: false });
   }
 
-  function draftSecurityFix(finding: SecurityFinding) {
+  function draftSecurityFix(draft: string) {
     closeSecurityView();
     const prior = ideAgent.composerText;
-    ideAgent.composerText = prior + (prior && !prior.endsWith('\n') ? '\n' : '') + [
-      `Review and propose a fix for ${finding.rule} from ${finding.engine}.`,
-      finding.check === 'dast' ? `URL ${finding.path}` : `File ${findingPath(finding)}${finding.line ? ` at line ${finding.line}` : ''}`,
-      finding.description,
-      finding.fix,
-    ].filter(Boolean).join('\n');
+    ideAgent.composerText = prior + (prior && !prior.endsWith('\n') ? '\n' : '') + draft;
     ideAgent.togglePanel(true);
     if (!isTextEntry(document.activeElement)) focusAgentComposer();
   }
@@ -195,7 +190,7 @@
     isDir: boolean;
     initialFilter: 'all' | 'deleted';
     initialRef: string | null;
-    initialClipboardText?: string; sourceLabel?: string | null;
+    initialClipboardText?: string; sourceLabel?: string | null; baseText?: string | null; baseLabel?: string | null;
   } | null>(null);
 
   function resolveRootForPath(p: string): string {
@@ -215,7 +210,7 @@
     isDir?: boolean;
     filter?: 'all' | 'deleted';
     ref?: string | null;
-    clipboardText?: string; leftLabel?: string;
+    clipboardText?: string; leftLabel?: string; baseText?: string | null; baseLabel?: string | null;
   }): void {
     const p = opts.path || ide.activePath || ide.target.root;
     if (!p) return;
@@ -227,7 +222,7 @@
       isDir: opts.isDir ?? false,
       initialFilter: opts.filter ?? 'all',
       initialRef: opts.ref ?? null,
-      initialClipboardText: opts.clipboardText, sourceLabel: opts.leftLabel ?? null,
+      initialClipboardText: opts.clipboardText, sourceLabel: opts.leftLabel ?? null, baseText: opts.baseText ?? null, baseLabel: opts.baseLabel ?? null,
     };
   }
 
@@ -253,8 +248,8 @@
       openCompareModal({ mode: 'local-history', path: p, isDir: d?.isDir ?? p === ide.target.root, filter: d?.filter ?? 'all' });
     };
     const onCompare = (ev: Event): void => {
-      const d = (ev as CustomEvent<{ mode?: IdeCompareMode; path?: string; secondPath?: string; isDir?: boolean; filter?: 'all' | 'deleted'; ref?: string; clipboardText?: string; leftLabel?: string } | undefined>).detail;
-      openCompareModal({ mode: d?.mode ?? 'local-history', path: d?.path, secondPath: d?.secondPath, isDir: d?.isDir, filter: d?.filter, ref: d?.ref, clipboardText: d?.clipboardText, leftLabel: d?.leftLabel });
+      const d = (ev as CustomEvent<{ mode?: IdeCompareMode; path?: string; secondPath?: string; isDir?: boolean; filter?: 'all' | 'deleted'; ref?: string; clipboardText?: string; leftLabel?: string; baseText?: string | null; baseLabel?: string | null } | undefined>).detail;
+      openCompareModal({ mode: d?.mode ?? 'local-history', path: d?.path, secondPath: d?.secondPath, isDir: d?.isDir, filter: d?.filter, ref: d?.ref, clipboardText: d?.clipboardText, leftLabel: d?.leftLabel, baseText: d?.baseText, baseLabel: d?.baseLabel });
     };
     const onGitAction = (ev: Event): void => {
       const detail = (ev as CustomEvent<{ action?: string; path?: string } | undefined>).detail;
@@ -411,6 +406,7 @@
   });
 
   const isPageActive = usePageActive();
+  trackDocument('ide', () => ide.activePath ? ideBasename(ide.activePath) : ide.activeProject?.name);
   $effect(() => {
     if (!isPageActive()) { ide.suspendOnPageLeave(); return; }
     let cleanup: (() => void) | null = null;

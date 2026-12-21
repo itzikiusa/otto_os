@@ -16,6 +16,7 @@
 pub mod android;
 pub mod android_env;
 pub mod detect;
+pub mod evidence;
 pub mod exec;
 pub mod http;
 pub mod install;
@@ -28,6 +29,7 @@ use std::sync::Arc;
 
 use axum::Router;
 
+pub use evidence::*;
 pub use service::SimulatorsService;
 pub use types::*;
 

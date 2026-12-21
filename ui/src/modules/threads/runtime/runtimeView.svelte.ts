@@ -14,7 +14,6 @@ import { initialPosition } from '../../../lib/conversationPosition';
 import type { ReadingAnchor } from '../../../lib/readingAnchor';
 import { SvelteMap } from 'svelte/reactivity';
 import { api } from '../../../lib/api/client';
-const isAborted = (e: unknown): boolean => Boolean(e && typeof e === 'object' && (e as { name?: unknown }).name === 'AbortError');
 import { perfCount } from '../../../lib/perfCount';
 import { inLane } from '../../../lib/api/lane';
 import { appLive, onLive } from '../../../lib/live';
@@ -38,7 +37,7 @@ import {
   trimProjectionToTail,
   type RuntimeProjection,
 } from './projection';
-import { applyOverlayBatch, estimateProjectionBytes, ReplayBuffer, type View } from './runtimeBuffer';
+import { applyOverlayBatch, createProjectionProxy, estimateProjectionBytes, isAbortError as isAborted, ReplayBuffer, type View } from './runtimeBuffer';
 import { evictSharedAgentTasks } from './agentTasks';
 import { runtimeThreads } from './runtimeThreads.svelte';
 import { runtimeDrafts } from '../../../lib/stores/runtimeDrafts.svelte';
@@ -77,53 +76,8 @@ class ProjectionBox {
   v = $state.raw<RuntimeProjection | undefined>(undefined);
 }
 
-/** `Record<id, projection>` over one raw signal per thread. */
-function projectionRecord(): Record<string, RuntimeProjection> {
-  const boxes = new Map<string, ProjectionBox>();
-  // A thread's box is made by the first write, never by a read: a signal made
-  // inside a reader (a $derived) would not be one of its dependencies. A
-  // reader of a thread with no box yet waits on `added` instead.
-  const added = new ProjectionBox();
-  let n = 0;
-  const box = (id: string): ProjectionBox => {
-    let b = boxes.get(id);
-    if (!b) {
-      boxes.set(id, (b = new ProjectionBox()));
-      added.v = { n: ++n } as unknown as RuntimeProjection;
-    }
-    return b;
-  };
-  const live = (k: string | symbol): k is string => typeof k === 'string' && boxes.get(k)?.v !== undefined;
-  return new Proxy({} as Record<string, RuntimeProjection>, {
-    get: (_t, k) => {
-      if (typeof k !== 'string') return undefined;
-      const b = boxes.get(k);
-      if (!b) {
-        perfCount('projectionMissingRead');
-        void added.v;
-        return undefined;
-      }
-      return b.v;
-    },
-    set: (_t, k, v: RuntimeProjection | undefined) => {
-      if (typeof k === 'string') box(k).v = v;
-      return true;
-    },
-    deleteProperty: (_t, k) => {
-      if (typeof k === 'string') {
-        const b = boxes.get(k);
-        if (b) {
-          b.v = undefined;
-          boxes.delete(k);
-        }
-      }
-      return true;
-    },
-    has: (_t, k) => live(k),
-    ownKeys: () => [...boxes.keys()].filter(live),
-    getOwnPropertyDescriptor: (_t, k) => (live(k) ? { enumerable: true, configurable: true, writable: true, value: boxes.get(k)!.v } : undefined),
-  });
-}
+const projectionRecord = (): Record<string, RuntimeProjection> =>
+  createProjectionProxy(() => new ProjectionBox(), () => perfCount('projectionMissingRead'));
 
 interface SavedScroll {
   scrollTop: number;
@@ -176,6 +130,7 @@ export class RuntimeViews {
   private parkedBytes = 0;
   private panes = new Map<string, Map<string, ReadingPane>>();
   private inFlightItems = new Map<string, Promise<TurnItem | null>>();
+  private inFlightReplays = new Map<string, Promise<void>>();
   private stopLive: (() => void) | null = null;
   private activeProbe: ((id: string) => boolean) | null = null;
   private hiddenRefs = new Map<string, number>();
@@ -586,9 +541,9 @@ export class RuntimeViews {
     }, delay);
   }
 
-  private async replay(id: string, bg = false): Promise<void> {
+  private replay(id: string, bg = false): Promise<void> {
     const view = this.views.get(id);
-    if (!view || this.unavailable[id] || runtimeThreads.removed(id)) return;
+    if (!view || this.unavailable[id] || runtimeThreads.removed(id)) return Promise.resolve();
     if (view.retryTimer) {
       clearTimeout(view.retryTimer);
       view.retryTimer = null;
@@ -599,8 +554,16 @@ export class RuntimeViews {
     }
     if (view.held) {
       view.dirty = true;
-      return;
+      return this.inFlightReplays.get(id) ?? Promise.resolve();
     }
+    const task = this.runReplay(id, view, bg).finally(() => {
+      if (this.inFlightReplays.get(id) === task) this.inFlightReplays.delete(id);
+    });
+    this.inFlightReplays.set(id, task);
+    return task;
+  }
+
+  private async runReplay(id: string, view: View, bg: boolean): Promise<void> {
     this.flushPendingLive(id, view);
     view.held = new ReplayBuffer();
     view.dirty = false;
@@ -776,6 +739,23 @@ export class RuntimeViews {
       this.unavailable = rest;
     }
     void this.replay(id, false);
+  }
+
+  /** Force a fresh foreground replay and return the refreshed projection (or null
+   *  when the daemon could not be reached). Used to reconcile unknown send outcomes. */
+  async refreshNow(id: string): Promise<RuntimeProjection | null> {
+    const view = this.views.get(id);
+    if (!view) return this.projections[id] ?? null;
+    view.failures = 0;
+    if (this.unavailable[id] === 'forbidden') {
+      const { [id]: _retry, ...rest } = this.unavailable;
+      this.unavailable = rest;
+    }
+    const pending = this.inFlightReplays.get(id);
+    if (pending) await pending;
+    await this.replay(id, false);
+    if (this.staleError[id] || this.loadError[id] || this.unavailable[id]) return null;
+    return this.projections[id] ?? null;
   }
 }
 

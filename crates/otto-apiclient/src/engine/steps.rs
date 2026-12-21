@@ -111,6 +111,9 @@ pub async fn run_step(
 
     let mut exec = request_to_execute(&request);
     apply_extras_settings(&extras, &mut exec);
+    if let Some(ms) = step.get("timeout_ms").and_then(Value::as_u64) {
+        exec.timeout_ms = Some(ms);
+    }
     let graphql_vars = if exec.body_mode == "graphql" {
         match parse_graphql_variables(&extras) {
             Ok(vars) => Some(vars),
@@ -283,7 +286,8 @@ pub async fn run_step(
                 body_text: &resp.body,
                 headers: &resp.headers,
             };
-            let (assertions_value, mut all_passed) = eval_step_assertions(step, &outcome);
+            let (assertions_value, mut all_passed) =
+                evaluate_captured_assertions(step, &outcome, resp.truncated || resp.too_large);
 
             // Apply extractions into the chained variable map. A miss is a
             // failed line in the report and fails the step — otherwise the
@@ -541,10 +545,30 @@ fn step_needs_json_body(step: &Value) -> bool {
 /// `[{desc,passed,actual}]` JSON and whether every assertion passed
 /// (vacuously true when none).
 pub fn eval_step_assertions(step: &Value, outcome: &StepOutcome<'_>) -> (Value, bool) {
+    evaluate_captured_assertions(step, outcome, false)
+}
+
+// A prefix cannot establish a negative assertion or prove a JSON field absent.
+// Report skipped checks separately and fail closed even for `not_exists`.
+fn evaluate_captured_assertions(
+    step: &Value,
+    outcome: &StepOutcome<'_>,
+    incomplete: bool,
+) -> (Value, bool) {
     let mut out: Vec<Value> = Vec::new();
     let mut all = true;
     if let Some(arr) = step.get("assertions").and_then(Value::as_array) {
         for assertion in arr {
+            if incomplete && matches!(assertion["kind"].as_str(), Some("body_text" | "json_path")) {
+                all = false;
+                let target = assertion["path"].as_str().unwrap_or("Response body");
+                let bytes = outcome.body_text.len();
+                out.push(json!({
+                    "desc": format!("{target} · Response truncated. Only {bytes} bytes of text available."),
+                    "passed": false, "skipped": true, "actual": null
+                }));
+                continue;
+            }
             let r = eval_assertion_with(assertion, outcome);
             if !r.passed {
                 all = false;
@@ -641,4 +665,29 @@ pub fn unresolved_placeholders(
     }
     scan_value(&exec.auth, vars, &mut out);
     out.into_iter().collect()
+}
+
+#[test]
+fn truncated_assertions_cannot_pass_on_partial_evidence() {
+    let outcome = StepOutcome {
+        status: Some(200),
+        duration_ms: 5,
+        body: &Value::Null,
+        body_text: "é",
+        headers: &Value::Null,
+    };
+    let step = json!({"assertions": [
+        {"kind":"status","op":"eq","value":"200"},
+        {"kind":"json_path","path":"$.missing","op":"not_exists"},
+        {"kind":"body_text","op":"contains","value":"é"}
+    ]});
+    let (lines, ok) = evaluate_captured_assertions(&step, &outcome, true);
+    assert!(!ok);
+    assert_eq!(lines[0]["passed"], true);
+    for i in 1..=2 {
+        assert_eq!(lines[i]["skipped"], true);
+        assert_eq!(lines[i]["passed"], false);
+        assert!(lines[i]["desc"].as_str().unwrap().contains("2 bytes"));
+    }
+    assert!(eval_step_assertions(&step, &outcome).1);
 }

@@ -5,6 +5,7 @@
 
 import { lsGet, lsSet } from '../../lib/storage';
 import { auth } from '../../lib/stores/auth.svelte';
+import { ws } from '../../lib/stores/workspace.svelte';
 import { agentsInboxPrefsKey, parseAgentsInboxPreferences, type AgentsInboxPreferences } from './agentsInbox';
 
 class AgentsInboxState {
@@ -20,6 +21,10 @@ class AgentsInboxState {
   private storageRev = $state(0);
 
   constructor() {
+    ws.registerAgentsFilterBridge({
+      getQuery: () => this.query,
+      setQuery: (q: string) => { this.query = q; },
+    });
     if (typeof window === 'undefined') return;
     window.addEventListener('storage', (e) => {
       if (e.key !== null && e.key !== this.cache?.key) return;

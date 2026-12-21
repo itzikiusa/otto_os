@@ -16,11 +16,17 @@ const snap = (id: string, state: string, extra: Partial<Snap> = {}): Snap => ({
 });
 
 function setup(storage = new Map<string, string>()) {
-  const calls = { put: [] as string[], actions: [] as string[], streams: [] as string[], aborted: [] as string[], hold: null as Promise<void> | null, daemon: [] as Snap[] };
+  const calls = { put: [] as string[], actions: [] as string[], streams: [] as string[], aborted: [] as string[], hold: null as Promise<void> | null, daemon: [] as Snap[], retentionApplied: 0 };
   const m = {
     normalizeIncomingDebugSnapshot: (_h: unknown, raw: Snap) => ({ snap: raw }),
     syncSnapshotBreakpointsToStore: () => {},
     resetForNewDebugSession: (h: { replEntries: unknown[] }, prev: Snap | null, next: Snap) => { if (prev && prev.id !== next.id) h.replEntries = []; },
+    applyWatchRetentionOnRestart: (h: { watches?: Array<{ id: string; retain?: boolean; value?: string }> }) => {
+      calls.retentionApplied += 1;
+      if (Array.isArray(h.watches)) {
+        h.watches = h.watches.filter((w) => w.retain !== false).map((w) => ({ ...w, value: '…' }));
+      }
+    },
     debugRevealTarget: (s: Snap | null) => (s?.state === 'paused' && s.paused_file ? { path: s.paused_file, line: s.paused_line, key: `${s.paused_file}:${s.paused_line}` } : null),
     syncStopVariables: () => {},
     attachDebugSessionStream: (_h: unknown, id: string) => {
@@ -33,6 +39,7 @@ function setup(storage = new Map<string, string>()) {
       calls.actions.push(`${action}:${s.id}`);
       if (action === 'stop' && calls.hold) await calls.hold;
       if (action === 'stop' || action === 'kill') onSnap({ ...s, state: 'terminated' });
+      if (action === 'restart') onSnap({ ...s, state: 'running', stop_seq: 0 });
     },
   };
   const { IdeDebugHub } = loadSource(new URL('../src/modules/ide/store/ideDebugHub.ts', import.meta.url), {
@@ -203,5 +210,33 @@ describe('IdeDebugHub: several sessions in one window', () => {
     await hub.reattach([snap('web', 'running', { target_root: '/ws' }), snap('gw', 'running', { target_root: '/ws' })]);
     assert.equal(host.activeDebug?.id, 'web');
     assert.deepEqual(plain(hub.items.map((i: { id: string }) => i.id)), ['gw', 'web']);
+  });
+
+  it('OT-17.10: in-place restart with same session ID applies watch retention; switching sessions does not', async () => {
+    const { hub, host, calls } = setup();
+    (host as Record<string, unknown>).watches = [
+      { id: 'w1', retain: true, value: '42' },
+      { id: 'w2', retain: false, value: '99' },
+    ];
+    hub.apply(snap('s1', 'paused'), { launched: true });
+    hub.apply(snap('s2', 'running'));
+
+    // Switching sessions MUST NOT filter deselected watches.
+    hub.select('s2');
+    assert.equal(calls.retentionApplied, 0);
+    assert.deepEqual(
+      ((host as Record<string, unknown>).watches as Array<{ id: string }>).map((w) => w.id),
+      ['w1', 'w2'],
+    );
+
+    // In-place restart of live session `s1` (daemon reuses ID `s1`) applies retention!
+    hub.select('s1');
+    await hub.restart('s1');
+    assert.equal(calls.retentionApplied, 1);
+    assert.equal(host.activeDebug?.id, 's1');
+    assert.deepEqual(
+      ((host as Record<string, unknown>).watches as Array<{ id: string; value: string }>),
+      [{ id: 'w1', retain: true, value: '…' }],
+    );
   });
 });

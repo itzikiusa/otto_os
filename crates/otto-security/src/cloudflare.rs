@@ -435,6 +435,7 @@ pub async fn run_audit_with_base(
             peak_rss_bytes: 0,
         },
         mode: ScanMode::Full,
+        provenance: None,
     };
 
     Ok(EdgeAuditOutput {

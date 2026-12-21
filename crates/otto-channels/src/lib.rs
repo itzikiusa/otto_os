@@ -12,6 +12,7 @@ pub mod http;
 pub mod improve_notify;
 pub mod manager;
 pub mod mirror;
+mod relay_history;
 pub mod secrets_redact;
 pub mod seed;
 pub mod slack;

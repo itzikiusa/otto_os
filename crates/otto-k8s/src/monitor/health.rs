@@ -62,7 +62,10 @@ pub struct PodStat {
     pub phase: String,
     pub ready: bool,
     pub version: String,
-    /// Latest memory sample (0 = not sampled).
+    pub probe_failures: Option<u32>,
+    pub memory_observed: bool,
+    pub metrics_observed: Option<bool>,
+    /// Latest memory sample (see memory_observed for coverage).
     pub mem_bytes: f64,
     pub mem_limit: f64,
     /// % of this pod's own limit (0 when unlimited / unsampled).
@@ -93,6 +96,9 @@ pub struct WorkloadStat {
     pub mem_max_pod: String,
     /// Pods sampled for memory this window (0 ⇒ the memory columns are empty).
     pub mem_sampled: u32,
+    pub probe_failures: u32,
+    pub probe_sampled: u32,
+    pub metrics_sampled: u32,
     pub pods_detail: Vec<PodStat>,
     /// Δ% of memory across the window (`None` = no baseline sample).
     pub mem_trend_pct: Option<f64>,
@@ -145,6 +151,13 @@ fn seed_from_snapshot(snap: &Snapshot, ns: Option<&str>) -> BTreeMap<String, Wor
                 ..WorkloadStat::default()
             });
         e.pods += 1;
+        if let Some(failures) = p.probe_failures {
+            e.probe_sampled += 1;
+            e.probe_failures += failures;
+        }
+        if p.metrics_observed == Some(true) {
+            e.metrics_sampled += 1;
+        }
         if p.ready {
             e.ready += 1;
         }
@@ -165,6 +178,8 @@ fn seed_from_snapshot(snap: &Snapshot, ns: Option<&str>) -> BTreeMap<String, Wor
             .unwrap_or(0);
         e.pods_detail.push(PodStat {
             pod: p.name.clone(),
+            metrics_observed: p.metrics_observed,
+            probe_failures: p.probe_failures,
             node: p.node.clone(),
             phase: p.phase.clone(),
             ready: p.ready,
@@ -187,6 +202,16 @@ fn seed_from_snapshot(snap: &Snapshot, ns: Option<&str>) -> BTreeMap<String, Wor
         }
     }
     m
+}
+
+pub fn coverage(stats: &[WorkloadStat]) -> Value {
+    json!({
+        "pods": stats.iter().map(|s| s.pods).sum::<u32>(),
+        "memory": stats.iter().map(|s| s.mem_sampled).sum::<u32>(),
+        "metrics_server": stats.iter().map(|s| s.metrics_sampled).sum::<u32>(),
+        "probes": stats.iter().map(|s| s.probe_sampled).sum::<u32>(),
+        "failed_probes": stats.iter().map(|s| s.probe_failures).sum::<u32>(),
+    })
 }
 
 /// Everything the workloads table / digest needs, one row per workload.
@@ -272,10 +297,18 @@ pub async fn workload_stats(
         let k = key(st(&r, "namespace"), st(&r, "workload"));
         if let Some(s) = stats.get_mut(&k) {
             let mem = f(&r, "mem");
-            s.mem_bytes += mem;
+
             let pod = st(&r, "pod");
             if let Some(&idx) = pod_idx_by_wl.get(&k).and_then(|m| m.get(pod)) {
                 let p = &mut s.pods_detail[idx];
+                let observed = f(&r, "observed");
+                if observed > 0.0 && observed < (now - p.age_seconds) as f64 {
+                    continue; // Name reused after replacement.
+                }
+                if p.metrics_observed == Some(false) && st(&r, "gauge") == "mem_working_set_bytes" {
+                    continue; // A previous cycle does not fill a fresh metrics-server denial.
+                }
+                p.memory_observed = true;
                 p.mem_bytes = mem;
                 if p.mem_limit > 0.0 {
                     p.mem_pct = 100.0 * mem / p.mem_limit;
@@ -293,7 +326,7 @@ pub async fn workload_stats(
         let mut top_idx: Option<usize> = None;
         let mut worst_pct = 0.0f64;
         for (i, p) in s.pods_detail.iter().enumerate() {
-            if p.mem_bytes <= 0.0 {
+            if !p.memory_observed {
                 continue;
             }
             sampled_count += 1;
@@ -307,6 +340,7 @@ pub async fn workload_stats(
             }
         }
         s.mem_sampled = sampled_count;
+        s.mem_bytes = mem_sum;
         if sampled_count > 0 {
             s.mem_avg = mem_sum / f64::from(sampled_count);
             if let Some(i) = top_idx {
@@ -314,9 +348,6 @@ pub async fn workload_stats(
                 s.mem_max_pod = s.pods_detail[i].pod.clone();
             }
             s.mem_pct = worst_pct;
-            if s.mem_pct == 0.0 && s.mem_limit > 0.0 {
-                s.mem_pct = 100.0 * s.mem_bytes / s.mem_limit;
-            }
         }
         if let Some(then_avg) = mem_then_by_wl.get(k) {
             if *then_avg > 0.0 && s.mem_avg > 0.0 {
@@ -465,13 +496,18 @@ pub fn human_bytes(b: f64) -> String {
     }
 }
 
-fn pod_counts(snap: &Snapshot) -> Value {
+fn pod_counts(snap: &Snapshot, muted: impl Fn(&str, &str) -> bool) -> Value {
+    let mut total = 0;
     let mut running = 0;
     let mut pending = 0;
     let mut failed = 0;
     let mut succeeded = 0;
     let mut crashloop = 0;
     for p in snap.values() {
+        if muted(&p.namespace, &p.workload) {
+            continue;
+        }
+        total += 1;
         match p.phase.as_str() {
             "Running" => running += 1,
             "Pending" => pending += 1,
@@ -486,7 +522,7 @@ fn pod_counts(snap: &Snapshot) -> Value {
             crashloop += 1;
         }
     }
-    json!({"running": running, "pending": pending, "failed": failed, "succeeded": succeeded, "crashloop": crashloop, "total": snap.len()})
+    json!({"running": running, "pending": pending, "failed": failed, "succeeded": succeeded, "crashloop": crashloop, "total":total})
 }
 
 fn limit_of<'a>(snap: &'a Snapshot, ns: &str, pod: &str) -> Option<&'a PodSnap> {
@@ -495,21 +531,26 @@ fn limit_of<'a>(snap: &'a Snapshot, ns: &str, pod: &str) -> Option<&'a PodSnap> 
 
 /// The `k8s_health` payload (spec shape). Always small: every list is capped
 /// at [`LIST_CAP`] entries.
-pub async fn health(
+pub(super) async fn health(
     sink: &dyn MonitorSink,
     cluster: &K8sCluster,
     status: &K8sMonitorStatusRow,
     snap: &Snapshot,
-    enabled: bool,
+    windows: &[super::maintenance::Window],
     window: Duration,
     window_label: &str,
 ) -> Result<Value> {
     let cid = cluster.id.to_string();
     let recent_sql = queries::recent_restarts_sql(&cid, window, 500);
-    let (stats, recent_rows) = tokio::try_join!(
+    let (mut stats, recent_rows) = tokio::try_join!(
         workload_stats(sink, &cid, snap, None, window),
         sink.query_rows(&recent_sql),
     )?;
+    // Only alert calculations are muted. Coverage, collector failures and
+    // deployment context remain visible even during planned maintenance.
+    let observed = coverage(&stats);
+    let muted = |ns: &str, wl: &str| windows.iter().any(|w| w.target.matches(ns, wl));
+    stats.retain(|s| !muted(&s.namespace, &s.workload));
     let (mem, err, lat) = outliers(&stats);
 
     // Per-restart detail lists by class + churn summary.
@@ -535,12 +576,15 @@ pub async fn health(
             }
             continue;
         }
+        if muted(st(&r, "namespace"), st(&r, "workload")) {
+            continue;
+        }
         if kind == "restart" {
             let ns = st(&r, "namespace");
             let pod = st(&r, "pod");
             let limit = limit_of(snap, ns, pod).map(|p| p.mem_limit).unwrap_or(0);
             let mut item = json!({
-                "workload": st(&r, "workload"), "pod": pod, "container": st(&r, "container"),
+                "namespace": ns, "workload": st(&r, "workload"), "pod": pod, "container": st(&r, "container"),
                 "at": st(&r, "ts"), "reason": st(&r, "reason"), "exit_code": f(&r, "exit_code") as i64,
             });
             if class == "oom" {
@@ -587,7 +631,7 @@ pub async fn health(
         "window": window_label,
         "collected_at": status.last_cycle_at,
         "collector": {
-            "enabled": enabled,
+            "enabled": true,
             "ok": status.last_ok_at.is_some() && status.last_error.is_empty(),
             "last_ok_at": status.last_ok_at,
             "error": status.last_error,
@@ -598,7 +642,9 @@ pub async fn health(
             "pods_failed": status.pods_failed,
             "cycle_ms": status.cycle_ms,
         },
-        "pods": pod_counts(snap),
+        "pods": pod_counts(snap, muted),
+        "coverage": observed,
+        "maintenance": windows,
         "unplanned_restarts": unplanned,
         "restarts": restarts,
         "churn": churn_list,

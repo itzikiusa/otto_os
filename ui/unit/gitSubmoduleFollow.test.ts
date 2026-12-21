@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
+import * as submoduleWorktree from '../src/modules/git/gitWorktreeSubmoduleWorktree.ts';
 
 // G-102: opt-in per repo, after a branch switch each initialized submodule
 // left on another commit moves to the recorded one; one git refuses (local
@@ -21,6 +22,7 @@ function follow(on: boolean, refuse: string[] = []) {
     '../../lib/plural': { plural: (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}` },
     '../../lib/storage': { lsGet: (k: string) => store.get(k) ?? null, lsSet: (k: string, v: string) => void store.set(k, v) },
     '../../lib/toast.svelte': { toasts: { info: (t: string, b?: string) => toasts.push([t, b ?? '']) } },
+    './gitWorktreeSubmoduleWorktree': submoduleWorktree,
   });
   return { m, posts, toasts, store };
 }

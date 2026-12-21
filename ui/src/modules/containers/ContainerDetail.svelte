@@ -8,7 +8,9 @@
   import Tabs, { type TabItem } from '../../lib/components/Tabs.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
-  import ContainerOverviewTab from './ContainerOverviewTab.svelte';
+  // A restored Logs, Terminal or Stats selection never needs the inspector.
+  // When selected, load its view and the masked inspect request in parallel.
+  const ContainerOverviewTab = lazyComponent(() => import('./ContainerOverviewTab.svelte'));
   import { api } from '../../lib/api/client';
 
   const ContainerLogsTab = lazyComponent(() => import('./ContainerLogsTab.svelte'));
@@ -29,6 +31,7 @@
 
   interface Props {
     container: ContainerSummary;
+    inventory: ContainerSummary[];
     contextKey: string;
     tab: ContainerDetailTab;
     busy: boolean;
@@ -40,6 +43,7 @@
 
   let {
     container,
+    inventory,
     contextKey,
     tab,
     busy,
@@ -49,6 +53,8 @@
     onaction,
   }: Props = $props();
 
+  const members = $derived(container.compose_project
+    ? inventory.filter((c) => c.compose_project === container.compose_project) : []);
   const SECRET_REVEAL_TTL_MS = 60_000;
 
   let detail = $state.raw<ContainerDetail | null>(null);
@@ -102,8 +108,9 @@
     error = null;
     try {
       // Always inspect masked so plaintext secrets are never retained across refreshes.
-      const d = await containersApi.inspect(targetId, ac.signal);
+      const d = await containersApi.inspect(targetId, ac.signal, contextKey);
       if (seq !== loadSeq || ac.signal.aborted || container.id !== targetId) return;
+      if (d.id !== targetId) throw new Error('Container changed. Refresh the inventory.');
       detail = d;
       loadedForId = targetId;
       detailTick = tick;
@@ -140,7 +147,7 @@
     };
   });
 
-  async function toggleSecret(key: string): Promise<void> {
+  async function toggleSecret(key: string, target?: string): Promise<void> {
     if (revealedValues.has(key)) {
       clearRevealTimer(key);
       const next = new Map(revealedValues);
@@ -155,7 +162,7 @@
     try {
       // Request ONLY the selected secret key; never store all unmasked secrets on `detail`.
       const d = await api.post<ContainerDetail>(
-        `/containers/${encodeURIComponent(targetId)}/secrets/reveal`,
+        `/containers/${encodeURIComponent(targetId)}/secrets/reveal${target ? '?target=' + encodeURIComponent(target) : ''}`,
         { key },
       );
       if (d.id !== container.id || seq !== loadSeq || sSeq !== secretSeq || tab !== 'overview') return;
@@ -292,17 +299,17 @@
     aria-labelledby="ct-detail-tab-{tab}"
   >
     {#if tab === 'overview'}
-      <ContainerOverviewTab
-        {container}
-        {detail}
-        {loading}
-        {error}
-        {revealingSecret}
-        {revealedKeys}
-        {revealedValues}
-        onretry={() => void loadDetail()}
-        ontogglesecret={(key) => void toggleSecret(key)}
-        onhideallsecrets={clearRevealedSecrets}
+      <LazyMount
+        lazy={ContainerOverviewTab}
+        what="container overview"
+        variant="panel"
+        props={{
+          container, contextKey, members, detail, loading, error,
+          revealingSecret, revealedKeys, revealedValues,
+          onretry: () => void loadDetail(),
+          ontogglesecret: (key: string) => void toggleSecret(key, contextKey),
+          onhideallsecrets: clearRevealedSecrets,
+        }}
       />
     {:else if tab === 'logs'}
       {#key container.id}
@@ -312,6 +319,7 @@
           variant="panel"
           props={{
             contextKey,
+            members,
             containerId: container.id,
             containerName: container.name,
             running: isRunning,
@@ -324,6 +332,7 @@
         what="container terminal"
         variant="panel"
         props={{
+          contextKey,
           containerId: container.id,
           containerName: container.name,
           running: isRunning,
@@ -336,7 +345,7 @@
           lazy={ContainerStatsTab}
           what="container stats"
           variant="panel"
-          props={{ contextKey, containerId: container.id, containerName: container.name, running: isRunning }}
+          props={{ contextKey, volumes: container.volume_names ?? [], containerId: container.id, containerName: container.name, running: isRunning }}
         />
       {/key}
     {/if}

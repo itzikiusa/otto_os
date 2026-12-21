@@ -321,6 +321,7 @@ where
             version,
             metrics,
             mode: ScanMode::Full,
+            provenance: None,
         },
         findings,
     ))

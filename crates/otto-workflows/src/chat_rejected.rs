@@ -204,6 +204,7 @@ mod tests {
             spec: json!({"channel": "slack", "chat": "C1"}),
             enabled: true,
             admission_generation: 0,
+            event_stats: None,
             created_at: Utc::now(),
             armed_at: None,
             last_fired_at: at.map(|s| s.parse().unwrap()),

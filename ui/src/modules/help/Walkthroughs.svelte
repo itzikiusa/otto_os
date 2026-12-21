@@ -17,6 +17,11 @@
   // Phone: push navigation (ListDetail) — the film + list is the page; a
   // guide is pushed with "‹ Guides" in the page header.
   import { scrollBehavior } from '../../lib/motion';
+  import { isDesktopApp } from '../../lib/desktop';
+  import { ws } from '../../lib/stores/workspace.svelte';
+  import { sidePane } from '../../lib/stores/sidePane.svelte';
+  import { lsGet, lsSet } from '../../lib/storage';
+  let context = $state.raw<typeof import('./context')>();
   import { tick } from 'svelte';
   import { router } from '../../lib/router.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
@@ -44,14 +49,51 @@
   }
   loadFilmIndex();
 
+  const StarterGuide = lazyComponent(() => import('./StarterGuide.svelte'));
   const TourFilmLazy = lazyComponent(() => import('./TourFilm.svelte'));
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import SideSection from '../../lib/components/side/SideSection.svelte';
 
-  const GUIDES = $derived(GUIDE_INDEX.filter((g) => builtinEnabled(g.id)));
+  let allInstructions = $state(false);
+  const audience = $derived({
+    root: auth.isRoot, users: auth.can('users', 'admin'), desktop: isDesktopApp, phone: viewport.isPhone,
+    settings: auth.can('settings', 'admin'),
+    editor: ws.myRole !== 'viewer' && auth.can('agents', 'edit'),
+  });
+  const GUIDES = $derived(GUIDE_INDEX.filter((g) => builtinEnabled(g.id) && (allInstructions ||
+    ((g.id !== 'desktop-app' || isDesktopApp) && (!g.route || routeAllowed(g.route))))));
+  const version = $derived(auth.meta?.version ?? '');
+  const warning = $derived(context?.versionNotice(version));
+  const changesKey = $derived(auth.me?.id ? 'otto.help.changes.' + auth.me.id : null);
+  // Dismissing works in memory with storage disabled and resets when identities change.
+  let seen = $derived(changesKey ? lsGet(changesKey) : null);
+  const updates = $derived(context?.changedControls(version, seen, isDesktopApp).filter(c => routeAllowed(c.route)) ?? []);
+  function finishTour() {
+    if (changesKey) lsSet(changesKey, version);
+    seen = version;
+    searchEl?.focus();
+  }
+
+  type Tip = keyof typeof import('./context').guideHints;
+  let hint = $state<Tip | null>(null);
+  const tipKey = (tip: Tip) => 'otto.help.tip.' + auth.me?.id + '.' + tip;
+  function manual(tip: Tip) {
+    if (viewport.navDrawer) return;
+    const key = tipKey(tip);
+    const raw = lsGet(key);
+    if (raw === 'dismissed') return;
+    const n = Number(raw) + 1;
+    lsSet(key, String(Math.min(n, 3)));
+    if (n >= 3) hint = tip;
+  }
+  function dismissHint(tip: Tip) {
+    lsSet(tipKey(tip), 'dismissed');
+    hint = null;
+    searchEl?.focus();
+  }
   // Explicit help links still explain how to enable an optional plugin.
-  const guideIds = new Set(GUIDE_INDEX.map((g) => g.id));
+  const guideIds = $derived(new Set(GUIDES.map((g) => g.id)));
   // The guide text is one lazy chunk (./sections.ts); the rail, titles and
   // ⌘K come from the index already in the page.
   let texts = $state<Map<string, GuideSection> | null>(null);
@@ -60,8 +102,9 @@
   let reader: typeof import('./render');
   function loadTexts(): void {
     textsError = null;
-    Promise.all([import('./sections'), import('./render')]).then(
-      ([m, r]) => {
+    Promise.all([import('./sections'), import('./render'), import('./context')]).then(
+      ([m, r, ctx]) => {
+        context = ctx;
         reader = r;
         texts = new Map(m.GUIDES.map((g) => [g.id, g]));
       },
@@ -125,14 +168,29 @@
   }
 
   // ---- rendered body (memoised per guide) ----
-  const htmlCache = new Map<string, string>();
+  const visibleTexts = $derived.by(() => {
+    const ctx = context;
+    if (allInstructions || !texts || !ctx) return texts;
+    return new Map(Array.from(texts, ([id, g]) => {
+      const canView = !g.route || routeAllowed(g.route);
+      const canEdit = ['plugins', 'connections', 'insights'].includes(id) ? audience.root
+        : ['phone-and-remote', 'snip', 'command-bar'].includes(id) ? audience.editor
+        : id === 'channels' ? audience.settings
+        : ws.myRole !== 'viewer' && (!g.route || sidebarRouteAllowed(g.route, f => auth.can(f, 'edit')));
+      return [id, ctx.instructionsFor(g, audience, canView, canEdit)] as const;
+    }));
+  });
+  const htmlCache = $derived.by(() => {
+    void guideIds;
+    return new WeakMap<GuideSection, string>();
+  });
   const html = $derived.by(() => {
-    const full = selected ? texts?.get(selected.id) : undefined;
+    const full = selected ? visibleTexts?.get(selected.id) : undefined;
     if (!full) return '';
-    let h = htmlCache.get(full.id);
+    let h = htmlCache.get(full);
     if (h === undefined) {
-      h = reader.renderGuideHtml(full.body);
-      htmlCache.set(full.id, h);
+      h = reader.renderGuideHtml(full.body, guideIds);
+      htmlCache.set(full, h);
     }
     return h;
   });
@@ -204,7 +262,7 @@
   let searchEl: HTMLInputElement | undefined = $state();
   // Search the synchronous guide index immediately (titles, summaries, groups,
   // shortcuts) and seamlessly upgrade to full-text once the lazy chunk lands.
-  const searchable = $derived(texts ? GUIDES.map((g) => texts!.get(g.id) ?? g) : GUIDES);
+  const searchable = $derived(visibleTexts ? GUIDES.map((g) => visibleTexts!.get(g.id) ?? g) : GUIDES);
   const hits = $derived(searchSections(searchable, query));
   const searching = $derived(query.trim().length > 0);
   const grouped = $derived(
@@ -295,7 +353,7 @@
       data-guide={g.id}
       data-testid="guide-row"
       aria-current={g.id === selectedId ? 'page' : undefined}
-      onclick={() => follow(g.id)}
+      onclick={(e) => { if (e.detail) manual('guide'); follow(g.id); }}
       onkeydown={onRailKey}
     >
       <span class="side-row-text">
@@ -322,7 +380,7 @@
           class="btn small primary"
           disabled={!openAllowed}
           title={openAllowed ? `Go to ${selected.title}` : `You don’t have access to ${selected.title}. Ask an admin for access.`}
-          onclick={() => selected?.route && openModule(selected.route)}
+          onclick={(e) => { if (e.detail) manual('module'); if (selected?.route) openModule(selected.route); }}
           data-testid="guide-open-module"
         >
           Open {selected.title}
@@ -352,7 +410,7 @@
                   bind:this={searchEl}
                   bind:value={query}
                   type="search"
-                  placeholder="Filter guides and shortcuts…"
+                  placeholder="Guides, errors and shortcuts…"
                   aria-label="Filter guides"
                   autocomplete="off"
                   spellcheck="false"
@@ -441,6 +499,24 @@
                   <div class="eyebrow">{selected.group}</div>
                   <h2>{selected.title}</h2>
                   {#if selected.summary}<p class="summary">{selected.summary}</p>{/if}
+                  {#if warning}<p class="version-note">{warning}</p>{/if}
+                  <div class="guide-options">
+                    <label><input type="checkbox" bind:checked={allInstructions} /> Show other platforms and roles</label>
+                    {#if selected.route && openAllowed && sidePane.supported && sidePane.fits && !sidePane.route}
+                      <button class="btn small" onclick={() => {
+                        if (selected?.route) {
+                          manual('beside');
+                          sidePane.open(selected.route, { label: selected.title });
+                        }
+                      }}>Open {selected.title} beside guide</button>
+                    {/if}
+                  </div>
+                  {#if hint && context}
+                    {@const tip = hint}
+                    <div class="guide-options">{context.guideHints[tip]}
+                      <button class="btn small ghost" onclick={() => dismissHint(tip)}>Don’t show this hint again</button>
+                    </div>
+                  {/if}
                   {#if chaptersFor.length > 0}
                     <div class="chapter-links">
                       {#each chaptersFor as ch (ch.id)}
@@ -451,6 +527,24 @@
                     </div>
                   {/if}
                 </header>
+                {#if selected.id === 'getting-started'}
+                  {#if updates.length}
+                    <details class="revisit">
+                      <summary>Changed controls since your last tour</summary>
+                      {#each updates as item (item.release)}
+                        <p><button class="btn small" onclick={() => openModule(item.route)}>{item.label}</button> {item.text}</p>
+                      {/each}
+                      <button class="btn small ghost" onclick={finishTour}>Mark changes as seen</button>
+                    </details>
+                  {/if}
+                  {#if StarterGuide.component}
+                    {#key JSON.stringify([auth.me?.id, ws.current?.id, ws.current?.root_path, ws.myRole])}
+                      <StarterGuide.component />
+                    {/key}
+                  {:else}
+                    <LoadState what="the setup guide" variant="compact" empty loading={!StarterGuide.error} error={StarterGuide.error} onretry={() => StarterGuide.retry()} />
+                  {/if}
+                {/if}
                 {#if texts}
                   <div class="md-body guide-body">{@html html}</div>
                 {:else}
@@ -536,6 +630,10 @@
     font-size: var(--fs-xs);
     color: var(--text-dim);
   }
+  .version-note { margin: 0; font-size: var(--fs-s); color: var(--warning); overflow-wrap: anywhere; }
+  .guide-options { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: var(--fs-s); color: var(--text-dim); }
+  .revisit { font-size: var(--fs-s); line-height: 1.5; margin-block: 12px; }
+  .revisit summary { cursor: pointer; }
   .chapter-links {
     display: flex;
     flex-wrap: wrap;

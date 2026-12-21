@@ -47,7 +47,7 @@ test('RunDetail.openPromote sequence-guards promoteGate across iterations', asyn
   const gateA = deferred<{ allowed: boolean; score: number; threshold: number; proof_status: string; reasons: string[] }>();
   const gateB = deferred<{ allowed: boolean; score: number; threshold: number; proof_status: string; reasons: string[] }>();
   let calls = 0;
-  const state = componentFunctions(new URL('../src/modules/skills-eval/RunDetail.svelte', import.meta.url), ['openPromote'], {
+  const state = componentFunctions(new URL('../src/modules/skills-eval/RunDetail.svelte', import.meta.url), ['openPromote', 'refreshPromoteGate'], {
     run: { id: 'run-1', source_skill: 'demo' },
     promoteIterId: '',
     promoteSource: 'tested',
@@ -59,6 +59,7 @@ test('RunDetail.openPromote sequence-guards promoteGate across iterations', asyn
     promoteOpen: false,
     gateSeq: 0,
     disposed: false,
+    fetchPromoteGateForCandidate: () => (++calls === 1 ? gateA.promise : gateB.promise),
     skillsEvalApi: { promoteGate: () => (++calls === 1 ? gateA.promise : gateB.promise) },
   });
 

@@ -20,6 +20,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
+mod verified;
+pub(crate) use verified::preview;
 
 struct Job {
     user: Id,
@@ -27,6 +29,7 @@ struct Job {
     snapshot: SftpTransfer,
     cancel: watch::Sender<bool>,
     touched: Instant,
+    resume: Option<verified::Checkpoint>,
 }
 #[derive(Default)]
 pub(crate) struct Transfers(Mutex<HashMap<Id, Job>>);
@@ -39,14 +42,18 @@ impl Transfers {
     ) -> Result<watch::Receiver<bool>, Error> {
         let mut jobs = self.0.lock().unwrap_or_else(|e| e.into_inner());
         jobs.retain(|_, j| {
-            j.snapshot.status == "running"
+            j.resume.is_some()
+                || j.snapshot.status == "running"
                 || j.snapshot.status == "finalizing"
                 || j.touched.elapsed() < Duration::from_secs(1800)
         });
         if jobs.len() >= 128 {
             let oldest = jobs
                 .iter()
-                .filter(|(_, j)| !matches!(j.snapshot.status.as_str(), "running" | "finalizing"))
+                .filter(|(_, j)| {
+                    j.resume.is_none()
+                        && !matches!(j.snapshot.status.as_str(), "running" | "finalizing")
+                })
                 .min_by_key(|(_, j)| j.touched)
                 .map(|(id, _)| id.clone());
             if let Some(id) = oldest {
@@ -64,6 +71,7 @@ impl Transfers {
                 snapshot,
                 cancel,
                 touched: Instant::now(),
+                resume: None,
             },
         );
         Ok(rx)
@@ -124,6 +132,9 @@ async fn authorize_transfer(
         crate::http::require_conn_owner_or_root(&user, &conn)?;
     }
     ctx.connections().authorize(id, actor, operation).await?;
+    if operation == "sftp_write" && conn.read_only {
+        return Err(Error::Forbidden("This SSH profile is read-only".into()));
+    }
     if &conn.params != params {
         return Err(Error::Conflict(
             "connection settings changed during transfer".into(),
@@ -180,9 +191,12 @@ pub(crate) async fn start_route(
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(id): Path<Id>,
     Query(q): Query<SftpTransferQuery>,
-    Json(req): Json<SftpTransferReq>,
+    Json(request): Json<verified::Request>,
 ) -> Result<(StatusCode, Json<SftpTransfer>), ApiErr> {
-    start_with_overwrite(ctx, user, id, req, q.overwrite).await
+    if request.verify.is_some() || request.resume_id.is_some() {
+        return verified::start(ctx, user, id, request, q.overwrite).await;
+    }
+    start_with_overwrite(ctx, user, id, request.transfer, q.overwrite).await
 }
 
 #[cfg(test)]
@@ -267,6 +281,9 @@ async fn start_with_overwrite(
         bytes: 0,
         total_bytes: total,
         elapsed_secs: 0,
+        resumable: false,
+        verified: false,
+        phase: None,
         error: None,
     };
     let mut cancellation =
@@ -441,6 +458,9 @@ mod tests {
             bytes: 0,
             total_bytes: None,
             elapsed_secs: 0,
+            resumable: false,
+            verified: false,
+            phase: None,
             error: None,
         };
         let rx = jobs
@@ -458,6 +478,9 @@ mod tests {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // tests: plain sync fs is fine
 mod transport_tests {
+    mod verified_fixture {
+        include!("transfers/fixture_tests.rs");
+    }
     use super::*;
     use crate::http::open_sftp;
     use crate::service::{ConnectionsService, Spawner};
@@ -697,6 +720,119 @@ for line in sys.stdin:
             .await
             .unwrap()
         }
+    }
+    #[tokio::test]
+    async fn read_only_sftp_routes_allow_listing_but_refuse_overwrite_for_people_and_agents() {
+        use axum::{body::Body, http::Request};
+        use http_body_util::BodyExt;
+        use otto_core::auth::{with_request_credential, RequestCredential};
+        use serde_json::json;
+        use tower::ServiceExt;
+
+        let f = Fixture::new().await;
+        sqlx::query("UPDATE connections SET read_only = 1 WHERE id = ?")
+            .bind(&f.connection.id)
+            .execute(&f.ctx.pool)
+            .await
+            .unwrap();
+        let local = f.root.join("source");
+        let remote = f.root.join("original");
+        std::fs::write(&local, b"replacement").unwrap();
+        std::fs::write(&remote, b"keep").unwrap();
+        let app = crate::http::api_router(Arc::new(f.ctx.clone()))
+            .layer(Extension(AuthUser(f.user.clone())));
+        let base = format!("/connections/{}/sftp", f.connection.id);
+        for agent in [false, true] {
+            with_request_credential(
+                RequestCredential {
+                    agent,
+                    root_withheld: agent,
+                },
+                async {
+                    let list = Request::get(format!("{base}/list?path={}", f.root.display()))
+                        .body(Body::empty())
+                        .unwrap();
+                    let res = app.clone().oneshot(list).await.unwrap();
+                    assert_eq!(res.status(), StatusCode::OK);
+                    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+                    let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    assert!(data["entries"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|e| e["name"] == "original"));
+                    for (route, body) in [
+                        (
+                            "upload?overwrite=true",
+                            json!({"local_path":local,"remote_path":remote}),
+                        ),
+                        (
+                            "transfers?overwrite=true",
+                            json!({"direction":"upload","local_path":local,"remote_path":remote}),
+                        ),
+                        ("mkdir", json!({"path":f.root.join("new")})),
+                        ("remove", json!({"path":remote})),
+                        ("rename", json!({"from":remote,"to":f.root.join("moved")})),
+                    ] {
+                        let req = Request::post(format!("{base}/{route}"))
+                            .header("content-type", "application/json")
+                            .body(Body::from(body.to_string()))
+                            .unwrap();
+                        let res = app.clone().oneshot(req).await.unwrap();
+                        let status = res.status();
+                        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+                        let reason = String::from_utf8_lossy(&bytes);
+                        assert_eq!(status, StatusCode::FORBIDDEN, "{route}: {reason}");
+                        assert!(reason.contains("read-only"), "{route}: {reason}");
+                    }
+                    assert_eq!(std::fs::read(&remote).unwrap(), b"keep");
+                },
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_sftp_guard() {
+        let f = Fixture::new().await;
+        sqlx::query("UPDATE connections SET read_only = 1 WHERE id = ?")
+            .bind(&f.connection.id)
+            .execute(&f.ctx.pool)
+            .await
+            .unwrap();
+        let read = open_sftp(
+            &f.ctx,
+            &f.user,
+            &f.connection.id,
+            WorkspaceRole::Viewer,
+            "sftp_read",
+        )
+        .await
+        .map_err(|e| e.0)
+        .unwrap();
+        assert_eq!(read.pwd().await.unwrap(), "/fixture");
+        assert!(matches!(
+            open_sftp(
+                &f.ctx,
+                &f.user,
+                &f.connection.id,
+                WorkspaceRole::Editor,
+                "sftp_write"
+            )
+            .await,
+            Err(ApiErr(Error::Forbidden(_)))
+        ));
+        assert!(matches!(
+            authorize_transfer(
+                &f.ctx,
+                &f.user.id,
+                &f.connection.id,
+                &f.connection.params,
+                "sftp_write"
+            )
+            .await,
+            Err(Error::Forbidden(_))
+        ));
     }
     /// Manual local timing only: this fixture has no SSH handshake or network.
     /// It quantifies allocation/authorization overhead and repeated batch-client

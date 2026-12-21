@@ -577,3 +577,68 @@ pub async fn clear_cache(data_dir: &Path) -> Result<u64> {
         Err(e) => Err(Error::Internal(format!("clear {}: {e}", root.display()))),
     }
 }
+
+/// Trace the current scalar across first-parent changes to this exact file.
+/// Skip unrelated edits. Never credit a shallow boundary, or fetch an old
+/// blob over the network just for attribution.
+pub async fn introduced(
+    dir: &Path,
+    sha: &str,
+    path: &str,
+    key: &str,
+    version: &str,
+) -> Option<CommitInfo> {
+    let args = [
+        "--literal-pathspecs",
+        "log",
+        "--first-parent",
+        "-20",
+        "--no-show-signature",
+        "--format=%H%x00%s%x00%an%x00%cI",
+        sha,
+        "--",
+        path,
+    ];
+    let out = run(Some(dir), &args, LOCAL_TIMEOUT, false).await.ok()?;
+    let commits = parse_commits(&out);
+    let shallow = tokio::fs::read_to_string(dir.join("shallow"))
+        .await
+        .unwrap_or_default();
+    for c in commits {
+        if shallow.lines().any(|l| l == c.sha) {
+            return None;
+        }
+        let parent = format!("{}^1", c.sha);
+        if let Some(text) = file_at(dir, &parent, path, false).await {
+            if super::yaml_value(&text, key).as_deref() == Some(version) {
+                continue;
+            }
+        } else {
+            // Distinguish a file addition/root commit from an unreadable
+            // blob. The tree must be present locally if there is a parent.
+            let revs = run(
+                Some(dir),
+                &["rev-list", "--parents", "-1", &c.sha],
+                LOCAL_TIMEOUT,
+                false,
+            )
+            .await
+            .ok()?;
+            if revs.split_whitespace().count() > 1 {
+                let files = run(
+                    Some(dir),
+                    &["--literal-pathspecs", "ls-tree", &parent, "--", path],
+                    LOCAL_TIMEOUT,
+                    false,
+                )
+                .await
+                .ok()?;
+                if !files.is_empty() {
+                    return None;
+                }
+            }
+        }
+        return Some(c);
+    }
+    None
+}

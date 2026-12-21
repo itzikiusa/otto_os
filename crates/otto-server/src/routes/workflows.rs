@@ -774,9 +774,15 @@ pub async fn retry_run_node(
     let unapproved = approval_ancestors(&wf.graph, node_id)
         .into_iter()
         .any(|gate| {
-            !run.nodes
-                .iter()
-                .any(|n| n.node_id == gate && n.status == NodeStatus::Success)
+            !run.nodes.iter().any(|n| {
+                n.node_id == gate
+                    && n.status == NodeStatus::Success
+                    && n.output
+                        .as_ref()
+                        .and_then(|o| o.get("approved"))
+                        .and_then(Value::as_bool)
+                        == Some(true)
+            })
         });
     if unapproved {
         require_human_for(&auth, APPROVAL_SKIP_REFUSED)?;
@@ -791,9 +797,20 @@ pub async fn retry_run_node(
             "This step blocked later steps. Choose Re-run from here to include them.".into(),
         )));
     }
+    if req.correction.is_some() {
+        require_human_for(&auth, "Only a person can correct a transform.")?;
+        otto_workflows::correction::validate(&wf.graph, &run, &req)?;
+    }
     let (retry_nodes, scope, replay) = retry_plan(&wf.graph, node_id, req.include_downstream);
     repo(&ctx)
-        .prepare_retry(&id, &retry_nodes, replay, &scope)
+        .prepare_operator_retry(
+            &id,
+            &retry_nodes,
+            replay,
+            &scope,
+            &user.id,
+            req.correction.as_ref(),
+        )
         .await
         .map_err(ApiError)?;
     workflow_engine::spawn_run(
@@ -1507,7 +1524,7 @@ async fn run_webhook_trigger(
 
 #[derive(Debug, Deserialize)]
 pub struct ApproveRunReq {
-    /// Required for Product gates: the full pending node detail version displayed.
+    /// Required for Product and renewed gates: the pending node version displayed.
     #[serde(default)]
     pub expected_detail_version: Option<String>,
     /// The node id of the `human_approval` node being resolved.
@@ -1526,8 +1543,8 @@ pub struct ApproveRunReq {
 ///   1. Validates the caller is an Editor in the run's workspace.
 ///   2. Writes the decision into the row (`approved_by` + `approval_note`).
 ///   3. Clears `waiting_approval = 0` so the engine's poll loop resumes.
-///   4. On rejection, leaves `approved_by = NULL` (the engine detects this
-///      and errors the node).
+///   4. On rejection, leaves `approved_by = NULL`. The engine stops unless
+///      the workflow explicitly routes denials.
 pub async fn approve_run(
     Path(id): Path<Id>,
     State(ctx): State<ServerCtx>,
@@ -1541,10 +1558,11 @@ pub async fn approve_run(
     crate::auth::require_human(&auth.0)?;
     let run = authorized_run_head(&ctx, &user, &id).await?;
     let rev = repo(&ctx)
-        .record_approval(
+        .record_approval_decision(
             &id,
             &req.node_id,
-            req.approved.then_some(&user.id),
+            Some(&user.id),
+            req.approved,
             req.note
                 .as_deref()
                 .unwrap_or(if req.approved { "" } else { "rejected" }),

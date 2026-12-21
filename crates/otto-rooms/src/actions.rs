@@ -24,8 +24,32 @@ impl Room {
             .action_rate
             .take(48.0, 80.0, RATE_LIMITED)?;
         match action {
+            RoomAction::RecapSpeaker { recap_id, label } => {
+                let capture = self
+                    .recap
+                    .as_ref()
+                    .filter(|c| c.view.id == recap_id)
+                    .ok_or_else(|| invalid("Recap changed"))?;
+                if !capture
+                    .view
+                    .consented_member_ids
+                    .iter()
+                    .any(|member| member == actor)
+                    && capture.view.state != RecapState::Stopped
+                {
+                    return Err(forbidden(
+                        "Only approved participants can label their own speech",
+                    ));
+                }
+                let label = label.trim();
+                if label.is_empty() || label.len() > 120 || label.chars().any(char::is_control) {
+                    return Err(invalid("Use a speaker name of up to 120 bytes"));
+                }
+                self.member_mut(actor)?.view.recap_speaker = Some(label.into());
+            }
             RoomAction::RecapConsent { .. }
             | RoomAction::RecapStart { .. }
+            | RoomAction::RecapSpeechStart { .. }
             | RoomAction::RecapPause
             | RoomAction::RecapStop => self.recap_action(actor, action)?,
             RoomAction::Admit { member_id, role } => self.admit(actor, &member_id, role)?,
@@ -47,32 +71,91 @@ impl Room {
             RoomAction::Role { member_id, role } => {
                 self.host(actor)?;
                 self.admitted(&member_id)?;
-                if member_id == self.host || role == RoomRole::Host {
+                if member_id == self.host
+                    || member_id == self.owner_member
+                    || role == RoomRole::Host
+                {
                     return Err(forbidden("Host ownership cannot be transferred"));
+                }
+                if actor != self.owner_member && role == RoomRole::Editor {
+                    return Err(forbidden(
+                        "Only the session owner can expand terminal permissions",
+                    ));
                 }
                 let m = self.member_mut(&member_id)?;
                 m.view.role = role;
                 m.view.control_requested = false;
                 if self.driver == member_id && role == RoomRole::Viewer {
-                    self.driver = self.host.clone();
+                    self.driver = self.owner_member.clone();
                     return Ok(Effect::Driver(None));
                 }
+            }
+            RoomAction::TransferHost {
+                member_id,
+                generation,
+            } => {
+                self.host(actor)?;
+                self.admitted(&member_id)?;
+                self.connected(&member_id, generation)?;
+                if actor == member_id {
+                    return Err(invalid("Choose another participant"));
+                }
+                if self
+                    .recap
+                    .as_ref()
+                    .is_some_and(|c| c.view.state != RecapState::Stopped)
+                {
+                    return Err(invalid(
+                        "Finish the active recap before transferring hosting",
+                    ));
+                }
+                // Tear down the old media coordinator before announcing its
+                // successor. The terminal lease and its epoch are untouched.
+                self.withdraw_media(actor);
+                if actor == self.owner_member {
+                    self.member_mut(actor)?.view.role = RoomRole::Editor;
+                }
+                if member_id == self.owner_member {
+                    self.member_mut(&member_id)?.view.role = RoomRole::Host;
+                }
+                self.member_mut(&member_id)?.view.control_requested = false;
+                self.host = member_id;
+            }
+            RoomAction::RevokeInvite { id } => self.revoke_invite(actor, &id)?,
+            RoomAction::MicrophoneError { failed } => {
+                let m = self.member_mut(actor)?;
+                m.view.microphone_error = failed && m.view.audio_joined && m.view.muted;
             }
             RoomAction::RequestControl => {
                 if self.member(actor)?.view.role != RoomRole::Editor {
                     return Err(forbidden("View-only members cannot control the terminal"));
                 }
-                self.member_mut(actor)?.view.control_requested = true;
+                if actor == self.driver || actor == self.host {
+                    return Err(invalid("Control request is unnecessary"));
+                }
+                if !self.member(actor)?.view.control_requested {
+                    self.request_counter += 1;
+                    let order = self.request_counter;
+                    let member = self.member_mut(actor)?;
+                    member.request_order = order;
+                    member.view.control_requested = true;
+                }
             }
-            RoomAction::GrantControl { member_id } => {
+            RoomAction::GrantControl {
+                member_id,
+                generation,
+            } => {
                 self.host(actor)?;
+                if let Some(expected) = generation {
+                    self.connected(&member_id, expected)?;
+                }
                 let target = self.admitted(&member_id)?;
                 if !target.view.connected || target.view.role == RoomRole::Viewer {
                     return Err(forbidden("Driver must be a connected editor"));
                 }
                 self.driver = member_id.clone();
                 self.member_mut(&member_id)?.view.control_requested = false;
-                return Ok(Effect::Driver(if member_id == self.host {
+                return Ok(Effect::Driver(if member_id == self.owner_member {
                     None
                 } else {
                     Some(member_id)
@@ -82,7 +165,7 @@ impl Room {
                 if self.driver != actor && actor != self.host {
                     return Err(forbidden("You do not control the terminal"));
                 }
-                self.driver = self.host.clone();
+                self.driver = self.owner_member.clone();
                 return Ok(Effect::Driver(None));
             }
             RoomAction::Chat { text, nonce } => {
@@ -142,11 +225,13 @@ impl Room {
                     return Err(forbidden("The host must join audio first"));
                 }
                 let m = self.member_mut(actor)?;
+                m.view.microphone_error = false;
                 m.view.audio_joined = joined;
                 m.view.muted = muted || !joined || m.view.room_muted;
                 if actor == self.host && !joined {
                     for m in self.members.values_mut() {
                         m.view.audio_joined = false;
+                        m.view.microphone_error = false;
                         m.view.muted = true;
                     }
                 }
@@ -197,6 +282,7 @@ impl Room {
                 );
             }
             RoomAction::RequestPresent
+            | RoomAction::FreezePresent { .. }
             | RoomAction::GrantPresent { .. }
             | RoomAction::StartPresent { .. }
             | RoomAction::StopPresent { .. }
@@ -232,10 +318,10 @@ impl Room {
         self.withdraw_media(id);
         self.members.remove(id);
         if was_admitted {
-            self.recap_interrupt("A participant left or was removed", false);
+            self.recap_member_changed(id, "A participant left or was removed");
         }
         if self.driver == id {
-            self.driver = self.host.clone();
+            self.driver = self.owner_member.clone();
             Ok(Effect::Driver(None))
         } else {
             Ok(Effect::None)
