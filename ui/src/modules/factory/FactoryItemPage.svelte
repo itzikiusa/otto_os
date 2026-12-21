@@ -21,7 +21,7 @@
   import type { FactoryGateAction, FactoryStage } from '../../lib/api/types';
   import { factory } from './factoryStore.svelte';
   import { controlItem, copyItemLink, deleteItem, renameItem, resolveGate } from './factoryActions';
-  import { costLabel, costTitle, defaultView, formatDuration, isFinished, openGate, stageStatusWord, stateWord, AUTONOMY_LABEL, DEPTH_LABEL, STAGE_LABEL, STAGES, type ItemView } from './factoryModel';
+  import { costLabel, costTitle, defaultView, formatDuration, isFinished, openGate, resultRetry, stageStatusWord, stateWord, AUTONOMY_LABEL, DEPTH_LABEL, STAGE_LABEL, STAGES, type ItemView } from './factoryModel';
   import AgentsPane from './AgentsPane.svelte';
   import SpecView from './SpecView.svelte';
   import PlanView from './PlanView.svelte';
@@ -165,11 +165,11 @@
               <GateCard {gate} asker="Otto" busy={gateBusy} onaction={(a, ans) => void act(a as FactoryGateAction, ans)} />
             {/if}
             {#if view === 'result' && d.result}
-              <ResultSummary result={d.result} error={d.error}>
-                {#snippet actions()}
-                  <button type="button" class="btn small primary" onclick={() => void controlItem(d, 'retry')}>Start again</button>
-                  {#if d.state === 'stopped'}<button type="button" class="btn small" onclick={() => void controlItem(d, 'resume')}>Resume</button>{/if}
-                {/snippet}
+              {@const retry = resultRetry(d)}
+              {#snippet retryActions()}
+                {#if retry}<button type="button" class="btn small primary" data-testid="result-retry" onclick={() => void controlItem(d, retry.action)}>{retry.label}</button>{/if}
+              {/snippet}
+              <ResultSummary result={d.result} error={d.error} actions={retry ? retryActions : undefined}>
                 {#snippet links()}
                   {#if d.pr}<button type="button" class="btn small" onclick={() => d.pr && void openExternal(d.pr.url)}>Open pull request #{d.pr.number}</button>{/if}
                   {#if d.changes.files.length}<button type="button" class="btn small ghost" onclick={() => go('build')}>See the change</button>{/if}

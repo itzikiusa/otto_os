@@ -66,7 +66,7 @@ const EXTRA: Record<string, Record<string, unknown>> = {
 };
 
 interface Mock { gateCalls: unknown[]; prCalls: unknown[]; failList: boolean; send(ev: Record<string, unknown>): void }
-async function setup(page: Page, opts: { fail?: boolean; empty?: boolean } = {}): Promise<Mock> {
+async function setup(page: Page, opts: { fail?: boolean; empty?: boolean; blocked?: boolean } = {}): Promise<Mock> {
   const { ctx, base } = await apiCtx();
   await seedWorkspace(ctx, base);
   await ctx.dispose();
@@ -89,9 +89,16 @@ async function setup(page: Page, opts: { fail?: boolean; empty?: boolean } = {})
     return json(r, item(id));
   });
   await page.route(/\/api\/v1\/factory\/items\/[^/]+\/diff(\?.*)?$/, (r) => json(r, { base: 'main', files: [], patch: '@@ -86,3 +86,4 @@\n fn replace(path: &Path) {\n-    fs::remove_file(&path)?;\n+    let tmp = path.with_extension(\"tmp\");\n+    fs::rename(&tmp, path)?;\n }\n' }));
+  // What the daemon returns: an own-branch run's pull request is its branch,
+  // so `blocked_files` is empty; a run from before own branches can list files
+  // that mix the person's edits with the run's, and then `can_open` is false
+  // with the reason (otto-factory detail.rs).
   await page.route(/\/api\/v1\/factory\/items\/[^/]+\/pull-request\/preview$/, (r) => json(r, {
     repository: 'itzik/otto_os', base: 'main', head: 'factory/F-131', head_guard: 'abc123', title: 'Fewer git spawns in branches and refs', body: '## Done means\n- One spawn per refresh',
-    files: [{ path: 'crates/otto-git/src/refs.rs', additions: 30, deletions: 12, status: 'modified', task_id: null }], blocked_files: ['.env.local'], can_open: true, reason: null, visibility: 'Everyone with access to itzik/otto_os',
+    files: [{ path: 'crates/otto-git/src/refs.rs', additions: 30, deletions: 12, status: 'modified', task_id: null }], visibility: 'Everyone with access to itzik/otto_os',
+    ...(opts.blocked
+      ? { blocked_files: ['crates/otto-git/src/refs.rs'], can_open: false, reason: 'Some files mix your own edits with the run\'s; commit or revert them first' }
+      : { blocked_files: [], can_open: true, reason: null }),
   }));
   await page.route(/\/api\/v1\/factory\/items\/[^/]+\/pull-request$/, (r) => {
     m.prCalls.push(r.request().postDataJSON());
@@ -177,7 +184,7 @@ test('the pull request sheet says where, what and who, then opens with the head 
   const sheet = page.getByTestId('pr-sheet');
   await expect(sheet).toContainText('main ← factory/F-131');
   await expect(sheet).toContainText('Everyone with access to itzik/otto_os');
-  await expect(page.getByTestId('pr-blocked')).toContainText('.env.local');
+  await expect(page.getByTestId('pr-blocked')).toHaveCount(0);
   const draft = page.getByRole('switch', { name: 'Open as a draft' });
   await expect(draft).toHaveAttribute('aria-checked', 'false');
   await expect(page.getByTestId('pr-open')).toHaveText('Open pull request');
@@ -192,6 +199,20 @@ test('the pull request sheet says where, what and who, then opens with the head 
   expect(m.prCalls).toEqual([{ title: 'Fewer git spawns in branches and refs', body: '## Done means\n- One spawn per refresh', draft: true, head_guard: 'abc123' }]);
 });
 
+test('files that mix your edits with the run\'s block the pull request, with the reason', async ({ page }) => {
+  const m = await setup(page, { blocked: true });
+  await page.goto('/#/factory/i4');
+  await page.getByTestId('stage-row-ship').click();
+  await page.getByTestId('ship-open-sheet').click();
+  const blocked = page.getByTestId('pr-blocked');
+  await expect(blocked).toContainText('mix your own edits with the run’s');
+  await expect(blocked).toContainText('crates/otto-git/src/refs.rs');
+  await expect(page.getByTestId('pr-reason')).toContainText('commit or revert them first');
+  await expect(page.getByTestId('pr-open')).toBeDisabled();
+  await shot(page, 'pr-sheet-blocked-light');
+  expect(m.prCalls).toEqual([]);
+});
+
 test('a finished item opens on its Result', async ({ page }) => {
   await setup(page);
   await page.goto('/#/factory/i5');
@@ -199,6 +220,8 @@ test('a finished item opens on its Result', async ({ page }) => {
   await expect(r).toBeVisible({ timeout: 20_000 });
   await expect(r).toContainText('6 of 6');
   await expect(r).toContainText('Tabs over 2 MB are not restored.');
+  // A done run cannot be restarted: the Result offers no retry.
+  await expect(page.getByTestId('result-retry')).toHaveCount(0);
   await shot(page, 'item-result-light');
 });
 

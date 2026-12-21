@@ -23,7 +23,7 @@ const CONTROL_DONE: Record<FactoryControlAction, string> = { pause: 'Paused', re
 /** Pause / resume / stop / retry. Stop asks first. Resolves true when it went through. */
 export async function controlItem(d: Pick<FactoryItemDetail, 'id' | 'key' | 'title'>, action: FactoryControlAction): Promise<boolean> {
   if (action === 'stop') {
-    const ok = await confirmer.ask(`Agents stop working on ${d.key} “${d.title}”. The branch and any pull request stay as they are, and you can retry it later.`, {
+    const ok = await confirmer.ask(`Agents stop working on ${d.key} “${d.title}”. The branch and any pull request stay as they are; a stopped item can’t be resumed.`, {
       title: `Stop ${d.key}?`,
       confirmLabel: 'Stop work item',
       danger: true,

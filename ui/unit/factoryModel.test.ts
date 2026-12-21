@@ -1,7 +1,7 @@
 // Factory's pure model: queue grouping, default stage, cost/time words, rev guard.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { costLabel, defaultView, groupQueue, isNewer, nowLine, upsertRow } from '../src/modules/factory/factoryModel.ts';
+import { costLabel, defaultView, groupQueue, isNewer, nowLine, resultRetry, upsertRow } from '../src/modules/factory/factoryModel.ts';
 import { agentTime, quietLabel } from '../src/lib/components/run/runFormat.ts';
 
 const NOW = Date.parse('2026-12-21T12:00:00Z');
@@ -39,4 +39,11 @@ test('a queue row says what it waits on once', () => {
   assert.equal(nowLine({ now: 'Waiting for CI', waiting_on: 'CI · 2 of 4 checks' }), 'Waiting on CI · 2 of 4 checks');
   assert.equal(nowLine({ now: 'Building task 2 of 3', waiting_on: 'a heavy-lock slot' }), 'Building task 2 of 3 · Waiting on a heavy-lock slot');
   assert.equal(nowLine({ now: 'Building task 2 of 3', waiting_on: null }), 'Building task 2 of 3');
+});
+
+test('result view offers only what the daemon accepts: retry a failed run, nothing for done or stopped', () => {
+  assert.deepEqual(resultRetry({ state: 'failed', flow_run_id: 'r' }), { action: 'retry', label: 'Retry from the failed step' });
+  assert.equal(resultRetry({ state: 'failed', flow_run_id: null }), null);
+  assert.equal(resultRetry({ state: 'done', flow_run_id: 'r' }), null);
+  assert.equal(resultRetry({ state: 'stopped', flow_run_id: 'r' }), null);
 });

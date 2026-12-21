@@ -1,7 +1,8 @@
 <script lang="ts">
   // The Open pull request sheet: outward-facing, so it always says WHERE it
   // goes (repository, base ← head), WHAT is sent (an editable title and body,
-  // the files, and any file Otto will not send) and WHO sees it, and the
+  // the files, and any file that mixes the person's edits with the run's —
+  // these block opening) and WHO sees it, and the
   // button names the action. Driven by GET /pull-request/preview; the submit
   // carries `head_guard` so a branch that moved since the preview is refused.
   import Modal from '../../lib/components/Modal.svelte';
@@ -13,6 +14,7 @@
   import * as factoryApi from '../../lib/api/factory';
   import type { FactoryItemDetail, FactoryPrPreview } from '../../lib/api/types';
   import { factory } from './factoryStore.svelte';
+  import { keyAt } from '../../lib/eachKeys';
 
   let { item, onclose }: { item: FactoryItemDetail; onclose: () => void } = $props();
   const uid = $props.id();
@@ -75,8 +77,8 @@
           </details>
           {#if preview.blocked_files.length}
             <div class="warn" role="note" data-testid="pr-blocked">
-              <strong>Not sent:</strong> these files look like secrets or local state and stay out of the pull request.
-              <ul class="files">{#each preview.blocked_files as f (f)}<li class="mono" dir="ltr">{f}</li>{/each}</ul>
+              <strong>Can’t open yet:</strong> these files mix your own edits with the run’s. Commit or revert them, then preview again.
+              <ul class="files">{#each preview.blocked_files as f, i (keyAt(f, i))}<li class="mono" dir="ltr">{f}</li>{/each}</ul>
             </div>
           {/if}
         </section>

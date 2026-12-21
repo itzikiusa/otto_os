@@ -223,6 +223,13 @@ export function estimateLabel(e: FactoryEstimate | null | undefined): string {
 
 export type ItemView = FactoryStage | 'result';
 
+/** What the Result view may offer: only what the daemon accepts for the
+ *  item's state. A failed run resumes from its failed step (flows resume only
+ *  Paused or Failed runs); a done or stopped run cannot be restarted. */
+export function resultRetry(d: Pick<FactoryItemDetail, 'state' | 'flow_run_id'>): { action: 'retry'; label: string } | null {
+  return d.state === 'failed' && d.flow_run_id ? { action: 'retry', label: 'Retry from the failed step' } : null;
+}
+
 /** The open gate the item waits on, if any. */
 export function openGate(d: Pick<FactoryItemDetail, 'gates'>) {
   return d.gates.find((g) => g.status === 'open') ?? null;
