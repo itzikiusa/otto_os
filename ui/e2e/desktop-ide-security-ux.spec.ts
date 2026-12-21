@@ -487,6 +487,36 @@ test.describe('Desktop IDE Security & UX persistence', () => {
     expect(writes).toEqual([]);
   });
 
+  test('Settings and API Routes opened from a scrolled report come into view', async ({ page }) => {
+    await installSecurityMocks(page, PROJECT_ID, repoRoots);
+    await openNamedProjectInIde(page);
+    await page.getByRole('button', { name: 'Security', exact: true }).click();
+    const panel = page.getByTestId('ide-security-page');
+    await expect(panel.getByTestId('security-finding-group').first()).toBeVisible({ timeout: 15_000 });
+    const header = page.getByTestId('page-header');
+    const scroller = page.locator('.page-body').filter({ has: panel });
+    const toBottom = async () => {
+      await scroller.evaluate(el => { el.scrollTop = el.scrollHeight; });
+      await expect.poll(() => scroller.evaluate(el => el.scrollTop)).toBeGreaterThan(400);
+    };
+
+    // Its top edge, not one stray pixel: the panel starts where the reader looks.
+    const expectAtTop = (id: string) => expect.poll(() => panel.getByTestId(id).evaluate(el => {
+      const top = el.getBoundingClientRect().top;
+      return top >= 0 && top < innerHeight / 2;
+    })).toBe(true);
+
+    await toBottom();
+    await header.getByRole('button', { name: 'Settings', exact: true }).click();
+    await expectAtTop('security-settings-panel');
+
+    await header.getByRole('button', { name: 'Settings', exact: true }).click();
+    await expect(panel.getByTestId('security-settings-panel')).toHaveCount(0);
+    await toBottom();
+    await header.getByRole('button', { name: 'API Routes', exact: true }).click();
+    await expectAtTop('security-routes-panel');
+  });
+
   test('an empty custom scope cannot silently start a project scan', async ({ page }) => {
     await installSecurityMocks(page, PROJECT_ID, repoRoots, overview => { overview.scans = []; });
     let started = 0;

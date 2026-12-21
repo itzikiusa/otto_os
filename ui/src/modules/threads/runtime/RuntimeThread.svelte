@@ -561,7 +561,7 @@
   {#if onswitch}<RuntimeLinkedThreads {sessionId} {onswitch} />{/if}
   <div class="rt-viewport">
   <div class="rt-scroll" class:isolated={!ui.overlayOpen} bind:this={scroller}>
-    <div class="rt-stream" bind:this={streamEl} data-runtime-stream>
+    <div class="rt-stream" bind:this={streamEl} data-runtime-stream data-select-scope>
       <div class="rt-col" style:max-inline-size={showInlineFlow ? '1140px' : undefined}>
         <LoadState what="conversation" loading={!p && !loadError} error={p ? staleError : loadError} empty={!p} onretry={() => runtimeViews.retry(sessionId)}>
           {#if isFlowRoot}<LazyMount lazy={FlowStoryView} what="the flow’s story" variant="panel" props={{ sessionId, workspaceId: session?.workspace_id ?? null }} />{/if}

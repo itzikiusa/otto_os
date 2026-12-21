@@ -60,6 +60,9 @@ export const keyContext: {
    *  (lib/components/side/pageNav.svelte.ts sets these). */
   listPaneToggle: () => (() => void) | null;
   detailPaneToggle: () => (() => void) | null;
+  /** ⌘A in a reading surface (a conversation's transcript): select that
+   *  surface and return true (lib/selectall.ts, bound by shell/installShell). */
+  selectAll: (() => boolean) | null;
 } = {
   terminalFocused: false,
   openFind: null,
@@ -68,6 +71,7 @@ export const keyContext: {
   pageFind: null,
   listPaneToggle: () => null,
   detailPaneToggle: () => null,
+  selectAll: null,
 };
 
 // ── ⌘F routing ────────────────────────────────────────────────────────────
@@ -421,6 +425,9 @@ export function installKeyMap(dispatch: KeyDispatcher): () => void {
           dispatch('triage', e);
           return;
         }
+        // ⌘A in a reading surface (a conversation) selects that surface;
+        // anywhere else it stays the native select-all.
+        if (!e.altKey && keyContext.selectAll?.()) e.preventDefault();
         return;
       case 'b':
         if (e.shiftKey) {

@@ -38,11 +38,14 @@ test('only clearable diagnostics enable the Problems action', () => {
 
 test('reopening settings discards an edited draft and restores the saved schedule', () => {
   const overview = project();
+  const revealed: string[] = [];
   const state = componentFunctions(security, ['toggleSettings', 'resetSettings'], {
     overview, showSettings: false, refreshPassive() {}, settings: null,
     excludes: '', cron: '', timezone: 'UTC', schedulePreview: null,
+    page: undefined, revealPanel(_page: unknown, panel: string) { revealed.push(panel); },
   });
   state.toggleSettings();
+  assert.deepEqual(revealed, ['settings']);
   state.settings.memory_mib = 64;
   state.settings.checks.pop();
   state.excludes = 'another/**';
@@ -53,7 +56,10 @@ test('reopening settings discards an edited draft and restores the saved schedul
   assert.equal(overview.settings.checks.length, 1);
 
   state.toggleSettings();
+  // Closing never scrolls; opening from the fixed header brings the panel to the reader.
+  assert.deepEqual(revealed, ['settings']);
   state.toggleSettings();
+  assert.deepEqual(revealed, ['settings', 'settings']);
   assert.deepEqual(Array.from(state.settings.checks), ['sast']);
   assert.equal(state.settings.memory_mib, 1024);
   assert.equal(state.excludes, 'generated/**');

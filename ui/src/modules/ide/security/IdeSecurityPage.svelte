@@ -45,7 +45,7 @@
   import { reportExports } from './securityReportExport';
   import { activeDastPrompt, confirmPassivePrompt, owaspZapPrompt, scheduledActivePrompt } from './securityDastPrompts';
   import SecurityResults from './SecurityResults.svelte';
-  import { focusCollapsedControl, GROUP_PAGE_SIZE, ReportReturn, reportQuickFilters } from './reportReturn';
+  import { focusCollapsedControl, GROUP_PAGE_SIZE, ReportReturn, reportQuickFilters, revealPanel } from './reportReturn';
   import SecurityFindingGroup from './SecurityFindingGroup.svelte';
   import SecurityFindingsToolbar from './SecurityFindingsToolbar.svelte';
   import SecurityReviewRules from './SecurityReviewRules.svelte';
@@ -228,13 +228,13 @@
     schedulePreview = saved.schedule;
   }
 
+  let page = $state<HTMLDivElement>();
   function toggleSettings() {
     showSettings = !showSettings;
-    if (showSettings && overview) {
-      resetSettings(overview);
-      void refreshPassive();
-    }
+    if (showSettings && overview) { resetSettings(overview); void refreshPassive(); }
+    if (showSettings) void revealPanel(page, 'settings');
   }
+  function toggleRoutes() { showRoutes = !showRoutes; if (showRoutes) void revealPanel(page, 'routes'); }
 
   function scanPollMs() {
     if (!active) return 60_000;
@@ -601,7 +601,7 @@
   // header measurement briefly hides the primary action after a resize.
   $effect.pre(() => focusCollapsedControl(viewport.isPhone));
   const secondary = $derived([
-    { label: 'API Routes', inMenu: true, disabled: acting, expanded: showRoutes, action: () => { showRoutes = !showRoutes; } },
+    { label: 'API Routes', inMenu: true, disabled: acting, expanded: showRoutes, action: toggleRoutes },
     { label: 'Settings', disabled: !settings || acting, expanded: showSettings, action: toggleSettings },
     ...(onAudit ? [{ label: 'AI Audit', inMenu: true, disabled: acting, action: onAudit }] : []),
     ...(passiveRunReady ? [{ label: 'Run passive audit', disabled: acting || passiveLoading || !!active, action: runPassive }] : []),
@@ -621,7 +621,7 @@
       savedAction('Compare with SARIF…', () => { exportNotice.clear(); comparing = detail?.scan.id ?? ''; }),
       savedAction('Review continuity…', () => { exportNotice.clear(); continuityOpen = true; }),
       { label: 'Import SARIF', disabled: acting, action: () => importer?.pick() },
-      { label: showRoutes ? 'Hide API routes / OpenAPI' : 'Discover API routes / OpenAPI', disabled: acting, action: () => { showRoutes = !showRoutes; } },
+      { label: showRoutes ? 'Hide API routes / OpenAPI' : 'Discover API routes / OpenAPI', disabled: acting, action: () => toggleRoutes() },
       savedAction(() => overview?.baseline && overview.baseline === detail?.scan.id ? 'Clear baseline' : 'Set baseline', selectBaseline),
     ];
     if (passiveRunReady) {
@@ -705,7 +705,7 @@
 
 <PageBody width="full">
   <SecurityImport bind:this={importer} bind:busy={acting} {manage} onsaved={(id) => refresh(id)} />
-  <div class="security" data-testid="ide-security-page">
+  <div class="security" data-testid="ide-security-page" bind:this={page}>
     {#if loading}
       <LoadState what="project security" variant="page" loading empty />
     {:else if error && !overview}

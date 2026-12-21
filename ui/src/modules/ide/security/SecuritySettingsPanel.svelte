@@ -160,7 +160,7 @@
   }
 </script>
 
-<div class="sec-settings-stack" data-testid="security-settings-panel">
+<div class="sec-settings-stack" data-testid="security-settings-panel" data-security-panel="settings">
   <form class="sec-settings-form" onsubmit={onSaveSettings}>
     <details class="sec-settings-card" open>
       <summary class="sec-settings-summary">
@@ -443,6 +443,8 @@
     display: grid;
     gap: var(--sp-5);
   }
+  /* Opened from the fixed header: land clear of the scroll edge. */
+  .sec-settings-stack { scroll-margin-block-start: var(--sp-6); }
   .sec-settings-card {
     border: 1px solid var(--border);
     border-radius: var(--radius-m);
