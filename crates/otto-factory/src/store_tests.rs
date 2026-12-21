@@ -145,3 +145,43 @@ async fn caches_gates_logs_and_marks_round_trip_and_bump_rev() {
     );
     assert_eq!(s.active_with_run().await.unwrap(), [item.id]);
 }
+
+/// Review F-S1: a claimed gate whose effect failed opens again, unless a new
+/// open gate of the same key was raised meanwhile (one open gate per key).
+#[tokio::test]
+async fn a_failed_claim_reopens_its_gate_but_never_beside_a_newer_one() {
+    let (_d, s) = store().await;
+    let item = s.create(new("w1")).await.unwrap();
+    let gate = WantedGate {
+        key: "resume".into(),
+        stage: FactoryStage::Build,
+        kind: GateKind::Resume,
+        title: "Paused".into(),
+        body: String::new(),
+        reference: None,
+        actions: Vec::new(),
+    };
+    let id = s.insert_gate(&item.id, &gate).await.unwrap();
+    assert!(
+        s.close_gate(&id, GateStatus::Resolved, Some("Ann"), "Resume")
+            .await
+            .unwrap()
+    );
+    assert!(s.reopen_gate(&id).await.unwrap());
+    let back = s.gates(&item.id).await.unwrap();
+    assert_eq!(back[0].gate.status, GateStatus::Open);
+    assert_eq!(back[0].gate.resolved_by, None);
+    // Claimed again, and meanwhile the reconciler raised a fresh one.
+    assert!(
+        s.close_gate(&id, GateStatus::Resolved, Some("Ann"), "Resume")
+            .await
+            .unwrap()
+    );
+    let fresh = s.insert_gate(&item.id, &gate).await.unwrap();
+    assert!(!s.reopen_gate(&id).await.unwrap());
+    let open: Vec<_> = (s.gates(&item.id).await.unwrap().into_iter())
+        .filter(|g| g.gate.status == GateStatus::Open)
+        .map(|g| g.gate.id)
+        .collect();
+    assert_eq!(open, [fresh]);
+}

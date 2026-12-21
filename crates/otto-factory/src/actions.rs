@@ -56,6 +56,48 @@ impl Factory {
         if action.needs_answer && answer.is_none() && note.is_none() {
             return Err(Error::Invalid("this action needs an answer".into()));
         }
+        let name = self.name_of(&user.id).await;
+        let by = name.clone().unwrap_or_else(|| user.id.clone());
+        let resolution = match answer.as_ref().or(note.as_ref()) {
+            Some(text) => format!("{}: {}", action.label, crate::honest::clip(text, 400)),
+            None => action.label.clone(),
+        };
+        // Claim the gate BEFORE its effect: of two concurrent resolves (two
+        // tabs, two people) only one runs the effect (one fix direction, one
+        // resume); the other gets 409. A failed effect reopens the gate.
+        if !(self.store)
+            .close_gate(&gate.id, GateStatus::Resolved, Some(&by), &resolution)
+            .await?
+        {
+            return Err(Error::Conflict("the gate is already closed".into()));
+        }
+        if let Err(error) = self
+            .gate_effect(item, user, &gate, &action, answer, note)
+            .await
+        {
+            if let Err(e) = self.store.reopen_gate(&gate.id).await {
+                tracing::warn!(gate = %gate.id, error = %e, "reopening a Factory gate");
+            }
+            return Err(error);
+        }
+        let text = format!("{} → {resolution}", gate.title);
+        (self.store)
+            .log(&item.id, "you", name.as_deref(), &text, Some(gate.stage))
+            .await?;
+        self.sync(&item.id).await?;
+        Ok(())
+    }
+
+    /// What a gate's action does, once the gate is claimed.
+    async fn gate_effect(
+        &self,
+        item: &ItemRow,
+        user: &User,
+        gate: &FactoryGate,
+        action: &GateAction,
+        answer: Option<String>,
+        note: Option<String>,
+    ) -> Result<()> {
         let flows = self.flows().clone();
         let ref_id = gate
             .reference
@@ -184,23 +226,6 @@ impl Factory {
             }
             (_, other) => return Err(Error::Invalid(format!("unsupported action '{other}'"))),
         }
-        let name = self.name_of(&user.id).await;
-        let by = name.clone().unwrap_or_else(|| user.id.clone());
-        let resolution = match answer.or(note) {
-            Some(text) => format!("{}: {}", action.label, crate::honest::clip(&text, 400)),
-            None => action.label.clone(),
-        };
-        if !(self.store)
-            .close_gate(&gate.id, GateStatus::Resolved, Some(&by), &resolution)
-            .await?
-        {
-            return Err(Error::Conflict("the gate is already closed".into()));
-        }
-        let text = format!("{} → {resolution}", gate.title);
-        (self.store)
-            .log(&item.id, "you", name.as_deref(), &text, Some(gate.stage))
-            .await?;
-        self.sync(&item.id).await?;
         Ok(())
     }
 

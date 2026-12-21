@@ -439,6 +439,25 @@ impl Store {
         Ok(done.rows_affected() == 1)
     }
 
+    /// Undo a claim ([`Self::close_gate`]) whose effect failed: the gate is
+    /// open again, unless the reconciler already raised a new open gate of
+    /// the same key meanwhile (one open gate per key). True when reopened.
+    pub async fn reopen_gate(&self, id: &str) -> Result<bool> {
+        let done = sqlx::query(
+            "UPDATE factory_gates SET status = 'open', resolved_at = NULL, resolved_by = NULL, resolution = NULL
+             WHERE id = ? AND status = 'resolved'
+               AND NOT EXISTS (SELECT 1 FROM factory_gates g
+                               WHERE g.item_id = factory_gates.item_id
+                                 AND g.gate_key = factory_gates.gate_key
+                                 AND g.status = 'open')",
+        )
+        .bind(id)
+        .execute(self.pool.writer())
+        .await
+        .map_err(db)?;
+        Ok(done.rows_affected() == 1)
+    }
+
     pub async fn log(
         &self,
         item: &str,
