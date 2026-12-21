@@ -7,6 +7,11 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.8.6
 
+#### 0.8.6-rc.9
+
+- **Editing shortcuts in agent conversations.** In Threads, Agents and the IDE agent panel, ⌘A in a conversation now selects that conversation instead of the whole window, so ⌘C copies only its messages. ⌘Z and ⇧⌘Z stay within what you typed since your last message: a sent message no longer comes back doubled, and undo no longer pulls focus out of the composer when the same conversation is open in two places.
+- **Security Settings and API Routes open where you are.** In **IDE → Security**, choosing **Settings** or **API Routes** from the toolbar now brings the panel into view. Before, it opened out of sight at the top of the report when you had scrolled down the findings.
+
 #### 0.8.6-rc.8
 
 - **Revert `0.8.6-rc.6` and `0.8.6-rc.7` back to `0.8.6-rc.5`.** Restores the `0.8.6-rc.5` codebase after regressions in the `0.8.6-rc.6` batch (updater restart blocking, pre-start instruction-conflict launch blocking, and terminal split scroll behavior).
