@@ -1,0 +1,425 @@
+//! A stopped run's result, written from the store with no agent: what was
+//! asked, what was finished, the checklist, the findings, what was not done,
+//! where the work is, and why the run stopped with the next action. On a
+//! failure the summarizer may rewrite it within [`AGENT_REWRITE`]; the
+//! deterministic text stands otherwise.
+use std::fmt::Write as _;
+use std::time::Duration;
+
+use chrono::Utc;
+use otto_core::{Error, Result, cancel_signal::CancelSignal};
+use tokio::sync::mpsc;
+
+use crate::executor::FlowTurn;
+use crate::service::FlowsService;
+use crate::token_opt::clip;
+use crate::types::*;
+
+/// The summarizer's whole budget for rewriting a failed run's result.
+pub(crate) const AGENT_REWRITE: Duration = Duration::from_secs(180);
+
+/// How a stop is settled: parked (resumable, every turn and worktree kept)
+/// or failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Stop {
+    pub status: RunStatus,
+    pub reason: String,
+    /// What Resume does; empty when the stop is a failure.
+    pub resume: String,
+}
+
+/// Classify an engine error. A stop Resume can fix without a person
+/// changing the plan parks the run with what Resume does: the caller's
+/// branch moved, a provider limit, a missing tool, a timed-out, stalled or
+/// unstoppable agent, a heavy-lock wait, a budget. Every other error fails
+/// the run (Resume or "Use reply" still revive it from the failed step).
+pub(crate) fn classify(error: &Error) -> Stop {
+    let message = error.public_message();
+    let lower = message.to_ascii_lowercase();
+    let resume = match error {
+        Error::Conflict(_) | Error::Upstream(_) => {
+            if lower.contains("branch or head changed") || lower.contains("branch changed") {
+                Some(
+                    "Switch the checkout back to the branch the run started on (or let the run use its own branch), then Resume: Build continues from the last finished turn.",
+                )
+            } else if lower.contains("rate limit") || lower.contains("usage limit") {
+                Some(
+                    "Resume once the provider limit resets: finished turns are replayed, not re-run.",
+                )
+            } else if lower.contains("token budget") {
+                Some("Resume grants one more budget and continues from the last finished turn.")
+            } else if lower.contains("command not found")
+                || lower.contains("no such file or directory")
+            {
+                Some("Install or put the missing tool on PATH, then Resume: the step retries.")
+            } else if lower.contains("stalled")
+                || lower.contains("timed out")
+                || lower.contains("did not stop")
+                || lower.contains("heavy lock")
+            {
+                Some("Resume retries the agent's turn; every finished turn and worktree is kept.")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    match resume {
+        Some(resume) => Stop {
+            status: RunStatus::Paused,
+            reason: format!("Parked: {message}"),
+            resume: resume.into(),
+        },
+        None => Stop {
+            status: RunStatus::Failed,
+            reason: message,
+            resume: String::new(),
+        },
+    }
+}
+
+/// The task's state in plain terms, from its row and its agents.
+fn task_state(snap: &FlowRunSnapshot, task: &ThreadFlowTask) -> (&'static str, String) {
+    let built = snap.agents.iter().any(|a| {
+        a.task_id.as_ref() == Some(&task.id)
+            && matches!(a.role, AgentRole::Implementer | AgentRole::Fixer)
+            && a.status == AgentStatus::Done
+    });
+    let running = snap
+        .agents
+        .iter()
+        .any(|a| a.task_id.as_ref() == Some(&task.id) && a.finished_at.is_none());
+    let failing: Vec<&str> = snap
+        .checks
+        .iter()
+        .filter(|c| c.task_ids.contains(&task.id) && c.status == CheckStatus::Failed)
+        .map(|c| c.title.as_str())
+        .collect();
+    match task.status {
+        TaskStatus::Done => ("integrated", "Integrated into the run's checkout.".into()),
+        TaskStatus::ReadyForReview | TaskStatus::InReview => (
+            "integrated",
+            "Integrated; its review did not finish.".into(),
+        ),
+        TaskStatus::Skipped => ("skipped", "Skipped.".into()),
+        _ if running => (
+            "running",
+            "An agent was working on it when the run stopped.".into(),
+        ),
+        TaskStatus::NeedsInput => ("built", "Waiting on an answer to its question.".into()),
+        _ if built && !failing.is_empty() => (
+            "failed",
+            format!(
+                "Built, not integrated: its checks fail ({}).",
+                failing.join("; ")
+            ),
+        ),
+        _ if built => ("built", "Built in its worktree, not integrated yet.".into()),
+        _ => ("not_started", "Not started.".into()),
+    }
+}
+
+/// The deterministic result of `snap` stopped with `stop` (Markdown + rows).
+pub(crate) fn build(
+    snap: &FlowRunSnapshot,
+    files: Vec<String>,
+    stop: &Stop,
+) -> (FlowOutcome, String) {
+    let kind = match snap.run.status {
+        RunStatus::Cancelled => "cancelled",
+        RunStatus::Paused if stop.reason.starts_with("Budget reached") => "budget",
+        RunStatus::Paused => "paused",
+        RunStatus::Failed => "failed",
+        _ => "completed",
+    };
+    let exhausted = &snap.run.metrics.budget_exhausted_agents;
+    let tasks: Vec<FlowTaskOutcome> = snap
+        .tasks
+        .iter()
+        .map(|t| {
+            let (state, detail) = task_state(snap, t);
+            FlowTaskOutcome {
+                task_id: t.id.clone(),
+                seq: t.seq,
+                title: t.title.clone(),
+                state: state.into(),
+                detail,
+                fix_rounds_used: t.fix_attempts,
+                fix_round_cap: super::tasks::MAX_TASK_FIXES,
+                budget_exhausted: snap
+                    .agents
+                    .iter()
+                    .any(|a| a.task_id.as_ref() == Some(&t.id) && exhausted.contains(&a.id)),
+            }
+        })
+        .collect();
+    let count = |s: CheckStatus| snap.checks.iter().filter(|c| c.status == s).count();
+    let (passed, failed) = (count(CheckStatus::Passed), count(CheckStatus::Failed));
+    let pending = snap
+        .checks
+        .iter()
+        .filter(|c| matches!(c.status, CheckStatus::Pending | CheckStatus::NeedsDecision))
+        .count();
+    let live = snap.findings.iter().filter(|f| f.duplicate_of.is_none());
+    let findings_fixed = live
+        .clone()
+        .filter(|f| matches!(f.status, FindingStatus::Fixed | FindingStatus::Reverified))
+        .count();
+    let findings_open = live
+        .filter(|f| {
+            matches!(
+                f.status,
+                FindingStatus::Unverified | FindingStatus::Verified | FindingStatus::Assigned
+            )
+        })
+        .count();
+    let mut work_paths = vec![snap.run.cwd.clone()];
+    for t in &snap.tasks {
+        if let Some(path) = &t.worktree_path
+            && t.status != TaskStatus::Done
+            && !work_paths.contains(path)
+        {
+            work_paths.push(path.clone());
+        }
+    }
+    let mut lock_waits: Vec<FlowLockWait> = snap
+        .agents
+        .iter()
+        .filter(|a| a.lock_wait_secs > 0)
+        .map(|a| FlowLockWait {
+            label: a.label.clone(),
+            secs: a.lock_wait_secs,
+        })
+        .collect();
+    lock_waits.sort_by_key(|w| std::cmp::Reverse(w.secs));
+    lock_waits.truncate(5);
+    let next_action = match kind {
+        "cancelled" => "Start a new run; the integrated work stays in the checkout.".to_string(),
+        _ if stop.resume.is_empty() => {
+            "Fix the cause above and start a new run; the integrated work stays in the checkout."
+                .to_string()
+        }
+        _ => stop.resume.clone(),
+    };
+    let outcome = FlowOutcome {
+        kind: kind.into(),
+        reason: stop.reason.clone(),
+        next_action: next_action.clone(),
+        resume: stop.resume.clone(),
+        recoverable: !stop.resume.is_empty(),
+        tasks,
+        files_changed: files,
+        checks_passed: passed,
+        checks_failed: failed,
+        checks_pending: pending,
+        findings_open,
+        findings_fixed,
+        work_paths,
+        lock_waits,
+        written_by: "deterministic".into(),
+        at: Some(Utc::now()),
+    };
+    (outcome.clone(), markdown(snap, &outcome))
+}
+
+fn markdown(snap: &FlowRunSnapshot, o: &FlowOutcome) -> String {
+    let mut md = String::with_capacity(2048);
+    let title = match o.kind.as_str() {
+        "cancelled" => "Run cancelled",
+        "budget" => "Run parked: budget reached",
+        "paused" => "Run parked",
+        "completed" => "Run result",
+        _ => "Run failed",
+    };
+    let _ = writeln!(md, "## {title}\n");
+    let _ = writeln!(md, "**Why it stopped:** {}\n", clip(&o.reason, 1_500));
+    let _ = writeln!(md, "**Next:** {}\n", o.next_action);
+    let _ = writeln!(
+        md,
+        "### Asked\n{}\n",
+        clip(snap.run.goal.as_deref().unwrap_or(&snap.run.prompt), 1_500)
+    );
+    let done: Vec<_> = o.tasks.iter().filter(|t| t.state == "integrated").collect();
+    let _ = writeln!(
+        md,
+        "### Finished ({} of {} tasks integrated)",
+        done.len(),
+        o.tasks.len()
+    );
+    for t in &done {
+        let _ = writeln!(md, "- {}. {}", t.seq, t.title);
+    }
+    if !o.files_changed.is_empty() {
+        let _ = writeln!(md, "\nFiles changed: {}", o.files_changed.len());
+        for f in o.files_changed.iter().take(30) {
+            let _ = writeln!(md, "- `{f}`");
+        }
+    }
+    let _ = writeln!(md, "\n### Not done");
+    for t in o.tasks.iter().filter(|t| t.state != "integrated") {
+        let budget = if t.budget_exhausted {
+            " (turn budget reached)"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            md,
+            "- {}. {} — {}: {}{budget} · fix rounds {}/{}",
+            t.seq, t.title, t.state, t.detail, t.fix_rounds_used, t.fix_round_cap
+        );
+    }
+    if o.tasks.is_empty() {
+        let _ = writeln!(md, "- No tasks were planned yet.");
+    }
+    let _ = writeln!(
+        md,
+        "\n### Checks\n{} passed · {} failed · {} pending",
+        o.checks_passed, o.checks_failed, o.checks_pending
+    );
+    for c in snap
+        .checks
+        .iter()
+        .filter(|c| c.status == CheckStatus::Failed)
+        .take(10)
+    {
+        let _ = writeln!(md, "- ✗ {}", c.title);
+    }
+    if o.findings_open + o.findings_fixed > 0 {
+        let _ = writeln!(
+            md,
+            "\n### Findings\n{} fixed · {} open",
+            o.findings_fixed, o.findings_open
+        );
+    }
+    let _ = writeln!(md, "\n### Where the work is");
+    for p in &o.work_paths {
+        let _ = writeln!(md, "- `{p}`");
+    }
+    if !o.lock_waits.is_empty() {
+        let _ = writeln!(md, "\n### Heavy-lock waits");
+        for w in &o.lock_waits {
+            let _ = writeln!(md, "- {}: {} s", w.label, w.secs);
+        }
+    }
+    md
+}
+
+/// The paths the run's integrations wrote, from its checkpoints.
+async fn files_changed(service: &FlowsService, id: &str) -> Vec<String> {
+    let mut rels = vec![String::new()];
+    if let Ok(Some(repo)) = service.store.checkpoint(id, "repo").await
+        && let Ok(repo) = serde_json::from_value::<super::RepoCheckpoint>(repo)
+    {
+        rels = repo.repos.keys().cloned().collect();
+    }
+    let mut files = Vec::new();
+    for rel in rels {
+        if let Ok(Some(value)) = service
+            .store
+            .checkpoint(id, &super::written_blobs(&rel))
+            .await
+            && let Ok(map) =
+                serde_json::from_value::<std::collections::BTreeMap<String, String>>(value)
+        {
+            files.extend(map.into_keys());
+        }
+    }
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// Write the result of run `id` if it stopped and has no agent summary.
+/// `stop` is the classified reason; `None` reads it from the run.
+pub(crate) async fn record(service: &FlowsService, id: &str, stop: Option<Stop>) -> Result<()> {
+    let snap = service.store.snapshot(id).await?;
+    if !matches!(
+        snap.run.status,
+        RunStatus::Failed | RunStatus::Cancelled | RunStatus::Paused
+    ) {
+        return Ok(());
+    }
+    let stop = stop.unwrap_or_else(|| Stop {
+        status: snap.run.status,
+        reason: snap
+            .run
+            .error_message
+            .clone()
+            .unwrap_or_else(|| match snap.run.status {
+                RunStatus::Cancelled => "Cancelled by a person.".into(),
+                RunStatus::Paused => "Paused.".into(),
+                _ => "The run stopped.".into(),
+            }),
+        resume: match snap.run.status {
+            RunStatus::Paused => "Resume continues from the last finished turn.".into(),
+            _ => String::new(),
+        },
+    });
+    let files = files_changed(service, id).await;
+    let (mut outcome, mut md) = build(&snap, files, &stop);
+    // The engine's tests script every turn; the rewrite is a real summarizer's.
+    if snap.run.status == RunStatus::Failed
+        && !cfg!(test)
+        && let Some(text) = agent_rewrite(service, &snap, &md).await
+    {
+        md = format!("{text}\n\n---\n\n{md}");
+        outcome.written_by = "agent".into();
+    }
+    let prior = snap.run.outcome.clone();
+    service
+        .store
+        .change(id, |s, _| {
+            // A summary an agent wrote for this run stands; a deterministic
+            // one is replaced by the newer result.
+            let ours = s
+                .run
+                .summary_markdown
+                .as_deref()
+                .is_none_or(|m| m.trim().is_empty())
+                || prior.is_some();
+            if ours {
+                s.run.summary_markdown = Some(md);
+            }
+            s.run.outcome = Some(outcome);
+            Ok(())
+        })
+        .await
+}
+
+/// One short summarizer turn on a failed run's result; `None` when it does
+/// not answer usably within [`AGENT_REWRITE`].
+async fn agent_rewrite(service: &FlowsService, snap: &FlowRunSnapshot, md: &str) -> Option<String> {
+    let prompt = format!(
+        "Otto Thread Flow | {} | Result\nThis run failed. Rewrite the record below as a short report for the person: what was asked, what got done, what did not, why it stopped and the next action. Keep every number and path; invent nothing. Do not run commands or edit files. Return one JSON object {{\"summary\": \"Markdown\"}}.\n\n{md}",
+        snap.run.title
+    );
+    let turn = FlowTurn {
+        run: snap.run.clone(),
+        role: AgentRole::Summarizer,
+        label: "Result · summary".into(),
+        assignment: snap.run.config.roles.summarizer.clone(),
+        cwd: snap.run.cwd.clone().into(),
+        thread: None,
+        task_id: None,
+        lens: None,
+        prompt,
+        read_only: true,
+        detached: false,
+        collect_commands: false,
+    };
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let cancel = CancelSignal::new();
+    let run = service.executor.execute(turn, tx, cancel.clone());
+    let output = match tokio::time::timeout(AGENT_REWRITE, run).await {
+        Ok(Ok(output)) if output.error.is_none() => output,
+        Ok(_) => return None,
+        Err(_) => {
+            cancel.cancel();
+            return None;
+        }
+    };
+    super::parse_report(&output.reply)
+        .ok()
+        .map(|r| r.summary)
+        .filter(|s| !s.trim().is_empty())
+}

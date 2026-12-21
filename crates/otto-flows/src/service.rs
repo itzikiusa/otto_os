@@ -212,6 +212,11 @@ impl FlowsService {
                             Ok(stale)
                         })
                         .await;
+                    if stale.is_ok()
+                        && let Err(error) = crate::engine::outcome::record(self, &id, None).await
+                    {
+                        tracing::warn!(%id, %error, "writing an interrupted Thread Flow's result");
+                    }
                     match stale {
                         Ok(stale) => stale_threads.extend(stale),
                         Err(error) => {
@@ -442,6 +447,7 @@ impl FlowsService {
             pull_requests: Vec::new(),
             review_scores: Vec::new(),
             attachments,
+            outcome: None,
         };
         // Once session creation begins, the run and its thread must settle
         // together even if the HTTP caller disconnects.
@@ -679,22 +685,41 @@ impl FlowsService {
                 .catch_unwind()
                 .await
                 .unwrap_or_else(|_| Err(Error::Internal("Thread Flow worker panicked".into())));
+            // Recoverable stops park the run (every turn and worktree kept);
+            // only a stop no Resume can fix fails it.
+            let mut stop = None;
             if let Err(error) = driven
                 && !signal.is_cancelled()
-                && let Err(write_error) = self
+            {
+                let classified = crate::engine::outcome::classify(&error);
+                match self
                     .store
                     .change(&id, |snap, _| {
-                        if matches!(
+                        let live = matches!(
                             snap.run.status,
                             RunStatus::Running | RunStatus::Queued | RunStatus::WaitingInput
-                        ) {
-                            park(snap, RunStatus::Failed, Some(error.public_message()));
+                        );
+                        if live {
+                            let reason = match classified.resume.as_str() {
+                                "" => classified.reason.clone(),
+                                resume => format!("{} {resume}", classified.reason),
+                            };
+                            park(snap, classified.status, Some(reason));
                         }
-                        Ok(())
+                        Ok(live)
                     })
                     .await
-            {
-                tracing::error!(%id, %error, %write_error, "settling Thread Flow failure");
+                {
+                    Ok(true) => stop = Some(classified),
+                    Ok(false) => {}
+                    Err(write_error) => {
+                        tracing::error!(%id, %error, %write_error, "settling Thread Flow failure");
+                    }
+                }
+            }
+            // A stopped run always leaves a result.
+            if let Err(error) = crate::engine::outcome::record(&self, &id, stop).await {
+                tracing::warn!(%id, %error, "writing a stopped Thread Flow's result");
             }
             self.lock.remove_run(&id);
             let _ = self.lock_metrics(&id).await;
@@ -899,6 +924,10 @@ impl FlowsService {
                     {
                         let prior_finished_at = snap.run.finished_at;
                         let prior_error = snap.run.error_message.take();
+                        // The stopped run's result gives way to the new attempt's.
+                        if snap.run.outcome.take().is_some() {
+                            snap.run.summary_markdown = None;
+                        }
                         snap.run.finished_at = None;
                         // Lift legacy 600 s step budgets (now unlimited) —
                         // including runs started under 0.7.9's 600 s default —
@@ -976,6 +1005,8 @@ impl FlowsService {
                                             blocking: !delegated,
                                             created_at: now,
                                             answered_at: None,
+                                            recommended: draft.options.first().cloned(),
+                                            auto_answer_at: None,
                                         });
                                         added_questions += 1;
                                     }
@@ -2044,8 +2075,17 @@ pub(crate) fn park(snap: &mut FlowRunSnapshot, status: RunStatus, reason: Option
             task.updated_at = now;
             continue;
         }
+        // A builder that finished leaves its work in the task's worktree: the
+        // task stays in progress (Build claims it again on Resume) instead of
+        // reading as never started.
+        let built = snap.agents.iter().any(|a| {
+            a.task_id.as_ref() == Some(&task.id)
+                && matches!(a.role, AgentRole::Implementer | AgentRole::Fixer)
+                && a.status == AgentStatus::Done
+        });
         let retry = match task.status {
             TaskStatus::InProgress if retry_task_fix => Some(TaskStatus::NeedsFixes),
+            TaskStatus::InProgress if built => None,
             TaskStatus::InProgress => Some(TaskStatus::Pending),
             TaskStatus::InReview => Some(TaskStatus::ReadyForReview),
             _ => None,
@@ -2233,4 +2273,11 @@ impl FlowsService {
     pub(crate) fn check_host(&self) -> Option<&Arc<dyn crate::engine::CheckHost>> {
         self.checks.get()
     }
+}
+
+/// After questions were answered outside a person's request (the run
+/// governor): tasks waiting on them go on, and a waiting run resumes.
+pub(crate) fn settle_answered(snap: &mut FlowRunSnapshot) -> bool {
+    restore_answered_tasks(snap);
+    resume_waiting(snap)
 }

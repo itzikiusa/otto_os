@@ -364,6 +364,24 @@ pub struct FlowPresetConfig {
     /// Otto runs command checks itself, sandboxed like an agent session,
     /// instead of asking a verifier agent to run them (default on).
     pub checks_run_by_daemon: bool,
+    /// How much the run does: Quick, Standard (default) or Deep. Fills in
+    /// every budget below that is left `None`.
+    pub depth: FlowDepth,
+    /// Per-role turn budgets in seconds; `None` = the depth's default,
+    /// `Some(0)` = no budget.
+    pub turn_budgets: TurnBudgets,
+    /// The run's wall-time budget in seconds; `None` = the depth's default,
+    /// `Some(0)` = none. Reaching it parks the run with its result.
+    pub run_budget_secs: Option<u64>,
+    /// The run's budget of fresh tokens (input not served from cache, plus
+    /// output); `None` = the depth's default, `Some(0)` = none.
+    pub run_budget_tokens: Option<u64>,
+    /// Seconds a blocking question waits for a person before the lead
+    /// answers it with its recommendation; `None` = 600, `Some(0)` = wait
+    /// forever. A run that delegates questions never waits.
+    pub question_auto_answer_secs: Option<u64>,
+    /// Checks the blueprint may link to one task; `None` = the depth's default.
+    pub max_checks_per_task: Option<usize>,
 }
 
 /// A preset's standing check: the fields a person adds to a run by hand.
@@ -470,6 +488,12 @@ impl Default for FlowPresetConfig {
             checks: Vec::new(),
             security: None,
             checks_run_by_daemon: true,
+            depth: FlowDepth::Standard,
+            turn_budgets: TurnBudgets::default(),
+            run_budget_secs: None,
+            run_budget_tokens: None,
+            question_auto_answer_secs: None,
+            max_checks_per_task: None,
         }
     }
 }
@@ -504,6 +528,12 @@ pub struct FlowRunMetrics {
     pub heavy_lock_holder: Option<Id>,
     pub heavy_lock_queue_depth: usize,
     pub resources: Option<ResourceSnapshot>,
+    /// Seconds the run has been driven (running or waiting on a person).
+    pub wall_secs: u64,
+    /// Times the run budget parked it; each Resume grants one more budget.
+    pub budget_hits: u32,
+    /// Agents whose turn reached its role's budget.
+    pub budget_exhausted_agents: Vec<Id>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -653,6 +683,10 @@ pub struct ThreadFlowRun {
     /// with its brief.
     #[serde(default, deserialize_with = "null_or_default")]
     pub attachments: Vec<FlowAttachment>,
+    /// The deterministic result of a run that stopped (failed, cancelled,
+    /// paused): what was done, what was not, why it stopped and what next.
+    #[serde(default)]
+    pub outcome: Option<FlowOutcome>,
 }
 
 /// A file the person attached to the flow's request, stored with the run's
@@ -954,6 +988,13 @@ pub struct ThreadFlowQuestion {
     pub blocking: bool,
     pub created_at: DateTime<Utc>,
     pub answered_at: Option<DateTime<Utc>>,
+    /// The asker's (or the lead's) recommended answer.
+    #[serde(default)]
+    pub recommended: Option<String>,
+    /// When the lead answers a blocking question with `recommended` if no
+    /// person has; `None` = no deadline.
+    #[serde(default)]
+    pub auto_answer_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1211,4 +1252,82 @@ mod lenient_line_tests {
             serde_json::from_str(r#"{"line": 42.0}"#).expect("deserialize");
         assert_eq!(ok.line_start, Some(42));
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowDepth {
+    Quick,
+    #[default]
+    Standard,
+    Deep,
+}
+
+/// Per-role turn budgets in seconds (`None` = the depth's default,
+/// `Some(0)` = none). At 80% the agent is told to wrap up; at 100% to stop
+/// and report; a builder, plan reviewer or summarizer still running at
+/// 150% is ended and its work kept.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TurnBudgets {
+    pub planner: Option<u64>,
+    pub plan_reviewer: Option<u64>,
+    pub builder: Option<u64>,
+    pub verifier: Option<u64>,
+    pub reviewer: Option<u64>,
+    pub summary: Option<u64>,
+}
+
+/// What a stopped run leaves: written from the store, no agent needed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FlowOutcome {
+    /// `failed`, `paused`, `cancelled` or `budget`.
+    pub kind: String,
+    /// Why the run stopped, in plain words.
+    pub reason: String,
+    /// What the person can do next.
+    pub next_action: String,
+    /// What Resume does; empty when the run cannot be resumed.
+    pub resume: String,
+    /// Whether the stop keeps every finished turn and worktree.
+    pub recoverable: bool,
+    pub tasks: Vec<FlowTaskOutcome>,
+    pub files_changed: Vec<String>,
+    pub checks_passed: usize,
+    pub checks_failed: usize,
+    pub checks_pending: usize,
+    pub findings_open: usize,
+    pub findings_fixed: usize,
+    /// Where the work is: the run's folder and its kept worktrees.
+    pub work_paths: Vec<String>,
+    /// Seconds agents waited for the heavy lock, by agent label.
+    pub lock_waits: Vec<FlowLockWait>,
+    /// `deterministic` or `agent` (the summarizer rewrote it within 3 min).
+    pub written_by: String,
+    pub at: Option<DateTime<Utc>>,
+}
+
+/// One task in a stopped run's outcome.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FlowTaskOutcome {
+    pub task_id: Id,
+    pub seq: usize,
+    pub title: String,
+    /// `integrated`, `built` (work kept, not integrated), `running`,
+    /// `failed` (its checks failed after its fix rounds), `not_started`
+    /// or `skipped`.
+    pub state: String,
+    pub detail: String,
+    pub fix_rounds_used: u32,
+    pub fix_round_cap: u32,
+    pub budget_exhausted: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FlowLockWait {
+    pub label: String,
+    pub secs: u64,
 }

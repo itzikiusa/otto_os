@@ -8617,7 +8617,15 @@ up to 10000), `verify_fix_rounds` (0..=20, default 3),
 `pause_after_planning` (default false), `checks_run_by_daemon` (default
 true: the daemon runs command checks itself), `explore_on_miss` and
 `keep_only_measured_wins` (default false), `min_gain_pct` (0..=1000, default
-5), `explore_rounds` (0..=20, default 4) and `checks` (default `[]`, at
+5), `explore_rounds` (0..=20, default 4), `depth` (`quick` | `standard` |
+`deep`, default `standard`), `turn_budgets` (`{planner, plan_reviewer,
+builder, verifier, reviewer, summary}` seconds, each `null` = the depth's
+default and `0` = none; Standard: 600, 300, 1200, 480, 480, 180; Quick has no
+plan reviewer and a 900 s builder; Deep doubles), `run_budget_secs` and
+`run_budget_tokens` (`null` = the depth's default: 1 h / 3 h / 8 h and 5 M /
+20 M / 60 M fresh tokens; `0` = none), `question_auto_answer_secs` (`null` =
+600, `0` = wait forever; a run with `delegate_questions_to_ai` answers at
+once), `max_checks_per_task` (`null` = 2 / 4 / 8 by depth) and `checks` (default `[]`, at
 most 100): a preset's standing checks, each `{title, detail?, kind, priority,
 command?, how?, expect?, metric?, requests?, method?}`, validated like a check a
 person adds (a `command` or `metric` check needs its command, an `api` check
@@ -8667,7 +8675,39 @@ levels down) works over all of them: its `context_digest` carries `repos`
 `null`, `[]` and `""`. Run metrics
 include `tokens_in`, `tokens_out`, `tokens_cached`, `tokens_saved_estimate`,
 `budget_utilization_pct`, `active_secs`, `lock_wait_secs`, `heavy_lock_holder`,
-`heavy_lock_queue_depth`, and `resources`. Resource samples contain
+`heavy_lock_queue_depth`, `resources`, `wall_secs`, `budget_hits` and
+`budget_exhausted_agents`.
+
+**Governed runs.** Beside the step loop the daemon enforces each role's turn
+budget: at 80% the agent's thread gets a wrap-up note, at 100% a stop-and-
+report note (the agent is listed in `budget_exhausted_agents`; a builder's
+integrated task then gets one `Follow-up: …` task), and a builder, plan
+reviewer or summarizer still running at 150% is ended with a stand-in report
+for its turn, keeping its folder, and the run continues (a plan review that
+times out lets the plan proceed with a note). Reaching the run budget parks
+the run (`paused`, `error_message` starting `Budget reached:`); each Resume
+grants one more budget. A blocking question gets `auto_answer_at`; then the
+lead answers with `recommended` (`status: answered_ai`, `answered_by: "ai"`,
+the answer saying the person did not answer in time). Questions that waive a
+check, approve something outward-facing, or the pause-after-planning gate,
+never get a deadline and say so in their `context`. Quick depth skips the
+blueprint's coverage reviewer, and every depth sets aside a task's checks
+over `max_checks_per_task` (`not_relevant`, decided by `plan`).
+
+**Stopped runs.** A run that stops is parked (`paused`) when Resume can fix
+it without changing the plan (the caller's branch moved, a provider limit, a
+missing tool, a timed-out, stalled or unstoppable agent, a heavy-lock wait, a
+budget) with `error_message` saying what Resume does; other errors fail it.
+Every failed, cancelled or paused run gets `outcome` (`{kind, reason,
+next_action, resume, recoverable, tasks: [{task_id, seq, title, state,
+detail, fix_rounds_used, fix_round_cap, budget_exhausted}], files_changed,
+checks_passed, checks_failed, checks_pending, findings_open, findings_fixed,
+work_paths, lock_waits: [{label, secs}], written_by, at}`) and, unless an
+agent already wrote one, a Markdown `summary_markdown` from the store. Resume
+clears both. A task whose builder finished stays `in_progress` when the run
+stops (never reset to `pending`).
+
+Resource samples contain
 `free_disk_gb`, `cpu_load_pct`, `ram_used_pct`, `warning`, and `sampled_at`.
 Comparison rows contain `metric`, `baseline`, `after`, `delta`, `improved`,
 and `unit`. Skill check rows contain `skill`, `kind`, `passed`, and `detail`.

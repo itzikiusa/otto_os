@@ -443,10 +443,152 @@ pub(crate) fn apply_override(
         }
         merge(&mut config, patch);
     }
-    let config = serde_json::from_value(config)
+    let mut config: FlowPresetConfig = serde_json::from_value(config)
         .map_err(|error| Error::Invalid(format!("invalid flow settings: {error}")))?;
+    shape_for_depth(&mut config);
     validate(&config)?;
     Ok(config)
+}
+
+/// The budgets and caps a depth implies when the preset leaves them unset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DepthDefaults {
+    pub planner: u64,
+    pub plan_reviewer: u64,
+    pub builder: u64,
+    pub verifier: u64,
+    pub reviewer: u64,
+    pub summary: u64,
+    pub run_secs: u64,
+    pub run_tokens: u64,
+    pub checks_per_task: usize,
+    pub verify_fix_rounds: u32,
+    pub review_fix_iterations: u32,
+}
+
+const MIN: u64 = 60;
+
+pub(crate) fn depth_defaults(depth: FlowDepth) -> DepthDefaults {
+    match depth {
+        // One lead, no plan reviewers, the standard gate, one review pass.
+        FlowDepth::Quick => DepthDefaults {
+            planner: 10 * MIN,
+            plan_reviewer: 0,
+            builder: 15 * MIN,
+            verifier: 8 * MIN,
+            reviewer: 8 * MIN,
+            summary: 3 * MIN,
+            run_secs: 60 * MIN,
+            run_tokens: 5_000_000,
+            checks_per_task: 2,
+            verify_fix_rounds: 1,
+            review_fix_iterations: 1,
+        },
+        FlowDepth::Standard => DepthDefaults {
+            planner: 10 * MIN,
+            plan_reviewer: 5 * MIN,
+            builder: 20 * MIN,
+            verifier: 8 * MIN,
+            reviewer: 8 * MIN,
+            summary: 3 * MIN,
+            run_secs: 3 * 60 * MIN,
+            run_tokens: 20_000_000,
+            checks_per_task: 4,
+            verify_fix_rounds: 2,
+            review_fix_iterations: 2,
+        },
+        // Every reviewer and pass, each still time-boxed.
+        FlowDepth::Deep => DepthDefaults {
+            planner: 20 * MIN,
+            plan_reviewer: 15 * MIN,
+            builder: 40 * MIN,
+            verifier: 15 * MIN,
+            reviewer: 15 * MIN,
+            summary: 5 * MIN,
+            run_secs: 8 * 60 * MIN,
+            run_tokens: 60_000_000,
+            checks_per_task: 8,
+            verify_fix_rounds: 3,
+            review_fix_iterations: 3,
+        },
+    }
+}
+
+/// The default seconds a blocking question waits for a person.
+pub(crate) const QUESTION_AUTO_ANSWER_SECS: u64 = 10 * MIN;
+
+impl FlowPresetConfig {
+    /// The turn budget of `role` in seconds; 0 = none.
+    pub(crate) fn turn_budget(&self, role: AgentRole) -> u64 {
+        let d = depth_defaults(self.depth);
+        let b = &self.turn_budgets;
+        match role {
+            AgentRole::Planner | AgentRole::Scanner => b.planner.unwrap_or(d.planner),
+            AgentRole::PlanReviewer => b.plan_reviewer.unwrap_or(d.plan_reviewer),
+            AgentRole::Implementer | AgentRole::Fixer => b.builder.unwrap_or(d.builder),
+            AgentRole::Skeptic => b.verifier.unwrap_or(d.verifier),
+            AgentRole::TaskReviewer | AgentRole::LensReviewer => b.reviewer.unwrap_or(d.reviewer),
+            AgentRole::Summarizer | AgentRole::Conductor => b.summary.unwrap_or(d.summary),
+        }
+    }
+
+    /// The run's wall-time budget in seconds; 0 = none.
+    pub(crate) fn run_budget_secs(&self) -> u64 {
+        self.run_budget_secs
+            .unwrap_or(depth_defaults(self.depth).run_secs)
+    }
+
+    /// The run's fresh-token budget; 0 = none.
+    pub(crate) fn run_budget_tokens(&self) -> u64 {
+        self.run_budget_tokens
+            .unwrap_or(depth_defaults(self.depth).run_tokens)
+    }
+
+    /// Seconds before the lead answers a blocking question; `None` = never.
+    pub(crate) fn question_deadline_secs(&self) -> Option<u64> {
+        if self.delegate_questions_to_ai {
+            return Some(0);
+        }
+        match self.question_auto_answer_secs {
+            Some(0) => None,
+            Some(secs) => Some(secs),
+            None => Some(QUESTION_AUTO_ANSWER_SECS),
+        }
+    }
+
+    /// Checks the blueprint may link to one task.
+    pub(crate) fn checks_per_task(&self) -> usize {
+        self.max_checks_per_task
+            .unwrap_or(depth_defaults(self.depth).checks_per_task)
+            .max(1)
+    }
+}
+
+/// Make Quick's shape real: one lead, no plan reviewers, one fix round and
+/// one review pass. Standard and Deep keep the preset's steps; their budgets
+/// come from [`depth_defaults`].
+pub(crate) fn shape_for_depth(config: &mut FlowPresetConfig) {
+    if config.depth != FlowDepth::Quick {
+        return;
+    }
+    let d = depth_defaults(FlowDepth::Quick);
+    config.verify_fix_rounds = config.verify_fix_rounds.min(d.verify_fix_rounds);
+    config.review_fix_iterations = config.review_fix_iterations.min(d.review_fix_iterations);
+    config.extra_planners.clear();
+    for step in &mut config.steps {
+        step.multi_model = false;
+        if step.kind == PlanReview {
+            step.enabled = false;
+        }
+    }
+    let keep: Vec<String> = ["correctness", "tests"]
+        .into_iter()
+        .filter(|lens| config.review_lenses.iter().any(|l| l == lens))
+        .map(str::to_string)
+        .collect();
+    if !keep.is_empty() {
+        config.review_lenses = keep;
+    }
 }
 
 fn merge(base: &mut Value, patch: Value) {

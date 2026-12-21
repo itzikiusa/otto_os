@@ -2245,6 +2245,9 @@ timestamps, `directions` and `review_scores` stay); when `prompt`, `config` or `
 changed it carries `"_clipped": true`, so clients refetch the snapshot. The `metrics` payload is `FlowRunMetrics`. The `summary`
 payload is
 `{summary_markdown: string | null, comparison: ComparisonMetric[] | null}`.
+The `run` header carries `outcome` (a stopped run's deterministic result, see
+api.md "Stopped runs"); a `question` row carries `recommended` and
+`auto_answer_at` (the time the lead answers it; `null` waits for the person).
 Events are broadcast as soon as the data and audit record commit together. A payload over 64 KiB is clipped and carries `"_clipped": true`:
 treat it as a signal to refetch the REST snapshot rather than as the row. Use
 the REST snapshot after reconnect or a `resync` frame. See the

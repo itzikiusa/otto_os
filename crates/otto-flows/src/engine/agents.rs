@@ -157,7 +157,7 @@ impl Stage<'_> {
         let mut prior_commands = Vec::new();
         let (mut format_retries, mut clarifications, mut transient) = (0, 0, 0);
         loop {
-            let Some(snap) = self.when_runnable().await? else {
+            let Some(snap) = self.when_runnable_for(job.task).await? else {
                 return Ok(None);
             };
             let delegated: Vec<_> = snap
@@ -346,13 +346,30 @@ impl Stage<'_> {
     }
 
     pub(super) async fn when_runnable(&self) -> Result<Option<FlowRunSnapshot>> {
+        self.when_runnable_for(None).await
+    }
+
+    /// [`Self::when_runnable`], and for a task's job also until no blocking
+    /// question of that task is open: a task's question holds only its task
+    /// while independent tasks keep running.
+    pub(super) async fn when_runnable_for(
+        &self,
+        task: Option<&Id>,
+    ) -> Result<Option<FlowRunSnapshot>> {
         let mut events = self.service.store.subscribe();
         loop {
             let snap = self.service.store.snapshot(&self.run.id).await?;
             if !self.live(&snap) {
                 return Ok(None);
             }
-            if snap.run.status == RunStatus::Running {
+            let asking = task.is_some_and(|task| {
+                snap.questions.iter().any(|q| {
+                    q.blocking
+                        && q.status == QuestionStatus::Open
+                        && q.task_id.as_ref() == Some(task)
+                })
+            });
+            if snap.run.status == RunStatus::Running && !asking {
                 return Ok(Some(snap));
             }
             loop {
@@ -364,7 +381,7 @@ impl Stage<'_> {
                 };
                 match event {
                     Ok(Event::ThreadFlowUpdated { run_id, kind, .. })
-                        if run_id == self.run.id && kind == "run" =>
+                        if run_id == self.run.id && (kind == "run" || kind == "question") =>
                     {
                         break;
                     }
@@ -1261,13 +1278,16 @@ fn reusable_thread(agent: &ThreadFlowAgent, history: &[ThreadFlowAgent]) -> Opti
     })
 }
 
+/// A task's question holds that task only (its worker waits in
+/// [`Stage::when_runnable_for`]); any other question holds the run.
 pub(super) fn wait_for_human(snap: &mut FlowRunSnapshot, step_id: &Id, task_id: Option<&Id>) {
-    snap.run.status = RunStatus::WaitingInput;
-    if let Some(step) = snap.steps.iter_mut().find(|step| &step.id == step_id) {
-        step.status = StepStatus::WaitingInput;
-    }
     if let Some(task) = snap.tasks.iter_mut().find(|task| Some(&task.id) == task_id) {
         task.status = TaskStatus::NeedsInput;
         task.updated_at = Utc::now();
+        return;
+    }
+    snap.run.status = RunStatus::WaitingInput;
+    if let Some(step) = snap.steps.iter_mut().find(|step| &step.id == step_id) {
+        step.status = StepStatus::WaitingInput;
     }
 }

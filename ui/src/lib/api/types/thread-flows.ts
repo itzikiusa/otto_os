@@ -89,6 +89,18 @@ export interface FlowPresetConfig {
   security?: SecurityRunConfig | null;
   /** Otto runs command checks itself, sandboxed like a session (default true). */
   checks_run_by_daemon?: boolean;
+  /** quick | standard | deep (default standard); fills every budget left null. */
+  depth?: FlowDepth;
+  /** Per-role turn budgets in seconds; null = the depth's default, 0 = none. */
+  turn_budgets?: Partial<Record<'planner' | 'plan_reviewer' | 'builder' | 'verifier' | 'reviewer' | 'summary', number | null>>;
+  /** Wall-time budget in seconds; null = the depth's default, 0 = none. */
+  run_budget_secs?: number | null;
+  /** Fresh-token budget (uncached input + output); null = the depth's default, 0 = none. */
+  run_budget_tokens?: number | null;
+  /** Seconds a blocking question waits before the lead answers; null = 600, 0 = wait forever. */
+  question_auto_answer_secs?: number | null;
+  /** Checks one task may carry; null = the depth's default (2 / 4 / 8). */
+  max_checks_per_task?: number | null;
 }
 
 /** A preset's standing check: the fields a person adds to a run by hand. */
@@ -182,6 +194,12 @@ export interface FlowRunMetrics {
   heavy_lock_holder: string | null;
   heavy_lock_queue_depth: number;
   resources: FlowResourceSnapshot | null;
+  /** Seconds the run was driven (running or waiting on a person). */
+  wall_secs?: number;
+  /** Times the run budget parked the run; each Resume grants one more. */
+  budget_hits?: number;
+  /** Agents whose turn reached its role's budget. */
+  budget_exhausted_agents?: Id[];
 }
 
 /** One before/after row (Performance Optimization flows). */
@@ -237,6 +255,42 @@ export interface ThreadFlowRun {
   review_scores?: ReviewScore[];
   /** The request's images and PDFs (absent on older daemons); bytes at `GET /thread-flows/{run_id}/attachments/{n}`. */
   attachments?: FlowAttachment[];
+  /** A stopped run's deterministic result (failed, cancelled, paused); absent on older daemons. */
+  outcome?: FlowOutcome | null;
+}
+
+export type FlowDepth = 'quick' | 'standard' | 'deep';
+
+/** What a stopped run leaves: written from the store, no agent needed. */
+export interface FlowOutcome {
+  kind: 'failed' | 'paused' | 'cancelled' | 'budget' | 'completed';
+  reason: string;
+  next_action: string;
+  /** What Resume does; empty when the run cannot be resumed. */
+  resume: string;
+  recoverable: boolean;
+  tasks: FlowTaskOutcome[];
+  files_changed: string[];
+  checks_passed: number;
+  checks_failed: number;
+  checks_pending: number;
+  findings_open: number;
+  findings_fixed: number;
+  work_paths: string[];
+  lock_waits: { label: string; secs: number }[];
+  written_by: 'deterministic' | 'agent';
+  at: string | null;
+}
+
+export interface FlowTaskOutcome {
+  task_id: Id;
+  seq: number;
+  title: string;
+  state: 'integrated' | 'built' | 'running' | 'failed' | 'not_started' | 'skipped';
+  detail: string;
+  fix_rounds_used: number;
+  fix_round_cap: number;
+  budget_exhausted: boolean;
 }
 
 /** A file the person attached to a flow's request. */
@@ -469,6 +523,10 @@ export interface ThreadFlowQuestion {
   blocking: boolean;
   created_at: string;
   answered_at: string | null;
+  /** The asker's recommended answer (absent on older daemons). */
+  recommended?: string | null;
+  /** When the lead answers with `recommended` if no person has; null = waits for you. */
+  auto_answer_at?: string | null;
 }
 
 export interface ThreadFlowFinding {

@@ -127,6 +127,11 @@
         {/each}
       </ul>
     {/if}
+    {#if run.outcome}
+      <p class="fsv-dim" data-testid="flow-outcome-next">
+        {run.outcome.recoverable ? 'Parked — ' : ''}{run.outcome.next_action}
+      </p>
+    {/if}
     {#if run.summary_markdown}
       <Markdown md={run.summary_markdown} small emoji={false} />
     {:else}

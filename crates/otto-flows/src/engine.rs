@@ -13,9 +13,12 @@ use crate::types::*;
 
 mod agents;
 mod check_runner;
+mod depth;
 mod directions;
 mod discovery;
+mod governor;
 mod moonshot;
+pub(crate) mod outcome;
 mod pentest;
 mod record;
 mod review;
@@ -487,6 +490,30 @@ pub(crate) async fn drive(
         return Ok(());
     }
     let repo = prepare(service, &initial.run, cancel).await?;
+    let governor = governor::Governor::new(service, id, cancel);
+    let steps = drive_steps(service, id, cancel, &initial, &repo);
+    let result = tokio::select! {
+        result = steps => result,
+        () = governor.watch() => Ok(()),
+    };
+    match result {
+        // A turn the governor ended with a stand-in report: drive again.
+        Err(error) if governor.redrive() => {
+            tracing::info!(run_id = %id, %error, "re-driving a Thread Flow after a turn budget cut");
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+async fn drive_steps(
+    service: &Arc<FlowsService>,
+    id: &str,
+    cancel: &CancelSignal,
+    initial: &FlowRunSnapshot,
+    repo: &RepoCheckpoint,
+) -> Result<()> {
+    let repo = repo.clone();
     for index in 0..initial.steps.len() {
         let snap = service.store.snapshot(id).await?;
         if snap.run.status != RunStatus::Running || cancel.is_cancelled() {
@@ -551,9 +578,22 @@ pub(crate) async fn drive(
         if !stage.rethink().await? {
             return Ok(());
         }
-        let Some(summary) = stage.run().await? else {
+        if stage.spec.kind == StepKind::TaskList {
+            stage.skip_coverage_at_quick().await?;
+        }
+        let Some(mut summary) = stage.run().await? else {
             return Ok(());
         };
+        match stage.spec.kind {
+            StepKind::TaskList => summary.push_str(&stage.cap_checks().await?),
+            StepKind::Implement if stage.add_followups().await? > 0 => {
+                let Some(more) = stage.run().await? else {
+                    return Ok(());
+                };
+                summary = format!("{summary}\nFollow-ups: {more}");
+            }
+            _ => {}
+        }
         let note = format!(
             "✓ {} done.\n{}",
             snap.steps[index].title,
@@ -1439,6 +1479,8 @@ impl Stage<'_> {
             run_id: self.run.id.clone(),
             task_id: task_id.cloned(),
             step_key: Some(self.step.step_key.clone()),
+            // The asker's first option stands as its recommendation.
+            recommended: draft.options.first().cloned(),
             question: draft.question,
             context: draft.context,
             options: draft.options,
@@ -1448,6 +1490,7 @@ impl Stage<'_> {
             blocking: true,
             created_at: Utc::now(),
             answered_at: None,
+            auto_answer_at: None,
         }
     }
 }

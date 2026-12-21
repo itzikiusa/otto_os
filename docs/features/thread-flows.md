@@ -269,6 +269,44 @@ scores and their average, with earlier rounds on expand.
 Review findings that are still open after the review rounds come to you as a
 question: **Fix more** or **Accept as known issue**.
 
+## Depth, budgets and stopped runs
+
+Every preset has a **depth**: Quick, Standard (default) or Deep. Depth sets
+the time each agent's turn gets, the run's whole budget and how many checks a
+task carries:
+
+| | Planner | Plan reviewer | Builder | Verifier | Reviewer | Summary | Run | Checks per task |
+|---|---|---|---|---|---|---|---|---|
+| Quick | 10 min | none | 15 min | 8 min | 8 min | 3 min | 1 h · 5 M tokens | 2 |
+| Standard | 10 min | 5 min | 20 min | 8 min | 8 min | 3 min | 3 h · 20 M tokens | 4 |
+| Deep | 20 min | 15 min | 40 min | 15 min | 15 min | 5 min | 8 h · 60 M tokens | 8 |
+
+Quick also runs one lead (no extra planners, no Plan Review step, no
+blueprint coverage reviewer), one fix round and one review pass. Any value
+can be set on the preset (`turn_budgets`, `run_budget_secs`,
+`run_budget_tokens`, `max_checks_per_task`; `0` turns one off).
+
+- **Turn budgets.** At 80% the agent is told to wrap up; at 100% to stop and
+  report what is left. A builder that ran out gets one smaller follow-up
+  task once its work is integrated. A builder, plan reviewer or summarizer
+  still running at 150% is ended; its work stays in its folder and the run
+  goes on (a timed-out plan review lets the plan proceed with a note).
+- **Run budget.** When it is reached the run is parked with "Budget
+  reached" and its result. Resume grants one more budget.
+- **Questions.** A blocking question shows "auto-answers in N min": after 10
+  minutes (preset `question_auto_answer_secs`, `0` = wait forever) the lead
+  answers with its recommended option and says you did not answer. A run
+  that delegates questions answers at once. Questions that waive a failing
+  check or approve something outward-facing always wait for you. You can
+  still override an answer with a direction.
+- **Stopped runs.** A stop Resume can fix (your branch moved, a provider
+  limit, a missing tool, a stalled or timed-out agent, a budget) parks the
+  run and says what Resume will do; everything is kept. Other errors fail
+  it. Either way the run shows a **result**: what was asked, the tasks
+  integrated and the files changed, checks passed / failed / pending, what
+  was not done with each task's state and fix rounds, where the work is,
+  heavy-lock waits, why it stopped and the next action.
+
 ## Summary and pull request
 
 The Summary tab shows the report: the goal, what changed, every check with

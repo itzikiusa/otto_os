@@ -172,6 +172,7 @@ impl FlowAgentExecutor for MockFlowExecutor {
 mod capacity;
 mod check_runner;
 mod factory;
+mod governed;
 mod live;
 mod multirepo;
 mod record;
@@ -195,6 +196,7 @@ async fn flow_pool() -> sqlx::SqlitePool {
         include_str!("../../../otto-state/migrations/0265_thread_flow_finding_verdicts.sql"),
         include_str!("../../../otto-state/migrations/0311_thread_flow_directions.sql"),
         include_str!("../../../otto-state/migrations/0315_thread_flow_agent_live.sql"),
+        include_str!("../../../otto-state/migrations/0317_thread_flow_outcome.sql"),
     ] {
         sqlx::raw_sql(ddl).execute(&pool).await.unwrap();
     }
@@ -1771,7 +1773,8 @@ async fn hitting_the_token_cap_stops_new_turns_and_reports_the_token_percentage(
         )
         .await
         .unwrap();
-    let failed = until(&svc, &run.run.id, RunStatus::Failed).await;
+    // A budget parks the run (Resume grants more) instead of failing it.
+    let failed = until(&svc, &run.run.id, RunStatus::Paused).await;
     assert_eq!(executor.calls.lock().unwrap().len(), 1);
     assert_eq!(failed.run.metrics.tokens_in, 10);
     assert_eq!(failed.run.metrics.tokens_out, 5);
@@ -1906,8 +1909,10 @@ async fn failed_conductor_hands_the_question_to_a_person() {
         if turn.role == AgentRole::Conductor {
             return json!("invalid report");
         }
+        // Delegated runs answer routine questions at once; one that approves
+        // something outward-facing still waits for the person.
         if n == 1 {
-            return json!({"questions":[{"question":"Which option?"}]});
+            return json!({"questions":[{"question":"Approve publishing the release notes?"}]});
         }
         assert!(turn.prompt.contains("Option A"));
         json!({"summary":"done"})
@@ -1927,6 +1932,10 @@ async fn failed_conductor_hands_the_question_to_a_person() {
         .unwrap();
     let waiting = until(&svc, &run.run.id, RunStatus::WaitingInput).await;
     assert!(waiting.questions[0].blocking);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let waiting = svc.snapshot(&run.run.id).await.unwrap();
+    assert_eq!(waiting.questions[0].status, QuestionStatus::Open);
+    assert!(waiting.questions[0].auto_answer_at.is_none());
     svc.answer(
         &run.run.id,
         &waiting.questions[0].id,
@@ -2140,7 +2149,8 @@ async fn integration_rejects_a_branch_switch_even_with_identical_source() {
     )
     .await
     .unwrap();
-    let failed = until(&svc, id, RunStatus::Failed).await;
+    // A moved branch parks the run with what Resume does; nothing is lost.
+    let failed = until(&svc, id, RunStatus::Paused).await;
     assert_eq!(
         executor.calls.lock().unwrap().len(),
         1,
@@ -6448,8 +6458,11 @@ async fn verifier_claims_pass_only_on_observed_commands_and_measurements() {
             verifier_output(turn, n, rows, ran)
         }),
     );
-    let (svc, id, _fs) =
-        start_checklist_run(executor.clone(), json!({"verify_fix_rounds":1})).await;
+    let (svc, id, _fs) = start_checklist_run(
+        executor.clone(),
+        json!({"verify_fix_rounds":1,"max_checks_per_task":20}),
+    )
+    .await;
     let waiting = until(&svc, &id, RunStatus::WaitingInput).await;
     let by = |seq: usize| waiting.checks.iter().find(|c| c.seq == seq).unwrap();
     let last = |seq: usize| by(seq).evidence.last().unwrap().clone();
