@@ -267,13 +267,29 @@ fn same_source(a: &InstructionOrigin, b: &InstructionOrigin) -> bool {
 
 fn extract_directives(src: &InstructionSource, out: &mut Vec<ParsedDirective>) {
     let mut in_fence = false;
+    let mut in_frontmatter = false;
     for (idx, raw_line) in src.content.lines().enumerate() {
         let trimmed = raw_line.trim();
+        if idx == 0 && trimmed == "---" {
+            in_frontmatter = true;
+            continue;
+        }
+        if in_frontmatter {
+            if trimmed == "---" || trimmed == "..." {
+                in_frontmatter = false;
+            }
+            continue;
+        }
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
             in_fence = !in_fence;
             continue;
         }
-        if in_fence || trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("<!--")
+        if in_fence
+            || trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with("<!--")
+            || trimmed.starts_with('|')
+            || trimmed.starts_with('>')
         {
             continue;
         }
@@ -470,6 +486,39 @@ fn modal_prohibition(norm: &str) -> bool {
     false
 }
 
+/// Returns true when `"never "` is used as a prohibition rather than a
+/// descriptive past-tense clause (e.g. `"checks you never ran"`).
+fn has_imperative_never(norm: &str) -> bool {
+    let mut rest = norm;
+    while let Some(idx) = rest.find("never ") {
+        let after = &rest[idx + "never ".len()..];
+        let next_word = after.split_whitespace().next().unwrap_or_default();
+        let next_clean = next_word.trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
+        if !matches!(
+            next_clean,
+            "" | "ran"
+                | "did"
+                | "was"
+                | "were"
+                | "had"
+                | "been"
+                | "happened"
+                | "existed"
+                | "used"
+                | "tested"
+                | "passed"
+                | "failed"
+                | "built"
+                | "seen"
+                | "touched"
+        ) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
 fn classify_polarity(norm: &str) -> Polarity {
     const NEGATIVE_PHRASES: &[&str] = &[
         "do not ",
@@ -478,7 +527,6 @@ fn classify_polarity(norm: &str) -> Polarity {
         "mustn't ",
         "should not ",
         "shouldn't ",
-        "never ",
         "forbid ",
         "forbidden",
         "prohibit ",
@@ -506,11 +554,14 @@ fn classify_polarity(norm: &str) -> Polarity {
         "without deploying",
         "without pushing",
     ];
-    if modal_prohibition(norm) || NEGATIVE_PHRASES.iter().any(|p| norm.contains(p)) {
+    if modal_prohibition(norm)
+        || has_imperative_never(norm)
+        || NEGATIVE_PHRASES.iter().any(|p| norm.contains(p))
+    {
         return Polarity::Negative;
     }
 
-    const POSITIVE_PHRASES: &[&str] = &[
+    const POSITIVE_MODALS: &[&str] = &[
         "always ",
         "must ",
         "require ",
@@ -528,20 +579,17 @@ fn classify_polarity(norm: &str) -> Polarity {
         "enabled",
         "prefer ",
         "should ",
-        "use ",
         "enforce ",
-        "run ",
-        "publish ",
-        "deploy ",
-        "push ",
-        "merge ",
-        "rebase ",
-        "squash ",
-        "commit ",
     ];
-    if POSITIVE_PHRASES
+    const POSITIVE_IMPERATIVE_STARTS: &[&str] = &[
+        "use ", "run ", "publish ", "deploy ", "push ", "merge ", "rebase ", "squash ", "commit ",
+    ];
+    if POSITIVE_MODALS
         .iter()
         .any(|p| norm.starts_with(p) || norm.contains(&format!(" {p}")))
+        || POSITIVE_IMPERATIVE_STARTS
+            .iter()
+            .any(|p| norm.starts_with(p))
     {
         return Polarity::Positive;
     }
@@ -762,6 +810,131 @@ fn has_exclusive_choice_keyword(norm: &str, tokens: &BTreeSet<String>) -> bool {
         || norm.contains("double quote")
 }
 
+/// Returns true when a negative marker in `norm` directly governs `topic`
+/// (e.g. `"never publish"`, `"cannot run integration tests"`, `"forbid force-push"`,
+/// `"auto-publish is forbidden"`), rather than negating an unrelated verb that
+/// merely mentions `topic` elsewhere (e.g. `"don't say weak test"`,
+/// `"you cannot judge whether a test"`).
+fn negation_governs_topic(norm: &str, topic: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "do not ",
+        "don't ",
+        "must not ",
+        "mustn't ",
+        "should not ",
+        "shouldn't ",
+        "never ",
+        "cannot ",
+        "can't ",
+        "can’t ",
+        "forbid ",
+        "prohibit ",
+        "disallow ",
+        "disable ",
+        "avoid ",
+        "refuse ",
+        "ban ",
+        "block ",
+        "skip ",
+        "without ",
+        "no ",
+    ];
+
+    let matches_topic = |word: &str| -> bool {
+        let clean = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
+        if clean.is_empty() {
+            return false;
+        }
+        if stem_token(clean) == topic {
+            return true;
+        }
+        clean.contains('-') && clean.split('-').any(|part| stem_token(part) == topic)
+    };
+
+    for marker in MARKERS {
+        let mut rest = norm;
+        while let Some(idx) = rest.find(marker) {
+            // Require marker to begin at a word boundary.
+            let boundary_ok = idx == 0
+                || !rest[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            let after = &rest[idx + marker.len()..];
+            if boundary_ok {
+                let clause_tail = after
+                    .split(['.', ',', ';', ':', '—', '–'])
+                    .next()
+                    .unwrap_or_default();
+                let words: Vec<&str> = clause_tail.split_whitespace().take(6).collect();
+                // Skip leading adverbs (e.g. "automatically", "directly", "blindly").
+                let first_idx = words
+                    .iter()
+                    .position(|w| !w.ends_with("ly") && !matches!(*w, "automatically" | "directly"))
+                    .unwrap_or(words.len());
+                if let Some(&first) = words.get(first_idx) {
+                    if matches_topic(first) {
+                        return true;
+                    }
+                    let first_clean =
+                        first.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
+                    let head = first_clean.split('-').next().unwrap_or_default();
+                    let generic_exec_verb = matches!(
+                        head,
+                        "run"
+                            | "execute"
+                            | "perform"
+                            | "use"
+                            | "auto"
+                            | "allow"
+                            | "enable"
+                            | "add"
+                            | "write"
+                            | "create"
+                            | "make"
+                            | "do"
+                            | "be"
+                            | "apply"
+                            | "force"
+                    );
+                    if generic_exec_verb
+                        && words[first_idx + 1..]
+                            .iter()
+                            .take(4)
+                            .any(|w| matches_topic(w))
+                    {
+                        return true;
+                    }
+                }
+            }
+            rest = after;
+        }
+    }
+
+    // Passive prohibition: "<topic> is/are forbidden/prohibited/disallowed/disabled/banned".
+    const PASSIVE_BANS: &[&str] = &[
+        "forbidden",
+        "prohibited",
+        "disallowed",
+        "disabled",
+        "banned",
+    ];
+    let words: Vec<&str> = norm.split_whitespace().collect();
+    for (i, w) in words.iter().enumerate() {
+        if matches_topic(w) {
+            let window = &words[i + 1..words.len().min(i + 5)];
+            if window.iter().any(|next| {
+                let clean = next.trim_matches(|c: char| !c.is_alphanumeric());
+                PASSIVE_BANS.contains(&clean)
+            }) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
 fn compare_directives(a: &ParsedDirective, b: &ParsedDirective) -> Option<InstructionConflict> {
     // 1. Structured key:value contradiction (same policy key, different values).
     if let (Some((ka, va)), Some((kb, vb))) = (&a.kv, &b.kv) {
@@ -822,7 +995,16 @@ fn compare_directives(a: &ParsedDirective, b: &ParsedDirective) -> Option<Instru
         (a.polarity, b.polarity),
         (Polarity::Positive, Polarity::Negative) | (Polarity::Negative, Polarity::Positive)
     ) {
-        let shared_actions: Vec<&String> = a.action_tokens.intersection(&b.action_tokens).collect();
+        let neg = if a.polarity == Polarity::Negative {
+            a
+        } else {
+            b
+        };
+        let shared_actions: Vec<&String> = a
+            .action_tokens
+            .intersection(&b.action_tokens)
+            .filter(|topic| negation_governs_topic(&neg.normalized, topic))
+            .collect();
         let shared_all: Vec<&String> = a.tokens.intersection(&b.tokens).collect();
         if !shared_actions.is_empty()
             && (shared_all.len() >= 2 || is_strong_standalone_conflict(&shared_actions, a, b))
@@ -1213,5 +1395,99 @@ mod tests {
         }]);
         assert!(!report.has_conflicts());
         assert_eq!(report.render_owner_prompt(), "");
+    }
+
+    #[test]
+    fn yaml_frontmatter_is_ignored_while_preserving_body_line_numbers() {
+        let skill_a = InstructionSource {
+            scope: InstructionScope::Skill,
+            label: "Skill `commit-message`".into(),
+            source_path: "/lib/skills/commit-message/SKILL.md".into(),
+            content: "---\ndescription: Use BEFORE running git commit or pushing branches.\ncategory: development\n---\n\n# Commit\nAlways publish releases automatically.\n".into(),
+        };
+        let skill_b = InstructionSource {
+            scope: InstructionScope::Skill,
+            label: "Skill `guard`".into(),
+            source_path: "/lib/skills/guard/SKILL.md".into(),
+            content: "---\ndescription: Never commit or push without review.\n---\n\n# Guard\nNever publish releases automatically.\n".into(),
+        };
+        let report = detect_conflicts(&[skill_a, skill_b]);
+        assert!(
+            report
+                .conflicts
+                .iter()
+                .all(|c| c.origin_a.line >= 6 && c.origin_b.line >= 5),
+            "frontmatter lines must not be reported as conflicts: {:?}",
+            report.conflicts
+        );
+        let publish = report
+            .conflicts
+            .iter()
+            .find(|c| c.topic == "publish")
+            .expect("body publish contradiction should still be detected");
+        assert_eq!(publish.origin_a.line, 7);
+        assert_eq!(publish.origin_b.line, 6);
+    }
+
+    #[test]
+    fn bundled_skills_and_repo_docs_do_not_trigger_blocking_false_positives() {
+        let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let mut sources = Vec::new();
+        for rel in ["CLAUDE.md", "AGENTS.md"] {
+            let p = workspace_root.join(rel);
+            if p.is_file() {
+                sources.push(InstructionSource {
+                    scope: InstructionScope::RepoFile,
+                    label: format!("Repo {rel}"),
+                    source_path: p.to_string_lossy().into_owned(),
+                    content: std::fs::read_to_string(&p).unwrap(),
+                });
+            }
+        }
+        let report = detect_conflicts(&sources);
+        assert!(
+            !report.has_blocking(),
+            "repo AGENTS.md/CLAUDE.md must not produce blocking conflicts: {:?}",
+            report.conflicts
+        );
+
+        // Even when all bundled development/review/product skills are pinned
+        // simultaneously alongside AGENTS.md and CLAUDE.md, prose like
+        // "checks you never ran" or table/blockquote notes must not trigger
+        // blocking conflicts.
+        let assets = workspace_root.join("crates/otto-skills/assets");
+        let mut pinned_sources = sources;
+        for dir in [
+            assets.join("product-skills"),
+            assets.join("skills/development"),
+            assets.join("skills/review"),
+            assets.join("skills/insights"),
+        ] {
+            if !dir.is_dir() {
+                continue;
+            }
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let skill_md = entry.path().join("SKILL.md");
+                if skill_md.is_file() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    pinned_sources.push(InstructionSource {
+                        scope: InstructionScope::Skill,
+                        label: format!("Skill `{name}`"),
+                        source_path: skill_md.to_string_lossy().into_owned(),
+                        content: std::fs::read_to_string(&skill_md).unwrap(),
+                    });
+                }
+            }
+        }
+        let pinned_report = detect_conflicts(&pinned_sources);
+        assert!(
+            !pinned_report.has_blocking(),
+            "pinned bundled skills + repo docs must not produce blocking false positives: {:?}",
+            pinned_report.conflicts
+        );
     }
 }

@@ -2006,4 +2006,78 @@ mod tests {
         assert!(!turn2.applied_omission);
         assert!(turn2.instructions_md.contains("docs/architecture.md"));
     }
+
+    #[test]
+    fn default_workspace_with_all_bundled_skills_launches_every_agent_without_blocking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::new(tmp.path().join("lib"));
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+
+        // Copy every bundled SKILL.md from crates/otto-skills/assets into the library
+        // (both product-skills and development/review/design/insights skills).
+        let mut loaded = 0usize;
+        let assets = repo_root.join("crates/otto-skills/assets");
+        for root in [assets.join("product-skills"), assets.join("skills")] {
+            if !root.is_dir() {
+                continue;
+            }
+            let mut stack = vec![root];
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        // Skip eval fixture cases intentionally crafted to test bad skills.
+                        let name = entry.file_name();
+                        if name == "evals" || name == "examples" {
+                            continue;
+                        }
+                        stack.push(path);
+                    } else if path.file_name().and_then(|s| s.to_str()) == Some("SKILL.md") {
+                        let Some(skill_name) = path
+                            .parent()
+                            .and_then(|p| p.file_name())
+                            .and_then(|s| s.to_str())
+                        else {
+                            continue;
+                        };
+                        if let Ok(body) = std::fs::read_to_string(&path) {
+                            lib.put_skill(skill_name, &body).unwrap();
+                            loaded += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            loaded >= 20,
+            "expected bundled skills to load, got {loaded}"
+        );
+
+        let prov = Provisioner::with_root(lib, tmp.path().join("ctx"));
+        let ws = test_workspace(repo_root, serde_json::json!({}));
+        let cwd = repo_root.to_string_lossy().into_owned();
+        let hook: &dyn PreSpawnHook = &prov;
+        for provider in ["agy", "claude", "codex"] {
+            let sctx = SessionSpawnContext {
+                workspace_id: ws.id.clone(),
+                viewer: Some("owner".into()),
+                namespace: format!("sess-{provider}"),
+                provider_home: None,
+                extra_context_md: String::new(),
+            };
+            hook.try_before_spawn_session(&ws, &cwd, provider, &sctx)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "default workspace with {loaded} bundled skills must launch {provider}: {e}"
+                    )
+                });
+        }
+    }
 }
