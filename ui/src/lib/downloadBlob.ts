@@ -3,7 +3,7 @@
 // The native half sees only one bounded slice at a time, even for a backup.
 // Without that bridge (browser, paired Otto window) the anchor path is used,
 // and only where the window can save at all: otherwise say so, never "saved".
-import { CANNOT_SAVE, runtimeCapabilities } from './runtimeCapabilities';
+import { CANNOT_SAVE, runtimeCapabilities } from './runtimeCapabilities.ts';
 
 export function useDesktopSave(): boolean {
   return runtimeCapabilities().nativeBridge;

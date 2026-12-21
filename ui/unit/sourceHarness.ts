@@ -103,7 +103,7 @@ export function loadSource(
       }
       // What the window can do (lib/runtimeCapabilities.ts) is pure TS and
       // reads only the test's globals: download/link helpers run the real one.
-      if (!(name in imports) && (name === './runtimeCapabilities' || name === '../runtimeCapabilities' || name === '$lib/runtimeCapabilities')) {
+      if (!(name in imports) && (name === './runtimeCapabilities' || name === './runtimeCapabilities.ts' || name === '../runtimeCapabilities' || name === '$lib/runtimeCapabilities')) {
         return loadSource(new URL('../src/lib/runtimeCapabilities.ts', import.meta.url), {}, globals);
       }
       // The shared stale-response guard (lib/latest.ts) is pure TS: stores

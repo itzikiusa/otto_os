@@ -8,7 +8,7 @@
 import { isEmbedded } from './desktop';
 import { postToHost } from './embedGuest';
 import { toastError } from './toastError';
-import { runtimeCapabilities } from './runtimeCapabilities';
+import { runtimeCapabilities } from './runtimeCapabilities.ts';
 
 // eslint-disable-next-line no-control-regex
 const CTRL_RE = /[\u0000-\u001f\u007f]/;
