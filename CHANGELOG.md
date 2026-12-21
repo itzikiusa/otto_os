@@ -7,6 +7,10 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.8.6
 
+#### 0.8.6-rc.7
+
+- **Fix false-positive pre-start instruction conflicts blocking agent launch.** Unpinned on-demand skills in the library catalog are no longer cross-checked against each other or repo rules before starting an agent, and YAML frontmatter metadata lines (`description:`, `category:`, etc.) are skipped during conflict scanning while preserving exact 1-based line numbers for body directives.
+
 #### 0.8.6-rc.6
 
 - **Faster, more reliable Threads, Agents, and multi-provider sessions.** Added failed-send draft recovery across pane switches, independent prompt queueing, verified live selection capture from the in-app Browser, provider upgrade rehearsal with atomic rollback, retained quota readings, and responsive streaming terminal input and resize handling.

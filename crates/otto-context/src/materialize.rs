@@ -322,25 +322,32 @@ pub fn detect_instruction_conflicts(
         }
     }
 
-    for skill in active_skills(library, cfg) {
-        let path = library
-            .skill_dir(&skill.name)
-            .map(|d| d.join("SKILL.md"))
-            .unwrap_or_else(|| {
-                library
-                    .root
-                    .join("skills")
-                    .join(&skill.name)
-                    .join("SKILL.md")
-            })
-            .to_string_lossy()
-            .into_owned();
-        sources.push(InstructionSource {
-            scope: InstructionScope::Skill,
-            label: format!("Skill `{}`", skill.name),
-            source_path: path,
-            content: skill.body,
-        });
+    // Only inspect skills explicitly pinned to this workspace. When `cfg.skills`
+    // is `None`, the library holds every installed on-demand catalog skill
+    // (indexed by name/description, never injected as always-on rules); cross-
+    // checking unrelated catalog skills against each other or repo files would
+    // false-positive and block every agent launch.
+    if cfg.skills.is_some() {
+        for skill in active_skills(library, cfg) {
+            let path = library
+                .skill_dir(&skill.name)
+                .map(|d| d.join("SKILL.md"))
+                .unwrap_or_else(|| {
+                    library
+                        .root
+                        .join("skills")
+                        .join(&skill.name)
+                        .join("SKILL.md")
+                })
+                .to_string_lossy()
+                .into_owned();
+            sources.push(InstructionSource {
+                scope: InstructionScope::Skill,
+                label: format!("Skill `{}`", skill.name),
+                source_path: path,
+                content: skill.body,
+            });
+        }
     }
 
     for (scope, label, path, text) in [
@@ -2923,5 +2930,32 @@ mod tests {
         let owner_prompt = report.render_owner_prompt();
         assert!(owner_prompt.contains("CLAUDE.md"));
         assert!(owner_prompt.contains("workspace.settings.context.decisions_md"));
+    }
+
+    #[test]
+    fn unpinned_catalog_skills_do_not_block_default_workspace_launch() {
+        let (_l, cwd, _root, lib) = setup();
+        lib.create_skill(
+            "commit-message",
+            "development",
+            "Use BEFORE writing or finalizing ANY git commit message.",
+            Some("# Commit\n- Always commit clean changes on your branch.\n"),
+        )
+        .unwrap();
+        lib.create_skill(
+            "release-guard",
+            "ops",
+            "Never commit or publish without review.",
+            Some("# Guard\n- Never commit changes directly to the branch.\n"),
+        )
+        .unwrap();
+        let cfg = WorkspaceContextConfig::default();
+        assert!(cfg.skills.is_none());
+        let report = detect_instruction_conflicts(&lib, &cfg, &cwd.path().to_string_lossy(), None);
+        assert!(
+            !report.has_blocking(),
+            "unpinned catalog skills must not block default workspaces: {:?}",
+            report.conflicts
+        );
     }
 }

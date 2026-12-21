@@ -267,8 +267,19 @@ fn same_source(a: &InstructionOrigin, b: &InstructionOrigin) -> bool {
 
 fn extract_directives(src: &InstructionSource, out: &mut Vec<ParsedDirective>) {
     let mut in_fence = false;
+    let mut in_frontmatter = false;
     for (idx, raw_line) in src.content.lines().enumerate() {
         let trimmed = raw_line.trim();
+        if idx == 0 && trimmed == "---" {
+            in_frontmatter = true;
+            continue;
+        }
+        if in_frontmatter {
+            if trimmed == "---" || trimmed == "..." {
+                in_frontmatter = false;
+            }
+            continue;
+        }
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
             in_fence = !in_fence;
             continue;
@@ -1213,5 +1224,64 @@ mod tests {
         }]);
         assert!(!report.has_conflicts());
         assert_eq!(report.render_owner_prompt(), "");
+    }
+
+    #[test]
+    fn yaml_frontmatter_is_ignored_while_preserving_body_line_numbers() {
+        let skill_a = InstructionSource {
+            scope: InstructionScope::Skill,
+            label: "Skill `commit-message`".into(),
+            source_path: "/lib/skills/commit-message/SKILL.md".into(),
+            content: "---\ndescription: Use BEFORE running git commit or pushing branches.\ncategory: development\n---\n\n# Commit\nAlways publish releases automatically.\n".into(),
+        };
+        let skill_b = InstructionSource {
+            scope: InstructionScope::Skill,
+            label: "Skill `guard`".into(),
+            source_path: "/lib/skills/guard/SKILL.md".into(),
+            content: "---\ndescription: Never commit or push without review.\n---\n\n# Guard\nNever publish releases automatically.\n".into(),
+        };
+        let report = detect_conflicts(&[skill_a, skill_b]);
+        assert!(
+            report
+                .conflicts
+                .iter()
+                .all(|c| c.origin_a.line >= 6 && c.origin_b.line >= 5),
+            "frontmatter lines must not be reported as conflicts: {:?}",
+            report.conflicts
+        );
+        let publish = report
+            .conflicts
+            .iter()
+            .find(|c| c.topic == "publish")
+            .expect("body publish contradiction should still be detected");
+        assert_eq!(publish.origin_a.line, 7);
+        assert_eq!(publish.origin_b.line, 6);
+    }
+
+    #[test]
+    fn bundled_skills_and_repo_docs_do_not_trigger_blocking_false_positives() {
+        let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let mut sources = Vec::new();
+        for rel in ["CLAUDE.md", "AGENTS.md"] {
+            let p = workspace_root.join(rel);
+            if p.is_file() {
+                sources.push(InstructionSource {
+                    scope: InstructionScope::RepoFile,
+                    label: format!("Repo {rel}"),
+                    source_path: p.to_string_lossy().into_owned(),
+                    content: std::fs::read_to_string(&p).unwrap(),
+                });
+            }
+        }
+        let report = detect_conflicts(&sources);
+        assert!(
+            !report.has_blocking(),
+            "repo AGENTS.md/CLAUDE.md must not produce blocking conflicts: {:?}",
+            report.conflicts
+        );
     }
 }
