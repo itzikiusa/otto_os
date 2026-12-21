@@ -1,8 +1,18 @@
 // Browser downloads use the document's anchor. WKWebView cancels an ordinary
 // anchor download, so a bundled Otto document asks AppKit for a destination.
 // The native half sees only one bounded slice at a time, even for a backup.
+// Without that bridge (browser, paired Otto window) the anchor path is used,
+// and only where the window can save at all: otherwise say so, never "saved".
+import { CANNOT_SAVE, runtimeCapabilities } from './runtimeCapabilities';
+
 export function useDesktopSave(): boolean {
-  return typeof window !== 'undefined' && '__OTTO_DESKTOP__' in window;
+  return runtimeCapabilities().nativeBridge;
+}
+
+async function cannotSave(): Promise<false> {
+  const { toasts } = await import('./toast.svelte');
+  toasts.warn('Couldn’t save the file', CANNOT_SAVE);
+  return false;
 }
 
 async function saveDesktop(source: Blob | string, name: string, signal?: AbortSignal): Promise<boolean> {
@@ -22,7 +32,9 @@ async function saveDesktop(source: Blob | string, name: string, signal?: AbortSi
  *  result only acknowledges handing the download to that browser. */
 export async function downloadBlobUrl(blobUrl: string, filename: string, revoke = true): Promise<boolean> {
   try {
-    if (useDesktopSave()) return await saveDesktop(blobUrl, filename);
+    const caps = runtimeCapabilities();
+    if (caps.nativeBridge) return await saveDesktop(blobUrl, filename);
+    if (!caps.downloads) return await cannotSave();
     const a = document.createElement('a');
     a.href = blobUrl;
     a.download = filename;

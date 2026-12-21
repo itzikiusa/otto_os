@@ -343,6 +343,7 @@ pub struct WebviewBuilder {
     popup: Option<Popup>,
     load: Option<Load>,
     deny_downloads: bool,
+    downloads_from: Option<Url>,
 }
 impl WebviewBuilder {
     pub fn new(label: impl Into<String>, url: WebviewUrl) -> Self {
@@ -359,6 +360,7 @@ impl WebviewBuilder {
             popup: None,
             load: None,
             deny_downloads: false,
+            downloads_from: None,
         }
     }
     pub fn transparent(mut self, v: bool) -> Self {
@@ -402,6 +404,13 @@ impl WebviewBuilder {
     }
     pub fn deny_downloads(mut self) -> Self {
         self.deny_downloads = true;
+        self
+    }
+    /// Save downloads served by `origin` (its own http(s), blob: and data:
+    /// URLs) into ~/Downloads and reveal each finished file in Finder; every
+    /// other download is refused.
+    pub fn downloads_from(mut self, origin: Url) -> Self {
+        self.downloads_from = Some(origin);
         self
     }
     pub(super) fn install(self, parent: &Window, bounds: Option<Rect>) -> Result<Webview> {
@@ -510,7 +519,21 @@ impl WebviewBuilder {
                     ));
                     let _ = crashed.reload();
                 });
-            if self.deny_downloads {
+            if let Some(origin) = self.downloads_from {
+                b = b
+                    .with_download_started_handler(move |url, path| {
+                        match crate::downloads::destination(&origin, &url, path) {
+                            Some(target) => {
+                                *path = target;
+                                true
+                            }
+                            None => false,
+                        }
+                    })
+                    .with_download_completed_handler(|_, path, ok| {
+                        crate::downloads::finished(path, ok)
+                    });
+            } else if self.deny_downloads {
                 b = b.with_download_started_handler(|_, _| false)
             }
             let inner = b.build_as_child(&*host).map_err(err)?;
@@ -624,6 +647,10 @@ impl WebviewWindowBuilder {
     }
     pub fn deny_downloads(mut self) -> Self {
         self.view = self.view.deny_downloads();
+        self
+    }
+    pub fn downloads_from(mut self, origin: Url) -> Self {
+        self.view = self.view.downloads_from(origin);
         self
     }
     pub fn build(self) -> Result<WebviewWindow> {

@@ -227,6 +227,7 @@ async fn open_window(
     );
     let navigation = url.clone();
     let page = url.clone();
+    let downloads = url.clone();
     let (finished, loaded) = oneshot::channel();
     let finished = Mutex::new(Some(finished));
 
@@ -239,8 +240,15 @@ async fn open_window(
         .min_inner_size(480.0, 360.0)
         .visible(false)
         .on_navigation(move |next| allowed(&navigation, next))
-        .on_new_window(|_, _| NewWindowResponse::Deny)
-        .deny_downloads()
+        // Never a second in-app window: an external http(s) link goes to the
+        // system browser, anything else (file:, custom schemes) is dropped.
+        .on_new_window(|next, _| {
+            if let Some(link) = crate::downloads::external_link(&next) {
+                let _ = open::that(link);
+            }
+            NewWindowResponse::Deny
+        })
+        .downloads_from(downloads)
         .on_page_load(move |event, url| {
             if connection::committed(&page, url, event) {
                 if let Some(tx) = finished.lock().unwrap_or_else(|p| p.into_inner()).take() {

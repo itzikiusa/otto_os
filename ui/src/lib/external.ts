@@ -8,6 +8,7 @@
 import { isEmbedded } from './desktop';
 import { postToHost } from './embedGuest';
 import { toastError } from './toastError';
+import { runtimeCapabilities } from './runtimeCapabilities';
 
 // eslint-disable-next-line no-control-regex
 const CTRL_RE = /[\u0000-\u001f\u007f]/;
@@ -66,7 +67,8 @@ export async function openExternal(url: string | null | undefined): Promise<void
     return;
   }
 
-  if ('__OTTO_DESKTOP__' in window) {
+  const caps = runtimeCapabilities();
+  if (caps.nativeBridge) {
     try {
       const { invoke } = await import('#desktop/core');
       await invoke('plugin:opener|open_url', { url: href });
@@ -77,5 +79,31 @@ export async function openExternal(url: string | null | undefined): Promise<void
   }
 
   // A synthetic `<a target=_blank>` click would run our listener recursively.
-  window.open(href, '_blank', 'noopener,noreferrer');
+  // No 'noopener' feature: with it window.open always returns null, hiding a
+  // blocked popup. Cut the opener by hand instead.
+  let opened: Window | null = null;
+  try {
+    opened = window.open(href, '_blank');
+  } catch {
+    opened = null;
+  }
+  if (opened) {
+    try { opened.opener = null; } catch { /* cross-origin already */ }
+    return;
+  }
+  // A paired Otto window's shell hands the link to the system browser but
+  // window.open still returns null there; a browser simply blocked it.
+  const [{ toasts }, { copyWithToast }] = await Promise.all([import('./toast.svelte'), import('./clipboard')]);
+  const title = caps.bareWebView ? 'Opening in your browser' : 'Couldn’t open the link';
+  const body = caps.bareWebView
+    ? 'If nothing opened, copy the link and paste it into a browser.'
+    : 'The browser blocked a new window. Copy the link instead.';
+  toasts.push(caps.bareWebView ? 'info' : 'warn', title, body, 8000, {
+    action: {
+      label: 'Copy link',
+      run: async () => {
+        await copyWithToast(href, 'link');
+      },
+    },
+  });
 }
