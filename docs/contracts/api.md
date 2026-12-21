@@ -8573,10 +8573,16 @@ marked `expired`. `gates` lists open gates first, newest first.
 - `criteria` is always `[]` and `criterion_id` always null (Thread Flows has
   no acceptance criteria); `plan.risks` is `[]`.
 - `estimate` is null.
-- `branch` is null (the changes are in the person's checkout).
-- A check's `run_by` is `"agent"` (every command is run by an agent) and
-  `duration_secs` is null.
-- An agent's `last_message` is null; `activity` is the flow agent's live line.
+- `branch` is the run's own branch: an item's run asks for
+  `factory/<key>` (e.g. `factory/F-12`; suffixed `-2`… when taken). Null
+  means the changes are in the person's checkout (a read-only run, or one
+  from before own branches).
+- A check's `run_by` is `"otto"` when the daemon ran the command itself and
+  `"agent"` otherwise; `duration_secs` is the measured run, rounded up to a
+  whole second (null when not measured).
+- An agent's `last_message` is its live line's last reply (≤ 400
+  characters); `activity` is the flow agent's live line; `quiet_secs` counts
+  from its last activity (its heartbeat before any).
 - `pr.state` is `draft` or `open`, from what was requested; Otto does not
   follow the PR afterwards.
 - `FactoryTask.status` adds `skipped` (a task set aside by a stop or a
