@@ -94,6 +94,7 @@
   import { shouldPrefetch } from '../lib/prefetchGate';
   import { baseUrl, getToken } from '../lib/api/client';
   import { toasts } from '../lib/toast.svelte';
+  import VersionSkewBanner from './VersionSkewBanner.svelte';
   import { now } from '../lib/stores/now.svelte';
   import { notifications } from '../lib/stores/notifications.svelte';
 
@@ -210,8 +211,7 @@
     document.documentElement.classList.toggle('otto-vibrant', vibrant);
     return () => document.documentElement.classList.remove('otto-vibrant');
   });
-  // Phone top-bar title: the registry label ("Mission Control", "Skills Lab"),
-  // a plugin's own name, never the raw route id.
+  // Phone top-bar title: the registry label or a plugin's name, never the raw route id.
   const moduleTitle = $derived(
     moduleName === 'plugin'
       ? (plugins.list.find((p) => p.slug === router.parts[1])?.name ?? 'Plugin')
@@ -1115,7 +1115,7 @@
     </div>
   </div>
 
-  {#if auth.capabilitiesError && !auth.isRoot && !auth.capabilitiesNoticeDismissed}<LazyMount lazy={CapsBanner} what="the permissions notice" variant="compact" />{/if}
+  <VersionSkewBanner />{#if auth.capabilitiesError && !auth.isRoot && !auth.capabilitiesNoticeDismissed}<LazyMount lazy={CapsBanner} what="the permissions notice" variant="compact" />{/if}
   {#if compactShell && viewport.isPhone}
     <BottomNav />
   {/if}

@@ -346,9 +346,37 @@ const BOOT_WAIT: Duration = Duration::from_secs(30);
 /// `ottod` (large DBs take 5–7 s to finish startup/compaction).
 const POST_INSTALL_WAIT: Duration = Duration::from_secs(20);
 
+/// The detail of a HEALTHY report after an install: a running daemon whose
+/// version differs from this app's leads with `version mismatch:` (the UI's
+/// `daemonState.healthyWarning` shows it), and a failed install keeps its
+/// reason rather than being hidden behind "healthy".
+fn healthy_detail(detail: String, daemon_version: Option<&str>, app_version: &str) -> String {
+    match daemon_version {
+        Some(v) if v != app_version => {
+            format!("version mismatch: running daemon {v}, app {app_version}; {detail}")
+        }
+        _ => detail,
+    }
+}
+
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
+
+    #[test]
+    fn a_healthy_older_daemon_after_a_failed_install_is_flagged() {
+        let d = healthy_detail(
+            "install failed: launchctl bootout".into(),
+            Some("0.8.6-rc.8"),
+            "0.8.6-rc.9",
+        );
+        assert!(d.starts_with("version mismatch:"), "{d}");
+        assert!(d.contains("0.8.6-rc.8") && d.contains("0.8.6-rc.9"), "{d}");
+        assert!(d.contains("install failed"), "{d}");
+        let same = healthy_detail("daemon updated".into(), Some("0.8.6-rc.9"), "0.8.6-rc.9");
+        assert_eq!(same, "daemon updated");
+        assert_eq!(healthy_detail("x".into(), None, "0.8.6-rc.9"), "x");
+    }
 
     #[test]
     fn a_wedged_daemon_points_the_user_at_restart() {
@@ -1423,6 +1451,9 @@ async fn ensure_daemon(start_gen: u64, progress: impl Fn(&DaemonReport)) -> Daem
         };
     };
     if healthy {
+        // VS-01: the OLD daemon may be the one answering (the swap failed
+        // before bootout). Say so instead of a quiet "healthy".
+        let detail = healthy_detail(detail, daemon_version.as_deref(), &app_version);
         return DaemonReport {
             healthy: true,
             installed: true,

@@ -11,8 +11,10 @@
 //
 // Reading `.component` starts the load. `prefetch()` warms the chunk on idle so
 // the first open is instant too. A failed load (offline, a stale chunk after an
-// update) surfaces as `.error`; `retry()` clears it and loads again.
+// update) surfaces as `.error`; `retry()` clears it and loads again. A
+// stale chunk also reloads the tab once (lib/staleChunk.ts).
 import type { Component } from 'svelte';
+import { recoverFromChunkError } from './staleChunk';
 
 export interface LazyComponent<T extends Component<any>> {
   /** The loaded component, or null while loading / after a failure. Reading starts the load. */
@@ -49,7 +51,11 @@ export function lazyComponent<T extends Component<any>>(loader: () => Promise<{ 
       },
       (e: unknown) => {
         pending = null;
-        if (foreground) error = e instanceof Error ? e.message : String(e);
+        if (!foreground) return;
+        error = e instanceof Error ? e.message : String(e);
+        // A tab older than the daemon's build asks for chunk hashes that
+        // are gone: reload once (guarded), like a page does (VS-04).
+        recoverFromChunkError(e);
       },
     );
   }

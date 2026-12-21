@@ -30,6 +30,21 @@ export function offlineDetail(report: DaemonReport | null): string | null {
   return detail || null;
 }
 
+/** A HEALTHY daemon the supervisor flagged anyway (VS-01): the running
+ *  daemon is not this app's version, e.g. an update that failed while the
+ *  old daemon kept answering (`supervisor::healthy_detail`). `null` when
+ *  healthy and matching, or not healthy (see `offlineDetail`). */
+export function healthyWarning(report: DaemonReport | null): string | null {
+  if (!report?.healthy) return null;
+  const detail = report.detail.trim();
+  if (/^version mismatch:/.test(detail)) return detail;
+  const running = report.daemon_version?.trim();
+  if (running && running !== report.app_version.trim()) {
+    return `version mismatch: running daemon ${running}, app ${report.app_version}`;
+  }
+  return null;
+}
+
 /** The last install/bootstrap attempt failed: offer Reinstall. */
 export function installFailed(report: DaemonReport | null): boolean {
   if (!report || report.healthy) return false;

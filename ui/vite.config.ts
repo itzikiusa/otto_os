@@ -2,6 +2,7 @@ import { defineConfig, type Plugin } from 'vite'
 import { cpSync, createReadStream, existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, normalize, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { execFileSync } from 'node:child_process'
 import { svelte } from '@sveltejs/vite-plugin-svelte'
 
 // @terrastruct/d2 0.3.0 fixed the upstream WebKit go.run() readiness race via
@@ -120,9 +121,35 @@ function excalidrawFonts(): Plugin {
   }
 }
 
+// The Otto version this bundle is built for — the daemon's (`ottod`'s crate
+// version, what `/meta.version` reports) — plus a build id (short git sha, or
+// the build time outside a checkout). lib/versionSkew.ts compares the first
+// with the daemon's on every connect / daemon restart (audit VS-03).
+function ottoBuildInfo(): { version: string; build: string } {
+  let version = '';
+  try {
+    const toml = readFileSync(fileURLToPath(new URL('../crates/ottod/Cargo.toml', import.meta.url)), 'utf8');
+    version = /^version\s*=\s*"([^"]+)"/m.exec(toml)?.[1] ?? '';
+  } catch {
+    /* ui/ built outside the repo: no version, so the skew check stays quiet */
+  }
+  let build = new Date().toISOString();
+  try {
+    build = execFileSync('git', ['rev-parse', '--short=12', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || build;
+  } catch {
+    /* not a git checkout (a source tarball): the build time stands in */
+  }
+  return { version, build };
+}
+const BUILD = ottoBuildInfo();
+
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [d2WorkerReady(), excalidrawFonts(), helpGuideIndex(), svelte()],
+  define: {
+    __OTTO_UI_VERSION__: JSON.stringify(BUILD.version),
+    __OTTO_UI_BUILD__: JSON.stringify(BUILD.build),
+  },
   // dist/.vite/manifest.json feeds scripts/bundle-budget.mjs (the CI byte
   // budget walks each entry's static-import closure from it).
   build: {

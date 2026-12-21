@@ -28,3 +28,20 @@ export function reloadForStaleChunk(
   reload();
   return true;
 }
+
+/** A failed dynamic import / module preload — what a stale chunk looks like
+ *  in Chromium ("Failed to fetch dynamically imported module"), WebKit
+ *  ("Importing a module script failed"), Firefox ("error loading dynamically
+ *  imported module") and Vite's preload helper ("Unable to preload CSS"). */
+export function isStaleChunkError(e: unknown): boolean {
+  const msg = e instanceof Error ? e.message : String(e ?? '');
+  return /dynamically imported module|Importing a module script failed|Unable to preload CSS|module script.*MIME type/i.test(msg);
+}
+
+/** The one stale-chunk hook for lazy loads (audit VS-04): pages, panels and
+ *  every `lazyComponent` overlay (⌘K palette, new-session sheet, context
+ *  menus…) route a failed FOREGROUND load here. Reloads (guarded) only for a
+ *  chunk-load failure, never for a module that threw while evaluating. */
+export function recoverFromChunkError(e: unknown, reload: () => boolean = () => reloadForStaleChunk()): boolean {
+  return isStaleChunkError(e) ? reload() : false;
+}
