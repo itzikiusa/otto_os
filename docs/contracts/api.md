@@ -4308,7 +4308,11 @@ Run state is live in memory and write-through mirrored to SQLite
 (`vault_docs_runs`) at every transition. Each refine turn is also recorded as a
 `kind:"refine"` run. On startup, any row still
 `running|summarizing|reviewing|revising` and every active nested slot become
-`interrupted`; orphaned multi-writer drafts are soft-trashed. Cancel stops
+`interrupted` (parked): a multi-writer run's `_drafts/docs-run-<run8>/` stays
+in place — it is the only copy of the writers' work — and the run's `error`
+names that folder. `POST …/resume` continues it (only writers not `done`
+re-run, then the summarizer/review); `POST …/discard-drafts` is the explicit
+soft-trash. Nothing is moved or deleted by the restart itself. Cancel stops
 orchestration and terminates active writer, summarizer, reviewer, and revision
 sessions after a Ctrl+C grace period. The detached refine task cannot be
 stranded by a client disconnect, and its per-note session is rehydrated from
@@ -4391,6 +4395,8 @@ The response/persisted DTOs are mirrored in `ui/src/lib/api/types.ts`:
 | POST /vault/docs-agents/runs/{run_id}/review/rounds/{iteration}/reviewers/{index}/retry | ws editor (the run's ws, re-checked) | — | `202` — retries only the active `pending\|running\|error` reviewer in the current `reviewing` round. Completed peers/findings/docs remain. `409` for a stale round, wrong stage, non-retryable slot, or terminal run; max 5 user retries per slot, then terminal `error`. |
 | POST /vault/docs-agents/runs/{run_id}/review/rounds/{iteration}/revision/retry | ws editor (the run's ws, re-checked) | — | `202` — retries only the active `pending\|running\|error` final-author revision in the current `revising` round; same preservation, conflict, and retry-cap semantics. |
 | POST /vault/docs-agents/runs/{run_id}/cancel | ws editor (the run's ws, re-checked) | — | 204 — marks the run/review/current round and active nested slots `cancelled`, stops orchestration, and terminates active sessions; finished slots keep their results. 404 once terminal. |
+| POST /vault/docs-agents/runs/{run_id}/resume | ws editor (the run's ws, re-checked) | — | `VaultDocsRun` (state `running`) — continues an `interrupted` docs run: writers already `done` keep their drafts and are skipped, the rest reset to `pending` and re-run, then the summarizer (multi-writer) and the configured review loop; staged with the run's persisted `skills`. `409` when the run is not an interrupted docs run, is already live, or its vault is gone (the drafts stay put). |
+| POST /vault/docs-agents/runs/{run_id}/discard-drafts | ws editor (the run's ws, re-checked) | — | `VaultDocsRun` — explicit disposal of a terminal run's `_drafts/docs-run-<run8>/`: soft-moved into `<vault>/.trash/` (never deleted); writers lose their `done` mark so a later resume re-runs them. `409` while the run is active. |
 | POST /vault/docs-agents/runs/{run_id}/resolve | ws editor (the run's ws, re-checked) | `{outcome: "ok"\|"fixed"}` | `VaultDocsRun` — user disposition for a `done_with_findings` run: flips it to `done` durably and stamps `review.outcome` `resolved_ok`/`resolved_fixed`. `409` for any other state; `400` for an unknown outcome. |
 | DELETE /vault/docs-agents/runs/{run_id} | ws editor (the run's ws, re-checked) | — | `204` — history cleanup: drops one TERMINAL run's durable row (and any lingering registry snapshot). `409` while the run is active (cancel first). |
 | POST /workspaces/{ws}/vault/vaults/{id}/docs-agents/refine | ws editor | `{path, prompt, provider?, model?}` | `{session_id, reply}` — long request; one resumed session per (workspace, authenticated user, vault, note), rehydrated only from a session owned by that user in that workspace. `409` if a turn for that binding is already running. An explicit `provider` DIFFERENT from the bound session's starts a FRESH session (rebinds the note); same/omitted resumes. |

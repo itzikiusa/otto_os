@@ -761,6 +761,7 @@ pub(super) fn sample_run(state: &str) -> VaultDocsRun {
         error: None,
         started_at: "2026-07-12T10:00:00Z".into(),
         finished_at: None,
+        skills: Vec::new(),
     }
 }
 
@@ -1227,6 +1228,7 @@ fn run_state_transitions_respect_terminal_states() {
         written: vec![],
         error: None,
         started_at: "t".into(),
+        skills: Vec::new(),
         finished_at: None,
     };
     reg.lock().unwrap().insert(
@@ -1558,4 +1560,138 @@ async fn a_failed_writer_leaves_the_summarizer_running_and_its_failure_is_record
     assert_eq!(run.state, "summarizing");
     assert_eq!(run.summarizer.state, "error");
     assert_eq!(run.summarizer.error.as_deref(), Some("summarizer vanished"));
+}
+
+// --- LJ-01: a restart parks a docs run with its drafts; resume re-runs only
+// the unfinished writers ---------------------------------------------------
+
+/// The real startup sweep over a durable multi-writer run with drafts on disk:
+/// the run is parked `interrupted`, the drafts folder is untouched (no
+/// `.trash/` move) and the error names where the drafts are.
+#[tokio::test]
+async fn restart_parks_docs_run_and_keeps_writer_drafts_in_place() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pool = crate::test_support::mem_pool().await;
+    let ctx = ServerCtx::for_tests(&pool, tmp.path()).await;
+    let vault_root = tmp.path().join("vault");
+    let draft = vault_root.join("_drafts/docs-run-run-1234/agent-1/a.md");
+    std::fs::create_dir_all(draft.parent().unwrap()).unwrap();
+    std::fs::write(&draft, "writer 1's finished draft").unwrap();
+
+    let repo = otto_state::VaultDocsRunsRepo::new(pool.clone());
+    let mut run = sample_run("summarizing");
+    run.agents[0].drafts = vec!["_drafts/docs-run-run-1234/agent-1/a.md".into()];
+    run.summarizer.state = "running".into();
+    repo.upsert(&run_row(&run)).await.unwrap();
+
+    recover_interrupted(ctx.clone()).await.unwrap();
+
+    assert!(
+        draft.exists(),
+        "the writer's draft must survive the restart"
+    );
+    assert!(!vault_root.join(".trash").exists(), "nothing is trashed");
+    let parked = row_to_run_dto(&repo.get(&run.id).await.unwrap().unwrap()).unwrap();
+    assert_eq!(parked.state, "interrupted");
+    assert_eq!(parked.agents[0].state, "done", "finished writer keeps done");
+    assert_eq!(parked.agents[0].drafts.len(), 1);
+    assert_eq!(parked.agents[1].state, "interrupted");
+    assert_eq!(parked.agents[2].state, "interrupted");
+    assert_eq!(parked.summarizer.state, "interrupted");
+    let error = parked.error.unwrap();
+    assert!(error.contains("_drafts/docs-run-run-1234/"), "{error}");
+    assert!(error.contains("Resume"), "{error}");
+}
+
+/// Resume after the restart: only writers 2 and 3 (not `done`) reset and
+/// re-run through the real fan-out runner; writer 1's slot reports success
+/// without spawning, and every writer ends `done` ready for the summarizer.
+#[tokio::test]
+async fn resume_reruns_only_unfinished_writers() {
+    let mut run = sample_run("running");
+    run.skills = vec!["vault-repo-docs".into()];
+    assert!(mark_run_interrupted(&mut run));
+    let rerun = prepare_resume(&mut run).unwrap();
+    assert_eq!(rerun, vec![1, 2]);
+    assert_eq!(run.state, "running");
+    assert!(run.error.is_none() && run.finished_at.is_none());
+    assert_eq!(run.agents[0].state, "done");
+    assert_eq!(run.agents[0].session_id.as_deref(), Some("s1"));
+    assert!(run.agents[1..].iter().all(|a| a.state == "pending"));
+    assert_eq!(run.summarizer.state, "pending");
+    assert_eq!(run.skills, vec!["vault-repo-docs".to_string()]);
+    // A second resume of a live run is refused.
+    assert!(prepare_resume(&mut run.clone()).is_err());
+
+    let reg = new_run_registry();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let retries = otto_agent_run::fanout::Retries::default();
+    let finished = finished_writers(&run);
+    reg.lock().unwrap().insert(
+        run.id.clone(),
+        RunEntry {
+            run,
+            cancel: Arc::clone(&cancel),
+            retries: Arc::clone(&retries),
+            persist_tx: None,
+        },
+    );
+    let mut ctl = writer_control(&reg, "run-12345678", &cancel, &retries);
+    ctl.poll = std::time::Duration::from_millis(5);
+    let calls: Vec<Arc<std::sync::atomic::AtomicUsize>> = (0..3)
+        .map(|_| Arc::new(std::sync::atomic::AtomicUsize::new(0)))
+        .collect();
+    let slots: Vec<WriterSlot> = (0..3)
+        .map(|i| {
+            let skip = finished.contains(&i);
+            let c = Arc::clone(&calls[i]);
+            Box::new(move || -> WriterFut {
+                let c = Arc::clone(&c);
+                Box::pin(async move {
+                    if skip {
+                        return Ok(());
+                    }
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            }) as WriterSlot
+        })
+        .collect();
+    let done = otto_agent_run::fanout::run_slots(slots, &ctl)
+        .await
+        .expect("not cancelled");
+    assert_eq!(done.len(), 3);
+    let counts: Vec<usize> = calls.iter().map(|c| c.load(Ordering::SeqCst)).collect();
+    assert_eq!(counts, vec![0, 1, 1], "only unfinished writers re-ran");
+    let after = reg.lock().unwrap()["run-12345678"].run.clone();
+    assert!(after.agents.iter().all(|a| a.state == "done"));
+}
+
+#[test]
+fn resume_rejects_non_interrupted_or_refine_runs_and_discard_unmarks_done() {
+    assert!(prepare_resume(&mut sample_run("done")).is_err());
+    let mut refine = sample_run("interrupted");
+    refine.kind = "refine".into();
+    assert!(prepare_resume(&mut refine).is_err());
+
+    let mut parked = sample_run("running");
+    mark_run_interrupted(&mut parked);
+    forget_drafts(&mut parked);
+    assert!(finished_writers(&parked).is_empty());
+    assert!(parked.error.unwrap().contains("discarded"));
+    // A later resume now re-runs every writer.
+    let mut parked = sample_run("running");
+    mark_run_interrupted(&mut parked);
+    forget_drafts(&mut parked);
+    assert_eq!(prepare_resume(&mut parked).unwrap(), vec![0, 1, 2]);
+}
+
+#[test]
+fn resumed_run_keeps_prior_written_when_nothing_new_resolves() {
+    let mut run = sample_run("running");
+    run.written = vec!["docs/a.md".into()];
+    keep_written(&mut run, vec![]);
+    assert_eq!(run.written, vec!["docs/a.md".to_string()]);
+    keep_written(&mut run, vec!["docs/b.md".into()]);
+    assert_eq!(run.written, vec!["docs/b.md".to_string()]);
 }
