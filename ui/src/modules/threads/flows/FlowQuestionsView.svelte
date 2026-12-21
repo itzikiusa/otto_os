@@ -52,9 +52,11 @@
     const ticker = pollWhileVisible(() => { now = Date.now(); }, { ms: 15_000 });
     return () => ticker.stop();
   });
-  /** "Auto-answers in 8 min with “64 MiB”" or null when the question has no deadline. */
+  /** "Auto-answers in 8 min with “64 MiB”", "Waits for your answer" for a
+   *  blocking question without a deadline (the default), else null. */
   function countdown(q: ThreadFlowQuestion): string | null {
-    if (!q.auto_answer_at || q.status !== 'open') return null;
+    if (q.status !== 'open') return null;
+    if (!q.auto_answer_at) return q.blocking && !delegatedToAi(snap, q) ? 'Waits for your answer' : null;
     const mins = Math.max(0, Math.ceil((Date.parse(q.auto_answer_at) - now) / 60_000));
     const rec = q.recommended ? ` with “${q.recommended}”` : ' with the lead’s recommendation';
     return mins > 0 ? `Auto-answers in ${mins} min${rec}` : `Auto-answering now${rec}`;

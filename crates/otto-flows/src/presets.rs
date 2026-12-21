@@ -514,9 +514,6 @@ pub(crate) fn depth_defaults(depth: FlowDepth) -> DepthDefaults {
     }
 }
 
-/// The default seconds a blocking question waits for a person.
-pub(crate) const QUESTION_AUTO_ANSWER_SECS: u64 = 10 * MIN;
-
 impl FlowPresetConfig {
     /// The turn budget of `role` in seconds; 0 = none.
     pub(crate) fn turn_budget(&self, role: AgentRole) -> u64 {
@@ -544,16 +541,14 @@ impl FlowPresetConfig {
             .unwrap_or(depth_defaults(self.depth).run_tokens)
     }
 
-    /// Seconds before the lead answers a blocking question; `None` = never.
+    /// Seconds before the lead answers a blocking question; `None` = never
+    /// (the default: a question waits for the person unless the run sets a
+    /// deadline or delegates its questions).
     pub(crate) fn question_deadline_secs(&self) -> Option<u64> {
         if self.delegate_questions_to_ai {
             return Some(0);
         }
-        match self.question_auto_answer_secs {
-            Some(0) => None,
-            Some(secs) => Some(secs),
-            None => Some(QUESTION_AUTO_ANSWER_SECS),
-        }
+        self.question_auto_answer_secs.filter(|&secs| secs > 0)
     }
 
     /// Checks the blueprint may link to one task.

@@ -8715,9 +8715,9 @@ builder, verifier, reviewer, summary}` seconds, each `null` = the depth's
 default and `0` = none; Standard: 600, 300, 1200, 480, 480, 180; Quick has no
 plan reviewer and a 900 s builder; Deep doubles), `run_budget_secs` and
 `run_budget_tokens` (`null` = the depth's default: 1 h / 3 h / 8 h and 5 M /
-20 M / 60 M fresh tokens; `0` = none), `question_auto_answer_secs` (`null` =
-600, `0` = wait forever; a run with `delegate_questions_to_ai` answers at
-once), `max_checks_per_task` (`null` = 2 / 4 / 8 by depth) and `checks` (default `[]`, at
+20 M / 60 M fresh tokens; `0` = none), `question_auto_answer_secs` (`null` or
+`0` = wait for the person, the default; a number of seconds lets the lead
+answer after it; a run with `delegate_questions_to_ai` answers at once), `max_checks_per_task` (`null` = 2 / 4 / 8 by depth) and `checks` (default `[]`, at
 most 100): a preset's standing checks, each `{title, detail?, kind, priority,
 command?, how?, expect?, metric?, requests?, method?}`, validated like a check a
 person adds (a `command` or `metric` check needs its command, an `api` check
@@ -8767,8 +8767,11 @@ levels down) works over all of them: its `context_digest` carries `repos`
 `null`, `[]` and `""`. Run metrics
 include `tokens_in`, `tokens_out`, `tokens_cached`, `tokens_saved_estimate`,
 `budget_utilization_pct`, `active_secs`, `lock_wait_secs`, `heavy_lock_holder`,
-`heavy_lock_queue_depth`, `resources`, `wall_secs`, `budget_hits` and
-`budget_exhausted_agents`.
+`heavy_lock_queue_depth`, `resources`, `wall_secs` (seconds the run worked:
+running with no blocking question open; waiting on a person, paused and
+parked time do not count), `budget_hits`, `budget_base_wall_secs` and
+`budget_base_tokens` (the usage at the last budget hit; `null` before one)
+and `budget_exhausted_agents`.
 
 **Governed runs.** Beside the step loop the daemon enforces each role's turn
 budget: at 80% the agent's thread gets a wrap-up note, at 100% a stop-and-
@@ -8778,11 +8781,18 @@ reviewer or summarizer still running at 150% is ended with a stand-in report
 for its turn, keeping its folder, and the run continues (a plan review that
 times out lets the plan proceed with a note). Reaching the run budget parks
 the run (`paused`, `error_message` starting `Budget reached:`); each Resume
-grants one more budget. A blocking question gets `auto_answer_at`; then the
-lead answers with `recommended` (`status: answered_ai`, `answered_by: "ai"`,
-the answer saying the person did not answer in time). Questions that waive a
-check, approve something outward-facing, or the pause-after-planning gate,
-never get a deadline and say so in their `context`. Quick depth skips the
+grants one full budget from the usage at that hit. By default a blocking
+question waits for the person. With `question_auto_answer_secs` set (or
+questions delegated to AI, which answers at once) it gets `auto_answer_at`;
+then the lead answers with `recommended` (`status: answered_ai`,
+`answered_by: "ai"`, the answer saying the person did not answer in time).
+A question whose text, context, options or recommendation waives or weakens
+verification (skip, disable, ignore, bypass, xfail, mute, suppress, comment
+out, remove or delete a test or check, …), is outward-facing or
+irreversible (push, merge, deploy, publish, release, force, reset, revert,
+drop, production, credentials, secrets, tokens, …), or is the
+pause-after-planning gate never gets a deadline, even when delegated, and
+says so in its `context`. Quick depth skips the
 blueprint's coverage reviewer, and every depth sets aside a task's checks
 over `max_checks_per_task` (`not_relevant`, decided by `plan`).
 

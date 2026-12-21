@@ -291,14 +291,17 @@ can be set on the preset (`turn_budgets`, `run_budget_secs`,
   task once its work is integrated. A builder, plan reviewer or summarizer
   still running at 150% is ended; its work stays in its folder and the run
   goes on (a timed-out plan review lets the plan proceed with a note).
-- **Run budget.** When it is reached the run is parked with "Budget
-  reached" and its result. Resume grants one more budget.
-- **Questions.** A blocking question shows "auto-answers in N min": after 10
-  minutes (preset `question_auto_answer_secs`, `0` = wait forever) the lead
-  answers with its recommended option and says you did not answer. A run
-  that delegates questions answers at once. Questions that waive a failing
-  check or approve something outward-facing always wait for you. You can
-  still override an answer with a direction.
+- **Run budget.** Only the time the run works counts: time it waits for
+  your answer, or is paused, does not. When it is reached the run is parked
+  with "Budget reached" and its result. Resume grants one full budget more.
+- **Questions.** A blocking question waits for you. A preset or run can set
+  `question_auto_answer_secs`: the question then shows "auto-answers in N
+  min" and the lead answers with its recommended option after that time,
+  saying you did not answer. A run that delegates questions answers at once.
+  A question that would skip, disable, ignore or remove a test or check, or
+  that pushes, merges, deploys, publishes, resets, drops or touches
+  production, credentials or secrets, always waits for you, whatever its
+  options say. You can still override an answer with a direction.
 - **Stopped runs.** A stop Resume can fix (the checkout of a run from
   before own branches moved, a provider limit, a missing tool, a stalled or
   timed-out agent, a budget) parks the run and says what Resume will do;

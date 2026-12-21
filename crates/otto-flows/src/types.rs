@@ -377,8 +377,9 @@ pub struct FlowPresetConfig {
     /// output); `None` = the depth's default, `Some(0)` = none.
     pub run_budget_tokens: Option<u64>,
     /// Seconds a blocking question waits for a person before the lead
-    /// answers it with its recommendation; `None` = 600, `Some(0)` = wait
-    /// forever. A run that delegates questions never waits.
+    /// answers it with its recommendation; `None` or `Some(0)` = wait for the
+    /// person (the default). A run that delegates questions never waits,
+    /// except on a question that must wait for the person.
     pub question_auto_answer_secs: Option<u64>,
     /// Checks the blueprint may link to one task; `None` = the depth's default.
     pub max_checks_per_task: Option<usize>,
@@ -528,10 +529,17 @@ pub struct FlowRunMetrics {
     pub heavy_lock_holder: Option<Id>,
     pub heavy_lock_queue_depth: usize,
     pub resources: Option<ResourceSnapshot>,
-    /// Seconds the run has been driven (running or waiting on a person).
+    /// Seconds the run has worked: running, not waiting on a person, paused
+    /// or parked.
     pub wall_secs: u64,
     /// Times the run budget parked it; each Resume grants one more budget.
     pub budget_hits: u32,
+    /// `wall_secs` at the last budget hit: the next wall-time cap is this
+    /// plus one budget. `None` before the first hit (and on older rows).
+    pub budget_base_wall_secs: Option<u64>,
+    /// Fresh tokens at the last budget hit: the next token cap is this plus
+    /// one budget.
+    pub budget_base_tokens: Option<u64>,
     /// Agents whose turn reached its role's budget.
     pub budget_exhausted_agents: Vec<Id>,
 }

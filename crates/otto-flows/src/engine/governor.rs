@@ -36,33 +36,118 @@ pub(crate) fn followup_key(task: &str) -> String {
 /// The pause-after-planning gate: a person's review, never auto-answered.
 const PAUSE_QUESTION: &str = "Review the checklist, then continue";
 
-/// A question that waives a failing check or approves something
-/// outward-facing: it waits for the person.
+/// Words that make a question wait for the person when its text, context,
+/// options or recommendation carry one: a waiver, anything that weakens
+/// verification, and anything outward-facing or irreversible. Matched at a
+/// word start, so "skipping", "pushed" or "tokens" count too.
+const MUST_WAIT: &[&str] = &[
+    "waive",
+    "approve",
+    "approval",
+    "skip",
+    "disable",
+    "ignore",
+    "bypass",
+    "xfail",
+    "suppress",
+    "comment out",
+    "commenting out",
+    "mark as pass",
+    "allow fail",
+    "allow_failure",
+    "continue-on-error",
+    "no-verify",
+    "threshold",
+    "force",
+    "push",
+    "merge",
+    "deploy",
+    "publish",
+    "release",
+    "reset",
+    "revert",
+    "credential",
+    "secret",
+    "token",
+    "password",
+    "api key",
+    "production",
+    "pull request",
+    "post to",
+    "send to",
+    "slack",
+    "jira",
+    "confluence",
+    "telegram",
+];
+
+/// Words that would match far more than they mean as a prefix ("product",
+/// "dropdown", "mutex"): matched as whole words with their usual endings.
+const MUST_WAIT_WORDS: &[&str] = &[
+    "prod", "prods", "drop", "drops", "dropped", "dropping", "mute", "muted", "muting",
+];
+
+/// Whether `text` (lower-case) has `word` starting at a word boundary.
+fn has_word_start(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(i, _)| {
+        !text[..i]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+    })
+}
+
+/// Whether `text` (lower-case) has `word` as a whole word.
+fn has_word(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(i, _)| {
+        let before = text[..i].chars().next_back();
+        let after = text[i + word.len()..].chars().next();
+        !before.is_some_and(|c| c.is_ascii_alphanumeric())
+            && !after.is_some_and(|c| c.is_ascii_alphanumeric())
+    })
+}
+
+/// A question that waives or weakens a check, or approves something
+/// outward-facing or irreversible: it waits for the person, never the lead.
+/// Fail-closed: the question, its context, every option and the
+/// recommendation are read, and one hit anywhere is enough.
 pub(crate) fn needs_person(q: &ThreadFlowQuestion) -> bool {
     if q.question == PAUSE_QUESTION {
         return true;
     }
-    let text = format!("{} {}", q.question, q.context).to_ascii_lowercase();
-    [
-        "waive",
-        "approve",
-        "approval",
-        "publish",
-        "push to",
-        "git push",
-        "pull request",
-        "merge",
-        "deploy",
-        "production",
-        "post to",
-        "send to",
-        "slack",
-        "jira",
-        "confluence",
-        "telegram",
-    ]
-    .iter()
-    .any(|word| text.contains(word))
+    let mut text = format!("{} {}", q.question, q.context);
+    for o in q.options.iter().chain(q.recommended.iter()) {
+        text.push(' ');
+        text.push_str(o);
+    }
+    let text = text.to_ascii_lowercase();
+    // Removing or deleting a test or a check weakens verification.
+    let removes_a_check = ["remove", "delete"]
+        .iter()
+        .any(|w| has_word_start(&text, w))
+        && ["test", "check", "assert"]
+            .iter()
+            .any(|w| has_word_start(&text, w));
+    removes_a_check
+        || MUST_WAIT.iter().any(|w| has_word_start(&text, w))
+        || MUST_WAIT_WORDS.iter().any(|w| has_word(&text, w))
+}
+
+/// The wall seconds and fresh tokens at which the run budget parks the run:
+/// one budget past the usage recorded at the last budget hit. A run parked
+/// before that usage was recorded keeps the old "one more budget per hit"
+/// count.
+pub(crate) fn budget_limits(m: &FlowRunMetrics, wall_cap: u64, token_cap: u64) -> (u64, u64) {
+    let times = u64::from(m.budget_hits) + 1;
+    let wall = match m.budget_base_wall_secs {
+        Some(base) => base.saturating_add(wall_cap),
+        None => wall_cap.saturating_mul(times),
+    };
+    let tokens = match m.budget_base_tokens {
+        Some(base) => base.saturating_add(token_cap),
+        None => token_cap.saturating_mul(times),
+    };
+    (wall, tokens)
 }
 
 /// Roles whose cut turn can stand on a stand-in report.
@@ -151,28 +236,38 @@ impl<'a> Governor<'a> {
                     return Ok(acts);
                 }
                 let cfg = s.run.config.clone();
+                // Only time the run works counts: waiting on a person (an
+                // open blocking question) is not spent budget.
+                let waiting = s.run.status != RunStatus::Running
+                    || s.questions
+                        .iter()
+                        .any(|q| q.blocking && q.status == QuestionStatus::Open);
                 let m = &mut s.run.metrics;
-                m.wall_secs = m.wall_secs.saturating_add(secs);
-                // The run budget: each Resume after it grants one more.
-                let times = u64::from(m.budget_hits) + 1;
+                if !waiting {
+                    m.wall_secs = m.wall_secs.saturating_add(secs);
+                }
                 let fresh = m
                     .tokens_in
                     .saturating_sub(m.tokens_cached)
                     .saturating_add(m.tokens_out);
                 let (wall_cap, token_cap) = (cfg.run_budget_secs(), cfg.run_budget_tokens());
-                let over = if wall_cap > 0 && m.wall_secs >= wall_cap.saturating_mul(times) {
+                let (wall_limit, token_limit) = budget_limits(m, wall_cap, token_cap);
+                let over = if wall_cap > 0 && m.wall_secs >= wall_limit {
                     Some(format!(
                         "{} min of wall time (budget {} min)",
                         m.wall_secs / 60,
                         wall_cap / 60
                     ))
-                } else if token_cap > 0 && fresh >= token_cap.saturating_mul(times) {
+                } else if token_cap > 0 && fresh >= token_limit {
                     Some(format!("{fresh} fresh tokens (budget {token_cap})"))
                 } else {
                     None
                 };
                 if let Some(used) = over {
                     m.budget_hits += 1;
+                    // Resume grants one full budget from what is used now.
+                    m.budget_base_wall_secs = Some(m.wall_secs);
+                    m.budget_base_tokens = Some(fresh);
                     park(
                         s,
                         RunStatus::Paused,

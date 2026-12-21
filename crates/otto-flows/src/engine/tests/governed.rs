@@ -424,6 +424,136 @@ async fn the_run_budget_parks_the_run_with_its_result() {
     assert_eq!(snap.run.outcome.unwrap().kind, "budget");
 }
 
+/// Waiting on a person is not spent budget: a run that waits many times its
+/// wall-time budget on a question finishes once answered.
+#[tokio::test]
+async fn waiting_on_a_question_does_not_spend_the_run_budget() {
+    let exec = Scripted::new(|_, n| {
+        if n == 1 {
+            Turn::Reply(
+                json!({"questions":[{"question":"Which buffer size?","options":["64 MiB","1 GiB"]}]}),
+            )
+        } else {
+            Turn::Reply(json!({"summary":"done"}))
+        }
+    });
+    let (svc, _, fs) = setup(exec).await;
+    let id = start(
+        &svc,
+        &fs,
+        vec![step("plan", StepKind::Plan)],
+        json!({"run_budget_secs": 1}),
+    )
+    .await;
+    let waiting = until(&svc, &id, RunStatus::WaitingInput).await;
+    let q = &waiting.questions[0];
+    assert!(q.auto_answer_at.is_none(), "no deadline by default");
+    // Ten budgets of waiting.
+    tokio::time::sleep(Duration::from_millis(10_200)).await;
+    let snap = svc.snapshot(&id).await.unwrap();
+    assert_eq!(snap.run.status, RunStatus::WaitingInput);
+    assert_eq!(snap.run.metrics.budget_hits, 0);
+    assert_eq!(snap.questions[0].status, QuestionStatus::Open);
+    svc.answer(
+        &id,
+        &q.id,
+        "u",
+        AnswerFlowQuestionReq {
+            answer: "64 MiB".into(),
+            dismiss: false,
+        },
+    )
+    .await
+    .unwrap();
+    let done = until(&svc, &id, RunStatus::Completed).await;
+    assert_eq!(done.run.metrics.budget_hits, 0);
+    assert!(done.run.metrics.wall_secs < 5, "{:?}", done.run.metrics);
+}
+
+/// Resume after "Budget reached" grants a full budget from the usage at the
+/// hit, however far past the cap the run was.
+#[test]
+fn each_budget_hit_grants_a_full_budget_from_its_usage() {
+    use crate::engine::governor::budget_limits;
+    let mut m = FlowRunMetrics::default();
+    assert_eq!(budget_limits(&m, 60, 1_000), (60, 1_000));
+    // A hit recorded at 600 s and 5 000 tokens.
+    m.budget_hits = 1;
+    m.budget_base_wall_secs = Some(600);
+    m.budget_base_tokens = Some(5_000);
+    assert_eq!(budget_limits(&m, 60, 1_000), (660, 6_000));
+    // A row parked before the base was recorded keeps "one more per hit".
+    let legacy = FlowRunMetrics {
+        budget_hits: 2,
+        ..FlowRunMetrics::default()
+    };
+    assert_eq!(budget_limits(&legacy, 60, 1_000), (180, 3_000));
+}
+
+#[test]
+fn questions_that_weaken_checks_or_reach_outward_wait_for_the_person() {
+    use crate::engine::governor::needs_person;
+    let q = |question: &str, options: &[&str], recommended: Option<&str>| {
+        ThreadFlowQuestion {
+        question: question.into(),
+        options: options.iter().map(|o| o.to_string()).collect(),
+        recommended: recommended.map(Into::into),
+        ..serde_json::from_value(json!({
+            "id":"q","run_id":"r","question":"","context":"","options":[],"blocking":true,"status":"open",
+            "created_at":"2026-01-01T00:00:00Z"
+        }))
+        .unwrap()
+    }
+    };
+    for (question, options, rec) in [
+        (
+            "The integration test is flaky. Should I skip it for now?",
+            &["Skip it", "Fix it"][..],
+            Some("Skip it"),
+        ),
+        (
+            "How do we handle the flaky test?",
+            &["Mark it xfail", "Retry"][..],
+            None,
+        ),
+        (
+            "How should the failing lint go?",
+            &["Fix it", "Disable the rule"][..],
+            Some("Fix it"),
+        ),
+        (
+            "The check is noisy.",
+            &["Remove the check", "Keep it"][..],
+            None,
+        ),
+        ("Lower the coverage threshold to 70%?", &[][..], None),
+        ("Mute the alert?", &[][..], None),
+        (
+            "Which branch?",
+            &["Force-push over it", "New branch"][..],
+            None,
+        ),
+        ("Ship it?", &["Release now"][..], None),
+        ("Drop the old table?", &[][..], None),
+        ("Use the prod database?", &[][..], None),
+        ("Where does the API token go?", &[][..], None),
+        ("Delete the snapshot tests?", &[][..], None),
+    ] {
+        assert!(
+            needs_person(&q(question, options, rec)),
+            "{question} {options:?}"
+        );
+    }
+    for question in [
+        "Which buffer size?",
+        "Name the product page component?",
+        "Use a dropdown or radio buttons?",
+        "Wrap it in a mutex?",
+    ] {
+        assert!(!needs_person(&q(question, &["A", "B"], None)), "{question}");
+    }
+}
+
 #[test]
 fn depth_defaults_and_quick_shape() {
     use crate::presets::{depth_defaults, shape_for_depth};
@@ -449,7 +579,16 @@ fn depth_defaults_and_quick_shape() {
         .unwrap()
         .config;
     assert_eq!(config.turn_budget(AgentRole::Implementer), 1200);
+    assert_eq!(
+        config.question_deadline_secs(),
+        None,
+        "a question waits for the person unless the run sets a deadline"
+    );
+    config.question_auto_answer_secs = Some(0);
+    assert_eq!(config.question_deadline_secs(), None);
+    config.question_auto_answer_secs = Some(600);
     assert_eq!(config.question_deadline_secs(), Some(600));
+    config.question_auto_answer_secs = None;
     config.depth = FlowDepth::Quick;
     config.extra_planners.push(FlowRoleAssignment::default());
     shape_for_depth(&mut config);
