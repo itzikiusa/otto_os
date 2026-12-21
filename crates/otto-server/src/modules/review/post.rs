@@ -45,7 +45,9 @@ pub(crate) async fn post_one(
         ctx.reviews_store.release_comment_post(comment_id).await?;
         return Ok(PostOutcome::Declined);
     } else {
-        let sent = post_review_comment(ctx, user, &repo, pr_number, &comment).await;
+        let reviewed = reviewed_head(&review);
+        let sent =
+            post_review_comment(ctx, user, &repo, pr_number, &comment, reviewed.as_deref()).await;
         if sent.is_err() {
             let _ = ctx.reviews_store.release_comment_post(comment_id).await;
         } else if record_learning {
@@ -82,6 +84,7 @@ pub(crate) async fn post_review_comment(
     repo: &otto_core::domain::Repo,
     pr_number: u64,
     comment: &ReviewComment,
+    reviewed_head: Option<&str>,
 ) -> std::result::Result<(), String> {
     let (provider, remote) = match resolve_provider_remote(ctx, user, repo).await {
         Ok(v) => v,
@@ -97,7 +100,10 @@ pub(crate) async fn post_review_comment(
         in_reply_to: None,
         side: None,
         old_line: None,
-        commit_id: None,
+        // Pin the anchor to the commit the reviewers read: a push after the
+        // review must not move `path:line` onto different code (the forge
+        // shows it as outdated instead).
+        commit_id: reviewed_head.map(str::to_owned),
         old_path: None,
     };
     let err = match provider.comment(&remote, pr_number, &req).await {
@@ -111,7 +117,7 @@ pub(crate) async fn post_review_comment(
     }
     tracing::info!(comment = %comment.id, "inline anchor rejected ({err}); posting as a general comment");
     let general = NewPrCommentReq {
-        body: general_comment_body(comment),
+        body: with_reviewed_note(general_comment_body(comment), comment, reviewed_head),
         path: None,
         line: None,
         in_reply_to: None,
@@ -126,6 +132,27 @@ pub(crate) async fn post_review_comment(
             tracing::warn!(comment = %comment.id, "failed to post fallback comment to PR: {e}");
             Err(e.to_string())
         }
+    }
+}
+
+/// The head the reviewers read (`scope_plan.head_sha`), when recorded.
+pub(crate) fn reviewed_head(review: &otto_core::domain::Review) -> Option<String> {
+    review
+        .scope_plan
+        .as_ref()
+        .map(|p| p.head_sha.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// A general-comment fallback for an anchored finding names the commit its
+/// `path:line` refers to, so a reader on a newer head is not misled.
+fn with_reviewed_note(body: String, comment: &ReviewComment, reviewed: Option<&str>) -> String {
+    match (reviewed, &comment.path) {
+        (Some(sha), Some(_)) => {
+            let short: String = sha.chars().take(7).collect();
+            format!("_Reviewed at {short}_\n\n{body}")
+        }
+        _ => body,
     }
 }
 

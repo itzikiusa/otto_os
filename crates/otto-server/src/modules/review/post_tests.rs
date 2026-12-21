@@ -179,3 +179,77 @@ async fn a_declined_comment_is_never_posted() {
     assert!(matches!(r.post(&id).await, PostOutcome::Declined));
     assert_eq!(r.posts().await, 0);
 }
+
+/// The author pushed after the review (MR head `def5678…`, reviewed
+/// `abc1234…`): GitLab refuses the pinned anchor, and the general-comment
+/// fallback says which commit the cited `path:line` refers to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_head_falls_back_to_a_general_comment_noting_the_reviewed_commit() {
+    let r = rig().await;
+    let plan: otto_core::domain::ReviewScopePlan = serde_json::from_value(serde_json::json!({
+        "head_sha": "abc1234def0000", "summary": "", "lenses": []
+    }))
+    .unwrap();
+    r.ctx
+        .reviews_store
+        .set_scope_plan(&r.review_id, &plan)
+        .await
+        .unwrap();
+    Mock::given(method("GET"))
+        .and(path(MR))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "iid": 7, "diff_refs": { "head_sha": "def5678aaaa0000", "base_sha": "b", "start_sha": "s" }
+        })))
+        .mount(&r.gitlab)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("{MR}/notes")))
+        .and(wiremock::matchers::body_string_contains(
+            "Reviewed at abc1234",
+        ))
+        .respond_with(note(201))
+        .expect(1)
+        .mount(&r.gitlab)
+        .await;
+    let id = r
+        .ctx
+        .reviews_store
+        .add_comment(
+            &r.review_id,
+            Some("src/x.rs"),
+            Some(12),
+            CommentSeverity::Warn,
+            "bug",
+        )
+        .await
+        .unwrap()
+        .id;
+    assert!(matches!(r.post(&id).await, PostOutcome::Posted(_)));
+    let all = r.gitlab.received_requests().await.unwrap_or_default();
+    assert!(
+        !all.iter().any(|q| q.url.path().ends_with("/discussions")),
+        "never anchored on the moved head"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_reviewed_note_marks_only_anchored_fallbacks() {
+    let r = rig().await;
+    let mut c = r
+        .ctx
+        .reviews_store
+        .add_comment(
+            &r.review_id,
+            Some("a.rs"),
+            Some(3),
+            CommentSeverity::Warn,
+            "x",
+        )
+        .await
+        .unwrap();
+    assert!(with_reviewed_note("b".into(), &c, Some("abc1234ffff"))
+        .starts_with("_Reviewed at abc1234_"));
+    assert_eq!(with_reviewed_note("b".into(), &c, None), "b");
+    c.path = None;
+    assert_eq!(with_reviewed_note("b".into(), &c, Some("abc1234ffff")), "b");
+}

@@ -325,6 +325,35 @@ mod bitbucket {
             "unmocked without the flag"
         );
     }
+
+    /// Bitbucket cannot pin an inline comment to a commit: when the head has
+    /// moved past the reviewed commit the anchored post is refused (Conflict,
+    /// so the review flow falls back to a general comment) and nothing posts.
+    #[tokio::test]
+    async fn anchored_comment_refuses_when_the_head_moved_since_the_review() {
+        let server = MockServer::start().await;
+        ok_json(
+            &server,
+            "GET",
+            PR,
+            json!({ "id": 7, "source": { "commit": { "hash": "def5678aaaa" } } }),
+        )
+        .await;
+        let bb = Bitbucket::with_base("me@example.com".into(), "tok".into(), server.uri());
+        let c = otto_core::api::NewPrCommentReq {
+            body: "finding".into(),
+            path: Some("src/x.rs".into()),
+            line: Some(12),
+            in_reply_to: None,
+            side: None,
+            old_line: None,
+            commit_id: Some("abc1234def".into()),
+            old_path: None,
+        };
+        let err = bb.comment(&rr(), 7, &c).await.unwrap_err();
+        assert!(matches!(err, otto_core::Error::Conflict(_)), "{err:?}");
+        assert_eq!(hits(&server, "POST", &format!("{PR}/comments")).await, 0);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -677,6 +706,40 @@ mod github {
         assert!(
             short.contains(&format!("> {}…\n", "x".repeat(200))),
             "{short}"
+        );
+    }
+
+    /// The author pushed after the review (head is now `deadbeef`): an
+    /// anchored comment still goes to the commit the reviewers read.
+    #[tokio::test]
+    async fn anchored_comment_is_pinned_to_the_reviewed_commit_after_a_push() {
+        let server = MockServer::start().await;
+        mount_detail(&server, json!([])).await;
+        Mock::given(method("POST"))
+            .and(path(format!("{PR}/comments")))
+            .and(body_partial_json(
+                json!({ "commit_id": "abc1234def", "line": 12 }),
+            ))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": 41, "body": "x", "path": "src/x.rs", "line": 12,
+                "user": { "login": "rev", "id": 3 }, "created_at": "2026-09-01T10:00:00Z"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut c = reply("unused");
+        c.in_reply_to = None;
+        c.path = Some("src/x.rs".into());
+        c.line = Some(12);
+        c.commit_id = Some("abc1234def".into());
+        Github::with_base("tok".into(), server.uri())
+            .comment(&rr(), 7, &c)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits(&server, "GET", PR).await,
+            0,
+            "never falls back to the moved head"
         );
     }
 }
