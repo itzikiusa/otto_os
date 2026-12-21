@@ -16,8 +16,10 @@ pub(crate) fn external_link(url: &Url) -> Option<&str> {
 }
 
 /// True when the download is served by the daemon `origin` itself: its own
-/// http(s) URLs, a blob: minted by that origin's document, or a data: URL
-/// (which only that document can start in this isolated view).
+/// http(s) URLs, a blob: minted by that origin's document, or a data: URL —
+/// which carries no origin, so the view's navigation delegate
+/// (`otto_remote_downloads`, appkit.m) refuses one a frame inside the page
+/// starts; only the daemon's top-level document gets here with it.
 fn from_origin(origin: &Url, download: &str) -> bool {
     if download.starts_with("data:") {
         return true;
@@ -72,10 +74,41 @@ pub(crate) fn destination(origin: &Url, download: &str, suggested: &Path) -> Opt
     Some(unique(&dir, &file_name(suggested)))
 }
 
-/// Completion signal: reveal the saved file in Finder; log a failure.
+/// Mark a saved file as downloaded (`com.apple.quarantine`), as a browser
+/// does, so Gatekeeper still checks it when it is opened. The value is the
+/// standard `<flags>;<hex seconds>;<agent>;` form.
+fn quarantine(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let value = format!("0081;{secs:08x};Otto;");
+    let file = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let rc = unsafe {
+        libc::setxattr(
+            file.as_ptr(),
+            c"com.apple.quarantine".as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Completion signal: quarantine the saved file and reveal it in Finder;
+/// log a failure.
 pub(crate) fn finished(path: Option<PathBuf>, ok: bool) {
     match (ok, path) {
         (true, Some(path)) => {
+            if quarantine(&path).is_err() {
+                crate::lifecycle::durable("A saved download could not be marked as downloaded");
+            }
             let _ = std::process::Command::new("/usr/bin/open")
                 .arg("-R")
                 .arg(&path)
@@ -114,6 +147,27 @@ mod tests {
         assert!(!from_origin(&origin, "https://evil.example/x"));
         assert!(!from_origin(&origin, "blob:https://evil.example/1"));
         assert!(!from_origin(&origin, "file:///etc/passwd"));
+    }
+
+    #[test]
+    fn a_saved_download_is_quarantined() {
+        let dir = std::env::temp_dir().join(format!("otto-quarantine-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("run.command");
+        std::fs::write(&file, "echo hi").unwrap();
+        quarantine(&file).unwrap();
+        let out = std::process::Command::new("/usr/bin/xattr")
+            .args(["-p", "com.apple.quarantine"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        let value = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            value.starts_with("0081;") && value.trim_end().ends_with(";Otto;"),
+            "{value}"
+        );
+        assert!(quarantine(&dir.join("missing")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

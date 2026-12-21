@@ -22,6 +22,7 @@ struct View {
 }
 extern "C" {
     fn otto_local_frames(view: *mut c_void);
+    fn otto_remote_downloads(view: *mut c_void);
 }
 fn ptr(view: &WebView) -> *mut c_void {
     objc2::rc::Retained::as_ptr(&view.webview())
@@ -519,6 +520,7 @@ impl WebviewBuilder {
                     ));
                     let _ = crashed.reload();
                 });
+            let remote_downloads = self.downloads_from.is_some();
             if let Some(origin) = self.downloads_from {
                 b = b
                     .with_download_started_handler(move |url, path| {
@@ -537,6 +539,10 @@ impl WebviewBuilder {
                 b = b.with_download_started_handler(|_, _| false)
             }
             let inner = b.build_as_child(&*host).map_err(err)?;
+            if remote_downloads {
+                // data: downloads only from the daemon's top-level document.
+                unsafe { otto_remote_downloads(ptr(&inner)) };
+            }
             if local {
                 // Register on the Wry class before installing the local-only
                 // forwarding delegate. Paired/guest views use Wry directly.
