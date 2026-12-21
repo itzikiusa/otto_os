@@ -1,6 +1,7 @@
 //! Otto's own command checks end to end on the fake agent: a pass costs no
 //! verifier turn, a failure goes to the builder and is run again, and a
-//! failure from before the flow is not charged to the change.
+//! failure from before the flow is not charged to the change; a check the
+//! depth cap set aside is never run.
 
 use super::*;
 
@@ -122,5 +123,42 @@ async fn a_check_failing_on_the_starting_tree_is_preexisting() {
         "{}",
         e.summary
     );
+    assert_eq!(verifier_turns(&executor), 0);
+}
+
+#[tokio::test]
+async fn a_check_set_aside_by_the_depth_cap_is_never_run_by_otto() {
+    // One task, two command checks, a cap of one: the low-priority one is
+    // marked not relevant at the blueprint and Otto must not run it.
+    let marks = tempfile::tempdir().unwrap();
+    let marker = marks.path().join("capped-ran");
+    let capped = format!("touch {}", marker.display());
+    let checklist = json!([
+        {"title":"A changed","kind":"command","priority":"high","command":"grep -q work a.txt"},
+        {"title":"Set aside","kind":"command","priority":"low","command":capped},
+    ]);
+    let executor = no_verifier(checklist, true);
+    let (svc, _, fs) = setup(executor.clone()).await;
+    svc.set_check_host(Arc::new(TestHost));
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let steps = vec![
+        step("tasks", StepKind::TaskList),
+        step("implement", StepKind::Implement),
+        step("verify", StepKind::VerifyGate),
+        step("summary", StepKind::FinalSummary),
+    ];
+    let config = json!({"checks_run_by_daemon": true, "max_checks_per_task": 1});
+    let run = svc
+        .start("w".into(), "u".into(), request(&repo, steps, config))
+        .await
+        .unwrap();
+    let done = until(&svc, &run.run.id, RunStatus::Completed).await;
+    let set_aside = done.checks.iter().find(|c| c.title == "Set aside").unwrap();
+    assert_eq!(set_aside.status, CheckStatus::NotRelevant);
+    assert!(set_aside.evidence.is_empty(), "{:?}", set_aside.evidence);
+    let kept = done.checks.iter().find(|c| c.title == "A changed").unwrap();
+    assert_eq!(kept.status, CheckStatus::Passed);
+    assert!(!marker.exists(), "Otto ran a check the cap set aside");
     assert_eq!(verifier_turns(&executor), 0);
 }
