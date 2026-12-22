@@ -46,6 +46,9 @@
   const metaChanged = $derived(draft.name !== flow.name || draft.description !== flow.description || draft.category !== flow.category || draft.icon !== flow.icon);
   const changes = $derived(changedPaths(flow.config, draft.config).length + (metaChanged ? 1 : 0));
   const dirty = $derived(isNew || changes > 0);
+  // A new flow is named first.
+  let nameBox = $state<HTMLInputElement>();
+  $effect(() => { if (untrack(() => isNew)) nameBox?.select(); });
   let leaving = false;
   $effect(() => guardUnsaved(() => !leaving && (isNew ? changes > 0 : dirty), { what: draft.name ? `“${draft.name}”` : 'this flow' }));
 
@@ -58,7 +61,7 @@
     try {
       const saved = await threadFlows.savePreset(draft, workspaceId);
       leaving = true;
-      toasts.success(isNew ? `Added “${saved.name}”` : `Saved “${saved.name}”`, 'New work items use it from now on.');
+      toasts.success(isNew ? `Added “${saved.name}”` : `Saved “${saved.name}”`, isNew ? 'Choose it when you create a work item.' : 'Work items that have not started use it from now on.');
       ondone(saved.id);
     } catch (e) {
       toastError('Couldn’t save the flow', e);
@@ -107,7 +110,7 @@
     </header>
 
     <div class="fd-meta">
-      <div class="field"><label for="{uid}-n">Name</label><input id="{uid}-n" class="input" dir="auto" maxlength="80" value={draft.name} disabled={!canEdit || busy} data-testid="flow-edit-name" oninput={(e) => set({ name: e.currentTarget.value })} /></div>
+      <div class="field"><label for="{uid}-n">Name</label><input id="{uid}-n" bind:this={nameBox} class="input" dir="auto" maxlength="80" value={draft.name} disabled={!canEdit || busy} data-testid="flow-edit-name" oninput={(e) => set({ name: e.currentTarget.value })} /></div>
       <div class="field"><label for="{uid}-c">Category</label><select id="{uid}-c" class="input" value={draft.category} disabled={!canEdit || busy} onchange={(e) => set({ category: e.currentTarget.value as FlowCategory })}>{#each CATEGORIES as c (c.id)}<option value={c.id}>{c.label}</option>{/each}</select></div>
       <div class="field"><label for="{uid}-i">Icon</label><select id="{uid}-i" class="input" value={draft.icon} disabled={!canEdit || busy} onchange={(e) => set({ icon: e.currentTarget.value })}>{#if !ICONS.includes(draft.icon)}<option value={draft.icon}>{draft.icon}</option>{/if}{#each ICONS as i (i)}<option value={i}>{ICON_WORD[i]}</option>{/each}</select></div>
       <div class="field wide"><label for="{uid}-d">What it is for</label><textarea id="{uid}-d" class="input grow" style:--min-rows={2} dir="auto" value={draft.description} disabled={!canEdit || busy} data-testid="flow-edit-description" oninput={(e) => set({ description: e.currentTarget.value })}></textarea></div>

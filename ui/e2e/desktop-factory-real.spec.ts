@@ -85,3 +85,225 @@ test('a real queued item lists, opens, stops and deletes without a page error', 
   await ctx.dispose();
   expect(errors, errors.join('\n')).toEqual([]);
 });
+
+// ── Factory v2, end to end on the real daemon ─────────────────────────────
+
+/** A workspace folder with one repository, and two folders outside it. */
+function folders(): { root: string; elsewhere: string; lib: string; tool: string } {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'otto-e2e-factory-')));
+  const id = base.slice(-6);
+  const repo = (path: string): string => {
+    mkdirSync(path, { recursive: true });
+    const git = (...args: string[]) => execFileSync('git', ['-C', path, ...args], { stdio: 'ignore' });
+    git('init', '-q', '-b', 'main');
+    git('config', 'user.email', 'e2e@otto.local');
+    git('config', 'user.name', 'E2E');
+    writeFileSync(join(path, 'README.md'), '# repo\n');
+    git('add', '-A');
+    git('commit', '-q', '-m', 'init');
+    git('branch', 'develop');
+    return path;
+  };
+  repo(join(base, 'ws', 'app'));
+  return { root: join(base, 'ws'), elsewhere: join(base, 'elsewhere'), lib: repo(join(base, 'elsewhere', `lib-${id}`)), tool: repo(join(base, 'elsewhere', `tool-${id}`)) };
+}
+
+test('pick any repository, customise, create, edit while queued, own flow, settings, queue order', async ({ page }) => {
+  test.setTimeout(180_000);
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const f = folders();
+  const name = (p: string): string => p.split('/').pop()!;
+  const { ctx, base } = await apiCtx();
+  const json = async (r: Awaited<ReturnType<typeof ctx.get>>) => { expect(r.ok(), await r.text()).toBe(true); return r.json(); };
+  const ws = (await json(await ctx.post(`${base}/api/v1/workspaces`, { data: { name: 'Factory v2', root_path: f.root } }))).id as string;
+  await json(await ctx.post(`${base}/api/v1/workspaces/${ws}/repos`, { data: { path: join(f.root, 'app'), name: 'app' } }));
+  const settings = async () => (await json(await ctx.get(`${base}/api/v1/workspaces/${ws}/factory/settings`))).settings;
+  const items = async (): Promise<any[]> => (await json(await ctx.get(`${base}/api/v1/workspaces/${ws}/factory/items`))).items;
+  const item = async (id: string) => json(await ctx.get(`${base}/api/v1/factory/items/${id}`));
+  await page.addInitScript((w) => localStorage.setItem('otto_workspace', w as string), ws);
+
+  // Settings: another folder to search. The picker opens; the folder itself is
+  // named over the API (home is a throwaway one, far from this test's folders).
+  await page.goto('/#/factory/settings');
+  await expect(page.getByTestId('factory-limits-now')).toContainText('0 of 3', { timeout: 20_000 });
+  await page.getByTestId('settings-add-root').click();
+  const picker = page.getByRole('dialog', { name: 'Look for repositories in' });
+  await expect(picker).toBeVisible();
+  await page.keyboard.press('Escape');
+  await json(await ctx.put(`${base}/api/v1/workspaces/${ws}/factory/settings`, { data: { ...(await settings()), scan_roots: [f.elsewhere] } }));
+  // The page follows the change made elsewhere, without a reload.
+  await expect(page.getByTestId('settings-roots')).toContainText('elsewhere', { timeout: 15_000 });
+  await shot(page, 'real-settings');
+
+  // Search finds a repository no workspace knows.
+  await page.getByRole('tab', { name: 'Work' }).click();
+  await page.getByRole('button', { name: 'New work item' }).first().click();
+  await expect(page.getByTestId('factory-repo')).toContainText('app', { timeout: 20_000 });
+  await page.getByTestId('factory-repo').click();
+  await page.keyboard.type(name(f.lib));
+  const list = page.getByTestId('factory-repo-list');
+  await expect(list.getByRole('option')).toHaveCount(1, { timeout: 15_000 });
+  await expect(list).toContainText('On this Mac');
+  await shot(page, 'real-repo-search');
+  await page.keyboard.press('Enter');
+  await expect(page.getByTestId('factory-repo')).toContainText(name(f.lib));
+
+  // The plan is the daemon's; a changed value shows there, with what it was.
+  const plan = page.getByTestId('how-it-will-run');
+  await expect(plan.getByTestId('factory-team')).toBeVisible({ timeout: 15_000 });
+  await page.getByLabel('What should change?').fill('Add a dry run to the export command');
+  await page.getByTestId('factory-customize').click();
+  const modal = page.getByTestId('factory-customize-modal');
+  await modal.getByTestId('flow-tab-limits').click();
+  await modal.getByTestId('field-review_fix_iterations').fill('5');
+  await modal.getByTestId('field-review_fix_iterations').blur();
+  await page.getByTestId('customize-done').click();
+  await expect(plan.locator('[data-limit="review_fix_iterations"]')).toContainText('5', { timeout: 15_000 });
+  await expect(plan.getByTestId('factory-changes')).toContainText('Review and fix rounds');
+  await shot(page, 'real-new');
+  await page.getByTestId('factory-create-hold').click();
+
+  // The item opens; its Setup shows the same, and is edited while it waits.
+  await expect(page.getByTestId('item-state')).toHaveText('Queued', { timeout: 20_000 });
+  const first = page.url().split('/').pop()!;
+  await page.getByTestId('stage-row-setup').click();
+  const changes = page.getByTestId('item-setup').getByTestId('factory-changes');
+  await expect(changes).toContainText('5', { timeout: 15_000 });
+  await expect(changes).toContainText('was');
+  await shot(page, 'real-setup');
+  await page.getByTestId('change-reset-review_fix_iterations').click();
+  await expect(changes).toHaveCount(0, { timeout: 15_000 });
+  expect((await item(first)).config_changes).toEqual([]);
+  await page.getByTestId('setup-depth').getByRole('button', { name: 'Deep' }).click();
+  await expect.poll(async () => (await item(first)).depth).toBe('deep');
+
+  // A flow of the person's own, made from a built-in one, then used.
+  await page.goto('/#/factory/flows');
+  await expect(page.getByTestId('flow-detail')).toBeVisible({ timeout: 20_000 });
+  await page.getByTestId('flow-new').click();
+  await expect(page.getByTestId('flow-edit-name')).toBeFocused();
+  await expect(page.getByTestId('flow-edit-name')).toHaveValue('My flow');
+  await page.keyboard.type('Careful fixes');
+  await page.getByTestId('flow-tab-limits').click();
+  await page.getByTestId('field-max_parallel_agents').fill('2');
+  await page.getByTestId('field-max_parallel_agents').blur();
+  await page.getByTestId('flow-save').click();
+  await expect(page.getByTestId('flow-list')).toContainText('Careful fixes', { timeout: 15_000 });
+  await expect(page.getByTestId('flow-use')).toBeVisible();
+  await shot(page, 'real-flow');
+  await page.getByTestId('flow-use').click();
+  await expect(page.getByTestId('factory-flow')).toContainText('Careful fixes', { timeout: 15_000 });
+  await expect(page.locator('[data-limit="max_parallel_agents"]')).toContainText('2', { timeout: 15_000 });
+
+  // Browse… opens beside the repository picked last and takes any folder.
+  await page.getByTestId('factory-repo-browse').click();
+  const browse = page.getByRole('dialog').filter({ hasText: 'Use this folder' });
+  await browse.getByRole('button', { name: '.. up' }).click();
+  await browse.getByRole('gridcell').filter({ hasText: name(f.tool) }).locator('button.row').click();
+  await expect(browse.getByRole('navigation', { name: 'Folder path' })).toHaveAttribute('data-path', f.tool);
+  await browse.getByRole('button', { name: 'Use this folder' }).click();
+  await expect(page.getByTestId('factory-repo')).toContainText(name(f.tool));
+  await page.getByLabel('What should change?').fill('Second item');
+
+  // One at a time: automatic start off, so both wait in the order they joined.
+  await json(await ctx.put(`${base}/api/v1/workspaces/${ws}/factory/settings`, { data: { ...(await settings()), max_running_items: 1, auto_start: false } }));
+  await page.getByTestId('factory-kind').getByRole('button', { name: 'Chore' }).click();
+  await expect(page.getByTestId('factory-when')).toContainText('Automatic start is off', { timeout: 15_000 });
+  await page.getByTestId('factory-create').click();
+  await expect(page.getByTestId('item-state')).toHaveText('Queued', { timeout: 20_000 });
+  const second = await item(page.url().split('/').pop()!);
+  expect(second.flow.name).toBe('Careful fixes');
+  expect(second.repo_name).toBe(name(f.tool));
+  expect(second.config.max_parallel_agents).toBe(2);
+  expect(second.position).toBe(1);
+
+  // The held one joins behind it.
+  await page.goto(`/#/factory/${first}`);
+  await page.getByRole('button', { name: 'More actions' }).or(page.getByTestId('page-more')).first().click();
+  await page.getByRole('menuitem', { name: 'Add to the queue' }).click();
+  await expect.poll(async () => (await item(first)).position).toBe(2);
+  await page.goto('/#/factory');
+  await expect(page.getByTestId('queue-row-F-1')).toContainText('2nd in the queue', { timeout: 15_000 });
+  await expect(page.getByTestId('queue-row-F-2')).toContainText('1st in the queue');
+  await shot(page, 'real-queue-v2');
+
+  // With one slot, the first in line starts and the other says why it waits.
+  await json(await ctx.put(`${base}/api/v1/workspaces/${ws}/factory/settings`, { data: { ...(await settings()), auto_start: true } }));
+  await expect.poll(async () => {
+    const all = await items();
+    const at = (k: string) => all.find((i) => i.key === k);
+    return at('F-2')?.state !== 'queued' && at('F-1')?.position === 1 ? at('F-1').queue_reason : null;
+  }, { timeout: 30_000 }).toBe('Waiting for a free slot: 1 of 1 running');
+  await expect(page.getByTestId('queue-row-F-1')).toContainText('1st in the queue · Waiting for a free slot: 1 of 1 running', { timeout: 15_000 });
+  await shot(page, 'real-queue-one-slot');
+
+  for (const r of await items()) await ctx.post(`${base}/api/v1/factory/items/${r.id}/control`, { data: { action: 'stop' } });
+  await ctx.dispose();
+  expect(errors, errors.join('\n')).toEqual([]);
+});
+
+test('a started item: files, the workspace’s models, its fixed set-up and the whole run; an earlier run opens too', async ({ page }) => {
+  test.setTimeout(120_000);
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const f = folders();
+  const { ctx, base } = await apiCtx();
+  const json = async (r: Awaited<ReturnType<typeof ctx.get>>) => { expect(r.ok(), await r.text()).toBe(true); return r.json(); };
+  const other = (await json(await ctx.post(`${base}/api/v1/workspaces`, { data: { name: 'Other team', root_path: f.elsewhere } }))).id as string;
+  await json(await ctx.post(`${base}/api/v1/workspaces/${other}/repos`, { data: { path: f.lib, name: 'shared-lib' } }));
+  const ws = (await json(await ctx.post(`${base}/api/v1/workspaces`, { data: { name: 'Factory run', root_path: f.root } }))).id as string;
+  await json(await ctx.post(`${base}/api/v1/workspaces/${ws}/repos`, { data: { path: join(f.root, 'app'), name: 'app' } }));
+  const { settings } = await json(await ctx.get(`${base}/api/v1/workspaces/${ws}/factory/settings`));
+  await json(await ctx.put(`${base}/api/v1/workspaces/${ws}/factory/settings`, { data: { ...settings, roles: { ...settings.roles, implementer: { provider: 'claude', model: 'sonnet', effort: null } } } }));
+  await page.addInitScript((w) => localStorage.setItem('otto_workspace', w as string), ws);
+
+  // The old hand-over address opens the form.
+  await page.goto('/#/factory?new=1');
+  await expect(page).toHaveURL(/factory\/new$/, { timeout: 20_000 });
+  const plan = page.getByTestId('how-it-will-run');
+  await expect(plan.locator('[data-role="implementer"]')).toContainText('Workspace settings', { timeout: 15_000 });
+  await expect(plan.locator('[data-role="implementer"]')).toContainText(/sonnet/i);
+  await page.getByTestId('factory-repo').click();
+  await expect(page.getByTestId('factory-repo-list')).toContainText('Other workspaces');
+  await expect(page.getByTestId('factory-repo-list')).toContainText('Other team');
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('factory-repo')).toBeFocused();
+  // The base branch is one of the repository's own.
+  await page.getByTestId('factory-base').click();
+  await page.getByTestId('pick-develop').click();
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+  await page.getByTestId('factory-file-input').setInputFiles({ name: 'screen.png', mimeType: 'image/png', buffer: png });
+  await expect(page.getByTestId('factory-attachments')).toContainText('screen.png');
+  await page.getByLabel('What should change?').fill('Make the README say hello');
+  await page.getByTestId('factory-create').click();
+
+  await expect(page.getByTestId('stage-row-run')).toBeVisible({ timeout: 40_000 });
+  const id = page.url().split('/').pop()!;
+  const d = await json(await ctx.get(`${base}/api/v1/factory/items/${id}`));
+  expect(d.base_branch).toBe('develop');
+  await page.getByTestId('stage-row-run').click();
+  await expect(page.getByTestId('thread-flow-monitor')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('flow-monitor-tabs')).toBeVisible({ timeout: 15_000 });
+  await shot(page, 'real-run-details');
+  await page.getByTestId('stage-row-setup').click();
+  await expect(page.getByTestId('item-setup')).toContainText('These settings were fixed when the run started.');
+  await expect(page.getByTestId('factory-customize')).toHaveCount(0);
+  await expect(page.getByTestId('factory-team')).toBeVisible();
+  await shot(page, 'real-setup-started');
+  await ctx.post(`${base}/api/v1/factory/items/${id}/control`, { data: { action: 'stop' } });
+
+  // A run started without Factory is history under the queue, with a page of its own.
+  const run = await json(await ctx.post(`${base}/api/v1/workspaces/${ws}/thread-flows/start`, { data: { preset_id: 'pr-review-readonly', prompt: 'Look at the last change', title: 'An earlier review', cwd: join(f.root, 'app') } }));
+  const runId = (run.run ?? run).id as string;
+  await page.goto('/#/factory');
+  await page.reload();
+  await page.getByTestId('factory-earlier-fold').click({ timeout: 20_000 });
+  await page.getByTestId(`run-row-${runId}`).locator('button.tr-main').click();
+  await expect(page).toHaveURL(new RegExp(`factory/run/${runId}`));
+  await expect(page.getByTestId('thread-flow-monitor')).toBeVisible({ timeout: 15_000 });
+  await shot(page, 'real-earlier-run');
+  await ctx.post(`${base}/api/v1/thread-flows/${runId}/control`, { data: { action: 'cancel' } });
+  await ctx.dispose();
+  expect(errors, errors.join('\n')).toEqual([]);
+});

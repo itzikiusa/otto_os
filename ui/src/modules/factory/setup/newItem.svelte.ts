@@ -45,15 +45,19 @@ async function choiceFor(wid: string, path: string): Promise<RepoChoice> {
   }
 }
 
-/** Start on a repository: the last one used (while it is still there), else the first listed. */
+/** Start on a repository: the last one used (while it is still there), else this workspace's most recent. */
 export async function pickFirstRepo(wid: string): Promise<void> {
   const f = formFor(wid);
   if (f.repo) return;
   const last = lastRepo(wid);
   const first = last
     ? await choiceFor(wid, last.path)
-    : await listFactoryRepos(wid, { limit: 1 }).then(
-        ({ repos: [r] }) => (r && r.source !== 'disk' ? { id: r.id, name: r.name, path: r.path, here: r.source === 'workspace' } : null),
+    : await listFactoryRepos(wid).then(
+        ({ repos }) => {
+          // The most recent one of THIS workspace: never another team's by surprise.
+          const r = repos.find((x) => x.source === 'workspace');
+          return r ? { id: r.id, name: r.name, path: r.path, here: true } : null;
+        },
         () => null,
       );
   if (!f.repo && first) f.repo = first;

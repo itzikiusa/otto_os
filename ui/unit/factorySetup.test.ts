@@ -87,22 +87,23 @@ test('How it will run: fewer agents say why, empty budgets say the depth’s', (
   const by = Object.fromEntries(p.limits.map((l) => [l.key, l]));
   assert.equal(by.max_parallel_agents.value, '2 of 6');
   assert.equal(by.max_parallel_agents.note, 'Threads allows 2 open agents.');
-  assert.equal(by.max_worktrees.value, '2 agents');
+  assert.equal(by.max_worktrees.value, '4');
   assert.equal(by.review_fix_iterations.value, 'None');
-  assert.equal(by.verify_fix_rounds.value, '1 round');
+  assert.equal(by.verify_fix_rounds.value, '1');
   assert.equal(by.run_budget_secs.value, '3 h');
   assert.equal(by.run_budget_tokens.value, 'No limit');
   assert.deepEqual(p.team[0], { role: 'planner', label: 'Planner', model: 'Claude · Opus', effort: 'high', source: 'item' });
 });
 
 test('a started run reads its own settings', () => {
-  const c = { depth: 'quick', read_only: false, steps: [{ title: 'Plan', enabled: true }, { title: 'Scan', enabled: false }], roles: { planner: { provider: 'codex', model: null, effort: null }, skeptic: { provider: 'claude', model: null, effort: null } }, max_parallel_agents: 1, max_worktrees: 1, review_fix_iterations: 1, verify_fix_rounds: 1, run_budget_secs: null, run_budget_tokens: null, max_total_tokens: null } as never;
+  const c = { depth: 'quick', read_only: false, steps: [{ title: 'Plan', kind: 'plan', enabled: true }, { title: 'Build', kind: 'implement', enabled: true }, { title: 'Verify', kind: 'verify_gate', enabled: true }, { title: 'Review', kind: 'full_review', enabled: false }], roles: { planner: { provider: 'codex', model: null, effort: null }, skeptic: { provider: 'claude', model: null, effort: null } }, max_parallel_agents: 1, max_worktrees: 1, review_fix_iterations: 1, verify_fix_rounds: 1, run_budget_secs: null, run_budget_tokens: null, max_total_tokens: null } as never;
   const p = planFromConfig(c, ['roles.planner'], (a) => a?.provider ?? 'default');
   const team = Object.fromEntries(p.team.map((t) => [t.role, t]));
-  assert.deepEqual(p.steps, ['Plan']);
+  assert.deepEqual(p.steps, ['Plan', 'Build', 'Verify']);
   assert.equal(team.planner.source, 'item');
   assert.equal(team.verifier.model, 'claude', 'the verifier falls back to the skeptic');
-  assert.equal(team.implementer.source, 'default');
+  assert.equal(team.implementer.source, '', 'who chose it is not recorded, so nothing is claimed');
+  assert.equal(team.lens_reviewer, undefined, 'a role without a step does not work');
   assert.equal(p.limits.find((l) => l.key === 'run_budget_secs')!.value, '1 h');
 });
 

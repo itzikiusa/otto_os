@@ -3,8 +3,7 @@
 // where that came from, how many at once and why fewer, rounds, budgets.
 import type { FactoryPreview, FactoryValueSource, FlowPresetConfig } from '../../../lib/api/types';
 import { formatCount } from '../../../lib/metric-format.ts';
-import { plural } from '../../../lib/plural.ts';
-import { DEPTH_FILL, durationWords, ROLE_INFO } from '../flowFields.ts';
+import { DEPTH_FILL, durationWords, fieldLabel, ROLE_INFO } from '../flowFields.ts';
 
 export interface PlanTeamRow { role: string; label: string; model: string; effort: string | null; /** Who decided it; '' = not recorded. */ source: FactoryValueSource | '' }
 export interface PlanLimit { key: string; label: string; value: string; note?: string }
@@ -22,20 +21,21 @@ export const SOURCE_WORD: Record<FactoryValueSource, string> = {
   default: 'Default',
 };
 
-const rounds = (n: number): string => (n === 0 ? 'None' : plural(n, 'round'));
+const rounds = (n: number): string => (n === 0 ? 'None' : String(n));
 const time = (secs: number | null | undefined): string => (secs ? durationWords(secs) : 'No limit');
-const tokens = (n: number | null | undefined): string => (n ? `${formatCount(n)} tokens` : 'No limit');
+const tokens = (n: number | null | undefined): string => (n ? formatCount(n) : 'No limit');
 
 interface Numbers { agents: number; effective: number; reasons: string[]; worktrees: number; review: number; verify: number; secs: number | null; tokens: number | null; cap: number | null }
 function limitRows(n: Numbers, readOnly: boolean): PlanLimit[] {
   const fewer = n.effective < n.agents;
+  const row = (key: string, value: string, note?: string): PlanLimit => ({ key, label: fieldLabel(key), value, note });
   return [
-    { key: 'max_parallel_agents', label: 'Agents at once', value: fewer ? `${n.effective} of ${n.agents}` : String(n.agents), note: fewer || n.reasons.length ? n.reasons.join(' ') || undefined : undefined },
-    { key: 'max_worktrees', label: 'Writing code at once', value: readOnly ? 'None (read only)' : plural(Math.min(n.worktrees, Math.max(1, n.effective)), 'agent'), note: !readOnly && n.worktrees > n.effective ? `${n.worktrees} worktrees, but ${plural(n.effective, 'agent')} at once` : undefined },
-    { key: 'review_fix_iterations', label: 'Review and fix', value: rounds(n.review) },
-    { key: 'verify_fix_rounds', label: 'Verify and fix', value: rounds(n.verify) },
-    { key: 'run_budget_secs', label: 'Time limit', value: time(n.secs) },
-    { key: 'run_budget_tokens', label: 'Token limit', value: tokens(n.tokens), note: n.cap ? `Hard cap ${formatCount(n.cap)}, cached tokens included` : undefined },
+    row('max_parallel_agents', fewer ? `${n.effective} of ${n.agents}` : String(n.agents), n.reasons.join('. ') || undefined),
+    row('max_worktrees', readOnly ? 'None, it only reads' : n.worktrees ? String(n.worktrees) : 'None'),
+    row('review_fix_iterations', rounds(n.review)),
+    row('verify_fix_rounds', rounds(n.verify)),
+    row('run_budget_secs', time(n.secs)),
+    row('run_budget_tokens', tokens(n.tokens), n.cap ? `Hard cap ${formatCount(n.cap)}, cached tokens included` : undefined),
   ];
 }
 
@@ -59,18 +59,23 @@ export function planFromPreview(p: FactoryPreview): RunPlan {
   };
 }
 
+/** The roles at work in a step (otto-flows plan.rs `step_roles`). */
+const STEP_ROLES: Record<string, readonly string[]> = {
+  plan: ['planner'], scan: ['planner'], task_list: ['planner'], plan_review: ['plan_reviewer'], implement: ['implementer', 'fixer'], verify_gate: ['verifier'], task_review: ['task_reviewer'],
+  summary: ['summarizer'], final_summary: ['summarizer'], full_review: ['lens_reviewer', 'skeptic'], verify_findings: ['skeptic'], fix_loop: ['fixer', 'lens_reviewer', 'skeptic'],
+};
+
 /** A started run: its settings are fixed, so they are read from its config. */
 export function planFromConfig(c: FlowPresetConfig, changes: readonly string[], modelWords: (a: FlowPresetConfig['roles']['planner'] | null | undefined) => string): RunPlan {
   const fill = DEPTH_FILL[c.depth ?? 'standard'];
   const mine = (path: string): boolean => changes.some((k) => k === path || k.startsWith(`${path}.`));
-  // The daemon may name `roles` as one key: some role was picked, not which.
-  const some = changes.includes('roles');
+  const working = new Set(['planner', ...c.steps.filter((x) => x.enabled).flatMap((x) => STEP_ROLES[x.kind] ?? [])]);
   return {
     steps: c.steps.filter((s) => s.enabled).map((s) => s.title),
-    team: ROLE_INFO.map(({ role, label }) => {
+    // A run's settings keep the models, not who chose them: only the item's own are known.
+    team: ROLE_INFO.filter((r) => working.has(r.role)).map(({ role, label }) => {
       const a = role === 'verifier' && !c.roles[role]?.provider && !c.roles[role]?.model ? c.roles.skeptic : c.roles[role];
-      const set = !!(a?.provider || a?.model || a?.effort);
-      return { role, label, model: modelWords(a), effort: a?.effort ?? null, source: mine(`roles.${role}`) ? 'item' : some ? '' : set ? 'flow' : 'default' };
+      return { role, label, model: modelWords(a), effort: a?.effort ?? null, source: mine(`roles.${role}`) ? 'item' : '' };
     }),
     limits: limitRows({
       agents: c.max_parallel_agents, effective: c.max_parallel_agents, reasons: [], worktrees: c.max_worktrees, review: c.review_fix_iterations, verify: c.verify_fix_rounds,

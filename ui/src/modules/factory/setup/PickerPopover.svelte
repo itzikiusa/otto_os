@@ -105,8 +105,11 @@
   onMount(() => {
     void tick().then(() => {
       place();
-      box?.focus({ preventScroll: true });
-      reveal();
+      // It is hidden until it has a place, and a hidden box takes no focus.
+      void tick().then(() => {
+        box?.focus({ preventScroll: true });
+        reveal();
+      });
     });
     const grown = typeof ResizeObserver === 'undefined' || !panel ? null : new ResizeObserver(() => place());
     if (panel) grown?.observe(panel);
@@ -186,7 +189,7 @@
                 {#if r.icon}<Icon name={r.icon as IconName} size={16} />{/if}
                 <span class="pp-text">
                   <span class="pp-title ellipsis" dir="auto">{r.title}</span>
-                  {#if r.detail}<span class="pp-detail ellipsis" class:path={r.path} dir={r.path ? 'ltr' : 'auto'}>{r.detail}</span>{/if}
+                  {#if r.detail}<span class="pp-detail ellipsis" class:path={r.path} dir={r.path ? 'rtl' : 'auto'}>{#if r.path}<bdi dir="ltr">{r.detail}</bdi>{:else}{r.detail}{/if}</span>{/if}
                 </span>
                 {#if r.meta}<span class="pp-meta ellipsis" dir="auto">{r.meta}</span>{/if}
                 <span class="pp-check">{#if r.id === selectedId}<Icon name="check" size={14} />{/if}</span>
@@ -300,9 +303,14 @@
     font-size: var(--fs-s);
     color: var(--text-dim);
   }
+  /* A long path keeps its end (the part that tells folders apart): the line
+     runs right to left, so the … falls on its start. */
   .pp-detail.path {
     font-family: var(--font-mono);
     font-size: var(--fs-xs);
+    text-align: end;
+  }
+  :global([dir='rtl']) .pp-detail.path {
     text-align: start;
   }
   .pp-meta {

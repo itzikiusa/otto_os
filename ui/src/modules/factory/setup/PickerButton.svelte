@@ -3,7 +3,7 @@
   // line, and a chevron. Looks and focuses like an input.
   import Icon, { type IconName } from '../../../lib/components/Icon.svelte';
   interface Props {
-    /** aria-label names the choice; the value is read from the text. */
+    /** Read before the value: "Repository: app". */
     label: string;
     title: string;
     detail?: string | null;
@@ -19,12 +19,13 @@
   let { label, title, detail = null, path = false, icon, placeholder = false, open, disabled = false, testid, el = $bindable(), onclick }: Props = $props();
 </script>
 
-<button bind:this={el} type="button" class="pb" class:two={!!detail} aria-haspopup="dialog" aria-expanded={open} aria-label="{label}: {title}" title={detail ?? title} {disabled} data-testid={testid} {onclick}
+<button bind:this={el} type="button" class="pb" class:two={!!detail} aria-haspopup="dialog" aria-expanded={open} title={detail ?? title} {disabled} data-testid={testid} {onclick}
   onkeydown={(e) => { if (e.key === 'ArrowDown' && !open) { e.preventDefault(); onclick(); } }}>
   {#if icon}<Icon name={icon} size={16} />{/if}
   <span class="pb-text">
+    <span class="sr-only">{label}: </span>
     <span class="ellipsis" class:dim={placeholder} dir="auto">{title}</span>
-    {#if detail}<span class="pb-detail ellipsis" class:path dir={path ? 'ltr' : 'auto'}>{detail}</span>{/if}
+    {#if detail}<span class="pb-detail ellipsis" class:path dir={path ? 'rtl' : 'auto'}>{#if path}<bdi dir="ltr">{detail}</bdi>{:else}{detail}{/if}</span>{/if}
   </span>
   <Icon name="chevronDown" size={14} />
 </button>
@@ -78,9 +79,15 @@
     font-size: var(--fs-s);
     color: var(--text-dim);
   }
+  /* A long path keeps its end (the part that tells folders apart): the line
+     runs right to left, so the … falls on its start. */
   .pb-detail.path {
     font-family: var(--font-mono);
     font-size: var(--fs-xs);
+    text-align: end;
+  }
+  :global([dir='rtl']) .pb-detail.path {
+    text-align: start;
   }
   .dim {
     color: var(--text-dim);

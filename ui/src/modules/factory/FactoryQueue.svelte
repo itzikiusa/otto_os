@@ -52,7 +52,7 @@
                 <StageTrack stages={it.stages} />
                 <span class="q-now ellipsis" dir="auto">{nowLine(it)}</span>
                 <span class="q-meta">
-                  <span title="Wall time">{formatDuration(it.elapsed_secs)}</span>
+                  {#if it.state !== 'queued'}<span title="Wall time">{formatDuration(it.elapsed_secs)}</span>{/if}
                   {#if costLabel(it.cost)}<span title={costTitle(it.cost)}>{costLabel(it.cost)}</span>{/if}
                   {#if it.pr}<span>PR #{it.pr.number}</span>{/if}
                 </span>
@@ -71,6 +71,10 @@
     flex-direction: column;
     gap: var(--sp-6);
     padding-block: var(--sp-4) var(--sp-8);
+  }
+  /* A waiting row's one action is always in sight, not only under the pointer. */
+  .queue :global(.tr-row[data-state='queued'] .tr-actions) {
+    opacity: 1;
   }
   .q-ctx {
     display: inline-flex;

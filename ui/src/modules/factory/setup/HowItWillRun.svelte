@@ -57,26 +57,12 @@
             {#each changes as p (p)}
               <li>
                 <span class="hw-ch"><span>{fieldLabel(p)}</span>
-                  <span class="hw-val"><strong dir="auto">{words(p, config)}</strong>{#if base} <span class="hw-dim">was {words(p, base)}</span>{/if}</span></span>
+                  <span class="hw-val"><strong dir="auto">{words(p, config)}</strong>{#if base}<span class="hw-dim">was {words(p, base)}</span>{/if}</span></span>
                 {#if onreset}<button type="button" class="btn small ghost" aria-label="Reset {fieldLabel(p)}" data-testid="change-reset-{p}" onclick={() => onreset(p)}>Reset</button>{/if}
               </li>
             {/each}
           </ul>
         {/if}
-
-        <h3>Models</h3>
-        <table class="hw-team" data-testid="factory-team">
-          <thead class="sr-only"><tr><th>Role</th><th>Agent and model</th><th>Set by</th></tr></thead>
-          <tbody>
-            {#each plan.team as t (t.role)}
-              <tr data-role={t.role}>
-                <th scope="row">{t.label}</th>
-                <td><span dir="auto">{t.model}</span>{#if t.effort}<span class="hw-dim"> · {effortLabel(t.effort)}</span>{/if}</td>
-                <td class="hw-src" class:mine={t.source === 'item'}>{t.source ? (SOURCE_WORD[t.source] ?? t.source) : ''}</td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
 
         <h3>Limits</h3>
         <dl class="hw-limits" data-testid="factory-limits">
@@ -84,6 +70,20 @@
             <div data-limit={l.key}><dt>{l.label}</dt><dd><span class:mine={changedKeys.has(l.key)}>{l.value}</span>{#if l.note}<small dir="auto">{l.note}</small>{/if}</dd></div>
           {/each}
         </dl>
+
+        <h3>Models</h3>
+        <table class="hw-team" data-testid="factory-team">
+          <thead class="sr-only"><tr><th>Role</th><th>Agent and model</th></tr></thead>
+          <tbody>
+            {#each plan.team as t (t.role)}
+              <tr data-role={t.role}>
+                <th scope="row">{t.label}</th>
+                <td><span class="hw-pick"><span dir="auto">{t.model}{#if t.effort}, {effortLabel(t.effort)}{/if}</span>
+                  {#if t.source}<small class:mine={t.source === 'item'}>{SOURCE_WORD[t.source] ?? t.source}</small>{/if}</span></td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
 
         <h3>Steps</h3>
         <ol class="hw-steps" data-testid="factory-steps">{#each plan.steps as s, i (i)}<li>{s}</li>{/each}</ol>
@@ -160,6 +160,11 @@
     flex-direction: column;
     overflow-wrap: anywhere;
   }
+  .hw-val {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 var(--sp-3);
+  }
   .hw-val strong {
     font-weight: 600;
   }
@@ -173,7 +178,7 @@
   }
   .hw-team th[scope],
   .hw-team td {
-    padding: var(--sp-3) 0;
+    padding: var(--sp-2) 0;
     border-block-end: 1px solid var(--separator);
     text-align: start;
     vertical-align: baseline;
@@ -189,12 +194,19 @@
     inline-size: 100%;
     overflow-wrap: anywhere;
   }
-  .hw-src {
-    color: var(--text-dim);
-    padding-inline-start: var(--sp-5) !important;
-    white-space: nowrap;
+  /* The source sits at the row's end, under the model when both don't fit. */
+  .hw-pick {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 0 var(--sp-4);
   }
-  .mine {
+  .hw-team small {
+    font-size: var(--fs-s);
+    color: var(--text-dim);
+  }
+  .mine,
+  .hw-team small.mine {
     color: var(--accent-text);
     font-weight: 600;
   }
@@ -206,7 +218,7 @@
     display: flex;
     justify-content: space-between;
     gap: var(--sp-6);
-    padding-block: var(--sp-3);
+    padding-block: var(--sp-2);
     border-block-end: 1px solid var(--separator);
   }
   dt {

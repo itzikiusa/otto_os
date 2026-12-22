@@ -106,12 +106,12 @@ const BY_KEY = new Map(FIELDS.map((f) => [f.key, f]));
 const metaOf = (of: string | FieldMeta): FieldMeta | undefined => (typeof of === 'string' ? BY_KEY.get(of) : of);
 
 export const ROLE_INFO: readonly { role: FlowRole; label: string; hint: string }[] = [
-  { role: 'planner', label: 'Planner', hint: 'Reads the code, writes the plan and leads the run' },
+  { role: 'planner', label: 'Lead and planner', hint: 'Reads the code, writes the plan and leads the run' },
   { role: 'plan_reviewer', label: 'Plan reviewer', hint: 'Challenges the plan before work starts' },
   { role: 'implementer', label: 'Builder', hint: 'Writes the code, one task each' },
   { role: 'verifier', label: 'Verifier', hint: 'Runs the checks and records the proof' },
   { role: 'task_reviewer', label: 'Task reviewer', hint: 'Reviews one finished task' },
-  { role: 'lens_reviewer', label: 'Lens reviewer', hint: 'Reviews the whole change through one lens' },
+  { role: 'lens_reviewer', label: 'Reviewer', hint: 'Reviews the whole change, one agent per review lens' },
   { role: 'skeptic', label: 'Skeptic', hint: 'Tries to disprove each finding' },
   { role: 'fixer', label: 'Fixer', hint: 'Fixes failing checks and findings' },
   { role: 'summarizer', label: 'Summarizer', hint: 'Writes the result' },

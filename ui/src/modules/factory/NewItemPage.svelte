@@ -314,7 +314,8 @@
     gap: var(--sp-6);
     align-items: start;
   }
-  .ni-two :global(.pb) {
+  .ni-two :global(.pb),
+  .ni-two :global(input.input) {
     min-block-size: 44px;
   }
   .ni-select {

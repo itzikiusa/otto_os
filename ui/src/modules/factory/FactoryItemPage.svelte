@@ -172,7 +172,7 @@
                 {#if d.flow?.name ?? d.flow_name}<div><dt>Flow</dt><dd title={d.flow?.name ?? d.flow_name}>{d.flow?.name ?? d.flow_name}</dd></div>{/if}
                 <div><dt>Depth</dt><dd>{DEPTH_LABEL[d.depth]}</dd></div>
                 <div><dt>Autonomy</dt><dd>{AUTONOMY_LABEL[d.autonomy]}</dd></div>
-                <div><dt>Elapsed</dt><dd>{formatDuration(d.elapsed_secs)}</dd></div>
+                {#if d.state !== 'queued'}<div><dt>Elapsed</dt><dd>{formatDuration(d.elapsed_secs)}</dd></div>{/if}
                 {#if costLabel(d.cost)}<div><dt>Cost so far</dt><dd title={costTitle(d.cost)}>{costLabel(d.cost)}</dd></div>{/if}
               </dl>
             {/if}
