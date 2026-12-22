@@ -42,7 +42,9 @@ test('opening an agent’s thread registers nothing, and says whose folder it is
   }, { queueMicrotask });
   assert.equal(threadRepos.repoFor(TREE, 'a'), null);
   assert.equal(threadRepos.checked(TREE, 'a'), true);
-  assert.match(threadRepos.error(TREE, 'a'), /made by Otto for a run/);
+  assert.match(threadRepos.ottoFolder(TREE, 'a'), /made by Otto for a run/);
+  assert.equal(threadRepos.error(TREE, 'a'), null, 'a fact, not a failure to retry');
+  assert.equal(threadRepos.ottoFolder(api.path, 'a'), null);
   assert.equal(threadRepos.repoFor(api.path, 'a'), null);
   await new Promise((r) => setImmediate(r));
   assert.deepEqual(calls, [api.path]);

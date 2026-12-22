@@ -210,7 +210,7 @@
       delegated: [
         ...ws.sessions.filter((x) => !x.archived && delegatedParentId(x) === threadId),
         ...all.filter((x) => x.parent_id === threadId && councilOf(x)),
-      ].map((x) => ({ id: x.id, title: x.title, provider: x.provider, status: ws.statusMap[x.id] ?? x.status, startedAt: ((x.meta as Record<string, unknown> | null | undefined)?.last_turn_started_at as string | undefined) ?? null })),
+      ].map((x) => ({ id: x.id, title: x.title, provider: x.provider, status: ws.statusMap[x.id] ?? x.status, startedAt: ((x.meta as Record<string, unknown> | null | undefined)?.last_turn_started_at as string | undefined) ?? null, outcome: runtimeThreads.get(x.id)?.last_turn_status ?? null })),
     };
     const key = JSON.stringify(value);
     if (lastRelatives?.key === key) return lastRelatives.value;
@@ -493,7 +493,7 @@
         {/if}
       </button>
     {:else}
-      <p class="dc-note">{!project ? 'Pick a project folder' : threadRepos.error(project, workspaceId) ? 'Couldn’t verify the checkout' : repoChecked ? 'Not a git repository' : 'Looking for a git repository…'}</p>
+      <p class="dc-note">{!project ? 'Pick a project folder' : threadRepos.ottoFolder(project, workspaceId) ? 'Otto’s own folder for a run' : threadRepos.error(project, workspaceId) ? 'Couldn’t verify the checkout' : repoChecked ? 'Not a git repository' : 'Looking for a git repository…'}</p>
     {/if}
     {#if limitRow !== null}
       <div class="dc-row dc-static" data-testid="details-limit">

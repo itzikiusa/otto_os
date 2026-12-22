@@ -72,10 +72,18 @@ class ThreadRepos {
     return key in this.byCwd || isOttoWorktree(c) || norm(this.knownFor(c, wid)?.path) === c;
   }
 
+  /** Why `cwd` has no repository to show when Otto made the folder for a run:
+   *  a fact to say, not a failure to retry. Null for any other folder. */
+  ottoFolder(cwd: string | null | undefined, workspaceId?: string | null): string | null {
+    const wid = workspaceId ?? ws.currentId ?? ws.scratch?.id ?? null;
+    const c = norm(cwd);
+    return isOttoWorktree(c) && norm(this.knownFor(c, wid)?.path) !== c ? OTTO_FOLDER : null;
+  }
+
   error(cwd: string | null | undefined, workspaceId?: string | null): string | null {
     const wid = workspaceId ?? ws.currentId ?? ws.scratch?.id ?? null;
     const c = norm(cwd);
-    if (isOttoWorktree(c) && norm(this.knownFor(c, wid)?.path) !== c) return OTTO_FOLDER;
+    if (this.ottoFolder(c, wid)) return null;
     return this.failures[this.cacheKey(c, wid)] ?? null;
   }
 
