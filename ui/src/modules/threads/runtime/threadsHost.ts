@@ -5,6 +5,7 @@ import { harnessLabel } from '../../../lib/providers';
 import type { RuntimeHostCommands } from '../../../lib/runtimeThreadPort';
 import { toastError } from '../../../lib/toastError';
 import { askFactory, flowOfDraft, flowShortcuts, sendToFactory } from '../factoryHandoff.svelte';
+import { projectFolder } from '../projectFolder';
 import { threads } from '../threadsStore.svelte';
 import { runtimeThreads } from './runtimeThreads.svelte';
 
@@ -39,8 +40,11 @@ async function newThread(id: string, beside: boolean): Promise<void> {
   const session = runtimeThreads.get(id);
   if (!session) return;
   if (!beside) return threads.startNewThread({ workspaceId: session.workspace_id, cwd: session.cwd });
+  const cwd = await projectFolder(session.cwd);
+  // Its repository is not known any more: the person picks the folder.
+  if (!cwd) return threads.startNewThread({ workspaceId: session.workspace_id });
   try {
-    const { provider, cwd, model } = session;
+    const { provider, model } = session;
     const created = await runtimeThreads.start(session.workspace_id, {
       provider,
       cwd,

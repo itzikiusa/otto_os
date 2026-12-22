@@ -519,6 +519,7 @@ pub fn pr_body(request: &str, snap: &FlowRunSnapshot, marks: &HashMap<String, Ma
         _ => None,
     }));
     section("Known issues", list(open));
+    body.truncate(body.trim_end().len());
     body
 }
 

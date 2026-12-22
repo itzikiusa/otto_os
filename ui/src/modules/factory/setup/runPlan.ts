@@ -2,6 +2,7 @@
 // item) or from a started run's own settings: who runs on which model and
 // where that came from, how many at once and why fewer, rounds, budgets.
 import type { FactoryPreview, FactoryValueSource, FlowPresetConfig } from '../../../lib/api/types';
+import { flowStepWord } from '../../../lib/flowWords.ts';
 import { formatCount } from '../../../lib/metric-format.ts';
 import { plural } from '../../../lib/plural.ts';
 import { DEPTH_FILL, durationWords, fieldLabel, ROLE_INFO } from '../flowFields.ts';
@@ -45,7 +46,7 @@ export function planFromPreview(p: FactoryPreview): RunPlan {
   const l = p.limits;
   const fill = DEPTH_FILL[p.config.depth ?? 'standard'];
   return {
-    steps: p.steps.map((s) => s.title),
+    steps: p.steps.map((s) => flowStepWord(s.title)),
     team: p.team.map((t) => ({
       role: t.role,
       label: t.label,
@@ -73,7 +74,7 @@ export function planFromConfig(c: FlowPresetConfig, changes: readonly string[], 
   const mine = (path: string): boolean => changes.some((k) => k === path || k.startsWith(`${path}.`));
   const working = new Set(['planner', ...c.steps.filter((x) => x.enabled).flatMap((x) => STEP_ROLES[x.kind] ?? [])]);
   return {
-    steps: c.steps.filter((s) => s.enabled).map((s) => s.title),
+    steps: c.steps.filter((s) => s.enabled).map((s) => flowStepWord(s.title)),
     // A run's settings keep the models, not who chose them: only the item's own are known.
     team: ROLE_INFO.filter((r) => working.has(r.role)).map(({ role, label }) => {
       const a = role === 'verifier' && !c.roles[role]?.provider && !c.roles[role]?.model ? c.roles.skeptic : c.roles[role];

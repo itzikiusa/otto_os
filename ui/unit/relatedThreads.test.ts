@@ -23,6 +23,10 @@ test('related status words and tones', () => {
   assert.deepEqual(relatedStatus('awaiting_permission'), { tone: 'ask', text: 'Needs you' });
   assert.deepEqual(relatedStatus('idle'), { tone: 'idle', text: 'Done' });
   assert.deepEqual(relatedStatus('dormant'), { tone: 'off', text: 'Dormant' });
+  for (const s of ['dormant', 'closed', 'idle']) assert.equal(relatedStatus(s, 'completed').text, 'Done');
+  assert.equal(relatedStatus('closed').text, 'Stopped');
+  assert.equal(relatedStatus('dormant', 'failed').text, 'Failed');
+  assert.equal(relatedStatus('working', 'completed').text, 'Working');
 });
 
 const noop = () => {};
