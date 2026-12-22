@@ -755,5 +755,15 @@ export const LIVE_RESOURCE_KINDS = [
   'snip',
   'network_profile',
   'name_theme',
+  'channel',
+  'slack_identity',
+  'workspace_context',
+  'memory',
+  'provider_account',
+  'share_link',
+  'email_sender',
+  'phone',
+  'storage',
+  'database_storage',
 ] as const;
 export type LiveResourceKind = (typeof LIVE_RESOURCE_KINDS)[number];

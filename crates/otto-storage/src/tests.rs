@@ -236,6 +236,13 @@ fn partition_selection_keeps_to_the_category_and_quotes_the_drop() {
 struct Ctx {
     pool: DbPool,
     dir: std::path::PathBuf,
+    told: std::sync::atomic::AtomicUsize,
+}
+
+impl Ctx {
+    fn told(&self) -> usize {
+        self.told.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 impl StorageCtx for Ctx {
@@ -256,6 +263,9 @@ impl StorageCtx for Ctx {
                 .unwrap();
         })
     }
+    fn changed(&self) {
+        self.told.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 async fn ctx_at(dir: &Path) -> Ctx {
@@ -263,6 +273,7 @@ async fn ctx_at(dir: &Path) -> Ctx {
     Ctx {
         pool,
         dir: dir.to_path_buf(),
+        told: Default::default(),
     }
 }
 
@@ -397,8 +408,12 @@ async fn automatic_retention_is_off_until_switched_on_and_then_cleans_only_that_
     let ctx = ctx_at(d).await;
     put(&d.join("tmp/old-download.zip"), "zip", 40);
     put(&d.join("logs/old.log"), "log", 40);
+    // An open page follows without anything being measured for it.
+    assert!(cached_report(&ctx).await.unwrap().is_none());
+    let measured = report(&ctx, false).await.unwrap();
     // Default: no setting, nothing is deleted.
     run_retention(&ctx).await;
+    assert_eq!(ctx.told(), 0, "nothing was removed");
     assert!(d.join("tmp/old-download.zip").exists() && d.join("logs/old.log").exists());
 
     otto_state::SettingsRepo::new(ctx.pool.clone())
@@ -420,6 +435,17 @@ async fn automatic_retention_is_off_until_switched_on_and_then_cleans_only_that_
             .await
             .unwrap();
     assert_eq!(audited, ["caches"], "an automatic clean-up is audited");
+    assert_eq!(ctx.told(), 1, "and open pages are told once");
+    let kept = cached_report(&ctx).await.unwrap().expect("the measurement");
+    assert_eq!(kept.computed_at, measured.computed_at, "not measured again");
+    assert!(kept.outdated && !measured.outdated);
+    let days = |r: &StorageReport, id: &str| {
+        let c = r.categories.iter().find(|c| c.id == id).unwrap();
+        c.retention_days
+    };
+    assert_eq!((days(&measured, "caches"), days(&kept, "caches")), (0, 30));
+    // Asking for the figures outright does measure again.
+    assert!(!report(&ctx, false).await.unwrap().outdated);
 }
 
 #[tokio::test]

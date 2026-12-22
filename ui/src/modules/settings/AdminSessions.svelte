@@ -23,6 +23,8 @@
   import { loadErrorText } from '../../lib/loadError';
   import { idleWord, sentenceCase, type Tone } from '../../lib/status';
   import { statusSourceOf } from '../../lib/providerRegistry';
+  import type { LiveEvent } from '../../lib/live';
+  import { usePageLiveQuery } from '../../lib/pagePoll.svelte';
 
   let sessions: AdminSessionRow[] = $state.raw([]);
   let loading = $state(true);
@@ -62,14 +64,19 @@
     void load();
   });
 
-  function overviewUrl(cursor?: string): string {
+  function overviewUrl(cursor?: string, rows = 0): string {
     const q = new URLSearchParams();
+    if (rows > PAGE) q.set('limit', String(rows));
     if (includeArchived) q.set('include_archived', 'true');
     if (cursor) q.set('cursor', cursor);
     const qs = q.toString();
     return qs ? `/admin/sessions?${qs}` : '/admin/sessions';
   }
 
+  /** The daemon's default page, and the most one read returns. */
+  const PAGE = 200;
+  const MAX_PAGE = 1000;
+  let refreshing = false;
   let generation = 0;
   let moreSeq = 0;
   let destroyed = false;
@@ -78,28 +85,65 @@
     generation++;
     moreSeq++;
   });
-  async function load(): Promise<void> {
+  /** `background`: the list changed elsewhere. It reads as many rows as are
+   *  loaded, with no loading state, and keeps them when it fails. */
+  async function load(background = false): Promise<boolean> {
+    // Let "Load more" finish: replacing its list would drop the page it adds.
+    if (background && loadingMore) return true;
+    // Overtaking a load that still shows its skeleton means finishing it.
+    const quiet = background && !loading;
     const request = ++generation;
     moreSeq++;
     loadingMore = false;
-    loading = true;
+    if (!quiet) loading = true;
+    refreshing = true;
     try {
-      const resp = await api.get<AdminSessionsResp>(overviewUrl());
-      if (generation !== request) return;
-      sessions = resp.sessions;
-      nextCursor = resp.next_cursor ?? null;
+      const shown = quiet ? sessions : [];
+      const resp = await api.get<AdminSessionsResp>(overviewUrl(undefined, Math.min(shown.length, MAX_PAGE)));
+      if (generation !== request) return true;
+      const read = new Set(resp.sessions.map((s) => s.id));
+      // Rows past what one read returns stay as they are, and so does the
+      // cursor after the last of them.
+      const tail = shown.length > MAX_PAGE ? shown.slice(shown.findLastIndex((s) => read.has(s.id)) + 1) : [];
+      sessions = [...resp.sessions, ...tail];
+      if (!tail.length) nextCursor = resp.next_cursor ?? null;
       // Drop selections for rows that no longer exist.
       const ids = new Set(sessions.map((s) => s.id));
       const nextSel = new Set<string>();
       for (const id of selected) if (ids.has(id)) nextSel.add(id);
       selected = nextSel;
       loadError = '';
+      return true;
     } catch (e) {
-      if (generation === request) loadError = loadErrorText(e);
+      if (generation === request && !quiet) loadError = loadErrorText(e);
+      return false;
     } finally {
-      if (generation === request) loading = false;
+      if (generation === request) loading = refreshing = false;
     }
   }
+
+  /** Does this event need the list read again? A status flip is applied to
+   *  its row instead: a working agent sends many. */
+  function onSessionEvent(ev: LiveEvent): boolean {
+    if (ev.type !== 'session_status') return true;
+    if (refreshing) return true; // that answer may be older than this event
+    const status = ev.status as AdminSessionRow['status'];
+    const row = sessions.find((s) => s.id === ev.session_id);
+    if (!row) return false;
+    if (row.live !== (status !== 'exited' && status !== 'reconnectable')) return true;
+    if (row.status !== status) sessions = sessions.map((s) => (s === row ? { ...s, status } : s));
+    return false;
+  }
+  // Session events reach the owner, their workspace's admins and root; for
+  // anyone else who may open this page the read every 30 s is what follows.
+  usePageLiveQuery({
+    run: () => (busy.size || bulkBusy ? true : load(true)),
+    on: ['session_status', 'session_created', 'session_removed', 'session_renamed', 'session_archive_changed'],
+    match: onSessionEvent,
+    fallbackMs: 30_000,
+    safetyMs: auth.isRoot ? 60_000 : 30_000,
+    minIntervalMs: 1_000,
+  });
 
   async function loadMore(): Promise<void> {
     if (!nextCursor || loadingMore) return;
@@ -263,13 +307,13 @@
         </button>
       {/if}
       {#if !loadError}
-        <button class="btn small" data-icon="refresh" onclick={load} disabled={loading || bulkBusy}>
+        <button class="btn small" data-icon="refresh" onclick={() => void load()} disabled={loading || bulkBusy}>
           <Icon name="refresh" size={12} /> {loading && sessions.length ? 'Refreshing…' : 'Refresh'}
         </button>
       {/if}
     {/snippet}
   </PageHeader>
-  <PageBody width="readable" onrefresh={loading || bulkBusy || loadingMore ? undefined : load}>
+  <PageBody width="readable" onrefresh={loading || bulkBusy || loadingMore ? undefined : () => load()}>
   <SectionIntro>
     Use <strong>Terminate</strong> to stop a live process and keep its session and history, or
     <strong>Delete</strong> to remove the session and its transcript permanently. Usage may retain its title and time.

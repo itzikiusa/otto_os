@@ -1,7 +1,7 @@
-import { untrack } from 'svelte';
+import { onDestroy, untrack } from 'svelte';
 import { liveQuery, type LiveQueryOptions, type LiveSource, appLive } from './live';
 import { pollWhileVisible, type PollOptions, type PollRun, type Poller } from './poll';
-import { syncPollerWithPageActive, type PageActiveGetter } from './pageActive.svelte';
+import { syncPollerWithPageActive, usePageActive, type PageActiveGetter } from './pageActive.svelte';
 
 function wrapPagePoller(poller: Poller, isActive: PageActiveGetter): Poller {
   const stopSync = syncPollerWithPageActive(poller, isActive);
@@ -31,6 +31,19 @@ export function pagePollWhileVisible(
   isActive: PageActiveGetter,
 ): Poller {
   return wrapPagePoller(pollWhileVisible(run, opts), isActive);
+}
+
+/** Component forms: call during init. They read `run` again in the background
+ *  (the component does its own first load) and stop with the component. */
+export function usePagePoll(run: PollRun, ms: number): Poller {
+  const poller = pagePollWhileVisible(run, { ms, immediate: false }, usePageActive());
+  onDestroy(() => poller.stop());
+  return poller;
+}
+export function usePageLiveQuery(opts: LiveQueryOptions): Poller {
+  const poller = pageLiveQuery({ immediate: false, ...opts }, usePageActive());
+  onDestroy(() => poller.stop());
+  return poller;
 }
 
 /** Call `onPause` whenever the kept-alive page hides and `onResume` when visible again. */

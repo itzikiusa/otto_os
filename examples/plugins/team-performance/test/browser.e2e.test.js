@@ -521,6 +521,41 @@ test('quality: newest scope response owns metrics including stale failures', asy
   } finally { await ctx.close(); }
 });
 
+test('a scan run elsewhere (or by auto-scan) reaches the open page by itself', async (t) => {
+  if (skipReason) return t.skip(skipReason);
+  const { ctx, page } = await openUi({ width: 1280, scheme: 'light' });
+  try {
+    await page.waitForFunction(() => TP.app.overview && TP.app.scan);
+    let job = { state: 'done', started_at: 1, finished_at: 2 };
+    let completed = 321;
+    let broken = false;
+    await page.route('**/api/scan/status?**', (route) => (broken ? route.abort() : route.fulfill({ json: job })));
+    await page.route('**/api/overview?**', async (route) => {
+      const r = await route.fetch();
+      await route.fulfill({ json: { ...(await r.json()), completed } });
+    });
+    await page.evaluate(() => { TP.app.goTab('overview'); TP.app.watchMs = 100; TP.app.watchScan(); });
+    await page.waitForFunction(() => /321 completed/.test(document.querySelector('#freshness').innerText), null, { timeout: 5000 });
+    assert.equal(await page.locator('.toast').count(), 0, 'nobody here started that scan');
+
+    // Settings holds a form: typed text and focus stay, the figures still follow.
+    await page.evaluate(() => TP.app.goTab('settings'));
+    await page.waitForSelector('#save-config');
+    const field = page.locator('#view input[type=number]').first();
+    await field.fill('7');
+    completed = 654;
+    job = { state: 'done', started_at: 3, finished_at: 4 };
+    await page.waitForFunction(() => /654 completed/.test(document.querySelector('#freshness').innerText), null, { timeout: 5000 });
+    assert.equal(await field.inputValue(), '7');
+    assert.ok(await field.evaluate((el) => el === document.activeElement), 'focus stays');
+
+    // A status that cannot be read says nothing while no scan is followed.
+    broken = true;
+    await page.waitForTimeout(400);
+    assert.equal(await page.locator('#scan-retry').count(), 0);
+  } finally { await ctx.close(); }
+});
+
 test('quality: unreachable scan status shows stale progress and Retry recovers', async (t) => {
   if (skipReason) return t.skip(skipReason);
   const { ctx, page } = await openUi({ width: 1280, scheme: 'light' });

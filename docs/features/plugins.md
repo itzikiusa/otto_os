@@ -218,7 +218,8 @@ Management is **root-only** and lives in **Settings → Plugins**
   kept** — only the registry row is dropped).
 
 The table shows each plugin's name+icon, source path, slug, version, and an
-`enabled`/`disabled` badge.
+`enabled`/`disabled` badge. A plugin installed, switched or removed in another
+window, and a service that exits by itself, show on the open page at once.
 
 ### Lifecycle
 
@@ -366,7 +367,9 @@ Per-assignee **Jira story throughput vs. git delivery** ("done" = the last merge
 to `develop`, detected via `git merge-base --is-ancestor`), plus an AI-era
 **estimation-improvement tracker** (default 10% target, met/missed +
 concurrency). Runs with just `node` — **no `npm install`**. Files:
-`server.js`, `otto-plugin.json`, `ui/index.html`.
+`server.js`, `otto-plugin.json`, `ui/index.html`. An open page looks every 15
+seconds for a scan started elsewhere (another window, auto-scan) and shows its
+figures when it ends.
 
 ### `dora-metrics` (Rust sidecar)
 

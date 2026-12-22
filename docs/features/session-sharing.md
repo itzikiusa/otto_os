@@ -104,6 +104,9 @@ history** on arrival; the guest WebSocket carries it via the `otto-bearer`
 subprotocol (off the URL/query/logs). Guest calls use the **scoped token only** —
 never your login token.
 
+While the guest's page is on screen it reads the session every 15 seconds, so a
+new title, a status change or a revoked link shows without a reload.
+
 ## 6. Manage & revoke shares
 
 The Share modal lists the session's active (live, non-revoked) shares — each with
@@ -116,6 +119,11 @@ its `token_prefix`, label, role, and relative expiry:
 `{"type":"terminated"}` frame, the WebSocket closes at once, and the cached auth is
 dropped — there is no window where a revoked token still works. A `share.revoke`
 audit entry is written.
+
+**Settings → Sharing → Active links** lists your links across all sessions. It
+follows links you make or revoke in another window at once, and is read again
+every minute while it is on screen, so a link that expired, or that an
+administrator revoked, drops off.
 
 ## 7. Guards, capabilities & limitations
 

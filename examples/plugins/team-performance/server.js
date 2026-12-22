@@ -587,6 +587,18 @@ function reapStuckJob(account, job) {
   return true;
 }
 
+// An open page asks for the status every few seconds; a corpus can be many MB.
+const scannedAt = new Map(); // corpus file -> {mtimeMs, size, at}
+function corpusScannedAt(file) {
+  let st;
+  try { st = fs.statSync(file); } catch { return null; }
+  const known = scannedAt.get(file);
+  if (known && known.mtimeMs === st.mtimeMs && known.size === st.size) return known.at;
+  const at = store.readJson(file, null)?.scanned_at || null;
+  scannedAt.set(file, { mtimeMs: st.mtimeMs, size: st.size, at });
+  return at;
+}
+
 function maybeAutoScan() {
   const config = loadConfig();
   const params = store.readJson(lastScanParamsPath(), null);
@@ -2881,8 +2893,8 @@ const server = http.createServer(async (req, res) => {
       const scanned = store.listProjects(DATA_DIR, account).filter((p) => p !== '__features__');
       let last = null;
       for (const p of scanned) {
-        const c = store.readJson(store.corpusPath(DATA_DIR, account, p), null);
-        if (c && c.scanned_at && (!last || c.scanned_at > last)) last = c.scanned_at;
+        const at = corpusScannedAt(store.corpusPath(DATA_DIR, account, p));
+        if (at && (!last || at > last)) last = at;
       }
       return send(res, 200, { state: 'idle', last_scan: last });
     }

@@ -240,7 +240,9 @@ single retention delete took 29 s. Nothing is deferred while
 Every hour the daemon runs `PRAGMA optimize` (planner statistics) and a
 `wal_checkpoint(TRUNCATE)` (PASSIVE when a reader still needs the log); the
 WAL is capped at 64 MiB (`journal_size_limit`). **Settings → Backup & restore
-→ Database storage** (root) shows the file size and reclaimable free space,
+→ Database storage** (root) shows the file size and reclaimable free space
+(read again every minute while on screen, and at once when a compaction is
+scheduled or withdrawn in another window),
 and offers two ways to run the one-time conversion to
 `auto_vacuum=INCREMENTAL`; nothing is deleted either way:
 

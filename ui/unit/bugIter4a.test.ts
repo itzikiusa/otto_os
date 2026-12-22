@@ -327,6 +327,7 @@ test('AccessGroups removeRole deletes the snapshotted preset even if roleId chan
     roleId: 'role-A',
     busy: false,
     roles: [{ id: 'role-B', name: 'B' }],
+    missed: false,
     error: '',
     destroyed: false,
     confirmer: { ask: () => ask.promise },

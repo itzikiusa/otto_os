@@ -9,6 +9,7 @@
   import FolderPicker from '../../lib/components/FolderPicker.svelte';
   import RestorePreviewPanel from './RestorePreviewPanel.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
+  import { usePagePoll } from '../../lib/pagePoll.svelte';
 
   let repoPath = $state('');
   let browsing = $state(false);
@@ -62,6 +63,22 @@
       useStatus(next); preview = null; exported = false; restorePreview = null;
     });
   }
+  let asking = false;
+  /** The repository on screen changed in a terminal: its branch line follows;
+   *  the preview, the message and any error stay. */
+  async function refresh(): Promise<boolean> {
+    if (!status || busy || browsing || asking || repoPath !== status.repo_path) return true;
+    const seq = generation;
+    const before = status;
+    try {
+      const next = await api.post<GitBackupStatus>('/state/git/status', { repo_path: before.repo_path });
+      if (seq !== generation || status !== before || busy || asking) return true;
+      status = next;
+      if (!next.remotes.includes(remote)) remote = next.remotes[0] ?? '';
+      return true;
+    } catch { return false; }
+  }
+  usePagePoll(refresh, 30_000);
   async function previewExport() {
     const seq = generation;
     preview = null; exported = false;
@@ -97,14 +114,17 @@
     const target = status;
     const destination = remote;
     // Pushing leaves this Mac: say where it goes and what is sent first.
-    if (
-      action === 'push' &&
-      !(await confirmer.ask(
-        `Push “${status.branch}” to the remote “${remote}”? This sends the branch’s full history — the Otto snapshot and any other commits in this repository — to everyone with access to that remote.`,
-        { title: 'Push backup branch', confirmLabel: 'Push', danger: false },
-      ))
-    )
-      return;
+    if (action === 'push') {
+      asking = true;
+      let ok = false;
+      try {
+        ok = await confirmer.ask(
+          `Push “${status.branch}” to the remote “${remote}”? This sends the branch’s full history — the Otto snapshot and any other commits in this repository — to everyone with access to that remote.`,
+          { title: 'Push backup branch', confirmLabel: 'Push', danger: false },
+        );
+      } finally { asking = false; }
+      if (!ok) return;
+    }
     if (seq !== generation || target !== status || destination !== remote || busy) return;
     await perform(action === 'fetch' ? 'fetch from the remote' : action === 'pull' ? 'pull from the remote' : 'push to the remote', async () => {
       const next = await api.post<{ status: GitBackupStatus }>('/state/git/sync', { repo_path: repoPath, expected_head: status!.head, action, remote });

@@ -15,16 +15,24 @@ use crate::state::ServerCtx;
 pub struct ReportQuery {
     #[serde(default)]
     pub refresh: bool,
+    /// The last measurement as it is, `null` when there is none: an open page
+    /// following a change must not start a new one.
+    #[serde(default)]
+    pub cached: bool,
 }
 
-/// `GET /admin/storage[?refresh=true]`.
+/// `GET /admin/storage[?refresh=true|?cached=true]`.
 pub async fn report(
     State(ctx): State<ServerCtx>,
     CurrentUser(user): CurrentUser,
     Query(q): Query<ReportQuery>,
-) -> ApiResult<Json<StorageReport>> {
+) -> ApiResult<Json<Option<StorageReport>>> {
     require_root(&user)?;
-    Ok(Json(otto_storage::report(&ctx, q.refresh).await?))
+    Ok(Json(if q.cached {
+        otto_storage::cached_report(&ctx).await?
+    } else {
+        Some(otto_storage::report(&ctx, q.refresh).await?)
+    }))
 }
 
 #[derive(Deserialize)]

@@ -1,4 +1,4 @@
-import type { Feature, Capability } from '../../lib/api/types';
+import type { Feature, Capability, WorkspaceRole } from '../../lib/api/types';
 
 export const FEATURE_LABELS: Record<Feature, string> = {
   agents: 'Agents', connections: 'Connections', database: 'Database',
@@ -17,3 +17,8 @@ export const FEATURE_LABELS: Record<Feature, string> = {
 // `Record<Feature, …>` type makes a new feature a compile error here instead.
 export const ALL_FEATURES = Object.keys(FEATURE_LABELS) as Feature[];
 export const CAP_OPTIONS: Capability[] = ['none', 'view', 'edit', 'admin'];
+
+/** Workspace roles in the order the matrix offers them, and their names. */
+export const roleOptions: (WorkspaceRole | 'none')[] = ['none', 'viewer', 'editor', 'admin'];
+export const ROLE_LABEL: Record<WorkspaceRole | 'none', string> = { none: 'None', viewer: 'Viewer', editor: 'Editor', admin: 'Admin' };
+export const CAP_LABEL: Record<Capability, string> = { none: 'None', view: 'View', edit: 'Edit', admin: 'Admin' };

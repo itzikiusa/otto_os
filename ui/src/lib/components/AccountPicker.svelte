@@ -7,6 +7,8 @@
   import { ws } from '../stores/workspace.svelte';
   import LazyTerminal from './LazyTerminal.svelte';
   import { loadErrorText } from '../loadError';
+  import { useResourceSync } from '../resourceSync.svelte';
+  import { usePagePoll } from '../pagePoll.svelte';
   let { provider, value = '', workspaceId, onchange, onchecked }: {
     onchecked?: (id: string, signedIn: boolean) => void;
     provider: string; value?: string; workspaceId: string; onchange: (id: string) => void;
@@ -29,18 +31,20 @@
     if (typeof actionSeq === 'number') ++actionSeq;
   });
   function cancelAccountLoad(): void { ++accountLoadSeq; }
-  async function loadAccounts(): Promise<void> {
+  /** `background`: no loading state, and a failed read keeps the list. */
+  async function loadAccounts(background = false): Promise<void> {
+    const quiet = background && !listLoading;
     const isDestroyed = () => typeof destroyed === 'boolean' && destroyed;
     const currentProvider = provider;
     const seq = ++accountLoadSeq;
-    listLoading = true;
-    listError = '';
+    if (!quiet) { listLoading = true; listError = ''; }
     try {
       const all = await api.get<ProviderAccount[]>('/auth/provider-accounts');
       if (isDestroyed() || seq !== accountLoadSeq || provider !== currentProvider) return;
       accounts = all.filter((a) => a.provider === currentProvider);
+      listError = '';
     } catch (e) {
-      if (!isDestroyed() && seq === accountLoadSeq && provider === currentProvider) listError = loadErrorText(e);
+      if (!quiet && !isDestroyed() && seq === accountLoadSeq && provider === currentProvider) listError = loadErrorText(e);
     } finally {
       if (!isDestroyed() && seq === accountLoadSeq) listLoading = false;
     }
@@ -53,6 +57,23 @@
     void loadAccounts();
     return cancelAccountLoad;
   });
+  useResourceSync({ kinds: ['provider_account'], refetch: () => (busy ? undefined : loadAccounts(true)) });
+  /** The CLI signs in inside its own terminal and tells nobody: while a sign-in
+   *  is awaited, ask (the daemon answers from a 15 s cache). */
+  async function followLogin(): Promise<boolean> {
+    const selected = value;
+    if (busy || !selected || status === 'Signed in' || !(loginSession || status === 'Sign-in required')) return true;
+    const seq = actionSeq;
+    try {
+      const result = await api.get<{signed_in: boolean}>(`/auth/provider-accounts/${encodeURIComponent(selected)}/status`);
+      if (destroyed || busy || seq !== actionSeq || value !== selected || !result.signed_in) return true;
+      status = 'Signed in';
+      onchecked?.(selected, true);
+      announce(status);
+      return true;
+    } catch { return false; }
+  }
+  usePagePoll(followLogin, 15_000);
   async function add() {
     if (busy) return;
     const isDestroyed = () => typeof destroyed === 'boolean' && destroyed;
@@ -132,7 +153,7 @@
     {/if}
   </div>
   {#if listLoading}<LoadState what="accounts" variant="compact" loading empty />{/if}
-  {#if listError}<p class="error" use:announceShown={{ text: listError, assertive: true }}>{listError} <button class="btn small" type="button" onclick={loadAccounts} disabled={listLoading}>Retry accounts</button></p>{/if}
+  {#if listError}<p class="error" use:announceShown={{ text: listError, assertive: true }}>{listError} <button class="btn small" type="button" onclick={() => void loadAccounts()} disabled={listLoading}>Retry accounts</button></p>{/if}
   {#if adding}
     <div class="actions">
       <input dir="auto" class="input" aria-label="Account label" placeholder="Personal, Work…" maxlength="80" bind:value={label} />

@@ -34,6 +34,8 @@
   import Icon from '../../lib/components/Icon.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { openMemoryReview } from './memoryReview/openMemoryReview';
+  import SavedElsewhere from './SavedElsewhere.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
 
   // ---------------------------------------------------------------------------
   // State
@@ -148,7 +150,14 @@
   $effect(() => guardUnsaved(() => dirty && !!editing, { what: 'the workspace context' }));
   let loadError = $state('');
 
+  /** The saved version as the daemon sent it, to tell whether it changed. */
+  let savedJson = '';
+  /** Saved elsewhere while this form has unsaved edits. */
+  let newer = $state.raw<WorkspaceContextConfig | null>(null);
+
   function accept(value: WorkspaceContextConfig) {
+    savedJson = JSON.stringify(value);
+    newer = null;
     cfg = { ...value, goal_md: value.goal_md ?? '', memory_md: value.memory_md ?? '', decisions_md: value.decisions_md ?? '', references: value.references ?? [], artifacts: value.artifacts ?? [], context_version: value.context_version ?? 0,
       // The daemon refuses a provider that isn't offered here, and an older
       // build stored one more (gemini): the next save drops it.
@@ -195,7 +204,7 @@
 
   async function load(id: string): Promise<void> {
     const request = ++generation;
-    loading = true; saving = false; cfg = null; error = ''; loadError = '';
+    loading = true; saving = false; cfg = null; error = ''; loadError = ''; newer = null;
     skillsError = ''; soulsError = '';
     skillsLoading = false; soulsLoading = false; skills = []; souls = [];
     materializing = null;
@@ -217,6 +226,26 @@
       if (request === generation && wsId === id) loading = false;
     }
   }
+
+  /** The context or the library changed elsewhere: read them again with no
+   *  loading state. An untouched form takes the saved version; unsaved edits
+   *  stay, and the newer version is offered. */
+  async function refresh(): Promise<void> {
+    const id = wsId;
+    if (!id || loading || saving) return;
+    if (!cfg) return load(id);
+    const request = generation;
+    const [cfgRes, skillsRes, soulsRes] = await Promise.allSettled([
+      contextApi.getWorkspaceContext(id), contextApi.listSkills(), contextApi.listSouls(),
+    ]);
+    if (request !== generation || wsId !== id || saving) return;
+    if (skillsRes.status === 'fulfilled') { skills = skillsRes.value; skillsError = ''; }
+    if (soulsRes.status === 'fulfilled') { souls = soulsRes.value; soulsError = ''; }
+    if (cfgRes.status === 'rejected' || JSON.stringify(cfgRes.value) === savedJson) return;
+    if (dirty && editing) newer = cfgRes.value;
+    else accept(cfgRes.value);
+  }
+  useResourceSync({ kinds: ['workspace_context', 'skill'], workspaceId: () => wsId, refetch: refresh });
 
   // ---------------------------------------------------------------------------
   // Skill selection helpers
@@ -321,6 +350,7 @@
     {/snippet}
   </PageHeader>
   <PageBody width="readable" onrefresh={wsId && !dirty && !loading && !saving ? () => load(wsId!) : undefined}>
+  {#if newer}<SavedElsewhere what="The workspace context" disabled={saving} onshow={() => { if (newer) { accept(newer); error = ''; } }} />{/if}
   <WorkspaceScope />
   <SectionIntro>Choose the context agents receive in this workspace. Muse has a separate sharing control for Threads.</SectionIntro>
 

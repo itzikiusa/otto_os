@@ -268,6 +268,10 @@ and users, deliberately bypassing the per-session owner gate. Each row
 **viewers** (attached `/ws/term` count). Rows are persisted sessions enriched with
 in-memory state (`live = is_live(id)`, `viewers = attached_count(id)`).
 
+The open list follows sessions as they start, change state and end. Viewer counts
+send no event, so the list is also read again every 60 seconds for root and every
+30 seconds for others while it is on screen. The rows you selected stay selected.
+
 Two destructive actions (single or bulk, with confirm), plus a "Remove all exited"
 sweep:
 

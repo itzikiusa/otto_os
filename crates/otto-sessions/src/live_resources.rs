@@ -33,6 +33,9 @@ pub enum RuleScope {
     /// The workspace in the path (viewers+); every client, id-less, when the
     /// route has no workspace segment.
     Path,
+    /// As `Path`, but never with an id: the list also holds objects some of
+    /// the workspace's viewers may not see.
+    PathNoId,
     /// Every client, id-less — the workspace list itself (a deleted or
     /// left workspace has no members to scope to).
     Global,
@@ -51,7 +54,7 @@ pub struct ResourceRule {
     pub scope: RuleScope,
 }
 
-use RuleScope::{Actor, Global, Path};
+use RuleScope::{Actor, Global, Path, PathNoId};
 
 /// The table. Keep each kind's routes to writes that change what its list or
 /// open view shows — not runs, tests, previews or remote side effects.
@@ -245,6 +248,7 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
             "/plugin-admin/{}",
             "/plugin-admin/{}/enable",
             "/plugin-admin/{}/disable",
+            "/plugins/{}/restart",
         ],
         scope: Path,
     },
@@ -336,6 +340,86 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
         routes: &["/name-themes", "/name-themes/active", "/name-themes/{}"],
         scope: Actor,
     },
+    ResourceRule {
+        kind: "channel",
+        routes: &[
+            "/workspaces/{}/integrations/{}",
+            "/workspaces/{}/integrations/seed-from-loom",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "slack_identity",
+        routes: &[
+            "/integrations/slack/me",
+            "/integrations/slack/me/{}",
+            "/integrations/slack/as-me-default",
+            "/workspaces/{}/integrations/slack/as-me-default",
+        ],
+        scope: Actor,
+    },
+    ResourceRule {
+        kind: "workspace_context",
+        routes: &["/workspaces/{}/context"],
+        scope: Path,
+    },
+    // A memory can be private to the person who saved it.
+    ResourceRule {
+        kind: "memory",
+        routes: &[
+            "/workspaces/{}/memories",
+            "/workspaces/{}/memories/{}",
+            "/workspaces/{}/memory/ingest-text",
+            "/workspaces/{}/memory/import-graph",
+            "/workspaces/{}/memory/import",
+            "/workspaces/{}/memory/merge",
+            "/workspaces/{}/memory/{}/state",
+            "/workspaces/{}/memory/{}/forget",
+            "/workspaces/{}/memory/{}/forget/undo",
+            "/workspaces/{}/memory/{}/split",
+            "/workspaces/{}/product/stories/{}/memory/ingest",
+        ],
+        scope: PathNoId,
+    },
+    ResourceRule {
+        kind: "provider_account",
+        routes: &["/auth/provider-accounts"],
+        scope: Actor,
+    },
+    ResourceRule {
+        kind: "share_link",
+        routes: &[
+            "/sessions/{}/share",
+            "/auth/shares/{}",
+            "/auth/shares/revoke-all",
+        ],
+        scope: Actor,
+    },
+    ResourceRule {
+        kind: "email_sender",
+        routes: &["/email-sender", "/email-sender/verify"],
+        scope: Actor,
+    },
+    ResourceRule {
+        kind: "phone",
+        routes: &[
+            "/phone/devices/{}",
+            "/phone/devices/revoke-all",
+            "/phone/device/me",
+            "/phone/serve",
+        ],
+        scope: Actor,
+    },
+    ResourceRule {
+        kind: "storage",
+        routes: &["/admin/storage/{}/retention"],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "database_storage",
+        routes: &["/admin/db/compact"],
+        scope: Path,
+    },
 ];
 
 fn is_param(seg: &str) -> bool {
@@ -422,7 +506,8 @@ pub fn changes_for(method: &Method, template: &str, path: &str) -> Vec<ResourceC
             let (workspace_id, id) = match r.scope {
                 Global => (None, None),
                 // Workspace-less: it reaches every client, so no id.
-                Path if workspace_id.is_none() => (None, None),
+                Path | PathNoId if workspace_id.is_none() => (None, None),
+                PathNoId => (workspace_id.clone(), None),
                 Path | Actor => (workspace_id.clone(), id.clone()),
             };
             ResourceChange {
@@ -571,6 +656,43 @@ mod tests {
     fn per_user_rules_keep_their_id() {
         let c = one(Method::DELETE, "/auth/tokens/{id}", "/auth/tokens/t1");
         assert_eq!((c.scope, c.id.as_deref()), (Actor, Some("t1")));
+    }
+
+    #[test]
+    fn a_list_with_private_rows_names_its_workspace_but_no_id() {
+        let c = one(
+            Method::POST,
+            "/api/v1/workspaces/{ws}/memory/{mid}/forget",
+            "/api/v1/workspaces/w1/memory/m1/forget",
+        );
+        assert_eq!(
+            (c.kind, c.workspace_id.as_deref(), c.id),
+            ("memory", Some("w1"), None)
+        );
+        let c = one(
+            Method::DELETE,
+            "/workspaces/{ws}/memories/{id}",
+            "/workspaces/w1/memories/m1",
+        );
+        assert_eq!((c.op, c.id), (ResourceOp::Deleted, None));
+    }
+
+    #[test]
+    fn a_persons_own_settings_reach_only_that_person() {
+        for (m, t, kind) in [
+            (Method::PUT, "/email-sender", "email_sender"),
+            (Method::POST, "/auth/provider-accounts", "provider_account"),
+            (Method::POST, "/auth/shares/revoke-all", "share_link"),
+            (Method::DELETE, "/phone/devices/{id}", "phone"),
+            (
+                Method::PUT,
+                "/workspaces/{id}/integrations/slack/as-me-default",
+                "slack_identity",
+            ),
+        ] {
+            let c = one(m, t, t);
+            assert_eq!((c.kind, c.scope), (kind, Actor), "{t}");
+        }
     }
 
     #[test]

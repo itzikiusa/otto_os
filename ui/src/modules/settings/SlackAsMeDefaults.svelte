@@ -9,6 +9,7 @@
   import { ws } from '../../lib/stores/workspace.svelte';
   import { toastError } from '../../lib/toastError';
   import { loadErrorText } from '../../lib/loadError';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
 
   interface Props {
     teams: SlackMeTeam[];
@@ -40,6 +41,18 @@
       .catch((e) => { if (active()) error = loadErrorText(e); });
     return () => { generation++; };
   });
+
+  /** Chosen in another window: replace what is shown without blanking it. */
+  async function refresh(): Promise<void> {
+    if (busy || (!cur && !error)) return;
+    const id = wsId;
+    const request = generation;
+    try {
+      const next = await api.get<SlackAsMeDefault>(url(id));
+      if (request === generation && id === wsId && !busy) { cur = next; error = ''; }
+    } catch { /* what is shown stays */ }
+  }
+  useResourceSync({ kinds: ['slack_identity'], refetch: refresh });
 
   async function save(level: 'global' | 'workspace', team: string): Promise<void> {
     const id = wsId;

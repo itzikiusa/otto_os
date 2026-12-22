@@ -7,7 +7,7 @@ function context() {
   const messages: string[] = [];
   const c = componentFunctions(new URL('../src/modules/settings/ContextSoul.svelte', import.meta.url),
     ['materialize', 'toggleAllSkills', 'load', 'retrySkills', 'retrySouls'], {
-      generation: 0, wsId: 'a', canMaterialize: true, materializing: null, cfg: null,
+      newer: null, generation: 0, wsId: 'a', canMaterialize: true, materializing: null, cfg: null,
       skills: [{ name: 'old' }], souls: [{ name: 'old' }], allSkills: true, selectedSkills: new Set(),
       skillsLoading: false, soulsLoading: false, skillsError: '', soulsError: '',
       loading: false, saving: false, error: '', loadError: '', accept() {}, loadErrorText: String,

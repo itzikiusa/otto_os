@@ -79,7 +79,7 @@ function gitBackup() {
   const requests: string[] = [];
   const c = componentFunctions(new URL('../src/modules/settings/GitBackup.svelte', import.meta.url),
     ['perform', 'sync', 'loadStatus', 'reset', 'chooseRepo', 'previewRestore', 'restoreSnapshot', 'previewExport', 'writeSnapshot'], {
-      busy: false, generation: 1, remote: 'origin', repoPath: '/repo', status: { branch: 'main', head: 'first' },
+      asking: false, busy: false, generation: 1, remote: 'origin', repoPath: '/repo', status: { branch: 'main', head: 'first' },
       restorePreview: { can_restore: true, preview_token: 'old' }, reviewed: true, conflicts: 'skip_existing',
       preview: { token: 'prior' }, exported: false, error: '', notice: '', browsing: false, loadErrorText: String,
       confirmer: { ask: async () => true },
