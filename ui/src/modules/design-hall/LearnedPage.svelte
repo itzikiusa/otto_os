@@ -31,6 +31,7 @@
   import { toasts } from '../../lib/toast.svelte';
   import { designBus } from '../../lib/events.svelte';
   import LearnedSync from './LearnedSync.svelte';
+  import { SignalLog } from './signalLog.svelte';
   import { api, ApiError } from '../../lib/api/client';
   import { downloadText } from '../../lib/components/exporters';
   import { qs } from '../../lib/api/design';
@@ -45,7 +46,7 @@
   import { approveRule, rejectRule, rollbackRule } from './assist/ruleActions';
   import {
     LEARNED_PAGES as PAGES, LEARNED_TABS as TABS, SIGNAL_KINDS as KINDS,
-    filterMemories, learnedFullTime, resolveLearnedSelection, signalActorLabel, signalWhenLabel, type SignalKindFilter,
+    filterMemories, learnedFullTime, resolveLearnedSelection, signalActorLabel, signalWhenLabel,
   } from './learnedHelpers';
   import { ListWindow } from '../../lib/listWindow.svelte';
   import EvidencePane from './assist/EvidencePane.svelte';
@@ -66,7 +67,7 @@
   let phase = $state<'loading' | 'ready' | 'error'>('loading');
   let error = $state<string | null>(null);
   let seq = 0;
-  async function load(): Promise<void> {
+  async function load(quiet = false): Promise<void> {
     const w = wsId;
     if (!w) return;
     const my = ++seq;
@@ -78,39 +79,15 @@
       phase = 'ready';
       error = null;
     } catch (e) {
-      if (my !== seq) return;
+      if (my !== seq || (quiet && learned)) return;
       error = loadErrorText(e);
       phase = learned ? 'ready' : 'error';
     }
   }
 
   // ── Signals (server-filtered log + ID-targeted evidence lookup) ─────────
-  const SIGNAL_PAGE = 100;
-  let kind = $state<SignalKindFilter>('');
-  let signals = $state.raw<DesignSignal[]>([]);
+  const log = new SignalLog(() => wsId);
   let evidenceSignals = $state.raw<Record<string, DesignSignal>>({});
-  let hasMoreSignals = $state(false);
-  let signalsLoaded = $state(false);
-  let sigLoading = $state(false);
-  let sigError = $state<string | null>(null);
-  let sigSeq = 0;
-  async function loadSignals(append = false): Promise<void> {
-    const w = wsId;
-    if (!w) return;
-    const my = ++sigSeq;
-    sigLoading = true;
-    try {
-      const s = await api.get<DesignSignal[]>(`/design/signals${qs({ workspace_id: w, kind: kind || undefined, limit: SIGNAL_PAGE, offset: append ? signals.length : 0 })}`);
-      if (my !== sigSeq || wsId !== w) return;
-      if (append) {
-        const seenIds = new Set(signals.map((p) => p.id));
-        signals = [...signals, ...s.filter((x) => !seenIds.has(x.id))];
-      } else signals = s;
-      hasMoreSignals = s.length >= SIGNAL_PAGE;
-      signalsLoaded = true;
-      sigError = null;
-    } catch (e) { if (my === sigSeq) sigError = loadErrorText(e); } finally { if (my === sigSeq) sigLoading = false; }
-  }
   async function loadEvidenceByIds(ids: string[]): Promise<void> {
     const w = wsId;
     if (!w || !ids.length) return;
@@ -119,15 +96,14 @@
       if (wsId === w && rows.length) evidenceSignals = { ...evidenceSignals, ...Object.fromEntries(rows.map((r) => [r.id, r])) };
     } catch { /* evidence list handles missing ids */ }
   }
-  const byId = $derived({ ...evidenceSignals, ...Object.fromEntries(signals.map((s) => [s.id, s])) } as Record<string, DesignSignal>);
-  const shownSignals = $derived(signals);
+  const byId = $derived({ ...evidenceSignals, ...Object.fromEntries(log.rows.map((s) => [s.id, s])) } as Record<string, DesignSignal>);
 
   // ── Memory ────────────────────────────────────────────────────────────────
   let memories = $state.raw<Memory[] | null>(null);
   let memError = $state<string | null>(null);
   let memQ = $state('');
   let memSeq = 0;
-  async function loadMemory(): Promise<void> {
+  async function loadMemory(quiet = false): Promise<void> {
     const w = wsId;
     if (!w) return;
     // Newest call for the CURRENT workspace wins: the old workspace's
@@ -140,7 +116,7 @@
       memories = rows;
       memError = null;
     } catch (e) {
-      if (!current()) return;
+      if (!current() || (quiet && memories)) return;
       memError =
         e instanceof ApiError && e.status === 403
           ? 'Design memory lives in Otto memory, which needs Product view access.'
@@ -150,18 +126,15 @@
   const shownMemories = $derived(filterMemories(memories, memQ));
   const sigLw = new ListWindow('tbody tr:not(.tw-spacer)', { min: 50, overscan: 12, rowH: 36 });
   const memLw = new ListWindow('tbody tr:not(.tw-spacer)', { min: 50, overscan: 12, rowH: 48 });
-  const sigWin = $derived(sigLw.range(shownSignals.length));
+  const sigWin = $derived(sigLw.range(log.rows.length));
   const memWin = $derived(memLw.range(shownMemories.length));
 
   $effect(() => {
     void wsId;
     untrack(() => {
       void load();
-      signals = [];
+      log.reset();
       evidenceSignals = {};
-      hasMoreSignals = false;
-      signalsLoaded = false;
-      sigError = null;
       memories = null;
       if (!library.loaded) void library.load();
     });
@@ -171,8 +144,8 @@
   });
   // Lazy-load paged signals when viewing the Signals tab, and fetch missing evidence IDs directly.
   $effect(() => {
-    void kind;
-    if (tab === 'signals' && wsId) untrack(() => void loadSignals());
+    void log.kind;
+    if (tab === 'signals' && wsId) untrack(() => void log.load());
   });
   $effect(() => {
     const sel = selection;
@@ -180,11 +153,9 @@
     const missing = sel.evidence.filter((id) => !byId[id]);
     if (missing.length) untrack(() => void loadEvidenceByIds(missing));
   });
-  // Quiet: what is shown stays until the new rows are here.
+  // Quiet: what is shown stays until the new rows are here, and when a read fails.
   async function reread(): Promise<void> {
-    if (tab === 'signals') void loadSignals();
-    else signalsLoaded = false;
-    await Promise.all([load(), tab === 'memory' ? loadMemory() : Promise.resolve()]);
+    await Promise.all([load(true), tab === 'memory' && loadMemory(true), tab === 'signals' && log.reread()]);
     if (tab !== 'memory') memories = null;
   }
   let seen = designBus.seq;
@@ -339,17 +310,17 @@
     <EmptyState variant="page" icon="bulb" title="Pick a workspace" body="Team rules are learned per workspace." />
   {:else if tab === 'signals'}
     <div class="filters" role="group" aria-label="Filter by kind">
-      <button class="pill-toggle" class:on={kind === ''} aria-pressed={kind === ''} onclick={() => (kind = '')}>All</button>
+      <button class="pill-toggle" class:on={log.kind === ''} aria-pressed={log.kind === ''} onclick={() => (log.kind = '')}>All</button>
       {#each KINDS as k (k)}
-        <button class="pill-toggle" class:on={kind === k} aria-pressed={kind === k} onclick={() => (kind = k)}>{signalKindLabel(k)}</button>
+        <button class="pill-toggle" class:on={log.kind === k} aria-pressed={log.kind === k} onclick={() => (log.kind = k)}>{signalKindLabel(k)}</button>
       {/each}
     </div>
-    {#if sigLoading && !signals.length}
+    {#if log.loading && !log.rows.length}
       <Skeleton rows={6} height={32} />
-    {:else if sigError}
-      <LoadState what="signals" error={sigError} empty onretry={() => void loadSignals()} />
-    {:else if shownSignals.length === 0}
-      <EmptyState variant="page" icon="bulb" title={kind ? `No “${signalKindLabel(kind)}” signals yet` : 'No signals yet'}
+    {:else if log.error}
+      <LoadState what="signals" error={log.error} empty onretry={() => void log.load()} />
+    {:else if log.rows.length === 0}
+      <EmptyState variant="page" icon="bulb" title={log.kind ? `No “${signalKindLabel(log.kind)}” signals yet` : 'No signals yet'}
         body="Applying or rejecting variants, fixes you accept, edits after an agent draft, approvals and shipping are captured here as signals." />
     {:else}
       <div class="table-wrap" {@attach sigLw.attach}>
@@ -359,7 +330,7 @@
           </thead>
           <tbody>
             {#if sigWin.top}<tr class="tw-spacer" aria-hidden="true"><td colspan="5" style:height="{sigWin.top}px"></td></tr>{/if}
-            {#each shownSignals.slice(sigWin.start, sigWin.end) as s (s.id)}
+            {#each log.rows.slice(sigWin.start, sigWin.end) as s (s.id)}
               <tr>
                 <td class="when" title={learnedFullTime(s.created_at)}>{whenLabel(s.created_at)} <span class="dim">· {rel(s.created_at)}</span></td>
                 <td><span class="kind tone-{signalTone(s.kind)}">{signalKindLabel(s.kind)}</span></td>
@@ -373,8 +344,8 @@
         </table>
       </div>
       <p class="foot dim">Signals store version references and short summaries — never design content. They stay on this Mac.</p>
-      {#if hasMoreSignals}
-        <button class="btn small ghost" disabled={sigLoading} onclick={() => void loadSignals(true)}>{sigLoading ? 'Loading signals…' : 'Load older signals'}</button>
+      {#if log.hasMore}
+        <button class="btn small ghost" disabled={log.loading} onclick={() => void log.load(true)}>{log.loading ? 'Loading signals…' : 'Load older signals'}</button>
       {/if}
     {/if}
   {:else if tab === 'memory'}

@@ -18,7 +18,9 @@
   import { nativeBrowser, nativeBrowserAvailable, type Rect } from '../../lib/nativeBrowser';
   import * as browserApi from '../../lib/api/browser';
   import type { BrowserCredential, BrowserInspectedElement, SimDevice } from '../../lib/api/types';
-  import TabStrip from './TabStrip.svelte'; import BrowserSync from './BrowserSync.svelte';
+  import TabStrip from './TabStrip.svelte';
+  import BrowserSync from './BrowserSync.svelte';
+  import { SavedLogins } from './savedLogins.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import CustomizeViewButton from '../../lib/components/CustomizeViewButton.svelte';
   import { browserView, opensNewTabLive } from './browserView';
@@ -368,30 +370,17 @@
   // native tab via `browser_eval` and NEVER submits. The key shows only when a
   // stored credential matches the host, the page has a password field now,
   // and it isn't plain http on a non-loopback host.
-  let credentials: BrowserCredential[] = $state.raw([]);
-  let credsRev = $state(0), credsWs: string | null = null;
-  $effect(() => {
-    const id = ws.currentId; void credsRev;
-    if (credsWs !== id) credentials = []; // never a previous workspace's accounts
-    if (!(credsWs = id) || !nativeBrowserAvailable) return; // autofill is native-only
-    let aborted = false;
-    void browserApi
-      .listCredentials(id)
-      .then((c) => {
-        if (!aborted && ws.currentId === id) credentials = c;
-      })
-      .catch(() => {}); // a failed read keeps what this workspace had
-    return () => {
-      aborted = true;
-    };
-  });
+  const logins = new SavedLogins();
+  // Autofill is native-only.
+  const readLogins = (): void => void logins.read(nativeBrowserAvailable ? ws.currentId : null);
+  $effect(() => { void ws.currentId; untrack(readLogins); });
 
   const matchedCredentials = $derived.by(() => {
     const tab = activeLive;
     if (!tab) return [] as BrowserCredential[];
     const host = hostOf(tab.url);
     if (!host || !fillAllowedForUrl(tab.url)) return [] as BrowserCredential[];
-    return credentials.filter((c) => matchDomain(host, c.domain));
+    return logins.rows.filter((c) => matchDomain(host, c.domain));
   });
   const matchedCredential = $derived(matchedCredentials[0] ?? null);
 
@@ -809,9 +798,9 @@
 
 {/snippet}
 
-<BrowserSync oncredentials={() => (credsRev += 1)} />
+<BrowserSync oncredentials={() => readLogins()} />
 {#if showCredentials && ws.currentId}
-  <Modal title="Site credentials" width={640} onclose={() => { showCredentials = false; const id = ws.currentId; if (id) void browserApi.listCredentials(id).then(c => { if (ws.currentId === id) credentials = c; }).catch(() => {}); }}>
+  <Modal title="Site credentials" width={640} onclose={() => { showCredentials = false; readLogins(); }}>
     <LazyMount lazy={CredentialsPanel} what="site credentials" variant="panel" props={{ workspaceId: ws.currentId }} />
   </Modal>
 {/if}
