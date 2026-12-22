@@ -4,7 +4,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { componentFunctions } from './componentFunctions.ts';
-import { loadSource } from './sourceHarness.ts';
+import { importRunes, svelteClient } from './runesHarness.ts';
+import { deferred, loadSource } from './sourceHarness.ts';
 
 const day = (d: string) => ({ kind: 'daily', period_start: d, period_end: d, html_path: `/r/${d}.html`, summary: '', created_at: `${d}T01:00:00Z` });
 const KEY = 'daily:20261123_20261123';
@@ -45,6 +46,85 @@ test('a failed refresh keeps the reports and the schedule', async () => {
   assert.equal(store.reports.length, 1);
   assert.equal(store.loadError, null);
   assert.equal(store.schedule.daily, true);
+});
+
+test('a failed refresh says so to the poll, which then backs off', async () => {
+  let down = '';
+  const answer = <T>(name: string, v: T) => async () => { if (down === name) throw new Error('offline'); return v; };
+  const { store } = fixture({ listReports: answer('reports', [day('2026-11-23')]), getConfig: answer('config', { daily: true }) });
+  await store.load();
+  assert.equal(await store.follow(null), true);
+  for (down of ['reports', 'config']) assert.equal(await store.follow(null), false, down);
+  down = '';
+  assert.equal(await store.follow(null), true);
+  let run: (() => unknown) | undefined;
+  const { useInsightsLive } = loadSource(new URL('../src/modules/insights/insightsLive.svelte.ts', import.meta.url), {
+    '../../lib/live': { liveQuery: (o: { run: () => unknown }) => { run = o.run; return { stop() {} }; } },
+    '../../lib/pageActive.svelte': { usePageActive: () => () => true },
+    '../../lib/resourceSync.svelte': { useResourceSync() {} },
+  }, { $effect: (fn: () => void) => fn() }, { relative: true });
+  useInsightsLive(async () => false);
+  assert.equal(await run!(), false, 'handed on to the poll');
+});
+
+test('a refresh keeps an unchanged report the same object, and replaces a rewritten one', async () => {
+  let reports = [day('2026-11-24'), day('2026-11-23')];
+  const { store } = fixture({ listReports: async () => reports.map((r) => ({ ...r })) });
+  await store.load();
+  const [newer, older] = store.reports;
+  reports = [{ ...reports[0], created_at: '2026-11-25T09:00:00Z' }, reports[1]];
+  await store.follow(null);
+  assert.equal(store.reports[1], older);
+  assert.notEqual(store.reports[0], newer);
+  assert.equal(store.reports[0].created_at, '2026-11-25T09:00:00Z');
+});
+
+test('a ledger row opened in a report stays open when the report is read again', async () => {
+  type Rows = { has(i: number): boolean; toggle(i: number): void };
+  const { useLedgerRows } = await importRunes<{ useLedgerRows: (r: () => object) => Rows }>(new URL('../src/modules/insights/ledgerRows.svelte.ts', import.meta.url));
+  const $ = await svelteClient();
+  const report = $.state(day('2026-11-23'));
+  let rows!: Rows;
+  const stop = $.effectRoot(() => { rows = useLedgerRows(() => $.get(report)); });
+  $.flushSync();
+  rows.toggle(2);
+  $.flushSync();
+  $.set(report, { ...day('2026-11-23'), created_at: '2026-11-25T09:00:00Z' });
+  $.flushSync();
+  assert.equal(rows.has(2), true);
+  $.set(report, day('2026-11-24'));
+  $.flushSync();
+  assert.equal(rows.has(2), false, 'another report starts closed');
+  stop();
+});
+
+const archive = (n: number, skip = 0) => Array.from({ length: n }, (_, i) => day(new Date(Date.UTC(2026, 10, 23) - (i + skip) * 86_400_000).toISOString().slice(0, 10)));
+
+test('a refresh during "Load older" lets the older page land', async () => {
+  for (const cueFirst of [false, true]) {
+    const older = deferred<object[]>();
+    const head = deferred<object[]>();
+    let first = true;
+    const { store } = fixture({ listReports: (offset?: number) => {
+      if (offset) return older.promise;
+      if (first) { first = false; return Promise.resolve(archive(200)); }
+      return head.promise;
+    } });
+    await store.load();
+    let paging: Promise<void>;
+    let refresh: Promise<boolean>;
+    if (cueFirst) { refresh = store.follow(null); paging = store.loadOlderReports(200, 200); }
+    else { paging = store.loadOlderReports(200, 200); refresh = store.follow(null); }
+    head.resolve([day('2026-11-24'), ...archive(199)]);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(store.loadingMore, true, 'still loading older reports');
+    // The archive had already grown by one when this page was cut.
+    older.resolve(archive(50, 199));
+    await Promise.all([paging, refresh]);
+    assert.equal(store.loadingMore, false);
+    assert.equal(store.reports.length, 250, 'both the new report and the older page');
+    assert.equal(store.archiveOffset, 250, 'the next page starts right after');
+  }
 });
 
 test('a schedule changed elsewhere shows on the page', async () => {
@@ -107,7 +187,7 @@ test('an older report opened from a link stays open while the list refreshes', a
 function settings(state: Record<string, unknown>, next: object | Error) {
   return componentFunctions(new URL('../src/modules/settings/InsightsSettings.svelte', import.meta.url), ['followSaved'], {
     cfg: { daily: false, provider: 'claude', model: '' }, modelDraft: '', saving: false, queuedAgent: null, failedAgent: null, modelSaveTimer: null,
-    recheck: false, destroyed: false, load() {},
+    agentChanged: false, recheck: false, destroyed: false, load() {},
     insightsApi: { getConfig: async () => { if (next instanceof Error) throw next; return next; } }, ...state,
   });
 }
@@ -121,13 +201,43 @@ test('Settings shows a schedule and report agent changed elsewhere', async () =>
 });
 
 test('Settings leaves an edit in progress alone and reads afterwards', async () => {
-  for (const busy of [{ saving: true }, { queuedAgent: { model: 'x' } }, { failedAgent: { model: 'x' } }, { modelSaveTimer: 1 }]) {
+  for (const busy of [{ saving: true }, { queuedAgent: { model: 'x' } }, { modelSaveTimer: 1 }]) {
     const s = settings({ modelDraft: 'typing', ...busy }, { daily: true, provider: 'codex', model: 'gpt' });
     await s.followSaved();
     assert.equal(s.modelDraft, 'typing');
     assert.equal(s.cfg.daily, false);
     assert.equal(s.recheck, true);
   }
+});
+
+test('Settings shows a change made elsewhere under a report agent that waits for Retry', async () => {
+  const failedAgent = { provider: 'claude', model: 'mine' };
+  const s = settings({ modelDraft: 'mine', failedAgent }, { daily: true, provider: 'claude', model: '' });
+  await s.followSaved();
+  assert.equal(s.cfg.daily, true, 'the schedule is the saved one: Retry sends it back unchanged');
+  assert.equal(s.failedAgent, failedAgent);
+  assert.equal(s.modelDraft, 'mine');
+  assert.equal(s.recheck, false);
+  assert.equal(s.agentChanged, false);
+
+  const other = settings({ modelDraft: 'mine', failedAgent }, { daily: true, provider: 'codex', model: 'gpt' });
+  await other.followSaved();
+  assert.equal(other.modelDraft, 'mine');
+  assert.equal(other.agentChanged, true, 'Retry would replace an agent saved elsewhere: say so');
+});
+
+test('Retry sends the unsaved report agent on top of the schedule saved elsewhere', async () => {
+  const sent: object[] = [];
+  const s = componentFunctions(new URL('../src/modules/settings/InsightsSettings.svelte', import.meta.url), ['followSaved', 'retryAgent', 'saveAgent', 'drainQueuedAgent'], {
+    cfg: { daily: false, provider: 'claude', model: '' }, modelDraft: 'mine', saving: false, queuedAgent: null, failedAgent: { provider: 'claude', model: 'mine' },
+    modelSaveTimer: null, agentChanged: false, agentSaveError: 'offline', recheck: false, destroyed: false, load() {}, flashSaved() {}, toastError: assert.fail,
+    insightsApi: { getConfig: async () => ({ daily: true, provider: 'codex', model: 'gpt' }), putConfig: async (c: object) => { sent.push(c); return c; } },
+  });
+  await s.followSaved();
+  await s.retryAgent();
+  assert.deepEqual({ ...sent[0] }, { daily: true, provider: 'claude', model: 'mine' });
+  assert.equal(s.agentChanged, false);
+  assert.equal(s.agentSaveError, '');
 });
 
 test('Settings keeps what it shows when the read fails', async () => {

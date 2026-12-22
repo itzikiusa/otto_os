@@ -214,7 +214,9 @@ schedule or in another window shows as running, and its report joins the list
 when it is published. It never changes the report you are reading or your
 filter. The page and **Settings → Insights** also follow the schedule when it is
 changed elsewhere; a provider or model edit that is still being saved is left
-alone.
+alone. One that couldn’t be saved stays for **Retry**, which keeps the schedule
+as it is saved now; if another report agent was saved meanwhile, a line under
+the error says so.
 
 ### Caching & idempotency
 
