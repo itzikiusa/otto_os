@@ -75,15 +75,14 @@ test('`current` marks exactly one row as this page, for each of the three pages'
   }
 });
 
-test('every Automate page passes its own `current`, opens the chooser on its empty state and keeps it in the header', () => {
-  for (const [file, current, header] of [
-    ['scheduled-tasks/ScheduledTasksPage', 'scheduled-tasks', 'scheduled-tasks/ScheduledTasksHeader'],
-    ['personal-agents/PersonalAgentsPage', 'personal-agents', 'personal-agents/PersonalAgentsPage'],
-    ['workflows/WorkflowsPage', 'workflows', 'workflows/WorkflowsPage'],
+// The header entry (ⓘ, or the same chooser from ⋯) is driven in e2e/desktop-automate-chooser.spec.ts.
+test('every Automate page passes its own `current` and opens the chooser on its empty state', () => {
+  for (const [file, current] of [
+    ['scheduled-tasks/ScheduledTasksPage', 'scheduled-tasks'],
+    ['personal-agents/PersonalAgentsPage', 'personal-agents'],
+    ['workflows/WorkflowsPage', 'workflows'],
   ]) {
     const page = src(`../src/modules/${file}.svelte`);
-    // The ⓘ button, or the same chooser as a sheet from the header's ⋯.
-    assert.match(src(`../src/modules/${header}.svelte`), new RegExp(`<AutomateGuide(Button|Sheet) current="${current}"`), `${file} header must carry the chooser`);
     assert.match(page, new RegExp(`<AutomateGuide current="${current}" open />`), `${file} empty state shows the chooser open`);
     assert.doesNotMatch(page, new RegExp(`<AutomateGuide current="(?!${current}")`), `${file} passes no other current`);
   }

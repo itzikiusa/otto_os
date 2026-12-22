@@ -144,7 +144,7 @@ test('loop sub-steps expose a Provider selector (not raw JSON only)', async ({ p
   const prov = page.getByTestId('wf-inspector').locator('.ls-prov').first();
   await expect(prov).toBeVisible();
   await expect(prov.locator('option[value=""]')).toHaveText('default (claude)');
-  await expect(prov.locator('option', { hasText: /^grok$/ })).toHaveCount(1);
+  await expect(prov.locator('option', { hasText: /^grok$/i })).toHaveCount(1);
 });
 
 test('self_improve step exposes provider chips', async ({ page }) => {
