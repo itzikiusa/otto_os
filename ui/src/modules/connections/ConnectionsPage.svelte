@@ -444,7 +444,7 @@
       { label: 'Kafka cluster…', icon: engineGlyph('kafka'), action: () => (clusterForm = { cluster: null }) },
       { separator: true },
       { label: 'New section…', icon: 'folder', action: () => void showPrompt({ action: 'create' }) },
-    ]);
+    ], { wide: true });
   }
 
   $effect(() =>

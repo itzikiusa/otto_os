@@ -156,7 +156,7 @@
   <p>Otto also sets OTTO_TUNNEL_&lt;NAME&gt;_HOST and _PORT. TLS server names and topology discovery may need application configuration.</p>
   {#if editing}<label class="archive"><input type="checkbox" bind:checked={archived} disabled={busy} />Archived (unavailable for new launches)</label>{/if}
   {#if error}<p class="error">{error}</p>{/if}
-  <div class="profiles"><button class="btn small primary" type="button" disabled={busy || connectionsLoading || !!connectionsError || !name.trim() || !sshId || invalidEndpoints} onclick={save}>{busy ? 'Saving…' : 'Save network profile'}</button>
+  <div class="profiles"><button class="btn small primary" type="button" disabled={busy || connectionsLoading || !!connectionsError || !name.trim() || !sshId || invalidEndpoints} title={!name.trim() ? 'Enter a profile name first' : !sshId ? 'Choose an SSH connection first' : invalidEndpoints ? 'Complete every endpoint first' : undefined} onclick={save}>{busy ? 'Saving…' : 'Save network profile'}</button>
   {#if editing}<button class="btn small" type="button" disabled={busy} onclick={() => void reloadSaved()}>Refresh saved profile</button>{/if}
   <button class="btn small" type="button" disabled={busy} onclick={() => void edit(null)}>Cancel edits</button></div>
 </div>
@@ -168,7 +168,9 @@
   fieldset { display: grid; gap: 8px; min-width: 0; margin: 0; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-s); }
   legend { padding-inline: 4px; font-size: var(--fs-s); font-weight: 600; }
   .endpoint-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(160px, 100%), 1fr)); gap: 8px 12px; min-width: 0; }
-  input, select { min-width: 0; width: 100%; box-sizing: border-box; padding: 6px 8px; color: var(--text); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-s); font-size: var(--fs-s); }
+  input, select { min-width: 0; width: 100%; box-sizing: border-box; padding: 6px 8px; color: var(--text); background: var(--surface-2); border: 1px solid var(--control-border); border-radius: var(--radius-s); font-size: var(--fs-s); }
+  /* WebKit drops a native select's padding: only `height` lines it up. */
+  select { height: 30px; }
   .profiles { display: flex; flex-wrap: wrap; gap: 8px; }
   .profiles button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
   .remove-endpoint { justify-self: start; }
@@ -178,5 +180,6 @@
   .error { color: var(--danger); }
   @media (max-width: 640px) {
     input, select, button { min-height: 36px; }
+    select { height: 36px; }
   }
 </style>

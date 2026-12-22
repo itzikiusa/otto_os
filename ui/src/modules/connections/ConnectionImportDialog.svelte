@@ -424,6 +424,7 @@
               class="tool"
               class:present={s.present}
               disabled={!s.present}
+              title={s.present ? undefined : `${s.label} has no saved connections in its usual place. Use an exported file instead.`}
               onclick={() => void pick(s)}
               aria-label={s.present
                 ? (s.count != null ? `${s.label} — ${s.count} connections found` : `${s.label} — found on this machine`)
@@ -594,16 +595,16 @@
                     <Icon name={c.kind ? kindIcons[c.kind] : 'plug'} size={13} />
                   </span>
                   <span class="row-main">
-                    <span class="row-name ellipsis">{c.name}</span>
+                    <span class="row-name ellipsis" title={c.name}>{c.name}</span>
                     {#if summarizeParsedConnection(c) || (keepFolders && c.folder)}
-                      <span class="row-desc mono ellipsis">{keepFolders && c.folder ? `${c.folder} · ` : ''}{summarizeParsedConnection(c)}</span>
+                      <span class="row-desc mono ellipsis" title={summarizeParsedConnection(c)}>{keepFolders && c.folder ? `${c.folder} · ` : ''}{summarizeParsedConnection(c)}</span>
                     {/if}
                   </span>
                   {#if c.supported}
                     <select aria-label={`Action for ${c.name}`} bind:value={actions[i]} disabled={!keep[i] || creating}>
                       <option value="create">Create new</option>
                       <option value="skip">Skip</option>
-                      <option value="update" disabled={!hasUpdateTargets}>Update existing</option>
+                      <option value="update" disabled={!hasUpdateTargets}>{hasUpdateTargets ? 'Update existing' : 'Update existing (none of this kind)'}</option>
                     </select>
                     {#if actions[i] === 'create'}
                       <select class="env-select" class:prod={envs[i] === 'prod'} aria-label={`Environment for ${c.name}`} bind:value={envs[i]} disabled={!keep[i] || creating}>
