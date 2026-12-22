@@ -284,17 +284,12 @@
     const generation = ++reviewGeneration;
     loading = true;
     loadError = null;
-    pollCount = 0;
-    pollStale = false;
     editingBody = {}; newerRun = false;
     diffExpanded = {};
     historyExpanded = {};
     actionBusy = {};
     cancelPendingPostConfirm();
-    resetSnippets();
-    mergeReadiness = null;
-    readinessError = null;
-    triage = null;
+    resetRunState();
     try {
       const runs = await api.get<Review[]>(`/repos/${encodeURIComponent(rid)}/prs/${num}/reviews`);
       if (disposed || generation !== reviewGeneration) return;
@@ -324,6 +319,7 @@
     }
   }
 
+  /** Forget what belongs to one run: its poll, snippets, readiness and triage. */
   function resetRunState(): void {
     pollCount = 0;
     pollStale = false;

@@ -15,7 +15,7 @@ import { layout, type Axis } from './splitLayout.svelte';
 import { MAX_PANES, LS_PANES, keepPane, parseTabRefs, sessionRef, storeTabs, type PaneKind, type PaneRef } from './splitLayout';
 import { isEmbedded } from '../desktop';
 import { SCRATCH_WORKSPACE_ID, sessionVerbsApply } from './sessionScope';
-import type { WorkspaceBootPrefetch } from './workspaceBootPrefetch';
+import type { BootSessions, WorkspaceBootPrefetch } from './workspaceBootPrefetch';
 import { runtimeFlagged } from './runtimeAttention.svelte';
 import { runtimeWorking } from './runtimeWorking.svelte';
 import { agentsChange, applyStatusPatches, canDropExited, mergeWorkspaceDiscovery, patchSessionIn, recordSessionChange, replaySessionChanges, staleStatusIds, statusEnds, waitingChange, withStatusSource, type SessionChange, type SessionUpdates, type StatusPatch } from './sessionPatch';
@@ -38,14 +38,6 @@ const EXITED_BACKGROUND_GRACE_MS = 30_000;
 // window's label so two windows never clobber each other's workspace/tabs/view.
 // The main window keeps the legacy unprefixed keys.
 const LS_CURRENT = 'otto_workspace';
-
-/** Boot-time shown-list requests for the saved workspace (perf G3). */
-interface BootSessions {
-  updates: SessionUpdates;
-  key: string;
-  own: Promise<Session[]>;
-  scratch: Promise<Session[]>;
-}
 const LS_TABS = 'otto_tabs_'; // + workspace id
 // App-wide (deliberately NOT winKey-namespaced): whether the sidebar lists
 // sessions from every workspace, grouped by workspace, instead of only the
@@ -1929,13 +1921,14 @@ class WorkspaceStore {
     return 'save';
   }
 
-  /** Patch one session in whichever list holds it; a list without it (or an
-   *  unchanged patch) keeps its identity, so nothing downstream re-runs. */
+  /** Take a changed field an event names, also into a list read still on its way. */
   private changeSession(id: Id, change: Partial<Session>): void {
     this.recordListUpdate(id, change);
     this.patchSession(id, (s) => ('title' in change && s.title === change.title ? s : { ...s, ...change }));
   }
 
+  /** Patch one session in whichever list holds it; a list without it (or an
+   *  unchanged patch) keeps its identity, so nothing downstream re-runs. */
   private patchSession(id: Id, patch: (s: Session) => Session): void {
     const mine = patchSessionIn(this.sessions, id, patch);
     if (mine !== this.sessions) this.sessions = mine;

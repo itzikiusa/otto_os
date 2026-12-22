@@ -130,13 +130,7 @@
   }
 
   async function copyDdl(): Promise<void> {
-    if (!detail?.ddl) return;
-    try {
-      await copyTextOrThrow(detail.ddl);
-      toasts.success('Copied DDL');
-    } catch {
-      toasts.error('Couldn’t copy', 'Select the text and copy it manually.');
-    }
+    if (detail?.ddl) await copyNotify(detail.ddl, 'DDL');
   }
 
   function explain(): void {

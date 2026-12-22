@@ -20,7 +20,6 @@
   import { listTurns, startAssist as startTurn } from '../assist/api';
   import { designAssistBus } from '../../../lib/events.svelte';
   import { loadErrorText as errText } from '../../../lib/loadError';
-  import { useResourceSync } from '../../../lib/resourceSync.svelte';
   import type {
     CommentPin3d,
     DesignArtifact,
@@ -80,6 +79,7 @@
   import { openArtifact } from '../nav';
   import { library } from '../library.svelte';
   import { createStore } from '../create/createStore.svelte';
+  import { useMediaJobs } from '../create/mediaJobs.svelte';
   import { policyLabel, type LinkRow } from '../model';
   import { turnOutcome, type AssistSelection } from '../assist/model';
 
@@ -375,11 +375,7 @@
   const genCtx = $derived<Gen3dContext>({ cloudKeys: {}, canEdit: !readonly, busy: !!agent, dirty });
   let genKind = $state<Gen3dKind | null>(null);
   const active3dJob = $derived(createStore.activeJobForArtifact(artifact.id));
-  $effect(() => {
-    const wid = artifact.workspace_id;
-    untrack(() => void createStore.resume(wid));
-  });
-  useResourceSync({ kinds: ['media_job'], refetch: () => createStore.resume(artifact.workspace_id) }); // started elsewhere
+  useMediaJobs(() => artifact.workspace_id);
 
   async function startAssist(prompt: string, mode: 'generate' | 'refine', label: string): Promise<void> {
     try {

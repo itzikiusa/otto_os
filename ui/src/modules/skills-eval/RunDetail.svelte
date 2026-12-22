@@ -42,6 +42,7 @@
     runSignature,
     scoreTone,
     skillContent,
+    toggle,
     triggerSkillDownload,
     unifiedDiffLineClass,
     valKey,
@@ -214,13 +215,6 @@
     })();
     pollInFlight = task;
     return task;
-  }
-
-  function toggle(set: Set<string>, key: string): Set<string> {
-    const next = new Set(set);
-    if (next.has(key)) next.delete(key);
-    else next.add(key);
-    return next;
   }
 
   function regression(idx: number) {

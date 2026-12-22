@@ -51,6 +51,7 @@ test('an item opened by link, with no list loaded, follows its events', async ()
   let gets = 0;
   const live: { fn?: (ev: Record<string, unknown>) => void } = {};
   const f = store({ getFactoryItem: async () => item('a', ++gets) }, live);
+  f.watch('a');
   await f.loadItem('a');
   live.fn!({ type: 'factory_item_updated', workspace_id: 'w', item_id: 'other', rev: 9, deleted: false });
   await flush();
@@ -60,6 +61,28 @@ test('an item opened by link, with no list loaded, follows its events', async ()
   assert.equal(f.details.a.rev, 2);
   live.fn!({ type: 'factory_item_updated', workspace_id: 'w', item_id: 'a', rev: 3, deleted: true });
   assert.equal(f.details.a, undefined);
+});
+
+test('the item page follows the item it shows, and lets go of it when it leaves', async () => {
+  const { flush: effects, initComponent, reactive } = await import('./componentInit.ts');
+  const watched: string[] = [];
+  const props = reactive({ id: 'a', onback() {} });
+  const page = initComponent('modules/factory/FactoryItemPage.svelte', {
+    props,
+    imports: {
+      'modules/factory/factoryStore.svelte': { factory: {
+        details: {}, detailErrors: {}, gone: {}, slots: {}, loadItem: async () => null,
+        watch: (id: string) => { watched.push(id); return () => { watched.splice(watched.indexOf(id), 1); }; },
+      } },
+      'lib/live': { liveQuery: () => ({ stop() {} }) },
+    },
+  });
+  assert.deepEqual(watched, ['a']);
+  props.id = 'b';
+  effects();
+  assert.deepEqual(watched, ['b'], 'the page went to another item');
+  page.destroy();
+  assert.deepEqual(watched, []);
 });
 
 test('the pull request state follows its Git host', async () => {

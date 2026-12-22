@@ -19,7 +19,8 @@
   import { ui } from '../../lib/stores/ui.svelte';
   import { renderD2 } from '../canvas/d2';
   import OpenApiView from './OpenApiView.svelte';
-  import { RICH_TEXT_MAX, vault } from './vault.svelte';
+  import { vault } from './vault.svelte';
+  import { RICH_TEXT_MAX } from './vaultFileRead';
 
   const path = $derived(vault.filePath ?? '');
   const parts = $derived(path ? path.split('/') : []);

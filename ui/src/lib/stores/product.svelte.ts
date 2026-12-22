@@ -65,15 +65,9 @@ import type {
   BlenderJob,
 } from '../api/types/product-studio';
 import { announceModule } from '../lazyModule';
-import { buildTree, mergeRead, storyWorkspaceId, toBase64Async, type TreeNode } from './productHelpers';
+import { buildTree, CONTENT_SAVE_DEBOUNCE_MS, mergeRead, storyWorkspaceId, toBase64Async, type SaveState, type TreeNode } from './productHelpers';
 
-export { buildTree, storyWorkspaceId, toBase64, toBase64Async, type TreeNode } from './productHelpers';
-
-/** Autosave state of one design artifact (design §4.1 status line). */
-export type SaveState = 'saved' | 'dirty' | 'saving' | 'error' | 'conflict';
-
-/** Autosave debounce for `PUT /product/attachments/{aid}/content` (§4.1). */
-export const CONTENT_SAVE_DEBOUNCE_MS = 600;
+export { buildTree, CONTENT_SAVE_DEBOUNCE_MS, storyWorkspaceId, toBase64, toBase64Async, type SaveState, type TreeNode } from './productHelpers';
 
 class ProductStore {
   // ── Story list ─────────────────────────────────────────────────────────────
