@@ -365,7 +365,7 @@
         onaction={() => (ui.newWorkspaceOpen = true)} />
     {:else if tab === 'runs' && error && !workflows.length}
       <!-- Without its workflows the inbox would claim "No workflows yet". -->
-      <div class="read-col"><LoadState what="workflows" variant="page" {error} onretry={() => void load()} /></div>
+      <div class="read-col"><LoadState what="workflows" variant="page" empty {error} onretry={() => void load()} /></div>
     {:else if tab === 'runs'}
       {#key ws.currentId}
         <RunsInbox definitionsLoading={loading && !workflows.length} workspaceId={ws.currentId} active={ws.activeWorkflowRuns} workflows={workflows} refreshKey={runsRefreshTick}

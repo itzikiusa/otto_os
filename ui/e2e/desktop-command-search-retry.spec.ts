@@ -49,10 +49,13 @@ for (const mode of ['auto', 'hidden', 'window', 'compact']) {
       localStorage.setItem('otto_firstrun_dismissed', '1');
       localStorage.setItem('otto_orch_fallback', '0');
     }, { mode, workspace });
+    // Reads repeat a 503 by themselves right after boot: fail until Retry.
+    let failing = true;
     let calls = 0;
     await page.route('**/workspaces/*/search?*', route => {
       const q = new URL(route.request().url()).searchParams.get('q');
-      if (!calls++) return route.fulfill({ status: 503, json: { code: 'unavailable', message: 'Temporarily unavailable' } });
+      if (failing) return route.fulfill({ status: 503, json: { code: 'unavailable', message: 'Temporarily unavailable' } });
+      calls++;
       return route.fulfill({ json: Array.from({ length: 7 }, (_, i) =>
         ({ id: 'row-' + i, kind: 'story', title: q + ' story ' + i, actions: ['open'] })) });
     });
@@ -73,6 +76,7 @@ for (const mode of ['auto', 'hidden', 'window', 'compact']) {
     const retry = page.getByRole('button', { name: 'Retry', exact: true });
     await expectFullyInViewport(page, retry);
     await taskEvidence(page, mode + '-retry');
+    failing = false;
     await retry.click();
     await expect(input).toBeFocused();
     const list = page.locator(sheet ? '#pal-listbox' : '#fb-listbox');
@@ -102,6 +106,6 @@ for (const mode of ['auto', 'hidden', 'window', 'compact']) {
     await input.fill('different-work');
     await expect(list).not.toContainText('sample-task-search story 0');
     await expect(list).toContainText('different-work story 0');
-    expect(calls).toBe(3);
+    expect(calls).toBe(2);
   });
 }

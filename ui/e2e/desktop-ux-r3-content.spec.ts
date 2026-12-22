@@ -1,6 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { apiCtx, seedWorkspace, seedVaultDir } from './seed';
-import { openPage, expectNoHorizontalOverflow, expectFullyInViewport, snipAnnotatedPng } from './helpers';
+import { openPage, expectNoHorizontalOverflow, expectFullyInViewport, snipAnnotatedPng, readerOnly } from './helpers';
 // The Canvas tests cover the unmounted Canvas page (skipped, CANVAS_PAGE_RETIRED); the
 // Product template test drives the classic arena (story Design tab ⋯ → Open the classic arena).
 import { CANVAS_PAGE_RETIRED, openClassicArena } from './storyDesigns';
@@ -34,7 +34,16 @@ test('Canvas preserves a failed pending draft across scene switches',async({page
 });
 test('Reader new page clears old pending mark and nested links leave one tab stop',async({page})=>{
  const {ctx,base}=await apiCtx();const w=await seedWorkspace(ctx,base);await ctx.dispose();await page.addInitScript(id=>localStorage.setItem('otto_workspace',id),w);
+ await readerOnly(page);
  await page.context().route('**/browser/page?url=**',route=>{const second=route.request().url().includes('second');return route.fulfill({json:{url:`https://example.invalid/${second?'second':'first'}`,title:second?'Second reader':'First reader',markdown:'Paragraph with [nested link](https://example.invalid/nested).\n\n> Nested **quote** with [link](https://example.invalid/quote).',engine:'fixture',degraded:false}});});
+ // The daemon refuses a tab address it can't resolve, which brings the old page
+ // back; the page read is mocked, so its tab update has to succeed as well.
+ await page.route('**/api/v1/browser/tabs/*',async route=>{
+  if(route.request().method()!=='PATCH') return route.fallback();
+  const id=new URL(route.request().url()).pathname.split('/').pop();const c=await apiCtx();
+  const tabs=await (await c.ctx.get(`${c.base}/api/v1/workspaces/${w}/browser/tabs`)).json() as {id:string}[];await c.ctx.dispose();
+  await route.fulfill({json:{...tabs.find(t=>t.id===id),...route.request().postDataJSON()}});
+ });
  await openPage(page,'browser');const url=page.getByPlaceholder('e.g. https://example.com');await url.fill('https://example.invalid/first');await url.press('Enter');await expect(page.locator('.reader .page-title')).toHaveText('First reader');
  await page.getByRole('button',{name:'Mark passage',exact:true}).click();
  await expect(page.locator('.reader article a').first()).toHaveAttribute('tabindex','-1');
@@ -57,8 +66,8 @@ for(const [theme,scheme,width,rtl] of [['native','light',1440,false],['native','
   const png=await page.evaluate(()=>{const c=document.createElement('canvas');c.width=640;c.height=480;const x=c.getContext('2d')!;x.fillStyle='#eeeeee';x.fillRect(0,0,640,480);x.fillStyle='#222222';x.font='24px sans-serif';x.fillText('Synthetic screenshot for annotation',35,70);return c.toDataURL().split(',')[1];});
   const snip=await ctx.post(`${base}/api/v1/snips`,{data:{data_b64:png,filename:'synthetic-review.png'}});expect(snip.ok()).toBeTruthy();const sid=(await snip.json()).id;await ctx.dispose();
   await page.goto(`/#/snip/${sid}`);const drawing=page.locator('.snip-canvas');await expect(drawing).toBeVisible();await expectNoHorizontalOverflow(page);
-  if(width<640) expect((await page.getByRole('button',{name:'Text (T)',exact:true}).boundingBox())!.height).toBeGreaterThanOrEqual(36);
-  await page.getByRole('button',{name:'Text (T)',exact:true}).click();const bounds=(await drawing.boundingBox())!;await drawing.click({position:{x:bounds.width-8,y:bounds.height-8}});
+  if(width<640) expect((await page.getByRole('toolbar',{name:'Annotation tools'}).getByRole('button',{name:'Text',exact:true}).boundingBox())!.height).toBeGreaterThanOrEqual(36);
+  await page.getByRole('toolbar',{name:'Annotation tools'}).getByRole('button',{name:'Text',exact:true}).click();const bounds=(await drawing.boundingBox())!;await drawing.click({position:{x:bounds.width-8,y:bounds.height-8}});
   await expectFullyInViewport(page,page.locator('.snip-textentry'),'Text editor at image edge');
   await page.screenshot({path:`/tmp/otto-ux-r3-content-snip-${theme}-${scheme}-entry.png`});
   await page.locator('.snip-textentry').fill('Readable annotation');await page.keyboard.press('Control+Enter');await expect(page.locator('.snip-editor')).toHaveAttribute('data-count','1');
@@ -73,7 +82,9 @@ for(const [theme,scheme,width,rtl] of [['native','light',1440,false],['native','
       const x = (i / 4) % canvas.width, y = Math.floor(i / 4 / canvas.width);
       left = Math.min(left, x); right = Math.max(right, x); top = Math.min(top, y); bottom = Math.max(bottom, y);
     }
-    return { width: right - left, height: bottom - top };
+    // The editor draws at screen size; the 640 px wide image is what gets copied.
+    const scale = 640 / canvas.width;
+    return { width: (right - left) * scale, height: (bottom - top) * scale };
   });
   await expect.poll(async () => (await measureInk()).width, { message: 'Committed edge text must remain readable in the image' }).toBeGreaterThan(100);
   expect((await measureInk()).height).toBeGreaterThan(10);
@@ -121,7 +132,7 @@ test('Snip transient image failure offers Retry instead of claiming deletion',as
 });
 test('Snip pending copy remains attached to its original image when switching snips',async({page})=>{
  const png=await page.evaluate(()=>{const c=document.createElement('canvas');c.width=300;c.height=200;return c.toDataURL().split(',')[1];});const {ctx,base}=await apiCtx();const ids:string[]=[];for(let i=0;i<2;i++){const r=await ctx.post(`${base}/api/v1/snips`,{data:{data_b64:png,filename:`switch-${i}.png`}});expect(r.ok()).toBeTruthy();ids.push((await r.json()).id);}await ctx.dispose();
- const copies:string[]=[];let copiedPng='';await page.context().route('**/snips/*/annotated',route=>{copiedPng=snipAnnotatedPng(route.request());copies.push(route.request().url().split('/').at(-2)!);return route.fulfill({json:{copied:true}});});
+ const copies:string[]=[];let copiedPng='';await page.context().route('**/snips/*/annotated',route=>{if(route.request().method()!=='POST') return route.fallback();copiedPng=snipAnnotatedPng(route.request());copies.push(route.request().url().split('/').at(-2)!);return route.fulfill({json:{copied:true}});});
  await page.goto(`/#/snip/${ids[0]}`);const c=page.locator('.snip-canvas');await expect(c).toBeVisible();const b=(await c.boundingBox())!;await page.mouse.move(b.x+25,b.y+25);await page.mouse.down();await page.mouse.move(b.x+110,b.y+110,{steps:3});await page.mouse.up();await page.evaluate(id=>{location.hash=`/snip/${id}`;},ids[1]);await expect(page.locator('.snip-editor')).toHaveAttribute('data-count','0');await expect.poll(()=>copies).toEqual([ids[0]]);
  const pixels=await page.evaluate(data=>new Promise<{width:number;height:number;painted:boolean}>(resolve=>{const image=new Image();image.onload=()=>{const canvas=document.createElement('canvas');canvas.width=image.width;canvas.height=image.height;const context=canvas.getContext('2d')!;context.drawImage(image,0,0);const rgba=context.getImageData(0,0,canvas.width,canvas.height).data;resolve({width:canvas.width,height:canvas.height,painted:rgba.some((value,index)=>index%4===3&&value>0)});};image.src=`data:image/png;base64,${data}`;}),copiedPng);
  expect(pixels).toEqual({width:300,height:200,painted:true});

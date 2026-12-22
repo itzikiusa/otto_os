@@ -299,14 +299,21 @@ export async function runBarCommand(page: Page, title: string): Promise<void> {
   });
 }
 
-/** Show a tab of the closed Side panel by name: the header's button opens the
- *  panel, its "+" picker adds the tab. */
+/** Show a tab of the Side panel by name: the header's button opens a closed
+ *  panel, the "+" picker adds a tab that isn't open yet. */
 export async function openRightPanelTab(page: Page, name: string): Promise<void> {
-  await page.getByRole('button', { name: 'Side panel', exact: true }).click();
-  await page.getByTestId('rpanel-add-tab').click();
   // A badge count can follow the name.
-  await page.getByRole('menuitemcheckbox', { name: new RegExp(`^${name}( |$)`) }).click();
-  await expect(page.getByTestId('rpanel-tabs').getByRole('tab', { selected: true })).toHaveAccessibleName(name);
+  const named = new RegExp(`^${name}(\\s|$)`);
+  const add = page.getByTestId('rpanel-add-tab');
+  if (!(await add.isVisible())) await page.getByRole('button', { name: 'Side panel', exact: true }).click();
+  await expect(add).toBeVisible();
+  const open = page.getByTestId('rpanel-tabs').getByRole('tab', { name: named });
+  if (await open.isVisible()) await open.click();
+  else {
+    await add.click();
+    await page.getByRole('menuitemcheckbox', { name: named }).click();
+  }
+  await expect(page.getByTestId('rpanel-tabs').getByRole('tab', { selected: true })).toHaveAccessibleName(named);
 }
 
 /** The flattened PNG a snip annotated-save POSTs, as base64. The editor sends
@@ -508,4 +515,15 @@ export async function redrawTerminal(page: Page): Promise<void> {
   await page.locator('button.pane-more').click();
   await page.getByRole('menuitem', { name: 'Session settings' }).click();
   await page.getByRole('menuitem', { name: 'Redraw terminal' }).click();
+}
+
+/** A host with Chrome installed opens the first web address in Live mode; the
+ *  specs about the Reader say there is none, whatever the machine has. */
+export async function readerOnly(page: Page): Promise<void> {
+  await page.context().route('**/api/v1/browser/live/status', (route) => route.fulfill({
+    json: {
+      platform_supported: false, ready: false, selected_build: null, download_supported: false, install_allowed: false, builds: [],
+      settings: { build: 'chrome', headed: false, downloads: 'quarantine', allow_local: true }, install: null, processes: 0, sessions: 0,
+    },
+  }));
 }

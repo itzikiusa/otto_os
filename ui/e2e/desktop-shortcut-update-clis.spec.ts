@@ -31,7 +31,7 @@ test.beforeEach(async ({ page }, info) => {
   // Boot prefetches sessions before the workspace list resolves. Only the
   // rendered current-workspace chip proves selection has reached the UI.
   await expect(page.getByTestId('agents-current-ws')).toHaveAccessibleName(
-    `Current workspace: ${WORKSPACE_NAME}. Switch workspace`,
+    new RegExp(`Current workspace: ${WORKSPACE_NAME}\\. Switch workspace$`),
   );
 });
 

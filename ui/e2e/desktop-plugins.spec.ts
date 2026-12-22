@@ -60,6 +60,17 @@ function pluginsHome(): string {
 }
 
 async function pluginFrame(page: Page, slug: string): Promise<FrameLocator> {
+  // Plugin pages may be framed only by the daemon's own page and the desktop
+  // app. The suite serves Otto from Vite, so name that origin as well.
+  const ui = new URL(test.info().project.use.baseURL!).origin;
+  await page.route(/\/plugins\/[^/]+\/ui\//, async (route) => {
+    const response = await route.fetch();
+    const csp = response.headers()['content-security-policy'] ?? '';
+    await route.fulfill({
+      response,
+      headers: { ...response.headers(), 'content-security-policy': csp.replace("frame-ancestors 'self'", `frame-ancestors 'self' ${ui}`) },
+    });
+  });
   await page.goto(`/#/plugin/${slug}`);
   await expect(page.locator('.shell')).toBeVisible({ timeout: 15_000 });
   const frame = page.frameLocator(`iframe[data-plugin="${slug}"]`);

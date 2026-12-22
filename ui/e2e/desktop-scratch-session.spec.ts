@@ -123,10 +123,18 @@ test.describe('scratch sessions', () => {
 
     // Only the session routes exist under `scratch`: the implicit Editor every
     // user holds there must not reach another workspace-scoped API.
-    for (const path of ['workflows', 'api-client/environments', 'mcp-servers']) {
+    for (const path of ['workflows', 'connections', 'mcp-servers']) {
       const r = await ctx.get(`${base}/api/v1/workspaces/scratch/${path}`);
       expect(r.status(), `/workspaces/scratch/${path}`).toBe(404);
     }
+    // The API client works without a workspace, but Scratch holds none of its
+    // rows: what is saved through it lands in the caller's own workspace.
+    const env = await ctx.post(`${base}/api/v1/workspaces/scratch/api-client/environments`, { data: { name: 'From scratch', variables: {} } });
+    expect(env.ok(), await env.text()).toBe(true);
+    const saved = await env.json() as { id: string; workspace_id: string };
+    expect(saved.workspace_id).not.toBe('scratch');
+    expect((list as { id: string }[]).map((w) => w.id)).toContain(saved.workspace_id);
+    await ctx.delete(`${base}/api/v1/workspaces/${saved.workspace_id}/api-client/environments/${saved.id}`);
     const del = await ctx.delete(`${base}/api/v1/workspaces/scratch`);
     expect(del.status()).toBe(409);
     const members = await ctx.put(`${base}/api/v1/workspaces/scratch/members`, { data: { members: [] } });

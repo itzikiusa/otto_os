@@ -158,7 +158,7 @@ test('B3: interrupted task explains each unavailable supporting tool and reopens
   await picker.getByRole('button', { name: 'Build · billing/main #12' }).click();
   await expect(page).toHaveURL(/#\/ci/);
   await expect(page.getByText(/ci-dev/).first()).toBeVisible({ timeout: 20_000 });
-  await expect(page.getByText(/#12/).first()).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByText(/#12/).filter({ visible: true }).first()).toBeVisible({ timeout: 20_000 });
   await taskEvidence(page, 'b3-surviving-build-restored', true);
 
   expect(mutations).toEqual([]);

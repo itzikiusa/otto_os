@@ -14,6 +14,7 @@ import { createServer, type AddressInfo, type Server as NetServer, type Socket }
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apiCtx } from './seed';
+import { expandTreeRoot } from './ide-polyglot-fixtures';
 import {
   expectContentHasHeight,
   expectFullyInViewport,
@@ -690,6 +691,7 @@ test.describe('Desktop IDE — Auto-Save, Modal Lifecycle, Live DB Watch & 7-Pro
 
     // 1a) Delve `__debug_bin*` artifacts must be hidden from the project tree
     const tree = page.getByTestId('ide-project-tree');
+    await expandTreeRoot(page);
     await expect(tree).toContainText('main.go');
     await expect(tree).toContainText('dao');
     await expect(tree).not.toContainText('__debug_bin');

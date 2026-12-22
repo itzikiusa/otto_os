@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expectNoHorizontalOverflow } from './helpers';
-import { daemonCall } from './ide-polyglot-fixtures';
+import { daemonCall, expandTreeRoot } from './ide-polyglot-fixtures';
 import { apiCtx, daemonInfo } from './seed';
 
 // Real Jupyter kernels in the notebook view (rc.6 design A3, J1/J2/J3/J5/J6/J12/J14/J15).
@@ -87,6 +87,7 @@ async function openNotebook(page: Page, name: string): Promise<void> {
   // A fresh IDE auto-opens the project's first file (bash.ipynb): let that land
   // first, or it takes the editor over in the middle of the test.
   await expect(page.getByTestId('ide-tabs-strip').locator('.ide-tab').first()).toBeVisible({ timeout: 20_000 });
+  await expandTreeRoot(page);
   const f = page.getByTestId('ide-project-tree').locator(`button.tree-item[title="${name}"], button.tree-item[title$="/${name}"]`).first();
   await expect(f).toBeVisible({ timeout: 15_000 });
   await f.dblclick();

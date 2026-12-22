@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, writeFileSync, existsSync } from 
 import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { apiCtx } from './seed';
+import { expandTreeRoot } from './ide-polyglot-fixtures';
 
 // The e2e runner gives the daemon a throwaway HOME: delve lives in the real one.
 const homedir = (): string => userInfo().homedir;
@@ -261,6 +262,7 @@ for (const look of [{ name: 'light', key: 'otto_scheme', value: 'light' }, { nam
     await openIde(page, ws);
     // The person's own breakpoint, set in the gutter the usual way.
     await page.evaluate(() => (window as any).__agentDbg.port.readLines('app.py', 1, 1));
+    await expandTreeRoot(page);
     await page.getByTestId('ide-project-tree').locator('button.tree-item[title$="app.py"]').first().dblclick();
     await expect(page.locator('.cm-editor:visible .cm-content').first()).toContainText('return s');
     await clickBreakpointGutter(page, 5);

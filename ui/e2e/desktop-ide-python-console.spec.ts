@@ -2,7 +2,7 @@ import { test, expect, type Page } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
 import { realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { daemonCall } from './ide-polyglot-fixtures';
+import { daemonCall, expandTreeRoot } from './ide-polyglot-fixtures';
 import { apiCtx, daemonInfo } from './seed';
 
 // rc.7 should #5: the Python console on real kernels. Needs two throwaway projects:
@@ -41,6 +41,7 @@ async function boot(page: Page, kind: keyof typeof PROJECTS, scheme: 'dark' | 'l
   );
   await page.goto('/#/ide');
   await expect(page.getByTestId('ide-project-tree')).toBeVisible({ timeout: 20_000 });
+  await expandTreeRoot(page);
   const f = page.getByTestId('ide-project-tree').locator('button.tree-item[title$="calc.py"], button.tree-item[title="calc.py"]').first();
   await expect(f).toBeVisible({ timeout: 15_000 });
   await f.dblclick();

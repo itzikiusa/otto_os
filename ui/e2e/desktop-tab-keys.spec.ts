@@ -34,7 +34,7 @@ test.beforeEach(async ({ page }, info) => {
     localStorage.removeItem('otto_close_tab_pref');
   }, wsId);
   await page.goto('/#/agents');
-  await expect(page.getByText('Pirlo').first()).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByTestId(`agents-row-${ids.Pirlo}`)).toBeVisible({ timeout: 20_000 });
 });
 
 test.afterEach(async () => {
@@ -43,7 +43,8 @@ test.afterEach(async () => {
 
 /** Open a session from the inbox. The tab strip shows from the second tab on. */
 async function openTab(page: import('@playwright/test').Page, title: string) {
-  await page.locator('[data-testid^="agents-row-"] .tr-main', { hasText: title }).first().click();
+  // By id: the list shows every workspace, and others may use the same titles.
+  await page.getByTestId(`agents-row-${ids[title]}`).locator('.tr-main').click();
   const tab = page.locator('.tab', { hasText: title });
   if ((await page.locator('[data-pane-key]').count()) > 0 && (await page.locator('.tab').count()) === 0) return tab;
   await expect(tab).toBeVisible({ timeout: 10_000 });

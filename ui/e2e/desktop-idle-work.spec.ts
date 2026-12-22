@@ -182,8 +182,9 @@ test('tray opens one socket and one set of reads per wake with overlapping nativ
     await expect(page.getByRole('button', { name: 'Ask Otto…' })).toBeVisible();
     expect(sockets.opened).toBe(0);
     await send('show');
-    // The background lane admits two reads and queues the other two.
-    await expect.poll(() => workspaces + working + approvals + notices).toBe(2);
+    // The background lane admits two reads and queues the third; approvals can
+    // take long, so they have a lane of their own.
+    await expect.poll(() => [workspaces + working + notices, approvals]).toEqual([2, 1]);
     await send('shown');
     await send('shown');
     release();

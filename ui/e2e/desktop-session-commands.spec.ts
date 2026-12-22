@@ -88,29 +88,33 @@ test('⌘I: close a session by NAME, then close ALL of a provider', async ({ pag
   });
   expect(sr.ok(), await sr.text()).toBeTruthy();
   const scratchId = (await sr.json()).id as string;
-  await expect(page.locator('[data-testid^="agents-row-"] .tr-main', { hasText: scratchTitle })).toBeVisible({ timeout: 20_000 });
+  try {
+    await expect(page.locator('[data-testid^="agents-row-"] .tr-main', { hasText: scratchTitle })).toBeVisible({ timeout: 20_000 });
 
-  // "close zlatan" → only that session is archived, without a dialog: one
-  // plain shell (its prompt output reads as "working", but a shell is never an
-  // agent mid-turn).
-  await runOttoCommand(page, 'please close zlatan');
-  await expect.poll(() => isArchived(idByTitle.Zlatan), { timeout: 15_000 }).toBe(true);
-  // The others are untouched.
-  expect(await isArchived(idByTitle.Pirlo)).toBe(false);
-  expect(await isArchived(idByTitle.Buffon)).toBe(false);
+    // "close zlatan" → only that session is archived, without a dialog: one
+    // plain shell (its prompt output reads as "working", but a shell is never an
+    // agent mid-turn).
+    await runOttoCommand(page, 'please close zlatan');
+    await expect.poll(() => isArchived(idByTitle.Zlatan), { timeout: 15_000 }).toBe(true);
+    // The others are untouched.
+    expect(await isArchived(idByTitle.Pirlo)).toBe(false);
+    expect(await isArchived(idByTitle.Buffon)).toBe(false);
 
-  // "close all shell sessions" → every remaining shell is archived, after ONE
-  // confirm naming the count (a close that ends several sessions always asks,
-  // like the tab bar's multi-close).
-  await runOttoCommand(page, 'please close all shell sessions', {
-    title: 'Archive 2 sessions?',
-    button: 'Archive 2 sessions',
-  });
-  await expect.poll(() => isArchived(idByTitle.Pirlo), { timeout: 15_000 }).toBe(true);
-  await expect.poll(() => isArchived(idByTitle.Buffon), { timeout: 15_000 }).toBe(true);
-  // …but only THIS workspace's: the scratch shell is left running.
-  expect(await isArchived(scratchId)).toBe(false);
-  await ctx.delete(`${base}/api/v1/sessions/${scratchId}`);
+    // "close all shell sessions" → every remaining shell is archived, after ONE
+    // confirm naming the count (a close that ends several sessions always asks,
+    // like the tab bar's multi-close).
+    await runOttoCommand(page, 'please close all shell sessions', {
+      title: 'Archive 2 sessions?',
+      button: 'Archive 2 sessions',
+    });
+    await expect.poll(() => isArchived(idByTitle.Pirlo), { timeout: 15_000 }).toBe(true);
+    await expect.poll(() => isArchived(idByTitle.Buffon), { timeout: 15_000 }).toBe(true);
+    // …but only THIS workspace's: the scratch shell is left running.
+    expect(await isArchived(scratchId)).toBe(false);
+  } finally {
+    // Every workspace lists it: a leftover would change the next spec's counts.
+    await ctx.delete(`${base}/api/v1/sessions/${scratchId}`);
+  }
 });
 
 test('⌘I: "delete <name>" asks first, then removes the session permanently (not just archive)', async ({ page }) => {
@@ -293,8 +297,8 @@ test('expanding the right panel to wide view leaves the terminal grid untouched'
 
   // Open the right panel (⌘J) and let the pane re-fit to the reduced width.
   await page.keyboard.press('Meta+j');
-  const expand = page.getByRole('button', { name: 'Expand panel' });
-  await expect(expand).toBeVisible({ timeout: 10_000 });
+  const more = page.getByTestId('rpanel-more');
+  await expect(more).toBeVisible({ timeout: 10_000 });
   await page.waitForTimeout(1000); // fit debounce + verify timers (200/650ms)
   const before = await cols();
   expect(before).toBeGreaterThan(50);
@@ -302,11 +306,13 @@ test('expanding the right panel to wide view leaves the terminal grid untouched'
   // Expand to viewport-max: the session pane is squeezed to a sliver. The
   // terminal must NOT push that sliver grid to the PTY (a TUI would repaint at
   // ~12 cols and permanently mangle its scrollback) — the grid stays put.
-  await expand.click();
+  await more.click();
+  await page.getByRole('menuitem', { name: 'Expand panel', exact: true }).click();
   await page.waitForTimeout(1200);
   expect(await cols()).toBe(before);
 
   // Restoring the panel re-fits back to the same measurement, no repaint churn.
-  await page.getByRole('button', { name: 'Restore panel width' }).click();
+  await more.click();
+  await page.getByRole('menuitem', { name: 'Restore panel width', exact: true }).click();
   await expect.poll(cols, { timeout: 10_000 }).toBe(before);
 });

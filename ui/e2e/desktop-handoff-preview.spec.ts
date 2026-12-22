@@ -111,6 +111,8 @@ test('diff preview cancels in flight and refuses a changed or revoked source', a
   await ctx.dispose();
   const { state, writes, dialog, draft, choose, paste } = await recipients(page, workspace);
   await page.goto(`/#/git/${id}/graph`);
+  // History opens on the checked-out commit; the staged diff is one click away.
+  await page.getByRole('button', { name: /^WIP Changes/ }).click();
   const open = page.getByRole('button', { name: 'Prepare this diff for an agent' });
   await open.click();
   await choose();
