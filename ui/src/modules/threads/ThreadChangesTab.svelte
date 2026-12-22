@@ -86,6 +86,7 @@
 
   const repo = $derived(threadRepos.repoFor(sessionCwd, workspaceId));
   const lookupError = $derived(threadRepos.error(sessionCwd, workspaceId));
+  const ottoFolder = $derived(threadRepos.ottoFolder(sessionCwd, workspaceId));
   let pending = $state<{ hunk: number; from: number; to: number } | null>(null);
   const live = threadChangesLive({
     repoId: () => repo?.id, path: () => selectedPath, retry: () => statusRetry,
@@ -463,6 +464,8 @@
   {#if !repo && (!threadRepos.checked(sessionCwd, workspaceId) || lookupError)}
     <LoadState variant="panel" what="the thread’s checkout" loading={!lookupError} error={lookupError}
       empty onretry={() => threadRepos.retry(sessionCwd, workspaceId)} />
+  {:else if !repo && ottoFolder}
+    <EmptyState variant="panel" icon="folder" title="Otto’s own folder" body={ottoFolder} />
   {:else if !repo}
     <EmptyState
       variant="panel"

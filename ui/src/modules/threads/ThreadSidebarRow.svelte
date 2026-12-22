@@ -131,7 +131,7 @@
     if (runtime && cls === 'needs') inboxLive.ensure(s.id);
   });
   const word = $derived(
-    s.archived ? 'Closed' :
+    s.archived ? (threadOrigin(s) === 'factory' && runtimeThreads.get(s.id)?.last_turn_status === 'completed' ? 'Done' : 'Closed') :
     child ? subagentWord(cls === 'working' ? 'working' : st.key, { limited: st.label === 'Limited' }) :
     subNeeds || (cls === 'needs' && threadRunStates.waits(s.id)) ? 'Needs you' : statusWord(cls, {
       kinds: inboxLive.kindsOf(s.id),

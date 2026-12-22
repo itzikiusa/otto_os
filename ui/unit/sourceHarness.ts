@@ -114,6 +114,10 @@ export function loadSource(
       if (!(name in imports) && (name === '../latest' || name === './latest' || name === '../../lib/latest')) {
         return loadSource(new URL('../src/lib/latest.ts', import.meta.url), {}, globals);
       }
+      // Factory's words for the engine's names (lib/flowWords.ts) are pure TS.
+      if (!(name in imports) && /\/lib\/flowWords(?:\.ts)?$/.test(name)) {
+        return loadSource(new URL('../src/lib/flowWords.ts', import.meta.url), {}, globals);
+      }
       // The API client's write-origin token (lib/api/origin.ts) is pure TS.
       if (!(name in imports) && name === './origin' && path.pathname.endsWith('/lib/api/client.ts')) {
         return loadSource(new URL('../src/lib/api/origin.ts', import.meta.url), {}, globals);

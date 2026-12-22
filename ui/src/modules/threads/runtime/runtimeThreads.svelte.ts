@@ -19,7 +19,7 @@ import type {
 import { isRuntimeProvider, RUNTIME_PROVIDERS, sessionProviderSlug } from '../../../lib/providers';
 import type { RuntimeThreadStart } from './runtimeThreadStart';
 import { threads } from '../threadsStore.svelte';
-import { acceptedSelection, asThreadSession, confirmsEffort, keepOutcome, liveSelection, turnOutcomeOf } from './runtimeThreadStatus';
+import { acceptedSelection, asThreadSession, confirmsEffort, keepOutcome, liveSelection, readableTitle, turnOutcomeOf } from './runtimeThreadStatus';
 import { sessionStatusOf } from './sessionStatus';
 import { inWatchedFamily, isEngineThread } from './childThreads';
 import { threadPrefs } from './threadPrefs.svelte';
@@ -470,9 +470,9 @@ class RuntimeThreads {
       if (seq > r.last_sequence) r = { ...r, ...liveSelection(r, session), title: session.title ?? r.title, background_tasks: session.background_tasks ?? [] };
     }
     if (s && (s.seq > r.last_sequence || (!Number.isFinite(r.last_sequence) && Date.parse(s.ts) > Date.parse(r.last_active_at)))) {
-      return { ...r, status: s.status, ...s.outcome, last_sequence: s.seq, last_active_at: s.ts };
+      return readableTitle({ ...r, status: s.status, ...s.outcome, last_sequence: s.seq, last_active_at: s.ts });
     }
-    return keepOutcome(r, prev);
+    return readableTitle(keepOutcome(r, prev));
   }
 
   put(r: RuntimeSession): void {
@@ -532,11 +532,11 @@ class RuntimeThreads {
         const status = sessionStatusOf(ps.status, row.status);
         // A new turn clears how the last one ended (the daemon's rule for `last_turn_status`).
         const fresh = status === 'working' || status === 'starting' ? { last_turn_status: null, last_error_class: null } : {};
-        this.setRow({
+        this.setRow(readableTitle({
           ...row, ...fresh, ...liveSelection(row, ps),
           status, background_tasks: ps.background_tasks ?? [], title: ps.title ?? row.title,
           last_active_at: ev.ts, last_sequence: ev.sequence,
-        });
+        }));
       } else this.setRow({ ...row, last_active_at: ev.ts, last_sequence: ev.sequence });
     }
     // How the turn ended stays on the row until the next one starts — live,
