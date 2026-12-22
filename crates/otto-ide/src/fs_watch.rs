@@ -14,6 +14,12 @@
 //! switch touching 10k files — is debounced per root into one event carrying
 //! at most the window's expanded folders.
 //!
+//! The same watcher follows the files a window has on screen (the lease's
+//! `files`): a write, a replacement or a delete is named in the event's `files`,
+//! wherever the file lies, so an unedited tab follows the disk without polling.
+//! It also tells the language servers which project files changed
+//! ([`FsWatchRegistry::on_files_changed`]): they do not watch the disk themselves.
+//!
 //! Bounded: a root is watched while at least one lease names it. A window
 //! re-posts its lease every minute and releases it (empty `roots`) when it
 //! leaves the project; a lease silent for [`LEASE_TTL`] (a closed tab, a
@@ -45,11 +51,25 @@ const REAP_EVERY: Duration = Duration::from_secs(60);
 
 type LeaseKey = (Id, String);
 
+/// Told the local files a burst wrote, created or deleted (canonical paths).
+pub type FilesChangedHook = Arc<dyn Fn(&[PathBuf]) + Send + Sync>;
+
+/// What a lease got: the client's own spellings.
+#[derive(Debug, Default)]
+pub struct Leased {
+    /// Roots with a live OS watcher.
+    pub watched: Vec<String>,
+    /// Files whose changes will be named to this window.
+    pub files: Vec<String>,
+}
+
 /// One window's view of a project: the roots it shows and the folders it has
 /// expanded (canonical path → the client's spelling, echoed back in events).
 struct Lease {
     roots: Vec<PathBuf>,
     dirs: HashMap<PathBuf, String>,
+    /// Files it shows, followed by content wherever they lie under a root.
+    files: HashMap<PathBuf, String>,
     touched: Instant,
 }
 
@@ -58,12 +78,16 @@ struct RootShared {
     root: PathBuf,
     /// Union of every lease's expanded folders under `root`.
     interest: RwLock<HashSet<PathBuf>>,
+    /// Union of every lease's files under `root`.
+    files: RwLock<HashSet<PathBuf>>,
     pending: Mutex<Pending>,
 }
 
 /// Maximum distinct paths buffered per root before promoting debounced
 /// cache invalidation to a root-level invalidation.
 const MAX_PENDING_INVALIDATE_PATHS: usize = 256;
+/// Most files of one burst named to [`FsWatchRegistry::on_files_changed`].
+const MAX_PENDING_CHANGED: usize = 4_096;
 
 static WATCHED_ROOT_GENS: OnceLock<DashMap<PathBuf, u64>> = OnceLock::new();
 static NEXT_WATCH_GEN: AtomicU64 = AtomicU64::new(1);
@@ -95,6 +119,10 @@ pub(crate) fn watched_roots_generation(roots: &[PathBuf]) -> Option<u64> {
 #[derive(Default)]
 struct Pending {
     dirs: HashSet<PathBuf>,
+    /// Shown files that changed.
+    files: HashSet<PathBuf>,
+    /// Every path that changed, build output left out (for the files hook).
+    changed: HashSet<PathBuf>,
     /// A dropped-events rescan: every watched folder may be stale.
     all: bool,
     /// Deduplicated paths queued for debounced file-index invalidation.
@@ -118,6 +146,7 @@ struct Inner {
     leases: HashMap<LeaseKey, Lease>,
     roots: HashMap<PathBuf, RootWatch>,
     events: Option<broadcast::Sender<Event>>,
+    on_files: Option<FilesChangedHook>,
     reaping: bool,
 }
 
@@ -176,32 +205,39 @@ fn canonical_dir(dir: &str, roots: &[(String, PathBuf)]) -> Option<PathBuf> {
 }
 
 /// The events one flush of `root` sends: per lease watching it, the lease's
-/// changed folders (all of them under `root` after a rescan) in its spelling.
+/// changed folders and files (all of them under `root` after a rescan) in its
+/// spelling.
 fn events_for(
     leases: &HashMap<LeaseKey, Lease>,
     root: &Path,
     dirs: &HashSet<PathBuf>,
+    files: &HashSet<PathBuf>,
     all: bool,
 ) -> Vec<Event> {
+    let named = |shown: &HashMap<PathBuf, String>, changed: &HashSet<PathBuf>| {
+        let mut hit: Vec<String> = shown
+            .iter()
+            .filter(|(c, _)| c.starts_with(root) && (all || changed.contains(*c)))
+            .map(|(_, s)| s.clone())
+            .collect();
+        hit.sort();
+        hit
+    };
     let mut out = Vec::new();
     for ((user_id, client_id), lease) in leases {
         if !lease.roots.iter().any(|r| r == root) {
             continue;
         }
-        let mut hit: Vec<String> = lease
-            .dirs
-            .iter()
-            .filter(|(c, _)| c.starts_with(root) && (all || dirs.contains(*c)))
-            .map(|(_, s)| s.clone())
-            .collect();
-        if hit.is_empty() {
+        let dirs = named(&lease.dirs, dirs);
+        let files = named(&lease.files, files);
+        if dirs.is_empty() && files.is_empty() {
             continue;
         }
-        hit.sort();
         out.push(Event::IdeFsChanged {
             user_id: user_id.clone(),
             client_id: client_id.clone(),
-            dirs: hit,
+            dirs,
+            files,
         });
     }
     out
@@ -212,11 +248,18 @@ impl FsWatchRegistry {
         Self::default()
     }
 
+    /// Call `hook` (on a blocking thread, once per burst) with the files that
+    /// changed under any watched root, build output and dependencies left out.
+    pub fn on_files_changed(&self, hook: FilesChangedHook) {
+        lock(&self.inner).on_files = Some(hook);
+    }
+
     /// Replace the lease of `client_id` (one IDE window of `user_id`): the
     /// `(spelling, resolved path)` of each project root it shows and the
-    /// folders it has expanded. Empty `roots` releases it. Arms watchers for
-    /// newly named roots, drops those no lease names any more, and returns the
-    /// roots (client spelling) that are watched. Blocking (canonicalizes and
+    /// folders it has expanded, and the `files` it has on screen. Empty `roots`
+    /// releases it. Arms watchers for newly named roots, drops those no lease
+    /// names any more, and returns the roots and files (client spelling) that are
+    /// watched; a file that is a link to another place is not. Blocking (canonicalizes and
     /// arms OS watchers): call it from `spawn_blocking` inside a tokio runtime.
     pub fn set_lease(
         &self,
@@ -224,14 +267,22 @@ impl FsWatchRegistry {
         client_id: &str,
         roots: Vec<(String, PathBuf)>,
         dirs: &[String],
+        files: &[String],
         events: broadcast::Sender<Event>,
-    ) -> Vec<String> {
+    ) -> Leased {
         let roots: Vec<(String, PathBuf)> = roots
             .into_iter()
             .filter_map(|(s, p)| Some((s, std::fs::canonicalize(p).ok()?)))
             .collect();
         let key = (user_id.clone(), client_id.to_string());
-        let (watched, dropped) = {
+        let files: Vec<(PathBuf, String)> = files
+            .iter()
+            .filter_map(|f| {
+                let path = canonical_dir(f, &roots)?;
+                (std::fs::canonicalize(&path).ok()? == path).then(|| (path, f.clone()))
+            })
+            .collect();
+        let (leased, dropped) = {
             let mut g = lock(&self.inner);
             g.events = Some(events);
             if roots.is_empty() {
@@ -243,6 +294,7 @@ impl FsWatchRegistry {
                         .iter()
                         .filter_map(|d| Some((canonical_dir(d, &roots)?, d.clone())))
                         .collect(),
+                    files: files.iter().cloned().collect(),
                     touched: Instant::now(),
                 };
                 g.leases.insert(key, lease);
@@ -254,16 +306,21 @@ impl FsWatchRegistry {
                     rt.spawn(reap_loop(Arc::downgrade(&self.inner)));
                 }
             }
+            let files = files
+                .into_iter()
+                .filter(|(p, _)| g.roots.keys().any(|r| p.starts_with(r)))
+                .map(|(_, s)| s)
+                .collect();
             let watched = roots
                 .into_iter()
                 .filter(|(_, c)| g.roots.contains_key(c))
                 .map(|(s, _)| s)
                 .collect();
-            (watched, dropped)
+            (Leased { watched, files }, dropped)
         };
         // Drop OS watchers (FSEvents/inotify teardown) AFTER releasing `Mutex<Inner>`.
         drop(dropped);
-        watched
+        leased
     }
 
     /// Number of project roots with a live OS watcher.
@@ -322,6 +379,14 @@ impl FsWatchRegistry {
                 .cloned()
                 .collect();
             *w.shared.interest.write().unwrap_or_else(|e| e.into_inner()) = interest;
+            let files = g
+                .leases
+                .values()
+                .flat_map(|l| l.files.keys())
+                .filter(|f| f.starts_with(root))
+                .cloned()
+                .collect();
+            *w.shared.files.write().unwrap_or_else(|e| e.into_inner()) = files;
         }
         dropped
     }
@@ -363,6 +428,7 @@ fn arm(root: &Path, inner: Weak<Mutex<Inner>>) -> Option<RootWatch> {
     let shared = Arc::new(RootShared {
         root: root.to_path_buf(),
         interest: RwLock::new(HashSet::new()),
+        files: RwLock::new(HashSet::new()),
         pending: Mutex::new(Pending::default()),
     });
     let cb = shared.clone();
@@ -377,13 +443,28 @@ fn arm(root: &Path, inner: Weak<Mutex<Inner>>) -> Option<RootWatch> {
         if !rescan && !is_listing && !is_data_modify {
             return;
         }
-        if !rescan
+        // A folder moved or deleted takes the files in it along.
+        let files: Vec<PathBuf> = {
+            let shown = cb.files.read().unwrap_or_else(|e| e.into_inner());
+            shown
+                .iter()
+                .filter(|f| {
+                    ev.paths
+                        .iter()
+                        .any(|p| p == *f || (is_listing && f.starts_with(p)))
+                })
+                .cloned()
+                .collect()
+        };
+        let noisy = !rescan
             && !ev.paths.is_empty()
-            && ev.paths.iter().all(|p| is_noisy_watch_path(p, &cb.root))
-        {
+            && ev.paths.iter().all(|p| is_noisy_watch_path(p, &cb.root));
+        if noisy && files.is_empty() {
             return;
         }
-        bump_root_generation(&cb.root);
+        if !noisy {
+            bump_root_generation(&cb.root);
+        }
         let hits: Vec<PathBuf> = if rescan || is_listing {
             let interest = cb.interest.read().unwrap_or_else(|e| e.into_inner());
             ev.paths
@@ -418,9 +499,20 @@ fn arm(root: &Path, inner: Weak<Mutex<Inner>>) -> Option<RootWatch> {
                 }
             }
         }
+        for path in &ev.paths {
+            if p.changed.len() < MAX_PENDING_CHANGED && !is_noisy_watch_path(path, &cb.root) {
+                p.changed.insert(path.clone());
+            }
+        }
         p.all |= rescan;
         p.dirs.extend(hits);
-        let has_work = p.invalidate_all || !p.index_paths.is_empty() || p.all || !p.dirs.is_empty();
+        p.files.extend(files);
+        let has_work = p.invalidate_all
+            || !p.index_paths.is_empty()
+            || !p.changed.is_empty()
+            || p.all
+            || !p.dirs.is_empty()
+            || !p.files.is_empty();
         if has_work && !p.scheduled {
             p.scheduled = true;
             rt.spawn(flush_later(inner.clone(), cb.clone()));
@@ -435,7 +527,7 @@ fn arm(root: &Path, inner: Weak<Mutex<Inner>>) -> Option<RootWatch> {
 }
 
 /// Wait out the debounce (and the per-root gap), invalidate deduplicated caches,
-/// then send what piled up for watched tree listings.
+/// tell the files hook, then send what piled up for the watching windows.
 async fn flush_later(inner: Weak<Mutex<Inner>>, shared: Arc<RootShared>) {
     let wait = {
         let p = lock(&shared.pending);
@@ -447,12 +539,14 @@ async fn flush_later(inner: Weak<Mutex<Inner>>, shared: Arc<RootShared>) {
     tokio::time::sleep(wait).await;
     // Taken and unscheduled together: a change landing after this schedules
     // the next flush instead of being swallowed.
-    let (dirs, all, invalidate_all, listing_paths, index_paths) = {
+    let (dirs, files, changed, all, invalidate_all, listing_paths, index_paths) = {
         let mut p = lock(&shared.pending);
         p.scheduled = false;
         p.last_flush = Some(Instant::now());
         (
             std::mem::take(&mut p.dirs),
+            std::mem::take(&mut p.files),
+            std::mem::take(&mut p.changed),
             std::mem::take(&mut p.all),
             std::mem::take(&mut p.invalidate_all),
             std::mem::take(&mut p.listing_paths),
@@ -475,13 +569,23 @@ async fn flush_later(inner: Weak<Mutex<Inner>>, shared: Arc<RootShared>) {
         })
         .await;
     }
-    if !all && dirs.is_empty() {
+    let Some(inner) = inner.upgrade() else { return };
+    let hook = lock(&inner).on_files.clone();
+    if let (Some(hook), false) = (hook, changed.is_empty()) {
+        let _ = tokio::task::spawn_blocking(move || {
+            let files: Vec<PathBuf> = changed.into_iter().filter(|p| !p.is_dir()).collect();
+            if !files.is_empty() {
+                hook(&files);
+            }
+        })
+        .await;
+    }
+    if !all && dirs.is_empty() && files.is_empty() {
         return;
     }
-    let Some(inner) = inner.upgrade() else { return };
     let g = lock(&inner);
     let Some(tx) = g.events.clone() else { return };
-    for ev in events_for(&g.leases, &shared.root, &dirs, all) {
+    for ev in events_for(&g.leases, &shared.root, &dirs, &files, all) {
         let _ = tx.send(ev);
     }
 }

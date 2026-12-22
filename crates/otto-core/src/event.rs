@@ -764,11 +764,14 @@ pub enum Event {
     /// window has expanded (`POST /ide/fs/watch`, `otto-ide` `fs_watch.rs`):
     /// a terminal, an agent, git or any other program changed the project on
     /// disk. `dirs` are absolute, spelled as that window registered them; the
-    /// window `client_id` re-lists them. Debounced per project root; owner-only.
+    /// window `client_id` re-lists them. `files` are the files that window
+    /// shows whose content changed. Debounced per project root; owner-only.
     IdeFsChanged {
         user_id: Id,
         client_id: String,
         dirs: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<String>,
     },
     /// A DB Watch (`otto-ide` `db_watch/watch.rs`) took checkpoint `seq`
     /// (`reason`: start / stop / run_end / session_end / manual). A cue only:
@@ -1062,6 +1065,7 @@ mod tests {
                 user_id: "u".into(),
                 client_id: "c".into(),
                 dirs: vec!["/p/src".into()],
+                files: vec![],
             },
             Event::IdeDbWatchCheckpoint {
                 user_id: "u".into(),

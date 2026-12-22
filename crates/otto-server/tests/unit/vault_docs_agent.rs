@@ -1695,3 +1695,18 @@ fn resumed_run_keeps_prior_written_when_nothing_new_resolves() {
     keep_written(&mut run, vec!["docs/b.md".into()]);
     assert_eq!(run.written, vec!["docs/b.md".to_string()]);
 }
+
+#[test]
+fn a_started_refine_turn_is_announced_to_its_workspace_with_ids_only() {
+    let cue = serde_json::to_value(refine::turn_started_cue("ws-1", 7)).unwrap();
+    assert_eq!(
+        cue,
+        serde_json::json!({
+            "type": "resource_changed",
+            "kind": "vault_docs_run",
+            "op": "created",
+            "workspace_id": "ws-1",
+            "id": "7",
+        })
+    );
+}

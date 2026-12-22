@@ -66,3 +66,13 @@ export function ideCompareTitle(
   if (mode === 'file') return `Compare Files — ${fileName}`;
   return `Compare Revisions — ${fileName}`;
 }
+
+/** The Local History list read again while it is open: `null` when nothing changed. The
+ *  selected entry stays, as the same object (its comparison is not loaded again), also when
+ *  newer saves pushed it past the end of the page. */
+export function joinHistoryEntries<T extends { id: string }>(fresh: readonly T[], shown: readonly T[], selectedId: string | null): T[] | null {
+  const held = shown.find((e) => e.id === selectedId);
+  const next = fresh.map((e) => (held && e.id === held.id ? held : e));
+  if (held && !next.includes(held)) next.push(held);
+  return next.length === shown.length && next.every((e, i) => e.id === shown[i].id) ? null : next;
+}

@@ -1704,7 +1704,8 @@ repository's working tree, index or refs change on disk: an editor save, a CLI
 ### `ide_fs_changed`
 
 Owner-scoped. Emitted by `crates/otto-ide/src/fs_watch.rs` when entries are
-created, removed or renamed directly inside a folder an IDE project tree shows:
+created, removed or renamed directly inside a folder an IDE project tree shows,
+or when a file an IDE editor shows is written, replaced or deleted:
 a terminal, an agent session, git (checkout/pull/stash) or any other program
 changed the project on disk.
 
@@ -1721,18 +1722,23 @@ changed the project on disk.
   60 s). Broad roots (`/`, `/Users`, …) and Remote SSH targets are not watched.
 - Filtering: only a change whose PARENT is a shown folder counts, so a build
   writing into a collapsed `target/` (or `node_modules`, or `.git`) sends
-  nothing. Content and metadata writes (a save) never count.
+  nothing. Content and metadata writes (a save) never count for `dirs`; a write,
+  replacement or delete of one of the lease's `files` counts wherever it lies.
 - Timing: one event per burst, 150 ms after the first change, and at most one
   per 400 ms per root; a branch switch touching 10k files is one event naming
   at most the tree's shown folders. A dropped-events rescan names all of them.
 - Payload: `dirs` are absolute, spelled as the tree registered them; one event
-  per lease (`client_id`) watching the root.
+  per lease (`client_id`) watching the root. `files` (absent when empty) are the
+  lease's files that changed, spelled the same way; `dirs` is then `[]` when no
+  folder changed. The files on screen have a lease of their own
+  (`ui/src/modules/ide/store/ideCleanTabWatch.ts`): an unedited one is read again
+  in place, one with unsaved edits is left alone.
 - UI routing: a `liveEvents` subscriber in `IdeProjectTree.svelte` →
   `IdeTreeLive.apply` (`ui/src/modules/ide/store/ideTreeLive.ts`): the tree with
   that `client_id` re-lists the named folders it still shows, in place (one
   listing per folder at a time). Window focus and a `resync` re-list every
   shown folder — also the only refresh a Remote SSH tree gets.
-- TypeScript type: `{ type: 'ide_fs_changed'; user_id: Id; client_id: string; dirs: string[] }`.
+- TypeScript type: `{ type: 'ide_fs_changed'; user_id: Id; client_id: string; dirs: string[]; files?: string[] }`.
 
 ### `ide_db_watch_checkpoint`
 
@@ -2168,7 +2174,9 @@ computer) shows in every other client without a reload.
   kind in `RESOURCE_RULES` — handlers do nothing. A failed write sends
   nothing. A route two lists show emits once per kind
   (`POST /scheduled-tasks/{id}/convert-to-workflow` → `workflow` +
-  `scheduled_task`).
+  `scheduled_task`). One write is announced by its handler as well: a Vault
+  refine turn sends `vault_docs_run` when it starts, because its route answers
+  only when the turn ends.
 - **Also emitted** (`crates/otto-server/src/live_cues.rs`) for changes no single
   HTTP write stands for: `mcp_audit` after audit rows are written or finalized,
   `mcp_server` when a server's health status or error changes (sweep, governed
@@ -2190,7 +2198,7 @@ computer) shows in every other client without a reload.
     has one), delivered to that workspace's viewers+ (root receives all);
   - a per-user kind (`api_token`, `name_theme`, `connection_check`,
     `api_cookie`, `jenkins_pin`, `slack_identity`, `provider_account`,
-    `share_link`, `email_sender`, `phone`) → `user_id` =
+    `share_link`, `email_sender`, `phone`, `ide_debug_session`) → `user_id` =
     the actor (+ `id`), delivered to that user's own windows and devices only;
   - `memory` → `workspace_id` and never an `id`: a workspace's list also holds
     private entries, so its viewers learn only that the list changed;
@@ -2211,7 +2219,10 @@ computer) shows in every other client without a reload.
   `mcp_token`, `workflow`,
   `workflow_trigger`, `scheduled_task`, `agent_room` (rooms and their
   members), `skill` (the `/library` skills, souls,
-  context), `vault`, `thread_flow_preset`, `plugin`, `user`, `api_token`,
+  context), `vault`, `vault_docs_run` (docs and refine runs; `id` is the
+  vault), `ide_run_config` (environments and run configurations),
+  `ide_toolchain`, `ide_plugin`, `ide_security` (scans and their settings),
+  `ide_debug_session` (per user), `thread_flow_preset`, `plugin`, `user`, `api_token`,
   `settings` (`/settings`, import, PR-review, skill-eval), `db_saved_query`,
   `db_dashboard` (dashboards and widgets), `db_history`, `db_schema`,
   `connection_check` (the actor's own test results), `api_cookie` (the actor's

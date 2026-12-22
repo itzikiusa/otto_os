@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
@@ -568,11 +568,29 @@ pub(crate) fn is_passive_mime(mime: &str) -> bool {
     }
 }
 
+/// A browser may keep an attachment but asks before it shows it again: an open
+/// file is read again whenever the vault moves, so an old copy is never right.
+const ASSET_CACHE: &str = "private, no-cache";
+
+/// Which bytes these are, from the opened file. The inode keeps two files of one
+/// size and time apart: otto-server keeps gzipped bodies by ETag.
+fn asset_tag(meta: &std::fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt as _;
+    format!(
+        "W/\"{:x}-{:x}-{:x}-{:x}.{:x}\"",
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec()
+    )
+}
+
 fn build_asset_response_body(mime_essence: &str, body: Body, len: Option<u64>) -> Response {
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime_essence)
-        .header(header::CACHE_CONTROL, "private, max-age=60")
+        .header(header::CACHE_CONTROL, ASSET_CACHE)
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     if let Some(len) = len {
         builder = builder.header(header::CONTENT_LENGTH, len.to_string());
@@ -603,17 +621,30 @@ async fn asset(
     Extension(AuthUser(user)): Extension<AuthUser>,
     Path(WsVaultPath { ws, id }): Path<WsVaultPath>,
     Query(q): Query<PathQ>,
+    headers: HeaderMap,
 ) -> ApiResult<Response> {
     use tokio::io::AsyncReadExt as _;
     require(c.as_ref(), &user, &ws, WorkspaceRole::Viewer).await?;
     let (abs, file, len) = c.vault().open_asset(&ws, id, &q.path).await?;
+    let tag = file.metadata().await.ok().map(|m| asset_tag(&m));
+    let held = headers.get(header::IF_NONE_MATCH);
+    if let (Some(tag), Some(held)) = (&tag, held) {
+        if held.as_bytes() == tag.as_bytes() {
+            let same = [
+                (header::ETAG, tag.as_str()),
+                (header::CACHE_CONTROL, ASSET_CACHE),
+            ];
+            return Ok((StatusCode::NOT_MODIFIED, same).into_response());
+        }
+    }
     let mime = mime_guess::from_path(&abs).first_or_octet_stream();
     let stream = tokio_util::io::ReaderStream::with_capacity(file.take(len), 64 * 1024);
-    Ok(build_asset_response_body(
-        mime.essence_str(),
-        Body::from_stream(stream),
-        Some(len),
-    ))
+    let mut resp =
+        build_asset_response_body(mime.essence_str(), Body::from_stream(stream), Some(len));
+    if let Some(tag) = tag.and_then(|t| t.parse().ok()) {
+        resp.headers_mut().insert(header::ETAG, tag);
+    }
+    Ok(resp)
 }
 
 /// Build the vault router. Paths are relative to the `/api/v1` mount point.

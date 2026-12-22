@@ -3,6 +3,21 @@
 //! [`super::routes`].
 
 use super::*;
+use otto_core::event::{Event, ResourceOp};
+
+/// The cue that a refine turn was recorded. The route answers only when the
+/// turn ends, minutes later, so its own `resource_changed` is too late to show
+/// the running turn. `id` is the vault, as in the route's own cue.
+pub(super) fn turn_started_cue(ws_id: &str, vault_id: i64) -> Event {
+    Event::ResourceChanged {
+        kind: "vault_docs_run".into(),
+        op: ResourceOp::Created,
+        workspace_id: Some(Id::from(ws_id.to_string())),
+        id: Some(Id::from(vault_id.to_string())),
+        user_id: None,
+        origin: None,
+    }
+}
 
 /// The note's most recent persisted refine session, IF that session still
 /// exists (retention may have pruned it — then a fresh first turn is correct).
@@ -214,8 +229,11 @@ pub(super) async fn refine(
         finished_at: None,
         skills: Vec::new(),
     };
-    if let Err(e) = repo.upsert(&run_row(&turn_run)).await {
-        warn!("vault_docs: persist refine turn {turn_id}: {e}");
+    match repo.upsert(&run_row(&turn_run)).await {
+        Ok(_) => {
+            let _ = ctx.events.send(turn_started_cue(&ws_id, vault_id));
+        }
+        Err(e) => warn!("vault_docs: persist refine turn {turn_id}: {e}"),
     }
     let turn_run = Arc::new(Mutex::new(turn_run));
     // The turn's own write-behind persister (same single-writer discipline as

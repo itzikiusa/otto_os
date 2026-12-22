@@ -16,6 +16,8 @@
   import PaneDivider from '../../../lib/components/PaneDivider.svelte';
   import { confirmer } from '../../../lib/confirm.svelte';
   import { loadErrorText } from '../../../lib/loadError';
+  import { usePageActive } from '../../../lib/pageActive.svelte';
+  import { pagePollWhileVisible } from '../../../lib/pagePoll.svelte';
   import { loadPaneWidth } from '../../../lib/paneResizer';
   import { toasts } from '../../../lib/toast.svelte';
   import { toastError } from '../../../lib/toastError';
@@ -24,7 +26,7 @@
   import { ideLayout } from '../shell/ideLayout.svelte';
   import IdeCompareDiffPane from './IdeCompareDiffPane.svelte';
   import IdeComparisonSidebar from './IdeComparisonSidebar.svelte';
-  import { ideCompareLayout, ideCompareListName, ideCompareStepAfterPick, ideCompareTitle, type IdeCompareStep } from './ideCompareLayout';
+  import { joinHistoryEntries, ideCompareLayout, ideCompareListName, ideCompareStepAfterPick, ideCompareTitle, type IdeCompareStep } from './ideCompareLayout';
   import {
     fetchGitRefFileContent,
     promptPutLocalHistoryLabel,
@@ -120,6 +122,10 @@
   const layout = $derived(ideCompareLayout(ideLayout.stack, hasSidebar, step));
   const pick = (): void => { step = ideCompareStepAfterPick(ideLayout.stack, step); };
 
+  const listUrl = $derived(
+    `/ide/history/list?root=${encodeURIComponent(root)}&path=${encodeURIComponent(targetPath)}&include_deleted=true&limit=100${debouncedQuery ? `&q=${encodeURIComponent(debouncedQuery)}` : ''}`,
+  );
+
   // 1. Load Local History entries (`GET /ide/history/list?...&q=`).
   $effect(() => {
     void reloadSeq;
@@ -132,12 +138,8 @@
     const ctl = new AbortController();
     listLoading = true;
     listError = null;
-    const qParam = debouncedQuery ? `&q=${encodeURIComponent(debouncedQuery)}` : '';
     api
-      .get<HistoryListResp>(
-        `/ide/history/list?root=${encodeURIComponent(root)}&path=${encodeURIComponent(targetPath)}&include_deleted=true&limit=100${qParam}`,
-        ctl.signal,
-      )
+      .get<HistoryListResp>(listUrl, ctl.signal)
       .then((res) => {
         if (ctl.signal.aborted) return;
         entries = res.entries ?? [];
@@ -156,6 +158,31 @@
         if (!ctl.signal.aborted) listLoading = false;
       });
     return () => ctl.abort();
+  });
+
+  // Saves made while the dialog is open: new entries join the list and "Current" follows.
+  // The selected entry keeps its place and object, so its comparison is not loaded again.
+  const isPageActive = usePageActive();
+  $effect(() => {
+    if (mode !== 'local-history' || ide.target.kind !== 'local') return;
+    const url = listUrl;
+    const poller = pagePollWhileVisible(async (signal) => {
+      if (listLoading || listError) return;
+      const fresh = (await api.get<HistoryListResp>(url, signal)).entries ?? [];
+      if (signal.aborted || listLoading) return;
+      const next = joinHistoryEntries(fresh, entries, selectedEntryId);
+      if (!next) return;
+      entries = next;
+      const entry = selectedEntry;
+      if (!entry || !selectionLoaded || hasUnsavedCompareEdit || restoring) return;
+      const res = await api.get<HistoryEntryResp>(`/ide/history/entry?root=${encodeURIComponent(root)}&id=${encodeURIComponent(entry.id)}`, signal);
+      if (signal.aborted || selectedEntry !== entry || !selectionLoaded || hasUnsavedCompareEdit || restoring) return;
+      rightDisk = res.current_content ?? '';
+      rightText = openTabBuffer(activeComparePath) ?? rightDisk;
+      rightExists = res.current_exists;
+      diskStateByPath.set(activeComparePath, { exists: rightExists, disk: rightDisk });
+    }, { ms: 5000, immediate: false }, isPageActive);
+    return () => poller.stop();
   });
 
   const filteredEntries = $derived(

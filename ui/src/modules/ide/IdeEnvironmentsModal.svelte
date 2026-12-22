@@ -18,6 +18,7 @@
   import { ide, type IdeEnvVar, type IdePythonVenv, type IdeRunConfig } from './ideStore.svelte';
   import IdeEnvTrustSwitch from './editor/IdeEnvTrustSwitch.svelte';
   import { IDE_TRUST_PROJECT_ENV, ideProjectTrustOn, withProjectTrust } from './editor/ideLspTrust';
+  import IdeSavedElsewhere from './settings/IdeSavedElsewhere.svelte';
   import IdeNetworkBridgeCard from './shell/IdeNetworkBridgeCard.svelte';
   import IdeRunConfigEditor, { type ConfigDraft, emptyConfigDraft } from './shell/IdeRunConfigEditor.svelte';
   import IdeShellEnvCard from './shell/IdeShellEnvCard.svelte';
@@ -62,7 +63,9 @@
   let isNewDraft = $state(false), cfgDraft = $state<ConfigDraft>(emptyConfigDraft());
   type CfgExtras = { toolchain_id?: string | null; compound_configs?: string[]; test_path?: string[]; coverage?: boolean };
   let preservedCfgExtras = $state<CfgExtras>({});
-  let cfgValidationError = $state(''), savingCfg = $state(false), hydratedSnapshot = '';
+  let cfgValidationError = $state(''), savingCfg = $state(false), hydratedEnv = '';
+  const NEW_DRAFT = 'new'; // a form the person started from scratch
+  let shownCfgId: string | null = null, envMoved = $state(false), cfgMoved = $state(false); // moved: saved elsewhere under unsaved edits
   let baselineEnvSnap = $state(''), baselineCfgSnap = $state('');
 
   const extractCfgExtras = (cfg: IdeRunConfig): CfgExtras => ({
@@ -186,9 +189,8 @@
 
   $effect(() => {
     if (!isOpen) {
-      hydratedSnapshot = '';
-      baselineEnvSnap = '';
-      baselineCfgSnap = '';
+      hydratedEnv = ''; baselineEnvSnap = ''; baselineCfgSnap = '';
+      shownCfgId = null; envMoved = cfgMoved = false;
       return;
     }
     activeTab = initialTab;
@@ -202,53 +204,53 @@
     });
   });
 
+  type SavedEnv = NonNullable<typeof ide.projectEnv>;
+  function fillEnv(e: SavedEnv): void {
+    inheritShellEnv = e.inherit_shell_env !== false;
+    javaHome = e.java_home ?? ''; kotlinHome = e.kotlin_home ?? ''; goRoot = e.go_root ?? '';
+    goBuildTagsText = (e.go_build_tags ?? []).join(', ');
+    rustToolchain = e.rust_toolchain ?? ''; zigHome = e.zig_home ?? ''; cppToolchain = e.cpp_toolchain ?? '';
+    dotnetRoot = e.dotnet_root ?? ''; nodeHome = e.node_home ?? ''; pythonInterpreter = e.python_interpreter ?? '';
+    dotenvPath = e.dotenv_path ?? ''; extraPath = e.extra_path ?? '';
+    bridgeDraft = emptyNetworkBridgeDraft(e.network_bridge);
+    trustProject = ideProjectTrustOn(e.env_vars ?? []);
+    envRows = (e.env_vars ?? []).filter((v) => v.key !== IDE_TRUST_PROJECT_ENV).map((v, idx) => ({
+      rowId: `ev-${idx}-${v.key}`, key: v.key, value: v.secret ? '' : (v.value ?? ''),
+      secret: Boolean(v.secret), has_secret: Boolean(v.has_secret), replaceSecret: false,
+    }));
+    envMoved = false;
+    baselineEnvSnap = computeEnvSnap();
+  }
+
+  function fillConfig(cfg: IdeRunConfig | null): void {
+    shownCfgId = cfg?.id ?? null;
+    isNewDraft = cfg ? Boolean(cfg.auto_detected) : true;
+    cfgDraft = cfg ? configToDraft(cfg) : emptyConfigDraft();
+    preservedCfgExtras = cfg ? extractCfgExtras(cfg) : {};
+    cfgMoved = false;
+    baselineCfgSnap = computeCfgSnap(cfgDraft, isNewDraft);
+  }
+  const savedConfig = (): IdeRunConfig | null =>
+    ide.runConfigs.find((c) => c.id === shownCfgId) ?? ide.runConfigs.find((c) => c.id === ide.selectedConfigId) ?? ide.runConfigs[0] ?? null;
+
+  // The forms follow what is saved, here or in another window; unsaved edits stay (`#47`), with a notice.
   $effect(() => {
     if (!isOpen || !ide.projectEnv) return;
-    const snap = JSON.stringify({ env: ide.projectEnv, cfgs: ide.runConfigs.map((c) => c.id) });
-    if (snap === hydratedSnapshot) return;
-    hydratedSnapshot = snap;
     const e = ide.projectEnv;
+    void ide.runConfigs;
     untrack(() => {
-      inheritShellEnv = e.inherit_shell_env !== false;
-      javaHome = e.java_home ?? '';
-      kotlinHome = e.kotlin_home ?? '';
-      goRoot = e.go_root ?? '';
-      goBuildTagsText = (e.go_build_tags ?? []).join(', ');
-      rustToolchain = e.rust_toolchain ?? '';
-      zigHome = e.zig_home ?? '';
-      cppToolchain = e.cpp_toolchain ?? '';
-      dotnetRoot = e.dotnet_root ?? '';
-      nodeHome = e.node_home ?? '';
-      pythonInterpreter = e.python_interpreter ?? '';
-      dotenvPath = e.dotenv_path ?? '';
-      extraPath = e.extra_path ?? '';
-      bridgeDraft = emptyNetworkBridgeDraft(e.network_bridge);
-      trustProject = ideProjectTrustOn(e.env_vars ?? []);
-      envRows = (e.env_vars ?? []).filter((v) => v.key !== IDE_TRUST_PROJECT_ENV).map((v, idx) => ({
-        rowId: `ev-${idx}-${v.key}`,
-        key: v.key,
-        value: v.secret ? '' : (v.value ?? ''),
-        secret: Boolean(v.secret),
-        has_secret: Boolean(v.has_secret),
-        replaceSecret: false,
-      }));
-      // Preserve unsaved run-configuration edits when saving the environment reloads
-      // `ide.projectEnv` (`#47`); only re-hydrate `cfgDraft` on initial open or clean state.
-      const hasUnsavedCfgEdits = Boolean(baselineCfgSnap) && computeCfgSnap(cfgDraft, isNewDraft) !== baselineCfgSnap;
-      if (!hasUnsavedCfgEdits && !savingCfg) {
-        const selected = ide.runConfigs.find((c) => c.id === ide.selectedConfigId) ?? ide.runConfigs[0] ?? null;
-        if (selected) {
-          isNewDraft = Boolean(selected.auto_detected);
-          cfgDraft = configToDraft(selected);
-          preservedCfgExtras = extractCfgExtras(selected);
-        } else {
-          isNewDraft = true;
-          cfgDraft = emptyConfigDraft();
-          preservedCfgExtras = {};
-        }
-        baselineCfgSnap = computeCfgSnap(cfgDraft, isNewDraft);
+      const saved = JSON.stringify(e);
+      if (saved !== hydratedEnv) {
+        hydratedEnv = saved;
+        if (savingEnv || !baselineEnvSnap || computeEnvSnap() === baselineEnvSnap) fillEnv(e);
+        else envMoved = true;
       }
-      baselineEnvSnap = computeEnvSnap();
+      if (savingCfg || shownCfgId === NEW_DRAFT) return;
+      const cfg = savedConfig();
+      const cfgSnap = cfg ? computeCfgSnap(configToDraft(cfg), Boolean(cfg.auto_detected)) : '';
+      if (baselineCfgSnap && cfgSnap === baselineCfgSnap) cfgMoved = false;
+      else if (!baselineCfgSnap || computeCfgSnap() === baselineCfgSnap) fillConfig(cfg);
+      else cfgMoved = true;
     });
   });
 
@@ -436,7 +438,7 @@
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new CustomEvent('otto:ide-reconnect-lsp', { detail: { rootPath: ide.target.root } }));
         }
-        hydratedSnapshot = '';
+        hydratedEnv = '';
         await ide.loadEnvironments();
         baselineEnvSnap = computeEnvSnap();
       }
@@ -460,24 +462,20 @@
     if (!(await confirmDiscardConfigChanges())) return;
     cfgValidationError = '';
     ide.selectedConfigId = cfg.id;
-    isNewDraft = Boolean(cfg.auto_detected);
-    cfgDraft = configToDraft(cfg);
-    preservedCfgExtras = extractCfgExtras(cfg);
-    baselineCfgSnap = computeCfgSnap(cfgDraft, isNewDraft);
+    fillConfig(cfg);
   }
 
   async function startNewConfig(): Promise<void> {
     if (!(await confirmDiscardConfigChanges())) return;
     cfgValidationError = '';
-    isNewDraft = true;
-    cfgDraft = emptyConfigDraft();
-    preservedCfgExtras = {};
-    baselineCfgSnap = computeCfgSnap(cfgDraft, isNewDraft);
+    fillConfig(null);
+    shownCfgId = NEW_DRAFT;
   }
 
   function duplicateConfig(): void {
     cfgValidationError = '';
     isNewDraft = true;
+    shownCfgId = NEW_DRAFT; cfgMoved = false;
     cfgDraft = { ...cfgDraft, id: '', name: `${cfgDraft.name || 'Configuration'} (copy)`, autoDetected: false };
   }
 
@@ -517,10 +515,7 @@
         env_overrides: overrides, ...extrasSnap,
       });
       if (!saved) return false;
-      isNewDraft = false;
-      cfgDraft = configToDraft(saved);
-      preservedCfgExtras = extractCfgExtras(saved);
-      baselineCfgSnap = computeCfgSnap(cfgDraft, isNewDraft);
+      fillConfig({ ...saved, auto_detected: false });
       toasts.success('Saved run configuration', saved.name);
       if (afterAction === 'run') {
         await ide.startRun({ configId: saved.id, skipProdConfirm: hadEnvChanges });
@@ -571,6 +566,9 @@
         />
       {:else}
         <Tabs label="Environment and configuration tabs" tabs={modalTabs} value={activeTab} onchange={(id) => (activeTab = id)} idBase="ide-env" />
+        {#if activeTab === 'env' ? envMoved : cfgMoved}
+          <IdeSavedElsewhere onload={() => { if (activeTab === 'configs') fillConfig(savedConfig()); else if (ide.projectEnv) fillEnv(ide.projectEnv); }} />
+        {/if}
 
         <LoadState what="project environment" loading={ide.envLoading} error={ide.envError} empty={false} onretry={() => ide.loadEnvironments()}>
           {#if activeTab === 'env'}

@@ -125,7 +125,9 @@ pass.
 - The UI polls `/status` every 5 s while the page is visible; a content-generation
   token refreshes clean open notes, tree, tags, search and graph even if counts
   are unchanged. Dirty drafts show a conflict instead of being replaced; **edits made
-  externally (e.g. in Obsidian) appear within one poll cycle.** Concurrent scan
+  externally (e.g. in Obsidian) appear within one poll cycle.** An open file
+  that is not a note (HTML, D2, JSON, CSV, text) follows the disk the same way,
+  behind what is shown and at the same scroll position. Concurrent scan
   kicks coalesce; a scan diffs `(size, mtime)` and re-parses only changes, then
   re-resolves links touching the changed paths.
 
@@ -487,6 +489,9 @@ several writers edited the same file concurrently. Pick a revision to compare
 changes and restore its before or after content. Every restore checks the
 current hash and creates another revision; it never removes later history.
 Use **Load older edits** to browse beyond the newest 200 records.
+The trash and the edit history follow the vault while they are open: a delete, a
+restore or an edit made anywhere appears within a few seconds, and the filter, the
+chosen revision and a typed restore path stay as they are.
 
 Snapshots live in the vault's hidden `.otto-history/` directory and survive
 restarts and unregister/re-register. Records marked **write not confirmed**
@@ -606,7 +611,9 @@ The run panel is the audit ledger visible to the caller: round N of the cap,
 each reviewer's provider/model/method/focus/status, live terminal, findings and
 source/bundle evidence, then the final-author revision status/session and
 changed paths. `reviewing` and `revising` count as active states for the topbar
-chip and 1.5 s polling. `done` means review was skipped or all reviewers were
+chip and 1.5 s polling. A run started, retried, resolved or deleted in another
+window or over MCP shows at once (`resource_changed`, kind `vault_docs_run`).
+`done` means review was skipped or all reviewers were
 clean; `done_with_findings` means the cap was exhausted.
 
 A malformed/missing reviewer result or failed revision remains visible as an

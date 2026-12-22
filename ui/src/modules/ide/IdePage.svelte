@@ -23,6 +23,7 @@
   import { pageChrome } from '../../lib/stores/pageChrome.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { idePreferences } from '../../lib/idePreferences.svelte';
+  import { useIdeLive } from './store/ideLiveSync.svelte';
   import { installTaskFileReader, restoreTaskFiles } from './shell/ideTaskFiles';
   import { taskTargets } from '../../lib/taskTargets.svelte';
   import { rememberWork } from '../../lib/rememberWork';
@@ -410,7 +411,7 @@
     });
   });
 
-  const isPageActive = usePageActive();
+  useIdeLive(); const isPageActive = usePageActive();
   $effect(() => {
     if (!isPageActive()) { ide.suspendOnPageLeave(); return; }
     let cleanup: (() => void) | null = null;

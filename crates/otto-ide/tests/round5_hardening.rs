@@ -786,3 +786,40 @@ async fn round6_go_chained_struct_field_receiver_non_utf8_after_8kib_and_spaced_
         Some("/tmp/evil_dap_home")
     );
 }
+
+/// The editor asks every few seconds whether the open file is still the one it
+/// read: an unchanged file answers 304 with no body, a changed one its text.
+#[tokio::test]
+async fn read_file_answers_304_for_the_hash_the_client_holds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let file = ws.join("ignored.txt");
+    std::fs::write(&file, "first\n").unwrap();
+    let (_ctx, app) = build_test_app(tmp.path().join("data"), &tmp.path().join("state.db")).await;
+    let uri = format!(
+        "/ide/fs/file?root={}&path={}",
+        urlencode(&ws.to_string_lossy()),
+        urlencode(&file.to_string_lossy())
+    );
+    let get = |tag: Option<String>| {
+        let mut req = axum::http::Request::builder().uri(&uri);
+        if let Some(tag) = tag {
+            req = req.header("if-none-match", tag);
+        }
+        tower::ServiceExt::oneshot(app.clone(), req.body(axum::body::Body::empty()).unwrap())
+    };
+    let (_, body) = send_json(&app, Method::GET, &uri, None).await;
+    let tag = format!("\"{}\"", body["sha256"].as_str().unwrap());
+
+    let same = get(Some(tag.clone())).await.unwrap();
+    assert_eq!(same.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(same.headers()["etag"], tag.as_str());
+
+    std::fs::write(&file, "second\n").unwrap();
+    let changed = get(Some(tag.clone())).await.unwrap();
+    assert_eq!(changed.status(), StatusCode::OK);
+    // No ETag with a body: the hash names the content, but the body also names
+    // the path, and otto-server's gzip cache takes one ETag for one body.
+    assert!(changed.headers().get("etag").is_none());
+}

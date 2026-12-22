@@ -15,6 +15,9 @@
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import SideRow from '../../lib/components/side/SideRow.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
+  import { HISTORY_PAGE, joinHistory } from './historyPage';
 
   const dateTimeFmt = getDateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
   const fmtTime = (iso: string): string => {
@@ -80,7 +83,7 @@
 
   async function load(id: number, path: string) {
     const request = ++seq, workspace = vault.wsId;
-    loading = true; error = ''; selected = null; requestedRevisionId = null; detailLoading = false; autoSelectedSeq = -1; currentContent = null; compareWithCurrent = false; detailSeq++; trashVisibleLimit = 100;
+    loading = true; error = ''; listFailed = false; selected = null; requestedRevisionId = null; detailLoading = false; autoSelectedSeq = -1; currentContent = null; compareWithCurrent = false; detailSeq++; trashVisibleLimit = 100;
     trash = []; revisions = []; more = false;
     try {
       if (mode === 'trash') {
@@ -90,12 +93,49 @@
         const data = await vaultHistory(workspace, id, path);
         if (request === seq && vault.current?.id === id && vault.wsId === workspace) {
           revisions = data;
-          more = data.length === 200;
+          more = data.length === HISTORY_PAGE;
         }
       }
-    } catch (e) { if (request === seq && vault.current?.id === id && vault.wsId === workspace) error = loadErrorText(e); }
-    finally { if (request === seq) loading = false; }
+    } catch (e) { if (request === seq && vault.current?.id === id && vault.wsId === workspace) { error = loadErrorText(e); listFailed = true; } }
+    finally { if (request === seq) { loading = false; ready = true; } }
   }
+
+  // A note deleted, restored or saved elsewhere moves the vault's index, which the
+  // page polls: re-read behind what is shown. Twice, because the index can move just
+  // before the write behind it is recorded as finished. A failed read stays owed.
+  const isPageActive = usePageActive();
+  let listFailed = false;
+  let owed = 0;
+  let ready = false; // the first read of this view is done
+  async function follow(signal: AbortSignal): Promise<void> {
+    if (!owed || !ready || !vault.current || loading || busy) return;
+    const id = vault.current.id, workspace = vault.wsId, path = vault.historyPath, request = seq;
+    const here = () => !signal.aborted && request === seq && !loading && !busy && vault.current?.id === id && vault.wsId === workspace;
+    if (mode === 'trash') {
+      const data = await vaultTrash(workspace, id);
+      if (!here()) return;
+      trash = data;
+    } else {
+      const data = await vaultHistory(workspace, id, path);
+      if (!here()) return;
+      ({ rows: revisions, more } = joinHistory(data, revisions, more));
+      const open = selected;
+      const now = open && !detailLoading ? await readCurrent(workspace, id, open.path) : null;
+      // The hash guards a restore and the text is what the diff shows: together or not at all.
+      if (now && here() && selected === open) { currentHash = now.hash; currentContent = now.raw; }
+    }
+    if (listFailed) { error = ''; listFailed = false; }
+    owed -= 1;
+  }
+  $effect(() => {
+    const poller = pagePollWhileVisible(follow, { ms: 5000, immediate: false }, isPageActive);
+    $effect(() => {
+      if (!vault.status?.generation) return;
+      owed = 2;
+      poller.now({ background: true });
+    });
+    return () => poller.stop();
+  });
 
   // Auto-select newest edit once per history load unless the user already requested one.
   $effect(() => {
@@ -110,7 +150,7 @@
   $effect(() => {
     const id = vault.current?.id, path = vault.historyPath;
     void vault.wsId; void mode;
-    seq++; detailSeq++; loading = false;
+    seq++; detailSeq++; loading = false; ready = false;
     if (!id) { trash = []; revisions = []; selected = null; requestedRevisionId = null; detailLoading = false; autoSelectedSeq = -1; return; }
     const timer = setTimeout(() => void load(id, path), 250);
     return () => { clearTimeout(timer); seq++; detailSeq++; };
@@ -122,9 +162,29 @@
     loading = true;
     try {
       const data = await vaultHistory(workspace, id, vault.historyPath, revisions[revisions.length - 1].id);
-      if (request === seq && vault.current?.id === id && vault.wsId === workspace) { revisions = [...revisions, ...data]; more = data.length === 200; }
+      if (request === seq && vault.current?.id === id && vault.wsId === workspace) { revisions = [...revisions, ...data]; more = data.length === HISTORY_PAGE; }
     } catch (e) { if (request === seq && vault.current?.id === id && vault.wsId === workspace) error = loadErrorText(e); }
     finally { if (request === seq) loading = false; }
+  }
+
+  /** The file as it is now; a deleted one has no hash. */
+  async function readCurrent(workspace: string, id: number, path: string): Promise<{ hash: string; raw: string | null }> {
+    try {
+      if (/\.md$/i.test(path)) {
+        // Single request: vaultNote already returns both raw text and SHA-256 meta.hash.
+        const n = await vaultNote(workspace, id, path);
+        return { hash: n.meta.hash, raw: n.raw };
+      }
+      const url = await authedBlobUrl(assetPath(workspace, id, path));
+      try {
+        const bytes = await (await fetch(url)).arrayBuffer();
+        const digest = await crypto.subtle.digest('SHA-256', bytes);
+        return { hash: [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join(''), raw: null };
+      } finally { URL.revokeObjectURL(url); }
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) return { hash: '', raw: null };
+      throw e;
+    }
   }
 
   async function selectRevision(entry: VaultRevision, openPhone = true) {
@@ -137,23 +197,7 @@
     error = ''; selected = null; currentHash = null; currentContent = null;
     try {
       const detail = await vaultRevision(workspace, id, entry.id);
-      let hash = '';
-      let liveRaw: string | null = null;
-      try {
-        if (/\.md$/i.test(entry.path)) {
-          // Single request: vaultNote already returns both raw text and SHA-256 meta.hash.
-          const n = await vaultNote(workspace, id, entry.path);
-          hash = n.meta.hash;
-          liveRaw = n.raw;
-        } else {
-          const url = await authedBlobUrl(assetPath(workspace, id, entry.path));
-          try {
-            const bytes = await (await fetch(url)).arrayBuffer();
-            const digest = await crypto.subtle.digest('SHA-256', bytes);
-            hash = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
-          } finally { URL.revokeObjectURL(url); }
-        }
-      } catch (e) { if (!(e instanceof ApiError && e.status === 404)) throw e; }
+      const { hash, raw: liveRaw } = await readCurrent(workspace, id, entry.path);
       if (request !== detailSeq || vault.current?.id !== id || vault.wsId !== workspace) return;
       selected = detail; currentHash = hash; currentContent = liveRaw;
     } catch (e) { if (request === detailSeq) error = loadErrorText(e); }

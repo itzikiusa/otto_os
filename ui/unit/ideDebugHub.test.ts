@@ -197,6 +197,34 @@ describe('IdeDebugHub: several sessions in one window', () => {
     assert.deepEqual(plain(hub.items.map((i: { id: string }) => i.id)), ['gw', 'web']);
   });
 
+  it('a session started in another window appears; it never takes the view or the editor from this one', async () => {
+    const { hub, host, calls } = setup();
+    hub.apply(snap('mine', 'running'), { launched: true });
+    calls.daemon = [snap('theirs', 'running', { target_root: '/ws' }), snap('other', 'running', { target_root: '/elsewhere' }), snap('mine', 'running', { target_root: '/ws' })];
+    await hub.followLive(new AbortController().signal);
+    assert.deepEqual(plain(host.debugSessions.map((s) => s.id)), ['mine', 'theirs']);
+    hub.apply(snap('theirs', 'paused'));
+    assert.equal(host.activeDebug?.id, 'mine');
+    assert.deepEqual(plain(host.debugState.attention), ['theirs']);
+    assert.deepEqual(plain(host.opened), []);
+    hub.select('theirs');
+    assert.deepEqual(plain(host.opened), ['/ws/theirs/main.go:7'], 'choosing it opens its line');
+  });
+
+  it('an empty Debugger shows a session started in another window without opening its file', async () => {
+    const { hub, host, calls } = setup();
+    calls.daemon = [snap('theirs', 'running', { target_root: '/ws' })];
+    await hub.followOthers(new AbortController().signal);
+    assert.equal(host.activeDebug?.id, 'theirs');
+    hub.apply(snap('theirs', 'paused'));
+    assert.equal(host.activeDebug?.state, 'paused');
+    assert.deepEqual(plain(host.opened), [], 'this window is reading something else');
+    hub.apply(snap('theirs', 'running'));
+    hub.adopt('theirs');
+    hub.apply(snap('theirs', 'paused', { stop_seq: 2 }));
+    assert.deepEqual(plain(host.opened), ['/ws/theirs/main.go:7'], 'once it is driven from here the editor follows');
+  });
+
   it('after a reload the chips keep start order when the newer session is the one shown', async () => {
     const { hub, host } = setup(new Map([['otto.ide.debugSelected:local:/ws', 'web']]));
     // Newest first, as the daemon lists them: gw started first.

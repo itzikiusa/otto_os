@@ -2,7 +2,7 @@
   // IDE Bottom Dock "Devices" tool window: manage iOS Simulators & Android Emulators/AVDs,
   // pick the active Run Target device, inspect live screen frames, rotate, toggle light/dark,
   // forward Android ports (`adb reverse`), open local dev-server URLs, and view live logs.
-  import { untrack } from 'svelte';
+  import { getContext, untrack } from 'svelte';
   import Badge from '../../../lib/components/Badge.svelte';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
@@ -12,6 +12,8 @@
   import ListPane from '../../../lib/components/side/ListPane.svelte';
   import ListDetail from '../../../lib/components/side/ListDetail.svelte';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
+  import { usePageActive } from '../../../lib/pageActive.svelte';
+  import { pagePollWhileVisible } from '../../../lib/pagePoll.svelte';
   import { rowMenu } from '../../../lib/rowMenu';
   import SimCreateDeviceForm from '../../../lib/simulators/SimCreateDeviceForm.svelte';
   import SimInstallStatusCard from '../../../lib/simulators/SimInstallStatusCard.svelte';
@@ -48,6 +50,14 @@
     return simInstaller.onComplete((st) => {
       if (st.stage === 'done') void ideDevices.refresh(true);
     });
+  });
+
+  // A device booted or shut down outside Otto has no event: look again while the list is on screen.
+  const isPageActive = usePageActive();
+  const dockVisible = getContext<(() => boolean) | undefined>('ide-dock-visible');
+  $effect(() => {
+    const poller = pagePollWhileVisible(() => ideDevices.refreshQuietly(), { ms: 10_000, immediate: false }, () => isPageActive() && (dockVisible?.() ?? true));
+    return () => poller.stop();
   });
 
   const filteredDevices = $derived.by(() => {
