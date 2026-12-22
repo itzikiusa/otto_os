@@ -64,6 +64,8 @@ export class DbHistoryStore {
     // A background query may finish after its connection is no longer visible.
     // Its history is refreshed when the connection is reopened.
     if (!id || id !== this.host.selectedConnId()) return;
+    // Never the answer of a read that began before the query ran.
+    const noDedupe = quiet;
     // This read replaces one a person is waiting for: then it reports for it.
     if (this.historyLoading) quiet = false;
     const request = ++this.historyRequest;
@@ -71,7 +73,7 @@ export class DbHistoryStore {
       request === this.historyRequest && this.host.selectedConnId() === id && accessEpoch === this.host.accessEpoch();
     if (!quiet) this.historyLoading = true;
     try {
-      const rows = await api.get<DbHistoryEntry[]>(`${this.connBase(id)}/history?limit=${this.historyLimit}`, undefined, { noDedupe: quiet });
+      const rows = await api.get<DbHistoryEntry[]>(`${this.connBase(id)}/history?limit=${this.historyLimit}`, undefined, { noDedupe });
       if (current()) { this.history = rows; this.historyError = null; }
     } catch (e) {
       if (current() && !quiet) this.historyError = loadErrorText(e);

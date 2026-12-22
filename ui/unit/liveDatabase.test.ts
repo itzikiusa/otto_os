@@ -61,6 +61,23 @@ test('history of every connection: overlapping reads end on the newer one, and L
   assert.equal(timers.length, 1, 'asks again after Load more');
 });
 
+test('history of one connection: a query that ran during a visible load is read by a request of its own', async () => {
+  const gets: { fresh: unknown; answer: ReturnType<typeof deferred<any>> }[] = [];
+  const { DbHistoryStore } = loadSource(store('history'), {
+    '../../api/client': { api: { get: (_p: string, _s: unknown, o?: { noDedupe?: boolean }) => { const answer = deferred<any>(); gets.push({ fresh: o?.noDedupe, answer }); return answer.promise; } } }, '../../toastError': { toastError: assert.fail },
+  });
+  const h = new DbHistoryStore({ selectedConnId: () => 'c', accessEpoch: () => 1, newTab() {} });
+  const first = h.loadHistory('c'), cue = h.loadHistory('c', true);
+  assert.deepEqual(gets.map((g) => g.fresh), [false, true]);
+  gets[0].answer.resolve([hist('a')]);
+  await first;
+  assert.equal(h.historyLoading, true, 'the person still waits, now for the newer read');
+  gets[1].answer.reject(new Error('offline'));
+  await cue;
+  assert.equal(h.historyLoading, false);
+  assert.match(h.historyError, /offline/);
+});
+
 test('history of one connection: a quiet read shows no loading and keeps the rows on failure', async () => {
   let answer = deferred<any>();
   const fresh: unknown[] = [];
