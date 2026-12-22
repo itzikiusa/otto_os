@@ -14,11 +14,14 @@ test.beforeEach(async ({ page }) => {
 
 test('sidebar navigation preserves the shell and does not repeat authentication boot', async ({ page }) => {
   page.on('pageerror', error => console.error('pageerror:', error.message));
-  let metaCalls = 0;
-  page.on('request', (request) => { if (new URL(request.url()).pathname === '/api/v1/meta') metaCalls++; });
+  // Boot reads the identity once. `/meta` is no measure of it: the app reads that
+  // again by itself 3.5 s in while the daemon still probes for agent CLIs.
+  let identityReads = 0;
+  page.on('request', (request) => { if (new URL(request.url()).pathname === '/api/v1/auth/me') identityReads++; });
   await page.goto('/#/agents');
   await expect(page.locator('.navigator')).toBeVisible({ timeout: 30_000 });
-  const initialCalls = metaCalls;
+  const initialReads = identityReads;
+  expect(initialReads).toBeGreaterThan(0);
   await page.locator('.shell-main').evaluate((element) => {
     (window as Window & { originalShell?: Element }).originalShell = element;
   });
@@ -27,7 +30,7 @@ test('sidebar navigation preserves the shell and does not repeat authentication 
     await expect(page).toHaveURL(new RegExp(`#/${module}`));
     await expect(page.locator('.shell-main')).toBeVisible();
     expect(await page.evaluate(() => (window as Window & { originalShell?: Element }).originalShell === document.querySelector('.shell-main'))).toBe(true);
-    expect(metaCalls).toBe(initialCalls);
+    expect(identityReads).toBe(initialReads);
   }
 });
 
