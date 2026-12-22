@@ -218,6 +218,24 @@ pub fn attachments_dir(service: &FlowsService) -> PathBuf {
     service.evidence.join(crate::service::WAITING_ITEMS)
 }
 
+/// What an answer the engine offers does, for the person choosing.
+pub fn option_effect(option: &str) -> Option<&'static str> {
+    use crate::engine::{review, tasks};
+    Some(match option {
+        review::FIX_MORE => "Runs one more round of fixes and reviews it again",
+        review::ACCEPT => {
+            "Nobody fixes it; it is listed under known issues in the result and the pull request"
+        }
+        tasks::ALLOW_FILES => {
+            "Adds the file to the task; its change is reviewed and checked like the rest"
+        }
+        tasks::RETRY_WITHOUT => {
+            "Throws this attempt away and builds the task again inside its own files"
+        }
+        _ => return None,
+    })
+}
+
 /// Where the runs' own worktrees are.
 pub fn worktrees_dir(service: &FlowsService) -> &Path {
     &service.worktrees

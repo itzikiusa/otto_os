@@ -20,6 +20,11 @@ pub(super) const MAX_TASK_FIXES: u32 = 2;
 pub(super) const REVERT_CHECK: &str = "Revert check: confirm it fails with the change reverted.";
 /// The most checks a run holds (the store refuses more).
 const MAX_CHECKS: usize = 200;
+/// The answers to a file a task changed outside its list.
+pub(crate) const ALLOW_FILES: &str = "Allow the change";
+pub(crate) const RETRY_WITHOUT: &str = "Retry the task without it";
+/// The most files outside its list a task gets without a person.
+const MAX_WIDENED: usize = 10;
 const PAUSE_QUESTION: &str = "Review the checklist, then continue";
 /// How the blueprint covers the change with checks.
 /// An api check's requests, as the blueprint and the coverage turn write them.
@@ -998,6 +1003,25 @@ impl Stage<'_> {
                 Some(passed) => review_later && passed,
             }
         };
+        let mut allowed = Vec::new();
+        if let (Some(worker), Some(base)) = (worker.as_deref(), baseline.as_deref())
+            && self.prior(&format!("{key}-integrated")).await?.is_none()
+        {
+            match self.outside_files(&task, &key, rel, worker, base).await? {
+                Outside::Stopped => return Ok(false),
+                Outside::Allowed(files) => allowed = files,
+                Outside::Retry(files) => {
+                    self.discard(&key, worktree.as_deref()).await?;
+                    let note = format!(
+                        "An earlier attempt changed {}, which this task may not change; the person asked for another attempt without it. Keep every edit inside your owned_files.",
+                        clip(&files.join(", "), 1000)
+                    );
+                    self.edit_task(id, |row| row.review_notes = Some(note))
+                        .await?;
+                    return Box::pin(self.run_task(id, fix, review_later)).await;
+                }
+            }
+        }
         let _integrate = match repo {
             Some((_, repo)) => Some(self.service.integrate(&repo.root).await),
             None => None,
@@ -1025,14 +1049,9 @@ impl Stage<'_> {
             // so disjoint workers cannot race Git's worktree validation.
             if self.prior(&format!("{key}-integrated")).await?.is_none() {
                 repo.check_branch().await?;
-                let integrated = match apply_slice(
-                    Path::new(root),
-                    worker,
-                    base,
-                    &self.repo_paths(rel, &task.owned_files),
-                )
-                .await
-                {
+                let mut paths = self.repo_paths(rel, &task.owned_files);
+                paths.extend(allowed.iter().cloned());
+                let integrated = match apply_slice(Path::new(root), worker, base, &paths).await {
                     Ok(integrated) => integrated,
                     // The run's branch moved on in this task's files since it
                     // started (a sibling or a fix wrote them): merge three-way,
@@ -1047,29 +1066,12 @@ impl Stage<'_> {
                         }
                     }
                     Err(err) => {
-                        // Only discard the worker's receipt & worktree when the worker
-                        // itself violated ownership; preserve finished work for user-side
-                        // checkout conflicts so Continue can retry integration after cleanup.
-                        if err.public_message().contains("unowned path") {
-                            // The next attempt's own checks run afresh.
-                            let generation = self.prior(&format!("{key}-generation")).await?;
-                            let generation = generation.and_then(|v| v.as_u64()).unwrap_or(0);
-                            self.mark(&format!("{key}-generation"), json!(generation + 1))
-                                .await?;
-                            self.mark(&key, serde_json::Value::Null).await?;
-                            self.mark(&format!("{key}-checkout-ready"), serde_json::Value::Null)
-                                .await?;
-                            self.mark(&repair_key, serde_json::Value::Null).await?;
-                            self.remove_workspace(path).await;
-                            let note = format!(
-                                "Previous integration failed: {}. Keep all edits strictly inside your owned_files.",
-                                err.public_message()
-                            );
-                            let _ = self
-                                .edit_task(id, |row| {
-                                    row.review_notes = Some(note.clone());
-                                })
-                                .await;
+                        // Settled above; a file written since then ends here.
+                        // Only that throws the attempt away: finished work is
+                        // kept for a conflict in the person's checkout, so
+                        // Continue can integrate it.
+                        if err.public_message().contains("outside the task's files") {
+                            self.discard(&key, Some(path)).await?;
                         }
                         return Err(err);
                     }
@@ -1084,13 +1086,217 @@ impl Stage<'_> {
             } else {
                 TaskStatus::Done
             };
-            row.review_notes = Some(receipt.report.summary);
+            row.review_notes = Some(if allowed.is_empty() {
+                receipt.report.summary
+            } else {
+                format!(
+                    "{}\n\nAlso changed, outside the task's planned files: {}",
+                    receipt.report.summary,
+                    clip(&allowed.join(", "), 1000)
+                )
+            });
         })
         .await?;
         if let Some(path) = worktree.as_deref() {
             self.remove_workspace(path).await;
         }
         Ok(true)
+    }
+
+    /// Forget attempt `key`: the next one starts from the branch with a fresh
+    /// worktree, agent and checks.
+    async fn discard(&self, key: &str, worktree: Option<&Path>) -> Result<()> {
+        let generation = self.prior(&format!("{key}-generation")).await?;
+        let generation = generation.and_then(|v| v.as_u64()).unwrap_or(0);
+        self.mark(&format!("{key}-generation"), json!(generation + 1))
+            .await?;
+        for job in [
+            key.to_string(),
+            format!("{key}-skills"),
+            format!("{key}-checkout-ready"),
+            format!("{key}-outside"),
+        ] {
+            self.mark(&job, Value::Null).await?;
+        }
+        if let Some(path) = worktree {
+            self.remove_workspace(path).await;
+        }
+        Ok(())
+    }
+
+    /// The files attempt `key` changed outside the task's list. A few that
+    /// nobody else owns (a test or a lock file beside a listed one) become the
+    /// task's: they are reviewed and verified like the rest. A deletion, a
+    /// hidden file (CI, hooks, agent settings), another task's file or a long
+    /// list waits for the person.
+    async fn outside_files(
+        &self,
+        task: &ThreadFlowTask,
+        key: &str,
+        rel: &str,
+        worker: &Path,
+        base: &str,
+    ) -> Result<Outside> {
+        let end = tree(worker).await?;
+        let changed = async |filter: &str| {
+            let args = [
+                "diff",
+                "--name-only",
+                "-z",
+                "--no-renames",
+                filter,
+                base,
+                &end,
+                "--",
+            ];
+            let out = crate::token_opt::git(worker, &args).await?;
+            let out = String::from_utf8_lossy(&out).into_owned();
+            Ok::<Vec<String>, Error>(out.split_terminator('\0').map(str::to_string).collect())
+        };
+        let owned = self.repo_paths(rel, &task.owned_files);
+        let mut files = changed("--diff-filter=ACDMTUXB").await?;
+        files.retain(|f| !is_owned(f, &owned));
+        if files.is_empty() {
+            return Ok(Outside::Allowed(files));
+        }
+        let deleted = changed("--diff-filter=D").await?;
+        let snap = self.service.store.snapshot(&self.run.id).await?;
+        let others: Vec<(usize, Vec<String>)> = (snap.tasks.iter())
+            .filter(|t| t.id != task.id && t.status != TaskStatus::Skipped)
+            .map(|t| (t.seq, self.repo_paths(rel, &t.owned_files)))
+            .collect();
+        let owner = |f: &str| others.iter().find(|(_, paths)| is_owned(f, paths));
+        let why = |f: &String| {
+            if let Some((seq, _)) = owner(f) {
+                Some(format!("it belongs to task {seq}"))
+            } else if deleted.contains(f) {
+                Some("it would be deleted".into())
+            } else if f.split('/').any(|part| part.starts_with('.')) {
+                Some("it is a hidden file, such as CI or tool settings".into())
+            } else {
+                None
+            }
+        };
+        let doubts: Vec<String> = (files.iter())
+            .filter_map(|f| why(f).map(|why| format!("- {f}: {why}")))
+            .collect();
+        if (!doubts.is_empty() || files.len() > MAX_WIDENED)
+            && !self
+                .ask_outside(task, key, &files, &doubts)
+                .await?
+                .unwrap_or(true)
+        {
+            return Ok(Outside::Retry(files));
+        }
+        let snap = self.service.store.snapshot(&self.run.id).await?;
+        if !self.live(&snap) {
+            return Ok(Outside::Stopped);
+        }
+        // The list a person reads, relative to the flow folder.
+        let here = self.rel().to_string_lossy().into_owned();
+        let listed: Vec<String> = (files.iter())
+            .filter_map(|f| {
+                if !rel.is_empty() {
+                    Some(format!("{rel}/{f}"))
+                } else if here.is_empty() {
+                    Some(f.clone())
+                } else {
+                    f.strip_prefix(&here)?.strip_prefix('/').map(str::to_string)
+                }
+            })
+            .collect();
+        self.edit_task(&task.id, |row| {
+            for file in listed {
+                if !row.owned_files.contains(&file) {
+                    row.owned_files.push(file);
+                }
+            }
+        })
+        .await?;
+        Ok(Outside::Allowed(files))
+    }
+
+    /// Ask the person about `files`; whether they may stay. `None` when the
+    /// run stopped. The question survives a restart.
+    async fn ask_outside(
+        &self,
+        task: &ThreadFlowTask,
+        key: &str,
+        files: &[String],
+        doubts: &[String],
+    ) -> Result<Option<bool>> {
+        let job = format!("{key}-outside");
+        let asked: Option<(Id, Vec<String>)> = (self.prior(&job).await?)
+            .filter(|v| !v.is_null())
+            .map(serde_json::from_value)
+            .transpose()?;
+        // An answer counts for the files it was asked about.
+        let question = match asked {
+            Some((question, about)) if about == files => question,
+            _ => {
+                let many = files.len();
+                let q = self.question(
+                    Some(&task.id),
+                    QuestionDraft {
+                        question: clip(
+                            &format!(
+                                "Task {} ({}) changed {}, which is not in its list of files. Keep the change?",
+                                task.seq,
+                                clip(&task.title, 120),
+                                if many == 1 {
+                                    files[0].clone()
+                                } else {
+                                    format!("{many} files")
+                                }
+                            ),
+                            500,
+                        )
+                        .to_string(),
+                        context: clip(
+                            &format!(
+                                "{}\n\nThe task's files: {}\n\nThe change is still in the task's own copy.",
+                                if doubts.is_empty() {
+                                    files.iter().map(|f| format!("- {f}\n")).collect()
+                                } else {
+                                    doubts.join("\n")
+                                },
+                                task.owned_files.join(", ")
+                            ),
+                            4000,
+                        )
+                        .to_string(),
+                        options: vec![ALLOW_FILES.into(), RETRY_WITHOUT.into()],
+                    },
+                );
+                let id = q.id.clone();
+                self.service
+                    .store
+                    .change(&self.run.id, |snap, out| {
+                        if self.live(snap) {
+                            snap.questions.push(q);
+                            wait_for_human(snap, &self.step.id, Some(&task.id));
+                            checkpoint(out, &self.key(&job), &(&id, files));
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                id
+            }
+        };
+        let Some(snap) = Box::pin(self.when_runnable_for(Some(&task.id))).await? else {
+            return Ok(None);
+        };
+        self.edit_task(&task.id, |row| {
+            if row.status == TaskStatus::NeedsInput {
+                row.status = TaskStatus::InProgress;
+            }
+        })
+        .await?;
+        // Dismissed: the agent keeps to its list.
+        let q = snap.questions.iter().find(|q| q.id == question);
+        Ok(Some(q.and_then(|q| q.answer.as_deref()).is_some_and(|a| {
+            a.trim().to_ascii_lowercase().starts_with("allow")
+        })))
     }
 
     /// The task's worktree, the agent's folder inside it, and its base tree.
@@ -1384,6 +1590,15 @@ impl Stage<'_> {
             })
             .await
     }
+}
+
+/// What happens to the files a task changed outside its list.
+enum Outside {
+    /// They go in with the rest (repository paths; none when there are none).
+    Allowed(Vec<String>),
+    /// The attempt is thrown away and the task runs again.
+    Retry(Vec<String>),
+    Stopped,
 }
 
 fn merge_checks(task: &mut ThreadFlowTask, checks: Vec<SkillCheckResult>) {

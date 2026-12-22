@@ -21,9 +21,9 @@ mod moonshot;
 pub(crate) mod outcome;
 mod pentest;
 mod record;
-mod review;
+pub(crate) mod review;
 mod scheduling;
-mod tasks;
+pub(crate) mod tasks;
 mod verify;
 
 pub use check_runner::CheckHost;

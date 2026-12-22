@@ -183,11 +183,24 @@ pub fn attempts(snap: &FlowRunSnapshot) -> Vec<FactoryAttempt> {
         .collect()
 }
 
-/// A finding's Factory status and note: a person's mark first, then the
-/// run's status (Verified-without-fixer → open, Assigned → fixing,
-/// Fixed/Reverified → fixed, Refuted → dismissed).
+/// What people decided about the run's findings: Factory's `marks` and what
+/// the run itself records. Everything that counts findings reads this.
+pub fn decisions(
+    snap: &FlowRunSnapshot,
+    mut marks: HashMap<String, Mark>,
+) -> HashMap<String, Mark> {
+    for f in snap.findings.iter().filter(|f| f.accepted()) {
+        marks.insert(f.id.clone(), Mark::Accepted);
+    }
+    marks
+}
+
+/// A finding's Factory status and note: a person's decision first, then the
+/// run's status. It is being fixed only while the run goes on and its fix
+/// task is not over; one that stands after that is open.
 pub fn finding_status(
     f: &ThreadFlowFinding,
+    snap: &FlowRunSnapshot,
     marks: &HashMap<String, Mark>,
 ) -> (&'static str, Option<String>) {
     match marks.get(&f.id) {
@@ -195,11 +208,15 @@ pub fn finding_status(
         Some(Mark::Dismissed) => return ("dismissed", Some("Dismissed by a person".into())),
         None => {}
     }
+    let fixing = !snap.run.status.terminal()
+        && f.assigned_task_id.as_ref().is_some_and(|id| {
+            let task = snap.tasks.iter().find(|t| &t.id == id);
+            task.is_none_or(|t| !matches!(t.status, TaskStatus::Done | TaskStatus::Skipped))
+        });
     let note = f.verifier_note.clone().filter(|n| !n.trim().is_empty());
     match f.status {
-        FindingStatus::Verified if f.assigned_task_id.is_some() => ("fixing", note),
-        FindingStatus::Assigned => ("fixing", note),
-        FindingStatus::Verified => ("open", note),
+        FindingStatus::Verified | FindingStatus::Assigned if fixing => ("fixing", note),
+        FindingStatus::Verified | FindingStatus::Assigned => ("open", note),
         FindingStatus::Unverified => ("open", note.or(Some("Not verified yet".into()))),
         FindingStatus::Fixed | FindingStatus::Reverified => ("fixed", note),
         FindingStatus::Refuted | FindingStatus::Deduped => ("dismissed", note),
@@ -211,7 +228,7 @@ pub fn findings(snap: &FlowRunSnapshot, marks: &HashMap<String, Mark>) -> Vec<Fa
     (snap.findings.iter())
         .filter(|f| f.duplicate_of.is_none())
         .map(|f| {
-            let (status, status_note) = finding_status(f, marks);
+            let (status, status_note) = finding_status(f, snap, marks);
             let model = (f.reviewer_session_id.as_ref())
                 .and_then(|s| {
                     snap.agents

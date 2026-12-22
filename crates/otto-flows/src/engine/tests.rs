@@ -1447,20 +1447,31 @@ async fn a_task_conflicting_with_its_branch_pauses_the_run_with_the_files() {
     );
 }
 
-#[tokio::test]
-async fn an_unowned_path_failure_discards_the_skill_repair_receipt() {
-    let executor = MockFlowExecutor::new(|turn, _| match turn.role {
-        AgentRole::Planner => {
-            json!({"checklist":[{"title":"Tests pass"}],"tasks":[{"title":"Update A","owned_files":["a.txt"]}]})
-        }
-        AgentRole::Implementer if turn.prompt.contains("SKILL CHECK CORRECTION") => {
-            json!({"skill_checks":[
-                {"skill":"skill-a","kind":"skill","passed":true,"detail":"read skill"},
-                {"skill":"skill-a","kind":"eval","passed":true,"detail":"ran eval"},
-            ]})
-        }
+/// What the person is asked when a task changes files outside its list, and
+/// what each answer does: `strays` are what the first attempt also writes.
+async fn stray(
+    strays: &'static [&'static str],
+    answer: Option<&str>,
+) -> (
+    FlowRunSnapshot,
+    Option<ThreadFlowQuestion>,
+    usize,
+    tempfile::TempDir,
+) {
+    let executor = MockFlowExecutor::new(move |turn, n| match turn.role {
+        AgentRole::Planner => json!({"checklist":[{"title":"Tests pass"}],"tasks":[
+            {"title":"Update A","owned_files":["a.txt"]},
+            {"title":"Update C","owned_files":["c.txt"]}]}),
+        AgentRole::Implementer if turn.prompt.contains("Update C") => json!({"summary":"nothing"}),
         AgentRole::Implementer => {
-            std::fs::write(turn.cwd.join("b.txt"), "outside ownership\n").unwrap();
+            std::fs::write(turn.cwd.join("a.txt"), format!("mine {n}\n")).unwrap();
+            if !turn.prompt.contains("asked for another attempt") {
+                for file in strays {
+                    let path = turn.cwd.join(file);
+                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    std::fs::write(path, "stray\n").unwrap();
+                }
+            }
             json!({"summary":"updated"})
         }
         AgentRole::PlanReviewer => json!({"summary":"covered"}),
@@ -1469,39 +1480,86 @@ async fn an_unowned_path_failure_discards_the_skill_repair_receipt() {
     let (svc, _, fs) = setup(executor.clone()).await;
     let repo = fs.path().join("repo");
     fixture_repo(&repo).await;
-    let mut req = request(
-        &repo,
-        vec![
-            step("tasks", StepKind::TaskList),
-            step("implement", StepKind::Implement),
-        ],
-        json!({}),
-    );
-    req.skills = vec!["skill-a".into()];
-    let run = svc.start("w".into(), "u".into(), req).await.unwrap();
-    let failed = until(&svc, &run.run.id, RunStatus::Failed).await;
-    let message = failed.run.error_message.unwrap_or_default();
-    assert!(message.contains("unowned path"), "{message}");
-    let repair = svc
-        .store
-        .checkpoint(
-            &run.run.id,
-            &format!(
-                "{}:task-{}-0-skills",
-                failed.steps[1].id, failed.tasks[0].id
-            ),
-        )
+    let steps = vec![
+        step("tasks", StepKind::TaskList),
+        step("implement", StepKind::Implement),
+    ];
+    let run = svc
+        .start("w".into(), "u".into(), request(&repo, steps, json!({})))
         .await
         .unwrap();
-    assert!(repair.as_ref().is_none_or(Value::is_null), "{repair:?}");
-    assert!(
-        executor
-            .calls
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|t| t.prompt.contains("SKILL CHECK CORRECTION"))
+    let id = run.run.id;
+    let mut asked = None;
+    if let Some(answer) = answer {
+        let q = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let snap = svc.snapshot(&id).await.unwrap();
+                assert_ne!(snap.run.status, RunStatus::Completed, "nobody was asked");
+                if let Some(q) = snap.questions.into_iter().next() {
+                    return q;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let req = AnswerFlowQuestionReq {
+            answer: answer.into(),
+            dismiss: false,
+        };
+        svc.answer(&id, &q.id, "u", req).await.unwrap();
+        asked = Some(q);
+    }
+    let done = until(&svc, &id, RunStatus::Completed).await;
+    let builds = (executor.calls.lock().unwrap().iter())
+        .filter(|t| t.role == AgentRole::Implementer && t.prompt.contains("Task 1: Update A"))
+        .count();
+    (done, asked, builds, fs)
+}
+
+#[tokio::test]
+async fn a_file_beside_the_tasks_own_becomes_the_tasks() {
+    let (done, _, builds, fs) = stray(&["a_test.txt"], None).await;
+    assert!(done.questions.is_empty());
+    assert_eq!(done.tasks[0].owned_files, ["a.txt", "a_test.txt"]);
+    let notes = done.tasks[0].review_notes.as_deref().unwrap();
+    assert!(notes.contains("outside the task's planned files: a_test.txt"));
+    assert_eq!(builds, 1);
+    assert_eq!(
+        landed(fs.path().join("repo/a_test.txt")).unwrap(),
+        "stray\n"
     );
+}
+
+#[tokio::test]
+async fn a_file_that_is_not_the_tasks_to_change_asks_the_person() {
+    // Another task's file.
+    let (done, asked, builds, fs) = stray(&["c.txt"], Some("Allow the change")).await;
+    let q = asked.unwrap();
+    assert_eq!(
+        q.question,
+        "Task 1 (Update A) changed c.txt, which is not in its list of files. Keep the change?"
+    );
+    assert!(
+        q.context.contains("c.txt: it belongs to task 2"),
+        "{}",
+        q.context
+    );
+    assert_eq!(q.options, ["Allow the change", "Retry the task without it"]);
+    assert_eq!((builds, done.tasks[0].status), (1, TaskStatus::Done));
+    assert_eq!(landed(fs.path().join("repo/c.txt")).unwrap(), "stray\n");
+    // CI settings; the next attempt leaves them alone.
+    let hidden = &[".github/ci.yml"];
+    let (done, asked, builds, fs) = stray(hidden, Some("Retry the task without it")).await;
+    assert!(asked.unwrap().context.contains("hidden file"));
+    assert_eq!((builds, done.tasks[0].status), (2, TaskStatus::Done));
+    assert_eq!(done.tasks[0].owned_files, ["a.txt"]);
+    assert!(
+        landed(fs.path().join("repo/a.txt"))
+            .unwrap()
+            .starts_with("mine")
+    );
+    assert!(landed(fs.path().join("repo/.github/ci.yml")).is_err());
 }
 
 #[tokio::test]
@@ -7405,19 +7463,11 @@ async fn a_retry_after_an_unowned_write_verifies_the_new_attempt() {
         if turn.prompt.contains(IS_OWN_FIX)
             && !strayed.swap(true, std::sync::atomic::Ordering::SeqCst)
         {
-            std::fs::write(turn.cwd.join("c.txt"), "stray\n").unwrap();
+            std::fs::write(turn.cwd.join(".npmrc"), "stray\n").unwrap();
         }
         (script.script)(turn, n)
     });
     let (svc, id, _fs) = start_checklist_run(executor.clone(), json!({})).await;
-    let failed = until(&svc, &id, RunStatus::Failed).await;
-    assert!(
-        failed
-            .run
-            .error_message
-            .unwrap_or_default()
-            .contains("unowned path")
-    );
     let verifies = || {
         let calls = executor.calls.lock().unwrap();
         calls
@@ -7425,18 +7475,22 @@ async fn a_retry_after_an_unowned_write_verifies_the_new_attempt() {
             .filter(|t| t.prompt.contains(IS_VERIFY))
             .count()
     };
-    let before = verifies();
-    svc.control(
-        &id,
-        ControlFlowReq {
-            action: ControlAction::Resume,
-            step_key: None,
-            reason: None,
-            adopt_reply: false,
-        },
-    )
+    let question = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(q) = svc.snapshot(&id).await.unwrap().questions.first() {
+                return q.id.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
     .await
     .unwrap();
+    let before = verifies();
+    let retry = AnswerFlowQuestionReq {
+        answer: "Retry the task without it".into(),
+        dismiss: false,
+    };
+    svc.answer(&id, &question, "u", retry).await.unwrap();
     let done = until(&svc, &id, RunStatus::Completed).await;
     assert_eq!(done.tasks[0].status, TaskStatus::Done);
     // The new attempt was verified on its own copy (a third round-0 entry),
@@ -8029,6 +8083,9 @@ async fn a_blocker_left_after_the_rounds_asks_the_person_fix_more_or_accept() {
     assert_eq!(fixers(), 2);
     answer(&again, "Accept as known issue").await;
     let done = until(&svc, &id, RunStatus::Completed).await;
+    let accepted: Vec<_> = done.findings.iter().filter(|f| f.accepted()).collect();
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0].meta["accepted"]["by"], "u");
     assert_eq!(fixers(), 2);
     let calls = executor.calls.lock().unwrap();
     let summary = calls

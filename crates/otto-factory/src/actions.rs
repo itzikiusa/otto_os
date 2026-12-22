@@ -171,8 +171,10 @@ impl Factory {
                     .await?;
             }
             (GateKind::Finding, "accept") => {
-                (self.store)
-                    .set_mark(&item.id, &ref_id, Mark::Accepted, note.as_deref(), &user.id)
+                // On the finding itself, where the engine's own question
+                // puts it too.
+                flows
+                    .accept_finding(run_of(item)?, &ref_id, &user.id)
                     .await?;
             }
             (GateKind::Finding, "dismiss") => {

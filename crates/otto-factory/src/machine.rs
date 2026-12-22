@@ -164,8 +164,11 @@ fn limit_reason(reason: &str) -> bool {
     r.contains("rate limit") || r.contains("usage limit")
 }
 
+/// A merge that did not go through. `reason` is the plain one: "conflict: "
+/// in front of a raw error is only its class.
 fn conflict_reason(reason: &str) -> bool {
-    reason.to_ascii_lowercase().contains("conflict")
+    let r = reason.to_ascii_lowercase();
+    r.contains("conflict") || r.contains("since dispatch")
 }
 
 /// A review step is still working through findings.
@@ -253,7 +256,10 @@ pub fn wanted_gates(
             continue;
         }
         let mut actions: Vec<GateAction> = (q.options.iter().enumerate())
-            .map(|(i, o)| action(&format!("option:{i}"), o, "default", None))
+            .map(|(i, o)| {
+                let effect = otto_flows::factory_hooks::option_effect(o);
+                action(&format!("option:{i}"), o, "default", effect.map(Into::into))
+            })
             .collect();
         let style = if actions.is_empty() {
             "primary"
@@ -272,6 +278,7 @@ pub fn wanted_gates(
             "ghost",
             Some("Dismisses the question; the agent goes on with its own judgment".into()),
         ));
+        actions.push(stop(run));
         let stage = (q.step_key.as_ref())
             .and_then(|k| snap.steps.iter().find(|s| &s.step_key == k))
             .map_or(stage, |s| step_stage(snap, s));
@@ -380,8 +387,6 @@ pub fn wanted_gates(
             ],
         });
     }
-    // The raw reason decides (its error class matters); the person reads plain words.
-    let raw = run.error_message.as_deref().unwrap_or_default();
     let reason = crate::honest::run_reason(run).unwrap_or_default();
     match run.status {
         RunStatus::Paused if limit_reason(&reason) => push(WantedGate {
@@ -437,7 +442,7 @@ pub fn wanted_gates(
                 ],
             });
         }
-        RunStatus::Failed if conflict_reason(raw) => push(WantedGate {
+        RunStatus::Failed if conflict_reason(&reason) => push(WantedGate {
             key: "conflict".into(),
             stage,
             kind: GateKind::Conflict,
@@ -465,7 +470,7 @@ pub fn wanted_gates(
         let passed = (snap.checks.iter())
             .filter(|c| c.status == CheckStatus::Passed)
             .count();
-        let accepted = marks.values().filter(|m| **m == Mark::Accepted).count();
+        let accepted = crate::mapping::known_issues(snap, marks).len();
         out.push(WantedGate {
             key: "open_pr".into(),
             stage: FactoryStage::Ship,
