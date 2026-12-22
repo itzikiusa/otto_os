@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { expandTreeRoot } from './ide-polyglot-fixtures';
 
 // Project tree, GoLand-style, on a seeded copy of a Go repo's shape (sinatra-common-go):
 // git-ignored files are dimmed and announced; go.sum nests under go.mod, the filter still
@@ -28,6 +29,7 @@ async function bootIde(page: Page, file?: string): Promise<void> {
   const q = `root=${encodeURIComponent(root)}${file ? `&file=${encodeURIComponent(join(root, file))}` : ''}`;
   await page.goto(`/#/ide?${q}`);
   await expect(page.locator('.shell')).toBeVisible({ timeout: 20_000 });
+  await expandTreeRoot(page, root);
 }
 
 const row = (page: Page, name: string) => page.locator(`[data-tree-key="${join(root, name)}"]`);

@@ -54,6 +54,9 @@ async function shot(page: Page, name: string): Promise<void> {
   if (dir) await page.screenshot({ path: join(dir, name) });
 }
 
+// The call as the editor shows it: with or without its parameter hint (`n:`).
+const CALL = /String line = greet\((n:\s*)?i\);/;
+
 async function clickBreakpoint(page: Page, line: number): Promise<void> {
   const num = page.locator('.cm-editor:visible .cm-lineNumbers .cm-gutterElement').filter({ hasText: new RegExp(`^${line}$`) }).first();
   await num.scrollIntoViewIfNeeded();
@@ -88,7 +91,7 @@ test.describe('Desktop IDE — Java HotSwap (Apply code changes)', () => {
         const seed: PolyglotWorkspaceSeed = { base: c.base, token: c.token, workspaceId: ws.id, workspaceRoot: root, target };
         await bootPolyglotIde(page, seed, scheme);
         await openPolyglotFile(page, 'src', 'main', 'java', 'com', 'acme', 'hs', 'App.java');
-        await expect(page.locator('.cm-editor:visible .cm-content').first()).toContainText('String line = greet(i);');
+        await expect(page.locator('.cm-editor:visible .cm-content').first()).toContainText(CALL);
         await clickBreakpoint(page, 10);
 
         const started = page.waitForResponse(
@@ -109,10 +112,10 @@ test.describe('Desktop IDE — Java HotSwap (Apply code changes)', () => {
           return s.session.output.map((o) => o.text).join('');
         };
         const paused = page.locator('.cm-ide-paused-line').first();
-        await expect(paused).toContainText('String line = greet(i);', { timeout: 180_000 });
+        await expect(paused).toContainText(CALL, { timeout: 180_000 });
         await panel.getByRole('button', { name: /^Resume program/ }).click();
         await expect.poll(output, { timeout: 30_000 }).toContain('GREETING HELLO 1');
-        await expect(paused).toContainText('String line = greet(i);', { timeout: 30_000 });
+        await expect(paused).toContainText(CALL, { timeout: 30_000 });
 
         // Paused at i = 2: change greet's body in the editor (not saved yet).
         await page.locator('.cm-editor:visible .cm-line', { hasText: 'return "HELLO "' }).getByText('HELLO').dblclick();
@@ -132,7 +135,7 @@ test.describe('Desktop IDE — Java HotSwap (Apply code changes)', () => {
         await panel.getByRole('button', { name: /^Resume program/ }).click();
         await expect.poll(output, { timeout: 30_000 }).toContain('GREETING HOWDY 2');
         // i = 3 still stops: the breakpoint was set again on the reloaded class.
-        await expect(paused).toContainText('String line = greet(i);', { timeout: 30_000 });
+        await expect(paused).toContainText(CALL, { timeout: 30_000 });
         await panel.getByRole('button', { name: /^Resume program/ }).click();
         await expect(panel).toContainText(/Terminated/i, { timeout: 60_000 });
         expect(await output()).toContain('GREETING HOWDY 3');
@@ -170,7 +173,7 @@ test.describe('Desktop IDE — Java HotSwap (Apply code changes)', () => {
         const seed: PolyglotWorkspaceSeed = { base: c.base, token: c.token, workspaceId: ws.id, workspaceRoot: root, target };
         await bootPolyglotIde(page, seed, scheme);
         await openPolyglotFile(page, 'src', 'main', 'java', 'com', 'acme', 'hs', 'App.java');
-        await expect(page.locator('.cm-editor:visible .cm-content').first()).toContainText('String line = greet(i);');
+        await expect(page.locator('.cm-editor:visible .cm-content').first()).toContainText(CALL);
         await clickBreakpoint(page, 10);
         const started = page.waitForResponse(
           (res) => res.request().method() === 'POST' && /\/api\/v1\/ide\/debug\/sessions(\?|$)/.test(res.url()),
@@ -183,7 +186,7 @@ test.describe('Desktop IDE — Java HotSwap (Apply code changes)', () => {
         const resp = await started;
         expect(resp.ok(), await resp.text()).toBe(true);
         sid = ((await resp.json()) as { session: { id: string } }).session.id;
-        await expect(page.locator('.cm-ide-paused-line').first()).toContainText('String line = greet(i);', { timeout: 180_000 });
+        await expect(page.locator('.cm-ide-paused-line').first()).toContainText(CALL, { timeout: 180_000 });
 
         writeFileSync(join(root, 'slow'), '');
         const swap = page.waitForResponse((res) => /\/command$/.test(res.url()) && (res.request().postData() ?? '').includes('hot_swap'), { timeout: 120_000 });

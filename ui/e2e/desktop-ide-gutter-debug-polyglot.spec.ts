@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, symlinkS
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apiCtx } from './seed';
+import { expandTreeRoot } from './ide-polyglot-fixtures';
 
 // The person's path for every language: open the file from the tree, click the
 // breakpoint gutter on two lines, gutter ▶ → Debug, and the Debug panel must
@@ -169,6 +170,7 @@ const CELLS: Cell[] = [
 async function openFromTree(page: Page, rel: string): Promise<void> {
   const segs = rel.split('/');
   const tree = page.getByTestId('ide-project-tree');
+  await expandTreeRoot(page);
   for (let i = 1; i <= segs.length; i++) {
     const r = segs.slice(0, i).join('/');
     const item = tree.locator(`button.tree-item[title="${r}"], button.tree-item[title$="/${r}"]`).first();

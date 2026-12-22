@@ -12,7 +12,8 @@ import { bootPolyglotIde, daemonCall, GO_MAIN_SOURCE, openPolyglotFile, type Pol
 //        before and after it.  I2-12 Clear, then new output still shows.
 //  I2-08 an expanded variable stays expanded after a step.
 //  I2-11 the tree's Breakpoints tab is THE list; ⋯ › Breakpoints opens it.
-//  I2-10 a refused Go start (no Delve here) shows a card with "Install Delve".
+//  I2-10 a refused Go start (no Delve) shows a card with "Install Delve". The
+//        refusal is the daemon's answer, mocked: this machine may have Delve.
 // The harness daemon is the installed build (no `seq`/`error_kind` yet), so this
 // also proves the client fallbacks (client sequence counter, error-text kind).
 
@@ -250,6 +251,20 @@ test.describe('Desktop IDE — the debugger panel during a session', () => {
       await page.route('**/api/v1/ide/toolchains/install', async (route) => {
         installs++;
         await route.fulfill({ json: { job: { id: 'job-dlv', ecosystem: 'go', component: 'dap', target_os: 'darwin', target_arch: 'arm64', status: 'running', progress_pct: 30, log_lines: [] } } });
+      });
+      // As otto-ide answers when no candidate finds dlv (dap/start_error.rs).
+      const refused = {
+        id: 'dbg_no_delve', revision: 1, title: 'Debug main.go', language: 'go', adapter: 'dlv', state: 'error',
+        error: "Go debugger 'dlv' (Delve) not found; install it from IDE → Toolchains & SDKs",
+        error_kind: 'adapter_missing', error_ecosystem: 'go',
+        stopped_reason: null, active_thread_id: null, active_frame_id: null, paused_file: null, paused_line: null,
+        threads: [], stack_frames: [], scopes: [], inline_values: [], breakpoints: [], output: [], target_root: seed.workspaceRoot,
+      };
+      await page.route(/\/api\/v1\/ide\/debug\/sessions(\/[^?]*)?(\?.*)?$/, (route) => {
+        const path = new URL(route.request().url()).pathname;
+        if (path.endsWith('/events')) return route.abort();
+        if (path.endsWith('/sessions') && route.request().method() === 'GET') return route.fulfill({ json: { sessions: [] } });
+        return route.fulfill({ json: { session: refused } });
       });
       try {
         await bootPolyglotIde(page, seed, scheme);

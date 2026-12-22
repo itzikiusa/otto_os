@@ -2,6 +2,7 @@ import { test, expect, type Page } from '@playwright/test';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { expandTreeRoot } from './ide-polyglot-fixtures';
 
 // The project tree comes back exactly as the person left it: leaving the IDE and returning,
 // a reload, hiding and showing the window, switching project and back, or typing then
@@ -21,6 +22,7 @@ async function bootIde(page: Page, at = root): Promise<void> {
   });
   await page.goto(`/#/ide?root=${encodeURIComponent(at)}`);
   await expect(page.locator('.shell')).toBeVisible({ timeout: 20_000 });
+  await expandTreeRoot(page, at);
   await expect(row(page, 'README.md', at)).toBeVisible({ timeout: 20_000 });
 }
 
@@ -98,7 +100,7 @@ test.describe('Desktop IDE tree: folders stay as the person left them', () => {
     await bootIde(page);
     await leaveTreeFolded(page);
     await page.evaluate(() => { location.hash = '#/home'; });
-    await expect(page.getByTestId('ide-project-tree')).toHaveCount(0, { timeout: 10_000 });
+    await expect(page.getByTestId('ide-project-tree')).toBeHidden({ timeout: 10_000 });
     await page.evaluate(() => { location.hash = '#/ide'; });
     await settle(page);
     expect(await openFolders(page)).toEqual(['c']);
@@ -132,6 +134,7 @@ test.describe('Desktop IDE tree: folders stay as the person left them', () => {
     await bootIde(page);
     await leaveTreeFolded(page);
     await page.evaluate((p) => { location.hash = `#/ide?root=${encodeURIComponent(p)}`; }, other);
+    await expandTreeRoot(page, other);
     await expect(row(page, 'README.md', other)).toBeVisible({ timeout: 20_000 });
     await page.evaluate((p) => { location.hash = `#/ide?root=${encodeURIComponent(p)}`; }, root);
     await settle(page);
@@ -146,11 +149,12 @@ test.describe('Desktop IDE tree: folders stay as the person left them', () => {
     await scroller.evaluate((el) => { el.scrollTop = 600; });
     await expect.poll(scrollTop).toBe(600);
     await page.evaluate(() => { location.hash = '#/home'; });
-    await expect(page.getByTestId('ide-project-tree')).toHaveCount(0, { timeout: 10_000 });
+    await expect(page.getByTestId('ide-project-tree')).toBeHidden({ timeout: 10_000 });
     await page.evaluate(() => { location.hash = '#/ide'; });
     await expect(row(page, 'many')).toHaveAttribute('aria-expanded', 'true', { timeout: 20_000 });
     await expect.poll(scrollTop).toBe(600);
     await page.evaluate((p) => { location.hash = `#/ide?root=${encodeURIComponent(p)}`; }, other);
+    await expandTreeRoot(page, other);
     await expect(row(page, 'README.md', other)).toBeVisible({ timeout: 20_000 });
     await expect.poll(scrollTop).toBe(0);
     await page.evaluate((p) => { location.hash = `#/ide?root=${encodeURIComponent(p)}`; }, root);
