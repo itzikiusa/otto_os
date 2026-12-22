@@ -83,6 +83,19 @@
   const pinnedActions = $derived(pagePrefs.pinnedActions(customization.pageId, customization.defaultActions));
   // Header toolbar's stash browser lives here: in PageHeader's actions row the overflow measurer hid it.
   const StashBrowser = lazyComponent(() => import('./StashBrowser.svelte'));
+  /** A view picked while the repository still opens: applied once it is there. */
+  let earlyTab = $state.raw<{ repo: string; id: string } | null>(null);
+  function selectView(id: string): void {
+    if (id === 'resolve') return;
+    if (repoView) repoView.selectTab(id);
+    else if (activeRepo) earlyTab = { repo: activeRepo.id, id };
+  }
+  $effect(() => {
+    const [view, early, repo] = [repoView, earlyTab, activeRepo?.id];
+    if (!view || !early) return;
+    earlyTab = null;
+    if (early.repo === repo) untrack(() => view.selectTab(early.id));
+  });
   // The repository view and Focus load with their first use (perf G6): the
   // landing's list of repositories doesn't pay for the graph, the diff
   // viewer and the commit card.
@@ -356,9 +369,9 @@
 
 {#snippet repoViews()}
   {#if activeRepo && !focusView && !notFound}
-    {@const v = repoView?.viewState() ?? { tab: 'graph', resolving: false, conflictFiles: 0 }}
+    {@const v = repoView?.viewState() ?? { tab: earlyTab?.repo === activeRepo.id ? earlyTab.id : 'graph', resolving: false, conflictFiles: 0 }}
     <Tabs label="{activeRepo?.name ?? 'Repository'} views" tabs={v.resolving ? [...VIEWS, { id: 'resolve', label: 'Resolve conflicts', count: v.conflictFiles || undefined }] : VIEWS}
-      value={v.resolving ? 'resolve' : v.tab} onchange={(id) => id !== 'resolve' && repoView?.selectTab(id)} />
+      value={v.resolving ? 'resolve' : v.tab} onchange={selectView} />
   {/if}
 {/snippet}
 
