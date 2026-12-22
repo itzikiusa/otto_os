@@ -32,7 +32,7 @@
   }
 </script>
 
-<Modal title="Redirect this run" width={520} {onclose} dismissable={!busy} dirty={!!message.trim()}>
+<Modal title="Tell the lead" width={520} {onclose} dismissable={!busy} dirty={!!message.trim()}>
   <div class="direction" data-testid="flow-direction">
     <strong dir="auto">{run.title}</strong>
     <label>What should change?

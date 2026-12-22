@@ -1,6 +1,6 @@
 <script lang="ts">
   // Flow runs started before Factory had them (from Threads): a fold under
-  // the queue, read when it opens.
+  // the queue. The work filter covers them too: a match opens the fold on it.
   import * as factoryApi from '../../lib/api/factory';
   import type { FactoryEarlierRun } from '../../lib/api/types';
   import InboxFold from '../../lib/components/InboxFold.svelte';
@@ -9,13 +9,23 @@
   import RelTime from '../../lib/components/RelTime.svelte';
   import { latestOnly } from '../../lib/latest';
   import { loadErrorText } from '../../lib/loadError';
+  import { matchesWords } from './factoryModel';
   import { runMeta } from './flows/flowModel';
 
-  let { workspaceId, onopen }: { workspaceId: string; onopen: (runId: string) => void } = $props();
+  interface Props {
+    workspaceId: string;
+    /** The work filter's words. */
+    q?: string;
+    /** How many runs `q` finds (all of them without one). */
+    found?: number;
+    onopen: (runId: string) => void;
+  }
+  let { workspaceId, q = '', found = $bindable(0), onopen }: Props = $props();
   const FEW = 20;
   let runs = $state.raw<FactoryEarlierRun[] | null>(null);
   let error = $state<string | null>(null);
-  let open = $state(false);
+  /** The person's own fold; null = folded, or open while the filter finds some. */
+  let folded = $state<boolean | null>(null);
   let all = $state(false);
   const loads = latestOnly();
   $effect(() => {
@@ -32,12 +42,22 @@
       if (t.current) error = loadErrorText(e);
     }
   }
-  const shown = $derived(all ? (runs ?? []) : (runs ?? []).slice(0, FEW));
+  const matches = $derived((runs ?? []).filter((r) => matchesWords(`${r.title} ${r.flow_name} ${runMeta(r.status).label}`, q)));
+  const shown = $derived(all ? matches : matches.slice(0, FEW));
+  const open = $derived(folded === null ? !!q.trim() : !folded);
+  $effect(() => {
+    found = matches.length;
+  });
+  // Another search is a new question: it opens on its matches again.
+  $effect(() => {
+    void q;
+    folded = null;
+  });
 </script>
 
-{#if runs?.length || error}
+{#if matches.length || (error && !q.trim())}
   <div class="er" data-testid="factory-earlier">
-    <InboxFold label="Earlier flow runs" count={runs?.length} expanded={open} ontoggle={() => (open = !open)} testid="factory-earlier-fold">
+    <InboxFold label="Earlier flow runs" count={matches.length} expanded={open} ontoggle={() => (folded = open)} testid="factory-earlier-fold">
       {#if open}
         <LoadState what="the earlier runs" variant="compact" {error} empty={!runs?.length} onretry={() => void load(workspaceId)}>
           {#each shown as r (r.run_id)}
@@ -46,7 +66,7 @@
               {#snippet line3()}<span>Started <RelTime iso={r.created_at} /></span>{/snippet}
             </InboxRow>
           {/each}
-          {#if !all && runs && runs.length > FEW}<button type="button" class="btn small ghost er-more" onclick={() => (all = true)}>Show all {runs.length}</button>{/if}
+          {#if !all && matches.length > FEW}<button type="button" class="btn small ghost er-more" onclick={() => (all = true)}>Show all {matches.length}</button>{/if}
         </LoadState>
       {/if}
     </InboxFold>

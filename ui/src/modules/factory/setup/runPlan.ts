@@ -3,6 +3,7 @@
 // where that came from, how many at once and why fewer, rounds, budgets.
 import type { FactoryPreview, FactoryValueSource, FlowPresetConfig } from '../../../lib/api/types';
 import { formatCount } from '../../../lib/metric-format.ts';
+import { plural } from '../../../lib/plural.ts';
 import { DEPTH_FILL, durationWords, fieldLabel, ROLE_INFO } from '../flowFields.ts';
 
 export interface PlanTeamRow { role: string; label: string; model: string; effort: string | null; /** Who decided it; '' = not recorded. */ source: FactoryValueSource | '' }
@@ -83,4 +84,19 @@ export function planFromConfig(c: FlowPresetConfig, changes: readonly string[], 
     }, c.read_only),
     warnings: [],
   };
+}
+
+/** What a depth comes to for THIS flow, beside its hint: "6 steps · 2 agents at
+ *  once · up to 2 review rounds". Read from the plan, so it never promises a
+ *  step or a round the flow does not have. '' until the plan is known. */
+export function depthNote(p: RunPlan | null): string {
+  if (!p) return '';
+  const value = (key: string): number => Number.parseInt(p.limits.find((l) => l.key === key)?.value ?? '', 10) || 0;
+  const [agents, review, verify] = [value('max_parallel_agents'), value('review_fix_iterations'), value('verify_fix_rounds')];
+  return [
+    plural(p.steps.length, 'step'),
+    agents ? `${plural(agents, 'agent')} at once` : '',
+    review ? `up to ${plural(review, 'review round')}` : 'no review rounds',
+    verify ? `up to ${plural(verify, 'verify round')}` : '',
+  ].filter(Boolean).join(' · ');
 }

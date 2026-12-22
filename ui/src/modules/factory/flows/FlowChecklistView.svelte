@@ -17,6 +17,7 @@
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { plural } from '../../../lib/plural';
   import { toastError } from '../../../lib/toastError';
+  import { canEditIn } from '../factoryAccess';
   import FlowBadge from './FlowBadge.svelte';
   import FlowThreadLink from './FlowThreadLink.svelte';
   import { METHOD, apiEvidence, checkCounts, checkFilter, checkGroups, checkMix, checkSource, checksByTaskGroup, evidencePath, taskGroupStatus, evidenceRound, evidenceView, needsYou, priorityMeta, type CheckFilter } from './flowModel';
@@ -38,7 +39,7 @@
   const byTask = $derived(checksByTaskGroup(shown, snap.tasks));
   const FILTERS: [CheckFilter, string][] = [['needsYou', 'Needs you'], ['failing', 'Failing'], ['pending', 'Pending'], ['passed', 'Passed'], ['high', 'High priority']];
   const filterCount = (f: CheckFilter): number => checkFilter(checks, f).length;
-  const open = $derived(snap.run.status !== 'completed' && snap.run.status !== 'cancelled');
+  const open = $derived(snap.run.status !== 'completed' && snap.run.status !== 'cancelled' && canEditIn(snap.run.workspace_id));
   /** Task statuses and the Verify / Review steps: each row's lifecycle stage reads them. */
   const lc = $derived(lifecycleCtx(snap));
   const taskTitle = $derived(new Map(snap.tasks.map((t) => [t.id, t.title])));

@@ -9,9 +9,9 @@ export const KINDS: readonly { id: FactoryKind; label: string }[] = [
   { id: 'chore', label: 'Chore' },
 ];
 export const DEPTHS: readonly { id: FactoryDepth; label: string; hint: string }[] = [
-  { id: 'quick', label: 'Quick', hint: 'One planner, one review pass. For small, clear changes.' },
-  { id: 'standard', label: 'Standard', hint: 'Plan, plan review, build, verify and two review rounds.' },
-  { id: 'deep', label: 'Deep', hint: 'More reviewers, more rounds and longer limits. Slower and costlier.' },
+  { id: 'quick', label: 'Quick', hint: 'The flow with one agent and fewer rounds. For small, clear changes.' },
+  { id: 'standard', label: 'Standard', hint: 'The flow as it is set up.' },
+  { id: 'deep', label: 'Deep', hint: 'The flow with more agents, more rounds and longer limits. Slower and costlier.' },
 ];
 export const AUTONOMIES: readonly { id: FactoryAutonomy; label: string; hint: string }[] = [
   { id: 'ask_every_gate', label: 'Ask at every gate', hint: 'Waits for you after planning and at each decision.' },

@@ -11,6 +11,7 @@
   import { copyWithToast } from '../../lib/clipboard';
   import { loadErrorText } from '../../lib/loadError';
   import { latestOnly } from '../../lib/latest';
+  import { shortenHomePath } from '../../lib/homePath';
   import { router } from '../../lib/router.svelte';
   import * as factoryApi from '../../lib/api/factory';
   import type { DiffResp, FactoryFileChange, FactoryItemDetail } from '../../lib/api/types';
@@ -66,7 +67,7 @@
 <div class="build" data-testid="view-build">
   <div class="where">
     <span>
-      {#if item.branch}On branch <code class="mono" dir="ltr">{item.branch}</code>{:else}In your checkout{/if}
+      {#if item.folder}In <code class="mono" dir="ltr">{shortenHomePath(item.folder)}</code>, changed directly (not in Git){:else if item.branch}On branch <code class="mono" dir="ltr">{item.branch}</code>{:else}In your checkout{/if}
       {#if item.changes.base}<span class="dim">{' · '}compared with <code class="mono" dir="ltr">{item.changes.base}</code></span>{/if}
     </span>
     <span class="where-actions">

@@ -66,7 +66,7 @@ export const SEVERITY: Record<FlowFindingSeverity, StatusMeta> = {
 
 export const AGENT_STATUS: Record<FlowAgentStatus, StatusMeta> = {
   queued: { label: 'Queued', tone: 'neutral' },
-  running: { label: 'Running', tone: 'info', pulse: true },
+  running: { label: 'Working', tone: 'info', pulse: true },
   waiting_lock: { label: 'Waiting for lock', tone: 'warning' },
   waiting_input: { label: 'Needs input', tone: 'warning' },
   stalled: { label: 'Stalled', tone: 'danger' },
@@ -77,7 +77,7 @@ export const AGENT_STATUS: Record<FlowAgentStatus, StatusMeta> = {
 
 export const RUN_STATUS: Record<FlowRunStatus, StatusMeta> = {
   queued: { label: 'Queued', tone: 'neutral' },
-  running: { label: 'Running', tone: 'info', pulse: true },
+  running: { label: 'Working', tone: 'info', pulse: true },
   waiting_input: { label: 'Needs your input', tone: 'warning' },
   paused: { label: 'Paused', tone: 'neutral' },
   completed: { label: 'Completed', tone: 'success' },
@@ -87,7 +87,7 @@ export const RUN_STATUS: Record<FlowRunStatus, StatusMeta> = {
 
 export const STEP_STATUS: Record<FlowStepStatus, StatusMeta> = {
   pending: { label: 'Pending', tone: 'neutral' },
-  running: { label: 'Running', tone: 'info', pulse: true },
+  running: { label: 'Working', tone: 'info', pulse: true },
   waiting_input: { label: 'Needs input', tone: 'warning' },
   completed: { label: 'Done', tone: 'success' },
   skipped: { label: 'Skipped', tone: 'muted' },

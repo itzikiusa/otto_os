@@ -120,3 +120,35 @@ export const checkWord = (s: RunCheck['status']) => CHECK_WORDS[s] ?? { word: s,
 const BY: Record<RunLogEntry['by'], string> = { you: 'You', otto: 'Otto', agent: 'Agent', system: 'Otto' };
 /** Who wrote a log line: the name when known, else You / Otto / Agent. */
 export const logAuthor = (e: Pick<RunLogEntry, 'by' | 'by_name'>): string => (e.by === 'you' ? 'You' : e.by_name || BY[e.by] || e.by);
+
+/** A run's stored report as Markdown a person reads: without the bare
+ *  "Markdown" line and rule an agent may put before it, and with what a failed
+ *  run is told to do next in the words of its button (older reports said to
+ *  start a new run, which was never needed). */
+export function reportMarkdown(md: string): string {
+  return md
+    .trim()
+    .replace(/^(?:`{3,})?markdown[ \t]*(?:\r?\n|$)/i, '')
+    .trim()
+    .replace(/^(?:-{3,}|\*{3,})[ \t]*(?:\r?\n|$)/, '')
+    .trim()
+    .replace(/Fix the cause above and start a new run;/g, 'Fix the cause above, then press Continue;');
+}
+
+/** An engine job's label as people read it. The engine names a job "<step> ·
+ *  <key>" ("Plan & Architecture · planner-0"): a key that says who works reads
+ *  as that, any other machine key (ids, digests, rounds) leaves the step. */
+export function agentTitle(label: string): string {
+  const at = label.indexOf(' · ');
+  if (at < 0) return label;
+  const step = label.slice(0, at);
+  const job = label.slice(at + 3).trim();
+  const planner = /^planner-(\d+)$/.exec(job);
+  if (planner) return `${step} · Planner${planner[1] === '0' ? '' : ` ${Number(planner[1]) + 1}`}`;
+  const scanner = /^discovery-\d+-(\d+)$/.exec(job);
+  if (scanner) return `${step} · Scanner ${scanner[1]}`;
+  const lens = /^lens-\d+-(.+)$/.exec(job);
+  if (lens) return `${step} · ${lens[1].replace(/[-_]/g, ' ')}`;
+  if (/^(verifier|triage)-/.test(job)) return `${step} · Verifier`;
+  return /^\S*[-_:]\S*$/.test(job) ? step : label;
+}

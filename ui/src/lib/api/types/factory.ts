@@ -84,6 +84,8 @@ export interface FactoryItemSummary {
   position?: number | null;
   /** Why it waits: "Waiting for a free slot: 3 of 3 running". */
   queue_reason?: string | null;
+  /** Queued but not in the start queue: a person starts, queues or runs it next. */
+  held?: boolean;
 }
 
 /** A partial flow config an item sets over its flow (unknown keys are refused).
@@ -347,9 +349,10 @@ export interface FactoryPrPreview {
   visibility: string;
 }
 
-/** `resume` on a queued item = start now (ignores the running limit);
- *  `queue` puts an item created without starting in the start queue. */
-export type FactoryControlAction = 'pause' | 'resume' | 'stop' | 'retry' | 'queue';
+/** On an item without a run: `resume` (or `retry`) = start now, over the running
+ *  limit; `queue` = to the end of the start queue; `run_next` = to its front,
+ *  held or not; `hold` = out of it. */
+export type FactoryControlAction = 'pause' | 'resume' | 'stop' | 'retry' | 'queue' | 'run_next' | 'hold';
 export interface FactoryControlReq {
   action: FactoryControlAction;
   reason?: string;

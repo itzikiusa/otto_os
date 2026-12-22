@@ -13,6 +13,7 @@
   // Closed, nothing of the conversation is mounted or loaded.
   import type { FlowRunSnapshot } from '../../../lib/api/types';
   import Icon from '../../../lib/components/Icon.svelte';
+  import { agentTitle } from '../../../lib/components/run/runFormat';
   import { plural } from '../../../lib/plural';
   import LazyMount from '../../../lib/components/LazyMount.svelte';
   import FlowBadge from './FlowBadge.svelte';
@@ -25,7 +26,7 @@
   const first = $derived(entry.turns[0]);
   const last = $derived(entry.turns[entry.turns.length - 1]);
   const task = $derived(first.task_id ? snap.tasks.find((t) => t.id === first.task_id) : undefined);
-  const job = (label: string): string => label.split(' · ').slice(1).join(' · ') || label;
+  const job = agentTitle;
   const subject = $derived(task?.title ?? first.lens ?? job(first.label));
   /** What a closed entry says it came to, from the snapshot (its reply lives in the thread). */
   const gist = $derived.by(() => {

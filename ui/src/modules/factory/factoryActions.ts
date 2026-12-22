@@ -1,5 +1,5 @@
-// Factory's writes, each one a person's click: control (pause / resume / stop
-// / retry), resolve a gate, steer the lead, rename, delete, copy a link. Every
+// Factory's writes, each one a person's click: control (start / hold / pause /
+// resume / stop / continue), resolve a gate, steer the lead, rename, delete, copy a link. Every
 // write takes the detail the daemon returns into the store (one source of
 // truth); a failure toasts "Couldn’t <verb> …" with the human cause.
 import * as factoryApi from '../../lib/api/factory';
@@ -8,6 +8,7 @@ import { copyWithToast } from '../../lib/clipboard';
 import { confirmer } from '../../lib/confirm.svelte';
 import { toasts } from '../../lib/toast.svelte';
 import { toastError } from '../../lib/toastError';
+import { overLimit, type ItemAction } from './factoryModel';
 import { factory } from './factoryStore.svelte';
 
 export function itemLink(id: string, loc: { origin: string; pathname: string } = window.location): string {
@@ -17,11 +18,23 @@ export function copyItemLink(id: string): Promise<boolean> {
   return copyWithToast(itemLink(id), 'Work item link');
 }
 
-const CONTROL_VERB: Record<FactoryControlAction, string> = { pause: 'pause', resume: 'resume', stop: 'stop', retry: 'retry', queue: 'queue' };
-const CONTROL_DONE: Record<FactoryControlAction, string> = { pause: 'Paused', resume: 'Resumed', stop: 'Stopped', retry: 'Retrying', queue: 'Added to the queue' };
+/** Each control as a person reads it: "Couldn’t <verb> F-3", "<done> F-3", and what happens next. */
+const CONTROL: Record<FactoryControlAction | 'start' | 'continue', { verb: string; done: string; next?: string }> = {
+  start: { verb: 'start', done: 'Started' },
+  pause: { verb: 'pause', done: 'Paused' },
+  resume: { verb: 'resume', done: 'Resumed' },
+  stop: { verb: 'stop', done: 'Stopped' },
+  retry: { verb: 'start', done: 'Trying again:' },
+  continue: { verb: 'continue', done: 'Continuing' },
+  queue: { verb: 'queue', done: 'In the queue:', next: 'It starts by itself when a slot is free.' },
+  run_next: { verb: 'move', done: 'Next to run:', next: 'It takes the next free slot.' },
+  hold: { verb: 'hold', done: 'On hold:', next: 'It waits until you start it or put it back in the queue.' },
+};
 
-/** Pause / resume / stop / retry. Stop asks first. Resolves true when it went through. */
-export async function controlItem(d: Pick<FactoryItemDetail, 'id' | 'key' | 'title'>, action: FactoryControlAction, done: string = CONTROL_DONE[action]): Promise<boolean> {
+/** One control of an item; `as` names it when the daemon's verb is not the
+ *  person's (Start now is `resume`). Stop asks first. Resolves true when it
+ *  went through. */
+export async function controlItem(d: Pick<FactoryItemDetail, 'id' | 'key' | 'title'>, action: FactoryControlAction, as: keyof typeof CONTROL = action, next: string | null = CONTROL[as].next ?? null): Promise<boolean> {
   if (action === 'stop') {
     const ok = await confirmer.ask(`Agents stop working on ${d.key} “${d.title}”. The branch and any pull request stay as they are; a stopped item can’t be resumed.`, {
       title: `Stop ${d.key}?`,
@@ -32,12 +45,19 @@ export async function controlItem(d: Pick<FactoryItemDetail, 'id' | 'key' | 'tit
   }
   try {
     factory.put(await factoryApi.controlFactoryItem(d.id, { action }));
-    toasts.success(action === 'queue' ? `${d.key} is in the queue` : `${done} ${d.key}`, action === 'queue' ? 'It starts by itself when a slot is free.' : undefined);
+    toasts.success(`${CONTROL[as].done} ${d.key}`, next ?? undefined);
     return true;
   } catch (e) {
-    toastError(`Couldn’t ${done === 'Started' ? 'start' : CONTROL_VERB[action]} ${d.key}`, e);
+    toastError(`Couldn’t ${CONTROL[as].verb} ${d.key}`, e);
     return false;
   }
+}
+
+/** One of `startActions` (Start now, Run next, Hold, Put in the queue, Continue). */
+export function runAction(d: Pick<FactoryItemDetail, 'id' | 'key' | 'title' | 'workspace_id'>, a: ItemAction): Promise<boolean> {
+  if (a.id === 'start') return controlItem(d, 'resume', 'start', overLimit(factory.slots[d.workspace_id]));
+  if (a.id === 'continue') return controlItem(d, 'retry', a.label === 'Continue' ? 'continue' : 'retry');
+  return controlItem(d, a.control);
 }
 
 /** Resolve a gate with one of its own actions. A 409 (already closed) refetches. */

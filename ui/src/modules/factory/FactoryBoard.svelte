@@ -5,7 +5,7 @@
   // inside its own box on a narrow window, never the page.
   import StatusGlyph from '../../lib/components/StatusGlyph.svelte';
   import type { FactoryItemSummary } from '../../lib/api/types';
-  import { costLabel, formatDuration, stateWord, type BoardColumnId } from './factoryModel';
+  import { costLabel, itemWord, nowLine, workTime, workTimeTitle, type BoardColumnId } from './factoryModel';
 
   interface Props {
     columns: readonly { id: BoardColumnId; label: string; items: FactoryItemSummary[] }[];
@@ -23,12 +23,12 @@
         <p class="b-empty">Nothing here</p>
       {/if}
       {#each c.items as it (it.id)}
-        {@const w = stateWord(it.state)}
+        {@const w = itemWord(it)}
         <button type="button" class="b-card" class:needs={it.state === 'needs_you'} class:bad={w.tone === 'danger'} data-testid="board-card-{it.key}" onclick={() => onopen(it.id)} oncontextmenu={(e) => onmenu(e, it)}>
           <span class="b-top"><span class="b-key">{it.key}</span><span class="b-word {w.tone}"><StatusGlyph status={w.glyph} size={14} />{w.word}</span></span>
           <span class="b-title" dir="auto">{it.title}</span>
-          <span class="b-now" dir="auto">{it.now}</span>
-          <span class="b-meta"><span>{formatDuration(it.elapsed_secs)}</span>{#if costLabel(it.cost)}<span>{costLabel(it.cost)}</span>{/if}{#if it.repo_name}<span class="ellipsis">{it.repo_name}</span>{/if}</span>
+          <span class="b-now" dir="auto">{nowLine(it)}</span>
+          <span class="b-meta">{#if it.active_secs}<span title={workTimeTitle(it)}>{workTime(it)}</span>{/if}{#if costLabel(it.cost)}<span>{costLabel(it.cost)}</span>{/if}{#if it.repo_name}<span class="ellipsis">{it.repo_name}</span>{/if}</span>
         </button>
       {/each}
     </section>

@@ -214,6 +214,7 @@ test('the queue shows where each item stands, with Start now; earlier runs fold 
   const row = page.getByTestId('queue-row-F-1');
   await expect(row).toContainText('1st in the queue · Waiting for a free slot: 3 of 3 running', { timeout: 20_000 });
   await expect(page.getByTestId('queue-row-F-3')).toContainText('Waits until you start it');
+  await expect(page.getByTestId('queue-group-held').getByTestId('queue-row-F-3')).toContainText('On hold');
   await shot(page, 'queue');
   await page.getByTestId('queue-start-F-2').click();
   await expect.poll(() => m.controls).toEqual([['q2', { action: 'resume' }]]);

@@ -6,11 +6,13 @@
   // A Security Review run exports its report (SARIF / Markdown / JSON) from ⋯.
   import { downloadSecurityReport } from '../../../lib/api/security-review';
   import type { FlowPullRequest, FlowRunSnapshot, SecurityReportFormat } from '../../../lib/api/types';
+  import { reportMarkdown } from '../../../lib/components/run/runFormat';
   import Icon from '../../../lib/components/Icon.svelte';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { toastError } from '../../../lib/toastError';
   import { openExternal } from '../../../lib/external';
   import Markdown from '../../agents/conversation/Markdown.svelte'; // ui-guards: allow — shared chat markdown
+  import { canEditIn } from '../factoryAccess';
   import FlowBadge from './FlowBadge.svelte';
   import FlowPrSheet from './FlowPrSheet.svelte';
   import { BET, TREND, writtenRepos, betLedger, betOutcome, comparisonTrend, compactNumber, durationLabel, reviewRoundLabel, reviewRounds, reviewStop, timesLabel } from './flowModel';
@@ -28,7 +30,8 @@
   const prFor = (repo: string): FlowPullRequest | null => run.pull_requests?.find((p) => (p.repo ?? '') === repo) ?? created[repo] ?? null;
   const pr = $derived(repos.length ? null : prFor(''));
   const finished = $derived(run.status === 'completed' && !run.config.read_only);
-  const canPr = $derived(finished && !repos.length && !pr);
+  const canEdit = $derived(canEditIn(run.workspace_id));
+  const canPr = $derived(canEdit && finished && !repos.length && !pr);
   const rounds = $derived(reviewRounds(run));
   function exportMenu(e: MouseEvent): void {
     const item = (label: string, format: SecurityReportFormat): MenuItem => ({
@@ -119,6 +122,8 @@
               <button class="fsv-pr-link" onclick={() => void openExternal(p.url)} title={p.url}>
                 <Icon name="pr" size={13} /> <span>#{p.number} {p.title}</span> <Icon name="external" size={12} />
               </button>
+            {:else if finished && !canEdit}
+              <span class="fsv-dim">No pull request yet</span>
             {:else if finished}
               <button class="btn small" onclick={() => (sheet = repo)} data-testid="flow-create-pr">
                 <Icon name="pr" size={13} /> Create pull request
@@ -141,7 +146,7 @@
       </p>
     {/if}
     {#if run.summary_markdown}
-      <Markdown md={run.summary_markdown} small emoji={false} />
+      <Markdown md={reportMarkdown(run.summary_markdown)} small emoji={false} />
     {:else}
       <p class="fsv-dim" data-testid="flow-summary-empty">{noSummary}</p>
     {/if}

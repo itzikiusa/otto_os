@@ -15,7 +15,7 @@ import { loadErrorText } from '../../lib/loadError';
 import { latestOnly, type Latest } from '../../lib/latest';
 import * as factoryApi from '../../lib/api/factory';
 import type { FactoryItemDetail, FactoryItemSummary } from '../../lib/api/types';
-import { isNewer, summaryOf, upsertRow } from './factoryModel';
+import { isNewer, summaryOf, upsertRow, type Slots } from './factoryModel';
 
 class FactoryStore {
   /** The queue of `listWs`, as the daemon ordered it. */
@@ -33,11 +33,15 @@ class FactoryStore {
   /** item id → the item is gone (deleted / archived, or 404). */
   gone = $state.raw<Record<string, true>>({});
 
+  /** workspace id → the items that hold a slot now, and the limit. */
+  slots = $state.raw<Record<string, Slots>>({});
+
   private listSeq = latestOnly();
   private itemSeq = new Map<string, Latest>();
   private off: (() => void) | null = null;
   /** item id → how many pages show it now. */
   private watched = new Map<string, number>();
+  private recount: ReturnType<typeof setTimeout> | null = null;
 
   /** Subscribe to item events once, on first use. */
   private live(): void {
@@ -85,10 +89,11 @@ class FactoryStore {
     signal?.addEventListener('abort', () => this.listSeq.cancel(), { once: true });
     this.listLoading = true;
     try {
-      const { items } = await factoryApi.listFactoryItems(workspaceId, {}, t.signal);
+      const resp = await factoryApi.listFactoryItems(workspaceId, {}, t.signal);
       if (!t.current) return true;
       // A held detail newer than the list's row speaks for that row.
-      this.items = items.map((r) => {
+      this.takeSlots(workspaceId, resp);
+      this.items = resp.items.map((r) => {
         const d = this.details[r.id];
         return d && !isNewer(d, r) ? summaryOf(d) : r;
       });
@@ -101,6 +106,20 @@ class FactoryStore {
       return false;
     } finally {
       if (t.current) this.listLoading = false;
+    }
+  }
+
+  private takeSlots(workspaceId: string, r: { running?: number; max_running?: number }): void {
+    if (r.running === undefined || r.max_running === undefined) return;
+    this.slots = { ...this.slots, [workspaceId]: { running: r.running, max: r.max_running } };
+  }
+
+  /** How many of the workspace's items run now, for a page without its queue. */
+  async loadSlots(workspaceId: string): Promise<void> {
+    try {
+      this.takeSlots(workspaceId, await factoryApi.listFactoryItems(workspaceId, { state: 'active', limit: 1 }));
+    } catch {
+      // Only a hint beside "Start now"; the daemon decides.
     }
   }
 
@@ -132,7 +151,14 @@ class FactoryStore {
   put(d: FactoryItemDetail): void {
     if (!isNewer(this.details[d.id], d)) return;
     this.details = { ...this.details, [d.id]: d };
-    if (d.workspace_id === this.listWs) this.items = upsertRow(this.items, summaryOf(d));
+    if (d.workspace_id !== this.listWs) return;
+    const was = this.items.find((r) => r.id === d.id)?.state;
+    this.items = upsertRow(this.items, summaryOf(d));
+    // A start or an end changes how many slots are taken.
+    if (was !== d.state && this.slots[d.workspace_id]) {
+      if (this.recount) clearTimeout(this.recount);
+      this.recount = setTimeout(() => void this.loadSlots(d.workspace_id), 400);
+    }
   }
 
   private drop(id: string): void {

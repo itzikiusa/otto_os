@@ -2,19 +2,23 @@
   // Ship: before a pull request exists, a way into the Open pull request sheet
   // (preview → confirm, always — even hands-off never opens one by itself);
   // after, the PR's number, title and state linking out. Otto never merges.
+  import { shortenHomePath } from '../../lib/homePath';
   import StatusGlyph from '../../lib/components/StatusGlyph.svelte';
   import { openExternal } from '../../lib/external';
   import type { FactoryItemDetail } from '../../lib/api/types';
   import PrSheet from './PrSheet.svelte';
 
-  let { item }: { item: FactoryItemDetail } = $props();
+  let { item, canEdit }: { item: FactoryItemDetail; canEdit: boolean } = $props();
   let sheet = $state(false);
   const STATE = { open: 'Open', draft: 'Draft', merged: 'Merged', closed: 'Closed' } as const;
   const ready = $derived(item.stages.find((s) => s.stage === 'review')?.status === 'done' || item.gates.some((g) => g.status === 'open' && g.kind === 'open_pr'));
 </script>
 
 <div class="ship" data-testid="view-ship">
-  {#if item.pr}
+  {#if item.folder}
+    <p>There is no pull request: this folder is not in Git.</p>
+    <p class="dim">Agents change the files in <code class="mono" dir="ltr">{shortenHomePath(item.folder)}</code> directly, so what they did is already there.</p>
+  {:else if item.pr}
     <div class="pr-card">
       <StatusGlyph status={item.pr.state === 'merged' ? 'success' : item.pr.state === 'closed' ? 'idle' : 'running'} size={16} />
       <div class="pr-text">
@@ -24,9 +28,9 @@
     </div>
   {:else}
     <p class="dim">{ready ? 'Review is done. Read what will be sent, then open the pull request.' : 'The pull request can be opened once review is done.'}</p>
-    <div><button type="button" class="btn" data-testid="ship-open-sheet" onclick={() => (sheet = true)}>Review pull request…</button></div>
+    {#if canEdit}<div><button type="button" class="btn" data-testid="ship-open-sheet" onclick={() => (sheet = true)}>Review pull request…</button></div>{/if}
   {/if}
-  <p class="dim">Otto does not merge. Merge it in your Git host or the Git page.</p>
+  {#if !item.folder}<p class="dim">Otto does not merge. Merge it in your Git host or the Git page.</p>{/if}
 </div>
 {#if sheet}<PrSheet {item} onclose={() => (sheet = false)} />{/if}
 

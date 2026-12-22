@@ -173,7 +173,7 @@ test('pick any repository, customise, create, edit while queued, own flow, setti
   await page.getByTestId('factory-create-hold').click();
 
   // The item opens; its Setup shows the same, and is edited while it waits.
-  await expect(page.getByTestId('item-state')).toHaveText('Queued', { timeout: 20_000 });
+  await expect(page.getByTestId('item-state')).toHaveText('On hold', { timeout: 20_000 });
   const first = page.url().split('/').pop()!;
   await page.getByTestId('stage-row-setup').click();
   const changes = page.getByTestId('item-setup').getByTestId('factory-changes');
@@ -228,8 +228,7 @@ test('pick any repository, customise, create, edit while queued, own flow, setti
 
   // The held one joins behind it.
   await page.goto(`/#/factory/${first}`);
-  await page.getByRole('button', { name: 'More actions' }).or(page.getByTestId('page-more')).first().click();
-  await page.getByRole('menuitem', { name: 'Add to the queue' }).click();
+  await page.getByTestId('item-queue').click();
   await expect.poll(async () => (await item(first)).position).toBe(2);
   await page.goto('/#/factory');
   await expect(page.getByTestId('queue-row-F-1')).toContainText('2nd in the queue', { timeout: 15_000 });

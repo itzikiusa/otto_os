@@ -20,9 +20,11 @@
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
+  import Notice from '../../lib/components/Notice.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { router } from '../../lib/router.svelte';
+  import { announceShown } from '../../lib/announce.svelte';
   import { liveQuery } from '../../lib/live';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { registry } from '../../lib/commands.svelte';
@@ -30,8 +32,9 @@
   import { lsGet, lsSet } from '../../lib/storage';
   import type { FactoryItemSummary } from '../../lib/api/types';
   import { factory } from './factoryStore.svelte';
-  import { boardColumns, filterItems, groupQueue, reposOf } from './factoryModel';
-  import { controlItem, copyItemLink } from './factoryActions';
+  import { boardColumns, filterItems, groupQueue, isFinished, overLimit, reposOf, startActions, type ItemAction } from './factoryModel';
+  import { canEditIn, READ_ONLY } from './factoryAccess';
+  import { controlItem, copyItemLink, runAction } from './factoryActions';
   import { factoryRoute } from './factoryRoute';
   import EarlierRuns from './EarlierRuns.svelte';
   import FactoryQueue from './FactoryQueue.svelte';
@@ -44,6 +47,7 @@
   const RunPage = lazyComponent(() => import('./RunPage.svelte'));
   const SettingsTab = lazyComponent(() => import('./SettingsTab.svelte'));
 
+  const NONE_BUT_EARLIER = 'No work items match, but earlier flow runs do.';
   const VIEW_KEY = 'otto.factory.view';
   const uid = $props.id();
   let view = $state<'queue' | 'board'>(lsGet(VIEW_KEY) === 'board' ? 'board' : 'queue');
@@ -68,7 +72,10 @@
   const repos = $derived(reposOf(items));
   const filtered = $derived(!!repo || mine || !!q.trim());
   const empty = $derived(loadedHere && factory.listLoaded && items.length === 0);
-  const canEdit = $derived(auth.can('agents', 'edit'));
+  const canEdit = $derived(canEditIn(wid));
+  const slots = $derived(wid ? (factory.slots[wid] ?? null) : null);
+  /** Earlier flow runs the filter's words find. */
+  let earlier = $state(0);
 
   // `?new=1` is the hand-over's address; the form has its own.
   $effect(() => {
@@ -97,12 +104,14 @@
   const home = (): void => router.go('factory');
   const create = (): void => router.go('factory/new');
   const open = (id: string): void => router.go(`factory/${encodeURIComponent(id)}`);
-  const start = (it: FactoryItemSummary): Promise<boolean> => controlItem(it, 'resume', 'Started');
+  const ACTION_ICON: Record<ItemAction['id'], string> = { start: 'play', run_next: 'arrowUp', hold: 'pause', queue: 'clock', continue: 'play' };
   function rowMenu(e: MouseEvent, it: FactoryItemSummary): void {
+    const acts = canEdit ? startActions(it, slots) : [];
     ctxMenu.show(e, [
       { label: 'Open', icon: 'external', action: () => open(it.id) },
-      ...(it.state === 'queued' ? [{ label: 'Start now', icon: 'play', action: () => void start(it) }] : []),
+      ...acts.map((a) => ({ label: a.id === 'start' && overLimit(slots) ? 'Start now, over the limit' : a.label, icon: ACTION_ICON[a.id], title: a.hint, action: () => void runAction(it, a) })),
       { label: 'Copy link', icon: 'link', action: () => void copyItemLink(it.id) },
+      ...(canEdit && !isFinished(it.state) ? [{ separator: true }, { label: 'Stop…', icon: 'stop', danger: true, action: () => void controlItem(it, 'stop') }] : []),
     ]);
   }
   function filterMenu(e: MouseEvent): void {
@@ -131,7 +140,7 @@
 
   $effect(() =>
     registry.register('factory', [
-      { id: 'factory.new', title: 'New work item…', group: 'Factory', keywords: 'factory create feature bug build agents', run: create },
+      ...(canEdit ? [{ id: 'factory.new', title: 'New work item…', group: 'Factory', keywords: 'factory create feature bug build agents', run: create }] : []),
       { id: 'factory.queue', title: 'Show the queue', group: 'Factory', keywords: 'factory list triage work', run: () => { setView('queue'); home(); } },
       { id: 'factory.board', title: 'Show the board', group: 'Factory', keywords: 'factory columns kanban stages', run: () => { setView('board'); home(); } },
       { id: 'factory.flows', title: 'Show flows', group: 'Factory', keywords: 'factory flow library steps models custom', run: () => router.go('factory/flows') },
@@ -148,14 +157,14 @@
   {:else if route.view === 'run' && wid}
     {#key route.id}<LazyMount lazy={RunPage} what="the run" props={{ id: route.id, onback: home }} />{/key}
   {:else if route.view === 'new' && wid}
-    {#key wid}<LazyMount lazy={NewItemPage} what="the new work item form" props={{ workspaceId: wid, onback: home, oncreated: open }} />{/key}
+    {#key wid}<LazyMount lazy={NewItemPage} what="the new work item form" props={{ workspaceId: wid, onback: home, oncreated: open, canEdit }} />{/key}
   {:else}
     <PageHeader title="Factory" icon="layers">
       {#snippet tabs()}
         <Tabs tabs={TABS} value={tab} onchange={(t: TabId) => router.go(t === 'work' ? 'factory' : `factory/${t}`)} label="Factory" idBase={uid} />
       {/snippet}
       {#snippet actions()}
-        {#if tab === 'work' && !empty && wid}<button type="button" class="btn small primary" data-testid="factory-new" onclick={create}>New work item</button>{/if}
+        {#if tab === 'work' && !empty && wid && canEdit}<button type="button" class="btn small primary" data-testid="factory-new" onclick={create}>New work item</button>{/if}
       {/snippet}
     </PageHeader>
     <div class="f-panel" role="tabpanel" id="{uid}-panel-{tab}" aria-labelledby="{uid}-tab-{tab}">
@@ -167,6 +176,7 @@
         {#key wid}<LazyMount lazy={SettingsTab} what="the Factory settings" props={{ workspaceId: wid, canEdit }} />{/key}
       {:else}
         <PageBody width={view === 'board' ? 'full' : 'readable'}>
+          {#if !canEdit}<div class="f-note"><Notice title="Read-only." testid="factory-read-only">{READ_ONLY}</Notice></div>{/if}
           {#if !empty && loadedHere && factory.listLoaded}
             <div class="f-tools">
               <div class="segmented" role="group" aria-label="View">
@@ -185,17 +195,19 @@
           {/if}
           <LoadState what="work items" variant="page" loading={factory.listLoading || !loadedHere} error={loadedHere ? factory.listError : null} empty={items.length === 0} onretry={() => wid && void factory.loadList(wid)}>
             {#snippet emptyView()}
-              <EmptyState variant="page" icon="layers" title="No work items yet" body="Describe a change and agents take it from spec to a pull request, asking you at each gate." actionLabel="New work item" onaction={create} />
+              <EmptyState variant="page" icon="layers" title="No work items yet" body="Describe a change and agents take it from spec to a pull request, asking you at each gate." actionLabel={canEdit ? 'New work item' : undefined} onaction={canEdit ? create : undefined} />
             {/snippet}
-            {#if filtered && !shown.length}
+            {#if filtered && !shown.length && q.trim() && earlier}
+              <p class="f-none" use:announceShown={NONE_BUT_EARLIER}>{NONE_BUT_EARLIER}</p>
+            {:else if filtered && !shown.length}
               <EmptyState variant="panel" icon="search" title="No work items match" body="Try another search or show every repository." actionLabel="Clear filters" actionKind="secondary" onaction={clearFilters} />
             {:else if view === 'board'}
               <FactoryBoard {columns} onopen={open} onmenu={rowMenu} />
             {:else}
-              <FactoryQueue {groups} onopen={open} onmenu={rowMenu} onstart={(it) => void start(it)} />
+              <FactoryQueue {groups} onopen={open} onmenu={rowMenu} onaction={(it, a) => void runAction(it, a)} {slots} {canEdit} />
             {/if}
           </LoadState>
-          {#key wid}<EarlierRuns workspaceId={wid} onopen={(id) => router.go(`factory/run/${encodeURIComponent(id)}`)} />{/key}
+          {#key wid}<EarlierRuns workspaceId={wid} q={empty ? '' : q} bind:found={earlier} onopen={(id) => router.go(`factory/run/${encodeURIComponent(id)}`)} />{/key}
         </PageBody>
       {/if}
     </div>
@@ -221,6 +233,15 @@
     align-items: center;
     gap: var(--sp-4);
     padding-block-end: var(--sp-5);
+  }
+  .f-note {
+    padding-block-end: var(--sp-5);
+  }
+  .f-none {
+    margin: 0;
+    padding: var(--sp-4) var(--sp-4) var(--sp-6);
+    font-size: var(--fs-m);
+    color: var(--text-dim);
   }
   .f-gap {
     flex: 1;

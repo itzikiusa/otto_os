@@ -25,6 +25,12 @@ const ROWS = [
   row('i4', 'F-131', 'Fewer git spawns in branches and refs', 'waiting', 'ship', 'Waiting for CI'),
   row('i5', 'F-128', 'API client: keep open tabs across restarts', 'done', 'ship', 'Pull request opened'),
 ];
+/** Items only some tests list. */
+const MORE = [
+  row('i6', 'F-120', 'Rename the export command', 'failed', 'plan', 'An agent finished without the report Otto asked for, also when asked again.'),
+  row('i7', 'F-119', 'Drop the legacy importer', 'stopped', 'build', 'Stopped'),
+  row('i8', 'F-118', 'Tidy the meeting notes', 'queued', 'spec', 'Queued: not started yet'),
+];
 const SUMMARY: Record<string, string> = {
   spec: 'Agreed: one context per cluster after an edit.',
   plan: 'Two tasks: write-then-rename, and a regression test.',
@@ -65,8 +71,20 @@ const EXTRA: Record<string, Record<string, unknown>> = {
     result: { outcome: 'done', summary: 'Open API client tabs now come back after a restart.', criteria_met: 3, criteria_total: 3, checks_passed: 6, checks_total: 6, findings_fixed: 2, findings_accepted: 1, findings_open: 0, known_issues: ['Tabs over 2 MB are not restored.'], not_done: [], how_to_try: 'Open two tabs, quit Otto, open it again.', finished_at: TS } },
 };
 
+const RESULT = { criteria_met: 0, criteria_total: 0, checks_passed: 0, checks_total: 0, findings_fixed: 0, findings_accepted: 0, findings_open: 0, known_issues: [], not_done: [], how_to_try: null, finished_at: TS };
+Object.assign(EXTRA, {
+  i6: { error: 'An agent finished without the report Otto asked for, also when asked again.', result: { ...RESULT, outcome: 'failed', summary: "Markdown\n\n---\n\n## Run failed\n\n**Why it stopped:** An agent finished without the report Otto asked for.\n\n**Next:** Fix the cause above and start a new run; the integrated work stays on `factory/F-120`." } },
+  i7: {
+    stages: STAGES.map((stage, i) => ({ stage, status: i < 2 ? 'done' : 'skipped' })),
+    stage_info: STAGES.map((stage, i) => ({ stage, status: i < 2 ? 'done' : 'skipped', started_at: i < 3 ? TS : null, finished_at: TS, active_secs: i < 3 ? 60 : 0, summary: null })),
+    log: [{ at: TS, by: 'you', by_name: 'Dana', text: 'Stopped: not needed any more', stage: null }],
+    elapsed_secs: 7200, active_secs: 180, result: { ...RESULT, outcome: 'stopped', summary: 'Stopped by a person.' },
+  },
+  i8: { folder: '/tmp/meeting-notes', repo_id: null, repo_name: 'meeting-notes', branch: null, base_branch: null, flow_run_id: null, held: true, stage_info: STAGES.map((stage) => ({ stage, status: 'pending', started_at: null, finished_at: null, active_secs: 0, summary: null })) },
+});
+
 interface Mock { gateCalls: unknown[]; prCalls: unknown[]; failList: boolean; send(ev: Record<string, unknown>): void }
-async function setup(page: Page, opts: { fail?: boolean; empty?: boolean; blocked?: boolean } = {}): Promise<Mock> {
+async function setup(page: Page, opts: { fail?: boolean; empty?: boolean; blocked?: boolean; more?: boolean } = {}): Promise<Mock> {
   const { ctx, base } = await apiCtx();
   await seedWorkspace(ctx, base);
   await ctx.dispose();
@@ -75,9 +93,9 @@ async function setup(page: Page, opts: { fail?: boolean; empty?: boolean; blocke
   const m: Mock = { gateCalls: [], prCalls: [], failList: !!opts.fail, send: (ev) => sockets.forEach((x) => x.send(JSON.stringify(ev))) };
   const resolved = new Set<string>();
   const json = (r: Route, body: unknown, status = 200) => r.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
-  await page.route(/\/api\/v1\/workspaces\/[^/]+\/factory\/items(\?.*)?$/, (r) => (m.failList ? json(r, { error: 'The daemon is restarting' }, 503) : json(r, { items: opts.empty ? [] : ROWS })));
+  await page.route(/\/api\/v1\/workspaces\/[^/]+\/factory\/items(\?.*)?$/, (r) => (m.failList ? json(r, { error: 'The daemon is restarting' }, 503) : json(r, { items: opts.empty ? [] : opts.more ? [...ROWS, ...MORE.map((r) => ({ ...r, ...(r.id === 'i8' ? { held: true } : {}) }))] : ROWS })));
   const item = (id: string) => {
-    const d = detail(ROWS.find((x) => x.id === id) ?? ROWS[0]) as Record<string, any>;
+    const d = detail([...ROWS, ...MORE].find((x) => x.id === id) ?? ROWS[0]) as Record<string, any>;
     if (resolved.has(id)) { d.gates = []; d.state = 'running'; d.rev = 9; }
     return d;
   };
@@ -221,7 +239,7 @@ test('a finished item opens on its Result', async ({ page }) => {
   await expect(r).toContainText('6 of 6');
   await expect(r).toContainText('Tabs over 2 MB are not restored.');
   // A done run cannot be restarted: the Result offers no retry.
-  await expect(page.getByTestId('result-retry')).toHaveCount(0);
+  await expect(page.getByTestId('result-continue')).toHaveCount(0);
   await shot(page, 'item-result-light');
 });
 
@@ -270,3 +288,77 @@ for (const scheme of ['light', 'dark'] as const) {
     expect(it.filter((v) => v.impact === 'serious' || v.impact === 'critical').map((v) => `${v.id}: ${v.nodes.map((n) => n.target).join(' ')}`)).toEqual([]);
   });
 }
+
+test('a failed item: its report is drawn, one verb continues it, on the row and in the Result', async ({ page }) => {
+  await setup(page, { more: true });
+  const controls: unknown[] = [];
+  await page.route(/\/api\/v1\/factory\/items\/i6\/control$/, (r) => { controls.push(r.request().postDataJSON()); return r.fulfill({ status: 409, contentType: 'application/json', body: '{"error":"no"}' }); });
+  await page.goto('/#/factory');
+  await page.getByTestId('queue-continue-F-120').click({ timeout: 20_000 });
+  await expect.poll(() => controls).toEqual([{ action: 'retry' }]);
+  await openRow(page, 'F-120');
+  const result = page.getByTestId('result-summary');
+  await expect(result.getByRole('heading', { name: 'Run failed' })).toBeVisible();
+  await expect(result.getByTestId('result-continue')).toHaveText('Continue');
+  const report = result.getByTestId('result-report');
+  await expect(report).toContainText('then press Continue');
+  await expect(report).not.toContainText('**');
+  await expect(report).not.toContainText('start a new run');
+  expect((await report.innerText()).trim().startsWith('Markdown')).toBe(false);
+  await shot(page, 'item-failed-light');
+});
+
+test('a stopped item says who stopped it, calmly, and which stage it stood in', async ({ page }) => {
+  await setup(page, { more: true });
+  await page.goto('/#/factory/i7');
+  const reason = page.getByTestId('result-reason');
+  await expect(reason).toHaveText('Dana stopped this: not needed any more', { timeout: 20_000 });
+  await expect(reason).toHaveClass(/calm/);
+  await expect(page.getByTestId('result-summary')).not.toContainText('No reason was recorded');
+  await expect(page.getByTestId('stage-row-build')).toContainText('Stopped');
+  await expect(page.getByTestId('stage-row-review')).toContainText('Not started');
+  await expect(page.getByTestId('stage-rail')).not.toContainText('Skipped');
+  // The time agents worked, not the two hours since it was created.
+  await expect(page.locator('.facts')).toContainText('Working time');
+  await expect(page.locator('.facts')).toContainText('3m');
+  await shot(page, 'item-stopped-light');
+});
+
+test('a folder outside Git: no branch and no pull request are promised', async ({ page }) => {
+  await setup(page, { more: true });
+  await page.goto('/#/factory/i8');
+  await expect(page.locator('.facts')).toContainText('Changes files directly', { timeout: 20_000 });
+  await expect(page.locator('.facts')).not.toContainText('branch');
+  await page.getByTestId('stage-row-ship').click();
+  await expect(page.getByTestId('view-ship')).toContainText('not in Git');
+  await expect(page.getByTestId('ship-open-sheet')).toHaveCount(0);
+});
+
+for (const [width, height] of [[1100, 800], [917, 750], [760, 700]] as const) {
+  test(`at ${width} px the content starts at the top, beside or under the stages`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
+    await setup(page);
+    await page.goto('/#/factory/i2');
+    const view = page.getByTestId('view-build');
+    await expect(view).toBeVisible({ timeout: 20_000 });
+    const top = (await view.boundingBox())!.y;
+    expect(top).toBeLessThan(height / 3);
+    await expectNoHorizontalOverflow(page);
+    await shot(page, `item-${width}-light`);
+  });
+}
+
+test('the arrow keys walk the queue, and Return opens a row', async ({ page }) => {
+  await setup(page);
+  await page.goto('/#/factory');
+  const main = (key: string) => page.getByTestId(`queue-row-${key}`).locator('button.tr-main');
+  await main('F-142').focus({ timeout: 20_000 });
+  await page.keyboard.press('ArrowDown');
+  await expect(main('F-137')).toBeFocused();
+  await page.keyboard.press('End');
+  await expect(main('F-128')).toBeFocused();
+  await page.keyboard.press('Home');
+  await expect(main('F-142')).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.getByTestId('gate-card')).toBeVisible();
+});

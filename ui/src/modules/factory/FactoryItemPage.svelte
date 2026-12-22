@@ -14,17 +14,21 @@
   import Notice from '../../lib/components/Notice.svelte';
   import StageRail from '../../lib/components/run/StageRail.svelte';
   import GateCard from '../../lib/components/run/GateCard.svelte';
-  import { plainText } from '../../lib/plainText';
   import ResultSummary from '../../lib/components/run/ResultSummary.svelte';
-  import type { RunStageRow } from '../../lib/components/run/runFormat';
+  import { reportMarkdown, type RunStageRow } from '../../lib/components/run/runFormat';
+  import { firstLine, plainText } from '../../lib/plainText';
+  import { shortenHomePath } from '../../lib/homePath';
+  import { auth } from '../../lib/stores/auth.svelte';
+  import Markdown from '../agents/conversation/Markdown.svelte'; // ui-guards: allow — shared chat markdown
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { liveQuery } from '../../lib/live';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { openExternal } from '../../lib/external';
   import type { FactoryGateAction, FactoryStage } from '../../lib/api/types';
   import { factory } from './factoryStore.svelte';
-  import { controlItem, copyItemLink, deleteItem, renameItem, resolveGate } from './factoryActions';
-  import { costLabel, costTitle, defaultView, formatDuration, isFinished, openGate, queueLine, resultRetry, stageStatusWord, stateWord, AUTONOMY_LABEL, DEPTH_LABEL, STAGE_LABEL, STAGES, type ItemView } from './factoryModel';
+  import { canEditIn, READ_ONLY } from './factoryAccess';
+  import { controlItem, copyItemLink, deleteItem, renameItem, resolveGate, runAction } from './factoryActions';
+  import { costLabel, costTitle, defaultView, formatDuration, isFinished, isHeld, itemWord, openGate, overLimit, queueLine, shownStages, startActions, stoppedLine, workTime, workTimeTitle, AUTONOMY_LABEL, DEPTH_LABEL, STAGE_LABEL, STAGES, type ItemView } from './factoryModel';
   import AgentsPane from './AgentsPane.svelte';
   import SpecView from './SpecView.svelte';
   import PlanView from './PlanView.svelte';
@@ -44,6 +48,10 @@
   const d = $derived(factory.details[id] ?? null);
   const error = $derived(factory.detailErrors[id] ?? null);
   const gone = $derived(!!factory.gone[id]);
+  const canEdit = $derived(!!d && canEditIn(d.workspace_id));
+  /** The page's own width: the rail turns into one strip where two columns do not fit. */
+  let width = $state(0);
+  const strip = $derived(viewport.isPhone || (width > 0 && width < 640));
   let loading = $state(true);
 
   // First load, a resync refetch, and a 30 s poll only while the socket is
@@ -66,6 +74,15 @@
       poll.stop();
     };
   });
+
+  // "Start now" says when it goes over the limit, also with no queue loaded.
+  const waitsHere = $derived(canEdit && d?.state === 'queued' ? `${d.workspace_id} ${d.queue_reason ?? ''}` : null);
+  $effect(() => {
+    if (waitsHere) void factory.loadSlots(waitsHere.split(' ', 1)[0]);
+  });
+  const slots = $derived(d ? (factory.slots[d.workspace_id] ?? null) : null);
+  const starts = $derived(d && canEdit ? startActions(d, slots) : []);
+  const stopped = $derived(d ? stoppedLine(d, [auth.me?.display_name, auth.me?.username]) : null);
 
   /** The person's pick; null = follow the item (defaultView). */
   let picked = $state<ItemView | null>(null);
@@ -106,21 +123,21 @@
 
   const rows = $derived<RunStageRow[]>(
     d
-      ? STAGES.map((s) => {
-          const info = d.stage_info.find((x) => x.stage === s);
-          const status = info?.status ?? d.stages.find((x) => x.stage === s)?.status ?? 'pending';
-          const w = stageStatusWord(status, isFinished(d.state));
-          const secs = info?.started_at ? (Date.parse(info.finished_at ?? d.updated_at) - Date.parse(info.started_at)) / 1000 : null;
-          return { id: s, label: STAGE_LABEL[s], word: w.word, tone: w.tone, glyph: w.glyph, meta: secs != null && secs > 0 ? formatDuration(secs) : null, summary: info?.summary ?? null };
+      ? shownStages({ ...d, stages: STAGES.map((s) => ({ stage: s, status: d.stage_info.find((x) => x.stage === s)?.status ?? d.stages.find((x) => x.stage === s)?.status ?? 'pending' })) }).map(({ stage, word: w }) => {
+          const info = d.stage_info.find((x) => x.stage === stage);
+          const secs = info?.active_secs ?? 0;
+          return { id: stage, label: STAGE_LABEL[stage], word: w.word, tone: w.tone, glyph: w.glyph, meta: secs > 0 ? formatDuration(secs) : null, summary: info?.summary ? plainText(info.summary) : null };
         })
       : [],
   );
-  const lead = $derived<RunStageRow[]>(
-    d?.result
-      ? [{ id: 'result', label: 'Result', word: d.result.outcome === 'done' ? 'Finished' : d.result.outcome === 'failed' ? 'Failed' : 'Stopped', tone: d.result.outcome === 'done' ? 'success' : d.result.outcome === 'failed' ? 'danger' : '', glyph: d.result.outcome === 'done' ? 'success' : d.result.outcome === 'failed' ? 'failed' : 'idle', summary: (d.result.outcome === 'failed' && d.error) || plainText(d.result.summary) }]
-      : [],
-  );
-  const word = $derived(d ? stateWord(d.state) : null);
+  const lead = $derived.by<RunStageRow[]>(() => {
+    if (!d?.result) return [];
+    const row = { id: 'result', label: 'Result' };
+    if (d.result.outcome === 'failed') return [{ ...row, word: 'Failed', tone: 'danger', glyph: 'failed', summary: d.error || firstLine(plainText(reportMarkdown(d.result.summary))) }];
+    if (d.result.outcome === 'stopped') return [{ ...row, word: 'Stopped', tone: '', glyph: 'idle', summary: stopped }];
+    return [{ ...row, word: 'Finished', tone: 'success', glyph: 'success', summary: plainText(reportMarkdown(d.result.summary)) }];
+  });
+  const word = $derived(d ? itemWord(d) : null);
   const trail = $derived(
     d
       ? [
@@ -134,11 +151,11 @@
   const more = (): MenuItem[] => {
     if (!d) return [];
     const finished = isFinished(d.state);
+    if (!canEdit) return [{ label: 'Copy link', icon: 'link', action: () => void copyItemLink(d.id) }];
     return [
       ...(d.state === 'paused' ? [{ label: 'Resume', icon: 'play', action: () => void controlItem(d, 'resume') }] : []),
-      // A queued item has no run yet: the daemon starts it on `resume` and refuses a pause.
-      ...(d.state === 'queued' ? [{ label: 'Start now', icon: 'play', action: () => void controlItem(d, 'resume', 'Started') }] : []),
-      ...(d.state === 'queued' && !d.position ? [{ label: 'Add to the queue', icon: 'clock', action: () => void controlItem(d, 'queue') }] : []),
+      // An item with no run yet starts, moves or is held; the daemon refuses a pause.
+      ...starts.map((a) => ({ label: a.label, title: a.hint, icon: ({ start: 'play', run_next: 'arrowUp', hold: 'pause', queue: 'clock', continue: 'play' } as const)[a.id], action: () => void runAction(d, a) })),
       ...(!finished && d.state !== 'paused' && d.state !== 'queued' ? [{ label: 'Pause', icon: 'pause', action: () => void controlItem(d, 'pause') }] : []),
       ...(!finished ? [{ label: 'Stop…', icon: 'stop', danger: true, action: () => void controlItem(d, 'stop') }] : []),
       { separator: true },
@@ -162,46 +179,57 @@
     {#if word}<Badge tone={word.tone === 'danger' ? 'bad' : word.tone === 'warning' ? 'warn' : word.tone === 'success' ? 'ok' : 'neutral'} label={word.word} testid="item-state" />{/if}
   {/snippet}
   {#snippet actions()}
-    {#if d && d.state === 'queued'}<button type="button" class="btn small primary" data-testid="item-start" onclick={() => void controlItem(d, 'resume', 'Started')}><Icon name="play" size={12} /> Start now</button>{/if}
+    {#if d}
+      {#each starts.filter((a) => a.id !== 'hold' && (a.id !== 'continue' || view !== 'result')).toReversed() as a (a.id)}
+        <button type="button" class="btn small" class:primary={a.id === 'start' || a.id === 'continue'} data-testid="item-{a.id}" title={a.hint} onclick={() => void runAction(d, a)}>{#if a.id === 'start' || a.id === 'continue'}<Icon name="play" size={12} />{/if}{a.label}</button>
+      {/each}
+    {/if}
   {/snippet}
 </PageHeader>
 
-<div class="item-body">
+<div class="item-body" bind:clientWidth={width}>
   {#if gone && !d}
     <EmptyState variant="page" icon="layers" title="This work item is gone" body="It was deleted, or it belongs to another workspace." actionLabel="Back to the queue" onaction={onback} />
   {:else}
     <LoadState what="the work item" variant="page" loading={loading && !d} {error} empty={!d} onretry={() => void factory.loadItem(id)}>
       {#if d}
-        <div class="item-grid" class:agents-open={d.agents.some((a) => a.status !== 'done' && a.status !== 'failed')}>
+        <div class="item-grid" class:strip>
           <aside class="col-rail" aria-label="Lifecycle and facts">
-            <StageRail label="Lifecycle" {rows} {lead} {trail} value={view} onselect={(v) => go(v as ItemView)} orientation={viewport.isPhone ? 'horizontal' : 'vertical'} testid="stage-rail" />
-            {#if !viewport.isPhone}
+            <StageRail label="Lifecycle" {rows} {lead} {trail} value={view} onselect={(v) => go(v as ItemView)} orientation={strip ? 'horizontal' : 'vertical'} testid="stage-rail" />
+            {#if !strip}
               <dl class="facts">
-                <div><dt>Where</dt><dd class:mono={!!d.branch} dir={d.branch ? 'ltr' : undefined} title={d.branch ?? undefined}>{d.branch ? `On branch ${d.branch}` : d.state === 'queued' ? 'Gets its own branch' : 'In your checkout'}</dd></div>
+                {#if d.folder}
+                  <div><dt>Where</dt><dd title="Not in Git: agents change the files in {shortenHomePath(d.folder)} directly">Changes files directly</dd></div>
+                {:else}
+                  <div><dt>Where</dt><dd class:mono={!!d.branch} dir={d.branch ? 'ltr' : undefined} title={d.branch ?? undefined}>{d.branch ? `On branch ${d.branch}` : d.state === 'queued' ? 'Gets its own branch' : 'In your checkout'}</dd></div>
+                {/if}
                 {#if d.flow?.name ?? d.flow_name}<div><dt>Flow</dt><dd title={d.flow?.name ?? d.flow_name}>{d.flow?.name ?? d.flow_name}</dd></div>{/if}
                 <div><dt>Depth</dt><dd>{DEPTH_LABEL[d.depth]}</dd></div>
                 <div><dt>Autonomy</dt><dd>{AUTONOMY_LABEL[d.autonomy]}</dd></div>
-                {#if d.state !== 'queued'}<div><dt>Elapsed</dt><dd>{formatDuration(d.elapsed_secs)}</dd></div>{/if}
+                {#if d.active_secs}<div><dt>Working time</dt><dd title={workTimeTitle(d)}>{workTime(d)}</dd></div>{/if}
                 {#if costLabel(d.cost)}<div><dt>Cost so far</dt><dd title={costTitle(d.cost)}>{costLabel(d.cost)}</dd></div>{/if}
+                {#if !canEdit}<div><dt>Your access</dt><dd title={READ_ONLY}>Read-only</dd></div>{/if}
               </dl>
             {/if}
           </aside>
           <section class="col-main" aria-label={VIEW_NAME[view] ?? STAGE_LABEL[view as FactoryStage]}>
             {#if d.state === 'queued' && view !== 'setup'}
-              <Notice title={d.position ? 'Waiting in the queue.' : 'Not started.'} action={{ label: 'See the set-up', onclick: () => go('setup') }} testid="item-queued">{queueLine(d) ?? 'It waits until you start it.'}</Notice>
+              <Notice title={isHeld(d) ? 'On hold.' : d.position ? 'Waiting in the queue.' : 'Starting.'} action={{ label: 'See the set-up', onclick: () => go('setup') }} testid="item-queued">{isHeld(d) ? 'It waits until you start it or put it in the queue.' : (queueLine(d) ?? '')}{#if d.position && canEdit && overLimit(slots)}. Start now would go over that limit.{/if}</Notice>
             {/if}
             {#if gate && gate.stage !== view}
               <GateCard {gate} variant="strip" jumpLabel={STAGE_LABEL[gate.stage]} onjump={() => go(gate.stage)} />
             {/if}
             {#if gate && gate.stage === view}
-              <GateCard {gate} asker="Otto" busy={gateBusy} onaction={(a, ans) => void act(a as FactoryGateAction, ans)} />
+              <GateCard {gate} asker="Otto" busy={gateBusy} readonly={canEdit ? null : READ_ONLY} onaction={(a, ans) => void act(a as FactoryGateAction, ans)} />
             {/if}
             {#if view === 'result' && d.result}
-              {@const retry = resultRetry(d)}
+              {@const again = starts.find((a) => a.id === 'continue')}
               {#snippet retryActions()}
-                {#if retry}<button type="button" class="btn small primary" data-testid="result-retry" onclick={() => void controlItem(d, retry.action)}>{retry.label}</button>{/if}
+                {#if again}<button type="button" class="btn small primary" data-testid="result-continue" title={again.hint} onclick={() => void runAction(d, again)}><Icon name="play" size={12} />{again.label}</button>{/if}
+                {#if !d.flow_run_id && canEdit}<button type="button" class="btn small" onclick={() => go('setup')}>Change the set-up</button>{/if}
               {/snippet}
-              <ResultSummary result={d.result} error={d.error} actions={retry ? retryActions : undefined}>
+              {#snippet report(md: string)}<Markdown {md} small emoji={false} />{/snippet}
+              <ResultSummary result={d.result.outcome === 'stopped' && /^Stopped by a person\.?$/.test(d.result.summary.trim()) ? { ...d.result, summary: '' } : d.result} error={stopped ?? d.error} actions={again ? retryActions : undefined} {report}>
                 {#snippet links()}
                   {#if d.pr}<button type="button" class="btn small" onclick={() => d.pr && void openExternal(d.pr.url)}>Open pull request #{d.pr.number}</button>{/if}
                   {#if d.changes.files.length}<button type="button" class="btn small ghost" onclick={() => go('build')}>See the change</button>{/if}
@@ -218,14 +246,14 @@
             {:else if view === 'review'}
               <ReviewView item={d} onfile={goFile} />
             {:else if view === 'ship'}
-              <ShipView item={d} />
+              <ShipView item={d} {canEdit} />
             {:else if view === 'setup'}
-              <SetupView item={d} />
+              <SetupView item={d} {canEdit} />
             {:else if view === 'run' && d.flow_run_id}
               <div class="run-details" data-testid="factory-run-details"><LazyMount lazy={ThreadFlowMonitor} what="the run details" variant="panel" props={{ runId: d.flow_run_id }} /></div>
             {/if}
           </section>
-          <AgentsPane item={d} />
+          <AgentsPane item={d} {canEdit} />
         </div>
       {/if}
     </LoadState>
@@ -291,17 +319,32 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  @container (max-width: 900px) {
+  /* Not wide enough for three columns: the agents go under the content, and
+     the stages stay beside it, so the content starts at the top. */
+  @container (max-width: 1000px) {
     .item-grid {
-      grid-template-columns: minmax(0, 1fr);
+      grid-template-columns: 208px minmax(0, 1fr);
+      grid-template-rows: 1fr auto;
     }
     .col-rail {
-      border-inline-end: 0;
-      border-block-end: 1px solid var(--separator);
-      padding: var(--sp-4);
+      grid-row: 1 / span 2;
     }
     .col-main {
-      padding: var(--sp-5) var(--sp-4);
+      padding: var(--sp-6) var(--sp-5);
     }
+  }
+  /* A phone, or a narrow window: one column under a strip of stages. */
+  .item-grid.strip {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto 1fr auto;
+  }
+  .strip .col-rail {
+    grid-row: auto;
+    border-inline-end: 0;
+    border-block-end: 1px solid var(--separator);
+    padding: var(--sp-4);
+  }
+  .strip .col-main {
+    padding: var(--sp-5) var(--sp-4);
   }
 </style>
