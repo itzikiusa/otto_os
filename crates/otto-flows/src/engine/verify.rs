@@ -55,7 +55,7 @@ struct Verdict {
     api: Option<ApiCheckRun>,
     /// Otto ran the command itself.
     otto: Option<OttoRun>,
-    /// It failed on the run's starting tree too (Otto's baseline run).
+    /// It failed the same way on the run's starting tree (Otto's baseline run).
     preexisting: bool,
 }
 
@@ -509,6 +509,13 @@ impl Stage<'_> {
                 verdicts.push((check.clone(), verdict, files, receipt.session.clone()));
             }
         }
+        // Evidence keeps only the last rounds: Otto's own passes are marked.
+        let mut passed_before = HashSet::new();
+        for (c, verdict, ..) in &verdicts {
+            if !verdict.passed && self.prior(&ran_tree_key(&c.id)).await?.is_some() {
+                passed_before.insert(c.id.clone());
+            }
+        }
         let recorded = self
             .service
             .store
@@ -548,6 +555,10 @@ impl Stage<'_> {
                             (None, _) => value,
                         });
                     }
+                    let preexisting = (untouched || verdict.preexisting)
+                        && c.kind == CheckKind::Command
+                        && !passed_before.contains(&c.id)
+                        && !c.evidence.iter().any(|e| e.passed);
                     let blocked = verdict.otto.as_ref().and_then(|o| o.blocked.clone());
                     if verdict.passed
                         && verdict.otto.is_some()
@@ -566,7 +577,7 @@ impl Stage<'_> {
                             risk: String::new(),
                         });
                         CheckStatus::NeedsDecision
-                    } else if (untouched || verdict.preexisting) && c.kind == CheckKind::Command {
+                    } else if preexisting {
                         c.preexisting = true;
                         if c.task_ids.is_empty() {
                             CheckStatus::NeedsDecision
@@ -578,7 +589,7 @@ impl Stage<'_> {
                     };
                     let round = if scope.round == 0 { 0 } else { c.attempts };
                     let mut e = evidence(verdict, round, files, session, now);
-                    if c.preexisting && !e.passed {
+                    if preexisting && !e.passed {
                         e.summary = format!(
                             "Already failed before the flow changed anything. {}",
                             e.summary
@@ -642,7 +653,7 @@ impl Stage<'_> {
             Pass::Stopped => return Ok(false),
             Pass::Ran(ran) => ran,
         };
-        let mut base: BTreeMap<String, Option<bool>> = BTreeMap::new();
+        let mut base: BTreeMap<String, Option<Ran>> = BTreeMap::new();
         let mut decided = HashSet::new();
         for c in pending.iter().filter(|c| runnable(c)) {
             let Some(r) = ran.get(&command(c)) else {
@@ -657,15 +668,17 @@ impl Stage<'_> {
             }
             let mut verdict = otto_verdict(r);
             if baseline && !r.passed && r.blocked.is_none() && !r.timed_out {
-                let fails = match base.get(&r.command) {
-                    Some(fails) => *fails,
+                let before = match base.get(&r.command) {
+                    Some(before) => before,
                     None => {
-                        let fails = Box::pin(self.fails_on_base(&r.command, heavy(c))).await?;
-                        base.insert(r.command.clone(), fails);
-                        fails
+                        let before = Box::pin(self.on_base(&r.command, heavy(c))).await?;
+                        base.entry(r.command.clone()).or_insert(before)
                     }
                 };
-                verdict.preexisting = fails == Some(true);
+                // A check of what a task adds fails without it too: only the
+                // same failure, in the command's own words, was there before.
+                verdict.preexisting = before.as_ref().is_some_and(|b| r.fails_like(b))
+                    && (c.task_ids.is_empty() || !r.output_tail.trim().is_empty());
             }
             decided.insert(c.id.clone());
             verdicts.push((c.clone(), verdict, Vec::new(), None));
@@ -1119,7 +1132,7 @@ impl Stage<'_> {
                         let task = self.task(
                             snap.tasks.len() + 1,
                             TaskDraft {
-                                title: fix_title("Fix failing checks", &files.join(", ")),
+                                title: fix_title("Fix the failing checks", &owner),
                                 description,
                                 owned_files: vec![owner],
                             },
@@ -1297,7 +1310,11 @@ fn otto_verdict(r: &Ran) -> Verdict {
     } else {
         ""
     };
-    let took = format!("run by Otto in {:.0} s{again}", r.duration_secs.max(1.0));
+    let took = if r.duration_secs < 1.0 {
+        format!("run by Otto in <1s{again}")
+    } else {
+        format!("run by Otto in {:.0} s{again}", r.duration_secs)
+    };
     let summary = match (r.exit_code, &r.blocked) {
         _ if r.passed => format!("The command passed ({took})."),
         (Some(code), Some(needs)) => format!(
@@ -1734,23 +1751,42 @@ pub(super) fn fix_brief(c: &ThreadFlowCheck) -> String {
     brief
 }
 
+/// Every Verify line in `snap` counts the checks as they are now: a later
+/// step (a review's fixes) may have reopened or broken some.
+pub(crate) fn recount(snap: &mut FlowRunSnapshot) {
+    let now = checklist_summary(&snap.checks);
+    for step in &mut snap.steps {
+        if step.status == StepStatus::Completed
+            && (step.output_summary.as_deref()).is_some_and(|s| s.starts_with(CHECKLIST))
+        {
+            step.output_summary = Some(now.clone());
+        }
+    }
+}
+
+const CHECKLIST: &str = "Checklist: ";
+
 fn checklist_summary(checks: &[ThreadFlowCheck]) -> String {
     use std::fmt::Write as _;
     let (mut passed, mut skipped, mut not_relevant, mut pending) = (0usize, 0usize, 0usize, 0usize);
+    let (mut failed, mut again) = (0usize, 0usize);
     for c in checks {
         match c.status {
             CheckStatus::Passed => passed += 1,
             CheckStatus::Skipped => skipped += 1,
             CheckStatus::NotRelevant => not_relevant += 1,
-            CheckStatus::Pending => pending += 1,
-            _ => {}
+            CheckStatus::Pending if c.kind == CheckKind::Human => pending += 1,
+            CheckStatus::Pending => again += 1,
+            CheckStatus::Failed | CheckStatus::NeedsDecision => failed += 1,
         }
     }
     let mut summary = String::with_capacity(96);
     // One that does not apply was not up for a pass.
     let asked = checks.len() - not_relevant;
-    let _ = write!(summary, "Checklist: {passed} of {asked} passed");
+    let _ = write!(summary, "{CHECKLIST}{passed} of {asked} passed");
     for (n, label) in [
+        (failed, "failed"),
+        (again, "to be checked again"),
         (skipped, "skipped"),
         (not_relevant, "not relevant"),
         (pending, "for you to judge"),

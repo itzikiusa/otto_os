@@ -471,6 +471,9 @@ impl Store {
         let mut after = before.clone();
         let mut payloads = Vec::new();
         let result = f(&mut after, &mut payloads)?;
+        if after.checks != before.checks {
+            crate::engine::recount(&mut after);
+        }
         // Settled history never counts against the live caps, so a flow
         // running for days cannot brick itself: only unfinished agents and
         // findings still in play do.
