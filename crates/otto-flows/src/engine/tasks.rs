@@ -5,6 +5,7 @@ use otto_core::{Error, Id, Result, new_id};
 use serde_json::{Value, json};
 
 use super::agents::{Call, wait_for_human};
+use super::depth::{LinkedCheck, ONE_STEP, count, plain_title};
 use super::{
     CheckDraft, PlannedTask, QuestionDraft, Report, Stage, StageChoice, StageChoices, TaskDraft, at,
 };
@@ -21,9 +22,11 @@ pub(super) const REVERT_CHECK: &str = "Revert check: confirm it fails with the c
 /// The most checks a run holds (the store refuses more).
 const MAX_CHECKS: usize = 200;
 const PAUSE_QUESTION: &str = "Review the checklist, then continue";
-/// How the blueprint covers the change with checks.
 /// An api check's requests, as the blueprint and the coverage turn write them.
 const API_REQUESTS: &str = "requests: for an api check, [{name, method, url on {{base_url}}, headers, body, assertions: [{kind: status|json_path|duration_ms, path, op: eq|ne|contains|lt|gt, value: a literal, never a {{var}}}], extract: [{path, var}]: a saved var fills {{var}} in a later request's url, headers and body only}]";
+/// How performance work is checked.
+const METRICS: &str = "For performance work, metric checks with the measured baseline, target and a measuring command printing OTTO_METRIC <name>=<number> on its own line per metric. Use one identical command for every metric from the same workload (e.g. search p50, p95 and allocations). It will run once. Keep full builds and cross-task benchmarks on the integrated tree. Prefer targeted commands for each isolated task.";
+/// How the blueprint covers the change with checks.
 const COVERAGE: &str = "Derive the checks; do not pick a few. There is no target number: a small change has few checks and a twenty-task change has dozens. Write: \
      at least one check for every requirement and constraint stated in the request, quoting the requirement in the check's detail; \
      for every task, the behaviour it adds or changes in the normal case, each error path, and the edge cases of its inputs (empty, large, duplicate, concurrent, unauthorised, malformed, where they apply); \
@@ -57,8 +60,8 @@ impl Stage<'_> {
             let summary = value.as_str().map_or_else(
                 || {
                     format!(
-                        "{} disjoint tasks recorded.",
-                        value.as_u64().unwrap_or_default()
+                        "{} recorded.",
+                        count(value.as_u64().unwrap_or_default() as usize, "disjoint task")
                     )
                 },
                 str::to_string,
@@ -118,6 +121,45 @@ impl Stage<'_> {
                 clip(&json!(presets).to_string(), 20_000)
             )
         };
+        let limit = self.check_limit();
+        let plan = self.plans_too(&snap);
+        if let Some(step) = plan {
+            // That step's line is for the person, not for the planner.
+            previous = previous.replacen(&format!("{}: {ONE_STEP}", snap.steps[step].title), "", 1);
+        }
+        let quick = self.run.config.depth == FlowDepth::Quick;
+        let rules = if quick {
+            let first = if plan.is_some() {
+                "The plan is yours to write too: read the code the request touches and its callers, and find the repository's own test, build and lint commands (never assume them). summary is the plan a person approves: the approach, the files that change and any risk, in at most 12 short lines of Markdown, with nothing the tasks or checks already say."
+            } else {
+                "summary: one or two sentences."
+            };
+            let measured = match crate::presets::category(&self.run.preset_id) {
+                PresetCategory::Performance => METRICS,
+                _ if self.run.config.capture_before_after => METRICS,
+                _ => "",
+            };
+            format!(
+                "QUICK: this is a small change. Be brief and say each thing once. {first} Use one task unless parts are truly independent; its description is what to do, in a few sentences.\n\
+                 Checklist: one check for each thing the request asks for, the edge or error case most likely to break, one for existing behaviour that must stay as it is, and the full test suite. Usually 3 to 7 in all; do not split one behaviour over several. Leave out every field that adds nothing to the title, and leave method and why_judgment out.\n\
+                 {limit}\n\
+                 Each check must fail if the work were broken. Selected skills ({skills}): one check for each rule that applies, with skill set to its name. {measured} A change to a web page or an API gets one ui or api check of it (an api check's requests go to {{{{base_url}}}}, each with an assertion); a command-line tool's output is a command check, never a terminal capture."
+            )
+        } else {
+            format!(
+                "Write the checklist (at most 200 checks) from these sources:\n\
+             1. The acceptance criteria in the request.\n\
+             2. Proper behaviour in general: the repository builds and its existing tests and linters pass. Find the commands in the repository (manifests, AGENTS.md, scripts); never assume them.\n\
+             Check required tool versions against the baseline inventory. Fresh workers do not inherit shell exports. When a non-default interpreter is required, put the observed absolute executable or environment prefix directly in the command. Never invent a path or alter the test selection. Use a repository-provided heavy.sh for shared builds only when appropriate, never for all work.\n\
+             3. Each selected skill ({skills}): what that skill says a correct result must satisfy. Set skill to its name.\n\
+             4. When the change has a graphical or web surface or an API, at least one visible check (a command-line tool has none: its output is a command check, never a terminal capture): ui, with what to capture and, in how, which page and state to show, what the repository can run to capture it (Playwright, its end-to-end harness, or whatever drives that surface) and, for a web page, how to save a self-contained HTML snapshot of it (the page's DOM in that state with inline CSS and images as data URIs), or human with the steps to look when nothing can capture it; or api, preferably as requests on {{{{base_url}}}}, each with at least one assertion such as its status (a request without one is refused; the daemon runs them through its API client) and, in how, how to start the service locally on a given port; else a command that sends the request and exits non-zero when a field is wrong.\n\
+             5. {METRICS}\n\
+             {limit}\n\
+             Kinds: command (a command exits 0), api (a request returns the stated fields), ui (a behaviour shown by captured images or an HTML snapshot), metric (a measured number meets a target), inspect (an independent agent confirms it by reading the code and cites file and line), human (only the person can judge). Priority says how much a failing check is worth fixing; every check is still verified.\n\
+             Apply one test to every check: would this check fail if the work were broken? Rewrite or drop any check that would not.\n\
+             {COVERAGE}\n{LADDER}"
+            )
+        };
         let base_prompt = format!(
             "PLANNING ONLY — DO NOT edit, create, or delete any files. Write the blueprint for this run: its goal, the tasks for downstream implementer agents, the verification checklist, and the stages the run needs. Return one JSON object: \
              {{summary, goal: one sentence stating the outcome, \
@@ -126,21 +168,13 @@ impl Stage<'_> {
              preset_checks: [{{id, tasks: [0-based task indexes], relevant: bool, reason}}], \
              stages: {{build: {{run: bool, reason}}, task_review: {{run: bool, reason}}, review: {{run: bool, reason}}, lenses: [string]}}}}.\n\
              {path_rule} A file or subtree can be assigned to only one task. Scope prerequisite and shared work to the same owner. Tasks run at the same time from the same starting point and each task's own checks are verified on its worktree before it is merged, so no task may depend on another task's work: a check that needs several tasks' work is listed in the checks of every one of them (it is then verified after they are merged). Only set tasks to [] if there is genuinely no work to implement.\n\
-             Write the checklist (at most 200 checks) from these sources:\n\
-             1. The acceptance criteria in the request.\n\
-             2. Proper behaviour in general: the repository builds and its existing tests and linters pass. Find the commands in the repository (manifests, AGENTS.md, scripts); never assume them.\n\
-             Check required tool versions against the baseline inventory. Fresh workers do not inherit shell exports. When a non-default interpreter is required, put the observed absolute executable or environment prefix directly in the command. Never invent a path or alter the test selection. Use a repository-provided heavy.sh for shared builds only when appropriate, never for all work.\n\
-             3. Each selected skill ({skills}): what that skill says a correct result must satisfy. Set skill to its name.\n\
-             4. When the change has a user-facing or API surface, at least one visible check: ui, with what to capture and, in how, which page and state to show, what the repository can run to capture it (Playwright, its end-to-end harness, a CLI capture) and, for a web page, how to save a self-contained HTML snapshot of it (the page's DOM in that state with inline CSS and images as data URIs), or human with the steps to look when nothing can capture it; or api, preferably as requests on {{{{base_url}}}}, each with at least one assertion such as its status (a request without one is refused; the daemon runs them through its API client) and, in how, how to start the service locally on a given port; else a command that sends the request and exits non-zero when a field is wrong.\n\
-             5. For performance work, metric checks with the measured baseline, target and a measuring command printing OTTO_METRIC <name>=<number> on its own line per metric. Use one identical command for every metric from the same workload (e.g. search p50, p95 and allocations). It will run once. Keep full builds and cross-task benchmarks on the integrated tree. Prefer targeted commands for each isolated task.\n\
-             Kinds: command (a command exits 0), api (a request returns the stated fields), ui (a behaviour shown by captured images or an HTML snapshot), metric (a measured number meets a target), inspect (an independent agent confirms it by reading the code and cites file and line), human (only the person can judge). Priority says how much a failing check is worth fixing; every check is still verified.\n\
-             Apply one test to every check: would this check fail if the work were broken? Rewrite or drop any check that would not.\n\
-             {COVERAGE}\n{LADDER}\n\
+             {rules}\n\
              {preset_rule}{moonshot}Stages: build is false when nothing needs changing; task_review is true when the tasks are risky enough to deserve a review each; review is false only for trivial changes. Give a one-line reason for each stage you drop. lenses lists the review lenses that apply to this change, chosen from: {}.\n{previous}\nVerified findings: {}",
             self.run.config.review_lenses.join(", "),
             clip(&json!(findings).to_string(), 10000),
         );
         let mut blueprint = None;
+        let mut planned = String::new();
         // The first reply, when only its checklist was wrong: the fallback
         // if the repair returns invalid tasks.
         let mut first = None;
@@ -170,6 +204,7 @@ impl Stage<'_> {
                 return Ok(None);
             };
             let Report {
+                summary,
                 tasks,
                 checklist,
                 goal,
@@ -177,6 +212,9 @@ impl Stage<'_> {
                 preset_checks,
                 ..
             } = receipt.report;
+            if attempt == 0 || planned.trim().is_empty() {
+                planned = summary;
+            }
             let problem = self.checklist_problem(&checklist);
             match valid_drafts(tasks, allow_empty_paths, allow_external_paths, &repos) {
                 Ok(tasks) if problem.is_none() || attempt == 1 => {
@@ -232,6 +270,27 @@ impl Stage<'_> {
         else {
             return Ok(None);
         };
+        // Every check with its tasks: the blueprint's links, then the
+        // coverage turn's. A link to a check that does not exist is dropped.
+        let mut linked: Vec<LinkedCheck> = (checklist.into_iter())
+            .map(|draft| LinkedCheck {
+                draft,
+                tasks: Vec::new(),
+            })
+            .collect();
+        let own = (tasks.iter().enumerate()).flat_map(|(task, planned)| {
+            let index = |i: &String| i.trim().parse::<usize>().ok();
+            (planned.checks.iter().filter_map(index)).map(move |check| (check, task))
+        });
+        let extra = (extra_links.iter().enumerate())
+            .flat_map(|(check, tasks)| tasks.iter().map(move |task| (check, *task)));
+        for (check, task) in own.chain(extra) {
+            if let Some(check) = linked.get_mut(check).filter(|c| !c.tasks.contains(&task)) {
+                check.tasks.push(task);
+            }
+        }
+        // Before the gate: what the person approves is what runs.
+        let (linked, fitted) = self.fit_checks(linked, tasks.len());
         let summary = self
             .service
             .store
@@ -241,7 +300,6 @@ impl Stage<'_> {
                 }
                 let now = Utc::now();
                 let task_count = tasks.len();
-                let mut links = vec![Vec::new(); checklist.len()];
                 let mut ids = Vec::new();
                 for planned in tasks {
                     let mut task = self.task(s.tasks.len() + 1, planned.task);
@@ -252,21 +310,7 @@ impl Stage<'_> {
                         task.group = planned.group.trim().to_string();
                     }
                     ids.push(task.id.clone());
-                    for index in planned.checks.iter().filter_map(|i| i.trim().parse::<usize>().ok()) {
-                        // A link to a check that does not exist is dropped.
-                        if let Some(link) = links.get_mut(index) {
-                            link.push(task.id.clone());
-                        }
-                    }
                     s.tasks.push(task);
-                }
-                // The coverage turn's links, by task index.
-                for (link, extra) in links.iter_mut().zip(extra_links) {
-                    for id in extra.iter().filter_map(|t| ids.get(*t)) {
-                        if !link.contains(id) {
-                            link.push(id.clone());
-                        }
-                    }
                 }
                 // The plan links a preset check and may find it not relevant;
                 // nothing else about it changes.
@@ -309,10 +353,11 @@ impl Stage<'_> {
                     check.task_ids.clone_from(&ids);
                 }
                 let (mut added, mut refused, mut dropped) = (0, 0, 0);
-                for (draft, task_ids) in checklist.into_iter().zip(links) {
+                for LinkedCheck { draft, tasks } in linked {
                     if draft.title.trim().is_empty() {
                         continue;
                     }
+                    let task_ids = tasks.iter().filter_map(|t| ids.get(*t).cloned()).collect();
                     let seq = s.checks.iter().map(|c| c.seq).max().unwrap_or(0) + 1;
                     let Some(check) = self.check(draft, task_ids, seq) else {
                         dropped += 1;
@@ -327,12 +372,22 @@ impl Stage<'_> {
                 }
                 use std::fmt::Write as _;
                 let mut summary = String::with_capacity(192);
-                let _ = write!(summary, "{task_count} tasks and {added} checks recorded.");
+                let _ = write!(
+                    summary,
+                    "{} and {} recorded.",
+                    count(task_count, "task"),
+                    count(added, "check")
+                );
                 if let Some(goal) = goal.filter(|g| !g.trim().is_empty()) {
                     let trimmed = goal.trim();
                     let _ = write!(summary, "\nGoal: {trimmed}");
                     s.run.goal = Some(trimmed.to_string());
                 }
+                if let Some(step) = plan {
+                    s.steps[step].output_summary =
+                        Some(format!("{ONE_STEP}\n\n{}", planned.trim()).trim().to_string());
+                }
+                summary.push_str(&fitted);
                 if refused > 0 {
                     let _ = write!(
                         summary,
@@ -367,6 +422,10 @@ impl Stage<'_> {
                 checkpoint(out, "task-review", stages.task_review.run == Some(true));
                 checkpoint(out, &self.key("task-board"), &summary);
                 if s.run.config.pause_after_planning {
+                    // What was merged or left out is read before approving.
+                    if let Some(step) = s.steps.iter_mut().find(|row| row.id == self.step.id) {
+                        step.output_summary = Some(summary.clone());
+                    }
                     let question = self.question(
                         None,
                         QuestionDraft {
@@ -475,7 +534,12 @@ impl Stage<'_> {
     }
 
     /// A blueprint check as a pending row; `None` when it cannot be verified.
-    fn check(&self, draft: CheckDraft, task_ids: Vec<Id>, seq: usize) -> Option<ThreadFlowCheck> {
+    pub(super) fn check(
+        &self,
+        draft: CheckDraft,
+        task_ids: Vec<Id>,
+        seq: usize,
+    ) -> Option<ThreadFlowCheck> {
         let word = |s: &str| json!(s.trim().to_ascii_lowercase());
         let kind = serde_json::from_value(word(&draft.kind)).unwrap_or(CheckKind::Inspect);
         let priority =
@@ -524,7 +588,7 @@ impl Stage<'_> {
             id: new_id(),
             run_id: self.run.id.clone(),
             seq,
-            title: draft.title.trim().to_string(),
+            title: plain_title(&draft.title),
             detail,
             kind,
             method,
@@ -591,7 +655,8 @@ impl Stage<'_> {
             "PLANNING ONLY — DO NOT edit, create, or delete any files. CHECKLIST COVERAGE REVIEW: read the request, the blueprint's tasks and its checklist below, and return ONLY what is missing or unfalsifiable as one JSON object: \
              {{summary, checklist: [{{title, detail, kind, priority, command: one command whose exit code is the verdict, never one that starts a service, how, expect, skill, metric, {API_REQUESTS}, method, why_judgment, tasks: [0-based task indexes it concerns], replaces: the index of the existing check it replaces}}], revert: [indexes of high-priority test checks whose test would still pass with the change reverted]}}.\n\
              Add a check for each case the rules below call for that the checklist misses. Replace a check that would still pass if the work were broken, and a judgment check a tool could decide, with one that fails. Return an empty checklist when nothing is missing; never repeat a check that is there.\n\
-             {COVERAGE}\n{LADDER}\n{presets}Tasks: {rows}\nChecklist: {checks}",
+             {COVERAGE}\n{limit}\n{LADDER}\n{presets}Tasks: {rows}\nChecklist: {checks}",
+            limit = self.check_limit(),
         );
         let call = Call::new(AgentRole::PlanReviewer, "task-list-coverage", &prompt)
             .assignment(assignment);
@@ -719,7 +784,7 @@ impl Stage<'_> {
             id: new_id(),
             run_id: self.run.id.clone(),
             seq,
-            title: draft.title,
+            title: plain_title(&draft.title),
             description: draft.description,
             owned_files: draft.owned_files,
             status: TaskStatus::Pending,
@@ -982,7 +1047,11 @@ impl Stage<'_> {
         }
         // The task's own checks are verified before it is integrated; the
         // per-task review runs only after they pass.
-        let review_later = if fix {
+        let own_checks = !fix && {
+            let snap = self.service.store.snapshot(&self.run.id).await?;
+            !self.verify_checks_it(&snap)
+        };
+        let review_later = if !own_checks {
             review_later
         } else {
             let verified = self.task_checks(

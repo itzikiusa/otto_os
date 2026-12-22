@@ -4584,7 +4584,7 @@ async fn a_150_check_checklist_reaches_the_coverage_and_summary_agents_complete(
             step("tasks", StepKind::TaskList),
             step("summary", StepKind::FinalSummary),
         ],
-        json!({}),
+        json!({"max_checks_per_task":150}),
     );
     let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
     until(&svc, &id, RunStatus::Completed).await;
@@ -5215,6 +5215,7 @@ fn add_req(title: &str, kind: CheckKind) -> AddFlowCheckReq {
         requests: Vec::new(),
         method: None,
         task_ids: Vec::new(),
+        by_agent: false,
     }
 }
 
@@ -5852,7 +5853,7 @@ async fn a_blueprint_records_goal_tasks_checks_links_and_stage_choices() {
     }
     let board = done.steps[0].output_summary.as_deref().unwrap();
     assert!(
-        board.starts_with("1 tasks and 2 checks recorded."),
+        board.starts_with("1 task and 2 checks recorded."),
         "{board}"
     );
     assert!(board.contains("Not needed: review (Docs only)"), "{board}");
@@ -5923,7 +5924,7 @@ async fn blueprint_checks_over_the_run_limit_are_refused() {
             step("tasks", StepKind::TaskList),
             step("summary", StepKind::FinalSummary),
         ],
-        json!({}),
+        json!({"max_checks_per_task":300}),
     );
     let run = svc.start("w".into(), "u".into(), req).await.unwrap();
     let done = until(&svc, &run.run.id, RunStatus::Completed).await;
@@ -6162,7 +6163,7 @@ async fn the_coverage_turn_adds_replaces_and_flags_checks_once_across_a_restart(
     // A second run of the same step replays the board, not the turns.
     let board = done.steps[0].output_summary.as_deref().unwrap();
     assert!(
-        board.starts_with("1 tasks and 4 checks recorded."),
+        board.starts_with("1 task and 4 checks recorded."),
         "{board}"
     );
 }

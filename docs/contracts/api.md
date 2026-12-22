@@ -8801,7 +8801,7 @@ gives every user implicit membership.
 | POST | `/thread-flows/{run_id}/directions` | `{message, rethink?: boolean}`. A signed-in workspace editor with Agents Edit can redirect future turns. Returns `FlowRunSnapshot`. |
 | POST | `/thread-flows/{run_id}/questions/{qid}/answer` | `{answer?: string, dismiss?: boolean}`. `answer` is required unless `dismiss: true`. Returns the question. |
 | PATCH | `/thread-flows/{run_id}/tasks/{tid}` | `{status?, review_notes?, skill_checks?}`. Returns the task. |
-| POST | `/thread-flows/{run_id}/checks` | `AddFlowCheckReq`. Returns `201` and the check (source `user`). |
+| POST | `/thread-flows/{run_id}/checks` | `AddFlowCheckReq`. Returns `201` and the check (source `user`, or `agent` when an agent's credential added it; an agent that changes a check's kind, command or requests makes its source `agent` too. The daemon never runs the command of such a check itself). |
 | PATCH | `/thread-flows/{run_id}/checks/{cid}` | `UpdateFlowCheckReq`. Returns the check. |
 | POST | `/thread-flows/checks/{cid}/api-run` | Agents Edit, and API Client Edit since it writes there (403 otherwise). `{base_url}`. Runs an `api` check's `requests` through the API client and returns `ApiCheckRun`. Only a worker session of the run that owns the check may call it (403 otherwise, and for a person's token). `base_url` must be `http(s)://127.0.0.1`, `localhost` or `[::1]` (400 otherwise) on the port the daemon chose for the check's latest verifier turn and gave it in the prompt (400 on another port, 409 before any verifier turn); 400 for a check without requests, or with a request url that puts anything but a path, query or fragment right after `{{base_url}}`. |
 | POST | `/thread-flows/{run_id}/pull-request` | Agents Edit. `FlowPullRequestReq` `{dry_run, title?, description?, target_branch?, draft?, head?, repo?}`. With `dry_run: true` returns `FlowPullRequestPreview` `{repo, repos, repo_id, repository, target_branch, branch, commit_message, title, description, draft, files, commits_ahead, blocked_files, head, target_missing}` and sends nothing. A run in a folder holding several repositories side by side (the flow folder is not itself in Git) has one pull request per repository: `repo` names the repository's folder (`400` listing them when it is missing or unknown; omit it, `""`, when the flow folder is inside the repository), every field below is about that repository, and `repos` lists the folders of every repository the run wrote to. `repo_id`/`repository` are null when the folder's Git root is not a repository registered in Otto that the caller can edit; `branch` is `flow/<slug>` (for an own-branch run: the run's own branch); `files` are the files the run's integrations wrote into the checkout that differ between the run's starting tree and the tree recorded when it ended (never other edits in the checkout); `commits_ahead` (`"<sha> <subject>"`, at most 50) are HEAD's commits the target lacks, which the PR includes; `blocked_files` are changed files that mix the person's edits with the run's: they already had uncommitted edits when the run started, or their end differs from what the run last wrote there (edited after the run wrote it, or a later task built on the person's edit); `head` is the checkout's HEAD the branch is cut from; `target_missing` is true when the target is neither on origin nor local (`commits_ahead` is then empty and unknown). Title defaults to the run title, description to the goal and final report, target to the repository's default branch. Without `dry_run` it creates the branch from HEAD in a temporary worktree, commits only those files (no hooks, no AI attribution), pushes it (with a lease when an earlier attempt already pushed that flow-owned branch), opens the PR and returns `201` with the `FlowPullRequest` recorded on the run (`thread_flow_updated` kind `run`). The person's checkout is never committed in or switched; the run's changes stay uncommitted there. **Own-branch runs** (`ThreadFlowRun.branch` set): the pull request is the run's branch as it is — `head` is the branch's tip, `files` are the files it changed since `base_sha`, `commits_ahead` are the branch's commits the target lacks (the run's own commits included), `blocked_files` is always `[]`, and creation pushes that branch from the repository (no temporary worktree, no new commit); it works after the run ended and its worktree was removed; `409` when `head` is given and the branch moved since. `409` when `head` is given and HEAD moved since, the target is missing, the run has no recorded end tree (finished before this build, or without its Summary) or its tasks landed before the files they wrote were recorded, is not completed, already has a PR for that repository (the recorded `FlowPullRequest` carries `repo` when it is not `""`), wrote no files, has `blocked_files`, or its repository is not registered. |
@@ -8890,8 +8890,9 @@ the preceding Git source checkpoint.
 (0..=500, default 0), `speedup_target` (null or a multiplier greater than 1
 up to 10000), `verify_fix_rounds` (0..=20, default 3),
 `pause_after_planning` (default false), `checks_run_by_daemon` (default
-false; true: the daemon runs command checks itself, under the verifier
-provider's session sandbox), `explore_on_miss` and
+false, true for a Factory item; true: the daemon runs command checks itself,
+once per tree, under the session sandbox of the verifier's provider, else of
+the run's other providers), `explore_on_miss` and
 `keep_only_measured_wins` (default false), `min_gain_pct` (0..=1000, default
 5), `explore_rounds` (0..=20, default 4), `depth` (`quick` | `standard` |
 `deep`, default `standard`), `turn_budgets` (`{planner, plan_reviewer,
@@ -8901,7 +8902,7 @@ plan reviewer and a 900 s builder; Deep doubles), `run_budget_secs` and
 `run_budget_tokens` (`null` = the depth's default: 1 h / 3 h / 8 h and 5 M /
 20 M / 60 M fresh tokens; `0` = none), `question_auto_answer_secs` (`null` or
 `0` = wait for the person, the default; a number of seconds lets the lead
-answer after it; a run with `delegate_questions_to_ai` answers at once), `max_checks_per_task` (`null` = 2 / 4 / 8 by depth) and `checks` (default `[]`, at
+answer after it; a run with `delegate_questions_to_ai` answers at once), `max_checks_per_task` (checks an agent has to judge that the plan may give one task; `null` = 2 / 4 / 8 by depth) and `checks` (default `[]`, at
 most 100): a preset's standing checks, each `{title, detail?, kind, priority,
 command?, how?, expect?, metric?, requests?, method?}`, validated like a check a
 person adds (a `command` or `metric` check needs its command, an `api` check
@@ -8977,8 +8978,15 @@ irreversible (push, merge, deploy, publish, release, force, reset, revert,
 drop, production, credentials, secrets, tokens, …), or is the
 pause-after-planning gate never gets a deadline, even when delegated, and
 says so in its `context`. Quick depth skips the
-blueprint's coverage reviewer, and every depth sets aside a task's checks
-over `max_checks_per_task` (`not_relevant`, decided by `plan`).
+blueprint's coverage reviewer and, when the Plan step and the blueprint
+right after it are the built-in's own, does both in the blueprint: the Plan
+step completes without an agent and its `output_summary` says so, followed by
+the plan. A Quick run of one task has no check of its own before Verify.
+The checklist is fitted to the depth before `pause_after_planning` asks, and
+nothing is dropped afterwards: checks decided by a command are not capped,
+repeats are merged, and of the ones an agent judges the least important over
+`max_checks_per_task` are left out (not recorded; the blueprint's
+`output_summary` names them).
 
 **Stopped runs.** A run that stops is parked (`paused`) when Resume can fix
 it without changing the plan (the caller's branch moved, a provider limit, a

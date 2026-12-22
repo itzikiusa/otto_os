@@ -707,6 +707,14 @@ impl Stage<'_> {
             .assignment
             .clone()
             .unwrap_or_else(|| self.run.config.roles.get(job.role).clone());
+        // A small change needs neither a long plan nor a long report.
+        if assignment.effort.is_none() && self.run.config.depth == FlowDepth::Quick {
+            assignment.effort = match job.role {
+                AgentRole::Planner => Some("medium".into()),
+                AgentRole::Summarizer => Some("low".into()),
+                _ => None,
+            };
+        }
         if assignment.effort.is_none()
             && matches!(
                 job.role,
@@ -755,6 +763,7 @@ impl Stage<'_> {
             last_message: None,
             last_activity_at: None,
             quiet_secs: 0,
+            usage: None,
         };
         let registered = self
             .service
@@ -763,7 +772,6 @@ impl Stage<'_> {
                 if !self.live(s) || s.run.status != RunStatus::Running {
                     return Ok(None);
                 }
-            usage: None,
                 // The step budget is per agent (see `monitor`); parallel
                 // agents' time is never summed against it.
                 if self.run.config.max_total_tokens.is_some_and(|cap| {
@@ -1146,6 +1154,7 @@ impl Stage<'_> {
                 a.tokens_in = output.usage.input_tokens;
                 a.tokens_out = output.usage.output_tokens;
                 a.tokens_cached = output.usage.cached_input_tokens.unwrap_or(0);
+                a.usage = Some(output.usage.clone());
                 a.finished_at = Some(Utc::now());
                 a.last_heartbeat_at = Utc::now();
                 a.session_id.clone_from(&output.session_id);
@@ -1154,7 +1163,6 @@ impl Stage<'_> {
                 if a.model.is_none() {
                     a.model.clone_from(&output.model);
                 }
-                a.usage = Some(output.usage.clone());
                 a.quiet_secs = 0;
                 if accepted {
                     // Stalled is never a kill: a stalled turn that still
