@@ -1,5 +1,6 @@
 import { execSync } from 'node:child_process';
 import { realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 
 // Detached `runtime-holder` processes (and the agent CLI each one runs)
 // outlive the test daemon by design — that is how threads survive a daemon
@@ -34,6 +35,49 @@ export function holderSocketDirs(dataDir: string): string[] {
   return dirs;
 }
 
+/** The daemon's terminals: each PTY has a detached `ottod pty-holder` whose
+ *  socket is in `<data dir>/pty-holders`, or in `$TMPDIR/otto-ptyh-<fnv1a32 of
+ *  the data dir>` when that path is too long (crates/otto-pty/src/holder.rs). */
+export function ptyHolderSocketDirs(dataDir: string): string[] {
+  const own = dataDir.replace(/\/+$/, '');
+  const roots = new Set([own]);
+  const temps = new Set([tmpdir()]);
+  for (const set of [roots, temps]) {
+    for (const d of [...set]) {
+      try {
+        set.add(realpathSync(d));
+      } catch {
+        /* already gone */
+      }
+    }
+  }
+  return [...roots].flatMap((r) => {
+    let h = 0x811c9dc5;
+    for (const b of Buffer.from(r)) h = Math.imul(h ^ b, 0x01000193) >>> 0;
+    return [`${r}/pty-holders`, ...[...temps].map((t) => `${t}/otto-ptyh-${h.toString(16).padStart(8, '0')}`)];
+  });
+}
+
+/** Which of `pids` listens on a socket in `dirs`. A PTY holder gets its
+ *  config on stdin, so only its open socket says whose it is. */
+function listeningIn(pids: number[], dirs: string[]): Set<number> {
+  const found = new Set<number>();
+  if (!pids.length) return found;
+  let out = '';
+  try {
+    out = execSync(`lsof -a -p ${pids.join(',')} -U -Fpn`, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  } catch (e) {
+    // lsof exits 1 when one of the pids is gone; what it did list still counts.
+    out = String((e as { stdout?: unknown }).stdout ?? '');
+  }
+  let pid = 0;
+  for (const line of out.split('\n')) {
+    if (line.startsWith('p')) pid = Number(line.slice(1));
+    else if (line.startsWith('n') && dirs.some((d) => line.slice(1).startsWith(`${d}/`))) found.add(pid);
+  }
+  return found;
+}
+
 type Proc = { pid: number; ppid: number; command: string };
 function processes(): Proc[] {
   const out = execSync('ps -axo pid=,ppid=,command=', { encoding: 'utf8' });
@@ -51,10 +95,12 @@ export function killHoldersFor(dataDir: string): number {
   let killed = 0;
   try {
     const dirs = holderSocketDirs(dataDir);
+    const ptyDirs = ptyHolderSocketDirs(dataDir);
     const procs = processes();
+    const ptys = listeningIn(procs.filter((p) => / pty-holder$/.test(p.command)).map((p) => p.pid), ptyDirs);
     for (const h of procs) {
       const sock = socketOf(h.command);
-      if (!sock || !dirs.some((d) => sock.startsWith(`${d}/`))) continue;
+      if (!ptys.has(h.pid) && !(sock && dirs.some((d) => sock.startsWith(`${d}/`)))) continue;
       for (const p of [...procs.filter((c) => c.ppid === h.pid).map((c) => c.pid), h.pid]) {
         if (p <= 1) continue;
         try {
@@ -65,7 +111,7 @@ export function killHoldersFor(dataDir: string): number {
         }
       }
     }
-    for (const d of dirs) if (d.startsWith('/tmp/otto-rth-')) rmSync(d, { recursive: true, force: true });
+    for (const d of [...dirs, ...ptyDirs]) if (/\/otto-(?:rth|ptyh)-[0-9a-f]+$/.test(d)) rmSync(d, { recursive: true, force: true });
   } catch {
     /* best effort */
   }
