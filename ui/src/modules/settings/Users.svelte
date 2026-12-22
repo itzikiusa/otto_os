@@ -80,24 +80,22 @@
   // the answer if a save here changed the list meanwhile.
 
   /** Load every workspace's member list (by-user view needs them all). */
-  async function loadAllMembers(background = false): Promise<void> {
+  async function loadAllMembers(background = false): Promise<boolean> {
     const quiet = background && !allMembersLoading;
     const before = quiet ? allMembers : null; // an effect calls this: read it only when needed
     const read = ++membershipRead;
     if (!quiet) { allMembersLoading = true; allMembersError = ''; }
     try {
-      const pairs = await Promise.all(
-        ws.workspaces.map(async (w) =>
-          [w.id, await readMembers(w.id)] as const,
-        ),
-      );
-      if (read !== membershipRead || (quiet && allMembers !== before)) return;
+      const pairs = await Promise.all(ws.workspaces.map(async (w) => [w.id, await readMembers(w.id)] as const));
+      if (read !== membershipRead || (quiet && allMembers !== before)) return true;
       allMembers = Object.fromEntries(pairs);
       allMembersError = '';
+      return true;
     } catch (e) {
       // Membership updates replace the full list. Never substitute an empty
       // list for an unreadable workspace, or the next edit removes its users.
       if (read === membershipRead && !quiet) allMembersError = loadErrorText(e);
+      return false;
     } finally {
       if (read === membershipRead) allMembersLoading = false;
     }
@@ -108,11 +106,7 @@
   }
 
   /** Set (or clear) `userId`'s role in one workspace. */
-  async function setRoleIn(
-    wsId: string,
-    userId: string,
-    role: WorkspaceRole | 'none',
-  ): Promise<boolean> {
+  async function setRoleIn(wsId: string, userId: string, role: WorkspaceRole | 'none'): Promise<boolean> {
     if (membershipAxis !== 'user' || roleSaving || allMembersLoading || allMembersError || !allMembers[wsId] || savingWs.includes(wsId)) return false;
     if (roleIn(wsId, userId) === role) return true;
     const current = allMembers[wsId] ?? [];
@@ -199,11 +193,12 @@
   useResourceSync({ kinds: ['user'], refetch: () => loadUsers(true), openId: () => grantUserId || memberUserId, has: (id) => users.some((u) => u.id === id), onOpenDeleted: () => { grantUserId = ''; memberUserId = ''; } });
 
   /** Grants or workspace roles changed elsewhere. */
-  async function refreshAccess(): Promise<void> {
-    if (grantUserId && auth.isRoot && !grantSaving) void loadGrants(grantUserId, true);
-    if (savingRoles) return;
-    if (membershipAxis === 'user') await loadAllMembers(true);
-    else if (matrixWs) await loadMatrix(matrixWs, true);
+  async function refreshAccess(): Promise<boolean> {
+    const read = await Promise.all([
+      !grantUserId || !auth.isRoot || grantSaving || loadGrants(grantUserId, true),
+      savingRoles || (membershipAxis === 'user' ? loadAllMembers(true) : !matrixWs || loadMatrix(matrixWs, true)),
+    ]);
+    return read.every(Boolean);
   }
   usePageLiveQuery({ run: refreshAccess, on: ['resource_access_changed'], fallbackMs: 60_000 });
 
@@ -220,22 +215,24 @@
     return () => { membershipRead++; };
   });
 
-  async function loadMatrix(id: string, background = false): Promise<void> {
+  async function loadMatrix(id: string, background = false): Promise<boolean> {
     const quiet = background && !matrixLoading;
     const before = quiet ? members : null;
     const read = ++membershipRead;
     if (!quiet) { matrixLoading = true; matrixError = ''; }
     try {
       const m = await readMembers(id);
-      if (read !== membershipRead || matrixWs !== id || (quiet && members !== before)) return;
+      if (read !== membershipRead || matrixWs !== id || (quiet && members !== before)) return true;
       members = m;
       matrixError = '';
       if (allMembers[id]) allMembers = { ...allMembers, [id]: m };
+      return true;
     } catch (e) {
       if (read === membershipRead && matrixWs === id && !quiet) {
         members = [];
         matrixError = loadErrorText(e);
       }
+      return false;
     } finally {
       if (read === membershipRead && matrixWs === id) matrixLoading = false;
     }
@@ -265,7 +262,7 @@
   });
 
   let grantRead = 0;
-  async function loadGrants(id: string, background = false): Promise<void> {
+  async function loadGrants(id: string, background = false): Promise<boolean> {
     const quiet = background && !grantLoading;
     const read = ++grantRead;
     const active = () => grantUserId === id && grantRead === read;
@@ -277,13 +274,15 @@
     const before = quiet ? grantMap : null;
     try {
       const resp = await api.get<UserGrantsResp>(`/users/${encodeURIComponent(id)}/grants`, undefined, { noDedupe: true });
-      if (!active() || (quiet && grantMap !== before)) return;
+      if (!active() || (quiet && grantMap !== before)) return true;
       const m: Record<string, Capability> = {};
       for (const g of resp.grants) m[g.feature] = g.capability as Capability;
       grantMap = m;
       grantError = '';
+      return true;
     } catch (e) {
       if (active() && !quiet) grantError = loadErrorText(e);
+      return false;
     } finally {
       if (active()) grantLoading = false;
     }

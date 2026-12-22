@@ -297,7 +297,7 @@ test('Users: a background read never replaces a list that a save here just chang
 
 test('Users: a failed background read keeps the grants and shows no error', async () => {
   const c = users({ api: { get: async () => { throw new Error('offline'); } }, readMembers: async () => { throw new Error('offline'); }, members: [{ user_id: 'u9' }] });
-  await c.refreshAccess();
+  assert.equal(await c.refreshAccess(), false, 'and the next read waits longer');
   assert.equal(c.grantMap.git, 'view');
   assert.equal(c.grantError, '');
   assert.equal(c.members.length, 1);

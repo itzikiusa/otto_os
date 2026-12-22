@@ -18,8 +18,13 @@ test('Shared session: the access check brings the new title', async () => {
     sessionId: 'a', token: 't', generation: 1, viewState: 'ok', termView: null, RECHECK_TIMEOUT_MS: 50,
     session: { id: 'a', title: 'Old' }, getSharedSession: async () => ({ id: 'a', title: 'New' }),
   });
-  await s.recheckAccess();
+  assert.equal(await s.recheckAccess(), true);
   assert.equal(s.session.title, 'New');
+  s.getSharedSession = offline;
+  s.ApiError = Error;
+  s.isDeadLink = () => false;
+  assert.equal(await s.recheckAccess(), false, 'and the next read waits longer');
+  assert.equal(s.viewState, 'ok', 'a network blip keeps the terminal');
 });
 
 // ---- Phone access ---------------------------------------------------------
