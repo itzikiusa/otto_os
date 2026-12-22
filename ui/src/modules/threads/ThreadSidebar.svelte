@@ -38,7 +38,7 @@
   import { flowPresetName, isFlowRootSession, originGroups, threadAncestors, threadOrigin, threadParentId } from './threadOrigins';
   import { inboxOrder, type FamilyRow } from './threadFamilies';
   import { filterFolded, inboxClass, inboxScore, inboxSections, observeThreadRows, splitPinnedFamilies, threadInboxClass } from './threadInbox';
-  import { flowRunState } from './flows/flowRunState.svelte';
+  import { flowRunState } from '../factory/flows/flowRunState.svelte';
   import { setContext, untrack } from 'svelte';
   import { usePageActive } from '../../lib/pageActive.svelte';
   const isPageActive = usePageActive();
@@ -125,14 +125,14 @@
 
   $effect(() => {
     const id = ws.currentId;
-    if (id) void import('./flows/threadFlowsStore.svelte').then(({ threadFlows }) => threadFlows.seedActiveRuns?.(id));
+    if (id) void import('../factory/flows/threadFlowsStore.svelte').then(({ threadFlows }) => threadFlows.seedActiveRuns?.(id));
   });
 
   $effect(() => {
     const roots = allLiveThreads.filter(isFlowRootSession);
     if (roots.length === 0) return;
     const controller = new AbortController();
-    untrack(() => void import('./flows/threadFlowsStore.svelte').then(({ threadFlows }) =>
+    untrack(() => void import('../factory/flows/threadFlowsStore.svelte').then(({ threadFlows }) =>
       mapLimit(roots, 3, async (s) => {
         if (!controller.signal.aborted) await threadFlows.ensureForSession(s.workspace_id, s.id);
       }),

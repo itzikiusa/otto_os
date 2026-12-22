@@ -6,7 +6,7 @@
   import { harnessLabel } from '../../lib/providers';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { wordTone } from '../../lib/statusWords';
-  import { openFlowThread } from './flows/flowNav';
+  import { openFlowThread } from '../factory/flows/flowNav';
   import { delegatedTree, externalSessionKind, nativeTaskKind } from './threadDelegation';
   import { delegatedSessions, openThreadNativeTask, threadNativeTasks } from './threadDelegation.svelte';
   import { subagentWord } from './threadInbox';

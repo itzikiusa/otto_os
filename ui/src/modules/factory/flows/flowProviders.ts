@@ -8,7 +8,7 @@ import { effortsForModel, formatEffortLabel, formatModelLabel, modelsForProvider
 import { agentProviders, defaultAgentProvider, isRuntimeProvider, providerReadiness } from '../../../lib/providers';
 import { auth } from '../../../lib/stores/auth.svelte';
 import { ws } from '../../../lib/stores/workspace.svelte';
-import { harnessLabel } from '../threadsHelpers';
+import { harnessLabel } from '../../threads/threadsHelpers';
 
 const usable = (p: string): boolean => isRuntimeProvider(p, auth.meta) && providerReadiness(p).available;
 

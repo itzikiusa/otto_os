@@ -97,7 +97,7 @@ test('IssueAccounts.fromDateInput handles invalid dates and load drops stale res
 
 // 4. threads/flows/SecurityReviewSetup.svelte — huge/non-finite JWT exp must not throw RangeError
 test('SecurityReviewSetup.testLine survives huge or NaN JWT exp claims', () => {
-  const srs = componentFunctions(src('modules/threads/flows/SecurityReviewSetup.svelte'), ['expIso', 'testLine'], {});
+  const srs = componentFunctions(src('modules/factory/flows/SecurityReviewSetup.svelte'), ['expIso', 'testLine'], {});
   const line = srs.testLine({
     ok: true,
     status: 200,

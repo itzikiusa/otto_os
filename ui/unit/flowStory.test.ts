@@ -7,8 +7,8 @@ import { loadSource } from './sourceHarness.ts';
 // questions, decisions, scores and PRs between them.
 
 const plural = loadSource(new URL('../src/lib/plural.ts', import.meta.url), {});
-const model = loadSource(new URL('../src/modules/threads/flows/flowModel.ts', import.meta.url), { '../../../lib/plural': plural });
-const story = loadSource(new URL('../src/modules/threads/flows/flowStory.ts', import.meta.url), { './flowModel': model });
+const model = loadSource(new URL('../src/modules/factory/flows/flowModel.ts', import.meta.url), { '../../../lib/plural': plural });
+const story = loadSource(new URL('../src/modules/factory/flows/flowStory.ts', import.meta.url), { './flowModel': model });
 const plain = <V>(v: V): V => JSON.parse(JSON.stringify(v));
 
 const at = (s: number) => new Date(Date.UTC(2026, 11, 8, 9, 0, s)).toISOString();

@@ -9,7 +9,7 @@ import { mapLimit } from '../../lib/poll';
 import { router } from '../../lib/router.svelte';
 import { toasts } from '../../lib/toast.svelte';
 import { bulkFailureText, ws } from '../../lib/stores/workspace.svelte';
-import { flowRunState } from './flows/flowRunState.svelte';
+import { flowRunState } from '../factory/flows/flowRunState.svelte';
 import { asThreadSession, isRuntimeThread, runtimeThreads } from './runtime/runtimeThreads.svelte';
 import { reviveLegacyThread } from './threadMenu';
 import { isFlowRootSession, threadParentId } from './threadOrigins';

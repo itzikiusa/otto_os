@@ -9,7 +9,7 @@ import { componentFunctions } from './componentFunctions.ts';
 // IDE's GA label.
 
 const plural = loadSource(new URL('../src/lib/plural.ts', import.meta.url), {});
-const model = loadSource(new URL('../src/modules/threads/flows/flowModel.ts', import.meta.url), { '../../../lib/plural': plural });
+const model = loadSource(new URL('../src/modules/factory/flows/flowModel.ts', import.meta.url), { '../../../lib/plural': plural });
 const startComposer = loadSource(new URL('../src/modules/threads/startComposer.ts', import.meta.url), {});
 
 const plainOf = <V>(v: V): V => JSON.parse(JSON.stringify(v)); // vm-realm objects → this realm
@@ -217,7 +217,7 @@ function makeStore(overrides: Record<string, unknown> = {}, rows: Record<string,
   const resyncs: (() => void)[] = [];
   const calls: string[] = [];
   const synced: string[] = [];
-  const { flowRunState } = loadSource(new URL('../src/modules/threads/flows/flowRunState.svelte.ts', import.meta.url), {});
+  const { flowRunState } = loadSource(new URL('../src/modules/factory/flows/flowRunState.svelte.ts', import.meta.url), {});
   const sync = flowRunState.sync.bind(flowRunState);
   flowRunState.sync = (sid: string, ref: { runId: string; status: string }, live?: boolean) => {
     synced.push(`${sid}=${ref.runId}:${ref.status}`);
@@ -233,14 +233,14 @@ function makeStore(overrides: Record<string, unknown> = {}, rows: Record<string,
     listFlowPresets: async () => ({ presets: [preset('feature-implementation', '/feat')] }),
     ...overrides,
   };
-  const mod = loadSource(new URL('../src/modules/threads/flows/threadFlowsStore.svelte.ts', import.meta.url), {
+  const mod = loadSource(new URL('../src/modules/factory/flows/threadFlowsStore.svelte.ts', import.meta.url), {
     '../../../lib/live': {
       onLive: (types: string[], fn: (ev: unknown) => void) => { for (const t of types) handlers.set(t, fn); return () => {}; },
       appLive: { onResync: (fn: () => void) => { resyncs.push(fn); return () => {}; } },
     },
     '../../../lib/loadError': { loadErrorText: (e: unknown) => String(e) },
     '../../../lib/api/thread-flows': api,
-    '../runtime/runtimeThreads.svelte': { runtimeThreads: { get: (id: string) => rows[id] ?? null } },
+    '../../threads/runtime/runtimeThreads.svelte': { runtimeThreads: { get: (id: string) => rows[id] ?? null } },
     './flowModel': model,
     './flowRunState.svelte': { flowRunState },
   });
@@ -561,7 +561,7 @@ test('checksByTaskGroup, checkMix, checkFilter: groups by task group, the ladder
 test('task groups: a collapsed group stays collapsed across live snapshots, coloured by its state', () => {
   const tasks = [{ id: 'b1', group: 'background-jobs' }, { id: 'g1', group: 'game-path' }];
   const snapshot = () => [check('a', 1, { task_ids: ['b1'] }), check('b', 2, { task_ids: ['b1'] }), check('c', 3, { task_ids: ['g1'] })];
-  const c = componentFunctions(new URL('../src/modules/threads/flows/FlowChecklistView.svelte', import.meta.url), ['isGroupOpen', 'setGroupOpen'], { groupOpen: {} });
+  const c = componentFunctions(new URL('../src/modules/factory/flows/FlowChecklistView.svelte', import.meta.url), ['isGroupOpen', 'setGroupOpen'], { groupOpen: {} });
   const group = (name: string) => model.checksByTaskGroup(snapshot(), tasks).find((g: { name: string }) => g.name === name);
   assert.equal(c.isGroupOpen(group('background-jobs')), true, 'none passed: starts open');
   c.setGroupOpen('background-jobs', false);
@@ -678,7 +678,7 @@ const settle = async () => { for (let i = 0; i < 8; i++) await tick(); };
 function bar(state: Record<string, unknown> = {}) {
   const p = preset('feature-implementation', '/feat');
   const opened: string[] = [];
-  const c = componentFunctions(new URL('../src/modules/threads/flows/FlowPresetBar.svelte', import.meta.url), ['prepare', 'check', 'pick'], {
+  const c = componentFunctions(new URL('../src/modules/factory/flows/FlowPresetBar.svelte', import.meta.url), ['prepare', 'check', 'pick'], {
     selected: p, selectedId: p.id, busy: false, launchError: '', loadErrorText: String, viaShortcut: false, quick: model.quickFrom(p.config), quickBase: p.config,
     draftKey: 'threads-stage:ws1:/repo', workspaceId: 'ws1', mounted: true,
     stripShortcut: model.stripShortcut, splitList: model.splitList, quickOverride: model.quickOverride, quickFrom: model.quickFrom,
@@ -842,7 +842,7 @@ test('preset editor: Token cap blank or 0 is No cap (null), never clamped to 100
   assert.equal(model.tokenCap('500'), 1000);
   assert.equal(model.tokenCap('250000'), 250000);
   const draft = { config: config({ max_total_tokens: 50000 }) };
-  const ed = componentFunctions(new URL('../src/modules/threads/flows/FlowPresetEditor.svelte', import.meta.url), ['cap', 'num'], { draft, tokenCap: model.tokenCap, clampInt: model.clampInt });
+  const ed = componentFunctions(new URL('../src/modules/factory/flows/FlowPresetEditor.svelte', import.meta.url), ['cap', 'num'], { draft, tokenCap: model.tokenCap, clampInt: model.clampInt });
   const box = (v: string, type = 'input') => ({ type, currentTarget: { value: v } });
   ed.cap(box('0'));
   assert.equal(draft.config.max_total_tokens, null, 'typing 0 means no cap at once (Save lights up)');
@@ -1181,7 +1181,7 @@ test('performance targets travel independently of model choice and allow clearin
 });
 
 test('timeline uses daemon wall time, counts spans once and treats touching turns as consecutive', () => {
-  const { turnTimeline } = loadSource(new URL('../src/modules/threads/flows/factoryModel.ts', import.meta.url), {});
+  const { turnTimeline } = loadSource(new URL('../src/modules/factory/flows/factoryModel.ts', import.meta.url), {});
   const at = (ms: number) => new Date(ms).toISOString();
   const agent = (start: number, end: number | null) => ({ started_at: at(start), finished_at: end == null ? null : at(end), last_heartbeat_at: at(12) });
   const snap = {
@@ -1210,9 +1210,9 @@ test('the run controls replace only their own background line, leaving other wor
 });
 
 test('portable reports omit the recorder command with local paths and avoid a chopped heading', () => {
-  const { flowReportHtml } = loadSource(new URL('../src/modules/threads/flows/flowReport.ts', import.meta.url), {
+  const { flowReportHtml } = loadSource(new URL('../src/modules/factory/flows/flowReport.ts', import.meta.url), {
     './flowModel': model,
-    './factoryModel': loadSource(new URL('../src/modules/threads/flows/factoryModel.ts', import.meta.url), {}),
+    './factoryModel': loadSource(new URL('../src/modules/factory/flows/factoryModel.ts', import.meta.url), {}),
     './flowReportStyle': { reportStyle: '' },
     '../../../lib/plural': plural,
   });

@@ -72,7 +72,7 @@ function fixture(opts: {
       'modules/threads/threadsStore.svelte': { threads: state },
       'modules/threads/threadMeta.svelte': { threadMeta: { overlay: {} } },
       'modules/threads/threadMenu': { reviveLegacyThread: async (s: Session, show: boolean) => { calls.push(`reopen-legacy:${s.id}:${show}`); return true; } },
-      'modules/threads/flows/flowRunState.svelte': {
+      'modules/factory/flows/flowRunState.svelte': {
         flowRunState: { forSession: (id: string) => id === opts.attachedRoot ? { rootSessionId: id, runId: 'flow-run' } : null },
       },
     },

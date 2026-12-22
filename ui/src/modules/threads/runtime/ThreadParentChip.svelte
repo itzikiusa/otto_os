@@ -4,7 +4,7 @@
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import { threadsChrome } from '../threadsChrome.svelte';
   import { threads } from '../threadsStore.svelte';
-  import { openFlowThread } from '../flows/flowNav';
+  import { openFlowThread } from '../../factory/flows/flowNav';
   import { threadParentId } from '../threadOrigins';
   import { knownThread } from '../threadReveal';
   import { childOf } from './childThreads';

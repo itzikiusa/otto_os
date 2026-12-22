@@ -30,7 +30,7 @@
   import { councilOf } from './runtime/council';
   import { inboxClass, statusWord, subagentWord, threadInboxClass, threadScrollRoot } from './threadInbox';
   import { flowPresetName, isFlowRootSession, threadParentId } from './threadOrigins';
-  import { flowRunState } from './flows/flowRunState.svelte';
+  import { flowRunState } from '../factory/flows/flowRunState.svelte';
   import { threadsChrome } from './threadsChrome.svelte';
   import { wordTone } from '../../lib/statusWords';
   import { childRollup, familyCountLabel } from './runtime/childThreads';
@@ -42,7 +42,7 @@
   import { threadRowState, threadStateById } from './threadNav.svelte';
   import { externalSessionKind, nativeTaskKind } from './threadDelegation';
   import { openThreadNativeTask, threadNativeTasks } from './threadDelegation.svelte';
-  import { openFlowThread } from './flows/flowNav';
+  import { openFlowThread } from '../factory/flows/flowNav';
 
   interface Props {
     session: Session;

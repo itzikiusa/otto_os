@@ -1,4 +1,4 @@
-// Security Review set-up (modules/threads/flows/securityReview.ts +
+// Security Review set-up (modules/factory/flows/securityReview.ts +
 // SecurityReviewSetup.svelte): the wizard cannot start with an unconfirmed
 // (or expired) target or an account whose login failed; secrets are
 // write-only (a draft built from a GET has empty secret fields, and saving it
@@ -14,7 +14,7 @@ const plural = loadSource(new URL('../src/lib/plural.ts', import.meta.url), {});
 /** A fake localStorage the "reload" below shares with the first load. */
 const disk = new Map<string, string>();
 const storage = { lsGet: (k: string) => disk.get(k) ?? null, lsSet: (k: string, v: string) => void disk.set(k, v) };
-const load = () => loadSource(new URL('../src/modules/threads/flows/securityReview.ts', import.meta.url), { '../../../lib/plural': plural, '../../../lib/storage': storage }, { structuredClone });
+const load = () => loadSource(new URL('../src/modules/factory/flows/securityReview.ts', import.meta.url), { '../../../lib/plural': plural, '../../../lib/storage': storage }, { structuredClone });
 const sr = load();
 const {
   defaultRunConfig, outwardLines, profileDraft, profileProblem, profileUpsert, repoFolders, runConfig, startBlock,
@@ -130,7 +130,7 @@ test('targets: credentials, query strings and plain http on a remote host are re
 });
 
 test('the strip launches with config_override.security', () => {
-  const model = loadSource(new URL('../src/modules/threads/flows/flowModel.ts', import.meta.url), { '../../../lib/plural': plural });
+  const model = loadSource(new URL('../src/modules/factory/flows/flowModel.ts', import.meta.url), { '../../../lib/plural': plural });
   const preset = { max_parallel_agents: 3, max_worktrees: 3, review_fix_iterations: 2, delegate_questions_to_ai: false, pause_after_planning: false, skills: [] };
   const security = cfg();
   const out = JSON.parse(JSON.stringify(model.quickOverride(preset, { ...preset, skills: '', security })));

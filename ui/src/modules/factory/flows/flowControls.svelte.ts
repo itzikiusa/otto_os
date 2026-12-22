@@ -2,7 +2,7 @@ import { SvelteSet } from 'svelte/reactivity';
 import type { FlowControlAction, ThreadFlowRun, ThreadFlowStep } from '../../../lib/api/types';
 import { confirmer } from '../../../lib/confirm.svelte';
 import { toastError } from '../../../lib/toastError';
-import { runtimeViews } from '../runtime/runtimeView.svelte';
+import { runtimeViews } from '../../threads/runtime/runtimeView.svelte';
 import { threadFlows } from './threadFlowsStore.svelte';
 
 const pending = new SvelteSet<string>();

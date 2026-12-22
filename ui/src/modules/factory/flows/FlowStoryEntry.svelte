@@ -8,7 +8,7 @@
   import type { FlowRunSnapshot } from '../../../lib/api/types';
   import Icon from '../../../lib/components/Icon.svelte';
   import { plural } from '../../../lib/plural';
-  import EmbeddedRuntimeThread from '../runtime/EmbeddedRuntimeThread.svelte';
+  import EmbeddedRuntimeThread from '../../threads/runtime/EmbeddedRuntimeThread.svelte';
   import FlowBadge from './FlowBadge.svelte';
   import FlowThreadLink from './FlowThreadLink.svelte';
   import { agentMeta, agentRole, compactNumber, durationLabel, runIsLive, taskMeta } from './flowModel';

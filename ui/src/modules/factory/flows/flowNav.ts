@@ -5,11 +5,11 @@ import { router } from '../../../lib/router.svelte';
 import { SCRATCH_WORKSPACE_ID, ws } from '../../../lib/stores/workspace.svelte';
 import { toasts } from '../../../lib/toast.svelte';
 import { toastError } from '../../../lib/toastError';
-import { asThreadSession, isRuntimeThread, runtimeThreads } from '../runtime/runtimeThreads.svelte';
-import { reviveLegacyThread } from '../threadMenu';
-import { knownThread, revealThread } from '../threadReveal';
-import { threadsChrome } from '../threadsChrome.svelte';
-import { threads } from '../threadsStore.svelte';
+import { asThreadSession, isRuntimeThread, runtimeThreads } from '../../threads/runtime/runtimeThreads.svelte';
+import { reviveLegacyThread } from '../../threads/threadMenu';
+import { knownThread, revealThread } from '../../threads/threadReveal';
+import { threadsChrome } from '../../threads/threadsChrome.svelte';
+import { threads } from '../../threads/threadsStore.svelte';
 
 let navigation = 0;
 

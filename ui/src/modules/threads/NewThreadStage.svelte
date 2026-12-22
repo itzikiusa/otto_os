@@ -34,7 +34,7 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
-  import type { FlowBarHandle } from './flows/flowModel';
+  import type { FlowBarHandle } from '../factory/flows/flowModel';
   import type { ComposerSlashCommand } from '../../lib/slashActions';
   import { saveTransientComposerDraft } from '../../lib/stores/runtimeDraftCursor';
   import { threadRepos } from './threadRepos.svelte';
@@ -62,7 +62,7 @@
   let liveDraft = $state('');
   let composer = $state<{ retry(): Promise<void>; draftText(): string; setDraft(text: string, restoreFrom?: string): void } | null>(null);
   // Thread Flows: the preset strip (lazy). While a preset is picked, send starts the flow.
-  const FlowBar = lazyComponent(() => import('./flows/FlowPresetBar.svelte'));
+  const FlowBar = lazyComponent(() => import('../factory/flows/FlowPresetBar.svelte'));
   let flowBar: FlowBarHandle | null = null;
   let flowSlash = $state.raw<ComposerSlashCommand[]>([]);
   let flowSelected = $state(false);

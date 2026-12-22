@@ -7,7 +7,7 @@
   import { setContext, tick, untrack } from 'svelte'; import { usePageActive } from '../../../lib/pageActive.svelte'; const isPageActive = usePageActive();
   import { CONV_CTX } from '../../agents/conversation/context'; // ui-guards: allow — shared conversation link context
   import { githubRepoUrl } from '../../agents/conversation/chatMarkdown'; // ui-guards: allow — shared conversation link resolver
-  import { flowRunState } from '../flows/flowRunState.svelte';
+  import { flowRunState } from '../../factory/flows/flowRunState.svelte';
   import { threadRepos } from '../threadRepos.svelte';
   import { threadsChrome } from '../threadsChrome.svelte';
   import RuntimeRecovery from './RuntimeRecovery.svelte';
@@ -102,7 +102,7 @@
   import { composerStopKey, isStopChord } from './stopKeys';
   import { failureView, turnErrorItem } from './turnFailure';
 
-  const FlowStoryView = lazyComponent(() => import('../flows/FlowStory.svelte'));
+  const FlowStoryView = lazyComponent(() => import('../../factory/flows/FlowStory.svelte'));
   const RuntimeQuestions = lazyComponent(() => import('./RuntimeQuestions.svelte'));
 
   let {

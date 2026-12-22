@@ -9,7 +9,7 @@ import { loadErrorText } from '../../../lib/loadError';
 import { syncResource } from '../../../lib/resourceSync';
 import * as flowsApi from '../../../lib/api/thread-flows';
 import type { AddFlowCheckReq, FlowControlAction, FlowPreset, FlowRunSnapshot, FlowRunStatus, StartThreadFlowReq, ThreadFlowCheck, ThreadFlowRun, UpdateFlowCheckReq } from '../../../lib/api/types';
-import { runtimeThreads } from '../runtime/runtimeThreads.svelte';
+import { runtimeThreads } from '../../threads/runtime/runtimeThreads.svelte';
 import { applyFlowEvent, defaultMonitorTab, type FlowEvent, type MonitorTab } from './flowModel';
 import { flowRunState } from './flowRunState.svelte';
 

@@ -70,17 +70,17 @@ function harness(known: Session[], found?: Session, accept = true) {
     './threadsChrome.svelte': { threadsChrome: chrome },
     './threadsStore.svelte': { threads },
   });
-  const { openFlowThread } = loadSource(new URL('../src/modules/threads/flows/flowNav.ts', import.meta.url), {
+  const { openFlowThread } = loadSource(new URL('../src/modules/factory/flows/flowNav.ts', import.meta.url), {
     '../../../lib/confirm.svelte': { confirmer: { ask: async () => { calls.push('confirm'); return accept; } } },
     '../../../lib/router.svelte': { router: { module: 'threads' } },
     '../../../lib/stores/workspace.svelte': { SCRATCH_WORKSPACE_ID: 'scratch', ws },
     '../../../lib/toast.svelte': { toasts: { info: (message: string) => calls.push(message) } },
     '../../../lib/toastError': { toastError: (message: string) => calls.push(message) },
-    '../runtime/runtimeThreads.svelte': runtime,
-    '../threadMenu': { reviveLegacyThread: async (s: Session) => { calls.push(`revive:${s.id}`); return true; } },
-    '../threadReveal': reveal,
-    '../threadsChrome.svelte': { threadsChrome: chrome },
-    '../threadsStore.svelte': { threads },
+    '../../threads/runtime/runtimeThreads.svelte': runtime,
+    '../../threads/threadMenu': { reviveLegacyThread: async (s: Session) => { calls.push(`revive:${s.id}`); return true; } },
+    '../../threads/threadReveal': reveal,
+    '../../threads/threadsChrome.svelte': { threadsChrome: chrome },
+    '../../threads/threadsStore.svelte': { threads },
   });
   return { openFlowThread, calls, threads, chrome };
 }

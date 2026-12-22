@@ -6,9 +6,9 @@ import { loadSource } from './sourceHarness.ts';
 // done and wait, the parallel cap, and which step of how many is on.
 
 const plural = loadSource(new URL('../src/lib/plural.ts', import.meta.url), {});
-const model = loadSource(new URL('../src/modules/threads/flows/flowModel.ts', import.meta.url), { '../../../lib/plural': plural });
+const model = loadSource(new URL('../src/modules/factory/flows/flowModel.ts', import.meta.url), { '../../../lib/plural': plural });
 
-const capacity = loadSource(new URL('../src/modules/threads/flows/flowCapacity.ts', import.meta.url), { '../../../lib/plural': plural, './flowModel': model });
+const capacity = loadSource(new URL('../src/modules/factory/flows/flowCapacity.ts', import.meta.url), { '../../../lib/plural': plural, './flowModel': model });
 
 const step = (id: string, key: string, status: string) => ({ id, step_key: key, title: key, status });
 function snap(statuses: string[], extra: { max_parallel_agents?: number; max_worktrees?: number; max_total_tokens?: number | null; current?: string | null } = {}) {

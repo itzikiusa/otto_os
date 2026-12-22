@@ -7,7 +7,7 @@
   import { plural } from '../../../lib/plural';
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import { scrollBehavior } from '../../../lib/motion';
-  import { threads } from '../threadsStore.svelte';
+  import { threads } from '../../threads/threadsStore.svelte';
   import FlowBadge from './FlowBadge.svelte';
   import { controlFlow, flowControlsPending, hasFlowReply } from './flowControls.svelte';
   import { checkCounts, flowCounts, runIsLive, runMeta, stagesShown, stepMeta, type MonitorTab } from './flowModel';

@@ -4,7 +4,7 @@
   import LoadState from '../../../lib/components/LoadState.svelte';
   import Tabs from '../../../lib/components/Tabs.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
-  import { threads } from '../threadsStore.svelte';
+  import { threads } from '../../threads/threadsStore.svelte';
   import { flowRunState, type FlowView } from './flowRunState.svelte';
   import { threadFlows } from './threadFlowsStore.svelte';
   import { runIsLive, type MonitorTab } from './flowModel';

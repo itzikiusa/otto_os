@@ -17,8 +17,8 @@
   import { toasts } from '../../../lib/toast.svelte';
   import { toastError } from '../../../lib/toastError';
   import { loadErrorText } from '../../../lib/loadError';
-  import { runtimeThreads } from '../runtime/runtimeThreads.svelte';
-  import { threads } from '../threadsStore.svelte';
+  import { runtimeThreads } from '../../threads/runtime/runtimeThreads.svelte';
+  import { threads } from '../../threads/threadsStore.svelte';
   import FlowQuickConfig from './FlowQuickConfig.svelte';
   import {
     chordFromEvent, flowSlashCommands, matchChord, matchShortcut, presetIcon, quickFrom, quickOverride, resyncQuick,

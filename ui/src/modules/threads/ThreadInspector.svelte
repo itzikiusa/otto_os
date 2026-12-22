@@ -39,7 +39,7 @@
   const ThreadAgentsTasksView = lazyComponent(() => import('./runtime/ThreadAgentsTasks.svelte'));
   const RuntimeSubagentPaneView = lazyComponent(() => import('./runtime/RuntimeSubagentPane.svelte'));
   const RuntimeSubagentTaskPaneView = lazyComponent(() => import('./runtime/RuntimeSubagentTaskPane.svelte'));
-  const FlowMonitorView = lazyComponent(() => import('./flows/ThreadFlowMonitor.svelte'));
+  const FlowMonitorView = lazyComponent(() => import('../factory/flows/ThreadFlowMonitor.svelte'));
   // The Browser opens HERE, as an inspector tab — never the shell's Side
   // panel, which Threads hides (it would be a second right column).
   const BrowserTab = lazyComponent(loadBrowserView);

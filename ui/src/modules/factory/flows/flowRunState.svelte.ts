@@ -1,7 +1,7 @@
 // Minimal live status mirror for Thread Flows, safe to import from page:threads
 // without pulling threadFlowsStore / flowModel / thread-flows API into the main chunk.
 import type { FlowRunStatus, RuntimeSession } from '../../../lib/api/types';
-import type { AgentTask } from '../runtime/agentTasks';
+import type { AgentTask } from '../../threads/runtime/agentTasks';
 
 export type FlowView = 'run' | 'graph' | 'history' | 'report' | 'chat';
 
