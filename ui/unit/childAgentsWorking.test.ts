@@ -9,7 +9,10 @@ import { runtimeWorks, workingAgents } from '../src/lib/runtimeAgents.ts';
 import { agentsChange, NOT_WAITING, replaySessionChanges, recordSessionChange, type SessionUpdates } from '../src/lib/stores/sessionPatch.ts';
 import { workspaceActivity } from '../src/shell/workspaceSwitch.ts';
 import { workEdge } from '../src/modules/agents/conversation/announce.ts';
-import type { Session } from '../src/lib/api/types.ts';
+import { workState, type WorkRow } from '../src/modules/agents/workEvidence.ts';
+import { embedStatus } from '../src/modules/threads/runtime/embedStatus.ts';
+import { turnEnd } from '../src/modules/threads/runtime/turnEnd.ts';
+import type { RuntimeSession, Session } from '../src/lib/api/types.ts';
 import { loadSource } from './sourceHarness.ts';
 
 const task = (kind: string, id = kind) => ({ id, kind, label: id, started_at: '2026-12-22T10:00:00Z' });
@@ -65,6 +68,39 @@ test('a structured thread whose agents work is Working and says why', () => {
   const own = asThreadSession({ ...base, status: 'working', background_tasks: [task('agent')] });
   assert.equal(sessionState(own).hint, 'Working', 'its own turn keeps its text');
   assert.equal(asThreadSession({ ...base, background_tasks: [task('command')] }).status, 'running');
+});
+
+test('an embedded thread, a PR’s dot and the work log give the same answer', () => {
+  const none = { status: 'idle' as const, backgroundTasks: 0, workingAgents: 0, turnRunning: false, pendingRequests: 0 };
+  const { prThreadStatus } = loadSource(new URL('../src/modules/git/pr-agent-thread.ts', import.meta.url), {}, {}, { relative: true });
+  const row = { kind: 'idle', session: { id: 'a', status: 'idle', meta: {} } } as unknown as WorkRow;
+  const answers = (status: string, tasks: ReturnType<typeof task>[]) => {
+    const r = { id: 'a', status, background_tasks: tasks } as unknown as RuntimeSession;
+    return [
+      embedStatus({ ...none, status: r.status, backgroundTasks: tasks.length, workingAgents: workingAgents(tasks) }),
+      prThreadStatus(r),
+      workState(row, r),
+    ];
+  };
+  assert.deepEqual(answers('idle', [task('command'), task('agent')]), ['working', 'working', 'Active']);
+  assert.deepEqual(answers('idle', [task('swarm')]), ['working', 'working', 'Active']);
+  assert.deepEqual(answers('idle', [task('command')]), ['background', 'background', 'Background work']);
+  assert.deepEqual(answers('awaiting_permission', [task('agent')]), ['needs-you', 'needs-you', 'Waiting']);
+  assert.deepEqual(answers('closed', [task('agent')]), ['closed', 'closed', 'Stopped']);
+});
+
+test('a thread is said to have finished when its last agent ends, not before', () => {
+  const run = { id: 't1', status: 'running' };
+  const done = { id: 't1', status: 'completed' };
+  let w = turnEnd(null, done, 0);
+  assert.deepEqual(w, { watching: null, end: null }, 'a turn nobody saw run');
+  w = turnEnd(null, run, 0);
+  assert.deepEqual(w, { watching: 't1', end: null });
+  assert.deepEqual(turnEnd('t1', done, 2), { watching: 't1', end: null }, 'its agents work on');
+  assert.deepEqual(turnEnd('t1', done, 0), { watching: null, end: 'completed' });
+  // Its agent's answer starts a turn of its own.
+  assert.deepEqual(turnEnd('t1', { id: 't2', status: 'running' }, 0), { watching: 't2', end: null });
+  assert.deepEqual(turnEnd('t1', { id: 't1', status: 'failed' }, 2), { watching: null, end: 'failed' });
 });
 
 function store(rows: unknown[], failures = 0) {

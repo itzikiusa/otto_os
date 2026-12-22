@@ -1,4 +1,5 @@
 import { getDateTimeFormat } from '../../lib/intlCache.ts';
+import { runtimeWorks } from '../../lib/runtimeAgents.ts';
 // Keep this view local to the loaded conversation. Only return numeric evidence
 // and known labels. In particular, never keep commands, patches or tool output.
 import type { ProviderTurn, RuntimeSession, Turn, TurnItem } from '../../lib/api/types';
@@ -20,7 +21,7 @@ export function workState(row: WorkRow, runtime?: RuntimeSession | null) {
   if (row.stale) return 'Unknown';
   if (s.meta?.runtime === 'structured' && (!runtime || runtime.id !== s.id || runtime.workspace_id !== s.workspace_id)) return 'Unknown';
   if (row.kind === 'needs' || runtime?.status === 'awaiting_permission') return 'Waiting';
-  if (runtime?.status === 'working' || runtime?.status === 'starting') return 'Active';
+  if (runtime && runtimeWorks(runtime)) return 'Active';
   if (runtime?.background_tasks?.length) return 'Background work';
   if (runtime && typeof runtime.meta?.resume_at === 'string' &&
     Number.isFinite(Date.parse(runtime.meta.resume_at))) return 'Scheduled';

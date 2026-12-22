@@ -25,6 +25,7 @@
   import { runtimeDrafts } from '../../../lib/stores/runtimeDrafts.svelte';
   import { childOf } from './childThreads';
   import EmbeddedRuntimeDraft from './EmbeddedRuntimeDraft.svelte';
+  import { workingAgents } from '../../../lib/runtimeAgents';
   import { embedStatus } from './embedStatus';
   import RuntimeSubagentOf from './RuntimeSubagentOf.svelte';
   import RuntimeThread from './RuntimeThread.svelte';
@@ -164,9 +165,11 @@
     if (!sessionId) return 'idle' as const;
     const row = runtimeThreads.get(sessionId);
     const p = runtimeViews.projections[sessionId] ?? null;
+    const tasks = backgroundTasks(p, row);
     return embedStatus({
       status: row?.status,
-      backgroundTasks: backgroundTasks(p, row).length,
+      backgroundTasks: tasks.length,
+      workingAgents: workingAgents(tasks),
       turnRunning: p ? isRunning(p) : false,
       pendingRequests: p ? p.requests.filter((r) => r.status === 'pending').length : 0,
     });

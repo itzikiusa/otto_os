@@ -10,6 +10,7 @@
 // browser, so the PR still finds its thread. Every read and send goes through
 // the Threads session port (lib/runtimeThreadPort.ts), never the runtime
 // routes directly, so the embed's access chip and status stay true.
+import { runtimeWorks } from '../../lib/runtimeAgents.ts';
 import { safeJsonParseObject } from '../../lib/safeJson.ts';
 import type { RuntimeSession } from '../../lib/api/types';
 import type { RuntimeEmbedStatus, RuntimeSessionPort } from '../../lib/runtimeThreadPort';
@@ -74,7 +75,7 @@ export function prThreadStatus(
   if (!row) return null;
   if (row.status === 'closed') return 'closed';
   if (row.status === 'awaiting_permission') return 'needs-you';
-  if (row.status === 'working' || row.status === 'starting') return 'working';
+  if (runtimeWorks(row)) return 'working';
   if ((row.background_tasks?.length ?? 0) > 0) return 'background';
   return 'idle';
 }
