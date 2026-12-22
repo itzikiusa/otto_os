@@ -593,6 +593,20 @@ async fn snapshot(
     Ok(Json(ctx.flows().snapshot(&run).await?))
 }
 
+/// A signed-in person's own credential. Steering a run and settling what it
+/// asks are theirs: an agent, the run's own lead and workers included, would
+/// approve its own work. The engine acts on the service, never through here,
+/// and a governed tool call a person approved arrives as that person.
+fn person_only(auth: Option<&AuthContext>, what: &str) -> Result<()> {
+    if auth.is_some_and(AuthContext::is_human) {
+        Ok(())
+    } else {
+        Err(Error::Forbidden(format!(
+            "only a signed-in person can {what}"
+        )))
+    }
+}
+
 async fn direct(
     State(ctx): State<Arc<dyn FlowsCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
@@ -610,9 +624,7 @@ async fn direct(
         scope.workspace_id.as_ref(),
     )
     .await?;
-    if !auth.as_deref().is_some_and(AuthContext::is_human) {
-        return Err(Error::Forbidden("only a signed-in person can redirect a flow".into()).into());
-    }
+    person_only(auth.as_deref(), "redirect a flow")?;
     Ok(Json(ctx.flows().direct(&run, &user.id, req).await?))
 }
 
@@ -633,6 +645,7 @@ async fn control(
         scope.workspace_id.as_ref(),
     )
     .await?;
+    person_only(auth.as_deref(), "control a flow")?;
     if req.action == ControlAction::Resume {
         let stored = ctx.flows().store.run(&run).await?;
         resume_scope(ctx.flows(), &stored).await?;
@@ -657,6 +670,7 @@ async fn answer(
         scope.workspace_id.as_ref(),
     )
     .await?;
+    person_only(auth.as_deref(), "answer a flow's question")?;
     Ok(Json(ctx.flows().answer(&run, &q, &user.id, req).await?))
 }
 
@@ -745,6 +759,9 @@ async fn update_check(
         scope.workspace_id.as_ref(),
     )
     .await?;
+    if req.decision.is_some() || req.status.is_some() {
+        person_only(auth.as_deref(), "decide on a check")?;
+    }
     Ok(Json(
         ctx.flows()
             .update_check(&run, &check, &user.id, req)
@@ -868,11 +885,8 @@ async fn apply_branch(
         scope.workspace_id.as_ref(),
     )
     .await?;
-    if !req.dry_run && !auth.as_deref().is_some_and(AuthContext::is_human) {
-        return Err(Error::Forbidden(
-            "only a signed-in person can apply a flow's branch to their checkout".into(),
-        )
-        .into());
+    if !req.dry_run {
+        person_only(auth.as_deref(), "apply a flow's branch to their checkout")?;
     }
     Ok(Json(ctx.flows().apply_branch(&run, &req).await?))
 }
