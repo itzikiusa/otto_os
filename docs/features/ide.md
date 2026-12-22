@@ -847,9 +847,10 @@ Combines live LSP multiplexing with zero-roundtrip editor intelligence:
   A split view of one file syncs it once (the first view owns `didChange`).
   Diagnostics for files no editor shows (background tabs, files the server
   checks on its own) still land in **Problems**. The IDE's own writes (save,
-  rename, Replace in Path, file moves) and git checkout / pull / stash send
-  `workspace/didChangeWatchedFiles`, so gopls and pyright see closed files
-  change. A dependency opened by `⌘B` (Go module cache, GOROOT, `site-packages`)
+  rename, Replace in Path, file moves), git checkout / pull / stash and any
+  change another program makes in a local project open in the IDE (build output
+  left out) send `workspace/didChangeWatchedFiles`, so gopls and pyright see
+  closed files change. A dependency opened by `⌘B` (Go module cache, GOROOT, `site-packages`)
   is served by the workspace's server, not a new one per module.
 - **ESLint:** a JavaScript / TypeScript file in a package whose `package.json`
   lists `eslint` also gets `vscode-eslint-language-server` (shipped by the
@@ -1050,7 +1051,11 @@ composer capability parity, the shared `ModelPicker`, and the thread switcher:
   `IdeInlinePromptBar`, and all six IDE modals are lazy-loaded via
   `lazyComponent` + `<LazyMount>`; runtime event subscriptions mount only while
   the Agent dock or inline bar is open, and debugger polling runs strictly while
-  an active non-terminal session exists (`0` background `/api/` requests at idle).
+  an active non-terminal session exists. A file on screen without
+  unsaved edits follows the disk through the project's file watcher
+  (`POST /ide/fs/watch` `files`), so it costs no request until it changes. Only a file the
+  watcher can't follow (Remote SSH, outside the project) is asked about, every 5 s (30 s
+  over SSH) while the page is visible, with a read that answers `304` and no body.
 - **Virtualization & keystroke path:** `IdeProjectTree` windows visible rows
   past `150` entries (`< 140` DOM rows on 2,500+ file trees); `ideBufferPerf.ts`
   stores live keystrokes in a non-reactive `Map` (`250ms` debounced sync +

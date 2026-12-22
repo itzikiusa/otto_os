@@ -644,11 +644,13 @@ export type OttoEvent =
   | {
       /** Entries were created, removed or renamed inside folders the IDE tree
        *  `client_id` shows (`POST /ide/fs/watch`) — owner-only; that tree
-       *  re-lists `dirs` (absolute, spelled as it registered them). */
+       *  re-lists `dirs` (absolute, spelled as it registered them). `files`:
+       *  files it named whose content changed. */
       type: 'ide_fs_changed';
       user_id: Id;
       client_id: string;
       dirs: string[];
+      files?: string[];
     }
   | {
       /** A DB Watch took a checkpoint (or one failed) — owner-only; the IDE
@@ -733,14 +735,14 @@ export const LIVE_RESOURCE_KINDS = [
   'agent_room',
   'skill',
   'vault',
-  'thread_flow_preset',
-  'plugin',
   'vault_docs_run',
   'ide_run_config',
   'ide_toolchain',
   'ide_plugin',
   'ide_security',
   'ide_debug_session',
+  'thread_flow_preset',
+  'plugin',
   'user',
   'api_token',
   'settings',

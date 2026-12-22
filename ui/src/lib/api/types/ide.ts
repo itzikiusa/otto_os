@@ -45,11 +45,15 @@ export interface IdeFsWatchReq {
   client_id: string;
   roots: string[];
   dirs: string[];
+  /** Files on screen: a change of their content is announced too. */
+  files?: string[];
 }
 
 export interface IdeFsWatchResp {
   /** The requested roots with a live watcher. */
   watched: string[];
+  /** The requested files under one of them (an older daemon sends none). */
+  files?: string[];
 }
 
 export interface IdeFileReadResp {

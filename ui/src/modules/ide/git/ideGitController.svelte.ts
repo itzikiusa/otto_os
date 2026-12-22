@@ -688,7 +688,7 @@ class IdeGitController {
    *  keeps them and its old sha, so the next save asks about the disk change. */
   async reloadIdeTabIfOpen(
     absPath: string,
-    opts: { onlyIfChangedOnDisk?: boolean; onlyIfClean?: boolean; confirmedDraft?: string } = {},
+    opts: { onlyIfChangedOnDisk?: boolean; onlyIfClean?: boolean; confirmedDraft?: string; quiet?: boolean } = {},
   ): Promise<void> {
     const clean = normSlash(ide.resolvePath(absPath));
     const existing = ide.tabs.find((t) => normSlash(t.path) === clean);
@@ -713,7 +713,7 @@ class IdeGitController {
         existing.dirty = false;
         existing.savedContent = existing.content;
         await ide.closeTab(existing.path);
-      } else {
+      } else if (!opts.quiet) { // a background check keeps the text it has
         existing.error = loadErrorText(e);
         toastError(`Couldn’t reload ${ideBasename(existing.path)}`, e);
       }
