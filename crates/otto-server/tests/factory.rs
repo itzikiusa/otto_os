@@ -123,6 +123,7 @@ async fn factory_items_follow_their_run_and_stay_in_their_workspace() {
     let bearer = auth.issue(&owner.id).await.unwrap();
     let other = auth.issue(&outsider.id).await.unwrap();
 
+    ctx.flows.spawn_recover_stale_runs();
     let (api, root) = otto_server::modules::module_routers(&ctx);
     let app = otto_server::build_router(ctx, api, root);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

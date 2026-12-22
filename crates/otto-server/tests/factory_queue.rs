@@ -26,6 +26,12 @@ struct Agent {
     permits: Semaphore,
     turns: Mutex<Vec<(Id, PathBuf)>>,
     refuse: Mutex<Option<String>>,
+    /// Every turn fails at once.
+    broken: std::sync::atomic::AtomicBool,
+    /// Every turn asks the person something.
+    asks: std::sync::atomic::AtomicBool,
+    /// How long a start takes before its run is stored.
+    slow: Mutex<Duration>,
 }
 
 #[async_trait]
@@ -34,6 +40,8 @@ impl FlowAgentExecutor for Agent {
         Ok(role.clone())
     }
     async fn root(&self, run: &ThreadFlowRun) -> Result<Option<Id>> {
+        let slow = *self.slow.lock().unwrap();
+        tokio::time::sleep(slow).await;
         match self.refuse.lock().unwrap().as_ref() {
             Some(title) if *title == run.title => Err(Error::Invalid("no such model".into())),
             _ => Ok(None),
@@ -49,12 +57,20 @@ impl FlowAgentExecutor for Agent {
             .lock()
             .unwrap()
             .push((turn.run.id.clone(), turn.cwd.clone()));
+        if self.broken.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(Error::Invalid("the agent broke".into()));
+        }
         tokio::select! {
             permit = self.permits.acquire() => permit.unwrap().forget(),
             () = cancel.cancelled() => return Err(Error::Conflict("cancelled".into())),
         }
+        let reply = if self.asks.load(std::sync::atomic::Ordering::Relaxed) {
+            json!({"questions": [{"question": "Which option?"}]})
+        } else {
+            json!({"summary": "done"})
+        };
         Ok(AgentOutput {
-            reply: json!({"summary": "done"}).to_string(),
+            reply: reply.to_string(),
             ..AgentOutput::default()
         })
     }
@@ -93,6 +109,8 @@ fn git_repo(dir: &Path) {
     git(dir, &["commit", "-q", "--allow-empty", "-m", "base"]);
 }
 
+/// The daemon up to its listeners: nothing starts until the caller lets the
+/// boot recovery run (`spawn_recover_stale_runs`), as in `boot/recovery.rs`.
 async fn serve(
     pool: &DbPool,
     dir: &Path,
@@ -126,8 +144,12 @@ impl Host {
             permits: Semaphore::new(0),
             turns: Mutex::default(),
             refuse: Mutex::default(),
+            broken: Default::default(),
+            asks: Default::default(),
+            slow: Mutex::default(),
         });
-        let (base, _, server) = serve(&pool, &dir, &agent).await;
+        let (base, flows, server) = serve(&pool, &dir, &agent).await;
+        flows.spawn_recover_stale_runs();
         let owner = otto_state::UsersRepo::new(pool.clone())
             .create("owner", "x", "Owner", true)
             .await
@@ -226,6 +248,39 @@ impl Host {
 
     async fn until_state(&self, id: &str, state: &str) -> Value {
         self.until(id, state, |i| i["state"] == state).await
+    }
+
+    /// The daemon stops and another one takes its place, not recovered yet.
+    async fn restart(&mut self) -> Arc<FlowsService> {
+        self.server.abort();
+        let (base, flows, server) = serve(&self.pool, &self.dir, &self.agent).await;
+        (self.base, self.server) = (base, server);
+        flows
+    }
+
+    /// Every run's title, oldest first.
+    async fn runs(&self) -> Vec<String> {
+        sqlx::query_scalar("SELECT title FROM thread_flow_runs ORDER BY title")
+            .fetch_all(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn sql(&self, sql: &'static str, id: &str) {
+        sqlx::query(sql).bind(id).execute(&self.pool).await.unwrap();
+    }
+
+    /// The credential of the owner's paired phone.
+    async fn phone(&self) -> String {
+        let repo = otto_rbac::devices::DevicesRepo::new(self.pool.clone());
+        let user = &self.owner.id;
+        let (id, code, _) = repo.create_pairing(user, None).await.unwrap();
+        let claim = (repo.claim(&code, "iPhone", None, "100.64.0.1").await).unwrap();
+        repo.decide(user, &id, true).await.unwrap();
+        match repo.poll(&id, &claim.poll_secret).await.unwrap() {
+            otto_rbac::devices::PollOutcome::Approved { token, .. } => token,
+            other => panic!("{other:?}"),
+        }
     }
 
     fn turns(&self) -> Vec<(Id, PathBuf)> {
@@ -387,23 +442,26 @@ async fn a_queued_item_starts_once_however_many_ask() {
     let h = Host::new().await;
     h.settings(json!({"max_running_items": 1})).await;
     h.create("busy", json!({})).await;
-    let waiting = h.create("waiting", json!({})).await;
-    let id = waiting["id"].as_str().unwrap();
-    // Ten people press "Start now" (which ignores the limit) while the slot
-    // frees and the queue wants the same item.
-    h.agent.permits.add_permits(1);
-    let starts = (0..10).map(|_| h.control(id, "resume"));
-    let answers = futures_util::future::join_all(starts).await;
-    let started = answers.iter().filter(|(status, _)| *status == 200).count();
+    let pressed = h.create("pressed", json!({})).await;
+    let raced = h.create("raced", json!({})).await;
+    let press = async |id: &str| {
+        let starts = (0..10).map(|_| h.control(id, "resume"));
+        let answers = futures_util::future::join_all(starts).await;
+        let started = answers.iter().filter(|(status, _)| *status == 200);
+        (started.count(), answers)
+    };
+    // Ten people press "Start now" (which ignores the limit): one starts it.
+    let (started, answers) = press(pressed["id"].as_str().unwrap()).await;
+    assert_eq!(started, 1, "{answers:?}");
+    // Again, while both slots free and the queue wants the same item: one of
+    // the ten or the queue starts it.
+    let id = raced["id"].as_str().unwrap();
+    h.agent.permits.add_permits(2);
+    let (started, answers) = press(id).await;
     assert!(started <= 1, "{answers:?}");
-    let item = h.until(id, "a run", |i| i["flow_run_id"].is_string()).await;
-    let run = item["flow_run_id"].as_str().unwrap().to_string();
-    let runs: Vec<String> =
-        sqlx::query_scalar("SELECT id FROM thread_flow_runs WHERE title = 'waiting'")
-            .fetch_all(&h.pool)
-            .await
-            .unwrap();
-    assert_eq!(runs, [run]);
+    h.until(id, "a run", |i| i["flow_run_id"].is_string()).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(h.runs().await, ["busy", "pressed", "raced"]);
 }
 
 #[tokio::test]
@@ -443,7 +501,7 @@ async fn a_start_that_fails_settles_its_item_and_the_next_one_goes() {
     h.agent.permits.add_permits(1);
     h.until_state(busy["id"].as_str().unwrap(), "done").await;
     let bad = h.until_state(bad["id"].as_str().unwrap(), "failed").await;
-    assert!(bad["error"].as_str().unwrap().ends_with("no such model"));
+    assert_eq!(bad["error"], "No such model", "no error class");
     let good = good["id"].as_str().unwrap();
     h.until(good, "a run", |i| i["flow_run_id"].is_string())
         .await;
@@ -1040,6 +1098,7 @@ async fn the_settings_are_checked_and_saved_whole() {
         .settings(json!({"base_branch": " develop ", "autonomy": "hands_off"}))
         .await;
     assert_eq!(saved["settings"]["base_branch"], "develop");
+    git(Path::new(&h.repo.path), &["branch", "develop"]);
     let item = h.create("x", json!({"start": false})).await;
     assert_eq!(item["base_branch"], "develop");
     assert_eq!(item["autonomy"], "hands_off");
@@ -1076,6 +1135,459 @@ async fn runs_started_elsewhere_are_listed_and_an_items_are_not() {
 /// The confinement follows the run: under the real Seatbelt profile of its
 /// session, an agent of an item in a repository OUTSIDE the workspace folder
 /// writes and commits in the run's own worktree, and still not beside it.
+#[tokio::test]
+async fn a_restart_starts_each_waiting_item_exactly_once() {
+    let mut h = Host::new().await;
+    h.settings(json!({"max_running_items": 9, "auto_start": false}))
+        .await;
+    for name in ["a", "b", "c"] {
+        h.create(name, json!({})).await;
+    }
+    let by_hand = h.create("by hand", json!({"start": false})).await;
+    let by_hand = by_hand["id"].as_str().unwrap().to_string();
+    // As a stop leaves them: waiting, with a free slot for each.
+    sqlx::query("UPDATE factory_settings SET settings_json = json_set(settings_json, '$.auto_start', json('true'))")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    *h.agent.slow.lock().unwrap() = Duration::from_millis(700);
+    let flows = h.restart().await;
+    // The listeners are open and the recovery is not over: lists are polled,
+    // one item is started by hand, another one is created.
+    let press = h.control(&by_hand, "resume");
+    let polls = async {
+        for n in 0..20 {
+            let list = h.ok(Method::GET, &h.in_ws("items"), Value::Null).await;
+            assert_eq!(list["items"].as_array().unwrap().len(), 4 + n.min(1));
+            if n == 0 {
+                h.create("new", json!({})).await;
+            }
+            assert_eq!(h.runs().await, Vec::<String>::new(), "before the recovery");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let item = h.item(&by_hand).await;
+        assert_eq!(item["flow_run_id"], Value::Null, "{item}");
+        flows.spawn_recover_stale_runs();
+        for _ in 0..60 {
+            h.ok(Method::GET, &h.in_ws("items"), Value::Null).await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    };
+    let ((status, said), ()) = tokio::join!(press, polls);
+    assert_eq!(status, 200, "{said}");
+    assert_eq!(h.runs().await, ["a", "b", "by hand", "c", "new"]);
+}
+
+#[tokio::test]
+async fn an_item_whose_run_was_cleaned_up_settles_and_frees_its_slot() {
+    let h = Host::new().await;
+    h.settings(json!({"max_running_items": 1})).await;
+    let asks = |on| (h.agent.asks).store(on, std::sync::atomic::Ordering::Relaxed);
+    for read in ["the item", "the list", "nothing"] {
+        asks(true);
+        let item = h.create(&format!("asks, {read}"), json!({})).await;
+        let id = item["id"].as_str().unwrap().to_string();
+        let next = h.create("next", json!({})).await;
+        let next = next["id"].as_str().unwrap();
+        h.agent.permits.add_permits(1);
+        h.until_state(&id, "needs_you").await;
+        asks(false);
+        assert_eq!(h.item(next).await["position"], 1, "it keeps its slot");
+        // What Settings → Storage does; it tells nobody.
+        let run = item["flow_run_id"].as_str().unwrap();
+        h.sql("DELETE FROM thread_flow_runs WHERE id = ?", run)
+            .await;
+        match read {
+            "the item" => drop(h.item(&id).await),
+            "the list" => drop(h.ok(Method::GET, &h.in_ws("items"), Value::Null).await),
+            // The next settle or edit finds the slot free by itself.
+            _ => drop(h.settings(json!({"max_running_items": 1})).await),
+        }
+        h.until(next, "a run", |i| i["flow_run_id"].is_string())
+            .await;
+        let gone = h.item(&id).await;
+        assert_eq!(gone["state"], "stopped", "{gone}");
+        assert_eq!(gone["now"], "Stopped: its run was cleaned up");
+        assert_eq!(gone["open_gates"], 0);
+        assert_eq!(h.control(&id, "stop").await.0, 200);
+        let (status, said) = h.control(&id, "resume").await;
+        assert_eq!(status, 409);
+        assert!(said["message"].as_str().unwrap().contains("cleaned up"));
+        let path = format!("/factory/items/{id}");
+        h.ok(Method::DELETE, &path, Value::Null).await;
+        h.agent.permits.add_permits(1);
+        h.until_state(next, "done").await;
+    }
+}
+
+#[tokio::test]
+async fn who_changes_what_runs_is_who_it_runs_for() {
+    let h = Host::new().await;
+    h.settings(json!({"max_running_items": 1})).await;
+    let editor = h
+        .user("editor", Some(WorkspaceRole::Editor), Capability::Edit)
+        .await;
+    let editor_id: String = sqlx::query_scalar("SELECT id FROM users WHERE username = 'editor'")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    h.create("busy", json!({})).await;
+    let theirs = json!({"instructions": "the editor's words"});
+    let mut ids = Vec::new();
+    for name in ["titled", "edited", "lost access"] {
+        let item = h.create(name, json!({})).await;
+        let path = format!("/factory/items/{}", item["id"].as_str().unwrap());
+        let change = match name {
+            "titled" => json!({"title": "titled"}),
+            _ => theirs.clone(),
+        };
+        let (status, said) = h.send(&editor, Method::PATCH, &path, change).await;
+        assert_eq!(status, 200, "{said}");
+        let logged = said["log"].to_string();
+        let says = logged.contains("it now starts for editor, with their access");
+        assert_eq!(says, name != "titled", "{logged}");
+        ids.push(item["id"].as_str().unwrap().to_string());
+    }
+    let by = async |title: &'static str| -> String {
+        sqlx::query_scalar("SELECT created_by FROM thread_flow_runs WHERE title = ?")
+            .bind(title)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap()
+    };
+    h.agent.permits.add_permits(2);
+    h.until(&ids[1], "a run", |i| i["flow_run_id"].is_string())
+        .await;
+    assert_eq!(by("titled").await, h.owner.id);
+    assert_eq!(by("edited").await, editor_id);
+    // Checked again at the start: an editor put out since runs nothing.
+    h.sql(
+        "DELETE FROM workspace_members WHERE user_id = ?",
+        &editor_id,
+    )
+    .await;
+    h.agent.permits.add_permits(1);
+    let lost = h.until_state(&ids[2], "failed").await;
+    assert_eq!(lost["flow_run_id"], Value::Null, "{lost}");
+}
+
+#[tokio::test]
+async fn a_phone_edits_an_item_as_a_phone() {
+    let h = Host::new().await;
+    let phone = h.phone().await;
+    let live = json!({"config": {"security": {"targets": [{"target_id": "none"}]}}});
+    let made = json!({"flow_id": "security-audit", "start": false, "config": {}});
+    let item = h.create("at the Mac", made).await;
+    let path = format!("/factory/items/{}", item["id"].as_str().unwrap());
+    let (status, said) = h.send(&phone, Method::PATCH, &path, live.clone()).await;
+    assert_eq!(status, 403, "{said}");
+    let words = json!({"instructions": "from the phone"});
+    let (status, said) = h.send(&phone, Method::PATCH, &path, words).await;
+    assert_eq!(status, 200, "{said}");
+    // At the Mac it gets past that check (this host has no security service).
+    let (status, said) = h.send(&h.me, Method::PATCH, &path, live).await;
+    assert_ne!(status, 403, "{said}");
+}
+
+#[tokio::test]
+async fn only_a_person_writes_flows() {
+    let h = Host::new().await;
+    let agent = h.agent_token().await;
+    let presets = h
+        .ok(Method::GET, "/thread-flows/presets", Value::Null)
+        .await;
+    let config = (presets["presets"].as_array().unwrap().iter())
+        .find(|p| p["id"] == "feature-implementation")
+        .unwrap()["config"]
+        .clone();
+    let body = json!({"workspace_id": h.ws.id, "name": "Mine", "description": "x",
+        "category": "custom", "config": config});
+    let flow = h
+        .ok(Method::POST, "/thread-flows/presets", body.clone())
+        .await;
+    let path = format!("/thread-flows/presets/{}", flow["id"].as_str().unwrap());
+    let remove = format!("{path}?workspace_id={}", h.ws.id);
+    let change = json!({"workspace_id": h.ws.id, "description": "changed"});
+    for (method, path, body) in [
+        (Method::POST, "/thread-flows/presets", body),
+        (Method::PUT, path.as_str(), change.clone()),
+        (Method::DELETE, remove.as_str(), Value::Null),
+    ] {
+        let (status, said) = h.send(&agent, method.clone(), path, body).await;
+        assert_eq!(status, 403, "{method}: {said}");
+        let said = said["message"].as_str().unwrap();
+        assert!(said.contains("only a signed-in person"), "{said}");
+    }
+    h.ok(Method::PUT, &path, change).await;
+    h.ok(Method::DELETE, &remove, Value::Null).await;
+}
+
+#[tokio::test]
+async fn a_registered_folder_with_secrets_is_no_place_to_work() {
+    let h = Host::new().await;
+    let secret = h.dir.join("elsewhere/vault");
+    git_repo(&secret.join("inner"));
+    git_repo(&h.dir.join("elsewhere/fine"));
+    otto_core::secret_paths::protect_dir_for_tests(&secret);
+    let agent = h.agent_token().await;
+    for (folder, status, whos) in [("vault/inner", 403, 2), ("fine", 201, 1)] {
+        let folder = h.dir.join("elsewhere").join(folder);
+        let repo = register(&h.pool, &h.ws.id, &folder).await;
+        // (An agent keeps to the workspace folder anyway.)
+        for who in [&h.me, &agent].into_iter().take(whos) {
+            let body = json!({"request": "x", "repo_id": repo.id, "start": false,
+                "config": quick()});
+            let (got, said) = h.send(who, Method::POST, &h.in_ws("items"), body).await;
+            assert_eq!(got, status, "{said}");
+            let path = format!("/workspaces/{}/thread-flows/start", h.ws.id);
+            let start = json!({"preset_id": "feature-implementation", "prompt": "x",
+                "cwd": folder, "config": quick()});
+            let (got, said) = h.send(who, Method::POST, &path, start).await;
+            assert_eq!(got == 403, status == 403, "{got} {said}");
+            if got == 403 {
+                let said = said["message"].as_str().unwrap();
+                assert!(who == &agent || said.contains("credentials"), "{said}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_start_can_be_changed_and_tried_again() {
+    let h = Host::new().await;
+    *h.agent.refuse.lock().unwrap() = Some("bad".into());
+    let attached = json!([{"mime": "image/png", "name": "a.png", "data_base64": PNG}]);
+    for action in ["retry", "resume", "queue"] {
+        let item = h
+            .create("bad", json!({"attachments": attached, "start": false}))
+            .await;
+        let id = item["id"].as_str().unwrap();
+        h.control(id, "queue").await;
+        let failed = h.until_state(id, "failed").await;
+        assert_eq!(failed["flow_run_id"], Value::Null);
+        let path = format!("/factory/items/{id}");
+        let change = json!({"title": "good", "instructions": "another model"});
+        let changed = h.ok(Method::PATCH, &path, change).await;
+        assert_eq!(changed["state"], "failed", "until somebody starts it");
+        let (status, said) = h.control(id, action).await;
+        assert_eq!(status, 200, "{action}: {said}");
+        let item = h.until(id, "a run", |i| i["flow_run_id"].is_string()).await;
+        assert_eq!(item["error"], Value::Null, "{item}");
+        assert_eq!(item["finished_at"], Value::Null);
+    }
+    // Its files were kept for it.
+    let files: Vec<String> = sqlx::query_scalar("SELECT attachments_json FROM thread_flow_runs")
+        .fetch_all(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 3);
+    assert!(files.iter().all(|a| a.contains("image/png")), "{files:?}");
+}
+
+#[tokio::test]
+async fn a_named_base_branch_is_what_the_run_is_built_from() {
+    let h = Host::new().await;
+    let repo = PathBuf::from(&h.repo.path);
+    h.settings(json!({"max_running_items": 20})).await;
+    let head = |dir: &Path| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let main = head(&repo);
+    git(&repo, &["checkout", "-q", "-b", "feature-x"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "x"]);
+    let feature = head(&repo);
+    // Where the item's agent works, once it does.
+    let built_from = async |item: &Value| {
+        let run = item["flow_run_id"].as_str().expect("a run").to_string();
+        for _ in 0..200 {
+            if let Some((_, cwd)) = h.turns().into_iter().find(|(id, _)| *id == run) {
+                return head(&cwd);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("no turn of {run}");
+    };
+    // Nobody names one: what is checked out, as ever.
+    let item = h.create("unset", json!({"config": writing()})).await;
+    assert_eq!(item["base_branch"], "feature-x");
+    assert_eq!(built_from(&item).await, feature);
+    // The item does.
+    let named = json!({"config": writing(), "base_branch": "main"});
+    let item = h.create("item", named.clone()).await;
+    assert_eq!(built_from(&item).await, main);
+    // One that is not there is refused, before anything is made.
+    let body = json!({"request": "x", "repo_id": h.repo.id, "base_branch": "nope",
+        "config": writing()});
+    for route in ["items", "preview"] {
+        let (status, said) = (h.send(&h.me, Method::POST, &h.in_ws(route), body.clone())).await;
+        assert_eq!(status, 400, "{said}");
+        let said = said["message"].as_str().unwrap();
+        assert!(said.contains("there is no branch 'nope' in app"), "{said}");
+    }
+    // The workspace does.
+    h.settings(json!({"base_branch": "main"})).await;
+    let item = h.create("workspace", json!({"config": writing()})).await;
+    assert_eq!(built_from(&item).await, main);
+    // Not in this repository: its default branch, and it says so.
+    h.settings(json!({"base_branch": "develop"})).await;
+    let falls_back = "The workspace's base branch 'develop' is not in app; \
+                      its default branch main is used";
+    let body = json!({"request": "x", "repo_id": h.repo.id, "config": writing()});
+    let preview = h.ok(Method::POST, &h.in_ws("preview"), body).await;
+    let warned = preview["warnings"].as_array().unwrap();
+    assert!(warned.contains(&json!(falls_back)), "{preview}");
+    let item = h.create("fallback", json!({"config": writing()})).await;
+    assert_eq!(item["base_branch"], "main", "where its PR goes too");
+    assert!(item["log"].to_string().contains(falls_back), "{item}");
+    assert_eq!(built_from(&item).await, main);
+    // Gone while it waited: it fails and names it, instead of starting.
+    git(&repo, &["branch", "gone"]);
+    let waits = json!({"config": writing(), "base_branch": "gone", "start": false});
+    let item = h.create("late", waits).await;
+    git(&repo, &["branch", "-q", "-D", "gone"]);
+    let id = item["id"].as_str().unwrap();
+    h.control(id, "queue").await;
+    let failed = h.until_state(id, "failed").await;
+    let error = failed["error"].as_str().unwrap();
+    assert!(
+        error.starts_with("There is no branch 'gone' in app"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn an_item_a_restart_paused_keeps_its_slot() {
+    let mut h = Host::new().await;
+    h.settings(json!({"max_running_items": 1})).await;
+    let cut = h.create("cut short", json!({})).await;
+    let next = h.create("next", json!({})).await;
+    let (cut, next) = (cut["id"].as_str().unwrap(), next["id"].as_str().unwrap());
+    h.restart().await.spawn_recover_stale_runs();
+    h.until_state(cut, "paused").await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let waits = h.item(next).await;
+    assert_eq!(waits["position"], 1, "{waits}");
+    // A person carries it on and pauses it: that frees the slot.
+    assert_eq!(h.control(cut, "resume").await.0, 200);
+    h.until_state(cut, "running").await;
+    assert_eq!(h.item(next).await["position"], 1);
+    assert_eq!(h.control(cut, "pause").await.0, 200);
+    h.until(next, "a run", |i| i["flow_run_id"].is_string())
+        .await;
+    // Stopping one a restart paused frees it as well.
+    let last = h.create("last", json!({})).await;
+    let last = last["id"].as_str().unwrap();
+    h.restart().await.spawn_recover_stale_runs();
+    h.until_state(next, "paused").await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(h.item(last).await["position"], 1);
+    assert_eq!(h.control(next, "stop").await.0, 200);
+    h.until(last, "a run", |i| i["flow_run_id"].is_string())
+        .await;
+}
+
+#[tokio::test]
+async fn a_person_reorders_and_holds_what_waits() {
+    let mut h = Host::new().await;
+    h.settings(json!({"max_running_items": 1})).await;
+    let busy = h.create("busy", json!({})).await;
+    let mut ids = Vec::new();
+    for name in ["a", "b", "c"] {
+        ids.push(
+            h.create(name, json!({})).await["id"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    let places = async |h: &Host| {
+        let mut places = Vec::new();
+        for id in &ids {
+            let item = h.item(id).await;
+            places.push((item["position"].as_u64(), item["held"].as_bool().unwrap()));
+        }
+        places
+    };
+    let (a, b, c) = (Some(1), Some(2), Some(3));
+    assert_eq!(places(&h).await, [(a, false), (b, false), (c, false)]);
+    let (status, said) = h.control(&ids[2], "run_next").await;
+    assert_eq!((status, &said["position"]), (200, &json!(1)), "{said}");
+    assert_eq!(h.control(&ids[1], "run_next").await.0, 200);
+    assert_eq!(places(&h).await, [(c, false), (a, false), (b, false)]);
+    let (status, held) = h.control(&ids[1], "hold").await;
+    assert_eq!((status, &held["held"]), (200, &json!(true)), "{held}");
+    assert_eq!(held["queue_reason"], Value::Null);
+    assert_eq!(h.control(&ids[1], "hold").await.0, 200, "held already");
+    assert_eq!(places(&h).await, [(b, false), (None, true), (a, false)]);
+    let list = h.ok(Method::GET, &h.in_ws("items"), Value::Null).await;
+    assert_eq!(
+        (&list["running"], &list["max_running"]),
+        (&json!(1), &json!(1))
+    );
+    // The order and the hold outlive the daemon.
+    h.restart().await.spawn_recover_stale_runs();
+    h.until_state(busy["id"].as_str().unwrap(), "paused").await;
+    assert_eq!(places(&h).await, [(b, false), (None, true), (a, false)]);
+    let agent = h.agent_token().await;
+    for action in ["hold", "run_next"] {
+        let path = format!("/factory/items/{}/control", ids[0]);
+        let body = json!({ "action": action });
+        assert_eq!(h.send(&agent, Method::POST, &path, body).await.0, 403);
+        let (status, _) = h.control(busy["id"].as_str().unwrap(), action).await;
+        assert_eq!(status, 409, "{action} on a started item");
+    }
+    // `queue` puts a held one last, `run_next` first.
+    assert_eq!(h.control(&ids[1], "queue").await.0, 200);
+    assert_eq!(places(&h).await, [(b, false), (c, false), (a, false)]);
+    h.control(&ids[1], "hold").await;
+    assert_eq!(h.control(&ids[1], "run_next").await.0, 200);
+    assert_eq!(places(&h).await, [(c, false), (a, false), (b, false)]);
+    // They start in that order, and a held one does not.
+    h.control(&ids[2], "hold").await;
+    // (The daemon before the restart still has its turn of "busy".)
+    h.agent.permits.add_permits(2);
+    h.control(busy["id"].as_str().unwrap(), "stop").await;
+    h.until(&ids[0], "a run", |i| i["flow_run_id"].is_string())
+        .await;
+    assert_eq!(h.runs().await, ["a", "b", "busy"]);
+    assert_eq!(places(&h).await[2], (None, true));
+    // Over the limit by hand, and the counts say so.
+    assert_eq!(h.control(&ids[2], "resume").await.0, 200);
+    let body = json!({"request": "x", "repo_id": h.repo.id, "config": quick()});
+    let preview = h.ok(Method::POST, &h.in_ws("preview"), body).await;
+    assert_eq!(
+        (
+            &preview["running"],
+            &preview["max_running"],
+            &preview["starts"]
+        ),
+        (&json!(2), &json!(1), &json!("queued"))
+    );
+}
+
+#[tokio::test]
+async fn a_failed_run_is_retried_by_the_action_the_screen_sends() {
+    let h = Host::new().await;
+    let broken = |on| (h.agent.broken).store(on, std::sync::atomic::Ordering::Relaxed);
+    broken(true);
+    let item = h.create("x", json!({})).await;
+    let id = item["id"].as_str().unwrap();
+    let failed = h.until_state(id, "failed").await;
+    assert!(failed["flow_run_id"].is_string(), "{failed}");
+    assert!(failed["active_secs"].is_u64(), "{failed}");
+    broken(false);
+    let (status, said) = h.control(id, "retry").await;
+    assert_eq!(status, 200, "{said}");
+    h.agent.permits.add_permits(1);
+    let done = h.until_state(id, "done").await;
+    assert_eq!(done["flow_run_id"], failed["flow_run_id"], "the same run");
+}
+
 /// Under `target/`, since every session may write in the temp folders.
 #[tokio::test]
 async fn an_agent_can_work_in_a_registered_repository_outside_the_workspace() {
