@@ -5,11 +5,12 @@ import assert from 'node:assert/strict';
 import { deferred, loadSource } from './sourceHarness.ts';
 
 /** One browser: a stored ring, a channel and localStorage, shared by windows. */
+let pending = 0;
+const later = (fn: () => void): void => { pending++; setTimeout(() => { pending--; fn(); }, 0); };
 function browser() {
   const disk = new Map<string, unknown>(), local = new Map<string, string>();
   const channels: { onmessage: (() => void) | null; self: unknown }[] = [];
   const storageListeners: { win: object; fn: (e: unknown) => void }[] = [];
-  const later = (fn: () => void) => { setTimeout(fn, 0); };
   const db = {
     objectStoreNames: { contains: () => true },
     transaction: () => {
@@ -44,7 +45,8 @@ function browser() {
   };
   return { windowOf, disk };
 }
-const wait = () => new Promise((r) => setTimeout(r, 25));
+/** Until the fake disk and channel have nothing left to deliver, however busy the machine is. */
+const wait = async (): Promise<void> => { for (let quiet = 0; quiet < 3; quiet = pending ? 0 : quiet + 1) await new Promise((r) => setTimeout(r, 0)); };
 const texts = (clip: any) => Array.from(clip.entries, (e: any) => e.text);
 
 test('a copy in one window appears in the other, and the last window to copy erases nothing', async () => {
