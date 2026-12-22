@@ -31,6 +31,8 @@ mod settings;
 pub mod store;
 pub mod types;
 
+pub use place::search_home_for_tests;
+
 use std::sync::Arc;
 
 use axum::Router;

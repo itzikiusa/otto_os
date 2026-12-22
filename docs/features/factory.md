@@ -79,11 +79,16 @@ that does the work.
 
 - **A repository of the workspace**, wherever its folder is.
 - **Any other repository on this Mac.** The picker lists those of your other
-  workspaces and the ones it finds on disk; you can also paste an absolute or
-  `~` path there or in **Browse…**, and it says when the path does not exist,
-  is not allowed or is not in Git. Otto
-  adds a repository it does not know to this workspace. One that belongs to
-  another workspace stays there: only this item works in it.
+  workspaces and the Git folders it finds in your home folder, the folders of
+  your workspaces and beside repositories Otto knows, three levels deep. It
+  does not open Desktop, Documents, Downloads, Movies, Music, Pictures,
+  Public, iCloud or other volumes, which macOS asks you about: add one of
+  those in Settings to search it. Search takes words in any order
+  (`checkout gate`), the name first. You can also paste an absolute or `~`
+  path there or in **Browse…**, and it says when the path does not exist, is
+  not allowed or is not in Git. Picking a repository never adds it: a
+  start adds a repository Otto does not know to this workspace. One that
+  belongs to another workspace stays there.
 - **A folder outside Git.** Agents change its files directly, one at a time.
   There is no branch, diff or pull request, and "How it will run" says so
   before you start.

@@ -218,6 +218,11 @@ pub fn attachments_dir(service: &FlowsService) -> PathBuf {
     service.evidence.join(crate::service::WAITING_ITEMS)
 }
 
+/// Where the runs' own worktrees are.
+pub fn worktrees_dir(service: &FlowsService) -> &Path {
+    &service.worktrees
+}
+
 /// The run's time and token budgets as the engine applies them (`None` =
 /// none).
 pub fn budgets(config: &FlowPresetConfig) -> (Option<u64>, Option<u64>) {

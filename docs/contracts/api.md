@@ -8555,7 +8555,8 @@ agent's or MCP credential, which could otherwise approve its own work).
 | GET | `/workspaces/{wid}/factory/items` | Optional `state=active\|done\|all` (default `all`) and `limit` (default 200, max 500). Returns `{items: FactoryItemSummary[], running, max_running}` (the items that hold a slot now, which "start now" may take over the limit, and the limit): active items first, then items finished within the last 7 days, each group newest change first. |
 | POST | `/workspaces/{wid}/factory/items` | `CreateFactoryItemReq`: `request`, `repo_id` **or** `path` (see [Where an item works](#where-an-item-works)), and optionally `title`, `kind`, `depth`, `autonomy`, `base_branch`, `source`, `provider`, `model`, `start` and the set-up `flow_id`, `config`, `skills`, `links`, `instructions`, `attachments` (see [Flow and configuration](#an-items-flow-and-configuration)). The item starts, or waits in the [start queue](#the-start-queue), unless `start: false`. If the run cannot start, the item is stored as `failed` with `error` set; it can be changed and tried again. Body limit 28 MiB. Returns `201` and `FactoryItemDetail`. |
 | POST | `/workspaces/{wid}/factory/preview` | Workspace Editor. A create body; `request` may be empty and the place left out. Returns `FactoryPreview` `{flow, config, steps, team, limits, starts: "now"\|"queued", queue_reason, running, max_running, warnings}` and creates nothing. It resolves the configuration with the function the start uses, so `config` is what would run. `team` lists the roles the enabled steps use, with `source: "item"\|"flow"\|"workspace"\|"default"`; `limits.reasons` says why fewer agents would work at once than `parallel_agents`; `limits.worktrees` is 0 outside Git. |
-| GET | `/workspaces/{wid}/factory/repos` | Optional `q` (name or path, ignoring case) and `limit` (default 200, max 1000). Returns `{repos: FactoryRepo[], scanning: false, truncated, roots}`; see [the picker](#where-an-item-works). |
+| GET | `/workspaces/{wid}/factory/repos` | Optional `q` (name or path, ignoring case) and `limit` (default 200, max 1000). Returns `{repos: FactoryRepo[], scanning, truncated, roots, not_searched}`; see [the picker](#where-an-item-works). |
+| GET | `/workspaces/{wid}/factory/branches` | `path`: a folder on this Mac. Returns `BranchInfo[]` (the rows of `/repos/{id}/branches`, at most 2000) of the repository that holds it, without registering it. For an Editor, with the folder rules of a create and a preview (`403` with the reason for a folder with secrets, `400` for one that is missing or not in Git). Reads only: no fetch, no hooks. |
 | GET | `/workspaces/{wid}/factory/settings` | Returns `{settings, defaults, limits}`. `limits` is what is in force now (`running_items`, `max_running_items`, `queued_items`, `open_agents`, `max_linked_open`, `heavy_slots`, `free_disk_gb`, `min_free_disk_gb`, `ram_percent`), null where unknown. |
 | PUT | `/workspaces/{wid}/factory/settings` | Workspace Editor and a signed-in person (`403` for an agent's or MCP credential). A whole `FactorySettings`; a missing field gets its default. `400` for a value out of range, an unknown role or flow, or a folder that cannot be searched. Returns the same as GET, fills free slots, and sends `resource_changed` (kind `factory_settings`). |
 | GET | `/workspaces/{wid}/factory/runs` | Returns `{runs: [{run_id, title, flow_name, status, created_at, finished_at, root_session_id}]}`: the workspace's flow runs that no Factory item stands for, newest first, at most 200. |
@@ -8626,13 +8627,30 @@ name, one entry per folder:
 - `other_workspace`: registered in another workspace the caller can view.
   `id` is null: create with its `path`;
 - `disk`: Git work trees found on disk, only for a person who may browse
-  folders. The search covers the workspace folder, the parents of the
-  repositories above and `scan_roots`, three levels deep. It never follows
-  symlinks nor opens hidden folders, `node_modules`, `target`, `vendor`,
-  `Library` or a folder with secrets, stops after 2 seconds or 2000
-  repositories (`truncated`), and is kept for 60 seconds. Below `$HOME` it
-  leaves out Desktop, Documents, Downloads and the media folders unless
-  `scan_roots` names them, so macOS does not ask for access to them.
+  folders.
+
+`q` is words in any order: each one must be in the name or the path. Names
+that start with one come first, then names with all of them, then names with
+some, then paths.
+
+The search of the disk covers the workspace folder, the parents of the
+repositories above and `scan_roots`. For a person at this Mac it also covers
+the folders of the other workspaces they can open and the home folder. It
+goes three levels deep and not into a repository, never follows a symlink,
+and never opens a hidden folder, `node_modules`, `target`, `vendor`,
+`Library` and the like, a folder with secrets or Otto's own worktrees.
+Folders macOS asks about (Desktop, Documents, Downloads, Movies, Music,
+Pictures, Public, iCloud) and other volumes (network, removable) are left out
+unless `scan_roots` names them; `not_searched` lists those it met, `roots`
+the folders it searched.
+
+One search takes at most 8 seconds, 60,000 folders or 2,000 repositories, and
+its answer is kept. A picker gets that answer at once; when it is older than
+60 seconds a new search runs beside it and `scanning` is true: ask again. The
+first picker waits up to 1.2 seconds, then gets what is found so far.
+`scanning` always ends: a search that failed, hit a limit or hangs answers
+`scanning: false` with `truncated: true` (so does a list longer than
+`limit`).
 
 An agent's credential gets the `workspace` entries only.
 

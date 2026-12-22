@@ -408,10 +408,14 @@ export interface FactoryRepo {
 }
 export interface FactoryReposResp {
   repos: FactoryRepo[];
+  /** A search of this Mac still runs: ask again for the rest. */
   scanning: boolean;
+  /** Not everything: more match than `limit`, or the search was cut short. */
   truncated: boolean;
   /** The folders searched on this Mac. */
   roots: string[];
+  /** Folders macOS guards, searched only when the settings name them. */
+  not_searched: string[];
 }
 
 // ── How it will run ──────────────────────────────────────────────────────

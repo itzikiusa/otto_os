@@ -145,6 +145,19 @@ fn build(turn: &FlowTurn, second: Second) -> Value {
     }
 }
 
+/// The home folder every search here sees instead of the real one: a
+/// repository straight in it, and one in a folder macOS guards.
+fn home() -> &'static Path {
+    static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        let home = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+        git_repo(&home.join("solo"));
+        git_repo(&home.join("Documents/guarded"));
+        otto_factory::search_home_for_tests(home.clone());
+        home
+    })
+}
+
 struct Host {
     base: String,
     http: reqwest::Client,
@@ -207,6 +220,7 @@ impl Host {
     }
 
     async fn in_dir(temp: tempfile::TempDir) -> Self {
+        home();
         let dir = temp.path().canonicalize().unwrap();
         let pool = otto_state::open(&dir.join("f.db")).await.unwrap();
         let agent = Arc::new(Agent {
@@ -1045,9 +1059,44 @@ async fn the_picker_lists_this_workspace_the_others_and_the_disk() {
             entry("app", "workspace", true),
             entry("lib", "other_workspace", false),
             entry("app2", "disk", false),
+            entry("solo", "disk", false),
             entry("tool", "disk", false),
         ]
     );
+    let folder = |path: &Path| json!(path);
+    let roots = all["roots"].as_array().unwrap();
+    for root in [
+        &h.dir.join("ws"),
+        &h.dir.join("extra"),
+        &h.dir.join("other"),
+    ] {
+        assert!(roots.contains(&folder(root)), "{roots:?}");
+    }
+    assert!(roots.contains(&folder(home())), "{roots:?}");
+    assert_eq!(
+        all["not_searched"],
+        json!([folder(&home().join("Documents"))])
+    );
+    // A phone gets the folders around what is registered, not the home one.
+    let (_, phone) = h
+        .send(
+            &h.phone().await,
+            Method::GET,
+            &h.in_ws("repos"),
+            Value::Null,
+        )
+        .await;
+    assert!(!listed(&phone).contains(&entry("solo", "disk", false)));
+    assert!(listed(&phone).contains(&entry("app2", "disk", false)));
+    // Words in any order, the name before the path.
+    git_repo(&h.dir.join("extra/gate"));
+    git_repo(&h.dir.join("extra/checkout-gate"));
+    let words = async |q: &str| {
+        let path = h.in_ws(&format!("repos?q={q}"));
+        listed(&h.ok(Method::GET, &path, Value::Null).await)
+    };
+    assert_eq!(words("tool%20deep").await, [entry("tool", "disk", false)]);
+    assert_eq!(words("tool%20nowhere").await, []);
     assert!(all["repos"][0]["last_used_at"].is_string());
     assert_eq!(all["repos"][1]["workspace_name"], "Other");
     assert_eq!(all["scanning"], false);
@@ -1069,6 +1118,77 @@ async fn the_picker_lists_this_workspace_the_others_and_the_disk() {
         assert_eq!(listed(&got), [entry("app", "workspace", true)]);
         assert_eq!(got["roots"], json!([]));
     }
+}
+
+#[tokio::test]
+async fn branches_of_a_picked_folder_are_listed_without_registering_it() {
+    let h = Host::new().await;
+    let lib = h.dir.join("elsewhere/lib");
+    git_repo(&lib);
+    git(&lib, &["branch", "feature/x"]);
+    std::fs::create_dir_all(lib.join("src")).unwrap();
+    // Nothing its own configuration names is run.
+    let ran = h.dir.join("ran");
+    let run = format!("touch {}", ran.display());
+    git(&lib, &["config", "alias.branch", &format!("!{run}")]);
+    for key in [
+        "core.fsmonitor",
+        "core.pager",
+        "pager.branch",
+        "core.sshCommand",
+    ] {
+        git(&lib, &["config", key, &run]);
+    }
+    let ask = async |who: &str, path: &Path| {
+        let path = h.in_ws(&format!("branches?path={}", path.display()));
+        h.send(who, Method::GET, &path, Value::Null).await
+    };
+    let _ = std::fs::remove_file(&ran);
+    for folder in [lib.clone(), lib.join("src")] {
+        let (status, got) = ask(&h.me, &folder).await;
+        assert_eq!(status, 200, "{got}");
+        assert_eq!(
+            got,
+            json!([
+                {"name": "feature/x", "is_current": false, "upstream": null},
+                {"name": "main", "is_current": true, "upstream": null},
+            ])
+        );
+    }
+    assert!(
+        !ran.exists(),
+        "the repository's configuration ran a program"
+    );
+    let repos: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM repos")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(repos, 1, "only the harness's own");
+    // The rules of a create.
+    let secret = h.dir.join("elsewhere/.ssh");
+    git_repo(&secret);
+    otto_core::secret_paths::protect_dir_for_tests(&secret);
+    std::fs::create_dir_all(h.dir.join("elsewhere/plain")).unwrap();
+    for (folder, status, says) in [
+        (secret, 403, "holds credentials"),
+        (h.dir.join("elsewhere/gone"), 400, "no folder at"),
+        (h.dir.join("elsewhere/plain"), 400, "is not in Git"),
+        (PathBuf::from("/"), 403, "is not one project"),
+    ] {
+        let (got, said) = ask(&h.me, &folder).await;
+        assert_eq!(got, status, "{said}");
+        assert!(said["message"].as_str().unwrap().contains(says), "{said}");
+    }
+    let viewer = h
+        .user("viewer", Some(WorkspaceRole::Viewer), Capability::Edit)
+        .await;
+    let looker = h
+        .user("looker", Some(WorkspaceRole::Editor), Capability::View)
+        .await;
+    for who in [viewer, looker, h.agent_token().await] {
+        assert_eq!(ask(&who, &lib).await.0, 403);
+    }
+    assert_eq!(ask(&h.phone().await, &lib).await.0, 200, "as in a create");
 }
 
 #[tokio::test]
@@ -1260,7 +1380,8 @@ async fn an_item_whose_run_was_cleaned_up_settles_and_frees_its_slot() {
         let next = h.create("next", json!({})).await;
         let next = next["id"].as_str().unwrap();
         h.agent.permits.add_permits(1);
-        h.until_state(&id, "needs_you").await;
+        // The pump of the item that just ended may be the one to start it.
+        let item = h.until_state(&id, "needs_you").await;
         asks(false);
         assert_eq!(h.item(next).await["position"], 1, "it keeps its slot");
         // What Settings → Storage does; it tells nobody.

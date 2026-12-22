@@ -8,6 +8,7 @@ license.workspace = true
 axum.workspace = true
 base64.workspace = true
 chrono.workspace = true
+libc = "0.2.191"
 otto-core.workspace = true
 otto-flows.workspace = true
 otto-git.workspace = true
