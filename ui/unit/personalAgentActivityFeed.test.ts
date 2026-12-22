@@ -6,6 +6,8 @@ import {
   approvalConcernsFeed,
   mergeActivity,
 } from '../src/modules/personal-agents/activityFeed.ts';
+import { runStatus, sessionState } from '../src/lib/status.ts';
+import { componentFunctions } from './componentFunctions.ts';
 
 const item = (seq: number) => ({
   seq,
@@ -89,4 +91,22 @@ test('the daemon-side reset flag is honoured even without an epoch to compare', 
     [1],
   );
   assert.equal(after.seq, 1);
+});
+
+test('a session in the activity feed reads as its own row does', () => {
+  const rows: Record<string, object> = {
+    asking: { status: 'idle', kind: 'agent', provider: 'claude', status_source: 'turns', waiting: { kind: 'question', text: 'Ship it?' } },
+    resumable: { status: 'exited', kind: 'agent', provider: 'claude', provider_session_id: 'conv-1' },
+    screen: { status: 'idle', kind: 'agent', provider: 'agy', status_source: 'screen' },
+  };
+  const { sessionLabel } = componentFunctions(new URL('../src/modules/personal-agents/AgentActivity.svelte', import.meta.url), ['sessionLabel'], {
+    sessionState, runStatus, ws: { getAnySession: (id: string) => rows[id] ?? null },
+  });
+  assert.equal(sessionLabel('idle', 'asking'), 'Needs you');
+  assert.equal(sessionLabel('exited', 'resumable'), 'Suspended');
+  assert.equal(sessionLabel('idle', 'screen'), 'Quiet');
+  // A session this window has no row for: only the raw status is known.
+  assert.equal(sessionLabel('idle', 'unknown'), 'Idle');
+  assert.equal(sessionLabel('exited', 'unknown'), 'Ended');
+  assert.equal(sessionLabel('success', null), 'Succeeded');
 });
