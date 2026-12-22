@@ -80,7 +80,8 @@ const QUIET_PROBE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// A turn end reaches the transcript and Otto's hook together. A hook this much
 /// newer than the transcript's own turn mark is about a turn the file never
-/// got (`/clear` moved Claude to a new one), so its question is an old one.
+/// got (Claude moved to another one, e.g. with its own `/resume`), so its
+/// question is an old one.
 const QUESTION_HOOK_LAG: Duration = Duration::from_secs(10);
 
 /// A turn verdict and the moment it was true.
@@ -90,20 +91,41 @@ pub(super) struct TurnMark {
     pub at: Instant,
 }
 
-/// The per-session turn marks the agent hooks leave (see
+/// What the agent hooks said about one session.
+#[derive(Clone, Debug, Default)]
+pub(super) struct HookMarks {
+    pub turn: Option<TurnMark>,
+    /// Claude's session id since its last `/clear`, which starts a new
+    /// transcript. The row keeps the id it was started with.
+    pub cleared_to: Option<String>,
+}
+
+/// The per-session marks the agent hooks leave (see
 /// [`SessionManager::note_claude_hook`]); read by the status task.
-pub(super) type TurnMarks = Arc<DashMap<Id, TurnMark>>;
+pub(super) type TurnMarks = Arc<DashMap<Id, HookMarks>>;
 
 impl SessionManager {
     /// A Claude Code hook for `id` arrived (`/ingest/claude`):
     /// `UserPromptSubmit` opens a turn, `Stop` closes it. Other events say
     /// nothing about the turn boundary (`PostToolUse` can land after `Stop`
-    /// on the wire, `Notification` is mid-turn) and are ignored.
-    pub fn note_claude_hook(&self, id: &Id, event: &str) {
+    /// on the wire, `Notification` is mid-turn) and are ignored, except the
+    /// `SessionStart` of a `/clear`, which names the new transcript. Any other
+    /// `SessionStart` may come from a `claude` the agent itself ran: it
+    /// inherits the ingest token.
+    pub fn note_claude_hook(&self, id: &Id, payload: &serde_json::Value) {
+        let field = |key: &str| payload[key].as_str().unwrap_or_default();
+        let event = field("hook_event_name");
         if let Some(open) = claude_hook_turn(event) {
-            let at = Instant::now();
-            self.turn_marks.insert(id.clone(), TurnMark { open, at });
+            self.note_turn(id, open);
+        } else if event == "SessionStart" && field("source") == "clear" {
+            let to = field("session_id").to_string();
+            self.turn_marks.entry(id.clone()).or_default().cleared_to = Some(to);
         }
+    }
+
+    fn note_turn(&self, id: &Id, open: bool) {
+        let at = Instant::now();
+        self.turn_marks.entry(id.clone()).or_default().turn = Some(TurnMark { open, at });
     }
 
     /// A Codex `notify` payload for `id` arrived (`/ingest/codex`):
@@ -111,9 +133,7 @@ impl SessionManager {
     /// notify, so the next input or the rollout re-opens it.
     pub fn note_codex_notify(&self, id: &Id, kind: &str) {
         if kind == "agent-turn-complete" {
-            let at = Instant::now();
-            let mark = TurnMark { open: false, at };
-            self.turn_marks.insert(id.clone(), mark);
+            self.note_turn(id, false);
         }
     }
 }
@@ -336,6 +356,33 @@ impl TranscriptProbe {
         }
     }
 
+    /// Catch up with the agent's hooks before a [`Self::mark`].
+    fn heed(&mut self, hooks: &HookMarks, now: Instant) {
+        if let Some(to) = &hooks.cleared_to {
+            if self.session.provider_session_id.as_ref() != Some(to) {
+                self.session.provider_session_id = Some(to.clone());
+                self.forget_file();
+                self.next_locate = now;
+            }
+        }
+        // The new file appears with the first prompt: a turn mark newer than
+        // the last lookup is worth another one before [`LOCATE_RETRY`] is up.
+        let moved = |t: TurnMark| t.at + LOCATE_RETRY > self.next_locate;
+        if self.path.is_none() && hooks.turn.is_some_and(moved) {
+            self.next_locate = now;
+        }
+    }
+
+    fn forget_file(&mut self) {
+        self.path = None;
+        self.mtime = None;
+        self.file_len = 0;
+        self.offset = 0;
+        self.mark = None;
+        self.question = None;
+        self.last_probe = None;
+    }
+
     async fn mark(&mut self, pty_moved: bool, now: Instant) -> Option<TurnMark> {
         if self.path.is_none() {
             if now < self.next_locate {
@@ -406,16 +453,8 @@ impl TranscriptProbe {
         .ok()
         .flatten();
         let Some((mtime, len, next_offset, tail, incremental)) = probe else {
-            // Gone (a `/clear` rotates claude's file): locate again later.
-            (
-                self.path,
-                self.mtime,
-                self.file_len,
-                self.offset,
-                self.mark,
-                self.question,
-                self.last_probe,
-            ) = (None, None, 0, 0, None, None, None);
+            // Gone: locate again later.
+            self.forget_file();
             return None;
         };
         self.mtime = Some(mtime);
@@ -602,11 +641,16 @@ impl StatusClassifier {
         } else {
             self.screen.quiet_tick();
         }
+        let hooks = self.marks.get(&self.id).map(|m| m.clone());
+        let hooks = hooks.unwrap_or_default();
         let transcript = match self.transcript.as_mut() {
-            Some(p) => p.mark(pty_moved, now).await,
+            Some(p) => {
+                p.heed(&hooks, now);
+                p.mark(pty_moved, now).await
+            }
             None => None,
         };
-        let hook = self.marks.get(&self.id).map(|m| *m.value());
+        let hook = hooks.turn;
         let spent = self.spent_open;
         let mark = newer(hook, transcript).filter(|m| !(m.open && Some(m.at) == spent));
         let quiet_for = last_out.elapsed();
@@ -1033,7 +1077,7 @@ mod tests {
         };
         assert!(question_is_current(None, asked), "a restart: no hook yet");
         assert!(question_is_current(stop(Duration::from_secs(1)), asked));
-        // `/clear` moved Claude to a new file: later turns never reach this one.
+        // Claude moved to another file: later turns never reach this one.
         assert!(!question_is_current(stop(QUESTION_HOOK_LAG), asked));
     }
 

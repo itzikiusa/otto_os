@@ -2725,6 +2725,19 @@ async fn status_task_reports_prompt_edges_even_while_idle() {
     wait_child_exit_and_settle(&handle).await;
 }
 
+/// The transcript of one closed Claude turn that ends in `reply`.
+fn claude_turn(reply: &str) -> String {
+    let line = |role: &str, text: &str, stop: Option<&str>| {
+        serde_json::json!({"type": role, "message": {"role": role, "stop_reason": stop,
+            "content": [{"type": "text", "text": text}]}})
+    };
+    let (ask, reply) = (
+        line("user", "go", None),
+        line("assistant", reply, Some("end_turn")),
+    );
+    format!("{ask}\n{reply}\n")
+}
+
 /// A Claude session whose transcript holds one closed turn that ends in
 /// `reply`, as a live PTY running `script`.
 async fn start_after_reply(
@@ -2737,15 +2750,7 @@ async fn start_after_reply(
 ) -> Arc<PtyHandle> {
     let psid = row.provider_session_id.as_deref().unwrap();
     let path = dir.join(format!("{psid}.jsonl"));
-    let line = |role: &str, text: &str, stop: Option<&str>| {
-        serde_json::json!({"type": role, "message": {"role": role, "stop_reason": stop,
-            "content": [{"type": "text", "text": text}]}})
-    };
-    let (ask, reply) = (
-        line("user", "go", None),
-        line("assistant", reply, Some("end_turn")),
-    );
-    std::fs::write(&path, format!("{ask}\n{reply}\n")).unwrap();
+    std::fs::write(&path, claude_turn(reply)).unwrap();
     repo.set_transcript_path(&row.id, &path.to_string_lossy())
         .await
         .unwrap();
@@ -2804,12 +2809,62 @@ async fn status_task_reports_a_closing_question_until_the_next_turn() {
         None
     );
 
-    mgr.note_claude_hook(&id, "UserPromptSubmit");
+    mgr.note_claude_hook(
+        &id,
+        &serde_json::json!({"hook_event_name": "UserPromptSubmit"}),
+    );
     assert_eq!(
         next_attention(&mut events, soon).await,
         edge("question_closed", None)
     );
     assert_eq!(mgr.waiting(&id), None);
+    handle.write(b"\r").unwrap();
+    wait_child_exit_and_settle(&handle).await;
+}
+
+/// `/clear` moves Claude to a new transcript: the question in the old one is
+/// gone at once, and the next one is read from the new file.
+#[tokio::test]
+async fn a_cleared_claude_session_asks_from_its_new_transcript() {
+    let (mut mgr, repo, ws, user) = test_manager().await;
+    let dir = tempfile::tempdir().unwrap();
+    let profiles = otto_state::provider_accounts::ProviderAccountsRepo::new(repo.pool());
+    Arc::get_mut(&mut mgr).unwrap().provider_accounts = Some((profiles, dir.path().to_owned()));
+    let id = seed_session(&repo, &ws, &user, Some("sid-old")).await;
+    let mut row = repo.get(&id).await.unwrap();
+    row.meta = serde_json::json!({ "account_id": "acct" });
+    let mut events = mgr.events.subscribe();
+    let script = "echo ready; read -r _end";
+    let handle = start_after_reply(&mgr, &repo, &row, dir.path(), "Red or blue?", script).await;
+    let hook = |event: &str, source: &str, session: &str| {
+        let payload =
+            serde_json::json!({"hook_event_name": event, "source": source, "session_id": session});
+        mgr.note_claude_hook(&id, &payload);
+    };
+    let edge = |reason: &str, text: Option<&str>| Some((reason.into(), text.map(String::from)));
+    let soon = Duration::from_secs(10);
+    let open = next_attention(&mut events, soon).await;
+    assert_eq!(open, edge("question_open", Some("Red or blue?")));
+
+    // A `claude` the agent ran itself: not this session's conversation.
+    hook("SessionStart", "startup", "sid-nested");
+    assert_eq!(
+        next_attention(&mut events, Duration::from_secs(5)).await,
+        None
+    );
+    hook("SessionStart", "clear", "sid-new");
+    let closed = next_attention(&mut events, soon).await;
+    assert_eq!(closed, edge("question_closed", None));
+
+    // The new file appears only now, after a lookup already missed it.
+    let cwd = std::fs::canonicalize(&row.cwd).unwrap();
+    let project = otto_transcript::roots::encode_cwd(&cwd.to_string_lossy());
+    let project = dir.path().join("acct/projects").join(project);
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("sid-new.jsonl"), claude_turn("Ship it?")).unwrap();
+    hook("Stop", "", "sid-new");
+    let open = next_attention(&mut events, soon).await;
+    assert_eq!(open, edge("question_open", Some("Ship it?")));
     handle.write(b"\r").unwrap();
     wait_child_exit_and_settle(&handle).await;
 }
