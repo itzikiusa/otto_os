@@ -16,10 +16,13 @@ export interface FollowedCluster {
   readonly rows: readonly unknown[];
   readonly rowsLoading: boolean;
   readonly rowsLoadedAt: number | null;
+  /** Set when the last table read failed. */
+  readonly rowsError: string;
   readonly lastLoadMs: number;
   readonly namespacesReadAt: number;
   loadResources(quiet: boolean): Promise<unknown>;
   loadNamespaces(quiet: boolean): Promise<boolean>;
+  /** Null when the cluster could not be asked. */
   loadCapabilities(id: string, refresh: boolean, quiet: boolean): Promise<unknown>;
 }
 
@@ -35,8 +38,9 @@ export function followCluster(k: FollowedCluster): { stop(): void } {
     // the k9s terminal covers the table: nobody can see the rows.
     pollWhileVisible(
       async () => {
-        if (!k.clusterId || k.rowsLoading || k.k9sSessionId) return;
+        if (!k.clusterId || k.rowsLoading || k.k9sSessionId) return true;
         await k.loadResources(true);
+        return !k.rowsError;
       },
       {
         get ms() {
@@ -51,7 +55,7 @@ export function followCluster(k: FollowedCluster): { stop(): void } {
       immediate: overdue(k.namespacesReadAt, NAMESPACES_MS),
       lane: 'bg',
     }),
-    pollWhileVisible(async () => void (k.clusterId && (await k.loadCapabilities(k.clusterId, true, true))), {
+    pollWhileVisible(async () => !k.clusterId || (await k.loadCapabilities(k.clusterId, true, true)) !== null, {
       ms: CAPABILITIES_MS,
       immediate: false,
     }),
