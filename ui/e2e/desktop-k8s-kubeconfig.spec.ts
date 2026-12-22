@@ -187,7 +187,7 @@ test('kubeconfig refresh blocks incomplete EKS metadata and pasted files', async
   await action(page, 'Pasted cluster').click();
   await expect(page.getByRole('menuitem', { name: 'Edit…' })).toBeVisible();
   await expect(item(page)).toHaveCount(0);
-  expect(calls).toEqual({ reads: 0, writes: [], failures: 0, unexpected: [] });
+  expect(calls).toEqual({ reads: 0, readsDown: false, writes: [], failures: 0, unexpected: [] });
 });
 
 test('kubeconfig action stays hidden without configure permission', async ({ page }) => {
@@ -198,7 +198,7 @@ test('kubeconfig action stays hidden without configure permission', async ({ pag
     await expect(item(page)).toHaveCount(0);
     await page.keyboard.press('Escape');
   }
-  expect(calls).toEqual({ reads: 0, writes: [], failures: 0, unexpected: [] });
+  expect(calls).toEqual({ reads: 0, readsDown: false, writes: [], failures: 0, unexpected: [] });
 });
 
 test('kubeconfig target change retires pending capabilities without affecting sibling rows', async ({ page }) => {
@@ -248,7 +248,7 @@ test('kubeconfig menu still opens the saved cluster’s access rules on demand',
   await expect(dialog.getByRole('combobox', { name: 'Access mode' })).toHaveValue('enforced');
   await page.keyboard.press('Escape');
   await expect(dialog).toBeHidden();
-  expect(calls).toEqual({ reads: 0, writes: [], failures: 0, unexpected: [] });
+  expect(calls).toEqual({ reads: 0, readsDown: false, writes: [], failures: 0, unexpected: [] });
 });
 
 test('kubeconfig file conflict reloads the newer context without replaying the rejected save', async ({ page }) => {

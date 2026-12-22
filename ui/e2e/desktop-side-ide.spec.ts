@@ -90,8 +90,12 @@ test('explorer pane header, hide / show, ⌘B, width key; agent Detail pane', as
   await expect(page.getByTestId('show-list-pane')).toBeVisible();
   await page.getByTestId('show-list-pane').click();
   await expect(tree(page)).toBeVisible();
-  // ⌘B (the IDE's standard keymap) toggles the same pane, and it is remembered.
+  // With the caret in the code ⌘B is the editor's (Go to Definition): the pane
+  // stays. From the page it toggles that pane, and it is remembered.
   await page.locator('.ide-editor-area .cm-content').first().click();
+  await page.keyboard.press('Meta+b');
+  await row(page, 'app/main.go').focus();
+  await expect(tree(page)).toBeVisible();
   await page.keyboard.press('Meta+b');
   await expect(tree(page)).toBeHidden();
   await expect.poll(() => page.evaluate(() => localStorage.getItem('otto.pane.ide.list.hidden'))).toBe('1');
