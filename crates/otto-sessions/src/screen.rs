@@ -190,11 +190,11 @@ pub fn closing_question(family: &str, rows: &[String]) -> Option<String> {
             "opencode" => r.starts_with('▣'),
             _ => false,
         };
-        !(r.is_empty() || is_rule(r) || status)
+        !(r.is_empty() || is_bare_rule(r) || status)
     })?;
     let above = rows[..last]
         .iter()
-        .rposition(|r| r.is_empty() || is_rule(r))?;
+        .rposition(|r| r.is_empty() || is_bare_rule(r))?;
     let paragraph = &rows[above + 1..=last];
     if paragraph
         .iter()
@@ -218,8 +218,8 @@ fn composer_top(family: &str, rows: &[&str]) -> Option<usize> {
         // `>` between two rules of one width (the rule above a prompt in the
         // conversation is shorter).
         "agy" => {
-            let bottom = rows.iter().rposition(|r| is_rule(r))?;
-            let top = rows[..bottom].iter().rposition(|r| is_rule(r))?;
+            let bottom = rows.iter().rposition(|r| is_bare_rule(r))?;
+            let top = rows[..bottom].iter().rposition(|r| is_bare_rule(r))?;
             (rows[top] == rows[bottom] && rows[top + 1].starts_with('>')).then_some(top)
         }
         // `│ ❯ … │` in a box.
@@ -240,8 +240,8 @@ fn composer_top(family: &str, rows: &[&str]) -> Option<usize> {
     }
 }
 
-/// A horizontal line across the screen.
-fn is_rule(row: &str) -> bool {
+/// A horizontal line across the screen and nothing else (see [`is_rule`]).
+fn is_bare_rule(row: &str) -> bool {
     row.starts_with("────────") && row.chars().all(|c| c == '─')
 }
 
