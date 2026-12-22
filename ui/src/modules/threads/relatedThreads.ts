@@ -14,6 +14,8 @@ export interface RelatedSource {
   provider: string;
   /** Runtime status (`working`, `idle`, `awaiting_permission`, `closed`…) or a terminal session's. */
   status: string;
+  /** How its last turn ended (`last_turn_status`), when known. */
+  outcome?: string | null;
 }
 
 export interface RelatedRow extends RelatedSource {
@@ -48,8 +50,13 @@ export function relatedRows(
   return out;
 }
 
+const AT_REST: ReadonlySet<string> = new Set(['idle', 'ready', 'dormant', 'closed']);
+
 /** The status in words, for the row and its dot (`data-status`). */
-export function relatedStatus(status: string): { tone: 'live' | 'ask' | 'idle' | 'off'; text: string } {
+export function relatedStatus(status: string, outcome?: string | null): { tone: 'live' | 'ask' | 'idle' | 'off'; text: string } {
+  // At rest, asleep or closed: how its work ended.
+  if (outcome === 'completed' && AT_REST.has(status)) return { tone: 'idle', text: 'Done' };
+  if (outcome === 'failed' && AT_REST.has(status)) return { tone: 'off', text: 'Failed' };
   switch (status) {
     case 'working':
     case 'starting':
