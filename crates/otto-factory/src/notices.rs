@@ -6,18 +6,39 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use otto_core::domain::{Notice, NoticeAction, NoticeKind, NoticeSeverity};
+use otto_core::domain::{
+    Capability, Feature, Notice, NoticeAction, NoticeKind, NoticeSeverity, WorkspaceRole,
+};
 use otto_core::event::Event;
-use otto_core::{Id, Result};
+use otto_core::{Error, Id, Result};
 use otto_flows::types::RunStatus;
-use otto_state::{NewNotice, NoticeAccess, NotificationsRepo};
+use otto_state::{GrantsRepo, NewNotice, NoticeAccess, NotificationsRepo, UsersRepo};
 
 use crate::service::Factory;
 use crate::store::ItemRow;
 use crate::types::{FactoryState, GateKind, GateStatus};
 
-/// The last notice-worthy status seen of each run without an item.
-pub(crate) type SeenRuns = Mutex<HashMap<Id, RunStatus>>;
+/// The last notice-worthy status seen of each run without an item. Only a
+/// shortcut past [`Factory::current`], so it is emptied when it is full.
+#[derive(Default)]
+pub(crate) struct SeenRuns(Mutex<HashMap<Id, RunStatus>>);
+
+const SEEN: usize = 512;
+
+impl SeenRuns {
+    /// Note `status`; what it was before, if known.
+    fn see(&self, run: &Id, status: RunStatus) -> Option<RunStatus> {
+        let mut seen = self.0.lock().unwrap();
+        if seen.len() >= SEEN && !seen.contains_key(run) {
+            seen.clear();
+        }
+        seen.insert(run.clone(), status)
+    }
+
+    fn forget(&self, run: &Id) {
+        self.0.lock().unwrap().remove(run);
+    }
+}
 
 /// What a notice is about.
 struct About<'a> {
@@ -49,6 +70,16 @@ fn need(gate: Option<GateKind>) -> &'static str {
         Some(GateKind::OpenPr) => "It is ready for a pull request.",
         Some(GateKind::Resume) => "It is paused. Resume it to go on.",
         _ => "It waits for you.",
+    }
+}
+
+/// The workspace's start queue as a whole.
+fn of_queue<'a>(workspace: &'a Id, owner: &'a Id) -> About<'a> {
+    About {
+        key: format!("factory:queue:{workspace}"),
+        route: "factory".into(),
+        workspace,
+        owner,
     }
 }
 
@@ -112,10 +143,10 @@ impl Factory {
         };
         let failed = row.status == RunStatus::Failed;
         if !failed && row.status != RunStatus::WaitingInput {
-            self.seen_runs.lock().unwrap().remove(run);
+            self.seen_runs.forget(run);
             return self.withdraw(&about).await;
         }
-        let seen = (self.seen_runs.lock().unwrap()).insert(run.clone(), row.status);
+        let seen = self.seen_runs.see(run, row.status);
         let (severity, title, body) = if failed {
             let title = format!("Flow run “{}” failed", row.title);
             let body = "Open it to see why and to try again.";
@@ -138,6 +169,46 @@ impl Factory {
         self.notices().by_source_key(&about.key, about.owner).await
     }
 
+    /// Starts of the workspace's items fail whatever the item: tell the
+    /// person whose item met it first.
+    pub(crate) async fn tell_hold(&self, item: &ItemRow) {
+        let about = of_queue(&item.workspace_id, &item.created_by);
+        let title = "Factory work is waiting".to_string();
+        let body = "Otto could not start the next item. It keeps trying; open Factory to see why.";
+        match self.post(about, NoticeSeverity::Warn, title, body).await {
+            Ok(()) => self.holds.told(&item.workspace_id, &item.created_by),
+            Err(error) => tracing::warn!(item = %item.id, %error, "a Factory notice"),
+        }
+    }
+
+    pub(crate) async fn untell_hold(&self, wid: &Id, user: &Id) {
+        if let Err(error) = self.withdraw(&of_queue(wid, user)).await {
+            tracing::warn!(%wid, %error, "a Factory notice");
+        }
+    }
+
+    /// Whether `about`'s person may still open it: they may have left the
+    /// workspace, or lost Agents, since they asked for the work.
+    async fn may_see(&self, about: &About<'_>) -> Result<bool> {
+        let user = match UsersRepo::new(self.ctx.pool()).get(about.owner).await {
+            Err(Error::NotFound(_)) => return Ok(false),
+            user => user?,
+        };
+        let roles = self.ctx.flows_ctx().roles();
+        if user.disabled
+            || (roles
+                .check(&user, about.workspace, WorkspaceRole::Viewer)
+                .await)
+                .is_err()
+        {
+            return Ok(false);
+        }
+        let agents = GrantsRepo::new(self.ctx.pool())
+            .capability_of(&user, Feature::Agents)
+            .await?;
+        Ok(user.is_root || agents >= Capability::View)
+    }
+
     async fn post(
         &self,
         about: About<'_>,
@@ -145,6 +216,9 @@ impl Factory {
         title: String,
         body: &str,
     ) -> Result<()> {
+        if !self.may_see(&about).await? {
+            return Ok(());
+        }
         let user_id = Some(about.owner.clone());
         let new = NewNotice {
             kind: NoticeKind::System,
@@ -186,5 +260,24 @@ impl Factory {
     fn notices_changed(&self, owner: &Id) {
         let user_id = owner.clone();
         let _ = (self.ctx.events()).send(Event::NotificationsChanged { user_id });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_runs_seen_are_bounded() {
+        let seen = SeenRuns::default();
+        for n in 0..SEEN * 3 {
+            assert_eq!(seen.see(&format!("run-{n}"), RunStatus::Failed), None);
+        }
+        assert!(seen.0.lock().unwrap().len() <= SEEN);
+        let last = format!("run-{}", SEEN * 3 - 1);
+        let before = seen.see(&last, RunStatus::WaitingInput);
+        assert_eq!(before, Some(RunStatus::Failed));
+        seen.forget(&last);
+        assert_eq!(seen.see(&last, RunStatus::Failed), None);
     }
 }

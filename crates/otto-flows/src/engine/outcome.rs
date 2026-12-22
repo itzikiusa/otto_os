@@ -279,9 +279,8 @@ fn markdown(snap: &FlowRunSnapshot, o: &FlowOutcome) -> String {
     let done: Vec<_> = o.tasks.iter().filter(|t| t.state == "integrated").collect();
     let _ = writeln!(
         md,
-        "### Finished ({} of {} tasks integrated)",
-        done.len(),
-        o.tasks.len()
+        "### Finished ({})",
+        integrated(done.len(), o.tasks.len())
     );
     for t in &done {
         let _ = writeln!(md, "- {}. {}", t.seq, t.title);
@@ -342,6 +341,12 @@ fn markdown(snap: &FlowRunSnapshot, o: &FlowOutcome) -> String {
         }
     }
     md
+}
+
+/// "1 of 1 task integrated".
+fn integrated(done: usize, all: usize) -> String {
+    let s = if all == 1 { "" } else { "s" };
+    format!("{done} of {all} task{s} integrated")
 }
 
 /// Where an own-branch run's integrated work is: its branch; `None` (a
@@ -510,6 +515,12 @@ mod where_tests {
     }
 
     #[test]
+    fn one_task_is_not_tasks() {
+        assert_eq!(integrated(1, 1), "1 of 1 task integrated");
+        assert_eq!(integrated(0, 2), "0 of 2 tasks integrated");
+    }
+
+    #[test]
     fn an_own_branch_run_names_its_branch_and_worktree() {
         assert_eq!(
             kept_in(Some("otto/flow-1")),
@@ -552,17 +563,13 @@ pub fn plain_reason(reason: &str) -> String {
         "not found: ",
         "internal: ",
     ];
-    // In front, and after the step an older run named ("Build · task: ").
-    let mut text = reason.trim().to_string();
-    while let Some(rest) = CLASSES.iter().find_map(|c| text.strip_prefix(c)) {
-        text = rest.to_string();
+    // In front, and after what a layer put before it ("Parked: ", the step
+    // an older run named: "Build · task: ").
+    let mut text = format!(": {}", reason.trim());
+    while let Some(class) = CLASSES.iter().find(|c| text.contains(&format!(": {c}"))) {
+        text = text.replace(&format!(": {class}"), ": ");
     }
-    if let Some((step, rest)) = text.split_once(": ")
-        && step.contains(" · ")
-        && let Some(why) = CLASSES.iter().find_map(|c| rest.strip_prefix(c))
-    {
-        text = format!("{step}: {why}");
-    }
+    let text = text.split_off(2);
     if text.contains("did not return the requested JSON report") {
         return "An agent finished without the report Otto asked for, also when asked again. \
                 Continue runs this step once more."
@@ -589,6 +596,13 @@ mod plain_reason_tests {
             plain_reason("upstream: Build · Add the gate: upstream: the task broke"),
             "Build · Add the gate: the task broke"
         );
+        for raw in [
+            "Parked: conflict: the branch moved",
+            "Parked: upstream: conflict: the branch moved",
+        ] {
+            assert_eq!(plain_reason(raw), "Parked: the branch moved");
+        }
+        assert_eq!(plain_reason("A conflict: twice"), "A conflict: twice");
         assert_eq!(plain_reason("Paused by you"), "Paused by you");
         assert_eq!(plain_reason(""), "");
         let report =

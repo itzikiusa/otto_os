@@ -195,6 +195,14 @@ impl CreateAutoApproveReq {
 }
 
 impl UpdateAutoApproveReq {
+    /// Asks for nothing but the rule's end.
+    pub fn only_turns_off(&self) -> bool {
+        self.enabled == Some(false)
+            && self.name.is_none()
+            && self.note.is_none()
+            && self.allow_irreversible.is_none()
+    }
+
     pub fn validate(self, cur: &McpAutoApproveRule) -> Result<AutoApproveRulePatch, Error> {
         let allow_irreversible = match self.allow_irreversible {
             Some(true) if cur.target_kind == TARGET_CATEGORY => {

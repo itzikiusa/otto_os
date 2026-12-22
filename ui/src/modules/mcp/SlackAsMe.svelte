@@ -19,6 +19,8 @@
     accounts: SlackMeTeam[] | null;
     accountsError: string | null;
     onretry: () => void;
+    /** Not an MCP admin (or saving): nothing new is allowed. Taking your own
+     *  account back stays possible. */
     disabled: boolean;
     reload: () => Promise<void>;
   }
@@ -37,7 +39,7 @@
 
   async function change(rule: McpAutoApproveRef | undefined, account?: SlackMeTeam): Promise<void> {
     const me = auth.me?.id;
-    if (busy || disabled) return;
+    if (busy || (disabled && !rule)) return;
     busy = true;
     try {
       if (rule) await mcpCpExtraApi.deleteAutoApprove(rule.id);
@@ -73,7 +75,7 @@
           <strong>{title}</strong>
           <span class="hint">{noun} as {account.user} in {account.team}, in every channel and direct message, from every workspace.</span>
         </span>
-        <Switch checked={!!rule} disabled={disabled || busy} label={title} onchange={() => void change(rule, account)} />
+        <Switch checked={!!rule} disabled={(disabled && !rule) || busy} label={title} onchange={() => void change(rule, account)} />
       </label>
     {:else}
       <div class="sender">
@@ -90,7 +92,7 @@
         <strong>{rule.name}</strong>
         <span class="hint">{accounts ? 'This Slack account is no longer connected. ' : ''}Turn this off to remove the permission.</span>
       </span>
-      <Switch checked disabled={disabled || busy} label={rule.name} onchange={() => void change(rule)} />
+      <Switch checked disabled={busy} label={rule.name} onchange={() => void change(rule)} />
     </label>
   {/each}
   <p class="hint">Uploading files, and marking messages read or unread, always ask. A personal agent’s own rules still apply.</p>

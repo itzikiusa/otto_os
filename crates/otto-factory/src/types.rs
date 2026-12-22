@@ -400,6 +400,8 @@ pub struct FactoryTask {
     pub status: String,
     /// Times an agent built it (1 = the first try, 0 = not started).
     pub attempt: u32,
+    /// The most `attempt` can reach; null once the task is over.
+    pub max_attempts: Option<u32>,
     /// Why it was built again the last time.
     pub retry_reason: Option<String>,
 }

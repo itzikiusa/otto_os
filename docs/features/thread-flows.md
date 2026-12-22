@@ -885,7 +885,7 @@ activity and still consumes its active-time allowance.
   decide with `PATCH /thread-flows/{run_id}/checks/{cid}`), evidence files
   (`GET /thread-flows/{run_id}/checks/{cid}/evidence/{round}/{name}`), the
   pull request (`POST /thread-flows/{run_id}/pull-request`, previewed with
-  `dry_run`), finding reports and transitions, and heavy-lock acquire,
+  `dry_run`; only a signed-in person opens it), finding reports and transitions, and heavy-lock acquire,
   release and status. Snapshots carry the run's `checks`.
   [Thread Flows REST contract](../contracts/api.md#thread-flows)
 - **WebSocket** publishes `thread_flow_updated` on `/ws/events` after the row and
@@ -898,7 +898,9 @@ activity and still consumes its active-time allowance.
   governed write tools are `otto.start_thread_flow`, `otto.control_thread_flow`,
   `otto.answer_flow_question`, `otto.update_flow_task`,
   `otto.update_flow_check` (add, edit or decide on a check) and
-  `otto.report_flow_finding`. A flow's verifier runs an API check's requests
+  `otto.report_flow_finding`. Only a person steers a run or settles what it
+  asks: the control, answer and check-decision routes refuse an agent, and
+  those tools always ask you first. A flow's verifier runs an API check's requests
   with `otto.run_flow_api_check` (its own run's checks only, loopback only). A Security Review's threads send their test cases with `otto.security_run_cases` (their own run only; Otto sends within the confirmed set-up). Workspace-pinned tokens supply the workspace
   constraint on run-ID calls.
   [Thread Flows REST and MCP contract](../contracts/api.md#thread-flows) · [MCP Control Plane](./mcp-control-plane.md)

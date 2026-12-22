@@ -59,7 +59,11 @@ async function person(page: Page, teams: [id: string, name: string][]) {
   const invoke = async (args: object, tool = POST) => json(await agent.post(`${base}/api/v1/mcp/otto-tools/invoke`, {
     data: { tool, arguments: { workspace_id: ws, text: 'Daily update: three reviews are waiting.', thread_ts: 'invalid', ...args } } }));
   const done = async () => { await Promise.all([root, me, agent].map((c: APIRequestContext) => c.dispose())); };
-  return { base, me, invoke, done };
+  /** Their MCP role changes after they granted something. */
+  const mcp = async (capability: string) => {
+    await json(await root.put(`${base}/api/v1/users/${user.id}/grants`, { data: { grants: [{ feature: 'mcp', capability }, { feature: 'channels', capability: 'admin' }] } }));
+  };
+  return { base, me, invoke, mcp, done };
 }
 
 async function openTool(page: Page, tool = POST) {
@@ -165,6 +169,27 @@ test('a waiting request offers the same choice and still waits for its own decis
   // Reactions, uploads and read markers were not part of it.
   expect((await invoke({ as: 'me', channel: 'C00000001', ts: 'invalid', name: 'eyes' }, 'otto.slack_react')).decision).toBe('pending_approval');
   expect((await invoke({ channel: 'C00000001', ts: '1730800000.000200' }, 'otto.slack_mark_unread')).decision).toBe('pending_approval');
+  await done();
+});
+
+test('no longer an MCP admin: your own permission can be taken back, not given again', async ({ page }) => {
+  const { invoke, mcp, done } = await person(page, [['T00000001', 'Acme']]);
+  const dm = { as: 'user', channel: 'D00000001' };
+  let dialog = await openTool(page);
+  const asYou = () => dialog.getByRole('switch', { name: 'As you: send without asking' });
+  await asYou().click();
+  await page.getByRole('dialog', { name: 'Let agents send as you without asking?' }).getByRole('button', { name: 'Send without asking' }).click();
+  await expect(asYou()).toHaveAttribute('aria-checked', 'true');
+  await mcp('view');
+  await page.reload();
+  dialog = await openTool(page);
+  await expect(asYou()).toHaveAttribute('aria-checked', 'true');
+  await expect(dialog.getByRole('switch', { name: 'As the bot: send without asking' })).toBeDisabled();
+  await asYou().click();
+  await expect(asYou()).toHaveAttribute('aria-checked', 'false');
+  await expect(asYou()).toBeDisabled();
+  await mcp('admin');
+  expect((await invoke(dm)).decision).toBe('pending_approval');
   await done();
 });
 

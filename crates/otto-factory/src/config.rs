@@ -118,6 +118,9 @@ pub struct Choices {
     pub model: Option<String>,
     pub flow_id: Option<String>,
     pub config: Option<Value>,
+    /// An agent wrote `config`, or the item starts for one: the workspace's
+    /// limits hold over it.
+    pub by_agent: bool,
 }
 
 impl Choices {
@@ -134,6 +137,7 @@ impl Choices {
             autonomy: autonomy_patch(self.autonomy),
             lead: lead_patch(self.provider.as_deref(), self.model.as_deref()),
             item: self.config.clone().unwrap_or_else(|| json!({})),
+            capped: self.by_agent,
         }
     }
 
@@ -178,6 +182,7 @@ mod tests {
                 model: None,
                 flow_id: None,
                 config,
+                by_agent: false,
             };
             let layers = choices.layers(&FactorySettings::default());
             (otto_flows::plan::fold(&flow, &layers).unwrap()).checks_run_by_daemon
@@ -245,6 +250,7 @@ mod tests {
                 model: None,
                 flow_id: None,
                 config: Some(config),
+                by_agent: false,
             };
             budgets(&otto_flows::plan::fold(&flow, &choices.layers(settings)).unwrap())
         };

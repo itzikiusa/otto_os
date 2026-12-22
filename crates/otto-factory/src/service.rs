@@ -26,6 +26,9 @@ const COALESCE: Duration = Duration::from_millis(400);
 /// How often items whose run was deleted are looked for (besides whenever a
 /// list or such an item is read).
 const ORPHANS: Duration = Duration::from_secs(60);
+/// How many items that agents created in one person's name may wait in a
+/// workspace at once.
+const AGENT_ITEMS: u32 = 20;
 /// How long a "Start now" waits for the daemon's boot recovery.
 const BOOT_WAIT: Duration = Duration::from_secs(20);
 
@@ -40,6 +43,8 @@ pub struct Factory {
     pub(crate) open: watch::Sender<bool>,
     /// The runs this process is starting now: never a start cut short.
     pub(crate) starting: Mutex<HashSet<Id>>,
+    /// The queues on hold because starts fail for every item.
+    pub(crate) holds: crate::hold::Holds,
     pub(crate) seen_runs: crate::notices::SeenRuns,
 }
 
@@ -88,6 +93,7 @@ impl Factory {
             me: me.clone(),
             open: watch::Sender::new(false),
             starting: Mutex::default(),
+            holds: Default::default(),
             seen_runs: Default::default(),
         });
         factory.watch();
@@ -127,8 +133,9 @@ impl Factory {
             .ok_or_else(|| Error::Invalid("pick a repository (`repo_id` or `path`)".into()))?;
         // Everything a start would refuse is refused now, before anything is
         // stored or registered.
+        self.agents_room(who, wid).await?;
         let settings = self.store.settings(wid).await?;
-        let choices = self.choices(wid, &settings, &req).await?;
+        let choices = self.choices(who, wid, &settings, &req).await?;
         let created_as = StartAs {
             user: who.user.id.clone(),
             person: who.person,
@@ -190,6 +197,8 @@ impl Factory {
                 instructions: start.instructions,
                 attachments,
                 created_as: Some(created_as),
+                agent_config: !who.human,
+                cwd: Some(place.cwd.clone()),
                 picked: place.picked.filter(|_| place.folder.is_none()),
                 base: base.from,
                 ..Extras::default()
@@ -201,19 +210,40 @@ impl Factory {
         // From here on the item exists and must be put in its place even if
         // the caller goes away.
         let f = self.clone();
-        tokio::spawn(async move { f.admit(item, name, base.note).await })
-            .await
-            .map_err(|e| Error::Internal(format!("creating the item: {e}")))?
+        let user = who.user.clone();
+        let (person, human) = (who.person, who.human);
+        tokio::spawn(async move {
+            let who = Asker {
+                user: &user,
+                person,
+                human,
+            };
+            f.admit(who, item, name, base.note).await
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("creating the item: {e}")))?
     }
 
     async fn admit(
         self: &Arc<Self>,
+        who: Asker<'_>,
         item: NewItem,
         name: Option<String>,
         note: Option<String>,
     ) -> Result<ItemRow> {
         let (id, queued) = (item.id.clone(), item.auto_start);
-        let item = match self.store.create(item).await {
+        let created = {
+            // One at a time, so many creates at once cannot pass the limit.
+            let _one = match who.human {
+                true => None,
+                false => Some(self.locks.lock(&format!("agents:{}", who.user.id)).await),
+            };
+            match self.agents_room(who, &item.workspace_id).await {
+                Ok(()) => self.store.create(item).await,
+                Err(error) => Err(error),
+            }
+        };
+        let item = match created {
             Ok(item) => item,
             Err(error) => {
                 self.drop_files(&id).await;
@@ -231,6 +261,21 @@ impl Factory {
             self.pump(&item.workspace_id, Some(&id)).await?;
         }
         self.store.item(&id).await
+    }
+
+    /// Refuse an agent's item when as many as may wait already do.
+    async fn agents_room(&self, who: Asker<'_>, wid: &Id) -> Result<()> {
+        if who.human {
+            return Ok(());
+        }
+        let waiting = (self.store).waiting_from_agents(wid, &who.user.id).await?;
+        if waiting >= AGENT_ITEMS {
+            return Err(Error::Conflict(format!(
+                "{waiting} items agents created already wait here, which is the most; \
+                 let some start or ask a person to stop some"
+            )));
+        }
+        Ok(())
     }
 
     /// The run behind an item; `None` when it has none or the run was
@@ -328,8 +373,16 @@ impl Factory {
         }
     }
 
-    /// Settle every item whose run was deleted, which frees their slots.
+    /// Settle every item whose run was deleted, and every start nobody is
+    /// making any more, which frees their slots.
     pub(crate) async fn settle_orphans(&self) {
+        // Before that, they are the boot's.
+        if *self.open.borrow() {
+            match self.settle_claims().await {
+                Ok(moved) => moved.iter().for_each(|wid| self.pump_soon(wid)),
+                Err(error) => tracing::warn!(%error, "looking for Factory starts cut short"),
+            }
+        }
         for item in self.store.orphans().await.unwrap_or_default() {
             if let Err(error) = self.sync(&item).await {
                 tracing::warn!(%item, %error, "settling a Factory item without its run");
@@ -467,6 +520,10 @@ impl Factory {
                     _ = orphans.tick() => {
                         let Some(f) = weak.upgrade() else { break };
                         f.settle_orphans().await;
+                        // An unarchived workspace, or a start that was missed.
+                        for wid in f.store.queues().await.unwrap_or_default() {
+                            f.pump_soon(&wid);
+                        }
                         continue;
                     }
                 };

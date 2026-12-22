@@ -270,6 +270,9 @@ export interface FactoryTask {
   status: 'pending' | 'running' | 'done' | 'failed' | 'blocked' | 'skipped';
   /** Times an agent built it (1 = the first try, 0 = not started). */
   attempt?: number;
+  /** The most `attempt` can reach before Otto gives up on the task; Continue
+   *  can raise it. null = the task is over. */
+  max_attempts?: number | null;
   /** Why it was built again the last time. */
   retry_reason?: string | null;
 }

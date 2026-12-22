@@ -92,6 +92,11 @@ pub struct Extras {
     /// A picked repository that is registered in another workspace (a
     /// checkout has one home), so only this item may work in it from here.
     pub picked: Option<String>,
+    /// An agent wrote the item's own settings.
+    pub agent_config: bool,
+    /// The canonical folder the item was created for; its run works there or
+    /// not at all (`None` on items from before it was kept).
+    pub cwd: Option<String>,
     /// Who named the base branch the run is built from (`None` = the one that
     /// was checked out).
     pub base: Option<BaseFrom>,
@@ -293,6 +298,9 @@ const QUEUE_ORDER: &str = "enqueued_at, seq";
 /// Without a run: waiting, or its start failed.
 const STARTABLE: &str = "archived_at IS NULL AND state IN ('queued','failed')
      AND flow_run_id IS NULL AND starting_run_id IS NULL";
+/// Nothing starts in an archived workspace.
+const OPEN_WORKSPACE: &str = "NOT EXISTS (SELECT 1 FROM workspaces w
+     WHERE w.id = factory_items.workspace_id AND w.archived <> 0)";
 /// Items that hold a slot: being started, or with a run that is still there
 /// and neither settled nor paused by a person. A daemon restart is no
 /// person's pause ([`otto_flows::factory_hooks::INTERRUPTED`]): the item
@@ -470,14 +478,22 @@ impl Store {
         .await
     }
 
-    /// Claim the oldest waiting item of the workspace for `run` when fewer
-    /// than `max` items hold a slot. One statement, so two claims never take
-    /// the same item nor the same last slot.
-    pub async fn claim_next(&self, wid: &str, run: &str, max: u32) -> Result<Option<Id>> {
+    /// Claim the oldest waiting item of the workspace for `run` (one of
+    /// `last` only when there is no other) when fewer than `max` items hold a
+    /// slot. One statement, so two claims never take the same item nor the
+    /// same last slot.
+    pub async fn claim_next(
+        &self,
+        wid: &str,
+        run: &str,
+        max: u32,
+        last: &[Id],
+    ) -> Result<Option<Id>> {
         let sql = format!(
             "UPDATE factory_items SET starting_run_id = ?1, rev = rev + 1, updated_at = ?2
              WHERE id = (SELECT id FROM factory_items WHERE workspace_id = ?3 AND {WAITS}
-                         ORDER BY {QUEUE_ORDER} LIMIT 1)
+                           AND {OPEN_WORKSPACE}
+                         ORDER BY id IN (SELECT value FROM json_each(?5)), {QUEUE_ORDER} LIMIT 1)
                AND (SELECT COUNT(*) FROM factory_items WHERE workspace_id = ?3 AND {HOLDS_SLOT}) < ?4
              RETURNING id"
         );
@@ -486,18 +502,19 @@ impl Store {
             .bind(ts(Utc::now()))
             .bind(wid)
             .bind(max)
+            .bind(serde_json::to_string(last)?)
             .fetch_optional(self.pool.writer())
             .await
             .map_err(db)
     }
 
     /// Claim this item for `run`, whatever the limit; false when it has a
-    /// run (or one is starting) or was stopped.
+    /// run (or one is starting), was stopped or its workspace is archived.
     pub async fn claim(&self, id: &str, run: &str) -> Result<bool> {
         let done = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE factory_items SET starting_run_id = ?, state = 'queued', error = NULL,
                finished_at = NULL, rev = rev + 1, updated_at = ?
-             WHERE id = ? AND {STARTABLE}"
+             WHERE id = ? AND {STARTABLE} AND {OPEN_WORKSPACE}"
         )))
         .bind(run)
         .bind(ts(Utc::now()))
@@ -508,14 +525,64 @@ impl Store {
         Ok(done.rows_affected() == 1)
     }
 
-    /// Give a claim back: the item waits in the queue, where it was.
-    pub async fn requeue(&self, id: &str) -> Result<u64> {
-        self.bump(
-            id,
-            "starting_run_id = NULL, auto_start = 1, enqueued_at = COALESCE(enqueued_at, ?)",
-            vec![Some(ts(Utc::now()))],
+    /// Give the claim for `run` back: the item waits in the queue, where it
+    /// was. False when that claim is settled already.
+    pub async fn requeue(&self, id: &str, run: &str) -> Result<bool> {
+        let done = sqlx::query(
+            "UPDATE factory_items SET starting_run_id = NULL, auto_start = 1,
+               enqueued_at = COALESCE(enqueued_at, ?1), rev = rev + 1, updated_at = ?1
+             WHERE id = ?2 AND starting_run_id = ?3 AND archived_at IS NULL",
         )
+        .bind(ts(Utc::now()))
+        .bind(id)
+        .bind(run)
+        .execute(self.pool.writer())
         .await
+        .map_err(db)?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// The claimed run was stored after all: the item has it. False when the
+    /// claim is settled already.
+    pub async fn adopt(&self, id: &str, run: &str) -> Result<bool> {
+        let done = sqlx::query(
+            "UPDATE factory_items SET flow_run_id = ?1, error = NULL, starting_run_id = NULL,
+               auto_start = 0, rev = rev + 1, updated_at = ?2
+             WHERE id = ?3 AND starting_run_id = ?1 AND archived_at IS NULL",
+        )
+        .bind(run)
+        .bind(ts(Utc::now()))
+        .bind(id)
+        .execute(self.pool.writer())
+        .await
+        .map_err(db)?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// How many items agents created in `user`'s name still wait here.
+    pub async fn waiting_from_agents(&self, wid: &str, user: &str) -> Result<u32> {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM factory_items WHERE workspace_id = ? AND created_by = ?
+               AND archived_at IS NULL AND state = 'queued' AND flow_run_id IS NULL
+               AND json_extract(extras_json, '$.created_as.human') = 0",
+        )
+        .bind(wid)
+        .bind(user)
+        .fetch_one(self.pool.reader())
+        .await
+        .map_err(db)?;
+        Ok(u32::try_from(n).unwrap_or(u32::MAX))
+    }
+
+    /// Whether the workspace is archived: nothing starts in it.
+    pub async fn archived(&self, wid: &str) -> Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM workspaces WHERE id = ? AND archived <> 0)",
+        )
+        .bind(wid)
+        .fetch_one(self.pool.reader())
+        .await
+        .map_err(db)
     }
 
     /// Put an item without a run at the end of the start queue (it keeps its
@@ -662,11 +729,13 @@ impl Store {
         rows.iter().map(ItemRow::from_row).collect()
     }
 
-    /// Workspaces with an item whose run a restart paused.
+    /// Workspaces with an item whose run a restart paused, but for archived
+    /// ones: nothing goes on in those by itself.
     pub async fn cut_short(&self) -> Result<Vec<Id>> {
         sqlx::query_scalar(
             "SELECT DISTINCT i.workspace_id FROM factory_items i
              JOIN thread_flow_runs r ON r.id = i.flow_run_id
+             JOIN workspaces w ON w.id = i.workspace_id AND w.archived = 0
              WHERE i.archived_at IS NULL AND r.status = 'paused' AND r.error_message = ?",
         )
         .bind(otto_flows::factory_hooks::INTERRUPTED)
@@ -678,16 +747,16 @@ impl Store {
     /// Put a stopped or failed item in the start queue as if it had never
     /// run, to start for `who`; false when it is neither, or starting.
     pub async fn start_over(&self, id: &str, who: &StartAs) -> Result<bool> {
-        let done = sqlx::query(sqlx::AssertSqlSafe(format!(
+        let done = sqlx::query(
             "UPDATE factory_items SET flow_run_id = NULL, state = 'queued', stage = 'spec',
-               derived_json = '{{}}', error = NULL, finished_at = NULL, done_without_pr = 0,
+               derived_json = '{}', error = NULL, finished_at = NULL, done_without_pr = 0,
                auto_start = 1, enqueued_at = ?1, updated_at = ?1, rev = rev + 1,
                extras_json = json_remove(
-                 json_set(COALESCE(extras_json, '{{}}'), '$.start_as', json(?2)),
+                 json_set(COALESCE(extras_json, '{}'), '$.start_as', json(?2)),
                  '$.ran', '$.carried_on_at')
              WHERE id = ?3 AND archived_at IS NULL AND starting_run_id IS NULL
-               AND state IN ('stopped','failed')"
-        )))
+               AND state IN ('stopped','failed')",
+        )
         .bind(ts(Utc::now()))
         .bind(serde_json::to_string(who)?)
         .bind(id)
@@ -697,10 +766,10 @@ impl Store {
         Ok(done.rows_affected() == 1)
     }
 
-    /// Every workspace with a start queue.
+    /// Every workspace with a start queue that may start something.
     pub async fn queues(&self) -> Result<Vec<Id>> {
         sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT DISTINCT workspace_id FROM factory_items WHERE {WAITS}"
+            "SELECT DISTINCT workspace_id FROM factory_items WHERE {WAITS} AND {OPEN_WORKSPACE}"
         )))
         .fetch_all(self.pool.reader())
         .await

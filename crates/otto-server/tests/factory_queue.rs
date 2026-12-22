@@ -18,14 +18,22 @@ use reqwest::Method;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Semaphore};
 
+#[path = "factory_queue/safety.rs"]
+mod safety;
+
 /// A 1×1 PNG.
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+/// How the start of an item with this title is refused, if it is.
+type Refusal = fn(&str) -> Option<Error>;
 
 /// Every turn waits for a permit, then says it is done.
 struct Agent {
     permits: Semaphore,
     turns: Mutex<Vec<(Id, PathBuf)>>,
     refuse: Mutex<Option<String>>,
+    /// Why the start of a run with this title fails, if it does.
+    fails: Mutex<Option<Refusal>>,
     /// Every turn fails at once.
     broken: std::sync::atomic::AtomicBool,
     /// Every turn asks the person something.
@@ -39,15 +47,25 @@ struct Agent {
 #[async_trait]
 impl FlowAgentExecutor for Agent {
     async fn resolve(&self, _: &str, role: &FlowRoleAssignment) -> Result<FlowRoleAssignment> {
+        assert_ne!(role.model.as_deref(), Some("panics"));
         Ok(role.clone())
     }
     async fn root(&self, run: &ThreadFlowRun) -> Result<Option<Id>> {
         let slow = *self.slow.lock().unwrap();
         tokio::time::sleep(slow).await;
+        let fails = *self.fails.lock().unwrap();
+        if let Some(error) = fails.and_then(|fails| fails(&run.title)) {
+            return Err(error);
+        }
         match self.refuse.lock().unwrap().as_ref() {
             Some(title) if *title == run.title => Err(Error::Invalid("no such model".into())),
+            _ if run.title == "breaks late" => Ok(Some("thread".into())),
             _ => Ok(None),
         }
+    }
+    /// Told once the run is stored.
+    async fn notify_thread(&self, _: &Id, message: &str) {
+        assert!(!message.contains("breaks late"));
     }
     async fn execute(
         &self,
@@ -276,6 +294,7 @@ impl Host {
             permits: Semaphore::new(0),
             turns: Mutex::default(),
             refuse: Mutex::default(),
+            fails: Mutex::default(),
             broken: Default::default(),
             asks: Default::default(),
             builds: Mutex::default(),

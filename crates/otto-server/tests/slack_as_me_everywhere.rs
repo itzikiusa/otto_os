@@ -392,3 +392,58 @@ async fn the_grant_overrides_no_other_gate() {
     let env = d.invoke(&agent, POST, as_me("C00000004")).await;
     asks(&env, "enabled again");
 }
+
+/// Lending your account takes MCP Admin; taking it back never does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_takes_their_account_back_without_being_an_mcp_admin() {
+    let d = daemon().await;
+    let carol = person(&d, "carol", false, "U3").await;
+    let may = async |capability: &str| {
+        let body = json!({"grants":[{"feature":"mcp","capability":capability}]});
+        let (st, reply) = d
+            .send("PUT", &d.human, "/users/carol/grants", Some(body))
+            .await;
+        assert!((200..300).contains(&st), "{reply}");
+    };
+    let theirs = grant(&d, REACT).await;
+    let bot = json!({"scope":"global","target_kind":"tool","target":POST});
+    for cap in ["view", "none"] {
+        may("admin").await;
+        sqlx::query("DELETE FROM mcp_auto_approve_rules WHERE created_by = 'carol'")
+            .execute(&d.pool)
+            .await
+            .unwrap();
+        let mut own = Vec::new();
+        for body in [everywhere(POST, None), everywhere(REACT, None), bot.clone()] {
+            let (st, rule) = d.send("POST", &carol, RULES, Some(body)).await;
+            assert_eq!(st, 201, "{rule}");
+            own.push(format!("{RULES}/{}", rule["id"].as_str().unwrap()));
+        }
+        may(cap).await;
+        let theirs = format!("{RULES}/{}", theirs["id"].as_str().unwrap());
+        let off = json!({"enabled":false});
+        for (method, url, body, want) in [
+            ("PATCH", &own[0], Some(off.clone()), 200),
+            ("PATCH", &own[0], Some(json!({"enabled":true})), 403),
+            (
+                "PATCH",
+                &own[0],
+                Some(json!({"name":"x","enabled":false})),
+                403,
+            ),
+            ("DELETE", &own[1], None, 204),
+            // Not a rule about their account, or not theirs.
+            ("PATCH", &own[2], Some(off.clone()), 403),
+            ("DELETE", &own[2], None, 403),
+            ("PATCH", &theirs, Some(off.clone()), 403),
+            ("DELETE", &theirs, None, 403),
+        ] {
+            let (st, reply) = d.send(method, &carol, url, body.clone()).await;
+            assert_eq!(st, want, "{cap} {method} {body:?}: {reply}");
+        }
+        let (st, reply) = d
+            .send("POST", &carol, RULES, Some(everywhere(REACT, None)))
+            .await;
+        assert_eq!(st, 403, "{reply}");
+    }
+}

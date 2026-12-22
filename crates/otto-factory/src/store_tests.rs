@@ -211,7 +211,11 @@ async fn the_queue_gives_free_slots_to_the_oldest_and_never_twice() {
     // Many settles at once: exactly the free slots are given, in order.
     let claims = (0..20).map(|n| {
         let s = s.clone();
-        tokio::spawn(async move { s.claim_next("w1", &format!("run{n}"), 3).await.unwrap() })
+        tokio::spawn(async move {
+            s.claim_next("w1", &format!("run{n}"), 3, &[])
+                .await
+                .unwrap()
+        })
     });
     let mut got = Vec::new();
     for claim in claims.collect::<Vec<_>>() {
@@ -229,9 +233,9 @@ async fn the_queue_gives_free_slots_to_the_oldest_and_never_twice() {
     s.settle_without_run(&ids[0], FactoryState::Failed, Some("x".into()))
         .await
         .unwrap();
-    let next = s.claim_next("w1", "next", 3).await.unwrap();
+    let next = s.claim_next("w1", "next", 3, &[]).await.unwrap();
     assert_eq!(next.as_ref(), Some(&ids[3]));
-    assert_eq!(s.claim_next("w1", "none", 3).await.unwrap(), None);
+    assert_eq!(s.claim_next("w1", "none", 3, &[]).await.unwrap(), None);
 
     // "Start now" ignores the limit, once; a claimed item is neither
     // claimable nor stoppable.
@@ -242,7 +246,13 @@ async fn the_queue_gives_free_slots_to_the_oldest_and_never_twice() {
     assert_eq!(s.claimed().await.unwrap().len(), 4);
 
     // A claim given back keeps its place before the younger ones.
-    s.requeue(&ids[3]).await.unwrap();
+    assert!(!s.requeue(&ids[3], "another").await.unwrap());
+    assert!(!s.adopt(&ids[3], "another").await.unwrap());
+    assert!(s.requeue(&ids[3], "next").await.unwrap());
+    assert!(
+        !s.requeue(&ids[3], "next").await.unwrap(),
+        "settled already"
+    );
     assert_eq!(s.waiting("w1").await.unwrap(), ids[3..]);
     assert!(s.stop_waiting(&ids[4]).await.unwrap());
     assert_eq!(
@@ -251,6 +261,18 @@ async fn the_queue_gives_free_slots_to_the_oldest_and_never_twice() {
     );
     assert_eq!(s.queues().await.unwrap().len(), 2);
     assert_eq!(s.waiting("w2").await.unwrap(), [elsewhere]);
+}
+
+#[tokio::test]
+async fn a_try_takes_an_item_that_has_not_failed_while_there_is_one() {
+    let (_d, s) = store().await;
+    let a = s.create(queued("w1")).await.unwrap().id;
+    let b = s.create(queued("w1")).await.unwrap().id;
+    let failed = std::slice::from_ref(&a);
+    let next = s.claim_next("w1", "r1", 9, failed).await.unwrap();
+    assert_eq!(next, Some(b));
+    let next = s.claim_next("w1", "r2", 9, failed).await.unwrap();
+    assert_eq!(next, Some(a));
 }
 
 #[tokio::test]
@@ -272,7 +294,7 @@ async fn an_item_queued_later_waits_behind_the_ones_before_it() {
 async fn only_a_run_that_is_there_and_not_paused_by_a_person_holds_a_slot() {
     let (_d, s) = store().await;
     let item = s.create(queued("w1")).await.unwrap().id;
-    s.claim_next("w1", "r1", 1).await.unwrap();
+    s.claim_next("w1", "r1", 1, &[]).await.unwrap();
     s.set_run(&item, "r1").await.unwrap();
     let interrupted = otto_flows::factory_hooks::INTERRUPTED;
     for (state, run, holds) in [

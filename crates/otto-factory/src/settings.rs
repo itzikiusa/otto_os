@@ -59,6 +59,7 @@ impl Factory {
                 model: None,
                 flow_id: None,
                 config: None,
+                by_agent: false,
             };
             let Ok((flow, _)) = self.flow_of(wid, &own, &choices).await else {
                 continue;

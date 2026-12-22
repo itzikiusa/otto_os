@@ -2999,6 +2999,40 @@ fn a_confirmed_broker_produce_is_person_only() {
     ));
 }
 
+/// Steering a flow and settling its gates is a person's: the route refuses an
+/// agent's credential, so the governed call always asks and replays as them.
+#[test]
+fn settling_a_flows_gates_is_person_only() {
+    let check =
+        |extra: serde_json::Value| json!({"run_id": "r", "check_id": "c", "decision": extra});
+    for (bare, args) in [
+        (
+            "control_thread_flow",
+            json!({"run_id": "r", "action": "resume"}),
+        ),
+        (
+            "answer_flow_question",
+            json!({"run_id": "r", "question_id": "q"}),
+        ),
+        ("update_flow_check", check(json!("passed"))),
+        (
+            "update_flow_check",
+            json!({"run_id": "r", "check_id": "c", "status": "not_relevant"}),
+        ),
+    ] {
+        assert!(call_is_person_only(bare, &args), "{bare} {args}");
+        assert!(tool_is_dangerous(bare), "{bare}");
+        assert!(person_only_reason(bare).contains("steering a flow"));
+    }
+    for args in [
+        json!({"run_id": "r", "title": "a new check"}),
+        check(serde_json::Value::Null),
+    ] {
+        assert!(!call_is_person_only("update_flow_check", &args), "{args}");
+    }
+    assert!(!call_is_person_only("update_flow_task", &json!({})));
+}
+
 #[test]
 fn previews_cut_on_characters_and_say_how_much_is_hidden() {
     assert_eq!(preview("short", 10), "short");
