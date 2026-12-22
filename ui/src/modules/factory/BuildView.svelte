@@ -78,7 +78,7 @@
     </span>
   </div>
   {#if !files.length}
-    <p class="dim" data-testid="build-empty">{#if unread}Otto can’t list the changed files of this run. Its work is on branch <code class="mono" dir="ltr">{item.branch}</code>.{:else}No files changed yet.{/if}</p>
+    <p class="dim" data-testid="build-empty">{#if item.changes.missing}Otto can’t list the changed files of this run. {item.changes.missing}.{:else if unread}Otto can’t list the changed files of this run. Its work is on branch <code class="mono" dir="ltr">{item.branch}</code>.{:else}No files changed yet.{/if}</p>
   {:else}
     <div class="split">
       <nav class="tree" aria-label="Changed files">

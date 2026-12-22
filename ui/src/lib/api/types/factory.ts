@@ -151,7 +151,11 @@ export interface FactoryItemDetail extends FactoryItemSummary {
   criteria: FactoryCriterion[];
   questions: FactoryQuestion[];
   plan: { approach: string | null; risks: string[]; tasks: FactoryTask[] };
-  changes: { base: string | null; files: FactoryFileChange[]; additions: number; deletions: number };
+  changes: {
+    base: string | null; files: FactoryFileChange[]; additions: number; deletions: number;
+    /** Why `files` is empty although the run may have changed some. */
+    missing?: string | null;
+  };
   checks: FactoryCheck[];
   /** verify→build loops, oldest first. */
   attempts: FactoryAttempt[];

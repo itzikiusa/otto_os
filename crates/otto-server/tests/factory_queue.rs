@@ -30,6 +30,8 @@ struct Agent {
     broken: std::sync::atomic::AtomicBool,
     /// Every turn asks the person something.
     asks: std::sync::atomic::AtomicBool,
+    /// Every turn builds something real instead (see [`build`]).
+    builds: Mutex<Option<Second>>,
     /// How long a start takes before its run is stored.
     slow: Mutex<Duration>,
 }
@@ -57,6 +59,20 @@ impl FlowAgentExecutor for Agent {
             .lock()
             .unwrap()
             .push((turn.run.id.clone(), turn.cwd.clone()));
+        let builds = *self.builds.lock().unwrap();
+        if let Some(second) = builds {
+            let reply = build(&turn, second);
+            if reply.is_null() && second == Second::Fails {
+                return Err(Error::Upstream("the second task broke".into()));
+            } else if reply.is_null() {
+                cancel.cancelled().await;
+                return Err(Error::Conflict("cancelled".into()));
+            }
+            return Ok(AgentOutput {
+                reply: reply.to_string(),
+                ..AgentOutput::default()
+            });
+        }
         if self.broken.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(Error::Invalid("the agent broke".into()));
         }
@@ -75,6 +91,57 @@ impl FlowAgentExecutor for Agent {
             reply: reply.to_string(),
             ..AgentOutput::default()
         })
+    }
+}
+
+/// How the second of a build's two tasks goes.
+#[derive(Clone, Copy, PartialEq)]
+enum Second {
+    Works,
+    Fails,
+    Hangs,
+}
+
+/// A planned change by role: the first task changes, adds, deletes and
+/// renames a file; the second adds one, or (null) never answers.
+fn build(turn: &FlowTurn, second: Second) -> Value {
+    use otto_flows::types::AgentRole;
+    let has = |text: &str| turn.prompt.contains(text);
+    match turn.role {
+        AgentRole::Planner if turn.label.contains("list") || has("owned_files") => json!({
+        "checklist": [{"title": "It works"}],
+        "tasks": [
+            {"title": "First", "description": "do the first job",
+             "owned_files": ["kept.txt", "new.txt", "gone.txt", "old.txt", "moved.txt"]},
+            {"title": "Second", "description": "do the second job", "depends_on": [0],
+             "owned_files": ["second.txt"]},
+        ]}),
+        AgentRole::Planner => json!({"summary": "Change the kept file and move the old one."}),
+        AgentRole::Implementer if has("do the second job") && !has("do the first job") => {
+            if second != Second::Works {
+                return Value::Null;
+            }
+            std::fs::write(turn.cwd.join("second.txt"), "2\n").unwrap();
+            json!({"summary": "done"})
+        }
+        AgentRole::Implementer => {
+            std::fs::write(turn.cwd.join("kept.txt"), "one\nTWO\nthree\n").unwrap();
+            std::fs::write(turn.cwd.join("new.txt"), "a\nb\n").unwrap();
+            std::fs::remove_file(turn.cwd.join("gone.txt")).unwrap();
+            std::fs::rename(turn.cwd.join("old.txt"), turn.cwd.join("moved.txt")).unwrap();
+            json!({"summary": "done"})
+        }
+        AgentRole::Skeptic if has("Independently validate") => {
+            let claims = turn.prompt.lines().filter(|l| l.starts_with("[{"));
+            let claims = claims.filter_map(|l| serde_json::from_str::<Vec<Value>>(l).ok());
+            let claims = claims.last().expect("the findings");
+            let verified = |c: &Value| json!({"id": c["id"], "status": "verified", "note": "seen"});
+            json!({"verifications": claims.iter().map(verified).collect::<Vec<_>>()})
+        }
+        AgentRole::LensReviewer => json!({"findings": [{
+            "lens": "correctness", "severity": "minor", "title": "Loud", "file_path": "kept.txt",
+            "line_start": 2, "claim": "It shouts", "evidence": "kept.txt line 2"}]}),
+        _ => json!({"summary": "done"}),
     }
 }
 
@@ -148,6 +215,7 @@ impl Host {
             refuse: Mutex::default(),
             broken: Default::default(),
             asks: Default::default(),
+            builds: Mutex::default(),
             slow: Mutex::default(),
         });
         let (base, flows, server) = serve(&pool, &dir, &agent).await;
@@ -1760,6 +1828,158 @@ async fn a_flow_run_without_an_item_tells_who_started_it() {
     assert_eq!(status, 200, "{said}");
     settle().await;
     assert_eq!(notices().await, [told(true), broke]);
+}
+
+#[tokio::test]
+async fn a_settled_run_still_shows_what_it_changed() {
+    let mut h = Host::new().await;
+    let repo = PathBuf::from(&h.repo.path);
+    for (file, text) in [
+        ("kept.txt", "one\ntwo\nthree\n"),
+        ("gone.txt", "gone\n"),
+        ("old.txt", "moved\naround\n"),
+    ] {
+        std::fs::write(repo.join(file), text).unwrap();
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "files"]);
+    let mut config = writing();
+    config["steps"] = json!([
+        ("plan", "plan"),
+        ("list", "task_list"),
+        ("build", "implement"),
+        ("review", "full_review"),
+        ("summary", "final_summary"),
+    ]
+    .map(
+        |(key, kind)| json!({"key": key, "title": key, "kind": kind, "enabled": true,
+        "skippable": true, "delegate_to_ai": false, "multi_model": false, "budget_secs": 0,
+        "description": ""})
+    ));
+    for (key, value) in [
+        ("max_worktrees", json!(1)),
+        ("max_parallel_agents", json!(1)),
+        ("review_fix_iterations", json!(0)),
+        ("review_lenses", json!(["correctness"])),
+        ("require_build_gate_before_review", json!(false)),
+    ] {
+        config[key] = value;
+    }
+    let first = json!([
+        ["gone.txt", "deleted", 0, 1],
+        ["kept.txt", "modified", 1, 1],
+        ["moved.txt", "added", 2, 0],
+        ["new.txt", "added", 2, 0],
+        ["old.txt", "deleted", 0, 2],
+    ]);
+    let listed = |item: &Value| -> Value {
+        let files = item["changes"]["files"].as_array().unwrap();
+        let row = |f: &Value| json!([f["path"], f["status"], f["additions"], f["deletions"]]);
+        files.iter().map(row).collect()
+    };
+    let settled = async |h: &Host, id: &str| {
+        let own = h.dir.join("otto-runs/thread-flow-worktrees");
+        let item = h.item(id).await;
+        let run = item["flow_run_id"].as_str().unwrap();
+        for _ in 0..200 {
+            if !own.join(run).exists() {
+                return h.item(id).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let left = h.item(id).await;
+        panic!(
+            "its worktree is still there: {} {}",
+            left["now"], left["gates"]
+        );
+    };
+
+    *h.agent.builds.lock().unwrap() = Some(Second::Works);
+    let item = h.create("works", json!({"config": config})).await;
+    let id = item["id"].as_str().unwrap().to_string();
+    let gate = |item: &Value, kind: &str| {
+        let gates = item["gates"].as_array().unwrap();
+        let open = |g: &&Value| g["kind"] == kind && g["status"] == "open";
+        gates
+            .iter()
+            .find(open)
+            .map(|g| g["id"].as_str().unwrap().to_string())
+    };
+    let asks = h
+        .until(&id, "its check", |i| gate(i, "check_decision").is_some())
+        .await;
+    let path = format!(
+        "/factory/items/{id}/gates/{}",
+        gate(&asks, "check_decision").unwrap()
+    );
+    h.ok(Method::POST, &path, json!({"action": "skip"})).await;
+    // What the person has meanwhile in their own checkout is not the run's.
+    std::fs::write(repo.join("kept.txt"), "mine\nmine\nmine\n").unwrap();
+    std::fs::write(repo.join("new.txt"), "mine\n").unwrap();
+    let mut all = first.clone();
+    all.as_array_mut()
+        .unwrap()
+        .push(json!(["second.txt", "added", 1, 0]));
+    for restarted in [false, true] {
+        if restarted {
+            let flows = h.restart().await;
+            flows.spawn_recover_stale_runs();
+        }
+        let item = settled(&h, &id).await;
+        assert_eq!(listed(&item), all, "{item}");
+        assert_eq!(item["changes"]["additions"], 6);
+        assert_eq!(item["changes"]["missing"], Value::Null);
+        let finding = &item["findings"][0];
+        assert_eq!(finding["file"], "kept.txt", "{item}");
+        assert_eq!(
+            finding["excerpt"]["lines"],
+            json!(["one", "TWO", "three"]),
+            "the code the review read"
+        );
+        let approach = item["plan"]["approach"].as_str().unwrap();
+        assert!(approach.starts_with("Change the kept file"), "{approach}");
+        for (file, line) in [
+            ("kept.txt", "+TWO"),
+            ("gone.txt", "-gone"),
+            ("new.txt", "+b"),
+        ] {
+            let path = format!("/factory/items/{id}/diff?path={file}");
+            let got = h.ok(Method::GET, &path, Value::Null).await;
+            assert_eq!(listed(&json!({ "changes": got })), all);
+            let patch = got["patch"].as_str().unwrap();
+            assert!(patch.contains(line) && !patch.contains("mine"), "{patch}");
+        }
+    }
+
+    // A run that failed, and one a person stops: what it finished.
+    for (second, state) in [(Second::Fails, "failed"), (Second::Hangs, "stopped")] {
+        *h.agent.builds.lock().unwrap() = Some(second);
+        let item = h.create(state, json!({"config": config})).await;
+        let id = item["id"].as_str().unwrap().to_string();
+        h.until(&id, "the first task", |i| listed(i) == first).await;
+        if second == Second::Hangs {
+            assert_eq!(h.control(&id, "stop").await.0, 200);
+        }
+        let item = h.until_state(&id, state).await;
+        assert_eq!(listed(&item), first, "{state}: {item}");
+        // A failed run keeps its worktree, to continue in.
+        if second == Second::Fails {
+            continue;
+        }
+        let item = settled(&h, &id).await;
+        assert_eq!(listed(&item), first, "{state}: {item}");
+        // Without the branch there is nothing to read, and it says so.
+        let branch = item["branch"].as_str().unwrap();
+        git(&repo, &["branch", "-q", "-D", branch]);
+        let item = h.item(&id).await;
+        assert_eq!(listed(&item), json!([]));
+        let why = format!("The run's branch {branch} no longer exists");
+        assert_eq!(item["changes"]["missing"], json!(why));
+        let path = format!("/factory/items/{id}/diff?path=kept.txt");
+        let (status, said) = h.send(&h.me, Method::GET, &path, Value::Null).await;
+        assert_eq!(status, 409, "{said}");
+        assert!(said["message"].as_str().unwrap().contains(&why), "{said}");
+    }
 }
 
 /// Under `target/`, since every session may write in the temp folders.

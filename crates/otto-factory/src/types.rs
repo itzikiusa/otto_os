@@ -395,6 +395,9 @@ pub struct FactoryChanges {
     pub files: Vec<FactoryFileChange>,
     pub additions: u64,
     pub deletions: u64,
+    /// Why `files` is empty although the run may have changed some.
+    #[serde(default)]
+    pub missing: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
