@@ -851,7 +851,7 @@ fn the_pull_request_body_says_why_what_and_what_really_ran() {
     assert!(
         body.ends_with(
             "## Known issues\n\n- Does not pass yet: The full test suite passes\n\
-             - Not tested: The text output is unchanged\n"
+             - Not tested: The text output is unchanged"
         ),
         "{body}"
     );
