@@ -78,7 +78,6 @@ for (const from of ['window B', 'REST'] as const) {
       before, after, list, stored, savedInA: afterSave, storedAfterSave, events: [...new Set(a.events)],
       verdict: ms === null ? 'STALE' : 'LIVE', dataLost: storedAfterSave.url !== CHANGED.url,
     });
-    test.fail(true, 'B/A1: an unedited open request keeps its old text, and Save writes it over the newer version');
     expect.soft(ms, 'A shows the newer version').not.toBeNull();
     expect(storedAfterSave, 'Save in A keeps what the other side saved').toEqual(stored);
   });
@@ -105,7 +104,6 @@ test('A1: after a reload, and after closing the tab, does A show the newer versi
       record({ row: 'B/A1 (reload)', note: 'A after a reload / a fresh window', reloaded, fresh: await shown(c) });
       await c.close();
     },
-    gap: 'B/A1: an unedited open request keeps its old text (also after a reload)',
   });
 });
 
@@ -120,7 +118,6 @@ test('12: a request and a collection added while the socket was down', async ({ 
     }),
     shows: async () => (await a.page.getByText('Added offline').count()) > 0 && (await a.page.getByText('Request offline').count()) > 0,
     reads: async () => `collection: ${await a.page.getByText('Added offline').count()}, request: ${await a.page.getByText('Request offline').count()}`,
-    gap: 'B/A2: the resync reloads the history only',
   });
   await a.close();
 });

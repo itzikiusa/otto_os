@@ -72,7 +72,7 @@ export async function closeWindows(): Promise<void> {
 
 /** Another signed-in window: its own context, so nothing is shared with the
  *  other window but the daemon. Resolves with the event socket answered. */
-export async function openWindow(browser: Browser, hash: string, workspaceId: string, storage: Record<string, string> = {}): Promise<Win> {
+export async function openWindow(browser: Browser, hash: string, workspaceId: string, storage: Record<string, string> = {}, root = '.shell'): Promise<Win> {
   const use = test.info().project.use;
   const ctx = await browser.newContext({
     storageState: use.storageState as string,
@@ -128,7 +128,7 @@ export async function openWindow(browser: Browser, hash: string, workspaceId: st
     });
   }, [workspaceId, storage] as const);
   await page.goto(`/#/${hash}`);
-  await expect(page.locator('.shell')).toBeVisible({ timeout: 60_000 });
+  await expect(page.locator(root)).toBeVisible({ timeout: 60_000 });
   await expect.poll(() => acks, { message: 'the event socket answered', timeout: 30_000 }).toBeGreaterThan(0);
   const socket = page.locator('html');
   const win: Win = {

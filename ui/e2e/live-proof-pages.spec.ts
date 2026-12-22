@@ -59,7 +59,6 @@ test('10: MCP audit log: a governed call made while it is open', async ({ browse
     change: call,
     shows: async () => (await rows.count()) > count,
     reads: async () => `${await rows.count()} rows; first: ${await text(rows)}`,
-    gap: 'B/M1: no event carries an audit row, so the log is the one from when it opened',
   });
   await a.close();
 });

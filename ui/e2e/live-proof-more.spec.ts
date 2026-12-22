@@ -67,7 +67,6 @@ test('MCP: a setting of Otto\'s own server changed elsewhere', async ({ browser 
     shows: async () => (await box.isChecked()) === !was,
     reads: async () => `code mode: ${await box.isChecked()}`,
     reopen: () => expect(box).toBeAttached({ timeout: 30_000 }),
-    gap: 'B/M4: the outward server settings send no event',
   }).finally(() => api.patch('/mcp/otto-server', { code_mode_default: was }));
   await a.close();
 });
@@ -263,7 +262,6 @@ test('Connections: a test made elsewhere', async ({ browser }) => {
       await expect(rowOf(b)).toBeVisible({ timeout: 60_000 });
       await expect(rowOf(b)).not.toContainText('Not checked');
     },
-    gap: 'B/C3: a test result stays in the window that made it',
   });
   await b.close();
   await a.close();
@@ -280,7 +278,6 @@ test('MCP: an approval rule added elsewhere', async ({ browser }) => {
     change: async () => { rule = (await api.post('/mcp/auto-approve', { scope: 'workspace', workspace_id: ws, target_kind: 'tool', target: 'run_goal_loop', enabled: true })).id; },
     shows: async () => (await line.count()) > 0 && (await text(line)) !== was,
     reads: () => text(line),
-    gap: 'B/M5: the summary reloads on Refresh only',
   }).finally(() => rule && api.del(`/mcp/auto-approve/${rule}`));
   await a.close();
 });
@@ -304,7 +301,6 @@ test('API client: an automation run started elsewhere', async ({ browser }) => {
     change: () => api.post(`/workspaces/${ws}/api-client/automations/${auto.id}/runs`, {}),
     shows: async () => (await history.innerText()) === 'Run history (1)',
     reads: () => text(history),
-    gap: 'B/A3: runs this window did not start are ignored',
   });
   await a.close();
 });
