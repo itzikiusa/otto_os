@@ -264,6 +264,9 @@ class AwsStore {
   }
 
   private readonly permissionReads = latestByKey();
+  /** Accounts whose last check failed (the page's poll backs off). */
+  readonly permFailed = new Set<Id>();
+
   async loadPermissions(id: Id, refresh = false): Promise<AwsPermissions | null> {
     const revision = this.accessRevision;
     if (!refresh && this.permLoading[id]) return this.permissions[id] ?? null;
@@ -274,8 +277,10 @@ class AwsStore {
       const p = await awsApi.permissions(id, refresh, request.signal);
       if (!current()) return null;
       this.permissions = { ...this.permissions, [id]: p };
+      this.permFailed.delete(id);
       return p;
     } catch {
+      if (current()) this.permFailed.add(id);
       return this.permissions[id] ?? null;
     } finally {
       if (current()) this.permLoading = { ...this.permLoading, [id]: false };

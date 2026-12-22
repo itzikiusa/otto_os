@@ -219,7 +219,7 @@
     const id = connId;
     const p = untrack(() =>
       pagePollWhileVisible(
-        () => Promise.all(wanted.map((r) => loadWorkflows(id, r, true))).then(() => true),
+        () => Promise.all(wanted.map((r) => loadWorkflows(id, r, true))).then((ok) => ok.every(Boolean)),
         { ms: 300_000, immediate: false },
         isPageActive,
       ),
@@ -231,17 +231,18 @@
     for (const { repo, waiting: w, running, recent: done } of status?.repos ?? []) {
       const list = workflows.get(repo);
       if (!Array.isArray(list)) continue;
-      const unknown = [...w, ...running, ...done].find((x) => !list.some((f) => f.id === x.workflow_id));
-      const key = unknown && `${connId}\n${repo}\n${unknown.workflow_id}`;
-      if (!key || askedFor.has(key)) continue;
-      askedFor.add(key); // a deleted workflow's old runs: asked once
+      const keyOf = (workflow: number) => `${connId}\n${repo}\n${workflow}`;
+      const unknown = [...w, ...running, ...done].find((x) => !list.some((f) => f.id === x.workflow_id) && !askedFor.has(keyOf(x.workflow_id)));
+      if (!unknown) continue;
+      askedFor.add(keyOf(unknown.workflow_id)); // a deleted workflow's old runs: asked once
       untrack(() => void loadWorkflows(connId, repo, true));
     }
   });
-  async function loadWorkflows(id: string, repo: string, quiet = false): Promise<void> {
+  /** False when the read failed. */
+  async function loadWorkflows(id: string, repo: string, quiet = false): Promise<boolean> {
     const m = memFor(id);
     const shown = m.workflows.get(repo);
-    if (quiet && shown === 'loading') return;
+    if (quiet && shown === 'loading') return true;
     const revs = (m.wfRev ??= new Map());
     const rev = (revs.get(repo) ?? 0) + 1;
     revs.set(repo, rev);
@@ -254,8 +255,10 @@
     try {
       const next = await ghaApi.workflows(id, repo);
       if (!quiet || keepIfSame<unknown>(shown, next) !== shown) put(next);
+      return true;
     } catch (e) {
       if (!quiet) put({ error: loadErrorText(e) });
+      return false;
     }
   }
 

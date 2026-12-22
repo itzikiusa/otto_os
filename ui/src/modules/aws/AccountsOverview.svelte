@@ -91,6 +91,8 @@
   const probeGate = createLimiter(2);
   const probeLife = new AbortController();
   onDestroy(() => probeLife.abort());
+  // Past the daemon's 10 minutes even with the poller's -10% jitter.
+  const RECHECK_MS = 11.5 * 60_000;
   // While the page stays open, ask again once the daemon's snapshot is old (it
   // answers from it for 10 minutes): a sign-in expires without any event.
   const isPageActive = usePageActive();
@@ -98,7 +100,8 @@
     const p = untrack(() => pagePollWhileVisible(async () => {
       const due = aws.accounts.filter((a) => resourceAccess.can('aws_account', a.id, 'configure', 'aws', 'view') && !aws.permLoading[a.id]);
       await Promise.all(due.map((a) => probeGate(() => aws.loadPermissions(a.id), probeLife.signal).catch(() => null)));
-    }, { ms: 10 * 60_000, immediate: false }, isPageActive));
+      return !due.some((a) => aws.permFailed.has(a.id));
+    }, { ms: RECHECK_MS, immediate: false }, isPageActive));
     return () => p.stop();
   });
   $effect(() => {

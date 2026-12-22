@@ -108,8 +108,8 @@
     return () => p.stop();
   });
 
-  /** `quiet`: a background check — no "Checking…", a failure keeps the rows. */
-  function loadAlerts(quiet = false): Promise<void> | void {
+  /** `quiet`: a background check — no "Checking…", a failure keeps the rows. False when it failed. */
+  function loadAlerts(quiet = false): Promise<boolean> | void {
     if (quiet && loading) return;
     const cid = cluster.id;
     const seq = ++alertsSeq;
@@ -123,14 +123,16 @@
     return api
       .get<LagAlert[]>(`/brokers/clusters/${encodeURIComponent(cid)}/lag-alerts`, ctrl?.signal)
       .then((a) => {
-        if (destroyed || seq !== alertsSeq || cluster.id !== cid) return;
+        if (destroyed || seq !== alertsSeq || cluster.id !== cid) return true;
         alerts = quiet ? keepRows(alerts, a, (x) => x.id) : a;
         loadError = null;
         evaluatedAt = new Date();
+        return true;
       })
       .catch((e) => {
-        if (destroyed || seq !== alertsSeq || cluster.id !== cid) return;
+        if (destroyed || seq !== alertsSeq || cluster.id !== cid) return true;
         if (!quiet) loadError = loadErrorText(e);
+        return false;
       })
       .finally(() => {
         if (alertsAbort === ctrl) alertsAbort = null;

@@ -28,6 +28,14 @@ export function stableKeys(bases: readonly string[]): string[] {
 export function joinTail<T>(shown: readonly T[], tail: readonly T[], max = 5_000): T[] {
   if (!shown.length || !tail.length) return [...tail];
   const text = tail.map((l) => JSON.stringify(l));
+  // The tail usually starts inside the lines shown. The longest overlap also
+  // counts lines that repeat; under three it could be chance.
+  const old = shown.slice(-text.length).map((l) => JSON.stringify(l));
+  for (let n = old.length; n >= Math.min(3, shown.length); n--) {
+    if (old.slice(-n).every((l, i) => l === text[i])) {
+      return n === text.length ? (shown as T[]) : [...shown, ...tail.slice(n)].slice(-max);
+    }
+  }
   const last = shown.slice(-3).map((l) => JSON.stringify(l));
   for (let end = text.length - 1; end >= last.length - 1; end--) {
     if (last.every((l, i) => text[end - last.length + 1 + i] === l)) {

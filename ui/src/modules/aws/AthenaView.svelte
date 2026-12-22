@@ -31,7 +31,8 @@
   import RegionPicker from './RegionPicker.svelte';
   import { athenaCostUsd, fmtAgo, fmtBytes, fmtMs, awsErrorText } from './util';
   import { awsLoadText } from './loadText';
-  import { followAthena } from './athenaLive.svelte'; import { keepIfSame } from '../../lib/quietRead';
+  import { followAthena } from './athenaLive.svelte';
+  import { keepIfSame } from '../../lib/quietRead';
   import Tabs from '../../lib/components/Tabs.svelte';
   import { statusPollMs } from '../../lib/pollBackoff';
   import { confirmProd, isProdEnv } from '../../lib/confirmProd';
@@ -82,7 +83,6 @@
   let workgroup = $state(readKey(WG_KEY));
   let database = $state(readKey(DB_KEY));
   let editorSel = $state<{ text: string; cursor: number }>({ text: '', cursor: 0 });
-
   // Execution state.
   let qid = $state<string | null>(null);
   /** Region the running query was started in (status/cancel must follow it). */

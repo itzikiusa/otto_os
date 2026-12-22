@@ -309,11 +309,11 @@ class K8sStore {
     try {
       const caps = await k8sApi.capabilities(id, refresh, signal);
       if (signal.aborted || revision !== this.accessRevision) return null;
-      if (quiet && !caps.server_version) return this.capabilities[id] ?? null;
+      if (quiet && !caps.server_version) return null; // not reached: keep the last good one
       this.capabilities = { ...this.capabilities, [id]: caps };
       return caps;
     } catch {
-      return this.capabilities[id] ?? null;
+      return quiet ? null : (this.capabilities[id] ?? null);
     } finally { this.clusterReads.endProbe(id, signal); }
   }
 

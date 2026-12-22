@@ -124,15 +124,18 @@
   }
 
   /** Background re-inspect: no loading state, revealed values stay, a failed
-   *  read keeps what is shown, and a normal read always wins. */
+   *  read keeps what is shown, and a normal read always wins. One at a time: a
+   *  slow engine's answer is used, though the list was read again meanwhile. */
+  let inspecting = false;
   async function refreshDetailQuietly(): Promise<void> {
-    if (tab !== 'overview' || loading) return;
+    if (tab !== 'overview' || loading || inspecting) return;
+    inspecting = true;
     const seq = loadSeq;
     const targetId = container.id;
     const live = liveTick;
     try {
       const d = await inLane('bg', () => containersApi.inspect(targetId));
-      if (seq !== loadSeq || container.id !== targetId || live !== liveTick) return;
+      if (seq !== loadSeq || container.id !== targetId) return;
       detail = keepIfSame(detail, d);
       error = null;
       loadedForId = targetId;
@@ -140,6 +143,8 @@
       detailLive = live;
     } catch {
       // The next poll reads again.
+    } finally {
+      inspecting = false;
     }
   }
 

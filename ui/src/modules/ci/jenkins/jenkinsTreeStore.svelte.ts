@@ -54,10 +54,10 @@ export class JenkinsTreeStore {
     try {
       const page = await jenkinsExtApi.jobsPage(ctrlId, {
         depth: depth || undefined,
-        onFresh: (fresh) => this.follow(fresh, (p) => current() && this.applyRoot(p, ctrlId, isCurrent), quiet),
+        onFresh: (fresh) => this.follow(fresh, (p) => current() && this.applyRoot(p, ctrlId, isCurrent, quiet), quiet),
       });
       if (!current()) return null;
-      return this.applyRoot(page, ctrlId, isCurrent);
+      return this.applyRoot(page, ctrlId, isCurrent, quiet);
     } catch (e) {
       if (current()) this.error = loadErrorText(e);
       return null;
@@ -74,10 +74,11 @@ export class JenkinsTreeStore {
   }
 
   /** The console's background re-read: the tree and what the root read does
-   *  not reach (it stops two levels down) — open deeper folders and `selected`'s. */
-  async refresh(ctrlId: string, isCurrent: () => boolean, selected: string | null): Promise<void> {
-    if (this.loading || this.rootLoadingMore || this.folderLoading.size) return;
-    if (!(await this.load(ctrlId, isCurrent, undefined, true))) return;
+   *  not reach (it stops two levels down) — open deeper folders and `selected`'s.
+   *  False when the tree could not be read. */
+  async refresh(ctrlId: string, isCurrent: () => boolean, selected: string | null): Promise<boolean> {
+    if (this.loading || this.rootLoadingMore || this.folderLoading.size) return true;
+    if (!(await this.load(ctrlId, isCurrent, undefined, true))) return !isCurrent() || !this.error;
     const deep = new Set([...this.open].filter((f) => f.split('/').length >= 2));
     const up = selected?.split('/').slice(0, -1).join('/') ?? '';
     if (up.includes('/')) deep.add(up);
@@ -85,9 +86,10 @@ export class JenkinsTreeStore {
       const node = isCurrent() ? findJob(this.tree, full) : null;
       if (node?.children) await this.loadFolder(ctrlId, node, isCurrent, true);
     }
+    return true;
   }
 
-  private applyRoot(page: JenkinsJobPage, ctrlId: string, isCurrent: () => boolean): PagedJenkinsJob[] {
+  private applyRoot(page: JenkinsJobPage, ctrlId: string, isCurrent: () => boolean, quiet = false): PagedJenkinsJob[] {
     const merged = keepLoaded(page.jobs, this.tree);
     if (page.has_more && this.tree.length > merged.length) {
       const seen = new Set(merged.map((j) => j.full_name));
@@ -105,7 +107,7 @@ export class JenkinsTreeStore {
     }
     this.tree = merged;
     this.error = '';
-    this.loadOpen(ctrlId, isCurrent);
+    this.loadOpen(ctrlId, isCurrent, quiet);
     return merged;
   }
 
@@ -136,11 +138,21 @@ export class JenkinsTreeStore {
     const apply = (page: JenkinsJobPage): void => {
       // A tree read meanwhile replaced the row objects: fill the one on screen.
       const j = findJob(this.tree, node.full_name) ?? node;
-      j.children = keepLoaded(page.jobs, j.children ?? []);
+      const prev = j.children ?? [];
+      const merged = keepLoaded(page.jobs, prev);
       j.children_has_more = page.has_more;
-      j.children_next_offset = page.has_more ? (page.next_offset ?? page.jobs.length) : undefined;
+      if (page.has_more && prev.length > merged.length) {
+        // Rows "Load more" brought stay, with its cursor (as at the root).
+        const seen = new Set(merged.map((c) => c.full_name));
+        merged.push(...prev.filter((c) => !seen.has(c.full_name)));
+        j.children_next_offset ??= merged.length;
+      } else {
+        j.children_next_offset = page.has_more ? (page.next_offset ?? page.jobs.length) : undefined;
+      }
+      j.children = merged;
       this.tree = [...this.tree];
-      this.loadOpen(ctrlId, isCurrent);
+      this.clearFolderError(node.full_name);
+      this.loadOpen(ctrlId, isCurrent, quiet, true);
     };
     try {
       const page = await jenkinsExtApi.jobsPage(ctrlId, {
@@ -151,7 +163,8 @@ export class JenkinsTreeStore {
       if (!isCurrent()) return;
       apply(page);
     } catch (e) {
-      if (isCurrent() && !quiet) {
+      // In the background an error already shown stays as it is.
+      if (isCurrent() && (!quiet || (!node.children && !this.folderErrors[node.full_name]))) {
         this.folderErrors = { ...this.folderErrors, [node.full_name]: loadErrorText(e) };
       }
     } finally {
@@ -160,11 +173,13 @@ export class JenkinsTreeStore {
   }
 
   /** Folders kept open (a reload, a restart) whose children the tree read did
-   *  not bring: read them, so an open folder never shows empty. */
-  private loadOpen(ctrlId: string, isCurrent: () => boolean): void {
+   *  not bring: read them, so an open folder never shows empty. After another
+   *  folder's background read, one that failed waits for the next tree read. */
+  private loadOpen(ctrlId: string, isCurrent: () => boolean, quiet = false, nested = false): void {
     for (const full of this.open) {
+      if (quiet && nested && this.folderErrors[full]) continue;
       const j = findJob(this.tree, full);
-      if (j && isContainer(j) && !j.children) void this.loadFolder(ctrlId, j, isCurrent);
+      if (j && isContainer(j) && !j.children) void this.loadFolder(ctrlId, j, isCurrent, quiet);
     }
   }
 
@@ -188,6 +203,16 @@ export class JenkinsTreeStore {
       }
     } finally {
       if (isCurrent()) this.folderLoading.delete(j.full_name);
+    }
+  }
+
+  /** After a reload the kept open folders are open but not read: read them,
+   *  parents first (a deeper one appears once its parent is read). */
+  async reopen(ctrlId: string, isCurrent: () => boolean): Promise<void> {
+    for (const f of [...this.open].sort((a, b) => a.length - b.length)) {
+      const node = findJob(this.tree, f);
+      if (!isCurrent()) return;
+      if (node && isContainer(node) && !node.children) await this.loadFolder(ctrlId, node, isCurrent);
     }
   }
 
