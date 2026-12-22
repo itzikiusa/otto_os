@@ -12,14 +12,14 @@ const item = (stage: string, tasks: object[] = []) => ({ stage, plan: { approach
 
 test('a task sent back by its own checks says which attempt and why', () => {
   const r = run([check('c', 'The tests pass', { task_ids: ['t'], evidence: [ev(0, true), ev(0, false), ev(0, false)] })], [{ id: 't', fix_attempts: 0 }]);
-  const a = taskAttempt(r, { id: 't', status: 'running' })!;
+  const a = taskAttempt(r, { id: 't', status: 'running', max_attempts: 3 })!;
   assert.equal(attemptLine(a), 'Attempt 3 of 3, because check “The tests pass” failed');
-  assert.equal(attemptLine(stageAttempt(r, item('build', [{ id: 't', status: 'running' }]), 'build')!), attemptLine(a), 'Build says the same');
+  assert.equal(attemptLine(stageAttempt(r, item('build', [{ id: 't', status: 'running', max_attempts: 3 }]), 'build')!), attemptLine(a), 'Build says the same');
   assert.equal(taskAttempt(r, { id: 't', status: 'done' }), null);
   assert.equal(taskAttempt(run([], [{ id: 't', fix_attempts: 0 }]), { id: 't', status: 'running' }), null, 'a first try is no attempt to speak of');
-  assert.equal(attemptLine(taskAttempt(run([], [{ id: 't', fix_attempts: 1 }]), { id: 't', status: 'running' })!), 'Attempt 2 of 3, because its review asked for changes');
+  assert.equal(attemptLine(taskAttempt(run([], [{ id: 't', fix_attempts: 1 }]), { id: 't', status: 'running', max_attempts: 3 })!), 'Attempt 2 of 3, because its review asked for changes');
   // A resumed run gets more tries than the first three: no made-up total.
-  assert.equal(attemptLine(taskAttempt(run([], [{ id: 't', fix_attempts: 4 }]), { id: 't', status: 'running' })!), 'Attempt 5, because its review asked for changes');
+  assert.equal(attemptLine(taskAttempt(run([], [{ id: 't', fix_attempts: 4 }]), { id: 't', status: 'running', max_attempts: 3 })!), 'Attempt 5, because its review asked for changes');
 });
 
 test('a round over the whole change counts its rounds, on the stage it is in', () => {
@@ -94,6 +94,7 @@ test('the flows’ own model: its name when they agree, else which flow runs whi
 test('a retry no check explains is told in the daemon’s words', () => {
   const t = { id: 't', status: 'running', attempt: 2, retry_reason: 'The agent stopped before it finished.' } as never;
   assert.equal(attemptLine(taskAttempt(run([], [{ id: 't', fix_attempts: 0 }]), t)!), 'Attempt 2: The agent stopped before it finished');
+  assert.equal(attemptLine(taskAttempt(run([], [{ id: 't', fix_attempts: 0 }]), { ...(t as object), max_attempts: 5 } as never)!), 'Attempt 2 of 5: The agent stopped before it finished');
   assert.equal(taskAttempt(null, { id: 't', status: 'running', attempt: 1, retry_reason: null } as never), null);
   const plan = { stage: 'plan', plan: { tasks: [] }, stage_info: [{ stage: 'plan', attempt: 3, retry_reason: 'Lost the connection' }] } as never;
   assert.equal(attemptLine(stageAttempt(run([]), plan, 'plan')!), 'Attempt 3: Lost the connection');

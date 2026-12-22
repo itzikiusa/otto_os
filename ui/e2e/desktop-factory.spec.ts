@@ -511,7 +511,7 @@ test('a stage that goes again says which attempt, why, and the cost so far; Veri
       ],
     }),
     items: { i2: {
-      plan: { approach: null, risks: [], tasks: [{ id: 't1', title: 'Replace on edit', files: ['a.rs'], owner: 'Builder', provider: 'claude', status: 'running' }] },
+      plan: { approach: null, risks: [], tasks: [{ id: 't1', title: 'Replace on edit', files: ['a.rs'], owner: 'Builder', provider: 'claude', status: 'running', max_attempts: 3 }] },
       checks: [{ id: 'k5', title: 'The unit tests pass', criterion_id: null, task_ids: ['t1'], kind: 'command', command: 'cargo test', status: 'failed', run_by: 'agent', exit_code: 1, duration_secs: 3, output_tail: null, preexisting: false, blocked_reason: null, at: TS }],
     } },
   });

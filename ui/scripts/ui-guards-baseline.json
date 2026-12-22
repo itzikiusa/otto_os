@@ -201,7 +201,6 @@
     "e2e/desktop-ux-r2-git.spec.ts": 2,
     "e2e/desktop-ux-r3-automation.spec.ts": 1,
     "e2e/desktop-ux-r3-canvas-identity.spec.ts": 1,
-    "e2e/desktop-ux-r3-content.spec.ts": 1,
     "e2e/desktop-ux-r3-insights.spec.ts": 2,
     "e2e/desktop-ux-r4-git.spec.ts": 1,
     "e2e/desktop-ux-r4-insights.spec.ts": 2,

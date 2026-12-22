@@ -7,9 +7,6 @@ import { plural } from '../../lib/plural.ts';
 
 // ── Attempts ──────────────────────────────────────────────────────────────
 
-/** A builder's tries at one task: the first and two fixes (otto-flows `MAX_TASK_FIXES`). */
-const TASK_TRIES = 3;
-
 export interface Attempt {
   n: number;
   /** null = not known (a resumed run gets more). */
@@ -21,9 +18,11 @@ export interface Attempt {
 }
 /** "Attempt 3 of 4, because check “The tests pass” failed", or "Attempt 2: Its review asked for changes". */
 export const attemptLine = (a: Attempt): string => `Attempt ${a.n}${a.of ? ` of ${a.of}` : ''}${a.told ? ':' : ', because'} ${a.why.replace(/\.$/, '')}`;
+/** The most tries, when known; a resumed run may go past it. */
+const within = (n: number, max: number | null | undefined): number | null => (max && n <= max ? max : null);
 /** What the daemon counted, for a retry that no check of the run explains (an agent that stopped, a review). */
-const counted = (x: { attempt?: number; retry_reason?: string | null } | undefined): Attempt | null =>
-  x?.attempt && x.attempt > 1 && x.retry_reason ? { n: x.attempt, of: null, why: x.retry_reason, told: true } : null;
+const counted = (x: { attempt?: number; retry_reason?: string | null; max_attempts?: number | null } | undefined): Attempt | null =>
+  x?.attempt && x.attempt > 1 && x.retry_reason ? { n: x.attempt, of: within(x.attempt, x.max_attempts), why: x.retry_reason, told: true } : null;
 
 const failed = (titles: readonly string[]): string =>
   titles.length === 1 ? `check “${titles[0]}” failed` : `${titles.length} checks failed: ${titles.map((t) => `“${t}”`).join(', ')}`;
@@ -39,14 +38,14 @@ function failsInTask(c: ThreadFlowCheck): number {
 }
 
 /** The attempt a task is on, once its checks or its review sent it back. */
-export function taskAttempt(run: FlowRunSnapshot | null | undefined, task: Pick<FactoryTask, 'id' | 'status' | 'attempt' | 'retry_reason'>): Attempt | null {
+export function taskAttempt(run: FlowRunSnapshot | null | undefined, task: Pick<FactoryTask, 'id' | 'status' | 'attempt' | 'retry_reason' | 'max_attempts'>): Attempt | null {
   if (task.status !== 'running') return null;
   const t = run?.tasks.find((x) => x.id === task.id);
   if (!run || !t) return counted(task);
   const bad = run.checks.filter((c) => c.task_ids.length === 1 && c.task_ids[0] === t.id).map((c) => ({ c, n: failsInTask(c) })).filter((x) => x.n > 0);
   const n = bad.length ? most(bad.map((x) => x.n)) + 1 : t.fix_attempts ? t.fix_attempts + 1 : 1;
   if (n === 1) return counted(task);
-  return { n, of: n <= TASK_TRIES ? TASK_TRIES : null, why: bad.length ? failed(bad.map((x) => x.c.title)) : 'its review asked for changes' };
+  return { n, of: within(n, task.max_attempts), why: bad.length ? failed(bad.map((x) => x.c.title)) : 'its review asked for changes' };
 }
 
 /** Checks of the whole change that failed and are being fixed or run again. */
