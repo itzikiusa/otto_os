@@ -86,7 +86,7 @@ class CapabilitiesStore {
       this.loadErr = '';
       this.loadedOnce = true;
     } catch (e) {
-      if (request === this.request && (!background || this.caps.length === 0)) this.loadErr = insightsReadError('health', e);
+      if (request === this.request) this.loadErr = insightsReadError('health', e);
     } finally {
       if (request === this.request) this.loading = false;
     }

@@ -43,6 +43,20 @@ test('new summary revision supersedes an unfinished read for the same period', a
   assert.deepEqual([...store.fullMdMap.values()], ['new']);
 });
 
+test('a failed background refresh keeps the reports and says so', async () => {
+  let down = false;
+  const { store } = fixture({ listReports: async () => { if (down) throw new Error('offline'); return [report]; } });
+  await store.load();
+  assert.equal(store.loadError, null);
+  down = true;
+  await store.load();
+  assert.equal(store.reports.length, 1);
+  assert.match(store.loadError, /offline/);
+  down = false;
+  await store.load();
+  assert.equal(store.loadError, null);
+});
+
 test('an older list response cannot replace the latest reports or schedule', async () => {
   const list = deferred<any[]>(), config = deferred<any>();
   let lists = 0, configs = 0;
