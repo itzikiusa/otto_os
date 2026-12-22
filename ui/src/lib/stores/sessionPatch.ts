@@ -5,7 +5,7 @@ import { statusSourceOf, type ProviderFamilyMeta } from '../providerRegistry.ts'
 
 /** Events received after one session read started. A complete row may
  *  create membership. A field update never creates or revives a session. */
-export type SessionChange = Session | Pick<Partial<Session>, 'status' | 'last_active_at' | 'prompt_waiting' | 'waiting' | 'title' | 'meta'> | null;
+export type SessionChange = Session | Pick<Partial<Session>, 'status' | 'last_active_at' | 'prompt_waiting' | 'waiting' | 'working_agents' | 'title' | 'meta'> | null;
 export type SessionUpdates = Map<Id, SessionChange>;
 
 type WaitingFields = Required<Pick<Session, 'prompt_waiting' | 'waiting'>>;
@@ -25,6 +25,18 @@ export function waitingChange(ev: { reason: string; text?: string }): WaitingFie
     default:
       return null;
   }
+}
+
+/** The row fields a new status ends: a session waits on you only while it is
+ *  idle (a question open beside working agents is sent again), and has working
+ *  agents only while it is `working`. */
+export function statusEnds(status: string): Pick<Partial<Session>, 'prompt_waiting' | 'waiting' | 'working_agents'> {
+  return { ...(status === 'idle' ? {} : NOT_WAITING), ...(status === 'working' ? {} : { working_agents: 0 }) };
+}
+
+/** The row field a `session_agents` event sets (a list leaves out 0). */
+export function agentsChange(ev: { working_agents: number }): Pick<Session, 'working_agents'> {
+  return { working_agents: ev.working_agents };
 }
 
 /** `s` with its `status_source`: create, resume and archive answers (and their

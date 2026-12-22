@@ -28,6 +28,7 @@ import { ws } from '../../lib/stores/workspace.svelte';
 import { toasts } from '../../lib/toast.svelte';
 import { plural } from '../../lib/plural';
 import { runtimeWaiting } from '../../lib/stores/runtimeAttention.svelte';
+import { runtimeWorking } from '../../lib/stores/runtimeWorking.svelte';
 import { homeWorkflowRun } from './homeWorkflowRun';
 import { threadRoute, threadSessions, unlistedWaiting } from './homeThreads';
 import { livePoll, type Poller } from './boxes/poll';
@@ -314,8 +315,8 @@ class TodayStore {
         at: s.last_active_at,
         open: () => ws.navigateToSession(s.id),
       }));
-    for (const s of this.threads) {
-      if (ws.statusMap[s.id] !== 'working' || ws.needsYou[s.id] === true) continue;
+    const threads = this.threads.filter((s) => ws.statusMap[s.id] === 'working' && ws.needsYou[s.id] !== true);
+    for (const s of [...threads, ...runtimeWorking.list(ws.needsYou)]) {
       rows.push({
         id: `thread:${s.id}`,
         title: s.title,

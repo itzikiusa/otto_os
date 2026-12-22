@@ -71,7 +71,8 @@
   import { confirmer } from '../../../lib/confirm.svelte';
   import { router } from '../../../lib/router.svelte';
   import { events } from '../../../lib/events.svelte';
-  import { sessionState } from '../../../lib/status';
+  import { onlyAgentsWork, sessionState } from '../../../lib/status';
+  import { workEdge } from './announce';
   import { groupTurns, activeQueued, changedDiff, changedFiles, dayKey, fmtCost, fmtDay, fmtDuration, fmtTokens, pendingTool, providerName } from './format';
   import { registerFindProvider } from '../../../lib/findProviders';
   import { appModifier, isMacPlatform, keyContext } from '../../../lib/keys';
@@ -285,12 +286,13 @@
   const sessionProvider = $derived((sessionId ? ws.getSession(sessionId)?.provider : null) ?? null);
   const effectiveProvider = $derived(t?.provider ?? sessionProvider ?? 'claude');
   const agentName = $derived(providerName(effectiveProvider));
+  const session = $derived(sessionId ? ws.getSession(sessionId) : null);
   const rawWorking = $derived(!!sessionId && status === 'working');
   /** The shared session vocabulary (lib/status): while the events socket is
    *  down a "working" claim may be minutes old, so the foot of the chat says
    *  "Reconnecting…" — no spinner, no elapsed clock, no live pulse. */
   const sessionInfo = $derived(
-    sessionState(sessionId ? ws.getSession(sessionId) : null, status, false, { stale: events.state !== 'connected' }),
+    sessionState(session, status, false, { stale: events.state !== 'connected' }),
   );
   const stale = $derived(rawWorking && sessionInfo.key === 'stale');
   const optPrompt = $derived(sessionId ? transcript.optimisticPrompt(sessionId) : null);
@@ -333,7 +335,9 @@
   const turnSettled = $derived(
     !optPrompt && lastItem?.role === 'assistant' && lastItem.turns[lastItem.turns.length - 1]?.duration_ms != null && pendingCall == null,
   );
-  const working = $derived(rawWorking && !turnSettled);
+  /** Its turn is over; the agents it started still work. */
+  const agentsOnly = $derived(rawWorking && onlyAgentsWork(session, status));
+  const working = $derived(rawWorking && (agentsOnly ? sessionInfo.key !== 'needs-you' : !turnSettled));
   const waiting = $derived(alive && !working && pendingCall != null);
   /** Your last message's time — the working line's elapsed clock. */
   const lastPromptTs = $derived.by(() => {
@@ -347,14 +351,12 @@
     }
     if (sessionId) ws.navigateToSession(sessionId); // no host toggle (Threads side chat)
   }
-  // Screen-reader announcements: only the moments that matter (working,
-  // finished, needs you) — not every streamed frame or tool row.
+  // Screen-reader announcements (announce.ts).
   let announce = $state('');
   let wasWorking = false;
   $effect(() => {
-    const w = working;
-    if (wasWorking && !w) announce = untrack(() => waiting) ? `${untrack(() => agentName)} is waiting for you` : `${untrack(() => agentName)} finished responding`;
-    else if (!wasWorking && w) announce = `${untrack(() => agentName)} is working`;
+    const w = rawWorking;
+    announce = untrack(() => workEdge(wasWorking, w, agentName, { waiting, source: session?.status_source }) ?? announce);
     wasWorking = w;
   });
 
@@ -722,7 +724,7 @@
         {/if}
         <TurnItem
           {item}
-          live={working && !stale && !hasLater && i === displayItems.length - 1 && item.role === 'assistant'}
+          live={working && !agentsOnly && !stale && !hasLater && i === displayItems.length - 1 && item.role === 'assistant'}
           active={alive && !hasLater && i === displayItems.length - 1 && item.role === 'assistant'}
           waiting={waiting && i === displayItems.length - 1}
           hit={!!searchQ && hitSet.has(item.id)}
@@ -734,7 +736,7 @@
         <LiveDraft text={draft} lastText={lastAssistantText} />
       {/if}
       {#if !hasLater && working}
-        <LiveStatus mode="working" {agentName} pending={pendingCall} writing={!!draft} since={lastPromptTs} {stale} staleHint={sessionInfo.hint} />
+        <LiveStatus mode="working" {agentName} agents={agentsOnly ? sessionInfo.hint : undefined} pending={pendingCall} writing={!!draft} since={lastPromptTs} {stale} staleHint={sessionInfo.hint} />
       {:else if !hasLater && waiting}
         <LiveStatus mode="waiting" {agentName} pending={pendingCall} onterminal={canCompose ? openTerminal : null} />
       {/if}

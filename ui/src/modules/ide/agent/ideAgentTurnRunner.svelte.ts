@@ -14,6 +14,7 @@ import {
   openInThreads,
   type RuntimeSessionPort,
 } from '../../../lib/runtimeThreadPort';
+import { onlyAgentsWork } from '../../../lib/status';
 import { auth } from '../../../lib/stores/auth.svelte';
 import { runtimeDrafts, type ComposerFile } from '../../../lib/stores/runtimeDrafts.svelte';
 import { transcript } from '../../../lib/stores/transcript.svelte';
@@ -118,7 +119,7 @@ export function isIdeSessionWorking(sending: boolean, sid: string | null): boole
   const pty = ws.getSession(sid);
   if (pty && !row) {
     const st = ws.statusMap[sid] ?? pty.status;
-    return st === 'working' || st === 'running';
+    return (st === 'working' && !onlyAgentsWork(pty, st)) || st === 'running';
   }
   return false;
 }

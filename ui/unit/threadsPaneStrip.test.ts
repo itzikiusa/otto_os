@@ -17,7 +17,7 @@ const hook =
 register('data:text/javascript,' + encodeURIComponent(hook));
 
 const ps = await import('../src/modules/threads/runtime/paneStrip.ts');
-const { asksQuestion, sessionState } = await import('../src/lib/status.ts');
+const { asksQuestion, onlyAgentsWork, sessionState } = await import('../src/lib/status.ts');
 const { emptyProjection } = await import('../src/modules/threads/runtime/projection.ts');
 
 const at = (m: number): string => `2026-11-16T10:${String(m).padStart(2, '0')}:00Z`;
@@ -115,12 +115,14 @@ test('Stop all leaves an agent that only asked a question alone, not one at an a
     question: pane('question', { kind: 'question', text: 'Red or blue?' }),
     approval: pane('approval', { kind: 'approval', text: null }),
     working: pane('working', { kind: 'question', text: 'Red or blue?' }, 'working'),
+    // Its own turn is over: a Ctrl-C at its composer stops none of its agents.
+    agents: { ...pane('agents', null, 'working'), working_agents: 2 },
   };
   const model = ps.stripModel({
     ...input(Object.keys(panes), []),
-    legacy: (id) => ({ title: id, provider: 'claude', stateKey: sessionState(panes[id], panes[id].status).key, asks: asksQuestion(panes[id], panes[id].status) }),
+    legacy: (id) => ({ title: id, provider: 'claude', stateKey: sessionState(panes[id], panes[id].status).key, atRest: asksQuestion(panes[id], panes[id].status) || onlyAgentsWork(panes[id], panes[id].status) }),
   });
-  assert.deepEqual(model.chips.map((c) => c.state), ['needs-you', 'needs-you', 'working']);
+  assert.deepEqual(model.chips.map((c) => c.state), ['needs-you', 'needs-you', 'working', 'working']);
   assert.deepEqual(ps.stoppable(model.chips).map((c) => c.id), ['approval', 'working']);
   assert.deepEqual(ps.stoppable(model.chips.slice(0, 1)), [], 'nothing runs: no Stop all button');
 });

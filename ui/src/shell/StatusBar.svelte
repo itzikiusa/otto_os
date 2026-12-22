@@ -16,6 +16,7 @@
   import { barStore } from '../lib/stores/bar.svelte';
   import { ws } from '../lib/stores/workspace.svelte';
   import { agentRunsWorking } from '../lib/stores/agentRunsWorking.svelte';
+  import { runtimeWorking } from '../lib/stores/runtimeWorking.svelte';
   import { auth } from '../lib/stores/auth.svelte';
   import { events } from '../lib/events.svelte';
   import { pageChrome } from '../lib/stores/pageChrome.svelte';
@@ -45,7 +46,7 @@
   const listener = $derived(listenerIndicator(auth.meta?.network_listener, daemonStatus.posture));
 
   const sessionsWorking = $derived(ws.workingCount);
-  const personalAgentsWorking = $derived(agentRunsWorking.count);
+  const personalAgentsWorking = $derived(agentRunsWorking.countBeside(runtimeWorking.list(ws.needsYou)));
   const threadsWorking = $derived(ws.threadsWorkingCount);
   const wfWorking = $derived(
     ws.activeWorkflowRuns.filter(

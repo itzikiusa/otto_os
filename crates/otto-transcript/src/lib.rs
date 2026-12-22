@@ -20,6 +20,7 @@
 
 pub mod agy;
 pub mod agy_fold;
+pub mod children;
 pub mod claude;
 pub mod claude_config;
 pub mod codex;

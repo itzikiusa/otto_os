@@ -81,6 +81,8 @@ test('asThreadSession: idle + background work maps to `running`, a turn to `work
   const bg = [{ id: 'b1', kind: 'command', label: 'npm run dev', started_at: 'x' }];
   assert.equal(asThreadSession({ ...base, background_tasks: bg }).status, 'running');
   assert.equal(asThreadSession({ ...base, status: 'working', background_tasks: bg }).status, 'working');
+  // An agent it started is its work (childAgentsWorking.test.ts).
+  assert.equal(asThreadSession({ ...base, background_tasks: [...bg, { ...bg[0], id: 'b2', kind: 'agent' }] }).status, 'working');
   assert.equal(asThreadSession({ ...base, status: 'closed', background_tasks: bg }).status, 'idle');
   // A turn waiting on an approval is in flight, not Idle (A2).
   assert.equal(asThreadSession({ ...base, status: 'awaiting_permission' }).status, 'working');
