@@ -151,7 +151,9 @@ Per service: **allowed** (exit 0), **denied** (`AccessDenied` /
 `AccessDeniedException` / `UnauthorizedOperation`), **unknown** (any other
 failure, e.g. a region with no endpoint). The result is cached for **10 min**
 in `permissions_json` (`?refresh=true` bypasses); a snapshot with
-`login_required` is never cached. Edit-level actions are *not* probed — the
+`login_required` is saved too, so every open window shows the expired sign-in,
+but it never answers a later probe: the next one asks AWS again. The open
+accounts page repeats the plain read every 10 minutes, two accounts at a time. Edit-level actions are *not* probed — the
 action itself surfaces the IAM denial as a 403 if it happens.
 
 ---
@@ -295,7 +297,9 @@ A three-pane workbench like the DB Explorer:
   `$5/TB` estimate. **Cancel** → `stop-query-execution` (View-level: it stops
   spending money, so it is deliberately not Edit-gated).
 - **History** — `list-query-executions` (per workgroup) →
-  `batch-get-query-execution`; click to reload the SQL.
+  `batch-get-query-execution`; click to reload the SQL. While the tab shows it
+  is re-read every 45 s, and the catalog tree every 5 minutes. Those are
+  listing calls only: Otto never starts a query by itself.
 
 ### 3.5 EKS
 

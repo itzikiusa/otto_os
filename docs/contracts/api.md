@@ -6380,7 +6380,7 @@ missing credentials are `400 invalid` whose message starts with
 | PATCH /aws/accounts/{id} | Aws:Admin | partial `UpsertAwsAccountReq` — omitted secret fields keep the stored secret; `session_token: ""` clears it; `endpoint_url: ""` clears the custom endpoint | `AwsAccount` |
 | DELETE /aws/accounts/{id} | Aws:Admin | — | 204 — deletes the Keychain secret; linked `k8s_clusters.aws_account_id` is set NULL by the FK |
 | POST /aws/accounts/{id}/test | Aws:View | — | `AwsTestResp { ok, latency_ms, message, identity?, login_required }` (`sts get-caller-identity`) |
-| GET /aws/accounts/{id}/permissions?refresh= | Aws:View | — | `AwsPermissions { checked_at, identity?, services: { s3, sqs, ec2, athena, eks, rds }: "allowed"\|"denied"\|"unknown", login_required }` — seven parallel 8 s probes (`rds` defaults to `unknown` on snapshots cached before it existed), cached 10 min in `permissions_json` (`refresh=true` bypasses; a `login_required` snapshot is never cached) |
+| GET /aws/accounts/{id}/permissions?refresh= | Aws:View | — | `AwsPermissions { checked_at, identity?, services: { s3, sqs, ec2, athena, eks, rds }: "allowed"\|"denied"\|"unknown", login_required }` — seven parallel 8 s probes (`rds` defaults to `unknown` on snapshots cached before it existed), cached 10 min in `permissions_json` (`refresh=true` bypasses; a `login_required` snapshot is stored on the account row, so lists show it, but never answers a later probe) |
 | POST /aws/accounts/{id}/login | Aws:Edit | `{ workspace_id }` | `Session` — spawns `aws sso login --profile <p>` in a PTY (`Spawner::spawn_command`, provider `aws`); 400 for `access_keys` accounts |
 
 `AwsAccount { id, name, auth_mode: "profile"|"access_keys", profile?, region,
