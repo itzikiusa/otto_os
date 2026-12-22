@@ -7,6 +7,7 @@ mod engine;
 pub mod executor;
 pub mod factory_hooks;
 pub mod heavy_lock;
+pub mod plan;
 mod playbooks;
 pub mod presets;
 mod pull_request;

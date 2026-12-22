@@ -8,20 +8,22 @@ that does the work.
 
 ## Setup
 
-- A project workspace (not Scratch) with a registered Git repository whose
-  folder is inside the workspace folder.
+- A project workspace (not Scratch).
+- Something to work on: a repository of the workspace, any other repository
+  on this Mac, or a plain folder.
 - The Agents feature: View to read, Edit and workspace Editor to create and
   act.
 - A structured agent CLI enabled for Thread Flows.
 
 ## Walkthrough
 
-1. **Create.** Write the request, then pick the repository, a kind
+1. **Create.** Write the request, then pick where to work, a kind
    (`feature`, `bug`, `performance`, `chore`), a depth and an autonomy. The
-   item gets the next `F-<n>` key of the workspace and starts its run
-   (`start: false` leaves it `queued`). Kind picks the preset: bug →
-   Bug Hunt & Fix, performance → Performance Optimization, otherwise
-   Feature Implementation. Depth sets the team and the rounds:
+   item gets the next `F-<n>` key of the workspace and starts its run, or
+   waits for a free slot (`start: false` leaves it `queued` until you start
+   it). Kind picks the flow: bug → Bug Hunt & Fix, performance → Performance
+   Optimization, otherwise Feature Implementation. The workspace settings can
+   name another flow per kind, and an item can name its own. Depth sets the team and the rounds:
    - `quick`: one agent, the correctness lens, no review-fix rounds;
    - `standard`: the preset as it is;
    - `deep`: up to four agents, three review-fix rounds, four verify-fix
@@ -64,17 +66,84 @@ that does the work.
    archives it: the run, branch and pull request are untouched, and its
    number is never reused.
 
+## Where an item works
+
+- **A repository of the workspace**, wherever its folder is.
+- **Any other repository on this Mac.** The picker lists those of your other
+  workspaces and the ones it finds on disk; you can also type a path. Otto
+  adds a repository it does not know to this workspace. One that belongs to
+  another workspace stays there: only this item works in it.
+- **A folder outside Git.** Agents change its files directly, one at a time.
+  There is no branch, diff or pull request, and "How it will run" says so
+  before you start.
+
+Only a signed-in person can pick a folder. An agent creating an item is held
+to the workspace folder. Folders with credentials, Otto's own data, your home
+folder as a whole and `.git` folders are refused. A run's agents are confined
+to the run's own folder, as in any session: for a repository outside the
+workspace that is the run's own worktree of it.
+
+## How it runs
+
+Everything a flow sets can be changed for one item: steps, models per role,
+limits, budgets, skills, links, instructions and attachments. The flow comes
+first, then the workspace's defaults, depth, autonomy, the lead you picked,
+and last what the item sets itself. A number you set by hand is never
+overridden by "Quick". The preview uses the same code as the start, so what it
+shows is what runs. How an item runs can change until it starts.
+
+## Workspace settings and the queue
+
+The settings hold the default flow per kind, depth, autonomy, base branch and
+models per role, the budgets, and how much runs at once:
+
+- **Items at once** (default 3). Further items wait with their place in the
+  queue and start by themselves, oldest first, when an item finishes, stops
+  or pauses. An item that needs you keeps its slot, also while its finished
+  run waits for a pull request: open it or finish without one to free it.
+- **Agents at once** lowers the limit of every flow. A number set on the item
+  itself still wins.
+- **Start automatically** off holds the whole queue.
+
+"Start now" ignores the limit. The queue survives a daemon restart; items
+that were queued before this version stay where they are until you start them.
+
 ## API and events
 
 The routes are under `/api/v1`:
 
-- `/workspaces/{wid}/factory/items`
+- `/workspaces/{wid}/factory/items`, `…/preview`, `…/repos`, `…/settings`
+  and `…/runs` (flow runs started outside Factory)
 - `/factory/items/{id}`, with `…/control`, `…/gates/{gate_id}`,
   `…/directions`, `…/diff`, `…/pull-request/preview` and `…/pull-request`
 
 See [api.md § Factory](../contracts/api.md#factory). Live updates come as
 `factory_item_updated` on `/ws/events`
 ([ws.md](../contracts/ws.md#factory-item-updates)).
+
+## The screens
+
+| Page | Address | What it is for |
+|------|---------|----------------|
+| Work | `#/factory` | The queue or the board. A waiting row shows its place, why it waits and **Start now**. **Earlier flow runs** lists runs that were not started from a work item. |
+| New work item | `#/factory/new` | The request with files, the repository, the flow, and **How it will run** beside it. |
+| Flows | `#/factory/flows/<id>` | Every flow, built in and yours, with the full editor. |
+| Settings | `#/factory/settings` | What is in force right now, the workspace's defaults and limits, and the folders searched for repositories. |
+| Work item | `#/factory/<id>` | The stages, then **Setup** (how it runs) and **Run details** (the checklist, tasks, agents, questions, findings and summary of its run). |
+| Earlier run | `#/factory/run/<id>` | The same run details for a run without a work item. |
+
+- **How it will run** comes from the preview route: the limits, each role's
+  model and where it was decided, the steps, and whether the item starts now
+  or waits. **Customize…** changes any value for this item only. Changed
+  values are listed with a **Reset** each, and **Save as a new flow…** keeps
+  them.
+- **Setup** shows the same panel on the item. It can be edited until the item
+  starts. After that it shows the settings the run was started with; the run
+  does not record who chose each model, so none is named.
+- **Your own flow**: open Flows, then **+**, or duplicate a built-in flow.
+  An edited built-in flow can be reset to its default.
+- `#/factory?new=1` opens New work item, prefilled when another page left a
+  draft (`ui/src/lib/stores/factoryDraft.svelte.ts`).
 
 ## Limits (slice 1)
 
@@ -93,8 +162,12 @@ See [api.md § Factory](../contracts/api.md#factory). Live updates come as
 
 ## Troubleshooting
 
-- **`403` on create**: the repository's folder is outside the workspace, or
-  you are not an Editor of the workspace.
+- **`403` on create**: you are not an Editor of the workspace, the folder is
+  one agents may not work in, or an agent named a place outside the workspace
+  folder. The message says which.
+- **An item stays `queued`**: `queue_reason` says why (no free slot, or
+  automatic start is off). Without a reason it was created with
+  `start: false`: start it, or put it in the queue.
 - **The item is `failed` right after create**: the run could not start;
   `error` says why (for example, no agent CLI).
 - **`409` on a gate**: someone resolved it already; refetch the item.

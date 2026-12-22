@@ -8,9 +8,12 @@ use std::path::PathBuf;
 use chrono::Utc;
 use otto_core::{Error, Result, domain::User};
 use otto_flows::factory_hooks::{self as hooks, RunChanges};
-use otto_flows::types::{FlowPullRequestReq, FlowRunSnapshot, RunStatus};
+use otto_flows::types::{
+    FlowPresetConfig, FlowPullRequestReq, FlowRunSnapshot, RunStatus, ThreadFlowRun,
+};
 
 use crate::mapping;
+use crate::queue::QueueView;
 use crate::service::Factory;
 use crate::store::ItemRow;
 use crate::types::*;
@@ -46,9 +49,49 @@ fn file_changes(
         .collect()
 }
 
+/// A preview of a pull request that cannot be opened, and why.
+fn no_pr(item: &ItemRow, body: String, reason: String) -> FactoryPrPreview {
+    let repository = item.repo_name.clone().unwrap_or_default();
+    FactoryPrPreview {
+        visibility: format!("Everyone with access to {repository}"),
+        repository,
+        base: item.base_branch.clone().unwrap_or_default(),
+        head: String::new(),
+        head_guard: String::new(),
+        title: item.title.clone(),
+        body,
+        files: Vec::new(),
+        blocked_files: Vec::new(),
+        can_open: false,
+        reason: Some(reason),
+    }
+}
+
+/// The name of the flow the item ran, or would run now.
+fn flow_name(item: &ItemRow, view: &QueueView) -> Option<String> {
+    if let Some(ran) = &item.extras.ran {
+        return Some(ran.name.clone());
+    }
+    let otto = crate::config::preset_for(item.kind);
+    if item.flow_run_id.is_some() {
+        // From before an item could pick its flow.
+        return view.flow_names.get(otto).cloned();
+    }
+    if let Some(id) = &item.flow_id {
+        return view.flow_names.get(id).cloned();
+    }
+    crate::config::flow_for(&view.settings, item.kind)
+        .and_then(|id| view.flow_names.get(id))
+        .or_else(|| view.flow_names.get(otto))
+        .cloned()
+}
+
 impl Factory {
-    pub fn summary(&self, item: &ItemRow) -> FactoryItemSummary {
+    /// The list row; `view` is its workspace's queue.
+    pub(crate) fn summary(&self, item: &ItemRow, view: &QueueView) -> FactoryItemSummary {
         let c = &item.cached;
+        let position = view.positions.get(&item.id).copied();
+        let queue_reason = position.map(|p| view.reason(p));
         let end = c.derived.finished_at.unwrap_or_else(Utc::now);
         FactoryItemSummary {
             id: item.id.clone(),
@@ -61,7 +104,11 @@ impl Factory {
             repo_name: item.repo_name.clone(),
             stage: c.derived.stage,
             state: item.state,
-            now: c.derived.now.clone(),
+            now: match (&queue_reason, &item.starting_run_id) {
+                (Some(reason), _) => reason.clone(),
+                (None, Some(_)) => "Starting".into(),
+                (None, None) => c.derived.now.clone(),
+            },
             waiting_on: c.derived.waiting_on.clone(),
             open_gates: c.open_gates,
             stages: c.derived.stages.clone(),
@@ -74,6 +121,57 @@ impl Factory {
             cost: c.cost.clone(),
             pr: c.pr.clone(),
             rev: item.rev,
+            flow_name: flow_name(item, view),
+            position,
+            queue_reason,
+        }
+    }
+
+    /// The flow and the settings of the run once there is one, else what
+    /// would run now.
+    async fn setup_of(
+        &self,
+        item: &ItemRow,
+        run: Option<&ThreadFlowRun>,
+        view: &QueueView,
+    ) -> (Option<FlowRef>, Option<FlowPresetConfig>) {
+        let missing = |id: &str, name: &str| FlowRef {
+            id: id.into(),
+            name: name.into(),
+            icon: "workflow".into(),
+            builtin: false,
+            missing: true,
+        };
+        if let Some(run) = run {
+            let flow = match hooks::flow(self.flows(), &item.workspace_id, &run.preset_id).await {
+                Ok(flow) => crate::plan::flow_ref(&flow),
+                Err(_) => (item.extras.ran.clone())
+                    .map(|flow| FlowRef {
+                        missing: true,
+                        ..flow
+                    })
+                    .unwrap_or_else(|| missing(&run.preset_id, &run.preset_name)),
+            };
+            return (Some(flow), Some(run.config.clone()));
+        }
+        let choices = crate::plan::choices_of(item);
+        let who = (item.extras.start_as.clone())
+            .or_else(|| item.extras.created_as.clone())
+            .unwrap_or_default();
+        let (wid, picked) = (&item.workspace_id, item.picked());
+        match self
+            .effective(wid, &view.settings, &choices, &who, picked)
+            .await
+        {
+            Ok((flow, config, _)) => (Some(crate::plan::flow_ref(&flow)), Some(config)),
+            Err(error) => {
+                tracing::debug!(item = %item.id, %error, "resolving a Factory item's settings");
+                let flow = match self.flow_of(wid, &view.settings, &choices).await {
+                    Ok((flow, _)) => crate::plan::flow_ref(&flow),
+                    Err(_) => missing(item.flow_id.as_deref().unwrap_or_default(), "Deleted flow"),
+                };
+                (Some(flow), None)
+            }
         }
     }
 
@@ -95,8 +193,12 @@ impl Factory {
         let log = self.store.logs(&item.id).await?;
         let changes = self.changes(item).await;
         let files = file_changes(changes.as_ref(), snap.as_ref());
+        let view = self.queue_view(&item.workspace_id).await?;
+        let (flow, config) = self
+            .setup_of(item, snap.as_ref().map(|s| &s.run), &view)
+            .await;
         let mut out = FactoryItemDetail {
-            summary: self.summary(item),
+            summary: self.summary(item, &view),
             request: item.request.clone(),
             depth: item.depth,
             autonomy: item.autonomy,
@@ -128,6 +230,20 @@ impl Factory {
             agents: Vec::new(),
             log,
             result: item.cached.result.clone(),
+            flow,
+            config,
+            config_changes: crate::plan::choices_of(item).changes(),
+            skills: item.extras.skills.clone(),
+            links: item.extras.links.clone(),
+            instructions: item.extras.instructions.clone(),
+            folder: item.folder.clone(),
+            attachments: (item.extras.attachments.iter())
+                .map(|a| AttachmentInfo {
+                    name: a.name.clone(),
+                    mime: a.mime.clone(),
+                    bytes: a.bytes,
+                })
+                .collect(),
         };
         let Some(snap) = snap else {
             out.stage_info = (item.cached.derived.stages.iter())
@@ -201,6 +317,15 @@ impl Factory {
         let snap = self.flows().snapshot(run).await?;
         let marks = self.store.marks(&item.id).await?;
         let body = mapping::pr_body(&item.request, &snap, &marks);
+        if let Some(folder) = &item.folder {
+            return Ok(no_pr(
+                item,
+                body,
+                format!(
+                    "{folder} is not a Git repository, so there is no repository to open a pull request in"
+                ),
+            ));
+        }
         let mut req = self.pr_req(item, true);
         req.description = Some(body.clone());
         req.title = Some(item.title.clone());
@@ -209,19 +334,7 @@ impl Factory {
         let p = match preview {
             Ok(p) => p,
             Err(Error::Conflict(reason) | Error::Invalid(reason)) => {
-                return Ok(FactoryPrPreview {
-                    visibility: format!("Everyone with access to {repository}"),
-                    repository,
-                    base: item.base_branch.clone().unwrap_or_default(),
-                    head: String::new(),
-                    head_guard: String::new(),
-                    title: item.title.clone(),
-                    body,
-                    files: Vec::new(),
-                    blocked_files: Vec::new(),
-                    can_open: false,
-                    reason: Some(reason),
-                });
+                return Ok(no_pr(item, body, reason));
             }
             Err(e) => return Err(e),
         };
@@ -279,6 +392,12 @@ impl Factory {
     pub async fn create_pr(&self, item: &ItemRow, user: &User, req: CreatePrReq) -> Result<()> {
         let run = (item.flow_run_id.as_deref())
             .ok_or_else(|| Error::Conflict("the item has not started".into()))?;
+        if item.folder.is_some() {
+            return Err(Error::Conflict(
+                "the item's folder is not in Git; there is no repository to open a pull request in"
+                    .into(),
+            ));
+        }
         if req.title.trim().is_empty() || req.head_guard.trim().is_empty() {
             return Err(Error::Invalid(
                 "a title and the preview's head_guard are required".into(),

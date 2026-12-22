@@ -36,6 +36,8 @@ mod database_changes_api;
 mod email_sender_storage;
 #[path = "factory.rs"]
 mod factory;
+#[path = "factory_queue.rs"]
+mod factory_queue;
 #[path = "flows_api_check.rs"]
 mod flows_api_check;
 #[path = "foundation_integrity.rs"]

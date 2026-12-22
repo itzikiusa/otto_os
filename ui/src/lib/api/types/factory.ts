@@ -2,7 +2,12 @@
 // review → ship, each one backed by one otto-flows run. Mirrors the Factory
 // contract (docs/contracts/api.md "Factory"; Rust serde snake_case, same
 // names). Live changes arrive as `factory_item_updated` events (types/events.ts):
-// the client refetches the item and its list row.
+// the client refetches the item and its list row. Factory v2 (rc.11) adds
+// repositories from anywhere, an item's own flow and settings, the preview
+// ("How it will run"), workspace settings with a start queue, and the flow
+// runs Factory did not start.
+import type { FlowDepth, FlowPresetConfig, FlowRole, FlowRoleAssignment, FlowRunStatus, FlowStepKind } from './thread-flows';
+import type { PromptImage } from './agent-runtime/sessions';
 
 export type FactoryStage = 'spec' | 'plan' | 'build' | 'verify' | 'review' | 'ship' | 'deploy';
 export type FactoryState =
@@ -73,15 +78,40 @@ export interface FactoryItemSummary {
   pr: FactoryPrRef | null;
   /** Bumps on every change. */
   rev: number;
+  /** The flow it runs (absent on older daemons). */
+  flow_name?: string | null;
+  /** 1-based place in the start queue; null = not waiting to start by itself. */
+  position?: number | null;
+  /** Why it waits: "Waiting for a free slot: 3 of 3 running". */
+  queue_reason?: string | null;
 }
 
-export interface CreateFactoryItemReq {
+/** A partial flow config an item sets over its flow (unknown keys are refused).
+ *  Objects merge, lists replace; a key set here always wins. */
+export type FactoryConfigPatch = Partial<Omit<FlowPresetConfig, 'roles'>> & { roles?: Partial<Record<FlowRole, Partial<FlowRoleAssignment>>> };
+
+/** What an item runs with, on top of its flow. */
+export interface FactorySetupReq {
+  /** Default: the workspace's flow for the kind. */
+  flow_id?: string;
+  config?: FactoryConfigPatch;
+  skills?: string[];
+  links?: string[];
+  instructions?: string;
+  /** PNG, JPEG, GIF, WebP and PDF: at most 6, 20 MiB in all. */
+  attachments?: PromptImage[];
+}
+
+export interface CreateFactoryItemReq extends FactorySetupReq {
   /** The person's words, kept verbatim. */
   request: string;
   /** Default: first line of request, ≤ 80 chars. */
   title?: string;
   kind?: FactoryKind;
-  repo_id: string;
+  /** `repo_id` or `path`. */
+  repo_id?: string;
+  /** An absolute (or `~`) folder; a Git work tree is registered in this workspace. */
+  path?: string;
   /** Default: the repo's current branch. */
   base_branch?: string;
   depth?: FactoryDepth;
@@ -130,6 +160,26 @@ export interface FactoryItemDetail extends FactoryItemSummary {
   log: FactoryLogEntry[];
   /** Set when the Summary step finished, or on failure/stop. */
   result: FactoryResult | null;
+  /** Factory v2 (absent on older daemons). */
+  flow?: FactoryFlowRef | null;
+  /** The EFFECTIVE settings: the run's once started, else what would run now. */
+  config?: FlowPresetConfig | null;
+  /** The keys this item itself set. */
+  config_changes?: string[];
+  skills?: string[];
+  links?: string[];
+  instructions?: string;
+  /** Set when the item works in a folder outside Git. */
+  folder?: string | null;
+}
+
+export interface FactoryFlowRef {
+  id: string;
+  name: string;
+  icon: string;
+  builtin: boolean;
+  /** The flow was deleted since. */
+  missing?: boolean;
 }
 
 export interface FactoryStageInfo {
@@ -297,7 +347,9 @@ export interface FactoryPrPreview {
   visibility: string;
 }
 
-export type FactoryControlAction = 'pause' | 'resume' | 'stop' | 'retry';
+/** `resume` on a queued item = start now (ignores the running limit);
+ *  `queue` puts an item created without starting in the start queue. */
+export type FactoryControlAction = 'pause' | 'resume' | 'stop' | 'retry' | 'queue';
 export interface FactoryControlReq {
   action: FactoryControlAction;
   reason?: string;
@@ -311,10 +363,12 @@ export interface FactoryDirectionReq {
   message: string;
   rethink?: boolean;
 }
-export interface FactoryPatchReq {
+export interface FactoryPatchReq extends FactorySetupReq {
   title?: string;
   kind?: FactoryKind;
   autonomy?: FactoryAutonomy;
+  /** From here and the set-up above: only while the item is queued (else 409). */
+  depth?: FactoryDepth;
 }
 export interface FactoryDiffResp {
   base: string | null;
@@ -327,4 +381,112 @@ export interface FactoryPullRequestReq {
   body: string;
   draft: boolean;
   head_guard: string;
+}
+
+// ── Repositories ─────────────────────────────────────────────────────────
+
+export type FactoryRepoSource = 'workspace' | 'other_workspace' | 'disk';
+export interface FactoryRepo {
+  /** null = found on this Mac, not registered in a workspace. */
+  id: string | null;
+  name: string;
+  path: string;
+  source: FactoryRepoSource;
+  workspace_name: string | null;
+  last_used_at: string | null;
+}
+export interface FactoryReposResp {
+  repos: FactoryRepo[];
+  scanning: boolean;
+  truncated: boolean;
+  /** The folders searched on this Mac. */
+  roots: string[];
+}
+
+// ── How it will run ──────────────────────────────────────────────────────
+
+export type FactoryValueSource = 'item' | 'flow' | 'workspace' | 'default';
+export interface FactoryTeamRow {
+  role: string;
+  label: string;
+  provider: string;
+  provider_name: string;
+  model: string | null;
+  model_label: string | null;
+  effort: string | null;
+  source: FactoryValueSource;
+}
+export interface FactoryPreviewLimits {
+  /** What the settings ask for… */
+  parallel_agents: number;
+  /** …and what this Mac's limits let run (`reasons` says why fewer). */
+  effective_parallel_agents: number;
+  worktrees: number;
+  review_fix_iterations: number;
+  verify_fix_rounds: number;
+  run_budget_secs: number | null;
+  run_budget_tokens: number | null;
+  max_total_tokens: number | null;
+  reasons: string[];
+}
+/** `POST /workspaces/{wid}/factory/preview`: what a create would run. Creates nothing. */
+export interface FactoryPreview {
+  flow: FactoryFlowRef;
+  config: FlowPresetConfig;
+  steps: { key: string; title: string; kind: FlowStepKind; roles: string[] }[];
+  team: FactoryTeamRow[];
+  limits: FactoryPreviewLimits;
+  starts: 'now' | 'queued';
+  queue_reason: string | null;
+  warnings: string[];
+}
+export type FactoryPreviewReq = Omit<CreateFactoryItemReq, 'request' | 'attachments'> & { request?: string };
+
+// ── Workspace settings ───────────────────────────────────────────────────
+
+export interface FactorySettings {
+  /** null = Otto's default flow for the kind. */
+  flow_by_kind: Record<FactoryKind, string | null>;
+  depth: FlowDepth;
+  autonomy: FactoryAutonomy;
+  base_branch: string | null;
+  /** Default models per role; null = the flow's own. */
+  roles: Partial<Record<FlowRole, FlowRoleAssignment | null>>;
+  max_running_items: number;
+  /** A cap over every flow; null = each flow's own number. */
+  max_parallel_agents: number | null;
+  run_budget_secs: number | null;
+  run_budget_tokens: number | null;
+  auto_start: boolean;
+  /** Extra folders the repository search covers. */
+  scan_roots: string[];
+}
+/** What is in force right now; null = not known. */
+export interface FactoryLimitsNow {
+  running_items: number | null;
+  max_running_items: number | null;
+  queued_items: number | null;
+  open_agents: number | null;
+  max_linked_open: number | null;
+  heavy_slots: number | null;
+  free_disk_gb: number | null;
+  min_free_disk_gb: number | null;
+  ram_percent: number | null;
+}
+export interface FactorySettingsResp {
+  settings: FactorySettings;
+  defaults: FactorySettings;
+  limits: FactoryLimitsNow;
+}
+
+// ── Flow runs Factory did not start ──────────────────────────────────────
+
+export interface FactoryEarlierRun {
+  run_id: string;
+  title: string;
+  flow_name: string;
+  status: FlowRunStatus;
+  created_at: string;
+  finished_at: string | null;
+  root_session_id: string | null;
 }

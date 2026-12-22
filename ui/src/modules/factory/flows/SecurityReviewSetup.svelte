@@ -32,11 +32,13 @@
     workspaceId: string;
     /** Open on this step (Launch opens Confirm); else where the person left it. */
     startStep?: number | null;
+    /** The last step's button: "Use this set-up" where nothing starts yet. */
+    doneLabel?: string;
     onclose: () => void;
-    /** The confirmed set-up; the strip launches the flow with it. */
+    /** The confirmed set-up. */
     onstart: (cfg: SecurityRunConfig) => void;
   }
-  let { workspaceId, startStep = null, onclose, onstart }: Props = $props();
+  let { workspaceId, startStep = null, doneLabel = 'Start review', onclose, onstart }: Props = $props();
 
   const STEPS = ['Scope', 'Targets', 'Accounts', 'Confirm'] as const;
   // Kept per workspace; edits reach the run only through Start review.
@@ -450,7 +452,7 @@
     {#if step < STEPS.length - 1}
       <button type="button" class="btn primary" onclick={() => (step += 1)} data-testid="srs-next">Next</button>
     {:else}
-      <button type="button" class="btn primary" disabled={!!block || busy} title={block ?? ''} onclick={start} data-testid="srs-start">Start review</button>
+      <button type="button" class="btn primary" disabled={!!block || busy} title={block ?? ''} onclick={start} data-testid="srs-start">{doneLabel}</button>
     {/if}
   {/snippet}
 </Modal>

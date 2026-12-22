@@ -22,11 +22,12 @@ async fn store() -> (tempfile::TempDir, Store) {
 
 fn new(ws: &str) -> NewItem {
     NewItem {
+        id: new_id(),
         workspace_id: ws.into(),
         title: "Add export".into(),
         kind: FactoryKind::Feature,
         request: "Add CSV export".into(),
-        repo_id: "repo".into(),
+        repo_id: Some("repo".into()),
         repo_name: "app".into(),
         base_branch: Some("main".into()),
         depth: FactoryDepth::Quick,
@@ -35,6 +36,11 @@ fn new(ws: &str) -> NewItem {
         provider: None,
         model: None,
         created_by: "u1".into(),
+        flow_id: None,
+        config: None,
+        extras: Extras::default(),
+        folder: None,
+        auto_start: false,
     }
 }
 
@@ -184,4 +190,80 @@ async fn a_failed_claim_reopens_its_gate_but_never_beside_a_newer_one() {
         .map(|g| g.gate.id)
         .collect();
     assert_eq!(open, [fresh]);
+}
+
+fn queued(ws: &str) -> NewItem {
+    NewItem {
+        auto_start: true,
+        ..new(ws)
+    }
+}
+
+#[tokio::test]
+async fn the_queue_gives_free_slots_to_the_oldest_and_never_twice() {
+    let (_d, s) = store().await;
+    let mut ids = Vec::new();
+    for _ in 0..6 {
+        ids.push(s.create(queued("w1")).await.unwrap().id);
+    }
+    let by_hand = s.create(new("w1")).await.unwrap().id;
+    let elsewhere = s.create(queued("w2")).await.unwrap().id;
+    // Many settles at once: exactly the free slots are given, in order.
+    let claims = (0..20).map(|n| {
+        let s = s.clone();
+        tokio::spawn(async move { s.claim_next("w1", &format!("run{n}"), 3).await.unwrap() })
+    });
+    let mut got = Vec::new();
+    for claim in claims.collect::<Vec<_>>() {
+        got.extend(claim.await.unwrap());
+    }
+    got.sort();
+    let mut oldest = ids[..3].to_vec();
+    oldest.sort();
+    assert_eq!(got, oldest);
+    assert_eq!(s.holding("w1").await.unwrap(), 3);
+    assert_eq!(s.waiting("w1").await.unwrap(), ids[3..]);
+    assert_eq!(s.holding("w2").await.unwrap(), 0);
+
+    // A start that fails gives its slot to the next one.
+    s.settle_without_run(&ids[0], FactoryState::Failed, Some("x".into()))
+        .await
+        .unwrap();
+    let next = s.claim_next("w1", "next", 3).await.unwrap();
+    assert_eq!(next.as_ref(), Some(&ids[3]));
+    assert_eq!(s.claim_next("w1", "none", 3).await.unwrap(), None);
+
+    // "Start now" ignores the limit, once; a claimed item is neither
+    // claimable nor stoppable.
+    assert!(s.claim(&by_hand, "now").await.unwrap());
+    assert!(!s.claim(&by_hand, "again").await.unwrap());
+    assert!(!s.stop_waiting(&by_hand).await.unwrap());
+    assert!(!s.enqueue(&by_hand, &Extras::default()).await.unwrap());
+    assert_eq!(s.claimed().await.unwrap().len(), 4);
+
+    // A claim given back keeps its place before the younger ones.
+    s.requeue(&ids[3]).await.unwrap();
+    assert_eq!(s.waiting("w1").await.unwrap(), ids[3..]);
+    assert!(s.stop_waiting(&ids[4]).await.unwrap());
+    assert_eq!(
+        s.waiting("w1").await.unwrap(),
+        [ids[3].clone(), ids[5].clone()]
+    );
+    assert_eq!(s.queues().await.unwrap().len(), 2);
+    assert_eq!(s.waiting("w2").await.unwrap(), [elsewhere]);
+}
+
+#[tokio::test]
+async fn an_item_queued_later_waits_behind_the_ones_before_it() {
+    let (_d, s) = store().await;
+    let old = s.create(new("w1")).await.unwrap().id;
+    let first = s.create(queued("w1")).await.unwrap().id;
+    assert_eq!(s.waiting("w1").await.unwrap(), [first.clone()]);
+    assert!(s.enqueue(&old, &Extras::default()).await.unwrap());
+    let both = [first, old.clone()];
+    assert_eq!(s.waiting("w1").await.unwrap(), both);
+    // Asking twice does not lose the place.
+    let third = s.create(queued("w1")).await.unwrap().id;
+    assert!(s.enqueue(&old, &Extras::default()).await.unwrap());
+    assert_eq!(s.waiting("w1").await.unwrap()[2], third);
 }

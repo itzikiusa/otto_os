@@ -734,6 +734,7 @@ export const LIVE_RESOURCE_KINDS = [
   'skill',
   'vault',
   'thread_flow_preset',
+  'factory_settings',
   'plugin',
   'user',
   'api_token',
