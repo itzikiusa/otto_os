@@ -258,3 +258,28 @@ test('real daemon: the stage starts threads only; a draft and an old flow shortc
   expect(errors).toEqual([]);
   await ctx.dispose();
 });
+
+test('real daemon: an item created from a thread’s draft follows its run live on its page', async ({ page }) => {
+  test.setTimeout(90_000);
+  const { ctx, base, workspaceId, errors } = await project(page);
+  const presets = `${base}/api/v1/thread-flows/presets`;
+  const list: FlowPreset[] = (await (await ctx.get(`${presets}?workspace_id=${workspaceId}`)).json()).presets;
+  const perf = list.find((p) => p.id === 'performance-optimization')!;
+  const saved = await ctx.post(presets, { data: { workspace_id: workspaceId, name: 'Asks', shortcut: '/asks', category: 'performance', config: {
+    ...perf.config, read_only: true, max_ram_percent: 100, min_free_disk_gb: 0, steps: perf.config.steps.filter((s) => s.key === 'perf_scan'),
+    roles: { ...perf.config.roles, planner: { provider: 'claude', model: null, effort: null } },
+    // Long enough for the page to be open before the question arrives.
+    instructions: `Local test only.\nOTTO_FAKE: sleep 4000\nOTTO_FAKE: reply ${JSON.stringify({ questions: [{ question: 'Which index?', options: ['Trigram', 'Prefix'] }] })}`,
+  } } });
+  expect(saved.ok(), await saved.text()).toBe(true);
+  await page.goto('/#/threads/new');
+  await page.getByTestId('new-thread-input').fill('/asks Add an index');
+  await page.getByTestId('new-thread-to-factory').click();
+  await expect(page.getByTestId('factory-flow')).toContainText('Asks');
+  await page.getByTestId('factory-create').click();
+  await expect(page.getByRole('heading', { name: /Add an index/ })).toBeVisible();
+  await expect(page.getByText('Which index?').first()).toBeHidden();
+  await expect(page.getByText('Which index?').first()).toBeVisible({ timeout: 20_000 });
+  expect(errors).toEqual([]);
+  await ctx.dispose();
+});
