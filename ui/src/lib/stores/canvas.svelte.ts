@@ -15,6 +15,7 @@ import { defaultAgentProvider } from '../providers';
 import { loadErrorText } from '../loadError';
 import { emptyScene, parseScene } from '../canvas/scene';
 import { safeJsonParseObject } from '../safeJson.ts';
+import { keepSame } from '../heldRow';
 import type {
   AssistMode,
   AssistResult,
@@ -228,20 +229,67 @@ class CanvasStore {
   // Canvas is a GLOBAL tool: list the user's scenes across all workspaces (no
   // active-workspace requirement). Creating a scene still uses the current ws.
   async loadScenes(): Promise<void> {
+    const read = this.#readScenes(false);
+    const settled = read.catch(() => {});
+    this.#listRead = settled;
+    try { await read; }
+    finally { if (this.#listRead === settled) this.#listRead = null; }
+  }
+  /** The list load a person is waiting for; a quiet one goes after it. */
+  #listRead: Promise<void> | null = null;
+  async #readScenes(quiet: boolean): Promise<void> {
     const context = this.#saveContext, seq = ++this.#listSequence;
     const current = () => context === this.#saveContext && seq === this.#listSequence;
-    this.listLoading = true;
-    this.listError = null;
+    if (!quiet) { this.listLoading = true; this.listError = null; }
     try {
       const scenes = await api.get<CanvasSceneSummary[]>(`/canvas/scenes`);
-      if (current()) this.scenes = scenes;
+      if (current()) { this.scenes = keepSame(this.scenes, scenes); this.listError = null; }
     } catch (e) {
-      if (!current()) return;
+      if (!current() || quiet) throw e;
       this.listError = loadErrorText(e);
       throw e;
     } finally {
       if (current()) this.listLoading = false;
     }
+  }
+
+  /** Title of the open board another window deleted (CanvasPage says so). */
+  deletedElsewhere = $state<string | null>(null);
+
+  /** A scene was created, drawn on, renamed or deleted elsewhere
+   *  (`design_source_changed`), or events were missed: re-read the list and,
+   *  when the open board's stored version moved on, that board. No loading
+   *  state; unsaved drawing always stays (its save then meets the conflict
+   *  banner), and a failed read keeps what is shown. */
+  async syncElsewhere(): Promise<void> {
+    const context = this.#saveContext;
+    await this.#listRead;
+    const id = this.currentId, visit = this.#openSequence;
+    const title = this.scenes.find((s) => s.id === id)?.title ?? this.scene?.title;
+    try { await this.#readScenes(true); } catch { return; }
+    const open = () => context === this.#saveContext && this.currentId === id && this.#openSequence === visit;
+    if (!id || !open()) return;
+    // This window's own save announces itself too: let it land first.
+    await this.#writes.get(id)?.catch(() => {});
+    // Unsaved drawing stays, and a running Ask Otto turn pushes its own board.
+    if (!open() || this.dirty || this.#drafts.has(id) || this.#deleting.has(id)) return;
+    if (this.#turnEpoch !== null && this.#turnSceneId === id) return;
+    const stamp = this.#stamps.get(id), epoch = this.#saveEpoch;
+    if (stamp && this.scenes.find((s) => s.id === id)?.updated_at === stamp) return;
+    let row: CanvasScene;
+    try {
+      row = await api.get<CanvasScene>(`/canvas/scenes/${encodeURIComponent(id)}?files=ref`);
+    } catch (e) {
+      if ((e as { status?: number } | null)?.status !== 404 || !open() || this.dirty || this.#deleting.has(id)) return;
+      this.closeScene();
+      this.#stamps.delete(id);
+      this.deletedElsewhere = title ?? 'This scene';
+      return;
+    }
+    if (!open() || this.dirty || this.#drafts.has(id) || this.#saveEpoch !== epoch || this.#stamps.get(id) !== stamp) return;
+    const doc: CanvasDoc | null = safeJsonParseObject<CanvasDoc | null>(row.doc_json, null);
+    if (!doc || typeof doc.source !== 'string') return;
+    if (doc.source === this.source || this.ingestDoc(doc, id)) this.#stamps.set(id, row.updated_at);
   }
 
   async create(title: string, doc?: unknown, storyId?: string | null): Promise<CanvasScene> {
@@ -307,11 +355,15 @@ class CanvasStore {
     this.dirty = false;
   }
 
+  /** Scenes this window is deleting: their own cue is no news. */
+  #deleting = new Set<string>();
   async del(id: string): Promise<void> {
     const context = this.#saveContext;
     await this.#writes.get(id)?.catch(() => {});
     if (context !== this.#saveContext) return;
-    await api.del(`/canvas/scenes/${encodeURIComponent(id)}`);
+    this.#deleting.add(id);
+    try { await api.del(`/canvas/scenes/${encodeURIComponent(id)}`); }
+    finally { this.#deleting.delete(id); }
     this.#drafts.delete(id);
     this.#stamps.delete(id);
     this.#clearConflict(id);
