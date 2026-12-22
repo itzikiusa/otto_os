@@ -730,6 +730,8 @@ export const LIVE_RESOURCE_KINDS = [
   'workflow',
   'workflow_trigger',
   'goal_loop',
+  'insights_config',
+  'insight_report',
   'scheduled_task',
   'agent_room',
   'skill',

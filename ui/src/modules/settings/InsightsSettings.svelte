@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { announce, announceShown } from '../../lib/announce.svelte';
   import { plural } from '../../lib/plural';
   import PageHeader from '../../lib/components/PageHeader.svelte';
@@ -9,6 +10,7 @@
   import SettingToggle from './SettingToggle.svelte';
   import { REPORTS, schedulePreview } from '../../lib/insightsSchedulePreview';
   import { pollWhileVisible } from '../../lib/poll';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import { insightsApi } from '../../lib/api/insights';
   import type { InsightsConfig } from '../../lib/api/types';
   import { router } from '../../lib/router.svelte';
@@ -104,6 +106,8 @@
   // kept showing it, so the reports ran on the old model.
   let queuedAgent: Partial<InsightsConfig> | null = null;
   let failedAgent: Partial<InsightsConfig> | null = $state(null);
+  /** The settings changed elsewhere while an edit here was still being saved. */
+  let recheck = $state(false);
   let agentSaveError = $state('');
   // Local model draft — the picker's free-text path fires per keystroke, so we
   // debounce the PUT instead of racing saveAgent's `saving` guard.
@@ -148,6 +152,30 @@
       if (seq === loadSeq) loading = false;
     }
   }
+
+  // Changed in another window or on another device: show it. A provider or
+  // model edit still on its way (or waiting for Retry) is left alone, and the
+  // settings are read once it is settled.
+  async function followSaved(): Promise<void> {
+    const editing = (): boolean => saving || !!queuedAgent || !!failedAgent || modelSaveTimer !== null;
+    if (!cfg) return load();
+    if (editing()) { recheck = true; return; }
+    const was = cfg;
+    try {
+      const next = await insightsApi.getConfig();
+      if (destroyed) return;
+      if (editing() || cfg !== was) { recheck = true; return; }
+      cfg = next;
+      modelDraft = next.model || '';
+    } catch {
+      /* what is shown stays; the next cue or a reconnect reads again */
+    }
+  }
+  $effect(() => {
+    if (!recheck || saving || failedAgent || modelSaveTimer !== null) return;
+    untrack(() => { recheck = false; void followSaved(); });
+  });
+  useResourceSync({ kinds: ['insights_config'], ignoreOwn: true, refetch: followSaved });
 
   // ---------------------------------------------------------------------------
   // PUT on every toggle change (optimistic + revert on failure)

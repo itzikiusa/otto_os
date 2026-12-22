@@ -1541,6 +1541,7 @@ pub async fn run_insights(
         );
         unreserve.2 = true;
     }
+    tell_runs_changed(ctx.as_ref());
 
     let manifest_final =
         serde_json::to_string(&manifest_path.to_string_lossy()).unwrap_or_default();
@@ -1575,6 +1576,7 @@ pub async fn run_insights(
             warn!(session = %sid, "insights: session TUI never became ready — archiving immediately");
             ACTIVE_RUNS.lock().await.remove_run(&dir_for_watch, &sid);
             let _ = host.manager().archive(&sid).await;
+            tell_runs_changed(host.as_ref());
             return;
         }
         // Once the run is over — report landed, session exited, stalled idle,
@@ -1587,9 +1589,24 @@ pub async fn run_insights(
             tokio::time::sleep(RUN_POLL).await;
         }
         let _ = host.manager().archive(&sid).await;
+        tell_runs_changed(host.as_ref());
     });
 
     Ok(Some(session.id))
+}
+
+/// Tell open pages that a run started or is over, whoever started it. Not
+/// `insight_ready`: that one also triggers workflows and channel notices, and
+/// is sent for scheduled reports only.
+fn tell_runs_changed(ctx: &dyn InsightsCtx) {
+    let _ = ctx.events().send(Event::ResourceChanged {
+        kind: "insight_report".into(),
+        op: otto_core::event::ResourceOp::Updated,
+        workspace_id: None,
+        id: None,
+        user_id: None,
+        origin: None,
+    });
 }
 
 /// First non-archived workspace + a member user id to attribute the run to.

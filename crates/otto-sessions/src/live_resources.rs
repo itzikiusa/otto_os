@@ -169,6 +169,18 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
         scope: Path,
     },
     ResourceRule {
+        kind: "insights_config",
+        routes: &["/insights/config"],
+        scope: Path,
+    },
+    // A run's start and end are announced by the engine itself, because the
+    // schedule starts runs too (`otto_insights::run_insights`).
+    ResourceRule {
+        kind: "insight_report",
+        routes: &["/insights/runs/{}/cancel"],
+        scope: Path,
+    },
+    ResourceRule {
         kind: "workflow_trigger",
         routes: &["/workflows/{}/triggers", "/workflow-triggers/{}"],
         scope: Path,
@@ -513,6 +525,18 @@ mod tests {
             (c.kind, c.workspace_id.as_deref()),
             ("workflow", Some("w1"))
         );
+    }
+
+    #[test]
+    fn insights_runs_and_schedule_are_listed() {
+        let c = one(Method::PUT, "/insights/config", "/insights/config");
+        assert_eq!((c.kind, c.id), ("insights_config", None));
+        let c = one(
+            Method::POST,
+            "/insights/runs/{id}/cancel",
+            "/insights/runs/s1/cancel",
+        );
+        assert_eq!((c.kind, c.id), ("insight_report", None));
     }
 
     #[test]

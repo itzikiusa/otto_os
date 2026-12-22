@@ -185,8 +185,7 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/usage/config", GAP),
     ("/usage/limits", GAP),
     ("/usage", ACTION),
-    ("/insights/config", GAP),
-    ("/insights", ACTION),
+    ("/insights", ACTION), // run (its start and end are announced by otto-insights)
     ("/admin/storage/{}/retention", GAP),
     ("/admin", ACTION), // compact, impersonate, secrets, storage clean
     ("/auth/provider-accounts/{}/login", ACTION),

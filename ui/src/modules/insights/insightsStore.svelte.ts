@@ -233,6 +233,7 @@ class InsightsStore {
       // published reports at the front. Count them in the next offset.
       const keys = next.map(r => periodKey(r));
       const added = keys.indexOf(this.archiveHead[0]);
+      const before = this.reports;
       const keepTail = background && this.archiveOffset > this.archiveHead.length &&
         keys.length >= this.archiveHead.length && added >= 0 &&
         keys.slice(added).every((key, i) => key === this.archiveHead[i]);
@@ -245,6 +246,12 @@ class InsightsStore {
         this.archiveOffset = next.length;
         this.hasMoreReports = next.length === INSIGHTS_LIST_PAGE;
         this.listShown = INSIGHTS_LIST_PAGE;
+        // What is being read stays open: a linked report older than this page.
+        if (background && this.hasMoreReports) {
+          const oldest = next[next.length - 1].period_end;
+          const open = before.filter((r) => [routeKey, this.selectedKey].includes(periodKey(r)) && r.period_end < oldest);
+          if (open.length) this.reports = mergeReportsSorted(this.reports, open);
+        }
       }
       if (routeKey && !this.reports.some((r) => periodKey(r) === routeKey)) {
         // The archive succeeded. A separate linked report may need its own Retry.
@@ -259,6 +266,18 @@ class InsightsStore {
     } finally {
       if (request === this.reportsRequest) this.loading = false;
     }
+  }
+
+  /** Something changed elsewhere (a run began or ended, a report was published,
+   *  the schedule was saved) or events were missed: read again behind the page.
+   *  No loading state; a failed read keeps what is shown. */
+  async follow(routeKey: string | null): Promise<void> {
+    const schedule = ++this.scheduleRequest;
+    const config = insightsApi.getConfig().then(
+      (c) => { if (schedule === this.scheduleRequest) this.schedule = c; },
+      () => {},
+    );
+    await Promise.all([this.load(routeKey, false, false), config, this.pollRunId ? undefined : this.restoreActiveRun(true)]);
   }
 
   mount(routeKey: string | null): void {
@@ -396,7 +415,11 @@ class InsightsStore {
 
   private pollGen = 0;
 
-  async restoreActiveRun(): Promise<void> {
+  /** The run shown was started elsewhere while this page was open: its report
+   *  joins the list, but never changes the selection, the filter or says so. */
+  private followed = false;
+
+  async restoreActiveRun(followed = false): Promise<void> {
     const gen = this.pollGen;
     const request = ++this.restoreRequest;
     try {
@@ -404,6 +427,7 @@ class InsightsStore {
       const r = runs[runs.length - 1];
       if (!r || this.pollRunId || this.running || gen !== this.pollGen || request !== this.restoreRequest) return;
       this.pollGen++;
+      this.followed = followed;
       this.pollRunId = r.run_id;
       this.runFailKind = null;
       this.runFailReason = this.endedRunId = this.pollError = null;
@@ -478,6 +502,7 @@ class InsightsStore {
       }
       if (resp.run_id) {
         this.pollGen++;
+        this.followed = false;
         this.pollRunId = resp.run_id;
         if (resp.attached) {
           void insightsApi
@@ -578,7 +603,7 @@ class InsightsStore {
         this.pollError = null;
         this.pollGoneTicks = 0;
         void this.load(null, false);
-        toasts.info('No activity in period', 'No agent sessions were found for this period.');
+        if (!this.followed) toasts.info('No activity in period', 'No agent sessions were found for this period.');
         return;
       }
       // A completed agent disappears from activeRuns too. Only a successful
@@ -598,9 +623,11 @@ class InsightsStore {
           this.pollRunId = null;
           this.pollGoneTicks = 0;
           this.pollError = null;
-          this.runFailKind = 'ended';
-          this.runFailReason =
-            'The insights run ended without publishing a report — it failed or was stopped. Its session shows what happened.';
+          if (!this.followed) {
+            this.runFailKind = 'ended';
+            this.runFailReason =
+              'The insights run ended without publishing a report — it failed or was stopped. Its session shows what happened.';
+          }
           void this.load(null, false);
           return;
         }
@@ -616,6 +643,11 @@ class InsightsStore {
         await this.load(null, false);
         if (gen !== this.pollGen) return;
         this.reports = mergeReportsSorted(this.reports, [ready]);
+        if (this.followed) {
+          this.invalidateChangedSummaries([ready]);
+          void this.loadIndex();
+          return;
+        }
         this.fullMdMap.clear();
         this.fullMd = {};
         this.summaryRevision.clear();

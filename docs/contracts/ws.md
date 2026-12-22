@@ -2176,11 +2176,17 @@ computer) shows in every other client without a reload.
   (control-plane and legacy workspace servers, tool toggles, allowlist),
   `mcp_profile`, `mcp_policy`, `mcp_auto_approve`, `mcp_token`, `workflow`,
   `workflow_trigger`, `goal_loop` (the older loops' history: deleted, or
-  continued as a goal), `scheduled_task`, `agent_room` (rooms and their
+  continued as a goal), `insights_config` (the report schedule and agent),
+  `insight_report`, `scheduled_task`, `agent_room` (rooms and their
   members), `skill` (the `/library` skills, souls,
   context), `vault`, `thread_flow_preset`, `plugin`, `user`, `api_token`,
   `settings` (`/settings`, import, PR-review, skill-eval), `db_saved_query`,
   `db_dashboard` (dashboards and widgets), `network_profile`, `name_theme`.
+- **Also emitted by the daemon itself**, for changes no REST write makes, always
+  with `op: updated` and no `id`:
+  - `insight_report` — an Insights run (scheduled or manual) started, or ended
+    with or without a report (`otto-insights` `run_insights`). Every client gets
+    the bare cue. `insight_ready` stays the "a scheduled report is ready" notice.
 - **Consumers** follow it through `syncResource` / `useResourceSync`
   (`ui/src/lib/resourceSync.ts`): one trailing-debounced refetch per burst,
   only for their workspace (or a workspace-less cue), nothing while the window
