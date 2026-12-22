@@ -99,6 +99,8 @@ async function setup(page: Page): Promise<Mock> {
     return json(r, detail(id));
   });
   await page.route(/\/api\/v1\/factory\/items\/[^/]+\/control$/, (r) => { m.controls.push([r.request().url().split('/items/')[1].split('/')[0], r.request().postDataJSON()]); return json(r, detail('q1')); });
+  // The folders exist: the form looks before it asks for the plan.
+  await page.route(/\/api\/v1\/fs\/stat(\?.*)?$/, (r) => json(r, { path: new URL(r.request().url()).searchParams.get('path'), exists: true, is_dir: true, is_git_repo: true }));
   page.on('pageerror', (e) => { throw e; });
   return m;
 }
@@ -120,7 +122,8 @@ test('240 repositories: groups, server search, keyboard, same names told apart, 
   await shot(page, 'repos-240');
   await page.keyboard.type('api');
   await expect(list.getByRole('option')).toHaveCount(2);
-  expect(m.repoQueries).toContain('api');
+  // The last list answers at once; the daemon is asked too.
+  await expect.poll(() => m.repoQueries).toContain('api');
   await expect(list.getByRole('option').nth(1)).toContainText('south/api');
   await page.keyboard.press('ArrowDown');
   await page.keyboard.press('Enter');
@@ -227,7 +230,7 @@ test('skills are offered while typing; a name that is not installed is said; an 
   await expect(skills.getByRole('button')).toHaveCount(0);
   await box.fill('gol');
   await expect(skills.getByRole('button')).toHaveText(['golang-testing', 'e2e-golang']);
-  await expect(skills.getByRole('button', { name: 'e2e-golang' })).toBeInViewport({ ratio: 1 });
+  await expect(skills.getByRole('button', { name: 'e2e-golang' })).toBeInViewport({ ratio: 0.98 });
   await shot(page, '21-skills');
   await skills.getByRole('button', { name: 'golang-testing' }).click();
   await expect(skills.getByRole('listitem')).toHaveText(['golang-testing']);

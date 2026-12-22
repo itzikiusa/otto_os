@@ -33,6 +33,13 @@ export function reposMatching(repos: readonly FactoryRepo[], q: string): Factory
   return repos.filter((r) => words.every((w) => `${r.name} ${r.path}`.toLowerCase().includes(w)));
 }
 /** "Searched in ~/code, ~/work and 3 more folders", or null when nothing was. */
+/** Folders macOS guards: searched only once a person names them. */
+export function guarded(folders: readonly string[] | undefined): string | null {
+  if (!folders?.length) return null;
+  const names = folders.map(tilde);
+  const last = names.length > 1 ? ` and ${names.pop()!}` : '';
+  return `Not searched, because macOS asks first: ${names.join(', ')}${last}. Add one to search it.`;
+}
 export function searchedIn(roots: readonly string[], most = 6): string | null {
   if (!roots.length) return null;
   const shown = roots.slice(0, roots.length > most + 1 ? most : roots.length).map(tilde);

@@ -12,9 +12,10 @@
   // each time has nothing to tell.
   const failedOnce = $derived(item.attempts.some((a) => a.failing_check_ids.length > 0));
   const round = (s: string): string => s.replace(/^Round \d+:\s*/, '');
+  // The decision above says it for its own check (`open`).
   /** Before Verify begins, the results are the tasks' own. */
   const early = $derived(item.stages.find((s) => s.stage === 'verify')?.status === 'pending' && !!earlyResults(item.checks));
-  const failing = $derived(item.checks.filter((c) => c.status === 'failed' || c.status === 'blocked').flatMap((c) => { const why = whyFailed(run, c.id); return why ? [{ id: c.id, title: c.title, why }] : []; }));
+  const failing = $derived(item.checks.filter((c) => (c.status === 'failed' || c.status === 'blocked') && c.id !== open).flatMap((c) => { const why = whyFailed(run, c.id); return why ? [{ id: c.id, title: c.title, why }] : []; }));
   const proves = (c: { id: string }) => {
     const cid = item.checks.find((x) => x.id === c.id)?.criterion_id;
     return cid ? (item.criteria.find((k) => k.id === cid)?.text ?? null) : null;

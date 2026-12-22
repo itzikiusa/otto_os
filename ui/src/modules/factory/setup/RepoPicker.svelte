@@ -24,7 +24,7 @@
   import PickerButton from './PickerButton.svelte';
   import PickerPopover from './PickerPopover.svelte';
   import { choiceFor } from './newItem.svelte';
-  import { folderName, reposMatching, repoRows, searchedIn, type PickerRow, type RepoChoice } from './pickerModel';
+  import { folderName, guarded, reposMatching, repoRows, searchedIn, type PickerRow, type RepoChoice } from './pickerModel';
   import { checkPlace, type PlaceCheck } from './placeCheck';
 
   interface Props {
@@ -154,6 +154,7 @@
       : `${q.trim() ? `No repository matches “${q.trim()}”.` : 'No repositories found.'}`,
   );
   const searched = $derived(searchedIn(resp?.roots ?? []));
+  const unread = $derived(guarded(resp?.not_searched));
   const note = $derived(
     isPath ? (place?.usable ? place.words : null)
       : looking ? (rows.length || resp ? 'Still looking…' : null)
@@ -188,6 +189,7 @@
     {#snippet emptyMore()}
       {#if !isPath}
         {#if searched}<span data-testid="factory-repo-searched">{searched}</span>{/if}
+        {#if unread}<span data-testid="factory-repo-guarded">{unread}</span>{/if}
         <button type="button" class="btn small" data-testid="factory-repo-add-folder" onclick={() => { open = false; adding = true; }}>Add a folder to search…</button>
         <span>You can also paste a repository’s path, or use Browse….</span>
       {/if}

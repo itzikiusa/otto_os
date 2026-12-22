@@ -6,6 +6,7 @@ import type { FactoryItemDetail } from '../../../lib/api/types';
 import { confirmer } from '../../../lib/confirm.svelte';
 import { isOttoWorktree } from '../../../lib/flowWorktree';
 import { router } from '../../../lib/router.svelte';
+import { ws } from '../../../lib/stores/workspace.svelte';
 import { toastError } from '../../../lib/toastError';
 import { factory } from '../factoryStore.svelte';
 import { choiceFor, fillForm, formFor } from './newItem.svelte';
@@ -27,13 +28,17 @@ async function repoOf(d: FactoryItemDetail): Promise<RepoChoice | null> {
 export async function startOver(it: Pick<FactoryItemDetail, 'id' | 'key' | 'workspace_id'>): Promise<boolean> {
   try {
     const d = factory.details[it.id] ?? (await factoryApi.getFactoryItem(it.id));
-    if (formDirty(formFor(d.workspace_id))) {
+    // The form is the workspace's own: an item of another one takes the person there.
+    const known = ws.workspaces.some((w) => w.id === d.workspace_id);
+    const wid = known ? d.workspace_id : (ws.currentId ?? d.workspace_id);
+    if (formDirty(formFor(wid))) {
       const ok = await confirmer.ask(`You have a work item you did not create yet. Starting ${d.key} over replaces it.`, { title: 'Replace the draft?', confirmLabel: 'Replace it', danger: true });
       if (!ok) return false;
     }
     const repo = await repoOf(d).catch(() => null);
     const { form, lost } = formOf(d);
-    fillForm(d.workspace_id, { ...form, repo }, lost);
+    if (ws.currentId !== wid && !(await ws.select(wid))) return false;
+    fillForm(wid, { ...form, repo }, lost);
     router.go('factory/new');
     return true;
   } catch (e) {

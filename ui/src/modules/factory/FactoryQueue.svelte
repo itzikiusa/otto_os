@@ -92,7 +92,7 @@
     padding-inline: var(--sp-4);
   }
   /* What starts or continues a row is always in sight, not only under the pointer. */
-  .queue :global(.tr-row:is([data-state='queued'], [data-state='failed']) .tr-actions) {
+  .queue :global(.tr-row:is([data-state='queued'], [data-state='failed'], [data-state='paused'], [data-state='stopped']) .tr-actions) {
     opacity: 1;
   }
   .q-ctx {

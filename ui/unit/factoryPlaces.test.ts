@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
 import { flowRunOfPath, isOttoWorktree } from '../src/lib/flowWorktree.ts';
 import { folderGone, placeProblem } from '../src/modules/factory/setup/placeCheck.ts';
-import { reposMatching, repoRows, searchedIn } from '../src/modules/factory/setup/pickerModel.ts';
+import { guarded, reposMatching, repoRows, searchedIn } from '../src/modules/factory/setup/pickerModel.ts';
 import { defaultStageFolder } from '../src/modules/threads/newThreadDefaults.ts';
 
 const TREE = '/Users/me/Library/Application Support/Otto/otto-runs/thread-flow-worktrees/01RUN/task-01TASK-0';
@@ -59,6 +59,8 @@ test('the repository list: words in any order, never Otto’s folders, and where
   assert.equal(searchedIn(['/Users/me/code', '/Users/me/work', '/x']), 'Searched in ~/code, ~/work and /x.');
   assert.equal(searchedIn(Array.from({ length: 9 }, (_, i) => `/r${i}`), 2), 'Searched in /r0, /r1 and 7 more folders.');
   assert.equal(searchedIn(['/a', '/b', '/c'], 2), 'Searched in /a, /b and /c.');
+  assert.equal(guarded(['/Users/me/Desktop', '/Users/me/Documents']), 'Not searched, because macOS asks first: ~/Desktop and ~/Documents. Add one to search it.');
+  assert.equal(guarded([]), null);
 });
 
 const refuse = (status: number, message: string) => Object.assign(new Error(message), { status });
