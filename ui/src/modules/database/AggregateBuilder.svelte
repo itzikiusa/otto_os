@@ -215,7 +215,7 @@
               <button class="icon-btn" title="Move down" aria-label="Move stage {i + 1} ({s.op}) down" data-move="down" disabled={i === stages.length - 1} onclick={() => void move(i, 1)}><Icon name="arrowDown" size={12} /></button>
               <button class="icon-btn" title="Remove stage" aria-label="Remove stage {i + 1} ({s.op})" data-remove-stage onclick={() => remove(i)}><Icon name="trash" size={12} /></button>
             </div>
-            <textarea dir="ltr" class="input mono ab-body" rows={s.op === '$limit' || s.op === '$skip' || s.op === '$count' || s.op === '$unwind' ? 1 : 3} bind:value={s.body} spellcheck="false" aria-label="Stage {i + 1} body"></textarea>
+            <textarea dir="ltr" class="input mono ab-body grow" style:--min-rows={s.op === '$limit' || s.op === '$skip' || s.op === '$count' || s.op === '$unwind' ? 1 : 4} bind:value={s.body} spellcheck="false" aria-label="Stage {i + 1} body"></textarea>
           </li>
         {/each}
       </ol>

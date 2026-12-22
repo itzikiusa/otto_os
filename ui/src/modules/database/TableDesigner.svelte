@@ -105,11 +105,11 @@
 <Modal title={create ? 'New table' : `Design ${table}`} width={860} {onclose}>
   <div class="td-modal">
     {#if create}
-      <input dir="ltr" aria-label="Table name" class="mono td-name" bind:value={newName} placeholder="table name" spellcheck="false" />
+      <input dir="ltr" aria-label="Table name" class="mono td-name" bind:value={newName} placeholder="Table name" spellcheck="false" />
     {/if}
     <div class="td-cols">
       <div class="td-row td-hdr">
-        <span>Column</span><span>Type</span><span class="ctr">NN</span><span class="ctr" title="Primary key">PK</span><span class="ctr" title="Auto-increment">AI</span><span>Default</span><span></span>
+        <span>Column</span><span>Type</span><span class="ctr" title="Not null">NN</span><span class="ctr" title="Primary key">PK</span><span class="ctr" title="Auto-increment">AI</span><span>Default</span><span></span>
       </div>
       {#each rows as r, i (i)}
         {@const gen = isGenerated(engine, r.orig ? colByName.get(r.orig) : undefined)}
@@ -216,7 +216,7 @@
     <span class="dim small td-note">Opens the {verb} in a query tab to review &amp; run — nothing is applied automatically.</span>
     <span class="grow"></span>
     <button class="btn small" onclick={onclose}>Cancel</button>
-    <button class="btn small primary" disabled={!sql} onclick={apply}>Prepare {verb} →</button>
+    <button class="btn small primary" disabled={!sql} title={sql ? undefined : problem || (create ? 'Name the table and its columns first' : 'No changes yet')} onclick={apply}>Prepare {verb} →</button>
   {/snippet}
 </Modal>
 

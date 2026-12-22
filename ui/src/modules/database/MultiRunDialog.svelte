@@ -525,8 +525,8 @@
             <div class="mr-param">
               <span class="mr-pname mono" title={n}>:{n}</span>
               <textarea dir="ltr"
-                class="input mr-pvals mono"
-                rows={Math.min(4, Math.max(1, drafts[n].text.split('\n').length))}
+                class="input mr-pvals mono grow"
+                style:--min-rows={2}
                 bind:value={drafts[n].text}
                 placeholder="1, 2, 3"
                 spellcheck="false"

@@ -197,7 +197,7 @@
       {/each}
     </select>
 
-    {#if canEdit}
+    {#if canEdit && database.dashboards.length > 0}
       <button class="btn small" onclick={newDashboard}><Icon name="plus" size={12} />New</button>
     {/if}
 
@@ -290,7 +290,7 @@
     {/if}
     <div class="field">
       <label for="w-stmt">Statement</label>
-      <textarea dir="ltr" id="w-stmt" class="input mono" rows="4" bind:value={wStatement} spellcheck="false"></textarea>
+      <textarea dir="ltr" id="w-stmt" class="input mono grow" style:--min-rows={8} bind:value={wStatement} spellcheck="false"></textarea>
     </div>
     <div class="field">
       <span class="field-label" id="w-viz-label">Visualization</span>

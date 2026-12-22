@@ -1114,7 +1114,7 @@
               <span class="fk-name mono">{fk.name}</span>
               <span class="fk-map mono">
                 ({fk.columns.join(', ')})
-                <Icon name="arrowDown" size={12} />
+                <Icon name="chevronRight" size={12} />
                 <button
                   class="fk-ref-btn mono"
                   title="Open {fk.ref_schema ? `${fk.ref_schema}.` : ''}{fk.ref_table}"

@@ -426,7 +426,7 @@
     </label>
 
     <label class="imp-row">
-      <span class="imp-label">Batch size</span>
+      <span class="imp-label" title="Rows sent in one INSERT, 1–5000. Lower it when a batch is too large for the server.">Batch size</span>
       <input
         class="imp-input mono"
         bind:value={batchSize}
@@ -434,7 +434,8 @@
         min="1"
         max="5000"
         spellcheck="false"
-        placeholder="500"
+        placeholder="500 rows per INSERT (1–5000)"
+        title="Rows sent in one INSERT, 1–5000. Lower it when a batch is too large for the server."
         aria-invalid={batchSizeError(batchSize) ? 'true' : undefined}
         aria-describedby={batchSizeError(batchSize) ? 'imp-batch-err' : undefined}
       />
@@ -517,6 +518,7 @@
       class="btn primary"
       onclick={() => void runImport()}
       disabled={!canImport || importing || !hasSource || !table.trim() || batchSizeError(batchSize) !== null || mappingProblem !== null}
+      title={importing ? undefined : readOnly ? 'This connection is read-only' : !hasSource ? 'Choose a file first' : !table.trim() ? 'Enter the table to import into' : (mappingProblem ?? undefined)}
     >
       {importing ? 'Importing…' : 'Import'}
     </button>
@@ -624,6 +626,9 @@
     flex: 1;
     display: flex;
     gap: 6px;
+  }
+  .imp-input[type='file'] {
+    padding-block: 3px;
   }
   .imp-dir .imp-input {
     flex: 1;
