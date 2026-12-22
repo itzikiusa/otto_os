@@ -8504,7 +8504,10 @@ async fn post_pr(ctx: Arc<PrCtx>, id: &str, body: Value) -> (axum::http::StatusC
         disabled: false,
         created_at: Utc::now(),
     };
-    let router = crate::api_router(ctx).layer(axum::Extension(otto_core::auth::AuthUser(user)));
+    let person = otto_core::auth::AuthContext::automation(&user, "test");
+    let router = crate::api_router(ctx)
+        .layer(axum::Extension(otto_core::auth::AuthUser(user)))
+        .layer(axum::Extension(person));
     let res = router
         .oneshot(
             axum::http::Request::post(format!("/thread-flows/{id}/pull-request"))
