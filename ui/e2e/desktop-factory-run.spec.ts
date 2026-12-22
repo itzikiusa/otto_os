@@ -381,7 +381,7 @@ test('Checklist: a stuck check waits for a decision, evidence opens, checks chan
   await expect(page.getByTestId('flow-needs-you')).toContainText('2 need you');
   await page.getByTestId('flow-needs-you').click();
   const list = monitor.getByTestId('flow-checklist');
-  await expect(list).toContainText('Release notes for 0.8 render on the release page');
+  await expect(monitor.getByTestId('goal-summary')).toContainText('Release notes for 0.8 render on the release page');
   await expect(monitor.getByTestId('flow-tab-checklist')).toContainText('2 need you');
   await expect(list.getByTestId('flow-checklist-counts')).toContainText('1 of 5 passed · 1 failing');
 
