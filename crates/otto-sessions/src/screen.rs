@@ -174,14 +174,14 @@ fn strip_border(row: &str) -> &str {
 
 /// The first row of the live composer, whether or not it holds a draft: a bare
 /// prompt, any prompt between two rules (agy, Claude, Codex; `in_rules`), or
-/// Grok's box (`│ ❯ …   │`). A dialog's selected row has its question above it,
-/// not a rule.
+/// Grok's box (`│ ❯ …   │`). The prompt is `!` in shell mode. A dialog's
+/// selected row has its question above it, not a rule.
 fn is_composer(line: &str, in_rules: bool) -> bool {
     matches!(line, "›" | "❯" | ">")
-        || (in_rules && line.starts_with(['›', '❯', '>']))
+        || (in_rules && line.starts_with(['›', '❯', '>', '!']))
         || line
             .strip_prefix('│')
-            .is_some_and(|inner| inner.trim_start().starts_with('❯'))
+            .is_some_and(|inner| inner.trim_start().starts_with(['❯', '!']))
 }
 
 /// A horizontal rule; one with a label in it still starts as a line.

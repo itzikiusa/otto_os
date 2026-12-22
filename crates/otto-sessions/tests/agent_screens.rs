@@ -171,6 +171,50 @@ fn a_claude_draft_does_not_wait() {
     ]));
 }
 
+// In shell mode the composer's prompt is `!`.
+
+#[test]
+fn a_grok_shell_mode_composer_does_not_wait() {
+    let w = |l: &[&str]| awaits_approval(&l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert!(!w(&[
+        "❯ Yes, do it                      8:01 AM",
+        "No changes were needed.           8:01 AM",
+        "╭──────────────────────╮",
+        "│ ! ls                 │",
+        "╰──── Grok 4.7 (medium) ─╯",
+        "Shift+Tab:mode  │  Ctrl+x:shortcuts",
+    ]));
+}
+
+#[test]
+fn an_agy_shell_mode_composer_does_not_wait() {
+    let w = |l: &[&str]| awaits_approval(&l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    let rule = "────────────────────────";
+    assert!(!w(&[
+        "> Yes, do it",
+        "  No changes were needed.",
+        rule,
+        "! ls",
+        rule,
+        "esc to cancel          auto · Gemini Neon · high",
+    ]));
+}
+
+#[test]
+fn a_claude_shell_mode_composer_does_not_wait() {
+    let w = |l: &[&str]| awaits_approval(&l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    let rule = "────────────────────────";
+    assert!(!w(&[
+        "❯ Yes, do it",
+        "⏺ Done.",
+        "  No changes were needed.",
+        rule,
+        "! yes",
+        rule,
+        "-- INSERT -- ⏸ manual mode on",
+    ]));
+}
+
 #[test]
 fn grok_approval_rows_wait_only_in_a_live_dialog() {
     let w = |l: &[&str]| awaits_approval(&l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
