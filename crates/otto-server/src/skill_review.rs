@@ -386,6 +386,7 @@ async fn delete_review(
         .delete(&id)
         .await
         .map_err(ApiError)?;
+    emit(&ctx, &review.workspace_id, &id, "deleted");
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 

@@ -343,6 +343,20 @@ mod tests {
         tempfile::TempDir,
         Arc<MemSecrets>,
     ) {
+        setup_events(fake_3d, fake_tts, None).await
+    }
+
+    async fn setup_events(
+        fake_3d: bool,
+        fake_tts: bool,
+        events: Option<tokio::sync::broadcast::Sender<otto_core::event::Event>>,
+    ) -> (
+        TestCtx,
+        String,
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Arc<MemSecrets>,
+    ) {
         let pool = otto_state::db::test_pool().await;
         sqlx::query(
             "INSERT INTO users (id, username, display_name, password_hash, is_root, disabled, created_at)
@@ -368,7 +382,7 @@ mod tests {
             pool.clone(),
             data_dir.path().to_path_buf(),
             secrets.clone(),
-            None,
+            events,
         );
         if fake_3d {
             svc = svc.with_gen3d_driver(Arc::new(Fake3dDriver {
@@ -593,6 +607,49 @@ mod tests {
                 assert_eq!(prov["manifest"]["triangles"], 4200, "{prov}");
             }
         }
+    }
+
+    /// A job that ends by itself tells the workspace's windows once, after its
+    /// row is final (starting it is the route's own cue).
+    #[tokio::test]
+    async fn a_finished_3d_job_sends_one_media_job_cue() {
+        use otto_core::event::Event;
+        let (tx, mut rx) = tokio::sync::broadcast::channel(64);
+        let (ctx, ws_id, _dd, _wd, _secrets) = setup_events(true, true, Some(tx)).await;
+        let app = api_router(Arc::new(ctx.clone())).layer(Extension(AuthUser(test_user("u1"))));
+        let (st, job) = start_job(
+            &app,
+            json!({ "workspace_id": ws_id, "provider_id": BUILTIN_HUNYUAN_ID, "prompt": "a crate" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{job}");
+        let jid = job["id"].as_str().unwrap().to_string();
+        let mut cues = 0;
+        while let Ok(Ok(ev)) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await
+        {
+            if let Event::ResourceChanged {
+                kind,
+                workspace_id,
+                id,
+                ..
+            } = ev
+            {
+                assert_eq!(
+                    (kind.as_str(), workspace_id.as_deref()),
+                    ("media_job", Some(ws_id.as_str()))
+                );
+                assert_eq!(id.as_deref(), Some(jid.as_str()));
+                let row = ctx.media().store().require_3d_job(&jid).await.unwrap();
+                assert!(
+                    row.finished_at.is_some(),
+                    "sent after the row is final: {}",
+                    row.status
+                );
+                cues += 1;
+            }
+        }
+        assert_eq!(cues, 1);
     }
 
     #[tokio::test]

@@ -195,6 +195,7 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
             "/library/context/{}",
             "/library/souls/{}",
             "/library/default-soul",
+            "/skill-evaluations/{}/promote",
         ],
         scope: Path,
     },
@@ -266,6 +267,145 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
         kind: "name_theme",
         routes: &["/name-themes", "/name-themes/active", "/name-themes/{}"],
         scope: Actor,
+    },
+    // A story and everything its tabs show; what an agent run or the watcher
+    // writes comes as `product_changed` or from the daemon itself.
+    ResourceRule {
+        kind: "product_story",
+        routes: &[
+            "/workspaces/{}/product/stories",
+            "/workspaces/{}/product/drafts",
+            "/workspaces/{}/product/stories/{}/analyze",
+            "/workspaces/{}/product/stories/{}/rewrite",
+            "/workspaces/{}/product/stories/{}/plan",
+            "/workspaces/{}/product/stories/{}/plan/generate",
+            "/workspaces/{}/product/stories/{}/testcases/generate",
+            "/product/stories/{}",
+            "/product/stories/{}/refresh",
+            "/product/stories/{}/children",
+            "/product/stories/{}/draft",
+            "/product/stories/{}/questions",
+            "/product/stories/{}/questions/post",
+            "/product/stories/{}/notes",
+            "/product/stories/{}/attachments",
+            "/product/stories/{}/transcripts",
+            "/product/stories/{}/refinement-threads",
+            "/product/stories/{}/discovery-chats",
+            "/product/stories/{}/publish-as-rfc",
+            "/product/stories/{}/publish-as-story",
+            "/product/questions/{}",
+            "/product/notes/{}",
+            "/product/transcripts/{}",
+            "/product/attachments/{}",
+            "/product/attachments/{}/content",
+            "/product/attachments/{}/annotations",
+            "/product/annotations/{}",
+            "/product/testcases/{}",
+            "/product/testcase-runs/{}/publish",
+            "/product/testcase-runs/{}/approve",
+            "/product/testcase-runs/{}/testcases/bulk-approve",
+            "/product/testcase-runs/{}/testcases/reorder",
+            "/product/versions/{}/publish",
+            "/product/refinement-threads/{}/messages",
+            "/product/refinement-threads/{}/stop",
+            "/product/refinement-threads/{}/apply",
+            "/product/refinement-threads/{}/archive",
+            "/product/discovery-chats/{}/messages",
+            "/product/discovery-chats/{}/stop",
+            "/product/discovery-chats/{}/apply",
+            "/product/discovery-chats/{}/archive",
+            "/product/analyses/{}/agents/{}/retry",
+            "/product/analyses/{}/agents/{}/stop",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "product_learning",
+        routes: &[
+            "/workspaces/{}/product/learnings",
+            "/product/learnings/{}",
+            "/product/learnings/{}/accept",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "design_project",
+        routes: &["/design/projects", "/design/projects/{}"],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "media_provider",
+        routes: &[
+            "/design/3d/providers",
+            "/design/3d/providers/{}",
+            "/product/tts/providers",
+            "/product/tts/providers/{}",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "media_clip",
+        routes: &["/product/tts/synthesize", "/product/tts/clips/{}"],
+        scope: Path,
+    },
+    // Started, stopped or steered; a job that ends by itself sends its own cue.
+    ResourceRule {
+        kind: "media_job",
+        routes: &[
+            "/design/3d/jobs",
+            "/design/3d/jobs/{}/cancel",
+            "/product/audio/jobs",
+            "/product/audio/jobs/{}/cancel",
+            "/design/productions",
+            "/design/productions/{}",
+            "/design/productions/{}/start",
+            "/design/productions/{}/cancel",
+            "/design/productions/{}/steer",
+            "/design/productions/{}/revert",
+            "/design/productions/{}/scene",
+            "/design/productions/{}/items/{}/redraw",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "golden_task",
+        routes: &[
+            "/workspaces/{}/golden-tasks",
+            "/golden-tasks/{}",
+            "/skill-evaluations/{}/iterations/{}/regression",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "eval_matrix",
+        routes: &["/workspaces/{}/eval-matrices", "/eval-matrices/{}/cancel"],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "browser_tab",
+        routes: &["/workspaces/{}/browser/tabs", "/browser/tabs/{}"],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "browser_annotation",
+        routes: &[
+            "/workspaces/{}/browser/annotations",
+            "/browser/annotations/{}",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "browser_credential",
+        routes: &[
+            "/workspaces/{}/browser/credentials",
+            "/browser/credentials/{}",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "browser_settings",
+        routes: &["/browser/live/settings"],
+        scope: Path,
     },
 ];
 
@@ -499,6 +639,32 @@ mod tests {
         .map(|c| c.kind)
         .collect();
         assert_eq!(kinds, ["workflow", "scheduled_task"]);
+    }
+
+    #[test]
+    fn a_story_section_write_is_a_story_cue() {
+        let c = one(
+            Method::POST,
+            "/workspaces/{ws_id}/product/stories/{sid}/plan",
+            "/workspaces/w1/product/stories/s1/plan",
+        );
+        assert_eq!(
+            (c.kind, c.op, c.workspace_id.as_deref(), c.id.as_deref()),
+            ("product_story", ResourceOp::Updated, Some("w1"), Some("s1"))
+        );
+        // A story-less route has no workspace to scope to: no id either.
+        for t in [
+            "/product/notes/{nid}",
+            "/product/questions/{qid}",
+            "/product/attachments/{aid}",
+            "/product/refinement-threads/{tid}/messages",
+        ] {
+            let c = one(Method::POST, t, t);
+            assert_eq!(
+                (c.kind, c.workspace_id, c.id),
+                ("product_story", None, None)
+            );
+        }
     }
 
     #[test]

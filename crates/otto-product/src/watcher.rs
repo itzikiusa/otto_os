@@ -237,6 +237,16 @@ async fn supervise(watcher: WatcherManager, cancel: CancelSignal) {
 // Per-story poll
 // ---------------------------------------------------------------------------
 
+/// The story, its questions or its history changed here, not through the API:
+/// tell the workspace's windows.
+fn announce(events: &broadcast::Sender<Event>, story: &otto_state::ProductStory) {
+    let _ = events.send(Event::resource_updated(
+        "product_story",
+        &story.workspace_id,
+        &story.id,
+    ));
+}
+
 async fn poll_story(
     story: otto_state::ProductStory,
     product_repo: ProductRepo,
@@ -256,8 +266,10 @@ async fn poll_story(
                 product.refresh_source(&story, &account, &story.created_by),
                 product.list_new_comments(&story, &account, story.watch_cursor.as_deref()),
             );
-            if let Err(e) = refresh_res {
-                warn!("story watcher: refresh_source {story_id}: {e}");
+            match refresh_res {
+                Ok(true) => announce(&events, &story),
+                Ok(false) => {}
+                Err(e) => warn!("story watcher: refresh_source {story_id}: {e}"),
             }
             comments_res
         }
@@ -412,6 +424,7 @@ async fn poll_story(
             &recorded,
         )
         .await?;
+    announce(&events, &story);
 
     // Step 7: self-improvement from the questions THIS batch answered —
     // never the story's whole history again on every new comment, and

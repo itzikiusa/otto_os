@@ -61,10 +61,8 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/agent-rooms/{}/messages", OWN),  // agent_room_message
     ("/workspaces/{}/api-client", OWN), // api_client_changed + execute
     ("/api-client", ACTION),
-    ("/design/projects", GAP),
-    ("/design/3d/providers", GAP),
     ("/design", OWN),  // design_artifact_updated / design_link_updated / jobs
-    ("/product", OWN), // product_changed
+    ("/product", OWN), // product_changed (+ tests, previews, exports)
     ("/workspaces/{}/product", OWN),
     ("/sessions", OWN), // session_* events
     ("/workspaces/{}/sessions", OWN),
@@ -134,8 +132,8 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/database-changes", GAP),
     ("/canvas/assist", ACTION),
     ("/canvas/scenes/{}/assist", OWN), // canvas_updated
-    ("/canvas", GAP),                  // design_source_changed has no scene-list consumer
-    ("/workspaces/{}/canvas", GAP),
+    ("/canvas", OWN),                  // design_source_changed
+    ("/workspaces/{}/canvas", OWN),
     ("/workspaces/{}/memory/recall", ACTION),
     ("/workspaces/{}/memory/search", ACTION),
     ("/workspaces/{}/memory", GAP),
@@ -143,10 +141,6 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/workspaces/{}/goals", GAP),
     ("/goal-loops", GAP),
     ("/golden-tasks/{}/run", ACTION),
-    ("/golden-tasks", GAP),
-    ("/workspaces/{}/golden-tasks", GAP),
-    ("/eval-matrices", ACTION),
-    ("/workspaces/{}/eval-matrices", ACTION),
     ("/workspaces/{}/integrations/{}/test", ACTION),
     ("/workspaces/{}/integrations/slack", ACTION),
     ("/workspaces/{}/integrations/seed-from-loom", ACTION),
@@ -363,6 +357,127 @@ async fn drain(socket: &mut Socket, wait: Duration) -> Vec<Value> {
         }
     }
     out
+}
+
+/// Deletes used to be the silent half of a list: the handler sent an event for
+/// every write but this one. The event goes out once the row is gone, and a
+/// refused delete sends nothing.
+#[tokio::test]
+async fn a_deleted_run_or_review_is_announced_after_the_row_is_gone() {
+    use otto_core::event::Event;
+    let temp = tempfile::tempdir().unwrap();
+    let pool = otto_state::open(&temp.path().join("otto.db"))
+        .await
+        .unwrap();
+    let ctx = otto_server::ServerCtx::for_tests(&pool, temp.path()).await;
+    let users = otto_state::UsersRepo::new(pool.clone());
+    let root = users.create("root", "unused", "Root", true).await.unwrap();
+    let viewer = users
+        .create("viewer", "unused", "Viewer", false)
+        .await
+        .unwrap();
+    let ws = ctx
+        .workspaces
+        .create("Shared", temp.path().to_str().unwrap(), &root.id)
+        .await
+        .unwrap();
+    ctx.workspaces
+        .set_member(&ws.id, &viewer.id, WorkspaceRole::Viewer)
+        .await
+        .unwrap();
+    let auth = otto_rbac::AuthRepo::new(pool.clone());
+    let root_tok = auth.issue(&root.id).await.unwrap();
+    let viewer_tok = auth.issue(&viewer.id).await.unwrap();
+    let review = ctx
+        .skill_reviews_store
+        .create(&ws.id, "demo", "library", "static", "", None)
+        .await
+        .unwrap();
+    let eval = ctx
+        .skill_evals_store
+        .create_eval(&ws.id, "demo", "task", "claude", 1, &json!({}))
+        .await
+        .unwrap();
+    let mut events = ctx.events.subscribe();
+    let (reviews, evals) = (
+        ctx.skill_reviews_store.clone(),
+        ctx.skill_evals_store.clone(),
+    );
+
+    let (api, extra) = otto_server::modules::module_routers(&ctx);
+    let app = otto_server::build_router(ctx, api, extra);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let http = reqwest::Client::new();
+    let del = |path: String, tok: &str| {
+        http.delete(format!("http://{addr}/api/v1{path}"))
+            .bearer_auth(tok)
+            .send()
+    };
+    let deleted = |events: &mut tokio::sync::broadcast::Receiver<Event>| {
+        let mut out = Vec::new();
+        while let Ok(ev) = events.try_recv() {
+            match ev {
+                Event::SkillReviewUpdated {
+                    workspace_id,
+                    review_id,
+                    status,
+                } if status == "deleted" => out.push((workspace_id, review_id)),
+                Event::SkillEvalUpdated {
+                    workspace_id,
+                    run_id,
+                    status,
+                } if status == "deleted" => out.push((workspace_id, run_id)),
+                _ => {}
+            }
+        }
+        out
+    };
+    // A run canceled with no worker behind it (a restart) is announced too, once.
+    let canceled = http
+        .post(format!(
+            "http://{addr}/api/v1/skill-evaluations/{}/cancel",
+            eval.id
+        ))
+        .bearer_auth(&root_tok)
+        .send()
+        .await
+        .unwrap();
+    assert!(canceled.status().is_success(), "{}", canceled.status());
+    let mut statuses = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        if let Event::SkillEvalUpdated { run_id, status, .. } = ev {
+            assert_eq!(run_id, eval.id);
+            statuses.push(status);
+        }
+    }
+    assert_eq!(statuses, ["cancelled"]);
+    for path in [
+        format!("/skill-reviews/{}", review.id),
+        format!("/skill-evaluations/{}", eval.id),
+    ] {
+        let refused = del(path, &viewer_tok).await.unwrap();
+        assert!(!refused.status().is_success());
+    }
+    assert!(
+        deleted(&mut events).is_empty(),
+        "a refused delete is silent"
+    );
+
+    let gone = del(format!("/skill-reviews/{}", review.id), &root_tok)
+        .await
+        .unwrap();
+    assert!(gone.status().is_success(), "{}", gone.status());
+    assert_eq!(deleted(&mut events), [(ws.id.clone(), review.id.clone())]);
+    assert!(reviews.get(&review.id).await.is_err());
+    let gone = del(format!("/skill-evaluations/{}", eval.id), &root_tok)
+        .await
+        .unwrap();
+    assert!(gone.status().is_success(), "{}", gone.status());
+    assert_eq!(deleted(&mut events), [(ws.id.clone(), eval.id.clone())]);
+    assert!(evals.get_eval(&eval.id).await.is_err());
+    server.abort();
 }
 
 #[tokio::test]

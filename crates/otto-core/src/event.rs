@@ -20,6 +20,22 @@ pub enum ResourceOp {
     Deleted,
 }
 
+impl Event {
+    /// The cue for a listed object the daemon itself wrote (a job that ended,
+    /// a change a watcher brought in): the workspace's viewers re-read it.
+    /// A write through the API needs none — its route sends one.
+    pub fn resource_updated(kind: &str, workspace_id: &Id, id: &Id) -> Self {
+        Event::ResourceChanged {
+            kind: kind.into(),
+            op: ResourceOp::Updated,
+            workspace_id: Some(workspace_id.clone()),
+            id: Some(id.clone()),
+            user_id: None,
+            origin: None,
+        }
+    }
+}
+
 /// Daemon-wide event. Serialized as JSON with a `type` tag, one per WS message.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

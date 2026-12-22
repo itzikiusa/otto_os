@@ -1201,20 +1201,17 @@ async fn run_skill_eval(
         _ => tracing::warn!(eval = %eval_id, "skill evaluation error: {:?}", error),
     }
     notify_complete(&ctx, &eval_id, &req.source.reference, status).await;
-    // Broadcast a workspace-scoped event so the Skill-Eval UI can switch from
-    // fixed-interval polling to event-driven refresh.
-    let ev = Event::SkillEvalUpdated {
-        workspace_id: ws.id.clone(),
+    emit(&ctx, &ws.id, &eval_id, status.as_str());
+}
+
+/// Tell the workspace's windows that a run started, scored a round, ended
+/// (its status) or was removed ("deleted"), so its list and report re-read.
+fn emit(ctx: &ServerCtx, ws_id: &Id, eval_id: &Id, status: &str) {
+    let _ = ctx.events.send(Event::SkillEvalUpdated {
+        workspace_id: ws_id.clone(),
         run_id: eval_id.clone(),
-        status: match status {
-            SkillEvalStatus::Done => "done".to_string(),
-            SkillEvalStatus::Cancelled => "cancelled".to_string(),
-            _ => "error".to_string(),
-        },
-    };
-    if ctx.events.send(ev).is_err() {
-        tracing::debug!(%eval_id, "no WS subscribers for SkillEvalUpdated");
-    }
+        status: status.to_string(),
+    });
 }
 
 /// Post a notification when a run finishes (done/error/cancelled).
@@ -1531,6 +1528,7 @@ async fn run_skill_eval_core(
         ctx.skill_evals_store
             .set_iter_score(&iter_id, iter_score)
             .await?;
+        emit(ctx, &ws.id, eval_id, "running");
         history.push((iter, skill_body.clone(), iter_score));
 
         // --- 2b. Multi-signal scoring (tests/lint/diff/review → proof) -------
@@ -2229,6 +2227,7 @@ pub(crate) async fn launch_eval(
             dims,
         )
         .await?;
+    emit(ctx, ws_id, &eval.id, eval.status.as_str());
 
     // Sessions retain the initiating user's permissions and ownership.
     let run_user = user.clone();
@@ -2461,6 +2460,8 @@ pub(crate) async fn cancel_run(ctx: &ServerCtx, eval_id: &Id) -> Result<()> {
     signal_cancel(&ctx.skill_eval_cancels, eval_id);
     if let Ok(eval) = ctx.skill_evals_store.get_eval(eval_id).await {
         archive_eval_sessions(&ctx.manager, &eval).await;
+        // The run's own task ends silently once its row is settled here.
+        emit(ctx, &eval.workspace_id, eval_id, eval.status.as_str());
     }
     Ok(())
 }
@@ -2533,6 +2534,7 @@ async fn delete_eval(
         .delete(&eval_id)
         .await
         .map_err(ApiError)?;
+    emit(&ctx, &eval.workspace_id, &eval_id, "deleted");
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
@@ -2813,6 +2815,7 @@ async fn rate_iteration(
         .get_eval(&eval_id)
         .await
         .map_err(ApiError)?;
+    emit(&ctx, &eval.workspace_id, &eval_id, eval.status.as_str());
     Ok(Json(eval))
 }
 
@@ -3117,6 +3120,7 @@ async fn retry_validation(
     }
 
     drop(score_guard);
+    emit(&ctx, &ws.id, &eval_id, "running");
 
     let ctx_bg = ctx.clone();
     let iter_id_bg = iter_id.clone();
@@ -3179,6 +3183,9 @@ async fn retry_validation(
         .await
         {
             tracing::warn!(eval = %eval_id_bg, %error, "failed to persist validation retry completion");
+        }
+        if let Ok(eval) = ctx_bg.skill_evals_store.get_eval(&eval_id_bg).await {
+            emit(&ctx_bg, &ws.id, &eval_id_bg, eval.status.as_str());
         }
         drop(retry);
     });
