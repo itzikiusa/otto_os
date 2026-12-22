@@ -75,9 +75,13 @@ async fn two_tasks_integrate_as_commits_on_the_runs_branch() {
     let log = sh(&repo, &["log", "--format=%s", &format!("{base}..{branch}")]).await;
     let subjects: Vec<&str> = log.lines().collect();
     assert_eq!(subjects.len(), 2, "{log}");
+    // The tasks' titles, and nothing of Otto's own.
+    let titles: Vec<&str> = done.tasks.iter().rev().map(|t| t.title.as_str()).collect();
+    assert!(titles.iter().all(|t| subjects.contains(t)), "{log}");
+    let whole = sh(&repo, &["log", "--format=%B", &format!("{base}..{branch}")]).await;
     assert!(
-        subjects.iter().all(|s| s.starts_with("Flow task ")),
-        "{log}"
+        !whole.contains(&done.run.id) && !whole.contains("Flow"),
+        "{whole}"
     );
     assert_eq!(
         sh(&repo, &["diff", "--name-only", &base, &branch]).await,

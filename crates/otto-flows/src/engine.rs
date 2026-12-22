@@ -1722,23 +1722,19 @@ impl Stage<'_> {
             .strip_prefix("task-")
             .and_then(|rest| rest.rsplit_once('-'));
         let snap = self.service.store.snapshot(&self.run.id).await?;
+        // People read these in their pull request. Which run and task a commit
+        // came from is in the run's own checkpoints.
         let subject = match task.and_then(|(id, attempt)| {
             let row = snap.tasks.iter().find(|t| t.id == id)?;
-            Some((row, attempt))
+            Some((row.title.lines().next()?.trim(), attempt))
         }) {
-            Some((row, "0")) => format!("Flow task {}: {}", row.seq, row.title),
-            Some((row, attempt)) => {
-                format!("Flow task {}: {} (fix {attempt})", row.seq, row.title)
-            }
-            None => format!("Flow: integrate {key}"),
+            Some(("", _)) | None => "Apply the planned changes".to_string(),
+            Some((title, "0")) => title.to_string(),
+            Some((title, _)) => format!("Address review of: {title}"),
         };
-        Ok(format!(
-            "{}\n\nThread Flow \"{}\" ({}), step {}.",
-            clip(subject.lines().next().unwrap_or_default(), 200),
-            clip(&self.run.title, 200),
-            self.run.id,
-            self.step.title
-        ))
+        let mut chars = clip(&subject, 200).chars();
+        let first = chars.next().into_iter().flat_map(char::to_uppercase);
+        Ok(first.chain(chars).collect())
     }
 
     /// Where checks of repository `rel` (`""` when the flow folder is inside
