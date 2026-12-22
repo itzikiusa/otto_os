@@ -139,6 +139,28 @@ test('an open image is replaced without a loading state', async ({ browser }) =>
   await a.close();
 });
 
+test('an open HTML page is not pulled from under the reader: it offers to reload', async ({ browser }) => {
+  const file = join(root, 'mock.html');
+  writeFileSync(file, '<h1>First draft</h1>');
+  const id = await thread('Looks at a mockup');
+  const a = await openWindow(browser, `threads/${id}`, ws, withPanel(id, 'files'));
+  const files = await openFile(a, 'mock.html', '[data-testid=file-preview-html-frame]');
+  const frame = files.getByTestId('file-preview-html-frame');
+  await expect(frame).toHaveAttribute('srcdoc', /First draft/, { timeout: 20_000 });
+  const notice = files.getByTestId('file-changed');
+  await prove({
+    row: 'A/Threads: file tab, HTML', what: 'the page written again on disk', a,
+    change: async () => writeFileSync(file, '<h1>Second draft</h1>'),
+    shows: () => notice.isVisible(),
+    reads: () => text(notice),
+  });
+  await expect(frame, 'the page on screen is the one being read').toHaveAttribute('srcdoc', /First draft/);
+  await files.getByTestId('file-changed-reload').click();
+  await expect(frame).toHaveAttribute('srcdoc', /Second draft/);
+  await expect(notice).toHaveCount(0);
+  await a.close();
+});
+
 // ---- worktrees ---------------------------------------------------------------
 
 for (const cut of [false, true]) {
@@ -203,7 +225,7 @@ async function mockForge(browser: Parameters<typeof openWindow>[0], id: string, 
 
 test('the pull request tab follows the forge: title, checks, a comment, then merged', async ({ browser }) => {
   const id = await thread('Has a pull request');
-  const { a, forge, pr } = await mockForge(browser, id, withPanel(id, 'pr'));
+  const { a, forge, pr } = await mockForge(browser, id, { ...withPanel(id, 'pr'), otto_threads_chrome_v1: JSON.stringify({ surfaces: ['pr', 'changes'] }) });
   const panel = a.page.getByTestId('threads-pr-surface');
   await expect(panel).toContainText('First title', { timeout: 30_000 });
   await expect(panel).toContainText('No review conversations yet');
@@ -219,6 +241,14 @@ test('the pull request tab follows the forge: title, checks, a comment, then mer
     },
     reads: () => text(panel),
   });
+  // Another tab and back: the merged pull request is still there, not asked for again.
+  const asked = forge.reads;
+  await a.page.locator('#threads-insp-tab-changes').click();
+  await expect(panel).toBeHidden();
+  await a.page.locator('#threads-insp-tab-pr').click();
+  await expect(panel).toContainText('Second title');
+  await expect(panel).toContainText('Looks right');
+  expect(forge.reads).toBe(asked);
   await a.close();
 });
 
