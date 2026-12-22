@@ -6,7 +6,8 @@ import { apiCtx, tempDir } from './seed';
 import { expectNoHorizontalOverflow } from './helpers';
 import type { FlowPreset, FlowRunSnapshot } from '../src/lib/api/types';
 
-// Real API, daemon, worktree, runtime sessions, WebSocket and browser. The
+// A run followed on its Factory page against the real engine: real API,
+// daemon, worktree, runtime sessions, WebSocket and browser. The
 // isolated Playwright daemon resolves provider CLIs to local scripted doubles.
 // No network provider or token is needed. A reply repeated by six scanners
 // must yield one candidate and a visible shortfall, never six findings.
@@ -49,29 +50,26 @@ async function setupDiscovery(page: Page, durationMs: number, model: string | nu
   }, workspaceId);
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));
-  return { ctx, base, errors, workspaceId };
+  const presetId: string = (await saved.json()).id;
+  /** Start it as Factory does: through the engine's own route. */
+  const start = (prompt: string, override?: Record<string, unknown>) => ctx.post(base + '/api/v1/workspaces/' + workspaceId + '/thread-flows/start', {
+    data: { preset_id: presetId, prompt, cwd: dir, ...(override ? { config_override: override } : {}) },
+  });
+  return { ctx, base, errors, workspaceId, dir, start };
 }
 
-test('an invalid model stops at launch with the request and settings intact', async ({ page }) => {
-  const { ctx, base, workspaceId } = await setupDiscovery(page, 0, 'unavailable-fixture-model');
+/** One discovery pass of six scanners, `slots` of them at a time. */
+const scan = (slots: number): Record<string, unknown> => ({
+  discovery_passes: 1, finding_target: 100, max_parallel_agents: slots,
+  extra_planners: Array.from({ length: 5 }, () => ({ provider: 'claude', model: null, effort: null })),
+});
+
+test('a run that cannot start is refused with the reason and leaves nothing behind', async ({ page }) => {
+  const { ctx, base, workspaceId, start } = await setupDiscovery(page, 0, 'unavailable-fixture-model');
   try {
-    await page.goto('/#/threads/new');
-    const request = '/discover Check lookup time';
-    await page.getByTestId('new-thread-input').fill(request);
-    await page.getByTestId('flow-perf-example').click();
-    const started = page.waitForResponse((r) => r.url().endsWith('/thread-flows/start') && r.request().method() === 'POST');
-    await page.getByTestId('flow-launch').click();
-    expect((await started).status()).toBe(400);
-    const error = page.getByTestId('flow-launch-error');
-    await expect(error).toContainText("has no model 'unavailable-fixture-model'");
-    await expect(page.getByTestId('flow-quick-summary')).toContainText('1 step · 6 agents · read-only');
-    await expect(page.getByTestId('new-thread-input')).toHaveValue(request);
-    await expect(page.getByTestId('flow-quick-parallel')).toHaveValue('6');
-    await capture(page, 'invalid-model');
-    await page.getByTestId('flow-quick-options-toggle').click();
-    await expect(error.getByRole('button', { name: 'Edit preset' })).toBeVisible();
-    await page.getByRole('button', { name: 'Clear flow preset' }).click();
-    await expect(error).toHaveCount(0);
+    const refused = await start('Check lookup time');
+    expect(refused.status()).toBe(400);
+    expect(await refused.text()).toContain("has no model 'unavailable-fixture-model'");
     const list = await ctx.get(base + '/api/v1/workspaces/' + workspaceId + '/thread-flows');
     expect((await list.json()).runs).toEqual([]);
   } finally {
@@ -79,41 +77,18 @@ test('an invalid model stops at launch with the request and settings intact', as
   }
 });
 
-test('real flow launches six discovery turns, pauses to rethink and resumes with evidence', async ({ page }) => {
+test('a real run shows its six discovery turns, pauses to rethink and resumes with evidence', async ({ page }) => {
   test.setTimeout(100_000);
-  const { ctx, base, errors } = await setupDiscovery(page, 3500);
-  await page.goto('/#/threads/new');
-  await page.getByTestId('new-thread-input').fill('/perf Improve search latency');
-  await page.getByTestId('flow-perf-example').click();
-  await expect(page.getByTestId('flow-passes')).toHaveValue('5');
-  await expect(page.getByTestId('flow-verify-attempts')).toHaveValue('5');
-  await expect(page.getByTestId('flow-speedup')).toHaveValue('10');
-  await expect(page.getByTestId('flow-target')).toHaveValue('100');
-  await expect(page.getByTestId('flow-capacity')).toContainText('6 writing');
-  await page.getByTestId('flow-quick-worktrees').fill('2');
-  await page.getByTestId('flow-quick-worktrees').blur();
-  await expect(page.getByTestId('flow-capacity')).toContainText('Up to 6 active · 2 writing');
-  await capture(page, 'worktrees');
-  await page.getByTestId('flow-match-trees').click();
-  await expect(page.getByTestId('flow-quick-worktrees')).toHaveValue('6');
-  await expect(page.getByTestId('flow-quick-parallel')).toHaveValue('6');
-  await capture(page, 'launch');
-  await page.getByTestId('new-thread-input').fill('/discover Inspect search latency');
-  await page.getByTestId('flow-perf-example').click();
-  await page.getByTestId('flow-passes').fill('1');
-  await page.getByTestId('flow-passes').blur();
-  await expect(page.getByTestId('flow-capacity')).toContainText('6 scan turns');
-  const started = page.waitForResponse((r) => r.url().endsWith('/thread-flows/start') && r.request().method() === 'POST');
-  await page.getByTestId('flow-launch').click();
-  const response = await started;
+  const { ctx, base, errors, start: begin } = await setupDiscovery(page, 3500);
+  const response = await begin('Inspect search latency', scan(6));
   expect(response.ok(), await response.text()).toBe(true);
   const start: FlowRunSnapshot = await response.json();
+  await page.goto('/#/factory/run/' + start.run.id);
   const read = async (): Promise<FlowRunSnapshot> => (await ctx.get(base + '/api/v1/thread-flows/' + start.run.id)).json();
   try {
     expect(start.run.config.finding_target).toBe(100);
     expect(start.run.config.roles.planner.provider).toBe('claude');
     await expect(page.getByTestId('factory-active')).toContainText('6 / 6', { timeout: 15_000 });
-    await expect(page.getByTestId('runtime-bg-waiting')).toHaveCount(0);
     await capture(page, 'discovery');
     await page.getByTestId('factory-redirect').click();
     await page.getByTestId('flow-direction-text').fill('Include the cost of copying the input.');
@@ -124,7 +99,8 @@ test('real flow launches six discovery turns, pauses to rethink and resumes with
     await page.getByTestId('thread-flow-resume').click();
     await expect.poll(async () => (await read()).run.status, { timeout: 45_000 }).toBe('completed');
     await expect(page.getByTestId('factory-candidates')).toContainText('1 / 100');
-    await page.getByTestId('factory-report').click();
+    await page.getByTestId('flow-tab-summary').click();
+    await page.getByTestId('flow-view-summary-second').click();
     await expect(page.getByTestId('factory-outcome')).toContainText('99 short');
     await expect(page.getByTestId('factory-result')).toContainText('Include the cost of copying the input.');
     await capture(page, 'finished');
@@ -146,22 +122,12 @@ test('real flow launches six discovery turns, pauses to rethink and resumes with
 test('six identical discovery jobs respect both two and six active slots', async ({ page }) => {
   test.setTimeout(100_000);
   const durationMs = 2_000;
-  const { ctx, base, errors } = await setupDiscovery(page, durationMs);
+  const { ctx, base, errors, start: begin } = await setupDiscovery(page, durationMs);
   async function run(slots: number) {
-    await page.goto('/#/threads/new');
-    await page.getByTestId('new-thread-input').fill('/discover Inspect search latency');
-    await page.getByTestId('flow-perf-example').click();
-    for (const [name, value] of [['passes', 1], ['quick-planners', 6], ['quick-parallel', slots]] as const) {
-      const input = page.getByTestId('flow-' + name);
-      await input.fill(String(value));
-      await input.blur();
-    }
-    await expect(page.getByTestId('flow-capacity')).toContainText('6 scan turns');
-    const started = page.waitForResponse((r) => r.url().endsWith('/thread-flows/start') && r.request().method() === 'POST');
-    await page.getByTestId('flow-launch').click();
-    const response = await started;
+    const response = await begin('Inspect search latency', scan(slots));
     expect(response.ok(), await response.text()).toBe(true);
     const start: FlowRunSnapshot = await response.json();
+    await page.goto('/#/factory/run/' + start.run.id);
     expect(start.run.config.max_parallel_agents).toBe(slots);
     expect(start.run.config.extra_planners).toHaveLength(5);
     const read = async (): Promise<FlowRunSnapshot> => (await ctx.get(base + '/api/v1/thread-flows/' + start.run.id)).json();
@@ -180,7 +146,8 @@ test('six identical discovery jobs respect both two and six active slots', async
     })).sort((a, b) => a.startMs - b.startMs);
     const peak = Math.max(...timeline.map((t) => timeline.filter((j) => j.startMs <= t.startMs && j.endMs > t.startMs).length));
     expect(peak).toBe(slots);
-    await page.getByTestId('factory-graph').click();
+    await page.getByTestId('flow-tab-tasks').click();
+    await page.getByTestId('flow-view-tasks-second').click();
     await page.getByTestId('factory-switch-map').click();
     await expect(page.getByTestId('factory-timeline')).toContainText(slots + ' peak overlap');
     await capture(page, 'timing-' + slots);

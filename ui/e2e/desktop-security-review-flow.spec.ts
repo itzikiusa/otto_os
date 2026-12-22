@@ -138,11 +138,9 @@ test('Security Review: two confirmed targets, every agent declines, Otto confirm
     const runId = (await start.json()).run.id as string;
 
     // The run completes on Otto's checks though every agent declines.
-    const banner = page.getByTestId('thread-flow-banner');
-    await expect(banner).toBeVisible({ timeout: 45_000 });
+    await page.goto(`/#/factory/run/${runId}`);
     const monitor = page.getByTestId('thread-flow-monitor');
-    if (!(await monitor.isVisible())) await banner.getByRole('button', { name: 'Monitor' }).click();
-    await expect(monitor.getByTestId('flow-monitor-status')).toHaveText('Completed', { timeout: 150_000 });
+    await expect(monitor.getByTestId('thread-flow-status')).toHaveText('Completed', { timeout: 150_000 });
     const snap = await (await ctx.get(`${base}/api/v1/thread-flows/${runId}`)).json();
     const idor = snap.findings.find((f: any) => f.lens === 'security:d6' && f.meta?.target === 'api');
     expect(idor, JSON.stringify(snap.findings.map((f: any) => [f.lens, f.meta?.target, f.verdict]))).toBeTruthy();

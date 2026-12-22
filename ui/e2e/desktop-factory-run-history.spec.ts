@@ -4,9 +4,9 @@ import { isDesktopProject } from './perf';
 import { expectNoHorizontalOverflow } from './helpers';
 import type { TurnItem } from '../src/lib/api/types';
 
-// The flow's story in the root thread (docs/features/thread-flows.md, "The
-// story"). The flow API and every thread are mocked at the route boundary:
-// nothing launches. Screenshots go to OTTO_E2E_SHOTS when set.
+// A run's history in Factory (docs/features/thread-flows.md, "The history"):
+// Steps › History on the run's page. The flow API and every thread are mocked
+// at the route boundary: nothing launches. Screenshots go to OTTO_E2E_SHOTS when set.
 
 const TS = '2026-12-08T08:00:00Z';
 const t = (s: number) => new Date(Date.parse(TS) + s * 1000).toISOString();
@@ -90,26 +90,32 @@ async function setup(page: Page, extraWorkers = 0, scheme: 'light' | 'dark' = 'l
 
 const story = (page: Page) => page.getByTestId('flow-story');
 const mounted = (page: Page) => story(page).getByTestId('embedded-runtime-thread');
+/** The run's page on Steps › History. */
+async function openHistory(page: Page): Promise<void> {
+  await page.goto('/#/factory/run/run1');
+  await page.getByTestId('flow-tab-agents').click();
+  await page.getByTestId('flow-view-agents-second').click();
+}
 
 test.beforeEach(async ({}, info) => {
   test.skip(!isDesktopProject(info.project.name), 'desktop fixture');
 });
 
-test('the root thread tells the whole run; an entry opens its thread, and its composer writes to that worker', async ({ page }) => {
+test('the history tells the whole run; an entry opens its thread, and its composer writes to that worker', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
   const { prompts } = await setup(page);
-  await page.goto('/#/threads/flow-root');
-  await page.getByTestId('factory-history').click();
+  await openHistory(page);
   await expect(story(page).getByTestId('flow-story-prompt')).toContainText('Write the release notes for 0.8');
   await expect(story(page).getByTestId('flow-story-stage-plan')).toContainText('One task: draft the notes.');
   await expect(story(page).getByTestId('flow-story-question-q1')).toContainText('Include internal PRs? — No');
-  await expect(page.getByTestId('thread-flow-inline-monitor')).toHaveCount(0);
 
-  // Once the running worker is opened, and so is its composer: the flow asks for the report after a person's message.
+  // Once the running worker is opened, and so is its composer: the run asks for the report after a person's message.
   const impl = story(page).getByTestId('flow-story-entry-a-impl');
   await expect(mounted(page)).toHaveCount(0);
   await impl.getByTestId('flow-story-toggle-a-impl').click();
   await expect(impl.getByTestId('flow-story-thread-a-impl')).toContainText('Return one JSON object only.');
-  await expect(impl.getByTestId('flow-story-rule-a-impl')).toContainText('the flow then asks the agent for its report');
+  await expect(impl.getByTestId('flow-story-rule-a-impl')).toContainText('the run then asks the agent for its report');
   await expect(impl.getByTestId('runtime-composer')).toHaveCount(1);
   // Its worker threads are told here, not listed again as delegated work.
   await expect(page.getByTestId('thread-subagents-strip')).toHaveCount(0);
@@ -125,7 +131,7 @@ test('the root thread tells the whole run; an entry opens its thread, and its co
   const conv = plan.getByTestId('flow-story-thread-a-plan');
   await expect(conv).toContainText('Otto Thread Flow | Ship the release notes | Plan · planner-1');
   await expect(conv).toContainText('Plan · planner-1 reported.');
-  await expect(plan.getByTestId('flow-story-rule-a-plan')).toContainText('the flow does not read it');
+  await expect(plan.getByTestId('flow-story-rule-a-plan')).toContainText('the run does not read it');
   await expect(mounted(page)).toHaveCount(2);
 
   // Its composer is the thread's own: the message goes to that worker thread.
@@ -140,14 +146,16 @@ test('the root thread tells the whole run; an entry opens its thread, and its co
   await expect(mounted(page)).toHaveCount(1);
   await plan.getByTestId('flow-story-open-a-plan').click();
   await expect(page.getByTestId('runtime-thread-w-plan')).toBeVisible();
+  await expect(page.getByTestId('thread-run-line')).toContainText('Ship the release notes');
+  expect(errors).toEqual([]);
 });
 
 test('a run with 60 worker threads mounts conversations on demand and stays responsive', async ({ page }) => {
   await setup(page, 58);
-  await page.goto('/#/threads/flow-root');
+  await page.goto('/#/factory/run/run1');
   await expect(page.getByTestId('factory-turns')).toContainText('Draft the changelog');
   await expect(story(page)).toHaveCount(0);
-  await page.getByTestId('factory-history').click();
+  await openHistory(page);
   await expect(story(page).locator('[data-testid^="flow-story-entry-"]')).toHaveCount(60);
   await expect(mounted(page)).toHaveCount(0);
   const toggle = story(page).getByTestId('flow-story-toggle-a-x57');
@@ -159,9 +167,6 @@ test('a run with 60 worker threads mounts conversations on demand and stays resp
   await expect(mounted(page)).toHaveCount(1);
   await toggle.click();
   await expect(mounted(page)).toHaveCount(0);
-  // The banner's stage chip reads that stage in the story.
-  await page.getByTestId('thread-flow-banner').getByRole('button', { name: /^Plan/ }).click();
-  await expect(story(page).getByTestId('flow-story-stage-plan')).toBeInViewport();
 });
 
 for (const [scheme, width] of [['light', 1280], ['dark', 1280], ['light', 390], ['dark', 390]] as const) {
@@ -169,8 +174,7 @@ for (const [scheme, width] of [['light', 1280], ['dark', 1280], ['light', 390], 
     test.skip(!SHOTS, 'screenshots only when OTTO_E2E_SHOTS is set');
     await page.setViewportSize({ width, height: width < 500 ? 844 : 900 });
     await setup(page, 4, scheme);
-    await page.goto('/#/threads/flow-root');
-    await page.getByTestId('factory-history').click();
+    await openHistory(page);
     await page.getByTestId('flow-story-toggle-a-impl').click();
     await expect(story(page).getByTestId('flow-story-thread-a-impl')).toContainText('reported.');
     await expectNoHorizontalOverflow(page);

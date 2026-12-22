@@ -166,7 +166,6 @@
 
 <div class="fcl" data-testid="flow-checklist">
   <header class="fcl-head">
-    {#if snap.run.goal}<p class="fcl-goal" dir="auto"><span class="fcl-label">Goal</span>{snap.run.goal}</p>{/if}
     <div class="fcl-bar">
       <span class="fcl-counts num" data-testid="flow-checklist-counts">
         {#if counts.total}{[`${counts.passed} of ${counts.total} passed`, counts.failing && `${counts.failing} failing`].filter(Boolean).join(' · ')}{/if}
@@ -189,7 +188,7 @@
     <EmptyState
       icon="listCheck"
       title="No checklist yet"
-      body="The plan has not produced a checklist yet. Each check is verified with evidence before the flow moves on."
+      body="The plan has not produced a checklist yet. Each check is verified with evidence before the run moves on."
       actionLabel={open ? 'Add check' : undefined}
       actionIcon="plus"
       actionKind="secondary"
@@ -249,7 +248,7 @@
       <p class="fcl-triage" dir="auto"><span>Why:</span> {c.triage.why}</p>
       <p class="fcl-triage" dir="auto"><span>To fix:</span> {c.triage.to_fix} · effort {c.triage.effort}{c.triage.risk ? ` · risk ${c.triage.risk}` : ''}</p>
     {:else if stuck && c.preexisting}
-      <p class="fcl-triage">It already failed before the flow changed anything.</p>
+      <p class="fcl-triage">It already failed before the run changed anything.</p>
     {:else if human && c.how}
       <p class="fcl-triage" dir="auto"><span>How:</span> {c.how}</p>
     {/if}
@@ -271,7 +270,7 @@
           {@const m = c.metric}
           <p class="num"><span class="fcl-k">{m.name}</span> baseline {m.baseline ?? '—'}{m.unit} · best {m.best ?? '—'}{m.unit} · target {m.direction === 'lower' ? '≤' : '≥'} {m.target}{m.unit}</p>
         {/if}
-        {#if c.preexisting && !stuck}<p>It already failed before the flow changed anything.</p>{/if}
+        {#if c.preexisting && !stuck}<p>It already failed before the run changed anything.</p>{/if}
         {#if c.triage && !stuck}<p dir="auto"><span class="fcl-k">Triage</span> {c.triage.why} To fix: {c.triage.to_fix} (effort {c.triage.effort}{c.triage.risk ? `, risk ${c.triage.risk}` : ''})</p>{/if}
         {#if c.decision}<p dir="auto"><span class="fcl-k">Decision</span> {c.decision.decision.replace(/_/g, ' ')}{c.decision.note ? ` — ${c.decision.note}` : ''}</p>{/if}
         {#if c.requests?.length}
@@ -401,13 +400,6 @@
     flex-direction: column;
     gap: 4px;
   }
-  .fcl-goal {
-    margin: 0;
-    font-size: var(--fs-s);
-    color: var(--text);
-    overflow-wrap: anywhere;
-  }
-  .fcl-label,
   .fcl-k {
     margin-inline-end: 6px;
     font-weight: 600;

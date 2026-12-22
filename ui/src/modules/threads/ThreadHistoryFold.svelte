@@ -1,7 +1,6 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import InboxFold from '../../lib/components/InboxFold.svelte';
-  import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { plural } from '../../lib/plural';
   import { ws } from '../../lib/stores/workspace.svelte';
@@ -32,12 +31,8 @@
           {#if ws.archivedLoading}
             <LoadState what="archived threads" variant="compact" loading empty rows={2} />
           {:else}
-            <EmptyState
-              variant="panel"
-              icon="archive"
-              title={filtered ? `No matches in ${plural(loaded, 'loaded thread')}` : 'No threads in History'}
-              body={filtered ? (ws.archivedHasMore ? 'Load older threads to search further back.' : undefined) : 'Threads you move to History or close appear here.'}
-            />
+            <!-- One line: the fold is a few rows tall, a full empty state would scroll. -->
+            <p class="th-history-scope">{filtered ? `No matches in ${plural(loaded, 'loaded thread')}.${ws.archivedHasMore ? ' Load older threads to search further back.' : ''}` : 'No threads in History. Threads you close or move here appear in this list.'}</p>
           {/if}
         {:else}
           {@render children()}
