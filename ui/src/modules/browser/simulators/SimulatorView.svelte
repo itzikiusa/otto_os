@@ -764,7 +764,7 @@
   .simv-icon { width: 26px; height: 26px; }
   @media (pointer: coarse) { .simv-icon { min-width: var(--hit-min); min-height: var(--hit-min); } }
   .simv-textbar { display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-bottom: 1px solid var(--border); background: var(--surface); }
-  .simv-input { flex: 1; min-width: 0; height: 28px; padding: 0 8px; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--bg); color: var(--text); font: inherit; font-size: var(--fs-s); }
+  .simv-input { flex: 1; min-width: 0; height: 28px; padding: 0 8px; border: 1px solid var(--control-border); border-radius: var(--radius-s); background: var(--bg); color: var(--text); font: inherit; font-size: var(--fs-s); }
   .simv-input:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 1px; }
   .simv-stage { position: relative; flex: 1; min-width: 0; min-height: 0; overflow: hidden; padding: 12px; touch-action: none; user-select: none; }
   .simv-stage.interactive { cursor: pointer; }

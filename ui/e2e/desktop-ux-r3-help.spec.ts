@@ -84,8 +84,8 @@ test('coach distinguishes keyboard focus from selection and keeps the next actio
   await page.goto('/#/agents');
   const coach = page.locator('.coach');
   const choices = coach.getByRole('group', { name: 'Choose agent CLI' });
-  const first = choices.getByRole('button', { name: 'claude', exact: true });
-  const second = choices.getByRole('button', { name: 'codex', exact: true });
+  const first = choices.getByRole('button', { name: 'Claude Code', exact: true });
+  const second = choices.getByRole('button', { name: 'Codex', exact: true });
   await second.focus();
   await expect(first).toHaveAttribute('aria-pressed', 'true');
   await expect(first.locator('.choice-mark')).toBeVisible();

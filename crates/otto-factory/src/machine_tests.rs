@@ -299,7 +299,7 @@ fn a_conflict_failure_needs_you_and_other_failures_fail() {
     let d = derive(&facts, &s, &[]);
     assert_eq!(
         (d.state, d.now.as_str()),
-        (FactoryState::Failed, "agent crashed")
+        (FactoryState::Failed, "Agent crashed")
     );
 }
 

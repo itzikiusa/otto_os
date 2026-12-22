@@ -158,7 +158,7 @@
     </select>
   {/if}
   <input bind:this={searchInput} class="input" type="search" dir="auto" placeholder="Search sessions or dates" aria-label="Search sessions or dates" value={filters.query} oninput={e => onfilter({ query: e.currentTarget.value })} />
-  <select class="input" aria-label="Sort sessions" bind:value={order}>
+  <select class="input sort" aria-label="Sort sessions" bind:value={order}>
     <option value="recent">Last active</option>
     <option value="metric">{estimate ? 'Highest cost' : 'Most tokens'}</option>
   </select>
@@ -176,7 +176,7 @@
   {/if}
 </div>
 {#if partial && (!loading || expanded)}
-  <p class="note">Filters and CSV cover the {sessions.length} loaded sessions. Otto loads the highest-token sessions first.{#if unmetered} Other sessions are ranked by last activity.{/if}</p>
+  <p class="note">Filters and CSV cover the {sessions.length} loaded sessions. Otto loads the highest-token sessions first.{#if unmetered}{' '}Other sessions are ranked by last activity.{/if}</p>
   {#if expanded?.stalled}
     {@const stalledMessage = 'No additional sessions returned. Refresh Usage to check for more history.'}
     <p class="note" use:announceShown={stalledMessage}>{stalledMessage}</p>
@@ -214,7 +214,7 @@
         {#if s.workspace_name || s.model}
           <div class="meta ellip">{[s.workspace_name, s.model].filter(Boolean).join(' · ')}</div>
         {/if}
-        <div class="meta time">{span(s)}{#if estimate && s.fallback_priced && !s.unmetered} · <span class="fallback">Fallback rate</span>{/if}</div>
+        <div class="meta time">{span(s)}{#if estimate && s.fallback_priced && !s.unmetered}{' '}· <span class="fallback">Fallback rate</span>{/if}</div>
       </div>
     {/snippet}
   </VirtualList>
@@ -225,7 +225,8 @@
   .filters, .status, .l1 { display: flex; align-items: center; gap: var(--sp-3); min-inline-size: 0; }
   .filters, .status { flex-wrap: wrap; margin-block-end: var(--sp-3); }
   .filters > * { flex: 1 1 116px; min-inline-size: 0; max-inline-size: 100%; }
-  .filters input { flex: 2 1 170px; }
+  .filters .sort { flex: 0 1 180px; }
+  .filters input { flex: 2 1 200px; }
   .status { justify-content: space-between; }
   .meta, .note, .status { font-size: var(--fs-s); color: var(--text-dim); overflow-wrap: anywhere; }
   .fallback { color: var(--warning); }

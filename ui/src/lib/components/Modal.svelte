@@ -356,6 +356,16 @@
       padding: 10px 14px;
     }
   }
+  /* WebKit doesn't lay the content out again when the vertical scrollbar appears:
+     the last 10px of every field sat under it, over a false horizontal scrollbar.
+     With a mouse the bar's 10px are always kept (inside the 16px padding; an idle
+     track is invisible), so the fields never move either. */
+  @media (pointer: fine) {
+    .sheet-body {
+      overflow-y: scroll;
+      padding-inline-end: 6px;
+    }
+  }
   /* Keyboard up on a short screen (a phone on its side keeps ~70 px): the title row steps
      aside, and on a wide screen the body and its actions sit side by side, so the field being
      typed in and the primary action stay in view together (lib/viewportFit.ts sets

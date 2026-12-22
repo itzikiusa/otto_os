@@ -4,6 +4,7 @@
   import { k8sApi } from '../../lib/api/k8s';
   import type { K8sCluster, K8sDiscoveredContext } from '../../lib/api/types';
   import Modal from '../../lib/components/Modal.svelte';
+  import PathField from '../../lib/components/PathField.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
@@ -48,15 +49,16 @@
   const newer = $derived(stale && canReview && current?.source === row.source && current.updated_at !== row.updated_at ? current : null);
   const ready = $derived(!busy && !discovering && !stale && (eks ? !missing : !!context.trim() && (defaults || !!path.trim())));
 
-  async function discover(): Promise<void> {
+  /** The usual two places, or the contexts of one file picked with Browse…. */
+  async function discover(file?: string): Promise<void> {
     if (closed || stale || !unchanged() || discovering || busy || eks) return;
     discovering = true;
     discoverError = '';
     contexts = undefined;
     try {
-      contexts = (await k8sApi.discover()).contexts;
+      contexts = (await (file ? k8sApi.previewKubeconfig({ kubeconfig_path: file }) : k8sApi.discover())).contexts;
     } catch {
-      discoverError = 'Check that kubectl is available or enter the file and context below.';
+      discoverError = file ? 'Check that this file is a kubeconfig, or enter the context below.' : 'Check that kubectl is available or enter the file and context below.';
     } finally {
       discovering = false;
     }
@@ -137,10 +139,10 @@
     {:else}
       <p>Choose a file on the computer running Otto. Otto saves the path and context and leaves the file unchanged.</p>
       <div class="discover">
-        <button class="btn small" disabled={discovering || busy || stale} onclick={discover}>{discovering ? 'Finding…' : contexts ? 'Rescan' : 'Find contexts'}</button>
+        <button class="btn small" disabled={discovering || busy || stale} title="Look in ~/.kube/config and $KUBECONFIG" onclick={() => void discover()}>{discovering ? 'Finding…' : contexts ? 'Rescan' : 'Find contexts'}</button>
         <span role="status">{contexts?.length === 0 ? 'No contexts found. Enter one below.' : ''}</span>
       </div>
-      <LoadState what="contexts" variant="compact" error={discoverError} empty onretry={discover} />
+      <LoadState what="contexts" variant="compact" error={discoverError} empty onretry={() => void discover()} />
       {#if contexts?.length}
         <label>Discovered contexts
           <select class="input" disabled={busy || stale} onchange={e => pick(e.currentTarget)}>
@@ -153,9 +155,13 @@
       {/if}
       <label class="check"><input type="checkbox" bind:checked={defaults} disabled={busy || stale} /> Use default kubeconfig</label>
       {#if !defaults}
-        <label>File path
-          <input type="text" class="input mono" dir="ltr" bind:value={path} disabled={busy || stale} autocapitalize="off" autocorrect="off" spellcheck={false} placeholder="~/.kube/config" />
-        </label>
+        <!-- Not a wrapping <label>: it would also name (and click) Browse…. -->
+        <div class="file">
+          <label for="k8s-update-path">File path</label>
+          <PathField files start="~/.kube/" disabled={busy || stale} bind:value={path} onpick={(file) => void discover(file)}>
+            <input id="k8s-update-path" type="text" class="input mono" dir="ltr" bind:value={path} disabled={busy || stale} autocapitalize="off" autocorrect="off" spellcheck={false} placeholder="~/.kube/config" />
+          </PathField>
+        </div>
       {/if}
       <label>Context
         <input type="text" class="input mono" dir="ltr" bind:value={context} disabled={busy || stale} autocapitalize="off" autocorrect="off" spellcheck={false} />
@@ -173,13 +179,14 @@
   </div>
   {#snippet footer()}
     <button class="btn" disabled={busy} onclick={onclose}>Cancel</button>
-    <button class="btn primary" disabled={!ready} onclick={save}>{busy ? 'Updating…' : eks ? 'Refresh from EKS' : 'Review changes…'}</button>
+    <button class="btn primary" disabled={!ready} title={ready || busy || stale || eks ? undefined : 'Enter a file path and a context first'} onclick={save}>{busy ? 'Updating…' : eks ? 'Refresh from EKS' : 'Review changes…'}</button>
   {/snippet}
 </Modal>
 
 <style>
   .config, label { display: flex; flex-direction: column; gap: 12px; min-width: 0; overflow-wrap: anywhere; }
   label { gap: 6px; }
+  .file { display: grid; gap: 6px; min-width: 0; }
   .discover, .check { display: flex; flex-direction: row; align-items: center; flex-wrap: wrap; gap: 8px; }
   label > select, label > input[type="text"] { width: 100%; min-width: 0; }
   p, dl, dd { margin: 0; }

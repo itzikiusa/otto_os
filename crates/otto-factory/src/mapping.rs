@@ -398,10 +398,7 @@ pub fn result(
     };
     let summary = match (&run.summary_markdown, outcome) {
         (Some(s), _) if !s.trim().is_empty() => clip(s.trim(), 6_000),
-        (_, "failed") => run
-            .error_message
-            .clone()
-            .unwrap_or_else(|| "The run failed.".into()),
+        (_, "failed") => crate::honest::run_reason(run).unwrap_or_else(|| "The run failed.".into()),
         (_, "stopped") => "Stopped by a person.".into(),
         _ => "The run finished without a summary.".into(),
     };

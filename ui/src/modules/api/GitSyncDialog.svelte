@@ -12,6 +12,7 @@
   import { apiClient } from '../../lib/stores/apiClient.svelte';
   import { api } from '../../lib/api/client';
   import { ws } from '../../lib/stores/workspace.svelte';
+  import { router } from '../../lib/router.svelte';
   import type { Repo } from '../../lib/api/types';
 
   interface Props { onclose: () => void }
@@ -92,11 +93,12 @@
     <LoadState what="this workspace’s repositories" {loading} error={loadError} empty={true} onretry={load} />
   {:else if repos.length === 0}
     <p class="dim">No git repositories are connected to this workspace. Add one on the Git page, then come back.</p>
+    <div><button class="btn" onclick={() => { onclose(); router.go('git'); }}>Open Git</button></div>
   {:else}
     <div class="field">
       <label for="git-repo">Repository</label>
       <select id="git-repo" class="input" bind:value={repoId}>
-        {#each repos as r (r.id)}<option value={r.id}>{r.name}</option>{/each}
+        {#each repos as r (r.id)}<option value={r.id}>{r.name} · {r.path}</option>{/each}
       </select>
     </div>
     <div class="field">
@@ -120,7 +122,7 @@
     <LoadState what="collection files" error={pullError} empty={true} onretry={pull} />
   {/if}
   {#snippet footer()}
-    <button class="btn" onclick={onclose}>Cancel</button>
+    <button class="btn" onclick={onclose}>{repos.length > 0 ? 'Cancel' : 'Close'}</button>
     {#if repos.length > 0}
       <button class="btn" onclick={pull} disabled={busy || !repoId}><Icon name="download" size={13} />Pull</button>
       <button class="btn primary" onclick={push} disabled={busy || !repoId || roots.length === 0} title={roots.length === 0 ? 'No collections to push yet — save a request into a collection first' : undefined}>{busy ? 'Working…' : 'Commit & push'}</button>

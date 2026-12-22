@@ -196,7 +196,7 @@
     <div class="ad-head">
       <Icon name={cur.kind === 'approval' ? 'shield' : cur.kind === 'secret' ? 'lock' : 'comment'} size={13} />
       <span class="ad-title ellipsis" dir="auto">
-        <strong>{headline}</strong>{#if question}{@const q = question.question_title ?? question.questions?.[0]?.header}{#if q}<span class="ad-what"> · {q}</span>{/if}{/if}
+        <strong>{headline}</strong>{#if question}{@const q = question.question_title ?? question.questions?.[0]?.header}{#if q}<span class="ad-what">{' · '}{q}</span>{/if}{/if}
         {#if cwd && approval?.kind === 'command'}
           {@const base = cwd.replace(/\/+$/, '').split('/').at(-1)}
           <button type="button" class="ad-folder ellipsis" data-testid="approval-folder"

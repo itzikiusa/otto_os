@@ -602,7 +602,7 @@
                 {:else}<Icon name={engineGlyph(c.kind)} size={12} />{/if}
               </span>
               <span class="conn-tab-name ellipsis">{c.name}</span>{#if label !== c.name}<span class="tag">{label.slice(c.name.length)}</span>{/if}
-              {#if draftIds.has(c.id)}<span class="sr-only"> · Draft</span>{/if}
+              {#if draftIds.has(c.id)}<span class="sr-only">{' · '}Draft</span>{/if}
               {#if envBadge(c)}<EnvBadge env={c.environment} readOnly={c.read_only} />{/if}
             </button>
             {#if stText}<span id="conn-st-{c.id}" class="sr-only">{stText}</span>{/if}

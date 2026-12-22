@@ -67,7 +67,7 @@
   <div class="where">
     <span>
       {#if item.branch}On branch <code class="mono" dir="ltr">{item.branch}</code>{:else}In your checkout{/if}
-      {#if item.changes.base}<span class="dim"> · compared with <code class="mono" dir="ltr">{item.changes.base}</code></span>{/if}
+      {#if item.changes.base}<span class="dim">{' · '}compared with <code class="mono" dir="ltr">{item.changes.base}</code></span>{/if}
     </span>
     <span class="where-actions">
       {#if item.branch}<button type="button" class="btn small ghost" onclick={() => item.branch && void copyWithToast(item.branch, 'Branch name')}>Copy branch name</button>{/if}

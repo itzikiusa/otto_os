@@ -398,7 +398,7 @@
       </div>
 
       <div class="mode-bar">
-        <span class="mode-chip"><Icon name="layers" size={12} /> D2{#if readonly} · Preview{/if}</span>
+        <span class="mode-chip"><Icon name="layers" size={12} /> D2{#if readonly}{' · '}Preview{/if}</span>
         {#if !readonly}
           <button
             class="sketch-toggle"

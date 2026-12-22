@@ -449,7 +449,7 @@
         type="number"
         min="1"
         spellcheck="false"
-        placeholder="all rows"
+        placeholder="Blank = all rows"
         aria-invalid={limitError ? 'true' : undefined}
         aria-describedby={limitError ? 'exp-limit-err' : undefined}
       />
@@ -581,10 +581,14 @@
     min-width: 0;
     padding: 6px 8px;
     font-size: var(--fs-m);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     background: var(--surface-2);
     color: var(--text);
+  }
+  /* WebKit drops a native select's padding: only `height` lines it up. */
+  .exp-select {
+    height: 30px;
   }
   .exp-select:focus,
   .exp-input:focus {

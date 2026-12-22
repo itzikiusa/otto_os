@@ -6,7 +6,7 @@
   import { untrack } from 'svelte';
   import { product } from '../../lib/stores/product.svelte';
   import Icon from '../../lib/components/Icon.svelte';
-  import { agentProviders, defaultAgentProvider } from '../../lib/providers';
+  import { agentProviders, defaultAgentProvider, harnessLabel } from '../../lib/providers';
   import LazyTerminal from '../../lib/components/LazyTerminal.svelte';
   import StatusBadge from '../../lib/components/StatusBadge.svelte';
   import AgentByline from '../../lib/components/AgentByline.svelte';
@@ -474,9 +474,9 @@
                   aria-pressed={(lensProviders[lens.skill] ?? []).includes(p)}
                   disabled={running || !lensEnabled[lens.skill]}
                   onclick={() => toggleLensProvider(lens.skill, p)}
-                  title="{p}"
+                  title={harnessLabel(p)}
                 >
-                  {p}
+                  {harnessLabel(p)}
                 </button>
               {/each}
             </div>
@@ -489,8 +489,8 @@
         <label class="field-label" for="focus-input">Focus <span class="focus-optional">(optional)</span></label>
         <textarea dir="auto"
           id="focus-input"
-          class="focus-input"
-          rows={2}
+          class="grow focus-input"
+          style:--min-rows={3}
           placeholder="What to focus on — e.g. 'security implications' or 'edge cases around payments'"
           bind:value={focusText}
           disabled={running}
@@ -508,7 +508,7 @@
             disabled={running}
           >
             {#each availableProviders as p (p)}
-              <option value={p}>{p}</option>
+              <option value={p}>{harnessLabel(p)}</option>
             {/each}
           </select>
         </div>
@@ -1003,7 +1003,6 @@
     line-height: 1.5;
     font-family: inherit;
     transition: border-color var(--dur-fast);
-    min-height: 48px;
   }
   .focus-input:focus {
     outline: none;
@@ -1064,7 +1063,7 @@
     border-radius: var(--radius-s);
     color: var(--text);
     font-size: var(--fs-s);
-    padding: 4px 8px;
+    padding: 4px 8px; block-size: 26px;
     max-width: 340px;
   }
   .dim-sm {
@@ -1134,7 +1133,7 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .grow {
+  .grow:not(textarea) {
     flex: 1;
   }
   .rp-agent-note {

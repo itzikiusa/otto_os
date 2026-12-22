@@ -20,7 +20,7 @@
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
-  import { agentProviders, defaultAgentProvider } from '../../lib/providers';
+  import { agentProviders, defaultAgentProvider, harnessLabel } from '../../lib/providers';
   import {
     advancedOf,
     mergeReviewConfig,
@@ -524,9 +524,24 @@
           {@const agentProviders = agent.providers && agent.providers.length > 0 ? agent.providers : [agent.provider || defaultAgentProvider()]}
           <div class="cfg-agent-row card">
             <div class="cfg-agent-fields">
-              <div class="cfg-field">
-                <span class="cfg-label">Name</span>
-                <input dir="auto" aria-label="Reviewer name" class="cfg-input" bind:value={editAgents[i].name} />
+              <div class="cfg-agent-head">
+                <div class="cfg-field cfg-name">
+                  <span class="cfg-label">Name</span>
+                  <input dir="auto" aria-label="Reviewer name" class="cfg-input" bind:value={editAgents[i].name} />
+                </div>
+                <div class="cfg-agent-actions">
+                  <button
+                    class="btn small ghost cfg-save-preset"
+                    title="Save as preset"
+                    onclick={() => void saveAsPreset(i)}
+                  ><Icon name="star" size={12} /> Save as preset</button>
+                  <button
+                    class="icon-btn cfg-remove"
+                    onclick={() => void removeAgent(i)}
+                    aria-label="Remove agent {editAgents[i].name || i + 1}"
+                    title="Remove agent"
+                  ><Icon name="x" size={12} /></button>
+                </div>
               </div>
               <div class="cfg-field">
                 <span class="cfg-label">Run on (CLIs)</span>
@@ -538,28 +553,15 @@
                         checked={agentProviders.includes(p)}
                         onchange={() => toggleProvider(i, p)}
                       />
-                      {p}
+                      {harnessLabel(p)}
                     </label>
                   {/each}
                 </div>
               </div>
               <div class="cfg-field">
                 <span class="cfg-label">Lens / instructions</span>
-                <textarea dir="auto" aria-label="Reviewer lens / instructions" class="cfg-textarea" rows={3} bind:value={editAgents[i].prompt}></textarea>
+                <textarea dir="auto" aria-label="Reviewer lens / instructions" class="grow cfg-textarea" style:--min-rows={5} style:--max-rows={16} bind:value={editAgents[i].prompt}></textarea>
               </div>
-            </div>
-            <div class="cfg-agent-actions">
-              <button
-                class="btn small ghost cfg-save-preset"
-                title="Save as preset"
-                onclick={() => void saveAsPreset(i)}
-              ><Icon name="star" size={12} /> Save as preset</button>
-              <button
-                class="icon-btn cfg-remove"
-                onclick={() => void removeAgent(i)}
-                aria-label="Remove agent {editAgents[i].name || i + 1}"
-                title="Remove agent"
-              ><Icon name="x" size={12} /></button>
             </div>
           </div>
         {/each}
@@ -604,13 +606,13 @@
             <span class="cfg-label">Provider <span class="dim">(uses its default model)</span></span>
             <select aria-label="Summarizer provider" class="cfg-select" bind:value={editSummarizer.provider}>
               {#each PROVIDER_OPTIONS as p (p)}
-                <option value={p}>{p}</option>
+                <option value={p}>{harnessLabel(p)}</option>
               {/each}
             </select>
           </div>
           <div class="cfg-field">
             <span class="cfg-label">Merge / dedupe instructions</span>
-            <textarea dir="auto" aria-label="Summarizer merge / dedupe instructions" class="cfg-textarea" rows={3} bind:value={editSummarizer.prompt}></textarea>
+            <textarea dir="auto" aria-label="Summarizer merge / dedupe instructions" class="grow cfg-textarea" style:--min-rows={5} style:--max-rows={16} bind:value={editSummarizer.prompt}></textarea>
           </div>
         </div>
       </div>
@@ -678,11 +680,15 @@
   }
   .cfg-agent-fields {
     flex: 1;
+    min-width: 0;
     display: flex;
     flex-direction: column;
     gap: 8px;
   }
-  .cfg-agent-actions { display: flex; flex-direction: column; gap: 4px; flex-shrink: 0; align-items: flex-end; }
+  /* The card's actions share the name's row, so the long fields get its full width. */
+  .cfg-agent-head { display: flex; align-items: flex-end; gap: 8px; }
+  .cfg-name { flex: 1; min-width: 0; }
+  .cfg-agent-actions { display: flex; gap: 4px; flex-shrink: 0; align-items: center; }
   .cfg-save-preset { font-size: var(--fs-xs); padding: 2px 6px; white-space: nowrap; }
   .cfg-field { display: flex; flex-direction: column; gap: 2px; }
   .cfg-label { font-size: var(--fs-xs); color: var(--text-dim); font-weight: 500; }
@@ -712,8 +718,7 @@
     .cfg-preset-action { min-width: var(--hit-min); min-height: var(--hit-min); display: inline-flex; align-items: center; justify-content: center; }
   }
   @media (max-width: 640px) {
-    .cfg-agent-row { flex-direction: column; }
-    .cfg-agent-actions { flex-direction: row; align-items: center; align-self: stretch; }
+    .cfg-agent-head { flex-wrap: wrap; } .cfg-name { flex-basis: 100%; }
     .cfg-add-row { flex-wrap: wrap; } .cfg-add-btn { flex: 1 1 auto; } .cfg-check-label { padding: 4px 0; }
   }
 </style>

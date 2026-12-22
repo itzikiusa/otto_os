@@ -891,8 +891,8 @@
         <label for="ch-reply">Reply instructions</label>
         <textarea dir="auto"
           id="ch-reply"
-          class="input reply-area"
-          rows={4}
+          class="grow input reply-area"
+          style:--min-rows={5} style:--max-rows={20}
           bind:value={fReplyInstructions}
           placeholder="You are a helpful assistant replying on behalf of the Otto agent. Be concise and direct."
         ></textarea>

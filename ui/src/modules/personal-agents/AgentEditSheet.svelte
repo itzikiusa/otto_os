@@ -334,7 +334,7 @@
          About page; this sheet keeps the name and avatar. -->
     <div class="field">
       <label for="{uid}-soul">What it does</label>
-      <textarea dir="auto" id="{uid}-soul" class="input" bind:value={fSoul} rows="6" placeholder="You watch my pull requests and tell me when one needs me…"></textarea>
+      <textarea dir="auto" id="{uid}-soul" class="grow input" bind:value={fSoul} style:--min-rows={6} placeholder="You watch my pull requests and tell me when one needs me…"></textarea>
     </div>
     {/if}
 

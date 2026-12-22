@@ -85,7 +85,7 @@
   <div class="imp" role="tabpanel" id="{idBase}-panel-{mode}" aria-labelledby="{idBase}-tab-{mode}">
     {#if mode === 'curl'}
       <p class="lead">Paste a <code>curl</code> command, for example from your browser’s dev tools (“Copy as cURL”). It opens as a new, unsaved request.</p>
-      <textarea dir="ltr" class="input mono curl" rows="6" bind:value={curl} spellcheck="false" aria-label="curl command"
+      <textarea dir="ltr" class="input mono curl grow" style:--min-rows={8} bind:value={curl} spellcheck="false" aria-label="curl command"
         placeholder={"curl https://api.example.com/v1/users \\\n  -H 'Authorization: Bearer {{api_token}}'"}></textarea>
       <p class="hint">Tip: pasting a curl command straight into the URL field works too.</p>
     {:else if mode === 'file'}
@@ -127,7 +127,7 @@
   {#snippet footer()}
     <button class="btn" onclick={onclose}>{pmSummary ? 'Close' : 'Cancel'}</button>
     {#if mode === 'curl'}
-      <button class="btn primary" onclick={importCurl} disabled={busy || !curl.trim()}>{busy ? 'Importing…' : 'Open as request'}</button>
+      <button class="btn primary" onclick={importCurl} disabled={busy || !curl.trim()} title={curl.trim() ? undefined : 'Paste a curl command first'}>{busy ? 'Importing…' : 'Open as request'}</button>
     {:else if mode === 'postman'}
       <button class="btn primary" onclick={syncPostman} disabled={busy || !canEdit}>{busy ? 'Importing…' : pmSummary ? 'Import again' : 'Import everything'}</button>
     {/if}

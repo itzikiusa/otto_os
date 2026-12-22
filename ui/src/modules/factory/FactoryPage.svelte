@@ -17,6 +17,8 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import Tabs from '../../lib/components/Tabs.svelte';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
@@ -34,11 +36,13 @@
   import EarlierRuns from './EarlierRuns.svelte';
   import FactoryQueue from './FactoryQueue.svelte';
   import FactoryBoard from './FactoryBoard.svelte';
-  import FactoryItemPage from './FactoryItemPage.svelte';
-  import FlowsTab from './FlowsTab.svelte';
-  import NewItemPage from './NewItemPage.svelte';
-  import RunPage from './RunPage.svelte';
-  import SettingsTab from './SettingsTab.svelte';
+
+  // The queue is the page's first paint; every other screen loads when opened.
+  const FactoryItemPage = lazyComponent(() => import('./FactoryItemPage.svelte'));
+  const FlowsTab = lazyComponent(() => import('./FlowsTab.svelte'));
+  const NewItemPage = lazyComponent(() => import('./NewItemPage.svelte'));
+  const RunPage = lazyComponent(() => import('./RunPage.svelte'));
+  const SettingsTab = lazyComponent(() => import('./SettingsTab.svelte'));
 
   const VIEW_KEY = 'otto.factory.view';
   const uid = $props.id();
@@ -139,12 +143,12 @@
 <div class="factory">
   {#if route.view === 'item'}
     {#key route.id}
-      <FactoryItemPage id={route.id} onback={home} />
+      <LazyMount lazy={FactoryItemPage} what="the work item" props={{ id: route.id, onback: home }} />
     {/key}
   {:else if route.view === 'run' && wid}
-    {#key route.id}<RunPage id={route.id} onback={home} />{/key}
+    {#key route.id}<LazyMount lazy={RunPage} what="the run" props={{ id: route.id, onback: home }} />{/key}
   {:else if route.view === 'new' && wid}
-    {#key wid}<NewItemPage workspaceId={wid} onback={home} oncreated={open} />{/key}
+    {#key wid}<LazyMount lazy={NewItemPage} what="the new work item form" props={{ workspaceId: wid, onback: home, oncreated: open }} />{/key}
   {:else}
     <PageHeader title="Factory" icon="layers">
       {#snippet tabs()}
@@ -158,9 +162,9 @@
       {#if !wid}
         <PageBody><EmptyState variant="page" icon="layers" title="No workspace" body="Work items belong to a workspace." /></PageBody>
       {:else if tab === 'flows'}
-        {#key wid}<FlowsTab workspaceId={wid} id={route.id || null} {canEdit} />{/key}
+        {#key wid}<LazyMount lazy={FlowsTab} what="the flows" props={{ workspaceId: wid, id: route.id || null, canEdit }} />{/key}
       {:else if tab === 'settings'}
-        {#key wid}<SettingsTab workspaceId={wid} {canEdit} />{/key}
+        {#key wid}<LazyMount lazy={SettingsTab} what="the Factory settings" props={{ workspaceId: wid, canEdit }} />{/key}
       {:else}
         <PageBody width={view === 'board' ? 'full' : 'readable'}>
           {#if !empty && loadedHere && factory.listLoaded}

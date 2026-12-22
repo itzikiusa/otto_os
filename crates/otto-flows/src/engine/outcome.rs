@@ -401,7 +401,8 @@ pub(crate) async fn record(service: &FlowsService, id: &str, stop: Option<Stop>)
         reason: snap
             .run
             .error_message
-            .clone()
+            .as_deref()
+            .map(plain_reason)
             .unwrap_or_else(|| match snap.run.status {
                 RunStatus::Cancelled => "Cancelled by a person.".into(),
                 RunStatus::Paused => "Paused.".into(),
@@ -524,5 +525,54 @@ mod where_tests {
         // A worktree removed after the run: the person's folder again.
         assert_eq!(work_root(Some("otto/f"), None, "/me"), "/me");
         assert!(branch_lines(None, &[]).is_empty());
+    }
+}
+
+/// A run's stored error in words a person reads: without the error class
+/// Otto's [`otto_core::Error`] prints in front, and saying what to do when an
+/// agent never returned its report.
+pub fn plain_reason(reason: &str) -> String {
+    const CLASSES: [&str; 6] = [
+        "upstream: ",
+        "invalid: ",
+        "conflict: ",
+        "forbidden: ",
+        "not found: ",
+        "internal: ",
+    ];
+    let mut text = reason.trim();
+    while let Some(rest) = CLASSES.iter().find_map(|c| text.strip_prefix(c)) {
+        text = rest;
+    }
+    if text.contains("did not return the requested JSON report") {
+        return "An agent finished without the report Otto asked for, also when asked again. \
+                Continue runs this step once more."
+            .into();
+    }
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod plain_reason_tests {
+    use super::plain_reason;
+
+    #[test]
+    fn a_reason_loses_its_error_class_and_says_what_to_do() {
+        assert_eq!(
+            plain_reason("upstream: forge returned 422"),
+            "Forge returned 422"
+        );
+        assert_eq!(plain_reason("Paused by you"), "Paused by you");
+        assert_eq!(plain_reason(""), "");
+        let report =
+            plain_reason("upstream: the flow agent did not return the requested JSON report");
+        assert!(
+            report.starts_with("An agent finished without the report"),
+            "{report}"
+        );
     }
 }

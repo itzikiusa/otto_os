@@ -491,7 +491,7 @@
             if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) commitDsn();
           }}
         />
-        <button class="btn small primary" disabled={!dsnValue.trim()} onclick={commitDsn}>Continue</button>
+        <button class="btn small primary" disabled={!dsnValue.trim()} title={dsnValue.trim() ? undefined : 'Paste a connection string first'} onclick={commitDsn}>Continue</button>
       </div>
       {#if dsnError}<p class="field-error" id="dsn-err">{dsnError}</p>{/if}
     </div>
@@ -575,30 +575,32 @@
   {#if kind === 'mongodb'}
     <div class="field">
       <label for="cf-conn-string">Connection string</label>
-      <input dir="ltr"
+      <textarea dir="ltr"
         id="cf-conn-string"
-        class="input mono"
-        bind:value={fConnString}
+        class="input mono grow" style:--min-rows={3}
+        bind:value={() => fConnString, (v) => (fConnString = v.replace(/[\r\n]+/g, ''))}
         placeholder="mongodb://host:27017/db"
         spellcheck="false"
         aria-describedby={fieldErrors.connString ? 'cf-connString-error' : undefined} aria-invalid={fieldErrors.connString ? 'true' : undefined}
-      />
+      ></textarea>
       {#if fieldErrors.connString}<p id="cf-connString-error" class="field-error">{fieldErrors.connString}</p>{/if}
+      <span class="hint">Write <code>{'{secret}'}</code> where the password goes to keep it in the Keychain: <code>mongodb://app:{'{secret}'}@host/db</code></span>
     </div>
 
   <!-- Custom: command template only -->
   {:else if kind === 'custom'}
     <div class="field">
       <label for="cf-template">Command template</label>
-      <input dir="ltr"
+      <textarea dir="ltr"
         id="cf-template"
-        class="input mono"
-        bind:value={fTemplate}
-        placeholder="psql -h {'{host}'} -U {'{user}'} {'{db}'}   ({'{secret}'} available)"
+        class="input mono grow" style:--min-rows={3}
+        bind:value={() => fTemplate, (v) => (fTemplate = v.replace(/[\r\n]+/g, ' '))}
+        placeholder="psql -h db.internal -U app orders"
         spellcheck="false"
         aria-describedby={fieldErrors.template ? 'cf-template-error' : undefined} aria-invalid={fieldErrors.template ? 'true' : undefined}
-      />
+      ></textarea>
       {#if fieldErrors.template}<p id="cf-template-error" class="field-error">{fieldErrors.template}</p>{/if}
+      <span class="hint">The command this connection’s terminal runs. <code>{'{secret}'}</code> is replaced with the secret below.</span>
     </div>
 
   <!-- All other kinds: host / port / user / db -->
@@ -623,7 +625,7 @@
         <input
           id="cf-port"
           class="input mono"
-          type="number"
+          type="number" min="1" max="65535"
           bind:value={fPort}
           placeholder={kind === 'ssh' ? '22' : kind === 'redis' ? '6379' : kind === 'clickhouse' ? '8123' : kind === 'postgres' ? '5432' : '3306'}
           aria-describedby={fieldErrors.port ? 'cf-port-error' : undefined} aria-invalid={fieldErrors.port ? 'true' : undefined}
@@ -764,7 +766,7 @@
   <div class="field ssh-toggle-row">
     <label class="toggle-label">
       <input type="checkbox" bind:checked={readOnly} />
-      Read-only <span class="dim">(writes / DDL need the connection name typed to confirm, even outside prod)</span>
+      <span>Read-only <span class="dim">(writes / DDL need the connection name typed to confirm, even outside prod)</span></span>
     </label>
   </div>
 
@@ -814,10 +816,8 @@
           <span class="hint">Turn off to accept self-signed / invalid certificates.</span>
         </div>
         <div class="field"><PemField id="cf-tls-ca" label="CA certificate — file path or pasted PEM" bind:value={tlsCaCert} placeholder="~/certs/ca.pem or -----BEGIN CERTIFICATE-----" /></div>
-        <div class="field-row">
-          <div class="field grow"><PemField id="cf-tls-cert" label="Client cert — path or PEM" bind:value={tlsClientCert} placeholder="~/certs/client.pem or pasted PEM" /></div>
-          <div class="field grow"><PemField id="cf-tls-key" label="Client key — path or PEM" bind:value={tlsClientKey} placeholder="~/certs/client-key.pem or pasted PEM" /></div>
-        </div>
+        <div class="field"><PemField id="cf-tls-cert" label="Client certificate — file path or pasted PEM" bind:value={tlsClientCert} placeholder="~/certs/client.pem or -----BEGIN CERTIFICATE-----" /></div>
+        <div class="field"><PemField id="cf-tls-key" label="Client key — file path or pasted PEM" bind:value={tlsClientKey} placeholder="~/certs/client-key.pem or -----BEGIN PRIVATE KEY-----" /></div>
         <div class="field">
           <label for="cf-tls-sni">Server name (SNI) <span class="dim">(optional)</span></label>
           <input dir="ltr" id="cf-tls-sni" class="input mono" bind:value={tlsServerName} placeholder="db.example.com" spellcheck="false" />
@@ -829,7 +829,7 @@
     <div class="field ssh-toggle-row">
       <label class="toggle-label">
         <input type="checkbox" bind:checked={tunnelOpen} />
-        SSH tunnel <span class="dim">(Database Explorer reaches the DB through a bastion)</span>
+        <span>SSH tunnel <span class="dim">(Database Explorer reaches the DB through a bastion)</span></span>
       </label>
     </div>
     {#if tunnelOpen}
@@ -846,7 +846,7 @@
     <div class="field ssh-toggle-row">
       <label class="toggle-label">
         <input type="checkbox" bind:checked={sshEnabled} />
-        Connect via SSH <span class="dim">(terminal runs the client on the jump host)</span>
+        <span>Connect via SSH <span class="dim">(terminal runs the client on the jump host)</span></span>
       </label>
     </div>
   {/if}
@@ -1113,7 +1113,7 @@
     cursor: pointer;
   }
   .ssh-section {
-    margin-top: 2px;
+    margin-block: 2px 12px;
     padding: 10px 12px 4px;
     border-radius: var(--radius-m);
     border: 1px solid var(--accent-line);

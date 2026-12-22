@@ -2,6 +2,7 @@
   // self_improve: which agents reflect (empty = the Self-Improvement settings).
   import type { WorkflowNode } from '../../../lib/api/types';
   import { agentProviders } from '../../../lib/providers';
+  import { providerName } from '../editor/nodeSummary';
   import { selfImproveProviders as providersOf, toggled, type SetParam } from './util';
 
   let { node, set }: { node: WorkflowNode; set: SetParam } = $props();
@@ -18,7 +19,7 @@
   Self-Improvement — never auto-applied — and the offered list is posted to the
   trigger’s chat thread.
 </p>
-<span class="np-label">Providers — the agent(s) that reflect (override Self-Improvement settings)</span>
+<span class="np-label">Agents that reflect</span>
 <div class="rv-provs">
   {#each agentProviders() as prov (prov)}
     <label class="rv-chip" class:on={selfImproveProviders().includes(prov)}>
@@ -27,11 +28,11 @@
         checked={selfImproveProviders().includes(prov)}
         onchange={() => toggleSelfImproveProvider(prov)}
       />
-      {prov}
+      {providerName(prov)}
     </label>
   {/each}
 </div>
 <p class="node-hint">
-  Leave all unchecked to use the providers configured in
+  With none selected, it uses the agents set in
   <strong>Settings → Self-Improvement</strong>.
 </p>

@@ -66,7 +66,7 @@
     {#if !isFinished(item.state)}
       <form class="ap-direct" onsubmit={send}>
         <label class="sr-only" for="{uid}-msg">Tell the lead</label>
-        <textarea id="{uid}-msg" class="input" rows="2" dir="auto" placeholder="Tell the lead…" bind:value={message} disabled={sending}
+        <textarea id="{uid}-msg" class="input grow" style:--min-rows={2} style:--max-rows={10} dir="auto" placeholder="Tell the lead…" bind:value={message} disabled={sending}
           onkeydown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) (e.currentTarget.form as HTMLFormElement | null)?.requestSubmit(); }}></textarea>
         <div class="ap-row">
           <label class="ap-check"><input type="checkbox" bind:checked={rethink} disabled={sending} /> Rethink the plan</label>

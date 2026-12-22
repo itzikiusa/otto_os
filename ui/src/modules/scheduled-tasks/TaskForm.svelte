@@ -4,6 +4,7 @@
   import { onDestroy, tick, untrack } from 'svelte';
   import PathField from '../../lib/components/PathField.svelte';
   import Icon from '../../lib/components/Icon.svelte';
+  import SearchSelect from '../../lib/pick/SearchSelect.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import BackgroundJobs from './BackgroundJobs.svelte';
   import Switch from '../../lib/components/Switch.svelte';
@@ -575,6 +576,8 @@
           {#each presets as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
         </select>
       </label>
+    {:else if !editId && scheduledTasks.presetsError}
+      <LoadState what="presets" variant="compact" error={scheduledTasks.presetsError} empty onretry={() => void scheduledTasks.loadPresets()} />
     {/if}
 
     <label class="field">
@@ -609,15 +612,10 @@
       {:else}
         <label class="field">
           <span>Workflow</span>
-          <select id="sched-workflow" class="input" bind:value={fWorkflowId} disabled={wfLoading}
-            aria-invalid={fieldError?.id === 'sched-workflow'}
-            aria-describedby={fieldError?.id === 'sched-workflow' ? 'sched-workflow-err' : undefined}>
-            <option value="">{wfLoading ? 'Loading workflows…' : wfOptions.length ? 'Choose a workflow…' : 'No workflows in this workspace'}</option>
-            {#each wfOptions as w (w.id)}<option value={w.id}>{w.name || 'Untitled workflow'}</option>{/each}
-            {#if fWorkflowId && !wfLoading && !wfOptions.some((w) => w.id === fWorkflowId)}
-              <option value={fWorkflowId}>Unknown workflow ({fWorkflowId.slice(0, 8)}…)</option>
-            {/if}
-          </select>
+          <SearchSelect id="sched-workflow" value={fWorkflowId} onchange={(id) => (fWorkflowId = id)} disabled={wfLoading} noun="workflows" missing="deleted or in another workspace"
+            invalid={fieldError?.id === 'sched-workflow'} describedby={fieldError?.id === 'sched-workflow' ? 'sched-workflow-err' : undefined}
+            empty={wfLoading ? 'Loading workflows…' : wfOptions.length ? 'Choose a workflow…' : 'No workflows in this workspace'}
+            options={wfOptions.map((w) => ({ value: w.id, label: w.name || 'Untitled workflow' }))} />
           {#if fieldError?.id === 'sched-workflow'}<small id="sched-workflow-err" class="field-hint bad" use:announceShown={{ text: fieldError.message, assertive: true }}>{fieldError.message}</small>{/if}
           {#if wfError}<LoadState what="workflows" variant="compact" error={wfError} empty onretry={() => void loadWorkflowOptions()} />{/if}
         </label>
@@ -648,7 +646,7 @@
     {:else}
       <label class="field">
         <span>{fProvider === 'shell' ? 'Shell command' : 'Prompt (the agent’s instructions)'}</span>
-        <textarea id="sched-prompt" dir={fProvider === 'shell' ? 'ltr' : 'auto'} class={fProvider === 'shell' ? 'input mono' : 'input'} bind:value={fPrompt} rows={fProvider === 'shell' ? 4 : 6} placeholder={fProvider === 'shell' ? 'e.g. df -h && uptime' : 'Go over every ticket updated in the last 24h…'} oninput={() => { if (fieldError?.id === 'sched-prompt' && fPrompt.trim()) fieldError = null; }} aria-invalid={fieldError?.id === 'sched-prompt'} aria-describedby={fieldError?.id === 'sched-prompt' ? 'sched-prompt-err' : undefined}></textarea>
+        <textarea id="sched-prompt" dir={fProvider === 'shell' ? 'ltr' : 'auto'} class={fProvider === 'shell' ? 'grow input mono' : 'grow input'} bind:value={fPrompt} style:--min-rows={fProvider === 'shell' ? 4 : 6} placeholder={fProvider === 'shell' ? 'e.g. df -h && uptime' : 'Go over every ticket updated in the last 24h…'} oninput={() => { if (fieldError?.id === 'sched-prompt' && fPrompt.trim()) fieldError = null; }} aria-invalid={fieldError?.id === 'sched-prompt'} aria-describedby={fieldError?.id === 'sched-prompt' ? 'sched-prompt-err' : undefined}></textarea>
         {#if fieldError?.id === 'sched-prompt'}<small id="sched-prompt-err" class="field-hint bad" use:announceShown={{ text: fieldError.message, assertive: true }}>{fieldError.message}</small>{/if}
       </label>
     {/if}

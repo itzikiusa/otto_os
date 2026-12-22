@@ -220,7 +220,7 @@
 <div class="ct" data-testid="design-comments">
   {#if canComment}
     <div class="compose">
-      <textarea dir="auto" bind:value={text} rows="2" maxlength="4000" placeholder="Comment on the whole design…" aria-label="New comment" onkeydown={onKey}></textarea>
+      <textarea class="grow" dir="auto" bind:value={text} style:--min-rows={3} maxlength="4000" placeholder="Comment on the whole design…" aria-label="New comment" onkeydown={onKey}></textarea>
       <div class="ct-row">
         {#if onpin}
           <button class="btn small ghost" onclick={pin} title="Click a spot on the design to pin a comment (C)" data-testid="design-comment-pin">
@@ -299,7 +299,7 @@
     align-items: center;
     gap: 6px;
   }
-  .grow {
+  .grow:not(textarea) {
     flex: 1;
   }
   .ct-dispatch {

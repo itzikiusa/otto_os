@@ -2,7 +2,7 @@
   // Cluster & SSH Network Bridge card shared by `IdeEnvironmentsModal` and
   // `IdeSshTargetModal`. Attaches a Kubernetes cluster + namespace and/or SSH
   // bastion tunnel to local Run & Debug sessions so cluster-internal hostnames
-  // (`config:9090`, `confsrv.stgco.local`, `<svc>.<ns>.svc.cluster.local`,
+  // (`config:9090`, `api.internal`, `<svc>.<ns>.svc.cluster.local`,
   // ClusterIPs, Ingress hosts) resolve transparently without `sudo` or `/etc/hosts`.
   import { onDestroy, untrack } from 'svelte';
   import { api } from '../../../lib/api/client';
@@ -391,7 +391,7 @@
           {/if}
         </div>
         <p class="nb-sub">
-          Routes internal Kubernetes services (<code>config:9090</code>, <code>confsrv.stgco.local</code>,
+          Routes internal Kubernetes services (<code>config:9090</code>, <code>api.internal</code>,
           <code>&lt;svc&gt;.&lt;ns&gt;.svc.cluster.local</code>, Ingresses, ClusterIPs) and private VPC hosts
           from local processes without <code>sudo</code> or <code>/etc/hosts</code>.
         </p>
@@ -403,6 +403,7 @@
         type="button"
         class="btn small"
         disabled={testing || (!draft.k8s_cluster_id && !draft.ssh_tunnel_connection_id && draft.mappings.length === 0)}
+        title={draft.k8s_cluster_id || draft.ssh_tunnel_connection_id || draft.mappings.length ? undefined : 'Pick a cluster, an SSH host or a mapping first'}
         onclick={() => void runBridgeProbe()}
         data-testid="ide-netbridge-test-btn"
       >
@@ -469,7 +470,7 @@
         type="text"
         dir="ltr"
         list="{idPrefix}-ns-datalist"
-        placeholder={selectedCluster?.default_namespace || 'default (e.g. cbo, mscasino)'}
+        placeholder={selectedCluster?.default_namespace || 'default'}
         bind:value={draft.k8s_namespace}
         oninput={markDirty}
         data-testid="ide-netbridge-namespace-input"
@@ -591,7 +592,7 @@
     <div class="nb-map-list">
       {#if draft.mappings.length === 0}
         <p class="nb-note">
-          Optional: pin <code>localhost:9090 → confsrv:9090</code> or map custom external hostnames to cluster services.
+          Optional: pin <code>localhost:9090 → config:9090</code> or map custom external hostnames to cluster services.
         </p>
       {:else}
         {#each draft.mappings as row (row.rowId)}
@@ -601,7 +602,7 @@
               type="text"
               dir="ltr"
               aria-label="Source hostname"
-              placeholder="localhost or confsrv.stgco.local"
+              placeholder="localhost or api.internal"
               bind:value={row.from_host}
               oninput={markDirty}
             />
@@ -621,7 +622,7 @@
               type="text"
               dir="ltr"
               aria-label="Destination service or host"
-              placeholder="confsrv or db.internal"
+              placeholder="config or db.internal"
               bind:value={row.to_host}
               oninput={markDirty}
             />
@@ -709,6 +710,7 @@
   .nb-sub code, .nb-note code, .nb-flag-item code { font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--text); }
   .nb-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
   .nb-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; align-items: start; }
+  .nb-field-top label { font-size: var(--fs-s); color: var(--text-dim); font-weight: 500; }
   .nb-field-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
   .nb-empty-link { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; margin-block-start: 4px; }
   .nb-chip-row { display: flex; flex-wrap: wrap; gap: 6px; margin-block-start: 4px; }

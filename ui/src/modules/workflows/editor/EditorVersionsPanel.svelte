@@ -25,7 +25,7 @@
   <ol class="ed-versions">
     {#each versions ?? [] as v (v.id)}
       <li>
-        <span>Version {v.version}{v.note ? ` · ${v.note}` : ''}<span class="ed-vdim"> · {rel(v.created_at)}</span></span>
+        <span>Version {v.version}{v.note ? ` · ${v.note}` : ''}<span class="ed-vdim">{' · '}{rel(v.created_at)}</span></span>
         {#if v.version !== current}
           <span class="ed-vacts">
             <button type="button" class="btn small ghost" onclick={() => oncompare(v.version)}>Compare</button>

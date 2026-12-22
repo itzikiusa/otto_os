@@ -202,8 +202,8 @@
             <li>
               <span class="chip">{h.target === 'zip' ? '.zip' : 'local'}</span>
               v{set.find((r) => r.role === 'site')?.seq ?? '?'} · {rel(h.created_at)}
-              {#if pinnedRefs}<span class="dim"> · {pinnedRefs} pinned</span>{/if}
-              {#if standIns}<span class="dim"> · {plural(standIns, 'poster stand-in')}</span>{/if}
+              {#if pinnedRefs}<span class="dim">{' · '}{pinnedRefs} pinned</span>{/if}
+              {#if standIns}<span class="dim">{' · '}{plural(standIns, 'poster stand-in')}</span>{/if}
             </li>
           {/each}
         </ul>

@@ -162,14 +162,13 @@
 <div class="changes" data-testid="database-changes">
   <div class="toolbar">
     <div>
-      <h2>Database changes</h2>
       <p>Review scripts independently, then execute the approved revision.</p>
     </div>
-    <button class="btn primary" onclick={draft} disabled={busy || !resourceAccess.can('connection',connectionId,'change_submit','database','edit',child)}>New change</button>
+    {#if !editing}<button class="btn" class:primary={!selected} onclick={draft} disabled={busy || !resourceAccess.can('connection',connectionId,'change_submit','database','edit',child)}>New change</button>{/if}
     <button class="btn" onclick={()=>void refresh()} disabled={busy}>Refresh</button>
   </div>
   {#if error}<div class="error">{error}</div>{/if}
-  <div class="layout">
+  <div class="layout" class:empty={!loading && !loadError && changes.length === 0}>
     <nav aria-label="Database changes">
       <LoadState what="database changes" {loading} error={loadError} empty={changes.length===0} onretry={()=>void refresh()} variant="compact">
         {#snippet emptyView()}<p class="hint">No visible changes yet.</p>{/snippet}
@@ -185,7 +184,7 @@
       {#if editing}
         <h3>{selected ? 'Revise change' : 'New change'}</h3>
         <label>Title<input dir="auto" bind:value={title} maxlength="200" /></label>
-        <label>Description<textarea dir="auto" bind:value={description} rows="2" maxlength="16384"></textarea></label>
+        <label>Description<textarea dir="auto" class="grow" style:--min-rows={3} bind:value={description} maxlength="16384"></textarea></label>
         <fieldset>
           <legend>Database targets</legend>
           {#each draftTargets as target,index (draftTargetKeys[index] ?? index)}
@@ -201,12 +200,12 @@
               {/if}
             </div>
           {/each}
-          <button class="btn" disabled={draftTargets.length>=20} onclick={()=>{draftTargets=[...draftTargets,{connection_id:connectionId,node:''}];draftTargetKeys=[...draftTargetKeys,nextDraftTargetKey++];}}>Add target</button>
+          <button class="btn" disabled={draftTargets.length>=20} title={draftTargets.length>=20 ? 'Up to 20 targets per change' : undefined} onclick={()=>{draftTargets=[...draftTargets,{connection_id:connectionId,node:''}];draftTargetKeys=[...draftTargetKeys,nextDraftTargetKey++];}}>Add target</button>
         </fieldset>
         <label>SQL script<textarea dir="ltr" class="script" bind:value={script} rows="14" spellcheck="false" maxlength="262144" placeholder="ALTER TABLE …"></textarea></label>
         <p class="hint">Saving a revision invalidates earlier validation and approval. Scripts run in target order; a rollout is not one transaction.</p>
         <div class="actions">
-          <button class="btn primary" onclick={save} disabled={busy || !title.trim() || !script.trim() || draftTargets.some(t=>!t.node.trim()) || !can('change_submit')}>{label('save','Save draft','Saving…')}</button>
+          <button class="btn primary" onclick={save} disabled={busy || !title.trim() || !script.trim() || draftTargets.some(t=>!t.node.trim()) || !can('change_submit')} title={busy ? undefined : !title.trim() ? 'Enter a title first' : draftTargets.some(t=>!t.node.trim()) ? 'Enter a database name for every target' : !script.trim() ? 'Enter a SQL script first' : undefined}>{label('save','Save draft','Saving…')}</button>
           <button class="btn" onclick={()=>editing=false} disabled={busy}>Close editor</button>
         </div>
       {:else if selected && detail}
@@ -243,10 +242,10 @@
           </div>
         {/if}
         {#if selected.status==='awaiting_review' && can('change_approve')}
-          <label>Review note<textarea dir="auto" bind:value={note} rows="2" placeholder="Decision and reason"></textarea></label>
+          <label>Review note<textarea dir="auto" class="grow" style:--min-rows={3} bind:value={note} placeholder="Decision and reason"></textarea></label>
           <div class="actions">
             <button class="btn primary" disabled={busy||!independent} onclick={()=>action('approve')}>{label('approve','Approve revision')}</button>
-            <button class="btn danger" disabled={busy||!note.trim()} onclick={()=>action('reject')}>{label('reject','Request revision')}</button>
+            <button class="btn danger" disabled={busy||!note.trim()} title={note.trim() ? undefined : 'Write a review note first'} onclick={()=>action('reject')}>{label('reject','Request revision')}</button>
           </div>
           {#if !independent}<p class="hint">An independent reviewer must approve this change.</p>{/if}
         {/if}
@@ -271,7 +270,7 @@
               <p>{attempt.summary}</p>
               {#if attempt.state==='outcome_unknown' && selected.status==='outcome_unknown' && can('change_execute')}
                 <p class="hint">Inspect the target database before recording an outcome. This does not replay SQL.</p>
-                <label>Reconciliation evidence<textarea dir="auto" bind:value={note} rows="2" placeholder="Describe the schema/data checks you performed"></textarea></label>
+                <label>Reconciliation evidence<textarea dir="auto" class="grow" style:--min-rows={3} bind:value={note} placeholder="Describe the schema/data checks you performed"></textarea></label>
                 <div class="actions">
                   <button class="btn" disabled={busy||note.trim().length<10} onclick={()=>void perform('rec-succeeded',()=>changesApi.reconcile(selected!.id,selected!.revision,attempt.id,'succeeded',note))}>{label('rec-succeeded','Record applied')}</button>
                   <button class="btn" disabled={busy||note.trim().length<10} onclick={()=>void perform('rec-failed',()=>changesApi.reconcile(selected!.id,selected!.revision,attempt.id,'failed',note))}>{label('rec-failed','Record not applied')}</button>
@@ -299,11 +298,9 @@
 </div>
 <style>
   .changes {
-    padding: 16px;
     min-width: 0;
     color: var(--text);
   }
-  h2,
   h3,
   h4,
   p {
@@ -320,6 +317,9 @@
   .toolbar > div {
     flex: 1;
   }
+  .toolbar p {
+    margin: 0;
+  }
   .toolbar p,
   .hint,
   small {
@@ -335,8 +335,19 @@
   nav {
     border-inline-end: 1px solid var(--border);
     padding-inline-end: 12px;
+    /* The dialog scrolls; a long list of changes stays beside the open one. */
+    position: sticky;
+    top: 0;
+    align-self: start;
     max-height: 65vh;
     overflow: auto;
+  }
+  /* Nothing to list: the empty state (or the new draft) takes the width. */
+  .layout.empty {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .layout.empty nav {
+    display: none;
   }
   nav .item {
     display: block;
@@ -368,9 +379,6 @@
   }
   main {
     min-width: 0;
-    max-height: 68vh;
-    overflow: auto;
-    padding-inline-end: 4px;
   }
   label {
     display: flex;
@@ -387,11 +395,12 @@
     padding: 8px;
     color: var(--text);
     background: var(--surface-2);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
   }
-  textarea {
-    resize: vertical;
+  /* WebKit drops a native select's padding: only `height` lines it up. */
+  select {
+    height: 34px;
   }
   .script,
   .approved-script {
@@ -468,16 +477,11 @@
       grid-template-columns: 1fr;
     }
     nav {
+      position: static;
       max-height: 150px;
       border-inline-end: 0;
       border-block-end: 1px solid var(--border);
       padding: 0 0 8px;
-    }
-    main {
-      max-height: none;
-    }
-    .changes {
-      padding: 10px;
     }
   }
 </style>

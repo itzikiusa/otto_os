@@ -258,7 +258,7 @@ async fn an_item_queued_later_waits_behind_the_ones_before_it() {
     let (_d, s) = store().await;
     let old = s.create(new("w1")).await.unwrap().id;
     let first = s.create(queued("w1")).await.unwrap().id;
-    assert_eq!(s.waiting("w1").await.unwrap(), [first.clone()]);
+    assert_eq!(s.waiting("w1").await.unwrap(), std::slice::from_ref(&first));
     assert!(s.enqueue(&old, &Extras::default()).await.unwrap());
     let both = [first, old.clone()];
     assert_eq!(s.waiting("w1").await.unwrap(), both);

@@ -8,6 +8,7 @@
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
   import { toastError } from '../../lib/toastError';
   import Icon from '../../lib/components/Icon.svelte';
+  import { ctxMenu } from '../../lib/contextmenu.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Switch from '../../lib/components/Switch.svelte';
@@ -289,6 +290,18 @@
       running = false;
     }
   }
+
+  function pickTestTool(e: MouseEvent): void {
+    ctxMenu.showAt(
+      e.currentTarget as HTMLElement,
+      tools.map((t) => ({
+        label: t.name,
+        checked: t.name === testToolName,
+        action: () => { testToolName = t.name; clearTestResult(); },
+      })),
+      { filter: tools.length > 8, filterPlaceholder: 'Find a tool…', wide: true },
+    );
+  }
 </script>
 
 <div class="tools" class:embedded>
@@ -441,26 +454,24 @@
       </div>
       <div class="tester-body">
         <div class="tcontrols">
-          <label class="picker">
+          <div class="picker">
             <span>Tool</span>
-            <select bind:value={testToolName} onchange={clearTestResult}>
-              {#each tools as t (t.id)}
-                <option value={t.name}>{t.name}</option>
-              {/each}
-            </select>
-          </label>
+            <button type="button" class="btn small pick mono" aria-haspopup="menu" aria-label="Tool to test: {testToolName}" title={testToolName} onclick={pickTestTool}>
+              <span class="pick-text">{testToolName || 'Choose a tool…'}</span> <Icon name="chevronDown" size={12} />
+            </button>
+          </div>
           <label class="check">
             <input type="checkbox" bind:checked={dryRun} onchange={clearTestResult} />
             <span>Dry run (preview only)</span>
           </label>
           <span class="grow"></span>
-          <button class="btn primary small" onclick={() => void run()} disabled={running || !testToolName || !can('invoke',testToolName)}>
+          <button class="btn primary small" onclick={() => void run()} disabled={running || !testToolName || !can('invoke',testToolName)} title={testToolName && !can('invoke',testToolName) ? 'You need Invoke access on this server' : undefined}>
             {running ? 'Running…' : 'Run'}
           </button>
         </div>
         <label class="field">
           <span>Arguments (JSON)</span>
-          <textarea dir="ltr" bind:value={argsText} oninput={clearTestResult} rows="4" class="mono" spellcheck="false"></textarea>
+          <textarea dir="ltr" bind:value={argsText} oninput={clearTestResult} class="mono grow" style:--min-rows={6} spellcheck="false"></textarea>
         </label>
         {#if argError}<p class="warn">{argError}</p>{/if}
 
@@ -521,7 +532,7 @@
     max-width: 100%;
     height: 28px;
     padding: 0 8px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     background: var(--bg);
     color: var(--text);
@@ -592,11 +603,22 @@
   select,
   textarea {
     background: var(--bg);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     color: var(--text);
     padding: 4px 8px;
     font-size: var(--fs-m);
+  }
+  select {
+    height: 28px;
+  }
+  .pick {
+    max-width: min(420px, 100%);
+  }
+  .pick-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .tester {
     margin: 14px;

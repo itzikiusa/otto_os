@@ -241,9 +241,9 @@ export function mergeRefreshed(
  *  an account by id once the accounts are known. */
 export function accountCause(message: string, label?: (id: string) => string | undefined): string | null {
   if (/repo has no git account/i.test(message)) {
-    return 'No git account is linked to this repo. Link one on the repo card (Account), or add one in Settings → Git Accounts.';
+    return 'No git account is linked to this repo. Link one on the repo card (Account), or add one in Settings → Git accounts.';
   }
   const id = /token missing for git account (\S+)/i.exec(message)?.[1];
-  if (id) return `The token for ${label?.(id) ?? 'this repo’s git account'} is missing. Add it again in Settings → Git Accounts.`;
+  if (id) return `The token for ${label?.(id) ?? 'this repo’s git account'} is missing. Add it again in Settings → Git accounts.`;
   return null;
 }

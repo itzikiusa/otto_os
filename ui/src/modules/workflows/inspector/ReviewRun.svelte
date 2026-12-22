@@ -137,7 +137,7 @@
             checked={(r.providers ?? []).includes(prov)}
             onchange={() => toggleReviewerProvider(i, prov)}
           />
-          {prov}
+          {providerName(prov)}
         </label>
       {/each}
     </div>

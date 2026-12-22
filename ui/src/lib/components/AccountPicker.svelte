@@ -136,7 +136,7 @@
   {#if adding}
     <div class="actions">
       <input dir="auto" class="input" aria-label="Account label" placeholder="Personal, Work…" maxlength="80" bind:value={label} />
-      <button class="btn small" type="button" disabled={busy || !label.trim()} onclick={add}>Create profile</button>
+      <button class="btn small" type="button" disabled={busy || !label.trim()} title={label.trim() ? undefined : 'Name the profile first'} onclick={add}>Create profile</button>
     </div>
     <p>Each profile has its own subscription login. Your default CLI account stays available.</p>
   {/if}

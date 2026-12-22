@@ -340,7 +340,7 @@
         }}><Icon name="chevronLeft" size={14} /> Settings</button>
       {/if}
     {/snippet}
-    {#snippet titleContent()}MCP<span class:sr-only={viewport.isPhone || viewport.isTablet}>{' Control Plane'}</span>{/snippet}
+    {#snippet titleContent()}MCP<span class="sr-only">{' Control Plane'}</span>{/snippet}
     {#snippet badge()}
       {#if ws.current}
         <span class="workspace-badge">

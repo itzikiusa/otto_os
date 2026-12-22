@@ -513,7 +513,7 @@
               <th class="num" aria-sort={sortKey === 'pods' ? (sortDir === 1 ? 'ascending' : 'descending') : 'none'}><button class="th-btn" onclick={() => sortBy('pods')}>Pods</button></th>
               <th class="num" title="Per pod: average · hungriest pod; % = worst pod vs its own limit. Click a row for every pod.">
                 <button class="th-btn" class:on={sortKey === 'mem_max'} onclick={() => sortBy('mem_max')}>Memory / pod</button>
-                <span class="dim"> · </span>
+                <span class="dim">{' · '}</span>
                 <button class="th-btn" class:on={sortKey === 'mem_pct'} onclick={() => sortBy('mem_pct')} title="Sort by % of limit (worst pod)">%</button>
               </th>
               <th class="spark">Trend</th>
@@ -540,7 +540,7 @@
                 <td class="num mono">
                   {#if r.mem_sampled > 0}
                     <span title="average per pod">{formatBytes(r.mem_avg)}</span>
-                    {#if r.pods > 1}<span class="dim"> · max </span><span title="hungriest pod: {r.mem_max_pod}">{formatBytes(r.mem_max)}</span>{/if}
+                    {#if r.pods > 1}<span class="dim">{' · '}max </span><span title="hungriest pod: {r.mem_max_pod}">{formatBytes(r.mem_max)}</span>{/if}
                     <div class="pct" class:warn={r.mem_pct >= 85}>{fmtPct(r.mem_pct, 0)} of limit{#if r.pods > 1}{' '}(worst pod){/if}{#if r.mem_sampled < r.pods}{' '}· {r.mem_sampled}/{r.pods} sampled{/if}</div>
                   {:else}
                     <span class="dim" title="No memory sample yet — configure a memory probe (e.g. the Go actuator preset) or grant metrics-server">—</span>

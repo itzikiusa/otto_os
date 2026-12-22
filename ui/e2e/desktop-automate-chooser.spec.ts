@@ -47,3 +47,17 @@ test('the chooser fits a 390 px phone width', async ({ page }) => {
   await expect(guide.getByTestId('automate-guide-row')).toHaveCount(4);
   await expectNoHorizontalOverflow(page);
 });
+
+for (const [route, label] of [['scheduled-tasks', 'Scheduled tasks'], ['workflows', 'Workflows']] as const) {
+  test(`${label}: the header's ⋯ opens the chooser with this page marked`, async ({ page }) => {
+    await page.goto(`/#/${route}`);
+    await page.getByTestId('page-header').first().getByRole('button', { name: 'More actions', exact: true }).click();
+    await page.getByRole('menuitem', { name: /Which automation should I use/ }).click();
+    const sheet = page.getByRole('dialog');
+    await expect(sheet).toBeVisible();
+    await expect(sheet.getByTestId('automate-guide-row')).toHaveCount(4);
+    await expect(sheet.locator('[aria-current="page"]')).toContainText(label);
+    await page.keyboard.press('Escape');
+    await expect(sheet).toBeHidden();
+  });
+}

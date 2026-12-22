@@ -2056,7 +2056,7 @@ fn settled_notice(run: &ThreadFlowRun) -> Option<String> {
     let reason = run
         .error_message
         .as_deref()
-        .map(|reason| clip(reason, 1_500))
+        .map(|reason| clip(&crate::plain_reason(reason), 1_500).to_string())
         .filter(|reason| !reason.trim().is_empty());
     Some(match run.status {
         RunStatus::Completed => match run.summary_markdown.as_deref() {
@@ -2067,7 +2067,7 @@ fn settled_notice(run: &ThreadFlowRun) -> Option<String> {
         },
         RunStatus::Failed => format!(
             "✗ Thread Flow failed: {}\nResume it from the flow when ready.",
-            reason.unwrap_or("unknown error")
+            reason.as_deref().unwrap_or("unknown error")
         ),
         RunStatus::Paused => match reason {
             Some(reason) => format!("Thread Flow paused: {reason}"),

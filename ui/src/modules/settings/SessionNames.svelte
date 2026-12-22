@@ -243,8 +243,8 @@
         <label for="nt-names">Names <span class="dim">(one per line, most-used first)</span></label>
         <textarea dir="auto"
           id="nt-names"
-          class="input names-area"
-          rows="5"
+          class="grow input names-area"
+          style:--min-rows={8} style:--max-rows={20}
           placeholder={'Dad\nMom\nSister\nBrother'}
           bind:value={newNames}
         ></textarea>

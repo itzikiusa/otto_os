@@ -56,7 +56,7 @@
       {:else if c.verify === 'expr'}
         <input dir="ltr" type="text" class="ck-mono" aria-label="Rule" placeholder="steps.review.passed == true" value={c.expr ?? ''} oninput={(e) => patch(i, { expr: e.currentTarget.value })} />
       {:else}
-        <textarea dir="auto" rows="2" aria-label="What to inspect" placeholder={c.verify === 'human' ? 'What you will look at' : 'Where the agent should look'} value={c.how ?? ''}
+        <textarea dir="auto" class="grow" style:--min-rows={3} aria-label="What to inspect" placeholder={c.verify === 'human' ? 'What you will look at' : 'Where the agent should look'} value={c.how ?? ''}
           oninput={(e) => patch(i, { how: e.currentTarget.value })}></textarea>
       {/if}
     </div>

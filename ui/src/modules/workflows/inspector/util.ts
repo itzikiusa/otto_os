@@ -78,12 +78,6 @@ export function linesValue(raw: string): string[] | undefined {
   return lines.length ? lines : undefined;
 }
 
-/** Comma-separated text → string[] (none → removed). */
-export function listValue(raw: string): string[] | undefined {
-  const items = raw.split(',').map((s) => s.trim()).filter((s) => s !== '');
-  return items.length ? items : undefined;
-}
-
 /** `list` with `item` toggled in or out. */
 export function toggled(list: readonly string[], item: string): string[] {
   return list.includes(item) ? list.filter((x) => x !== item) : [...list, item];

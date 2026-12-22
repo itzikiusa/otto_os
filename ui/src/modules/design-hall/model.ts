@@ -70,7 +70,7 @@ export const STUDIOS: readonly StudioInfo[] = [
     name: '3D Studio',
     blurb: 'Models, scenes and text-to-3D',
     icon: 'box',
-    note: '3D Studio 1.5: physical material presets, brand colors, environments, states, named views and a turntable. ✨ Generate runs an Otto agent turn (blockout, text or image → 3D, refine in Blender); export GLB, USDZ or PNG and optimize for the web.',
+    note: 'A 3D scene with materials, lighting, states and saved views. Generate models from text or an image, then export GLB, USDZ or PNG.',
     formats: ['scene3d'],
   },
   {
@@ -790,7 +790,7 @@ export function contrastRatio(a: string, b: string): number | null {
   const lb = lum(b);
   if (la == null || lb == null) return null;
   const [hi, lo] = la > lb ? [la, lb] : [lb, la];
-  return Math.round(((hi + 0.05) / (lo + 0.05)) * 10) / 10;
+  return Math.round(((hi + 0.05) / (lo + 0.05)) * 100) / 100;
 }
 
 /** The "a newer version exists" head to flag after a load that raced the

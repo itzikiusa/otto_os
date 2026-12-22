@@ -74,7 +74,7 @@
   }
 </script>
 
-<Modal title="Add Workspace" onclose={close}>
+<Modal title="Add workspace" onclose={close}>
   <div class="field">
     <label for="nw-name">Name</label>
     <input dir="auto"
@@ -98,8 +98,8 @@
 
   {#snippet footer()}
     <button class="btn" onclick={close}>{busy ? 'Hide' : 'Cancel'}</button>
-    <button class="btn primary" disabled={!canCreate} onclick={create}>
-      {busy ? 'Creating…' : 'Create Workspace'}
+    <button class="btn primary" disabled={!canCreate} title={canCreate || busy ? undefined : 'Enter a name and a directory first'} onclick={create}>
+      {busy ? 'Creating…' : 'Create workspace'}
     </button>
   {/snippet}
 </Modal>

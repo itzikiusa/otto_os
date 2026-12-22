@@ -68,7 +68,7 @@
           <span class="dbt-key mono" dir="ltr">{d.key}</span>
           <span class="dbt-cells mono" dir="ltr">
             {#if d.kind === 'modified'}
-              {#each cellChanges(d.changes) as c (c.path)}
+              {#each cellChanges(d.changes) as c, ci (`${ci}:${c.path}`)}
                 <span class="dbt-cell"><span class="dbt-col">{c.path}</span>
                   {#if c.hidden}<span class="dbt-hidden">changed · hidden</span>
                   {:else}<span class="dbt-before">{c.before}</span><span class="dbt-arrow" aria-label="changed to">→</span><span class="dbt-after">{c.after}</span>{/if}
@@ -84,7 +84,7 @@
         </button>
         {#if open}
           <dl class="dbt-record mono" dir="ltr" data-testid="ide-dbw-record">
-            {#each recordFields(current && plain ? current.columns : item.columns, d) as f (f.path)}
+            {#each recordFields(current && plain ? current.columns : item.columns, d) as f, fi (`${fi}:${f.path}`)}
               <div class="dbt-field" class:is-changed={f.changed}>
                 <dt>{f.path}</dt>
                 <dd class:is-null={f.isNull}>

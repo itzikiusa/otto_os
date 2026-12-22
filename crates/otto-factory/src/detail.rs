@@ -209,7 +209,7 @@ impl Factory {
             error: item.error.clone().or_else(|| {
                 let s = snap.as_ref()?;
                 (s.run.status == RunStatus::Failed)
-                    .then(|| s.run.error_message.clone())
+                    .then(|| crate::honest::run_reason(&s.run))
                     .flatten()
             }),
             estimate: None,

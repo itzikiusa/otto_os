@@ -639,11 +639,9 @@
     overflow-y: auto;
     padding: var(--sp-6);
   }
-  /* When the open tab is a live Threads conversation, lock the outer column so
-     ONLY Threads' own `.rt-scroll` scrolls — no nested scroller fighting it. */
-  .pane-col:has(:global([data-conv-thread='1'])) {
-    overflow: hidden;
-  }
+  /* A live conversation fills what is left (StepPane `.conv-pane`), so only
+     its own `.rt-scroll` scrolls; this column scrolls only when a question or
+     a short window leaves it less than its minimum height. */
   @media (max-width: 640px) {
     .pane-col {
       padding: var(--sp-5);

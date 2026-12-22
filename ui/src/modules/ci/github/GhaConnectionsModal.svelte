@@ -197,7 +197,7 @@
         <input id="gc-name" class="input" dir="auto" bind:value={name} placeholder="Defaults to the account’s label" />
       </div>
       <div class="field">
-        <label for="gc-find">Repositories</label>
+        <label for="gc-find">Repositories <span class="hint">(up to 50)</span></label>
         {#if repos.length}
           <ul class="found picked" aria-label="Chosen repositories">
             {#each repos as r (r)}
@@ -238,12 +238,16 @@
     {:else}
       <button type="button" class="btn ghost" disabled={busy} onclick={() => (editing = null)}>Back</button>
       <span class="spacer"></span>
-      <button type="button" class="btn primary" disabled={!canSave} onclick={() => void save()} data-testid="gha-save">{busy ? 'Saving…' : 'Save'}</button>
+      <button type="button" class="btn primary" disabled={!canSave} title={busy || canSave ? undefined : repos.length === 0 ? 'Choose at least one repository' : repos.length > 50 ? 'Up to 50 repositories per connection' : 'Choose a GitHub account first'} onclick={() => void save()} data-testid="gha-save">{busy ? 'Saving…' : 'Save'}</button>
     {/if}
   {/snippet}
 </Modal>
 
 <style>
+  /* The form spaces its fields itself. */
+  .field {
+    margin: 0;
+  }
   .gc {
     display: flex;
     flex-direction: column;

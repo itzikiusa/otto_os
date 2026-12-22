@@ -255,7 +255,7 @@
     {#if c.status === 'failed' && c.rounds_allowed && c.attempts}<p class="fcl-triage">Round {Math.min(c.attempts, c.rounds_allowed)} of {c.rounds_allowed}</p>{/if}
     {#if noting?.id === c.id}
       <form class="fcl-note" onsubmit={async (e) => { e.preventDefault(); if (noting?.text.trim() && (await save(c, { decision: 'fails', note: noting.text.trim() }))) noting = null; }}>
-        <textarea class="input" rows="2" dir="auto" placeholder="What is wrong? Agents get this as the evidence." aria-label="Why {c.title} fails" bind:value={noting.text} data-testid="flow-check-note-{c.id}"></textarea>
+        <textarea class="input grow" style:--min-rows={3} dir="auto" placeholder="What is wrong? Agents get this as the evidence." aria-label="Why {c.title} fails" bind:value={noting.text} data-testid="flow-check-note-{c.id}"></textarea>
         <button type="submit" class="btn small primary" disabled={busy !== null || !noting.text.trim()}>Send to fix</button>
         <button type="button" class="btn small ghost" onclick={() => (noting = null)}>Cancel</button>
       </form>
@@ -376,9 +376,9 @@
           </label>
         </div>
       {/if}
-      <label class="fcl-field"><span>How to judge it</span><textarea class="input" rows="2" dir="auto" bind:value={f.d.how}></textarea></label>
+      <label class="fcl-field"><span>How to judge it</span><textarea class="input grow" style:--min-rows={3} dir="auto" bind:value={f.d.how}></textarea></label>
       <label class="fcl-field"><span>Expected result</span><input class="input" dir="auto" bind:value={f.d.expect} /></label>
-      <label class="fcl-field"><span>Detail</span><textarea class="input" rows="2" dir="auto" bind:value={f.d.detail}></textarea></label>
+      <label class="fcl-field"><span>Detail</span><textarea class="input grow" style:--min-rows={3} dir="auto" bind:value={f.d.detail}></textarea></label>
       {#if f.check && f.check.status !== 'pending'}<p class="fcl-dim">Changing what it verifies sets it back to pending.</p>{/if}
     </form>
     {#snippet footer()}

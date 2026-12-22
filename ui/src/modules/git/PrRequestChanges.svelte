@@ -20,7 +20,7 @@
 
 <Modal title="Request changes on #{number}" width={520} {onclose} dismissable={!busy}>
   <div class="rc">
-    <textarea dir="auto" class="input" rows="5" bind:value={body} disabled={busy} use:focusFirstField
+    <textarea dir="auto" class="grow input" style:--min-rows={5} style:--max-rows={16} bind:value={body} disabled={busy} use:focusFirstField
       aria-label="What needs to change" placeholder="The retry loop needs a cap before this can merge."></textarea>
     <p class="hint dim">{hint}</p>
   </div>

@@ -270,7 +270,7 @@
     flex: 1 1 160px;
     flex-wrap: wrap;
     min-width: 0;
-    max-block-size: 6em;
+    max-block-size: 12em; /* six rows of chips before it scrolls */
     overflow-y: auto;
   }
   .detail-refs:empty { display: none; }

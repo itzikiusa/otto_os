@@ -179,7 +179,7 @@
     font-size: var(--fs-xs);
     color: var(--text-dim);
     background: var(--surface-2);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
   }
   .ve-input {
@@ -190,7 +190,7 @@
     font-size: var(--fs-s);
     color: var(--text);
     background: var(--surface);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     outline: none;
     box-shadow: inset 0 0 0 1px var(--accent);

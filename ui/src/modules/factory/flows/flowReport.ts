@@ -1,6 +1,6 @@
 import type { FlowRunSnapshot, ThreadFlowCheck } from '../../../lib/api/types';
 import { plural } from '../../../lib/plural';
-import { agentMeta, agentRole, checkMeta, compactNumber, durationLabel, findingMeta, questionMeta, runMeta, stepMeta, taskMeta } from './flowModel';
+import { agentMeta, agentRole, checkMeta, compactNumber, durationLabel, findingMeta, plainReason, questionMeta, runMeta, stepMeta, taskMeta } from './flowModel';
 import { delegated, inventory, linkedChecks, speedGoal, turnSubject, turnTimeline } from './factoryModel';
 import { reportStyle } from './flowReportStyle';
 
@@ -145,7 +145,7 @@ ${goal || count ? `<div class="goals">${goal ? `<div>${chip(goal.label, goal.met
 ${count ? '<div>' + plural(info.candidates.length, 'distinct candidate') + ' · ' + count + ' sought' + (info.candidates.length < count ? ' · ' + (count - info.candidates.length) + ' short' : '')
   + '</div><div>' + info.supported.length + ' confirmed in discovery · ' + info.refuted.length + ' refuted'
   + (info.supported.length < count ? ' · ' + plural(count - info.supported.length, 'more confirmation') + ' needed' : ' · Target met') + '</div>' : ''}</div>` : ''}
-${alerts.length || run.error_message ? `<div class="alerts"><h3>Needs attention</h3>${paragraph(run.error_message)}${alerts.join('')}</div>` : ''}
+${alerts.length || run.error_message ? `<div class="alerts"><h3>Needs attention</h3>${paragraph(run.error_message && plainReason(run.error_message))}${alerts.join('')}</div>` : ''}
 <div class="board">${lane('Completed', finished, info.done.length ? 'Tasks' : 'Stages')}${lane('In progress', worker, 'Workers')}${lane('Up next', upNext, info.queued.length ? 'Tasks' : 'Stages')}</div>
 <div class="time">${text(durationLabel(info.elapsed))} elapsed · ${text(durationLabel(stats.active_secs))} worker time · ${text(durationLabel(info.waited))} cumulative shared wait · ${timeline.peak} peak overlapping turns including waits · ${compactNumber((stats.tokens_in ?? 0) + (stats.tokens_out ?? 0))} tokens</div>
 ${run.summary_markdown ? '<section id="Summary"><h2>Agent summary</h2>' + summaryBody(run.summary_markdown) + '</section>' : ''}

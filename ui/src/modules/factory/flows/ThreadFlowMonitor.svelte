@@ -34,7 +34,7 @@
   import FlowSummaryView from './FlowSummaryView.svelte';
   import FlowTasksView from './FlowTasksView.svelte';
   import { flowActivity, taskProgress } from './flowCapacity';
-  import { checkCounts, monitorAlerts, runIsLive, runMeta, stepPosition, type MonitorTab } from './flowModel';
+  import { checkCounts, monitorAlerts, plainReason, runIsLive, runMeta, stepPosition, type MonitorTab } from './flowModel';
   import { threadFlows, type FlowView } from './threadFlowsStore.svelte';
 
   interface Props {
@@ -189,7 +189,7 @@
       <div class="tfm-pad"><LoadState what="this run" variant="compact" {error} onretry={() => void threadFlows.loadRun(run.id)} /></div>
     {/if}
     {#if run.error_message && (failed || run.status === 'paused')}
-      {@const message = run.error_message}
+      {@const message = plainReason(run.error_message)}
       <div class="tfm-error" class:bad={failed} data-testid="flow-monitor-error">
         <Icon name="warning" size={14} />
         <p dir="auto" use:announceShown={message}>{message}</p>

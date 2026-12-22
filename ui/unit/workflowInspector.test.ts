@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   allowWrite, writeRefusal,
-  connectionOptions, jiraAccountOptions, newStepParams, jsonValue, linesValue, listValue, loopStepSummarizer, paramList, paramNum, paramStr,
+  connectionOptions, jiraAccountOptions, newStepParams, jsonValue, linesValue, loopStepSummarizer, paramList, paramNum, paramStr,
   storyOptions, toggled, withLoopStepParam, withLoopStepSummarizer, withParam, withScoring, withSummarizer,
 } from '../src/modules/workflows/inspector/util.ts';
 
@@ -19,7 +19,6 @@ test('param readers and writers keep the forms’ empty-means-unset contract', (
   assert.deepEqual(jsonValue('{"a":1}'), { a: 1 });
   assert.equal(jsonValue('{"a":'), '{"a":', 'invalid JSON is kept as typed');
   assert.deepEqual(linesValue(' one \n\n two '), ['one', 'two']);
-  assert.equal(listValue(' , '), undefined);
   assert.equal(withSummarizer(n, 'provider', ''), undefined, 'clearing the last field drops the summarizer');
   assert.deepEqual(withScoring(n, 'bug', 30), { bug: 30 });
   assert.deepEqual(toggled(['a', 'b'], 'a'), ['b']);

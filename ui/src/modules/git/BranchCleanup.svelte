@@ -274,7 +274,7 @@
           value={tab}
           onchange={(id) => (tab = id as Tab)}
         />
-        <input class="filter" dir="ltr" type="search" placeholder="Filter branches" aria-label="Filter branches" bind:value={filter} />
+        <input class="input filter" dir="ltr" type="search" placeholder="Filter branches" aria-label="Filter branches" bind:value={filter} />
       </div>
       <div class="bar small">
         <label class="chk"><input type="checkbox" checked={allVisiblePicked} disabled={selectable.length === 0} onchange={toggleAllVisible} /> Select all shown</label>
@@ -367,7 +367,7 @@
         {plural(selLocal.length, 'local')}{selRemote.length ? ` · ${plural(selRemote.length, 'remote')}` : ''}{alsoRemote && withUpstream ? ` · ${withUpstream} upstream` : ''}
       </span>
       <button class="btn ghost" onclick={onclose} disabled={busy}>Cancel</button>
-      <button class="btn danger" disabled={busy || selected.length === 0} onclick={deleteSelected}>
+      <button class="btn danger" disabled={busy || selected.length === 0} title={selected.length ? undefined : 'Select at least one branch'} onclick={deleteSelected}>
         {busy ? `Deleting ${plural(selected.length, 'branch', 'branches')}…` : `Delete ${plural(selected.length, 'branch', 'branches')}…`}
       </button>
     {/if}
@@ -375,6 +375,8 @@
 </Modal>
 
 <style>
+  /* The list takes the height the sheet has left. */
+  :global(.sheet-body-inner):has(> .body) { block-size: 100%; }
   .body {
     display: flex;
     flex-direction: column;
@@ -405,8 +407,11 @@
   .list {
     flex: 1;
     min-height: 160px;
-    max-height: 50vh;
     overflow-y: auto;
+    /* Grid: WebKit leaves block rows under the scrollbar (see Modal.svelte). */
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-content: start;
     border: 1px solid var(--border);
     border-radius: var(--radius-s);
   }

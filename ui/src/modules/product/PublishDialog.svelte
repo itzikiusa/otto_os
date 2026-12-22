@@ -551,6 +551,7 @@
     padding: 4px 0;
   }
   .no-accounts {
+    margin-block: 8px 10px;
     padding: 12px 14px;
     background: color-mix(in srgb, var(--text-dim) 8%, transparent);
     border-radius: var(--radius-s);

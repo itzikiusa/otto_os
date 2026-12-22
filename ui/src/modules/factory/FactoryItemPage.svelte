@@ -33,8 +33,11 @@
   import ReviewView from './ReviewView.svelte';
   import ShipView from './ShipView.svelte';
   import PrSheet from './PrSheet.svelte';
-  import ThreadFlowMonitor from './flows/ThreadFlowMonitor.svelte';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
   import SetupView from './SetupView.svelte';
+
+  const ThreadFlowMonitor = lazyComponent(() => import('./flows/ThreadFlowMonitor.svelte'));
 
   let { id, onback }: { id: string; onback: () => void } = $props();
 
@@ -101,7 +104,7 @@
       ? STAGES.map((s) => {
           const info = d.stage_info.find((x) => x.stage === s);
           const status = info?.status ?? d.stages.find((x) => x.stage === s)?.status ?? 'pending';
-          const w = stageStatusWord(status);
+          const w = stageStatusWord(status, isFinished(d.state));
           const secs = info?.started_at ? (Date.parse(info.finished_at ?? d.updated_at) - Date.parse(info.started_at)) / 1000 : null;
           return { id: s, label: STAGE_LABEL[s], word: w.word, tone: w.tone, glyph: w.glyph, meta: secs != null && secs > 0 ? formatDuration(secs) : null, summary: info?.summary ?? null };
         })
@@ -214,7 +217,7 @@
             {:else if view === 'setup'}
               <SetupView item={d} />
             {:else if view === 'run' && d.flow_run_id}
-              <div class="run-details" data-testid="factory-run-details"><ThreadFlowMonitor runId={d.flow_run_id} /></div>
+              <div class="run-details" data-testid="factory-run-details"><LazyMount lazy={ThreadFlowMonitor} what="the run details" variant="panel" props={{ runId: d.flow_run_id }} /></div>
             {/if}
           </section>
           <AgentsPane item={d} />

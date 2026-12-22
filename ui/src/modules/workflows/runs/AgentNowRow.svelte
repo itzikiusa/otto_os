@@ -27,7 +27,7 @@
   {#if provider}<ProviderIcon {provider} size={14} />{:else}<span class="dot" aria-hidden="true"></span>{/if}
   <span class="main">
     <span class="l1">
-      <span class="name ellipsis" dir="auto">{label}{#if context}<span class="ctx"> · {context}</span>{/if}</span>
+      <span class="name ellipsis" dir="auto">{label}{#if context}<span class="ctx">{' · '}{context}</span>{/if}</span>
       {#if time}<span class="time">{time}</span>{/if}
     </span>
     {#if needsYou}

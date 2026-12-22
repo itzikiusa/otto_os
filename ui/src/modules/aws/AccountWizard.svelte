@@ -11,6 +11,7 @@
   import { untrack } from 'svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import Modal from '../../lib/components/Modal.svelte';
+  import PickButton from './PickButton.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { aws } from '../../lib/stores/aws.svelte';
   import { awsApi } from '../../lib/api/aws';
@@ -283,18 +284,14 @@
       {/if}
 
       <div class="row2">
-        <label class="field">
+        <div class="field">
           <span>Region</span>
           {#if aws.regions.length}
-            <select class="in" bind:value={region}>
-              {#each aws.regions as r (r.code)}
-                <option value={r.code}>{r.code} — {r.name}</option>
-              {/each}
-            </select>
+            <PickButton block label="Region" value={region} onpick={(v) => (region = v)} options={aws.regions.map((r) => ({ value: r.code, hint: r.name }))} />
           {:else}
-            <input dir="ltr" class="in mono" bind:value={region} placeholder="us-east-1" />
+            <input dir="ltr" class="in mono" bind:value={region} placeholder="us-east-1" aria-label="Region" />
           {/if}
-        </label>
+        </div>
         <label class="field">
           <span>Assume role ARN <em>(optional)</em></span>
           <input dir="ltr" class="in mono" bind:value={roleArn} placeholder="arn:aws:iam::123456789012:role/Admin" spellcheck="false" />
@@ -351,16 +348,14 @@
         <details class="adv">
           <summary>Credentials &amp; region</summary>
           <div class="row2">
-            <label class="field">
+            <div class="field">
               <span>Region</span>
               {#if aws.regions.length}
-                <select class="in" bind:value={region}>
-                  {#each aws.regions as r (r.code)}<option value={r.code}>{r.code} — {r.name}</option>{/each}
-                </select>
+                <PickButton block label="Region" value={region} onpick={(v) => (region = v)} options={aws.regions.map((r) => ({ value: r.code, hint: r.name }))} />
               {:else}
-                <input dir="ltr" class="in mono" bind:value={region} />
+                <input dir="ltr" class="in mono" bind:value={region} aria-label="Region" />
               {/if}
-            </label>
+            </div>
             {#if mode === 'profile'}
               <label class="field"><span>Profile</span><input dir="ltr" class="in mono" bind:value={profile} /></label>
             {:else}
@@ -421,11 +416,11 @@
   {#snippet footer()}
     {#if step === 1}
       <button class="btn" onclick={onclose}>Cancel</button>
-      <button class="btn primary" disabled={!step1Valid} onclick={() => (step = 2)}>Next</button>
+      <button class="btn primary" disabled={!step1Valid} title={step1Valid ? undefined : mode === 'profile' ? 'Choose a profile first' : 'Enter an access key ID and secret first'} onclick={() => (step = 2)}>Next</button>
     {:else if step === 2}
       {#if !editing}<button class="btn" onclick={() => (step = 1)}>Back</button>{/if}
       <button class="btn" onclick={onclose}>Cancel</button>
-      <button class="btn primary" disabled={!step2Valid || busy} onclick={() => void saveAndTest()} data-testid="aws-wizard-save">
+      <button class="btn primary" disabled={!step2Valid || busy} title={step2Valid || busy ? undefined : 'Enter a name first'} onclick={() => void saveAndTest()} data-testid="aws-wizard-save">
         {busy ? 'Saving…' : 'Save & test'}
       </button>
     {:else}
@@ -541,7 +536,7 @@
   .in {
     height: 30px;
     padding: 0 8px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-m);
     background: var(--bg);
     color: var(--text);
@@ -565,12 +560,13 @@
     background: transparent;
     color: var(--text);
     font-size: var(--fs-s);
+    text-transform: capitalize;
     cursor: pointer;
   }
   .env-chip.selected {
-    border-color: var(--status-working);
-    background: color-mix(in srgb, var(--status-working) 16%, transparent);
-    color: var(--success);
+    border-color: var(--accent-line);
+    background: var(--accent-soft);
+    color: var(--accent-text);
   }
   .env-chip.prod.selected {
     border-color: var(--status-exited);

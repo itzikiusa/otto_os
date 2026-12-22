@@ -34,10 +34,10 @@
   // section tabs) instead of a second strip inside the body. Routed as
   // `#/skills-eval/evaluator[/golden|/matrix]`; SkillsEvalPage reads it.
   type EvalView = 'runs' | 'golden' | 'matrix';
-  const EVAL_VIEWS: { id: EvalView; label: string; icon: 'zap' | 'target' | 'grid' }[] = [
-    { id: 'runs', label: 'Runs', icon: 'zap' },
-    { id: 'golden', label: 'Golden tasks', icon: 'target' },
-    { id: 'matrix', label: 'Matrix', icon: 'grid' },
+  const EVAL_VIEWS: { id: EvalView; label: string }[] = [
+    { id: 'runs', label: 'Runs' },
+    { id: 'golden', label: 'Golden tasks' },
+    { id: 'matrix', label: 'Matrix' },
   ];
   const evalView = $derived<EvalView>(router.parts[2] === 'golden' ? 'golden' : router.parts[2] === 'matrix' ? 'matrix' : 'runs');
   function goEval(v: EvalView): void {
@@ -109,9 +109,7 @@
           <span class="lab-tabs-sep" aria-hidden="true"><Icon name="chevronRight" size={12} /></span>
           <div class="segmented" role="tablist" aria-label="Evaluator view" data-testid="eval-tabs" tabindex="-1" onkeydown={onTabKey}>
             {#each EVAL_VIEWS as v (v.id)}
-              <button role="tab" aria-selected={evalView === v.id} aria-controls="eval-panel" tabindex={evalView === v.id ? 0 : -1} class:active={evalView === v.id} onclick={() => goEval(v.id)} data-testid="tab-{v.id}">
-                <Icon name={v.icon} size={12} /> {v.label}
-              </button>
+              <button role="tab" aria-selected={evalView === v.id} aria-controls="eval-panel" tabindex={evalView === v.id ? 0 : -1} class:active={evalView === v.id} onclick={() => goEval(v.id)} data-testid="tab-{v.id}">{v.label}</button>
             {/each}
           </div>
         {/if}

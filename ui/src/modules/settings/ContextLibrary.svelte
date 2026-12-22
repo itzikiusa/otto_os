@@ -532,6 +532,7 @@
                     root=""
                     content={editBody}
                     language="md"
+                    wrap
                     readOnly={saving}
                     placeholder={tab === 'skills'
                       ? 'Markdown: front matter (name, description), then the instructions'

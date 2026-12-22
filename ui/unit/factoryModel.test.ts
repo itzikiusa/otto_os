@@ -1,7 +1,7 @@
 // Factory's pure model: queue grouping, default stage, cost/time words, rev guard.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { costLabel, defaultView, groupQueue, isNewer, nowLine, resultRetry, upsertRow } from '../src/modules/factory/factoryModel.ts';
+import { costLabel, defaultView, groupQueue, isNewer, nowLine, resultRetry, stageStatusWord, upsertRow } from '../src/modules/factory/factoryModel.ts';
 import { agentTime, quietLabel } from '../src/lib/components/run/runFormat.ts';
 
 const NOW = Date.parse('2026-12-21T12:00:00Z');
@@ -46,4 +46,10 @@ test('result view offers only what the daemon accepts: retry a failed run, nothi
   assert.equal(resultRetry({ state: 'failed', flow_run_id: null }), null);
   assert.equal(resultRetry({ state: 'done', flow_run_id: 'r' }), null);
   assert.equal(resultRetry({ state: 'stopped', flow_run_id: 'r' }), null);
+});
+
+test('a failing stage reads Failed once the item has ended', () => {
+  assert.equal(stageStatusWord('failing').word, 'Failing');
+  assert.equal(stageStatusWord('failing', true).word, 'Failed');
+  assert.equal(stageStatusWord('done', true).word, 'Done');
 });

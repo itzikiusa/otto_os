@@ -236,7 +236,7 @@
 <style>
   .ws-bar-cluster { display: inline-flex; align-items: center; gap: 6px; min-inline-size: 0; max-inline-size: 100%; block-size: 28px; }
   .ws-switcher-btn {
-    display: inline-flex; align-items: center; gap: 6px; max-inline-size: min(230px, 22vw); min-inline-size: 0;
+    display: inline-flex; align-items: center; gap: 6px; max-inline-size: min(340px, 30vw); min-inline-size: 0;
     block-size: 28px; padding-inline: 10px; background: var(--surface-2); color: var(--text);
     border: 1px solid var(--border); border-radius: var(--radius-s); font-size: var(--fs-s); cursor: pointer;
   }
@@ -251,7 +251,7 @@
   .ws-switcher-btn:hover { border-color: var(--border-strong); background: var(--hover); }
   .ws-icon { display: inline-flex; color: var(--accent-text); flex-shrink: 0; }
   .ws-name { font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-inline-size: 0; }
-  .ws-path { font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-inline-size: 90px; }
-  @media (max-width: 1024px) { .ws-path { display: none; } .ws-switcher-btn { max-inline-size: 175px; } }
+  .ws-path { font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-inline-size: 140px; }
+  @media (max-width: 1024px) { .ws-path { display: none; } .ws-switcher-btn { max-inline-size: 220px; } }
   @media (max-width: 640px) { .ws-switcher-btn :global(.badge) { display: none; } .ws-switcher-btn { max-inline-size: min(145px, 34vw); block-size: 26px; padding-inline: 8px; font-size: var(--fs-xs); } }
 </style>

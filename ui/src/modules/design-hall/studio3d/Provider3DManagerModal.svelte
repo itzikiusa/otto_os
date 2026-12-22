@@ -371,7 +371,7 @@
           </div>
           <div class="pm-field">
             <label for="p3d-args">Arguments (one per line — supports &#123;stage&#125;, &#123;mesh&#125;, &#123;prompt&#125;, &#123;image&#125;, &#123;output&#125;, &#123;poly_budget&#125;, &#123;seed&#125;)</label>
-            <textarea id="p3d-args" dir="ltr" rows="4" class="input" bind:value={fCliArgs} placeholder={'infer.py\n--image\n{image}\n--output\n{output}'}></textarea>
+            <textarea id="p3d-args" dir="ltr" style:--min-rows={4} class="grow input" bind:value={fCliArgs} placeholder={'infer.py\n--image\n{image}\n--output\n{output}'}></textarea>
           </div>
           <div class="pm-field">
             <label for="p3d-cwd">Working directory (optional)</label>
@@ -544,10 +544,8 @@
     gap: 4px;
   }
   .pm-field label {
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
+    font-size: var(--fs-s);
+    font-weight: 500;
     color: var(--text-dim);
   }
   .pm-check {

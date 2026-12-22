@@ -58,7 +58,9 @@ const STAGE_STATUS_WORDS: Record<StageStatus, StateWord> = {
   done: { word: 'Done', tone: 'success', glyph: 'success' },
   skipped: { word: 'Skipped', tone: '', glyph: 'idle' },
 };
-export function stageStatusWord(s: StageStatus): StateWord {
+export function stageStatusWord(s: StageStatus, ended = false): StateWord {
+  // Nothing is still trying once the item has ended.
+  if (s === 'failing' && ended) return STATE_WORDS.failed;
   return STAGE_STATUS_WORDS[s] ?? { word: s, tone: '', glyph: 'idle' };
 }
 
