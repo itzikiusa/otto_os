@@ -550,7 +550,8 @@ impl Factory {
         }
         let rev = self.store.archive(&item.id).await?;
         self.drop_files(&item.id).await;
-        self.emit_deleted(item, rev);
+        self.drop_notice(item).await?;
+        self.emit(item, rev, true);
         Ok(())
     }
 }

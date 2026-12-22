@@ -2230,10 +2230,11 @@ over about 0.4 s. When the start queue moves, every waiting item gets one (its
 settings is a `resource_changed` of kind `factory_settings`.
 
 ```json
-{ "type": "factory_item_updated", "workspace_id": "<id>", "item_id": "<id>", "rev": 12, "deleted": false }
+{ "type": "factory_item_updated", "workspace_id": "<id>", "item_id": "<id>", "rev": 12, "state": "needs_you", "deleted": false }
 ```
 
-`rev` grows with every change. `deleted: true` means the item was archived;
+`rev` grows with every change. `state` is the item's state after it, so a
+count of items that need the person needs no refetch. `deleted: true` means the item was archived;
 drop it. Clients refetch the item (and its list row) on this event, and
 refetch everything after a reconnect or a `resync` frame. See the
 [Factory REST contract](./api.md#factory).

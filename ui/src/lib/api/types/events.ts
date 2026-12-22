@@ -18,6 +18,9 @@ import type {
   DesignAssistMode, DesignAssistStatus,
 } from './design-assist';
 import type {
+  FactoryState,
+} from './factory';
+import type {
   ApiAutomationRun,
 } from './k8s-monitor';
 import type {
@@ -670,6 +673,8 @@ export type OttoEvent =
       workspace_id: Id;
       item_id: Id;
       rev: number;
+      /** Its state after the change (absent on older daemons). */
+      state?: FactoryState;
       deleted: boolean;
     }
   | {

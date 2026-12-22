@@ -8718,6 +8718,17 @@ Every change bumps `rev` and sends `factory_item_updated` (see ws.md):
 changes made through these routes, and changes of the item's run, coalesced
 over about 0.4 s.
 
+**Notices.** The item's creator, and nobody else, gets a
+[notification](#notifications-notification-center) when the item starts to need them (`needs_you`
+or `waiting`, or paused by a daemon restart) and when it fails, its start
+included. So does the person who started a flow run that no item stands for,
+when it waits for an answer or fails. There is one notice per item or run
+(`source_key` `factory:item:<id>` / `factory:run:<id>`), with an `open_route`
+action to `factory/<id>` or `factory/run/<id>`. It carries the title and a
+fixed sentence, never a question, a prompt or an error. It is marked read when
+the item moves on and removed when the item is deleted. A run a person pauses
+or stops, and an item that is done, send none.
+
 **Gates** are derived from the run and stored. Each gate kind, when it is
 raised, and what its actions do:
 

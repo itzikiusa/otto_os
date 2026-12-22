@@ -57,6 +57,15 @@ pub enum BaseFrom {
     Workspace,
 }
 
+/// A flow run no item stands for.
+#[derive(Debug, Clone)]
+pub struct LooseRun {
+    pub workspace_id: Id,
+    pub created_by: Id,
+    pub title: String,
+    pub status: otto_flows::types::RunStatus,
+}
+
 /// An attachment kept for a waiting item (`<dir>/<item>/<file>`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -393,6 +402,28 @@ impl Store {
         .fetch_all(self.pool.reader())
         .await
         .map_err(db)
+    }
+
+    /// `run`, unless an item stands (or stood) for it.
+    pub async fn run_without_item(&self, run: &str) -> Result<Option<LooseRun>> {
+        let row: Option<(Id, Id, String, String)> = sqlx::query_as(
+            "SELECT workspace_id, created_by, title, status FROM thread_flow_runs r
+             WHERE r.id = ? AND NOT EXISTS (SELECT 1 FROM factory_items i
+               WHERE i.flow_run_id = r.id OR i.starting_run_id = r.id)",
+        )
+        .bind(run)
+        .fetch_optional(self.pool.reader())
+        .await
+        .map_err(db)?;
+        row.map(|(workspace_id, created_by, title, status)| {
+            Ok(LooseRun {
+                workspace_id,
+                created_by,
+                title,
+                status: serde_json::from_value(status.into())?,
+            })
+        })
+        .transpose()
     }
 
     /// Live items with a run that is not finished (to resync after a gap).
