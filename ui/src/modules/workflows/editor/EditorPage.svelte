@@ -43,7 +43,7 @@
   import { deleteWorkflow, duplicateWorkflow, renameWorkflow } from '../list/workflowActions';
   import { autoLayout } from './autoLayout';
   import EditorCanvas from './EditorCanvas.svelte';
-  import { computeLocalBlockers, insertStepOnEdgeGraph, pasteNodeIntoGraph } from './editorHelpers';
+  import { computeLocalBlockers, insertStepOnEdgeGraph, mergeNewestVersions, PANELS, pasteNodeIntoGraph, type Panel } from './editorHelpers';
   import EditorInstructionsPanel from './EditorInstructionsPanel.svelte';
   import EditorProblemsBar from './EditorProblemsBar.svelte';
   import { duplicateStepNode, GraphHistory } from './graphHistory';
@@ -57,6 +57,8 @@
   import { EditorRunView } from './editorRun.svelte';
   import EditorRunBar from './EditorRunBar.svelte';
   import EditorVersionsPanel from './EditorVersionsPanel.svelte';
+  import Notice from '../../../lib/components/Notice.svelte';
+  import { SavedElsewhere } from './savedElsewhere.svelte';
   import { defaultsLine } from './nodeSummary';
   import { problemText } from './problemText';
 
@@ -110,12 +112,6 @@
   const phone = $derived(viewport.navDrawer);
   /** Desktop / tablet: the inspector is open (ⓘ, ⌥⌘B, its ✕). */
   let inspectorOpen = $state(true);
-  const PANELS = [
-    { id: 'triggers', label: 'Triggers' },
-    { id: 'instructions', label: 'Instructions' },
-    { id: 'versions', label: 'Versions' },
-  ] as const;
-  type Panel = (typeof PANELS)[number]['id'];
   function showPanel(p: Panel | null): void {
     inspectorOpen = true;
     if (p === 'versions') void openVersions();
@@ -157,9 +153,7 @@
       if (seq === loadSeq && !ac.signal.aborted) loadError = loadErrorText(e);
     }
   }
-  onDestroy(() => {
-    loadAc?.abort();
-  });
+  onDestroy(() => loadAc?.abort());
   function apply(w: Workflow): void {
     wf = w;
     graph = structuredClone(w.graph);
@@ -179,6 +173,24 @@
     void workflowId;
     untrack(() => void load());
   });
+  function dropGoneSelection(next: WorkflowGraph): void {
+    if (selectedId && !next.nodes.some((n) => n.id === selectedId)) selectedId = null;
+    if (selectedEdgeId && !next.edges.some((e) => e.id === selectedEdgeId)) selectedEdgeId = null;
+  }
+  /** A newer save replaced the graph; the step sheet a phone was reading shows it too. */
+  function keepSelection(w: Workflow): void {
+    dropGoneSelection(w.graph);
+    if (phone && selectedId && !panel) phoneDraft = structuredClone(w.graph.nodes.find((n) => n.id === selectedId) ?? null);
+  }
+  const elsewhere = new SavedElsewhere({
+    current: () => (wf?.id === workflowId ? wf : null),
+    busy: () => saving || starting || zoom !== null || compareVersion !== null || conflictTheirs !== null,
+    unsaved: () => hasUnsaved,
+    show: (w) => { apply(w); keepSelection(w); },
+    rename: (w) => { if (wf) wf = { ...wf, name: w.name, description: w.description, updated_at: w.updated_at }; },
+    added: () => { if (panel === 'versions') void openVersions(undefined, true); },
+  });
+  elsewhere.start();
   // A production db_query gets its outward mark on the canvas.
   $effect(() => { if (wf && graphHasDbQuery(graph)) pickers.dbConnections.ensure(wf.workspace_id); });
   const instructionsDirty = $derived(!!wf && instructions !== (wf.instructions ?? ''));
@@ -345,17 +357,12 @@
     const nodeIds = new Set(next.nodes.map((n) => n.id));
     rawDrafts = Object.fromEntries(Object.entries(rawDrafts).filter(([id]) => nodeIds.has(id)));
     graph = next;
-    if (selectedId && !nodeIds.has(selectedId)) selectedId = null;
-    if (selectedEdgeId && !next.edges.some((e) => e.id === selectedEdgeId)) selectedEdgeId = null;
+    dropGoneSelection(next);
     editSeq++;
     dirty = true;
   }
-  function undoGraph(): void {
-    restoreGraphSnapshot(history.undo($state.snapshot(graph)));
-  }
-  function redoGraph(): void {
-    restoreGraphSnapshot(history.redo($state.snapshot(graph)));
-  }
+  function undoGraph(): void { restoreGraphSnapshot(history.undo($state.snapshot(graph))); }
+  function redoGraph(): void { restoreGraphSnapshot(history.redo($state.snapshot(graph))); }
   function focusEdgeProblem(edgeId: string): void {
     const e = graph.edges.find((x) => x.id === edgeId);
     if (!e) return;
@@ -377,15 +384,10 @@
 
   /** What blocks a save on this side: invalid raw JSON, continuers that clash, skills not installed. */
   function localBlockers(target: WorkflowGraph = graph): { text: string; nodeId: string | null }[] {
-    const out = computeLocalBlockers(target, defaultProvider, (p) => {
+    return computeLocalBlockers(target, defaultProvider, (p) => {
       const rows = pickers.skills.rows(p);
       return rows ? new Set(rows.map((r) => r.name)) : null;
-    });
-    for (const [nodeId, draft] of Object.entries(rawDrafts)) {
-      const node = target.nodes.find((n) => n.id === nodeId);
-      if (node) out.unshift({ text: `${node.name || node.id}: invalid JSON (${draft.error})`, nodeId });
-    }
-    return out;
+    }, rawDrafts);
   }
   async function copyLocalDraft(): Promise<void> {
     await copyWithToast(formatWorkflowText(graph, instructions), 'Workflow draft');
@@ -485,16 +487,18 @@
   let versionsMore = $state(false), versionsSeq = 0, triggersSeq = 0;
   const VERSION_PAGE = 30;
   $effect(() => { void workflowId; versionsSeq++; triggersSeq++; });
-  async function openVersions(before?: number): Promise<void> {
+  /** `quiet`: a version was added while the list is open; older pages stay. */
+  async function openVersions(before?: number, quiet = false): Promise<void> {
     const targetId = workflowId, seq = ++versionsSeq;
-    panel = 'versions'; versionsError = null;
+    if (!quiet) { panel = 'versions'; versionsError = null; }
     try {
       const page = await listWorkflowVersions(targetId, { limit: VERSION_PAGE, beforeVersion: before });
       if (seq !== versionsSeq || workflowId !== targetId) return;
+      if (quiet && versions?.length) { versions = mergeNewestVersions(page, versions); return; }
       const seen = before !== undefined ? new Set((versions ?? []).map((v) => v.id)) : null;
       versions = seen ? [...(versions ?? []), ...page.filter((x) => !seen.has(x.id))] : page;
       versionsMore = page.length === VERSION_PAGE;
-    } catch (e) { if (seq === versionsSeq && workflowId === targetId) versionsError = loadErrorText(e); }
+    } catch (e) { if (!quiet && seq === versionsSeq && workflowId === targetId) versionsError = loadErrorText(e); }
   }
   async function loadOlderVersions(): Promise<void> {
     const cursor = versions?.at(-1)?.version;
@@ -668,6 +672,10 @@
   {/snippet}
 </PageHeader>
 <PageBody fill padded={false}>
+  {#if elsewhere.offered}
+    {@const newer = elsewhere.offered}
+    <Notice title="Changed elsewhere" testid="wf-newer" action={hasUnsaved ? { label: 'Compare', onclick: () => (conflictTheirs = newer) } : { label: 'Show it', onclick: () => void elsewhere.follow() }}>Version {newer.version} of this workflow was saved from another window or device.{hasUnsaved ? ' Your unsaved edits are still here.' : ''}</Notice>
+  {/if}
   {#if !wf}
     <LoadState what="the workflow" variant="page" loading={!loadError} error={loadError} onretry={() => void load()} />
   {:else}

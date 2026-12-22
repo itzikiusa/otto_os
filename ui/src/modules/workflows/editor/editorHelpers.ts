@@ -1,8 +1,22 @@
-import type { NodeTypeSpec, WorkflowEdge, WorkflowGraph, WorkflowNode } from '../../../lib/api/types';
+import type { NodeTypeSpec, WorkflowEdge, WorkflowGraph, WorkflowNode, WorkflowVersionSummary } from '../../../lib/api/types';
 import { nextEdgeId } from '../canvasGeometry';
 import { newStepParams } from '../inspector/util';
 import { autoLayout } from './autoLayout';
 import { continueClashes, missingSkills, stepProvider } from './stepRules';
+
+/** The inspector's workflow panels. */
+export const PANELS = [
+  { id: 'triggers', label: 'Triggers' },
+  { id: 'instructions', label: 'Instructions' },
+  { id: 'versions', label: 'Versions' },
+] as const;
+export type Panel = (typeof PANELS)[number]['id'];
+
+/** The newest page on top of the versions already listed (older pages stay). */
+export function mergeNewestVersions(page: WorkflowVersionSummary[], have: WorkflowVersionSummary[]): WorkflowVersionSummary[] {
+  const fresh = new Set(page.map((v) => v.id));
+  return [...page, ...have.filter((v) => !fresh.has(v.id))];
+}
 
 export interface LocalBlocker {
   text: string;
@@ -13,6 +27,7 @@ export function computeLocalBlockers(
   target: WorkflowGraph,
   defaultProvider: string,
   getSkillNames: (provider: string) => Set<string> | null,
+  rawDrafts: Record<string, { error: string }> = {},
 ): LocalBlocker[] {
   const out: LocalBlocker[] = continueClashes(target).map((text) => ({ text, nodeId: null }));
   for (const n of target.nodes) {
@@ -25,6 +40,10 @@ export function computeLocalBlockers(
     for (const s of missingSkills(skills, known)) {
       out.push({ text: `${n.name || n.id}: ${s} isn’t installed for ${p}.`, nodeId: n.id });
     }
+  }
+  for (const [nodeId, draft] of Object.entries(rawDrafts)) {
+    const node = target.nodes.find((n) => n.id === nodeId);
+    if (node) out.unshift({ text: `${node.name || node.id}: invalid JSON (${draft.error})`, nodeId });
   }
   return out;
 }
