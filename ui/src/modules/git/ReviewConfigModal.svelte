@@ -369,9 +369,11 @@
       // to agents/summarizer in the modal aren't silently committed as a side effect.
       const cfg: ReviewConfig = { ...globalCfg, custom_presets: synced };
       const put = api.put('/settings/pr-review', cfg);
-      presetWrite = put.catch(() => {});
+      const write = (presetWrite = put.catch(() => {}));
       await put;
-      if (!disposed) { globalCfg = cfg; editPresets = presets; }
+      if (disposed) return true;
+      globalCfg = cfg;
+      if (write === presetWrite) editPresets = presets; // else a later change is on its way
       return true;
     } catch (e) {
       toastError('Couldn’t persist presets', e);

@@ -96,3 +96,18 @@ test('a read that began before a preset was saved here never takes it away', asy
   assert.deepEqual(names(d.s), ['mine']);
   assert.deepEqual(Array.from(d.s.globalCfg.custom_presets, (p: any) => p.name), ['mine']);
 });
+
+test('two presets saved quickly: the first answer does not take the second one off the list', async () => {
+  const puts: ReturnType<typeof deferred<void>>[] = [];
+  const d = dialog({ api: { put: () => { const p = deferred<void>(); puts.push(p); return p.promise; } } });
+  d.s.editPresets = [{ name: 'a' }];
+  const a = d.s.persistPresets(d.s.editPresets);
+  d.s.editPresets = [{ name: 'a' }, { name: 'b' }];
+  const b = d.s.persistPresets(d.s.editPresets);
+  puts[0].resolve();
+  await a;
+  assert.deepEqual(names(d.s), ['a', 'b'], 'a third change made now is built on both');
+  puts[1].resolve();
+  await b;
+  assert.deepEqual(names(d.s), ['a', 'b']);
+});
