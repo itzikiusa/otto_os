@@ -179,7 +179,7 @@ test('Product rejected autosave retains both artifacts through switching and res
   const select = async (name: string) => {
     // A phone shows one side at a time: the header's Back returns to the list.
     const back = page.getByRole('button', { name: 'Back to Assets', exact: true });
-    if (await back.isVisible()) await back.click();
+    if ((page.viewportSize()?.width ?? 0) < 640) await back.click();
     await page.locator('.mockup-row', { hasText: name }).click();
     await page.locator('.stage-toolbar .btn', { hasText: 'Source' }).click();
     await expect(page.locator('.code-view')).toBeVisible();
