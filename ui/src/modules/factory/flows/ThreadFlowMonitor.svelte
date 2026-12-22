@@ -72,7 +72,7 @@
   const waiting = $derived((alerts?.checks ?? 0) + (alerts?.questions ?? 0));
   const counts = $derived([
     checks?.total ? `${checks.passed}/${checks.total} checks passed` : '',
-    progress ? progress.summary : '',
+    progress ? `${progress.tab} tasks done` : '',
     activity,
   ].filter(Boolean).join(' · '));
 
@@ -110,6 +110,7 @@
   let bodyEl = $state<HTMLElement | null>(null);
 
   const pick = (t: MonitorTab): void => {
+    target = null;
     if (runId) threadFlows.setTab(runId, t);
   };
   function pickView(on: boolean): void {

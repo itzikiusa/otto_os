@@ -680,11 +680,12 @@
 <style>
   /* The pane's one search row: a field with the project filter at its end. */
   .th-selection { display: contents; }
+  .th-search { margin-block-start: var(--sp-3); }
   .th-on { background: var(--sel-fill); color: var(--text); }
   .th-search input[type='search']::-webkit-search-cancel-button { display: none; }
   .th-filter-note { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-inline: 14px 8px; font-size: var(--fs-s); color: var(--text-dim); flex-shrink: 0; }
   /* The pane body scrolls nothing itself: the inbox (with Pinned & Working at the top) scrolls, History stays pinned at the bottom. */
-  .th-body { user-select: none; block-size: 100%; min-height: 0; display: flex; flex-direction: column; }
+  .th-body { --side-bg: var(--bg-sidebar); user-select: none; block-size: 100%; min-height: 0; display: flex; flex-direction: column; }
   .th-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; scrollbar-gutter: stable; padding-block: var(--sp-2) var(--sp-4); display: flex; flex-direction: column; gap: var(--sp-5); }
   .th-list { display: flex; flex-direction: column; gap: 2px; }
   .th-search-clear { flex-shrink: 0; }

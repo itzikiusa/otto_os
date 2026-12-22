@@ -148,9 +148,10 @@
   const project = $derived(agentName ?? projectName(s.cwd));
   /** A personal agent's thread says what started it (lib/personalAgentBadges.ts). */
   const badge = $derived(agentThreadBadge(meta));
-  /** A Factory run's lead thread names its flow; its agents sit under it. */
-  const flowName = $derived(!child && threadOrigin(s) === 'factory' ? (flowPresetName(s) ?? null) : null);
-  const isRunAgent = $derived(threadOrigin(s) === 'factory' && !isFlowRootSession(s));
+  /** A Factory run's threads: the lead names its flow (the project is Factory's to show); its agents sit under it. */
+  const inRun = $derived(threadOrigin(s) === 'factory');
+  const flowName = $derived(!child && inRun ? (flowPresetName(s) ?? null) : null);
+  const isRunAgent = $derived(inRun && !isFlowRootSession(s));
   // The branch: the thread's own (a worktree's), else its repo's checked-out
   // one. History rows ask for nothing.
   // A worktree (worktreeProjects) says its branch with the worktree icon.
@@ -188,7 +189,7 @@
   <InboxRow
   compact
   title={label}
-  project={child ? null : project}
+  project={child || inRun ? null : project}
   {word}
   {tone}
   time={rel(s.last_active_at)}
@@ -209,7 +210,7 @@
 >
   {#snippet context()}
     {#if badge}<span class="tr-context-tag"><Badge label={badge.label} title={badge.title} testid="thread-badge-{s.id}" /></span>{/if}
-    {#if flowName}<span class="tr-context-tag"><Badge label={flowName} title="Flow: {flowName}" testid="thread-flow-badge-{s.id}" /></span>{/if}
+    {#if flowName}<span class="tr-context-tag tr-flow"><Badge label={flowName} title="Flow: {flowName}" testid="thread-flow-badge-{s.id}" /></span>{/if}
     {#if family?.detached}<span class="tr-context-tag"><Badge label="detached" title="The thread that started it is closed or archived" testid="thread-detached-{s.id}" /></span>{/if}
   {/snippet}
   {#snippet titleEnd()}
@@ -217,7 +218,7 @@
   {/snippet}
   {#snippet line3()}
     {#if runtime && !history && runtimeDrafts.hasContent(s.id)}<span class="tr-draft" data-testid="thread-draft-{s.id}">Draft</span>{/if}
-    {#if !child && branch}
+    {#if !child && !inRun && branch}
       <Icon name={worktreeBranch ? 'worktree' : 'branch'} size={12} />
       <span class="tr-branch ellipsis" dir="ltr" data-worktree={worktreeBranch ? '' : undefined}>{branch}</span>
     {/if}
@@ -323,8 +324,10 @@
     line-height: 1.35;
   }
   .tr-draft { flex: none; font-weight: 600; color: var(--accent-text); }
+  /* A short branch reads whole ("main", never "m…"); the project gives way. */
   .tr-branch {
-    min-width: 0;
+    flex: none;
+    max-inline-size: 45%;
   }
   .tr-prov { display: inline-flex; flex-shrink: 0; }
   .tr-child-kind {
@@ -344,6 +347,7 @@
     min-inline-size: 0;
     max-inline-size: 45%;
   }
+  .tr-context-tag.tr-flow { max-inline-size: 100%; }
   .tr-kids {
     flex: none;
     cursor: pointer;
