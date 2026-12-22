@@ -103,6 +103,14 @@
   }
 
   const gate = $derived(d ? openGate(d) : null);
+  /** The check a gate is about: it opens in the table, with its output. */
+  const gateCheck = $derived(gate?.ref?.type === 'check' ? (d?.checks.find((c) => c.id === gate.ref?.id) ?? null) : null);
+  /** The gate, saying why it asks when the daemon left that out. */
+  const shownGate = $derived(
+    gate && !gate.body && gateCheck?.command && gateCheck.exit_code != null
+      ? { ...gate, body: `“${gateCheck.command}” ended with exit code ${gateCheck.exit_code}. Its output is below.` }
+      : gate,
+  );
   let gateBusy = $state(false);
   let prSheet = $state(false);
   async function act(a: FactoryGateAction, answer?: string): Promise<void> {
@@ -219,8 +227,8 @@
             {#if gate && gate.stage !== view}
               <GateCard {gate} variant="strip" jumpLabel={STAGE_LABEL[gate.stage]} onjump={() => go(gate.stage)} />
             {/if}
-            {#if gate && gate.stage === view}
-              <GateCard {gate} asker="Otto" busy={gateBusy} readonly={canEdit ? null : READ_ONLY} onaction={(a, ans) => void act(a as FactoryGateAction, ans)} />
+            {#if shownGate && shownGate.stage === view}
+              <GateCard gate={shownGate} asker="Otto" busy={gateBusy} readonly={canEdit ? null : READ_ONLY} onaction={(a, ans) => void act(a as FactoryGateAction, ans)} />
             {/if}
             {#if view === 'result' && d.result}
               {@const again = starts.find((a) => a.id === 'continue')}
@@ -242,7 +250,7 @@
             {:else if view === 'build'}
               <BuildView item={d} focus={focusFile} />
             {:else if view === 'verify'}
-              <VerifyView item={d} focus={focusCheck} />
+              <VerifyView item={d} focus={focusCheck ?? gateCheck?.id ?? null} />
             {:else if view === 'review'}
               <ReviewView item={d} onfile={goFile} />
             {:else if view === 'ship'}

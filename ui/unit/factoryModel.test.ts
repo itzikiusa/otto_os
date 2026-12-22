@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { costLabel, defaultView, groupQueue, filterItems, isNewer, itemWord, nowLine, overLimit, shownStages, stageStatusWord, startActions, stoppedLine, trackText, upsertRow, workTime, workTimeTitle } from '../src/modules/factory/factoryModel.ts';
-import { agentTime, agentTitle, quietLabel, reportMarkdown } from '../src/lib/components/run/runFormat.ts';
+import { agentTime, agentTitle, checkRunBy, quietLabel, reportMarkdown } from '../src/lib/components/run/runFormat.ts';
 
 const NOW = Date.parse('2026-12-21T12:00:00Z');
 const row = (id: string, state: string, extra: Record<string, unknown> = {}) => ({ id, state, updated_at: '2026-12-21T11:00:00Z', finished_at: null, rev: 1, ...extra }) as never;
@@ -126,4 +126,12 @@ test('a failing stage reads Failed once the item has ended', () => {
   assert.equal(stageStatusWord('failing').word, 'Failing');
   assert.equal(stageStatusWord('failing', true).word, 'Failed');
   assert.equal(stageStatusWord('done', true).word, 'Done');
+});
+
+test('a check that runs no command says who judged it', () => {
+  const c = (over: object) => checkRunBy({ kind: 'manual', command: null, status: 'passed', run_by: 'agent', ...over } as never);
+  assert.equal(c({}), 'Judged by an agent');
+  assert.equal(c({ run_by: null }), 'Checked by a person');
+  assert.equal(c({ run_by: null, status: 'pending' }), 'Not checked yet');
+  assert.equal(c({ kind: 'command', command: 'npm test' }), 'Run by the agent, observed by Otto');
 });

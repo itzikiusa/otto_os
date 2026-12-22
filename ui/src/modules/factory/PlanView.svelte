@@ -4,6 +4,9 @@
   // (with "Rethink the plan") or the plan's own gate.
   import StatusGlyph from '../../lib/components/StatusGlyph.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
+  import { agentTitle } from '../../lib/components/run/runFormat';
+  import { harnessLabel } from '../../lib/providerRegistry';
+  import Markdown from '../agents/conversation/Markdown.svelte'; // ui-guards: allow — shared chat markdown
   import type { FactoryItemDetail, FactoryTask } from '../../lib/api/types';
 
   let { item }: { item: FactoryItemDetail } = $props();
@@ -15,6 +18,9 @@
     blocked: { word: 'Blocked', glyph: 'needs', tone: 'warning' },
     skipped: { word: 'Skipped', glyph: 'idle', tone: '' },
   };
+  /** Who has the task: nobody before it starts (the daemon then says "lead"). */
+  const who = (t: FactoryTask): string =>
+    t.status === 'pending' && t.owner === 'lead' ? '' : [agentTitle(t.owner), t.provider && harnessLabel(t.provider)].filter(Boolean).join(' · ');
   const planned = $derived(!!item.plan.approach || item.plan.tasks.length > 0);
 </script>
 
@@ -25,7 +31,7 @@
     {#if item.plan.approach}
       <section class="block">
         <h2 class="h">Approach</h2>
-        <p class="approach" dir="auto">{item.plan.approach}</p>
+        <Markdown md={item.plan.approach} emoji={false} />
       </section>
     {/if}
     {#if item.plan.tasks.length}
@@ -39,13 +45,23 @@
                 <span class="t-title" dir="auto">{t.title}</span>
                 <span class="t-state {w.tone}"><StatusGlyph status={w.glyph} size={14} />{w.word}</span>
               </div>
-              <div class="t-meta">{t.owner}{t.provider ? ` · ${t.provider}` : ''}</div>
+              {#if who(t)}<div class="t-meta">{who(t)}</div>{/if}
               {#if t.files.length}
                 <ul class="t-files">{#each t.files as f (f)}<li class="mono" dir="ltr">{f}</li>{/each}</ul>
               {/if}
             </li>
           {/each}
         </ol>
+      </section>
+    {/if}
+    {#if item.checks.length}
+      <section class="block">
+        <h2 class="h">What has to pass</h2>
+        <ul class="checks" data-testid="plan-checks">
+          {#each item.checks as c (c.id)}
+            <li><span dir="auto">{c.title}</span>{#if c.command}<code class="mono" dir="ltr">{c.command}</code>{/if}</li>
+          {/each}
+        </ul>
       </section>
     {/if}
     {#if item.plan.risks.length}
@@ -74,11 +90,19 @@
     font-size: var(--fs-m);
     font-weight: 600;
   }
-  .approach {
+  .checks {
     margin: 0;
-    font-size: var(--fs-l);
-    line-height: 1.6;
-    white-space: pre-wrap;
+    padding-inline-start: var(--sp-6);
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
+    font-size: var(--fs-m);
+  }
+  .checks code {
+    display: block;
+    font-size: var(--fs-s);
+    color: var(--text-dim);
+    overflow-wrap: anywhere;
   }
   .tasks {
     list-style: none;

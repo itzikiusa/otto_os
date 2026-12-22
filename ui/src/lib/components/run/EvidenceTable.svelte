@@ -72,9 +72,9 @@
             {#if c.blocked_reason}<span class="ev-blocked" dir="auto">Blocked: {c.blocked_reason}</span>{/if}
           </td>
           <td class="c-cmd">
-            {#if c.command}<code class="ev-cmd mono" dir="ltr" title={c.command}>{c.command}</code>{:else}<span class="ev-dim">{c.kind === 'manual' ? 'Checked by a person' : c.kind === 'screenshot' ? 'Screenshot' : '—'}</span>{/if}
+            {#if c.command}<code class="ev-cmd mono" dir="ltr" title={c.command}>{c.command}</code>{:else}<span class="ev-dim">{c.kind === 'manual' ? 'Read in the code' : c.kind === 'screenshot' ? 'Screenshot' : '—'}</span>{/if}
           </td>
-          <td class="c-num mono">{c.exit_code ?? '—'}</td>
+          <td class="c-num">{c.exit_code ?? '—'}</td>
           <td class="c-num">{c.duration_secs == null ? '—' : formatDuration(c.duration_secs)}</td>
         </tr>
         {#if expanded}

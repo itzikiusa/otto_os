@@ -101,7 +101,9 @@ const AGENT_WORDS: Record<RunAgent['status'], string> = {
 export const agentWord = (a: Pick<RunAgent, 'status'>): string => AGENT_WORDS[a.status] ?? a.status;
 
 /** Who ran a check, honestly: only a command the daemon ran is "Run by Otto". */
-export function checkRunBy(c: Pick<RunCheck, 'run_by'>): string {
+export function checkRunBy(c: Pick<RunCheck, 'run_by'> & Partial<Pick<RunCheck, 'command' | 'kind' | 'status'>>): string {
+  // Nothing to run: an agent read the code, or a person decided.
+  if (c.kind === 'manual' && !c.command) return c.run_by ? 'Judged by an agent' : c.status === 'passed' ? 'Checked by a person' : 'Not checked yet';
   if (c.run_by === 'otto') return 'Run by Otto';
   if (c.run_by === 'agent') return 'Run by the agent, observed by Otto';
   return 'Not run yet';

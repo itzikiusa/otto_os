@@ -4,6 +4,7 @@
   // its time against the budget ("6m of 20m"); and, honestly, when it went
   // quiet or stalled. "Open thread" goes to its session.
   import StatusGlyph from '../StatusGlyph.svelte';
+  import { harnessLabel } from '../../providerRegistry';
   import { agentIsLive, agentTime, agentTitle, agentWord, quietLabel, type RunAgent } from './runFormat';
 
   interface Props {
@@ -14,7 +15,7 @@
   const quiet = $derived(quietLabel(agent));
   const live = $derived(agentIsLive(agent));
   const glyph = $derived(agent.status === 'stalled' || agent.status === 'failed' ? 'failed' : agent.status === 'done' ? 'success' : agent.status === 'waiting' ? 'queued' : live ? 'running' : 'idle');
-  const who = $derived([agent.provider, agent.model].filter(Boolean).join(' · '));
+  const who = $derived([agent.provider && harnessLabel(agent.provider), agent.model].filter(Boolean).join(' · '));
 </script>
 
 <article class="agent-now" class:stalled={agent.status === 'stalled'} data-testid="agent-now-{agent.id}" data-status={agent.status}>
