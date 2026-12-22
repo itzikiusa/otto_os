@@ -47,14 +47,26 @@ export function repoMenuItems(r: Repo, accounts: GitAccount[] | null, on: RepoMe
 /** The accounts the last menu read: the next one starts from them. */
 let known: GitAccount[] | null = null;
 let accountsPromise: Promise<GitAccount[] | null> | null = null;
+/** Bumped on a user switch: an answer from before it is the previous user's. */
+let authGen = 0;
 function loadAccounts(): Promise<GitAccount[] | null> {
-  return (accountsPromise ??= api
+  if (accountsPromise) return accountsPromise;
+  const p = api
     .get<GitAccount[]>('/git/accounts')
     .catch(() => null)
     .finally(() => {
-      accountsPromise = null;
-    }));
+      if (accountsPromise === p) accountsPromise = null;
+    });
+  return (accountsPromise = p);
 }
+
+function clearAccounts(): void {
+  authGen++;
+  known = null;
+  accountsPromise = null;
+}
+
+if (typeof window !== 'undefined') window.addEventListener('otto:auth-changed', clearAccounts);
 
 /** Open `r`'s menu through `show` at once — slow or failing `/git/accounts`
  *  never blocks it — and redraw it when the accounts turn out different. */
@@ -68,8 +80,9 @@ export function openRepoMenu(r: Repo, open: RepoMenuHandlers['open'], show: (ite
   show(repoMenuItems(r, drawn, on));
   if (!r.provider) return;
   const seq = ctxMenu.seq;
+  const gen = authGen;
   void loadAccounts().then((list) => {
-    if (!list) return;
+    if (!list || gen !== authGen) return;
     known = list;
     // Only this menu, still open: never one the user opened since.
     if (ctxMenu.open && ctxMenu.seq === seq && JSON.stringify(list) !== JSON.stringify(drawn)) show(repoMenuItems(r, list, on));

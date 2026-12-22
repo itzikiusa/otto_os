@@ -208,7 +208,9 @@
     const seq = ctxMenu.seq;
     void loadRepoMenu().then((m) => {
       if (ctxMenu.open && ctxMenu.seq === seq) draw(m, repo);
-    }, () => {});
+    }, () => {
+      if (ctxMenu.open && ctxMenu.seq === seq) ctxMenu.show(e, [...tabItems, { separator: true }, { label: 'Couldn’t load repository actions', icon: 'warning', disabled: true }]);
+    });
   }
 
   // ── Drag-to-reorder (mirrors shell/TabBar) ───────────────────────────────

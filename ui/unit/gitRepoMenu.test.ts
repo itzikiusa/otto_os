@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { componentFunctions } from './componentFunctions.ts';
 import { deferred, loadSource } from './sourceHarness.ts';
 
 // A repository's menu (modules/git/repoMenu.ts) is one menu for the landing's
@@ -23,6 +24,7 @@ function fixture(opts: { confirm?: boolean; route?: string[]; delError?: Error }
     replace(path: string) { log.push(`route ${path}`); this.parts = path.split('/'); },
   };
   const ctxMenu = { open: false, seq: 0 };
+  const window = new EventTarget();
   let question = '';
   const m = loadSource(new URL('../src/modules/git/repoMenu.ts', import.meta.url), {
     '../../lib/api/client': {
@@ -40,8 +42,8 @@ function fixture(opts: { confirm?: boolean; route?: string[]; delError?: Error }
     '../../lib/toast.svelte': { toasts: { success: (t: string) => log.push(t), info: (t: string) => log.push(t) } },
     '../../lib/toastError': { toastError: (t: string) => log.push(t) },
     './graph-cache': { graphCache: { drop: (id: string) => log.push(`drop ${id}`) } },
-  });
-  return { m, log, accounts, ctxMenu, question: () => question };
+  }, { window });
+  return { m, log, accounts, ctxMenu, question: () => question, switchUser: () => window.dispatchEvent(new Event('otto:auth-changed')) };
 }
 
 type Item = { label?: string; separator?: boolean; disabled?: boolean; checked?: boolean; danger?: boolean; children?: Item[]; action?: () => void };
@@ -132,4 +134,70 @@ test('the menu opens before the accounts load, then fills in — unless it was c
   f.accounts[2].resolve(ACCOUNTS.slice(0, 1));
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(shown.length, 4);
+});
+
+test('a user switch forgets the accounts, and an answer from before it is ignored', async () => {
+  const f = fixture();
+  const shown: Item[][] = [];
+  const show = (items: Item[]) => { shown.push(items); f.ctxMenu.open = true; f.ctxMenu.seq++; };
+  const open = () => { f.m.openRepoMenu(repo(), () => {}, show); return labels(shown.at(-1)![2].children!); };
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+  const theirs = [{ id: 'z9', provider: 'github', label: 'New user' }];
+  open();
+  f.accounts[0].resolve(ACCOUNTS);
+  await settle();
+  assert.deepEqual(open(), ['No account', 'Work', 'Personal']);
+
+  // The second menu's read is still in flight when the user changes.
+  f.switchUser();
+  assert.deepEqual(open(), ['No account', 'Loading accounts…'], 'no label of the previous user');
+  assert.equal(f.accounts.length, 3, 'the new user gets their own read');
+  f.accounts[1].resolve(ACCOUNTS);
+  await settle();
+  assert.deepEqual(open(), ['No account', 'Loading accounts…'], 'the late answer is not stored');
+  assert.equal(f.accounts.length, 3, 'nor does it drop the read in flight');
+  f.accounts[2].resolve(theirs);
+  await settle();
+  assert.deepEqual(open(), ['No account', 'New user']);
+});
+
+/** GitTabs' real `tabMenu` before the repoMenu chunk has loaded. */
+function tabMenuFixture() {
+  const chunk = deferred<unknown>();
+  const shown: Item[][] = [];
+  const ctxMenu = { open: false, seq: 0, show(_e: unknown, items: Item[]) { shown.push(items); this.open = true; this.seq++; } };
+  const c = componentFunctions(new URL('../src/modules/git/GitTabs.svelte', import.meta.url), ['tabMenu'], {
+    git: { openRepoIds: ['r1'], lastClosedRepoTab: null },
+    byId: new Map([['r1', repo()]]),
+    buildRepoTabMenu: () => [{ label: 'Close tab' }],
+    repoMenu: null,
+    loadRepoMenu: () => chunk.promise,
+    ctxMenu,
+    onopen() {},
+    getComputedStyle: () => ({ direction: 'ltr' }),
+  });
+  c.tabMenu({ currentTarget: {} }, 'r1');
+  return { chunk, shown, ctxMenu };
+}
+
+test('the tab menu says when the repository actions can’t load', async () => {
+  const f = tabMenuFixture();
+  assert.deepEqual(labels(f.shown[0]), ['Close tab']);
+  f.chunk.reject(new Error('chunk gone'));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(labels(f.shown.at(-1)!), ['Close tab', '---', 'Couldn’t load repository actions']);
+  assert.equal(f.shown.at(-1)!.at(-1)!.disabled, true);
+
+  const closed = tabMenuFixture();
+  closed.ctxMenu.open = false;
+  closed.chunk.reject(new Error('chunk gone'));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(closed.shown.length, 1, 'a closed menu is not reopened');
+});
+
+test('the tab menu gains the repository actions once they load', async () => {
+  const f = tabMenuFixture();
+  f.chunk.resolve({ openRepoMenu: (_r: unknown, _open: unknown, show: (items: Item[]) => void) => show([{ label: 'Remove from Otto…' }]) });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(labels(f.shown.at(-1)!), ['Close tab', '---', 'Remove from Otto…']);
 });
