@@ -21,12 +21,17 @@
     proves?: (c: RunCheck) => string | null;
     /** A check to expand and bring into view (e.g. from a criterion's link). */
     focusId?: string | null;
+    /** A check that starts expanded, without moving the page to it. */
+    openId?: string | null;
     testid?: string;
   }
-  let { checks, label = 'Checks', proves, focusId = null, testid }: Props = $props();
+  let { checks, label = 'Checks', proves, focusId = null, openId = null, testid }: Props = $props();
   const open = new SvelteSet<string>();
   let root = $state<HTMLElement | null>(null);
 
+  $effect(() => {
+    if (openId) open.add(openId);
+  });
   $effect(() => {
     const id = focusId;
     if (!id) return;

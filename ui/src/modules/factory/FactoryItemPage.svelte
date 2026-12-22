@@ -51,6 +51,8 @@
   const canEdit = $derived(!!d && canEditIn(d.workspace_id));
   /** The page's own width: the rail turns into one strip where two columns do not fit. */
   let width = $state(0);
+  let height = $state(0);
+  let body = $state<HTMLElement | null>(null);
   const strip = $derived(viewport.isPhone || (width > 0 && width < 640));
   let loading = $state(true);
 
@@ -90,6 +92,11 @@
   /** A check to focus on Verify / a file to open on Build (from a link elsewhere). */
   let focusCheck = $state<string | null>(null);
   let focusFile = $state<string | null>(null);
+  // Another view starts at its top, not where the last one was scrolled to.
+  $effect(() => {
+    void view;
+    if (body) body.scrollTop = 0;
+  });
   function go(v: ItemView): void {
     picked = v;
   }
@@ -195,7 +202,7 @@
   {/snippet}
 </PageHeader>
 
-<div class="item-body" bind:clientWidth={width}>
+<div class="item-body" bind:this={body} bind:clientWidth={width} bind:clientHeight={height} style:--body-h="{height}px">
   {#if gone && !d}
     <EmptyState variant="page" icon="layers" title="This work item is gone" body="It was deleted, or it belongs to another workspace." actionLabel="Back to the queue" onaction={onback} />
   {:else}
@@ -209,7 +216,7 @@
                 {#if d.folder}
                   <div><dt>Where</dt><dd title="Not in Git: agents change the files in {shortenHomePath(d.folder)} directly">Changes files directly</dd></div>
                 {:else}
-                  <div><dt>Where</dt><dd class:mono={!!d.branch} dir={d.branch ? 'ltr' : undefined} title={d.branch ?? undefined}>{d.branch ? `On branch ${d.branch}` : d.state === 'queued' ? 'Gets its own branch' : 'In your checkout'}</dd></div>
+                  <div><dt>{d.branch ? 'Branch' : 'Where'}</dt><dd class:mono={!!d.branch} dir={d.branch ? 'ltr' : undefined} title={d.branch ?? undefined}>{d.branch ? d.branch : d.state === 'queued' ? 'Gets its own branch' : 'In your checkout'}</dd></div>
                 {/if}
                 {#if d.flow?.name ?? d.flow_name}<div><dt>Flow</dt><dd title={d.flow?.name ?? d.flow_name}>{d.flow?.name ?? d.flow_name}</dd></div>{/if}
                 <div><dt>Depth</dt><dd>{DEPTH_LABEL[d.depth]}</dd></div>
@@ -250,7 +257,7 @@
             {:else if view === 'build'}
               <BuildView item={d} focus={focusFile} />
             {:else if view === 'verify'}
-              <VerifyView item={d} focus={focusCheck ?? gateCheck?.id ?? null} />
+              <VerifyView item={d} focus={focusCheck} open={gateCheck?.id ?? null} />
             {:else if view === 'review'}
               <ReviewView item={d} onfile={goFile} />
             {:else if view === 'ship'}
@@ -282,7 +289,13 @@
     grid-template-columns: 240px minmax(0, 1fr) auto;
     min-block-size: 100%;
   }
+  /* The stages stay in reach beside long content, and scroll on their own. */
   .col-rail {
+    position: sticky;
+    inset-block-start: 0;
+    box-sizing: border-box;
+    block-size: var(--body-h);
+    overflow-y: auto;
     padding: var(--sp-6) var(--sp-4);
     border-inline-end: 1px solid var(--separator);
     display: flex;
@@ -347,6 +360,8 @@
     grid-template-rows: auto 1fr auto;
   }
   .strip .col-rail {
+    position: static;
+    block-size: auto;
     grid-row: auto;
     border-inline-end: 0;
     border-block-end: 1px solid var(--separator);

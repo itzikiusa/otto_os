@@ -5,6 +5,8 @@
 class FactoryNeeds {
   items = $state(0);
   runs = $state(0);
+  /** Work items whose agents are working now: part of the status bar's "N working". */
+  working = $state(0);
 
   get count(): number {
     return this.items + this.runs;

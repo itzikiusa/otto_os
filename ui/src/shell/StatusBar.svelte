@@ -16,6 +16,7 @@
   import { barStore } from '../lib/stores/bar.svelte';
   import { ws } from '../lib/stores/workspace.svelte';
   import { agentRunsWorking } from '../lib/stores/agentRunsWorking.svelte';
+  import { factoryNeeds } from '../lib/stores/factoryNeeds.svelte';
   import { auth } from '../lib/stores/auth.svelte';
   import { events } from '../lib/events.svelte';
   import { pageChrome } from '../lib/stores/pageChrome.svelte';
@@ -54,7 +55,7 @@
         !(r.overview ? ['needs_you', 'blocked', 'exhausted'].includes(r.overview.state) : r.waiting_approval),
     ).length,
   );
-  const totalWorking = $derived(sessionsWorking + personalAgentsWorking + threadsWorking + wfWorking);
+  const totalWorking = $derived(sessionsWorking + personalAgentsWorking + threadsWorking + wfWorking + factoryNeeds.working);
 
   function onWorkingClick(e: MouseEvent): void {
     const active: { label: string; icon: string; count: number; route: string }[] = [];
@@ -62,6 +63,7 @@
     if (personalAgentsWorking > 0) active.push({ label: 'Personal Agents', icon: 'sparkle', count: personalAgentsWorking, route: 'personal-agents' });
     if (threadsWorking > 0) active.push({ label: 'Threads', icon: 'threads', count: threadsWorking, route: 'threads' });
     if (wfWorking > 0) active.push({ label: 'Workflows', icon: 'split', count: wfWorking, route: 'workflows' });
+    if (factoryNeeds.working > 0) active.push({ label: 'Factory', icon: 'layers', count: factoryNeeds.working, route: 'factory' });
     if (active.length <= 1) {
       router.go(active[0]?.route ?? 'agents');
       return;

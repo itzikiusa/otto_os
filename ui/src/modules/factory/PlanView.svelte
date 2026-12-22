@@ -47,7 +47,7 @@
               </div>
               {#if who(t)}<div class="t-meta">{who(t)}</div>{/if}
               {#if t.files.length}
-                <ul class="t-files">{#each t.files as f (f)}<li class="mono" dir="ltr">{f}</li>{/each}</ul>
+                <ul class="t-files">{#each t.files as f (f)}{#if f === '.'}<li>Any file of the repository</li>{:else}<li class="mono" dir="ltr">{f}</li>{/if}{/each}</ul>
               {/if}
             </li>
           {/each}

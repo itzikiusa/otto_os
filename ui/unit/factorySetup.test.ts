@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { attachRefusal, configForFlow, createReq, defaultFlowId, emptyForm, formDirty, previewReq } from '../src/modules/factory/setup/newItemModel.ts';
 import { flowRows, folderName, grouped, moveIndex, repoRows } from '../src/modules/factory/setup/pickerModel.ts';
-import { planFromConfig, planFromPreview } from '../src/modules/factory/setup/runPlan.ts';
+import { depthNote, planFromConfig, planFromPreview } from '../src/modules/factory/setup/runPlan.ts';
 
 const settings = { depth: 'deep', autonomy: 'hands_off', base_branch: 'develop', flow_by_kind: { feature: 'mine', bug: null, performance: null, chore: null } } as never;
 
@@ -122,4 +122,13 @@ test('addresses name their view', () => {
 test('when the daemon says only that some roles were picked, no role is blamed', () => {
   const c = { depth: 'quick', read_only: false, steps: [], roles: { planner: { provider: 'codex', model: null, effort: null } }, max_parallel_agents: 1, max_worktrees: 1, review_fix_iterations: 1, verify_fix_rounds: 1, run_budget_secs: null, run_budget_tokens: null, max_total_tokens: null } as never;
   assert.ok(planFromConfig(c, ['roles'], () => 'x').team.every((t) => t.source === ''));
+});
+
+test('what a depth comes to is read from the plan, never from what depths usually do', () => {
+  const plan = (review: string, verify: string, agents = '1', steps = ['Plan', 'Build', 'Verify']) => ({ steps, team: [], warnings: [], limits: [
+    { key: 'max_parallel_agents', label: '', value: agents }, { key: 'review_fix_iterations', label: '', value: review }, { key: 'verify_fix_rounds', label: '', value: verify },
+  ] }) as never;
+  assert.equal(depthNote(plan('2', '3', '4')), '3 steps · 4 agents at once · up to 2 review rounds · up to 3 verify rounds');
+  assert.equal(depthNote(plan('0', '1', '1', ['Fix'])), '1 step · 1 agent at once · no review rounds · up to 1 verify round');
+  assert.equal(depthNote(null), '');
 });

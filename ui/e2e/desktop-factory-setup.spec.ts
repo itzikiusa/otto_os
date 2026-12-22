@@ -86,6 +86,7 @@ async function setup(page: Page): Promise<Mock> {
     changes: { base: null, files: [], additions: 0, deletions: 0 }, checks: [], attempts: [], findings: [], agents: [], log: [], result: null,
     flow: { id: 'feature-implementation', name: 'Feature Implementation', icon: 'sparkle', builtin: true }, config: merge(base1, extras[id]?.config ?? { max_worktrees: 2 }), config_changes: Object.keys(extras[id]?.config ?? { max_worktrees: 2 }),
     skills: [], links: ['https://example.com/ticket/1'], instructions: '', folder: null, rev: 1 + (extras[id]?.n ?? 0),
+    ...(id === 'q9' ? { folder: '/tmp/notes', repo_id: null, repo_name: 'notes', base_branch: null } : {}),
   });
   await page.route(/\/workspaces\/[^/]+\/factory\/items(\?.*)?$/, (r) => {
     if (r.request().method() !== 'POST') return json(r, { items });
@@ -271,6 +272,67 @@ test('the queue shows where each item stands, with Start now; earlier runs fold 
   await expect.poll(() => m.controls).toEqual([['q2', { action: 'resume' }]]);
   await page.getByTestId('factory-earlier-fold').click();
   await expect(page.getByTestId('run-row-old1')).toContainText('Rename the export command');
+});
+
+test('the filter reads earlier runs too, and opens them on a match', async ({ page }) => {
+  await setup(page);
+  await page.goto('/#/factory');
+  await expect(page.getByTestId('queue-row-F-1')).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByTestId('run-row-old1')).toHaveCount(0);
+  await page.getByPlaceholder('Filter work items').fill('command rename');
+  await expect(page.getByTestId('run-row-old1')).toBeVisible();
+  await expect(page.getByTestId('run-row-old2')).toHaveCount(0);
+  await expect(page.getByTestId('queue-row-F-1')).toHaveCount(0);
+});
+
+test('a viewer of the workspace can follow, and gets no control the daemon would refuse', async ({ page }) => {
+  await setup(page);
+  await page.route('**/api/v1/auth/me', async (r) => { const res = await r.fetch(); const me = await res.json(); const user = { ...me.user, is_root: false }; await r.fulfill({ response: res, json: { ...me, user, real_user: user } }); });
+  await page.route('**/api/v1/auth/capabilities', (r) => r.fulfill({ json: { capabilities: { agents: 'edit' } } }));
+  await page.route('**/api/v1/workspaces', async (r) => { const res = await r.fetch(); await r.fulfill({ response: res, json: (await res.json()).map((w: object) => ({ ...w, my_role: 'viewer' })) }); });
+  await page.goto('/#/factory');
+  await expect(page.getByTestId('queue-row-F-1')).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByTestId('factory-read-only')).toContainText('Editor role');
+  await expect(page.getByRole('button', { name: 'New work item' })).toHaveCount(0);
+  await expect(page.locator('[data-testid^="queue-start-"], [data-testid^="queue-run_next-"], [data-testid^="queue-queue-"]')).toHaveCount(0);
+  await shot(page, 'viewer-queue');
+  await page.goto('/#/factory/q1');
+  await page.getByTestId('stage-row-setup').click({ timeout: 20_000 });
+  await expect(page.getByTestId('item-setup')).toContainText('needs the Editor role');
+  await expect(page.getByTestId('item-start')).toHaveCount(0);
+  await expect(page.getByTestId('setup-flow')).toHaveCount(0);
+  await expect(page.getByTestId('factory-customize')).toHaveCount(0);
+  await shot(page, 'viewer-setup');
+});
+
+test('Setup of a waiting item: too few worktrees can be raised there; a folder outside Git has no base branch', async ({ page }) => {
+  await setup(page);
+  const patched: any[] = [];
+  page.on('request', (r) => { if (r.method() === 'PATCH') patched.push(r.postDataJSON()); });
+  await page.goto('/#/factory/q1');
+  await page.getByTestId('stage-row-setup').click({ timeout: 20_000 });
+  await expect(page.getByTestId('item-setup')).toContainText('Base branch');
+  const raise = page.getByTestId('factory-raise-worktrees');
+  await expect(raise).toBeVisible();
+  const to = Number(/\d+/.exec(await raise.innerText())![0]);
+  await raise.click();
+  await expect.poll(() => patched).toEqual([{ config: { max_worktrees: to } }]);
+
+  await page.goto('/#/factory/q9');
+  await page.getByTestId('stage-row-setup').click({ timeout: 20_000 });
+  await expect(page.getByTestId('setup-no-git')).toContainText('It is not in Git');
+  await expect(page.getByTestId('item-setup')).not.toContainText('Base branch');
+});
+
+test('a flow whose shortcut is an old key combo says the shortcut is off, and opens where it is changed', async ({ page }) => {
+  await setup(page);
+  await page.route(/\/thread-flows\/presets(\?.*)?$/, async (r) => { const res = await r.fetch(); const b = await res.json(); await r.fulfill({ response: res, json: { ...b, presets: b.presets.map((p: any) => (p.id === 'feature-implementation' ? { ...p, shortcut: 'alt+shift+f' } : p)) } }); });
+  await page.goto('/#/factory/flows');
+  const row = page.getByTestId('flow-row-feature-implementation');
+  await expect(row).toContainText('Shortcut off', { timeout: 20_000 });
+  await expect(row).not.toContainText('alt+shift+f');
+  await row.click();
+  await expect(page.getByTestId('flow-detail')).toContainText('Key combos no longer start a flow');
 });
 
 test('an item’s Setup shows what it changed, and a reset is saved while it waits', async ({ page }) => {

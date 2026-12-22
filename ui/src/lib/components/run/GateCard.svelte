@@ -89,7 +89,7 @@
     {#if effects.length && !readonly}
       <dl class="gc-effects">
         {#each effects as a (a.id)}
-          <div class="gc-effect"><dt>{a.label}</dt><dd dir="auto">{a.effect}</dd></div>
+          <div class="gc-effect"><dt>{a.label.replace(/…$/, '')}</dt><dd dir="auto">{a.effect}</dd></div>
         {/each}
       </dl>
     {/if}

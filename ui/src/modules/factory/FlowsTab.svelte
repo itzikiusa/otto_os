@@ -15,6 +15,7 @@
   import { viewport } from '../../lib/stores/viewport.svelte';
   import FlowDetail from './FlowDetail.svelte';
   import { clonePreset, presetIcon } from './flows/flowModel';
+  import { isCombo } from '../../lib/flowShortcuts';
   import { threadFlows } from './flows/threadFlowsStore.svelte';
   import { formFor } from './setup/newItem.svelte';
   import NewFlowStart from './setup/NewFlowStart.svelte';
@@ -59,7 +60,7 @@
 
 {#snippet row(p: FlowPreset)}
   <SideRow title={p.name} icon={presetIcon(p.icon)} selected={p.id === id} tip={p.description} testid="flow-row-{p.id}" onclick={() => go(p.id)}>
-    {#snippet trailing()}{#if p.shortcut}<span class="ft-key" dir="ltr">{p.shortcut}</span>{/if}{/snippet}
+    {#snippet trailing()}{#if isCombo(p.shortcut)}<span class="ft-off" title="{p.shortcut} no longer starts this flow: key combos were replaced by words like /myflow. Open the flow to set one.">Shortcut off</span>{:else if p.shortcut}<span class="ft-key" dir="ltr">{p.shortcut}</span>{/if}{/snippet}
   </SideRow>
 {/snippet}
 
@@ -103,6 +104,10 @@
   }
   .ft-new {
     flex: none;
+  }
+  .ft-off {
+    font-size: var(--fs-xs);
+    color: var(--warning);
   }
   .ft-key {
     font-family: var(--font-mono);

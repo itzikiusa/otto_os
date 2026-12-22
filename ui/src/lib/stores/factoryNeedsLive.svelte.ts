@@ -25,7 +25,9 @@ export function followFactoryNeeds(workspaceId: string): () => void {
     minIntervalMs: 3_000,
     run: async (signal) => {
       const list = await listFactoryItems(workspaceId, { state: 'active', limit: 500 }, signal);
-      if (!signal?.aborted) factoryNeeds.items = list.items.filter((i) => i.state === 'needs_you').length;
+      if (signal?.aborted) return;
+      factoryNeeds.items = list.items.filter((i) => i.state === 'needs_you').length;
+      factoryNeeds.working = list.items.filter((i) => i.state === 'running' || i.state === 'failing').length;
     },
   });
   const runs = liveQuery({
@@ -46,7 +48,7 @@ export function followFactoryNeeds(workspaceId: string): () => void {
   return () => {
     items.stop();
     runs.stop();
-    factoryNeeds.items = factoryNeeds.runs = 0;
+    factoryNeeds.items = factoryNeeds.runs = factoryNeeds.working = 0;
   };
 }
 

@@ -13,10 +13,11 @@
   import { factorySettings } from './factorySettings.svelte';
   import { factory } from './factoryStore.svelte';
   import { AUTONOMY_LABEL, DEPTH_LABEL } from './factoryModel';
-  import { applyPatch, diffConfig, patchFromChanges, withoutPath } from './flowFields';
+  import { applyPatch, diffConfig, patchFromChanges, withoutPath, withPath } from './flowFields';
   import { roleLabel } from './flows/flowProviders';
   import { threadFlows } from './flows/threadFlowsStore.svelte';
   import ChipList from './setup/ChipList.svelte';
+  import SkillsField from './setup/SkillsField.svelte';
   import CustomizeModal from './setup/CustomizeModal.svelte';
   import FlowPicker from './setup/FlowPicker.svelte';
   import HowItWillRun from './setup/HowItWillRun.svelte';
@@ -119,7 +120,8 @@
   <div class="sv-plan">
     <HowItWillRun title={waits ? 'How it will run' : 'How it runs'} {plan} {when} loading={queued && asked.loading} error={queued ? asked.error : d.config ? null : 'This item has no recorded settings.'} onretry={queued ? asked.retry : undefined}
       {patch} {config} base={queued ? (asked.base?.config ?? null) : null}
-      onreset={queued ? (p) => void saveConfig(withoutPath(patch, p)) : undefined} oncustomize={queued ? () => (customizing = true) : undefined} />
+      onreset={queued ? (p) => void saveConfig(withoutPath(patch, p)) : undefined} oncustomize={queued ? () => (customizing = true) : undefined}
+      onraise={queued && !busy ? (n) => void saveConfig(withPath(patch, 'max_worktrees', n)) : undefined} />
   </div>
   {#if waits && !canEdit}<p class="sv-note">{READ_ONLY}</p>{:else if !queued}<p class="sv-note">These settings were fixed when the run started.{#if d.config_changes?.includes('roles')} Some of its models were picked for this item.{/if}</p>{/if}
 
@@ -127,7 +129,8 @@
     <h3>Where and with what</h3>
     <dl class="sv-facts">
       <div><dt>{d.folder ? 'Folder' : 'Repository'}</dt><dd class="mono" dir="ltr" title={d.folder ?? undefined}>{d.folder ? shortenHomePath(d.folder) : (d.repo_name ?? 'None')}</dd></div>
-      {#if !d.folder}<div><dt>Base branch</dt><dd class="mono" dir="ltr">{d.base_branch ?? 'The current branch'}</dd></div>{/if}
+      {#if d.folder}<div data-testid="setup-no-git"><dt>Where changes go</dt><dd>Straight into the files of this folder. It is not in Git, so there is no branch to go back to.</dd></div>
+      {:else}<div><dt>Base branch</dt><dd class="mono" dir="ltr">{d.base_branch ?? 'The current branch'}</dd></div>{/if}
     </dl>
     {#if d.attachments?.length}
       <div class="sv-line" data-testid="setup-files"><span>Files</span>
@@ -136,7 +139,7 @@
     {/if}
     {#if queued}
       <div class="field"><span class="field-label">Links</span><ChipList values={d.links ?? []} label="Links" placeholder="Paste a link" splitOn={/\s+/} check={(v) => (isHttp(v) ? null : 'A link starts with https:// or http://.')} disabled={busy} onchange={(v) => void save({ links: v })} /></div>
-      <div class="field"><span class="field-label">Skills</span><ChipList values={d.skills ?? []} label="Skills" placeholder="Type a skill name and press Return" disabled={busy} onchange={(v) => void save({ skills: v })} /></div>
+      <div class="field"><span class="field-label">Skills</span><SkillsField values={d.skills ?? []} disabled={busy} testid="setup-skills" onchange={(v) => void save({ skills: v })} /></div>
       <div class="field"><label for="{uid}-i">Instructions for every agent</label><textarea id="{uid}-i" class="input grow" style:--min-rows={3} dir="auto" value={d.instructions ?? ''} disabled={busy} onchange={(e) => void save({ instructions: e.currentTarget.value.trim() })}></textarea></div>
     {:else}
       {#if d.links?.length}<p class="sv-line"><span>Links</span>{#each d.links as l (l)}<button type="button" class="sv-link ellipsis" dir="ltr" onclick={() => void openExternal(l)}>{l}</button>{/each}</p>{/if}

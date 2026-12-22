@@ -11,7 +11,9 @@
   let { item, canEdit }: { item: FactoryItemDetail; canEdit: boolean } = $props();
   let sheet = $state(false);
   const STATE = { open: 'Open', draft: 'Draft', merged: 'Merged', closed: 'Closed' } as const;
-  const ready = $derived(item.stages.find((s) => s.stage === 'review')?.status === 'done' || item.gates.some((g) => g.status === 'open' && g.kind === 'open_pr'));
+  /** The gate above this view opens the same sheet: one way in is enough. */
+  const gated = $derived(item.gates.some((g) => g.status === 'open' && g.kind === 'open_pr'));
+  const ready = $derived(item.stages.find((s) => s.stage === 'review')?.status === 'done' || gated);
 </script>
 
 <div class="ship" data-testid="view-ship">
@@ -27,8 +29,8 @@
       </div>
     </div>
   {:else}
-    <p class="dim">{ready ? 'Review is done. Read what will be sent, then open the pull request.' : 'The pull request can be opened once review is done.'}</p>
-    {#if canEdit}<div><button type="button" class="btn" data-testid="ship-open-sheet" onclick={() => (sheet = true)}>Review pull request…</button></div>{/if}
+    {#if !gated || !canEdit}<p class="dim">{ready ? 'Review is done. Read what will be sent, then open the pull request.' : 'The pull request can be opened once review is done.'}</p>{/if}
+    {#if canEdit && !gated}<div><button type="button" class="btn" data-testid="ship-open-sheet" onclick={() => (sheet = true)}>Review pull request…</button></div>{/if}
   {/if}
   {#if !item.folder}<p class="dim">Otto does not merge. Merge it in your Git host or the Git page.</p>{/if}
 </div>
