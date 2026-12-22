@@ -12,7 +12,7 @@ import { safeJsonParse } from '../safeJson.ts';
 // just because it rendered.
 
 import { api } from '../api/client';
-import type { Connection, ConnectionSection, Id } from '../api/types';
+import type { Connection, ConnectionCheck, ConnectionSection, Id } from '../api/types';
 import { ws } from './workspace.svelte';
 import type { ReadIssue } from '../readIssue';
 import { appLive, type LiveEvent } from '../live';
@@ -42,16 +42,6 @@ export interface ConnCheck {
   serverVersion?: string | null;
   /** Epoch ms of the observation. */
   at: number;
-}
-
-/** `GET /connections/checks`: my own last test per connection, wherever I ran it. */
-interface ServerCheck {
-  connection_id: Id;
-  ok: boolean;
-  message: string;
-  latency_ms?: number;
-  server_version?: string;
-  checked_at: string;
 }
 
 /** Opening the same connection again within this long is not told twice. */
@@ -256,9 +246,9 @@ class ConnectionListStore {
    *  result than the one known here wins, one from before an edit does not. */
   async loadChecks(): Promise<void> {
     const before = new Map(this.revisions);
-    let found: ServerCheck[];
+    let found: ConnectionCheck[];
     try {
-      found = await api.get<ServerCheck[]>('/connections/checks', undefined, { noDedupe: true });
+      found = await api.get<ConnectionCheck[]>('/connections/checks', undefined, { noDedupe: true });
     } catch {
       return; // what is known here stays
     }
