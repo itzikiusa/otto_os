@@ -40,13 +40,18 @@ impl ChangeHook {
 }
 
 /// Activities kept for catching up. Previews are already clipped (10 rows of
-/// 16 cells), so this bounds the log at a few MB; oldest go first.
+/// 16 cells), so this bounds the log at a few MB; the oldest finished go first,
+/// because a running one that is missing reads as lost.
 const ACTIVITY_KEEP: usize = 64;
 
 /// The latest state of the last [`ACTIVITY_KEEP`] agent DB activities, in
 /// memory only: a restart forgets them (and ended whatever was running).
 #[derive(Clone, Default)]
 pub(super) struct ActivityLog(Arc<Mutex<VecDeque<Event>>>);
+
+fn running(ev: &Event) -> bool {
+    matches!(ev, Event::DbMcpActivity { status, .. } if status == "started")
+}
 
 fn activity_id(ev: &Event) -> Option<&str> {
     match ev {
@@ -65,7 +70,8 @@ impl ActivityLog {
             return;
         }
         if log.len() >= ACTIVITY_KEEP {
-            log.pop_front();
+            let oldest = log.iter().position(|e| !running(e)).unwrap_or(0);
+            log.remove(oldest);
         }
         log.push_back(ev);
     }
@@ -138,5 +144,23 @@ mod tests {
         let kept = states(&log, "c1");
         assert_eq!(kept.len(), ACTIVITY_KEEP);
         assert_eq!(kept[0].0, "a1");
+    }
+
+    #[test]
+    fn a_running_activity_outlives_newer_finished_ones_but_not_the_cap() {
+        let log = ActivityLog::default();
+        log.note(activity("slow", "c1", "started"));
+        for i in 0..ACTIVITY_KEEP * 2 {
+            log.note(activity(&format!("a{i}"), "c1", "finished"));
+        }
+        let kept = states(&log, "c1");
+        assert_eq!(kept.len(), ACTIVITY_KEEP);
+        assert_eq!(kept[0], ("slow".into(), "started".into()));
+        for i in 0..ACTIVITY_KEEP {
+            log.note(activity(&format!("r{i}"), "c1", "started"));
+        }
+        let kept = states(&log, "c1");
+        assert_eq!(kept.len(), ACTIVITY_KEEP);
+        assert_eq!(kept[0].0, "r0", "all running: the oldest goes");
     }
 }

@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use otto_core::domain::{User, WorkspaceRole};
+use otto_core::domain::{Capability, Feature, User, WorkspaceRole};
 use otto_core::event::Event;
 use otto_server::ServerCtx;
 use serde_json::{json, Value};
@@ -21,6 +21,7 @@ struct Daemon {
     addr: std::net::SocketAddr,
     http: reqwest::Client,
     root: User,
+    member: User,
     root_tok: String,
     member_tok: String,
     outsider_tok: String,
@@ -77,6 +78,7 @@ impl Daemon {
             addr,
             http: reqwest::Client::new(),
             root,
+            member,
             root_tok,
             member_tok,
             outsider_tok,
@@ -101,6 +103,14 @@ impl Daemon {
 
     async fn root(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
         self.call(&self.root_tok, method, path, body).await
+    }
+
+    /// Let the member's feature check pass, so a read reaches its handler.
+    async fn grant_member(&self, feature: Feature) {
+        otto_state::GrantsRepo::new(self.ctx.pool.clone())
+            .set_grants(&self.member.id, &[(feature, Capability::View)])
+            .await
+            .unwrap();
     }
 
     /// A MySQL profile pointing at a local port nothing listens on.
@@ -299,6 +309,7 @@ async fn a_query_sends_a_history_cue_and_ddl_a_schema_cue_to_its_workspace() {
 #[tokio::test]
 async fn a_connection_test_is_shared_with_the_testers_other_windows_only() {
     let d = Daemon::start().await;
+    d.grant_member(Feature::Connections).await;
     let conn = d.dead_mysql().await;
     let (mut root, mut member, _outsider) = d.sockets().await;
     let (status, res) = d
@@ -318,7 +329,7 @@ async fn a_connection_test_is_shared_with_the_testers_other_windows_only() {
     let (status, theirs) = d
         .call(&d.member_tok, "GET", "/connections/checks", None)
         .await;
-    assert!(status == 403 || theirs == json!([]), "{status} {theirs}");
+    assert_eq!((status, theirs), (200, json!([])));
 
     // An edited profile was never tested.
     let (status, body) = d
@@ -366,7 +377,17 @@ async fn opening_a_connection_outside_a_terminal_stamps_it_for_everyone() {
 #[tokio::test]
 async fn a_page_that_missed_the_finish_can_read_the_activity() {
     let d = Daemon::start().await;
+    d.grant_member(Feature::Database).await;
     let conn = d.dead_mysql().await;
+    // A connection without access rules (from before they existed): what the
+    // member may see is then decided by the activity's workspace alone.
+    sqlx::query(
+        "DELETE FROM resource_access_policies WHERE resource_kind='connection' AND resource_id=?",
+    )
+    .bind(&conn)
+    .execute(&d.ctx.pool)
+    .await
+    .unwrap();
     let activity = |id: &str, ws: &str, status: &str| Event::DbMcpActivity {
         workspace_id: ws.into(),
         connection_id: conn.clone(),
@@ -390,12 +411,13 @@ async fn a_page_that_missed_the_finish_can_read_the_activity() {
     db.note_activity(activity("a2", "another-workspace", "finished"));
     let path = format!("/connections/{conn}/db/mcp-activity");
     let (status, got) = d.call(&d.member_tok, "GET", &path, None).await;
-    if status != 403 {
-        // Same audience as the event: not the other workspace's activity.
-        assert_eq!(got.as_array().unwrap().len(), 1, "{got}");
-    }
+    // Same audience as the event: not the other workspace's activity.
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(got.as_array().unwrap().len(), 1, "{got}");
+    assert_eq!(got[0]["activity_id"], "a1");
     let (status, got) = d.root("GET", &path, None).await;
     assert_eq!(status, 200);
+    assert_eq!(got.as_array().unwrap().len(), 2, "{got}");
     assert_eq!(got[0]["type"], "db_mcp_activity");
     assert_eq!(got[0]["activity_id"], "a1");
     assert_eq!(got[0]["status"], "finished");

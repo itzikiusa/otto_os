@@ -3325,15 +3325,7 @@ impl DbViewerService {
         }
         // Whoever ran it (agent, multi-run, workflow, another tab), and even
         // when it failed part-way: the cached schema may no longer be true.
-        if crate::sql_class::changes_schema(r.config.engine, &req.statement) {
-            self.drop_cached_metadata(&r, conn_id).await;
-            if let Ok(conn) = self.connections.get(conn_id).await {
-                self.changes.fire(DbChange::Schema {
-                    connection_id: conn.id,
-                    workspace_id: conn.workspace_id,
-                });
-            }
-        }
+        self.note_schema_change(&r, conn_id, &req.statement).await;
         result
     }
 

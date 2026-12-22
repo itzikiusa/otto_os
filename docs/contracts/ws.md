@@ -2163,8 +2163,9 @@ computer) shows in every other client without a reload.
   one cue per ~500 ms burst, sent after the burst's last write — and
   `db_schema` after a statement that may have changed a connection's schema
   (`CREATE`/`ALTER`/`DROP`/`RENAME`, also when it failed: a script can fail
-  half-way), with `workspace_id` + the connection's `id`, or neither for a
-  shared connection.
+  half-way), whether run directly or as an approved database change, with
+  `workspace_id` + the connection's `id`, or neither for a shared connection;
+  one cue per connection per ~500 ms burst.
 - `op`: `deleted` for DELETE; `created` for a POST to a collection route (no
   object id in the path); otherwise `updated`.
 - **Ids only** — never names, contents or secrets. `origin` echoes the
