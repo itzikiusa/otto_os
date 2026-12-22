@@ -28,8 +28,9 @@ export type InboxClass = 'needs' | 'failed' | 'done' | 'working' | 'rest';
 export function inboxClass(key: string | null | undefined, unread: boolean, pending = 0): InboxClass {
   if (key === 'needs-you' || pending > 0) return 'needs';
   if (key === 'failed') return 'failed';
-  // `running`: alive but idle — a thread whose agent is done while its
-  // background work runs (taskStop.ts `withBackgroundState`) stays calm, never "Working".
+  // `running`: alive but idle — a thread whose agent is done while a background
+  // command or timer runs (taskStop.ts `withBackgroundState`) stays calm. A
+  // background agent makes the thread "Working" (runtimeAgents.ts).
   if (key === 'working' || key === 'stale') return 'working';
   return unread ? 'done' : 'rest';
 }
