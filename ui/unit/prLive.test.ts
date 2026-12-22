@@ -44,6 +44,27 @@ test('the detail page re-reads checks without a loading state and keeps them on 
   assert.equal(s.checksError, null);
 });
 
+test('Refresh on the detail page asks for the checks after the read that drops what the daemon kept', async () => {
+  const asked: string[] = [];
+  const detail = deferred<boolean>();
+  const s = componentFunctions(git('PrDetail.svelte'), ['loadChecks', 'refreshAll'], {
+    repoId: 'r1', number: 7, disposed: false, pr: { head_sha: 'h', ci_status: 'failure' }, checks: null, checksSeq: 0, checksAt: 0,
+    checksLoading: false, checksError: null, onloaded: undefined, forRow: (p: unknown) => p, loadErrorText: String, toasts: { info() {} },
+    getCachedPrChecks: () => assert.fail('a person asked'), setCachedPrChecks() {}, EMPTY_CHECKS: null,
+    applyPending: () => { asked.push('detail'); return detail.promise; },
+    api: { bg: { get: async (u: string) => { asked.push(u); return { ci: { state: 'success' }, checks: [] }; } } },
+  });
+  s.refreshAll();
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(asked, ['detail']);
+  assert.equal(s.checksLoading, true);
+  detail.resolve(true);
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(asked, ['detail', '/repos/r1/prs/7/checks']);
+  assert.equal(s.checks.ci.state, 'success');
+  assert.equal(s.checksLoading, false);
+});
+
 test('the list asks about running checks first, a few at a time, and every row gets its turn', () => {
   const now = 10_000_000;
   const at = new Map<number, number>();
@@ -67,7 +88,7 @@ test('a list refresh keeps the known check result of the same commit only', () =
 
 /** A PR list on page 1 whose forge answers `answer()` for every check read. */
 function prList(prs: ReturnType<typeof pr>[], answer: () => string) {
-  const asked: string[] = [];
+  const asked: string[] = [], lists: string[] = [];
   const mod = loadSource(git('prChecksCache.ts'), {}); // its own memory of what was asked
   const s = componentFunctions(git('PrList.svelte'), ['refresh', 'loadCi'], {
     repoId: 'r1', refreshing: false, loading: false, error: '', loadRevision: 1, listTok: 'open', PER_PAGE: 50, page: 1, page1Count: prs.length,
@@ -77,11 +98,11 @@ function prList(prs: ReturnType<typeof pr>[], answer: () => string) {
     ciReads: { begin: () => ({ current: true, signal: undefined }) },
     mapLimit: async (rows: unknown[], _n: number, fn: (r: unknown) => Promise<void>) => { for (const r of rows) await fn(r); },
     api: {
-      get: async () => ({ items: prs.map((p) => pr(p.number, null)), has_more: false }),
+      get: async (u: string) => { lists.push(u); return { items: prs.map((p) => pr(p.number, null)), has_more: false }; },
       bg: { get: async (u: string) => { asked.push(u); return { ci: { state: answer() } }; } },
     },
   });
-  return { s, asked, noted: (n: number) => mod.noteChecksAsked(mod.prChecksKey('r1', n, 'h' + n)) };
+  return { s, asked, lists, noted: (n: number) => mod.noteChecksAsked(mod.prChecksKey('r1', n, 'h' + n)) };
 }
 
 test('Refresh asks about every known check result again, past the daemon’s kept answer', async () => {
@@ -89,7 +110,8 @@ test('Refresh asks about every known check result again, past the daemon’s kep
   l.noted(1);
   await l.s.refresh(true);
   await new Promise((r) => setImmediate(r));
-  assert.deepEqual(l.asked, ['/repos/r1/prs/1/checks?fresh=true', '/repos/r1/prs/2/checks?fresh=true']);
+  assert.deepEqual(l.lists, ['/list&fresh=true'], 'the list read drops what the daemon kept, the checks with it');
+  assert.deepEqual(l.asked, ['/repos/r1/prs/1/checks', '/repos/r1/prs/2/checks']);
   assert.deepEqual(Array.from(l.s.prs, (p: any) => p.ci_status), ['failure', 'failure', null]);
 });
 

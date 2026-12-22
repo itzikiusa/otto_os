@@ -225,8 +225,9 @@
       if (page === 1) hasMore = r.has_more;
       lastUpdated = Date.now();
       // Checks finish without the list noticing: ask again about a few rows,
-      // or about every known one when a person asked.
-      void loadCi(manual ? prs.filter((p) => p.state === 'open' && p.ci_status) : ciRecheck(prs, askedAt), true, manual);
+      // or about every known one when a person asked (the `fresh` list read
+      // above dropped the answers the daemon kept, the checks with it).
+      void loadCi(manual ? prs.filter((p) => p.state === 'open' && p.ci_status) : ciRecheck(prs, askedAt), true);
     } catch (e) {
       if (manual && revision === loadRevision) {
         moreError = '';
@@ -391,9 +392,8 @@
     lastRetried = batch.at(-1)?.number ?? 0;
     await loadCi(batch);
   }
-  /** `quiet`: a re-check behind the rows; a failed one keeps what is shown.
-   *  `fresh`: past the answer the daemon keeps. */
-  async function loadCi(batch = ciBatch, quiet = false, fresh = false): Promise<void> {
+  /** `quiet`: a re-check behind the rows; a failed one keeps what is shown. */
+  async function loadCi(batch = ciBatch, quiet = false): Promise<void> {
     if (ciBusy || !batch.length) return;
     const id = repoId;
     const ticket = ciReads.begin();
@@ -406,7 +406,7 @@
           const key = prChecksKey(id, p.number, p.head_sha);
           const cached = !p.ci_status && p.head_sha && getCachedPrChecks(key);
           if (!cached) noteChecksAsked(key);
-          const data = cached || await api.bg.get<PrChecksResp>(`/repos/${id}/prs/${p.number}/checks${fresh ? '?fresh=true' : ''}`, ticket.signal);
+          const data = cached || await api.bg.get<PrChecksResp>(`/repos/${id}/prs/${p.number}/checks`, ticket.signal);
           state = data.ci.state;
         } catch { if (quiet) return; /* else show unavailable count and Retry below */ }
         // A newer list or detail read replaces the row object, invalidating

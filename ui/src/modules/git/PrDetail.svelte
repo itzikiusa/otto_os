@@ -240,13 +240,14 @@
 
   let checksForKey = '', checksLoading = $state(false), checksError = $state<string | null>(null), checksSeq = 0, checksAt = 0;
   const forRow = (p: PrDetail): PrDetail => ({ ...p, ci_status: (checksForKey === `${repoId}#${p.number}@${p.head_sha ?? ''}` ? checks?.ci.state : null) ?? p.ci_status ?? null });
-  async function loadChecks(rid: string, num: number, fresh = false, quiet = false): Promise<void> { // quiet: the poll, behind what is shown
-    const key = `${rid}#${num}@${pr?.head_sha ?? ''}`, hit = !fresh && !quiet ? getCachedPrChecks(key) : null;
+  async function loadChecks(rid: string, num: number, after: Promise<unknown> | false = false, quiet = false): Promise<void> { // after: a person asked; the `fresh` detail read to wait for, which drops the answer the daemon keeps 15 s; quiet: the poll, behind what is shown
+    const key = `${rid}#${num}@${pr?.head_sha ?? ''}`, hit = !after && !quiet ? getCachedPrChecks(key) : null;
     const seq = ++checksSeq; checksAt = Date.now(); if (!quiet) checksError = null;
-    if (hit || (!fresh && !quiet && pr?.ci_status === 'none')) { checks = hit ?? EMPTY_CHECKS; checksLoading = false; if (pr) onloaded?.(forRow(pr)); return; }
+    if (hit || (!after && !quiet && pr?.ci_status === 'none')) { checks = hit ?? EMPTY_CHECKS; checksLoading = false; if (pr) onloaded?.(forRow(pr)); return; }
     if (!quiet) { checksLoading = true; checks = null; }
     try {
-      const c = await api.bg.get<PrChecksResp>(`/repos/${encodeURIComponent(rid)}/prs/${num}/checks${fresh ? '?fresh=true' : ''}`);
+      if (after && (await after, disposed || seq !== checksSeq)) return; // a new head asked by itself
+      const c = await api.bg.get<PrChecksResp>(`/repos/${encodeURIComponent(rid)}/prs/${num}/checks`);
       if (disposed || seq !== checksSeq || rid !== repoId || num !== number) return;
       setCachedPrChecks(key, c); checks = c; checksError = null; if (pr) onloaded?.(forRow(pr));
     } catch (e) { if (!quiet && !disposed && seq === checksSeq && rid === repoId && num === number) checksError = loadErrorText(e); }
@@ -308,8 +309,7 @@
   }
   function refreshAll(): void {
     checks = null; checksError = null;
-    void applyPending(); // drops the cached detail + commits too
-    void loadChecks(repoId, number, true);
+    void loadChecks(repoId, number, applyPending()); // drops the cached detail + commits too
     toasts.info('Refreshing', `PR #${number}`);
   }
 
@@ -658,7 +658,7 @@
 
 {#snippet sideCard()}
   {#if pr && pr.number === number}
-    <PrSideColumn {pr} {checks} {checksLoading} {checksError} onrefreshchecks={() => void loadChecks(repoId, number, true)} {commits} {providerName} {repoId} where={prWhere()} onreviewerschanged={() => { invalidatePr(repoId, number); void load(repoId, number, true); }}
+    <PrSideColumn {pr} {checks} {checksLoading} {checksError} onrefreshchecks={() => void loadChecks(repoId, number, load(repoId, number, true, true))} {commits} {providerName} {repoId} where={prWhere()} onreviewerschanged={() => { invalidatePr(repoId, number); void load(repoId, number, true); }}
       ontimeline={() => selectTab('timeline')} onreview={() => selectTab('review')}
       checkingOut={busy === 'checkout'} oncheckout={() => void checkoutBranch()} onpreview={previewUrls.length > 0 ? openPreview : undefined} />
   {/if}
