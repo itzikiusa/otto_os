@@ -108,17 +108,22 @@ pub fn awaits_approval(rows: &[String]) -> bool {
     let (mut list_footer, mut listed) = (false, 0);
     // The yes / no answers on the three rows below the current one.
     let mut below: [Option<Answer>; 3] = [None; 3];
-    for line in rows
+    // A rule below the current row: the lower edge of a composer, perhaps.
+    let mut rule_below = false;
+    for (i, line) in rows
         .iter()
+        .enumerate()
         .rev()
-        .map(|r| strip_border(r))
-        .filter(|r| !r.is_empty())
+        .map(|(i, r)| (i, strip_border(r)))
+        .filter(|(_, r)| !r.is_empty())
         .take(16)
     {
         let has = |needle| contains_ascii_icase(line.as_bytes(), needle);
-        if has(b"? for shortcuts") || has(b"esc to interrupt") || is_empty_composer(line) {
+        let in_rules = rule_below && i > 0 && is_rule(&rows[i - 1]);
+        if has(b"? for shortcuts") || has(b"esc to interrupt") || is_composer(line, in_rules) {
             break;
         }
+        rule_below |= is_rule(line);
         confirm |= has(b"enter to confirm") || has(b"enter to select");
         cancel |= has(b"esc to cancel") || has(b"esc to go back");
         let option = line.trim_start_matches(['❯', '›', '>', '▶']).trim_start();
@@ -167,11 +172,21 @@ fn strip_border(row: &str) -> &str {
     row.strip_prefix('┃').unwrap_or(row).trim()
 }
 
-/// A composer with nothing typed: a bare prompt (`>` is agy's), in Grok's case
-/// inside its box (`│ ❯   │`).
-fn is_empty_composer(line: &str) -> bool {
-    let inner = line.trim_matches(|c: char| c == '│' || c.is_whitespace());
-    matches!(inner, "›" | "❯" | ">")
+/// The first row of the live composer, whether or not it holds a draft: a bare
+/// prompt, any prompt between two rules (agy, Claude, Codex; `in_rules`), or
+/// Grok's box (`│ ❯ …   │`). A dialog's selected row has its question above it,
+/// not a rule.
+fn is_composer(line: &str, in_rules: bool) -> bool {
+    matches!(line, "›" | "❯" | ">")
+        || (in_rules && line.starts_with(['›', '❯', '>']))
+        || line
+            .strip_prefix('│')
+            .is_some_and(|inner| inner.trim_start().starts_with('❯'))
+}
+
+/// A horizontal rule; one with a label in it still starts as a line.
+fn is_rule(row: &str) -> bool {
+    row.trim_start().starts_with("───")
 }
 
 /// `1. Red` / `1) Red`.

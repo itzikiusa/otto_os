@@ -90,6 +90,54 @@ fn replies_and_prose_that_look_like_a_dialog_do_not_wait() {
     assert!(!w(&["Enter:submit", "1 (○) Red", "2 (○) Blue"]));
 }
 
+// A draft in the live composer must not bring back the conversation above it.
+
+#[test]
+fn a_grok_draft_does_not_wait() {
+    let w = |l: &[&str]| awaits_approval(&l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert!(!w(&[
+        "❯ Yes, do it                      8:01 AM",
+        "No changes were needed.           8:01 AM",
+        "Worked for 2.0s",
+        "╭──────────────────────╮",
+        "│ ❯ now run the tests  │",
+        "╰──── Grok 4.7 (medium) ─╯",
+        "Shift+Tab:mode  │  Ctrl+x:shortcuts",
+    ]));
+}
+
+#[test]
+fn an_agy_draft_does_not_wait() {
+    let w = |l: &[&str]| awaits_approval(&l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    let rule = "────────────────────────";
+    // Working: the footer is not "? for shortcuts" then.
+    let agy = |draft: &[&str]| {
+        let mut rows = vec!["> Yes, do it", "  No changes were needed.", rule];
+        rows.extend(draft);
+        rows.extend([rule, "esc to cancel          auto · Gemini Neon · high"]);
+        w(&rows)
+    };
+    assert!(!agy(&["> now run the tests"]));
+    assert!(!agy(&["> now run the tests", "  and the linter"]));
+    // A draft that itself reads like the two answers.
+    assert!(!agy(&["> yes, ship it", "  no need to wait"]));
+}
+
+#[test]
+fn a_claude_draft_does_not_wait() {
+    let w = |l: &[&str]| awaits_approval(&l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    let rule = "────────────────────────";
+    // The draft is the "yes", the reply above it the "no".
+    assert!(!w(&[
+        "  No tests failed.",
+        "✻ Brewed for 0s · done 7:49 AM",
+        rule,
+        "❯ yes, ship it",
+        rule,
+        "-- INSERT -- ⏸ manual mode on",
+    ]));
+}
+
 #[test]
 fn grok_approval_rows_wait_only_in_a_live_dialog() {
     let w = |l: &[&str]| awaits_approval(&l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
