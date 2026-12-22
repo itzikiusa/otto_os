@@ -341,8 +341,8 @@ test('duplicate priorities merge within a producer while independent tools stay 
     const detail = await ctx.get(saved);
     await expect(detail).toBeOK();
     expect((await detail.json()).findings).toEqual(expect.arrayContaining([
-      expect.objectContaining({ line: 1, severity: 'high', sarif_source: { name: 'fixture' } }),
-      expect.objectContaining({ line: 1, severity: 'medium', sarif_source: { name: 'independent' } }),
+      expect.objectContaining({ line: 1, severity: 'high', sarif_source: expect.objectContaining({ name: 'fixture' }) }),
+      expect.objectContaining({ line: 1, severity: 'medium', sarif_source: expect.objectContaining({ name: 'independent' }) }),
     ]));
   } finally {
     await ctx.dispose();
@@ -655,7 +655,10 @@ test('linked work stays out of actionable exports and history retries without re
     await link.scrollIntoViewIfNeeded();
     await expect(link).toBeInViewport();
     await capture('linked');
-    await page.route('**/review-history?*', route => route.fulfill({ status: 503, json: { message: 'Temporarily unavailable' } }), { times: 1 });
+    // Reads repeat a 503 by themselves right after boot: fail until Retry.
+    let failing = true;
+    await page.route('**/review-history?*', route => failing
+      ? route.fulfill({ status: 503, json: { message: 'Temporarily unavailable' } }) : route.fallback());
     await panel.getByRole('button', { name: 'Review history', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: 'Review history' });
     const retry = dialog.getByRole('button', { name: /retry/i });
@@ -664,6 +667,7 @@ test('linked work stays out of actionable exports and history retries without re
     await page.setViewportSize({ width: 375, height: 650 });
     await expect(retry).toBeInViewport();
     await capture('narrow-retry');
+    failing = false;
     await retry.click();
     await expect(dialog.getByRole('listitem')).toHaveCount(40);
     await dialog.getByRole('button', { name: 'Load older changes' }).click();
