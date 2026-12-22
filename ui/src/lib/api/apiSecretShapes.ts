@@ -44,35 +44,72 @@ function sameKey(a: string, b: string): boolean {
   return a.toLowerCase() === b.toLowerCase();
 }
 
+/** A credential a tab was stored without: which one, never its value. */
+export interface LostCredential {
+  in: 'auth' | 'headers' | 'query';
+  key: string;
+}
+
 /** Copy of `d` safe to write to localStorage: every PLAINTEXT secret (auth
  *  secret members, credential-carrying header/query rows) is replaced by the
  *  saved request's stored form (its Keychain marker / its own row value) when
  *  the tab belongs to one, else by ''. Keychain markers and `{{var}}`
  *  references are kept. Secrets typed into a tab therefore never reach disk
- *  outside the Keychain — they just don't survive a relaunch. */
-export function stripSecretsForStorage<T extends SecretBearing>(d: T, saved?: SecretBearing): T {
+ *  outside the Keychain — they just don't survive a relaunch.
+ *  `sameVersion` false: `saved` is not the version the tab was loaded from, so
+ *  only a value the two share is written. `lost` lists what became ''. */
+export function stripSecretsForStorage<T extends SecretBearing>(
+  d: T,
+  saved?: SecretBearing,
+  sameVersion = true,
+): T & { lost: LostCredential[] } {
+  const lost: LostCredential[] = [];
+  const storable = (where: LostCredential['in'], key: string, value: string, stored: unknown): unknown => {
+    if (stored !== undefined && (sameVersion || stored === value)) return stored;
+    lost.push({ in: where, key });
+    return '';
+  };
   const auth = { ...d.auth } as Record<string, unknown>;
   const savedAuth = (saved?.auth ?? { type: 'none' }) as Record<string, unknown>;
   for (const m of SECRET_MEMBERS[d.auth.type] ?? []) {
     const v = auth[m];
     if (typeof v === 'string' && v !== '' && !isPlaceholder(v)) {
-      auth[m] = savedAuth.type === d.auth.type && savedAuth[m] !== undefined ? savedAuth[m] : '';
+      auth[m] = storable('auth', m, v, savedAuth.type === d.auth.type ? savedAuth[m] : undefined);
     }
   }
-  const rows = (list: ApiKeyVal[], savedRows: ApiKeyVal[] | undefined): ApiKeyVal[] =>
-    list.map((r) => {
+  const rows = (where: 'headers' | 'query'): ApiKeyVal[] =>
+    d[where].map((r) => {
       if (!sensitiveKey(r.key) || r.value === '' || isPlaceholder(r.value)) return r;
       // The saved request's own row (already persisted daemon-side) is the
       // only form written; an unsaved credential is not.
-      const stored = savedRows?.find((s) => sameKey(s.key, r.key));
-      return { ...r, value: stored ? stored.value : '' };
+      const stored = saved?.[where].find((s) => sameKey(s.key, r.key));
+      return { ...r, value: storable(where, r.key, r.value, stored?.value) as string };
     });
-  return {
-    ...d,
-    auth: auth as unknown as ApiAuth,
-    headers: rows(d.headers, saved?.headers),
-    query: rows(d.query, saved?.query),
-  };
+  return { ...d, auth: auth as unknown as ApiAuth, headers: rows('headers'), query: rows('query'), lost };
+}
+
+/** Those of `lost` that are still blank in `d` (not typed again, not removed). */
+export function stillLost(d: SecretBearing, lost: readonly LostCredential[]): LostCredential[] {
+  return lost.filter(({ in: where, key }) => (where === 'auth'
+    ? (d.auth as unknown as Record<string, unknown>)[key] === ''
+    : d[where].some((r) => r.value === '' && sameKey(r.key, key))));
+}
+
+/** `d` with its `lost` credentials taken from `saved`, the version it came from. */
+export function refillCredentials<T extends SecretBearing>(d: T, lost: readonly LostCredential[], saved: SecretBearing): T {
+  const missing = stillLost(d, lost);
+  const isMissing = (where: LostCredential['in'], key: string) => missing.some((l) => l.in === where && sameKey(l.key, key));
+  const auth = { ...d.auth } as Record<string, unknown>;
+  if (saved.auth.type === d.auth.type) {
+    const savedAuth = saved.auth as unknown as Record<string, unknown>;
+    for (const m of Object.keys(auth)) if (isMissing('auth', m)) auth[m] = savedAuth[m] ?? '';
+  }
+  const rows = (where: 'headers' | 'query'): ApiKeyVal[] =>
+    d[where].map((r) => {
+      if (r.value !== '' || !isMissing(where, r.key)) return r;
+      return { ...r, value: saved[where].find((s) => sameKey(s.key, r.key))?.value ?? '' };
+    });
+  return { ...d, auth: auth as unknown as ApiAuth, headers: rows('headers'), query: rows('query') };
 }
 
 /** Undo the daemon's history masking for a replay: a `***` secret member or

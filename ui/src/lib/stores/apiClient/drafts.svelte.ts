@@ -8,11 +8,11 @@ import { safeJsonParse, safeJsonParseObject } from '../../safeJson.ts';
 import { api } from '../../api/client';
 import { toasts } from '../../toast.svelte';
 import { loadErrorText } from '../../loadError';
-import { forDuplicate, unmaskHistory } from '../../api/apiSecretShapes';
+import { forDuplicate, stillLost, unmaskHistory } from '../../api/apiSecretShapes';
 import type { ApiHistoryEntry, ApiKeyVal, ApiRequest, ExecuteApiReq, Id, UpsertApiRequestReq } from '../../api/types';
 import type { ApiClientStore } from '../apiClient.svelte';
 import {
-  blankDraft, defaultSettings, draftToExtras, extrasToDraft, FULL_REQUESTS_MAX, hasDraftInput, historyResponse, requestItem, type ApiDraft,
+  blankDraft, defaultSettings, draftToExtras, extrasToDraft, FULL_REQUESTS_MAX, hasDraftInput, historyResponse, requestItem, SECRET_LABELS, type ApiDraft,
 } from './model';
 import { authKey, contentEdited, editedSince, isNewer, rowDraft, rowUpsert, sameContent, savedBase } from './revisions';
 import { confirmer } from '../../confirm.svelte';
@@ -174,7 +174,11 @@ export class ApiDrafts {
    *  may have been the echo, so the next one can be news. */
   storeOwnWrite(row: ApiRequest, echoKey: string, queued: boolean): void {
     if (!this.takeHeard(row.id) && !queued) this.recordOwnRequestWrite(echoKey);
+    // Storing the reply discards a read under way, which may have seen a version
+    // after ours: read again.
+    const base = this.refreshing.has(row.id) ? this.host.base() : null;
     this.upsertRequest(row, true);
+    if (base) void this.fetchChangedRequestBody(base, row.id, () => {});
   }
 
   /** Change events were lost: the lists, and through them the open tabs, learn
@@ -218,6 +222,11 @@ export class ApiDrafts {
     if (this.writing.has(d.tabId)) return false;
     const saved = d.requestId ? this.host.fullRequests.get(d.requestId) : undefined;
     return !!saved && !!d.base && saved.updated_at !== d.base.version;
+  }
+
+  /** Names of the credentials `d` came back from a reload without, still blank. */
+  lostCredentials(d: ApiDraft): string[] {
+    return stillLost(d, d.lostCredentials ?? []).map((l) => (l.in === 'auth' ? SECRET_LABELS[l.key] ?? l.key : l.key));
   }
 
   /** The saved row as it is now, past every cache; null (with a toast) when it
@@ -289,6 +298,11 @@ export class ApiDrafts {
     const d = this.host.draft;
     const issue = this.host.replayIssue(d);
     if (issue) { toasts.error('Incomplete request', issue); return null; }
+    if (d.requestId && !this.host.fullRequests.has(d.requestId) && this.lostCredentials(d).length) {
+      // The saved request fills them in again once it is read.
+      if (!(await this.ensureRequest(d.requestId)) || this.host.draft.tabId !== d.tabId) return null;
+      return this.saveDraft(name, collectionId);
+    }
     const wid = this.host.wsId(), tabId = d.tabId;
     // ⌘S remains usable during a PATCH. Serialize this tab's snapshots, so
     // the daemon writes them in edit order, including after a tab switch.
@@ -367,6 +381,7 @@ export class ApiDrafts {
         if (!mine) {
           if (!current.base || !contentEdited(current, current.base)) this.host.tabSet.showRow(tabId, saved, name);
         } else this.host.tabSet.tabs[index] = { ...current, requestId: saved.id, base: savedBase(saved), name,
+          lostCredentials: undefined,
           auth: JSON.stringify(current.auth) === submittedAuth ? {...saved.auth} : current.auth };
         this.host.tabSet.persist();
       }
@@ -419,10 +434,13 @@ export class ApiDrafts {
         break;
       }
       if (clash) {
+        const blank = this.lostCredentials(d).length
+          ? ' Credential values this tab lost in a reload are saved blank.'
+          : '';
         const { value } = await confirmer.choose(
-          base
+          (base
             ? 'This request was saved elsewhere after you opened it. Loading the newer version discards your unsaved edits in this tab; keeping yours replaces the newer version.'
-            : 'This tab differs from the saved request, which may be newer. Loading the saved version discards what this tab has; keeping yours replaces the saved version.',
+            : 'This tab differs from the saved request, which may be newer. Loading the saved version discards what this tab has; keeping yours replaces the saved version.') + blank,
           {
             title: 'Changed elsewhere',
             options: [

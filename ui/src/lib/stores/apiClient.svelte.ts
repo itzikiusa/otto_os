@@ -786,6 +786,7 @@ export class ApiClientStore {
   patchRequest(id: Id, patch: { name?: string; collection_id?: Id | null }): Promise<ApiRequest | null> { return this.drafts.patchRequest(id, patch); }
   isDirty(d: ApiDraft, intent?: 'discard'): boolean { return this.drafts.isDirty(d, intent); }
   changedElsewhere(d: ApiDraft): boolean { return this.drafts.changedElsewhere(d); }
+  lostCredentials(d: ApiDraft): string[] { return this.drafts.lostCredentials(d); }
   loadNewerVersion(): Promise<void> { return this.drafts.loadNewerVersion(); }
   loadHistoryIntoDraft(h: ApiHistoryEntry): Promise<void> { return this.drafts.loadHistoryIntoDraft(h); }
   recordedHistoryEnv(tabId: string | null | undefined = this.draft?.tabId): Id | null { return this.drafts.recordedHistoryEnv(tabId); }

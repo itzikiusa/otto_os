@@ -6,6 +6,7 @@
 
 import type { ApiAuth, ApiKeyVal, ApiRequest, UpsertApiRequestReq } from '../../api/types';
 import { draftToExtras, extrasToDraft, type ApiDraft, type SavedBase } from './model';
+import { refillCredentials } from '../../api/apiSecretShapes';
 import { newId } from '../../id';
 
 /** Reason marker for clean saved requests whose >200 KB body was omitted from
@@ -107,6 +108,11 @@ const nameEdited = (d: ApiDraft, base: SavedBase) => d.name.trim() !== '' && d.n
 export function editedSince(d: ApiDraft, base: SavedBase): boolean {
   return nameEdited(d, base) || contentEdited(d, base);
 }
+/** `base` for an untouched tab stored without its credentials: such a tab still
+ *  counts as untouched when it is restored. */
+export function baseWithout(stored: ApiDraft, base: SavedBase): SavedBase {
+  return { ...base, rest: restKey(stored), auth: hash(authKey(stored.auth)) };
+}
 /** Two versions that differ in name or place at most. */
 export function sameContent(a: SavedBase, b: SavedBase): boolean {
   return a.rest === b.rest && a.auth === b.auth && a.body === b.body && a.bodyLength === b.bodyLength;
@@ -119,8 +125,12 @@ export function sameContent(a: SavedBase, b: SavedBase): boolean {
  *  Returns `tab` itself when nothing changes. */
 export function followRow(tab: ApiDraft, row: ApiRequest, next: SavedBase = savedBase(row)): ApiDraft {
   const base = tab.base;
-  const kept = bodyPending(tab) ? { ...tab, body: row.body, historyReplay: undefined } : tab;
-  if (base?.version === next.version) return kept;
+  const sameVersion = base?.version === next.version;
+  let kept = bodyPending(tab) ? { ...tab, body: row.body, historyReplay: undefined } : tab;
+  if (tab.lostCredentials && base && (sameVersion || sameContent(base, next))) {
+    kept = { ...refillCredentials(kept, tab.lostCredentials, row), lostCredentials: undefined };
+  }
+  if (sameVersion) return kept === tab ? tab : { ...kept, base: next };
   if (base && !editedSince(tab, base)) return { ...rowDraft(row), tabId: tab.tabId };
   if (!editedSince(kept, next)) return { ...kept, base: next, name: row.name };
   if (!base || !sameContent(base, next)) return kept;

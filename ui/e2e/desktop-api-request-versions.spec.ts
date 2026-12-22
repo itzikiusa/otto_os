@@ -200,6 +200,36 @@ test('an edited tab restored by a reload still asks before it replaces the newer
   await close();
 });
 
+test('an edited tab restored by a reload has no credentials of the newer version, and says so', async ({ browser }) => {
+  const key = (value: string) => ({ headers: [{ key: 'X-Api-Key', value, enabled: true }] });
+  await savedElsewhere(key('first-key'));
+  const { page, close } = await openWindow(browser);
+  await url(page).fill(MINE);
+  await savedElsewhere(key('second-key'));
+  await expect(notice(page)).toBeVisible();
+  await expect(notice(page)).not.toContainText('X-Api-Key');
+  await page.reload();
+  await expect(url(page)).toHaveValue(MINE, { timeout: 60_000 });
+  await expect(notice(page)).toContainText('Enter them again: X-Api-Key');
+  if (SHOTS) await page.screenshot({ path: `${SHOTS}/api-lost-credential.png` });
+  expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toMatch(/(first|second)-key/);
+  await page.getByRole('tab', { name: /^Headers/ }).click();
+  await expect(page.locator('.kv-row .kv-val').first()).toHaveValue('');
+  await page.locator('.kv-row .kv-val').first().fill('typed');
+  await expect(notice(page)).not.toContainText('X-Api-Key');
+  await close();
+});
+
+test('a background tab that follows a newer version leaves the URL being typed alone', async ({ browser }) => {
+  const { page, close } = await openWindow(browser);
+  await page.getByRole('button', { name: 'New request tab' }).click();
+  await url(page).fill('https://example.com/typing?a');
+  await savedElsewhere({ url: NEWER, method: 'PUT' });
+  await expect(page.locator('.req-tab', { hasText: 'Orders' })).toContainText('PUT');
+  await expect(url(page)).toHaveValue('https://example.com/typing?a');
+  await close();
+});
+
 test('a rename elsewhere is kept by a save here, without a question', async ({ browser }) => {
   const { page, close } = await openWindow(browser);
   await url(page).fill(MINE);

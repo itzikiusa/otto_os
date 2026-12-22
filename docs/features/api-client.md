@@ -204,6 +204,9 @@ API) while it is open here:
   after a reload, and after the connection to Otto was down.
 - A tab with edits keeps them and shows *This request was changed elsewhere*
   with **Load newer version** (asks before it discards your edits).
+- After a reload, an edited tab never takes a credential (a header, query or auth
+  secret) from a version it was not loaded from: the value is blank and the
+  notice names it, so you can enter it again.
 - **Save** then asks: **Keep my version** replaces the newer one, **Discard my
   edits & load newer** drops yours, **Cancel** changes nothing.
 - A rename or move elsewhere raises no question; a save here keeps the new name

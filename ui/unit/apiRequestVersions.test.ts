@@ -495,6 +495,189 @@ test('a change read while a save was on its way still arrives', async () => {
   assert.equal(w.v.draft.body, 'theirs');
 });
 
+test('a change whose read a save here overtook is read again', async () => {
+  for (const write of ['save', 'rename']) {
+    const d = daemon();
+    d.seed('r1');
+    const w = await openWith(d, 'r1');
+    if (write === 'save') w.type({ body: 'mine' });
+    const { patch, get } = d.api;
+    let release = () => {};
+    d.api.patch = async (url: string, body: any) => {
+      const saved = await patch(url, body);
+      d.change('r1', { body: 'theirs' });
+      d.api.get = async (u: string) => {
+        d.api.get = get;
+        const row = await get(u);
+        await new Promise<void>((r) => { release = r; });
+        return row;
+      };
+      // The read of "theirs" is still under way when this reply arrives.
+      w.v.noteClientChanged({ workspace_id: WS, kind: 'request', id: 'r1', deleted: false });
+      void w.v.flushClientChanges();
+      await settle();
+      return saved;
+    };
+    await (write === 'save' ? w.save() : w.v.patchRequest('r1', { name: 'Renamed' }));
+    release();
+    await settle();
+    assert.equal(w.v.draft.body, 'theirs', write);
+    assert.equal(w.v.isDirty(w.v.draft), false, write);
+  }
+});
+
+const key = (value: string) => ({ key: 'X-Api-Key', value, enabled: true });
+
+test('an edited tab never comes back from a reload with a newer version’s credentials', async () => {
+  const d = daemon();
+  d.seed('r1', { headers: [key('v1key')], query: [{ key: 'access_token', value: 'v1query', enabled: true }] });
+  let w = await openWith(d, 'r1');
+  w.type({ url: 'https://api.test/mine' });
+  d.change('r1', { headers: [key('v2key')], query: [{ key: 'access_token', value: 'v2query', enabled: true }] });
+  await w.told('r1');
+  assert.equal(w.v.draft.headers[0].value, 'v1key');
+  assert.deepEqual([...w.v.lostCredentials(w.v.draft)], [], 'nothing is lost before a reload');
+  for (let i = 0; i < 2; i++) {
+    w.v.tabSet.draft = { ...w.v.draft }; // rewritten to storage
+    w = await reload(d, w);
+    assert.doesNotMatch([...w.disk.values()].join(), /v[12](key|query)/, 'no credential in storage');
+    assert.deepEqual([w.v.draft.url, w.v.draft.headers[0].value, w.v.draft.query[0].value], ['https://api.test/mine', '', '']);
+    assert.deepEqual([...w.v.lostCredentials(w.v.draft)], ['X-Api-Key', 'access_token']);
+    assert.equal(w.v.changedElsewhere(w.v.draft), true);
+  }
+  // Keeping this version says that the blank ones go with it.
+  w.answers.push(null);
+  await w.save();
+  assert.match(w.dialogs[0].message, /credential/i);
+  // Typed again, there is nothing left to say.
+  w.type({ headers: [key('typed')], query: [] });
+  assert.deepEqual([...w.v.lostCredentials(w.v.draft)], []);
+  w.answers.push('overwrite');
+  await w.save();
+  assert.doesNotMatch(w.dialogs[1].message, /credential/i);
+  assert.equal(d.rows.get('r1').headers[0].value, 'typed');
+});
+
+test('credentials the newer version did not change stay in the tab', async () => {
+  const d = daemon();
+  d.seed('r1', { headers: [key('same')] });
+  let w = await openWith(d, 'r1');
+  w.type({ url: 'https://api.test/mine' });
+  d.change('r1', { body: 'theirs' });
+  await w.told('r1');
+  w.v.tabSet.draft = { ...w.v.draft };
+  w = await reload(d, w);
+  assert.equal(w.v.draft.headers[0].value, 'same');
+  assert.deepEqual([...w.v.lostCredentials(w.v.draft)], []);
+});
+
+test('a tab with no remembered version does not take credentials from the saved request either', async () => {
+  const d = daemon();
+  d.seed('r1', { headers: [key('v1key')] });
+  let w = await openWith(d, 'r1');
+  w.v.draft = { ...w.v.draft, base: undefined, url: 'https://api.test/mine' };
+  d.change('r1', { headers: [key('v2key')] });
+  await w.told('r1');
+  w = await reload(d, w);
+  assert.equal(w.v.draft.headers[0].value, '');
+  assert.deepEqual([...w.v.lostCredentials(w.v.draft)], ['X-Api-Key']);
+});
+
+test('an auth secret typed over an older version is blank after a reload, not the newer one', async () => {
+  const d = daemon();
+  d.seed('r1', { auth: { type: 'bearer', token: { $secret: 'v1' } } });
+  let w = await openWith(d, 'r1');
+  w.type({ auth: { type: 'bearer', token: 'typed' } });
+  d.change('r1', { auth: { type: 'bearer', token: { $secret: 'v2' } } });
+  await w.told('r1');
+  w = await reload(d, w);
+  assert.equal(w.v.draft.auth.token, '');
+  assert.deepEqual([...w.v.lostCredentials(w.v.draft)], ['bearer token']);
+});
+
+test('a tab written before its saved request was read back is whole again once it is', async () => {
+  for (const change of [null, { headers: [key('v2key')], body: 'theirs' }]) {
+    for (const typed of [false, true]) {
+      const d = daemon();
+      d.seed('r1', { headers: [key('v1key')] });
+      let w = await openWith(d, 'r1');
+      if (typed) w.type({ url: 'https://api.test/mine' });
+      w.v.fullRequests = new Map(); // as between a restore and the first read
+      w.v.tabSet.draft = { ...w.v.draft };
+      w.v.tabSet.flush();
+      if (change) d.change('r1', change);
+      w = await reload(d, w);
+      const at = JSON.stringify({ change: !!change, typed });
+      assert.equal(w.v.isDirty(w.v.draft), typed, at);
+      assert.equal(w.v.draft.headers[0].value, !change ? 'v1key' : typed ? '' : 'v2key', at);
+      assert.equal(w.v.lostCredentials(w.v.draft).length, change && typed ? 1 : 0, at);
+      assert.equal(w.v.draft.url, typed ? 'https://api.test/mine' : 'https://api.test/v1', at);
+    }
+  }
+});
+
+test('Save right after a reload does not write credentials blank that are only not read back yet', async () => {
+  const d = daemon();
+  d.seed('r1', { headers: [key('v1key')] });
+  let w = await openWith(d, 'r1');
+  w.type({ body: 'mine' });
+  w.v.fullRequests = new Map();
+  w.v.tabSet.draft = { ...w.v.draft };
+  w.v.tabSet.flush();
+  w = open(d, w.disk);
+  const { get } = d.api;
+  let release = () => {};
+  d.api.get = async (url: string) => {
+    if (url.endsWith('/requests/r1')) await new Promise<void>((r) => { release = r; });
+    return get(url);
+  };
+  await w.v.loadAll();
+  assert.equal(w.v.draft.headers[0].value, '');
+  const saving = w.save();
+  await settle();
+  release();
+  await saving;
+  assert.deepEqual([d.rows.get('r1').headers[0].value, d.rows.get('r1').body], ['v1key', 'mine']);
+  assert.equal(w.dialogs.length, 0);
+});
+
+test('the URL field is reset by a new version of the tab in front, not of one behind it', async () => {
+  const d = daemon();
+  d.seed('r1'); d.seed('r2');
+  const w = await openWith(d, 'r1', 'r2');
+  const before = w.v.tabSet.loads;
+  d.change('r1', { url: 'https://api.test/v2' });
+  await w.told('r1');
+  assert.equal(w.v.tabs.find((t: any) => t.requestId === 'r1').url, 'https://api.test/v2');
+  d.change('r2', { name: 'Renamed' });
+  await w.told('r2');
+  assert.equal(w.v.tabSet.loads, before, 'neither changed the URL in front');
+  d.change('r2', { url: 'https://api.test/v2' });
+  await w.told('r2');
+  assert.equal(w.v.tabSet.loads, before + 1);
+});
+
+test('a save, and a rename, give up on a request that keeps changing, and write nothing', async () => {
+  for (const write of ['save', 'rename']) {
+    const d = daemon();
+    d.seed('r1');
+    const w = await openWith(d, 'r1');
+    if (write === 'save') w.type({ body: 'mine' });
+    const patch = d.api.patch;
+    let tries = 0;
+    d.api.patch = async (url: string, body: any) => {
+      d.change('r1', { name: `Renamed ${++tries}` });
+      return patch(url, body);
+    };
+    assert.equal(await (write === 'save' ? w.save() : w.v.patchRequest('r1', { collection_id: 'c9' })), null);
+    assert.equal(tries, 5, write);
+    assert.equal(d.writes.length, 0);
+    assert.equal(w.dialogs.length, 0);
+    assert.deepEqual(w.toasts, ['Couldn’t save the request: It keeps changing elsewhere. Try again.']);
+    assert.equal(w.v.draft.body, write === 'save' ? 'mine' : '{"v":1}');
+  }
+});
+
 test('rename and move from the tree apply to the newest version, not the cached one', async () => {
   const d = daemon();
   d.seed('r1');
