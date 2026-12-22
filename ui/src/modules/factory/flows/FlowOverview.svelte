@@ -166,7 +166,8 @@
   .stats button, .attention, .entry, .text-link { appearance: none; background: transparent; color: inherit; border: 0; font: inherit; cursor: pointer; text-align: start; padding: 8px; border-radius: var(--radius-s); }
   .stats button { display: grid; min-inline-size: 0; gap: 2px; color: var(--text-dim); font-size: var(--fs-xs); }
   .stats button:hover, .entry:hover { background: var(--hover); }
-  .stats strong { font-size: var(--fs-xl); font-weight: 600; color: var(--text); }
+  /* One line: a count that wraps as it grows would push the workers' rows down. */
+  .stats strong { font-size: var(--fs-xl); font-weight: 600; color: var(--text); white-space: nowrap; }
   .stats i { block-size: 3px; border-radius: var(--radius-s); background: var(--separator); margin-block-start: 4px; overflow: hidden; }
   .stats i::before { content: ''; display: block; inline-size: var(--portion); block-size: 100%; background: var(--accent-solid); }
   .split { display: grid; grid-template-columns: minmax(0, 1.8fr) minmax(196px, 1fr); align-items: start; gap: 16px; }
