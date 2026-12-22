@@ -70,7 +70,8 @@ impl ChildFamily {
     }
 }
 
-/// The longest pause between two searches for a child's missing transcript.
+/// The longest pause between two searches for a child's missing transcript, and
+/// how long a Codex child without one counts.
 const LOOK_MAX: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Default)]
@@ -257,6 +258,12 @@ impl ChildWatch {
         &self.parent
     }
 
+    /// The next [`Self::poll`] looks for every missing transcript, also one it
+    /// has just looked for.
+    pub fn look_again(&mut self) {
+        self.children.values_mut().for_each(|c| c.look = None);
+    }
+
     /// How many children are working at `now`. Blocking.
     pub fn poll(&mut self, now: SystemTime) -> usize {
         match self.family {
@@ -370,6 +377,12 @@ impl ChildWatch {
             child.touched = child.touched.max(mtime);
         }
         if child.path.is_none() {
+            // Codex names a child a moment before that writes anything, and
+            // keeps no record of it: the time in its id stands in.
+            if family == ChildFamily::Codex {
+                let began = thread_began(id).map(SystemTime::from);
+                child.touched = began.filter(|t| now < *t + LOOK_MAX);
+            }
             // Codex and Grok: the search lists whole folders.
             if matches!(family, ChildFamily::Codex | ChildFamily::Grok) {
                 let (at, wait) = child.look.unwrap_or((now, Duration::from_secs(1)));
@@ -598,15 +611,18 @@ fn teammate_name(parent: &Path, id: &str) -> Option<String> {
     read_json(&path)?["name"].as_str().map(str::to_string)
 }
 
-/// <sessions>/YYYY/MM/DD/rollout-<time>-<id>.jsonl. A thread id is a UUIDv7:
-/// its first 48 bits are the time the thread began, and the folder is that day
-/// in local time.
+/// A Codex thread id is a UUIDv7: its first 48 bits are the time it began.
+fn thread_began(id: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let hex: String = id.chars().filter(|c| *c != '-').take(12).collect();
+    chrono::DateTime::from_timestamp_millis(i64::from_str_radix(&hex, 16).ok()?)
+}
+
+/// <sessions>/YYYY/MM/DD/rollout-<time>-<id>.jsonl. The folder is the day the
+/// thread began, in local time.
 #[allow(clippy::disallowed_methods)] // blocking by contract: see the module docs
 fn find_rollout(parent: &Path, id: &str) -> Option<PathBuf> {
     let sessions = parent.ancestors().nth(4)?;
-    let hex: String = id.chars().filter(|c| *c != '-').take(12).collect();
-    let ms = i64::from_str_radix(&hex, 16).ok()?;
-    let began = chrono::DateTime::from_timestamp_millis(ms)?.with_timezone(&chrono::Local);
+    let began = thread_began(id)?.with_timezone(&chrono::Local);
     let suffix = format!("-{id}.jsonl");
     [0, -1, 1].into_iter().find_map(|day| {
         let day = began + chrono::Duration::days(day);

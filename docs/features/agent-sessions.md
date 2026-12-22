@@ -734,7 +734,7 @@ the thread is Working while one runs. A command or a timer alone reads
 
 An agent stops counting when its own record says that its turn ended, failed or
 was stopped. An Antigravity agent also ends its turn to wait for a command or a
-timer of its own, which wakes it; it counts as working until that is over. Three bounds cover the ones that never say so:
+timer of its own, which wakes it; it counts as working until that is over. Four bounds cover the ones that never say so:
 
 - **An earlier process.** Only agents that wrote something since the session's
   current process started count, so agents cut off by a restart of the CLI or
@@ -743,6 +743,9 @@ timer of its own, which wakes it; it counts as working until that is over. Three
 - **15 minutes of silence** (`CHILD_SILENCE`). An agent that crashed leaves an
   open record. A healthy one can be silent for one whole tool call, at most 10
   minutes in Claude, plus the reply after it, and must not be dropped.
+- **1 minute without a file.** Codex names an agent a moment before the agent's
+  own rollout exists. Until that is found the agent counts for one minute from
+  the time in its id.
 - **4 seconds after the last agent ends** (`CHILD_SETTLE`) the session stays
   Working, because its answer usually starts a new turn of the session itself.
   Not for Codex, which shows the answer and starts no turn.
@@ -754,18 +757,31 @@ OpenCode process of the user shares one database. Otto works it out:
 
 1. A session named in the provider's arguments (`-s`, `--session`) is the terminal's.
 2. Otherwise the candidates are the top-level sessions in the terminal's folder
-   that were created, or got a message, since its process started. The ones that
-   got a message within 5 seconds of input to this terminal are its own, and
-   only their agents count.
-3. If somebody typed here but no candidate matches, or the terminal was kept
-   through a daemon restart, every candidate that no other Otto terminal
-   claims counts.
+   that were created, or got a message, since its process started. The sessions
+   of Otto's structured threads are left out. A candidate is the terminal's when
+   a person's message in it came within 5 seconds after Enter was pressed here,
+   and no other Otto terminal of the folder pressed Enter closer before it. Only
+   the agents of such sessions count. Letters typed without Enter prove nothing.
+   Messages that OpenCode or oh-my-openagent write themselves, for example to
+   hand an agent's answer over, are ignored.
+3. A session that another live terminal sent messages to becomes this one's too
+   after two messages from here that the other terminal did not send.
+4. Otto keeps the terminal's sessions in its session row (`meta.opencode_roots`),
+   so they are known again after a daemon restart. A new process starts without them.
+5. If somebody typed here but no candidate matches, or the terminal was kept
+   through a daemon restart without such a record, every candidate that no
+   other Otto terminal claims counts.
 
-Rule 3, and typing in two terminals of one folder within the same few seconds,
+Rule 5, and an Enter in two terminals of one folder within the same half second,
 can show a terminal as Working for an agent of another one, until that agent
-ends. Otto prefers that to showing Idle over running work. Otto reads the
+ends or the next message settles it. Otto prefers that to showing Idle over
+running work. Otto reads the
 database only when its files changed. It never writes to it, and OpenCode does
 not wait for it.
+
+While a terminal stands still, Otto looks at these files only every 10 seconds,
+and for a file it did not find only now and then. Before a session leaves
+Working it always looks once more, for missing files too.
 
 Known limits:
 

@@ -17,7 +17,7 @@ use otto_state::SessionsRepo;
 use otto_transcript::children::{ChildFamily, ChildWatch, OwnTurn};
 
 use super::opencode_agents::{named_session, OpencodeWatch};
-use super::status_classify::{Clock, QUIET_PROBE_INTERVAL};
+use super::status_classify::{Clock, Reading, QUIET_PROBE_INTERVAL};
 use super::SessionManager;
 
 /// After its last child ended a session stays Working this long: the CLI hands
@@ -78,9 +78,9 @@ impl SessionManager {
             let spec = self.providers.get(&session.provider)?;
             named_session(&spec.args)
         });
-        let who = (session.id.clone(), Arc::clone(&self.opencode_roots));
-        let watch = OpencodeWatch::new(db, &session.cwd, since, adopted, named, who);
-        Some(ChildProbe::opencode(watch))
+        let shared = Arc::clone(&self.opencode_roots);
+        let watch = OpencodeWatch::new(db, &session.cwd, since, adopted, named, shared);
+        Some(ChildProbe::opencode(watch.kept_in(&self.repo, session)))
     }
 
     /// The child agents that keep `id` Working after its own turn ended.
@@ -238,28 +238,44 @@ impl ChildProbe {
         }
     }
 
+    /// The next [`Self::working`] asks, and looks for every file that is not
+    /// found yet.
+    pub fn look_now(&mut self) {
+        self.last_poll = None;
+        if let Source::Files(files) = &mut self.source {
+            files.next_locate = None;
+            files.watches.iter_mut().for_each(ChildWatch::look_again);
+        }
+    }
+
     /// How many children are working. `transcript`: the session's own one, when
     /// the status probe follows it. While none is, a quiet terminal is asked
     /// as seldom as that probe asks.
     pub async fn working(
         &mut self,
         transcript: Option<PathBuf>,
-        pty_moved: bool,
-        last_input: Option<Instant>,
+        r: &Reading,
         clock: Clock,
     ) -> usize {
         match &mut self.source {
-            Source::Files(files) => files.follow(transcript, clock.now).await,
+            Source::Files(files) => {
+                if files.follow(transcript, clock.now).await {
+                    self.last_poll = None;
+                }
+            }
             Source::Opencode(w) => {
-                let ago = last_input.map(|t| clock.now.saturating_duration_since(t));
-                w.note_input(ago.and_then(|d| clock.wall.checked_sub(d)), clock.wall);
+                let wall = |t: Option<Instant>| {
+                    let ago = clock.now.saturating_duration_since(t?);
+                    clock.wall.checked_sub(ago)
+                };
+                w.note_input(wall(r.last_input), wall(r.last_enter), clock.wall);
             }
         }
         let asked_lately = self
             .last_poll
             .is_some_and(|t| clock.now.saturating_duration_since(t) < QUIET_PROBE_INTERVAL);
         let own = self.own.is_some_and(|t| t.open || t.waits);
-        if self.working == 0 && !own && !pty_moved && asked_lately {
+        if self.working == 0 && !own && !r.moved && asked_lately {
             return 0;
         }
         self.last_poll = Some(clock.now);
@@ -277,18 +293,21 @@ impl ChildProbe {
 }
 
 impl ChildFiles {
-    /// Follow the conversation the session runs now.
-    async fn follow(&mut self, transcript: Option<PathBuf>, now: Instant) {
+    /// Follow the conversation the session runs now. Returns whether it is
+    /// another one than before.
+    async fn follow(&mut self, transcript: Option<PathBuf>, now: Instant) -> bool {
         let parent = match self.family {
             ChildFamily::Claude | ChildFamily::Codex => transcript,
             ChildFamily::Agy | ChildFamily::Grok => self.locate(now).await,
         };
         let followed = self.watches.last().map(ChildWatch::parent);
-        if let Some(parent) = parent.filter(|p| followed != Some(p.as_path())) {
-            let (family, since) = (self.family, self.since);
-            self.watches
-                .push(ChildWatch::new(family, parent, since, self.adopted));
-        }
+        let Some(parent) = parent.filter(|p| followed != Some(p.as_path())) else {
+            return false;
+        };
+        let (family, since) = (self.family, self.since);
+        self.watches
+            .push(ChildWatch::new(family, parent, since, self.adopted));
+        true
     }
 
     async fn poll(&mut self, now: SystemTime) -> usize {

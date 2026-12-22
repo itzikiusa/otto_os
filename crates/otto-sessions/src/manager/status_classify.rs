@@ -417,6 +417,13 @@ impl TranscriptProbe {
         self.last_probe = None;
     }
 
+    /// The next [`Self::mark`] reads the file, and looks for it first when it is
+    /// not found yet.
+    fn look_now(&mut self, now: Instant) {
+        self.next_locate = self.next_locate.min(now);
+        self.last_probe = None;
+    }
+
     async fn mark(&mut self, pty_moved: bool, clock: Clock) -> Option<TurnMark> {
         let now = clock.now;
         if self.path.is_none() {
@@ -557,6 +564,7 @@ pub(super) struct Reading {
     /// It printed something since the last tick.
     pub moved: bool,
     pub last_input: Option<Instant>,
+    pub last_enter: Option<Instant>,
     pub quiet_for: Duration,
     pub burst: bool,
     pub touched: bool,
@@ -569,6 +577,22 @@ pub(super) struct Verdict {
     /// The status without the children.
     pub own: SessionStatus,
     pub agents: AgentsRunning,
+}
+
+/// What one look at the files said.
+struct Look {
+    /// The child agents that work.
+    working: usize,
+    /// agy goes on by itself when its own command is over.
+    waits: bool,
+    /// The session's own turn.
+    mark: Option<TurnMark>,
+}
+
+impl Look {
+    fn busy(&self) -> usize {
+        self.working + usize::from(self.waits)
+    }
 }
 
 /// Decides the status of one process, tick by tick.
@@ -600,13 +624,13 @@ impl Judge {
         }
     }
 
-    pub async fn decide(
+    async fn look(
         &mut self,
         r: &Reading,
         screen: &ScreenTracker,
         hooks: &HookMarks,
         clock: Clock,
-    ) -> Verdict {
+    ) -> Look {
         let now = clock.now;
         let transcript = match self.transcript.as_mut() {
             Some(p) => {
@@ -618,28 +642,41 @@ impl Judge {
         let working = match self.children.as_mut() {
             Some(c) => {
                 let path = self.transcript.as_ref().and_then(|t| t.path.clone());
-                c.working(path, r.moved, r.last_input, clock).await
+                c.working(path, r, clock).await
             }
             None => 0,
         };
         let own = self.children.as_ref().and_then(|c| c.own);
-        // agy goes on by itself when its own command is over.
         let waits = own.is_some_and(|t| t.waits);
-        let busy = working + usize::from(waits);
         let own = own.map(|t| TurnMark {
             open: t.open,
             at: clock.instant_of(t.at),
         });
         let agrees = |m: &TurnMark| screen.turn_runs.is_none_or(|runs| runs == m.open);
         let transcript = transcript.or(own.filter(agrees));
+        Look {
+            working,
+            waits,
+            mark: newer(hooks.turn, transcript),
+        }
+    }
+
+    /// The status without the children.
+    fn own(
+        &mut self,
+        r: &Reading,
+        screen: &ScreenTracker,
+        mark: Option<TurnMark>,
+        now: Instant,
+    ) -> SessionStatus {
         let spent = self.spent_open;
-        let mark = newer(hooks.turn, transcript).filter(|m| !(m.open && Some(m.at) == spent));
+        let mark = mark.filter(|m| !(m.open && Some(m.at) == spent));
         if let Some(m) = mark.filter(|m| m.open && r.quiet_for >= OPEN_TURN_SILENCE) {
             self.spent_open = Some(m.at);
         }
         let held = self.held.filter(|_| r.current == SessionStatus::Working);
         let age = |t: Instant| now.saturating_duration_since(t);
-        let own = classify(&Observation {
+        classify(&Observation {
             current: held.unwrap_or(r.current),
             turn: effective_turn(mark, r.last_input, self.input_reopens, now),
             awaiting_approval: screen.awaiting_approval,
@@ -648,20 +685,45 @@ impl Judge {
             burst: r.burst,
             busy_age: screen.busy_at.map(age),
             touched: r.touched,
-        });
-        let own_turn = own == SessionStatus::Working;
+        })
+    }
+
+    pub async fn decide(
+        &mut self,
+        r: &Reading,
+        screen: &ScreenTracker,
+        hooks: &HookMarks,
+        clock: Clock,
+    ) -> Verdict {
+        use SessionStatus::Working;
+        let now = clock.now;
+        let mut look = self.look(r, screen, hooks, clock).await;
+        let mut own = self.own(r, screen, look.mark, now);
+        // About to leave Working. What the answer rests on may be some seconds
+        // old, or not found yet: look again first, whatever the pauses say.
+        if r.current == Working && own != Working && look.busy() == 0 {
+            if let Some(p) = self.transcript.as_mut() {
+                p.look_now(now);
+            }
+            if let Some(c) = self.children.as_mut() {
+                c.look_now();
+            }
+            look = self.look(r, screen, hooks, clock).await;
+            own = self.own(r, screen, look.mark, now);
+        }
+        let (busy, own_turn) = (look.busy(), own == Working);
         let settling = self.settle.observe(busy, own_turn, now);
         let asks = screen.awaiting_approval;
         let status = with_children(own, r.current, asks, busy, settling);
         self.held = (status != own).then_some(own);
-        let shown = if own_turn || asks { 0 } else { working };
+        let shown = if own_turn || asks { 0 } else { look.working };
         Verdict {
             status,
             own,
             agents: AgentsRunning {
                 working: busy,
                 shown,
-                command: waits && !own_turn && !asks,
+                command: look.waits && !own_turn && !asks,
             },
         }
     }
@@ -829,6 +891,7 @@ impl StatusClassifier {
             current,
             moved: pty_moved,
             last_input,
+            last_enter: self.handle.last_enter_at(),
             quiet_for: last_out.elapsed(),
             burst,
             touched: self.adopted || last_input.is_some(),
@@ -1190,6 +1253,22 @@ pub(super) mod tests {
         }
     }
 
+    /// A Codex session `psid` whose rollout under `sessions` is not found yet.
+    pub(in crate::manager) async fn unlocated_codex(
+        sessions: &std::path::Path,
+        psid: &str,
+    ) -> TranscriptProbe {
+        let mut p = probe("codex", sessions).await;
+        p.path = None;
+        p.session.provider_session_id = Some(psid.into());
+        p.roots.codex = vec![otto_transcript::roots::Root {
+            dir: sessions.to_path_buf(),
+            label: "codex".into(),
+            kind: otto_transcript::roots::RootKind::Default,
+        }];
+        p
+    }
+
     /// A terminal whose status is judged every 2 s, on the test's clock.
     pub(in crate::manager) struct Ticks {
         pub judge: Judge,
@@ -1232,6 +1311,7 @@ pub(super) mod tests {
                 current: self.status,
                 moved: moves,
                 last_input: self.input.map(instant),
+                last_enter: self.input.map(instant),
                 quiet_for: Duration::from_secs(secs - self.moved.unwrap_or(0)),
                 burst: moves,
                 touched: self.input.is_some(),

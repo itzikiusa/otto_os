@@ -2993,7 +2993,6 @@ impl SessionManager {
         self.turn_marks.remove(id);
         self.waiting.remove(id);
         self.agents.remove(id);
-        self.opencode_roots.retain(|_, owner| owner != id);
     }
 
     /// Register an engine turn driver as a watcher of `id` for as long as the

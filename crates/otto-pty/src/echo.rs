@@ -46,6 +46,16 @@ pub(crate) struct EchoClock {
     /// Unlike `pending_us` it is never cleared by output: the session status
     /// task reads it to tell "someone typed since the turn closed".
     last_input_us: AtomicU64,
+    /// The same for the last input that ended with Enter.
+    last_enter_us: AtomicU64,
+}
+
+/// `us` as the clock stores it: µs since `epoch` + 1, 0 = never.
+fn instant(epoch: Instant, us: &AtomicU64) -> Option<Instant> {
+    match us.load(Ordering::Relaxed) {
+        0 => None,
+        us => Some(epoch + std::time::Duration::from_micros(us - 1)),
+    }
 }
 
 impl EchoClock {
@@ -58,6 +68,7 @@ impl EchoClock {
             max_us: AtomicU64::new(0),
             samples: AtomicU64::new(0),
             last_input_us: AtomicU64::new(0),
+            last_enter_us: AtomicU64::new(0),
         }
     }
 
@@ -68,9 +79,13 @@ impl EchoClock {
     /// An input job reached the PTY. Keeps the EARLIEST unanswered write, so a
     /// burst of keystrokes measures from the first one the child has not
     /// answered yet.
-    pub(crate) fn input_written(&self) {
+    pub(crate) fn input_written(&self, data: &[u8]) {
         let stamp = self.now_us() + 1;
         self.last_input_us.store(stamp, Ordering::Relaxed);
+        // A pasted line break is inside the paste's brackets, not at the end.
+        if data.ends_with(b"\r") {
+            self.last_enter_us.store(stamp, Ordering::Relaxed);
+        }
         let _ = self
             .pending_us
             .compare_exchange(0, stamp, Ordering::AcqRel, Ordering::Relaxed);
@@ -92,10 +107,12 @@ impl EchoClock {
 
     /// When input last reached the PTY (`None` = never since spawn).
     pub(crate) fn last_input_at(&self) -> Option<Instant> {
-        match self.last_input_us.load(Ordering::Relaxed) {
-            0 => None,
-            us => Some(self.epoch + std::time::Duration::from_micros(us - 1)),
-        }
+        instant(self.epoch, &self.last_input_us)
+    }
+
+    /// When Enter last reached the PTY (`None` = never since spawn).
+    pub(crate) fn last_enter_at(&self) -> Option<Instant> {
+        instant(self.epoch, &self.last_enter_us)
     }
 
     fn record(&self, sample_us: u64) {
@@ -139,7 +156,7 @@ mod tests {
     #[test]
     fn first_output_after_input_is_one_sample() {
         let c = EchoClock::new();
-        c.input_written();
+        c.input_written(b"x");
         std::thread::sleep(std::time::Duration::from_millis(5));
         c.output();
         c.output(); // a second chunk is not another sample
@@ -153,9 +170,9 @@ mod tests {
     #[test]
     fn burst_measures_from_the_first_unanswered_write() {
         let c = EchoClock::new();
-        c.input_written();
+        c.input_written(b"x");
         std::thread::sleep(std::time::Duration::from_millis(5));
-        c.input_written(); // does not move the stamp forward
+        c.input_written(b"x"); // does not move the stamp forward
         c.output();
         assert!(c.stats().last_ms >= 5.0);
     }
@@ -164,9 +181,14 @@ mod tests {
     fn last_input_survives_the_answering_output() {
         let c = EchoClock::new();
         assert!(c.last_input_at().is_none());
-        c.input_written();
+        c.input_written(b"x");
         c.output();
         let at = c.last_input_at().expect("input recorded");
+        assert!(c.last_enter_at().is_none(), "a letter");
+        c.input_written(b"\x1b[200~one\rtwo\x1b[201~");
+        assert!(c.last_enter_at().is_none(), "a pasted line break");
+        c.input_written(b"hello\r");
+        assert!(c.last_enter_at().is_some_and(|enter| enter >= at));
         assert!(at <= Instant::now());
     }
 

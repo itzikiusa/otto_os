@@ -726,12 +726,15 @@ mod agy_turns;
 mod archive;
 #[path = "child_agents.rs"]
 mod child_agents;
+#[path = "codex_start.rs"]
+mod codex_start;
 #[path = "grid.rs"]
 mod grid;
 #[path = "submit.rs"]
 mod submit;
 
-async fn test_manager() -> (Arc<SessionManager>, SessionsRepo, Workspace, Id) {
+pub(in crate::manager) async fn test_manager() -> (Arc<SessionManager>, SessionsRepo, Workspace, Id)
+{
     // A migrated on-disk sqlite (in a tempdir) via otto-state's opener.
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("test.db");
