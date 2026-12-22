@@ -645,7 +645,7 @@
             onmenu={e => sshMenu(e, s)} onclose={() => void sshTabs.close(s.connId)} />
         {/each}
       </div>
-      <button class="btn ghost switcher" aria-label="Search open sessions" title="Search open sessions" aria-haspopup="dialog" onclick={() => sessionsOpen = true}>
+      <button class="btn ghost switcher" aria-label="Open {allWorkbenchTabs.length}, search open sessions" title="Search open sessions" aria-haspopup="dialog" onclick={() => sessionsOpen = true}>
         <Icon name="search" size={14} /> Open {allWorkbenchTabs.length}
       </button>
       </div>

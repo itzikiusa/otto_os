@@ -127,7 +127,7 @@
   </header>
 
   {#if item.error}
-    <LoadState what={item.object} errorTitle="{item.object}: {item.error}" error={item.error} variant="compact" {onretry} />
+    <LoadState what={item.object} errorTitle="{item.object}: {item.error}" error={item.error} variant="compact" empty {onretry} />
   {:else if current}
     {#if currentRows.length === 0}
       <p class="dbt-quiet">No rows.</p>
