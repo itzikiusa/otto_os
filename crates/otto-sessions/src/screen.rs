@@ -134,8 +134,9 @@ pub fn awaits_approval(rows: &[String]) -> bool {
             return true;
         }
 
-        // Grok's question: `1 (○) Red` rows above `Enter:submit`.
-        radio_footer |= has(b"enter:submit");
+        // Grok's question and approval: `1 (○) Red` rows above `Enter:submit`
+        // or `2/4:select │ Tab:next option │ …`.
+        radio_footer |= has(b"enter:submit") || has(b"tab:next option");
         radios += usize::from(radio_footer && is_numbered_radio(option));
         // OpenCode's question: numbered rows above `enter submit  esc dismiss`;
         // the selected one differs only in colour, so no row has a marker.

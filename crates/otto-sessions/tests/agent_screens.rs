@@ -91,6 +91,30 @@ fn replies_and_prose_that_look_like_a_dialog_do_not_wait() {
 }
 
 #[test]
+fn grok_approval_rows_wait_only_in_a_live_dialog() {
+    let w = |l: &[&str]| awaits_approval(&l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    let dialog = [
+        "┃  2 (●) Yes, proceed",
+        "┃  3 (○) No, reject (type to add feedback)",
+        "┃  4 (○) Never allow: rm -rf",
+        "┃",
+        "2/4:select  │  Tab:next option  │  Esc:scrollback",
+    ];
+    assert!(w(&dialog));
+    // Quoted in a reply, footer included, above an empty composer.
+    let composer = [
+        "╭────╮",
+        "│ ❯  │",
+        "╰────╯",
+        "Shift+Tab:mode  │  Ctrl+x:shortcuts",
+    ];
+    assert!(!w(&[&dialog[..], &composer[..]].concat()));
+    // Radio rows alone, or below the footer.
+    assert!(!w(&dialog[..4]));
+    assert!(!w(&[&dialog[4..], &dialog[..4]].concat()));
+}
+
+#[test]
 fn a_dialog_waits_whichever_answer_is_selected() {
     let w = |l: &[&str]| awaits_approval(&l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
     assert!(w(&["  Yes, I trust this folder", "> No, exit"]));
