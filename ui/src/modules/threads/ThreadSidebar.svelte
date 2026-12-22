@@ -144,6 +144,7 @@
   // the worktrees of each repo a thread works in, once per repo.
   $effect(() => {
     const seen = new Set<string>();
+    const unknown: string[] = [];
     // A busy project may have hundreds of
     // conversations in the same checkout.
     const folders = new Set(allLiveThreads.map((s) => s.cwd));
@@ -152,8 +153,9 @@
       if (r && !seen.has(r.id)) {
         seen.add(r.id);
         worktreeProjects.ensure(r);
-      }
+      } else if (cwd && !r && !worktreeProjects.of(cwd)) unknown.push(cwd);
     }
+    if (folders.size && git.allRepos.length) untrack(() => worktreeProjects.unknown(unknown));
   });
 
   // Distinct project roots across workspaces, repos and threads for the filter pill.

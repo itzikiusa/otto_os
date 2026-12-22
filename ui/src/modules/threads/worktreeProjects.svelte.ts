@@ -1,11 +1,12 @@
 import { safeJsonParse } from '../../lib/safeJson.ts';
 // A worktree belongs to its main repository. Each linked worktree folder maps
 // to its main checkout (and branch), read with `GET /repos/{id}/worktrees`
-// once per repo a thread works in — never per row — and remembered across
-// reloads, so project names, badges, groups, the filter, ⌘K and project
+// once per repo a thread works in — never per row — again when its refs or
+// worktrees change, and remembered across reloads, so project names, badges, groups, the filter, ⌘K and project
 // scripts all resolve a worktree thread through its main checkout.
 import { api } from '../../lib/api/client';
 import type { Repo, WorktreeInfo } from '../../lib/api/types';
+import { appLive, onLive } from '../../lib/live';
 import { lsGet, lsSet } from '../../lib/storage';
 
 const KEY = 'otto.threads.worktrees';
@@ -24,6 +25,8 @@ function load(): Record<string, Linked> {
 }
 
 const WORKTREE_TTL_MS = 15_000;
+/** A fetch or a rebase moves many refs: one read after the burst. */
+const REREAD_DELAY_MS = 500;
 
 class WorktreeProjects {
   /** canonical linked-worktree path → its main checkout and branch. */
@@ -31,6 +34,11 @@ class WorktreeProjects {
   private asked = new Set<string>();
   private inFlight = new Map<string, Promise<WorktreeInfo[]>>();
   private cached = new Map<string, { list: WorktreeInfo[]; at: number }>();
+  /** Repos to read again once the burst is over (or the read in flight ends). */
+  private stale = new Set<string>();
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  /** Folders of threads no repo explains, as last seen. */
+  private unexplained: Set<string> | null = null;
 
   /** Deduplicated in-flight + short-TTL fetch of `/repos/{id}/worktrees?light=true`. */
   fetchLight(repoId: string, opts?: { force?: boolean }): Promise<WorktreeInfo[]> {
@@ -73,16 +81,51 @@ class WorktreeProjects {
     if (this.asked.has(repo.id)) return;
     this.asked.add(repo.id);
     void this.fetchLight(repo.id)
-      .then((list) => {
-        const main = list.find((w) => w.is_main);
-        if (!main) return;
-        const next = Object.fromEntries(Object.entries(this.linked).filter(([, v]) => v.main !== main.path));
-        for (const w of list) if (!w.is_main && !w.prunable) next[canon(norm(w.path))] = { main: main.path, branch: w.branch };
-        if (JSON.stringify(next) === JSON.stringify(this.linked)) return;
-        this.linked = next;
-        lsSet(KEY, JSON.stringify(next));
-      })
+      .then((list) => this.learn(list))
       .catch(() => this.asked.delete(repo.id));
+  }
+
+  private learn(list: WorktreeInfo[]): void {
+    const main = list.find((w) => w.is_main);
+    if (!main) return;
+    const next = Object.fromEntries(Object.entries(this.linked).filter(([, v]) => v.main !== main.path));
+    for (const w of list) if (!w.is_main && !w.prunable) next[canon(norm(w.path))] = { main: main.path, branch: w.branch };
+    if (JSON.stringify(next) === JSON.stringify(this.linked)) return;
+    this.linked = next;
+    lsSet(KEY, JSON.stringify(next));
+  }
+
+  /** A repo's refs or worktrees may have changed (every repo when unnamed).
+   *  Only repos a thread works in are read; a failed read keeps what is known. */
+  changed(repoId?: string): void {
+    for (const id of repoId === undefined ? this.asked : [repoId]) if (this.asked.has(id)) this.stale.add(id);
+    if (this.stale.size === 0 || this.timer !== null) return;
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      this.reread();
+    }, REREAD_DELAY_MS);
+  }
+
+  private reread(): void {
+    for (const id of [...this.stale]) {
+      const pending = this.inFlight.get(id);
+      if (pending) {
+        // It may have looked before the change: once more when it is done.
+        const again = (): void => this.reread();
+        void pending.then(again, again);
+        continue;
+      }
+      this.stale.delete(id);
+      void this.fetchLight(id, { force: true }).then((list) => this.learn(list)).catch(() => {});
+    }
+  }
+
+  /** The folders of threads that belong to no known repo or worktree. A new
+   *  one may be a worktree git just made: look once. */
+  unknown(folders: readonly string[]): void {
+    const seen = this.unexplained;
+    this.unexplained = new Set([...(seen ?? []), ...folders]);
+    if (seen && folders.some((f) => !seen.has(f))) this.changed();
   }
 
   /** A worktree Otto just made: known at once, confirmed by the next read. */
@@ -95,3 +138,10 @@ class WorktreeProjects {
 }
 
 export const worktreeProjects = new WorktreeProjects();
+
+if (typeof window !== 'undefined') {
+  onLive(['repo_status_changed'], (ev) => {
+    if (ev.refs === true && typeof ev.repo_id === 'string') worktreeProjects.changed(ev.repo_id);
+  });
+  appLive.onResync(() => worktreeProjects.changed());
+}
