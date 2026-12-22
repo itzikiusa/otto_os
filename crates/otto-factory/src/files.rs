@@ -1,6 +1,6 @@
 //! A waiting item's attachments: checked like a start's, kept on disk with
-//! the runs' evidence (never in the database, nor where an agent can write) and handed to the run when it
-//! starts, which keeps its own copy.
+//! the runs' evidence (never in the database, nor where an agent can write)
+//! and handed to the run when it starts, which keeps its own copy.
 
 use std::path::PathBuf;
 use std::time::Duration;
