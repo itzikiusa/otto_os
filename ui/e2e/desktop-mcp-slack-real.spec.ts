@@ -10,6 +10,8 @@ import { expectFullyInViewport } from './helpers';
 // connecting it in Settings leaves it. Nothing reaches Slack: recipients are
 // ids (no directory lookup), and each executed call stops at its invalid
 // Slack timestamp, which the route refuses before any transport.
+// The bot's rule and the secret file belong to the whole daemon: one at a time.
+test.describe.configure({ mode: 'default' });
 const SHOTS = process.env.OTTO_E2E_SHOTS;
 const shot = async (page: Page, name: string): Promise<void> => {
   if (SHOTS) await page.screenshot({ path: `${SHOTS}/${name}.png`, animations: 'disabled' });
