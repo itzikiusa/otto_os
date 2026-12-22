@@ -299,14 +299,21 @@ export async function runBarCommand(page: Page, title: string): Promise<void> {
   });
 }
 
-/** Show a tab of the closed Side panel by name: the header's button opens the
- *  panel, its "+" picker adds the tab. */
+/** Show a tab of the Side panel by name: the header's button opens a closed
+ *  panel, the "+" picker adds a tab that isn't open yet. */
 export async function openRightPanelTab(page: Page, name: string): Promise<void> {
-  await page.getByRole('button', { name: 'Side panel', exact: true }).click();
-  await page.getByTestId('rpanel-add-tab').click();
   // A badge count can follow the name.
-  await page.getByRole('menuitemcheckbox', { name: new RegExp(`^${name}( |$)`) }).click();
-  await expect(page.getByTestId('rpanel-tabs').getByRole('tab', { selected: true })).toHaveAccessibleName(name);
+  const named = new RegExp(`^${name}(\\s|$)`);
+  const add = page.getByTestId('rpanel-add-tab');
+  if (!(await add.isVisible())) await page.getByRole('button', { name: 'Side panel', exact: true }).click();
+  await expect(add).toBeVisible();
+  const open = page.getByTestId('rpanel-tabs').getByRole('tab', { name: named });
+  if (await open.isVisible()) await open.click();
+  else {
+    await add.click();
+    await page.getByRole('menuitemcheckbox', { name: named }).click();
+  }
+  await expect(page.getByTestId('rpanel-tabs').getByRole('tab', { selected: true })).toHaveAccessibleName(named);
 }
 
 /** The flattened PNG a snip annotated-save POSTs, as base64. The editor sends

@@ -2,7 +2,7 @@ import { test, expect, type Page } from '@playwright/test';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { apiCtx, seedWorkspace } from './seed';
-import { expectNoHorizontalOverflow, openPage } from './helpers';
+import { expectNoHorizontalOverflow, openPage, openRightPanelTab } from './helpers';
 
 // Real E2E coverage for `ui/src/modules/panels/` (FilesPanel / FileTree,
 // OutputsPanel, ActivityPanel, InfoPanel) hosted inside the Side panel across
@@ -62,35 +62,12 @@ async function openAgentsWithSession(page: Page, opts: { scheme?: 'light' | 'dar
   await expect(page.locator(`[data-pane-key][data-session="${sessionId}"]`)).toBeVisible({ timeout: 15_000 });
 }
 
-async function openPanelTab(page: Page, label: 'Files' | 'Activity' | 'Outputs' | 'Info'): Promise<void> {
-  const isCompact = (page.viewportSize()?.width ?? 1280) <= 1024;
-  if (isCompact) {
-    const drawerOpen = await page.locator('.rpanel').isVisible().catch(() => false);
-    if (!drawerOpen) {
-      await page.getByRole('button', { name: 'Side panel', exact: true }).click();
-      await expect(page.locator('.rpanel .rpanel-title')).toBeVisible({ timeout: 15_000 });
-    }
-  }
-  const titleEl = page.locator('.rpanel .rpanel-title');
-  if (await titleEl.isVisible().catch(() => false)) {
-    const current = (await titleEl.textContent())?.trim();
-    if (current === label) return;
-  }
-  const btn = page.locator('.rstrip').getByRole('button', { name: label, exact: true });
-  await expect(btn).toBeVisible({ timeout: 15_000 });
-  const pressed = await btn.getAttribute('aria-pressed');
-  if (pressed !== 'true') {
-    await btn.click();
-  }
-  await expect(titleEl).toHaveText(label, { timeout: 15_000 });
-}
-
 test.describe('Panels — desktop', () => {
   test.use({ viewport: { width: 1280, height: 800 }, isMobile: false, hasTouch: false });
 
   test('FilesPanel lists real files, opens preview, and adds/removes sections without overflow', async ({ page }) => {
     await openAgentsWithSession(page);
-    await openPanelTab(page, 'Files');
+    await openRightPanelTab(page, 'Files');
 
     const panel = page.locator('.rpanel');
     await expect(panel.getByText('README.md', { exact: true })).toBeVisible({ timeout: 15_000 });
@@ -110,7 +87,7 @@ test.describe('Panels — desktop', () => {
 
   test('ActivityPanel supports keyboard task creation, filtering, and zero overflow', async ({ page }) => {
     await openAgentsWithSession(page);
-    await openPanelTab(page, 'Activity');
+    await openRightPanelTab(page, 'Activity');
 
     const panel = page.locator('.rpanel');
     const addBtn = panel.getByRole('button', { name: /add task/i });
@@ -181,7 +158,7 @@ test.describe('Panels — desktop', () => {
     });
 
     await openAgentsWithSession(page);
-    await openPanelTab(page, 'Outputs');
+    await openRightPanelTab(page, 'Outputs');
 
     const panel = page.locator('.rpanel');
     const mdOption = panel.getByRole('option', { name: /release-notes\.md/ });
@@ -198,16 +175,18 @@ test.describe('Panels — desktop', () => {
     await expect(frame).toHaveAttribute('sandbox', '');
 
     // Switch to Info tab and verify session details render cleanly.
-    await openPanelTab(page, 'Info');
+    await openRightPanelTab(page, 'Info');
     await expect(panel.locator('.info-row .key', { hasText: 'Created' })).toBeVisible({ timeout: 15_000 });
     // Title and status are the pane header's, the folder the details card's (design review 2, N3).
     await expect(panel.locator('.info-row .key', { hasText: /^(Title|Status|Folder)$/ })).toHaveCount(0);
 
-    // Verify vertical rail keyboard navigation (ArrowUp/ArrowDown).
-    const infoRailBtn = page.locator('.rstrip').getByRole('button', { name: 'Info', exact: true });
-    await infoRailBtn.focus();
-    await page.keyboard.press('ArrowUp');
-    await expect(infoRailBtn).not.toBeFocused();
+    // The open tabs are a keyboard strip: ← goes back to Outputs and shows it.
+    const strip = page.getByTestId('rpanel-tabs');
+    await strip.getByRole('tab', { name: 'Info' }).focus();
+    await page.keyboard.press('ArrowLeft');
+    await expect(strip.getByRole('tab', { name: 'Outputs' })).toBeFocused();
+    await expect(strip.getByRole('tab', { name: 'Outputs' })).toHaveAttribute('aria-selected', 'true');
+    await expect(mdOption).toBeVisible();
 
     await expectNoHorizontalOverflow(page);
   });
@@ -220,7 +199,7 @@ test.describe('Panels — mobile drawer & themes', () => {
     }) => {
       await openAgentsWithSession(page, { scheme });
       for (const tab of ['Files', 'Activity', 'Outputs', 'Info'] as const) {
-        await openPanelTab(page, tab);
+        await openRightPanelTab(page, tab);
         await expectNoHorizontalOverflow(page);
       }
     });

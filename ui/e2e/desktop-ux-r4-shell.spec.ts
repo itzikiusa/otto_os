@@ -1,6 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { apiCtx, seedWorkspace, seedShellSession } from './seed';
-import { expectNoHorizontalOverflow } from './helpers';
+import { expectNoHorizontalOverflow, openRightPanelTab } from './helpers';
 
 test.use({ serviceWorkers: 'block', viewport: { width: 1440, height: 900 }, contextOptions: { reducedMotion: 'reduce' } });
 let workspaceId = '', sessionId = '';
@@ -399,7 +399,7 @@ test('mounted Activity and Outputs watchers merge late GET snapshots with in-fli
   await expect(page.locator('.rpanel').getByText('2/2', { exact: true })).toBeVisible();
   await expect(page.locator('.rpanel').getByText('Recovered trail after WS gap', { exact: true })).toBeVisible();
 
-  await page.locator('.rstrip').getByRole('button', { name: 'Outputs', exact: true }).click();
+  await openRightPanelTab(page, 'Outputs');
   await expect.poll(() => artifactReads).toBe(1);
   send(JSON.stringify({ type: 'artifact_added', workspace_id: workspaceId, session_id: sessionId, artifact: deltaArt }));
   await expect(page.locator('.rpanel').getByRole('option').filter({ hasText: 'In-flight WS delta report' })).toBeVisible();
@@ -415,6 +415,6 @@ test('mounted Activity and Outputs watchers merge late GET snapshots with in-fli
   expect(trailReads).toBe(2);
   expect(taskReads).toBe(2);
 
-  await page.locator('.rstrip').getByRole('button', { name: 'Activity', exact: true }).click();
+  await openRightPanelTab(page, 'Activity');
   await expect.poll(() => trailReads === 3 && taskReads === 3).toBe(true);
 });
