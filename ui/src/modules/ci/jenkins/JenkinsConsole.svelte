@@ -86,7 +86,7 @@
   let selected = $state<string | null>(null);
   let jobView = $state.raw<JenkinsJobViewExt | null>(null);
   let jobError = $state('');
-  const freshJob = (id: string, full: string, quiet = false) => (p: Promise<JenkinsJobViewExt>) => treeStore.follow(p, (v) => { if (mounted && ctrl.id === id && selected === full && !(quiet && paramsOpen)) { jobView = v; keepJob(mem, full, v); } }, quiet); // a saved copy's Jenkins answer, in place
+  const freshJob = (id: string, full: string) => (p: Promise<JenkinsJobViewExt>) => treeStore.follow(p, (v) => { if (mounted && ctrl.id === id && selected === full) { jobView = v; keepJob(mem, full, v); } }); // a saved copy's Jenkins answer, in place
   let canBuildRetrying = $state(false);
   let buildTab = $state<JenkinsBuildTab>('log');
   let queued = $state.raw<ScopedQueue | null>(null);
@@ -321,15 +321,15 @@
     if (d && isBuild(id, full, n)()) pane.touch({ job: full, number: d.number, result: d.result ?? null, building: d.building });
   }
 
-  /** False when the read failed (the last good list stays). */
+  /** False when the read failed (the last good list stays). `quiet` asks Jenkins itself, not the saved copy, and retries a build that did not open. */
   async function loadJobBuilds(quiet = false): Promise<boolean> {
-    if (quiet && !jobView && jobError) { await loadJob(); return !jobError; } // the first read failed
+    if (quiet && !jobView && jobError) { await loadJob(); if (jobError) return false; } // the first read failed
     // In the background: never over a job still opening or a parameters form.
     if (quiet && (!jobView || paramsOpen || (buildStore.number === null && jobView.builds.length))) return true;
     const id = ctrl.id, full = selected, seq = ++jobSeq;
     if (!full) return true;
     try {
-      const v = await jenkinsExtApi.job(id, full, freshJob(id, full, quiet));
+      const v = await jenkinsExtApi.job(id, full, quiet ? undefined : freshJob(id, full));
       if (mounted && seq === jobSeq && ctrl.id === id && selected === full && !(quiet && paramsOpen)) {
         jobView = v;
         jobError = '';
@@ -338,7 +338,7 @@
         void historyStore.open(id, full, () => isCtrl(id)() && selected === full, false);
       }
     } catch { return false; }
-    return true;
+    return !quiet || buildStore.number === null || buildStore.retryFailed(id, full, buildTab, isBuild(id, full, buildStore.number), onBuildFinished);
   }
 
   $effect(() => { const v = buildStore.view; if (v && selected) untrack(() => keepBuild(mem, selected!, v)); });
