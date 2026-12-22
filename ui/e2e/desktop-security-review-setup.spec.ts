@@ -179,9 +179,9 @@ test('Security Review set-up: Production target from the form, inline errors, ac
     }, 25);
 
     // The run goes to the end on the fake Claude, which declines every turn.
+    await page.goto(`/#/factory/run/${runId}`);
     const monitor = page.getByTestId('thread-flow-monitor');
-    if (!(await monitor.isVisible())) await page.getByTestId('thread-flow-banner').getByRole('button', { name: 'Monitor' }).click();
-    await expect(monitor.getByTestId('flow-monitor-status')).toHaveText('Completed', { timeout: 150_000 });
+    await expect(monitor.getByTestId('thread-flow-status')).toHaveText('Completed', { timeout: 150_000 });
     const report = await (await ctx.get(`${base}/api/v1/thread-flows/runs/${runId}/security/report?format=json`)).json();
     expect(report.coverage.checks.join('\n'), 'Otto read the routes from the other workspace').toMatch(/^D2 shop-local: [1-9]\d* routes$/m);
     expect(report.coverage.lanes.length, 'the pentest lanes ran').toBeGreaterThan(0);

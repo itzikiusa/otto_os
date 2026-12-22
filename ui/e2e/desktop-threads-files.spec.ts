@@ -232,7 +232,7 @@ test('inserting a report reference replaces the selection and returns to the sam
 
 test('the Side panel button and shortcut return to the same thread file and line', async ({ page }) => {
   await page.setViewportSize({ width: 1600, height: 940 });
-  await page.addInitScript(() => localStorage.setItem('otto_threads_chrome_v1', JSON.stringify({ surfaces: ['files', 'flow'] })));
+  await page.addInitScript(() => localStorage.setItem('otto_threads_chrome_v1', JSON.stringify({ surfaces: ['files', 'changes'] })));
   await setupFileThread(page, workspaceId, false);
   const toggle = page.getByTestId('open-side-panel');
   const files = page.getByTestId('inspector-files-tab');
@@ -259,7 +259,7 @@ test('the Side panel button and shortcut return to the same thread file and line
     await expect(page.locator('.rpanel')).toHaveCount(0);
     await flip();
     await expect(toggle).toHaveAttribute('aria-expanded', 'true');
-    await expect(page.getByTestId('threads-tab-flow')).toBeVisible();
+    await expect(page.getByTestId('threads-tab-changes')).toBeVisible();
     await expect(page.getByTestId('threads-tab-files')).toHaveAttribute('aria-selected', 'true');
     await expect(files.getByRole('tab', { name: 'out.html' })).toHaveAttribute('aria-selected', 'true');
     await expect.poll(() => scroller.evaluate(el => el.scrollTop)).toBeCloseTo(2200, 0);
@@ -276,7 +276,7 @@ test('the Side panel button and shortcut return to the same thread file and line
 
 test('a source remounted behind the compact file tree returns to the same line', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.addInitScript(() => localStorage.setItem('otto_threads_chrome_v1', JSON.stringify({ surfaces: ['files', 'flow'] })));
+  await page.addInitScript(() => localStorage.setItem('otto_threads_chrome_v1', JSON.stringify({ surfaces: ['files', 'changes'] })));
   await page.route('**/api/v1/fs/browse?*', r => r.fulfill({ json: {
     path: '/tmp/harbor', parent: '/tmp', is_git_repo: false, entries: [],
   } }));
@@ -290,7 +290,7 @@ test('a source remounted behind the compact file tree returns to the same line',
   await files.getByRole('button', { name: 'Browse files' }).click();
   const back = files.getByRole('button', { name: /Return to out.html/ });
   await expect(back).toBeVisible();
-  await page.getByTestId('threads-tab-flow').click();
+  await page.getByTestId('threads-tab-changes').click();
   await expect(scroller).toHaveCount(0);
   await page.getByTestId('threads-tab-files').click();
   await expect(scroller).toBeAttached();
@@ -426,7 +426,7 @@ test('reading and working layouts keep independent places beside the same file a
 
 test('duplicate filenames get distinct visible labels and separate file and panel actions', async ({ page }, info) => {
   await page.setViewportSize({ width: 1600, height: 920 });
-  await page.addInitScript(() => localStorage.setItem('otto_threads_chrome_v1', JSON.stringify({ surfaces: ['files', 'flow'] })));
+  await page.addInitScript(() => localStorage.setItem('otto_threads_chrome_v1', JSON.stringify({ surfaces: ['files', 'changes'] })));
   await setupFileThread(page, workspaceId, false, 'See `results/retry.md` and `archive/retry.md`. ');
   const panel = page.getByTestId('threads-inspector');
   for (const name of ['results/retry.md', 'archive/retry.md']) {
