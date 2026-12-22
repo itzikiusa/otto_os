@@ -528,7 +528,8 @@
     try {
       const saved = await TP.put(path, body);
       // The mark with this edit in it: one made elsewhere after it shows at the next look.
-      if (mine === ownEdits && account === app.account) seenEdits = saved.edits ?? null;
+      // Of two saves at once neither mark is sure to hold both: take the next answer.
+      seenEdits = mine === ownEdits && account === app.account ? saved.edits ?? null : null;
       return saved;
     } finally { ownEdits++; }
   };
