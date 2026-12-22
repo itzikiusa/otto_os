@@ -17,6 +17,10 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { toastError } from '../../lib/toastError';
+  import { keepSame } from '../../lib/heldRow';
+  import { editedRow } from '../../lib/heldRow.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
+  import ChangedElsewhere from '../../lib/components/ChangedElsewhere.svelte';
 
   let { onopenrun }: { onopenrun?: (e: SkillEval) => void } = $props();
 
@@ -56,6 +60,10 @@
       fEnabled ?? true,
     ]);
   }
+
+  /** The part of a saved task the form edits. */
+  const taskText = (t: GoldenTask): string =>
+    JSON.stringify([t.name, t.prompt, t.skill, t.test_cmd, t.lint_cmd, t.build_cmd ?? '', t.rubric, t.tags ?? [], t.enabled ?? true]);
 
   function isFormDirty(): boolean {
     if (!showForm) return false;
@@ -144,16 +152,27 @@
     destroyed = true;
     listGeneration++;
   });
-  async function load(wsId: string): Promise<void> {
+  // Tasks added, edited or deleted in another window or saved by a run.
+  useResourceSync({ kinds: ['golden_task'], ignoreOwn: true, workspaceId: () => ws.currentId, refetch: () => ws.currentId && load(ws.currentId, true) });
+  const edited = editedRow({
+    rows: () => tasks,
+    id: () => (showForm ? editingId : null),
+    text: taskText,
+    dirty: () => isFormDirty() || saving,
+    refill: (t) => fillForm(t),
+    close: () => closeForm(),
+  });
+
+  async function load(wsId: string, quiet = false): Promise<void> {
     const generation = ++listGeneration;
-    loading = true;
-    loadError = null;
+    if (!quiet) { loading = true; loadError = null; }
     try {
       const next = await skillsEvalApi.listGolden(wsId);
       if (ws.currentId !== wsId || generation !== listGeneration) return;
-      tasks = next;
+      tasks = keepSame(tasks, next);
+      loadError = null;
     } catch (e) {
-      if (ws.currentId === wsId && generation === listGeneration) {
+      if (ws.currentId === wsId && generation === listGeneration && !(quiet && tasks.length)) {
         tasks = [];
         loadError = loadErrorText(e);
       }
@@ -165,7 +184,7 @@
   // Group by repo so a workspace with several repos reads cleanly.
   const groups = $derived.by(() => {
     const map = new Map<string, GoldenTask[]>();
-    for (const t of tasks) {
+    for (const t of edited.rows) {
       const key = t.repo_key || '';
       const arr = map.get(key) ?? [];
       arr.push(t);
@@ -224,6 +243,11 @@
     if (!(await confirmDiscardForm()) || t.workspace_id !== ws.currentId) return;
     formGeneration++;
     editingId = t.id;
+    fillForm(t);
+    showForm = true;
+  }
+
+  function fillForm(t: GoldenTask): void {
     fName = t.name;
     fPrompt = t.prompt;
     fSkill = t.skill;
@@ -234,7 +258,6 @@
     fTags = (t.tags ?? []).join(', ');
     fEnabled = t.enabled ?? true;
     initialSnapshot = currentSnapshot();
-    showForm = true;
   }
 
   function closeForm(): void {
@@ -297,6 +320,7 @@
         // update the newly created task, not create a second one.
         editingId = savedId;
         initialSnapshot = submitted;
+        edited.rebase();
       }
     } catch (e) {
       toastError('Couldn’t save the golden task', e);
@@ -357,7 +381,7 @@
     }
   }
 
-  const canSave = $derived(!saving && fName.trim().length > 0 && fPrompt.trim().length > 0);
+  const canSave = $derived(!saving && edited.change !== 'deleted' && fName.trim().length > 0 && fPrompt.trim().length > 0);
 </script>
 
 <div class="gt" data-testid="golden-tasks">
@@ -451,6 +475,7 @@
         bind:value={fRubric}
       ></textarea>
 
+      <ChangedElsewhere change={edited.change} noun="golden task" />
       <div class="gt-form-actions">
         <span class="grow"></span>
         <button type="button" class="btn small ghost" onclick={() => void cancelForm()}>Cancel</button>

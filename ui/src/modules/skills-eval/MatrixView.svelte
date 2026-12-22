@@ -24,6 +24,10 @@
   import type { EvalMatrix, MatrixCell, MatrixPrompt, SkillSourceReq, StartMatrixReq } from '../../lib/api/types';
   import { agentProviders, defaultAgentProvider } from '../../lib/providers';
   import MatrixSkillPicker from './MatrixSkillPicker.svelte';
+  import EvalSync from './EvalSync.svelte';
+  import { firstDuplicate } from './matrixForm';
+  import { keepSame } from '../../lib/heldRow';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
 
   let { onopenrun }: { onopenrun?: (evalId: string) => void } = $props();
 
@@ -82,18 +86,23 @@
   }
   $effect(() => switchWorkspace(ws.currentId));
 
-  async function loadList(wsId: string): Promise<void> {
+  // Matrices started or stopped elsewhere (EvalSync adds the cells that settle).
+  useResourceSync({ kinds: ['eval_matrix'], ignoreOwn: true, workspaceId: () => ws.currentId, refetch: () => ws.currentId && sync(ws.currentId) });
+  async function sync(wsId: string): Promise<void> {
+    await Promise.all([loadList(wsId, true), selectedId ? refreshSelected(selectedId, true) : null]);
+  }
+
+  async function loadList(wsId: string, quiet = false): Promise<void> {
     const generation = ++listGeneration;
-    loading = true;
-    loadError = null;
+    if (!quiet) { loading = true; loadError = null; }
     try {
       const next = await skillsEvalApi.listMatrices(wsId);
       if (ws.currentId !== wsId || generation !== listGeneration) return;
-      matrices = next;
+      matrices = keepSame(matrices, next);
       // Open on the newest matrix rather than an empty "pick one" pane.
       if (!showForm && selectedId === null && matrices.length > 0) void selectMatrix(matrices[0].id);
     } catch (e) {
-      if (ws.currentId === wsId && generation === listGeneration) loadError = loadErrorText(e);
+      if (ws.currentId === wsId && generation === listGeneration && !(quiet && matrices.length)) loadError = loadErrorText(e);
     } finally {
       if (ws.currentId === wsId && generation === listGeneration) loading = false;
     }
@@ -148,7 +157,7 @@
     return () => p.stop();
   });
 
-  async function refreshSelected(id: string): Promise<boolean> {
+  async function refreshSelected(id: string, quiet = false): Promise<boolean> {
     if (detailLoading || selectedId !== id || showForm) return true;
     const request = ++detailGeneration;
     const wg = workspaceGen;
@@ -157,11 +166,11 @@
       const m = await skillsEvalApi.getMatrix(id);
       if (wg !== workspaceGen || ws.currentId !== wsId || request !== detailGeneration) return true;
       pollError = null;
-      if (selectedId === id) selected = m;
+      if (selectedId === id) selected = keepSame(selected, m);
       syncListEntry(m);
       return true;
     } catch (e) {
-      if (wg === workspaceGen && ws.currentId === wsId && request === detailGeneration) {
+      if (!quiet && wg === workspaceGen && ws.currentId === wsId && request === detailGeneration) {
         pollError = loadErrorText(e);
       }
       return false;
@@ -216,22 +225,8 @@
       .filter((p) => p.task.length > 0),
   );
   const cellCount = $derived(activeProviders.length * fSkills.length * activePrompts.length);
-  const duplicateSkill = $derived.by(() => {
-    const seen = new Set<string>();
-    for (const s of fSkills) {
-      if (seen.has(s.reference)) return s.reference;
-      seen.add(s.reference);
-    }
-    return '';
-  });
-  const duplicatePromptLabel = $derived.by(() => {
-    const seen = new Set<string>();
-    for (const p of activePrompts) {
-      if (seen.has(p.label)) return p.label;
-      seen.add(p.label);
-    }
-    return '';
-  });
+  const duplicateSkill = $derived(firstDuplicate(fSkills.map((s) => s.reference)));
+  const duplicatePromptLabel = $derived(firstDuplicate(activePrompts.map((p) => p.label)));
   const formValidation = $derived.by(() => {
     if (duplicateSkill) return `Duplicate skill name “${duplicateSkill}” — matrix cells are keyed by skill name, so pick distinct skill names.`;
     if (duplicatePromptLabel) return `Duplicate prompt label “${duplicatePromptLabel}” — give each prompt a distinct label.`;
@@ -361,6 +356,7 @@
 
 </script>
 
+<EvalSync refetch={sync} />
 <div class="mx" data-testid="matrix-view">
 <ListDetail module="skills-eval" pane="matrices" name="Matrices" open={phoneOpen} onback={() => (phoneOpen = false)} empty={!!ws.currentId && !loading && !loadError && matrices.length === 0}>
   {#snippet list()}

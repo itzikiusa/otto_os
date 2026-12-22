@@ -19,6 +19,8 @@
   import { toastError } from '../../lib/toastError';
   import { checkSkillText } from './sha256';
   import { loadErrorText } from '../../lib/loadError';
+  import { keepSame } from '../../lib/heldRow';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import Tabs from '../../lib/components/Tabs.svelte';
   import type { SkillFileEntry } from '../../lib/api/types';
   import { skillLabApi } from '../../lib/api/skillLab';
@@ -45,6 +47,8 @@
   interface Props {
     group: SkillGroup;
     source: VariantSource;
+    /** Deleted in another window while its editor holds unsaved text. */
+    gone?: boolean;
     tab: DetailTab;
     wsId: string;
     /** Library SKILL.md bodies are in the list payload; others are fetched. */
@@ -64,7 +68,7 @@
     /** Open one existing review in the Review tab. */
     onopenreview?: (id: string) => void;
   }
-  let { group, source, tab, wsId, libraryBody, bodyOf, onsource, ontab, onchanged, ondeleted, onbody, onreview, onevaluate, ondirty, onopenrun, onopenreview }: Props = $props();
+  let { group, source, gone = false, tab, wsId, libraryBody, bodyOf, onsource, ontab, onchanged, ondeleted, onbody, onreview, onevaluate, ondirty, onopenrun, onopenreview }: Props = $props();
   const driftedSet = $derived(new Set(group.driftedSources));
 
   // Unsaved edits in the Edit tab: leaving the tab (or the copy) unmounts the
@@ -116,34 +120,48 @@
     body = '';
     files = [];
     try {
-      if (src === 'library') {
-        const [fs, f] = await Promise.all([skillLabApi.listFiles(name), skillLabApi.getFile(name, 'SKILL.md')]);
-        if (generation !== loadGeneration) return;
-        checkSkillText(f);
-        files = fs;
-        body = f.content;
-      } else if (src === 'bundled') {
-        const b = await skillLabApi.getBundled(name);
-        if (generation !== loadGeneration) return;
-        files = b.files;
-        body = b.body;
-      } else {
-        const p = await skillLabApi.getProvider(src, name);
-        if (generation !== loadGeneration) return;
-        files = p.files;
-        body = p.body;
-        onbody(src, p.body);
-      }
+      const r = await readCopy(name, src);
+      if (generation !== loadGeneration) return;
+      ({ files, body } = r);
+      if (src !== 'library' && src !== 'bundled') onbody(src, body);
     } catch (e) {
       if (generation === loadGeneration) loadError = loadErrorText(e);
     } finally {
       if (generation === loadGeneration) loading = false;
     }
   }
+  async function readCopy(name: string, src: VariantSource): Promise<{ files: SkillFileEntry[]; body: string }> {
+    if (src === 'bundled') return skillLabApi.getBundled(name);
+    if (src !== 'library') return skillLabApi.getProvider(src, name);
+    const [fs, f] = await Promise.all([skillLabApi.listFiles(name), skillLabApi.getFile(name, 'SKILL.md')]);
+    checkSkillText(f);
+    return { files: fs, body: f.content };
+  }
+  /** The open copy changed elsewhere: the shown text stays until the new one is
+   *  here, and for good when the read fails. */
+  async function reread(): Promise<void> {
+    const generation = loadGeneration, src = variant.source;
+    if (loading || gone) return;
+    const r = await readCopy(group.name, src).catch(() => null);
+    if (!r || generation !== loadGeneration) return;
+    files = keepSame(files, r.files);
+    body = r.body;
+    loadError = null;
+    if (src !== 'library' && src !== 'bundled') onbody(src, body);
+  }
+  useResourceSync({ kinds: ['skill'], ignoreOwn: true, refetch: reread });
   const selectionKey = $derived(`${variant.source}:${group.name}`);
   $effect(() => {
     void selectionKey;
     untrack(() => void load(group.name, variant.source));
+  });
+  // The list re-read the copy's hash (a file edited on disk, a sync).
+  const version = $derived(`${selectionKey} ${variant.hash ?? variant.bundledVersion ?? ''}`);
+  let shownVersion = '';
+  $effect(() => {
+    const was = shownVersion;
+    shownVersion = version;
+    if (was && was !== version && was.startsWith(`${selectionKey} `)) untrack(() => void reread());
   });
 
   const fm = $derived(parseFrontmatter(body));
@@ -457,7 +475,7 @@
     {:else if tab === 'edit'}
       <LazyMount lazy={EditorLazy} what="the editor" variant="panel"
         props={{
-          name: group.name, source: variant.source, files, skillMd: body, initialFile: editorFile,
+          name: group.name, source: variant.source, files, skillMd: body, gone, initialFile: editorFile,
           onsaved: (next: SkillFileEntry[], md: string | null | undefined) => {
             files = next;
             if (md != null) {

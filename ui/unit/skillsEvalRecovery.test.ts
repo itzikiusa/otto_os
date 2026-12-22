@@ -2,21 +2,22 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { componentFunctions } from './componentFunctions.ts';
 import { deferred } from './sourceHarness.ts';
+import { mergeNewestRuns } from '../src/modules/skills-eval/runsMerge.ts';
 
 const component = (file: string) => new URL(`../src/modules/skills-eval/${file}.svelte`, import.meta.url);
 const task = { id: 't', name: 'Original', prompt: 'Saved text', skill: '', workspace_id: 'A',
   test_cmd: '', lint_cmd: '', build_cmd: '', rubric: '', tags: [], enabled: true };
 const common = () => ({
-  ws: { currentId: 'A' }, loadErrorText: String, toastError: assert.fail, toasts: { success() {} },
+  ws: { currentId: 'A' }, loadErrorText: String, toastError: assert.fail, toasts: { success() {}, info() {} },
   loading: false, loadError: null, listGeneration: 0, selectedId: null, phoneOpen: false,
   confirmer: { ask: async () => true },
 });
 function golden(api = {}) {
   return componentFunctions(component('GoldenTasksView'),
-    ['openEdit','currentSnapshot','isFormDirty','confirmDiscardForm','closeForm','resetFields','submit','cancelForm','remove'], {
+    ['openEdit','fillForm','currentSnapshot','isFormDirty','confirmDiscardForm','closeForm','resetFields','submit','cancelForm','remove'], {
       ...common(), skillsEvalApi: api, showForm: false, tasks: [task], editingId: null, formGeneration: 0,
       fName: '', fPrompt: '', fSkill: '', fTest: '', fLint: '', fBuild: '', fRubric: '', fTags: '',
-      fEnabled: true, saving: false, initialSnapshot: '',
+      fEnabled: true, saving: false, initialSnapshot: '', edited: { rebase() {} },
     });
 }
 
@@ -129,12 +130,12 @@ test('matrix creation respects a later selection and inserts a list result only 
 
 function page(api = {}) {
   return componentFunctions(component('SkillsEvalPage'),
-    ['openRunById','newRun','loadList','loadMore','onRunDeleted','start','toSummary','switchWorkspace'], {
+    ['openRunById','newRun','loadList','loadMore','onRunDeleted','onRunGone','start','toSummary','switchWorkspace'], {
       ...common(), loadedWs: 'A', untrack: (fn: () => unknown) => fn(), PAGE: 200, runs: [{ id: 'r' }], nextCursor: null, loadingMore: false,
       selectedId: 'r', compareMode: false, compareFull: {}, compareErrors: {}, compareLoading: {},
       compareSel: new Set(), formSkill: null, formDirty: false, formRequested: false, mode: 'detail',
       starting: false, disposed: false, confirmLeaveForm: async () => true, setTab() {},
-      runsTabLoadedWs: 'A', skillsEvalApi: api, skillsLabState: { startEval: async () => ({ id: 'created', iterations: [] }) },
+      runsTabLoadedWs: 'A', deletedRuns: new Set(), mergeNewestRuns, skillsEvalApi: api, skillsLabState: { startEval: async () => ({ id: 'created', iterations: [] }) },
     });
 }
 test('a background evaluator reload cannot discard an explicit New evaluation draft', async () => {

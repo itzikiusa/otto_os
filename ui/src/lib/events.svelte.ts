@@ -74,17 +74,6 @@ export class SkillEvalBus {
 }
 export const skillEvalBus = new SkillEvalBus();
 
-export class SkillReviewBus {
-  tick: number = $state(0);
-  reviewId: string = $state('');
-  workspaceId: string = $state('');
-  status: string = $state('');
-  apply(workspaceId: string, reviewId: string, status: string): void {
-    this.workspaceId = workspaceId; this.reviewId = reviewId; this.status = status; this.tick += 1;
-  }
-}
-export const skillReviewBus = new SkillReviewBus();
-
 export class ReviewBus {
   tick: number = $state(0);
   reviewId: string = $state('');
@@ -267,10 +256,8 @@ const busRoutes: EventRoutes = {
     // know yet (or events from an older daemon).
     ws.applyWorkflowRunEvent(parsed);
   },
-  // Skill-Eval terminal notification (done/error/cancelled).
+  // Skill-Eval run started, scored a round, ended or was deleted.
   skill_eval_updated: (parsed) => skillEvalBus.apply(parsed.workspace_id, parsed.run_id, parsed.status),
-  // Skills Lab review advanced — refresh the matching review.
-  skill_review_updated: (parsed) => skillReviewBus.apply(parsed.workspace_id, parsed.review_id, parsed.status),
   // Review panel: refresh the matching review + findings + merge-readiness on
   // the event instead of waiting for its visibility-gated poll.
   review_changed: (parsed) => reviewBus.apply(parsed.workspace_id, parsed.review_id, parsed.status),

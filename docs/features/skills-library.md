@@ -319,6 +319,12 @@ evaluations / golden tasks of it — agents' mid-session skill loads aren't
 recorded). **New skill** (the header primary) starts from a blank scaffold, a
 bundled skill under a new name, or an imported `.zip`.
 
+**Follows changes made elsewhere.** Writes through Otto show at once in every
+open Skills Lab. The provider folders on disk are read again every 15 seconds
+while the page is in front, so a skill added by hand or by a CLI appears without
+a reload. An open skill shows its new text; a file with unsaved edits keeps them
+and says that the saved version changed.
+
 ### Recover an edit in this tab
 
 In **Files**, edit the library copy of `SKILL.md`, then choose **Tab draft →

@@ -21,6 +21,9 @@
   import { onDestroy } from 'svelte';
   import type { GoldenTask, SkillEvalSummary, SkillReview } from '../../lib/api/types';
   import { loadErrorText } from '../../lib/loadError';
+  import { keepSame } from '../../lib/heldRow';
+  import { cueSource } from '../../lib/liveCues';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import { skillsEvalApi } from '../../lib/api/skillsEval';
   import { skillReviewApi } from '../../lib/api/skillReview';
   import { rel } from '../../lib/stores/now.svelte';
@@ -58,15 +61,27 @@
   let evalsError = $state<string | null>(null);
   let evalsFor = '';
   let evalsSeq = 0;
-  async function loadEvals(ws: string, skill: string): Promise<void> {
+  // Runs, reviews and golden tasks changed anywhere: re-read all three. What is
+  // shown stays until the new rows are here.
+  useResourceSync({
+    kinds: ['golden_task'],
+    source: cueSource({ skill_eval_updated: 'golden_task', skill_review_updated: 'golden_task' }),
+    workspaceId: () => wsId,
+    debounceMs: 1_000,
+    maxWaitMs: 5_000,
+    refetch: () => Promise.all([load(wsId, true), loadEvals(wsId, group.name, true)]),
+  });
+
+  async function loadEvals(ws: string, skill: string, quiet = false): Promise<void> {
     const my = ++evalsSeq;
-    evals = null;
-    evalsError = null;
+    if (!quiet) { evals = null; evalsError = null; }
     try {
       const page = await skillsEvalApi.listSummaries(ws, { skill, limit: 500 });
-      if (my === evalsSeq) evals = page.items;
-    } catch (e) {
       if (my !== evalsSeq) return;
+      evals = keepSame(evals, page.items);
+      evalsError = null;
+    } catch (e) {
+      if (my !== evalsSeq || (quiet && evals?.length)) return;
       evals = [];
       evalsError = loadErrorText(e);
     }
@@ -85,21 +100,21 @@
   onDestroy(() => { disposed = true; ++evalsSeq; ++loadSeq; });
 
   let wsError = $state<string | null>(null);
-  async function load(ws: string): Promise<void> {
+  async function load(ws: string, quiet = false): Promise<void> {
     const seq = ++loadSeq;
-    wsError = null;
-    reviews = golden = null;
+    if (!quiet) { wsError = null; reviews = golden = null; }
     const [r, g] = await Promise.allSettled([
       skillReviewApi.list(ws),
       skillsEvalApi.listGolden(ws),
     ]);
     if (disposed || seq !== loadSeq) return;
-    reviews = r.status === 'fulfilled' ? r.value : [];
-    golden = g.status === 'fulfilled' ? g.value : [];
+    reviews = r.status === 'fulfilled' ? keepSame(reviews, r.value) : (reviews ?? []);
+    golden = g.status === 'fulfilled' ? keepSame(golden, g.value) : (golden ?? []);
     // Any failed source is an error, not a zero: "Not evaluated yet" over a
     // failed load would be a lie.
     const failed = [r, g].find((x) => x.status === 'rejected') as PromiseRejectedResult | undefined;
-    if (failed) wsError = loadErrorText(failed.reason);
+    if (!failed) wsError = null;
+    else if (!quiet) wsError = loadErrorText(failed.reason);
   }
   const error = $derived(evalsError ?? wsError);
   $effect(() => {

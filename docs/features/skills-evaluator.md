@@ -399,21 +399,23 @@ skill of that name is **overwritten**.
 
 ### WebSocket — `skill_eval_updated`
 
-Workspace-scoped; emitted once per run when it reaches a terminal state, by
-`crates/otto-server/src/skill_eval.rs`:
+Workspace-scoped; emitted by `crates/otto-server/src/skill_eval.rs` when a run
+starts and when a round has its score (`running`), when it reaches a terminal
+state, and when it is deleted:
 
 ```json
 {
   "type": "skill_eval_updated",
   "workspace_id": "<Id>",
   "run_id": "<eval_id>",
-  "status": "done|error|cancelled"
+  "status": "running|done|error|cancelled|deleted"
 }
 ```
 
 The UI routes it through `skillEvalBus`: `RunDetail` refreshes the open run on
-demand instead of waiting for its 2 s timer, and the list updates the run's
-status/score. (The timed poll remains a fallback if the socket is down.)
+demand instead of waiting for its 2 s timer, and the list reads its first page
+again, so runs started, scored or deleted elsewhere follow. Golden tasks and
+matrices follow `resource_changed` (`golden_task`, `eval_matrix`). (The timed poll remains a fallback if the socket is down.)
 
 ---
 
