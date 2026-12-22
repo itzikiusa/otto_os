@@ -247,7 +247,7 @@ impl serde::Serialize for SessionOut {
             working_agents => s.serialize_field("working_agents", &working_agents)?,
         }
         match self.waits_for_command {
-            true => s.serialize_field("waits_for_command", &true)?,
+            true => s.serialize_field("waits_for_command", &self.waits_for_command)?,
             false => s.skip_field("waits_for_command")?,
         }
         s.end()
