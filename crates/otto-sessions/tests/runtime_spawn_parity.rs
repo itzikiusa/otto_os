@@ -356,8 +356,8 @@ async fn an_untrusted_read_only_thread_gets_no_mcp_servers() {
     let trusted = mgr
         .prepare_runtime_spawn(
             &ws,
-            &session("gemini", &cwd, meta(false)),
-            &mut spec("gemini", &["--acp"]),
+            &session("muse", &cwd, meta(false)),
+            &mut spec("muse", &["acp"]),
             Vec::new(),
             RuntimeMcpDelivery::Protocol,
         )
@@ -370,8 +370,8 @@ async fn an_untrusted_read_only_thread_gets_no_mcp_servers() {
     let untrusted = mgr
         .prepare_runtime_spawn(
             &ws,
-            &session("gemini", &cwd, meta(true)),
-            &mut spec("gemini", &["--acp"]),
+            &session("muse", &cwd, meta(true)),
+            &mut spec("muse", &["acp"]),
             Vec::new(),
             RuntimeMcpDelivery::Protocol,
         )

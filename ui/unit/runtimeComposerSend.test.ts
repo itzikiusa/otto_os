@@ -10,7 +10,7 @@ test('Claude queues follow-ups to its own background turn while ordinary turns k
   assert.equal(midTurnDelivery('queue', true, canSteer).delivery, 'queue');
   assert.equal(canSteerTurn(true, 'claude', false), true);
   assert.equal(canSteerTurn(true, 'codex', true), true);
-  assert.equal(canSteerTurn(false, 'gemini', false), false);
+  assert.equal(canSteerTurn(false, 'muse', false), false);
 });
 
 test('one primary action: Send idle, Stop while working with nothing typed, the mid-turn delivery with a draft', () => {
@@ -44,11 +44,11 @@ test('⌘↵ on a Mac, Ctrl+↵ elsewhere; never on a touch-first device, never 
 });
 
 test('the button names what it will do, and why an agent only queues', () => {
-  assert.equal(primaryLabel('send', { agent: 'Gemini', canSteer: false, mac: true }).label, 'Send message');
+  assert.equal(primaryLabel('send', { agent: 'Muse', canSteer: false, mac: true }).label, 'Send message');
   const q = primaryLabel('queue', { agent: 'Claude', canSteer: true, mac: true });
   assert.equal(q.label, 'Queue — sends when this turn ends');
   assert.match(q.title, /⌘↵ steers/);
-  assert.match(primaryLabel('queue', { agent: 'Gemini', canSteer: false, mac: false }).title, /Gemini can’t take a message mid-turn/);
+  assert.match(primaryLabel('queue', { agent: 'Muse', canSteer: false, mac: false }).title, /Muse can’t take a message mid-turn/);
   const s = primaryLabel('steer', { agent: 'Codex', canSteer: true, mac: false });
   assert.match(s.label, /^Steer/);
   assert.match(s.title, /Ctrl\+↵ queues/);

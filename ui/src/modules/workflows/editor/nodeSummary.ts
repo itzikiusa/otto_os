@@ -42,7 +42,7 @@ export function nodeIcon(kind: string): IconName {
 }
 
 const PROVIDER_NAMES: Record<string, string> = {
-  claude: 'Claude', codex: 'Codex', agy: 'Agy', gemini: 'Gemini', grok: 'Grok', opencode: 'OpenCode', pi: 'Pi', muse: 'Muse',
+  claude: 'Claude', codex: 'Codex', agy: 'Agy', grok: 'Grok', opencode: 'OpenCode', pi: 'Pi', muse: 'Muse',
 };
 /** "Claude", "Codex", a custom provider's own slug capitalised. */
 export function providerName(p: string): string {

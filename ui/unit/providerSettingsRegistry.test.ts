@@ -13,9 +13,10 @@ import {
 const read = (rel: string) => readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8');
 
 test('every known agent family counts as an agent CLI on the onboarding tool check', () => {
-  for (const fam of ['claude', 'codex', 'agy', 'gemini', 'grok', 'opencode', 'pi', 'muse']) {
+  for (const fam of ['claude', 'codex', 'agy', 'grok', 'opencode', 'pi', 'muse']) {
     assert.ok(isAgentCliTool(fam), fam);
   }
+  assert.ok(!isAgentCliTool('gemini'), 'a model, not a provider');
   assert.ok(!isAgentCliTool('git'));
   assert.ok(!isAgentCliTool('clickhouse'));
 });

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { apiCtx } from './seed';
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ACP threads on otto-fake-agent (global-setup shims gemini / agy / grok):
+// ACP threads on otto-fake-agent (global-setup shims muse / agy / grok):
 // what the agent sends reaches the thread and the person's answers reach the
 // agent (docs/features/threads-structured-runtime.md › ACP per provider).
 //   • the agent switches its own mode → the access chip follows
@@ -58,7 +58,7 @@ test.beforeEach(async ({ page }) => {
 
 const desktop = (name: string) => name === 'desktop-browser';
 
-async function open(page: Page, provider: 'agy' | 'gemini', title: string): Promise<Locator> {
+async function open(page: Page, provider: 'agy' | 'muse', title: string): Promise<Locator> {
   const r = await ctx.post(`${base}/api/v1/workspaces/${wsId}/runtime-sessions`, { data: { provider, cwd: fixtureDir, title, access_mode: 'approval-required' } });
   expect(r.ok(), await r.text()).toBeTruthy();
   const id = (await r.json()).id as string;
@@ -100,7 +100,7 @@ test('the agent widening its own mode never widens the thread', async ({ page },
 test('url elicitation names the URL and opens it once chosen', async ({ page }, info) => {
   test.skip(!desktop(info.project.name), 'desktop-browser project only');
   test.setTimeout(90_000);
-  const thread = await open(page, 'gemini', 'ACP url');
+  const thread = await open(page, 'muse', 'ACP url');
   await say(thread, 'elicit-url https://example.com/login');
   const card = page.getByTestId('runtime-question-card').last();
   await expect(card).toContainText('https://example.com/login', { timeout: 20_000 });
@@ -114,7 +114,7 @@ test('url elicitation names the URL and opens it once chosen', async ({ page }, 
 test('“Always deny” is offered beside Deny and reaches the agent', async ({ page }, info) => {
   test.skip(!desktop(info.project.name), 'desktop-browser project only');
   test.setTimeout(90_000);
-  const thread = await open(page, 'gemini', 'ACP never');
+  const thread = await open(page, 'muse', 'ACP never');
   await say(thread, 'ask-never');
   const dock = thread.getByTestId('runtime-attention');
   await expect(dock).toBeVisible({ timeout: 20_000 });
@@ -125,7 +125,7 @@ test('“Always deny” is offered beside Deny and reaches the agent', async ({ 
 test('a notice, a compaction and an image answer each get their row', async ({ page }, info) => {
   test.skip(!desktop(info.project.name), 'desktop-browser project only');
   test.setTimeout(90_000);
-  const thread = await open(page, 'gemini', 'ACP lines');
+  const thread = await open(page, 'muse', 'ACP lines');
   await say(thread, 'notice');
   await expect(thread.getByText('noted').last()).toBeVisible({ timeout: 20_000 });
   await expect(thread.getByText('Rate limited — retrying in 5s')).toBeVisible();
@@ -141,7 +141,7 @@ for (const where of ['desktop'] as const) {
   test(`${where}: tools that need no approval fold; an edit shows the changed-files card`, async ({ page }, info) => {
     test.skip(!desktop(info.project.name), 'desktop-browser project only');
     test.setTimeout(90_000);
-    const thread = await open(page, 'gemini', `ACP fold ${where}`);
+    const thread = await open(page, 'muse', `ACP fold ${where}`);
     const composer = thread.getByTestId('runtime-composer');
     const sendBy = async (text: string) => {
       await composer.fill(text);

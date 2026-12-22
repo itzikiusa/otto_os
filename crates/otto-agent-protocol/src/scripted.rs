@@ -41,7 +41,6 @@ pub fn drivers() -> Arc<dyn DriverFactory> {
         Some(match p {
             RuntimeProvider::Claude => Box::new(ClaudeDriver::with_program(CLAUDE)),
             RuntimeProvider::Codex => Box::new(CodexDriver::with_program(CODEX)),
-            RuntimeProvider::Gemini => Box::new(AcpDriver::gemini(ACP)),
             RuntimeProvider::Agy => Box::new(AcpDriver::agy(ACP)),
             RuntimeProvider::Muse => Box::new(AcpDriver::muse(ACP)),
             RuntimeProvider::Grok | RuntimeProvider::Opencode => {

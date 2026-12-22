@@ -528,29 +528,6 @@ impl ProviderRegistry {
                 as_account: false,
             },
         );
-        // gemini (Gemini CLI; verified against 0.43): `--session-id <uuid>`
-        // starts a session with Otto's id and `--resume <uuid>` reopens it;
-        // `--yolo` approves every tool.
-        let yolo: Vec<String> = if skip_permissions {
-            vec!["--yolo".into()]
-        } else {
-            Vec::new()
-        };
-        map.insert(
-            "gemini".to_string(),
-            ProviderSpec {
-                cmd: "gemini".into(),
-                args: [yolo.clone(), vec!["--session-id".into(), "{sid}".into()]].concat(),
-                resume_args: Some([yolo, vec!["--resume".into(), "{sid}".into()]].concat()),
-                env: BTreeMap::new(),
-                update_command: Some("npm install -g @google/gemini-cli@latest".into()),
-                model_args: Some(vec!["--model".into(), "{model}".into()]),
-                model_family: Some("gemini".into()),
-                captures_session_id: false,
-                shell_fallback: false,
-                as_account: false,
-            },
-        );
         // grok (Grok Build; verified against 1.0.77): `--session-id <uuid>`
         // for a new conversation, `--resume <id>` to reopen it;
         // `--always-approve` approves every tool.
@@ -712,10 +689,8 @@ impl ProviderRegistry {
             };
             let has_session_flag = has_session_selector(&base_args);
             let mut args = base_args.clone();
-            if matches!(
-                model_family.as_deref(),
-                Some("claude" | "gemini" | "grok" | "pi")
-            ) && !has_session_flag
+            if matches!(model_family.as_deref(), Some("claude" | "grok" | "pi"))
+                && !has_session_flag
             {
                 args.push("--session-id".into());
                 args.push("{sid}".into());
@@ -725,7 +700,7 @@ impl ProviderRegistry {
                 .map(|r| prepend_missing_inline(&inline_args, r));
             let resume_args = match (explicit_resume, model_family.as_deref()) {
                 (Some(r), _) => Some(r),
-                (None, Some("claude" | "gemini" | "grok")) => {
+                (None, Some("claude" | "grok")) => {
                     if !has_session_flag {
                         let mut r = base_args;
                         r.push("--resume".into());

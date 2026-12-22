@@ -598,14 +598,8 @@ pub(crate) use otto_review::counts::{
 /// Resolve the global default reviewer provider (the `default_provider` setting,
 /// else "claude"). Mirrors [`load_review_config`]'s provider resolution.
 pub(crate) async fn default_review_provider(ctx: &ServerCtx) -> String {
-    let global_default = otto_state::SettingsRepo::new(ctx.pool.clone())
-        .get("default_provider")
+    ctx.resolve_provider_or_fallback(None, None, "default_review_provider")
         .await
-        .ok()
-        .flatten();
-    otto_core::provider::resolve_provider(&[otto_core::provider::global_default(
-        global_default.as_ref(),
-    )])
 }
 
 /// The repo's bound git-account credential for fetch/push transport, or

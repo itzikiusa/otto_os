@@ -507,7 +507,7 @@ test('groupLoopRounds groups a review-fix loop by round, nests each review’s r
     ...Array.from({ length: 9 }, (_, i) => ({ id: `rev-3.${i}`, label: `Lens ${i + 1}`, provider: 'codex', status: 'success' as const, note: '2 findings', thread_id: `t3-${i}` })),
     { id: 'rev-3.9', label: 'Security · Claude', provider: 'claude', status: 'running' as const, started_at: at(8), thread_id: 't3-9' },
     { id: 'rev-3.10', label: 'Correctness · Codex', provider: 'codex', status: 'running' as const, started_at: at(9), thread_id: 't3-10' },
-    { id: 'rev-3.11', label: 'Performance · Gemini', provider: 'gemini', status: 'queued' as const },
+    { id: 'rev-3.11', label: 'Performance · Muse', provider: 'muse', status: 'queued' as const },
     { id: 'rev-3.12', label: 'Summarizer', provider: 'claude', status: 'pending' as const },
   ];
 

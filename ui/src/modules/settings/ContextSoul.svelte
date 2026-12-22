@@ -62,11 +62,11 @@
 
   const wsId = $derived(ws.currentId);
 
-  // Matches otto_context::materialize::delivers_context. Gemini and Muse
-  // instead have a separate opt-in for curated background text in Threads.
+  // Matches otto_context::materialize::delivers_context. Muse
+  // instead has a separate opt-in for curated background text in Threads.
   const MATERIALIZE_PROVIDERS = ['claude', 'codex', 'agy', 'grok', 'opencode', 'pi'] as const;
-  const threadProviders = [['gemini', 'Gemini'], ['muse', 'Muse']] as const;
-  function setThreadContext(provider: 'gemini' | 'muse', enabled: boolean) {
+  const threadProviders = [['muse', 'Muse']] as const;
+  function setThreadContext(provider: 'muse', enabled: boolean) {
     if (!cfg) return;
     const next = new Set(cfg.thread_context_providers ?? []);
     if (enabled) next.add(provider);
@@ -149,7 +149,10 @@
   let loadError = $state('');
 
   function accept(value: WorkspaceContextConfig) {
-    cfg = { ...value, goal_md: value.goal_md ?? '', memory_md: value.memory_md ?? '', decisions_md: value.decisions_md ?? '', references: value.references ?? [], artifacts: value.artifacts ?? [], context_version: value.context_version ?? 0 };
+    cfg = { ...value, goal_md: value.goal_md ?? '', memory_md: value.memory_md ?? '', decisions_md: value.decisions_md ?? '', references: value.references ?? [], artifacts: value.artifacts ?? [], context_version: value.context_version ?? 0,
+      // The daemon refuses a provider that isn't offered here, and an older
+      // build stored one more (gemini): the next save drops it.
+      thread_context_providers: value.thread_context_providers?.filter((p) => threadProviders.some(([id]) => id === p)) };
     references = cfg.references.join('\n');
     artifacts = cfg.artifacts.join('\n');
     allSkills = cfg.skills === null;
@@ -319,7 +322,7 @@
   </PageHeader>
   <PageBody width="readable" onrefresh={wsId && !dirty && !loading && !saving ? () => load(wsId!) : undefined}>
   <WorkspaceScope />
-  <SectionIntro>Choose the context agents receive in this workspace. Gemini and Muse have separate sharing controls for Threads.</SectionIntro>
+  <SectionIntro>Choose the context agents receive in this workspace. Muse has a separate sharing control for Threads.</SectionIntro>
 
   <div class="form-note" role="status">
     {#if wsId && cfg}

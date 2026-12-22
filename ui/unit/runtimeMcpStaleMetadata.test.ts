@@ -216,8 +216,8 @@ function createRuntimeObserverHarness(
       './childThreads': { inWatchedFamily: () => false, isEngineThread: () => false },
       '../../../lib/providers': {
         isRuntimeProvider: (p: string) =>
-          ['claude', 'codex', 'agy', 'gemini', 'grok', 'opencode', 'pi'].includes(p),
-        RUNTIME_PROVIDERS: ['claude', 'codex', 'agy', 'gemini', 'grok', 'opencode', 'pi'],
+          ['claude', 'codex', 'agy', 'grok', 'opencode', 'pi'].includes(p),
+        RUNTIME_PROVIDERS: ['claude', 'codex', 'agy', 'grok', 'opencode', 'pi'],
         sessionProviderSlug: (r: { provider: string }) => r.provider,
       },
     },
@@ -909,7 +909,7 @@ test('Ineligible threads cannot trigger reload even when client metadata is stal
     assert.ok(mcpReloadTarget(baseRow, baseView, 'user-owner', true, 'editor'));
 
     // Non-Codex providers.
-    for (const provider of ['claude', 'gemini', 'agy', 'grok', 'opencode', 'pi'] as RuntimeProvider[]) {
+    for (const provider of ['claude', 'muse', 'agy', 'grok', 'opencode', 'pi'] as RuntimeProvider[]) {
       assert.equal(
         mcpReloadTarget({ ...baseRow, provider }, baseView, 'user-owner', true, 'editor'),
         null,

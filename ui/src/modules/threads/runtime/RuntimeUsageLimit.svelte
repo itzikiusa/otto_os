@@ -20,7 +20,7 @@
 
   interface Props {
     sessionId: string;
-    /** The thread's runtime provider (`claude`, `codex`, `gemini`, …). */
+    /** The thread's runtime provider (`claude`, `codex`, `agy`, …). */
     provider: string;
     /** The provider's own words (they may say when it resets). */
     detail: string;

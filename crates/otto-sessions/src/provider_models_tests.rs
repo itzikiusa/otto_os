@@ -239,6 +239,16 @@ async fn signed_out_agy_and_grok_are_never_run() {
     assert!(!incomplete, "signed out is settled, not re-asked every 3 s");
 }
 
+/// Gemini models are Antigravity's: the built-in registry lists them under
+/// `agy` and has no `gemini` provider.
+#[tokio::test]
+async fn gemini_models_are_listed_under_agy_only() {
+    let probe = ModelProbe::for_registry(&crate::ProviderRegistry::new(None));
+    let models = fast_models(&probe).await;
+    assert!(models["agy"].iter().any(|m| m.id.starts_with("gemini-")));
+    assert!(!models.contains_key("gemini"));
+}
+
 #[test]
 fn agy_parser_strips_ansi_csi_spinners_and_colors() {
     let raw = "\x1b[?25l\x1b[2K\r\x1b[36m⠋ Fetching models...\x1b[0m\r\x1b[2K\

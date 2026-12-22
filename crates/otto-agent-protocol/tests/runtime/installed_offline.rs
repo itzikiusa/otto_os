@@ -136,9 +136,3 @@ async fn pi() {
 async fn opencode() {
     check(RuntimeProvider::Opencode, "fixture/local").await;
 }
-
-#[tokio::test]
-#[ignore = "requires a local Gemini CLI installation and sandbox-exec"]
-async fn gemini() {
-    check(RuntimeProvider::Gemini, "gemini-2.5-flash").await;
-}

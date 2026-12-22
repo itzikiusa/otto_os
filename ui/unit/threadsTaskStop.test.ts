@@ -114,7 +114,7 @@ test('background rows carry the task id to stop and the daemon’s stop fields',
 });
 
 test('Ask another agent never carries an effort the new provider refuses', () => {
-  assert.equal(aa.clampEffort('max', []), null, 'Gemini takes none');
+  assert.equal(aa.clampEffort('max', []), null, 'a provider with no levels');
   assert.equal(aa.clampEffort('max', ['minimal', 'low', 'medium', 'high', 'xhigh']), null, 'Codex has no max');
   assert.equal(aa.clampEffort('high', ['low', 'high']), 'high');
   assert.equal(aa.clampEffort(null, ['low']), null);

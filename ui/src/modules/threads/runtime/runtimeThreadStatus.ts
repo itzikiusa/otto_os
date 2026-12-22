@@ -12,7 +12,7 @@ const threadSessionRowCache = new WeakMap<RuntimeSession, Session>();
 /** ACP confirms reasoning settings separately. Accepting a prompt only
  *  means the daemon accepted the request. */
 export function confirmsEffort(provider?: string): boolean {
-  return provider === 'grok' || provider === 'agy' || provider === 'opencode' || provider === 'muse' || provider === 'gemini';
+  return provider === 'grok' || provider === 'agy' || provider === 'opencode' || provider === 'muse';
 }
 
 /** Follow all confirmed driver selections, including resets and changes

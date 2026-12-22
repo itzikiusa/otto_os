@@ -1,7 +1,7 @@
 # Usage & Cost Tracking
 
 Otto shows **tokens, plan limits and session history**. A background reader
-imports Claude Code, Codex, Antigravity, Grok and Muse records. Gemini, OpenCode
+imports Claude Code, Codex, Antigravity, Grok and Muse records. OpenCode
 and Pi send counters through Threads. Sessions without counters still appear
 in history. Estimated cost is optional and can differ from subscription billing.
 The embedded **ClickHouse** engine (managed locally on loopback) stores reported
@@ -28,7 +28,7 @@ exact endpoints, columns, setting keys, on-disk paths, and UI labels.
 | | |
 |---|---|
 | **What it is** | A local usage/cost meter + system-metrics store for the agent CLIs Otto runs. |
-| **How usage is captured** | A background **tailer** imports local Claude Code, Codex, Grok, Antigravity and Muse history. Threads also records usage reported by Gemini, OpenCode and Pi. Session history includes Otto activity on any provider, even without token counts. |
+| **How usage is captured** | A background **tailer** imports local Claude Code, Codex, Grok, Antigravity and Muse history. Threads also records usage reported by OpenCode and Pi. Session history includes Otto activity on any provider, even without token counts. |
 | **What is recorded** | One row per agent turn: `input / output / cache-read / cache-write` tokens, model, provider, an estimated `cost_usd`, and work-graph attribution. |
 | **Storage engine** | Otto manages one local **ClickHouse** server on a loopback HTTP port. Degrades to a no-op if the binary is missing. |
 | **On disk** | `~/Library/Application Support/Otto/clickhouse/` (data) · `~/Library/Application Support/Otto/bin/clickhouse` (Otto-installed binary). |
@@ -190,7 +190,7 @@ session that started it (and to the `review` bucket for review agents) instead o
 landing in `external`. A transcript nobody claims within that window is external
 as before; nothing is read twice.
 
-### 3.3.1 Threads on providers without a readable record (gemini, opencode, pi)
+### 3.3.1 Threads on providers without a readable record (opencode, pi)
 
 Nothing on disk is tailed for these CLIs. Their **Threads** turns are recorded
 from the runtime instead: when a turn settles, its `turn_token_usage` (the
@@ -218,7 +218,7 @@ count the turn twice. A turn that reports no tokens and no cost (an agent that
 sends neither) records nothing. A turn cut off by a daemon restart is not
 recorded.
 
-Gemini, OpenCode and Pi terminal sessions appear in **Session history**.
+OpenCode and Pi terminal sessions appear in **Session history**.
 The terminal integrations supply no readable usage records. Look for
 **No token data** on these rows. Only their structured Threads turns
 that report usage contribute to the charts.
@@ -889,7 +889,7 @@ last fetch) so sparklines update in near-real-time without blind polling.
 
 - Real per-turn token capture for Claude Code, custom Claude accounts, Codex, Grok, Antigravity and Muse with **zero manual
   instrumentation** — survives resumes, channel sessions, and restarts — and for
-  Threads on gemini, opencode and pi from the turn usage the agent reports.
+  Threads on opencode and pi from the turn usage the agent reports.
 - Four-class token breakdown + per-model USD cost estimate; attribution by provider,
   day, session, feature, and nine work-graph dimensions; pre-launch cost forecast.
 - Live retention changes, live system-metrics sparklines, and opt-in spend budgets
@@ -906,7 +906,7 @@ last fetch) so sparklines update in near-real-time without blind polling.
 - **Backfill depends on readable transcript history.** Runtime-only providers
   have no local transcript for Otto to import.
 - Legacy Antigravity `.pb` archives are not imported; SQLite conversation histories are supported.
-- **gemini / opencode / pi terminal sessions are not measured** (only their
+- **opencode / pi terminal sessions are not measured** (only their
   Threads are, §3.3.1). Structured threads with known owners participate in
   the per-person scope and carry the **Threads** feature label.
 - **Codex attribution** depends on the native provider session ID. See §3.3

@@ -668,7 +668,7 @@ for raw in sys.stdin:
 }
 
 #[tokio::test]
-async fn grok_gemini_opencode_sideband_and_coalesce_flush_live_without_prompt() {
+async fn grok_opencode_sideband_and_coalesce_flush_live_without_prompt() {
     use otto_agent_protocol::acp::AcpDriver;
     use otto_core::agent_runtime::{ProviderTurn, RuntimeAccessMode, TurnItem, TurnOrigin};
 
@@ -676,26 +676,22 @@ async fn grok_gemini_opencode_sideband_and_coalesce_flush_live_without_prompt() 
     let root = dir.path().join("workspace");
     let holders_dir = dir.path().join("holders");
     let grok_home = dir.path().join("grok-home");
-    let gemini_home = dir.path().join("gemini-home");
     let opencode_dir = dir.path().join("opencode-data");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::create_dir_all(&holders_dir).unwrap();
     std::fs::create_dir_all(&grok_home).unwrap();
-    std::fs::create_dir_all(&gemini_home).unwrap();
     std::fs::create_dir_all(&opencode_dir).unwrap();
 
     let script = dir.path().join("mock_multi_acp.py");
     std::fs::write(
         &script,
         r#"import json, os, sqlite3, sys, time, urllib.parse
-from datetime import datetime, timezone, timedelta
 
 mode = sys.argv[1]
 home = sys.argv[2]
 cwd = sys.argv[3]
 sid = {
     "grok": "02aa2a78-9d8f-4e1a-a67c-a40a96b34c33",
-    "gemini": "a753ef73-62fb-46e4-a2b6-b973e8f278b1",
     "opencode": "ses_262ad3c69ffeB7b1E1bC997L5s",
 }[mode]
 prompt_count = 0
@@ -727,7 +723,6 @@ for raw in sys.stdin:
             send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
             time.sleep(0.12)
             now_ms = int(time.time() * 1000) + 500
-            iso_now = (datetime.now(timezone.utc) + timedelta(milliseconds=500)).isoformat()
             if mode == "grok":
                 enc = urllib.parse.quote(cwd, safe="-_.~")
                 sdir = os.path.join(home, "sessions", enc, sid)
@@ -742,22 +737,6 @@ for raw in sys.stdin:
                         "usage": {"inputTokens": 40, "outputTokens": 10}
                     }}) + "\n")
                     f.flush()
-            elif mode == "gemini":
-                with open(os.path.join(home, "projects.json"), "w", encoding="utf-8") as pf:
-                    json.dump({"projects": {cwd: "ws_slug"}}, pf)
-                cdir = os.path.join(home, "tmp", "ws_slug", "chats")
-                os.makedirs(cdir, exist_ok=True)
-                with open(os.path.join(cdir, f"session-2026-{sid[:8]}.json"), "w", encoding="utf-8") as sf:
-                    json.dump({
-                        "sessionId": sid,
-                        "messages": [{
-                            "id": "gm_auto_1",
-                            "type": "gemini",
-                            "timestamp": iso_now,
-                            "content": "Gemini auto flushed!",
-                            "tokens": {"input": 30, "output": 8}
-                        }]
-                    }, sf)
             elif mode == "opencode":
                 dbp = os.path.join(home, "opencode.db")
                 conn = sqlite3.connect(dbp)
@@ -784,7 +763,6 @@ for raw in sys.stdin:
             # Replay buffered autonomous text before fresh Turn 2 text
             replayed = {
                 "grok": "Grok auto flushed!",
-                "gemini": "Gemini auto flushed!",
                 "opencode": "OpenCode auto flushed!",
             }[mode]
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {
@@ -805,14 +783,12 @@ for raw in sys.stdin:
     let script_s = script.display().to_string();
     let cwd_s = root.display().to_string();
     let grok_s = grok_home.display().to_string();
-    let gem_s = gemini_home.display().to_string();
     let oc_s = opencode_dir.display().to_string();
 
     let drivers: Arc<dyn DriverFactory> = Arc::new(
         move |provider: RuntimeProvider| -> Option<Box<dyn StructuredDriver>> {
             let (mode, home) = match provider {
                 RuntimeProvider::Grok => ("grok", grok_s.clone()),
-                RuntimeProvider::Gemini => ("gemini", gem_s.clone()),
                 RuntimeProvider::Opencode => ("opencode", oc_s.clone()),
                 _ => return None,
             };
@@ -846,11 +822,6 @@ for raw in sys.stdin:
             RuntimeProvider::Grok,
             "Grok auto flushed!",
             "grok turn 2 clean",
-        ),
-        (
-            RuntimeProvider::Gemini,
-            "Gemini auto flushed!",
-            "gemini turn 2 clean",
         ),
         (
             RuntimeProvider::Opencode,

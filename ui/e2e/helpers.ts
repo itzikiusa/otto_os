@@ -368,7 +368,7 @@ export async function editorSelectAll(page: Page): Promise<string> {
 
 /** /meta with every agent CLI's detection set to `found` (version `version`
  *  when found), so a spec of the setup prompt never depends on what the host
- *  or the harness's stand-ins put on PATH (gemini/agy/grok fakes, a real pi or
+ *  or the harness's stand-ins put on PATH (muse/agy/grok fakes, a real pi or
  *  opencode). A registered agent without a tool row gets one. */
 export function withAgentClis<M extends { providers?: string[]; tools: { name: string }[] }>(meta: M, found: boolean, version: string | null): M {
   const agents = (meta.providers ?? []).filter((p) => p !== 'shell');

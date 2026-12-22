@@ -130,7 +130,7 @@ function makeRoot() {
   shim('codex', 'app-server', fake('otto-fake-codex'));
   shim('agy', '--acp|acp|stdio', fake('otto-fake-agent'));
   // Every other name the daemon could resolve under the real HOME's tool dirs.
-  for (const cli of ['gemini', 'grok', 'opencode', 'muse', 'pi', 'npm', 'npx', 'go']) exe(path.join(d.bin, cli), "echo 'disabled in the live-check rehearsal'\nexit 1\n");
+  for (const cli of ['grok', 'opencode', 'muse', 'pi', 'npm', 'npx', 'go']) exe(path.join(d.bin, cli), "echo 'disabled in the live-check rehearsal'\nexit 1\n");
   // The daemon wraps some spawns in $SHELL -lic: a login shell rebuilds PATH (path_helper) with /usr/local/bin
   // and /opt/homebrew/bin — real CLIs — ahead of the shims. This one runs the same script on the daemon's PATH.
   exe(path.join(d.bin, 'login-shell'), 'case "$1" in -*c*) shift;; esac\nexec /bin/sh -c "$@"\n');

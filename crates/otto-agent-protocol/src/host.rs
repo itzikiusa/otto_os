@@ -360,7 +360,7 @@ impl RuntimeHost for SessionManagerHost {
     }
 
     fn builtin_context_target(&self, slug: &str) -> bool {
-        matches!(slug, "gemini" | "muse")
+        slug == "muse"
             && self
                 .manager
                 .providers()

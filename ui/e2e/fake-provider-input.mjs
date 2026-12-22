@@ -45,7 +45,6 @@ function supervised() {
     case 'codex': return codexPolicy;
     case 'pi': return option('--tools') === 'read,grep,find,ls';
     case 'grok': return option('--permission-mode') === 'default';
-    case 'gemini': return option('--approval-mode') === 'default';
     case 'agy': return mode === 'default';
     case 'muse': return mode === 'promptUnmatched';
     case 'opencode': {

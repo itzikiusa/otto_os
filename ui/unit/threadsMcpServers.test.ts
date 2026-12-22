@@ -12,15 +12,15 @@ test('problems first, each with its word and reason; then Otto, the workspace, t
     [
       s('otto', 'otto', 'connected'),
       s('jira', 'workspace', 'added'),
-      s('probe', 'workspace', 'unsupported', 'Gemini can’t take it: its command “probe” isn’t on the daemon’s PATH'),
+      s('probe', 'workspace', 'unsupported', 'Muse can’t take it: its command “probe” isn’t on the daemon’s PATH'),
       s('own-docs', 'cli', 'needs_auth', 'Sign in with `claude mcp`'),
       s('github', 'cli', 'connected'),
     ],
     [{ name: 'linear', health_status: 'healthy', health_error: null, tools: 2 }, { name: 'down', health_status: 'unhealthy', health_error: 'connection refused', tools: 1 }],
-    'Gemini',
+    'Muse',
   );
   assert.deepEqual(rows.map((r) => [r.name, r.status]), [
-    ['probe', 'Not supported by Gemini'],
+    ['probe', 'Not supported by Muse'],
     ['down', 'Failed'],
     ['own-docs', 'Needs sign-in'],
     ['otto', 'Connected'],
@@ -28,9 +28,9 @@ test('problems first, each with its word and reason; then Otto, the workspace, t
     ['linear', 'Connected'],
     ['github', 'Connected'],
   ]);
-  assert.equal(rows.find((r) => r.name === 'jira')!.reason, 'Gemini doesn’t report whether it connected');
+  assert.equal(rows.find((r) => r.name === 'jira')!.reason, 'Muse doesn’t report whether it connected');
   assert.equal(rows.find((r) => r.name === 'linear')!.from, 'Through Otto · 2 tools');
-  assert.equal(rows.find((r) => r.name === 'github')!.from, 'Gemini’s own config');
+  assert.equal(rows.find((r) => r.name === 'github')!.from, 'Muse’s own config');
   assert.equal(rows.find((r) => r.name === 'down')!.reason, 'connection refused');
   assert.equal(mcpSummary(rows), 'MCP · 7 servers · 3 need attention');
 });

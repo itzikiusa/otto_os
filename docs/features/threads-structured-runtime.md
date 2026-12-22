@@ -1,6 +1,6 @@
 # Threads — structured agent runtime (how T3 Code does it → how Otto mirrors it)
 
-Status: new Claude, Codex, Gemini, Grok, Antigravity (`agy acp`), opencode,
+Status: new Claude, Codex, Grok, Antigravity (`agy acp`), opencode,
 pi and Muse Code (`muse acp`) threads use `/runtime-sessions` (§5), including Scratch. Other
 harnesses and existing PTY sessions (older Antigravity threads included) keep
 their terminal-backed view. Structured threads support recoverable
@@ -37,12 +37,11 @@ Otto ports that design rather than inventing its own.
 |---|---|---|
 | **Claude** | The **Claude Agent SDK** (`@anthropic-ai/claude-agent-sdk ^0.3.284`, `apps/server/package.json:37`), in-process: `query()` (`apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts:1090`). The SDK spawns the `claude` CLI (`binaryPath` setting, default `claude`, `packages/contracts/src/settings.ts:715`, passed as `pathToClaudeCodeExecutable`, `ClaudeAdapterV2.ts:1651-1653`) and speaks its stream-json control protocol. Options: `permissionMode` from the runtime mode (`:2573-2620`), `includePartialMessages: true` (`:1617`), the `claude_code` system-prompt preset (`:1660`), `sessionId` on the first run and `resume` afterwards (`:1578-1580`). The ACP adapter `claude-agent-acp` is used only as a Registry agent (`packages/provider-acp-registry/src/server/adapter.ts:195-210`); T3 Code bundles no npm ACP adapter (`packages/provider-acp-registry/package.json:35-42`) | **The same SDK transport, ported to Rust** (`crates/otto-agent-protocol/src/claude.rs`). It runs the installed `claude` directly with the SDK's argv (`sdk.mjs` `ProcessTransport.initialize`): `--output-format stream-json --verbose --input-format stream-json --permission-prompt-tool stdio --permission-mode default --include-partial-messages [--model m] (--session-id <uuid> \| --resume <id>)`, env `CLAUDE_CODE_ENTRYPOINT=sdk-ts`. No Node, and **no npm package is needed** |
 | **Codex** | `codex app-server` (`["app-server", …launchArgs]`, `apps/server/src/provider/codexLaunchArgs.ts:12-15`). The binary is the `binaryPath` setting (default `codex`, `CodexAdapterV2.ts:1561`) or an optional managed install of 0.156.1 (`apps/server/src/provider/CodexInstallation.ts:61-98`). Env: `CODEX_HOME` (a shadow home that overlays `auth.json`, `Drivers/CodexHomeLayout.ts:11-77`) and `CODEX_INTERNAL_ORIGINATOR_OVERRIDE` (`CodexProvider.ts:452-457`). Typed client: `packages/effect-codex-app-server`, generated from `openai/codex` `687a119f` (`scripts/generate.ts:16-19`) | `codex [context flags] app-server` (`src/codex.rs`). The context hook adds `--add-dir=…`, `-c developer_instructions=…` (top-level options `app-server` rejects after it) and `CODEX_HOME` (the Otto context bundle's shadow home), exactly as for a PTY codex session. No originator override. Wire shapes were checked against `codex app-server generate-json-schema` of the installed **0.166.0** |
-| **Gemini** | No first-party adapter. It is the ACP Registry entry `gemini` (npm `@google/gemini-cli`, `AcpRegistrySupport.test.ts:1693-1720`). The registry is fetched from `cdn.agentclientprotocol.com` (`AcpRegistrySupport.ts:51`), npm-installed into T3's own prefix (`:1252-1294`), and launched with the registry's argv/env (`:1877-1917`). The exact flag comes from the live registry JSON and is not in the repo | `gemini --acp` (the installed CLI's own flag) plus `--model m`, into the ACP driver (`src/acp.rs`, `AcpDriver::gemini`) |
 | **Grok** | `grok` from `binaryPath` (`packages/provider-grok/src/server/acpSupport.ts:67`). Argv per runtime mode (`:47-58`): `agent stdio`; `--permission-mode auto agent stdio`; `agent --always-approve stdio`; for approval-required, `--permission-mode default agent stdio`. Env `GROK_OAUTH2_REFERRER=t3code` (`:66-74`). `_meta` `{clientType:"extension"}` on initialize and `{cancelTrigger:"ctrl_c"}` on cancel (`:98-101`). Auth method `xai.api_key` when `XAI_API_KEY` is set, else `cached_token` (`:21-25`, `:77-81`) | `grok --permission-mode default [-m model] [--rules=<context>] agent stdio` (`AcpDriver::grok`). The context flags must come before `agent`: the subcommand rejects a trailing `--rules` (verified against grok 1.0.70). Same `_meta` and auth preference. Otto omits the T3-specific referrer and never launches the `auto` variant; full-access is `agent --always-approve stdio` |
 | **Antigravity** | Only as the ACP Registry agent `antigravity-acp`, an npm adapter (`packages/client-runtime/src/providerClients.ts:39-43`) | **agy's own ACP server** (`AcpDriver::agy`): `agy acp [--dangerously-skip-permissions]`, the flag only for full access. Mode, model and Otto's context bundle go over the protocol (below). No npm adapter |
 
 Installed CLIs it was built against: claude 2.1.318, codex-cli 0.166.0,
-gemini (with `--acp`), grok 1.0.70 (`agent stdio`, ACP protocol v1), agy
+grok 1.0.70 (`agent stdio`, ACP protocol v1), agy
 1.5.8 (`acp`), opencode 1.19.5 (`acp`), pi 1.5.0 (`--mode rpc`), Muse Code
 1.4.20 (`acp`).
 
@@ -66,7 +65,6 @@ count that was interrupted after the first delta, then `close`.
 | Codex | the same. The first run failed: the context hook's `--add-dir=` must precede `app-server`, so the subcommand is now a `tail_arg` | 1.8–5.3 s |
 | Grok | text, reasoning, the tool and the interrupt all worked, but **no approval was asked**: with the user's own `~/.grok/config.toml` `[ui] permission_mode = "always-approve"`, `grok agent stdio` ignores `--permission-mode default` and `_meta.yoloMode: false`. It follows the user's grok config, as a PTY grok session does (T3 Code passes the same argv) | 2.1–4.8 s |
 | Antigravity (`agy acp` 1.5.8, `gemini-3.8-flash-low`; 2026-11-13) | text, the context bundle (AGENTS.md rule obeyed, the indexed skill read on demand), a shell approval (`request_permission`, options `allow` / `deny`) answered and run **in the session cwd**, a full-access respawn (`--dangerously-skip-permissions` + `session/load` kept the history), `session/cancel` → `stopReason: cancelled`, and the prompt response's `usage` all worked | 2–6 s |
-| Gemini | not run: the account is refused at `session/new` (`-32000`, "This client is no longer supported for Gemini Code Assist for individuals … migrate to Antigravity"). Each prompt fails with that message, and the next prompt respawns the CLI | — |
 
 ## 2. Session lifecycle
 
@@ -86,7 +84,6 @@ commands and tools. For a comparison of answers and actual work, see the
 | Claude Code | `--resume <id>` | Stream JSON with `--session-id` or `--resume` | Wait for model, effort and permission acknowledgements. The CLI can report its session ID after receiving input. |
 | Codex | `resume <id>` using the captured rollout | `codex app-server`, then `thread/start` or `thread/resume` | Preserve the thread ID while another writer holds it. Confirm the model and effort on turn acceptance. |
 | Pi | `--session-id <id>` | `pi --mode rpc` with `--session <id>` to resume | Check `get_state` for the ID and the actual thinking level. Otto stores Pi's `off` as `none`. |
-| Gemini | `--resume <id>` | `gemini --acp`, then ACP session setup | Use the advertised modes. Workspace text is opt-in. Sign-in and account restrictions still apply. |
 | Grok | `--resume <id>` | `grok … agent … stdio`, then ACP session setup | The CLI selects access at launch. Otto handles client filesystem and terminal calls. A running turn can receive an interjection. |
 | Antigravity | `--conversation <id>` using the captured conversation | `agy acp`, then ACP session setup | Model changes can alter available thought levels. Only this adapter infers tiers from model suffixes. |
 | OpenCode | Starts fresh | `opencode acp`, then ACP session setup | Confirm model, effort and build or plan mode in order. Avoid resuming whichever session last used the folder. |
@@ -127,7 +124,7 @@ approval settings and delegation instructions. The checks exercise Codex `minima
 and Pi `none` (sent as `off`), including a Pi refusal before the first
 successful message. A pending input leaves recovery history available
 until dispatch. The fixture saves only match results. The adjacent
-`desktop-threads-workspace-text.spec.ts` covers opt-in Gemini and Muse
+`desktop-threads-workspace-text.spec.ts` covers opt-in Muse
 sharing across commands, follow-ups, fresh starts and revocation.
 
 ### Claude (SDK control protocol; `claude.rs`)
@@ -322,7 +319,7 @@ The framing is newline-delimited JSON-RPC **without** a `"jsonrpc"` member:
    sends `turn/interrupt {threadId, turnId}` (`:7567`); if the Codex turn id
    is not known yet, it is sent once `turn/start` answers.
 
-### ACP: Gemini and Grok (`acp.rs`)
+### ACP: Antigravity, Grok, opencode and Muse (`acp.rs`)
 
 T3 Code's ACP runtime is `packages/provider-acp/src/server/AcpSessionRuntime.ts`
 plus `adapter.ts`.
@@ -616,8 +613,7 @@ How Otto launches it: `muse acp --trust-workspace [--model <id>]
   gets them through ACP `mcpServers`.
 - **Not delivered:** Otto's context bundle (no system-prompt flag or setting —
   Muse reads the tree's and the user's own rules, `~/.claude/skills` and
-  `~/.codex/skills` included), so a persona-carrying run refuses Muse as it
-  does Gemini.
+  `~/.codex/skills` included), so a persona-carrying run refuses Muse.
 - **Live check:** `cargo test -p otto-agent-protocol --test runtime muse_live
   -- --ignored` runs the installed `muse acp` (its offline `echo` provider,
   no login) through the runtime and this flavor: a prompt round-trip and an
@@ -636,8 +632,7 @@ enabled, approval-required otherwise. Each driver passes it the way T3 Code does
 (`codexRuntimeModeTurnDefaults`, `CodexAdapterV2.ts:703-742`, the sandbox
 kept `externalSandbox` under Otto's Seatbelt); Grok's argv
 (`grokAcpSpawnArgs`, `acpSupport.ts:47-58`; no accept-edits variant, so that
-mode asks); Gemini's `--approval-mode` and live `session/set_mode` when
-advertised; agy's `session/set_mode` plus its launch-only full access; Muse's
+mode asks); agy's `session/set_mode` plus its launch-only full access; Muse's
 `session/set_mode` approval policies. A driver that cannot switch
 live (`StructuredDriver::switches_access_live`) is respawned in the new mode
 and resumes its thread, as for a model switch. Otto does NOT port T3 Code's
@@ -651,9 +646,8 @@ Updated on the test machine: `opencode upgrade` (2.3.0 → 2.4.1), and pi
 from `@mariozechner/pi-coding-agent@0.65.0` to
 `@earendil-works/pi-coding-agent@1.6.0` (`npm rm -g` the old package, which
 owned the `pi` bin, then `npm i -g`). Runs through an isolated daemon (own
-data dir and port) with a real Codex beside them; gemini CLI and Grok are out
-of scope for live checks (account: the owner's gemini login is not relevant;
-no Grok subscription).
+data dir and port) with a real Codex beside them; Grok is out
+of scope for live checks (account: no Grok subscription).
 
 | | opencode 2.4.1 | pi 1.6.0 |
 |---|---|---|
@@ -675,22 +669,22 @@ Installed versions and what each advertised: [ACP capabilities](./acp-capabiliti
 "live" = an `acp_live` test or a recorded wire run on the installed CLI;
 "fake" = `otto-fake-agent`; "unit" = a driver test on recorded wire lines.
 
-| Feature | gemini 0.43 — account (owner: not relevant) | agy 1.5.15 | grok 1.0.92 — account (owner: no subscription) | opencode 2.3.0 → 2.4.1 | muse 1.4.25 |
-|---|---|---|---|---|---|
-| Starts a session | **no**: the CLI refuses personal accounts ("no longer supported… migrate to Antigravity"); the thread shows that message (live) | yes (live) | yes (live) | yes (live) | yes (live) |
-| Otto MCP tools (`mcpServers` stdio) | – | yes (live) | yes under full access (live) | yes (live) | yes (live) |
-| Supervised asks first | – | yes (live) | **no**: grok denies unapproved tools without a request ("denied by prompt policy"); a notice says so and suggests Full access (live + unit) | yes, through `OPENCODE_CONFIG_CONTENT` (live) | only for actions Muse's own rules don't cover; a workspace shell write ran unasked (live) |
-| Auto-accept edits | `--approval-mode auto_edit` | `accept-edits` mode | `--permission-mode acceptEdits` (code; not run live) | permission object | `onRequest` |
-| Plan mode | only if advertised (none: no session) | yes (live) | no ACP plan mode | yes, `mode` option (unit; advertised live) | none |
-| Model / effort | flag / none | live / `thought_level` | flag / `reasoning_effort` | live / `effort` | live / none offered |
-| Agent switches mode/model itself | chips follow (fake + unit) | same | – (no modes) | same (model option) | same; muse sends `current_mode_update` (live) |
-| Slash commands reach the thread | – | 81 (live) | 235 (live) | 4 (live) | 84 (live) |
-| A typed `/command` runs | – | **no**: `/compact` went to the model as text (live) | not run | not run | not run |
-| Stop | – | yes (live) | yes (live) | yes (live) | yes (live) |
-| Reopen keeps the session | – | `session/resume` (live) | `session/resume` (live) | `session/resume` (live) | yes once prompted; an un-prompted session is "not found" and starts fresh with a notice (live) |
-| Notices, compaction, image / link answers | shown when sent (unit); no live agent sent any | | | | |
-| `fs/*`, `terminal/*` served by Otto | off | off (agent keeps its own tools) | **on**: reads, writes and commands go through Otto; the command's output streams into its row (live) | off (own tools) | off (own tools) |
-| Steer a running turn | – | yes (replacement `session/prompt`, fake + unit) | yes (`_x.ai/interject`) | no | no |
+| Feature | agy 1.5.15 | grok 1.0.92 — account (owner: no subscription) | opencode 2.3.0 → 2.4.1 | muse 1.4.25 |
+|---|---|---|---|---|
+| Starts a session | yes (live) | yes (live) | yes (live) | yes (live) |
+| Otto MCP tools (`mcpServers` stdio) | yes (live) | yes under full access (live) | yes (live) | yes (live) |
+| Supervised asks first | yes (live) | **no**: grok denies unapproved tools without a request ("denied by prompt policy"); a notice says so and suggests Full access (live + unit) | yes, through `OPENCODE_CONFIG_CONTENT` (live) | only for actions Muse's own rules don't cover; a workspace shell write ran unasked (live) |
+| Auto-accept edits | `accept-edits` mode | `--permission-mode acceptEdits` (code; not run live) | permission object | `onRequest` |
+| Plan mode | yes (live) | no ACP plan mode | yes, `mode` option (unit; advertised live) | none |
+| Model / effort | live / `thought_level` | flag / `reasoning_effort` | live / `effort` | live / none offered |
+| Agent switches mode/model itself | chips follow (fake + unit) | – (no modes) | same (model option) | same; muse sends `current_mode_update` (live) |
+| Slash commands reach the thread | 81 (live) | 235 (live) | 4 (live) | 84 (live) |
+| A typed `/command` runs | **no**: `/compact` went to the model as text (live) | not run | not run | not run |
+| Stop | yes (live) | yes (live) | yes (live) | yes (live) |
+| Reopen keeps the session | `session/resume` (live) | `session/resume` (live) | `session/resume` (live) | yes once prompted; an un-prompted session is "not found" and starts fresh with a notice (live) |
+| Notices, compaction, image / link answers | shown when sent (unit); no live agent sent any | | | |
+| `fs/*`, `terminal/*` served by Otto | off (agent keeps its own tools) | **on**: reads, writes and commands go through Otto; the command's output streams into its row (live) | off (own tools) | off (own tools) |
+| Steer a running turn | yes (replacement `session/prompt`, fake + unit) | yes (`_x.ai/interject`) | no | no |
 
 `fs/*` and `terminal/*` are served per flavour (`AcpFlavor::client_fs` /
 `client_terminal`), on for **grok** only: a live turn per agent showed grok
@@ -814,7 +808,7 @@ person sees why a turn is waiting instead of a bare "Working".
 | Claude | `system` `api_retry` → "Provider retry 2 of 10 · overloaded" | `system` `status: compacting` → "Compacting context…" (running), `compact_boundary` → "Context compacted" |
 | Codex | `error` with `willRetry: true` → "Provider retry · <message>" (a final `error` still fails the turn) | the `contextCompaction` item → "Context compacted" |
 | pi | `auto_retry_start` → "Provider retry 1 of 3 · <errorMessage>" | `auto_compaction_start` / `_end` |
-| ACP (Gemini, Grok, agy, opencode, Muse) | none reported by the protocol | none reported |
+| ACP (Grok, agy, opencode, Muse) | none reported by the protocol | none reported |
 
 A retry row is not progress: its updates do not reset the 15-minute stall
 watchdog, so a provider stuck retrying is still stopped as stalled
@@ -866,10 +860,10 @@ against claude 2.1.330, codex 0.171.0, agy 1.5.15, grok 1.0.92, muse 1.4.23):
 
 - **Delivery.** Claude, Codex and pi get Otto's `otto` server and the
   workspace's native servers through their launcher (`--mcp-config`, `-c`,
-  `-e`); ACP agents (Gemini, Antigravity, grok, opencode, Muse) in
+  `-e`); ACP agents (Antigravity, grok, opencode, Muse) in
   `session/new|load.mcpServers`, plus `otto-browser` when the thread opted
   in. Before an ACP spawn Otto takes its own entries out of that CLI's
-  project file (agy `.agents/mcp_config.json`, Gemini `.gemini/settings.json`,
+  project file (agy `.agents/mcp_config.json`,
   grok `.grok/config.toml`; for Muse and opencode every managed `.mcp.json`
   entry), so the file can't start a second, tokenless `otto` — Muse refused
   the whole session over the clashing names. pi 0.x has no
@@ -941,7 +935,7 @@ Otto takes the cheapest correct path per provider:
 |---|---|---|---|
 | Claude | live: `control_request {subtype:"set_model"}` (the SDK's `setModel`) | live: `apply_flag_settings {effortLevel}` | `image` blocks, `source: {type:"base64"}` (`ClaudeAdapterV2.ts:2410-2414`) |
 | Codex | `turn/start {model}` (this turn and later ones) | `turn/start {effort}` (up to `persistent` where advertised); a steered message at another effort waits for the next turn (`turn/steer` carries none) | `{type:"image", url:"data:<mime>;base64,…"}` inputs (`CodexAdapterV2.ts:3268-3269`) |
-| Gemini, Grok (ACP) | restart with `--model` / `-m`, then `session/resume` / `session/load` | Grok: `reasoning_effort`; Gemini: none | `image` blocks when `promptCapabilities.image` (`adapter.ts:7035`, `:7777`) |
+| Grok (ACP) | restart with `-m`, then `session/resume` / `session/load` | `reasoning_effort` | `image` blocks when `promptCapabilities.image` (`adapter.ts:7035`, `:7777`) |
 | Antigravity, opencode, Muse (ACP) | live: `session/set_model` / the `model` config option | Antigravity: `thought_level`; opencode: `effort`; Muse: only where the session advertises `thought_level` (1.4.25 does not) | `image` blocks |
 | Pi | restart with `--session <id>` | the RPC's thinking level | images |
 
@@ -998,7 +992,7 @@ stops them with `POST …/tasks/{task_id}/stop` (one) or `POST …/tasks/stop`
 |---|---|---|
 | Claude | control request `stop_task {task_id}` (the SDK's `stopTask`); the CLI ends the task with `task_updated` / `task_notification` `killed` | `native`; a refusal ("callback not registered") falls back to asking |
 | Codex | a spawned agent: `turn/interrupt {threadId, turnId}` on its child thread (shape from codex-cli 0.169.0's app-server schema) | `native`, or `asked` while Codex has not named the child's turn |
-| ACP (Gemini, Grok, Antigravity, opencode, Muse), Pi | no per-task protocol call | `asked`: a steered message (queued where the agent cannot steer, or a turn of its own when idle) naming each task, asking the agent to stop it with its own task-stop tool |
+| ACP (Grok, Antigravity, opencode, Muse), Pi | no per-task protocol call | `asked`: a steered message (queued where the agent cannot steer, or a turn of its own when idle) naming each task, asking the agent to stop it with its own task-stop tool |
 
 The task is marked `stopping` and leaves the list only when the provider
 settles it (a `task_settlement` `stopped` notice). Unconfirmed after 30 s
@@ -1331,9 +1325,9 @@ A child with a network profile is not held across a daemon restart (its
 tunnels end with the daemon): it resumes by a respawn with fresh tunnels.
 
 The runtime validates linked projects against the workspace and uses a
-thread-specific bundle for curated project text. Gemini and Muse support
-[optional workspace text in a separate ACP prompt block](./agent-context-injection.md#sharing-workspace-text-with-gemini-and-muse).
-Both start off. A failed launch or rejected input restores the previous
+thread-specific bundle for curated project text. Muse supports
+[optional workspace text in a separate ACP prompt block](./agent-context-injection.md#sharing-workspace-text-with-muse).
+It starts off. A failed launch or rejected input restores the previous
 model, effort and access choices before another prompt can enter.
 
 The PTY prompt guard types keystrokes to accept folder-trust or "press
@@ -1463,7 +1457,7 @@ side — the runner switch (`wf_step_runner`), how long a step's thread is kept
   mints the per-session `otto` credential and applies the workspace's enabled
   MCP servers. Claude / Codex get them as a terminal session does
   (`.mcp.json` + `claude --mcp-config` with Otto's managed entries, codex
-  `-c`); ACP agents (Gemini, Grok, Antigravity, opencode, Muse) get
+  `-c`); ACP agents (Grok, Antigravity, opencode, Muse) get
   them in `session/new|load.mcpServers` with each server's env. pi (1.x) gets
   them through a private per-session `-e` extension that registers each
   server (see "opencode and pi" above). The credential is revoked when the
@@ -1472,7 +1466,7 @@ side — the runner switch (`wf_step_runner`), how long a step's thread is kept
 - **Linked threads** (`/runtime-sessions/{id}/peers`, `otto.thread_open` /
   `_list` / `_message` / `_read`): a thread's agent opens other threads
   (`parent_id` = the group's root), messages them and reads their replies —
-  an orchestrator driving codex / gemini / grok workers. The Threads sidebar
+  an orchestrator driving codex / grok workers. The Threads sidebar
   nests the group; the toolbar's **Related threads** chip lists it (see
   [Threads layout](#threads-layout)); an embed shows a small "N linked" chip
   of its own.
@@ -1623,7 +1617,7 @@ failure. A successful launch leaves the child working until it settles.
   `GET /runtime-sessions/{id}/subagent-targets`), never substitute a missing
   provider, never poll — completion wakes you — and report a failed subagent
   instead of retrying it. `otto.thread_open` answers "Completion wakes this
-  thread … Do not poll it". So "do this with a Codex subagent and a Gemini
+  thread … Do not poll it". So "do this with a Codex subagent and a Grok
   subagent" typed to a Claude (or Codex) thread is enough. A subagent's first
   message reads as a task: `[Subagent task from thread "…" (…, id …). Do the
   work yourself; start no subagents unless this task says to. …]`. It keeps

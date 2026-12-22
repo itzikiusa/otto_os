@@ -125,7 +125,6 @@ async fn queue_abc(provider: RuntimeProvider, a: &str) {
 #[tokio::test]
 async fn each_acp_adapter_drains_queue_in_order_without_a_client() {
     for provider in [
-        RuntimeProvider::Gemini,
         RuntimeProvider::Agy,
         RuntimeProvider::Opencode,
         RuntimeProvider::Muse,
@@ -257,7 +256,7 @@ async fn acp_stall_watchdog_releases_the_queue_after_cancel() {
             ..RuntimeConfig::default()
         },
     );
-    let id = create_as(&rt, cwd, RuntimeProvider::Gemini).await.id;
+    let id = create_as(&rt, cwd, RuntimeProvider::Muse).await.id;
     rt.prompt(&id, "hang").await.unwrap();
     for text in ["B", "C"] {
         rt.prompt_with(&id, &queued(PromptDelivery::Queue, text))

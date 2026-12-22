@@ -423,7 +423,7 @@ mod tests {
             "{agy:?}"
         );
         assert!(!agy.is_empty());
-        assert_eq!(agy, parse_models_dev(&json, "gemini"));
+        assert!(parse_models_dev(&json, "gemini").is_empty());
         let opencode = parse_models_dev(&json, "opencode");
         assert!(!opencode.is_empty());
         assert!(opencode
@@ -460,13 +460,13 @@ mod tests {
         ];
         let enabled = vec![
             "claude".to_string(),
-            "gemini".to_string(),
+            "agy".to_string(),
             "grok".to_string(),
             "pi".to_string(),
         ];
         let grouped = group(rows, &enabled);
         assert!(grouped.contains_key("claude"));
-        assert!(grouped.contains_key("gemini"));
+        assert!(grouped.contains_key("agy"));
         assert!(grouped.contains_key("grok"));
         assert!(grouped.contains_key("pi"));
         assert!(

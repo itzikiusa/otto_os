@@ -772,7 +772,7 @@ test.describe('Desktop IDE — Agent Dock, Inline Edit, Multi-Language Debug & L
     await expect(termPanel).toContainText('No open terminal', { timeout: 10_000 });
   });
 
-  test('5. unified Otto Threads in IDE Agent Dock: all 7 harnesses (claude, codex, gemini, agy, grok, opencode, pi), workspace thread switching & Open in Threads', async ({
+  test('5. unified Otto Threads in IDE Agent Dock: all 7 harnesses (claude, codex, agy, grok, opencode, pi, muse), workspace thread switching & Open in Threads', async ({
     page,
   }) => {
     test.setTimeout(90_000);
@@ -784,7 +784,7 @@ test.describe('Desktop IDE — Agent Dock, Inline Edit, Multi-Language Debug & L
 
     try {
       const mergedProviders: Record<string, unknown> = { ...origProviders };
-      for (const custom of ['gemini', 'grok', 'opencode', 'pi']) {
+      for (const custom of ['grok', 'opencode', 'pi', 'muse']) {
         if (!mergedProviders[custom]) {
           mergedProviders[custom] = { cmd: '/bin/cat', args: [] };
         }
@@ -825,7 +825,7 @@ test.describe('Desktop IDE — Agent Dock, Inline Edit, Multi-Language Debug & L
       await expect(picker).toBeVisible({ timeout: 10_000 });
       await expectFullyInViewport(page, picker, 'IDE Threads ModelPickerPopover');
 
-      for (const harness of ['claude', 'codex', 'gemini', 'agy', 'grok', 'opencode', 'pi']) {
+      for (const harness of ['claude', 'codex', 'agy', 'grok', 'opencode', 'pi', 'muse']) {
         await expect(picker.getByTestId(`model-picker-provider-${harness}`)).toBeVisible();
       }
       await saveShot(page, '21-ide-unified-threads-agent-dock-pickers-dark-1440.png');

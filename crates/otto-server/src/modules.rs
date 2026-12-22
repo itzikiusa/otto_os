@@ -156,15 +156,9 @@ async fn orchestrator_context(
         .map_err(ApiError)?;
     // Effective default agent for this workspace: per-workspace setting, else
     // the global default, else "claude". Steers spawn_sessions in the planner.
-    let global_default = otto_state::SettingsRepo::new(ctx.pool.clone())
-        .get("default_provider")
-        .await
-        .ok()
-        .flatten();
-    let default_provider = otto_core::provider::resolve_provider(&[
-        otto_core::provider::workspace_default(&ws.settings),
-        otto_core::provider::global_default(global_default.as_ref()),
-    ]);
+    let default_provider = ctx
+        .resolve_provider_or_fallback(Some(&ws), None, "orchestrate")
+        .await;
     Ok(OrchestratorContext {
         sessions,
         connections,
@@ -579,15 +573,9 @@ async fn db_explain_with_agent(
     crate::auth::require_ws_role(&ctx, &user, &ws_id, WorkspaceRole::Editor).await?;
     let ws = ctx.workspaces.get(&ws_id).await.map_err(ApiError)?;
 
-    let global_default = otto_state::SettingsRepo::new(ctx.pool.clone())
-        .get("default_provider")
-        .await
-        .ok()
-        .flatten();
-    let default_provider = otto_core::provider::resolve_provider(&[
-        otto_core::provider::workspace_default(&ws.settings),
-        otto_core::provider::global_default(global_default.as_ref()),
-    ]);
+    let default_provider = ctx
+        .resolve_provider_or_fallback(Some(&ws), None, "db_explain")
+        .await;
     otto_sessions::trust::ensure_trusted(&default_provider, &ws.root_path);
 
     let question = body
@@ -674,15 +662,9 @@ async fn inject_session(
 
     // Resolve default provider (workspace → global → "claude"), mirroring analyze.
     let ws = ctx.workspaces.get(&ws_id).await.map_err(ApiError)?;
-    let global_default = otto_state::SettingsRepo::new(ctx.pool.clone())
-        .get("default_provider")
-        .await
-        .ok()
-        .flatten();
-    let default_provider = otto_core::provider::resolve_provider(&[
-        otto_core::provider::workspace_default(&ws.settings),
-        otto_core::provider::global_default(global_default.as_ref()),
-    ]);
+    let default_provider = ctx
+        .resolve_provider_or_fallback(Some(&ws), None, "product_inject")
+        .await;
     let provider = req.provider.clone().unwrap_or(default_provider);
 
     // Resolve cwd: req → story.cwd → temp dir.

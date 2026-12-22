@@ -2,7 +2,7 @@
 
 `Threads` (`#/threads` and `#/threads/<sessionId>`) is Otto's inbox-style
 conversational workspace for coding-agent sessions. It complements the
-classic terminal **Agents** page (`#/agents`). New Claude, Codex, Gemini,
+classic terminal **Agents** page (`#/agents`). New Claude, Codex, Antigravity,
 Grok, opencode, pi and Muse threads use the
 [structured runtime](threads-structured-runtime.md); an existing terminal
 coding session (`claude`, `codex`, `agy`, a custom provider) can open in
@@ -325,7 +325,7 @@ carry into another conversation.
   otherwise. A saved Queue or Steer choice is preserved. Change it under toolbar ⋯ › View ›
   *While working, messages queue / steer* (`threadPrefs.svelte.ts`, also on a
   phone). Steer uses the queue bar's delivery path (`delivery: steer`).
-  Agents without the `steer` capability (Gemini, OpenCode, Muse) show
+  Agents without the `steer` capability (OpenCode, Muse) show
   Queue and send without a warning. If you use the alternate shortcut
   to request unsupported steering, a notice explains the fallback.
   If the daemon queues a steering request, Otto reports "Queued instead".
@@ -393,8 +393,8 @@ carry into another conversation.
   conversation** (types `/compact` into the composer; nothing is sent). The
   details card has the same **Context** row. Providers that report a window:
   Claude Code (the result frame's `modelUsage[model].contextWindow`), Codex
-  (`thread/tokenUsage/updated` `modelContextWindow`), ACP agents (Gemini,
-  agy, Grok, opencode, Muse) when they send `usage_update`, pi
+  (`thread/tokenUsage/updated` `modelContextWindow`), ACP agents (agy,
+  Grok, opencode, Muse) when they send `usage_update`, pi
   (`context_window`). Until one does, there is no meter.
 - **Usage limit as a state** (`usageLimit.ts`, `RuntimeUsageLimit.svelte`,
   `runtime/usage_hook/resume_at.rs`): a turn that failed on the provider's
@@ -403,7 +403,7 @@ carry into another conversation.
   14:00"*, with **Resume at reset** and **Continue with <other provider>**
   (arms the provider switch). The reset time comes from the provider's own
   words (Claude's `…limit reached|<epoch>` / "resets 3pm", Codex "try again
-  in 2 hours", Gemini "retry in 41s", an ISO time) or else the Usage meter's
+  in 2 hours", Google's "retry in 41s", an ISO time) or else the Usage meter's
   limits snapshot (the shared 60 s visible-only poller, mounted only while
   the line shows and the error does not say); unknown → the line says
   *reset time unknown* and offers only the switch. **Resume at reset** calls
@@ -413,7 +413,7 @@ carry into another conversation.
   cancelled, the thread was closed or its last turn no longer ended on the
   limit. Stop (a family Stop too) and any new message — a provider switch,
   a fresh start — cancel it. A daemon restart re-arms it (`recover`). Detection: Codex's
-  structured `usageLimitExceeded`, and for Claude, Gemini / ACP agents and pi
+  structured `usageLimitExceeded`, and for Claude, ACP agents and pi
   their limit text ("usage limit", "rate limit", "quota", "429",
   `RESOURCE_EXHAUSTED`), the same lists the daemon's `error_class` uses.
 
@@ -623,7 +623,7 @@ permission. Completed or skipped requests remain under **Previous questions**.
 
 Supported forms are Claude `AskUserQuestion`, Codex
 `item/tool/requestUserInput`, and session-scoped ACP `elicitation/create` forms
-from providers that emit them (including the Gemini/Grok/opencode transport).
+from providers that emit them (including the Grok/opencode transport).
 ACP support is limited to flat text and string-choice fields, including
 multiple choices. Numeric/boolean fields, nested forms, validation constraints,
 URL/auth/request-scoped elicitations and secret questions are refused explicitly.
@@ -818,7 +818,7 @@ In **Changes** (`ThreadChangesTab.svelte`, `runtime/reviewNotes.ts`,
   workspace**. An MCP server's question shows in the same place.
 - Turning a server on or off while the agent runs shows **MCP servers
   changed · Restart agent to apply**; the conversation continues.
-- **ACP agents** (Gemini, Antigravity, Grok, opencode, Muse) answer
+- **ACP agents** (Antigravity, Grok, opencode, Muse) answer
   session-scoped `elicitation/create` forms with flat text and string-choice
   fields (see *Approvals › Questions*), report their context window through
   `usage_update`, and only queue mid-turn messages unless they have the

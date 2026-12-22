@@ -157,7 +157,6 @@ pub(super) fn provider_label(p: RuntimeProvider) -> &'static str {
     match p {
         RuntimeProvider::Claude => "Claude",
         RuntimeProvider::Codex => "Codex",
-        RuntimeProvider::Gemini => "Gemini",
         RuntimeProvider::Grok => "Grok",
         RuntimeProvider::Agy => "Antigravity",
         RuntimeProvider::Opencode => "opencode",
@@ -815,11 +814,11 @@ mod tests {
     #[test]
     fn notices_carry_a_marker_threads_can_read() {
         let a = session(RuntimeProvider::Codex);
-        let mut b = session(RuntimeProvider::Gemini);
+        let mut b = session(RuntimeProvider::Muse);
         b.id = "kid2".into();
         assert_eq!(
             started_notice(&[a.clone(), b], "  \nWhy does CI fail?\nmore"),
-            "You asked Codex, Gemini: Why does CI fail? [otto-thread:kid,kid2:started]"
+            "You asked Codex, Muse: Why does CI fail? [otto-thread:kid,kid2:started]"
         );
         assert_eq!(
             ended_notice(
@@ -919,7 +918,7 @@ mod tests {
             TurnItemKind::Error {
                 failure: otto_core::agent_runtime::ProviderFailure {
                     class: "auth_required".into(),
-                    message: "log in to Gemini first".into(),
+                    message: "log in to Muse first".into(),
                     code: None,
                     retryable: None,
                 },
@@ -927,7 +926,7 @@ mod tests {
         );
         e.turn_id = Some("t1".into());
         let (answer, _) = turn_reply([e].iter(), &"t1".into(), &"kid".into());
-        assert_eq!(answer, "Error: log in to Gemini first");
+        assert_eq!(answer, "Error: log in to Muse first");
     }
 
     #[test]

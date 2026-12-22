@@ -35,9 +35,7 @@ use crate::AssistantCtx;
 /// Providers whose personal-agent runs and chats are Threads threads — the
 /// ones Threads starts on the structured runtime (`isRuntimeProvider` in
 /// `ui/src/modules/threads/runtime/runtimeThreads.svelte.ts`).
-pub const THREAD_PROVIDERS: &[&str] = &[
-    "claude", "codex", "gemini", "grok", "agy", "opencode", "pi", "muse",
-];
+pub const THREAD_PROVIDERS: &[&str] = &["claude", "codex", "grok", "agy", "opencode", "pi", "muse"];
 
 /// The runtime provider an agent's runs and chat use, or `None` for a
 /// terminal-session provider. An empty provider is Claude (the default).
@@ -446,9 +444,10 @@ mod tests {
     fn thread_providers_are_the_runtime_ones() {
         assert_eq!(thread_provider(""), Some(RuntimeProvider::Claude));
         assert_eq!(thread_provider(" codex "), Some(RuntimeProvider::Codex));
-        for p in ["gemini", "grok", "agy", "opencode", "pi", "muse"] {
+        for p in ["grok", "agy", "opencode", "pi", "muse"] {
             assert!(thread_provider(p).is_some(), "{p}");
         }
+        assert_eq!(thread_provider("gemini"), None);
         // Custom providers keep a terminal session.
         assert_eq!(thread_provider("my-cli"), None);
     }

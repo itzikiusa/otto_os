@@ -56,7 +56,7 @@ test.beforeEach(async ({ page }, info) => {
   await page.setViewportSize({ width: 1440, height: 900 });
 });
 
-async function open(page: Page, provider: 'codex' | 'claude' | 'gemini', title: string): Promise<{ id: string; thread: Locator }> {
+async function open(page: Page, provider: 'codex' | 'claude' | 'muse', title: string): Promise<{ id: string; thread: Locator }> {
   const r = await ctx.post(`${base}/api/v1/workspaces/${wsId}/runtime-sessions`, { data: { provider, cwd: fixtureDir, title } });
   expect(r.ok(), await r.text()).toBeTruthy();
   const id = (await r.json()).id as string;
@@ -295,9 +295,9 @@ test('codex: View › Tool calls hides successful (or all) calls; failures and r
   await expect(okTool).toHaveCount(1);
 });
 
-test('gemini (ACP, otto-fake-agent): Queue only — the button and ⌘↵ say it cannot steer; its commands; a reply', async ({ page }) => {
+test('muse (ACP, otto-fake-agent): Queue only — the button and ⌘↵ say it cannot steer; its commands; a reply', async ({ page }) => {
   test.setTimeout(120_000);
-  const { thread } = await open(page, 'gemini', 'ACP composer');
+  const { thread } = await open(page, 'muse', 'ACP composer');
   await send(thread, 'hello');
   const composer = thread.getByTestId('runtime-composer');
   // Its own slash commands under its heading (/review is Otto's here).
@@ -327,9 +327,9 @@ test('gemini (ACP, otto-fake-agent): Queue only — the button and ⌘↵ say it
   await expect(thread.getByText('echo: after the hang').last()).toBeVisible({ timeout: 30_000 });
 });
 
-test('gemini (ACP): gated tool calls never fold or hide; ↑ recalls the prompt', async ({ page }) => {
+test('muse (ACP): gated tool calls never fold or hide; ↑ recalls the prompt', async ({ page }) => {
   test.setTimeout(90_000);
-  const { thread } = await open(page, 'gemini', 'ACP gated tools');
+  const { thread } = await open(page, 'muse', 'ACP gated tools');
   const composer = thread.getByTestId('runtime-composer');
   await composer.fill('ask2');
   await composer.press('Enter');
@@ -463,9 +463,9 @@ test('context meter: codex reports its window (fake: 7 of 1000 → 1 %); the det
   await expect(page.getByTestId('thread-details-card').getByTestId('details-context')).toContainText('1 %');
 });
 
-test('context meter: gemini (ACP usage_update) — percent of 1M; Compact inserts the agent’s /compact', async ({ page }) => {
+test('context meter: muse (ACP usage_update) — percent of 1M; Compact inserts the agent’s /compact', async ({ page }) => {
   test.setTimeout(90_000);
-  const { thread } = await open(page, 'gemini', 'Context meter ACP');
+  const { thread } = await open(page, 'muse', 'Context meter ACP');
   await thread.getByTestId('runtime-composer').fill('usage');
   await thread.getByTestId('runtime-send').click();
   const meter = thread.getByTestId('runtime-context-meter');

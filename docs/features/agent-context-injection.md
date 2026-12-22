@@ -57,13 +57,13 @@ SessionManager.create()                      crates/otto-sessions/src/manager.rs
 | **Grok** | per-launch rules | `CONTEXT.md` | indexed `skills/` | none | `--rules=<b>/CONTEXT.md` |
 | **OpenCode** | `opencode.json` lists the bundle's instructions | `CONTEXT.md` | indexed `skills/` | none | `OPENCODE_CONFIG` |
 | **Pi** | append a system prompt | `CONTEXT.md` | `skills/` | none | `--append-system-prompt <file>`, `--skill <dir>` |
-| **Gemini, Muse** | optional background text in Threads | none | none | none | none |
+| **Muse** | optional background text in Threads | none | none | none | none |
 
-### Sharing workspace text with Gemini and Muse
+### Sharing workspace text with Muse
 
 In **Settings → Workspace context → Share workspace text in Threads**,
-workspace administrators can review the text, choose Gemini or Muse
-independently, and save. Both start off. The choice applies to everyone
+workspace administrators can review the text, turn on
+**Share with Muse**, and save. It starts off. The choice applies to everyone
 using the workspace. Only the goal, shared instructions, curated memory,
 decisions, references and artifacts shown in that section are eligible.
 References and artifacts stay plain text. Otto does not read linked files,

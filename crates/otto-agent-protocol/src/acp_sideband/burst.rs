@@ -1,6 +1,6 @@
 //! Shared buffered-burst deduplicator, tool classifier, and time/string helpers
-//! for all ACP sideband adapters (`agy`, `grok`, `gemini`, `opencode`, and
-//! custom ACP servers).
+//! for all ACP sideband adapters (`agy`, `grok`, `opencode`, and custom
+//! ACP servers).
 
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -219,7 +219,7 @@ pub(crate) struct ClassifiedTool {
     pub diff: Option<(Option<String>, String)>,
 }
 
-/// Normalize tool calls across Agy, Grok, Gemini, and OpenCode into ACP
+/// Normalize tool calls across Agy, Grok, and OpenCode into ACP
 /// [`ToolKind`] + human-readable title + optional file/diff metadata.
 pub(crate) fn classify_tool(raw_name: &str, args: Option<&Value>) -> ClassifiedTool {
     let bare = raw_name.strip_prefix("default_api:").unwrap_or(raw_name);

@@ -69,7 +69,7 @@ test('a council on a phone is not laid side by side: the ⋯ offers no grid', as
   await page.evaluate(() => {
     const m = (window as unknown as { __mockRuntime: { seed: (r: Record<string, unknown>) => string } }).__mockRuntime;
     const meta = (seat: number) => ({ council: { id: 'cnc_grid', seat, role: 'seat' }, read_only: true });
-    const seats = ['claude', 'codex', 'gemini', 'grok'];
+    const seats = ['claude', 'codex', 'muse', 'grok'];
     seats.forEach((provider, i) =>
       m.seed({
         id: `rt_g${i + 1}`,

@@ -205,8 +205,8 @@ pub const PROVIDERS: &[ProviderPaths] = &[
         project_deny_subpath: &[".codex"],
     },
     ProviderPaths {
-        // agy (Antigravity) keeps its home under `~/.gemini` as Gemini CLI does.
-        families: &["gemini", "agy"],
+        // agy (Antigravity) keeps its home under `~/.gemini`.
+        families: &["agy"],
         state: &[StateHome {
             base: Home,
             rel: ".gemini",
@@ -215,13 +215,13 @@ pub const PROVIDERS: &[ProviderPaths] = &[
                 "tmp",
                 "history",
                 // Per-project state only — `config/` itself holds
-                // `mcp_config.json`, whose `mcpServers` every gemini/agy starts.
+                // `mcp_config.json`, whose `mcpServers` every agy starts.
                 "config/projects",
             ],
             top: TopFiles::Any,
         }],
         home_deny_literal: &[(Home, ".gemini/settings.json"), (Home, ".gemini/GEMINI.md")],
-        // Extensions declare `mcpServers` that every gemini/agy starts.
+        // Extensions declare `mcpServers` that every agy starts.
         home_deny_subpath: &[(Home, ".gemini/extensions"), (Home, ".gemini/skills")],
         project_deny_literal: &["GEMINI.md"],
         // `.agents/` holds agy's project MCP servers (`mcp_config.json`), its

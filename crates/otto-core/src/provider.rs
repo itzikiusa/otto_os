@@ -53,9 +53,7 @@ pub fn global_default(setting: Option<&Value>) -> &str {
 }
 
 /// Families with a model catalog (`provider_models`) and a `--model` flag.
-pub const MODEL_FAMILIES: [&str; 8] = [
-    "claude", "codex", "agy", "gemini", "grok", "opencode", "pi", "muse",
-];
+pub const MODEL_FAMILIES: [&str; 7] = ["claude", "codex", "agy", "grok", "opencode", "pi", "muse"];
 
 fn matches_family_token(candidate: &str, fam: &str) -> bool {
     let lower = candidate.trim().to_ascii_lowercase();

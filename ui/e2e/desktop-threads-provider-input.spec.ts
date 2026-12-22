@@ -6,7 +6,7 @@ import type { RuntimeReplay } from '../src/lib/api/types';
 
 // The two endpoints exercise the daemon's real PTY paste/Enter path and its
 // native driver. Receipts contain only booleans from the isolated CLI fixture.
-for (const provider of ['claude', 'codex', 'pi', 'agy', 'gemini', 'grok', 'opencode', 'muse']) {
+for (const provider of ['claude', 'codex', 'pi', 'agy', 'grok', 'opencode', 'muse']) {
   test(`${provider} receives the same prompt and model in terminal and Threads`, async ({}) => {
     const slot = process.env.OTTO_E2E_SLOT ?? '0';
     const meta = join(process.cwd(), 'e2e', '.auth-' + slot, 'daemon.json');

@@ -28,10 +28,10 @@ async function delegated(page: Page): Promise<void> {
   await page.evaluate(() => {
     const m = (window as unknown as { __mockRuntime: Hooks }).__mockRuntime;
     m.seed({ id: 'rt_sub_lead', title: 'Share links', provider: 'claude', last_active_at: '2026-11-23T10:09:00Z' });
-    m.say('rt_sub_lead', ['Okay, opening Codex, Gemini and Muse.']);
+    m.say('rt_sub_lead', ['Okay, opening Codex, Grok and Muse.']);
     m.delegate('rt_sub_lead', [
       { id: '01M84S0000000000000000000A', provider: 'codex', title: 'Share link API', working: true },
-      { id: '01M84S0000000000000000000B', provider: 'gemini', title: 'Share link tests', working: true },
+      { id: '01M84S0000000000000000000B', provider: 'grok', title: 'Share link tests', working: true },
       { id: '01M84S0000000000000000000C', provider: 'muse', title: 'Share link docs', answer: 'Docs written: README and help page.' },
     ]);
     location.hash = '#/threads/rt_sub_lead';
@@ -66,7 +66,7 @@ test('a subagent’s approval is answered in the parent, and one Stop stops the 
     m.seed({ id: 'rt_ap_lead', title: 'Ship it', provider: 'claude', last_active_at: '2026-11-23T10:09:00Z' });
     m.delegate('rt_ap_lead', [
       { id: '01M84S0000000000000000000A', provider: 'codex', title: 'Run the migration', working: true },
-      { id: '01M84S0000000000000000000B', provider: 'gemini', title: 'Write the notes', working: true },
+      { id: '01M84S0000000000000000000B', provider: 'grok', title: 'Write the notes', working: true },
     ]);
     m.approval('01M84S0000000000000000000A', 'npm run migrate');
     location.hash = '#/threads/rt_ap_lead';

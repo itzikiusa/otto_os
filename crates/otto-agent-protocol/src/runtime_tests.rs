@@ -435,7 +435,7 @@ fn drivers_preserve_block_and_item_start_timestamps_before_first_delta() {
     assert!(s_item.completed_at.unwrap() > s_item.started_at.unwrap());
 
     // ACP thought chunks -> message chunk closes thought preserving initial `started_at`.
-    let mut acp = AcpDriver::gemini("gemini");
+    let mut acp = AcpDriver::muse("muse");
     let init = acp.start(&ctx);
     let init_id: serde_json::Value = serde_json::from_str(&init.writes[0]).unwrap();
     let new_sess = acp.on_line(&format!(

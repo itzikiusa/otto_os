@@ -1887,7 +1887,7 @@ published on the streaming path, never through the internal bus.
   a lower bound only when positive counts are known.
   Optional `cached_input_tokens` (reads), `cache_write_tokens` and `reasoning_tokens` preserve a
   reported zero. An absent counter means the provider did not supply it.
-  Gemini, OpenCode and Antigravity report reasoning separately from output.
+  OpenCode and Antigravity report reasoning separately from output.
   Codex and Claude include it in output. `provider_turn.turn_token_usage.cost_usd` is what the turn
   cost where the provider says (Claude `total_cost_usd`, ACP
   `usage_update.cost`, pi `usage.cost.total` — each the difference of a

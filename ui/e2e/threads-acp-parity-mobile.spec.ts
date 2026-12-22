@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { apiCtx } from './seed';
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ACP threads on otto-fake-agent (global-setup shims gemini / agy / grok):
+// ACP threads on otto-fake-agent (global-setup shims muse / agy / grok):
 // what the agent sends reaches the thread and the person's answers reach the
 // agent (docs/features/threads-structured-runtime.md › ACP per provider).
 //   • the agent switches its own mode → the access chip follows
@@ -57,7 +57,7 @@ test.beforeEach(async ({ page }) => {
 });
 
 
-async function open(page: Page, provider: 'agy' | 'gemini', title: string): Promise<Locator> {
+async function open(page: Page, provider: 'agy' | 'muse', title: string): Promise<Locator> {
   const r = await ctx.post(`${base}/api/v1/workspaces/${wsId}/runtime-sessions`, { data: { provider, cwd: fixtureDir, title } });
   expect(r.ok(), await r.text()).toBeTruthy();
   const id = (await r.json()).id as string;
@@ -72,7 +72,7 @@ for (const where of ['phone'] as const) {
   test(`${where}: tools that need no approval fold; an edit shows the changed-files card`, async ({ page }, info) => {
     test.skip(info.project.name !== 'iphone-portrait', 'iphone-portrait project only');
     test.setTimeout(90_000);
-    const thread = await open(page, 'gemini', `ACP fold ${where}`);
+    const thread = await open(page, 'muse', `ACP fold ${where}`);
     const composer = thread.getByTestId('runtime-composer');
     const sendBy = async (text: string) => {
       await composer.fill(text);

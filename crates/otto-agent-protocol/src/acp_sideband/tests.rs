@@ -343,104 +343,6 @@ fn grok_raw_updates_and_sideband_updates_jsonl_settle_and_deduplicate() {
 }
 
 #[test]
-fn gemini_sideband_diffs_session_json_snapshots_and_deduplicates_burst() {
-    let mut d = AcpDriver::gemini("gemini");
-    d.set_sideband_root_dir("/tmp/test-gemini-home");
-    let sid = "a753ef73-62fb-46e4-a2b6-b973e8f278b1";
-    handshake_and_finish_turn1(&mut d, "/workspace", sid);
-
-    let pre_ts = (Utc::now() - ChronoDuration::seconds(10)).to_rfc3339();
-    let post_ts = (Utc::now() + ChronoDuration::seconds(2)).to_rfc3339();
-    let path = std::path::PathBuf::from("/tmp/test-gemini-home/tmp/ws/chats/session-a753ef73.json");
-
-    // Snapshot 1: old message (ignored) + new message with running tool call.
-    let snap1 = json!({
-        "sessionId": sid,
-        "messages": [
-            {"id": "m0", "type": "gemini", "timestamp": pre_ts, "content": "Old turn 1"},
-            {
-                "id": "m1",
-                "type": "gemini",
-                "timestamp": post_ts,
-                "thoughts": [{"subject": "Plan", "description": "Inspecting status"}],
-                "toolCalls": [{
-                    "id": "gem_tc_1",
-                    "name": "run_shell_command",
-                    "args": {"command": "git status"},
-                    "status": "running"
-                }],
-                "content": "",
-                "tokens": {}
-            }
-        ]
-    });
-    let s1 = d.on_sideband(SidebandPayload::GeminiJson {
-        resolved_path: path.clone(),
-        stamp: (1, 100),
-        doc: snap1,
-    });
-    assert!(s1
-        .events
-        .iter()
-        .any(|e| matches!(e, DriverEvent::TurnStarted { turn_id } if turn_id == "auto-1")));
-    assert!(
-        !d.needs_idle_turn_settle(),
-        "running tool must block idle settle"
-    );
-
-    // Snapshot 2: tool completes and final content + tokens arrive.
-    let snap2 = json!({
-        "sessionId": sid,
-        "messages": [
-            {"id": "m0", "type": "gemini", "timestamp": pre_ts, "content": "Old turn 1"},
-            {
-                "id": "m1",
-                "type": "gemini",
-                "timestamp": post_ts,
-                "thoughts": [{"subject": "Plan", "description": "Inspecting status"}],
-                "toolCalls": [{
-                    "id": "gem_tc_1",
-                    "name": "run_shell_command",
-                    "args": {"command": "git status"},
-                    "status": "success",
-                    "resultDisplay": "On branch feat/ide"
-                }],
-                "content": "Workspace is clean.",
-                "tokens": {"input": 80, "output": 15, "cached": 10, "thoughts": 5, "total": 100}
-            },
-            {"id":"m2","type":"gemini","timestamp":post_ts,"tokens":{"input":4,"output":2,"cached":3,"total":9}}
-        ]
-    });
-    let s2 = d.on_sideband(SidebandPayload::GeminiJson {
-        resolved_path: path,
-        stamp: (2, 200),
-        doc: snap2,
-    });
-    assert!(s2.events.iter().any(|e| matches!(
-        e,
-        DriverEvent::TurnItem(i)
-            if matches!(&i.kind, TurnItemKind::AssistantMessage { text, .. } if text == "Workspace is clean.")
-    )));
-    assert!(s2.events.iter().any(|e| matches!(e, DriverEvent::Usage(u)
-        if u.input_tokens == 87 && u.cached_input_tokens == Some(13)
-            && u.output_tokens == 17 && u.reasoning_tokens == Some(5))));
-    assert!(d.needs_idle_turn_settle());
-    let _ = d.on_idle_settle();
-
-    // Next prompt suppresses replayed Gemini output.
-    let _ = d.prompt("t2", &RuntimePromptReq::of("continue")).unwrap();
-    assert!(d
-        .on_line(
-            &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{
-                "sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Workspace is clean."}
-            }}})
-            .to_string()
-        )
-        .events
-        .is_empty());
-}
-
-#[test]
 fn opencode_sideband_diffs_in_place_part_updates_and_deduplicates_burst() {
     let mut d = AcpDriver::opencode();
     d.set_sideband_root_dir("/tmp/test-opencode-data");
@@ -568,7 +470,7 @@ fn opencode_sideband_diffs_in_place_part_updates_and_deduplicates_burst() {
 
 #[test]
 fn custom_acp_server_adopts_otto_acp_sideband_file_env() {
-    let mut d = AcpDriver::new(RuntimeProvider::Gemini, "custom-acp", Vec::new());
+    let mut d = AcpDriver::new(RuntimeProvider::Muse, "custom-acp", Vec::new());
     let mut spec = d.launch(&launch_ctx("/workspace"));
     spec.env.push((
         "OTTO_ACP_SIDEBAND_FILE".into(),
@@ -800,70 +702,7 @@ fn rfc3339_from_ms(ms: u64) -> String {
 
 #[test]
 fn p1_1_grace_window_and_turn_ownership_suppress_prompted_tail_flushes() {
-    // 1. Gemini: `idle - 15ms`, `idle + 20ms`, and structural `"user"` turn ownership
-    //    (`idle + 400ms` & `idle + 900ms`) emit zero duplicates; `idle + 2000ms` emits `auto-1`.
-    let mut gem = AcpDriver::gemini("gemini");
-    gem.set_sideband_root_dir("/tmp/test-gemini-p1-1");
-    let gem_sid = "a753ef73-62fb-46e4-a2b6-b973e8f278b1";
-    handshake_and_finish_turn1(&mut gem, "/workspace", gem_sid);
-    let gem_idle = gem.snapshot_state()["sideband"]["idle_since_ms"]
-        .as_u64()
-        .expect("gemini idle_since_ms");
-    let gem_path =
-        std::path::PathBuf::from("/tmp/test-gemini-p1-1/tmp/ws/chats/session-a753ef73.json");
-
-    let gem_prompted_flush1 = json!({
-        "sessionId": gem_sid,
-        "messages": [
-            {"id": "m_minus15", "type": "gemini", "timestamp": rfc3339_from_ms(gem_idle - 15), "content": "Chunk before idle"},
-            {"id": "m_plus20", "type": "gemini", "timestamp": rfc3339_from_ms(gem_idle + 20), "content": "Chunk within 50ms grace"},
-            {"id": "u1", "type": "user", "timestamp": rfc3339_from_ms(gem_idle - 200), "content": "start bg"},
-            {"id": "m_owned", "type": "gemini", "timestamp": rfc3339_from_ms(gem_idle + 400), "content": "Prompted answer part 1"}
-        ]
-    });
-    assert!(
-        gem.on_sideband(SidebandPayload::GeminiJson {
-            resolved_path: gem_path.clone(),
-            stamp: (1, 100),
-            doc: gem_prompted_flush1,
-        })
-        .events
-        .is_empty(),
-        "Gemini prompted messages at idle-15, idle+20, and user-owned idle+400 must be baselined"
-    );
-
-    // Final disk flush of `m_owned` lands even later (`idle + 900`), plus genuine autonomous `m_auto` at `idle + 2000`.
-    let gem_auto = json!({
-        "sessionId": gem_sid,
-        "messages": [
-            {"id": "m_minus15", "type": "gemini", "timestamp": rfc3339_from_ms(gem_idle - 15), "content": "Chunk before idle"},
-            {"id": "m_plus20", "type": "gemini", "timestamp": rfc3339_from_ms(gem_idle + 20), "content": "Chunk within 50ms grace"},
-            {"id": "u1", "type": "user", "timestamp": rfc3339_from_ms(gem_idle - 200), "content": "start bg"},
-            {"id": "m_owned", "type": "gemini", "timestamp": rfc3339_from_ms(gem_idle + 900), "content": "Prompted answer part 1 and tail"},
-            {"id": "m_auto", "type": "gemini", "timestamp": rfc3339_from_ms(gem_idle + 2_000), "content": "Autonomous Gemini wakeup"}
-        ]
-    });
-    let gem_step = gem.on_sideband(SidebandPayload::GeminiJson {
-        resolved_path: gem_path,
-        stamp: (2, 200),
-        doc: gem_auto,
-    });
-    assert!(gem_step
-        .events
-        .iter()
-        .any(|e| matches!(e, DriverEvent::TurnStarted { turn_id } if turn_id == "auto-1")));
-    assert!(!gem_step.events.iter().any(|e| matches!(
-        e,
-        DriverEvent::TurnItem(i)
-            if matches!(&i.kind, TurnItemKind::AssistantMessage { text, .. } if text.contains("Prompted"))
-    )));
-    assert!(gem_step.events.iter().any(|e| matches!(
-        e,
-        DriverEvent::TurnItem(i)
-            if matches!(&i.kind, TurnItemKind::AssistantMessage { text, .. } if text == "Autonomous Gemini wakeup")
-    )));
-
-    // 2. OpenCode: `idle - 15ms`, `idle + 20ms`, and `msg_time_created <= idle + 250ms`
+    // 1. OpenCode: `idle - 15ms`, `idle + 20ms`, and `msg_time_created <= idle + 250ms`
     //    emit zero duplicates; genuine autonomous message at `idle + 2000ms` emits `auto-1`.
     let mut oc = AcpDriver::opencode();
     oc.set_sideband_root_dir("/tmp/test-opencode-p1-1");
@@ -932,7 +771,7 @@ fn p1_1_grace_window_and_turn_ownership_suppress_prompted_tail_flushes() {
         .iter()
         .any(|e| matches!(e, DriverEvent::TurnStarted { turn_id } if turn_id == "auto-1")));
 
-    // 3. Grok: `idle - 15ms` and `idle + 20ms` emit zero duplicates; `idle + 2000ms` emits `auto-1`.
+    // 2. Grok: `idle - 15ms` and `idle + 20ms` emit zero duplicates; `idle + 2000ms` emits `auto-1`.
     let mut grok = AcpDriver::grok();
     grok.set_sideband_root_dir("/tmp/test-grok-p1-1");
     let grok_sid = "02aa2a78-9d8f-4e1a-a67c-a40a96b34c33";
@@ -1254,32 +1093,36 @@ fn p1_3_cancelled_agy_and_grok_prompted_turns_do_not_block_autonomous_wakeups() 
 
 #[test]
 fn perf_p1_2_adaptive_poll_interval_and_negative_lookup_backoff() {
-    let mut sb = super::AcpSideband::for_provider(RuntimeProvider::Gemini);
-    sb.set_root_dir(Some("/tmp/test-gemini-perf".into()));
+    let mut sb = super::AcpSideband::for_provider(RuntimeProvider::Grok);
+    sb.set_root_dir(Some("/tmp/test-grok-perf".into()));
     sb.finish_prompted_turn();
     let base = sb.poll_interval_at(0);
     let _ = base;
 
-    let mut d = AcpDriver::gemini("gemini");
-    d.set_sideband_root_dir("/tmp/test-gemini-perf");
+    let mut d = AcpDriver::grok();
+    d.set_sideband_root_dir("/tmp/test-grok-perf");
     let sid = "a753ef73-62fb-46e4-a2b6-b973e8f278b1";
     handshake_and_finish_turn1(&mut d, "/workspace", sid);
 
-    let first_poll = d.sideband_poll().expect("initial gemini poll");
+    let first_poll = d.sideband_poll().expect("initial grok poll");
     assert_eq!(first_poll.interval, std::time::Duration::from_millis(400));
     match first_poll.source {
-        SidebandSource::GeminiJson { allow_scan, .. } => assert!(allow_scan),
+        SidebandSource::AppendLines {
+            scan_sessions_dir, ..
+        } => assert!(scan_sessions_dir.is_some()),
         other => panic!("unexpected source: {other:?}"),
     }
 
-    // Negative lookup (`SidebandPayload::Unresolved`) arms 3s scan backoff (`allow_scan == false`).
+    // Negative lookup (`SidebandPayload::Unresolved`) arms 3s scan backoff (no `scan_sessions_dir`).
     assert!(d.on_sideband(SidebandPayload::Unresolved).events.is_empty());
-    let backoff_poll = d.sideband_poll().expect("backoff gemini poll");
+    let backoff_poll = d.sideband_poll().expect("backoff grok poll");
     assert!(backoff_poll.interval > std::time::Duration::from_millis(400));
     match backoff_poll.source {
-        SidebandSource::GeminiJson { allow_scan, .. } => {
+        SidebandSource::AppendLines {
+            scan_sessions_dir, ..
+        } => {
             assert!(
-                !allow_scan,
+                scan_sessions_dir.is_none(),
                 "unresolved lookup must suppress read_dir scan during 3s backoff"
             );
         }
@@ -1587,8 +1430,8 @@ fn agy_subagent_transcript_tailing_background_log_slash_id_and_timer_expiry() {
 }
 
 #[test]
-fn acp_grok_gemini_opencode_subagent_promotion_and_child_routing() {
-    // 1. OpenCode / Gemini `task` (`subagent_type`) + child `_meta.parentToolUseId` & child `sessionId`.
+fn acp_grok_opencode_subagent_promotion_and_child_routing() {
+    // 1. OpenCode `task` (`subagent_type`) + child `_meta.parentToolUseId` & child `sessionId`.
     let mut oc = AcpDriver::opencode();
     oc.set_sideband_root_dir("/tmp/test-oc-sub");
     let root_sid = "ses_root_1234567890";

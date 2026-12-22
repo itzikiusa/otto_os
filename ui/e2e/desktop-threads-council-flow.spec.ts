@@ -225,7 +225,7 @@ test('ten real fake ACP workers all need approval before any answer, then one co
   const created = await ctx.post(`${base}/api/v1/workspaces/${wsId}/runtime-sessions/council`, {
     data: {
       prompt: 'ask', title: 'Ten choices', cwd: dir,
-      seats: Array.from({ length: 10 }, () => ({ provider: 'gemini' })),
+      seats: Array.from({ length: 10 }, () => ({ provider: 'muse' })),
     },
   });
   expect(created.status(), await created.text()).toBe(201);
@@ -244,7 +244,7 @@ test('ten real fake ACP workers all need approval before any answer, then one co
   await expect(page.getByTestId('threads-back-to-parent')).toHaveCount(0);
   const family = page.getByTestId(`thread-family-fold-${seats[0]}`);
   if (await family.getAttribute('aria-expanded') === 'false') await family.click();
-  await expect(page.getByTestId(`thread-row-${seats[9]}`)).toContainText(/10 · gemini/i);
+  await expect(page.getByTestId(`thread-row-${seats[9]}`)).toContainText(/10 · muse/i);
   await shot(page, 'ten-pending');
   for (const [i, id] of seats.entries()) {
     const chip = strip.getByTestId(`pane-chip-${id}`);
@@ -263,7 +263,7 @@ test('ten real fake ACP workers all need approval before any answer, then one co
   await expect(strip.locator('[data-state="needs-you"]')).toHaveCount(0);
   await expect(strip.getByTestId(`pane-chip-${seats[8]}`)).toHaveAttribute('data-state', 'unanswered');
   await expect(strip.getByTestId(`pane-chip-${seats[9]}`)).toHaveAttribute('data-state', 'stopped');
-  const judge = await ctx.post(`${base}/api/v1/runtime-sessions/${seats[0]}/council/synthesize`, { data: { provider: 'gemini' } });
+  const judge = await ctx.post(`${base}/api/v1/runtime-sessions/${seats[0]}/council/synthesize`, { data: { provider: 'muse' } });
   expect(judge.status(), await judge.text()).toBe(201);
   const judgeId = (await judge.json()).id;
   await expect(strip.getByTestId(`pane-chip-${judgeId}`)).toHaveAttribute('data-state', 'answered', { timeout: 30_000 });

@@ -1,6 +1,6 @@
 //! Compact contextual unified-diff builder for `TurnItemKind::FileChange`.
 //!
-//! ACP (`agy acp`, `gemini --acp`, `opencode acp`) and full-file `write` tools
+//! ACP (`agy acp`, `opencode acp`) and full-file `write` tools
 //! emit complete before/after file buffers (`old_text` + `new_text`), which can
 //! reach 1.5+ MB per tool call on large source files. Converting oversized
 //! before/after buffers (`> 8 KB`) into bounded contextual unified diffs

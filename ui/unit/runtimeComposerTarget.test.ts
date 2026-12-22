@@ -53,7 +53,7 @@ test('live selections include a same-provider reset and clear the previous accou
   assert.equal(updated.effort, 'high');
   assert.equal(updated.access_mode, 'auto-accept-edits');
   assert.equal(liveSelection(row, { model: null }).model, undefined);
-  const moved = { ...row, ...liveSelection(row, { provider: 'gemini', provider_slug: 'custom', model: null }) };
+  const moved = { ...row, ...liveSelection(row, { provider: 'muse', provider_slug: 'custom', model: null }) };
   assert.equal(moved.model, undefined);
   assert.equal(moved.capabilities, undefined);
   assert.equal(moved.meta.account_id, undefined);

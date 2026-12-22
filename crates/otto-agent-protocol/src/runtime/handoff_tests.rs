@@ -300,7 +300,7 @@ fn an_open_plan_leads_images_and_errors_are_noted() {
         plans.iter(),
         "claude",
         "Claude Code",
-        "gemini",
+        "muse",
         BUDGET_TOKENS,
     );
     assert_eq!(h.images_omitted, 1);

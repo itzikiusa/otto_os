@@ -149,22 +149,6 @@ export const FALLBACK_PROVIDER_MODELS: Record<string, ProviderModelOption[]> = {
       supported_efforts: ['medium'],
     },
   ],
-  gemini: [
-    {
-      id: 'gemini-2.5-pro',
-      label: 'Gemini 2.5 Pro',
-      description: 'Google Gemini flagship coding and reasoning model',
-      default_effort: 'medium',
-      supported_efforts: ['low', 'medium', 'high'],
-    },
-    {
-      id: 'gemini-2.5-flash',
-      label: 'Gemini 2.5 Flash',
-      description: 'Fast low-latency Gemini model',
-      default_effort: 'low',
-      supported_efforts: ['low', 'medium', 'high'],
-    },
-  ],
 };
 
 const VALID_EFFORTS = new Set<string>(EFFORT_ORDER);

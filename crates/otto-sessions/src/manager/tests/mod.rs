@@ -309,7 +309,7 @@ fn every_provider_injection_carries_the_session_mcp_profile() {
         archived: false,
         meta: serde_json::json!({"mcp_profiles": ["database", " issues ", "", 7, "a,b"]}),
     };
-    for provider in ["claude", "agy", "gemini", "grok", "codex"] {
+    for provider in ["claude", "agy", "grok", "codex"] {
         session.provider = provider.into();
         let env = otto_tools_env(&session, "token", "http://127.0.0.1:7700");
         assert_eq!(
@@ -4181,7 +4181,7 @@ fn sandbox_decision_covers_scheduled_shell_tasks() {
 #[test]
 fn sandbox_decision_confines_unlisted_providers_by_default() {
     let on = serde_json::json!({ "enabled": true });
-    for p in ["opencode", "grok", "gemini", "my-cli"] {
+    for p in ["opencode", "grok", "my-cli"] {
         assert!(
             sandbox_decision(&on, SessionKind::Agent, p).is_some(),
             "{p}"

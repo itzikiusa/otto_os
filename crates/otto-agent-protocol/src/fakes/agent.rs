@@ -48,9 +48,8 @@
 //! * anything else — a thought chunk + `echo: <text>` in two chunks.
 //!
 //! With `--refuse-session` every `session/new` fails with `-32000` (signed
-//! out, no auth method to offer). `--approval-mode <m>` sets the starting
-//! mode; `session/new|load` advertise the modes `default`, `autoEdit`,
-//! `accept-edits` and `plan` (not `yolo`), which `session/set_mode` switches
+//! out, no auth method to offer). `session/new|load` advertise the modes
+//! `default`, `accept-edits` and `plan`, which `session/set_mode` switches
 //! between, a `thought_level` config option (low … xhigh), and list two
 //! slash commands (`available_commands_update`).
 //! `initialize` advertises `promptCapabilities.embeddedContext` (no images).
@@ -404,12 +403,9 @@ pub fn main() {
     let refuse = args.iter().any(|a| a == "--refuse-session");
     // Never answer session/new (a handshake cut by a daemon restart).
     let hang = fake_io::var("OTTO_FAKE_HANG_SESSION").is_some();
-    let mut mode = args
-        .windows(2)
-        .find(|w| w[0] == "--approval-mode")
-        .map_or("default".to_string(), |w| w[1].clone());
+    let mut mode = "default".to_string();
     let modes = json!({"currentModeId": "default", "availableModes": [
-        {"id": "default", "name": "Default"}, {"id": "autoEdit", "name": "Auto edit"},
+        {"id": "default", "name": "Default"},
         {"id": "accept-edits", "name": "Accept edits"}, {"id": "plan", "name": "Plan"}]});
     // Grok's interjection carries no effort. A changed effort has to go
     // through this config option on the next prompt instead.

@@ -3,7 +3,7 @@ id: threads
 title: Threads
 group: Work
 route: threads
-summary: Run Claude Code, Codex, Gemini and other agents as conversations in an inbox — approvals, subagents, compared models, git and review notes in one place.
+summary: Run Claude Code, Codex, Antigravity and other agents as conversations in an inbox — approvals, subagents, compared models, git and review notes in one place.
 ---
 
 ## What it's for
@@ -60,7 +60,7 @@ Threads (Experimental) is a conversation-first workspace for coding agents. It s
 - **Usage limit**: the thread reads **Limited** and offers **Resume at reset** (one short "continue" at the reset time, even after a restart) or **Continue with** another agent.
 
 **Subagents and other providers**
-- Just ask: "do this with a Codex subagent and a Gemini subagent". The thread's agent checks which providers and models are enabled, delegates, and is woken when each one finishes.
+- Just ask: "do this with a Codex subagent and a Grok subagent". The thread's agent checks which providers and models are enabled, delegates, and is woken when each one finishes.
 - Or delegate yourself: **Delegate to…** (the people icon, or type `@cod`, `@opus`) adds provider chips; Send opens one subagent each. Their answers go to the thread's agent — tick **Answer to me only** to keep them with you.
 - A turn's subagents are one row in the timeline: provider icons, "3 subagents · 2 working", elapsed. Open it for one row each; a row opens its full answer.
 - Under the timeline: "Waiting on 2 subagents · ‹titles› · **Stop**". **Stop** (here or the composer's) stops the thread and all its subagents.
@@ -87,7 +87,7 @@ Threads (Experimental) is a conversation-first workspace for coding agents. It s
 - When the agent calls a tool that needs your approval, it asks right above the composer: **Allow once**, **Deny**, or (for Otto's reversible tools) **Always allow in this workspace**. The call goes on as soon as you answer; nothing has to be retried.
 - An MCP server that asks you something shows its question in the same place.
 - Turned a server on or off while the agent runs? The thread says **MCP servers changed** with **Restart agent to apply**; the conversation continues.
-- ACP agents (Gemini, Antigravity, Grok, opencode, Muse) answer simple question forms and report their context window; most of them queue a message you send mid-turn instead of steering, and the button says so.
+- ACP agents (Antigravity, Grok, opencode, Muse) answer simple question forms and report their context window; most of them queue a message you send mid-turn instead of steering, and the button says so.
 
 **Phone**
 - One header row: the thread list, the title, the right panel and ⋯. The composer stays above the on-screen keyboard and folds what you don't need while you type.

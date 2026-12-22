@@ -267,8 +267,8 @@ pub(super) fn read_only_args(provider: &str, meta: &serde_json::Value) -> Vec<St
 }
 
 /// Whether a TERMINAL session of CLI `family` can carry `meta.effort`: its
-/// CLI has an effort flag ([`effort_args`] emits one). Muse, opencode, grok
-/// and gemini have none, so a respawn would silently ignore the choice.
+/// CLI has an effort flag ([`effort_args`] emits one). Muse, opencode
+/// and grok have none, so a respawn would silently ignore the choice.
 pub(super) fn terminal_takes_effort(family: &str) -> bool {
     !effort_args(family, &serde_json::json!({"effort": "high"})).is_empty()
 }
@@ -300,7 +300,7 @@ mod tests {
         for fam in ["claude", "codex", "agy", "pi"] {
             assert!(terminal_takes_effort(fam), "{fam}");
         }
-        for fam in ["muse", "opencode", "grok", "gemini", "shell"] {
+        for fam in ["muse", "opencode", "grok", "shell"] {
             assert!(!terminal_takes_effort(fam), "{fam}");
         }
     }

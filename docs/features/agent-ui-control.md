@@ -70,9 +70,9 @@ An unbound external client can discover an enabled outward UI schema. It cannot 
 
 ### Threads
 
-Agents in **Threads** (the structured runtime: Claude, Codex, Gemini, Grok,
+Agents in **Threads** (the structured runtime: Claude, Codex, Antigravity, Grok,
 opencode, pi, Muse) use the same tools and the same grant. The request appears
-under the thread's header (*"‹Gemini› · ‹thread› wants to drive Otto"*, with
+under the thread's header (*"‹Codex› · ‹thread› wants to drive Otto"*, with
 **Allow for this thread** / **Deny**), and the thread's **⋯ → Allow UI
 control** flips it. The grant is stored on the thread and ends when the
 thread is closed. Whatever the agent opens — a database connection and its

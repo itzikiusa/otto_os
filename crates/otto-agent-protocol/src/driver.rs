@@ -322,7 +322,6 @@ pub fn provider_name(p: RuntimeProvider) -> &'static str {
         RuntimeProvider::Agy => "Antigravity",
         RuntimeProvider::Grok => "Grok",
         RuntimeProvider::Muse => "Muse",
-        RuntimeProvider::Gemini => "Gemini",
         RuntimeProvider::Opencode => "OpenCode",
     }
 }
@@ -490,7 +489,7 @@ pub fn rpc_failure(class: &str, e: &serde_json::Value) -> ProviderFailure {
 
 /// Sideband storage source polled asynchronously off the session lock when an
 /// ACP agent buffers between-prompt notifications in memory while persisting
-/// real-time session steps on disk (`agy`, `grok`, `gemini`, `opencode`, or an
+/// real-time session steps on disk (`agy`, `grok`, `opencode`, or an
 /// explicit `OTTO_ACP_SIDEBAND_FILE` stream).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebandSource {
@@ -506,16 +505,6 @@ pub enum SidebandSource {
         scan_sessions_dir: Option<(std::path::PathBuf, String)>,
         offset: u64,
         using_fallback: bool,
-    },
-    /// Rewritten JSON session snapshot (`gemini --acp` `chats/session-*.json`),
-    /// read only when `(mtime_ns, len)` changes.
-    GeminiJson {
-        gemini_home: std::path::PathBuf,
-        cwd: String,
-        session_id: String,
-        resolved_path: Option<std::path::PathBuf>,
-        last_stamp: (u64, u64),
-        allow_scan: bool,
     },
     /// Read-only SQLite `part` + `message` rows (`opencode acp` `opencode.db`),
     /// queried only when `(db_mtime_ns, db_len, wal_mtime_ns, wal_len)` changes.
@@ -592,11 +581,6 @@ pub enum SidebandPayload {
         using_fallback: bool,
         next_offset: u64,
         bytes: Vec<u8>,
-    },
-    GeminiJson {
-        resolved_path: std::path::PathBuf,
-        stamp: (u64, u64),
-        doc: serde_json::Value,
     },
     OpencodeSqlite {
         stamp: (u64, u64, u64, u64),

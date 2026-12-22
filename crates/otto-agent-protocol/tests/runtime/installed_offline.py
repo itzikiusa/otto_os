@@ -126,28 +126,10 @@ def messages(text, model):
     yield {"type": "message_stop"}
 
 
-def gemini(text, model):
-    yield {
-        "candidates": [
-            {
-                "index": 0,
-                "content": {"role": "model", "parts": [{"text": text}]},
-                "finishReason": "STOP",
-            }
-        ],
-        "usageMetadata": {
-            "promptTokenCount": 12,
-            "candidatesTokenCount": 4,
-            "totalTokenCount": 16,
-        },
-    }
-
-
 BODY_LIMIT = 2_000_000
 MODELS = {
     "claude": "claude-sonnet-4-6",
     "codex": "gpt-5.4",
-    "gemini": "gemini-2.5-flash",
     "opencode": "local",
     "pi": "local",
 }
@@ -157,7 +139,7 @@ def reply(payload):
     # Check the model-facing roles and sequence. A stray marker in a
     # system prompt or tool schema cannot stand in for a missing turn.
     history = (
-        payload.get("messages") or payload.get("input") or payload.get("contents") or []
+        payload.get("messages") or payload.get("input") or []
     )
     seen = []
     for msg in history:
@@ -166,7 +148,7 @@ def reply(payload):
         role = msg.get("role")
         if role not in ("user", "assistant", "model"):
             continue
-        body = json.dumps(msg.get("content", msg.get("parts")), ensure_ascii=False)
+        body = json.dumps(msg.get("content"), ensure_ascii=False)
         for marker in (
             "otto_first_λ",
             "echo_one",
@@ -244,8 +226,6 @@ class Model(http.server.BaseHTTPRequestHandler):
             if path.endswith("/messages")
             else responses
             if path.endswith("/responses")
-            else gemini
-            if "GenerateContent" in path
             else completions
         )
         lines = []
@@ -457,27 +437,6 @@ def profile(k, home, argv):
             + '/v1"\nwire_api = "responses"\nsupports_websockets = false\n',
         )
         env["CODEX_HOME"] = str(home / ".codex")
-    elif k == "gemini":
-        env.update(
-            {
-                "GOOGLE_GEMINI_BASE_URL": base,
-                "GEMINI_API_KEY": "local",
-                "GEMINI_CLI_NO_RELAUNCH": "true",
-            }
-        )
-        config(
-            ".gemini/trustedFolders.json", {str(Path.cwd().resolve()): "TRUST_FOLDER"}
-        )
-        config(
-            ".gemini/settings.json",
-            {
-                "security": {"auth": {"selectedType": "gemini-api-key"}},
-                "general": {
-                    "enableAutoUpdate": False,
-                    "enableAutoUpdateNotification": False,
-                },
-            },
-        )
     return cmd, env
 
 
@@ -486,7 +445,6 @@ def direct(k):
     opts = {
         "claude": ["-p", "--model", MODELS["claude"]],
         "codex": ["exec", "--skip-git-repo-check", "--model", MODELS["codex"]],
-        "gemini": ["-m", MODELS["gemini"], "-p"],
         "pi": ["--model", "fixture/local", "-p"],
         "opencode": ["run", "--model", "fixture/local"],
     }

@@ -1,6 +1,5 @@
-//! ACP (Agent Client Protocol, v1) client driver — used for Gemini
-//! (`gemini --acp`), Grok (`grok … agent stdio`), OpenCode, Antigravity (`agy`),
-//! and the fake ACP test agent. Per-agent differences live in [`AcpFlavor`].
+//! ACP (Agent Client Protocol, v1) client driver — used for Grok
+//! (`grok … agent stdio`), OpenCode, Antigravity (`agy`), Muse and the fake ACP test agent. Per-agent differences live in [`AcpFlavor`].
 //!
 //! Wire types come from `agent-client-protocol` 5.0.0; this module handles
 //! JSON-RPC framing + request correlation while keeping the driver sans-IO so
@@ -443,7 +442,7 @@ pub struct AcpDriver {
 }
 
 impl AcpDriver {
-    /// `program args…` is the ACP agent command (e.g. `gemini --acp`).
+    /// `program args…` is the ACP agent command (e.g. `opencode acp`).
     pub fn new(provider: RuntimeProvider, program: impl Into<String>, args: Vec<String>) -> Self {
         Self::with_flavor(
             provider,
@@ -637,29 +636,6 @@ impl AcpDriver {
     /// `$HOME` is never consulted).
     pub fn set_agy_brain_dir(&mut self, dir: impl Into<String>) {
         self.set_sideband_root_dir(dir);
-    }
-
-    /// The Gemini CLI in ACP mode (T3 Code runs it from the ACP registry's
-    /// `@google/gemini-cli` entry with the registry's argv; the installed
-    /// CLI's own flag is `--acp`).
-    pub fn gemini(program: &str) -> Self {
-        let mut d = Self::new(RuntimeProvider::Gemini, program, vec!["--acp".into()]);
-        d.flavor.access_args = Some(|m| {
-            let mode = match m {
-                RuntimeAccessMode::ApprovalRequired => "default",
-                RuntimeAccessMode::AutoAcceptEdits => "auto_edit",
-                RuntimeAccessMode::FullAccess => "yolo",
-            };
-            (vec!["--approval-mode".into(), mode.into()], Vec::new())
-        });
-        d.flavor.mode_id = Some(|m| {
-            Some(match m {
-                RuntimeAccessMode::ApprovalRequired => "default",
-                RuntimeAccessMode::AutoAcceptEdits => "autoEdit",
-                RuntimeAccessMode::FullAccess => "yolo",
-            })
-        });
-        d
     }
 
     /// Antigravity over its own ACP server (`agy acp`; verified live against
@@ -3225,10 +3201,7 @@ impl StructuredDriver for AcpDriver {
     }
 
     fn mark_builtin_context_target(&mut self) {
-        self.state.controls.builtin_context_target = matches!(
-            self.provider,
-            RuntimeProvider::Gemini | RuntimeProvider::Muse
-        );
+        self.state.controls.builtin_context_target = self.provider == RuntimeProvider::Muse;
     }
 
     fn accepts_workspace_background(&self) -> bool {
@@ -3626,12 +3599,10 @@ impl StructuredDriver for AcpDriver {
         let Some(prim) = primary_payload else {
             return step;
         };
-        let has_open_subagent = self.state.subagents.values().any(|a| a.status.is_open());
         let in_prompt = self.state.prompt_id.is_some() || self.state.queued.is_some();
         let actions = self.state.sideband.on_payload(
             self.provider,
             self.state.session_id.as_deref(),
-            has_open_subagent,
             in_prompt,
             prim,
         );
@@ -3692,7 +3663,7 @@ mod tests {
     #[test]
     fn curated_context_is_a_separate_block_only_on_eligible_provider_prompts() {
         for mut d in [
-            AcpDriver::gemini("gemini"),
+            AcpDriver::muse("muse"),
             AcpDriver::muse("muse"),
             AcpDriver::grok(),
         ] {
@@ -3723,7 +3694,7 @@ mod tests {
             let next = d.prompt("two", &RuntimePromptReq::of("follow up")).unwrap();
             assert!(!next.writes[0].contains("curated text"));
         }
-        let mut custom = AcpDriver::gemini("custom");
+        let mut custom = AcpDriver::muse("custom");
         let init = custom.start(&ctx(None));
         let create = ack(&mut custom, &init, json!({"protocolVersion":1}));
         ack(&mut custom, &create, json!({"sessionId":"s"}));
@@ -3838,7 +3809,7 @@ mod tests {
                 ..RuntimePromptReq::of("inspect")
             },
         ] {
-            let mut d = AcpDriver::gemini("gemini");
+            let mut d = AcpDriver::muse("muse");
             let init = d.start(&ctx(None));
             assert!(d.prompt("t", &req).unwrap().writes.is_empty());
             let create = ack(&mut d, &init, json!({"protocolVersion":1}));
@@ -3997,7 +3968,7 @@ mod tests {
             ["low", "high", "xhigh"]
         );
         // The current value is not written again; an unknown level is refused.
-        let mut d2 = AcpDriver::gemini("gemini");
+        let mut d2 = AcpDriver::muse("muse");
         d2.start(&ctx(None));
         d2.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
         d2.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#);
@@ -4335,7 +4306,7 @@ mod tests {
             .collect();
         assert_eq!(stopped.len(), 2);
         // Only agy: the same frames from another ACP agent stay tool rows.
-        let mut g = AcpDriver::gemini("gemini");
+        let mut g = AcpDriver::muse("muse");
         g.start(&ctx(None));
         g.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
         g.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#);
@@ -4356,7 +4327,7 @@ mod tests {
     /// `session/new` as stdio entries, each with its own env.
     #[test]
     fn session_new_carries_the_mcp_servers() {
-        let mut d = AcpDriver::gemini("gemini");
+        let mut d = AcpDriver::muse("muse");
         assert_eq!(d.mcp_delivery(), McpDelivery::Protocol);
         let c = LaunchContext {
             mcp_servers: vec![McpServerDef {
@@ -4484,7 +4455,7 @@ mod tests {
 
     #[test]
     fn handshake_loads_when_resuming_and_supported_and_queues_the_prompt() {
-        let mut d = AcpDriver::gemini("gemini");
+        let mut d = AcpDriver::muse("muse");
         let s = d.start(&ctx(Some("old")));
         assert_eq!(sent(&s, 0)["method"], "initialize");
         assert_eq!(
@@ -4518,13 +4489,13 @@ mod tests {
             ..RuntimePromptReq::of("look")
         };
         for advertised in [false, true] {
-            let mut d = AcpDriver::gemini("gemini");
+            let mut d = AcpDriver::muse("muse");
             d.start(&ctx(None));
             let caps = json!({"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":advertised}}});
             d.on_line(&json!({"jsonrpc":"2.0","id":1,"result":caps}).to_string());
             d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#);
             match d.prompt("t1", &image) {
-                Err(e) => assert!(!advertised && e.0 == "gemini does not accept images"),
+                Err(e) => assert!(!advertised && e.0 == "muse does not accept images"),
                 Ok(s) => {
                     assert!(advertised);
                     let p = &sent(&s, 0)["params"]["prompt"];
@@ -4583,7 +4554,7 @@ mod tests {
 
     #[test]
     fn failed_load_is_reported_without_forking() {
-        let mut d = AcpDriver::gemini("gemini");
+        let mut d = AcpDriver::muse("muse");
         d.start(&ctx(Some("gone")));
         d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}"#);
         let s = d.on_line(
@@ -4596,7 +4567,7 @@ mod tests {
     #[test]
     fn resume_only_agent_keeps_the_native_id_and_never_attempts_load() {
         for ok in [true, false] {
-            let mut d = AcpDriver::new(RuntimeProvider::Gemini, "fake", Vec::new());
+            let mut d = AcpDriver::new(RuntimeProvider::Muse, "fake", Vec::new());
             d.start(&ctx(Some("g1")));
             let s = d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}"#);
             assert_eq!(sent(&s, 0)["method"], "session/resume");
@@ -4623,7 +4594,7 @@ mod tests {
             (None, json!({})),
             (Some("g1"), json!({"sessionId":"g2"})),
         ] {
-            let mut d = AcpDriver::gemini("gemini");
+            let mut d = AcpDriver::muse("muse");
             d.start(&ctx(old));
             d.prompt("t", &RuntimePromptReq::of("hello")).unwrap();
             d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}"#);
@@ -4663,7 +4634,7 @@ mod tests {
     /// read as text, in answers and in tool output.
     #[test]
     fn notices_compaction_and_non_text_content_are_shown() {
-        let mut d = AcpDriver::gemini("gemini");
+        let mut d = AcpDriver::muse("muse");
         d.start(&ctx(None));
         d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
         d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#);
@@ -4737,7 +4708,7 @@ mod tests {
     /// when chosen); a non-http(s) url is refused `-32602`.
     #[test]
     fn url_elicitation_names_the_url_and_accepts_when_chosen() {
-        let mut d = AcpDriver::gemini("gemini");
+        let mut d = AcpDriver::muse("muse");
         d.start(&ctx(None));
         d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
         d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#);
@@ -4771,7 +4742,7 @@ mod tests {
     /// with that option.
     #[test]
     fn reject_always_is_offered_and_answered() {
-        let mut d = AcpDriver::gemini("gemini");
+        let mut d = AcpDriver::muse("muse");
         d.start(&ctx(None));
         d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
         d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#);
@@ -4826,7 +4797,7 @@ mod tests {
 
     #[test]
     fn every_location_is_shown() {
-        let mut d = AcpDriver::gemini("gemini");
+        let mut d = AcpDriver::muse("muse");
         d.start(&ctx(None));
         d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
         d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#);
@@ -5243,7 +5214,7 @@ mod tests {
         );
         assert!(failure.message.ends_with("Authentication required"));
         // Another agent's error is left as it is.
-        let g = AcpDriver::gemini("gemini");
+        let g = AcpDriver::muse("muse");
         assert_eq!(
             g.failure(
                 "provider_error",
@@ -5256,7 +5227,7 @@ mod tests {
 
     #[test]
     fn decisions_map_onto_acp_option_kinds() {
-        let mut d = AcpDriver::gemini("gemini");
+        let mut d = AcpDriver::muse("muse");
         d.start(&ctx(None));
         d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
         d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#);
@@ -5302,7 +5273,7 @@ mod tests {
     /// an agent can never make the client run a command.
     #[test]
     fn terminal_requests_are_refused_whether_or_not_the_execute_was_approved() {
-        let mut d = AcpDriver::gemini("gemini");
+        let mut d = AcpDriver::muse("muse");
         let init = d.start(&ctx(None));
         assert_eq!(
             sent(&init, 0)["params"]["clientCapabilities"]["terminal"],
@@ -5346,7 +5317,7 @@ mod tests {
 
     #[test]
     fn chunks_accumulate_and_unsupported_client_methods_are_refused() {
-        let mut d = AcpDriver::gemini("gemini");
+        let mut d = AcpDriver::muse("muse");
         d.start(&ctx(None));
         d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
         d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#);
@@ -5415,7 +5386,7 @@ mod tests {
     /// images); anything but `queued` is reported; other ACP agents refuse.
     #[test]
     fn grok_steers_into_the_running_prompt_through_interject() {
-        let mut g = AcpDriver::gemini("gemini");
+        let mut g = AcpDriver::muse("muse");
         assert!(!g.capabilities().steer);
         assert!(g.steer(&RuntimePromptReq::of("x")).is_err());
 
@@ -5665,7 +5636,7 @@ mod tests {
 
     #[test]
     fn acp_usage_distinguishes_cache_counts_from_context_and_resumed_cost() {
-        let mut d = AcpDriver::gemini("gemini");
+        let mut d = AcpDriver::muse("muse");
         d.start(&ctx(None));
         d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
         d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#);
@@ -6090,7 +6061,7 @@ mod tests {
             ("max_turn_requests", true),
             ("end_turn", false),
         ] {
-            let mut d = AcpDriver::gemini("gemini");
+            let mut d = AcpDriver::muse("muse");
             d.start(&ctx(None));
             d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
             d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#);
@@ -6176,7 +6147,7 @@ mod tests {
     }
 
     #[test]
-    fn access_modes_pick_t3_argv_and_gemini_switches_live_when_advertised() {
+    fn access_modes_pick_t3_argv_and_muse_switches_live_when_advertised() {
         let at = |access_mode| LaunchContext {
             mcp_servers: Vec::new(),
             access_mode,
@@ -6192,12 +6163,12 @@ mod tests {
         assert_eq!(edits.tail_args, ["agent", "stdio"]);
         assert!(!g.switches_access_live(RuntimeAccessMode::FullAccess));
 
-        let mut d = AcpDriver::gemini("gemini");
+        let mut d = AcpDriver::muse("muse");
         let spec = d.launch(&at(RuntimeAccessMode::AutoAcceptEdits));
-        assert_eq!(spec.args, ["--acp", "--approval-mode", "auto_edit"]);
+        assert_eq!(spec.args, ["acp", "--trust-workspace"]);
         d.start(&ctx(None));
         d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
-        d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"D"},{"id":"autoEdit","name":"E"}]}}}"#);
+        d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","modes":{"currentModeId":"promptUnmatched","availableModes":[{"id":"promptUnmatched","name":"D"},{"id":"onRequest","name":"E"}]}}}"#);
         assert!(d.switches_access_live(RuntimeAccessMode::AutoAcceptEdits));
         assert!(!d.switches_access_live(RuntimeAccessMode::FullAccess));
         let req = RuntimePromptReq {
@@ -6206,7 +6177,7 @@ mod tests {
         };
         let s = d.prompt("t1", &req).unwrap();
         assert_eq!(sent(&s, 0)["method"], "session/set_mode");
-        assert_eq!(sent(&s, 0)["params"]["modeId"], "autoEdit");
+        assert_eq!(sent(&s, 0)["params"]["modeId"], "onRequest");
         assert_eq!(s.writes.len(), 1);
         let e =
             d.on_line(r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"bad mode"}}"#);
@@ -6226,7 +6197,7 @@ mod tests {
             ..RuntimePromptReq::of("read")
         };
         for embedded in [false, true] {
-            let mut d = AcpDriver::gemini("gemini");
+            let mut d = AcpDriver::muse("muse");
             d.start(&ctx(None));
             let caps = json!({"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"embeddedContext":embedded}}});
             d.on_line(&json!({"jsonrpc":"2.0","id":1,"result":caps}).to_string());
@@ -6260,7 +6231,7 @@ mod tests {
     #[test]
     fn form_elicitation_preserves_values_and_rejects_wrong_session() {
         use otto_core::agent_runtime::QuestionAnswer;
-        let mut d = AcpDriver::gemini("gemini");
+        let mut d = AcpDriver::muse("muse");
         d.state.session_id = Some("s1".into());
         let form = json!({"jsonrpc":"2.0","id":7,"method":"elicitation/create","params":{"sessionId":"s1","mode":"form","message":"Choose","requestedSchema":{"type":"object","properties":{"strategy":{"type":"string","oneOf":[{"const":"safe_v1","title":"Safe"}]}},"required":["strategy"]}}});
         let s = d.on_line(&form.to_string());
@@ -6292,7 +6263,7 @@ mod tests {
     #[test]
     fn a_choice_with_an_other_field_is_one_question_answered_either_way() {
         use otto_core::agent_runtime::QuestionAnswer;
-        let mut d = AcpDriver::gemini("gemini");
+        let mut d = AcpDriver::muse("muse");
         d.state.session_id = Some("s1".into());
         let form = |id: u64| {
             json!({"jsonrpc":"2.0","id":id,"method":"elicitation/create","params":{"sessionId":"s1","mode":"form","message":"Pick a database","requestedSchema":{"type":"object","properties":{
@@ -6338,7 +6309,7 @@ mod tests {
     #[test]
     fn required_unconstrained_acp_fields_keep_empty_values() {
         use otto_core::agent_runtime::QuestionAnswer;
-        let mut d = AcpDriver::gemini("gemini");
+        let mut d = AcpDriver::muse("muse");
         d.state.session_id = Some("s1".into());
         let step = d.on_line(&json!({"jsonrpc":"2.0","id":"empty-form","method":"elicitation/create","params":{"sessionId":"s1","mode":"form","requestedSchema":{"type":"object","properties":{"tags":{"type":"array","items":{"type":"string","enum":["api"]}},"name":{"type":"string"}},"required":["tags","name"]}}}).to_string());
         let DriverEvent::Question { id, .. } = &step.events[0] else {
@@ -6418,7 +6389,7 @@ mod tests {
     /// the text streamed before it, as one item in its first place.
     #[test]
     fn a_resumed_message_keeps_its_streamed_text() {
-        let mut d = AcpDriver::gemini("gemini");
+        let mut d = AcpDriver::muse("muse");
         d.start(&ctx(None));
         d.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
         d.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#);
@@ -6605,7 +6576,6 @@ mod tests {
     fn agy_switches_model_live_and_clamps_thought_level_effort_to_advertised_options() {
         let mut d = AcpDriver::agy("agy");
         assert!(d.switches_model_live());
-        assert!(!AcpDriver::gemini("gemini").switches_model_live());
         assert!(!AcpDriver::grok().switches_model_live());
         assert!(AcpDriver::opencode().switches_model_live());
 

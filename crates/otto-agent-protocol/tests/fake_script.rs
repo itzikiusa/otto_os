@@ -1,7 +1,7 @@
 //! RT (test plan §1, §11.1): every `OTTO_FAKE:` verb on every fake agent,
 //! through the real `AgentRuntime` and the real drivers — `otto-fake-claude`,
-//! `otto-fake-codex`, `otto-fake-agent` as each ACP flavour (gemini, agy,
-//! grok, opencode, muse), and — in memory, with no process — the same fake programs behind the runtime's `ChildTransport` seam (`scripted`). A verb a fake cannot act out must answer
+//! `otto-fake-codex`, `otto-fake-agent` as each ACP flavour (agy, grok,
+//! opencode, muse), and — in memory, with no process — the same fake programs behind the runtime's `ChildTransport` seam (`scripted`). A verb a fake cannot act out must answer
 //! "unsupported: <verb>"; the shared parser and the prompt finders are pinned
 //! on the engine's real prompt shapes.
 
@@ -39,18 +39,16 @@ macro_rules! fake_bin {
 const WAIT: Duration = Duration::from_secs(20);
 
 /// Every runtime driver's fake (each ACP flavour through `otto-fake-agent`).
-const FAKES: [RuntimeProvider; 7] = [
+const FAKES: [RuntimeProvider; 6] = [
     RuntimeProvider::Claude,
     RuntimeProvider::Codex,
-    RuntimeProvider::Gemini,
     RuntimeProvider::Agy,
     RuntimeProvider::Grok,
     RuntimeProvider::Opencode,
     RuntimeProvider::Muse,
 ];
 
-const ACP: [RuntimeProvider; 5] = [
-    RuntimeProvider::Gemini,
+const ACP: [RuntimeProvider; 4] = [
     RuntimeProvider::Agy,
     RuntimeProvider::Grok,
     RuntimeProvider::Opencode,
@@ -135,7 +133,6 @@ fn binaries() -> Arc<dyn DriverFactory> {
             RuntimeProvider::Codex => {
                 Box::new(CodexDriver::with_program(fake_bin!("otto-fake-codex")))
             }
-            RuntimeProvider::Gemini => Box::new(AcpDriver::gemini(&acp)),
             RuntimeProvider::Agy => Box::new(AcpDriver::agy(&acp)),
             RuntimeProvider::Muse => Box::new(AcpDriver::muse(&acp)),
             _ => Box::new(AcpDriver::new(p, acp, Vec::new())),
@@ -400,7 +397,7 @@ fn every_driver() -> Vec<(String, bool, RuntimeProvider)> {
     for p in [
         RuntimeProvider::Claude,
         RuntimeProvider::Codex,
-        RuntimeProvider::Gemini,
+        RuntimeProvider::Muse,
     ] {
         v.push((format!("in-memory {}", p.as_str()), true, p));
     }
@@ -646,7 +643,7 @@ async fn verbs_a_provider_cannot_act_out_answer_unsupported() {
             RuntimeProvider::Codex,
             &["child claude reply hi", "finish-child"],
         ),
-        (RuntimeProvider::Gemini, &["background 10"]),
+        (RuntimeProvider::Muse, &["background 10"]),
     ];
     let rig = Rig::new(false).await;
     for (p, verbs) in cases {
@@ -905,7 +902,7 @@ async fn the_time_scale_shrinks_every_wait_and_each_start_is_logged() {
     );
     // Through a fake binary: an hour's sleep at 0.0001 is 360 ms.
     let rig = Rig::with(false, &[("OTTO_FAKE_TIME_SCALE", "0.0001")]).await;
-    for p in [RuntimeProvider::Codex, RuntimeProvider::Gemini] {
+    for p in [RuntimeProvider::Codex, RuntimeProvider::Muse] {
         let id = rig.session(p).await;
         let started = std::time::Instant::now();
         let (status, _) = rig

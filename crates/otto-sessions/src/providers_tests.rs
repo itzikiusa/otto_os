@@ -36,7 +36,7 @@ fn custom_providers_inherit_their_cli_family() {
         ["--session-id", "SID"]
     );
     assert_eq!(args_for(&reg, "claudeoffice", true), ["--resume", "SID"]);
-    assert_eq!(fams["gemini-pro"], "gemini");
+    assert!(!fams.contains_key("gemini-pro"), "Gemini is a model");
     assert_eq!(fams["grok"], "grok");
     assert_eq!(fams["pi-fast"], "pi");
     assert_eq!(fams["pinned"], "codex");
@@ -47,9 +47,9 @@ fn custom_providers_inherit_their_cli_family() {
         "api-agent / pipeline must not false-match short family 'pi'"
     );
     assert!(!fams.contains_key("shell"));
-    assert!(reg.supports_model("gemini"));
+    assert!(!reg.supports_model("gemini"));
     assert!(reg.supports_model("claudework"));
-    assert!(reg.supports_model("gemini-pro"));
+    assert!(!reg.supports_model("gemini-pro"));
     assert!(reg.supports_model("grok"));
     assert!(reg.supports_model("pi-fast"));
     assert!(!reg.supports_model("mine"));
@@ -68,25 +68,49 @@ fn runtime_provider_for_resolves_builtins_custom_families_and_disabled() {
         reg.runtime_provider_for("claude"),
         Some(RuntimeProvider::Claude)
     );
-    assert_eq!(
-        reg.runtime_provider_for("gemini"),
-        Some(RuntimeProvider::Gemini)
-    );
+    assert_eq!(reg.runtime_provider_for("gemini"), None);
     assert_eq!(
         reg.runtime_provider_for("claudework"),
         Some(RuntimeProvider::Claude)
     );
-    assert_eq!(
-        reg.runtime_provider_for("geminiwork"),
-        Some(RuntimeProvider::Gemini)
-    );
+    assert_eq!(reg.runtime_provider_for("geminiwork"), None);
     assert_eq!(reg.runtime_provider_for("api-agent"), None);
     assert_eq!(reg.runtime_provider_for("shell"), None);
     assert_eq!(reg.runtime_provider_for("unknown"), None);
 
-    reg.set_disabled(&["claudework", "gemini"]);
+    reg.set_disabled(&["claudework", "grok"]);
     assert_eq!(reg.runtime_provider_for("claudework"), None);
-    assert_eq!(reg.runtime_provider_for("gemini"), None);
+    assert_eq!(reg.runtime_provider_for("grok"), None);
+}
+
+/// Gemini is a model Antigravity (`agy`) runs, never a provider. A config
+/// that still calls it a family keeps its provider, with no known family.
+#[test]
+fn gemini_is_a_model_never_a_provider() {
+    let reg = ProviderRegistry::new(None);
+    assert!(!reg.names().contains(&"gemini".to_string()));
+    assert!(reg.names().contains(&"agy".to_string()));
+    assert_eq!(RuntimeProvider::parse("gemini"), None);
+    assert!(!MODEL_FAMILIES.contains(&"gemini"));
+    assert!(!reg.is_enabled("gemini"));
+    // A stored default that names it falls back like any unknown one.
+    assert_eq!(reg.resolve_default(&["gemini", "codex"]), "codex");
+    assert_eq!(reg.resolve_default(&["gemini"]), "claude");
+
+    let reg = ProviderRegistry::new(Some(&serde_json::json!({
+        "office": {"cmd": "/bin/sh", "args": ["-c", "true"], "model_family": "gemini"},
+        "claudework": {"cmd": "claude-work"}
+    })));
+    assert!(reg.is_enabled("office"));
+    assert_eq!(reg.model_family_for("office"), None);
+    assert_eq!(reg.runtime_provider_for("office"), None);
+    assert!(!reg.supports_model("office"));
+    assert!(!reg.supports_resume("office"));
+    assert_eq!(args_for(&reg, "office", false), ["-c", "true"]);
+    assert_eq!(
+        reg.model_family_for("claudework").as_deref(),
+        Some("claude")
+    );
 }
 
 #[test]
@@ -119,10 +143,10 @@ fn claude_family_custom_provider_gets_default_session_and_resume_flags() {
 }
 
 #[test]
-fn grok_and_gemini_aliases_keep_the_assigned_session_id() {
+fn grok_aliases_keep_the_assigned_session_id() {
     let reg = ProviderRegistry::new(Some(&serde_json::json!({
         "grok-office": {"cmd": "/bin/sh"},
-        "other": {"cmd": "/bin/sh", "model_family": "gemini"},
+        "other": {"cmd": "/bin/sh", "model_family": "grok"},
         "grok-team": {"cmd": "/bin/sh", "args": ["--session-id={sid}"]},
         "grok-pinned": {"cmd": "/bin/sh", "args": ["--resume", "fixed"]}
     })));
@@ -332,7 +356,8 @@ fn update_commands_skip_disabled_and_missing_providers() {
     };
     let all = names(&reg, &|_| true);
     assert!(all.contains(&"pi".to_string()));
-    assert!(all.contains(&"gemini".to_string()));
+    assert!(all.contains(&"agy".to_string()));
+    assert!(!all.contains(&"gemini".to_string()));
 
     let only_claude = names(&reg, &|cmd| cmd == "claude");
     assert_eq!(only_claude, ["claude"]);
@@ -344,29 +369,22 @@ fn update_commands_skip_disabled_and_missing_providers() {
     assert!(left.contains(&"claude".to_string()));
 }
 
-/// Gemini CLI and Grok Build start a session with Otto's id and reopen it by
-/// that id; each approves every tool only while permission prompts are
-/// skipped.
+/// Grok Build starts a session with Otto's id and reopens it by that id; it
+/// approves every tool only while permission prompts are skipped.
 #[test]
-fn gemini_and_grok_start_and_resume_by_otto_id() {
+fn grok_starts_and_resumes_by_otto_id() {
     let reg = ProviderRegistry::new(None);
-    for (provider, skip) in [("gemini", "--yolo"), ("grok", "--always-approve")] {
-        assert_eq!(
-            args_for(&reg, provider, false),
-            [skip, "--session-id", "SID"],
-            "{provider}"
-        );
-        assert_eq!(
-            args_for(&reg, provider, true),
-            [skip, "--resume", "SID"],
-            "{provider}"
-        );
-    }
+    assert_eq!(
+        args_for(&reg, "grok", false),
+        ["--always-approve", "--session-id", "SID"]
+    );
+    assert_eq!(
+        args_for(&reg, "grok", true),
+        ["--always-approve", "--resume", "SID"]
+    );
     reg.set_skip_permissions(false, None);
-    for provider in ["gemini", "grok"] {
-        assert_eq!(args_for(&reg, provider, false), ["--session-id", "SID"]);
-        assert_eq!(args_for(&reg, provider, true), ["--resume", "SID"]);
-    }
+    assert_eq!(args_for(&reg, "grok", false), ["--session-id", "SID"]);
+    assert_eq!(args_for(&reg, "grok", true), ["--resume", "SID"]);
 }
 
 /// Muse Code is built in: `--trust-workspace` always, `--yolo` only while
@@ -544,13 +562,13 @@ fn family_resolution_respects_registry_and_cli_naming_conventions() {
 #[test]
 fn resume_flags_list_enabled_providers() {
     let reg = ProviderRegistry::new(None);
-    reg.set_disabled(&["gemini"]);
+    reg.set_disabled(&["grok"]);
     let f = reg.resume_flags();
     assert_eq!(f.get("claude"), Some(&true));
     assert_eq!(f.get("pi"), Some(&true));
     assert_eq!(f.get("muse"), Some(&false));
     assert_eq!(f.get("opencode"), Some(&false));
-    assert!(!f.contains_key("gemini"));
+    assert!(!f.contains_key("grok"));
 }
 
 #[test]
@@ -564,8 +582,8 @@ fn provider_registry_recovers_from_poisoned_rwlocks() {
         let _g = reg.disabled.write().unwrap();
         panic!("poison provider disabled");
     }));
-    reg.set_disabled(&["gemini"]);
-    assert!(!reg.resume_flags().contains_key("gemini"));
+    reg.set_disabled(&["grok"]);
+    assert!(!reg.resume_flags().contains_key("grok"));
 }
 
 #[test]

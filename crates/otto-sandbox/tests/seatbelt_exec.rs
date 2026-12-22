@@ -441,7 +441,7 @@ fn can_read(pol: &SandboxPolicy, p: &Path) -> bool {
 }
 
 /// Code-loading configs under `$HOME` an unsandboxed program later runs:
-/// `~/.claude.json` (user-scope `mcpServers`), gemini's `settings.json`, and
+/// `~/.claude.json` (user-scope `mcpServers`), agy's `settings.json`, and
 /// everything in `~/.config` that isn't a CLI's own state (direnv, fish…).
 /// Claude Code's own state stays writable.
 #[test]

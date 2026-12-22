@@ -20,23 +20,22 @@ opencode — default `opencode/tidepool-alpha-free`), `effort`, `mode`
 (build / plan); 4 slash commands. `acp_live` passed on it (Supervised asked
 for the command and the MCP call; cancel; close + reopen).
 
-gemini CLI and Grok: account (owner — gemini not relevant; no Grok
-subscription); their columns below are the 2026-11-23 record.
+Grok: account (no subscription); its column below is the 2026-11-23 record.
 
 ## Summary
 
-| | gemini | agy | grok | opencode | muse |
-|---|---|---|---|---|---|
-| Version | 0.43.0-preview.0 | 1.5.15 | 1.0.92 | 2.3.0 | 1.4.25 |
-| `session/new` | **refused** (see below) | ok | ok (after `authenticate cached_token`) | ok | ok |
-| Images / audio / embedded files | yes / yes / yes | yes / no / yes | yes / no / yes | yes / – / yes | yes / no / yes |
-| `loadSession` | yes | yes | yes | yes | yes |
-| `sessionCapabilities` | – | resume, close, load, list, additionalDirectories | list, resume, close | resume, close, delete, fork, list, additionalDirectories | list, resume, additionalDirectories |
-| MCP over http / sse | yes / yes | – | yes / yes | yes / no | yes / no |
-| Session modes | – | default, accept-edits, auto, plan | – | – (`mode` option: build, plan) | allowAll, promptUnmatched, onRequest, denyUnmatched |
-| Config options | – | model, thought_level, mode | model (1 value), reasoning_effort | model (144), effort, mode | mode, model |
-| Slash commands at `session/new` | – | yes | yes | yes | yes |
-| Uses Otto's `fs/*` / `terminal/*` when advertised (one live turn) | – | no (own tools) | **yes** (`fs/read_text_file`, `terminal/create` → `wait_for_exit` → `output` → `release`) | no (own tools) | no (own tools) |
+| | agy | grok | opencode | muse |
+|---|---|---|---|---|
+| Version | 1.5.15 | 1.0.92 | 2.3.0 | 1.4.25 |
+| `session/new` | ok | ok (after `authenticate cached_token`) | ok | ok |
+| Images / audio / embedded files | yes / no / yes | yes / no / yes | yes / – / yes | yes / no / yes |
+| `loadSession` | yes | yes | yes | yes |
+| `sessionCapabilities` | resume, close, load, list, additionalDirectories | list, resume, close | resume, close, delete, fork, list, additionalDirectories | list, resume, additionalDirectories |
+| MCP over http / sse | – | yes / yes | yes / no | yes / no |
+| Session modes | default, accept-edits, auto, plan | – | – (`mode` option: build, plan) | allowAll, promptUnmatched, onRequest, denyUnmatched |
+| Config options | model, thought_level, mode | model (1 value), reasoning_effort | model (144), effort, mode | mode, model |
+| Slash commands at `session/new` | yes | yes | yes | yes |
+| Uses Otto's `fs/*` / `terminal/*` when advertised (one live turn) | no (own tools) | **yes** (`fs/read_text_file`, `terminal/create` → `wait_for_exit` → `output` → `release`) | no (own tools) | no (own tools) |
 
 ## What the live turns showed
 
@@ -53,40 +52,10 @@ turn, close + reopen through `session/load`):
 | Close + reopen keeps the agent's session (`session/load`) | yes | yes | yes | yes |
 | Notices, compaction, non-text answer content, `terminal` tool content | none sent | none sent (vendor `_x.ai/*` notifications instead) | none sent | none sent |
 
-Gemini CLI 0.43 refuses `session/new` for a personal Google account with
-`-32000` "This client is no longer supported for Gemini Code Assist for
-individuals. To continue using Gemini, please migrate to the Antigravity suite
-of products". Otto shows that message on the thread (`gemini_live_handshake`).
-
 ## Raw dump
 
 ```json
 {
- "gemini": {
-  "agentInfo": "0.43.0-preview.0",
-  "agentCapabilities": {
-   "loadSession": true,
-   "promptCapabilities": {
-    "image": true,
-    "audio": true,
-    "embeddedContext": true
-   },
-   "mcpCapabilities": {
-    "http": true,
-    "sse": true
-   }
-  },
-  "authMethods": [
-   "oauth-personal",
-   "gemini-api-key",
-   "vertex-ai",
-   "gateway"
-  ],
-  "session/new": {
-   "error": "This client is no longer supported for Gemini Code Assist for individuals. To continue using Gemini, please migrate to the Antigravity suite of products: https://antigravity.google"
-  },
-  "notifications": []
- },
  "agy": {
   "agentInfo": "1.5.15",
   "agentCapabilities": {

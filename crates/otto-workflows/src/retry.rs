@@ -55,7 +55,7 @@ fn has_number(hay: &str, needle: &str) -> bool {
 /// command reads `spawn /opt/homebrew/bin/claude: …` — exactly the fork-pressure
 /// (EAGAIN) case this class exists for.
 fn is_spawn_failure(e: &str) -> bool {
-    const PROGRAMS: [&str; 6] = ["claude", "codex", "agy", "gemini", "/", "shell"];
+    const PROGRAMS: [&str; 5] = ["claude", "codex", "agy", "/", "shell"];
     if e.contains("pty spawn") {
         return true;
     }

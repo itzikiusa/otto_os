@@ -724,7 +724,7 @@ changes it. Deleting the default hands it back to Full.
    default change — the same as every session created before profiles existed.
 2. The ids are stored on the session (`meta.mcp_profiles`). When the agent
    starts, Otto passes them to its `otto` MCP server for every provider
-   (`OTTO_MCP_PROFILES` in the environment Claude, agy/Gemini and grok hand to
+   (`OTTO_MCP_PROFILES` in the environment Claude, agy and grok hand to
    the server; the `profiles` field of Codex's per-session creds file).
 3. The session's `ottod mcp-tools` resolves them through
    `GET /mcp/otto-server/enabled?profiles=…` (the enable-list read it already
@@ -1200,7 +1200,6 @@ confirm a connection. Only Codex offers **Reconnect Otto…** in Threads.
 | [Standalone Codex CLI](https://learn.chatgpt.com/docs/developer-commands?surface=cli) | A fresh list can appear alongside `failed`. Manual resume by saved ID worked in local tests. | After work finishes, exit the affected CLI with Ctrl-C. Run its printed [`codex resume <id>` command](remote-mcp.md#resume-standalone-codex-after-a-local-helper-exits) in the same project. Check `/mcp verbose` for `connected` and the expected tools. |
 | Interactive Claude Code | A startup check can succeed just before a helper exits. Recovery in an open conversation remains unverified. | Open `/mcp`, select the Otto server and choose [**Reconnect**](https://code.claude.com/docs/en/mcp#stdio-servers-that-exit-or-fail-to-start). |
 | Claude in Threads | Startup status cannot establish continued availability after an exit. | Check the server in a new Claude thread. |
-| Gemini in Threads | **Added** can persist after exit. Same-thread recovery is unverified. | Start a new Gemini thread if a separate conversation is suitable. |
 | Antigravity in Threads | The agent reports no live connection state. | Start a new Antigravity thread if a separate conversation is suitable. |
 | Grok in Threads | The agent reports no live connection state. | Start a new Grok thread if a separate conversation is suitable. |
 | opencode in Threads | The agent reports no live connection state. | Start a new opencode thread if a separate conversation is suitable. |

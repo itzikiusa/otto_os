@@ -1018,7 +1018,7 @@ conversation with your draft intact.
 `IdeAgentPanel.svelte` and `IdeInlinePromptBar.svelte` share the **exact same
 Otto Threads pool** as `#/threads` (`threadsSessionStore`), uniting structured
 runtime sessions (`/api/v1/workspaces/{id}/runtime-sessions` across `claude`,
-`codex`, `gemini`, `agy`, `grok`, `opencode`, `pi` and `muse`) with 1:1 attachment and
+`codex`, `agy`, `grok`, `opencode`, `pi` and `muse`) with 1:1 attachment and
 composer capability parity, the shared `ModelPicker`, and the thread switcher:
 
 - **6-source context marking (`ideAgentController.svelte.ts`):**

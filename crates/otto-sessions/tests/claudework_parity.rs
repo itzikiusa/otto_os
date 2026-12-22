@@ -1,7 +1,6 @@
 //! Round 5 regression tests for custom provider `claudework` parity across
 //! `ProviderRegistry`, PTY CLI flags, `SessionManager::prepare_runtime_spawn`,
-//! `tool_probe`, `"gemini"` in `MODEL_FAMILIES`, and `"pi"` word-boundary
-//! inference.
+//! `tool_probe`, and `"pi"` word-boundary inference.
 
 #![allow(clippy::disallowed_methods)]
 
@@ -53,20 +52,17 @@ fn make_workspace(root: &str) -> Workspace {
 }
 
 #[test]
-fn gemini_is_in_model_families_and_pi_uses_word_boundary_matching() {
-    assert!(MODEL_FAMILIES.contains(&"gemini"));
+fn grok_is_in_model_families_and_pi_uses_word_boundary_matching() {
+    assert!(MODEL_FAMILIES.contains(&"grok"));
     let reg = ProviderRegistry::new(Some(&json!({
-        "geminiwork": { "cmd": "gemini-work" }
+        "grokwork": { "cmd": "grok-work" }
     })));
-    assert!(reg.supports_model("gemini"));
-    assert!(reg.supports_model("geminiwork"));
+    assert!(reg.supports_model("grok"));
+    assert!(reg.supports_model("grokwork"));
+    assert_eq!(reg.model_family_for("grokwork").as_deref(), Some("grok"));
     assert_eq!(
-        reg.model_family_for("geminiwork").as_deref(),
-        Some("gemini")
-    );
-    assert_eq!(
-        reg.runtime_provider_for("geminiwork"),
-        Some(RuntimeProvider::Gemini)
+        reg.runtime_provider_for("grokwork"),
+        Some(RuntimeProvider::Grok)
     );
 
     // Short family name `"pi"` must NOT match substrings like `"api-agent"`,
