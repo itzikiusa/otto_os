@@ -80,6 +80,9 @@
     padding: 6px 8px;
     font-size: var(--fs-m);
   }
+  select {
+    height: 32px;
+  }
   .note {
     font-size: var(--fs-xs);
     color: var(--text-dim);

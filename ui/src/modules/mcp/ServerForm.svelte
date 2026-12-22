@@ -322,11 +322,11 @@
       </label>
       <label class="field">
         <span>Arguments <em>(one per line)</em></span>
-        <textarea dir="ltr" bind:value={argsText} rows="3" class="mono" placeholder={'-y\n@modelcontextprotocol/server-github'}></textarea>
+        <textarea dir="ltr" bind:value={argsText} class="mono grow" style:--min-rows={4} placeholder={'-y\n@modelcontextprotocol/server-github'}></textarea>
       </label>
       <label class="field">
         <span>Env <em>(KEY=value, one per line)</em></span>
-        <textarea dir="ltr" bind:value={envText} rows="2" class="mono" placeholder="LOG_LEVEL=info" aria-invalid={envError != null} aria-describedby={envError ? 'mcp-server-env-err' : undefined} oninput={() => (envError = null)}></textarea>
+        <textarea dir="ltr" bind:value={envText} class="mono grow" style:--min-rows={4} placeholder="LOG_LEVEL=info" aria-invalid={envError != null} aria-describedby={envError ? 'mcp-server-env-err' : undefined} oninput={() => (envError = null)}></textarea>
         <span class="env-note">
           The server does not inherit Otto’s environment — only PATH, HOME, the locale, temp dir, proxy
           (HTTPS_PROXY, NO_PROXY…), CA bundle (NODE_EXTRA_CA_CERTS, SSL_CERT_FILE…), DOCKER_HOST and XDG_*
@@ -335,7 +335,7 @@
       </label>
       <label class="field">
         <span>Secret env <em>(KEY=value — stored in Keychain, never shown again)</em></span>
-        <textarea dir="ltr" bind:value={secretEnvText} rows="2" class="mono" placeholder={isEdit && server?.secret_env_keys.length ? 'KEY=value — adds or rotates only that key' : 'GITHUB_TOKEN=ghp_…'} aria-invalid={envError != null} aria-describedby={envError ? 'mcp-server-env-err' : undefined} oninput={() => { envError = null; secretEnvDirty = true; }}></textarea>
+        <textarea dir="ltr" bind:value={secretEnvText} class="mono grow" style:--min-rows={3} placeholder={isEdit && server?.secret_env_keys.length ? 'KEY=value — adds or rotates only that key' : 'GITHUB_TOKEN=ghp_…'} aria-invalid={envError != null} aria-describedby={envError ? 'mcp-server-env-err' : undefined} oninput={() => { envError = null; secretEnvDirty = true; }}></textarea>
         {#if envError}<span id="mcp-server-env-err" class="field-error">{envError}</span>{/if}
       </label>
       {#if isEdit && server?.secret_env_keys.length}
@@ -349,11 +349,11 @@
       </label>
       <label class="field">
         <span>Headers <em>(Name=value, one per line)</em></span>
-        <textarea dir="ltr" bind:value={headersText} rows="2" class="mono" placeholder="X-Client=otto"></textarea>
+        <textarea dir="ltr" bind:value={headersText} class="mono grow" style:--min-rows={3} placeholder="X-Client=otto"></textarea>
       </label>
       <label class="field">
         <span>Secret headers <em>(stored in Keychain, never shown again)</em></span>
-        <textarea dir="ltr" bind:value={secretHeadersText} rows="2" class="mono" placeholder={isEdit && server?.secret_header_keys.length ? 'Name=value — adds or rotates only that header' : 'Authorization=Bearer …'} oninput={() => (secretHeadersDirty = true)}></textarea>
+        <textarea dir="ltr" bind:value={secretHeadersText} class="mono grow" style:--min-rows={3} placeholder={isEdit && server?.secret_header_keys.length ? 'Name=value — adds or rotates only that header' : 'Authorization=Bearer …'} oninput={() => (secretHeadersDirty = true)}></textarea>
       </label>
       {#if isEdit && server?.secret_header_keys.length}
         {@render storedKeys(server.secret_header_keys, removedHeaders, (k) => (removedHeaders = toggle(removedHeaders, k)))}
@@ -378,18 +378,18 @@
     {#if advancedOpen}
       <div class="row2">
         <label class="field">
-          <span>Injection risk</span>
+          <span title="How likely this server is to return text that tries to steer an agent. Policies can match on it (min_injection_risk).">Injection risk <em>(used by policies)</em></span>
           <select bind:value={injectionRisk}>
-            <option value="low">low</option>
-            <option value="medium">medium</option>
-            <option value="high">high</option>
+            <option value="low">Low</option>
+            <option value="medium">Medium</option>
+            <option value="high">High</option>
           </select>
         </label>
         <label class="field">
-          <span>Default tool access</span>
+          <span title="For tools with no allowlist entry">Default tool access <em>(no allowlist entry)</em></span>
           <select bind:value={defaultToolAccess}>
-            <option value="allow">allow</option>
-            <option value="deny">deny</option>
+            <option value="allow">Allow</option>
+            <option value="deny">Deny</option>
           </select>
         </label>
       </div>
@@ -502,8 +502,9 @@
     padding: 6px 8px;
     font-size: var(--fs-m);
   }
-  textarea {
-    resize: vertical;
+  /* WebKit drops a native select's padding: only `height` lines it up. */
+  select {
+    height: 32px;
   }
   .mono {
     font-family: var(--font-mono);

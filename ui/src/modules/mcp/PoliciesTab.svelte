@@ -233,15 +233,15 @@
     <span class="grow"></span>
     <button class="btn small" onclick={() => void exportJson()}><Icon name="arrowDown" size={13} /> Export</button>
     <button class="btn small" onclick={() => (importOpen = !importOpen)}><Icon name="arrowUp" size={13} /> Import</button>
-    <button class="btn primary small" onclick={openNew}><Icon name="plus" size={13} /> New policy</button>
+    <button class="btn small" class:primary={policies.length > 0} onclick={openNew}><Icon name="plus" size={13} /> New policy</button>
   </div>
 
   {#if importOpen}
     <div class="import-panel">
       <textarea dir="ltr" aria-label="Policies JSON to import"
         bind:value={importText}
-        rows="5"
-        class="mono"
+        style:--min-rows={8}
+        class="mono grow"
         spellcheck="false"
         placeholder={'Paste an exported {"version":1,"policies":[…]} document or a bare [ … ] array'}
       ></textarea>
@@ -305,7 +305,7 @@
   {/if}
   <LoadState what="policies" {loading} error={loadError} empty={policies.length === 0} onretry={() => void load()}>
     {#snippet emptyView()}
-      <EmptyState icon="split" title="No policy rules yet" body="Without rules, calls fall through to allowlists and per-tool permission." actionLabel="Create a rule" onaction={openNew} />
+      <EmptyState icon="split" title="No policy rules yet" body="Without rules, calls fall through to allowlists and per-tool permission." actionLabel="Create a policy" onaction={openNew} />
     {/snippet}
     <div class="grid">
       <div class="thead">
@@ -515,6 +515,9 @@
     color: var(--text);
     padding: 6px 8px;
     font-size: var(--fs-m);
+  }
+  select {
+    height: 32px;
   }
   textarea {
     width: 100%;

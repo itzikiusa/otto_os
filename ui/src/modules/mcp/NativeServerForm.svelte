@@ -86,11 +86,11 @@
     </label>
     <label class="field">
       <span>Arguments <em>(one per line)</em></span>
-      <textarea dir="ltr" class="mono" rows="3" bind:value={argsText} disabled={!auth.isRoot} spellcheck="false" placeholder={'-y\n@linear/mcp'}></textarea>
+      <textarea dir="ltr" class="mono grow" style:--min-rows={4} bind:value={argsText} disabled={!auth.isRoot} spellcheck="false" placeholder={'-y\n@linear/mcp'}></textarea>
     </label>
     <label class="field">
       <span>Environment <em>(KEY=value, one per line)</em></span>
-      <textarea dir="ltr" class="mono" rows="3" bind:value={envText} disabled={!auth.isRoot} spellcheck="false" placeholder="LOG_LEVEL=info"></textarea>
+      <textarea dir="ltr" class="mono grow" style:--min-rows={4} bind:value={envText} disabled={!auth.isRoot} spellcheck="false" placeholder="LOG_LEVEL=info"></textarea>
       <span class="hint">Non-secret values only, stored in Otto’s database. Put tokens and keys below.</span>
     </label>
     <div class="field">
@@ -98,7 +98,7 @@
         <label for="native-secret-env"><Icon name="lock" size={12} /> Secret environment <em>(KEY=value)</em></label>
         <button class="btn small ghost" type="button" onclick={() => (showSecrets = !showSecrets)}>{showSecrets ? 'Hide' : 'Show'}</button>
       </div>
-      <textarea id="native-secret-env" dir="ltr" class="mono" class:masked={!showSecrets} rows="3" bind:value={secretEnvText} disabled={!auth.isRoot} spellcheck="false" placeholder="API_TOKEN=…"></textarea>
+      <textarea id="native-secret-env" dir="ltr" class="mono grow" class:masked={!showSecrets} style:--min-rows={4} bind:value={secretEnvText} disabled={!auth.isRoot} spellcheck="false" placeholder="API_TOKEN=…"></textarea>
       <span class="hint">Stored in the macOS Keychain, never in Otto’s database. A bare <code>KEY=</code> keeps the stored value; a removed line deletes it.</span>
     </div>
     <label class="check">

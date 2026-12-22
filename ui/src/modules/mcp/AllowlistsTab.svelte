@@ -252,6 +252,9 @@
     padding: 6px 8px;
     font-size: var(--fs-m);
   }
+  select {
+    height: 32px;
+  }
   .mono {
     font-family: var(--font-mono);
   }
