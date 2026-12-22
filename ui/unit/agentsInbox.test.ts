@@ -1,11 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  agentsInboxPrefsKey, byCreated, byRecent, filterInboxGroups, groupAgentSessions, sessionMatcher, nextNeedsYouSession, sessionOverview,
-  parseAgentsInboxPreferences, sessionListStatus, visibleInboxThreads, type SessionListStatus,
+  agentsInboxPrefsKey, byCreated, byRecent, familyScore, filterInboxGroups, groupAgentSessions, sessionMatcher, nextNeedsYouSession, sessionOverview,
+  sessionWorkspaceName, statusCounts, parseAgentsInboxPreferences, sessionListStatus, visibleInboxThreads, type SessionListStatus,
 } from '../src/modules/agents/agentsInbox.ts';
 import type { Session } from '../src/lib/api/types';
-import { SCRATCH_ID } from '../src/lib/stores/sessionBuckets.ts';
+import { SCRATCH_ID, delegatedParentId } from '../src/lib/stores/sessionBuckets.ts';
+import { inboxOrder } from '../src/modules/threads/threadFamilies.ts';
 import { componentFunctions } from './componentFunctions.ts';
 import { loadSource } from './sourceHarness.ts';
 
@@ -17,10 +18,53 @@ const old = '2026-11-01T00:00:00Z';
 const recent = '2026-11-02T00:00:00Z';
 const latest = '2026-11-03T00:00:00Z';
 
-test('single workspace: needs you, working, idle, then done; newest first within each status', () => {
+test('the default order never moves a row: not on status, not on activity, and the same in both scopes', () => {
+  const list = [s('a', old, inWorkspace('w1')), s('b', latest, inWorkspace('w1')), s('c', recent, inWorkspace('w1'))];
+  const listWithNewActivity = list.map((x) => (x.id === 'a' ? { ...x, last_active_at: '2026-12-01T00:00:00Z' } : x));
+  const ids = (status: (s: Session) => SessionListStatus) => groupAgentSessions(list, status, 'single', 'w1')[0].sessions.map((s) => s.id);
+  assert.deepEqual(ids(() => 'idle'), ['b', 'c', 'a'], 'newest created first');
+  assert.deepEqual(ids(() => 'idle'), ids((s) => (s.id === 'a' ? 'needs' : 'working')), 'status never moves a row');
+  assert.deepEqual(ids(() => 'idle'), groupAgentSessions(listWithNewActivity, () => 'idle', 'single', 'w1')[0].sessions.map((s) => s.id));
+  assert.deepEqual(ids(() => 'idle'), groupAgentSessions(list, () => 'idle', 'workspace', 'w1').find((g) => g.key === 'w1')!.sessions.map((s) => s.id));
+  // Without groups, and inside each status group, new activity moves nothing either.
+  for (const mode of ['none', 'status'] as const) {
+    assert.deepEqual(groupAgentSessions(listWithNewActivity, () => 'idle', mode, 'w1')[0].sessions.map((s) => s.id), ['b', 'c', 'a']);
+  }
+});
+
+test('a family keeps its parent’s place when a worker starts, in the default order', () => {
+  const parent = s('parent', old, inWorkspace('w1'));
+  const list = [parent, s('newer', recent, inWorkspace('w1'))];
+  const worker = s('worker', latest, { workspace_id: 'w1', meta: { parent_session_id: 'parent' } } as Partial<Session>);
+  const shown = (rows: Session[], hold = true) => {
+    const sorted = groupAgentSessions(rows, () => 'idle', 'single', 'w1')[0].sessions;
+    return inboxOrder(sorted, familyScore(sorted, delegatedParentId, hold), delegatedParentId).map((r) => [r.session.id, r.child]);
+  };
+  assert.deepEqual(shown(list), [['newer', false], ['parent', false]]);
+  assert.deepEqual(shown([...list, worker]), [['newer', false], ['parent', false], ['worker', true]]);
+  assert.deepEqual(shown([list[1], worker]), [['worker', false], ['newer', false]], 'a worker without its parent has its own place');
+  assert.deepEqual(shown([...list, worker], false), [['parent', false], ['worker', true], ['newer', false]], 'by activity the family rises with its worker');
+});
+
+test('the counts cover every listed session, and stay at zero when nothing waits or works', () => {
+  const groups = groupAgentSessions([s('a', old, inWorkspace('w1')), s('b', old, inWorkspace('w2')), s('c', old, inWorkspace('w2'))], () => 'idle', 'workspace', 'w1');
+  const cls: Record<string, 'needs' | 'working' | 'failed'> = { a: 'needs', b: 'working', c: 'failed' };
+  assert.deepEqual(statusCounts(groups, (x) => cls[x.id]), { needs: 1, working: 1 });
+  assert.deepEqual(statusCounts([], () => 'needs'), { needs: 0, working: 0 });
+});
+
+test('a session is named by its workspace, and a scratch session by "No workspace"', () => {
+  const byId = new Map([['w1', { name: 'otto_os' }]]);
+  assert.equal(sessionWorkspaceName('w1', byId), 'otto_os');
+  assert.equal(sessionWorkspaceName(SCRATCH_ID, byId), 'No workspace');
+  assert.equal(sessionWorkspaceName(null, byId), 'No workspace');
+  assert.equal(sessionWorkspaceName('gone', byId), 'Workspace');
+});
+
+test('recent activity: needs you, working, idle, then done; newest first within each status', () => {
   const status: Record<string, SessionListStatus> = { a: 'idle', b: 'working', c: 'done', d: 'needs', e: 'idle', f: 'done', g: 'working' };
   const list = [s('a', old), s('b', old), s('c', old), s('d', old), s('e', latest), s('f', latest), s('g', recent)];
-  const [group] = groupAgentSessions(list, (x) => status[x.id], 'single', 'w1');
+  const [group] = groupAgentSessions(list, (x) => status[x.id], 'single', 'w1', false, undefined, 'recent');
   assert.equal(group.kind, 'flat');
   assert.deepEqual(group.sessions.map((x) => x.id), ['d', 'g', 'b', 'e', 'a', 'f', 'c']);
 });
@@ -33,8 +77,8 @@ test('six working sessions are the flat list itself', () => {
   assert.deepEqual(groups[0].sessions, list);
 });
 
-test('an explicit manual or token sort keeps its input order within a status in single-workspace scope', () => {
-  const [group] = groupAgentSessions([s('z', old), s('y', latest), s('x', recent)], () => 'idle', 'single', 'w1', true);
+test('an explicit manual or token sort keeps its input order whatever the status in single-workspace scope', () => {
+  const [group] = groupAgentSessions([s('z', old), s('y', latest), s('x', recent)], (x) => (x.id === 'x' ? 'needs' : 'idle'), 'single', 'w1', true);
   assert.deepEqual(group.sessions.map((x) => x.id), ['z', 'y', 'x']);
 });
 
@@ -85,8 +129,10 @@ test('byCreated sorts newest created_at first and breaks ties by id regardless o
 
 test('status groups span workspaces in priority order and omit empty groups', () => {
   const status: Record<string, SessionListStatus> = { a: 'done', b: 'working', c: 'working', d: 'needs' };
-  const list = [s('a', latest), s('b', old, inWorkspace('a')), s('c', recent, inWorkspace('b')), s('d', old)];
-  const groups = groupAgentSessions(list, (x) => status[x.id], 'status', 'b');
+  // Created in the opposite order to their activity: only `recent` follows activity.
+  const list = [s('a', latest), s('b', old, { workspace_id: 'a', created_at: latest }), s('c', recent, inWorkspace('b')), s('d', old)];
+  assert.deepEqual(groupAgentSessions(list, (x) => status[x.id], 'status', 'b')[1].sessions.map((x) => x.id), ['b', 'c']);
+  const groups = groupAgentSessions(list, (x) => status[x.id], 'status', 'b', false, undefined, 'recent');
   assert.deepEqual(groups.map(({ kind, key, sessions }) => [kind, key, sessions.map((x) => x.id)]), [
     ['status', 'needs', ['d']],
     ['status', 'working', ['c', 'b']],
@@ -95,10 +141,13 @@ test('status groups span workspaces in priority order and omit empty groups', ()
 });
 
 test('no grouping puts the newest session first across workspaces regardless of status', () => {
-  const list = [s('a', old, inWorkspace('a')), s('b', latest, inWorkspace('b')), s('c', recent, inWorkspace('a'))];
-  const [group] = groupAgentSessions(list, () => { throw new Error('No status lookup needed'); }, 'none', 'a');
+  const list = [s('a', old, { workspace_id: 'a', created_at: latest }), s('b', latest, { workspace_id: 'b', created_at: old }), s('c', recent, inWorkspace('a'))];
+  const noStatus = () => { throw new Error('No status lookup needed'); };
+  const [group] = groupAgentSessions(list, noStatus, 'none', 'a');
   assert.equal(group.kind, 'flat');
-  assert.deepEqual(group.sessions.map((x) => x.id), ['b', 'c', 'a']);
+  assert.deepEqual(group.sessions.map((x) => x.id), ['a', 'c', 'b'], 'newest created');
+  const [recentGroup] = groupAgentSessions(list, noStatus, 'none', 'a', false, undefined, 'recent');
+  assert.deepEqual(recentGroup.sessions.map((x) => x.id), ['b', 'c', 'a'], 'newest activity');
 });
 
 test('status groups follow the row status, with ended, stopped and failed sessions under Done', () => {
@@ -181,20 +230,23 @@ test('bulk confirmation looks up titles in one pass and keeps selection order an
   assert.equal(reads, selectable.length);
 });
 
-for (const [name, query, needsYouFilter] of [
-  ['search', '  Beta  ', false],
-  ['the attention filter', '', true],
+for (const [name, query, needsYouFilter, workingOnly] of [
+  ['search', '  Beta  ', false, false],
+  ['the attention filter', '', true, false],
+  ['the working filter', '', false, true],
 ] as const) {
   test(`${name} reveals matching sessions in a saved collapsed workspace`, () => {
     const ws = { needsYouFilter };
+    const agentsInboxState = { workingOnly };
     const collapsed = new Set(['beta']);
     const state = componentFunctions(new URL('../src/modules/agents/AgentsInbox.svelte', import.meta.url),
-      ['isFiltering', 'isCollapsed'], { query, ws, collapsed });
+      ['isFiltering', 'isCollapsed'], { query, ws, agentsInboxState, collapsed });
     const group = { kind: 'workspace', key: 'beta' };
     assert.equal(state.isCollapsed(group), false);
 
     state.query = '  ';
     ws.needsYouFilter = false;
+    agentsInboxState.workingOnly = false;
     assert.equal(state.isCollapsed(group), true, 'clearing filters restores the saved fold');
   });
 }
@@ -347,11 +399,10 @@ test('AgentsInbox sortMenu exposes Hide threads toggle and AgentsPage openNextNe
     multiWorkspace: true,
     SESSION_GROUPING_LABELS: { workspace: 'Workspace', status: 'Status', none: 'None' },
     grouping: 'workspace',
-    sessionOrder: { mode: 'recent', setMode() {}, reset() {} },
+    sessionOrder: { mode: 'fixed', setMode() {}, reset() {} },
     manualSort: false,
     canUsage: false,
-    byRecent: (x: unknown[]) => x,
-    ws: { allWorkspaces: true, needsYouFilter: false, plainAgentSessions: [], setAllWorkspaces() {} },
+    ws: { needsYouFilter: false },
     hideThreads,
     agentsInboxState: {
       patchPreferences() {},
@@ -372,6 +423,19 @@ test('AgentsInbox sortMenu exposes Hide threads toggle and AgentsPage openNextNe
   assert.equal(item.checked, false);
   item.action?.();
   assert.deepEqual(setCalls, [true]);
+  assert.ok(!shownItems.some((i) => /workspaces?$/.test(i.label ?? '') && !i.label?.startsWith('Group by')), 'the workspace scope is a switch above the list, not a menu item');
+  // Rows under workspace headings have one order. Without them, it is a choice.
+  const sorts = () => Array.from(shownItems, (i) => i).map((i) => i.label).filter((l) => l?.startsWith('Sort: '));
+  assert.deepEqual(sorts(), []);
+  sortCtx.grouping = 'none';
+  sortCtx.sortMenu({ currentTarget: {} });
+  assert.deepEqual(sorts(), ['Sort: Newest first', 'Sort: Recent activity']);
+  sortCtx.multiWorkspace = false;
+  sortCtx.grouping = 'single';
+  sortCtx.canUsage = true;
+  sortCtx.sortMenu({ currentTarget: {} });
+  assert.deepEqual(sorts(), ['Sort: Newest first', 'Sort: Recent activity', 'Sort: Manual order (drag rows)', 'Sort: Tokens (most first, 30 days)']);
+  assert.equal(shownItems.find((i) => i.label === 'Sort: Newest first')?.checked, true);
 
   // AgentsPage openNextNeedsYou skips thread feeds and runtime threads when hideThreads is on.
   const pty1 = s('pty-1', recent, { workspace_id: 'ws-a' });

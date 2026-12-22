@@ -81,9 +81,8 @@ test.describe('all-workspaces sidebar + workspace management', () => {
     // … and the session is the active row.
     await expect(inbox.locator('[data-testid^="agents-row-"].selected', { hasText: SESS_B })).toBeVisible({ timeout: 15_000 });
 
-    // "This workspace" → workspace A's rows only, and the choice persists.
-    await page.getByTestId('agents-sort-toggle').click();
-    await page.locator('.ctx-item', { hasText: 'This workspace' }).click();
+    // Only the current workspace (B), then A: A's rows only, and the choice persists.
+    await page.getByTestId('agents-scope').getByRole('button', { name: WS_B, exact: true }).click();
     await page.getByRole('button', { name: /Current workspace/ }).click();
     await page.locator('.ctx-item', { hasText: WS_A }).first().click();
     await expect(inbox.locator('[data-testid^="agents-row-"]', { hasText: SESS_B })).toHaveCount(0);

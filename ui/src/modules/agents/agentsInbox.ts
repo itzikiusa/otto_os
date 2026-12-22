@@ -2,6 +2,7 @@ import { getCollator } from '../../lib/intlCache.ts';
 import { safeJsonParseObject } from '../../lib/safeJson.ts';
 import type { Repo, Session } from '../../lib/api/types';
 import type { InboxClass } from '../../lib/statusWords';
+import { SCRATCH_ID } from '../../lib/stores/sessionBuckets.ts';
 
 export const SESSION_GROUPING_LABELS = { workspace: 'Workspace', status: 'Status', none: 'None' } as const;
 export type SessionGrouping = keyof typeof SESSION_GROUPING_LABELS;
@@ -85,8 +86,11 @@ function statusBuckets(): StatusBuckets {
  *    by `id`) — never hoisting `currentWorkspaceId` — and rows inside each group
  *    sort stably by `created_at` descending (tie-broken by `id`) so switching
  *    sessions or status/activity flips never reshuffle the sidebar.
- *  - In `status`, `single`, and `none` modes: one recency sort followed by a
- *    stable status-bucket pass. */
+ *  - In `status`, `single`, and `none` modes: `order` decides. `fixed` (the
+ *    default) is that same `created_at` order, so a row has one place in every
+ *    scope and only `status` groups move it. `recent` sorts by last activity,
+ *    and `single` then lists by status. `keepInputOrder` (a manual or token
+ *    sort) keeps the list exactly as given. */
 export function groupAgentSessions(
   list: readonly Session[],
   statusOf: (s: Session) => SessionListStatus,
@@ -94,6 +98,7 @@ export function groupAgentSessions(
   _currentWorkspaceId: string | null,
   keepInputOrder = false,
   workspaceLabel?: (id: string) => string,
+  order: 'fixed' | 'recent' = 'fixed',
 ): InboxGroup[] {
   if (list.length === 0) return [];
 
@@ -113,13 +118,44 @@ export function groupAgentSessions(
       .map(([key, sessions]) => ({ kind: 'workspace' as const, key, sessions }));
   }
 
-  const rows = groupBy === 'single' && keepInputOrder ? list : byRecent(list);
-  if (groupBy === 'none') return [{ kind: 'flat', key: 'flat', sessions: rows }];
+  const rows = groupBy === 'single' && keepInputOrder ? list : order === 'recent' ? byRecent(list) : byCreated(list);
+  if (groupBy === 'none' || (groupBy === 'single' && order === 'fixed')) return [{ kind: 'flat', key: 'flat', sessions: rows }];
 
   const buckets = statusBuckets();
   for (const row of rows) buckets[statusOf(row)].push(row);
   if (groupBy === 'single') return [{ kind: 'flat', key: 'flat', sessions: STATUS_ORDER.flatMap((status) => buckets[status]) }];
   return STATUS_ORDER.filter((key) => buckets[key].length > 0).map((key) => ({ kind: 'status', key, sessions: buckets[key] }));
+}
+
+/** The score that keeps an already sorted list in its order once threadFamilies
+ *  `inboxOrder` nests workers under their parents. With `hold` a family has its
+ *  parent's place, so a worker that starts or stops moves no other row.
+ *  Without it the family rises to its first member. */
+export function familyScore(sessions: readonly Session[], parentOf: (s: Session) => string | null, hold: boolean): (s: Session) => number {
+  const position = new Map(sessions.map((s, index) => [s.id, index]));
+  if (!hold) return (s) => position.get(s.id) ?? 0;
+  return (s) => {
+    const parent = parentOf(s);
+    const nested = !!parent && parent !== s.id && position.has(parent);
+    return (position.get(s.id) ?? 0) + (nested ? sessions.length : 0);
+  };
+}
+
+/** How many listed sessions need you or are working, whatever the search. */
+export function statusCounts(groups: readonly InboxGroup[], classOf: (s: Session) => InboxClass): { needs: number; working: number } {
+  const counts = { needs: 0, working: 0 };
+  for (const group of groups) {
+    for (const s of group.sessions) {
+      const cls = classOf(s);
+      if (cls === 'needs' || cls === 'working') counts[cls]++;
+    }
+  }
+  return counts;
+}
+
+/** The workspace a session is listed under. A scratch session has none. */
+export function sessionWorkspaceName(id: string | null | undefined, workspaces: ReadonlyMap<string, { name: string }>): string {
+  return !id || id === SCRATCH_ID ? 'No workspace' : (workspaces.get(id)?.name ?? 'Workspace');
 }
 
 /** Filter the already sorted groups. A query changes membership, never the

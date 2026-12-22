@@ -16,6 +16,7 @@
   // SessionView → Terminal's cleanup closes the WS → memory is reclaimed.
   import { onDestroy, untrack } from 'svelte';
   import SessionView from './SessionView.svelte';
+  import PaneWorkspace from './PaneWorkspace.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   const ThreadPane = lazyComponent(() => import('./AgentsThreadPane.svelte'));
@@ -30,7 +31,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import { focusAppContent } from '../../lib/announce.svelte';
   import { splitter } from '../../lib/paneResizer';
-  import { ws, SCRATCH_WORKSPACE_ID } from '../../lib/stores/workspace.svelte';
+  import { ws } from '../../lib/stores/workspace.svelte';
   import { git } from '../../lib/stores/git.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
@@ -40,7 +41,7 @@
   import { liveTracks, type Tracks } from './tileTracks';
   import { createTiledMountState } from './paneMountQueue.svelte';
   import { isTermParked } from '../../lib/components/termPark';
-  import { buildRepoPathMap, sessionMatcher, sessionBranch } from './agentsInbox';
+  import { buildRepoPathMap, sessionMatcher, sessionBranch, sessionWorkspaceName } from './agentsInbox';
   import { agentsInboxState } from './agentsInboxState.svelte';
   import { startThreadFeeds } from './threadFeeds.svelte';
 
@@ -54,7 +55,6 @@
 
   const allOrdered = $derived(applyTileOrder([...ws.mainSessions, ...ws.threadPanes.map((id) => ({ id, thread: true as const }))], layout.tileOrder));
   const repoByPath = $derived(buildRepoPathMap(git.allRepos, git.repos));
-  const workspaceNames = $derived(new Map(ws.workspaces.map((w) => [w.id, w.name])));
   let threadFilters = $state.raw<Awaited<ReturnType<typeof startThreadFeeds>> | null>(null);
   $effect(() => {
     // Match opened chats with the same data as the Inbox, even if its list is hidden.
@@ -70,7 +70,7 @@
     const [threads, nav] = threadFilters ?? [];
     const matchesText = sessionMatcher(
       q,
-      (id) => !id || id === SCRATCH_WORKSPACE_ID ? 'No workspace' : (workspaceNames.get(id) ?? 'Workspace'),
+      (id) => sessionWorkspaceName(id, ws.workspaceById),
       (session) => sessionBranch(session, repoByPath, (id) => git.statusById[id]?.branch ?? null),
     );
     return allOrdered.filter((s) => {
@@ -628,6 +628,7 @@
             >
               <StatusDot state={tileState(s)} />
               <span class="ph-title" title={s.title ?? s.id}>{s.title ?? s.id}</span>
+              <PaneWorkspace id={s.workspace_id} />
               {#if s.last_active_at}<span class="ph-age">{rel(s.last_active_at, { compact: true })}</span>{/if}
               <Badge label={s.provider ?? '?'} />
             </span>

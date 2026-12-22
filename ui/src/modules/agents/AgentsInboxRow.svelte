@@ -87,7 +87,7 @@
         <span class="ai-kind">{kind === 'chat' ? 'Chat' : kind === 'archived' ? 'Closed' : 'Terminal'}</span>
         {#if where !== project}
           <span aria-hidden="true">·</span>
-          <span class="ellipsis" dir="auto">{where}</span>
+          <span class="ai-where ellipsis" dir="auto">{where}</span>
         {/if}
       {/if}
     {/snippet}
@@ -121,6 +121,8 @@
     flex: none;
     white-space: nowrap;
   }
+  /* The branch or folder gives way before the workspace's name. */
+  .ai-where { flex-shrink: 1000; min-width: 0; }
   @media (hover: none), (pointer: coarse) {
     .ai-check {
       inline-size: 22px;

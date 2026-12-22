@@ -9,6 +9,8 @@ import { agentsInboxPrefsKey, parseAgentsInboxPreferences, type AgentsInboxPrefe
 
 class AgentsInboxState {
   query = $state('');
+  /** The "working" count above the list is pressed. `ws.needsYouFilter` wins. */
+  workingOnly = $state(false);
   historyOpen = $state(false);
   telegramOpen = $state(false);
   slackOpen = $state(false);

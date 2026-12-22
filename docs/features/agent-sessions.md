@@ -485,14 +485,25 @@ Return to the bottom and clear the selection to follow output again.
   focused pane to its geometric neighbour and `⌘⌥S` swaps it with the next (in a
   Database pane `⌘⌥←/→` stay with the query editor's tab switch), and the same
   moves plus every preset are `⌘K` commands.
-- **Sidebar order** — the flat Agents list is rendered in the order the daemon
-  returns (`GET /workspaces/{id}/sessions` is `ORDER BY created_at` — creation
-  order, oldest first; the control still calls it *Recent*) until you drag a row.
-  Dragging switches the list to *Manual* (the sort control in the group header);
-  there, sessions the manual order has never seen go on TOP by `last_active_at`,
-  newest first, and *Reset to recent* returns to the daemon's order.
-  Telegram/Slack lists and other-workspace groups cannot be reordered, nor can a
-  filtered list. Persisted as `otto_session_order_<ws>`.
+- **Sessions list** — The switch above the list shows **All workspaces** or only
+  the current one. Under it, **needs you** and **working** count the listed
+  sessions; press a count to show only those, and again to show everything.
+  Each row names its workspace unless it sits under that workspace's heading, and
+  a session without one says **No workspace**. While All workspaces is on, every
+  pane header names its workspace too.
+- **Sidebar order** — Rows keep their place. The default order is newest created
+  first in both scopes, so an agent that starts, stops or asks changes its status
+  word and never its position, and a worker appears under its parent without
+  moving it. The filter menu has the other orders: *Recent activity* (needs you,
+  working, idle, then done, latest activity first), *Manual order*, and *Tokens*.
+  With All workspaces on, the menu groups by workspace, status or nothing;
+  without workspace headings it also offers *Newest first* and *Recent activity*.
+  Dragging a row switches a single workspace to *Manual order*, where sessions
+  the order has never seen go on TOP by `last_active_at`, newest first.
+  *Reset to newest first* returns to the default. Telegram/Slack lists and
+  the All workspaces list cannot be reordered, nor can a filtered list. Persisted
+  as `otto_session_order_<ws>` (`otto_session_order_all` for All workspaces); a
+  choice saved before this default existed is kept.
 - **Pane header** — The status word and title share one row with the folder,
   task count and available controls. When a provider offers both views, use
   **Terminal** or **Chat** to switch. In a narrow split the ⋯ menu picks up

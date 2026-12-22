@@ -1018,8 +1018,7 @@ Each agent session's usage is visible where you work with it (review A5):
 - **Sidebar** — *Sort: Tokens (most first, 30 days)* in the Agents sort menu,
   and a tokens/cost line in each row's tooltip
   (`GET /workspaces/{wid}/sessions/usage?days=30`; the daemon caches its
-  rollup for 60 s). Sessions without usage keep their recent order after the
-  rest.
+  rollup for 60 s). Sessions without usage follow the rest.
 
 Both need `Usage:View`; the per-session route also requires seeing the session
 (owner or workspace admin), the workspace one returns only the sessions you

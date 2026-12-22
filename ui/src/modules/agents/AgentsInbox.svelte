@@ -27,7 +27,7 @@
   import { inboxOrder } from '../threads/threadFamilies'; // ui-guards: allow — shared session family ordering
   import { auth } from '../../lib/stores/auth.svelte';
   import { git } from '../../lib/stores/git.svelte';
-  import { sessionOrder, applyOrder, applyTokenOrder } from '../../lib/stores/sessionOrder.svelte';
+  import { sessionOrder, applyOrder, applyTokenOrder, ALL_WORKSPACES_ORDER } from '../../lib/stores/sessionOrder.svelte';
   import { sessionUsage } from '../../lib/stores/sessionUsage.svelte';
   import { pollWhileVisible } from '../../lib/poll'; import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
   import WindowedRows from '../../lib/components/WindowedRows.svelte'; const isPageActive = usePageActive();
@@ -42,10 +42,11 @@
   import { newScratchSession, newSessionIn } from '../../shell/workspaceActions';
   import { announceShown } from '../../lib/announce.svelte';
   import AgentsInboxWorkspace from './AgentsInboxWorkspace.svelte';
+  import AgentsInboxScope from './AgentsInboxScope.svelte';
   import AgentsInboxRow from './AgentsInboxRow.svelte';
   import {
-    buildRepoPathMap, byRecent, filterInboxGroups, groupAgentSessions, sessionMatcher, sessionOverview, sessionBranch, sessionListStatus,
-    visibleInboxThreads, SESSION_GROUPING_LABELS, SESSION_LIST_STATUS_LABELS, type InboxGroup, type SessionGrouping,
+    buildRepoPathMap, familyScore, filterInboxGroups, groupAgentSessions, sessionMatcher, sessionOverview, sessionBranch, sessionListStatus,
+    sessionWorkspaceName, statusCounts, visibleInboxThreads, SESSION_GROUPING_LABELS, SESSION_LIST_STATUS_LABELS, type InboxGroup, type SessionGrouping,
   } from './agentsInbox';
   import { agentsInboxState } from './agentsInboxState.svelte';
   import { ensurePendingKinds, pendingKinds, startThreadFeeds } from './threadFeeds.svelte';
@@ -104,7 +105,12 @@
   });
   const collapsed = $derived(new Set(preferences.collapsed));
   function isFiltering(): boolean {
-    return query.trim() !== '' || ws.needsYouFilter;
+    return query.trim() !== '' || ws.needsYouFilter || agentsInboxState.workingOnly;
+  }
+  const statusFilter = $derived(ws.needsYouFilter ? 'needs' : agentsInboxState.workingOnly ? 'working' : null);
+  function setStatusFilter(next: 'needs' | 'working' | null): void {
+    ws.needsYouFilter = next === 'needs';
+    agentsInboxState.workingOnly = next === 'working';
   }
   function isCollapsed(group: InboxGroup): boolean {
     return group.kind === 'workspace' && collapsed.has(group.key) && !isFiltering();
@@ -118,19 +124,18 @@
   const grouping = $derived(multiWorkspace ? preferences.groupBy : 'single');
   const grouped = $derived(grouping === 'workspace' || grouping === 'status');
 
-  // ── Single-workspace sort (Recent · Manual · Tokens) ────────────────────
-  $effect(() => sessionOrder.load(ws.currentId ?? SCRATCH_WORKSPACE_ID));
+  // ── Order: rows keep their place unless the person picks another sort ────
+  $effect(() => sessionOrder.load(multiWorkspace ? ALL_WORKSPACES_ORDER : ws.currentId ?? SCRATCH_WORKSPACE_ID));
   const canUsage = $derived(auth.can('usage', 'view'));
   const usageWs = $derived(ws.currentId ?? SCRATCH_WORKSPACE_ID);
   const manualSort = $derived(!multiWorkspace && sessionOrder.mode === 'manual');
   const tokensSort = $derived(!multiWorkspace && sessionOrder.mode === 'tokens' && canUsage && sessionUsage.available);
+  const recentSort = $derived(sessionOrder.mode === 'recent');
   // The 30-day rollup feeds the Tokens sort only; polled while it is on.
   $effect(() => { if (!tokensSort) return; const wid = usageWs; const p = pollWhileVisible(() => sessionUsage.loadWorkspace(wid), { ms: 60_000 }); const stopSync = syncPollerWithPageActive(p, isPageActive); return () => { stopSync(); p.stop(); }; });
 
   const stale = $derived(events.state !== 'connected');
-  const workspaceNames = $derived(new Map(ws.workspaces.map((w) => [w.id, w.name])));
-  const wsName = (id: string | null | undefined): string =>
-    id === SCRATCH_WORKSPACE_ID || !id ? 'No workspace' : (workspaceNames.get(id) ?? 'Workspace');
+  const wsName = (id: string | null | undefined): string => sessionWorkspaceName(id, ws.workspaceById);
   const isThread = (s: Session): boolean => !!rt && !!rt.get(s.id);
 
   const ownPtyRows = $derived(
@@ -171,7 +176,7 @@
     sessionBranch(s, repoByPath, (id) => git.statusById[id]?.branch ?? null);
   const matchesText = $derived(sessionMatcher(query, wsName, branchOf));
   const matches = (s: Session): boolean =>
-    (!ws.needsYouFilter || classOf(s) === 'needs') && matchesText(s);
+    (!statusFilter || classOf(s) === statusFilter) && matchesText(s);
 
   // Use last-known state for ordering. Reconnecting changes the row's display
   // hint, not its position or group.
@@ -187,7 +192,9 @@
     ws.currentId,
     manualSort || tokensSort,
     (id) => wsName(id),
+    recentSort ? 'recent' : 'fixed',
   ));
+  const counts = $derived(statusCounts(groups, (s) => classOf(s)));
   const inbox = $derived(isFiltering() ? filterInboxGroups(groups, matches) : groups);
   const matchedCount = $derived(inbox.reduce((count, group) => count + group.sessions.length, 0));
   function orderRows(sessions: readonly Session[]) {
@@ -196,8 +203,7 @@
     if (manualSort || !sessions.some(delegatedParentId)) {
       return sessions.map((session) => ({ session, child: false }));
     }
-    const position = new Map(sessions.map((s, index) => [s.id, index]));
-    return inboxOrder(sessions, (s) => position.get(s.id) ?? 0, delegatedParentId);
+    return inboxOrder(sessions, familyScore(sessions, delegatedParentId, grouping === 'workspace' || !(recentSort || tokensSort)), delegatedParentId);
   }
   const orderedInbox = $derived(inbox.map((group) => ({ ...group, rows: orderRows(group.sessions) })));
   // Short-circuit historyRows while History fold is closed so long archived lists cost zero per delta.
@@ -291,9 +297,9 @@
 
   // ── Manual order: drag rows (pointer only; the menu has "Move to top"). The
   // first drag implies Manual, seeded from the order as shown. ──────────────
-  const dragOn = $derived(!multiWorkspace && !query.trim() && !sel.active && !ws.needsYouFilter && !viewport.isPhone);
+  const dragOn = $derived(!multiWorkspace && !isFiltering() && !sel.active && !viewport.isPhone);
   const shownOwn = (): string[] =>
-    (manualSort || tokensSort ? ownPtyRows : byRecent(ownPtyRows)).map((x) => x.id);
+    groups.flatMap((group) => orderRows(group.sessions)).map(({ session }) => session.id).filter((id) => ownIds.has(id));
   let dragId = $state<string | null>(null);
   let dragOver = $state<string | null>(null);
   const ownIds = $derived(new Set(ws.plainAgentSessions.map((s) => s.id)));
@@ -406,25 +412,27 @@
   }
 
   const sortLabel = $derived((hideThreads ? 'threads hidden · ' : '') + (grouping === 'single'
-    ? sessionOrder.mode === 'manual' ? 'Manual order' : sessionOrder.mode === 'tokens' ? 'Sorted by tokens' : 'Recent first'
-    : grouping === 'none' ? 'Recent first' : `Grouped by ${SESSION_GROUPING_LABELS[grouping].toLowerCase()}`));
+    ? sessionOrder.mode === 'manual' ? 'Manual order' : sessionOrder.mode === 'tokens' ? 'Sorted by tokens' : recentSort ? 'Recent activity' : 'Newest first'
+    : grouping === 'none' ? (recentSort ? 'Recent activity' : 'Newest first') : `Grouped by ${SESSION_GROUPING_LABELS[grouping].toLowerCase()}`));
   function sortMenu(e: MouseEvent): void {
+    const sorts: MenuItem[] = [
+      { label: 'Sort: Newest first', title: 'Rows keep their place', checked: sessionOrder.mode === 'fixed', action: () => sessionOrder.setMode('fixed') },
+      { label: 'Sort: Recent activity', title: 'Rows move when an agent starts, stops or asks', checked: sessionOrder.mode === 'recent', action: () => sessionOrder.setMode('recent') },
+    ];
     const order: MenuItem[] = multiWorkspace
-      ? (Object.keys(SESSION_GROUPING_LABELS) as SessionGrouping[]).map((groupBy) => ({
+      ? [...(Object.keys(SESSION_GROUPING_LABELS) as SessionGrouping[]).map((groupBy) => ({
           label: `Group by ${SESSION_GROUPING_LABELS[groupBy]}`,
           checked: grouping === groupBy,
           action: () => agentsInboxState.patchPreferences({ groupBy }),
-        }))
+        })), ...(grouping === 'workspace' ? [] : [{ separator: true }, ...sorts])]
       : [
-          { label: 'Sort: Recent', checked: sessionOrder.mode === 'recent', action: () => sessionOrder.setMode('recent') },
-          { label: 'Sort: Manual (drag rows)', checked: manualSort, action: () => sessionOrder.setMode('manual', byRecent(ws.plainAgentSessions).map((x) => x.id)) },
+          ...sorts,
+          { label: 'Sort: Manual order (drag rows)', checked: manualSort, action: () => sessionOrder.setMode('manual', shownOwn()) },
           ...(canUsage ? [{ label: 'Sort: Tokens (most first, 30 days)', checked: sessionOrder.mode === 'tokens', action: () => sessionOrder.setMode('tokens') }] : []),
-          { label: 'Reset to recent', icon: 'refresh', disabled: sessionOrder.mode === 'recent', action: () => sessionOrder.reset() },
+          { label: 'Reset to newest first', icon: 'refresh', disabled: sessionOrder.mode === 'fixed', action: () => sessionOrder.reset() },
         ];
     ctxMenu.showAt(e.currentTarget as HTMLElement, [
-      { label: 'This workspace', checked: !ws.allWorkspaces, action: () => ws.setAllWorkspaces(false) },
-      { label: 'All workspaces', checked: ws.allWorkspaces, action: () => ws.setAllWorkspaces(true) },
-      { label: 'Only what needs you', checked: ws.needsYouFilter, action: () => (ws.needsYouFilter = !ws.needsYouFilter) },
+      { label: 'Only what needs you', checked: ws.needsYouFilter, action: () => setStatusFilter(ws.needsYouFilter ? null : 'needs') },
       { label: 'Hide threads', checked: hideThreads, title: 'Show only terminal sessions in Agents', action: () => agentsInboxState.setHideThreads(!hideThreads) },
       { separator: true },
       ...order,
@@ -470,7 +478,7 @@
     searchEl?.focus();
   }
   function clearFilters(): void {
-    ws.needsYouFilter = false;
+    setStatusFilter(null);
     clearSearch();
   }
   let refreshing = $state(false);
@@ -562,7 +570,7 @@
   <AgentsInboxRow
     session={s}
     {child}
-    project={showWorkspace && (ws.allWorkspaces || s.workspace_id !== ws.currentId) ? wsName(s.workspace_id) : null}
+    project={showWorkspace ? wsName(s.workspace_id) : null}
     status={word}
     strong={!staleRow && (cls === 'needs' || cls === 'done')}
     kind={s.archived ? 'archived' : thread ? 'chat' : 'terminal'}
@@ -612,13 +620,14 @@
           <Icon name={sel.active ? 'check' : 'square'} size={14} />
         </button>
       {/if}
-      <button type="button" class="icon-btn ai-tool" class:on={ws.allWorkspaces || sessionOrder.mode !== 'recent' || ws.needsYouFilter || hideThreads} aria-haspopup="menu" aria-label="Show and sort sessions" title="Showing {ws.allWorkspaces ? 'all workspaces' : 'this workspace'} · {sortLabel}" data-testid="agents-sort-toggle" onclick={sortMenu}>
+      <button type="button" class="icon-btn ai-tool" class:on={(multiWorkspace ? grouping !== 'workspace' : sessionOrder.mode !== 'fixed') || ws.needsYouFilter || hideThreads} aria-haspopup="menu" aria-label="Show and sort sessions" title="Showing {ws.allWorkspaces ? 'all workspaces' : 'this workspace'} · {sortLabel}" data-testid="agents-sort-toggle" onclick={sortMenu}>
         <Icon name="filter" size={14} />
       </button>
     </div>
   {/snippet}
   {#snippet filterRow()}
     <AgentsInboxWorkspace onremoved={() => (removedOpen = true)} />
+    <AgentsInboxScope {counts} filter={statusFilter} onfilter={setStatusFilter} />
   {/snippet}
   {#snippet footer()}
     {#if meterReady}
@@ -639,7 +648,7 @@
       </div>
     {/if}
     {#if isFiltering()}
-      {@const summary = `${ws.needsYouFilter ? 'Only what needs you · ' : ''}${matchedCount} of ${plural(ptyRows.length + threadRows.length, 'session')}`}
+      {@const summary = `${statusFilter === 'needs' ? 'Only what needs you · ' : statusFilter ? 'Only working · ' : ''}${matchedCount} of ${plural(ptyRows.length + threadRows.length, 'session')}`}
       <div class="ai-filter-note">
         <span use:announceShown={summary} data-testid="agents-match-count">{summary}</span>
         <button type="button" class="btn small ghost" onclick={clearFilters}>Clear</button>

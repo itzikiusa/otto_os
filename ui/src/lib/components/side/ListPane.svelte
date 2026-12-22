@@ -43,7 +43,8 @@
     selection?: Snippet;
     /** One search row (`searchRow`, not `search`: a page's own `search` state would shadow it). */
     searchRow?: Snippet;
-    /** One row of Tabs or chips — never two. */
+    /** One row of Tabs or chips — never two (Agents, whose list spans
+     *  workspaces, adds its scope switch and status counts). */
     filterRow?: Snippet;
     footer?: Snippet;
     loading?: boolean;

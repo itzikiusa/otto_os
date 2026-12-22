@@ -180,7 +180,7 @@
 >
   <header class="tpane-head" class:touch={!viewport.isDesktop} bind:this={headEl}>
     <PanePhoneRow part="lead" />
-    <PaneIdentity state={st} {word} {tight}>
+    <PaneIdentity state={st} {word} {tight} workspaceId={s?.workspace_id}>
       {#if renaming}
         <input
           dir="auto"

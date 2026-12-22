@@ -612,7 +612,7 @@
       </button>
     {/if}
     <PanePhoneRow part="lead" /><!-- phone: ‹ Sessions (the session is pushed over #/agents) -->
-    <PaneIdentity state={paneState} {word} hint={suspendNote}>
+    <PaneIdentity state={paneState} {word} hint={suspendNote} workspaceId={session?.workspace_id}>
       {#if renaming}
         <input dir="auto"
           class="rename-input"
