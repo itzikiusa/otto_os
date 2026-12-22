@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use otto_core::secret_paths::{metadata_id, protected_set};
 
 /// Levels below a searched folder.
-const DEPTH: usize = 3;
+const DEPTH: usize = 5;
 const MAX_REPOS: usize = 2_000;
 const MAX_DIRS: usize = 60_000;
 /// How long one walk may take; it looks at the clock between folders.

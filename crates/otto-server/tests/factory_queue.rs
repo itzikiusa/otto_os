@@ -1054,6 +1054,8 @@ async fn a_folder_outside_git_runs_in_place_and_says_so() {
     assert!(gate["body"].as_str().unwrap().contains("no repository"));
     assert_eq!(gate["actions"].as_array().unwrap().len(), 1);
     assert_eq!(gate["actions"][0]["id"], "finish");
+    let hint = gate["actions"][0]["effect"].as_str().unwrap();
+    assert!(hint.ends_with("the changes are in your folder"), "{hint}");
     let preview = h
         .ok(
             Method::GET,

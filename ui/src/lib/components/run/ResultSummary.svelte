@@ -40,12 +40,14 @@
     report?: Snippet<[string]>;
     /** Links out (pull request, the change). */
     links?: Snippet;
+    /** The work is done and waits for a person's last step: not called finished yet. */
+    waiting?: boolean;
     testid?: string;
   }
-  let { result, error = null, actions, report, links, testid }: Props = $props();
+  let { result, error = null, actions, report, links, waiting = false, testid }: Props = $props();
   const failed = $derived(result.outcome !== 'done');
   const summary = $derived(reportMarkdown(result.summary));
-  const head = $derived(result.outcome === 'done' ? 'Finished' : result.outcome === 'failed' ? 'Failed' : 'Stopped');
+  const head = $derived(result.outcome === 'done' ? (waiting ? 'Ready' : 'Finished') : result.outcome === 'failed' ? 'Failed' : 'Stopped');
   /** The counts that say something: a run that planned no checks has none to pass. */
   const stats = $derived([
     ...(result.criteria_total ? [{ label: 'Criteria met', value: `${result.criteria_met} of ${result.criteria_total}`, bad: result.criteria_met < result.criteria_total }] : []),

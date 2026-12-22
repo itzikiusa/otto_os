@@ -505,8 +505,8 @@ pub fn wanted_gates(
             reference: None,
             actions: if no_pr.is_some() {
                 let place = match snap.run.branch.as_deref() {
-                    Some(branch) => format!("on branch {branch}"),
-                    None => "in your folder".into(),
+                    Some(branch) if !facts.outside_git => format!("on branch {branch}"),
+                    _ => "in your folder".into(),
                 };
                 vec![action(
                     "finish",

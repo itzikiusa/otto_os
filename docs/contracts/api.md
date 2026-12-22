@@ -8636,7 +8636,7 @@ some, then paths.
 The search of the disk covers the workspace folder, the parents of the
 repositories above and `scan_roots`. For a person at this Mac it also covers
 the folders of the other workspaces they can open and the home folder. It
-goes three levels deep and not into a repository, never follows a symlink,
+goes five levels deep and not into a repository, never follows a symlink,
 and never opens a hidden folder, `node_modules`, `target`, `vendor`,
 `Library` and the like, a folder with secrets or Otto's own worktrees.
 Folders macOS asks about (Desktop, Documents, Downloads, Movies, Music,
