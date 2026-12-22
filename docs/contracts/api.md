@@ -8533,16 +8533,16 @@ agent's or MCP credential, which could otherwise approve its own work).
 
 | Method | Path relative to `/api/v1` | Request and response |
 |---|---|---|
-| GET | `/workspaces/{wid}/factory/items` | Optional `state=active\|done\|all` (default `all`) and `limit` (default 200, max 500). Returns `{items: FactoryItemSummary[]}`: active items first, then items finished within the last 7 days, each group newest change first. |
-| POST | `/workspaces/{wid}/factory/items` | `CreateFactoryItemReq`: `request`, `repo_id` **or** `path` (see [Where an item works](#where-an-item-works)), and optionally `title`, `kind`, `depth`, `autonomy`, `base_branch`, `source`, `provider`, `model`, `start` and the set-up `flow_id`, `config`, `skills`, `links`, `instructions`, `attachments` (see [Flow and configuration](#an-items-flow-and-configuration)). The item starts, or waits in the [start queue](#the-start-queue), unless `start: false`. If the run cannot start, the item is stored as `failed` with `error` set. Body limit 28 MiB. Returns `201` and `FactoryItemDetail`. |
-| POST | `/workspaces/{wid}/factory/preview` | Workspace Editor. A create body; `request` may be empty and the place left out. Returns `FactoryPreview` `{flow, config, steps, team, limits, starts: "now"\|"queued", queue_reason, warnings}` and creates nothing. It resolves the configuration with the function the start uses, so `config` is what would run. `team` lists the roles the enabled steps use, with `source: "item"\|"flow"\|"workspace"\|"default"`; `limits.reasons` says why fewer agents would work at once than `parallel_agents`; `limits.worktrees` is 0 outside Git. |
+| GET | `/workspaces/{wid}/factory/items` | Optional `state=active\|done\|all` (default `all`) and `limit` (default 200, max 500). Returns `{items: FactoryItemSummary[], running, max_running}` (the items that hold a slot now, which "start now" may take over the limit, and the limit): active items first, then items finished within the last 7 days, each group newest change first. |
+| POST | `/workspaces/{wid}/factory/items` | `CreateFactoryItemReq`: `request`, `repo_id` **or** `path` (see [Where an item works](#where-an-item-works)), and optionally `title`, `kind`, `depth`, `autonomy`, `base_branch`, `source`, `provider`, `model`, `start` and the set-up `flow_id`, `config`, `skills`, `links`, `instructions`, `attachments` (see [Flow and configuration](#an-items-flow-and-configuration)). The item starts, or waits in the [start queue](#the-start-queue), unless `start: false`. If the run cannot start, the item is stored as `failed` with `error` set; it can be changed and tried again. Body limit 28 MiB. Returns `201` and `FactoryItemDetail`. |
+| POST | `/workspaces/{wid}/factory/preview` | Workspace Editor. A create body; `request` may be empty and the place left out. Returns `FactoryPreview` `{flow, config, steps, team, limits, starts: "now"\|"queued", queue_reason, running, max_running, warnings}` and creates nothing. It resolves the configuration with the function the start uses, so `config` is what would run. `team` lists the roles the enabled steps use, with `source: "item"\|"flow"\|"workspace"\|"default"`; `limits.reasons` says why fewer agents would work at once than `parallel_agents`; `limits.worktrees` is 0 outside Git. |
 | GET | `/workspaces/{wid}/factory/repos` | Optional `q` (name or path, ignoring case) and `limit` (default 200, max 1000). Returns `{repos: FactoryRepo[], scanning: false, truncated, roots}`; see [the picker](#where-an-item-works). |
 | GET | `/workspaces/{wid}/factory/settings` | Returns `{settings, defaults, limits}`. `limits` is what is in force now (`running_items`, `max_running_items`, `queued_items`, `open_agents`, `max_linked_open`, `heavy_slots`, `free_disk_gb`, `min_free_disk_gb`, `ram_percent`), null where unknown. |
 | PUT | `/workspaces/{wid}/factory/settings` | Workspace Editor and a signed-in person (`403` for an agent's or MCP credential). A whole `FactorySettings`; a missing field gets its default. `400` for a value out of range, an unknown role or flow, or a folder that cannot be searched. Returns the same as GET, fills free slots, and sends `resource_changed` (kind `factory_settings`). |
 | GET | `/workspaces/{wid}/factory/runs` | Returns `{runs: [{run_id, title, flow_name, status, created_at, finished_at, root_session_id}]}`: the workspace's flow runs that no Factory item stands for, newest first, at most 200. |
 | GET | `/factory/items/{id}` | Returns `FactoryItemDetail`. |
-| PATCH | `/factory/items/{id}` | `{title?, kind?, autonomy?, depth?, flow_id?, config?, skills?, links?, instructions?, attachments?}`; `null` clears a set-up field. The title can always change. `kind` and `autonomy` of a started item are stored only: its run keeps its settings. `depth` and the set-up need an item that has not started (`409` otherwise), and an agent's credential cannot change how a person's item runs (`403`). Returns `FactoryItemDetail`. |
-| POST | `/factory/items/{id}/control` | `{action: "queue"\|"pause"\|"resume"\|"stop"\|"retry", reason?}`. On an item that has not started, `resume`/`retry` start it now (ignoring the workspace's limit), `queue` puts it in the start queue and `stop` stops it. Otherwise these map to the run's Pause / Resume / Cancel / Resume, and `queue` is a `409`. Returns `FactoryItemDetail`; `409` when the run refuses. |
+| PATCH | `/factory/items/{id}` | `{title?, kind?, autonomy?, depth?, flow_id?, config?, skills?, links?, instructions?, attachments?}`; `null` clears a set-up field. The title can always change. `kind` and `autonomy` of a started item are stored only: its run keeps its settings. `depth` and the set-up need an item without a run: one that waits, or whose start failed (`409` otherwise). An agent's credential cannot change how a person's item runs (`403`). Whoever changes what runs is who the run [starts for](#the-start-queue). Returns `FactoryItemDetail`. |
+| POST | `/factory/items/{id}/control` | `{action: "queue"\|"run_next"\|"hold"\|"pause"\|"resume"\|"stop"\|"retry", reason?}`. On an item without a run (it waits, or its start failed), `resume`/`retry` start it now (ignoring the workspace's limit), `queue` puts it at the end of the start queue and `run_next` at its front (one that is in the queue already keeps who it starts for); `hold` takes one that waits out of the queue until `queue`, `run_next` or a start, and `stop` stops it. While the daemon is still starting, a start waits up to 20 s for its recovery, then answers `409`. When the item's run was removed by Settings → Storage, `stop` does nothing and the others are `409`. Otherwise these map to the run's Pause / Resume / Cancel / Resume, and `queue`, `run_next` and `hold` are a `409`. Returns `FactoryItemDetail`; `409` when the run refuses. |
 | POST | `/factory/items/{id}/gates/{gate_id}` | `{action, answer?, note?}`. `action` is one of the gate's `actions[].id`; an action with `needs_answer` requires `answer` or `note`. The gate is claimed before the effect runs: of two concurrent resolves one runs the effect and the other gets `409`; an effect that fails reopens the gate (unless a newer open gate of its key exists). Calls the matching Thread Flows operation (see below). Returns `FactoryItemDetail`; `409` when the gate is already closed; `400` for an action the gate does not offer. |
 | POST | `/factory/items/{id}/directions` | `{message, rethink?}`. Proxies the run's directions. Returns `FactoryItemDetail`; `409` before the run starts or after it settles. |
 | GET | `/factory/items/{id}/diff` | Optional `path`. Returns `{base, files: FactoryFileChange[], patch?}`. `files` are the files the run's integrations wrote, counted from the run's starting tree to its recorded end tree (or to the working tree while it runs). `patch` is that file's unified diff, only for a `path` in `files` (`404` otherwise; no other path is read). |
@@ -8556,7 +8556,7 @@ A run may work in:
 
 1. the workspace folder;
 2. a repository **registered in this workspace**, wherever it is on disk
-   (not one at `$HOME` or a system folder);
+   (rule 2 and 3 folders may not hold secrets, see below);
 3. the one folder a signed-in person picked for that run.
 
 Everything else is `403`, and so is any `.git` folder. Paths are resolved
@@ -8570,7 +8570,9 @@ folder.
 another workspace's included). `path` (absolute or `~`) is a person's pick
 (`403` for any other credential) and needs what `/fs/browse` needs. A folder
 that is, holds or lies in one with credentials or Otto's own state is `403`;
-so are `$HOME` and system folders as a whole.
+so are `$HOME` and system folders as a whole. That goes for every place
+outside the workspace folder, also a registered repository named by `repo_id`
+or by `POST …/thread-flows/start`.
 
 - In a Git work tree, the item works in that repository's root. A repository
   Otto does not know is registered in this workspace, as `POST
@@ -8582,6 +8584,20 @@ so are `$HOME` and system folders as a whole.
   name. Agents change the files in place, one at a time: there is no branch,
   diff or pull request, and the preview warns so. A folder that holds
   repositories gets a branch in each (at most 20, `400` above that).
+
+`base_branch` is the branch the run is built from (its own branch starts
+there) and the one its pull request goes to. `base_from` in the detail says
+who named it:
+
+- `item`: the create did. A branch that is not in the repository, nor on its
+  `origin`, is `400`; one that is gone when the item starts fails it;
+- `workspace`: the settings did. Where the repository has no such branch, its
+  default branch is used, and the preview's `warnings` and the item's log say
+  so;
+- null: nobody did. The run starts from what is checked out, and
+  `base_branch` is that branch.
+
+A read-only run and a folder outside Git have no branch to build from.
 
 The picker (`GET …/factory/repos`) returns `FactoryRepo` `{id, name, path,
 source, workspace_name, last_used_at}`, last used first, then by source and
@@ -8614,18 +8630,32 @@ The configuration of a run is, later wins:
 
 1. the flow's own;
 2. the workspace's roles and budgets (settings);
-3. `depth`;
+3. `depth`. `quick` only lowers: at most 1 agent, 1 worktree, 0 review-fix and
+   2 verify-fix rounds, and the `correctness` lens alone (the flow's first lens
+   when it has no such one). `deep` only raises: at least 4 agents, 4
+   worktrees, 3 review-fix and 4 verify-fix rounds and 2 discovery passes. A
+   flow's own lower or higher number stands; `standard` leaves them all. The
+   depth also is the run's engine depth: it fills the budgets that neither the
+   flow, the workspace nor the item names (whole run: `quick` 60 min and 5M
+   tokens, `standard` 3 h and 20M, `deep` 8 h and 60M; also the turn budgets
+   and the checks per task), and `quick` plans with one lead and no plan
+   reviewers. A budget somebody named is never raised or lowered;
 4. the workspace's `max_parallel_agents`, which only lowers;
 5. `autonomy`;
 6. `provider` / `model` (the lead);
 7. the item's `config`. What the item sets itself always stands, also over
    the workspace's limit (the preview warns).
 
+A layer that moves a role to another provider drops the model and the effort
+picked below it, and one that names another model drops the effort, unless it
+names them too.
+
 A detail carries `flow` `{id, name, icon, builtin, missing}` (`missing`: the
 flow was deleted), `config` (the run's once started, else what would run now;
 null when that does not resolve), `config_changes` (the keys the item set),
 `skills`, `links`, `instructions`, `folder` and `attachments` `{name, mime,
-bytes}[]`. A summary carries `flow_name`, `position` and `queue_reason`.
+bytes}[]`. A summary carries `flow_name`, `position`,
+`queue_reason` and `held`.
 
 ### The start queue
 
@@ -8634,20 +8664,30 @@ without `start: false` starts when a slot is free, otherwise it stays
 `queued` with its `position` (1 is next) and a `queue_reason`, and starts by
 itself, oldest first:
 
-- a slot is held from the start until the item settles, stops or pauses.
-  `needs_you` and `waiting` keep it, also while a finished run waits for its
+- a slot is held from the start until the item settles, stops or is paused by
+  a person. One a daemon restart paused keeps its slot until somebody resumes
+  or stops it, so waiting items do not overtake it. `needs_you` and
+  `waiting` keep it, also while a finished run waits for its
   pull request;
 - the queue moves when a slot frees, when the settings change and when the
   daemon starts, after its recovery. An item whose start a restart cut short
-  goes back to its place;
+  goes back to its place. Until then `queue_reason` is "Otto is starting";
+- a run removed by Settings → Storage frees the slot: its item settles as
+  `stopped`, or `done` when it was finished without a pull request;
 - an item is claimed in the database before it starts, so it starts once. If
   it cannot start it settles as `failed` and the next one goes;
-- the person who asked is checked again at the start: without the Editor role
-  or the Agents grant the item fails;
+- the run starts for the person who created the item, last changed what will
+  run (a PATCH of `kind`, `autonomy`, `depth` or the set-up) or last pressed
+  start or `queue`, with their access and not the creator's. A change is
+  checked for them at once and logged, and they are checked again at the
+  start: without the Editor role or the Agents grant the item fails. Live
+  security targets need both the creator and that person at this Mac;
 - `resume` on a queued item starts it now, over the limit; so may resuming a
   paused run;
 - items created with `start: false`, and those queued before this version,
-  never start by themselves. `queue` puts one at the end of the queue.
+  never start by themselves, like one a person put on `hold`: they are `held`,
+  with no `position`. `run_next` moves an item to the front. The order and the
+  holds survive a restart.
 
 `FactorySettings`: `flow_by_kind` (`feature`, `bug`, `performance`, `chore`;
 null = Otto's), `depth`, `autonomy`, `base_branch`, `roles` (default models
@@ -8719,7 +8759,7 @@ gives every user implicit membership.
 | Method | Path relative to `/api/v1` | Request and response |
 |---|---|---|
 | GET | `/thread-flows/presets` | Optional `workspace_id`. Returns `{presets: FlowPreset[]}`. |
-| POST | `/thread-flows/presets` | `CreateFlowPresetReq`. Returns `201` and the preset. |
+| POST | `/thread-flows/presets` | `CreateFlowPresetReq`. Returns `201` and the preset. Creating, changing and deleting a flow need a signed-in person's own credential (`403` for an agent's or MCP one, also an approved code-mode call): other people's queued items run what it says. |
 | PUT | `/thread-flows/presets/{id}` | `UpdateFlowPresetReq`. Returns the updated preset. |
 | DELETE | `/thread-flows/presets/{id}` | For a built-in override, optional `workspace_id`. Returns `{deleted: true, reset_builtin: boolean}`. |
 | GET | `/workspaces/{wid}/thread-flows` | Optional `session_id`, `status` and `limit` (default 50, maximum 500). Returns `{runs: ThreadFlowRun[]}`, newest first. |

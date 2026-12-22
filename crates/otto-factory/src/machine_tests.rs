@@ -474,3 +474,36 @@ fn a_budget_pause_is_titled_and_its_resume_grants_one_more_budget() {
         "{resume:?}"
     );
 }
+
+#[test]
+fn an_item_whose_run_is_gone_settles_where_it_stood() {
+    let now = Utc::now();
+    let mut last = Derived {
+        state: FactoryState::NeedsYou,
+        stage: FactoryStage::Ship,
+        ..Derived::default()
+    };
+    let gone = derive_run_gone(&last, &ItemFacts::default(), now);
+    assert_eq!(gone.state, FactoryState::Stopped);
+    assert_eq!(gone.now, "Stopped: its run was cleaned up");
+    assert_eq!(
+        (gone.stage, gone.finished_at),
+        (FactoryStage::Ship, Some(now))
+    );
+    // The person had already closed it without a pull request.
+    let closed = ItemFacts {
+        done_without_pr: true,
+        ..ItemFacts::default()
+    };
+    assert_eq!(
+        derive_run_gone(&last, &closed, now).state,
+        FactoryState::Done
+    );
+    last.state = FactoryState::Failed;
+    last.now = "It failed".into();
+    let gone = derive_run_gone(&last, &closed, now);
+    assert_eq!(
+        (gone.state, gone.now.as_str()),
+        (FactoryState::Failed, "It failed")
+    );
+}

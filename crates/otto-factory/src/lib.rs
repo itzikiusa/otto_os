@@ -13,6 +13,7 @@
 //! with, `queue` when it starts, `settings` holds the workspace's defaults.
 
 mod actions;
+mod base;
 pub mod config;
 mod detail;
 mod files;

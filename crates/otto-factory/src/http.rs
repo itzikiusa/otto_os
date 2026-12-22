@@ -121,9 +121,7 @@ async fn workspace(
             "credential is scoped to another workspace".into(),
         ));
     }
-    f.ctx.flows_ctx().roles().check(user, wid, role).await?;
-    f.opened();
-    Ok(())
+    f.ctx.flows_ctx().roles().check(user, wid, role).await
 }
 
 fn asker<'a>(user: &'a User, auth: Option<&AuthContext>) -> Asker<'a> {
@@ -143,7 +141,7 @@ async fn item(
 ) -> Result<ItemRow> {
     let item = f.store.item(id).await?;
     workspace(f, user, auth, &item.workspace_id, role).await?;
-    Ok(item)
+    f.settled(item).await
 }
 
 /// A signed-in person's own credential (steering and outward-facing acts).
@@ -176,6 +174,7 @@ async fn list(
     Query(q): Query<ListQuery>,
 ) -> ApiResult<Json<Value>> {
     workspace(&f, &user, auth.as_deref(), &wid, WorkspaceRole::Viewer).await?;
+    f.settle_orphans().await;
     let limit = q.limit.unwrap_or(200).clamp(1, 500);
     let rows = f
         .store
@@ -183,7 +182,11 @@ async fn list(
         .await?;
     let view = f.queue_view(&wid).await?;
     let items: Vec<_> = rows.iter().map(|r| f.summary(r, &view)).collect();
-    Ok(Json(json!({"items": items})))
+    Ok(Json(json!({
+        "items": items,
+        "running": view.running,
+        "max_running": view.max,
+    })))
 }
 
 async fn create(

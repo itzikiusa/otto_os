@@ -2,6 +2,7 @@ DELETE /git/accounts/{id}	credentials
 DELETE /issue/accounts/{id}	credentials
 DELETE /jenkins/controllers/{id}/env-link	person
 DELETE /jenkins/controllers/{id}/env-presets	person
+DELETE /thread-flows/presets/{id}	person
 GET /design/artifacts/{id}/content	non-json
 GET /design/artifacts/{id}/preview	non-json
 GET /design/artifacts/{id}/preview/{page}	non-json
@@ -45,6 +46,7 @@ POST /library/bundled/{name}/install	root-write
 POST /product/tts/preview	non-json
 POST /repos/{id}/worktrees/setup	non-json
 POST /reviews/{review_id}/fix-goal	person
+POST /thread-flows/presets	person
 POST /usage/ccusage-check	root-write
 POST /usage/forecast	root-write
 POST /usage/limits/claude-check/run	person
@@ -55,4 +57,5 @@ POST /workflows/{id}/versions/{v}/restore	person
 PUT /aws/accounts/{id}/s3/buckets/{bucket}/object	non-json
 PUT /jenkins/controllers/{id}/env-link	person
 PUT /jenkins/controllers/{id}/env-presets	person
+PUT /thread-flows/presets/{id}	person
 PUT /usage/limits/claude-check	person

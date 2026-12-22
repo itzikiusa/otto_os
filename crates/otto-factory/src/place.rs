@@ -49,25 +49,6 @@ fn name_of(path: &str) -> String {
     (Path::new(path).file_name()).map_or_else(|| path.into(), |n| n.to_string_lossy().into_owned())
 }
 
-/// Why agents may not be sent to work in `canonical`, for anyone: a system
-/// folder, the home folder, or one that is, holds or lies in a place with
-/// secrets.
-fn refusal(canonical: &Path) -> Option<String> {
-    let shown = canonical.display();
-    if paths::is_broad_non_project_root(canonical) {
-        return Some(format!(
-            "{shown} is not one project; pick a folder inside it"
-        ));
-    }
-    if secret_paths::in_protected_dir(canonical)
-        || secret_paths::is_denied_file(canonical)
-        || secret_paths::contains_protected_dir(canonical).is_some()
-    {
-        return Some(format!("{shown} holds credentials or Otto's own state"));
-    }
-    None
-}
-
 impl Factory {
     /// The `/fs/browse` rule: root, or Agents/Edit (and never an agent).
     async fn may_browse(&self, who: Asker<'_>) -> Result<bool> {
@@ -99,7 +80,7 @@ impl Factory {
         let shown = path.display().to_string();
         let checked = tokio::task::spawn_blocking(move || {
             let canonical = path.canonicalize().ok().filter(|p| p.is_dir())?;
-            let refused = refusal(&canonical);
+            let refused = hooks::refused_folder(&canonical);
             Some((canonical, refused))
         });
         let checked = checked

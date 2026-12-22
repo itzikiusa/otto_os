@@ -20,7 +20,7 @@ test('a repository of this workspace goes by id, any other by its folder', () =>
 });
 
 test('workspace settings fill what the form leaves open, and a choice wins', () => {
-  assert.deepEqual(previewReq(emptyForm(), settings), { kind: 'feature', depth: 'deep', autonomy: 'hands_off', base_branch: 'develop' });
+  assert.deepEqual(previewReq(emptyForm(), settings), { kind: 'feature', depth: 'deep', autonomy: 'hands_off' }, 'the workspace’s branch is the daemon’s to add');
   const f = { ...emptyForm(), depth: 'quick' as const, base: 'main', config: { max_worktrees: 2 } };
   const r = previewReq(f, settings);
   assert.equal(r.depth, 'quick');

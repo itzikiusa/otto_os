@@ -253,30 +253,63 @@ impl Factory {
         req: ControlReq,
     ) -> Result<()> {
         let name = self.name_of(&who.user.id).await;
+        if let Some(run) = &item.flow_run_id
+            && !self.store.run_exists(run).await?
+        {
+            // Settled when it was read: there is nothing left to stop.
+            return match req.action {
+                ControlVerb::Stop => Ok(()),
+                _ => Err(Error::Conflict(
+                    "its run was cleaned up; create a new item to do the work again".into(),
+                )),
+            };
+        }
         let verb = match req.action {
             ControlVerb::Queue => "Put in the start queue",
+            ControlVerb::RunNext => "Put first in the start queue",
+            ControlVerb::Hold => "Held: out of the start queue",
             ControlVerb::Pause => "Paused",
             ControlVerb::Resume => "Resumed",
             ControlVerb::Stop => "Stopped",
             ControlVerb::Retry => "Retried",
         };
         match (&item.flow_run_id, req.action) {
-            (None, ControlVerb::Resume | ControlVerb::Retry | ControlVerb::Queue) => {
-                if item.state != FactoryState::Queued {
+            (None, ControlVerb::Hold) => {
+                if item.held() {
+                    return Ok(());
+                }
+                if !self.store.hold(&item.id).await? {
+                    return Err(Error::Conflict(match item.state {
+                        FactoryState::Queued => "the item is starting".into(),
+                        state => format!("a {} item does not wait to start", state.as_str()),
+                    }));
+                }
+                self.announce_queue(&item.workspace_id).await;
+            }
+            (
+                None,
+                ControlVerb::Resume
+                | ControlVerb::Retry
+                | ControlVerb::Queue
+                | ControlVerb::RunNext,
+            ) => {
+                if item.starting_run_id.is_some() {
+                    return Err(Error::Conflict("the item is starting".into()));
+                }
+                if !item.startable() {
                     return Err(Error::Conflict(format!(
                         "a {} item does not start",
                         item.state.as_str()
                     )));
                 }
                 // It starts for the person who says so now.
-                let mut extras = item.extras.clone();
-                extras.start_as = Some(StartAs {
+                let start_as = StartAs {
                     user: who.user.id.clone(),
                     person: who.person,
                     human: who.human,
-                });
+                };
                 if req.action == ControlVerb::Queue {
-                    if !self.store.enqueue(&item.id, &extras).await? {
+                    if !self.store.enqueue(&item.id, &start_as).await? {
                         return Err(Error::Conflict("the item already started".into()));
                     }
                     if !item.auto_start {
@@ -287,16 +320,29 @@ impl Factory {
                     self.sync(&item.id).await?;
                     return self.pump(&item.workspace_id, Some(&item.id)).await;
                 }
-                if !item.waits() {
-                    return Err(Error::Conflict("the item is starting".into()));
+                if req.action == ControlVerb::RunNext {
+                    if !self.store.put_first(&item.id, &start_as).await? {
+                        return Err(Error::Conflict("the item already started".into()));
+                    }
+                    (self.store)
+                        .log(&item.id, "you", name.as_deref(), verb, None)
+                        .await?;
+                    self.sync(&item.id).await?;
+                    self.announce_queue(&item.workspace_id).await;
+                    return self.pump(&item.workspace_id, Some(&item.id)).await;
                 }
-                self.store.set_extras(&item.id, &extras).await?;
+                self.opened().await?;
+                self.store.set_start_as(&item.id, &start_as).await?;
+                let text = match item.state {
+                    FactoryState::Failed => "Tried again",
+                    _ => "Started",
+                };
                 (self.store)
-                    .log(&item.id, "you", name.as_deref(), "Started", None)
+                    .log(&item.id, "you", name.as_deref(), text, None)
                     .await?;
                 return self.start_now(&item.id).await;
             }
-            (Some(_), ControlVerb::Queue) => {
+            (Some(_), ControlVerb::Queue | ControlVerb::RunNext | ControlVerb::Hold) => {
                 return Err(Error::Conflict("the item already started".into()));
             }
             (None, ControlVerb::Stop) => {
@@ -360,7 +406,7 @@ impl Factory {
     }
 
     /// Edit an item. The title (and, as before, the kind and autonomy) may
-    /// change at any time; how it runs only while it waits.
+    /// change at any time; how it runs only until it has a run.
     pub async fn patch(
         &self,
         item: &ItemRow,
@@ -378,11 +424,11 @@ impl Factory {
             || set.links.is_some()
             || set.instructions.is_some()
             || set.attachments.is_some();
-        // The kind picks the flow and the autonomy its pauses: on a waiting
-        // item they are set-up too.
-        let runs_as = setup || (item.waits() && (req.kind.is_some() || req.autonomy.is_some()));
+        // The kind picks the flow and the autonomy its pauses: before the run
+        // they are set-up too.
+        let runs_as = setup || (item.startable() && (req.kind.is_some() || req.autonomy.is_some()));
         if runs_as {
-            if !item.waits() {
+            if !item.startable() {
                 return Err(Error::Conflict(
                     "the item already started; how it runs cannot change".into(),
                 ));
@@ -398,7 +444,25 @@ impl Factory {
                     "only a signed-in person can change how this item runs".into(),
                 ));
             }
-            self.change_setup(item, &req).await?;
+            // It runs for whoever last changed what runs, with their access
+            // and not the creator's; from the Mac only when both were there.
+            let created = item.extras.created_as.as_ref();
+            let start_as = StartAs {
+                user: who.user.id.clone(),
+                person: who.person && created.is_none_or(|c| c.person),
+                human: who.human,
+            };
+            let other = item.starts_for().user != start_as.user;
+            self.change_setup(item, &req, start_as).await?;
+            let name = self.name_of(&who.user.id).await;
+            let mut text = "Changed how it runs".to_string();
+            if other {
+                let name = name.as_deref().unwrap_or("them");
+                text = format!("{text}; it now starts for {name}, with their access");
+            }
+            (self.store)
+                .log(&item.id, "you", name.as_deref(), &text, None)
+                .await?;
         }
         let req = PatchFactoryItemReq {
             title: req.title.map(|t| crate::honest::clip(t.trim(), 200)),
@@ -409,8 +473,14 @@ impl Factory {
         Ok(())
     }
 
-    /// Check the waiting item's new set-up as its start would, then store it.
-    async fn change_setup(&self, item: &ItemRow, req: &PatchFactoryItemReq) -> Result<()> {
+    /// Check the item's new set-up as its start would, for the person it will
+    /// start for (who changes it), then store it.
+    async fn change_setup(
+        &self,
+        item: &ItemRow,
+        req: &PatchFactoryItemReq,
+        start_as: StartAs,
+    ) -> Result<()> {
         let wid = &item.workspace_id;
         let mut next = item.clone();
         next.kind = req.kind.unwrap_or(item.kind);
@@ -434,17 +504,15 @@ impl Factory {
             extras.instructions = instructions.unwrap_or_default();
         }
         let settings = self.store.settings(wid).await?;
-        let as_who = (extras.start_as.clone())
-            .or_else(|| extras.created_as.clone())
-            .unwrap_or_default();
+        extras.start_as = Some(start_as.clone());
         let choices = crate::plan::choices_of(&next);
         let (_, config, _) = self
-            .effective(wid, &settings, &choices, &as_who, item.picked())
+            .effective(wid, &settings, &choices, &start_as, item.picked())
             .await?;
         let start = StartThreadFlowReq {
             title: Some(item.title.clone()),
             prompt: item.request.clone(),
-            cwd: self.item_folder(item, as_who.human).await?,
+            cwd: self.item_folder(item, start_as.human).await?,
             skills: next.extras.skills.clone(),
             external_links: links_of(item.source.url.as_deref(), &next.extras.links),
             instructions: next.extras.instructions.clone(),

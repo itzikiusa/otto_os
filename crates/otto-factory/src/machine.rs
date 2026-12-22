@@ -619,6 +619,29 @@ pub fn derive_without_run(facts: &ItemFacts) -> Derived {
     d
 }
 
+/// What becomes of an item whose run was deleted (Settings → Storage): it is
+/// settled where it stood. A settled one keeps its last summary.
+pub fn derive_run_gone(last: &Derived, facts: &ItemFacts, now: DateTime<Utc>) -> Derived {
+    let mut d = last.clone();
+    if d.state.finished() {
+        return d;
+    }
+    (d.state, d.now) = if facts.done_without_pr {
+        (FactoryState::Done, "Done".into())
+    } else {
+        let text = "Stopped: its run was cleaned up";
+        (FactoryState::Stopped, text.into())
+    };
+    d.waiting_on = None;
+    d.finished_at = facts.finished_at.or(Some(now));
+    for cell in &mut d.stages {
+        if !matches!(cell.status, StageStatus::Done | StageStatus::Skipped) {
+            cell.status = StageStatus::Pending;
+        }
+    }
+    d
+}
+
 /// State, stage, track and the one-line "now" of an item with a run, given
 /// its open gates (after [`reconcile`]).
 pub fn derive(facts: &ItemFacts, snap: &FlowRunSnapshot, open: &[StoredGate]) -> Derived {

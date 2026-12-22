@@ -1,11 +1,12 @@
 <script lang="ts">
   // An item's Setup: the flow, the models, the limits and what was changed
-  // for it. Editable while it waits in the queue (each change is saved at
-  // once); fixed, and read from the run itself, after it started.
+  // for it. Editable until it has a run (each change is saved at once: while
+  // it waits, and after a start that failed); fixed, and read from the run itself, after it started.
   import * as factoryApi from '../../lib/api/factory';
   import type { FactoryAutonomy, FactoryConfigPatch, FactoryDepth, FactoryItemDetail, FactoryPatchReq, FactoryPreviewReq } from '../../lib/api/types';
   import Notice from '../../lib/components/Notice.svelte';
   import { shortenHomePath } from '../../lib/homePath';
+  import { formatBytes } from '../../lib/metric-format';
   import { loadErrorText } from '../../lib/loadError';
   import { openExternal } from '../../lib/external';
   import { READ_ONLY } from './factoryAccess';
@@ -27,7 +28,9 @@
 
   let { item: d, canEdit = true }: { item: FactoryItemDetail; canEdit?: boolean } = $props();
   const uid = $props.id();
-  const waits = $derived(d.state === 'queued');
+  /** Its start failed, so nothing ran yet: it can still be changed. */
+  const failed = $derived(d.state === 'failed' && !d.flow_run_id);
+  const waits = $derived(d.state === 'queued' || failed);
   /** It waits, and this person may change it. */
   const queued = $derived(waits && canEdit);
   let busy = $state(false);
@@ -60,7 +63,7 @@
       ? {
           kind: d.kind, depth: d.depth, autonomy: d.autonomy,
           ...(d.repo_id ? { repo_id: d.repo_id } : d.folder ? { path: d.folder } : {}),
-          ...(d.base_branch ? { base_branch: d.base_branch } : {}),
+          ...(d.base_from === 'item' && d.base_branch ? { base_branch: d.base_branch } : {}),
           ...(d.flow && !d.flow.missing ? { flow_id: d.flow.id } : {}),
           ...(d.skills?.length ? { skills: d.skills } : {}), ...(d.links?.length ? { links: d.links } : {}), ...(d.instructions ? { instructions: d.instructions } : {}),
           ...(Object.keys(patch).length ? { config: patch } : {}),
@@ -71,6 +74,7 @@
   const config = $derived(queued && asked.base ? applyPatch(asked.base.config, patch) : (d.config ?? null));
   const when = $derived(
     !waits ? null
+      : failed ? { waits: true, text: 'It did not start. Change what is wrong, then try again.' }
       : d.position ? { waits: true, text: `Number ${d.position} in the queue. ${d.queue_reason ?? ''}`.trim() }
       : { waits: true, text: d.queue_reason ?? 'On hold: waits until you start it' },
   );
@@ -125,6 +129,11 @@
       <div><dt>{d.folder ? 'Folder' : 'Repository'}</dt><dd class="mono" dir="ltr" title={d.folder ?? undefined}>{d.folder ? shortenHomePath(d.folder) : (d.repo_name ?? 'None')}</dd></div>
       {#if !d.folder}<div><dt>Base branch</dt><dd class="mono" dir="ltr">{d.base_branch ?? 'The current branch'}</dd></div>{/if}
     </dl>
+    {#if d.attachments?.length}
+      <div class="sv-line" data-testid="setup-files"><span>Files</span>
+        <ul class="sv-files">{#each d.attachments as a, i (i)}<li><bdi class="sv-file">{a.name ?? 'Unnamed file'}</bdi><span>{formatBytes(a.bytes)}</span></li>{/each}</ul>
+        {#if queued}<button type="button" class="btn small" disabled={busy} onclick={() => void save({ attachments: [] })}>{d.attachments.length === 1 ? 'Remove the file' : 'Remove the files'}</button>{/if}</div>
+    {/if}
     {#if queued}
       <div class="field"><span class="field-label">Links</span><ChipList values={d.links ?? []} label="Links" placeholder="Paste a link" splitOn={/\s+/} check={(v) => (isHttp(v) ? null : 'A link starts with https:// or http://.')} disabled={busy} onchange={(v) => void save({ links: v })} /></div>
       <div class="field"><span class="field-label">Skills</span><ChipList values={d.skills ?? []} label="Skills" placeholder="Type a skill name and press Return" disabled={busy} onchange={(v) => void save({ skills: v })} /></div>
@@ -210,6 +219,18 @@
     align-items: flex-start;
     gap: var(--sp-2);
     font-size: var(--fs-m);
+  }
+  .sv-files {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .sv-files li {
+    display: flex;
+    gap: var(--sp-4);
+  }
+  .sv-file {
+    overflow-wrap: anywhere;
   }
   .sv-line.pre {
     white-space: pre-wrap;

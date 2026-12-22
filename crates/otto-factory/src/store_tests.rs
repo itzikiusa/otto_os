@@ -238,7 +238,7 @@ async fn the_queue_gives_free_slots_to_the_oldest_and_never_twice() {
     assert!(s.claim(&by_hand, "now").await.unwrap());
     assert!(!s.claim(&by_hand, "again").await.unwrap());
     assert!(!s.stop_waiting(&by_hand).await.unwrap());
-    assert!(!s.enqueue(&by_hand, &Extras::default()).await.unwrap());
+    assert!(!s.enqueue(&by_hand, &StartAs::default()).await.unwrap());
     assert_eq!(s.claimed().await.unwrap().len(), 4);
 
     // A claim given back keeps its place before the younger ones.
@@ -259,11 +259,53 @@ async fn an_item_queued_later_waits_behind_the_ones_before_it() {
     let old = s.create(new("w1")).await.unwrap().id;
     let first = s.create(queued("w1")).await.unwrap().id;
     assert_eq!(s.waiting("w1").await.unwrap(), std::slice::from_ref(&first));
-    assert!(s.enqueue(&old, &Extras::default()).await.unwrap());
+    assert!(s.enqueue(&old, &StartAs::default()).await.unwrap());
     let both = [first, old.clone()];
     assert_eq!(s.waiting("w1").await.unwrap(), both);
     // Asking twice does not lose the place.
     let third = s.create(queued("w1")).await.unwrap().id;
-    assert!(s.enqueue(&old, &Extras::default()).await.unwrap());
+    assert!(s.enqueue(&old, &StartAs::default()).await.unwrap());
     assert_eq!(s.waiting("w1").await.unwrap()[2], third);
+}
+
+#[tokio::test]
+async fn only_a_run_that_is_there_and_not_paused_by_a_person_holds_a_slot() {
+    let (_d, s) = store().await;
+    let item = s.create(queued("w1")).await.unwrap().id;
+    s.claim_next("w1", "r1", 1).await.unwrap();
+    s.set_run(&item, "r1").await.unwrap();
+    let interrupted = otto_flows::factory_hooks::INTERRUPTED;
+    for (state, run, holds) in [
+        ("needs_you", None, 0),
+        ("needs_you", Some(("completed", None)), 1),
+        ("paused", Some(("paused", None)), 0),
+        ("paused", Some(("paused", Some("Paused by you"))), 0),
+        ("paused", Some(("paused", Some(interrupted))), 1),
+        ("stopped", Some(("cancelled", Some(interrupted))), 0),
+    ] {
+        sqlx::query("DELETE FROM thread_flow_runs")
+            .execute(s.pool.writer())
+            .await
+            .unwrap();
+        if let Some((status, error)) = run {
+            sqlx::query(
+                "INSERT INTO thread_flow_runs (id, workspace_id, preset_id, preset_name, title,
+                   prompt, cwd, status, config_json, error_message, created_by, created_at,
+                   updated_at) VALUES ('r1','w1','p','P','t','p','/r',?,'{}',?,'u','x','x')",
+            )
+            .bind(status)
+            .bind(error)
+            .execute(s.pool.writer())
+            .await
+            .unwrap();
+        }
+        sqlx::query("UPDATE factory_items SET state = ?")
+            .bind(state)
+            .execute(s.pool.writer())
+            .await
+            .unwrap();
+        assert_eq!(s.holding("w1").await.unwrap(), holds, "{state} {run:?}");
+        assert_eq!(s.orphans().await.unwrap().is_empty(), run.is_some());
+        assert_eq!(s.run_exists("r1").await.unwrap(), run.is_some());
+    }
 }

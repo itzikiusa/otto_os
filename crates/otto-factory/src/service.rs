@@ -1,26 +1,33 @@
 //! The Factory service: creates items and starts their runs, keeps each
 //! item in step with its run (gates reconciled, summary cached, `rev`
 //! bumped, `factory_item_updated` sent), and follows the flows broadcast
-//! (coalesced; no polling).
+//! (coalesced). Only a run deleted under its item sends nothing: a slow
+//! query looks for those.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use chrono::Utc;
 use otto_core::{Error, Id, Result, event::Event, keyed_lock::KeyedLocks, new_id};
 use otto_flows::types::FlowRunSnapshot;
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast::error::RecvError, watch};
 
 use crate::FactoryCtx;
+use crate::base::Base;
 use crate::machine::{self, ItemFacts};
 use crate::mapping;
-use crate::place::{Asker, Place};
+use crate::place::Asker;
 use crate::store::{Cached, Extras, ItemRow, NewItem, StartAs, Store};
 use crate::types::*;
 
 /// How long flow updates are gathered before the items they touch resync.
 const COALESCE: Duration = Duration::from_millis(400);
+/// How often items whose run was deleted are looked for (besides whenever a
+/// list or such an item is read).
+const ORPHANS: Duration = Duration::from_secs(60);
+/// How long a "Start now" waits for the daemon's boot recovery.
+const BOOT_WAIT: Duration = Duration::from_secs(20);
 
 pub struct Factory {
     pub(crate) ctx: Arc<dyn FactoryCtx>,
@@ -28,9 +35,11 @@ pub struct Factory {
     locks: KeyedLocks<String>,
     pub(crate) scanner: crate::scan::Scanner,
     pub(crate) me: Weak<Self>,
-    /// The start queue runs: the daemon's boot recovery is over, or a request
-    /// came in (the listeners open after it).
-    pub(crate) open: AtomicBool,
+    /// Runs may start: [`Factory::open_queues`] is through. The listeners
+    /// open before the boot recovery is over, so a request says nothing.
+    pub(crate) open: watch::Sender<bool>,
+    /// The runs this process is starting now: never a start cut short.
+    pub(crate) starting: Mutex<HashSet<Id>>,
 }
 
 pub(crate) fn facts(item: &ItemRow) -> ItemFacts {
@@ -72,7 +81,8 @@ impl Factory {
             locks: KeyedLocks::new(),
             scanner: crate::scan::Scanner::default(),
             me: me.clone(),
-            open: AtomicBool::new(false),
+            open: watch::Sender::new(false),
+            starting: Mutex::default(),
         });
         factory.watch();
         factory
@@ -129,6 +139,13 @@ impl Factory {
             .await?;
         let start = crate::plan::start_req(&req, &place);
         otto_flows::factory_hooks::check_start(self.flows(), &start, &config).await?;
+        let base = match &place.folder {
+            Some(_) => Base::default(),
+            None => {
+                let asked = req.base_branch.as_deref();
+                crate::base::of_create(&place.cwd, &place.name, asked, &settings).await?
+            }
+        };
         let id = new_id();
         let images = req.setup.attachments.clone().flatten().unwrap_or_default();
         let attachments = self.keep_files(&id, images).await?;
@@ -152,7 +169,7 @@ impl Factory {
             request: req.request.clone(),
             repo_id: place.repo.as_ref().map(|r| r.id.clone()),
             repo_name: place.name.clone(),
-            base_branch: self.base_branch(&settings, &req, &place).await,
+            base_branch: base.branch,
             depth: choices.depth,
             autonomy: choices.autonomy,
             source: req.source.clone().unwrap_or_default(),
@@ -168,6 +185,7 @@ impl Factory {
                 attachments,
                 created_as: Some(created_as),
                 picked: place.picked.filter(|_| place.folder.is_none()),
+                base: base.from,
                 ..Extras::default()
             },
             folder: place.folder,
@@ -177,12 +195,17 @@ impl Factory {
         // From here on the item exists and must be put in its place even if
         // the caller goes away.
         let f = self.clone();
-        tokio::spawn(async move { f.admit(item, name).await })
+        tokio::spawn(async move { f.admit(item, name, base.note).await })
             .await
             .map_err(|e| Error::Internal(format!("creating the item: {e}")))?
     }
 
-    async fn admit(self: &Arc<Self>, item: NewItem, name: Option<String>) -> Result<ItemRow> {
+    async fn admit(
+        self: &Arc<Self>,
+        item: NewItem,
+        name: Option<String>,
+        note: Option<String>,
+    ) -> Result<ItemRow> {
         let (id, queued) = (item.id.clone(), item.auto_start);
         let item = match self.store.create(item).await {
             Ok(item) => item,
@@ -194,33 +217,14 @@ impl Factory {
         (self.store)
             .log(&id, "you", name.as_deref(), "Created the item", None)
             .await?;
+        if let Some(note) = note {
+            self.store.log(&id, "otto", None, &note, None).await?;
+        }
         self.sync(&id).await?;
         if queued {
             self.pump(&item.workspace_id, Some(&id)).await?;
         }
         self.store.item(&id).await
-    }
-
-    /// The branch a pull request goes to: the item's, the workspace's
-    /// default, else the one checked out now. None outside Git.
-    async fn base_branch(
-        &self,
-        settings: &FactorySettings,
-        req: &CreateFactoryItemReq,
-        place: &Place,
-    ) -> Option<String> {
-        place.repo.as_ref()?;
-        let named = [&req.base_branch, &settings.base_branch]
-            .into_iter()
-            .flatten()
-            .map(|b| b.trim())
-            .find(|b| !b.is_empty());
-        match named {
-            Some(branch) => Some(branch.to_string()),
-            None => (otto_git::LocalGit::new(&place.cwd).current_branch())
-                .await
-                .ok(),
-        }
     }
 
     /// The run behind an item; `None` when it has none or the run was
@@ -242,7 +246,7 @@ impl Factory {
         let item = self.store.item(id).await?;
         let facts = facts(&item);
         let cached = match self.snapshot(&item).await? {
-            None if item.flow_run_id.is_some() => item.cached.clone(),
+            None if item.flow_run_id.is_some() => self.run_gone(&item, &facts).await?,
             None => Cached {
                 derived: machine::derive_without_run(&facts),
                 ..Cached::default()
@@ -255,9 +259,10 @@ impl Factory {
                 .log(id, "otto", None, &text, Some(cached.derived.stage))
                 .await?;
         }
-        let held = item.flow_run_id.is_some() && item.state.holds_slot();
+        // Any such change may free a slot; the store knows whether it did.
+        let state = cached.derived.state;
         let rev = self.store.save_cache(id, &cached).await?;
-        if held && !cached.derived.state.holds_slot() {
+        if item.flow_run_id.is_some() && item.state != state && !state.holds_slot() {
             self.pump_soon(&item.workspace_id);
         }
         let _ = self.ctx.events().send(Event::FactoryItemUpdated {
@@ -267,6 +272,53 @@ impl Factory {
             deleted: false,
         });
         self.store.item(id).await
+    }
+
+    /// The item's run was deleted: settle it and close what it asked.
+    async fn run_gone(&self, item: &ItemRow, facts: &ItemFacts) -> Result<Cached> {
+        if item.state.finished() {
+            return Ok(item.cached.clone());
+        }
+        for gate in self.store.gates(&item.id).await? {
+            if gate.gate.status == GateStatus::Open {
+                (self.store)
+                    .close_gate(
+                        &gate.gate.id,
+                        GateStatus::Expired,
+                        None,
+                        "Its run was cleaned up",
+                    )
+                    .await?;
+            }
+        }
+        let derived = machine::derive_run_gone(&item.cached.derived, facts, Utc::now());
+        (self.store)
+            .log(&item.id, "otto", None, &derived.now, Some(derived.stage))
+            .await?;
+        Ok(Cached {
+            derived,
+            open_gates: 0,
+            ..item.cached.clone()
+        })
+    }
+
+    /// `item`, settled first when its run was deleted under it.
+    pub(crate) async fn settled(&self, item: ItemRow) -> Result<ItemRow> {
+        match &item.flow_run_id {
+            Some(run) if !item.state.finished() && !self.store.run_exists(run).await? => {
+                self.sync(&item.id).await
+            }
+            _ => Ok(item),
+        }
+    }
+
+    /// Settle every item whose run was deleted, which frees their slots.
+    pub(crate) async fn settle_orphans(&self) {
+        for item in self.store.orphans().await.unwrap_or_default() {
+            if let Err(error) = self.sync(&item).await {
+                tracing::warn!(%item, %error, "settling a Factory item without its run");
+            }
+        }
     }
 
     async fn reconcile(
@@ -350,15 +402,21 @@ impl Factory {
             let Some(f) = weak.upgrade() else { return };
             // What was running was paused by the recovery just now.
             f.resync_active().await;
-            if let Err(error) = f.open_queues().await {
-                tracing::warn!(%error, "bringing the Factory start queue back");
+            while let Err(error) = f.open_queues().await {
+                tracing::warn!(%error, "bringing the Factory start queue back; trying again");
+                tokio::time::sleep(Duration::from_secs(5)).await;
             }
         });
     }
 
-    /// A request came in, so the daemon is up.
-    pub(crate) fn opened(&self) {
-        self.open.store(true, Ordering::Release);
+    /// Returns once runs may start; a conflict when the daemon's recovery
+    /// takes too long to wait for.
+    pub(crate) async fn opened(&self) -> Result<()> {
+        let mut open = self.open.subscribe();
+        let waited = tokio::time::timeout(BOOT_WAIT, open.wait_for(|open| *open)).await;
+        waited
+            .map(|_| ())
+            .map_err(|_| Error::Conflict("Otto is still starting; try again in a moment".into()))
     }
 
     /// Follow `thread_flow_updated`: gather a burst for [`COALESCE`], then
@@ -375,10 +433,20 @@ impl Factory {
                 f.resync_active().await;
                 f.open_after_boot();
             }
+            let mut orphans = tokio::time::interval(ORPHANS);
+            orphans.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 let mut runs = HashSet::new();
                 let mut lagged = false;
-                match rx.recv().await {
+                let event = tokio::select! {
+                    event = rx.recv() => event,
+                    _ = orphans.tick() => {
+                        let Some(f) = weak.upgrade() else { break };
+                        f.settle_orphans().await;
+                        continue;
+                    }
+                };
+                match event {
                     Ok(Event::ThreadFlowUpdated { run_id, .. }) => {
                         runs.insert(run_id);
                     }

@@ -183,6 +183,8 @@ pub struct FactoryItemSummary {
     /// start by itself.
     pub position: Option<u32>,
     pub queue_reason: Option<String>,
+    /// Queued but not in the start queue: a person starts or queues it.
+    pub held: bool,
 }
 
 /// `Some(None)` for an explicit `null`, `None` for a missing field.
@@ -246,8 +248,12 @@ pub struct PatchFactoryItemReq {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlVerb {
-    /// Put an item created with `start: false` in the start queue.
+    /// Put a held item at the end of the start queue.
     Queue,
+    /// Put it at the front, held or not.
+    RunNext,
+    /// Take it out of the start queue.
+    Hold,
     Pause,
     Resume,
     Stop,
@@ -519,6 +525,8 @@ pub struct FactoryItemDetail {
     /// The folder of an item that works outside Git.
     pub folder: Option<String>,
     pub attachments: Vec<AttachmentInfo>,
+    /// Who named `base_branch`; null = it is what was checked out.
+    pub base_from: Option<crate::store::BaseFrom>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -620,6 +628,9 @@ pub struct FactoryPreview {
     pub limits: PreviewLimits,
     pub starts: Starts,
     pub queue_reason: Option<String>,
+    /// Items that hold a slot now, and the slots there are.
+    pub running: u32,
+    pub max_running: u32,
     pub warnings: Vec<String>,
 }
 

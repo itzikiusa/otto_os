@@ -173,6 +173,10 @@ export interface FactoryItemDetail extends FactoryItemSummary {
   instructions?: string;
   /** Set when the item works in a folder outside Git. */
   folder?: string | null;
+  /** The files added to it (their content is not sent back). */
+  attachments?: { name: string | null; mime: string; bytes: number }[];
+  /** Who named `base_branch`, which the run is then built from; null = nobody: it is what was checked out. */
+  base_from?: 'item' | 'workspace' | null;
 }
 
 export interface FactoryFlowRef {
@@ -370,7 +374,7 @@ export interface FactoryPatchReq extends FactorySetupReq {
   title?: string;
   kind?: FactoryKind;
   autonomy?: FactoryAutonomy;
-  /** From here and the set-up above: only while the item is queued (else 409). */
+  /** From here and the set-up above: only until the item has a run (else 409). */
   depth?: FactoryDepth;
 }
 export interface FactoryDiffResp {
@@ -390,7 +394,7 @@ export interface FactoryPullRequestReq {
 
 export type FactoryRepoSource = 'workspace' | 'other_workspace' | 'disk';
 export interface FactoryRepo {
-  /** null = found on this Mac, not registered in a workspace. */
+  /** Set only for a repository of this workspace; the others are created by `path`. */
   id: string | null;
   name: string;
   path: string;
@@ -441,6 +445,9 @@ export interface FactoryPreview {
   limits: FactoryPreviewLimits;
   starts: 'now' | 'queued';
   queue_reason: string | null;
+  /** Items that hold a slot now, and the slots there are (absent on older daemons). */
+  running?: number;
+  max_running?: number;
   warnings: string[];
 }
 export type FactoryPreviewReq = Omit<CreateFactoryItemReq, 'request' | 'attachments'> & { request?: string };
