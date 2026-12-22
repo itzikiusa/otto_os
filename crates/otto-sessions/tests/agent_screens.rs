@@ -1,0 +1,105 @@
+//! `awaits_approval` against real agent CLI screens, captured by
+//! `scripts/capture-agent-screens.sh` into `fixtures/screens/<family>/<state>.txt`
+//! (one terminal row per line). A new file there is picked up on its own.
+
+use otto_sessions::screen::awaits_approval;
+use std::path::Path;
+
+/// `(family, state, rows)` of every captured screen.
+#[allow(clippy::disallowed_methods)] // sync test: a plain directory walk is fine
+fn fixtures() -> Vec<(String, String, Vec<String>)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/screens");
+    let mut out = Vec::new();
+    for family in std::fs::read_dir(&root).unwrap() {
+        let family = family.unwrap();
+        for state in std::fs::read_dir(family.path()).unwrap() {
+            let path = state.unwrap().path();
+            let rows = std::fs::read_to_string(&path).unwrap();
+            out.push((
+                family.file_name().into_string().unwrap(),
+                path.file_stem().unwrap().to_str().unwrap().to_string(),
+                rows.lines().map(str::to_string).collect(),
+            ));
+        }
+    }
+    assert!(!out.is_empty(), "no fixtures under {}", root.display());
+    out.sort();
+    out
+}
+
+#[test]
+fn every_captured_dialog_is_recognized_and_nothing_else_is() {
+    for (family, state, rows) in fixtures() {
+        let waits = awaits_approval(&rows);
+        match (family.as_str(), state.as_str()) {
+            // Codex ends the turn and shows its composer: not a dialog.
+            ("codex", "question") => assert!(!waits, "{family}/{state}"),
+            (_, "trust" | "approval" | "question") => assert!(waits, "{family}/{state}"),
+            (_, "plain" | "composer" | "working") => assert!(!waits, "{family}/{state}"),
+            other => panic!("unknown fixture {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn quoted_menus_and_old_dialogs_do_not_wait() {
+    let w = |l: &[&str]| awaits_approval(&l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert!(!w(&[
+        "● Steps in the README:",
+        "1. Yes, install it",
+        "2. No, skip it",
+        "›"
+    ]));
+    assert!(!w(&["> 1. Yes", "  2. No", "› ", "? for shortcuts"]));
+    assert!(w(&[
+        "△ Permission required",
+        "Allow once   Allow always   Reject",
+        "⇆ select  enter confirm"
+    ]));
+    assert!(w(&[
+        "❯ Yes, proceed",
+        "  Always allow: rm",
+        "  No, reject (type to add feedback)"
+    ]));
+}
+
+#[test]
+fn replies_and_prose_that_look_like_a_dialog_do_not_wait() {
+    let w = |l: &[&str]| awaits_approval(&l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    // A "yes" the user sent, answered with "No …", above a newer empty composer
+    // (agy and Grok, both without a "? for shortcuts" footer while working).
+    assert!(!w(&[
+        "> Yes, do it",
+        "  No changes were needed.",
+        ">",
+        "esc to cancel"
+    ]));
+    assert!(!w(&[
+        "❯ Yes, do it",
+        "No changes were needed.",
+        "╭────╮",
+        "│ ❯  │",
+        "╰────╯"
+    ]));
+    // No selection marker and no hotkey column.
+    assert!(!w(&["Yes, use plan a", "No, use plan b"]));
+    // The buttons named in a sentence.
+    assert!(!w(&["Press Allow once or Reject in the dialog."]));
+    // The controls sit above a numbered list, not below it.
+    assert!(!w(&["enter submit  esc dismiss", "1. Build", "2. Test"]));
+    assert!(!w(&["Enter:submit", "1 (○) Red", "2 (○) Blue"]));
+}
+
+#[test]
+fn a_dialog_waits_whichever_answer_is_selected() {
+    let w = |l: &[&str]| awaits_approval(&l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert!(w(&["  Yes, I trust this folder", "> No, exit"]));
+    assert!(w(&["  Yes, proceed", "❯ Always allow: rm", "  No, reject"]));
+    assert!(w(&["  Yes", "  No, not now", "❯ No, never"]));
+    assert!(w(&[
+        "┃  1 (●) Red",
+        "┃  2 (○) Blue",
+        "┃",
+        "┃  ↑/↓ navigate   Enter:submit"
+    ]));
+}

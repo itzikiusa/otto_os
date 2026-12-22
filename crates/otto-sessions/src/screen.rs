@@ -103,21 +103,26 @@ pub fn awaits_approval(rows: &[String]) -> bool {
     // Look for interactive *controls* together. Stop at the newer composer /
     // busy footer so a resolved dialog left in the scrollback cannot win.
     let (mut confirm, mut cancel, mut selected, mut choices) = (false, false, false, 0);
+    // Choices listed above a submit footer (the scan runs bottom-up).
+    let (mut radio_footer, mut radios) = (false, 0);
+    let (mut list_footer, mut listed) = (false, 0);
+    // The yes / no answers on the three rows below the current one.
+    let mut below: [Option<Answer>; 3] = [None; 3];
     for line in rows
         .iter()
         .rev()
-        .map(|r| r.trim())
+        .map(|r| strip_border(r))
         .filter(|r| !r.is_empty())
         .take(16)
     {
         let has = |needle| contains_ascii_icase(line.as_bytes(), needle);
-        if has(b"? for shortcuts") || has(b"esc to interrupt") || line == "›" || line == "❯" {
+        if has(b"? for shortcuts") || has(b"esc to interrupt") || is_empty_composer(line) {
             break;
         }
         confirm |= has(b"enter to confirm") || has(b"enter to select");
         cancel |= has(b"esc to cancel") || has(b"esc to go back");
         let option = line.trim_start_matches(['❯', '›', '>', '▶']).trim_start();
-        if matches!(option.as_bytes(), [b'1'..=b'9', b'.' | b')', b' ', ..]) {
+        if is_numbered(option) {
             choices += 1;
             selected |= option != line;
         } else if option != line
@@ -128,8 +133,103 @@ pub fn awaits_approval(rows: &[String]) -> bool {
         if (confirm && cancel) || (selected && (choices >= 2 || cancel || confirm)) {
             return true;
         }
+
+        // Grok's question: `1 (○) Red` rows above `Enter:submit`.
+        radio_footer |= has(b"enter:submit");
+        radios += usize::from(radio_footer && is_numbered_radio(option));
+        // OpenCode's question: numbered rows above `enter submit  esc dismiss`;
+        // the selected one differs only in colour, so no row has a marker.
+        list_footer |= has(b"enter submit") && has(b"esc dismiss");
+        listed += usize::from(list_footer && is_numbered(option));
+        // OpenCode's permission dialog: a row of buttons, not a sentence
+        // that names them.
+        let buttons = starts_with_ascii_icase(option, "allow once") && has(b"reject");
+        if radios >= 2 || listed >= 2 || buttons {
+            return true;
+        }
+
+        // agy's and Grok's unnumbered yes / no lists.
+        let answer = Answer::read(option, option != line);
+        if let Some(answer) = answer {
+            if below.iter().flatten().any(|b| answer.is_dialog_with(b)) {
+                return true;
+            }
+        }
+        below = [answer, below[0], below[1]];
     }
     false
+}
+
+/// `row` without the left border Grok and OpenCode draw along their dialogs.
+fn strip_border(row: &str) -> &str {
+    let row = row.trim();
+    row.strip_prefix('┃').unwrap_or(row).trim()
+}
+
+/// A composer with nothing typed: a bare prompt (`>` is agy's), in Grok's case
+/// inside its box (`│ ❯   │`).
+fn is_empty_composer(line: &str) -> bool {
+    let inner = line.trim_matches(|c: char| c == '│' || c.is_whitespace());
+    matches!(inner, "›" | "❯" | ">")
+}
+
+/// `1. Red` / `1) Red`.
+fn is_numbered(option: &str) -> bool {
+    matches!(option.as_bytes(), [b'1'..=b'9', b'.' | b')', b' ', ..])
+}
+
+/// `1 (○) Red`, whatever glyph marks the button's state.
+fn is_numbered_radio(option: &str) -> bool {
+    let mut chars = option.chars();
+    matches!(chars.next(), Some('1'..='9'))
+        && chars.next() == Some(' ')
+        && chars.next() == Some('(')
+        && chars.next().is_some()
+        && chars.next() == Some(')')
+}
+
+fn starts_with_ascii_icase(text: &str, prefix: &str) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+/// One row of an unnumbered yes / no list.
+#[derive(Clone, Copy)]
+struct Answer {
+    yes: bool,
+    /// The row carries the selection marker.
+    marked: bool,
+    /// The row ends in a one-letter hotkey column (`Yes, proceed      y`).
+    hotkey: bool,
+}
+
+impl Answer {
+    /// Reads `option` (a row without its marker) by its first word.
+    fn read(option: &str, marked: bool) -> Option<Self> {
+        let word = option
+            .split(|c: char| !c.is_alphanumeric())
+            .next()
+            .unwrap_or_default();
+        let is = |w: &str| word.eq_ignore_ascii_case(w);
+        let yes = is("yes") || is("allow") || starts_with_ascii_icase(option, "always allow");
+        if !yes && !(is("no") || is("reject") || is("deny")) {
+            return None;
+        }
+        // Two blanks set a column apart from a sentence ending in one letter.
+        let hotkey = option
+            .strip_suffix(|c: char| c.is_ascii_alphabetic())
+            .is_some_and(|rest| rest.ends_with("  "));
+        Some(Self {
+            yes,
+            marked,
+            hotkey,
+        })
+    }
+
+    /// A yes and a no make a dialog when one is selected or both have a hotkey.
+    fn is_dialog_with(&self, other: &Self) -> bool {
+        self.yes != other.yes && (self.marked || other.marked || (self.hotkey && other.hotkey))
+    }
 }
 
 /// One hash per screen row of its text with what an IDLE TUI animates masked
