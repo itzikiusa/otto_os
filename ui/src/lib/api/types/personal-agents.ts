@@ -147,7 +147,6 @@ export interface PersonalAgentDelegation {
   delivered_at: string | null;
 }
 
-/** One execution of a personal agent (mirrors ScheduledTaskRun + schedule_id). */
 /** `GET /personal-agents/runs/active` — one run in flight, ids only. */
 export interface ActivePersonalAgentRun {
   run_id: Id;
@@ -155,6 +154,7 @@ export interface ActivePersonalAgentRun {
   workspace_id: Id;
 }
 
+/** One execution of a personal agent (mirrors ScheduledTaskRun + schedule_id). */
 export interface PersonalAgentRun {
   id: Id;
   agent_id: Id;

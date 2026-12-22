@@ -751,7 +751,9 @@ When the thread panel has no tabs, press the letter beside a section to open it.
   HTML previews disable scripts. When an agent or an editor writes the open
   file, its new content appears within a few seconds (`GET /fs/stat` names
   the file's version). Your place stays; while you have text selected in a
-  preview, the new content waits. A deleted file keeps what was read.
+  preview, the new content waits. An HTML or PDF preview would start again
+  from the top, so it stays as it is and a line above it says **This file
+  changed** with **Reload**. A deleted file keeps what was read.
   Source accepts `file:line:column` links,
   keeps code left to right and shares **Wrap lines** with Changes and Git.
   To review the design later, choose **File actions → Save mockup to

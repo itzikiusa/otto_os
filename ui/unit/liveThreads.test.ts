@@ -322,16 +322,17 @@ test('a thread in a folder no repo explains asks once whether it is a new worktr
 test('the list re-reads the pages it shows, in order, without a duplicate', async () => {
   const { rereadPages } = loadSource(src('modules/threads/prRefresh.ts'), {});
   const pr = (number: number) => ({ number });
+  const shown = { items: [pr(3), pr(2), pr(1)], page: 2, has_more: true };
   const asked: number[] = [];
   const pages: Record<number, unknown> = { 1: { items: [pr(3), pr(2)], has_more: true }, 2: { items: [pr(2), pr(1)], has_more: true } };
-  const got = await rereadPages(async (n: number) => { asked.push(n); return pages[n]; }, 2);
+  const got = await rereadPages(async (n: number) => { asked.push(n); return pages[n]; }, shown, new AbortController().signal);
   assert.deepEqual(asked, [1, 2]);
   assert.deepEqual([...got.items].map((p: { number: number }) => p.number), [3, 2, 1]);
   assert.deepEqual([got.page, got.has_more], [2, true]);
   // The list got shorter meanwhile.
   asked.length = 0;
   pages[1] = { items: [pr(3)], has_more: false };
-  const short = await rereadPages(async (n: number) => { asked.push(n); return pages[n]; }, 2);
+  const short = await rereadPages(async (n: number) => { asked.push(n); return pages[n]; }, shown, new AbortController().signal);
   assert.deepEqual(asked, [1]);
   assert.deepEqual([short.items.length, short.page, short.has_more], [1, 1, false]);
 });

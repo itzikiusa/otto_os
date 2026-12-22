@@ -134,8 +134,10 @@
     }
   }
 
+  // The repository list hands over a new object for the same repository.
+  const repoKey = $derived(repo ? `${repo.id} ${repo.provider} ${repo.git_account_id ?? ''}` : '');
   $effect(() => {
-    void repo?.id;
+    void repoKey;
     void prState;
     void retry;
     untrack(() => void load(true));
@@ -143,13 +145,13 @@
 
   /** The pages shown, again and quietly: search, filters and scroll stay, and
    *  a failed read leaves the list as it is. */
-  async function refreshShown(): Promise<void> {
+  async function refreshShown(signal: AbortSignal): Promise<void> {
     const target = repo;
     if (!target || loading || noAccount || loadedRepoId !== target.id || loadedState !== prState) return;
     const seq = loadSeq;
     const state = prState;
-    const r = await rereadPages((n) => gitApi.prs.list(target.id, state, n, 50), page);
-    if (seq !== loadSeq || repo?.id !== target.id) return;
+    const r = await rereadPages((n) => gitApi.prs.list(target.id, state, n, 50, signal), { items, page, has_more: hasMore }, signal);
+    if (!r || seq !== loadSeq || repo?.id !== target.id) return;
     items = r.items;
     hasMore = r.has_more;
     page = r.page;
