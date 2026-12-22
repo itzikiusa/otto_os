@@ -7,6 +7,7 @@
   // select is disabled ("Loading …"); only a FAILED load falls back to free
   // text (with Retry), and an empty list says where to create one.
   import { untrack } from 'svelte';
+  import SearchSelect from '../../../lib/pick/SearchSelect.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import type { OptionCache } from './options.svelte';
   import type { IdOption } from './util';
@@ -41,11 +42,8 @@
 </script>
 
 {#if options}
-  <select {id} {value} onchange={(e) => onchange(e.currentTarget.value)}>
-    <option value="">{emptyLabel ?? `Choose a ${noun}…`}</option>
-    {#each options as o (o.id)}<option value={o.id} title={o.title}>{o.label}</option>{/each}
-    {#if value && !options.some((o) => o.id === value)}<option {value}>Unknown {noun} ({value})</option>{/if}
-  </select>
+  <SearchSelect {id} {value} noun={what} missing="unknown {noun}" empty={emptyLabel ?? `Choose a ${noun}…`}
+    options={options.map((o) => ({ value: o.id, label: o.label, title: o.title }))} {onchange} />
   {#if options.length === 0 && emptyHint}<p class="node-hint">{emptyHint}</p>{/if}
 {:else if !error}
   <!-- Loading: a disabled select, never a raw-id text box that swaps away. -->

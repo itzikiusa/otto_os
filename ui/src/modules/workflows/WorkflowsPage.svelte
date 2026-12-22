@@ -12,7 +12,7 @@
   import Badge from '../../lib/components/Badge.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
-  import CustomizeViewButton from '../../lib/components/CustomizeViewButton.svelte';
+  import { customizeViewItems } from '../../lib/components/CustomizeViewButton.svelte';
   import { pagePrefs, type ViewCustomization } from '../../lib/stores/pagePrefs.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Notice from '../../lib/components/Notice.svelte';
@@ -22,7 +22,7 @@
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import AutomateGuide from '../../lib/components/LazyAutomateGuide.svelte';
-  import AutomateGuideButton from '../../lib/components/AutomateGuideButton.svelte';
+  import AutomateGuideSheet from '../../lib/automate/AutomateGuideSheet.svelte';
   import { api } from '../../lib/api/client';
   import { intended, reportAction } from '../../lib/receipts/send';
   import type { RunWorkflowReq, Workflow, WorkflowRun, WorkflowValidationIssue } from '../../lib/api/types';
@@ -167,11 +167,14 @@
   let starting = $state.raw<{ workflow: Workflow | null; prefill?: { input: unknown; from: string; originLabel?: string }; typicalMs?: number | null } | null>(null);
   let creating = $state<'new' | 'templates' | null>(null);
 
+  let guideOpen = $state(false);
   function headerMenu(tab: 'runs' | 'list'): MenuItem[] {
     return [
       ...(ws.currentId && !viewport.navDrawer && !pinned.includes('new') ? [{ label: 'New workflow', icon: 'plus', action: () => { creating = 'new'; } }] : []),
-      ...(ws.currentId && !viewport.navDrawer && !pinned.includes('templates') ? [{ label: 'Templates', icon: 'list', action: () => { creating = 'templates'; } }] : []),
+      ...(ws.currentId && !viewport.navDrawer && !pinned.includes('templates') ? [{ label: 'Templates', icon: 'listBullet', action: () => { creating = 'templates'; } }] : []),
       ...(ws.currentId && !pinned.includes('refresh') ? [{ label: 'Refresh', icon: 'refresh', action: () => refreshActiveView(tab) }] : []),
+      { label: 'Customize view', icon: 'sliders', children: customizeViewItems(customization) },
+      { label: 'Which automation should I use?', icon: 'info', action: () => { guideOpen = true; } },
     ];
   }
 
@@ -324,7 +327,7 @@
 <div class="wf-root">
 {#if route.view === 'runs' || route.view === 'list'}
   {@const tab = route.view}
-  <PageHeader title="Workflows" class="wf-overview-header" tabsPlacement={viewport.isPhone ? 'below' : 'inline'} more={ws.currentId && (!pinned.includes('refresh') || (!viewport.navDrawer && (!pinned.includes('new') || !pinned.includes('templates')))) ? () => headerMenu(tab) : undefined}>
+  <PageHeader title="Workflows" class="wf-overview-header" tabsPlacement={viewport.isPhone ? 'below' : 'inline'} more={() => headerMenu(tab)}>
     {#snippet tabs()}
       <div class="segmented" role="tablist" tabindex="-1" aria-label="Workflows view" onkeydown={(e) => onTabKey(e, { activate: 'click' })}>
         <button type="button" class="runs-tab" role="tab" data-testid="wf-tab-runs" tabindex={tab === 'runs' ? 0 : -1} aria-selected={tab === 'runs'} class:active={tab === 'runs'} onclick={() => router.go('workflows/runs')}>
@@ -334,13 +337,11 @@
       </div>
     {/snippet}
     {#snippet actions()}
-      <AutomateGuideButton current="workflows" />
-      <CustomizeViewButton {...customization} />
       {#if ws.currentId && pinned.includes('refresh')}
         <button type="button" class="icon-btn" aria-label="Refresh" title="Refresh" data-icon="refresh" onclick={() => refreshActiveView(tab)}><Icon name="refresh" size={14} /></button>
       {/if}
       {#if ws.currentId && !viewport.navDrawer && pinned.includes('templates')}
-        <button type="button" class="btn small" data-icon="list" onclick={() => (creating = 'templates')}>Templates</button>
+        <button type="button" class="btn small" data-icon="listBullet" onclick={() => (creating = 'templates')}>Templates</button>
       {/if}
       {#if ws.currentId && workflows.length && !viewport.navDrawer && pinned.includes('new')}
         <button type="button" class="btn small" data-icon="plus" onclick={() => (creating = 'new')}><Icon name="plus" size={12} /> New workflow</button>
@@ -419,6 +420,7 @@
 {/if}
 <!-- The Goal form: "A goal…", ⌘K "New goal…" and every staged hand-off (Insights, the Automate guide, an older loop's Continue). -->
 {#if ws.currentId}<GoalHost workspaceId={ws.currentId} />{/if}
+{#if guideOpen}<AutomateGuideSheet current="workflows" onclose={() => (guideOpen = false)} />{/if}
 {#if creating && ws.currentId}
   <LazyMount lazy={NewWorkflowLazy} what="New workflow" quiet onerror={() => (creating = null)} props={{ workspaceId: ws.currentId, templatesOnly: creating === 'templates', oncreated: created, onclose: () => (creating = null) }} />
 {/if}

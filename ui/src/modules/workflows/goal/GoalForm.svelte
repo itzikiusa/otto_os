@@ -145,7 +145,7 @@
 <Modal title={f.continueLoop ? 'Continue as a goal' : 'New goal'} width={640} bottom dismissable={!busy} onbeforeclose={canDiscard} onclose={() => onclose()}>
   <form class="gf" id="{ids}-form" data-testid="wf-goal-form" onsubmit={(e) => { e.preventDefault(); void start(); }}>
     <label class="lbl" for="{ids}-goal">Goal</label>
-    <textarea id="{ids}-goal" class="input gf-in" rows="3" dir="auto" data-testid="wf-goal-field-goal" placeholder={example}
+    <textarea id="{ids}-goal" class="grow input gf-in" style:--min-rows={4} dir="auto" data-testid="wf-goal-field-goal" placeholder={example}
       value={f.goal} oninput={(e) => (f = setGoal(f, e.currentTarget.value))}></textarea>
     {#if !f.continueLoop}
       <div class="chips" role="group" aria-label="Start from a kind of goal">
@@ -180,7 +180,7 @@
             <input class="input gf-in mono" type="text" dir="ltr" aria-label="Command for criterion {i + 1}" placeholder="go test ./..." value={c.command ?? ''}
               oninput={(e) => patch(i, { command: e.currentTarget.value })} />
           {:else}
-            <textarea class="input gf-in" rows="2" dir="auto" aria-label="What to inspect for criterion {i + 1}" placeholder={c.verify === 'human' ? 'What you will look at' : 'Where the agent should look for evidence'}
+            <textarea class="grow input gf-in" style:--min-rows={3} dir="auto" aria-label="What to inspect for criterion {i + 1}" placeholder={c.verify === 'human' ? 'What you will look at' : 'Where the agent should look for evidence'}
               value={c.how} oninput={(e) => patch(i, { how: e.currentTarget.value })}></textarea>
           {/if}
         </li>

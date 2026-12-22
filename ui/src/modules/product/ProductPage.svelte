@@ -1064,7 +1064,7 @@
     font-weight: 600;
   }
   .product-body {
-    flex: 1;
+    position: relative; /* contains hidden inputs */ flex: 1;
     min-height: 0;
     overflow-y: auto;
     padding: 16px;

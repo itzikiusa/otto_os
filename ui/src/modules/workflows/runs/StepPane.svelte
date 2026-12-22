@@ -504,10 +504,14 @@
   .pane {
     display: flex;
     flex-direction: column;
-    flex: 1;
+    /* Never shorter than its content: what follows would draw over it. */
+    flex: 1 0 auto;
     gap: var(--sp-4);
     min-inline-size: 0;
-    min-block-size: 0;
+  }
+  .pane.conv-pane {
+    flex: 1 1 0;
+    min-block-size: 380px;
   }
   /* When the outer column locks scrolling to a live thread, bound the header so
      a long failure diagnostic cannot push the tabs or conversation out of view. */

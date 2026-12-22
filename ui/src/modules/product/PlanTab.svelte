@@ -17,7 +17,7 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { parsePlan, setItemStatus, type Status, type Task } from './plan_parse';
   import type { ProductStoryVersion } from './types';
-  import { agentProviders, defaultAgentProvider } from '../../lib/providers';
+  import { agentProviders, defaultAgentProvider, harnessLabel } from '../../lib/providers';
   import Icon from '../../lib/components/Icon.svelte';
   import ProviderIcon from '../../lib/components/ProviderIcon.svelte';
   import AgentByline from '../../lib/components/AgentByline.svelte';
@@ -434,7 +434,7 @@
                   title={p}
                 >
                   <ProviderIcon provider={p} size={12} />
-                  {p}
+                  {harnessLabel(p)}
                 </button>
               {/each}
             </div>
@@ -451,7 +451,7 @@
                 disabled={generating || pollTimer !== null}
               >
                 {#each availableProviders as p (p)}
-                  <option value={p}>{p}</option>
+                  <option value={p}>{harnessLabel(p)}</option>
                 {/each}
               </select>
               <span class="cfg-hint">consolidates the agents' plans into one</span>

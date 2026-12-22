@@ -80,7 +80,9 @@
     <Canvas {node} {set} />
   {:else if node.kind === 'self_improve'}
     <SelfImprove {node} {set} />
-  {:else if node.kind !== 'log' && node.kind !== 'verifier'}
+  {:else if node.kind === 'log' || node.kind === 'verifier'}
+    <p class="insp-note">{types?.find((t) => t.kind === node.kind)?.description ?? ''} This step has nothing to set.</p>
+  {:else}
     <RawParams {node} {setParams} {rawDraft} {onrawchange} />
   {/if}
 
@@ -112,7 +114,7 @@
     line-height: 1.45;
     padding: 6px 8px;
     border-radius: var(--radius-s);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     background: var(--surface-2);
     color: var(--text);
   }
@@ -122,6 +124,7 @@
   .np-form.np-form :global(textarea) {
     min-height: 110px;
     max-height: min(45vh, 460px);
+    field-sizing: content;
     overflow-y: auto;
   }
   .np-form :global(textarea:focus) {
@@ -210,7 +213,7 @@
     font-size: var(--fs-m);
     padding: 6px 8px;
     border-radius: var(--radius-s);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     background: var(--surface-2);
     color: var(--text);
   }
@@ -228,10 +231,14 @@
     font-size: var(--fs-m);
     padding: 6px 8px;
     border-radius: var(--radius-s);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     background: var(--surface-2);
     color: var(--text);
     cursor: pointer;
+  }
+  /* WebKit draws a native select at its text height unless told otherwise. */
+  .np-form.np-form :global(:is(select, button.ss):where(:not(.np-mp *))) {
+    block-size: 30px;
   }
   /* Node-form JSON field: label + zoom button; the editor lives in a modal. (R10) */
   .np-form :global(.np-jsonlabel) {

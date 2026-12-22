@@ -235,7 +235,7 @@
             <label class="iv-f"><span>Environment</span><select bind:value={conn.environment} data-testid="wf-inv-conn-env">{#each ENVIRONMENTS as e (e)}<option value={e}>{e}</option>{/each}</select></label>
           </div>
           <div class="iv-row">
-            {#each SCOPE_FIELDS as k (k)}<label class="iv-f"><span>{k}</span><input type="text" dir="ltr" bind:value={conn[k]} data-testid={'wf-inv-conn-' + k} /></label>{/each}
+            {#each SCOPE_FIELDS as k (k)}<label class="iv-f"><span class="iv-cap">{k}</span><input type="text" dir="ltr" bind:value={conn[k]} data-testid={'wf-inv-conn-' + k} /></label>{/each}
           </div>
           {#if connErr}<p class="iv-err" data-testid="wf-inv-conn-error" use:announceShown={{ text: connErr, assertive: true }}>{connErr}</p>{/if}
           <div class="iv-row"><span class="iv-grow"></span>
@@ -281,15 +281,15 @@
             <label class="iv-f"><span>Observed at</span><input type="datetime-local" dir="ltr" bind:value={eat} data-testid="wf-inv-ev-at" /></label>
           </div>
           {#if emode === 'observation'}
-            <label class="iv-f"><span>Excerpt (paste only what matters)</span><textarea dir="ltr" rows="4" bind:value={eexcerpt} data-testid="wf-inv-ev-excerpt"></textarea></label>
+            <label class="iv-f"><span>Excerpt (paste only what matters)</span><textarea dir="ltr" class="grow" bind:value={eexcerpt} data-testid="wf-inv-ev-excerpt"></textarea></label>
           {:else}
             <label class="iv-f"><span>Otto page</span><input type="text" dir="ltr" bind:value={eroute} placeholder="ci" data-testid="wf-inv-ev-route" /></label>
           {/if}
           <details class="iv-add" data-testid="wf-inv-ev-scope">
             <summary>Scope cues (connection, account, region, cluster, namespace, deployment, revision)</summary>
             <div class="iv-row">
-              <label class="iv-f"><span>connection</span><input type="text" dir="ltr" bind:value={escope.connection} data-testid="wf-inv-ev-connection" /></label>
-              {#each [...SCOPE_FIELDS, ...JOIN_FIELDS] as k (k)}<label class="iv-f"><span>{k}</span><input type="text" dir="ltr" bind:value={escope[k]} data-testid={'wf-inv-ev-' + k} /></label>{/each}
+              <label class="iv-f"><span>Connection</span><input type="text" dir="ltr" bind:value={escope.connection} data-testid="wf-inv-ev-connection" /></label>
+              {#each [...SCOPE_FIELDS, ...JOIN_FIELDS] as k (k)}<label class="iv-f"><span class="iv-cap">{k}</span><input type="text" dir="ltr" bind:value={escope[k]} data-testid={'wf-inv-ev-' + k} /></label>{/each}
             </div>
           </details>
           <label class="iv-check"><input type="checkbox" bind:checked={erestricted} data-testid="wf-inv-ev-restricted" /> Hide from restricted observers and anyone outside Otto</label>
@@ -362,7 +362,7 @@
       {@const inv = current}
       {@const hidden = withheld(inv, exSet, audience)}
       <p class="iv-dim">Edit the summary, choose what to include and who it is for. The preview is exactly what they get. Otto sends nothing — you copy it.</p>
-      <label class="iv-f"><span>Summary</span><textarea dir="auto" rows="4" bind:value={summary} data-testid="wf-inv-summary"></textarea></label>
+      <label class="iv-f"><span>Summary</span><textarea dir="auto" class="grow" style:--min-rows={5} bind:value={summary} data-testid="wf-inv-summary"></textarea></label>
       <fieldset class="iv-fs">
         <legend>Audience</legend>
         {#each AUDIENCES as a (a.id)}
@@ -434,13 +434,20 @@
   .iv-q { margin: 0; font-size: var(--fs-l); overflow-wrap: anywhere; }
   .iv-dim { margin: 0; color: var(--text-dim); font-size: var(--fs-s); }
   .iv-err { margin: 0; color: var(--danger); font-size: var(--fs-s); }
+  .iv-new { display: flex; flex-direction: column; align-items: flex-start; gap: var(--sp-3); }
+  .iv-new > * { max-inline-size: 100%; }
+  .iv-new > .iv-f { align-self: stretch; }
+  .iv-new > h3 { margin: 0; }
   .iv-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--sp-3); }
   .iv-f { display: flex; flex-direction: column; gap: var(--sp-1); min-inline-size: 0; font-size: var(--fs-s); }
+  .iv-cap::first-letter { text-transform: uppercase; }
+  .iv-cap { display: block; }
   .iv-wide { flex: 1 1 220px; }
   .iv-f input, .iv-f select, .iv-f textarea {
-    min-inline-size: 0; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-s);
+    min-inline-size: 0; padding: 6px 8px; border: 1px solid var(--control-border); border-radius: var(--radius-s);
     background: var(--surface-2); color: var(--text); font: inherit; font-size: var(--fs-m);
   }
+  .iv-f select, .iv-line select { block-size: 30px; }
   .iv-check { display: flex; align-items: center; gap: var(--sp-2); font-size: var(--fs-s); }
   .iv-fs { display: flex; flex-wrap: wrap; gap: var(--sp-3); margin: 0; padding: var(--sp-3); border: 1px solid var(--border); border-radius: var(--radius-m); }
   .iv-list, .iv-items { display: flex; flex-direction: column; gap: var(--sp-2); margin: 0; padding: 0; list-style: none; }

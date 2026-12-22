@@ -385,10 +385,10 @@
 
       <div class="g3-field">
         <label class="k" for="g3-prompt">Prompt &amp; design brief</label>
-        <textarea
+        <textarea class="grow"
           id="g3-prompt"
           dir="auto"
-          rows="3"
+          style:--min-rows={4}
           bind:value={prompt}
           maxlength="2400"
           placeholder="Stylized medieval lantern with weathered brass frame and glowing runes…"
@@ -589,10 +589,8 @@
     gap: 8px;
   }
   .k {
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
+    font-size: var(--fs-s);
+    font-weight: 500;
     color: var(--text-dim);
   }
   .g3-setup {

@@ -41,7 +41,7 @@
 </script>
 
 <form class="steer" onsubmit={send} data-testid="wf-step-steer">
-  <textarea class="input" rows="1" dir="auto" aria-label="Message {step}" placeholder="Message this step…" disabled={busy} bind:value={text}
+  <textarea class="grow input" style:--min-rows={1} dir="auto" aria-label="Message {step}" placeholder="Message this step…" disabled={busy} bind:value={text}
     oninput={() => (result = '')}
     onkeydown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) (e.currentTarget.form as HTMLFormElement).requestSubmit(); }}></textarea>
   <button type="submit" class="btn" disabled={busy || !text.trim()}>{busy ? 'Sending…' : 'Send'}</button>

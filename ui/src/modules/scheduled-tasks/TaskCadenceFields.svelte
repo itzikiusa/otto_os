@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TimezoneList from '../../lib/pick/TimezoneList.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import { fireLabel } from './firePreview';
@@ -26,16 +27,6 @@
     fCronExpr = $bindable(), fAt = $bindable(), fWeekday = $bindable(), fTimezone = $bindable(),
     missingTime, onretry, enabled, intervalError, fieldError, cronFieldCount, tzOk, onIntervalInput, shownPreview,
   }: Props = $props();
-
-  /** Known IANA zones for the timezone field's suggestions (empty on engines
-   *  without `Intl.supportedValuesOf`, where the field is plain free text). */
-  const tzNames: string[] = (() => {
-    try {
-      return (Intl as unknown as { supportedValuesOf?: (k: string) => string[] }).supportedValuesOf?.('timeZone') ?? [];
-    } catch {
-      return [];
-    }
-  })();
 </script>
 
 <div class="frow">
@@ -102,9 +93,7 @@
       <input id="sched-tz" dir="ltr" class="input" bind:value={fTimezone} placeholder="e.g. Europe/London" list="sched-tz-list"
         aria-invalid={!tzOk} aria-describedby={tzOk ? undefined : 'sched-tz-err'} />
       {#if !tzOk}<small id="sched-tz-err" class="field-hint bad">Unknown timezone — use an IANA name like Europe/London</small>{/if}
-      {#if tzNames.length}
-        <datalist id="sched-tz-list">{#each tzNames as z (z)}<option value={z}></option>{/each}</datalist>
-      {/if}
+      <TimezoneList id="sched-tz-list" />
     </label>
   {/if}
 </div>

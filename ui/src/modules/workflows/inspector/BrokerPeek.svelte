@@ -27,7 +27,7 @@
   <input dir="ltr" id="np-topic" type="text" placeholder={cid ? 'my-topic' : 'Choose a cluster first'}
     value={paramStr(node, 'topic')} oninput={(e) => set('topic', e.currentTarget.value)} />
 {/if}
-<label for="np-limit">Limit (max 50)</label>
+<label for="np-limit">Messages to read (1–50)</label>
 <input
   id="np-limit"
   type="number"

@@ -77,7 +77,7 @@ export async function createDesign(input: NewDesignInput): Promise<string> {
     workspace_id: input.workspaceId,
     studio: input.studio,
     format: input.format as DesignArtifactFormat,
-    title: input.title.trim() || `Untitled ${studioInfo(input.studio).name.toLowerCase()}`,
+    title: input.title.trim() || `Untitled ${studioInfo(input.studio).name.replace(/^[A-Z][a-z]/, (w) => w.toLowerCase())}`,
     content: starterContent(input.studio, input.format, input.title, input.templateId),
     message: input.templateId ? `Started from the “${input.templateId}” template` : 'Created in Design Hall',
   };

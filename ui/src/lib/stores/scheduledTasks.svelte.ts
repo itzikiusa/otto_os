@@ -15,6 +15,8 @@ class ScheduledTasksStore {
   /** Last list-load failure (human text) — rendered inline with Retry, never as "no tasks". */
   listError = $state<string | null>(null);
   presets: ScheduledTaskPreset[] = $state.raw([]);
+  /** Why the presets didn't load (the form says so, with Retry); null = fine. */
+  presetsError = $state<string | null>(null);
   /** task_id → its recent runs (loaded on demand when a task is expanded). */
   runsByTask: Record<string, ScheduledTaskRun[]> = $state.raw({});
   /** task_id → why its run history failed to load (absent = ok). */
@@ -61,8 +63,9 @@ class ScheduledTasksStore {
     if (this.presets.length) return;
     try {
       this.presets = await scheduledTasksApi.presets();
-    } catch {
-      this.presets = [];
+      this.presetsError = null;
+    } catch (e) {
+      this.presetsError = loadErrorText(e);
     }
   }
 

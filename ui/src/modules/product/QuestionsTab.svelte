@@ -375,9 +375,9 @@
                 <!-- ── Edit mode ─────────────────────────────────────────── -->
                 <div class="edit-form">
                   <textarea dir="auto"
-                    class="edit-text"
+                    class="grow edit-text"
                     bind:value={editText}
-                    rows={3}
+                    style:--min-rows={3}
                     aria-label="Question"
                     placeholder="e.g. Does the limit reset weekly or on a rolling 7 days?"
                   ></textarea>
@@ -460,9 +460,9 @@
             {#if answeringId === q.id}
               <div class="answer-panel">
                 <textarea dir="auto"
-                  class="edit-text"
+                  class="grow edit-text"
                   bind:value={answerText}
-                  rows={3}
+                  style:--min-rows={3}
                   aria-label="Answer"
                   placeholder="e.g. Yes — limits apply per brand, confirmed with compliance"
                 ></textarea>
@@ -492,9 +492,9 @@
         <div class="qt-add-body">
           <label class="form-label">Question <span class="req">*</span>
             <textarea dir="auto"
-              class="form-textarea"
+              class="grow form-textarea"
               bind:value={newText}
-              rows={3}
+              style:--min-rows={3}
               placeholder="e.g. Does the limit reset weekly or on a rolling 7 days?"
               disabled={addWorking}
             ></textarea>
@@ -559,7 +559,7 @@
     padding-bottom: 10px;
     border-bottom: 1px solid var(--border);
   }
-  .grow {
+  .grow:not(textarea) {
     flex: 1;
     min-width: 8px;
   }
@@ -569,7 +569,7 @@
     border-radius: var(--radius-s);
     color: var(--text);
     font-size: var(--fs-s);
-    padding: 4px 8px;
+    padding: 4px 8px; block-size: 26px;
   }
 
   /* ── Select-all row ──────────────────────────────────────────────── */

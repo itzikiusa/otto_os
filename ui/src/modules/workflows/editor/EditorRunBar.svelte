@@ -42,7 +42,7 @@
   <div class="erb" data-testid="wf-editor-runbar" data-run-id={view.runId}>
     <Icon name={view.live ? 'play' : 'clock'} size={12} />
     {#if run && word}
-      <span class="erb-what"><strong>{view.live ? 'Run in progress' : 'Showing a run'}</strong> · <span class="erb-word" data-tone={word.tone || undefined}>{word.word}</span>{#if older}<span class="erb-dim"> · ran version {run.workflow_version}</span>{/if}</span>
+      <span class="erb-what"><strong>{view.live ? 'Run in progress' : 'Showing a run'}</strong> · <span class="erb-word" data-tone={word.tone || undefined}>{word.word}</span>{#if older}<span class="erb-dim">{' · '}ran version {run.workflow_version}</span>{/if}</span>
       <span class="erb-mode" data-testid="wf-editor-run-mode"><Icon name="eye" size={12} /> Viewing the run — a step opens in the run page</span>
     {:else if view.error}
       <span class="erb-what"><LoadState what="the run" variant="compact" error={view.error} empty onretry={() => view.runId && void view.show(view.runId)} /></span>
