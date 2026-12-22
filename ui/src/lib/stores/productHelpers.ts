@@ -1,5 +1,6 @@
 // Pure helpers of the Product store: the epic tree, a story's own workspace,
-// base64 for uploads and merging a read with edits made while it ran.
+// base64 for uploads, the autosave states and merging a read with edits made
+// while it ran.
 import { getCollator } from '../intlCache.ts';
 import type { ProductStory } from '../api/types/product';
 
@@ -12,6 +13,12 @@ export interface TreeNode {
   folders: { name: string; children: ProductStory[] }[];
   childCount: number;
 }
+
+/** Autosave state of one design artifact (design §4.1 status line). */
+export type SaveState = 'saved' | 'dirty' | 'saving' | 'error' | 'conflict';
+
+/** Autosave debounce for `PUT /product/attachments/{aid}/content` (§4.1). */
+export const CONTENT_SAVE_DEBOUNCE_MS = 600;
 
 /** Encode UTF-8 text / raw bytes as base64 for the content PUT. Chunked so a
  *  multi-MB payload doesn't blow the `String.fromCharCode` argument limit. */

@@ -29,7 +29,7 @@ async function page() {
     'lib/stores/product.svelte': { product },
     'lib/stores/workspace.svelte': ws,
     'modules/product/jiraIssue.svelte': { JiraIssue: class { full = null; editor = editor; } },
-    'modules/product/jiraCommentDraft.svelte': { commentKey: () => '', JiraCommentDraft: { open: () => comment } },
+    'modules/product/jiraCommentDraft.svelte': { commentKey: () => '', JiraCommentDraft: { open: () => comment }, usePosting: () => ({ on: false }) },
     'lib/providers': { agentProviders: () => ['claude'], defaultAgentProvider: () => 'claude' },
     'lib/loadError': { loadErrorText: String },
   };

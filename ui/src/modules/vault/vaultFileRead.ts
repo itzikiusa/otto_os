@@ -1,6 +1,9 @@
 // Reading a non-note file for the viewer, for the first time or again behind what is shown.
 import { authedResponse } from '../../lib/api/client';
 
+/** Text files bigger than this lose the rich views (pretty JSON, OpenAPI,
+ * syntax highlight) and render in the virtualized plain-text viewer instead. */
+export const RICH_TEXT_MAX = 2_000_000;
 /** Absolute ceiling for loading a text file into the webview at all (10 MB). */
 const MAX_TEXT_FILE = 10_000_000;
 const BLOB_RE = /\.(png|jpe?g|gif|webp|svg|avif|bmp|ico|pdf)$/i;

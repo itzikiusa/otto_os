@@ -57,18 +57,16 @@ import {
   forgetTabHistory,
   loadRowLimit,
   orderPinnedFirst,
-} from './database/model';
-import type {
-  ConnSnapshot,
-  ConnStatus,
-  DbMainTab,
-  DbSideTab,
-  GuardedWriteAnswer,
-  ManagedWriteCanceled,
-  QueryTab,
-  QueryTabAgent,
-  SshTab,
-  ViewMode,
+  type ConnSnapshot,
+  type ConnStatus,
+  type DbMainTab,
+  type DbSideTab,
+  type GuardedWriteAnswer,
+  type ManagedWriteCanceled,
+  type QueryTab,
+  type QueryTabAgent,
+  type SshTab,
+  type ViewMode,
 } from './database/model';
 export * from './database/model';
 export * from './database/statement';

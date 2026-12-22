@@ -367,9 +367,7 @@
     return cs.length > 0 && cs.every((c) => checked[c.id]);
   });
 
-  const noneSelected = $derived.by(() => {
-    return allComments().every((c) => !checked[c.id]);
-  });
+  const noneSelected = $derived(allComments().every((c) => !checked[c.id]));
 
   // ---------------------------------------------------------------------------
   // Handoff to agent

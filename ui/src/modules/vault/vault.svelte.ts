@@ -50,9 +50,6 @@ export interface VaultTab {
   path: string;
 }
 
-/** Text files bigger than this lose the rich views (pretty JSON, OpenAPI,
- * syntax highlight) and render in the virtualized plain-text viewer instead. */
-export const RICH_TEXT_MAX = 2_000_000;
 const SEARCH_PAGE_SIZE = 50;
 
 /** A row of the flattened, lazily-loaded file tree. */

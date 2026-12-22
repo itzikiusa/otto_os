@@ -762,7 +762,7 @@ async fn a_reviewed_change_sends_the_same_schema_change_as_a_run() {
         .unwrap();
     assert_eq!(
         told.lock().unwrap().drain(..).collect::<Vec<_>>(),
-        [expected.clone()]
+        std::slice::from_ref(&expected)
     );
 
     let author = otto_state::UsersRepo::new(fx.pool.clone())

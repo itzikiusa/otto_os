@@ -12,6 +12,7 @@ import { lsGet } from '../storage';
 import { winKey } from '../win';
 import { SCRATCH_WORKSPACE_ID } from './sessionScope';
 import { shownListQuery } from './sessionBuckets';
+import type { SessionUpdates } from './sessionPatch';
 
 const LS_CURRENT = 'otto_workspace';
 const PREFETCH_MAX_AGE_MS = 10_000;
@@ -25,6 +26,14 @@ export interface WorkspaceBootPrefetch {
   scratch: Promise<Workspace | null> | null;
   ownSessions: Promise<Session[]> | null;
   scratchSessions: Promise<Session[]> | null;
+}
+
+/** Boot-time shown-list requests for the saved workspace (perf G3). */
+export interface BootSessions {
+  updates: SessionUpdates;
+  key: string;
+  own: Promise<Session[]>;
+  scratch: Promise<Session[]>;
 }
 
 let inflight: (WorkspaceBootPrefetch & { controller: AbortController }) | null = null;
