@@ -90,7 +90,7 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/access", OWN), // resource_access_changed (groups and presets too)
     ("/users/{}/grants", OWN),
     ("/users/{}/plugin-grants", OWN),
-    ("/mcp/approvals", OWN), // mcp_approval_changed
+    ("/mcp/approvals", OWN),                      // mcp_approval_changed
     ("/workspaces/{}/self-improvement/run", OWN), // improvement_*
     ("/browser", OWN), // browser_tab_updated / browser_live_session_updated
     ("/workspaces/{}/browser", OWN),
@@ -156,7 +156,7 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/containers", LIVE), // Docker state lives in the engine
     ("/state", ACTION),    // archive / git export / restore
     ("/telemetry", ACTION),
-    ("/usage", ACTION), // forecast, ccusage check: answers, nothing is kept
+    ("/usage", ACTION),    // forecast, ccusage check: answers, nothing is kept
     ("/insights", ACTION), // run (its start and end are announced by otto-insights)
     // Named one by one: a new list write under these prefixes must not pass.
     ("/admin/impersonate/{}", ACTION),
