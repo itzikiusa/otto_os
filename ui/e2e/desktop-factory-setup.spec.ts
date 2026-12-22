@@ -226,6 +226,7 @@ test('skills are offered while typing; a name that is not installed is said; an 
   await expect(skills.getByRole('button')).toHaveCount(0);
   await box.fill('gol');
   await expect(skills.getByRole('button')).toHaveText(['golang-testing', 'e2e-golang']);
+  await expect(skills.getByRole('button', { name: 'e2e-golang' })).toBeInViewport({ ratio: 1 });
   await shot(page, '21-skills');
   await skills.getByRole('button', { name: 'golang-testing' }).click();
   await expect(skills.getByRole('listitem')).toHaveText(['golang-testing']);

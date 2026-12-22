@@ -36,6 +36,11 @@
     return [...hits.filter((s) => s.toLowerCase().startsWith(w)), ...hits.filter((s) => !s.toLowerCase().startsWith(w))].slice(0, MATCHES);
   });
   let root = $state<HTMLElement>();
+  let offers = $state<HTMLElement>();
+  // Matches appear under the box: at the end of a page they would be out of sight.
+  $effect(() => {
+    if (suggest === 'typing' && offer.length) offers?.scrollIntoView({ block: 'nearest' });
+  });
   /** Leaving the field takes what was typed; going to one of its own suggestions does not. */
   function leave(e: FocusEvent): void {
     if (text.trim() && !root?.contains(e.relatedTarget as Node | null)) add(text);
@@ -78,7 +83,7 @@
   <input class="input" dir="auto" aria-label={label} aria-describedby={problem ? `${uid}-p` : undefined} aria-invalid={!!problem} {placeholder} {disabled} bind:value={text} onkeydown={onkey} oninput={() => (problem = null)} onblur={leave} />
   {#if problem}<span class="field-error" id="{uid}-p" use:announceShown={{ text: problem, assertive: true }}>{problem}</span>{/if}
   {#if offer.length}
-    <div class="cl-offer">{#each offer as s (s)}<button type="button" class="btn small ghost" {disabled} onpointerdown={(e) => e.preventDefault()} onclick={() => add(s)}><Icon name="plus" size={12} />{s}</button>{/each}</div>
+    <div class="cl-offer" bind:this={offers}>{#each offer as s (s)}<button type="button" class="btn small ghost" {disabled} onpointerdown={(e) => e.preventDefault()} onclick={() => add(s)}><Icon name="plus" size={12} />{s}</button>{/each}</div>
   {/if}
 </div>
 
