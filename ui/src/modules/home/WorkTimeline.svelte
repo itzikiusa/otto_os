@@ -33,6 +33,7 @@
     resumeTimelineEvent,
   } from './timeline/sources';
   import { TIMELINE_PAGE_SIZE, timelineState } from './timeline/state.svelte';
+  import { QuietReads, settleParts } from './quietReads';
   import { liveQuery } from '../../lib/live';
   import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
 
@@ -103,12 +104,12 @@
     const signal = ac.signal;
     refreshing = true;
     error = '';
-    prsAt = Date.now();
+    prsAt = watchedAt = Date.now();
     try {
       const next = await fetchTimelineData(wsId, signal, snap);
       if (signal.aborted || mine !== seq || scopeKey !== expected) return;
+      next.sources = settleParts(reads, snap.sources, next.sources, false);
       loaded = { scope: expected, data: next };
-      misses = 0;
       loading = false;
       if (announce) statusNotice = 'Work timeline refreshed.';
       if (!announce && timelineState.returning) await restorePosition(signal, caller);
@@ -122,11 +123,15 @@
 
   // The open timeline keeps itself current: commits, reviews, repositories and
   // workflows when they change; pull requests come from a remote, rate-limited
-  // host, so at most every two minutes and never because of a local change.
+  // host, so at most every two minutes, and less often while it keeps failing.
   const PR_GAP_MS = 120_000;
   const REREAD_MS = 300_000;
+  /** The daemon watches a repository for 15 minutes: ask again well before. */
+  const WATCH_MS = 240_000;
   let prsAt = 0;
-  let misses = 0;
+  let watchedAt = 0;
+  /** Failed reads in a row, per source. */
+  const reads = new QuietReads();
   let owed = $state(false);
 
   /** A read behind the list: no busy state, no announcement, no lost place. */
@@ -139,15 +144,18 @@
     ac?.abort();
     ac = new AbortController();
     const signal = ac.signal;
-    const keepPrs = Date.now() - prsAt < PR_GAP_MS;
-    if (!keepPrs) prsAt = Date.now();
-    const next = await fetchTimelineData(scope.workspace, signal, prev, keepPrs);
+    const now = Date.now();
+    const keepPrs = now - prsAt < reads.gap('prs', PR_GAP_MS);
+    if (!keepPrs) prsAt = now;
+    const watch = now - watchedAt >= WATCH_MS;
+    if (watch) watchedAt = now;
+    const next = await fetchTimelineData(scope.workspace, signal, prev, keepPrs, watch);
     if (signal.aborted || mine !== seq || scopeKey !== expected) return;
-    const failed = next.sources.some((s) => s.status === 'error' && prev.sources.find((p) => p.id === s.id)?.status !== 'error');
-    misses = failed ? misses + 1 : 0;
-    // One failed background read says nothing; the second shows its Retry.
-    if (!failed || misses > 1) await keepPlace(() => { loaded = { scope: expected, data: next }; });
-    return !failed;
+    // What was read shows at once. One failed background read says nothing; the
+    // second marks its source, with Retry.
+    next.sources = settleParts(reads, prev.sources, next.sources, true, keepPrs ? ['prs'] : []);
+    await keepPlace(() => { loaded = { scope: expected, data: next }; });
+    return !reads.count('git') && !reads.count('workflows');
   }
 
   /** Entries that arrive above the one being read must not push it away. */
@@ -233,6 +241,7 @@
       if (!visible) return;
       busyEventId = statusNotice = tzError = '';
       loaded = undefined;
+      reads.reset();
       loading = true;
       error = '';
       tzDraft = timelineState.timezone;

@@ -63,12 +63,14 @@ export function featureAllowed(feature: Feature): boolean {
 }
 
 /** `prev`: what is on screen, kept for any part that can't be read now.
- *  `keepPrs`: take the pull requests from it too, without asking their host. */
+ *  `keepPrs`: take the pull requests from it too, without asking their host.
+ *  `watch`: have the daemon watch the repositories for changes on disk. */
 export async function fetchTimelineData(
   wsId: string,
   signal: AbortSignal,
   prev: TimelineSnapshots = emptyTimelineSnapshots(),
   keepPrs = false,
+  watch = true,
 ): Promise<TimelineSnapshots> {
   const out = emptyTimelineSnapshots();
   if (!wsId) return out;
@@ -96,7 +98,7 @@ export async function fetchTimelineData(
         const candidates = prCandidateRepos(scoped, accounts).slice(0, MAX_REPOS);
         // A status read makes the daemon watch the repository for 15 minutes, so
         // a commit made in a terminal is announced (ws.md § repo_status_changed).
-        if (!keepPrs) void mapLimit(bounded, 2, (repo) => api.bg.get(`/repos/${encodeURIComponent(repo.id)}/status`, signal).catch(() => undefined));
+        if (watch) void mapLimit(bounded, 2, (repo) => api.bg.get(`/repos/${encodeURIComponent(repo.id)}/status`, signal).catch(() => undefined));
         let commitErrors = 0;
         let prErrors = 0;
         const [commitsList, prsList, reviewsList] = await Promise.all([
@@ -149,6 +151,8 @@ export async function fetchTimelineData(
           reviews: reviewsList.flat(),
           commitDetail,
           prDetail,
+          commitErrors,
+          prErrors,
         };
       })().catch((err: unknown) => ({ status: 'error' as const, detail: loadErrorText(err) }))
     : Promise.resolve({ status: 'disabled' as const });
@@ -162,22 +166,23 @@ export async function fetchTimelineData(
     out.sources.push({ id: 'workflows', label: 'Workflows', status: 'ok' });
   } else {
     if (wfRes.status === 'error') out.workflows = prev.workflows;
-    out.sources.push({ id: 'workflows', label: 'Workflows', status: wfRes.status, detail: wfRes.status === 'error' ? wfRes.detail : undefined });
+    out.sources.push({ id: 'workflows', label: 'Workflows', status: wfRes.status, detail: wfRes.status === 'error' ? wfRes.detail : undefined, failed: wfRes.status === 'error' });
   }
 
+  const keptPrs = keepPrs ? prev.sources.find((s) => s.id === 'prs') : undefined;
   if (gitRes.status === 'ok') {
     out.repos = gitRes.repos;
     out.commits = gitRes.commits;
     out.prs = gitRes.prs;
     out.reviews = gitRes.reviews;
-    out.sources.push({ id: 'git', label: 'Git history', status: gitRes.commitDetail ? 'error' : 'ok', detail: gitRes.commitDetail });
-    const prs = keepPrs ? prev.sources.find((s) => s.id === 'prs') : undefined;
-    out.sources.push(prs ?? { id: 'prs', label: 'Pull requests', status: gitRes.prDetail ? 'error' : 'ok', detail: gitRes.prDetail });
+    out.sources.push({ id: 'git', label: 'Git history', status: gitRes.commitDetail ? 'error' : 'ok', detail: gitRes.commitDetail, failed: gitRes.commitErrors > 0 });
+    out.sources.push(keptPrs ?? { id: 'prs', label: 'Pull requests', status: gitRes.prDetail ? 'error' : 'ok', detail: gitRes.prDetail, failed: gitRes.prErrors > 0 });
   } else {
     if (gitRes.status === 'error') ({ repos: out.repos, commits: out.commits, prs: out.prs, reviews: out.reviews } = prev);
     const detail = gitRes.status === 'error' ? gitRes.detail : undefined;
-    out.sources.push({ id: 'git', label: 'Git history', status: gitRes.status, detail });
-    out.sources.push({ id: 'prs', label: 'Pull requests', status: gitRes.status, detail });
+    const failed = gitRes.status === 'error';
+    out.sources.push({ id: 'git', label: 'Git history', status: gitRes.status, detail, failed });
+    out.sources.push(keptPrs ?? { id: 'prs', label: 'Pull requests', status: gitRes.status, detail, failed });
   }
 
   out.sources.push({ id: 'notices', label: 'Work updates', status: notifications.error ? 'error' : 'ok', detail: notifications.error ?? undefined });

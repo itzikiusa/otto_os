@@ -33,6 +33,8 @@ export interface TimelineSourceStatus {
   label: string;
   status: 'ok' | 'error' | 'disabled';
   detail?: string;
+  /** Something couldn't be read (an `error` can also be a note about limits). */
+  failed?: boolean;
 }
 
 export type TimelineTarget =
