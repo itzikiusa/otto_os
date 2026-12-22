@@ -135,7 +135,13 @@
   $effect(() => {
     const key = `${cfgDraft.id}|${isNewDraft}`;
     const auto = fields.advancedOpen;
-    if (key !== advancedFor) { advancedFor = key; advancedPinned = auto ? true : null; return; }
+    if (key !== advancedFor) {
+      // The first configuration found replaces the blank form: keep it open if the person just opened it.
+      const kept = advancedFor === '|true' && advancedPinned === true;
+      advancedFor = key;
+      advancedPinned = auto || kept ? true : null;
+      return;
+    }
     if (auto && advancedPinned === null) advancedPinned = true;
   });
   const advancedOpen = $derived(advancedPinned ?? fields.advancedOpen);
