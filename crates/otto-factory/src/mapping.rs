@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
+use otto_core::agent_runtime::TurnTokenUsage;
 use otto_flows::types::*;
 
 use crate::honest::{self, clip};
@@ -324,29 +325,32 @@ pub fn stage_info(snap: &FlowRunSnapshot, derived: &Derived) -> Vec<FactoryStage
         .collect()
 }
 
-/// Tokens × each agent's model price ([`otto_usage::estimate_cost`]);
-/// `usd` is null when any agent that used tokens has no known price.
+/// What the run's agents cost: each turn's own figure where its provider
+/// reported one, else its tokens at the price of the model that answered
+/// ([`otto_usage::estimate_turn_cost`]); `usd` is null when an agent that used
+/// tokens has neither.
 pub fn cost(snap: &FlowRunSnapshot) -> FactoryCost {
     let mut usd = Some(0.0);
     let (mut tokens_in, mut tokens_out) = (0u64, 0u64);
     for a in &snap.agents {
         tokens_in = tokens_in.saturating_add(a.tokens_in);
         tokens_out = tokens_out.saturating_add(a.tokens_out);
-        if a.tokens_in + a.tokens_out + a.tokens_cached == 0 {
+        // A row from before the usage was kept has the three totals only.
+        let turn = a.usage.clone().unwrap_or_else(|| TurnTokenUsage {
+            input_tokens: a.tokens_in,
+            output_tokens: a.tokens_out,
+            cached_input_tokens: Some(a.tokens_cached),
+            ..TurnTokenUsage::default()
+        });
+        if turn.cost_usd.is_none() && turn.input_tokens + turn.output_tokens == 0 {
             continue;
         }
-        usd = match (usd, a.model.as_deref()) {
-            (Some(sum), Some(model)) if otto_usage::is_priced(model) => Some(
-                sum + otto_usage::estimate_cost(
-                    model,
-                    a.tokens_in,
-                    a.tokens_out,
-                    a.tokens_cached,
-                    0,
-                ),
-            ),
-            _ => None,
-        };
+        let model = turn.answered_by.as_deref().or(a.model.as_deref());
+        let cost = turn.cost_usd.or_else(|| {
+            let model = model.filter(|m| otto_usage::is_priced(m))?;
+            Some(otto_usage::estimate_turn_cost(model, &turn))
+        });
+        usd = usd.zip(cost).map(|(sum, cost)| sum + cost);
     }
     FactoryCost {
         usd: usd.map(|v| (v * 100.0).round() / 100.0),

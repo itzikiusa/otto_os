@@ -393,6 +393,55 @@ fn finding_status_map_and_cost() {
     let _ = FlowPresetConfig::default();
 }
 
+/// A settled agent asked for `opus`, with the usage its provider reported.
+fn agent(usage: serde_json::Value) -> ThreadFlowAgent {
+    let now = Utc::now();
+    let n = |key: &str| usage[key].as_u64().unwrap_or(0);
+    serde_json::from_value(serde_json::json!({
+        "id": "a", "run_id": "r", "role": "implementer", "label": "Build",
+        "provider": "claude", "model": "opus", "status": "done", "activity": "",
+        "budget_secs": 0, "active_secs": 31, "lock_wait_secs": 0,
+        "tokens_in": n("input_tokens"), "tokens_out": n("output_tokens"),
+        "tokens_cached": n("cached_input_tokens"), "last_heartbeat_at": now,
+        "started_at": now, "finished_at": now, "usage": usage,
+    }))
+    .unwrap()
+}
+
+/// Three turns of a real run: build, its checker, Verify. Cached tokens are
+/// part of the input total and are charged once; the CLI's own figures are
+/// $0.54, $0.33 and $0.33.
+#[test]
+fn a_runs_cost_charges_each_token_once_at_the_answering_models_price() {
+    let turn = |input: u64, output: u64, read: u64, write: u64| {
+        serde_json::json!({"input_tokens": input, "output_tokens": output,
+            "cached_input_tokens": read, "cache_write_tokens": write,
+            "cache_write_1h_tokens": write, "answered_by": "claude-opus-5-6"})
+    };
+    let turns = [
+        (turn(213_327, 2_945, 157_459, 55_860), 0.54),
+        (turn(97_099, 1_261, 60_993, 36_102), 0.33),
+        (turn(96_927, 1_321, 60_906, 36_017), 0.33),
+    ];
+    let mut s = snap(RunStatus::Completed);
+    for (usage, dollars) in &turns {
+        s.agents = vec![agent(usage.clone())];
+        assert_eq!(mapping::cost(&s).usd, Some(*dollars));
+    }
+    s.agents = turns.iter().map(|(u, _)| agent(u.clone())).collect();
+    assert_eq!(mapping::cost(&s).usd, Some(1.19));
+    // What the provider itself says a turn cost wins.
+    let mut told = turns[0].0.clone();
+    told["cost_usd"] = serde_json::json!(0.61);
+    s.agents = vec![agent(told)];
+    assert_eq!(mapping::cost(&s).usd, Some(0.61));
+    // No price and no reported cost: no figure, rather than a wrong one.
+    let mut unknown = turns[0].0.clone();
+    unknown["answered_by"] = serde_json::json!("somebody-else-1");
+    s.agents.push(agent(unknown));
+    assert_eq!(mapping::cost(&s).usd, None);
+}
+
 #[test]
 fn an_item_without_a_run_is_queued_stopped_or_failed() {
     assert_eq!(

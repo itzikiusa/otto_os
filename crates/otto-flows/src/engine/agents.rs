@@ -763,6 +763,7 @@ impl Stage<'_> {
                 if !self.live(s) || s.run.status != RunStatus::Running {
                     return Ok(None);
                 }
+            usage: None,
                 // The step budget is per agent (see `monitor`); parallel
                 // agents' time is never summed against it.
                 if self.run.config.max_total_tokens.is_some_and(|cap| {
@@ -1153,6 +1154,7 @@ impl Stage<'_> {
                 if a.model.is_none() {
                     a.model.clone_from(&output.model);
                 }
+                a.usage = Some(output.usage.clone());
                 a.quiet_secs = 0;
                 if accepted {
                     // Stalled is never a kill: a stalled turn that still

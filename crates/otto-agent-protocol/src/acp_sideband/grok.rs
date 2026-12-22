@@ -482,6 +482,7 @@ fn grok_model_usage(u: &Value) -> Option<TurnTokenUsage> {
         cost_usd: n("costUsdTicks")
             .filter(|v| *v > 0)
             .map(|ticks| ticks as f64 / otto_transcript::grok_usage::COST_USD_TICKS_PER_USD as f64),
+        ..Default::default()
     })
 }
 

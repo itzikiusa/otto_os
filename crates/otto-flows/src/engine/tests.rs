@@ -151,6 +151,9 @@ impl FlowAgentExecutor for MockFlowExecutor {
                 input_tokens: 10,
                 output_tokens: 5,
                 cached_input_tokens: Some(8),
+                cache_write_tokens: Some(1),
+                cache_write_1h_tokens: Some(1),
+                answered_by: Some("claude-opus-5-6".into()),
                 ..Default::default()
             },
             reply: if self.auto_verify && turn.prompt.contains("VERIFY THESE CHECKS") {
@@ -199,6 +202,7 @@ async fn flow_pool() -> sqlx::SqlitePool {
         include_str!("../../../otto-state/migrations/0314_thread_flow_branch.sql"),
         include_str!("../../../otto-state/migrations/0315_thread_flow_agent_live.sql"),
         include_str!("../../../otto-state/migrations/0317_thread_flow_outcome.sql"),
+        include_str!("../../../otto-state/migrations/0319_thread_flow_agent_usage.sql"),
     ] {
         sqlx::raw_sql(ddl).execute(&pool).await.unwrap();
     }
@@ -417,6 +421,10 @@ async fn waits_for_user_then_resumes_and_broadcasts_the_persisted_rows() {
     assert_eq!(data.run.metrics.tokens_in, 30);
     assert_eq!(data.run.metrics.tokens_out, 15);
     assert_eq!(data.run.metrics.tokens_cached, 24);
+    // What the provider reported survives the store, for the run's cost.
+    let usage = data.agents[0].usage.as_ref().expect("the turn's usage");
+    assert_eq!(usage.answered_by.as_deref(), Some("claude-opus-5-6"));
+    assert_eq!(usage.cache_write_1h_tokens, Some(1));
     assert_eq!(
         data.run.summary_markdown.as_deref(),
         Some("verified summary")

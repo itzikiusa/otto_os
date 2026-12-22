@@ -3,6 +3,7 @@
 // `thread_flow_updated`). DB `*_json` columns travel without the suffix.
 import type { Id } from './core';
 import type { SecurityFindingMeta, SecurityRunConfig, SecurityVerdict } from './security-review';
+import type { TurnTokenUsage } from './agent-runtime/events';
 import type { PromptImage } from './agent-runtime/sessions';
 
 export type FlowCategory = 'feature' | 'performance' | 'review' | 'testing' | 'debugging' | 'refactor' | 'security' | 'docs' | 'release' | 'custom';
@@ -632,6 +633,8 @@ export interface ThreadFlowAgent {
   last_activity_at?: string | null;
   /** Seconds without progress; shown as "Quiet for Nm" from 240 s. */
   quiet_secs?: number;
+  /** The settled turn's usage as its provider reported it. */
+  usage?: TurnTokenUsage | null;
 }
 
 /** `GET /thread-flows/{id}`, `POST …/start`, `POST …/control`. */

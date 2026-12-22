@@ -127,7 +127,7 @@ row!(ThreadFlowAgent, "thread_flow_agents", "started_at, id";
     id, run_id, role, label, provider, model, session_id, task_id, lens, worktree_path,
     status, activity, budget_secs, active_secs, lock_wait_secs, tokens_in, tokens_out,
     tokens_cached, last_heartbeat_at, started_at, finished_at,
-    last_message, last_activity_at, quiet_secs,
+    last_message, last_activity_at, quiet_secs, usage_json: Json => usage,
 );
 
 // Both table names and projections come only from the static Row definitions.

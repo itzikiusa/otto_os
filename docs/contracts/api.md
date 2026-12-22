@@ -8768,9 +8768,11 @@ marked `expired`. `gates` lists open gates first, newest first.
   follow the PR afterwards.
 - `FactoryTask.status` adds `skipped` (a task set aside by a stop or a
   dropped stage) to the contract's values.
-- `cost.usd` is the sum of each agent's tokens × its model price
-  (`estimated: true`), and null when any agent that used tokens has no known
-  price.
+- `cost.usd` is the sum of each agent's turns: what the provider said the turn
+  cost, else its tokens × the price of the model that answered (not of the
+  alias it was asked for), with fresh input, cache reads and 5-minute and
+  1-hour cache writes each at their own rate (`estimated: true`). It is null
+  when an agent that used tokens has neither a reported cost nor a known price.
 - A finding's `excerpt` is read from the repository (±3 lines), only for a
   relative path that stays inside it after symlinks are resolved.
 - When Settings → Storage removes the run, the item keeps its last cached

@@ -414,7 +414,7 @@ impl AgyState {
                 cached_input_tokens: cached,
                 cache_write_tokens: write,
                 reasoning_tokens: thought,
-                cost_usd: None,
+                ..Default::default()
             }));
         }
     }

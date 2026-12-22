@@ -305,6 +305,14 @@ pub struct TurnTokenUsage {
     /// Cache creation tokens included in input, distinct from reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_tokens: Option<u64>,
+    /// How many of `cache_write_tokens` were kept for an hour, which costs
+    /// more than the usual five minutes (Claude reports the split).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h_tokens: Option<u64>,
+    /// The model that answered, as the provider named it (`claude-opus-5-6`
+    /// where the turn asked for `opus`): what the turn is priced by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<u64>,
     /// What the turn cost in US dollars, when the provider reports it

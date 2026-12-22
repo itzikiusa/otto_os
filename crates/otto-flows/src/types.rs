@@ -1117,6 +1117,11 @@ pub struct ThreadFlowAgent {
 pub struct FlowRunSnapshot {
     pub run: ThreadFlowRun,
     pub steps: Vec<ThreadFlowStep>,
+    /// The turn's usage as its provider reported it, with the model that
+    /// answered (`model` is the one asked for): what the turn is priced by.
+    /// `None` until it settles, and on rows from before it was kept.
+    #[serde(default)]
+    pub usage: Option<otto_core::agent_runtime::TurnTokenUsage>,
     pub tasks: Vec<ThreadFlowTask>,
     pub questions: Vec<ThreadFlowQuestion>,
     pub findings: Vec<ThreadFlowFinding>,
