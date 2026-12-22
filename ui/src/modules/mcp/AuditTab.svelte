@@ -130,6 +130,7 @@
   }
 
   let grid = $state<HTMLElement>();
+  let newestRead = 0;
   /** New calls while the tab is open (`mcp_audit`): the newest page is merged
    *  over the rows on screen. The pages read with Load more, the window, the
    *  filters, an open "Call details" and the scroll position stay; there is no
@@ -140,10 +141,10 @@
       setTimeout(() => void refreshNewest(), 500);
       return;
     }
-    const gen = generation;
+    const gen = generation, read = ++newestRead;
     try {
       const page = await mcpCpApi.cpAudit(query(0));
-      if (gen !== generation) return;
+      if (gen !== generation || read !== newestRead) return;
       const ids = new Set(page.rows.map((r) => r.id));
       // What was read further back stays, unless more than a page of calls
       // arrived meanwhile: joining the two would hide the hole between them.

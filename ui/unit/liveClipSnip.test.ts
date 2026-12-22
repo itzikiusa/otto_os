@@ -75,6 +75,18 @@ test('a copy made while the ring is being written is written next', async () => 
   assert.deepEqual((b.disk.get('entries') as any[]).map((e) => e.text), ['second', 'first']);
 });
 
+test('without a store the copies still show, and none waits in memory for a write', async () => {
+  const timers: (() => void)[] = [];
+  const { clipHistory } = loadSource(new URL('../src/lib/stores/clipHistory.svelte.ts', import.meta.url), {}, {
+    localStorage: { getItem: () => null, setItem() {} }, setTimeout: (fn: () => void) => timers.push(fn), clearTimeout() {},
+  });
+  clipHistory.record('kept here', 'Results');
+  for (const fn of timers) fn();
+  await wait();
+  assert.deepEqual(texts(clipHistory), ['kept here']);
+  assert.equal(clipHistory.pending.length, 0);
+});
+
 test('turned off in one window it is off and empty in every one, unwritten copies included', async () => {
   const b = browser(), one = b.windowOf(), two = b.windowOf();
   await one.clip.load(); await two.clip.load();

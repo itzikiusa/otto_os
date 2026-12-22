@@ -205,6 +205,7 @@
   }
 
   let gatewaySeq = 0;
+  let quietReads = 0;
   async function loadGatewayTools(id: string): Promise<void> {
     const seq = typeof gatewaySeq === 'undefined' ? 0 : ++gatewaySeq;
     const ok = () => wsId === id && (typeof gatewaySeq === 'undefined' || seq === gatewaySeq);
@@ -224,13 +225,14 @@
    *  the switches follow without a loading state. A save in progress here wins
    *  (its answer is newer), and a failed read keeps what is shown. */
   async function refreshQuietly(): Promise<void> {
-    const id = wsId;
+    const id = wsId, read = ++quietReads;
     const request = catalogRequest, attachSeen = attachGeneration, gatewaySeen = gatewaySeq;
     const [s, a, g] = await Promise.allSettled([
       mcpCpApi.cpOttoServer(),
       id ? mcpCpExtraApi.sessionAttach(id) : Promise.reject(new Error('no workspace')),
       id ? mcpCpExtraApi.gatewayTools(id) : Promise.reject(new Error('no workspace')),
     ]);
+    if (read !== quietReads) return; // a newer one is on its way or already here
     if (s.status === 'fulfilled' && request === catalogRequest && !saving && !loading) {
       status = s.value;
       loadError = null;

@@ -203,7 +203,10 @@ class ClipHistoryStore {
    *  another window wrote meanwhile stays. */
   private async save(): Promise<void> {
     const db = await openDb();
-    if (!db) return;
+    if (!db) { // nowhere to write: the ring lives as long as this window
+      this.pending = [];
+      return;
+    }
     const ops = [...this.pending]; // a copy made during the write is the next save's
     if (ops.length === 0) return;
     try {

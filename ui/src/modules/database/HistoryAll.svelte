@@ -90,7 +90,7 @@
       setTimeout(() => void refreshNewest(), 500);
       return;
     }
-    const seq = loadSeq;
+    const seq = ++loadSeq;
     try {
       const resp = await api.get<AllHistoryPageResp>(buildAllHistoryPath({
         connectionIds: historyConnections(database.connections, 50).map((c) => c.id),
@@ -98,8 +98,12 @@
         search,
         cursor: null,
         limit: ALL_HISTORY_PER_CONN,
-      }));
-      if (seq !== loadSeq) return;
+      }), undefined, { noDedupe: true });
+      if (seq !== loadSeq) {
+        // Load more took over, and it reads only older rows.
+        if (loadingMore) void refreshNewest();
+        return;
+      }
       const merged = mergeNewestPage(rows, resp);
       await holdScroll(listEl, '.ha-row', () => {
         rows = merged.rows;

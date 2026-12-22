@@ -3,6 +3,7 @@
 // person opened, filtered or scrolled to.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { setImmediate as settle } from 'node:timers/promises';
 import { componentFunctions } from './componentFunctions.ts';
 import { deferred, loadSource } from './sourceHarness.ts';
 import { mergeNewestPage } from '../src/modules/database/history-all.ts';
@@ -24,20 +25,47 @@ test('history of every connection: new rows on top, pages read further back stay
   assert.equal(other.rows.length, 1, 'rows are told apart by connection too');
 });
 
+const allHistory = {
+  loading: false, loadingMore: false, loadSeq: 1, rows: [hist('a')], error: null, listEl: null, connId: '', search: '', nextCursor: null,
+  buildAllHistoryPath: () => '/x', historyConnections: () => [], database: { connections: [] }, ALL_HISTORY_PER_CONN: 50,
+  mergeNewestPage, holdScroll: async (_r: unknown, _s: string, f: () => void) => f(),
+};
+
 test('history of every connection: a failed background read keeps the rows', async () => {
   const view = componentFunctions(new URL('../src/modules/database/HistoryAll.svelte', import.meta.url), ['refreshNewest'], {
-    loading: false, loadingMore: false, loadSeq: 1, rows: [hist('a')], error: null, listEl: null, connId: '', search: '', nextCursor: null,
-    api: { get: async () => { throw new Error('offline'); } }, buildAllHistoryPath: () => '/x', historyConnections: () => [],
-    database: { connections: [] }, ALL_HISTORY_PER_CONN: 50, mergeNewestPage, holdScroll: async (_r: unknown, _s: string, f: () => void) => f(),
+    ...allHistory, api: { get: async () => { throw new Error('offline'); } },
   });
   await view.refreshNewest();
   assert.deepEqual([ids(view.rows), view.error, view.loading], [['a'], null, false]);
 });
 
+test('history of every connection: overlapping reads end on the newer one, and Load more loses no new row', async () => {
+  const answers: ReturnType<typeof deferred<any>>[] = [], timers: (() => void)[] = [], shared: unknown[] = [];
+  const view = componentFunctions(new URL('../src/modules/database/HistoryAll.svelte', import.meta.url), ['refreshNewest'], {
+    ...allHistory, setTimeout: (fn: () => void) => timers.push(fn),
+    api: { get: (_p: string, _s: unknown, o?: { noDedupe?: boolean }) => { shared.push(!o?.noDedupe); const d = deferred<any>(); answers.push(d); return d.promise; } },
+  });
+  const answer = (...rows: string[]) => ({ items: rows.map(hist), next_cursor: null, connections: [], skipped: 0 });
+  const one = view.refreshNewest(), two = view.refreshNewest();
+  answers[1].resolve(answer('c', 'b', 'a'));
+  await two;
+  answers[0].resolve(answer('b', 'a'));
+  await one;
+  assert.deepEqual(ids(view.rows), ['c', 'b', 'a']);
+  assert.deepEqual(shared, [false, false], 'never the answer of a read that began before the query');
+  const three = view.refreshNewest();
+  view.loadSeq++;
+  view.loadingMore = true;
+  answers[2].resolve(answer('d'));
+  await three;
+  assert.equal(timers.length, 1, 'asks again after Load more');
+});
+
 test('history of one connection: a quiet read shows no loading and keeps the rows on failure', async () => {
   let answer = deferred<any>();
+  const fresh: unknown[] = [];
   const { DbHistoryStore } = loadSource(store('history'), {
-    '../../api/client': { api: { get: () => answer.promise } }, '../../toastError': { toastError: assert.fail },
+    '../../api/client': { api: { get: (_p: string, _s: unknown, o?: { noDedupe?: boolean }) => { fresh.push(o?.noDedupe); return answer.promise; } } }, '../../toastError': { toastError: assert.fail },
   });
   const h = new DbHistoryStore({ selectedConnId: () => 'c', accessEpoch: () => 1, newTab() {} });
   h.restore([hist('a')]);
@@ -51,6 +79,7 @@ test('history of one connection: a quiet read shows no loading and keeps the row
   answer.reject(new Error('offline'));
   await pending;
   assert.deepEqual([ids(h.history), h.historyError], [['b', 'a'], null]);
+  assert.deepEqual(fresh, [true, true], 'never the answer of a read that began before the query');
 });
 
 function page(state: Record<string, unknown>) {
@@ -60,7 +89,7 @@ function page(state: Record<string, unknown>) {
     conn: { markHistoryDirty: (...a: unknown[]) => dirty.push(a) }, loadHistory: async (...a: unknown[]) => { loads.push(a); },
     tree: { refreshQuietly: async () => true }, objects: { refreshObjectQuietly: async () => { loads.push(['object']); } }, ...state,
   };
-  const view = componentFunctions(new URL('../src/modules/database/followDatabase.svelte.ts', import.meta.url), ['historyChanged', 'lookAgain'], { database });
+  const view = componentFunctions(new URL('../src/modules/database/followDatabase.svelte.ts', import.meta.url), ['historyChanged', 'lookAgain', 'schemaCues'], { database });
   return { view, loads, dirty };
 }
 
@@ -73,11 +102,19 @@ test('a query elsewhere re-reads the history on screen, and marks every other on
   assert.deepEqual([hidden.dirty.length, hidden.loads.length], [1, 0]);
 });
 
-test('the slow look reads the structure on screen after the tree, and backs off when the server is down', async () => {
-  const ok = page({});
-  assert.equal(await ok.view.lookAgain(), true);
-  assert.deepEqual(ok.loads, [['object']]);
-  const down = page({ tree: { refreshQuietly: async () => false } });
+test('the slow look reads only what is on screen, and backs off when the server is down', async () => {
+  const looks = async (state: Record<string, unknown>) => {
+    const seen: string[] = [];
+    const p = page({ tree: { refreshQuietly: async () => { seen.push('tree'); return true; } }, objects: { refreshObjectQuietly: async () => { seen.push('structure'); } }, ...state });
+    assert.equal(await p.view.lookAgain(), true);
+    return seen;
+  };
+  assert.deepEqual(await looks({ sideTab: 'schema' }), ['tree', 'structure']);
+  assert.deepEqual(await looks({ sideTab: 'connections', mainTab: 'query' }), ['tree']);
+  assert.deepEqual(await looks({ sideTab: 'history' }), ['structure']);
+  assert.deepEqual(await looks({ sideTab: 'history', mainTab: 'query' }), []);
+  assert.deepEqual(await looks({ sideTab: 'schema', activePane: 'ssh' }), []);
+  const down = page({ sideTab: 'schema', tree: { refreshQuietly: async () => false } });
   assert.equal(await down.view.lookAgain(), false);
   assert.deepEqual(down.loads, []);
 });
@@ -93,18 +130,18 @@ function tree(over: Record<string, unknown> = {}) {
     post: async (_p: string, b: { path: string }) => { reads.push(b.path); if (!server[b.path]) throw new Error('gone'); return server[b.path]; },
   };
   const { DbSchemaTreeStore } = loadSource(store('schemaTree'), {
-    '../../api/client': { api: { bg, get: assert.fail, post: assert.fail }, isAbortError: () => false },
+    '../../api/client': { api: { bg, get: async () => [node('pressed')], post: assert.fail }, isAbortError: () => false },
     '../../toastError': { toastError: assert.fail }, '../dbPrefs.svelte': { saveFlag() {} },
   }, { AbortController });
   const db: any = {
     selectedConnId: 'c', connStatus: new Map([['c', { phase: 'ready' }]]), selectedConn: { kind: 'mysql' }, schemaLoading: false,
-    epochs: { of: () => 1, live: () => true }, connBase: () => '/c', conn: { snapshots: new Map([['c', {}], ['d', {}]]) },
+    epochs: { of: () => 1, live: () => true }, connBase: () => '/c', conn: { snapshots: new Map([['d', {}]]), mergeConnStatus() {}, setConnStatus() {} },
     schemaRoot: [node('db'), node('closed')], childrenCache: new Map([['db', [node('t1', false)]], ['closed', [node('x', false)]]]),
     expanded: new Set(['db']), loadingNodes: new Set(), nodeFilters: new Map(), showCounts: false, builderTablesCache: new Map([['k', 1]]),
     refreshCompletions: async () => { cleared.push('completions'); }, objects: { invalidateCache: () => cleared.push('objects'), refreshObjectQuietly: async () => {} },
     ...over,
   };
-  return { t: new DbSchemaTreeStore(db), db, server, reads, cleared, state };
+  return { t: new DbSchemaTreeStore(db), db, bg, server, reads, cleared, state };
 }
 
 test('a table created elsewhere appears in the open branch; nothing collapses or shows loading', async () => {
@@ -156,6 +193,70 @@ test('a Redis key list is never read by the refresh, and another connection catc
   h.reads.length = 0;
   h.t.catchUpSelected();
   assert.deepEqual(h.reads, [], 'once');
+});
+
+test('a change on another connection reads nothing here; that one catches up when shown', async () => {
+  const h = tree();
+  await h.t.schemaChanged(['d', 'closed-one']);
+  assert.deepEqual([h.reads, h.cleared], [[], []]);
+  h.db.selectedConnId = 'd';
+  h.db.connStatus.set('d', { phase: 'ready' });
+  h.t.catchUpSelected();
+  await settle();
+  assert.equal(h.reads[0], '');
+  await h.t.schemaChanged(['d']);
+  assert.ok(h.reads.length > 2);
+});
+
+test('the ids of a burst of schema cues; every connection when a cue has none or some were missed', () => {
+  const cues = page({}).view.schemaCues();
+  cues.note({ id: 'a' }); cues.note({ id: 'b' }); cues.note({ id: 'a' });
+  assert.deepEqual(Array.from(cues.take()), ['a', 'b']);
+  cues.note({ id: 'a' }); cues.note({});
+  assert.equal(cues.take(), undefined);
+  cues.note(null);
+  assert.equal(cues.take(), undefined);
+  cues.note({ id: 'c' });
+  assert.deepEqual(Array.from(cues.take()), ['c'], 'taken once');
+});
+
+test('changes during a slow refresh: one more read after it, and the newest tree stays', async () => {
+  const h = tree(), answers: ReturnType<typeof deferred<any>>[] = [];
+  h.bg.post = () => { const d = deferred<any>(); answers.push(d); return d.promise; };
+  const one = h.t.schemaChanged();
+  await settle();
+  const more = [h.t.schemaChanged(), h.t.schemaChanged(), h.t.refreshQuietly()];
+  await settle();
+  assert.equal(answers.length, 1, 'never two at a time');
+  answers[0].resolve([node('t1', false)]);
+  await settle();
+  answers[1].resolve([node('t1', false), node('t2', false)]);
+  await Promise.all([one, ...more]);
+  assert.equal(answers.length, 2);
+  assert.deepEqual(ids(h.db.childrenCache.get('db')), ['t1', 't2']);
+  h.reads.length = 0;
+  h.t.catchUpSelected();
+  assert.deepEqual(h.reads, [], 'nothing left to catch up');
+});
+
+test('a Refresh pressed during a quiet read wins over the older answer', async () => {
+  const h = tree(), slow = deferred<any>();
+  h.bg.get = () => slow.promise;
+  const quiet = h.t.refreshQuietly();
+  await h.t.loadSchemaRoot('c'); // reads 'pressed'
+  slow.resolve([node('db')]);
+  await quiet;
+  assert.deepEqual(ids(h.db.schemaRoot), ['pressed']);
+});
+
+test('a change told while the tree is loading is caught up once it stands', async () => {
+  const h = tree({ connStatus: new Map([['c', { phase: 'connecting' }]]) });
+  await h.t.schemaChanged(['c']);
+  assert.deepEqual(h.reads, []);
+  h.db.connStatus.set('c', { phase: 'ready' });
+  h.t.catchUpSelected();
+  await settle();
+  assert.equal(h.reads[0], '');
 });
 
 const activity = (over: Record<string, unknown>) => ({

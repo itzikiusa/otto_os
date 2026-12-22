@@ -4,10 +4,9 @@
   import { rowMenu } from '../../lib/rowMenu';
   import { NO_WORKSPACE } from '../../lib/labels';
   import { toastError } from '../../lib/toastError';
-  // DB workbench (`#/database/<connection>`): open connections as tabs over a
-  // schema / saved / history sidebar and the active view (Query / Builder /
-  // Structure / Diagram / Dashboards). The connection list itself is its own
-  // page (modules/connections/ConnectionsPage.svelte, `#/connections`).
+  // DB workbench (`#/database/<connection>`): open connections as tabs over a schema / saved /
+  // history sidebar and the active view (Query / Builder / Structure / Diagram / Dashboards).
+  // The connection list itself is its own page (modules/connections/ConnectionsPage.svelte).
   import { tick, untrack } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import ConnectionWorkspace from '../../lib/components/ConnectionWorkspace.svelte';
@@ -43,7 +42,8 @@
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { buildDbCliSnippet, cliLabelForKind } from '../../lib/database/cliSnippet';
   import { copyWithToast } from '../../lib/clipboard';
-  import { databaseAccessChild } from '../../lib/access-options'; import { followDatabase } from './followDatabase.svelte';
+  import { databaseAccessChild } from '../../lib/access-options';
+  import { followDatabase } from './followDatabase.svelte';
   import { database, engineGlyph, type DbMainTab, type DbSideTab, type SshTab } from '../../lib/stores/database.svelte';
   import { orderedWorkbenchTabs, workbenchTabCloseMenuItems, type WorkbenchTabRef } from '../../lib/database/workbenchTabs';
   import Tabs, { type TabItem } from '../../lib/components/Tabs.svelte';

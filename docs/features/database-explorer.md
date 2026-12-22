@@ -492,11 +492,13 @@ Mongo samples a collection's fields only when that collection is in context, the
 caches them.
 
 **The tree follows schema changes.** A `CREATE`, `ALTER`, `DROP` or `RENAME` run
-through Otto, by anyone or by an agent, sends a `db_schema` cue: the branches
-that are open are read again and stay open, and the completion snapshot is
-dropped. Changes made outside Otto are found by a quiet look every 2 minutes
-while the Tables view shows. Redis key lists are never rescanned by timer; use
-**Refresh**.
+through Otto, by anyone, by an agent or as an approved database change, sends a
+`db_schema` cue: the branches that are open are read again and stay open, and
+the completion snapshot is dropped. A connection that is open but not on screen
+is read again when you return to it. Changes made outside Otto are found by a
+quiet look every 2 minutes, at the tree while the Tables view shows and at the
+table while the Structure view shows. Redis key lists are never rescanned by
+timer; use **Refresh**.
 
 **Bounded per keystroke.** The daemon drops items that can't match the word being
 typed (an in-order, case-insensitive character match — never stricter than the

@@ -29,6 +29,9 @@ export interface ResourceSyncOptions {
   kinds: readonly LiveResourceKind[];
   /** Re-read the list (errors are the caller's to show). */
   refetch: () => unknown;
+  /** A cue the next refetch is for, as it arrives (also while hidden); null:
+   *  some may have been missed. For a list that re-reads only what changed. */
+  onCue?: (cue: ResourceChangedCue | null) => void;
   /** The workspace the list belongs to; cues for another workspace are
    *  skipped. Omit for a global list. */
   workspaceId?: () => string | null | undefined;
@@ -136,10 +139,15 @@ export function syncResource(opts: ResourceSyncOptions): ResourceSync {
       // The open object is gone (the writer's own window already moved on).
       if (!own && cue.op === 'deleted' && cue.id && cue.id === opts.openId?.()) opts.onOpenDeleted?.(cue.id);
       if (own && opts.ignoreOwn) return;
+      opts.onCue?.(cue);
       schedule();
     }),
   );
-  offs.push(source.onResync(schedule));
+  const missed = (): void => {
+    opts.onCue?.(null);
+    schedule();
+  };
+  offs.push(source.onResync(missed));
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
     // Hidden a long while (sleep, a backgrounded webview the OS throttled):
     // cues may have been missed even with the socket up, so re-read once.
@@ -151,7 +159,8 @@ export function syncResource(opts: ResourceSyncOptions): ResourceSync {
       }
       const long = hiddenAt > 0 && Date.now() - hiddenAt >= LONG_HIDDEN_MS;
       hiddenAt = 0;
-      if (stale || long) schedule();
+      if (long) missed();
+      else if (stale) schedule();
     };
     document.addEventListener('visibilitychange', onShow);
     offs.push(() => document.removeEventListener('visibilitychange', onShow));
