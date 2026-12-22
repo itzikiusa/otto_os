@@ -450,6 +450,75 @@ pub(crate) fn apply_override(
     Ok(config)
 }
 
+/// One layer of flow settings over `config`; the later layer wins, key by
+/// key (objects merge, lists replace). A role the layer moves to another
+/// provider drops the model and effort picked for the old one, unless the
+/// layer names them too. A layer that chooses Quick shapes the settings below
+/// it ([`shape_for_depth`]) before its own keys apply, so a number it sets
+/// itself stands.
+pub(crate) fn apply_layer(config: &FlowPresetConfig, patch: &Value) -> Result<FlowPresetConfig> {
+    if !patch.is_object() {
+        return Err(Error::Invalid("the flow settings must be an object".into()));
+    }
+    let decode = |value: Value| -> Result<FlowPresetConfig> {
+        serde_json::from_value(value)
+            .map_err(|error| Error::Invalid(format!("invalid flow settings: {error}")))
+    };
+    let mut value = serde_json::to_value(config)?;
+    let mut patch = patch.clone();
+    if let Some(roles) = patch.get_mut("roles").and_then(Value::as_object_mut) {
+        // `null` = no pick of its own: what is below stays.
+        roles.retain(|_, picked| !picked.is_null());
+        for (role, picked) in roles {
+            let Some(picked) = picked.as_object_mut() else {
+                continue;
+            };
+            let moves = (picked.get("provider").filter(|p| !p.is_null()))
+                .is_some_and(|p| *p != value["roles"][role.as_str()]["provider"]);
+            if moves {
+                for key in ["model", "effort"] {
+                    picked.entry(key).or_insert(Value::Null);
+                }
+            }
+        }
+    }
+    merge(&mut value, patch.clone());
+    let mut next = decode(value)?;
+    if patch.get("depth").is_some() && next.depth == FlowDepth::Quick {
+        shape_for_depth(&mut next);
+        let mut value = serde_json::to_value(&next)?;
+        merge(&mut value, patch);
+        next = decode(value)?;
+    }
+    Ok(next)
+}
+
+/// The first key of `patch` that the settings do not have (its path), found
+/// by comparing it with the settings `applied` it became part of.
+pub(crate) fn unknown_key(patch: &Value, applied: &FlowPresetConfig) -> Result<Option<String>> {
+    fn walk(patch: &Value, known: &Value, path: &str) -> Option<String> {
+        match (patch, known) {
+            (Value::Object(patch), Value::Object(known)) => patch.iter().find_map(|(key, v)| {
+                let at = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                match known.get(key) {
+                    Some(k) => walk(v, k, &at),
+                    // An unset optional field of a planned request is left out.
+                    None if v.is_null() && path.contains("requests[") => None,
+                    None => Some(at),
+                }
+            }),
+            (Value::Array(patch), Value::Array(known)) => (patch.iter().zip(known).enumerate())
+                .find_map(|(i, (p, k))| walk(p, k, &format!("{path}[{i}]"))),
+            _ => None,
+        }
+    }
+    Ok(walk(patch, &serde_json::to_value(applied)?, ""))
+}
+
 /// The budgets and caps a depth implies when the preset leaves them unset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DepthDefaults {
@@ -762,6 +831,74 @@ mod tests {
             .take(preset.config.steps.len() - PIPELINE.len())
             .collect();
         (preset, head)
+    }
+
+    #[test]
+    fn a_layer_moves_a_role_whole_and_names_its_unknown_keys() {
+        let base = FlowPresetConfig {
+            roles: FlowRoles {
+                planner: FlowRoleAssignment {
+                    provider: Some("claude".into()),
+                    model: Some("opus".into()),
+                    effort: Some("high".into()),
+                },
+                ..FlowRoles::default()
+            },
+            ..FlowPresetConfig::default()
+        };
+        let moved = serde_json::json!({"roles":{"planner":{"provider":"codex"}}});
+        let moved = apply_layer(&base, &moved).unwrap().roles.planner;
+        assert_eq!(
+            (moved.provider.as_deref(), moved.model, moved.effort),
+            (Some("codex"), None, None)
+        );
+        let same = serde_json::json!({"roles":{"planner":{"provider":"claude","effort":"low"}}});
+        let same = apply_layer(&base, &same).unwrap().roles.planner;
+        assert_eq!(
+            (same.model.as_deref(), same.effort.as_deref()),
+            (Some("opus"), Some("low"))
+        );
+        for (patch, unknown) in [
+            (
+                serde_json::json!({"max_paralel_agents":2}),
+                "max_paralel_agents",
+            ),
+            (
+                serde_json::json!({"roles":{"planner":{"modell":"x"}}}),
+                "roles.planner.modell",
+            ),
+            (serde_json::json!({"roles":{"boss":null}}), "roles.boss"),
+            (
+                serde_json::json!({"extra_planners":[{"provider":"codex"},{"who":"x"}]}),
+                "extra_planners[1].who",
+            ),
+        ] {
+            let applied = apply_layer(&base, &patch).unwrap();
+            assert_eq!(
+                unknown_key(&patch, &applied).unwrap().as_deref(),
+                Some(unknown)
+            );
+        }
+        let fine = serde_json::json!({"turn_budgets":{"builder":60},"security":{"fix":true},
+            "checks":[{"title":"t","kind":"api","priority":"low","requests":[
+                {"name":"a","url":"{{base_url}}/","assertions":[{"kind":"status","path":null,"value":200}]}]}]});
+        let applied = apply_layer(&base, &fine).unwrap();
+        assert_eq!(unknown_key(&fine, &applied).unwrap(), None);
+    }
+
+    #[test]
+    fn choosing_quick_shapes_what_is_below_and_never_the_layers_own_numbers() {
+        let base = head("feature-implementation").0.config;
+        let quick = apply_layer(&base, &serde_json::json!({"depth":"quick"})).unwrap();
+        assert_eq!(
+            (quick.verify_fix_rounds, quick.review_fix_iterations),
+            (1, 1)
+        );
+        let own = serde_json::json!({"depth":"quick","verify_fix_rounds":7});
+        let own = apply_layer(&base, &own).unwrap();
+        assert_eq!((own.verify_fix_rounds, own.review_fix_iterations), (7, 1));
+        let later = apply_layer(&quick, &serde_json::json!({"review_fix_iterations":4})).unwrap();
+        assert_eq!(later.review_fix_iterations, 4);
     }
 
     #[test]

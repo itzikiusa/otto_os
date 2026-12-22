@@ -10,9 +10,14 @@ use otto_core::{Id, Result, domain::User};
 
 use crate::api::FlowsCtx;
 use crate::engine::{FINAL_TREE, RepoCheckpoint, split_stamp, written_blobs};
+use crate::plan::{Layers, Settings};
 use crate::service::FlowsService;
 use crate::token_opt::git;
-use crate::types::{FlowPullRequest, FlowPullRequestPreview, FlowPullRequestReq};
+use crate::types::*;
+
+pub use crate::api::Reach;
+pub use crate::plan::step_roles;
+pub use crate::service::StartBy;
 
 /// What `POST /thread-flows/{run}/pull-request` with `dry_run` returns.
 pub async fn pull_request_preview(
@@ -34,9 +39,190 @@ pub async fn open_pull_request(
     crate::pull_request::create(ctx, user, run, req).await
 }
 
-/// The start route's rule: `cwd`, canonical, inside workspace `wid`'s folder.
-pub async fn checkout_scope(service: &FlowsService, wid: &Id, cwd: &str) -> Result<String> {
-    crate::api::checkout_scope(&service.store.pool, wid, cwd).await
+/// The start route's rule: `cwd`, canonical, inside workspace `wid`'s folder
+/// or what `reach` adds to it.
+pub async fn checkout_scope(
+    service: &FlowsService,
+    wid: &Id,
+    cwd: &str,
+    reach: &Reach<'_>,
+) -> Result<String> {
+    crate::api::checkout_scope(&service.store.pool, wid, cwd, reach).await
+}
+
+/// The resume route's rule for `run` (its folder is still where it started).
+pub async fn resume_scope(service: &FlowsService, run: &ThreadFlowRun) -> Result<()> {
+    crate::api::resume_scope(service, run).await
+}
+
+/// The flow `id` (or its shortcut) as workspace `wid` sees it.
+pub async fn flow(service: &FlowsService, wid: &Id, id: &str) -> Result<FlowPreset> {
+    service.seed_presets().await?;
+    crate::presets::resolve(&service.store, Some(wid), id).await
+}
+
+/// The flow and the settings a start with `layers` would run, through the
+/// start's own resolution (models not looked up yet: see [`team`]).
+pub async fn plan(
+    service: &FlowsService,
+    wid: &Id,
+    flow: &str,
+    layers: &Layers,
+    by: &StartBy,
+) -> Result<(FlowPreset, FlowPresetConfig)> {
+    service.seed_presets().await?;
+    let settings = Settings::Layers(Box::new(layers.clone()));
+    let reach = Reach {
+        registered: by.human,
+        picked: by.picked.as_deref(),
+    };
+    crate::plan::resolve(service, wid, flow, settings, by.person, &reach).await
+}
+
+/// A partial flow configuration checked by itself, over an ordinary flow: a
+/// setting saved for later must name real keys and valid values.
+pub fn check_settings(patch: &serde_json::Value) -> Result<()> {
+    let base = (crate::presets::builtins().into_iter())
+        .find(|p| p.id == "feature-implementation")
+        .map(|p| p.config)
+        .unwrap_or_default();
+    let layers = Layers {
+        item: patch.clone(),
+        ..Layers::default()
+    };
+    crate::plan::fold(&base, &layers).map(|_| ())
+}
+
+/// The start's own refusals that need no run: its size, and a Moonshot over
+/// several repositories.
+pub async fn check_start(
+    service: &FlowsService,
+    req: &StartThreadFlowReq,
+    config: &FlowPresetConfig,
+) -> Result<()> {
+    crate::service::start_size(req)?;
+    crate::plan::measurable(service, Path::new(&req.cwd), config).await
+}
+
+/// A start's attachments checked and decoded: `(name, mime, bytes)`.
+pub async fn decode_attachments(
+    items: Vec<otto_core::agent_runtime::PromptImage>,
+) -> Result<Vec<(Option<String>, String, Vec<u8>)>> {
+    crate::service::decode_attachments(items).await
+}
+
+/// One role of a run as a start would fill it.
+#[derive(Debug, Clone)]
+pub struct Pick {
+    pub assignment: FlowRoleAssignment,
+    /// How people read the provider and the model.
+    pub provider_name: String,
+    pub model_label: Option<String>,
+    /// Why a start would refuse this pick.
+    pub problem: Option<String>,
+}
+
+/// `role` looked up as a start does (provider and model filled in).
+pub async fn pick(service: &FlowsService, wid: &Id, role: &FlowRoleAssignment) -> Pick {
+    let (assignment, problem) = match service.executor.resolve(wid, role).await {
+        Ok(assignment) => (assignment, None),
+        Err(error) => (role.clone(), Some(error.public_message())),
+    };
+    let (provider_name, model_label) = service.executor.describe(&assignment).await;
+    Pick {
+        assignment,
+        provider_name,
+        model_label,
+        problem,
+    }
+}
+
+/// What a folder is to a run.
+#[derive(Debug, Clone, Default)]
+pub struct FolderFacts {
+    /// The Git work tree that holds it.
+    pub root: Option<String>,
+    /// Outside Git: the repositories in it, relative to it.
+    pub nested: Vec<String>,
+}
+
+pub async fn folder_facts(service: &FlowsService, cwd: &str) -> Result<FolderFacts> {
+    let cwd = Path::new(cwd);
+    let root = crate::token_opt::git_root(cwd).await?;
+    let nested = match root {
+        Some(_) => Vec::new(),
+        None => crate::token_opt::nested_roots(cwd, &service.worktrees).await?,
+    };
+    Ok(FolderFacts { root, nested })
+}
+
+/// The engine's limits right now; `None` where there is none or it is not
+/// known.
+#[derive(Debug, Clone, Default)]
+pub struct EngineLimits {
+    /// Agents at work in the workspace's runs.
+    pub open_agents: Option<u64>,
+    /// Agents one run may keep open in its thread.
+    pub max_linked_open: Option<u64>,
+    /// Heavy builds and tests at once, across every run.
+    pub heavy_slots: u64,
+    pub free_disk_gb: Option<f64>,
+    pub ram_percent: Option<f64>,
+}
+
+/// Agents one run may keep open in its thread; `None` = no limit.
+pub async fn linked_limit(service: &FlowsService) -> Option<usize> {
+    Some(service.executor.linked_capacity().await.max(1)).filter(|n| *n != usize::MAX)
+}
+
+pub async fn limits_now(service: &FlowsService, wid: &Id, root: &str) -> EngineLimits {
+    let floor = FlowPresetConfig::default();
+    let sample = crate::watchdog::sample(root, &service.worktrees, &floor)
+        .await
+        .ok();
+    EngineLimits {
+        open_agents: (service.store.open_agents(wid).await.ok()).map(|n| n.max(0) as u64),
+        max_linked_open: linked_limit(service).await.map(|n| n as u64),
+        heavy_slots: 1,
+        free_disk_gb: sample.as_ref().map(|s| s.free_disk_gb),
+        ram_percent: sample.as_ref().map(|s| s.ram_used_pct),
+    }
+}
+
+/// The workspace's runs with no Factory item, newest first.
+pub async fn runs_without_item(
+    service: &FlowsService,
+    wid: &Id,
+    limit: u32,
+) -> Result<Vec<ThreadFlowRun>> {
+    service.initialize().await?;
+    service.store.runs_without_item(wid, limit).await
+}
+
+/// Where Factory keeps a waiting item's attachments: never in the database,
+/// and under the evidence folder, which a confined agent cannot write to.
+pub fn attachments_dir(service: &FlowsService) -> PathBuf {
+    service.evidence.join(crate::service::WAITING_ITEMS)
+}
+
+/// The run's time and token budgets as the engine applies them (`None` =
+/// none).
+pub fn budgets(config: &FlowPresetConfig) -> (Option<u64>, Option<u64>) {
+    let some = |n: u64| (n > 0).then_some(n);
+    (
+        some(config.run_budget_secs()),
+        some(config.run_budget_tokens()),
+    )
+}
+
+/// The flows workspace `wid` can run, by id.
+pub async fn flow_names(
+    service: &FlowsService,
+    wid: &Id,
+) -> Result<std::collections::HashMap<Id, String>> {
+    service.seed_presets().await?;
+    let flows = crate::presets::list(&service.store, Some(wid)).await?;
+    Ok(flows.into_iter().map(|p| (p.id, p.name)).collect())
 }
 
 /// One file the run changed: `status` is `A`, `M`, `D` (git's letters).

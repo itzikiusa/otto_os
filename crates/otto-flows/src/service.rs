@@ -23,12 +23,46 @@ use crate::types::*;
 /// The per-step budget 0.7.9 presets stamped on every step; 0 is unlimited.
 const LEGACY_STEP_BUDGET_SECS: u64 = 600;
 
+/// The one folder beside the runs' evidence that is no run's: attachments of
+/// Factory items that have not started.
+pub(crate) const WAITING_ITEMS: &str = "factory-items";
+/// The run checkpoint holding the folder a person picked for it.
+pub(crate) const PICKED_FOLDER: &str = "picked_folder";
+/// A start request without its attachments: it is kept whole on the run.
+const MAX_START_BYTES: usize = 40 * 1024;
+
+/// Who asks for a run, and what the caller already settled about it.
+#[derive(Debug, Clone, Default)]
+pub struct StartBy {
+    /// A person at this Mac: may test live targets.
+    pub person: bool,
+    /// A signed-in person's own credential: may use the repositories
+    /// registered in the workspace, wherever they are.
+    pub human: bool,
+    /// The folder a person picked for this run (canonical).
+    pub picked: Option<String>,
+    /// The run's id, when the caller recorded it before asking.
+    pub run_id: Option<Id>,
+    /// Factory's settings over the flow, instead of `config_override`.
+    pub layers: Option<Box<crate::plan::Layers>>,
+}
+
+/// The start request's size rule.
+pub(crate) fn start_size(req: &StartThreadFlowReq) -> Result<()> {
+    if serde_json::to_vec(req)?.len() > MAX_START_BYTES {
+        return Err(Error::PayloadTooLarge(
+            "Thread Flow start request exceeds 40 KiB".into(),
+        ));
+    }
+    Ok(())
+}
+
 const MAX_ATTACHMENTS: usize = 6;
 const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
 
 /// A start request's attachments checked (type, magic bytes, sizes) and
 /// decoded off the async workers: `(name, mime, bytes)`.
-async fn decode_attachments(
+pub(crate) async fn decode_attachments(
     items: Vec<otto_core::agent_runtime::PromptImage>,
 ) -> Result<Vec<(Option<String>, String, Vec<u8>)>> {
     if items.len() > MAX_ATTACHMENTS {
@@ -68,6 +102,9 @@ pub struct FlowsService {
     pub(crate) ottod: PathBuf,
     presets_seeded: OnceCell<()>,
     ready: OnceCell<()>,
+    /// Set once the boot recovery is over (sessions adopted, interrupted runs
+    /// settled): only then may something start a run by itself.
+    booted: tokio::sync::watch::Sender<bool>,
     jobs: Mutex<HashMap<Id, CancelSignal>>,
     pub(crate) preset_writes: Mutex<()>,
     /// One integration gate per Git root (see [`Self::integrate`]).
@@ -98,6 +135,7 @@ impl FlowsService {
             worktrees,
             presets_seeded: OnceCell::new(),
             ready: OnceCell::new(),
+            booted: tokio::sync::watch::Sender::new(false),
             jobs: Mutex::new(HashMap::new()),
             preset_writes: Mutex::new(()),
             integration: otto_core::keyed_lock::KeyedLocks::new(),
@@ -239,7 +277,7 @@ impl FlowsService {
                 // Evidence goes with its run.
                 if let Ok(mut dirs) = tokio::fs::read_dir(&self.evidence).await {
                     while let Ok(Some(dir)) = dirs.next_entry().await {
-                        if let Some(id) = dir.file_name().to_str()
+                        if let Some(id) = dir.file_name().to_str().filter(|n| *n != WAITING_ITEMS)
                             && matches!(self.store.run(id).await, Err(Error::NotFound(_)))
                         {
                             let _ = tokio::fs::remove_dir_all(dir.path()).await;
@@ -288,7 +326,13 @@ impl FlowsService {
             if let Err(e) = flows.recover_stale_runs().await {
                 tracing::warn!("thread-flows recovery: {e}");
             }
+            flows.booted.send_replace(true);
         });
+    }
+
+    /// Returns once [`Self::spawn_recover_stale_runs`] is through.
+    pub async fn booted(&self) {
+        let _ = self.booted.subscribe().wait_for(|done| *done).await;
     }
 
     pub async fn initialize(&self) -> Result<()> {
@@ -328,8 +372,23 @@ impl FlowsService {
         self: &Arc<Self>,
         workspace: Id,
         user: Id,
-        mut req: StartThreadFlowReq,
+        req: StartThreadFlowReq,
         person: bool,
+    ) -> Result<FlowRunSnapshot> {
+        let by = StartBy {
+            person,
+            ..StartBy::default()
+        };
+        self.start_with(workspace, user, req, by).await
+    }
+
+    /// [`Self::start_by`] with everything the caller may know ([`StartBy`]).
+    pub async fn start_with(
+        self: &Arc<Self>,
+        workspace: Id,
+        user: Id,
+        mut req: StartThreadFlowReq,
+        by: StartBy,
     ) -> Result<FlowRunSnapshot> {
         self.initialize().await?;
         if req.prompt.trim().is_empty() || req.cwd.trim().is_empty() {
@@ -338,11 +397,7 @@ impl FlowsService {
             ));
         }
         let attachments = decode_attachments(std::mem::take(&mut req.attachments)).await?;
-        if serde_json::to_vec(&req)?.len() > 40 * 1024 {
-            return Err(Error::PayloadTooLarge(
-                "Thread Flow start request exceeds 40 KiB".into(),
-            ));
-        }
+        start_size(&req)?;
         let cwd = tokio::fs::canonicalize(&req.cwd)
             .await
             .map_err(|e| Error::Invalid(format!("cwd: {e}")))?;
@@ -357,44 +412,28 @@ impl FlowsService {
                 "Thread Flow {live} is still active in this thread; finish or cancel it first"
             )));
         }
-        let preset = presets::resolve(&self.store, Some(&workspace), &req.preset_id).await?;
-        let mut config = presets::apply_override(&preset.config, req.config_override)?;
-        if preset.id == "pr-review-readonly" {
-            config.read_only = true;
-        }
-        crate::security::admit(self, &workspace, &preset.id, &mut config, person).await?;
-        if (config.keep_only_measured_wins || config.explore_on_miss)
-            && crate::token_opt::git_root(&cwd).await?.is_none()
-        {
-            let roots = crate::token_opt::nested_roots(&cwd, &self.worktrees).await?;
-            if !roots.is_empty() {
-                return Err(Error::Invalid(format!(
-                    "a Moonshot measures one repository; start it inside one of: {}",
-                    roots.join(", ")
-                )));
-            }
-        }
+        let settings = match by.layers {
+            Some(layers) => crate::plan::Settings::Layers(layers),
+            None => crate::plan::Settings::Override(req.config_override.take()),
+        };
+        let reach = crate::api::Reach {
+            registered: by.human,
+            picked: by.picked.as_deref(),
+        };
+        let (preset, mut config) = crate::plan::resolve(
+            self,
+            &workspace,
+            &req.preset_id,
+            settings,
+            by.person,
+            &reach,
+        )
+        .await?;
+        crate::plan::measurable(self, &cwd, &config).await?;
         let (branch, base_sha, base_branch) =
             own_branch_request(&cwd, config.read_only, req.branch.take(), req.base.take()).await?;
         let mut resolved = HashMap::new();
-        // An empty verifier inherits the skeptic. An explicit selection
-        // goes through the same provider and catalog checks as every role.
-        let verifier = (config.roles.verifier != FlowRoleAssignment::default())
-            .then_some(&mut config.roles.verifier);
-        for role in [
-            &mut config.roles.planner,
-            &mut config.roles.plan_reviewer,
-            &mut config.roles.implementer,
-            &mut config.roles.task_reviewer,
-            &mut config.roles.lens_reviewer,
-            &mut config.roles.skeptic,
-            &mut config.roles.fixer,
-            &mut config.roles.summarizer,
-        ]
-        .into_iter()
-        .chain(verifier)
-        .chain(&mut config.extra_planners)
-        {
+        for role in crate::plan::picks(&mut config) {
             let key = serde_json::to_string(&role)?;
             if let Some(value) = resolved.get(&key) {
                 *role = FlowRoleAssignment::clone(value);
@@ -414,7 +453,7 @@ impl FlowsService {
             .collect::<Vec<_>>()
             .join("\n");
         let now = Utc::now();
-        let id = new_id();
+        let id = by.run_id.unwrap_or_else(new_id);
         let attachments = self.save_attachments(&id, attachments).await?;
         let run = ThreadFlowRun {
             directions: Vec::new(),
@@ -461,12 +500,17 @@ impl FlowsService {
         // Once session creation begins, the run and its thread must settle
         // together even if the HTTP caller disconnects.
         let service = self.clone();
-        tokio::spawn(async move { service.persist_start(run).await })
+        let picked = by.picked;
+        tokio::spawn(async move { service.persist_start(run, picked).await })
             .await
             .map_err(|error| Error::Internal(format!("starting Thread Flow: {error}")))?
     }
 
-    async fn persist_start(self: &Arc<Self>, mut run: ThreadFlowRun) -> Result<FlowRunSnapshot> {
+    async fn persist_start(
+        self: &Arc<Self>,
+        mut run: ThreadFlowRun,
+        picked: Option<String>,
+    ) -> Result<FlowRunSnapshot> {
         let now = run.created_at;
         let created_root = run.root_session_id.is_none();
         run.root_session_id = self.executor.root(&run).await?;
@@ -513,7 +557,11 @@ impl FlowsService {
             agents: Vec::new(),
             checks,
         };
-        if let Err(error) = self.store.insert(&snap).await {
+        let mut notes = Vec::new();
+        if let Some(folder) = picked {
+            checkpoint(&mut notes, PICKED_FOLDER, folder);
+        }
+        if let Err(error) = self.store.insert(&snap, notes).await {
             if created_root && let Some(id) = &snap.run.root_session_id {
                 self.executor.discard_root(id).await;
             }

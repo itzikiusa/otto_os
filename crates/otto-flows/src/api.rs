@@ -21,7 +21,7 @@ use crate::heavy_lock::{
     AcquireHeavyLockReq, HeavyLockLease, HeavyLockStatus, ReleaseHeavyLockReq,
 };
 use crate::presets;
-use crate::service::FlowsService;
+use crate::service::{FlowsService, PICKED_FOLDER, StartBy};
 use crate::types::*;
 
 #[async_trait::async_trait]
@@ -414,29 +414,85 @@ async fn start(
     Json(mut req): Json<StartThreadFlowReq>,
 ) -> ApiResult<(StatusCode, Json<FlowRunSnapshot>)> {
     workspace(&*ctx, &user, auth.as_deref(), &wid, WorkspaceRole::Editor).await?;
-    req.cwd = checkout_scope(&ctx.flows().store.pool, &wid, &req.cwd).await?;
-    let person = auth.as_deref().is_some_and(AuthContext::is_person);
+    // A person chose the repositories registered here; an agent's own
+    // credential could register any, so it keeps to the workspace folder.
+    let human = auth.as_deref().is_some_and(AuthContext::is_human);
+    let reach = Reach {
+        registered: human,
+        picked: None,
+    };
+    req.cwd = checkout_scope(&ctx.flows().store.pool, &wid, &req.cwd, &reach).await?;
+    let by = StartBy {
+        person: auth.as_deref().is_some_and(AuthContext::is_person),
+        human,
+        ..StartBy::default()
+    };
     Ok((
         StatusCode::CREATED,
-        Json(ctx.flows().start_by(wid, user.id, req, person).await?),
+        Json(ctx.flows().start_with(wid, user.id, req, by).await?),
     ))
 }
 
+/// The folders a run may work in besides the workspace's own.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Reach<'a> {
+    /// The repositories registered in the workspace, wherever they are (what
+    /// `SessionManager::check_agent_cwd` allows).
+    pub registered: bool,
+    /// The one folder a signed-in person picked for this run.
+    pub picked: Option<&'a str>,
+}
+
+/// `cwd`, canonical, when it lies in the workspace folder or in what `reach`
+/// adds; anything else, and any `.git`, is refused.
 pub(crate) async fn checkout_scope(
     pool: &otto_state::DbPool,
     wid: &Id,
     cwd: &str,
+    reach: &Reach<'_>,
 ) -> Result<String> {
     let ws = otto_state::WorkspacesRepo::new(pool.clone())
         .get(wid)
         .await?;
-    let root = tokio::fs::canonicalize(&ws.root_path)
-        .await
-        .map_err(|_| Error::Invalid("workspace directory is unavailable".into()))?;
-    confined_checkout(&root, cwd).await
+    let mut bases = vec![ws.root_path];
+    if reach.registered {
+        let repos = otto_state::GitStore::new(pool.clone())
+            .list_repos(wid)
+            .await?;
+        // A dotfiles repository at `$HOME` would open every folder below it.
+        let broad =
+            |p: &String| otto_core::paths::is_broad_non_project_root(std::path::Path::new(p));
+        bases.extend(repos.into_iter().map(|r| r.path).filter(|p| !broad(p)));
+    }
+    bases.extend(reach.picked.map(str::to_string));
+    let mut roots = Vec::with_capacity(bases.len());
+    for base in &bases {
+        if let Ok(root) = tokio::fs::canonicalize(base).await {
+            roots.push(root);
+        }
+    }
+    confined_checkout(&roots, cwd).await
 }
 
-pub(crate) async fn confined_checkout(root: &std::path::Path, cwd: &str) -> Result<String> {
+/// Resuming works where the run was admitted: the start's rule again, with
+/// the folder a person picked for it, and the folder must still be the same.
+pub(crate) async fn resume_scope(service: &FlowsService, run: &ThreadFlowRun) -> Result<()> {
+    let picked: Option<String> = (service.store.checkpoint(&run.id, PICKED_FOLDER).await?)
+        .and_then(|v| v.as_str().map(str::to_string));
+    let reach = Reach {
+        registered: true,
+        picked: picked.as_deref(),
+    };
+    let cwd = checkout_scope(&service.store.pool, &run.workspace_id, &run.cwd, &reach).await?;
+    if cwd != run.cwd {
+        return Err(Error::Conflict(
+            "the flow directory changed since it was selected".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn confined_checkout(roots: &[std::path::PathBuf], cwd: &str) -> Result<String> {
     if !std::path::Path::new(cwd).is_absolute() {
         return Err(Error::Invalid(
             "flow directory must be an absolute path".into(),
@@ -450,17 +506,19 @@ pub(crate) async fn confined_checkout(root: &std::path::Path, cwd: &str) -> Resu
     }
     // The Git root may sit above the workspace (a monorepo opened at a
     // package): the flow's ownership is confined to its own folder anyway.
-    if !cwd.starts_with(root)
-        || cwd.strip_prefix(root).is_ok_and(|relative| {
-            relative.components().any(|part| {
-                part.as_os_str()
-                    .to_str()
-                    .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
-            })
-        })
-    {
+    let inside = roots.iter().any(|root| cwd.starts_with(root));
+    // No base makes a `.git` a place to work, wherever it is.
+    let in_git = cwd.components().any(|part| {
+        (part.as_os_str().to_str()).is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+    });
+    if in_git {
         return Err(Error::Forbidden(
-            "this repository is outside the workspace folder; a run can only work in a repository inside it".into(),
+            "a run cannot work inside a .git folder".into(),
+        ));
+    }
+    if !inside {
+        return Err(Error::Forbidden(
+            "this folder is outside the workspace folder and is not a repository added to this workspace; add the repository first".into(),
         ));
     }
     cwd.into_os_string()
@@ -529,13 +587,7 @@ async fn control(
     .await?;
     if req.action == ControlAction::Resume {
         let stored = ctx.flows().store.run(&run).await?;
-        let cwd =
-            checkout_scope(&ctx.flows().store.pool, &stored.workspace_id, &stored.cwd).await?;
-        if cwd != stored.cwd {
-            return Err(
-                Error::Conflict("the flow directory changed since it was selected".into()).into(),
-            );
-        }
+        resume_scope(ctx.flows(), &stored).await?;
     }
     Ok(Json(ctx.flows().control(&run, req).await?))
 }
@@ -917,20 +969,97 @@ mod tests {
         let package = repo_path.join("packages/app");
         std::fs::create_dir_all(package.join("src")).unwrap();
         let cwd = package.join("src");
-        let confined = confined_checkout(&package, cwd.to_str().unwrap())
+        let confined = confined_checkout(std::slice::from_ref(&package), cwd.to_str().unwrap())
             .await
             .unwrap();
         assert_eq!(confined, cwd.to_str().unwrap());
         // Outside the workspace and inside `.git` stay forbidden.
         assert!(
-            confined_checkout(&package, repo_path.to_str().unwrap())
+            confined_checkout(std::slice::from_ref(&package), repo_path.to_str().unwrap())
                 .await
                 .is_err()
         );
         assert!(
-            confined_checkout(&repo_path, repo_path.join(".git").to_str().unwrap())
-                .await
-                .is_err()
+            confined_checkout(
+                std::slice::from_ref(&repo_path),
+                repo_path.join(".git").to_str().unwrap()
+            )
+            .await
+            .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn a_run_reaches_the_workspaces_repositories_and_the_picked_folder_only() {
+        use super::{Reach, checkout_scope};
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        for d in ["ws/app", "repo/src", "repo/.git/hooks", "theirs", "picked"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        std::os::unix::fs::symlink(base.join("theirs"), base.join("repo/out")).unwrap();
+        std::os::unix::fs::symlink(base.join("repo"), base.join("alias")).unwrap();
+        let pool = otto_state::open(&base.join("t.db")).await.unwrap();
+        let user = (otto_state::UsersRepo::new(pool.clone()))
+            .create("u", "x", "U", true)
+            .await
+            .unwrap();
+        let workspaces = otto_state::WorkspacesRepo::new(pool.clone());
+        let root = base.join("ws");
+        let mine = (workspaces
+            .create("A", root.to_str().unwrap(), &user.id)
+            .await)
+            .unwrap();
+        let other = (workspaces
+            .create("B", root.to_str().unwrap(), &user.id)
+            .await)
+            .unwrap();
+        let home = otto_core::secret_paths::home_dir().unwrap();
+        for (ws, path) in [
+            (&mine, base.join("repo")),
+            (&mine, home.clone()),
+            (&other, base.join("theirs")),
+        ] {
+            otto_state::GitStore::new(pool.clone())
+                .create_repo(otto_state::NewRepo {
+                    workspace_id: ws.id.clone(),
+                    name: "r".into(),
+                    path: path.to_string_lossy().into_owned(),
+                    remote_url: None,
+                    provider: None,
+                    git_account_id: None,
+                })
+                .await
+                .unwrap();
+        }
+        let picked = base.join("picked").to_string_lossy().into_owned();
+        // [the workspace folder only, registered repositories, one pick]
+        for (cwd, allowed) in [
+            (base.join("ws/app"), [true, true, true]),
+            (base.join("repo/src"), [false, true, false]),
+            (base.join("alias"), [false, true, false]),
+            (base.join("picked"), [false, false, true]),
+            (base.join("repo/.git/hooks"), [false; 3]),
+            (base.join("repo/out"), [false; 3]),
+            (base.join("theirs"), [false; 3]),
+            (base.clone(), [false; 3]),
+            (home, [false; 3]),
+        ] {
+            let reaches = [
+                Reach::default(),
+                Reach {
+                    registered: true,
+                    picked: None,
+                },
+                Reach {
+                    registered: false,
+                    picked: Some(&picked),
+                },
+            ];
+            for (reach, allowed) in reaches.iter().zip(allowed) {
+                let got = checkout_scope(&pool, &mine.id, cwd.to_str().unwrap(), reach).await;
+                assert_eq!(got.is_ok(), allowed, "{cwd:?} with {reach:?}: {got:?}");
+            }
+        }
     }
 }
