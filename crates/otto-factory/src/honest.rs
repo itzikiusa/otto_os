@@ -148,6 +148,19 @@ pub fn clip(s: &str, max: usize) -> String {
     out
 }
 
+/// At most `max` bytes of `text`, cut after a whole line and saying so; as it
+/// is when it fits.
+pub fn clip_lines(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let kept = &text[..text.floor_char_boundary(max)];
+    let kept = &kept[..kept.rfind('\n').unwrap_or(kept.len())];
+    let left = text[kept.len()..].trim().lines().count();
+    let s = if left == 1 { "" } else { "s" };
+    format!("{}\n\n_Cut here; {left} more line{s}._", kept.trim_end())
+}
+
 /// `line` cut after its last whole word within `max` characters, with an
 /// ellipsis; as it is when it fits. One word longer than that is cut inside.
 pub fn clip_words(line: &str, max: usize) -> String {

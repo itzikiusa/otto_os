@@ -97,6 +97,8 @@ impl FlowAgentExecutor for Agent {
 /// How the second of a build's two tasks goes.
 #[derive(Clone, Copy, PartialEq)]
 enum Second {
+    /// There is one task only: a small change (see [`small`]).
+    None,
     Works,
     Fails,
     Hangs,
@@ -107,6 +109,9 @@ enum Second {
 fn build(turn: &FlowTurn, second: Second) -> Value {
     use otto_flows::types::AgentRole;
     let has = |text: &str| turn.prompt.contains(text);
+    if second == Second::None {
+        return small(turn);
+    }
     match turn.role {
         AgentRole::Planner if turn.label.contains("list") || has("owned_files") => json!({
         "checklist": [{"title": "It works"}],
@@ -142,6 +147,49 @@ fn build(turn: &FlowTurn, second: Second) -> Value {
             "lens": "correctness", "severity": "minor", "title": "Loud", "file_path": "kept.txt",
             "line_start": 2, "claim": "It shouts", "evidence": "kept.txt line 2"}]}),
         _ => json!({"summary": "done"}),
+    }
+}
+
+/// A one-task change whose checks are commands, more of them than Quick lets
+/// an agent judge; the suite runs under two titles.
+fn small(turn: &FlowTurn) -> Value {
+    use otto_flows::types::AgentRole;
+    let check = |title: &str, priority: &str, command: &str| json!({"title": title, "kind": "command", "priority": priority, "command": command});
+    match turn.role {
+        AgentRole::Planner => json!({
+            "summary": "Shout the second line of kept.txt.",
+            "goal": "The second line is loud.",
+            "checklist": [
+                check("The second line of `kept.txt` is loud", "high", "grep -qx TWO kept.txt"),
+                check("The other lines are unchanged", "high", "grep -qx one kept.txt"),
+                check("The last line is kept", "medium", "grep -qx three kept.txt"),
+                check("The full test suite passes", "low", "sh test.sh"),
+                check("The old tests still pass", "low", "sh test.sh"),
+            ],
+            "tasks": [{"title": "Shout", "description": "change the second line",
+                "owned_files": ["kept.txt"], "checks": [0, 1, 2, 3, 4]}],
+        }),
+        AgentRole::Implementer => {
+            std::fs::write(turn.cwd.join("kept.txt"), "one\nTWO\nthree\n").unwrap();
+            json!({"summary": "done"})
+        }
+        AgentRole::Skeptic => panic!("nothing is left for a verifier agent"),
+        AgentRole::Summarizer => json!({"summary":
+            "## What changed\n\n- `kept.txt`: the second line is loud.\n\n## Tested\n\nAll of it."}),
+        _ => json!({"summary": "done"}),
+    }
+}
+
+/// Unconfined, as sessions are with the process sandbox off.
+struct Checks;
+
+#[async_trait]
+impl otto_flows::CheckHost for Checks {
+    async fn sandbox(&self, _: &str, _: &Path) -> Option<otto_sandbox::SandboxPolicy> {
+        None
+    }
+    fn login_path(&self) -> Option<String> {
+        std::env::var("PATH").ok()
     }
 }
 
@@ -192,6 +240,7 @@ async fn serve(
         agent.clone(),
         dir.join("otto-runs/thread-flow-worktrees"),
     );
+    ctx.flows.set_check_host(Arc::new(Checks));
     let flows = ctx.flows.clone();
     let (api, root) = otto_server::modules::module_routers(&ctx);
     let app = otto_server::build_router(ctx, api, root);
@@ -1980,6 +2029,93 @@ async fn a_settled_run_still_shows_what_it_changed() {
         assert_eq!(status, 409, "{said}");
         assert!(said["message"].as_str().unwrap().contains(&why), "{said}");
     }
+}
+
+/// The first real run, at Quick: 14 of the 16 checks the person approved were
+/// waived after the approval, and the pull request said so at length.
+#[tokio::test]
+async fn a_quick_item_runs_every_check_the_person_approved() {
+    let h = Host::new().await;
+    let repo = PathBuf::from(&h.repo.path);
+    let log = h.dir.join("suite-runs");
+    std::fs::write(repo.join("kept.txt"), "one\ntwo\nthree\n").unwrap();
+    let suite = format!("echo ran >> '{}'\n", log.display());
+    std::fs::write(repo.join("test.sh"), suite).unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "files"]);
+    *h.agent.builds.lock().unwrap() = Some(Second::None);
+    let item = h
+        .create(
+            "Shout the second line.",
+            json!({"depth": "quick", "autonomy": "ask_every_gate",
+                "config": {"min_free_disk_gb": 0, "max_ram_percent": 100}}),
+        )
+        .await;
+    let id = item["id"].as_str().unwrap().to_string();
+    let open = |item: &Value, kind: &str| {
+        let gates = item["gates"].as_array().unwrap();
+        let mut open = gates.iter().filter(|g| g["status"] == "open");
+        open.find(|g| g["kind"] == kind).cloned()
+    };
+    let asks = h
+        .until(&id, "the plan", |i| open(i, "approve_plan").is_some())
+        .await;
+    let gate = open(&asks, "approve_plan").unwrap();
+    let body = gate["body"].as_str().unwrap();
+    assert!(body.starts_with("1 task and 5 checks are ready."), "{body}");
+    let approach = asks["plan"]["approach"].as_str().unwrap();
+    assert!(
+        approach.starts_with("Spec and Plan are done together"),
+        "{approach}"
+    );
+    assert!(
+        approach.ends_with("Shout the second line of kept.txt."),
+        "{approach}"
+    );
+    let titles = |item: &Value| -> Vec<Value> {
+        let checks = item["checks"].as_array().unwrap();
+        checks.iter().map(|c| c["title"].clone()).collect()
+    };
+    let approved = titles(&asks);
+    assert_eq!(approved[0], "The second line of kept.txt is loud");
+
+    let path = format!("/factory/items/{id}/gates/{}", gate["id"].as_str().unwrap());
+    h.ok(Method::POST, &path, json!({"action": "approve"}))
+        .await;
+    let done = h
+        .until(&id, "the pull request", |i| open(i, "open_pr").is_some())
+        .await;
+    assert_eq!(titles(&done), approved);
+    for check in done["checks"].as_array().unwrap() {
+        assert_eq!(
+            (&check["status"], &check["run_by"]),
+            (&json!("passed"), &json!("otto")),
+            "{check}"
+        );
+    }
+    let said = open(&done, "open_pr").unwrap();
+    assert!(
+        said["body"]
+            .as_str()
+            .unwrap()
+            .starts_with("5 of 5 checks passed"),
+        "{said}"
+    );
+    let ran = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(ran.lines().count(), 1, "the suite ran once");
+
+    let path = format!("/factory/items/{id}/pull-request/preview");
+    let preview = h.ok(Method::GET, &path, Value::Null).await;
+    assert_eq!(
+        preview["body"],
+        "## Why\n\nShout the second line.\n\n\
+         ## What changed\n\n- `kept.txt`: the second line is loud.\n\n\
+         ## How it was tested\n\n\
+         - `grep -qx TWO kept.txt`: The second line of kept.txt is loud\n\
+         - `grep -qx one kept.txt`: The other lines are unchanged\n\
+         - `grep -qx three kept.txt`: The last line is kept\n\
+         - `sh test.sh`: The full test suite passes; The old tests still pass\n"
+    );
 }
 
 /// Under `target/`, since every session may write in the temp folders.

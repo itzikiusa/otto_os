@@ -556,3 +556,135 @@ fn an_item_whose_run_is_gone_settles_where_it_stood() {
         (FactoryState::Failed, "It failed")
     );
 }
+
+/// What a small run left: two checks sharing the suite's command, a script, a
+/// reading, one that does not apply, and a summary for the person.
+fn small_run() -> FlowRunSnapshot {
+    let mut s = snap(RunStatus::Completed);
+    let mut row = |seq: usize, title: &str, kind: CheckKind, command: Option<&str>, status| {
+        let mut c = check(&format!("c{seq}"), status);
+        c.seq = seq;
+        c.title = title.into();
+        c.kind = kind;
+        c.command = command.map(Into::into);
+        s.checks.push(c);
+    };
+    let passed = CheckStatus::Passed;
+    let script = format!("node -e '{}'", "x".repeat(200));
+    row(
+        1,
+        "The full test suite passes",
+        CheckKind::Command,
+        Some("npm test"),
+        passed,
+    );
+    row(
+        2,
+        "The text output is unchanged",
+        CheckKind::Command,
+        Some("npm test"),
+        passed,
+    );
+    row(
+        3,
+        "--json prints one line",
+        CheckKind::Command,
+        Some(&script),
+        passed,
+    );
+    row(4, "The names are clear", CheckKind::Inspect, None, passed);
+    row(
+        5,
+        "A capture shows it",
+        CheckKind::Ui,
+        None,
+        CheckStatus::NotRelevant,
+    );
+    s.run.summary_markdown = Some(
+        "# Summary\n\n## What changed\n\n- `src/cli.js`: takes `--json`.\n\n## Checklist\n\n\
+         14 checks over the cap of 2 were set aside.\n"
+            .into(),
+    );
+    s
+}
+
+#[test]
+fn the_pull_request_body_says_why_what_and_what_really_ran() {
+    let body = crate::mapping::pr_body("Add a --json flag.", &small_run(), &HashMap::new());
+    assert_eq!(
+        body,
+        "## Why\n\nAdd a --json flag.\n\n\
+         ## What changed\n\n- `src/cli.js`: takes `--json`.\n\n\
+         ## How it was tested\n\n\
+         - `npm test`: The full test suite passes; The text output is unchanged\n\
+         - --json prints one line\n\
+         - The names are clear (read through)\n"
+    );
+    // What is open is said, and nothing that did not run is called tested.
+    let mut s = small_run();
+    s.checks[0].status = CheckStatus::Failed;
+    s.checks[1].status = CheckStatus::Pending;
+    s.run.summary_markdown = None;
+    s.run.goal = Some("Counts as JSON.".into());
+    let body = crate::mapping::pr_body(&"long ".repeat(200), &s, &HashMap::new());
+    assert!(body.starts_with("## Why\n\nCounts as JSON.\n"), "{body}");
+    assert!(!body.contains("npm test"), "{body}");
+    assert!(
+        body.ends_with(
+            "## Known issues\n\n- Does not pass yet: The full test suite passes\n\
+             - Not tested: The text output is unchanged\n"
+        ),
+        "{body}"
+    );
+}
+
+#[test]
+fn a_check_that_does_not_apply_is_in_no_count() {
+    let (facts, marks, dismissed) = none();
+    let ship = wanted_gates(&facts, &small_run(), &marks, &dismissed);
+    let gate = ship.iter().find(|g| g.kind == GateKind::OpenPr).unwrap();
+    assert!(
+        gate.body.starts_with("4 of 4 checks passed"),
+        "{}",
+        gate.body
+    );
+    let mut s = small_run();
+    s.run.status = RunStatus::WaitingInput;
+    s.questions = vec![question("q", "Review the checklist, then continue", true)];
+    let plan = wanted_gates(&facts, &s, &marks, &dismissed);
+    let gate = plan
+        .iter()
+        .find(|g| g.kind == GateKind::ApprovePlan)
+        .unwrap();
+    assert!(
+        gate.body.contains("and 4 checks are ready"),
+        "{}",
+        gate.body
+    );
+}
+
+/// The summary is still being written: nothing to ship yet.
+#[test]
+fn the_pull_request_is_offered_only_when_the_run_is_over() {
+    let (facts, marks, dismissed) = none();
+    let mut s = small_run();
+    s.run.status = RunStatus::Running;
+    at_step(&mut s, "final_summary");
+    assert!(wanted_gates(&facts, &s, &marks, &dismissed).is_empty());
+}
+
+#[test]
+fn a_plan_is_shown_whole_and_a_huge_one_ends_on_a_line() {
+    let mut s = snap(RunStatus::WaitingInput);
+    let row = "| `src/cli.js` | parse the flag |\n";
+    let table = row.repeat(300);
+    s.steps[0].output_summary = Some(table.clone());
+    assert_eq!(crate::mapping::plan(&s).approach, Some(table));
+    s.steps[0].output_summary = Some(row.repeat(3_000));
+    let cut = crate::mapping::plan(&s).approach.unwrap();
+    assert!(cut.len() < 66_000);
+    let (kept, note) = cut.rsplit_once("\n\n").unwrap();
+    assert!(kept.ends_with(row.trim_end()), "cut inside a row");
+    let left = 3_000 - kept.lines().count();
+    assert_eq!(note, format!("_Cut here; {left} more lines._"));
+}

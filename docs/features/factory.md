@@ -41,6 +41,10 @@ that does the work.
    - `hands_off` lets the lead answer its own questions.
 
    No autonomy opens a pull request by itself.
+   **Quick** is for a small change: Otto's feature flow then plans in one step
+   (Spec says that Spec and Plan are done together), Verify checks a single
+   task instead of a separate checker after Build, and the summary is short.
+   A step you added or changed in the flow always runs.
 2. **Follow it.** The item shows its stage, state and the one line of what
    is happening now. The detail shows each stage's summary and time, the
    plan and tasks, the changed files with a per-file diff, the checks (with
@@ -50,7 +54,7 @@ that does the work.
 3. **Gates.** When the run needs you, the item turns `needs_you` and
    raises a gate:
    - a blocking question;
-   - plan approval;
+   - plan approval (the checks it counts are exactly the ones that will run);
    - a verified finding that no fixer took (fix it, accept it as a known
      issue, or dismiss it);
    - a check that needs a decision;
@@ -65,10 +69,13 @@ that does the work.
 4. **Steer.** Send directions to the lead at any time while the run is open,
    or pause, resume and stop. A failed item has **Continue**: the failed step
    runs again and finished work is kept. A stopped item cannot be resumed.
-5. **Ship.** "Open pull request…" shows the preview: the repository and the
+5. **Ship.** Once the run has finished, "Open pull request…" shows the
+   preview: the repository and the
    base, the branch, the files, files that mix your own edits with the run's
-   (these block creation), and who will see it. The body lists the request,
-   the checks and the accepted findings as known issues. Nothing is sent
+   (these block creation), and who will see it. The body says why, what
+   changed, how it was tested (only what ran and passed) and the known
+   issues: accepted findings and checks that did not pass or run. Nothing is
+   sent
    until you confirm. You can also finish without a pull request; the
    changes stay on the item's branch.
 6. **Archive.** A done, stopped or failed item can be deleted. This only
@@ -182,14 +189,18 @@ See [api.md § Factory](../contracts/api.md#factory). Live updates come as
 
 - Otto never merges and never deploys; `deploy` is in the stage type but not
   offered.
-- Checks are run by the agents (`run_by: "agent"`). Only when the run's
-  settings turn on daemon-run checks (`checks_run_by_daemon`, off by
-  default) does Otto run command checks itself (`run_by: "otto"`, with the
-  measured duration).
+- Otto runs an item's command checks itself (`run_by: "otto"`, with the
+  measured duration), in a fresh checkout of the work. When that checkout
+  lacks the project's installed packages, the command goes to a verifier
+  agent, which installs them (`run_by: "agent"`). An agent also judges the
+  checks no command can decide. An item that sets `checks_run_by_daemon` to
+  `false` leaves every check to agents.
 - Each item's run works on its own branch, `factory/<key>` (e.g.
   `factory/F-12`), in its own worktree: your checkout is not touched.
 - There are no acceptance criteria, risks or time estimates.
-- Cost is an estimate (tokens × model price) and is shown with "≈".
+- Cost is an estimate and is shown with "≈": each turn's own figure where
+  the agent CLI reports one, else its tokens at the list price of the model
+  that answered (cached tokens at the cache price).
 - A pull request's state is not followed after it opens.
 - A run removed by Settings → Storage leaves a finished item with its last
   summary. An item that was still open settles as stopped and frees its slot.
