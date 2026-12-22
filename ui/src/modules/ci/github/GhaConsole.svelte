@@ -473,7 +473,8 @@
             selWf={wf}
             selRun={view?.run.id ?? null}
             scroll={listScroll}
-            error={status ? statusError : ''}
+            error={statusError}
+            unread={!status}
             {rate}
             menu={paneMenu}
             {rowmenu}
