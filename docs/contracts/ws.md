@@ -2192,8 +2192,11 @@ computer) shows in every other client without a reload.
 - **Sent by the daemon itself**, in the same shape and with no `origin`, when no
   request made the change: `plugin` when a plugin's process exits by itself,
   `settings` after the nightly CLI update records its run, `storage` after a
-  clean-up (asked for or automatic) removed something, and `phone` to the
-  owner when a phone finishes pairing.
+  clean-up (asked for or automatic) removed something, `phone` to the owner
+  when a phone finishes pairing, and `memory` (with its `workspace_id`) when
+  exporting a review's proof pack remembered verified findings: that route
+  names no workspace. After the CLI update `/meta` already has the new
+  versions when `settings` arrives.
 - **Consumers** follow it through `syncResource` / `useResourceSync`
   (`ui/src/lib/resourceSync.ts`): one trailing-debounced refetch per burst,
   only for their workspace (or a workspace-less cue), nothing while the window
