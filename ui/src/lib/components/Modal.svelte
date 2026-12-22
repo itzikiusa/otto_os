@@ -97,11 +97,15 @@
     resize.observe(node);
     const inner = node.firstElementChild;
     if (inner) resize.observe(inner);
+    // An image that arrives late makes the content taller without resizing
+    // either box: the scrollbar's room is always kept.
+    node.addEventListener('load', schedule, true);
     update();
     return {
       destroy() {
         if (raf) cancelAnimationFrame(raf);
         resize.disconnect();
+        node.removeEventListener('load', schedule, true);
       },
     };
   }
