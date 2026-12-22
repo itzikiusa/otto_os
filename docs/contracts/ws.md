@@ -2186,7 +2186,7 @@ computer) shows in every other client without a reload.
   `workflow_trigger`, `scheduled_task`, `agent_room` (rooms and their
   members), `skill` (the `/library` skills, souls,
   context), `vault`, `vault_docs_run` (docs and refine runs; `id` is the
-  vault), `ide_run_config` (environments and run configurations),
+  vault), `ide_run_config` (environments, attached folders and run configurations),
   `ide_toolchain`, `ide_plugin`, `ide_security` (scans and their settings),
   `ide_debug_session` (per user), `thread_flow_preset`, `plugin`, `user`, `api_token`,
   `settings` (`/settings`, import, PR-review, skill-eval), `db_saved_query`,

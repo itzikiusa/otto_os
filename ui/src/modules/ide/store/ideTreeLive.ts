@@ -26,6 +26,9 @@ export interface IdeTreeLiveHost {
 
 /** The daemon drops a lease not re-posted for 3 min. */
 export const LEASE_HEARTBEAT_MS = 60_000;
+/** Poll options of a lease's heartbeat. Out of focus a poller waits four times longer, which
+ *  would outlive the lease, so its pace is fixed. */
+export const LEASE_BEAT = { ms: LEASE_HEARTBEAT_MS, maxMs: LEASE_HEARTBEAT_MS, immediate: false } as const;
 /** Focus / resync re-lists at most this often. */
 const REFRESH_GAP_MS = 2_000;
 /** Recently listed dirs skip the post-lease gap-closing double-fetch. */

@@ -241,11 +241,7 @@ class IdeStore {
 
   private lspTabsMod: typeof import('../../lib/components/cm-ide-lsp') | null = null;
   private syncOpenTabsToLsp(): void {
-    const root = this.target.root;
-    const paths = this.tabs.map((t) => t.path);
-    if (this.lspTabsMod) {
-      this.lspTabsMod.setIdeOpenTabPaths(root, paths);
-    }
+    this.lspTabsMod?.setIdeOpenTabPaths(this.target.root, this.tabs.map((t) => t.path));
   }
   private preloadEditorChunksForFile(filePath: string): void {
     if (typeof window === 'undefined' || !filePath) return;
@@ -390,8 +386,8 @@ class IdeStore {
   setBuildSkipTests(v: boolean): void { this.buildSkipTests = v; this.persistBuildToolPrefs(); }
   setBuildOffline(v: boolean): void { this.buildOffline = v; this.persistBuildToolPrefs(); }
 
-  syncAdditionalRootsFromEnv(envRoots: string[]): void {
-    syncAdditionalRootsFromEnvState(this, envRoots, () => void loadProjMod().then((m) => m.syncCurrentProjectFolders(this)));
+  syncAdditionalRootsFromEnv(envRoots: string[], gone?: string[]): void {
+    syncAdditionalRootsFromEnvState(this, envRoots, () => void loadProjMod().then((m) => m.syncCurrentProjectFolders(this)), gone);
   }
 
   get bottomTab(): IdeBottomTab { return this.activeBottomTab; }
@@ -722,8 +718,11 @@ class IdeStore {
   applyDebugSnapshot(raw: IdeDebugSessionSnapshot, opts: { launched?: boolean; background?: boolean } = {}): void { this.debugHub.apply(raw, opts); }
 
   async debugCommand(action: 'continue' | 'pause' | 'step_over' | 'step_into' | 'step_out' | 'run_to_cursor' | 'select_frame' | 'restart' | 'stop' | 'kill' | 'skip_step', extra: { thread_id?: number; frame_id?: number; path?: string; line?: number } = {}): Promise<void> {
-    const id = this.activeDebug?.id, controller = await loadDebugEnvMod();
-    if (id && id === this.activeDebug?.id) this.debugHub.adopt(id), await controller.sendDebugAction(this, action, extra, (s) => this.applyDebugSnapshot(s));
+    const id = this.activeDebug?.id;
+    const controller = await loadDebugEnvMod();
+    if (!id || id !== this.activeDebug?.id) return;
+    await this.debugHub.adopt(id); // a session from another window first gets this window's breakpoints
+    if (id === this.activeDebug?.id) await controller.sendDebugAction(this, action, extra, (s) => this.applyDebugSnapshot(s));
   }
   stepOver = () => this.debugCommand('step_over');
   stepInto = () => this.debugCommand('step_into');
