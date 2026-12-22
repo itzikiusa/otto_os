@@ -64,16 +64,29 @@ that does the work.
    fails. It opens the item. Pausing or stopping it yourself sends none.
 4. **Steer.** Send directions to the lead at any time while the run is open,
    or pause, resume and stop. A failed item has **Continue**: the failed step
-   runs again and finished work is kept. A stopped item cannot be resumed.
+   runs again and finished work is kept. A stopped item cannot be
+   resumed, but it can **start over**.
 5. **Ship.** "Open pull request…" shows the preview: the repository and the
    base, the branch, the files, files that mix your own edits with the run's
    (these block creation), and who will see it. The body lists the request,
    the checks and the accepted findings as known issues. Nothing is sent
-   until you confirm. You can also finish without a pull request; the
+   until you confirm. When no pull request can be opened (no remote, no Git
+   account), the item says why instead. You can also finish without a pull request; the
    changes stay on the item's branch.
 6. **Archive.** A done, stopped or failed item can be deleted. This only
    archives it: the run, branch and pull request are untouched, and its
    number is never reused.
+
+## Restarts, stops and starting over
+
+- When Otto restarts, an item that was working goes on by itself. Otto leaves
+  it to you, and tells you, when it had asked you something, its own copy of
+  the repository is gone, it works in your own folder, more items are running
+  than the workspace allows, or it was cut short twice within 10 minutes.
+- A **stopped** or **failed** item can **start over**: the same request with a
+  fresh run on a new branch. A failed or paused one can also continue where it
+  stopped.
+- A task that was built again shows which attempt this is and why.
 
 ## When a task needs another file
 
@@ -141,7 +154,7 @@ models per role, the budgets, and how much runs at once:
 - **Items at once** (default 3). Further items wait with their place in the
   queue and start by themselves, oldest first, when an item finishes, stops
   or is paused by a person. An item that a daemon restart paused keeps its
-  slot: resume or stop it. An item that needs you keeps its slot, also while its finished
+  slot until it goes on or you stop it. An item that needs you keeps its slot, also while its finished
   run waits for a pull request: open it or finish without one to free it.
 - **Agents at once** lowers the limit of every flow. A number set on the item
   itself still wins.

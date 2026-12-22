@@ -30,7 +30,14 @@ export function listFactoryItems(
   workspaceId: string,
   q: { state?: 'active' | 'done' | 'all'; limit?: number } = {},
   signal?: AbortSignal,
-): Promise<{ items: FactoryItemSummary[]; running?: number; max_running?: number }> {
+): Promise<{
+  items: FactoryItemSummary[];
+  /** Slots taken = `working` + `waiting_for_you`. */
+  running?: number;
+  max_running?: number;
+  working?: number;
+  waiting_for_you?: number;
+}> {
   const p = new URLSearchParams();
   if (q.state) p.set('state', q.state);
   if (q.limit) p.set('limit', String(q.limit));

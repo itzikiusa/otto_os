@@ -28,6 +28,7 @@ const CONTROL: Record<FactoryControlAction | 'start' | 'continue', { verb: strin
   continue: { verb: 'continue', done: 'Continuing' },
   queue: { verb: 'queue', done: 'In the queue:', next: 'It starts by itself when a slot is free.' },
   run_next: { verb: 'move', done: 'Next to run:', next: 'It takes the next free slot.' },
+  start_over: { verb: 'start over', done: 'Started over:' },
   hold: { verb: 'hold', done: 'On hold:', next: 'It waits until you start it or put it back in the queue.' },
 };
 

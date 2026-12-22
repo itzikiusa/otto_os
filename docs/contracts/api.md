@@ -8552,17 +8552,17 @@ agent's or MCP credential, which could otherwise approve its own work).
 
 | Method | Path relative to `/api/v1` | Request and response |
 |---|---|---|
-| GET | `/workspaces/{wid}/factory/items` | Optional `state=active\|done\|all` (default `all`) and `limit` (default 200, max 500). Returns `{items: FactoryItemSummary[], running, max_running}` (the items that hold a slot now, which "start now" may take over the limit, and the limit): active items first, then items finished within the last 7 days, each group newest change first. |
+| GET | `/workspaces/{wid}/factory/items` | Optional `state=active\|done\|all` (default `all`) and `limit` (default 200, max 500). Returns `{items: FactoryItemSummary[], running, max_running, working, waiting_for_you}` (`running` = the slots taken = `working` + `waiting_for_you`, the items that need their person or that a restart or a limit paused) (the items that hold a slot now, which "start now" may take over the limit, and the limit): active items first, then items finished within the last 7 days, each group newest change first. |
 | POST | `/workspaces/{wid}/factory/items` | `CreateFactoryItemReq`: `request`, `repo_id` **or** `path` (see [Where an item works](#where-an-item-works)), and optionally `title`, `kind`, `depth`, `autonomy`, `base_branch`, `source`, `provider`, `model`, `start` and the set-up `flow_id`, `config`, `skills`, `links`, `instructions`, `attachments` (see [Flow and configuration](#an-items-flow-and-configuration)). The item starts, or waits in the [start queue](#the-start-queue), unless `start: false`. If the run cannot start, the item is stored as `failed` with `error` set; it can be changed and tried again. Body limit 28 MiB. Returns `201` and `FactoryItemDetail`. |
 | POST | `/workspaces/{wid}/factory/preview` | Workspace Editor. A create body; `request` may be empty and the place left out. Returns `FactoryPreview` `{flow, config, steps, team, limits, starts: "now"\|"queued", queue_reason, running, max_running, warnings}` and creates nothing. It resolves the configuration with the function the start uses, so `config` is what would run. `team` lists the roles the enabled steps use, with `source: "item"\|"flow"\|"workspace"\|"default"`; `limits.reasons` says why fewer agents would work at once than `parallel_agents`; `limits.worktrees` is 0 outside Git. |
 | GET | `/workspaces/{wid}/factory/repos` | Optional `q` (name or path, ignoring case) and `limit` (default 200, max 1000). Returns `{repos: FactoryRepo[], scanning, truncated, roots, not_searched}`; see [the picker](#where-an-item-works). |
 | GET | `/workspaces/{wid}/factory/branches` | `path`: a folder on this Mac. Returns `BranchInfo[]` (the rows of `/repos/{id}/branches`, at most 2000) of the repository that holds it, without registering it. For an Editor, with the folder rules of a create and a preview (`403` with the reason for a folder with secrets, `400` for one that is missing or not in Git). Reads only: no fetch, no hooks. |
-| GET | `/workspaces/{wid}/factory/settings` | Returns `{settings, defaults, limits}`. `limits` is what is in force now (`running_items`, `max_running_items`, `queued_items`, `open_agents`, `max_linked_open`, `heavy_slots`, `free_disk_gb`, `min_free_disk_gb`, `ram_percent`), null where unknown. |
+| GET | `/workspaces/{wid}/factory/settings` | Returns `{settings, defaults, limits, flow_roles}`. `flow_roles` is what each role runs with when `settings.roles` names nothing for it: `[{role, label, varies, flows: [{flow_id, flow_name, kinds, provider, provider_name, model, model_label, effort}]}]` over the flows of the four kinds (`varies`: they do not agree). `limits` is what is in force now (`running_items`, `max_running_items`, `queued_items`, `open_agents`, `max_linked_open`, `heavy_slots`, `free_disk_gb`, `min_free_disk_gb`, `ram_percent`), null where unknown. |
 | PUT | `/workspaces/{wid}/factory/settings` | Workspace Editor and a signed-in person (`403` for an agent's or MCP credential). A whole `FactorySettings`; a missing field gets its default. `400` for a value out of range, an unknown role or flow, or a folder that cannot be searched. Returns the same as GET, fills free slots, and sends `resource_changed` (kind `factory_settings`). |
 | GET | `/workspaces/{wid}/factory/runs` | Returns `{runs: [{run_id, title, flow_name, status, created_at, finished_at, root_session_id}]}`: the workspace's flow runs that no Factory item stands for, newest first, at most 200. |
 | GET | `/factory/items/{id}` | Returns `FactoryItemDetail`. |
 | PATCH | `/factory/items/{id}` | `{title?, kind?, autonomy?, depth?, flow_id?, config?, skills?, links?, instructions?, attachments?}`; `null` clears a set-up field. The title can always change. `kind` and `autonomy` of a started item are stored only: its run keeps its settings. `depth` and the set-up need an item without a run: one that waits, or whose start failed (`409` otherwise). An agent's credential cannot change how a person's item runs (`403`). Whoever changes what runs is who the run [starts for](#the-start-queue). Returns `FactoryItemDetail`. |
-| POST | `/factory/items/{id}/control` | `{action: "queue"\|"run_next"\|"hold"\|"pause"\|"resume"\|"stop"\|"retry", reason?}`. On an item without a run (it waits, or its start failed), `resume`/`retry` start it now (ignoring the workspace's limit), `queue` puts it at the end of the start queue and `run_next` at its front (one that is in the queue already keeps who it starts for); `hold` takes one that waits out of the queue until `queue`, `run_next` or a start, and `stop` stops it. While the daemon is still starting, a start waits up to 20 s for its recovery, then answers `409`. When the item's run was removed by Settings → Storage, `stop` does nothing and the others are `409`. Otherwise these map to the run's Pause / Resume / Cancel / Resume, and `queue`, `run_next` and `hold` are a `409`. Returns `FactoryItemDetail`; `409` when the run refuses. |
+| POST | `/factory/items/{id}/control` | `{action: "queue"\|"run_next"\|"hold"\|"pause"\|"resume"\|"stop"\|"retry"\|"start_over", reason?}`. `start_over` puts a `stopped` or `failed` item (`409` for another) in the start queue as if it had never run: same request, set-up and files, a new run on a branch of its own, starting for the caller; the old run stays under `/factory/runs`. The files added to an item are kept until it is done or deleted. On an item without a run (it waits, or its start failed), `resume`/`retry` start it now (ignoring the workspace's limit), `queue` puts it at the end of the start queue and `run_next` at its front (one that is in the queue already keeps who it starts for); `hold` takes one that waits out of the queue until `queue`, `run_next` or a start, and `stop` stops it. While the daemon is still starting, a start waits up to 20 s for its recovery, then answers `409`. When the item's run was removed by Settings → Storage, `stop` does nothing and the others are `409`. Otherwise the rest map to the run's Pause / Resume / Cancel / Resume, and `queue`, `run_next` and `hold` are a `409`. Returns `FactoryItemDetail`; `409` when the run refuses. |
 | POST | `/factory/items/{id}/gates/{gate_id}` | `{action, answer?, note?}`. `action` is one of the gate's `actions[].id`; an action with `needs_answer` requires `answer` or `note`. The gate is claimed before the effect runs: of two concurrent resolves one runs the effect and the other gets `409`; an effect that fails reopens the gate (unless a newer open gate of its key exists). Calls the matching Thread Flows operation (see below). Returns `FactoryItemDetail`; `409` when the gate is already closed; `400` for an action the gate does not offer. |
 | POST | `/factory/items/{id}/directions` | `{message, rethink?}`. Proxies the run's directions. Returns `FactoryItemDetail`; `409` before the run starts or after it settles. |
 | GET | `/factory/items/{id}/diff` | Optional `path`. Returns `{base, files: FactoryFileChange[], missing, patch?}`. For a run on its own branch `files` is everything on that branch, from the run's starting tree to its recorded end tree, or to the branch itself while the run has none (it works, failed or was stopped); the person's checkout is never read. For a run in the checkout it is what the run's integrations wrote. A renamed file is a deleted and an added one. `missing` (also in `FactoryItemDetail.changes`) says why there is no list, else `null`; asking for a `path` is then a `409`. `patch` is that file's unified diff, only for a `path` in `files` (`404` otherwise; no other path is read). |
@@ -8692,7 +8692,21 @@ flow was deleted), `config` (the run's once started, else what would run now;
 null when that does not resolve), `config_changes` (the keys the item set),
 `skills`, `links`, `instructions`, `folder` and `attachments` `{name, mime,
 bytes}[]`. A summary carries `flow_name`, `position`,
-`queue_reason` and `held`.
+`queue_reason` and `held`, and:
+
+- `paused_by`: `restart` (Otto restarted and did not carry it on by itself),
+  `limit` (a provider limit or a budget), `person`, `problem` (the run parked
+  itself; `now` says why); null when it is not paused. `restart` and `limit`
+  wait for the person like `needs_you`;
+- `can_continue` (`resume` or `retry` goes on where it stopped) and
+  `can_start_over`.
+
+A detail's `pull_request` is `{can_open, reason}`: `reason` says why not (not
+in Git, no remote named `origin`, not registered, no Git account for its
+provider, not finished, open already). `stage_info[]` and `plan.tasks[]` carry
+`attempt` (1 = the first try, 0 = not started) and `retry_reason`, why the
+last try was needed. A check's `judged` is true when an agent decided it by
+reading: no command ran, and the pull request says so.
 
 ### The start queue
 
@@ -8702,13 +8716,19 @@ without `start: false` starts when a slot is free, otherwise it stays
 itself, oldest first:
 
 - a slot is held from the start until the item settles, stops or is paused by
-  a person. One a daemon restart paused keeps its slot until somebody resumes
-  or stops it, so waiting items do not overtake it. `needs_you` and
+  a person. One a daemon restart paused keeps its slot until it is resumed
+  or stopped, so waiting items do not overtake it. `needs_you` and
   `waiting` keep it, also while a finished run waits for its
   pull request;
 - the queue moves when a slot frees, when the settings change and when the
   daemon starts, after its recovery. An item whose start a restart cut short
   goes back to its place. Until then `queue_reason` is "Otto is starting";
+- a run that was working when the daemon stopped is resumed at the next start,
+  once, before the queue opens. A person has to do it (`paused_by: restart`,
+  with the reason in the log) when it had asked something, its worktree is
+  gone, it writes in the person's own folder, more items hold a slot than
+  `max_running_items`, who it runs for lost the workspace or the Agents grant,
+  or it was already carried on in the last 10 minutes;
 - a run removed by Settings → Storage frees the slot: its item settles as
   `stopped`, or `done` when it was finished without a pull request;
 - an item is claimed in the database before it starts, so it starts once. If
@@ -8738,7 +8758,7 @@ over about 0.4 s.
 
 **Notices.** The item's creator, and nobody else, gets a
 [notification](#notifications-notification-center) when the item starts to need them (`needs_you`
-or `waiting`, or paused by a daemon restart) and when it fails, its start
+or `waiting`, or paused by a daemon restart that did not carry it on) and when it fails, its start
 included. So does the person who started a flow run that no item stands for,
 when it waits for an answer or fails. There is one notice per item or run
 (`source_key` `factory:item:<id>` / `factory:run:<id>`), with an `open_route`
@@ -8752,14 +8772,14 @@ raised, and what its actions do:
 
 | `kind` | Raised when | `actions[].id` → effect |
 |---|---|---|
-| `question` | a blocking question of the run is open | `option:<n>` / `answer` → answer it; `skip` → dismiss it (the agent decides) |
+| `question` | a blocking question of the run is open | `option:<n>` / `answer` → answer it; `skip` → dismiss it (the agent decides); `stop` |
 | `approve_plan` | autonomy `ask_every_gate` paused the run after planning | `approve` → continue; `change` → send the note as a direction, then continue; `stop` |
 | `finding` | a verified finding has no fixer and review has stopped working on it | `fix` (only while the run is open) → direct the lead; `accept` → stored `accepted`, listed under Known issues in the PR body; `dismiss` → stored `dismissed` (and refuted in an open run) |
 | `check_decision` | a check needs a decision | `fix` / `skip` / `not_relevant` → the check decision |
 | `resume` | the run is paused (by a person, a daemon restart, or a rethink) | `resume`, `stop` |
 | `limit` | the run is paused at a provider rate or usage limit (`state` is `waiting`) | `resume`, `stop` |
-| `conflict` | the run failed on a conflict | `retry`, `stop` |
-| `open_pr` | the run completed with nothing else open and no PR | `open_pr` → `400`: use the preview route, then confirm; `finish` → done without a PR |
+| `conflict` | the run failed because a merge did not go through | `retry`, `stop` |
+| `open_pr` | the run completed with nothing else open and no PR | `open_pr` → `400`: use the preview route, then confirm; `finish` → done without a PR. Only `finish`, with the reason in `body`, when no pull request can be opened |
 
 A record gate (`question`, `approve_plan`, `finding`, `check_decision`) is
 never raised again after it is resolved. A condition gate is raised again

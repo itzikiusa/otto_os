@@ -86,6 +86,15 @@ export interface FactoryItemSummary {
   queue_reason?: string | null;
   /** Queued but not in the start queue: a person starts, queues or runs it next. */
   held?: boolean;
+  /** Why it is paused: `restart` = Otto restarted and could not carry it on by
+   *  itself, `limit` = a provider limit or a budget, `person` = somebody
+   *  paused it, `problem` = the run parked itself (`now` says why). `restart`
+   *  and `limit` count like `needs_you`. null = not paused. */
+  paused_by?: 'restart' | 'limit' | 'person' | 'problem' | null;
+  /** `resume` (paused) or `retry` (failed) goes on where it stopped. */
+  can_continue?: boolean;
+  /** `start_over` starts it again from its request with a fresh run. */
+  can_start_over?: boolean;
 }
 
 /** A partial flow config an item sets over its flow (unknown keys are refused).
@@ -181,6 +190,9 @@ export interface FactoryItemDetail extends FactoryItemSummary {
   attachments?: { name: string | null; mime: string; bytes: number }[];
   /** Who named `base_branch`, which the run is then built from; null = nobody: it is what was checked out. */
   base_from?: 'item' | 'workspace' | null;
+  /** Whether a pull request can be opened now and, when not, why (no remote,
+   *  no account, not in Git, not finished, open already). */
+  pull_request?: { can_open: boolean; reason: string | null };
 }
 
 export interface FactoryFlowRef {
@@ -200,6 +212,10 @@ export interface FactoryStageInfo {
   active_secs: number;
   /** One or two sentences the stage produced. */
   summary: string | null;
+  /** 1 = the first try, 0 = not started. */
+  attempt?: number;
+  /** Why the last try was needed; null while `attempt` is at most 1. */
+  retry_reason?: string | null;
 }
 
 export type FactoryGateKind = 'question' | 'approve_plan' | 'finding' | 'check_decision' | 'open_pr' | 'resume' | 'conflict' | 'limit';
@@ -252,6 +268,10 @@ export interface FactoryTask {
   provider: string | null;
   /** `skipped`: the run left it out (a follow-up made it moot, or a stop). */
   status: 'pending' | 'running' | 'done' | 'failed' | 'blocked' | 'skipped';
+  /** Times an agent built it (1 = the first try, 0 = not started). */
+  attempt?: number;
+  /** Why it was built again the last time. */
+  retry_reason?: string | null;
 }
 export interface FactoryFileChange {
   path: string;
@@ -269,6 +289,8 @@ export interface FactoryCheck {
   command: string | null;
   status: 'pending' | 'running' | 'passed' | 'failed' | 'blocked' | 'waived';
   run_by: 'agent' | 'otto' | null;
+  /** An agent judged it by reading: no command ran, nobody observed one. */
+  judged?: boolean;
   exit_code: number | null;
   duration_secs: number | null;
   output_tail: string | null;
@@ -360,7 +382,7 @@ export interface FactoryPrPreview {
 /** On an item without a run: `resume` (or `retry`) = start now, over the running
  *  limit; `queue` = to the end of the start queue; `run_next` = to its front,
  *  held or not; `hold` = out of it. */
-export type FactoryControlAction = 'pause' | 'resume' | 'stop' | 'retry' | 'queue' | 'run_next' | 'hold';
+export type FactoryControlAction = 'pause' | 'resume' | 'stop' | 'retry' | 'queue' | 'run_next' | 'hold' | 'start_over';
 export interface FactoryControlReq {
   action: FactoryControlAction;
   reason?: string;
@@ -495,6 +517,20 @@ export interface FactorySettingsResp {
   settings: FactorySettings;
   defaults: FactorySettings;
   limits: FactoryLimitsNow;
+  /** What each role runs with when the workspace names nothing for it. */
+  flow_roles?: FactoryFlowRole[];
+}
+export interface FactoryFlowRole {
+  role: FlowRole;
+  label: string;
+  /** The flows of the four kinds do not agree. */
+  varies: boolean;
+  /** One entry per flow that uses the role. */
+  flows: {
+    flow_id: string; flow_name: string; kinds: FactoryKind[];
+    provider: string; provider_name: string;
+    model: string | null; model_label: string | null; effort: string | null;
+  }[];
 }
 
 // ── Flow runs Factory did not start ──────────────────────────────────────
