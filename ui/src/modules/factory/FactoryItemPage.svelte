@@ -16,7 +16,7 @@
   import GateCard from '../../lib/components/run/GateCard.svelte';
   import ResultSummary from '../../lib/components/run/ResultSummary.svelte';
   import { reportMarkdown, type RunGate, type RunStageRow } from '../../lib/components/run/runFormat';
-  import { firstLine, plainText } from '../../lib/plainText';
+  import { firstLine, leadLine, plainText } from '../../lib/plainText';
   import { shortenHomePath } from '../../lib/homePath';
   import { auth } from '../../lib/stores/auth.svelte';
   import Markdown from '../agents/conversation/Markdown.svelte'; // ui-guards: allow — shared chat markdown
@@ -161,7 +161,7 @@
           const early = stage === 'verify' && w.word === 'Not started' ? earlyResults(d.checks) : null;
           return {
             id: stage, label: STAGE_LABEL[stage], word: early ? (isFinished(d.state) ? 'Not finished' : 'Started') : w.word, tone: w.tone, glyph: early ? 'queued' : w.glyph, meta: secs > 0 ? formatDuration(secs) : null,
-            summary: again ? attemptLine(again) : (early ?? (info?.summary ? plainText(info.summary) : null)),
+            summary: again ? attemptLine(again) : (early ?? (info?.summary ? leadLine(info.summary) : null)),
           };
         })
       : [],
@@ -171,7 +171,7 @@
     const row = { id: 'result', label: 'Result' };
     if (d.result.outcome === 'failed') return [{ ...row, word: 'Failed', tone: 'danger', glyph: 'failed', summary: d.error || firstLine(plainText(reportMarkdown(d.result.summary))) }];
     if (d.result.outcome === 'stopped') return [{ ...row, word: 'Stopped', tone: '', glyph: 'idle', summary: stopped }];
-    return [{ ...row, word: 'Finished', tone: 'success', glyph: 'success', summary: plainText(reportMarkdown(d.result.summary)) }];
+    return [{ ...row, word: isFinished(d.state) ? 'Finished' : 'Ready', tone: 'success', glyph: 'success', summary: leadLine(reportMarkdown(d.result.summary)) }];
   });
   /** "Attempt 3 of 4, because …", with what it cost so far, on the stage it is in. */
   const again = $derived(d && !isFinished(d.state) && view === d.stage ? stageAttempt(run, d, d.stage) : null);
@@ -275,7 +275,7 @@
                 {#if !d.flow_run_id && canEdit && d.state !== 'stopped'}<button type="button" class="btn small" onclick={() => go('setup')}>Change the set-up</button>{/if}
               {/snippet}
               {#snippet report(md: string)}<Markdown {md} small emoji={false} />{/snippet}
-              <ResultSummary result={d.result.outcome === 'stopped' ? { ...d.result, summary: leftBehind } : d.result} error={stopped ?? d.error} actions={next.length ? retryActions : undefined} {report}>
+              <ResultSummary waiting={!isFinished(d.state)} result={d.result.outcome === 'stopped' ? { ...d.result, summary: leftBehind } : d.result} error={stopped ?? d.error} actions={next.length ? retryActions : undefined} {report}>
                 {#snippet links()}
                   {#if d.pr}<button type="button" class="btn small" onclick={() => d.pr && void openExternal(d.pr.url)}>Open pull request #{d.pr.number}</button>{/if}
                   {#if d.changes.files.length}<button type="button" class="btn small ghost" onclick={() => go('build')}>See the change</button>{/if}

@@ -905,7 +905,8 @@ test.describe('Desktop IDE Security & UX persistence', () => {
     await panel.getByRole('button', { name: 'Retry', exact: true }).click();
     const reviews = panel.getByTestId('ide-security-reviews');
     await reviews.locator('summary').click();
-    await expect(reviews.getByRole('button', { name: /Prior review/ })).toBeDisabled();
+    // A review without a lead thread opens too: Factory shows the run itself.
+    await expect(reviews.getByRole('button', { name: /Prior review/ })).toBeEnabled();
     await panel.locator('.sec-scope-summary').click();
     await expect(panel.getByText('Running app (DAST)')).toBeVisible();
     await expect(panel.getByText('Edge / CDN')).toBeVisible();

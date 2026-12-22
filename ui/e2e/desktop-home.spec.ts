@@ -301,6 +301,10 @@ test('zooming a loaded widget reuses it: no second mount, no new request', async
   });
   await home.locator('.view:not([hidden]) .quick-chip', { hasText: 'Agents' }).click();
   await expect(home.locator('section.hbox[data-kind="sessions"]')).toBeVisible();
+  // Today sits above the widgets and gets shorter once loaded: a click in that
+  // moment lands beside the button.
+  await expect(home.getByRole('region', { name: 'Working', exact: true })).toBeVisible();
+  await expect(home.getByRole('region', { name: 'Today', exact: true }).locator('.ls-loading')).toHaveCount(0);
   await home.getByRole('button', { name: 'Add widget' }).click();
   await page.getByRole('dialog').locator('.kind', { hasText: 'Insights' }).click();
   const box = home.locator('section.hbox[data-kind="insights"]');

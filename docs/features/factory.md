@@ -113,7 +113,7 @@ allow the change, have the task built again without it, or stop the item.
 - **A repository of the workspace**, wherever its folder is.
 - **Any other repository on this Mac.** The picker lists those of your other
   workspaces and the Git folders it finds in your home folder, the folders of
-  your workspaces and beside repositories Otto knows, three levels deep. It
+  your workspaces and beside repositories Otto knows, five levels deep. It
   does not open Desktop, Documents, Downloads, Movies, Music, Pictures,
   Public, iCloud or other volumes, which macOS asks you about: add one of
   those in Settings to search it. Search takes words in any order

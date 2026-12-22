@@ -97,10 +97,10 @@ struct Pending {
     dirs: HashSet<PathBuf>,
     /// A dropped-events rescan: every watched folder may be stale.
     all: bool,
-    /// Deduplicated paths queued for debounced file-index invalidation.
+    /// Deduplicated paths queued for debounced file-index and dir-listing
+    /// invalidation. A plain content write counts: a listing carries each
+    /// file's size and mtime, and the editor's "changed on disk" check trusts them.
     index_paths: HashSet<PathBuf>,
-    /// Deduplicated paths queued for debounced dir-listing invalidation (entry create/remove/rename only).
-    listing_paths: HashSet<PathBuf>,
     /// True when rescan/overflow requires full root cache invalidation.
     invalidate_all: bool,
     scheduled: bool,
@@ -400,7 +400,6 @@ fn arm(root: &Path, inner: Weak<Mutex<Inner>>) -> Option<RootWatch> {
         if rescan || ev.paths.is_empty() {
             p.invalidate_all = true;
             p.index_paths.clear();
-            p.listing_paths.clear();
         } else if !p.invalidate_all {
             for path in &ev.paths {
                 if is_noisy_watch_path(path, &cb.root) {
@@ -409,13 +408,9 @@ fn arm(root: &Path, inner: Weak<Mutex<Inner>>) -> Option<RootWatch> {
                 if p.index_paths.len() >= MAX_PENDING_INVALIDATE_PATHS {
                     p.invalidate_all = true;
                     p.index_paths.clear();
-                    p.listing_paths.clear();
                     break;
                 }
                 p.index_paths.insert(path.clone());
-                if is_listing {
-                    p.listing_paths.insert(path.clone());
-                }
             }
         }
         p.all |= rescan;
@@ -447,7 +442,7 @@ async fn flush_later(inner: Weak<Mutex<Inner>>, shared: Arc<RootShared>) {
     tokio::time::sleep(wait).await;
     // Taken and unscheduled together: a change landing after this schedules
     // the next flush instead of being swallowed.
-    let (dirs, all, invalidate_all, listing_paths, index_paths) = {
+    let (dirs, all, invalidate_all, index_paths) = {
         let mut p = lock(&shared.pending);
         p.scheduled = false;
         p.last_flush = Some(Instant::now());
@@ -455,19 +450,18 @@ async fn flush_later(inner: Weak<Mutex<Inner>>, shared: Arc<RootShared>) {
             std::mem::take(&mut p.dirs),
             std::mem::take(&mut p.all),
             std::mem::take(&mut p.invalidate_all),
-            std::mem::take(&mut p.listing_paths),
             std::mem::take(&mut p.index_paths),
         )
     };
-    if invalidate_all || !index_paths.is_empty() || !listing_paths.is_empty() {
+    if invalidate_all || !index_paths.is_empty() {
         let root_clone = shared.root.clone();
         let _ = tokio::task::spawn_blocking(move || {
             if invalidate_all {
                 crate::target::invalidate_dir_listing_cache_for(&root_clone);
                 crate::target::invalidate_file_index_cache(&root_clone);
             } else {
-                for lp in &listing_paths {
-                    crate::target::invalidate_dir_listing_cache_for(lp);
+                for path in &index_paths {
+                    crate::target::invalidate_dir_listing_cache_for(path);
                 }
                 let batch: Vec<PathBuf> = index_paths.into_iter().collect();
                 crate::target::invalidate_file_index_cache_batch(&batch);

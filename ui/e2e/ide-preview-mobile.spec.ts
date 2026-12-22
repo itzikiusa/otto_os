@@ -18,6 +18,10 @@ async function openReadmeByTap(page: Page): Promise<void> {
   await page.waitForFunction(() => document.querySelector('[data-testid="ide-tabs-strip"] .ide-tab.active') || document.querySelector('[data-testid="ide-project-tree"] button.tree-item'));
   if (!((await active.count()) && (await active.textContent())?.includes('README.md'))) {
     await idePane(page, 'files');
+    // A project's root starts folded.
+    const root = page.getByTestId('ide-project-tree').getByTestId('ide-tree-root-node').getByRole('treeitem');
+    await expect(root).toBeVisible();
+    if ((await root.getAttribute('aria-expanded')) !== 'true') await root.click();
     const file = treeFile(page, 'README.md');
     await expect(file).toBeVisible({ timeout: 15_000 });
     await file.click(); // one tap opens it

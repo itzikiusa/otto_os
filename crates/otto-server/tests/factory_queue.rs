@@ -1054,6 +1054,8 @@ async fn a_folder_outside_git_runs_in_place_and_says_so() {
     assert!(gate["body"].as_str().unwrap().contains("no repository"));
     assert_eq!(gate["actions"].as_array().unwrap().len(), 1);
     assert_eq!(gate["actions"][0]["id"], "finish");
+    let hint = gate["actions"][0]["effect"].as_str().unwrap();
+    assert!(hint.ends_with("the changes are in your folder"), "{hint}");
     let preview = h
         .ok(
             Method::GET,
@@ -2253,31 +2255,39 @@ async fn a_flow_run_without_an_item_tells_who_started_it() {
         let run = run["run"]["id"].as_str().or(run["id"].as_str());
         run.expect("a run id").to_string()
     };
-    let settle = || tokio::time::sleep(Duration::from_millis(1500));
+    // Waits for the notices themselves: a busy machine takes its time.
+    let expect = async |want: &[(String, String, bool)]| {
+        let mut got = notices().await;
+        for _ in 0..300 {
+            if got == want {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            got = notices().await;
+        }
+        assert_eq!(got, want);
+    };
     set(&h.agent.asks, true);
     let asks = start("asks").await;
     h.agent.permits.add_permits(1);
-    settle().await;
     let route = format!("factory/run/{asks}");
     let told = |read| ("Flow run “asks” needs you".to_string(), route.clone(), read);
-    assert_eq!(notices().await, [told(false)]);
+    expect(&[told(false)]).await;
     set(&h.agent.broken, true);
     let breaks = start("breaks").await;
-    settle().await;
     let broke = (
         "Flow run “breaks” failed".to_string(),
         format!("factory/run/{breaks}"),
         false,
     );
-    assert_eq!(notices().await, [told(false), broke.clone()]);
+    expect(&[told(false), broke.clone()]).await;
     // Cancelled by a person: it needs nobody any more.
     let path = format!("/thread-flows/{asks}/control");
     let (status, said) = h
         .send(&editor, Method::POST, &path, json!({"action": "cancel"}))
         .await;
     assert_eq!(status, 200, "{said}");
-    settle().await;
-    assert_eq!(notices().await, [told(true), broke]);
+    expect(&[told(true), broke]).await;
 }
 
 #[tokio::test]

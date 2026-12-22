@@ -145,6 +145,20 @@ test('240 repositories: groups, server search, keyboard, same names told apart, 
   await expect(page.getByLabel('What should change?')).toHaveValue('');
 });
 
+test('repositories that never loaded are not called the last good load; Retry reads them', async ({ page }) => {
+  const m = await setup(page);
+  m.failRepos = true;
+  await openNew(page);
+  await page.getByTestId('factory-repo').click();
+  const list = page.getByTestId('factory-repo-list');
+  await expect(list.getByRole('alert')).toContainText('Couldn’t load the list', { timeout: 15_000 });
+  await expect(list).not.toContainText('last good load');
+  await expect(list.getByRole('option')).toHaveCount(0);
+  m.failRepos = false;
+  await list.getByRole('button', { name: 'Retry' }).click();
+  await expect(list.getByRole('option')).toHaveCount(240);
+});
+
 test('the plan is always on screen; a customised value is marked, reset, and sent', async ({ page }) => {
   const m = await setup(page);
   await openNew(page);

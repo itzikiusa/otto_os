@@ -225,7 +225,14 @@ test('a long approval wraps beside Copy and keeps the decision reachable', async
   await expect(dock.getByTestId('approval-folder')).toContainText('/Users/dev/project');
   const copy = dock.getByRole('button', { name: 'Copy command' });
   await expectFullyInViewport(page, copy, 'Copy command');
-  expect(await onTop(copy)).toBe(true);
+  // A notice that arrives now stays clear of the request (it glides into place).
+  await page.evaluate(async () => {
+    const path = '/src/lib/toast.svelte.ts';
+    const { toasts } = await import(/* @vite-ignore */ path);
+    toasts.info('Branch pushed', 'A notice while an approval waits.');
+  });
+  await expect(page.locator('.toast', { hasText: 'Branch pushed' })).toBeVisible();
+  await expect.poll(() => onTop(copy), { message: 'Copy is not covered' }).toBe(true);
   expect(await onTop(dock.getByTestId('runtime-dock-accept'))).toBe(true);
   await expectNoHorizontalOverflow(page);
 });

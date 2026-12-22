@@ -1122,7 +1122,7 @@ impl Stage<'_> {
                         }
                     }
                     let mut tasks = Vec::new();
-                    for ((owner, files), ids) in groups {
+                    for ((owner, _), ids) in groups {
                         let description = ids
                             .iter()
                             .filter_map(|id| snap.checks.iter().find(|c| &c.id == id))

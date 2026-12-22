@@ -163,7 +163,7 @@ async fn plan(ctx: &dyn FlowsCtx, user: &User, id: &str, req: &FlowPullRequestRe
     let target = given(&req.target_branch)
         .or_else(|| found.as_ref().map(|r| r.default_branch.clone()))
         .unwrap_or_else(|| "main".into());
-    let title = given(&req.title).unwrap_or_else(|| snap.run.title.clone());
+    let title = given(&req.title).unwrap_or_else(|| headline(&snap.run.title));
     let ahead = ahead(&root, &target).await;
     let head = String::from_utf8_lossy(&git(&root, &["rev-parse", "HEAD"]).await?)
         .trim()
@@ -405,6 +405,16 @@ async fn ahead(root: &Path, target: &str) -> Option<Vec<String>> {
     None
 }
 
+/// A run's title as a pull request's: a request is a sentence, a title has no
+/// full stop.
+fn headline(title: &str) -> String {
+    let t = title.trim_end();
+    match t.strip_suffix('.') {
+        Some(cut) if !cut.ends_with('.') => cut.to_string(),
+        _ => t.to_string(),
+    }
+}
+
 /// `flow/<title slug>-<run id tail>`.
 fn branch_name(run: &ThreadFlowRun) -> String {
     let mut slug = String::new();
@@ -495,7 +505,7 @@ async fn branch_plan(
     let target = given(&req.target_branch)
         .or_else(|| found.as_ref().map(|r| r.default_branch.clone()))
         .unwrap_or_else(|| "main".into());
-    let title = given(&req.title).unwrap_or_else(|| run.title.clone());
+    let title = given(&req.title).unwrap_or_else(|| headline(&run.title));
     let ahead = ahead_of(&root, &target, &head).await;
     let preview = FlowPullRequestPreview {
         repo: rel.to_string(),
@@ -543,4 +553,16 @@ async fn ahead_of(root: &Path, target: &str, tip: &str) -> Option<Vec<String>> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod headline_tests {
+    use super::headline;
+
+    #[test]
+    fn a_title_loses_its_full_stop_and_nothing_else() {
+        assert_eq!(headline("Add a --json flag. "), "Add a --json flag");
+        assert_eq!(headline("Wait for it..."), "Wait for it...");
+        assert_eq!(headline("Is it done?"), "Is it done?");
+    }
 }

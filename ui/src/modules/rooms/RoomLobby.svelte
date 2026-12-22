@@ -114,7 +114,7 @@
 </script>
 <div class="rooms-page">
   <PageHeader title="Rooms" subtitle="Work together in a session">
-    {#snippet actions()}<button class="btn small" onclick={() => router.go('rooms/recaps')}>Recap archives</button>{#if auth.isRoot}<button class="btn small" onclick={() => settingsOpen = true}>Connection settings…</button>{/if}<button class="btn small" class:primary={rooms.length > 0} onclick={() => joinOpen = true}>Join room…</button>{/snippet}
+    {#snippet actions()}<button class="btn small" onclick={() => router.go('rooms/recaps')}>Recap archives</button>{#if auth.isRoot}<button class="btn small" onclick={() => settingsOpen = true}>Connection settings…</button>{/if}<button class="btn small" class:primary={rooms.length > 0} data-keep onclick={() => joinOpen = true}>Join room…</button>{/snippet}
   </PageHeader>
   <PageBody>
     <LoadState what="rooms" variant="page" {loading} {error} empty={!rooms.length} onretry={load}>

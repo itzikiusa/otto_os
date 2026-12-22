@@ -32,9 +32,15 @@ fn tree() -> (tempfile::TempDir, PathBuf) {
 }
 
 #[test]
-fn finds_work_trees_to_depth_three_and_skips_the_noise() {
+fn finds_work_trees_to_depth_five_and_skips_the_noise() {
     let (_dir, root) = tree();
-    for path in ["a", "org/b", "org/team/c", "org/team/more/too-deep"] {
+    for path in [
+        "a",
+        "org/b",
+        "org/team/c",
+        "org/team/x/y/d",
+        "org/team/x/y/z/too-deep",
+    ] {
         repo(&root.join(path));
     }
     // Not searched: inside a repository, hidden, dependencies, build output.
@@ -49,7 +55,10 @@ fn finds_work_trees_to_depth_three_and_skips_the_noise() {
         repo(&root.join(path));
     }
     let found = look(&of(&[&root]));
-    assert_eq!(names(&found, &root), ["a", "org/b", "org/team/c"]);
+    assert_eq!(
+        names(&found, &root),
+        ["a", "org/b", "org/team/c", "org/team/x/y/d"]
+    );
     assert!(!found.truncated);
 }
 
@@ -170,8 +179,7 @@ async fn repositories_of_several_parents_are_found_without_naming_them() {
     for n in 0..160 {
         let parent = ["work", "oss/github", "clients/acme/src", "go"][n % 4];
         let repo_dir = home.join(format!("{parent}/repo{n}"));
-        // The third parent is three levels down: found through one of its
-        // repositories, which Otto knows.
+        // The third parent's repositories are four levels down.
         repo(&repo_dir);
         for m in 0..10 {
             std::fs::create_dir_all(repo_dir.join(format!("node_modules/p{m}"))).unwrap();
@@ -185,7 +193,7 @@ async fn repositories_of_several_parents_are_found_without_naming_them() {
     }
     let search = Search {
         home: Some(home.clone()),
-        ..of(&[&home, &home.join("clients/acme/src")])
+        ..of(&[&home])
     };
     let at = Instant::now();
     let whole = look(&search);
