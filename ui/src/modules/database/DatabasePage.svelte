@@ -246,7 +246,7 @@
     editingConn = c; connFormOpen = true;
   }
   const isPageActive = usePageActive();
-  $effect(() => !isPageActive() ? undefined : registry.register('connections', [
+  $effect(() => !isPageActive() ? undefined : registry.register('database-workbench', [
       { id: 'conn.list', title: 'Show the connection list', group: 'Connections', keywords: 'picker sidebar profiles', run: showConnections },
       { id: 'conn.sidebar', title: 'Hide or show the tables', group: 'Connections', shortcut: '⌘B', keywords: 'toggle collapse tree schema sidebar', run: () => pageNav.toggle?.() },
       ...(!comparePin.value ? [{ id: 'db.compare-results', title: 'Compare results', group: 'Database', keywords: 'compare connection query results side by side', run: toggleCompare }] : []),

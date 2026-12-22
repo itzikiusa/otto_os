@@ -381,7 +381,7 @@ export function installPaletteSources(deps: PaletteDeps): () => void {
       let unreg: (() => void) | null = null;
       void loadConnectionCommands(wsId)
         .then((cmds) => {
-          if (!canceled) unreg = registry.register('connections', cmds);
+          if (!canceled) unreg = registry.register('connection-names', cmds);
         })
         .catch(() => {});
       return () => {
