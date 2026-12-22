@@ -1,6 +1,8 @@
 import { test, expect, type Page, type APIResponse } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apiCtx } from './seed';
@@ -311,4 +313,57 @@ test('a started item: files, the workspace’s models, its fixed set-up and the 
   await ctx.post(`${base}/api/v1/thread-flows/${runId}/control`, { data: { action: 'cancel' } });
   await ctx.dispose();
   expect(errors, errors.join('\n')).toEqual([]);
+});
+
+test('a security review is set up in the form, and its run gets the confirmed target', async ({ page }) => {
+  test.setTimeout(120_000);
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const target = createServer((_req, res) => { res.writeHead(200, { 'content-type': 'application/json', connection: 'close' }); res.end('{"ok":true}'); });
+  await new Promise<void>((done) => target.listen(0, '127.0.0.1', done));
+  const { ctx, base } = await apiCtx();
+  try {
+    const f = folders();
+    const app = join(f.root, 'app');
+    const ws = (await json(await ctx.post(`${base}/api/v1/workspaces`, { data: { name: 'Factory security', root_path: f.root } }))).id as string;
+    await json(await ctx.post(`${base}/api/v1/workspaces/${ws}/repos`, { data: { path: app, name: 'app' } }));
+    const url = `http://127.0.0.1:${(target.address() as AddressInfo).port}`;
+    const t = await json(await ctx.post(`${base}/api/v1/workspaces/${ws}/security-targets`, { data: { name: 'shop', base_url: url, repo_path: app, environment: 'local', unsafe_methods_ok: false, path_excludes: [], expected: [], rate_rps: 20 } }));
+    await page.addInitScript((w) => localStorage.setItem('otto_workspace', w as string), ws);
+    await page.goto('/#/factory/new');
+    await page.getByLabel('What should change?').fill('Review the shop service');
+    await page.getByTestId('factory-flow').click({ timeout: 20_000 });
+    await page.getByTestId('pick-security-audit').click();
+    const card = page.getByTestId('factory-security');
+    await expect(card).toContainText('no live targets');
+    await card.getByRole('button', { name: 'Set up…' }).click();
+    const wizard = page.getByTestId('security-review-setup');
+    for (const key of ['sast', 'deps', 'secrets', 'iac']) await wizard.getByTestId(`srs-check-${key}`).uncheck();
+    await page.getByTestId('srs-next').click();
+    const row = wizard.getByTestId(`srs-target-${t.id}`);
+    await row.getByLabel('Include shop').check();
+    await row.getByTestId(`srs-review-${t.id}`).click();
+    const panel = wizard.getByTestId('srs-confirm-panel');
+    await panel.getByLabel(/private/).check();
+    await panel.getByTestId('srs-confirm').click();
+    await expect(row.getByTestId(`srs-target-state-${t.id}`)).toHaveText('Confirmed');
+    await page.getByTestId('srs-next').click();
+    await page.getByTestId('srs-next').click();
+    await page.getByTestId('srs-start').click();
+    // Nothing starts from the set-up: it goes back to the form.
+    await expect(wizard).toHaveCount(0);
+    await expect(card).toContainText('1 target');
+    await shot(page, 'real-security');
+    await page.getByTestId('factory-create').click();
+    await expect(page.getByTestId('stage-row-run')).toBeVisible({ timeout: 40_000 });
+    const id = page.url().split('/').pop()!;
+    const d = await json(await ctx.get(`${base}/api/v1/factory/items/${id}`));
+    const run = (await json(await ctx.get(`${base}/api/v1/thread-flows/${d.flow_run_id}`))).run;
+    expect(JSON.stringify(run.config.security), 'the run got the target').toContain(t.id);
+    await ctx.post(`${base}/api/v1/factory/items/${id}/control`, { data: { action: 'stop' } });
+    expect(errors, errors.join('\n')).toEqual([]);
+  } finally {
+    target.close();
+    await ctx.dispose();
+  }
 });
