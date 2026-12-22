@@ -578,6 +578,30 @@ mod tests {
         assert!(awaits_approval(&claude_permission));
     }
 
+    /// Codex asks at its start when a hook is new or changed.
+    #[test]
+    fn a_codex_hooks_review_is_an_approval() {
+        let mut rows: Vec<String> = [
+            "",
+            "  Hooks need review",
+            "  2 hooks are new or changed.",
+            "  Hooks can run outside the sandbox after you trust them.",
+            "",
+            "",
+            "› 1. Review hooks",
+            "  2. Trust all and continue",
+            "  3. Continue without trusting (hooks won't run)",
+            "",
+            "  enter confirm · esc skip",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert!(awaits_approval(&rows));
+        // Answered: the dialog is above the composer.
+        rows.extend(["", "› ", "  ? for shortcuts"].map(String::from));
+        assert!(!awaits_approval(&rows));
+    }
+
     /// agy shows the approval of an agent it started above the composer, and
     /// counts it in the last row.
     #[test]

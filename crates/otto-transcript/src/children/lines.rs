@@ -1,5 +1,6 @@
 //! What one line of a child's own transcript says about its turn.
 
+use std::collections::BTreeMap;
 use std::time::SystemTime;
 
 use serde_json::Value;
@@ -94,6 +95,43 @@ fn agy(v: &Value) -> Option<bool> {
         // Written after a finished turn too.
         "CHECKPOINT" | "ERROR_MESSAGE" => None,
         _ => Some(true),
+    }
+}
+
+/// Follows a child's background commands and timers through one line of its
+/// transcript. agy ends the child's turn while one runs ("Waiting for the
+/// build") and wakes the child when it is over. `tasks`: the ones that run,
+/// by id, and whether each is over the first time it speaks.
+pub(super) fn agy_tasks(line: &[u8], tasks: &mut BTreeMap<String, bool>) {
+    const STARTED: &str = "with task id: ";
+    let ends = !tasks.is_empty();
+    if !(has(line, STARTED) || ends && (has(line, "task-") || has(line, "CANCELED"))) {
+        return;
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(line) else {
+        return;
+    };
+    let text = v["content"].as_str().unwrap_or_default();
+    match v["status"].as_str() {
+        Some("RUNNING") => {
+            let id = text.split_once(STARTED).map(|(_, rest)| rest);
+            if let Some(id) = id.and_then(|rest| rest.split_whitespace().next()) {
+                // "Cron:" speaks again and again, a command to report progress.
+                let once = text.contains("Task Description: Timer:");
+                tasks.insert(id.to_string(), once);
+            }
+        }
+        // The child was interrupted.
+        Some("CANCELED") => tasks.clear(),
+        _ => tasks.retain(|id, once| {
+            let says = |what: String| text.contains(&what);
+            let over = says(format!("Task id \"{id}\" finished"))
+                || says(format!("Task id \"{id}\" was cancel"))
+                || says(format!("{id} cancelled"))
+                || says(format!("{id}\" cancelled"))
+                || (*once && says(format!("sender={id} ")));
+            !over
+        }),
     }
 }
 

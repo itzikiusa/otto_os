@@ -22,7 +22,8 @@ use super::SessionManager;
 /// After its last child ended a session stays Working this long: the CLI hands
 /// the child's answer to the parent, which starts a turn of its own. In 24 such
 /// hand-overs of a real Claude session the turn began after 0.2 to 1.3 seconds.
-/// Without the wait every one of them read Idle for a moment.
+/// Without the wait every one of them read Idle for a moment. Codex shows the
+/// answer and starts no turn, so its sessions do not wait.
 pub(super) const CHILD_SETTLE: Duration = Duration::from_secs(4);
 
 /// How often a session whose files are not found yet looks for them again.
@@ -63,13 +64,23 @@ impl SessionManager {
 }
 
 /// The wait after the last child ended ([`CHILD_SETTLE`]).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Settle {
+    wait: Duration,
     working: usize,
     ended_at: Option<Instant>,
 }
 
 impl Settle {
+    pub fn of(family: &str) -> Self {
+        let wakes = ChildFamily::of(family) != Some(ChildFamily::Codex);
+        Self {
+            wait: if wakes { CHILD_SETTLE } else { Duration::ZERO },
+            working: 0,
+            ended_at: None,
+        }
+    }
+
     /// Fold one tick. Returns whether the session still waits for its parent
     /// turn to start.
     pub fn observe(&mut self, working: usize, own_turn: bool, now: Instant) -> bool {
@@ -80,7 +91,7 @@ impl Settle {
         }
         self.working = working;
         self.ended_at
-            .is_some_and(|t| now.saturating_duration_since(t) < CHILD_SETTLE)
+            .is_some_and(|t| now.saturating_duration_since(t) < self.wait)
     }
 }
 

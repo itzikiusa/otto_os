@@ -29,7 +29,7 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use lines::{claude_stop, codex_agent, said, Said, StopLine};
+use lines::{agy_tasks, claude_stop, codex_agent, said, Said, StopLine};
 
 /// A child whose files have not moved for this long is not counted, whatever
 /// its last line says: it crashed, or it was cut off without a trace. The
@@ -81,6 +81,9 @@ struct Child {
     /// Its turn is open. A child that was launched and wrote nothing yet is
     /// working.
     closed: bool,
+    /// agy: its own background commands and timers, which wake it when they
+    /// are over ([`agy_tasks`]).
+    tasks: BTreeMap<String, bool>,
     /// The time of the last line that said something about the turn.
     said_at: Option<SystemTime>,
     stopped_at: Option<SystemTime>,
@@ -93,8 +96,13 @@ struct Child {
 }
 
 impl Child {
+    /// Its turn is closed and nothing of its own will wake it.
+    fn rests(&self) -> bool {
+        self.closed && self.tasks.is_empty()
+    }
+
     fn working(&self, oldest: SystemTime) -> bool {
-        !self.closed
+        !self.rests()
             && !self.recorded_end
             && self.stopped_at.is_none()
             && self.touched.is_some_and(|t| t > oldest)
@@ -119,7 +127,8 @@ impl Child {
     }
 
     /// Read what the transcript gained. `whole`: from its first line, also on
-    /// the first look (a Codex child names its own children anywhere).
+    /// the first look (a Codex child names its own children anywhere, and an
+    /// agy child its tasks).
     fn read(&mut self, family: ChildFamily, meta: &Metadata, whole: bool, found: &mut Vec<String>) {
         let (Some(path), Ok(mtime)) = (self.path.clone(), meta.modified()) else {
             return;
@@ -134,9 +143,14 @@ impl Child {
             let mut span = if whole { len } else { FIRST_LOOK };
             loop {
                 let from = len.saturating_sub(span);
+                self.tasks.clear();
+                let tasks = &mut self.tasks;
                 let Ok(next) = each_line(&path, from, |line| {
                     last = said(family, line).or(last);
                     found.extend(codex_child(family, line));
+                    if family == ChildFamily::Agy {
+                        agy_tasks(line, tasks);
+                    }
                 }) else {
                     return;
                 };
@@ -154,9 +168,13 @@ impl Child {
             self.hear(last.unwrap_or(none));
         } else {
             let mut heard = Vec::new();
+            let tasks = &mut self.tasks;
             let Ok(next) = each_line(&path, self.offset, |line| {
                 heard.extend(said(family, line));
                 found.extend(codex_child(family, line));
+                if family == ChildFamily::Agy {
+                    agy_tasks(line, tasks);
+                }
             }) else {
                 return;
             };
@@ -288,7 +306,7 @@ impl ChildWatch {
             return;
         };
         child.touched = child.touched.max(meta.modified().ok());
-        if !child.closed {
+        if !child.rests() {
             for beside in written_beside(family, &self.parent, id, path) {
                 child.touched = child.touched.max(modified(&beside));
             }
@@ -297,7 +315,8 @@ impl ChildWatch {
         if child.touched.is_none_or(|t| t <= oldest) {
             return;
         }
-        let whole = family == ChildFamily::Codex && born_since(&meta, since);
+        let whole = matches!(family, ChildFamily::Codex | ChildFamily::Agy);
+        let whole = whole && born_since(&meta, since);
         child.read(family, &meta, whole, found);
     }
 

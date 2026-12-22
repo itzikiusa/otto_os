@@ -425,6 +425,22 @@ fn a_codex_child_works_while_its_own_rollout_has_an_open_turn() {
     assert_eq!(w.poll(f.at(404)), 0);
 }
 
+/// Seen at the start of a real child: only the last record counts.
+#[test]
+fn a_codex_child_that_starts_again_right_after_an_abort_is_working() {
+    let f = Files::new();
+    f.turn(ROOT, 1, "task_started");
+    let mut w = f.codex(true);
+    f.activity(ROOT, 2, "started", KID);
+    f.turn(KID, 3, "task_started");
+    f.turn(KID, 3, "turn_aborted");
+    f.turn(KID, 3, "task_started");
+    f.turn(ROOT, 5, "task_complete");
+    assert_eq!(w.poll(f.at(6)), 1);
+    f.turn(KID, 56, "task_complete");
+    assert_eq!(w.poll(f.at(57)), 0);
+}
+
 #[test]
 fn a_codex_child_of_a_child_counts_and_its_root_does_not() {
     let f = Files::new();
@@ -511,6 +527,83 @@ fn an_agy_child_works_from_its_launch_to_its_last_answer() {
     assert_eq!(w.poll(f.at(81)), 0);
     f.step(90, "SYSTEM_MESSAGE", "DONE", json!({"content":"one more"}));
     assert_eq!(w.poll(f.at(91)), 1);
+}
+
+/// What agy writes about a command or a timer that runs in the background.
+impl Files {
+    fn agy_starts(&self, s: u64, task: &str, what: &str) {
+        let text = format!(
+            "Tool is running as a background task with task id: kid/{task}\nTask Description: {what}\n"
+        );
+        self.step(s, "GENERIC", "RUNNING", json!({"content":text}));
+    }
+
+    fn agy_hears(&self, s: u64, task: &str, what: &str) {
+        let text = format!("[Message] sender=kid/{task} priority=HIGH content={what}");
+        self.step(s, "SYSTEM_MESSAGE", "DONE", json!({"content":text}));
+    }
+
+    fn agy_says(&self, s: u64) {
+        let v = json!({"content":"Waiting."});
+        self.step(s, "PLANNER_RESPONSE", "DONE", v);
+    }
+}
+
+#[test]
+fn an_agy_child_that_waits_for_its_own_command_is_working() {
+    let f = Files::new();
+    let mut w = f.agy();
+    f.sidecar(2, "SUBAGENT_STATE_ALIVE");
+    f.agy_starts(5, "task-2", "make");
+    f.agy_says(7);
+    assert_eq!(w.poll(f.at(8)), 1);
+    // Progress is not the end of it, nor is another task's.
+    f.agy_hears(20, "task-2", "still building");
+    f.agy_says(21);
+    assert_eq!(w.poll(f.at(22)), 1);
+    f.agy_hears(
+        23,
+        "task-20",
+        "Task id \"kid/task-20\" finished with result: 0",
+    );
+    f.agy_says(24);
+    assert_eq!(w.poll(f.at(25)), 1);
+    f.agy_hears(
+        30,
+        "task-2",
+        "Task id \"kid/task-2\" finished with result: 0",
+    );
+    f.agy_says(31);
+    assert_eq!(w.poll(f.at(32)), 0);
+    // The same for a watch that begins while the child waits.
+    f.agy_starts(40, "task-9", "make");
+    f.agy_says(41);
+    assert_eq!(w.poll(f.at(42)), 1);
+    assert_eq!(f.agy().poll(f.at(42)), 1);
+    // Never past the silence bound.
+    assert_eq!(w.poll(f.at(42) + CHILD_SILENCE), 0);
+}
+
+#[test]
+fn an_agy_timer_is_over_when_it_fires_or_is_cancelled() {
+    let f = Files::new();
+    let mut w = f.agy();
+    f.sidecar(2, "SUBAGENT_STATE_ALIVE");
+    f.agy_starts(5, "task-1", "Timer: 60s elapsed: look again");
+    f.agy_says(6);
+    assert_eq!(w.poll(f.at(7)), 1);
+    f.agy_hears(65, "task-1", "look again");
+    f.agy_says(66);
+    assert_eq!(w.poll(f.at(67)), 0);
+    // One that repeats goes on.
+    f.agy_starts(70, "task-2", "Cron: */5 * * * * look again");
+    f.agy_hears(75, "task-2", "look again");
+    f.agy_says(76);
+    assert_eq!(w.poll(f.at(77)), 1);
+    let gone = json!({"content":"Task kid/task-2 cancelled"});
+    f.step(80, "GENERIC", "DONE", gone);
+    f.agy_says(81);
+    assert_eq!(w.poll(f.at(82)), 0);
 }
 
 #[test]

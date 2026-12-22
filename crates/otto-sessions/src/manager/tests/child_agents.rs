@@ -282,7 +282,7 @@ async fn a_question_stays_open_while_agents_work() {
 fn the_session_waits_for_its_parent_only_after_an_agent_ended() {
     let t0 = Instant::now();
     let at = |ms| t0 + Duration::from_millis(ms);
-    let mut s = Settle::default();
+    let mut s = Settle::of("claude");
     assert!(!s.observe(0, false, at(0)), "there was no agent");
     assert!(!s.observe(1, false, at(2000)));
     assert!(s.observe(0, false, at(4000)));
@@ -293,6 +293,10 @@ fn the_session_waits_for_its_parent_only_after_an_agent_ended() {
     // The parent took the answer up: its own turn end needs no wait.
     assert!(!s.observe(0, true, at(13_000)));
     assert!(!s.observe(0, false, at(14_000)));
+    // Codex shows the answer and starts no turn.
+    let mut s = Settle::of("codex");
+    assert!(!s.observe(1, false, at(0)));
+    assert!(!s.observe(0, false, at(2000)));
 }
 
 /// The next status or agents event of a session.

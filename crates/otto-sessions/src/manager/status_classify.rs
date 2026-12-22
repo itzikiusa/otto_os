@@ -589,7 +589,7 @@ impl Judge {
             children,
             input_reopens: family != "claude",
             spent_open: None,
-            settle: Settle::default(),
+            settle: Settle::of(family),
             held: None,
         }
     }

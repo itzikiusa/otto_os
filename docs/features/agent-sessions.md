@@ -725,7 +725,8 @@ the thread is Working while one runs. A command or a timer alone reads
 "Background task running".
 
 An agent stops counting when its own record says that its turn ended, failed or
-was stopped. Three bounds cover the ones that never say so:
+was stopped. An Antigravity agent also ends its turn to wait for a command or a
+timer of its own, which wakes it; it counts as working until that is over. Three bounds cover the ones that never say so:
 
 - **An earlier process.** Only agents that wrote something since the session's
   current process started count, so agents cut off by a restart of the CLI or
@@ -736,10 +737,12 @@ was stopped. Three bounds cover the ones that never say so:
   minutes in Claude, plus the reply after it, and must not be dropped.
 - **4 seconds after the last agent ends** (`CHILD_SETTLE`) the session stays
   Working, because its answer usually starts a new turn of the session itself.
+  Not for Codex, which shows the answer and starts no turn.
 
 Known limits:
 
 - An agent that was killed without a trace keeps its session Working for up to 15 minutes.
+- An Antigravity agent that waits more than 15 minutes for its own silent command is dropped until the command wakes it.
 - Antigravity can take longer than 4 seconds to take up an agent's answer: the session then reads Quiet for a moment, without a notice.
 - Claude teammates in their own tmux or iTerm panes are processes of their own and are not counted.
 - A session or thread that an agent opens in Otto (`otto.thread_open`, a delegated session) has its own row and status. It does not make the opener Working.
