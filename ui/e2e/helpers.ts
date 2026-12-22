@@ -516,3 +516,14 @@ export async function redrawTerminal(page: Page): Promise<void> {
   await page.getByRole('menuitem', { name: 'Session settings' }).click();
   await page.getByRole('menuitem', { name: 'Redraw terminal' }).click();
 }
+
+/** A host with Chrome installed opens the first web address in Live mode; the
+ *  specs about the Reader say there is none, whatever the machine has. */
+export async function readerOnly(page: Page): Promise<void> {
+  await page.context().route('**/api/v1/browser/live/status', (route) => route.fulfill({
+    json: {
+      platform_supported: false, ready: false, selected_build: null, download_supported: false, install_allowed: false, builds: [],
+      settings: { build: 'chrome', headed: false, downloads: 'quarantine', allow_local: true }, install: null, processes: 0, sessions: 0,
+    },
+  }));
+}
