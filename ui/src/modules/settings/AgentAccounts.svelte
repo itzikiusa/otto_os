@@ -17,6 +17,7 @@
   import SectionIntro from './SectionIntro.svelte';
   import SettingsGroup from './SettingsGroup.svelte';
   import { usePagePoll } from '../../lib/pagePoll.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
 
   const providers = $derived([...new Set([...agentProviders(), 'codex', 'claude'])]);
   let provider = $state(defaultAgentProvider());
@@ -60,6 +61,8 @@
   $effect(() => { void loadDates(); });
   // The daemon refreshes model lists on its own schedule; this reads its table.
   usePagePoll(() => loadDates(true), 60_000);
+  // A provider changed elsewhere, or the nightly update brought a new CLI version.
+  useResourceSync({ kinds: ['settings'], refetch: () => auth.followMeta() });
   const models = $derived(catalog.meta?.provider_models?.[provider] ?? []);
   const delivery = accountDelivery(() => provider, () => account, () => !!caps?.steer);
   const connected = $derived(delivery.connected);

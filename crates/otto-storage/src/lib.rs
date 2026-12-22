@@ -409,6 +409,16 @@ pub struct StorageReport {
     pub categories: Vec<CategoryUsage>,
 }
 
+/// What an open page can follow without a measurement.
+#[derive(Debug, Clone, Serialize)]
+pub struct CachedReport {
+    /// Category id → days of automatic clean-up; 0 or absent = off.
+    pub retention: HashMap<String, u32>,
+    /// The last measurement, however old. `None` when nothing was measured
+    /// since the daemon started or a measurement is running.
+    pub report: Option<StorageReport>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct CategoryUsage {
     pub id: &'static str,

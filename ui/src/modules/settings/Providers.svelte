@@ -39,12 +39,7 @@
     reload_sessions: boolean;
   }
 
-  const AUTO_UPDATE_DEFAULTS: CliAutoUpdate = {
-    enabled: true,
-    time_of_day: '03:00',
-    use_utc: true,
-    reload_sessions: true,
-  };
+  const AUTO_UPDATE_DEFAULTS: CliAutoUpdate = { enabled: true, time_of_day: '03:00', use_utc: true, reload_sessions: true };
 
   // Built-in providers with their default update commands (the shared registry).
   const BUILTINS = BUILTIN_PROVIDER_UPDATES;
@@ -133,11 +128,24 @@
     else loading = false;
   });
 
-  // Saved from another window or device: re-read quietly, not under an open form or a save.
-  useResourceSync({ kinds: ['settings'], refetch: () => { if (auth.isRoot && !formOpen && !saving && !savingAuto && !savingSkip) return loadSettings(true); } });
-  async function loadSettings(quiet = false): Promise<void> {
+  // Saved from another window or device, or by the nightly CLI update: re-read
+  // quietly, the CLI versions and lists in /meta too. Under an open form or a
+  // save here the settings wait until it ends.
+  let missed = $state(false);
+  function held(): boolean { return formOpen || saving || savingAuto || savingSkip; }
+  async function follow(): Promise<void> {
+    const meta = auth.followMeta();
+    if (held()) missed = true;
+    else if (auth.isRoot) await loadSettings(true);
+    await meta;
+  }
+  useResourceSync({ kinds: ['settings'], refetch: follow });
+  $effect(() => { if (missed && !held()) { missed = false; if (auth.isRoot) void loadSettings(true); } });
+
+  async function loadSettings(background = false): Promise<void> {
+    const quiet = background && !loading;
     const seq = ++settingsLoadSeq;
-    if (!quiet) loading = true; loadError = '';
+    if (!quiet) { loading = true; loadError = ''; }
     try {
       const next = await api.get<Record<string, unknown>>('/settings');
       if (destroyed || seq !== settingsLoadSeq) return;
@@ -149,8 +157,9 @@
       lastRun = (allSettings['cli_auto_update_last_run'] as string | undefined) ?? null;
       skipPermissions = (allSettings['agent_skip_permissions'] as boolean | undefined) ?? true;
       draftModel = (allSettings['pr_draft_model'] as string | undefined) ?? '';
+      loadError = '';
     } catch (e) {
-      if (!destroyed && seq === settingsLoadSeq) loadError = loadErrorText(e);
+      if (!destroyed && !quiet && seq === settingsLoadSeq) loadError = loadErrorText(e);
     } finally {
       if (!destroyed && seq === settingsLoadSeq) loading = false;
     }
@@ -301,10 +310,7 @@
         cli_auto_update: { ...autoUpdate },
       });
       allSettings.cli_auto_update = saved.cli_auto_update;
-      autoUpdate = {
-        ...AUTO_UPDATE_DEFAULTS,
-        ...((allSettings['cli_auto_update'] as Partial<CliAutoUpdate> | undefined) ?? {}),
-      };
+      autoUpdate = { ...AUTO_UPDATE_DEFAULTS, ...((allSettings['cli_auto_update'] as Partial<CliAutoUpdate> | undefined) ?? {}) };
       toasts.success(
         autoUpdate.enabled ? 'Automatic updates on' : 'Automatic updates off',
         autoUpdate.enabled ? `Daily at ${autoUpdate.time_of_day} ${autoUpdate.use_utc ? 'UTC' : 'local time'}` : undefined,
@@ -312,10 +318,7 @@
     } catch (e) {
       toasts.error('Couldn’t save automatic updates', settingsSaveErrorText(e, loadErrorText));
       // Re-read so the controls never show a schedule that isn't saved.
-      autoUpdate = {
-        ...AUTO_UPDATE_DEFAULTS,
-        ...((allSettings['cli_auto_update'] as Partial<CliAutoUpdate> | undefined) ?? {}),
-      };
+      autoUpdate = { ...AUTO_UPDATE_DEFAULTS, ...((allSettings['cli_auto_update'] as Partial<CliAutoUpdate> | undefined) ?? {}) };
     } finally {
       savingAuto = false;
     }

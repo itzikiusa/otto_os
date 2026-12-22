@@ -2,6 +2,7 @@
 //! the cached measurement, one clean-up at a time, and the audited clean-ups
 //! and retention settings.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -9,8 +10,8 @@ use otto_core::{Error, Id, Result};
 use otto_state::audit::NewAuditEntry;
 
 use super::{
-    category, clean, measure_with_wake, retention, Category, Clean, CleanReport, StorageCtx,
-    StorageReport, MAX_DAYS, MIN_DAYS, RETENTION_SETTING,
+    category, clean, measure_with_wake, retention, CachedReport, Category, Clean, CleanReport,
+    StorageCtx, StorageReport, MAX_DAYS, MIN_DAYS, RETENTION_SETTING,
 };
 
 /// The last measurement, per data dir. Measuring walks the whole data dir, so
@@ -55,34 +56,31 @@ pub async fn report(ctx: &dyn StorageCtx, refresh: bool) -> Result<StorageReport
         }
     };
     drop(cache);
-    with_retention(ctx, &mut report).await;
+    with_retention(&retention(ctx).await, &mut report);
     Ok(report)
 }
 
-async fn with_retention(ctx: &dyn StorageCtx, report: &mut StorageReport) {
-    let days = retention(ctx).await;
+fn with_retention(days: &HashMap<String, u32>, report: &mut StorageReport) {
     for c in &mut report.categories {
         c.retention_days = days.get(c.id).copied().unwrap_or(0);
     }
 }
 
-/// `GET /admin/storage?cached=true`: the last measurement however old, with
-/// the retention as it is now. Never measures (that walks the whole data dir):
-/// `None` when nothing was measured since the daemon started or a measurement
-/// is running.
-pub async fn cached_report(ctx: &dyn StorageCtx) -> Result<Option<StorageReport>> {
+/// `GET /admin/storage?cached=true`: the retention as it is now and the last
+/// measurement, however old. Never measures (that walks the whole data dir).
+pub async fn cached_report(ctx: &dyn StorageCtx) -> CachedReport {
+    let retention = retention(ctx).await;
     // A running measurement holds the lock for its whole walk: do not wait.
-    let cached = CACHE.try_lock().ok().and_then(|cache| {
+    let mut report = CACHE.try_lock().ok().and_then(|cache| {
         cache
             .as_ref()
             .filter(|(dir, _)| dir == ctx.data_dir())
             .map(|(_, report)| report.clone())
     });
-    let Some(mut report) = cached else {
-        return Ok(None);
-    };
-    with_retention(ctx, &mut report).await;
-    Ok(Some(report))
+    if let Some(report) = &mut report {
+        with_retention(&retention, report);
+    }
+    CachedReport { retention, report }
 }
 
 /// The person's confirmed clean-up: one at a time, audited, and the next

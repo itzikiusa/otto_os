@@ -27,7 +27,7 @@
 //!   process was already replaced (a user restart picked the new binary up)
 //!   or it went away. Restarts are staggered by [`RESTART_STAGGER`].
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -318,7 +318,7 @@ pub async fn run(ctx: &ServerCtx, cfg: &CliAutoUpdateConfig) {
     let mut pairs = ctx.manager.provider_update_commands().await;
     if pairs.is_empty() {
         info!("cli_auto_update: no providers have an update command; nothing to do");
-        record_run(&settings, &ctx.events).await;
+        record_run(&settings, &ctx.events, probed_tools(ctx)).await;
         return;
     }
     pairs.sort_by(|a, b| a.0.cmp(&b.0));
@@ -368,7 +368,7 @@ pub async fn run(ctx: &ServerCtx, cfg: &CliAutoUpdateConfig) {
         None
     };
 
-    record_run(&settings, &ctx.events).await;
+    record_run(&settings, &ctx.events, probed_tools(ctx)).await;
 
     // Summary notice (system-wide, de-duped by source key).
     let any_update_failed = outcomes.iter().any(|o| !o.ok);
@@ -609,9 +609,27 @@ async fn reload_when_idle(
     }
 }
 
-/// Record when the pass ran and tell open Settings pages, which show it: no
-/// request made this write, so `live_resources` cannot.
-async fn record_run(settings: &SettingsRepo, events: &broadcast::Sender<Event>) {
+/// The same `name → program` map `/meta` probes.
+fn probed_tools(ctx: &ServerCtx) -> BTreeMap<String, String> {
+    let providers = ctx.manager.providers();
+    let names = providers.names();
+    otto_sessions::tool_probe::tool_specs(
+        names
+            .iter()
+            .map(|name| (name.as_str(), providers.program_for(name))),
+    )
+}
+
+/// Record when the pass ran and tell open Settings pages, which show it and
+/// the versions of `tools`: no request made this write, so `live_resources`
+/// cannot. The versions are read again first, or the pages would be told to
+/// fetch the ones `/meta` still has from before the update.
+async fn record_run(
+    settings: &SettingsRepo,
+    events: &broadcast::Sender<Event>,
+    tools: BTreeMap<String, String>,
+) {
+    otto_sessions::tool_probe::reprobe_tools(tools).await;
     if settings.put(LAST_RUN_KEY, &json_now()).await.is_ok() {
         let _ = events.send(Event::ResourceChanged {
             kind: "settings".into(),
@@ -652,13 +670,50 @@ mod tests {
         otto_state::migrator().run(&pool).await.unwrap();
         let settings = SettingsRepo::new(pool);
         let (tx, mut rx) = broadcast::channel(4);
-        record_run(&settings, &tx).await;
+        record_run(&settings, &tx, BTreeMap::new()).await;
         assert!(read_last_run(&settings).await.is_some());
         assert_eq!(
             serde_json::to_value(rx.try_recv().expect("announced")).unwrap(),
             serde_json::json!({"type": "resource_changed", "kind": "settings", "op": "updated"})
         );
         assert!(rx.try_recv().is_err(), "once");
+    }
+
+    /// The versions Settings shows come from `/meta`'s cached probe: when the
+    /// pages are told, that must already have the new one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_update_shows_the_new_version_once_pages_are_told() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (cli, version) = (dir.path().join("claude"), dir.path().join("version"));
+        std::fs::write(&cli, "#!/bin/sh\ncat \"${0%/*}/version\"\n").unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&version, "1.0.0\n").unwrap();
+        let tools = BTreeMap::from([("claude".to_string(), cli.to_string_lossy().into_owned())]);
+        // Other tests in this process may be probing: wait for a full answer.
+        let shown = || async {
+            for _ in 0..100 {
+                let (found, pending) = otto_sessions::tool_probe::probe_tools_within(
+                    tools.clone(),
+                    Duration::from_secs(5),
+                )
+                .await;
+                if !pending {
+                    return found[0].version.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            None
+        };
+        assert_eq!(shown().await.as_deref(), Some("1.0.0"));
+
+        std::fs::write(&version, "2.0.0\n").unwrap();
+        let pool = crate::test_support::mem_pool().await;
+        let (tx, mut rx) = broadcast::channel(4);
+        record_run(&SettingsRepo::new(pool), &tx, tools.clone()).await;
+        assert!(rx.try_recv().is_ok(), "pages are told");
+        assert_eq!(shown().await.as_deref(), Some("2.0.0"));
     }
 
     fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<Utc> {

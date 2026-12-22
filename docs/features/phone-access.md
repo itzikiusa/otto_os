@@ -80,6 +80,8 @@ cannot read shows a clear error.
   open on desktop. Open it explicitly with **Side panel**. Navigation, refresh
   and changing to a compact layout dismiss overlays; the desktop open/closed
   preference remains intact.
+- **Settings → Phone access** on the phone shows the name this phone has. Renamed
+  on the Mac, an open page follows within about 15 seconds.
 
 ## 3. Security model
 

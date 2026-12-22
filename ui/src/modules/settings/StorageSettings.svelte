@@ -18,7 +18,7 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { api } from '../../lib/api/client';
-  import type { StorageCategory, StorageCleanReport, StorageReport } from '../../lib/api/types';
+  import type { StorageCached, StorageCategory, StorageCleanReport, StorageReport } from '../../lib/api/types';
   import { confirmer } from '../../lib/confirm.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { formatBytes } from '../../lib/metric-format';
@@ -29,6 +29,7 @@
   import SectionIntro from './SectionIntro.svelte';
   import SettingsGroup from './SettingsGroup.svelte';
   import { useResourceSync } from '../../lib/resourceSync.svelte';
+  import { usePagePoll } from '../../lib/pagePoll.svelte';
   import {
     CLEAN_DAYS, GROUPS, RETENTION_DAYS, cleanSummary, daysFor, groupCategories, groupSummary, incompleteCategory,
     loadStorageView, saveStorageView, storageCache, unlistedBytes,
@@ -73,22 +74,31 @@
 
   /** A clean-up or a setting changed elsewhere, or while an action ran here. */
   let missed = $state(false);
+  /** The daemon had no figures to give (it restarted, or it is measuring). */
+  let owed = false;
   /** Follow the settings and the daemon's last figures. It never measures:
    *  figures from before a clean-up are marked, and Refresh measures again. */
-  async function follow(): Promise<void> {
-    if (busy || loading) { missed = true; return; }
+  async function follow(): Promise<boolean> {
+    if (busy || loading) { missed = true; return true; }
     const seq = loadSeq;
-    let next: StorageReport | null;
-    try { next = await api.get<StorageReport | null>('/admin/storage?cached=true'); }
-    catch { return; }
-    if (!next || !report || seq !== loadSeq) return;
-    if (busy || loading) { missed = true; return; }
+    let cached: StorageCached;
+    try { cached = await api.get<StorageCached>('/admin/storage?cached=true'); }
+    catch { return false; }
+    if (!report || seq !== loadSeq) return true;
+    if (busy || loading) { missed = true; return true; }
+    const next = cached.report;
+    owed = !next;
+    if (!next) {
+      for (const c of report.categories) c.retention_days = cached.retention[c.id] ?? 0;
+      return true;
+    }
     // Fill the rows in place: an open question or preview keeps its row.
     const rows = report.categories;
     const same = rows.length === next.categories.length && next.categories.every((c, i) => c.id === rows[i].id);
     if (same) next.categories.forEach((c, i) => Object.assign(rows[i], c));
     report = same ? { ...next, categories: rows } : next;
     storageCache.report = report;
+    return true;
   }
   $effect(() => {
     if (!missed || busy || loading) return;
@@ -96,6 +106,7 @@
     void follow();
   });
   useResourceSync({ kinds: ['storage'], refetch: follow });
+  usePagePoll(() => (owed ? follow() : true), 30_000);
 
   onMount(() => {
     // The page body scrolls; keep its position across visits (restored once

@@ -103,7 +103,8 @@
   /** Read both again in the background: no loading state, a failed read keeps
    *  what is shown, and a change made here meanwhile wins. */
   async function refresh(): Promise<boolean> {
-    if (loading || devicesLoading || switching || revokingAll || busy.size || phoneDevice.isPairedPhone) return true;
+    if (loading || devicesLoading || switching || revokingAll || busy.size) return true;
+    if (phoneDevice.isPairedPhone) return phoneDevice.refresh(); // all a phone may see here
     const [s, d] = [loadSeq, devicesSeq];
     const [nextStatus, nextDevices] = await Promise.allSettled([phoneApi.status(), phoneApi.devices()]);
     if (destroyed) return true;

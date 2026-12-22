@@ -882,6 +882,17 @@ describe('3. Missing-device cases', () => {
     assert.equal(shared.calls(), 2);
     assert.equal(shared.phoneDevice.isPairedPhone, false);
 
+    // A rename on the Mac: refresh() reads this phone again and keeps it when the read fails.
+    let row: () => Promise<{ device: PhoneDevice | null }> = async () => ({ device: makeDevice({ id: 'dev-me', name: 'Old name' }) });
+    const renamed = loadPhoneDevice(() => row());
+    await renamed.phoneDevice.ensure();
+    row = async () => ({ device: makeDevice({ id: 'dev-me', name: 'New name' }) });
+    assert.equal(await renamed.phoneDevice.refresh(), true);
+    assert.equal(renamed.phoneDevice.device?.name, 'New name');
+    row = async () => { throw new Error('offline'); };
+    assert.equal(await renamed.phoneDevice.refresh(), false);
+    assert.equal(renamed.phoneDevice.device?.name, 'New name');
+
     // 5. Pin current source gap: reset() while ensure() is in-flight does not discard stale inflight promise.
     const staleGate = deferred<{ device: PhoneDevice | null }>();
     const race = loadPhoneDevice(() => staleGate.promise);
