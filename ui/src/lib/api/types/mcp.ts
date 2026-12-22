@@ -4,6 +4,7 @@
 import type {
   Id,
 } from './core';
+import type { McpSlackAsMeRef } from './mcpSlack';
 
 /** A user-configured MCP server for a workspace. Enabled servers are merged into
  *  the workspace's `.mcp.json` (alongside Otto's managed entries) on agent spawn.
@@ -470,6 +471,7 @@ export interface McpOttoToolInfo {
 }
 
 export type { McpCodeCall, McpFindToolsReq, McpFindToolsResp } from './mcpCode';
+export type { McpSlackAsMeRef, McpSlackPreview } from './mcpSlack';
 
 /** `GET /mcp/otto-server` (+ `PATCH` reply, which may also carry `token` once). */
 export interface McpOttoServerStatus {
@@ -584,6 +586,9 @@ export interface McpAutoApproveRef {
   target: string;
   /** Only calls matching a particular argument filter are covered. */
   narrowed?: boolean;
+  /** Catalog only: the rule lets agents act AS A PERSON in Slack. Only that
+   *  person's own calls are covered (`mine` = the signed-in user). */
+  slack_as_me?: McpSlackAsMeRef;
 }
 
 export interface McpAutoApproveRule extends McpAutoApproveRef {
@@ -620,15 +625,6 @@ export interface McpAutoApproveList {
   }[] }[];
 }
 
-/** Read-only simulation of an agent's Slack write approval gate. */
-export interface McpSlackPreview {
-  decision: 'denied' | 'mandatory' | 'matched' | 'allowed' | 'ask' | 'unavailable';
-  reason: string;
-  rule_id?: Id;
-  bot_channel_id?: string | null;
-  personal_target?: { team: string; channel: string; slack_member_id: string } | null;
-}
-
 /** `POST /mcp/auto-approve`. */
 export interface CreateMcpAutoApproveReq {
   /** Defaults to "<target> — <scope>". */
@@ -647,6 +643,10 @@ export interface CreateMcpAutoApproveReq {
   note?: string;
   /** Per-tool narrowing, e.g. `{ connection_id, app, action }`. */
   args_match?: Record<string, string>;
+  /** Slack post / reaction only, scope `global`: let agents act as the
+   *  signed-in person in every channel and direct message. Otto fills in the
+   *  account; `team` is needed when several are connected. */
+  slack_as_me?: { team?: string };
 }
 
 /** `PATCH /mcp/auto-approve/{id}`. */

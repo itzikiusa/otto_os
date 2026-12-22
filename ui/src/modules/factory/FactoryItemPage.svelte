@@ -47,9 +47,11 @@
   let loading = $state(true);
 
   // First load, a resync refetch, and a 30 s poll only while the socket is
-  // down; item events reach the store directly.
+  // down; item events reach the store directly, which follows this item for as
+  // long as the page shows it (also with no queue loaded, or in another workspace).
   $effect(() => {
     const itemId = id;
+    const unwatch = factory.watch(itemId);
     const poll = liveQuery({
       run: async () => {
         const got = await factory.loadItem(itemId);
@@ -59,7 +61,10 @@
       on: [],
       fallbackMs: 30_000,
     });
-    return () => poll.stop();
+    return () => {
+      unwatch();
+      poll.stop();
+    };
   });
 
   /** The person's pick; null = follow the item (defaultView). */

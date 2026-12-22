@@ -3,7 +3,7 @@
   // and which model it is right now. A saved choice the catalog no longer
   // lists stays selectable.
   import type { FlowRoleAssignment } from '../../../lib/api/types';
-  import { effortLabel, flowEfforts, flowModels, flowProviders, harnessLabel, modelLabel } from '../flows/flowProviders';
+  import { agentLabel, effortLabel, flowEfforts, flowModels, flowProviders, modelLabel } from '../flows/flowProviders';
 
   interface Props {
     label: string;
@@ -30,7 +30,7 @@
 <div class="mp" class:wide={!prov}>
   <select class="input" aria-label="{label}: agent" value={prov} {disabled} data-testid={testid ? `${testid}-provider` : undefined} onchange={(e) => onchange({ provider: e.currentTarget.value || null, model: null, effort: null })}>
     <option value="">Default ({fallback})</option>
-    {#each flowProviders(prov || null) as p (p)}<option value={p}>{harnessLabel(p)}</option>{/each}
+    {#each flowProviders(prov || null) as p (p)}<option value={p}>{agentLabel(p)}</option>{/each}
   </select>
   {#if prov}
     <select class="input" aria-label="{label}: model" value={a.model ?? ''} {disabled} data-testid={testid ? `${testid}-model` : undefined} onchange={(e) => setModel(e.currentTarget.value)}>

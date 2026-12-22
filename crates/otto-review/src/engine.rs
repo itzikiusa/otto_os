@@ -1149,7 +1149,40 @@ fn coerce_draft_value(v: Value) -> Option<Value> {
         }
         _ => {}
     }
+    if let Some(id) = claim_named_by_note(&map) {
+        map.insert("source_ids".into(), Value::Array(vec![Value::String(id)]));
+    }
     Some(Value::Object(map))
+}
+
+/// The claim a rejected-claim note is about when the verifier left
+/// `source_ids` out and opened the text with the id instead ("Claim
+/// batch:1:claim:3: …"). Only the id the text STARTS with counts: a later one
+/// is usually the finding this claim duplicates. A `verified` item is never
+/// guessed at, because an empty list there means a new defect. The id still
+/// has to pass [`verifier_covers_claims`], so an invented or repeated one
+/// keeps the review incomplete.
+fn claim_named_by_note(map: &serde_json::Map<String, Value>) -> Option<String> {
+    let named = map.get("source_ids").and_then(Value::as_array);
+    let disposition = map.get("disposition")?.as_str()?;
+    if named.is_some_and(|ids| !ids.is_empty()) || !NOTE_DISPOSITIONS.contains(&disposition) {
+        return None;
+    }
+    let body = map.get("body")?.as_str()?.trim_start();
+    let body = body
+        .strip_prefix("Claim ")
+        .or_else(|| body.strip_prefix("claim "))
+        .unwrap_or(body)
+        .trim_start_matches(['[', '(', '`', '"', '*', ' ']);
+    let number = |s: &str| {
+        s.chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+    };
+    let batch = number(body.strip_prefix("batch:")?);
+    let rest = &body["batch:".len() + batch.len()..];
+    let claim = number(rest.strip_prefix(":claim:")?);
+    (!batch.is_empty() && !claim.is_empty()).then(|| format!("batch:{batch}:claim:{claim}"))
 }
 
 /// Whether every reviewer row finished cleanly and the real summarizer ran —

@@ -6,7 +6,7 @@ import { formatCount } from '../../../lib/metric-format.ts';
 import { DEPTH_FILL, durationWords, fieldLabel, ROLE_INFO } from '../flowFields.ts';
 
 export interface PlanTeamRow { role: string; label: string; model: string; effort: string | null; /** Who decided it; '' = not recorded. */ source: FactoryValueSource | '' }
-export interface PlanLimit { key: string; label: string; value: string; note?: string }
+export interface PlanLimit { key: string; label: string; value: string; note?: string; /** More worktrees would let more agents build: the number that matches. */ raiseWorktrees?: number }
 export interface RunPlan {
   steps: string[];
   team: PlanTeamRow[];
@@ -29,8 +29,9 @@ interface Numbers { agents: number; effective: number; reasons: string[]; worktr
 function limitRows(n: Numbers, readOnly: boolean): PlanLimit[] {
   const fewer = n.effective < n.agents;
   const row = (key: string, value: string, note?: string): PlanLimit => ({ key, label: fieldLabel(key), value, note });
+  const raise = !readOnly && n.worktrees > 0 && n.worktrees < n.effective ? { raiseWorktrees: n.effective } : {};
   return [
-    row('max_parallel_agents', fewer ? `${n.effective} of ${n.agents}` : String(n.agents), n.reasons.join('. ') || undefined),
+    { ...row('max_parallel_agents', fewer ? `${n.effective} of ${n.agents}` : String(n.agents), n.reasons.join('. ') || undefined), ...raise },
     row('max_worktrees', readOnly ? 'None, it only reads' : n.worktrees ? String(n.worktrees) : 'None'),
     row('review_fix_iterations', rounds(n.review)),
     row('verify_fix_rounds', rounds(n.verify)),

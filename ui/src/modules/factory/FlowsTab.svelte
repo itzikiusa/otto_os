@@ -1,7 +1,8 @@
 <script lang="ts">
   // The flow library (#/factory/flows[/<id>]): the person's own flows and
-  // Otto's built-in ones, each opening on its settings. `new` is a flow not
-  // saved yet, started from Feature Implementation or from a copied one.
+  // Otto's built-in ones, each opening on its settings. `new` asks what to
+  // start from, then is that copy, not saved yet.
+  import { untrack } from 'svelte';
   import type { FlowPreset } from '../../lib/api/types';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
@@ -16,12 +17,14 @@
   import { clonePreset, presetIcon } from './flows/flowModel';
   import { threadFlows } from './flows/threadFlowsStore.svelte';
   import { formFor } from './setup/newItem.svelte';
+  import NewFlowStart from './setup/NewFlowStart.svelte';
   import { flowRows } from './setup/pickerModel';
 
   let { workspaceId, id, canEdit }: { workspaceId: string; id: string | null; canEdit: boolean } = $props();
   const PAGE = 'factory.flows';
   let q = $state('');
-  let copyOf = $state.raw<FlowPreset | null>(null);
+  /** What the new flow starts from; `named`: a duplicate keeps its name. */
+  let source = $state.raw<{ flow: FlowPreset; named: boolean } | null>(null);
   $effect(() => void threadFlows.loadPresets(workspaceId));
 
   const presets = $derived(threadFlows.presets);
@@ -37,20 +40,16 @@
     if (first) router.replace(`factory/flows/${encodeURIComponent(first)}`);
   });
   $effect(() => { if (id && id !== 'new') rememberSelection(PAGE, id); });
+  // Leaving a new flow forgets its start: the next one asks again.
+  $effect(() => { if (id !== 'new') untrack(() => (source = null)); });
 
   const fresh = $derived.by((): FlowPreset | null => {
-    if (id !== 'new') return null;
-    if (copyOf) return clonePreset(copyOf);
-    const from = presets.find((p) => p.id === 'feature-implementation') ?? presets[0];
-    return from ? { ...clonePreset(from, 'My flow'), category: 'custom', description: '' } : null;
+    if (id !== 'new' || !source) return null;
+    return source.named ? clonePreset(source.flow) : { ...clonePreset(source.flow, 'My flow'), description: '' };
   });
   const open = $derived(id === 'new' ? fresh : (presets.find((p) => p.id === id) ?? null));
 
   const go = (to: string): void => router.go(`factory/flows/${encodeURIComponent(to)}`);
-  function startNew(): void {
-    copyOf = null;
-    go('new');
-  }
   function use(p: FlowPreset): void {
     const f = formFor(workspaceId);
     f.flowId = p.id;
@@ -59,17 +58,22 @@
 </script>
 
 {#snippet row(p: FlowPreset)}
-  <SideRow title={p.name} icon={presetIcon(p.icon)} selected={p.id === id} tip={p.description} testid="flow-row-{p.id}" onclick={() => go(p.id)} />
+  <SideRow title={p.name} icon={presetIcon(p.icon)} selected={p.id === id} tip={p.description} testid="flow-row-{p.id}" onclick={() => go(p.id)}>
+    {#snippet trailing()}{#if p.shortcut}<span class="ft-key" dir="ltr">{p.shortcut}</span>{/if}{/snippet}
+  </SideRow>
 {/snippet}
 
 <ListDetail module="factory" pane="flows" name="Flows" open={!!id} onback={() => router.go('factory/flows')}>
   {#snippet list()}
-    <ListPane count={presets.length || null} primary={canEdit ? { icon: 'plus', label: 'New flow', onclick: startNew, testid: 'flow-new' } : undefined} {loading}
+    <ListPane count={presets.length || null} {loading}
       error={presets.length ? null : threadFlows.presetsError} onretry={() => void threadFlows.loadPresets(workspaceId, true)} testid="flow-list">
       {#snippet searchRow()}
-        <label class="input-group"><Icon name="search" size={13} /><input type="search" placeholder="Filter flows" aria-label="Filter flows" dir="auto" bind:value={q} /></label>
+        <div class="ft-tools">
+          <label class="input-group"><Icon name="search" size={13} /><input type="search" placeholder="Filter flows" aria-label="Filter flows" dir="auto" bind:value={q} /></label>
+          {#if canEdit}<button type="button" class="btn small ft-new" data-testid="flow-new" onclick={() => { source = null; go('new'); }}><Icon name="plus" size={12} />New flow</button>{/if}
+        </div>
       {/snippet}
-      {#if id === 'new'}<SideSection title="Not saved"><SideRow title={copyOf ? `${copyOf.name} (copy)` : 'My flow'} icon="plus" selected onclick={() => {}} /></SideSection>{/if}
+      {#if id === 'new'}<SideSection title="Not saved"><SideRow title={fresh?.name ?? 'New flow'} icon="plus" selected onclick={() => {}} /></SideSection>{/if}
       {#if mine.length}<SideSection title="Yours">{#each mine as r (r.id)}{@render row(r.value)}{/each}</SideSection>{/if}
       {#if builtin.length}<SideSection title="Built in">{#each builtin as r (r.id)}{@render row(r.value)}{/each}</SideSection>{/if}
       {#if q.trim() && !rows.length}<EmptyState variant="panel" icon="search" title="No flows match" actionLabel="Clear the filter" actionKind="secondary" onaction={() => (q = '')} />{/if}
@@ -77,9 +81,32 @@
   {/snippet}
   {#if open}
     {#key `${open.id}:${open.updated_at}:${open.name}`}
-      <FlowDetail {workspaceId} flow={open} {canEdit} ondone={(next) => (next ? router.go(`factory/flows/${encodeURIComponent(next)}`) : router.go('factory/flows'))} onduplicate={(p) => { copyOf = p; go('new'); }} onuse={use} />
+      <FlowDetail {workspaceId} flow={open} {canEdit} ondone={(next) => (next ? router.go(`factory/flows/${encodeURIComponent(next)}`) : router.go('factory/flows'))} onduplicate={(p) => { source = { flow: p, named: true }; go('new'); }} onuse={use} />
     {/key}
+  {:else if id === 'new' && canEdit}
+    {#if presets.length}<NewFlowStart {presets} onpick={(p) => (source = { flow: p, named: false })} oncancel={() => router.go('factory/flows')} />{/if}
   {:else if id && !loading && !threadFlows.presetsError}
     <EmptyState variant="page" icon="layers" title="This flow is gone" body="It was deleted, or it belongs to another workspace." actionLabel="Show all flows" actionKind="secondary" onaction={() => router.go('factory/flows')} />
   {/if}
 </ListDetail>
+
+<style>
+  .ft-tools {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    inline-size: 100%;
+  }
+  .ft-tools label {
+    flex: 1;
+    min-inline-size: 0;
+  }
+  .ft-new {
+    flex: none;
+  }
+  .ft-key {
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+  }
+</style>

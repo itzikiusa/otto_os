@@ -32,7 +32,10 @@ export function usePreview(workspaceId: () => string, req: () => FactoryPreviewR
     void again;
     void key;
     const [wid, r] = untrack(() => [workspaceId(), req()] as const);
-    if (!r) return;
+    if (!r) {
+      loading = false;
+      return;
+    }
     const t = loads.begin();
     loading = true;
     const timer = setTimeout(async () => {

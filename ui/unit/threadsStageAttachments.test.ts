@@ -17,7 +17,8 @@ function stage() {
   }, { btoa, TextDecoder, TextEncoder }, { relative: true });
   const files = new StageAttachments(() => ({ images: true }), () => true);
   const state = componentFunctions(new URL('../src/modules/threads/RuntimeStartComposer.svelte', import.meta.url),
-    ['hydrateDraft', 'run', 'newAttachments', 'setDraft'], {
+    ['hydrateDraft', 'run', 'newAttachments', 'setDraft', 'handoff'], {
+      assembleComposerMessage: (text: string, context: unknown[]) => [text, ...context.map((c) => JSON.stringify(c))].join('\n'),
       files, StageAttachments, stageCaps: { images: true }, runtime: true, councilOn: false,
       hydratedKey: 'a', draftKey: 'a', prompt: 'review this', stageExtrasByKey: new Map(),
       untrack: (f: () => unknown) => f(), saveTransientComposerDraft, getTransientComposerDraft, getTransientComposerMode,
@@ -119,4 +120,26 @@ test('a mixed drop keeps the image and text on the original project until both f
   assert.equal(state.files.context[0]?.text, 'A');
   assert.equal(state.files.list[0]?.name, 'view.png');
   assert.deepEqual(notices, []);
+});
+
+test('Send to Factory waits for an attachment that is still being read, like Send', async () => {
+  const { state } = stage();
+  const read = deferred<ArrayBuffer>();
+  const adding = state.files.add([{ name: 'shot.png', type: 'image/png', size: 4, arrayBuffer: () => read.promise }]);
+  assert.equal(state.files.pending, 1);
+  assert.equal(state.handoff(), null, 'the draft would leave without it');
+  // The + menu says why, instead of offering it.
+  let rows: { label?: string; disabled?: boolean; title?: string }[] = [];
+  const menu = componentFunctions(new URL('../src/modules/threads/runtime/StageAttach.svelte', import.meta.url), ['open'], {
+    files: state.files, onfactory: () => {}, onmention: undefined, onemoji: undefined, onterminal: undefined, oncontext: undefined, input: null, pickFiles: () => {},
+    ctxMenu: { showAt: (_: unknown, items: typeof rows) => { rows = items; } },
+  });
+  const entry = () => { menu.open({ currentTarget: null }); return rows.find((r) => r.label === 'Send to Factory…')!; };
+  assert.equal(entry().disabled, true);
+  assert.match(entry().title!, /finish reading/);
+  read.resolve(new Uint8Array([1, 2, 3, 4]).buffer);
+  await adding;
+  assert.equal(entry().disabled, false);
+  assert.equal(state.handoff().request, 'review this');
+  assert.deepEqual([...state.handoff().attachments].map((a: { name: string }) => a.name), ['shot.png']);
 });

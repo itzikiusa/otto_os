@@ -149,7 +149,7 @@ test('claude: the / popup lists the agent’s own commands under its heading; ch
   const composer = thread.getByTestId('runtime-composer');
   await composer.fill('/');
   const pop = thread.locator('[data-slash-pop]');
-  await expect(pop.getByTestId('slash-group')).toHaveText(['Otto', 'Claude commands']);
+  await expect(pop.getByTestId('slash-group')).toHaveText(['Otto', 'Send to Factory', 'Claude commands']);
   await expect(pop.locator('[data-source="agent"]')).toHaveText([/\/compact/]); // /review is Otto's here, so the agent's is left out
   await expect(pop.getByRole('option', { name: /\/review/ })).toHaveCount(1);
   await expectFullyInViewport(page, pop, 'slash popup');
@@ -169,7 +169,8 @@ test('codex: its skills are its commands; one Otto takes itself is not offered t
   await composer.fill('/re');
   const pop = thread.locator('[data-slash-pop]');
   await expect(pop.getByRole('option', { name: /\/review/ })).toHaveCount(1);
-  await expect(pop.getByTestId('slash-group')).toHaveCount(0);
+  // Only the flows have a heading: no group of the agent's own is left.
+  await expect(pop.getByTestId('slash-group')).toHaveText(['Send to Factory']);
 });
 
 test('↑ in an empty composer recalls sent prompts, ↓ goes back to the empty draft; an edit leaves history', async ({ page }) => {
@@ -303,7 +304,7 @@ test('gemini (ACP, otto-fake-agent): Queue only — the button and ⌘↵ say it
   // Its own slash commands under its heading (/review is Otto's here).
   await composer.fill('/');
   const pop = thread.locator('[data-slash-pop]');
-  await expect(pop.getByTestId('slash-group')).toHaveText(['Otto', /commands$/]);
+  await expect(pop.getByTestId('slash-group')).toHaveText(['Otto', 'Send to Factory', /commands$/]);
   await expect(pop.locator('[data-source="agent"]')).toHaveText([/\/compact/]);
   await composer.fill('');
   // Working: Queue is the only mid-turn delivery, and the button says why.

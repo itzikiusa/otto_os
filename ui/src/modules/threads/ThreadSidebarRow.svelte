@@ -39,6 +39,7 @@
   import { knownThread, THREAD_FOLDS, type ThreadFolds } from './threadReveal';
   import { THREAD_SELECTION, type ThreadSelection } from './threadSidebarSelection.svelte';
   import { threadRowState, threadStateById } from './threadNav.svelte';
+  import { threadRunStates } from './threadRunStates.svelte';
   import { externalSessionKind, nativeTaskKind } from './threadDelegation';
   import { openThreadNativeTask, threadNativeTasks } from './threadDelegation.svelte';
   import { openLinkedThread } from './openLinkedThread';
@@ -132,7 +133,7 @@
   const word = $derived(
     s.archived ? 'Closed' :
     child ? subagentWord(cls === 'working' ? 'working' : st.key, { limited: st.label === 'Limited' }) :
-    subNeeds ? 'Needs you' : statusWord(cls, {
+    subNeeds || (cls === 'needs' && threadRunStates.waits(s.id)) ? 'Needs you' : statusWord(cls, {
       kinds: inboxLive.kindsOf(s.id),
       workingSince: cls === 'working' ? inboxLive.workingSince(s.id, s.meta as Record<string, unknown> | null) : null,
       now: cls === 'working' ? now() : 0,

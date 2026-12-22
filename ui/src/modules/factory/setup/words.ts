@@ -1,6 +1,8 @@
 // The choices of a work item in words, shared by the New work item page, the
 // item's Setup and the workspace settings.
 import type { FactoryAutonomy, FactoryDepth, FactoryKind } from '../../../lib/api/types';
+import { formatCount } from '../../../lib/metric-format.ts';
+import { DEPTH_FILL, durationWords } from '../flowFields.ts';
 
 export const KINDS: readonly { id: FactoryKind; label: string }[] = [
   { id: 'feature', label: 'Feature' },
@@ -8,10 +10,12 @@ export const KINDS: readonly { id: FactoryKind; label: string }[] = [
   { id: 'performance', label: 'Performance' },
   { id: 'chore', label: 'Chore' },
 ];
+/** A depth's time and tokens, where the flow and the workspace set none. */
+const upTo = (d: FactoryDepth): string => `Stops at ${durationWords(DEPTH_FILL[d].run_budget_secs)} or ${formatCount(DEPTH_FILL[d].run_budget_tokens)} new tokens, unless the flow or the workspace sets its own.`;
 export const DEPTHS: readonly { id: FactoryDepth; label: string; hint: string }[] = [
-  { id: 'quick', label: 'Quick', hint: 'One planner, one review pass. For small, clear changes.' },
-  { id: 'standard', label: 'Standard', hint: 'Plan, plan review, build, verify and two review rounds.' },
-  { id: 'deep', label: 'Deep', hint: 'More reviewers, more rounds and longer limits. Slower and costlier.' },
+  { id: 'quick', label: 'Quick', hint: `For small, clear changes. Fewer agents and rounds than the flow has, never more. ${upTo('quick')}` },
+  { id: 'standard', label: 'Standard', hint: `The flow as it is. ${upTo('standard')}` },
+  { id: 'deep', label: 'Deep', hint: `For risky or wide changes. More reviewers and rounds than the flow has, never fewer. Slower and costlier. ${upTo('deep')}` },
 ];
 export const AUTONOMIES: readonly { id: FactoryAutonomy; label: string; hint: string }[] = [
   { id: 'ask_every_gate', label: 'Ask at every gate', hint: 'Waits for you after planning and at each decision.' },
