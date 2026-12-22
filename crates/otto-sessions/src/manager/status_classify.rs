@@ -15,7 +15,9 @@
 //!    a quiet tool call — unless the screen shows an approval prompt (the agent
 //!    is waiting on a person, and the monitor must be able to say so).
 //!    A session whose own turn is closed is still `Working` while an agent it
-//!    started is ([`super::child_agents`]).
+//!    started is ([`super::child_agents`]). agy's transcript tells its turns
+//!    too. It lags behind the terminal and stays open after an interrupt, so it
+//!    counts only while agy's footer does not say the opposite.
 //! 2. **Otherwise the screen content**: the visible text, with spinner glyphs
 //!    and clock / elapsed-time digits masked ([`crate::screen::mask_volatile`]),
 //!    must have changed — a repaint changes nothing.
@@ -37,7 +39,9 @@ use otto_state::SessionsRepo;
 use super::child_agents::{with_children, AgentsRunning, ChildProbe, Settle};
 use super::{read_tail, SessionManager, REAP_UNRESUMABLE_GRACE, WORKING_WINDOW};
 use crate::attention::{Waiting, WaitingKind};
-use crate::screen::{awaits_approval, blank_row_print, closing_question, screen_prints};
+use crate::screen::{
+    agy_turn_runs, awaits_approval, blank_row_print, closing_question, screen_prints,
+};
 #[cfg(test)]
 use crate::screen::{busy_prints, row_prints};
 
@@ -280,6 +284,8 @@ pub(super) struct ScreenTracker {
     pub busy_at: Option<Instant>,
     prev_changed: bool,
     pub awaiting_approval: bool,
+    /// Whether agy's footer says that a turn runs ([`crate::screen::agy_turn_runs`]).
+    pub turn_runs: Option<bool>,
 }
 
 impl ScreenTracker {
@@ -616,6 +622,16 @@ impl Judge {
             }
             None => 0,
         };
+        let own = self.children.as_ref().and_then(|c| c.own);
+        // agy goes on by itself when its own command is over.
+        let waits = own.is_some_and(|t| t.waits);
+        let busy = working + usize::from(waits);
+        let own = own.map(|t| TurnMark {
+            open: t.open,
+            at: clock.instant_of(t.at),
+        });
+        let agrees = |m: &TurnMark| screen.turn_runs.is_none_or(|runs| runs == m.open);
+        let transcript = transcript.or(own.filter(agrees));
         let spent = self.spent_open;
         let mark = newer(hooks.turn, transcript).filter(|m| !(m.open && Some(m.at) == spent));
         if let Some(m) = mark.filter(|m| m.open && r.quiet_for >= OPEN_TURN_SILENCE) {
@@ -634,15 +650,19 @@ impl Judge {
             touched: r.touched,
         });
         let own_turn = own == SessionStatus::Working;
-        let settling = self.settle.observe(working, own_turn, now);
+        let settling = self.settle.observe(busy, own_turn, now);
         let asks = screen.awaiting_approval;
-        let status = with_children(own, r.current, asks, working, settling);
+        let status = with_children(own, r.current, asks, busy, settling);
         self.held = (status != own).then_some(own);
         let shown = if own_turn || asks { 0 } else { working };
         Verdict {
             status,
             own,
-            agents: AgentsRunning { working, shown },
+            agents: AgentsRunning {
+                working: busy,
+                shown,
+                command: waits && !own_turn && !asks,
+            },
         }
     }
 }
@@ -785,6 +805,9 @@ impl StatusClassifier {
             let sample = tokio::task::spawn_blocking(move || h.screen_size_and_rows()).await;
             if let Ok((size, rows)) = sample {
                 self.screen.awaiting_approval = self.interactive_agent && awaits_approval(&rows);
+                if self.family == "agy" {
+                    self.screen.turn_runs = agy_turn_runs(&rows);
+                }
                 let settling = self
                     .handle
                     .last_resize_at()
@@ -1164,6 +1187,64 @@ pub(super) mod tests {
                 SessionsRepo::new(pool),
                 Default::default(),
             )
+        }
+    }
+
+    /// A terminal whose status is judged every 2 s, on the test's clock.
+    pub(in crate::manager) struct Ticks {
+        pub judge: Judge,
+        pub screen: ScreenTracker,
+        pub status: SessionStatus,
+        zero: Clock,
+        /// The second of the last tick, input and change of the screen.
+        pub secs: u64,
+        pub input: Option<u64>,
+        moved: Option<u64>,
+    }
+
+    impl Ticks {
+        /// `zero`: second 0 in the files.
+        pub fn new(judge: Judge, zero: SystemTime) -> Self {
+            Self {
+                judge,
+                screen: ScreenTracker::default(),
+                status: Idle,
+                zero: Clock {
+                    now: Instant::now() + Duration::from_secs(1),
+                    wall: zero,
+                },
+                secs: 0,
+                input: None,
+                moved: None,
+            }
+        }
+
+        /// The tick at second `secs`; `moves`: the screen shows something new.
+        pub async fn tick(&mut self, secs: u64, moves: bool) -> Verdict {
+            self.secs = secs;
+            let now = self.zero.now + Duration::from_secs(secs);
+            let instant = |s: u64| self.zero.now + Duration::from_secs(s);
+            if moves {
+                self.moved = Some(secs);
+                self.screen.changed_at = Some(now);
+            }
+            let reading = Reading {
+                current: self.status,
+                moved: moves,
+                last_input: self.input.map(instant),
+                quiet_for: Duration::from_secs(secs - self.moved.unwrap_or(0)),
+                burst: moves,
+                touched: self.input.is_some(),
+            };
+            let clock = Clock {
+                now,
+                wall: self.zero.wall + Duration::from_secs(secs),
+            };
+            let hooks = HookMarks::default();
+            let v = self.judge.decide(&reading, &self.screen, &hooks, clock);
+            let v = v.await;
+            self.status = v.status;
+            v
         }
     }
 

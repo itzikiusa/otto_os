@@ -14,7 +14,7 @@ use otto_core::domain::{Session, SessionStatus};
 use otto_core::Id;
 use otto_pty::PtyHandle;
 use otto_state::SessionsRepo;
-use otto_transcript::children::{ChildFamily, ChildWatch};
+use otto_transcript::children::{ChildFamily, ChildWatch, OwnTurn};
 
 use super::opencode_agents::{named_session, OpencodeWatch};
 use super::status_classify::{Clock, QUIET_PROBE_INTERVAL};
@@ -33,10 +33,20 @@ const LOCATE_RETRY: Duration = Duration::from_secs(10);
 /// The children of one session as of its last status tick.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct AgentsRunning {
+    /// With the agy session itself while it waits for its own command.
     pub working: usize,
     /// The number the row shows: 0 while the session is Working for its own
     /// open turn, or waits for an approval.
     pub shown: usize,
+    /// The row says that it waits for its own command (agy).
+    pub command: bool,
+}
+
+impl AgentsRunning {
+    /// What clients hear.
+    pub fn told(self) -> (usize, bool) {
+        (self.shown, self.command)
+    }
 }
 
 pub(super) type AgentsMap = Arc<DashMap<Id, AgentsRunning>>;
@@ -78,11 +88,27 @@ impl SessionManager {
         self.agents.get(id).map_or(0, |a| a.shown)
     }
 
+    /// `id` ended its turn and goes on when its own command is over.
+    pub fn waits_for_command(&self, id: &Id) -> bool {
+        self.agents.get(id).is_some_and(|a| a.command)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_waits_for_command(&self, id: &Id) {
+        let agents = AgentsRunning {
+            working: 1,
+            shown: 0,
+            command: true,
+        };
+        self.agents.insert(id.clone(), agents);
+    }
+
     #[cfg(test)]
     pub(crate) fn set_working_agents(&self, id: &Id, n: usize) {
         let agents = AgentsRunning {
             working: n,
             shown: n,
+            command: false,
         };
         self.agents.insert(id.clone(), agents);
     }
@@ -142,6 +168,8 @@ pub(super) struct ChildProbe {
     source: Source,
     last_poll: Option<Instant>,
     working: usize,
+    /// agy: the session's own turn ([`ChildWatch::own_turn`]).
+    pub own: Option<OwnTurn>,
 }
 
 enum Source {
@@ -183,6 +211,20 @@ impl ChildProbe {
         })))
     }
 
+    /// A probe that has found its files.
+    #[cfg(test)]
+    pub fn of_agy(watch: ChildWatch, session: Session, repo: SessionsRepo) -> Self {
+        Self::of(Source::Files(ChildFiles {
+            family: ChildFamily::Agy,
+            session,
+            repo,
+            since: SystemTime::now(),
+            adopted: false,
+            watches: vec![watch],
+            next_locate: None,
+        }))
+    }
+
     pub fn opencode(watch: OpencodeWatch) -> Self {
         Self::of(Source::Opencode(watch))
     }
@@ -192,6 +234,7 @@ impl ChildProbe {
             source,
             last_poll: None,
             working: 0,
+            own: None,
         }
     }
 
@@ -215,12 +258,18 @@ impl ChildProbe {
         let asked_lately = self
             .last_poll
             .is_some_and(|t| clock.now.saturating_duration_since(t) < QUIET_PROBE_INTERVAL);
-        if self.working == 0 && !pty_moved && asked_lately {
+        let own = self.own.is_some_and(|t| t.open || t.waits);
+        if self.working == 0 && !own && !pty_moved && asked_lately {
             return 0;
         }
         self.last_poll = Some(clock.now);
         self.working = match &mut self.source {
-            Source::Files(files) => files.poll(clock.wall).await,
+            Source::Files(files) => {
+                let working = files.poll(clock.wall).await;
+                let watch = files.watches.last();
+                self.own = watch.and_then(|w| w.own_turn(clock.wall));
+                working
+            }
             Source::Opencode(w) => w.poll(clock.wall).await,
         };
         self.working

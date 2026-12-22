@@ -123,11 +123,12 @@ impl SessionManager {
                             }
                             if next_agents != agents {
                                 agents_map.insert(id.clone(), next_agents);
-                                if next_agents.shown != agents.shown {
+                                if next_agents.told() != agents.told() {
                                     let _ = events.send(Event::SessionAgents {
                                         session_id: id.clone(),
                                         workspace_id: workspace_id.clone(),
                                         working_agents: next_agents.shown,
+                                        waits_for_command: next_agents.command,
                                     });
                                 }
                                 agents = next_agents;

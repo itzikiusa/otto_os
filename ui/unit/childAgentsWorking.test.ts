@@ -3,10 +3,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { asksQuestion, sessionState } from '../src/lib/status.ts';
+import { asksQuestion, onlyAgentsWork, sessionState } from '../src/lib/status.ts';
 import { subagentWord } from '../src/lib/statusWords.ts';
 import { runtimeWorks, workingAgents } from '../src/lib/runtimeAgents.ts';
-import { agentsChange, NOT_WAITING, replaySessionChanges, recordSessionChange, type SessionUpdates } from '../src/lib/stores/sessionPatch.ts';
+import { agentsChange, NOT_WAITING, replaySessionChanges, recordSessionChange, statusEnds, type SessionUpdates } from '../src/lib/stores/sessionPatch.ts';
 import { workspaceActivity } from '../src/shell/workspaceSwitch.ts';
 import { workEdge } from '../src/modules/agents/conversation/announce.ts';
 import { workState, type WorkRow } from '../src/modules/agents/workEvidence.ts';
@@ -25,6 +25,21 @@ test('the row says why it is Working only while its agents keep it so', () => {
   assert.deepEqual([one.key, one.label, one.hint], ['working', 'Working', 'Working: 1 agent running']);
   assert.equal(sessionState({ status: 'working', working_agents: 2 }).hint, 'Working: 2 agents running');
   assert.equal(sessionState({ status: 'idle', working_agents: 2 }).key, 'idle', 'the status decides');
+});
+
+test('a session that waits for its own command says so, takes messages and can ask', () => {
+  const waits = { status: 'working', waits_for_command: true };
+  assert.deepEqual([sessionState(waits).key, sessionState(waits).hint], ['working', 'Working: its own command is running']);
+  assert.equal(sessionState({ ...waits, working_agents: 1 }).hint, 'Working: 1 agent running');
+  assert.equal(onlyAgentsWork(waits), true, 'no turn runs');
+  assert.equal(onlyAgentsWork({ status: 'working' }), false);
+  const asks = { ...waits, waiting: { kind: 'question', text: 'Open it?' } as const };
+  assert.equal(sessionState(asks).key, 'needs-you');
+  assert.equal(statusEnds('idle').waits_for_command, false);
+  assert.equal('waits_for_command' in statusEnds('working'), false);
+  // An older daemon says nothing about it.
+  assert.deepEqual(agentsChange({ working_agents: 0 }), { working_agents: 0, waits_for_command: false });
+  assert.equal(agentsChange({ working_agents: 0, waits_for_command: true }).waits_for_command, true);
 });
 
 test('a question or an approval still wins while agents work', () => {

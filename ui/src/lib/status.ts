@@ -70,6 +70,9 @@ export interface SessionLike {
   /** The agents that keep it working after its own turn ended
    *  (`Session.working_agents`). */
   working_agents?: number;
+  /** Its turn is over, and it goes on by itself when its own command ends
+   *  (`Session.waits_for_command`). */
+  waits_for_command?: boolean;
 }
 
 export type StatusSource = 'turns' | 'screen' | null;
@@ -139,10 +142,11 @@ export function exitState(exitCode: number | null | undefined, resumable: boolea
   return { ...base, key: 'ended', label: 'Ended', tone: 'neutral', hint: 'This session has ended' };
 }
 
-/** Its own turn is over and it is Working only for the agents it started. It
- *  sits at its composer: it takes messages, and there is no turn to stop. */
+/** Its own turn is over and it is Working only for the agents it started, or for
+ *  its own background command. It sits at its composer: it takes messages, and
+ *  there is no turn to stop. */
 export function onlyAgentsWork(session: SessionLike | null | undefined, liveStatus?: string | null): boolean {
-  return (liveStatus ?? session?.status) === 'working' && (session?.working_agents ?? 0) > 0;
+  return (liveStatus ?? session?.status) === 'working' && ((session?.working_agents ?? 0) > 0 || session?.waits_for_command === true);
 }
 
 /** What the session waits on its owner for. A turn that started since then
@@ -168,7 +172,7 @@ export function asksQuestion(session: SessionLike | null | undefined, liveStatus
  * - `session.waiting` says the same for a row whose turn is over: a dialog on
  *   its screen, or the question its last turn ended with (the hint quotes it).
  * - `session.working_agents`: Working for the agents it started; the hint says
- *   how many.
+ *   how many. `waits_for_command`: for its own background command.
  * - `stale`: while the events socket is down a "working"/"running" claim may
  *   be minutes old — say "Reconnecting…" and stop pulsing (patterns.md §1).
  * - `session.status_source`: an idle agent Otto only reads from the screen is
@@ -218,7 +222,8 @@ export function sessionState(
   switch (status) {
     case 'working': {
       const agents = session?.working_agents ?? 0;
-      const hint = agents > 0 ? `Working: ${agents} ${agents === 1 ? 'agent' : 'agents'} running` : 'Working';
+      const command = session?.waits_for_command ? 'Working: its own command is running' : 'Working';
+      const hint = agents > 0 ? `Working: ${agents} ${agents === 1 ? 'agent' : 'agents'} running` : command;
       return { ...base, key: 'working', label: 'Working', tone: 'success', live: true, hint };
     }
     case 'running':

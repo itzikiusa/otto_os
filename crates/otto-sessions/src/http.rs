@@ -174,6 +174,9 @@ struct SessionOut {
     /// Child agents that keep the session Working after its own turn ended.
     /// Left out when there are none.
     working_agents: usize,
+    /// Its turn is over and it goes on when its own background command ends.
+    /// Left out when false.
+    waits_for_command: bool,
 }
 
 impl SessionOut {
@@ -186,6 +189,7 @@ impl SessionOut {
             } else {
                 0
             },
+            waits_for_command: live && mgr.waits_for_command(&session.id),
             viewers: mgr.attached_count(&session.id) as u32,
             session,
             live,
@@ -213,7 +217,7 @@ impl serde::Serialize for SessionOut {
             archived,
             meta,
         } = &self.session;
-        let mut s = serializer.serialize_struct("SessionOut", 21)?;
+        let mut s = serializer.serialize_struct("SessionOut", 22)?;
         s.serialize_field("id", id)?;
         s.serialize_field("workspace_id", workspace_id)?;
         s.serialize_field("kind", kind)?;
@@ -241,6 +245,10 @@ impl serde::Serialize for SessionOut {
         match self.working_agents {
             0 => s.skip_field("working_agents")?,
             working_agents => s.serialize_field("working_agents", &working_agents)?,
+        }
+        match self.waits_for_command {
+            true => s.serialize_field("waits_for_command", &true)?,
+            false => s.skip_field("waits_for_command")?,
         }
         s.end()
     }
@@ -1166,6 +1174,13 @@ mod list_query_tests {
                 row.get("working_agents"),
                 field.map(serde_json::Value::from).as_ref()
             );
+            assert_eq!(row.get("waits_for_command"), None);
+        }
+        mgr.set_waits_for_command(&session.id);
+        for (live, field) in [(true, Some(&serde_json::Value::Bool(true))), (false, None)] {
+            let row = SessionOut::of(&mgr, session.clone(), live, false);
+            let row = serde_json::to_value(row).unwrap();
+            assert_eq!(row.get("waits_for_command"), field);
         }
     }
 

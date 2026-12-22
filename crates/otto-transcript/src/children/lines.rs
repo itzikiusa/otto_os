@@ -1,7 +1,7 @@
 //! What one line of a child's own transcript says about its turn.
 
 use std::collections::BTreeMap;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 
@@ -98,11 +98,18 @@ fn agy(v: &Value) -> Option<bool> {
     }
 }
 
+/// Whether a step of time `at` (whole seconds) is of the process that started at
+/// `since`.
+pub(super) fn written_since(at: SystemTime, since: SystemTime) -> bool {
+    at + Duration::from_secs(1) > since
+}
+
 /// Follows a child's background commands and timers through one line of its
 /// transcript. agy ends the child's turn while one runs ("Waiting for the
 /// build") and wakes the child when it is over. `tasks`: the ones that run,
-/// by id, and whether each is over the first time it speaks.
-pub(super) fn agy_tasks(line: &[u8], tasks: &mut BTreeMap<String, bool>) {
+/// by id, and whether each is over the first time it speaks. One started before
+/// `since`, the start of the process, is gone with the earlier process.
+pub(super) fn agy_tasks(line: &[u8], since: SystemTime, tasks: &mut BTreeMap<String, bool>) {
     const STARTED: &str = "with task id: ";
     let ends = !tasks.is_empty();
     if !(has(line, STARTED) || ends && (has(line, "task-") || has(line, "CANCELED"))) {
@@ -114,6 +121,10 @@ pub(super) fn agy_tasks(line: &[u8], tasks: &mut BTreeMap<String, bool>) {
     let text = v["content"].as_str().unwrap_or_default();
     match v["status"].as_str() {
         Some("RUNNING") => {
+            let at = v["created_at"].as_str().and_then(parse_ts);
+            if at.is_some_and(|at| !written_since(at, since)) {
+                return;
+            }
             let id = text.split_once(STARTED).map(|(_, rest)| rest);
             if let Some(id) = id.and_then(|rest| rest.split_whitespace().next()) {
                 // "Cron:" speaks again and again, a command to report progress.

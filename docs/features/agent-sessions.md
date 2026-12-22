@@ -686,14 +686,15 @@ new, and says **Quiet** instead: it may have finished, or be busy without
 printing anything. Quiet sessions count and filter as idle. One you have not
 looked at since stays **Quiet** in bold, not **Done**, and its notification says
 it "went quiet", not "finished responding". The API field is
-`status_source` (`turns` or `screen`). Shells and connections are not agents and
+`status_source` (`turns` or `screen`). Antigravity keeps `screen` and **Quiet**:
+Otto reads its transcript, but not in every session from the start. Shells and connections are not agents and
 stay Idle.
 
 | Agent in a terminal session | Working / finished | Permission dialog | Multiple choice question | Plain question at the end |
 |---|---|---|---|---|
 | Claude, and custom providers built on it | Turn hooks and transcript | Screen | Screen | Transcript |
 | Codex, and custom providers built on it | Finish hook and transcript | Screen | Transcript | Transcript |
-| Antigravity (`agy`) | Estimated from the screen | Screen, also the folder trust prompt | Screen | Screen |
+| Antigravity (`agy`) | Transcript, checked against the footer; estimated from the screen until the transcript is found | Screen, also the folder trust prompt | Screen | Screen |
 | Grok | Estimated from the screen | Screen, also the folder trust prompt | Screen | Screen |
 | OpenCode | Estimated from the screen | Screen | Screen | Screen |
 | Pi, Muse, other custom CLIs | Estimated from the screen | Not tested | Not tested | Not detected |
@@ -709,6 +710,12 @@ ends and no new turn follows. A question or a permission dialog still shows as
 **Needs you** while agents work, also when the dialog belongs to one of them. A
 background command (a dev server, a watcher) is not an agent and never makes a
 session Working.
+
+**Antigravity is the exception.** It moves an ordinary long command to the
+background by itself, ends its reply ("Waiting for the build to complete") and
+goes on when the command is over. So an Antigravity session is also Working
+while a command or timer of its own runs. The tooltip then says "Working: its own
+command is running", and the session takes messages as if it were idle.
 
 Otto reads this from the files each CLI keeps about its agents:
 
@@ -763,9 +770,8 @@ not wait for it.
 Known limits:
 
 - An agent that was killed without a trace keeps its session Working for up to 15 minutes.
-- One silent tool call of more than 15 minutes, in any CLI, drops a healthy agent until its files move again. The same goes for an Antigravity agent that waits that long for its own command.
-- An Antigravity agent that ends its reply and leaves a server running reads as working until the command ends, the agent is killed or 15 minutes pass without a sign of it.
-- A command that an Antigravity *session* itself left running does not make it Working, although Antigravity wakes the session when it is over: only agents count.
+- One silent tool call of more than 15 minutes, in any CLI, drops a healthy agent until its files move again. The same goes for an Antigravity session or agent that waits that long for its own command.
+- An Antigravity session or agent that ends its reply and leaves a server running reads as working until the command ends, the agent is killed or 15 minutes pass without a sign from the session or agent itself. The server's own output does not count.
 - When you switch an Antigravity or Grok terminal to another conversation inside the CLI, Otto keeps following the first one until the CLI restarts: agents of the new one are not seen.
 - Antigravity can take longer than 4 seconds to take up an agent's answer: the session then reads Quiet for a moment, without a notice.
 - Claude teammates in their own tmux or iTerm panes are processes of their own and are not counted.

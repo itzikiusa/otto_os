@@ -257,7 +257,8 @@ async fn an_approval_dialog_wins_over_working_agents() {
             v.agents,
             AgentsRunning {
                 working: 1,
-                shown: 0
+                shown: 0,
+                command: false,
             }
         );
     }
@@ -392,6 +393,7 @@ async fn nothing_stops_a_session_whose_agents_work() {
     let running = AgentsRunning {
         working: 1,
         shown: 0,
+        command: false,
     };
     mgr.agents.insert(ids[0].clone(), running);
 
@@ -533,7 +535,7 @@ async fn replay_a_recorded_session() {
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let AgentsRunning { working, shown } = v.agents;
+        let AgentsRunning { working, shown, .. } = v.agents;
         writeln!(out, "{secs} {:?} {:?} {shown} {working}", v.status, v.own).unwrap();
         wall += Duration::from_secs(2);
     }
