@@ -29,7 +29,7 @@
   import { canEditIn, READ_ONLY } from './factoryAccess';
   import { controlItem, copyItemLink, deleteItem, renameItem, resolveGate, runAction } from './factoryActions';
   import { costLabel, costTitle, defaultView, formatDuration, isFinished, isGo, isHeld, itemWord, openGate, overLimit, queueLine, shownStages, startActions, stoppedLine, workTime, workTimeTitle, AUTONOMY_LABEL, DEPTH_LABEL, STAGE_LABEL, STAGES, type ItemView } from './factoryModel';
-  import { ANSWER_EFFECT, attemptLine, earlyResults, stageAttempt, tasksDone, whyFailed } from './factoryRun';
+  import { attemptLine, earlyResults, stageAttempt, tasksDone, whyFailed } from './factoryRun';
   import { usePrObstacle } from './prReady.svelte';
   import { threadFlows } from './flows/threadFlowsStore.svelte';
   import AgentsPane from './AgentsPane.svelte';
@@ -131,10 +131,10 @@
     const code = gateCheck?.command && gateCheck.exit_code != null ? `“${gateCheck.command}” ended with exit code ${gateCheck.exit_code}. Its output is below.` : '';
     // A body with the daemon's own analysis ("To fix: …") says more than the last run does.
     const body = why && !/^To fix:/m.test(gate.body) ? why : gate.body || code;
-    const actions = gate.actions
-      .filter((a) => !(a.id === 'open_pr' && obstacle.why))
-      .map((a) => (a.effect || !ANSWER_EFFECT[a.label] ? a : { ...a, effect: ANSWER_EFFECT[a.label] }));
-    return { ...gate, body, actions };
+    const actions = gate.actions.filter((a) => !(a.id === 'open_pr' && obstacle.why));
+    // Nothing offers a pull request that can't be opened: Ship says why below.
+    const title = gate.kind === 'open_pr' && obstacle.why ? 'The work is ready' : gate.title;
+    return { ...gate, title, body, actions };
   });
   /** "1 of 2", while more than one decision waits; the next one follows by itself. */
   const waiting = $derived(d?.gates.filter((g) => g.status === 'open').length ?? 0);

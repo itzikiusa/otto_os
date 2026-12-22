@@ -140,9 +140,3 @@ export function noHost(repo: Pick<Repo, 'remote_url' | 'forge'> | undefined): st
   if (!repo.remote_url && !repo.forge) return 'This repository has no remote, so there is nowhere to open a pull request.';
   return repo.forge === 'unrecognized' ? 'Otto opens pull requests on GitHub, GitLab and Bitbucket Cloud, and this repository’s remote is on another host.' : null;
 }
-
-/** What an answer to a finding that outlived its rounds does: the daemon sends no words for it. */
-export const ANSWER_EFFECT: Record<string, string> = {
-  'Fix more': 'A builder fixes it and the reviewers read the change once more. Takes another round of time and tokens.',
-  'Accept as known issue': 'The run goes on without a fix. The finding stays in the code, and the result and the pull request list it.',
-};

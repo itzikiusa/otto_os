@@ -367,10 +367,25 @@ test('flow library: opens on a flow, every group edits, unsaved changes are kept
 
 test('settings: what is in force, a saved limit, folders', async ({ page }) => {
   const m = await setup(page);
+  await page.route(/\/thread-flows\/presets(\?.*)?$/, async (r) => {
+    if (r.request().method() !== 'GET') return r.fallback();
+    const res = await r.fetch();
+    const body = await res.json();
+    const own = structuredClone(body.presets[0]);
+    Object.assign(own, { id: 'house', name: 'House flow', builtin: false });
+    own.config.roles.implementer = { provider: 'codex', model: 'gpt-5-codex', effort: null };
+    return r.fulfill({ response: res, json: { ...body, presets: [...body.presets, own] } });
+  });
   await page.goto('/#/factory/settings');
   await expect(page.getByTestId('factory-limits-now')).toContainText('3 of 3', { timeout: 20_000 });
   await expect(page.getByTestId('settings-roots')).toContainText('~/code');
   await shot(page, 'settings');
+  // The model behind each default is named; where flows differ, which runs which.
+  const roles = page.locator('.fs-role');
+  await expect(roles.filter({ hasText: 'the flow’s own' })).toHaveCount(0);
+  await expect(page.getByTestId('settings-own-implementer')).toContainText('House flow');
+  await page.getByTestId('settings-own-implementer').scrollIntoViewIfNeeded();
+  await shot(page, 'settings-models');
   const f = page.getByTestId('field-max_running_items');
   await f.fill('1');
   await f.blur();

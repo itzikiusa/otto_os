@@ -89,12 +89,12 @@ test('what a check expects comes from the plan', () => {
 });
 
 test('the flows’ own model: its name when they agree, else which flow runs which', () => {
-  const flow = (name: string, model: string) => ({ name, config: { roles: { reviewer: { provider: 'claude', model } } } }) as never;
+  const flow = (name: string, model: string) => ({ name, config: { roles: { lens_reviewer: { provider: 'claude', model } } } }) as never;
   const label = (a: { model: string | null } | null | undefined): string => `Claude · ${a?.model}`;
-  assert.deepEqual(flowsOwn([flow('Feature', 'Opus'), flow('Bug', 'Opus')], 'reviewer', label), { label: 'Claude · Opus', by: null });
-  assert.deepEqual(flowsOwn([flow('Quick', 'Haiku'), flow('Feature', 'Opus'), flow('Bug', 'Opus')], 'reviewer', label), { label: 'varies by flow', by: 'Claude · Opus: Feature, Bug · Claude · Haiku: Quick' });
-  assert.match(flowsOwn([...'abcd'].map((n) => flow(n, 'Opus')).concat(flow('q', 'Haiku')), 'reviewer', label).by!, /Opus: a, b and 2 more flows/);
-  assert.equal(flowsOwn([], 'reviewer', label).label, 'the flow’s own');
+  assert.deepEqual(flowsOwn([flow('Feature', 'Opus'), flow('Bug', 'Opus')], 'lens_reviewer', label), { label: 'Claude · Opus', by: null });
+  assert.deepEqual(flowsOwn([flow('Quick', 'Haiku'), flow('Feature', 'Opus'), flow('Bug', 'Opus')], 'lens_reviewer', label), { label: 'varies by flow', by: 'Claude · Opus: Feature, Bug · Claude · Haiku: Quick' });
+  assert.match(flowsOwn([...'abcd'].map((n) => flow(n, 'Opus')).concat(flow('q', 'Haiku')), 'lens_reviewer', label).by!, /Opus: a, b and 2 more flows/);
+  assert.equal(flowsOwn([], 'lens_reviewer', label).label, 'the flow’s own');
 });
 
 test('starting over brings the request and the item’s own changes, and names what it can’t', () => {

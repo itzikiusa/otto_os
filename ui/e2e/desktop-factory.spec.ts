@@ -251,6 +251,40 @@ test('the pull request sheet says where, what and who, then opens with the head 
   expect(m.prCalls).toEqual([{ title: 'Fewer git spawns in branches and refs', body: '## Done means\n- One spawn per refresh', draft: true, head_guard: 'abc123' }]);
 });
 
+test('a push Git refuses is said in the sheet, in plain words, with what Git said behind it', async ({ page }) => {
+  await setup(page);
+  const raw = "upstream: git push failed: remote: Permission to itzik/otto_os.git denied to dana.\nfatal: unable to access 'https://github.com/itzik/otto_os.git/': The requested URL returned error: 403";
+  await page.route(/\/api\/v1\/factory\/items\/[^/]+\/pull-request$/, (r) => r.fulfill({ status: 502, contentType: 'application/json', body: JSON.stringify({ code: 'upstream', message: raw }) }));
+  await page.goto('/#/factory/i4');
+  await page.getByTestId('gate-action-open_pr').click({ timeout: 20_000 });
+  await page.getByTestId('pr-open').click();
+  const failure = page.getByTestId('pr-failure');
+  await expect(failure).toBeVisible();
+  await expect(failure).toContainText('The Git host refused the sign-in');
+  await expect(failure.getByText('fatal: unable to access')).toBeHidden();
+  await expect(page.locator('.toast')).toHaveCount(0);
+  await shot(page, 'pr-failure');
+  await failure.getByText('What Git said').click();
+  await expect(failure.getByText('fatal: unable to access')).toBeVisible();
+});
+
+test('a repository without a remote: no pull request is offered, with the reason and the way to bring the work home', async ({ page }) => {
+  await setup(page, { run: snapshot({ run: { status: 'completed' } }), items: { i4: { branch: 'factory/F-131' }, i5: { pr: null, branch: 'factory/F-128' } } });
+  await page.route(/\/api\/v1\/workspaces\/[^/]+\/repos$/, (r) => r.fulfill({ contentType: 'application/json', body: JSON.stringify([{ id: 'r1', name: 'otto_os', path: '/Users/me/code/otto_os', remote_url: null, forge: null }]) }));
+  await page.goto('/#/factory/i4');
+  await expect(page.getByTestId('ship-obstacle')).toContainText('has no remote', { timeout: 20_000 });
+  await expect(page.getByTestId('gate-action-open_pr')).toHaveCount(0);
+  await expect(page.getByTestId('gate-card')).not.toContainText('Ready to open');
+  await expect(page.getByTestId('ship-cmd-merge')).toHaveText('git -C /Users/me/code/otto_os merge factory/F-131');
+  await shot(page, 'ship-no-remote');
+  // Finished without one: where it is, and nothing about opening one.
+  await page.goto('/#/factory/i5');
+  await page.getByTestId('stage-row-ship').click();
+  await expect(page.getByTestId('ship-where')).toContainText('Finished without a pull request');
+  await expect(page.getByTestId('ship-cmd-look')).toContainText('factory/F-128');
+  await expect(page.getByTestId('view-ship')).not.toContainText(/can be opened|open the pull request/);
+});
+
 test('files that mix your edits with the run\'s block the pull request, with the reason', async ({ page }) => {
   const m = await setup(page, { blocked: true });
   await page.goto('/#/factory/i4');

@@ -69,8 +69,8 @@ test('a finding accepted as a known issue reads so in Review, the Result and the
   await expect(accept).toBeVisible({ timeout: 120_000 });
   // Both answers say what they do before one is given.
   const card = page.getByTestId('gate-card');
-  await expect(card).toContainText('A builder fixes it');
-  await expect(card).toContainText('the result and the pull request list it');
+  await expect(card).toContainText('Runs one more round of fixes and reviews it again');
+  await expect(card).toContainText('it is listed under known issues in the result and the pull request');
   await shot(page, 'known-ask');
   await accept.click();
   await expect.poll(async () => (await item()).gates.find((g) => g.status === 'open')?.kind ?? null, { timeout: 90_000 }).toBe('open_pr');
