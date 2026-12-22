@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { FactoryItemDetail, FlowPreset } from '../src/lib/api/types';
+import { expectNoHorizontalOverflow } from './helpers';
 import { apiCtx } from './seed';
 
 // A finding a person accepts as a known issue, against the REAL daemon and
@@ -106,6 +107,15 @@ test('a finding accepted as a known issue reads so in Review, the Result and the
   await shot(page, 'known-finished');
   execFileSync('bash', ['-c', `${await merge.innerText()} -q`]);
   expect(execFileSync('git', ['-C', dir, 'log', '-1', '--format=%s', '--', 'README.md']).toString()).not.toContain('init');
+
+  // Run details at phone width keeps the page's margin.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByTestId('stage-row-run').click();
+  const title = page.getByTestId('factory-run-details').getByText('The greeting has no name').first();
+  await expect(title).toBeVisible({ timeout: 20_000 });
+  expect((await title.boundingBox())!.x).toBeGreaterThanOrEqual(10);
+  await expectNoHorizontalOverflow(page);
+  await shot(page, 'known-run-details-phone');
   await ctx.dispose();
   expect(errors, errors.join('\n')).toEqual([]);
 });

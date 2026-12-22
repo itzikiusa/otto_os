@@ -422,6 +422,27 @@ for (const [width, height] of [[1100, 800], [917, 750], [760, 700]] as const) {
   });
 }
 
+for (const width of [1440, 1200] as const) {
+  test(`at ${width} px every control of the diff is inside it, beside the agents`, async ({ page }) => {
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await page.setViewportSize({ width, height: 900 });
+    await setup(page);
+    await page.goto('/#/factory/i2');
+    await page.getByTestId('stage-row-build').click({ timeout: 20_000 });
+    const patch = page.getByTestId('build-patch');
+    await expect(patch.locator('text=fs::rename')).toBeVisible();
+    await expect(page.getByTestId('agents-pane')).toBeVisible();
+    const box = (await page.getByTestId('view-build').boundingBox())!;
+    const buttons = patch.getByRole('button');
+    expect(await buttons.count()).toBeGreaterThan(1);
+    for (const b of await buttons.all()) {
+      const at = await b.boundingBox();
+      if (at) expect(at.x + at.width, await b.innerText()).toBeLessThanOrEqual(box.x + box.width + 1);
+    }
+    await shot(page, `build-agents-${width}-dark`);
+  });
+}
+
 test('the arrow keys walk the queue, and Return opens a row', async ({ page }) => {
   await setup(page);
   await page.goto('/#/factory');
