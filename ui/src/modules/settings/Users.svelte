@@ -13,15 +13,15 @@
   import { auth } from '../../lib/stores/auth.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
-  import { copyAsJson } from '../../lib/components/exporters';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import Modal from '../../lib/components/Modal.svelte';
-  import { COPY_FAILED_BODY, copyTextOrThrow } from '../../lib/clipboard';
+  import { copyUserJson, copyUsername } from './userCopy';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { loadErrorText } from '../../lib/loadError'; import { useResourceSync } from '../../lib/resourceSync.svelte';
+  import { usePageLiveQuery } from '../../lib/pagePoll.svelte';
 
   let users: User[] = $state.raw([]);
   let loading = $state(true);
@@ -49,28 +49,7 @@
     );
   });
 
-  async function copyUsername(u: User): Promise<void> {
-    try {
-      await copyTextOrThrow(`@${u.username}`);
-      toasts.success('Username copied', `@${u.username}`);
-    } catch {
-      toasts.error('Couldn’t copy the username', COPY_FAILED_BODY);
-    }
-  }
-
-  async function copyUserJson(u: User): Promise<void> {
-    try {
-      await copyAsJson(u);
-      toasts.success('User JSON copied');
-    } catch {
-      toasts.error('Couldn’t copy the user', COPY_FAILED_BODY);
-    }
-  }
-
   // role matrix
-  const roleOptions: (WorkspaceRole | 'none')[] = ['none', 'viewer', 'editor', 'admin'];
-  const ROLE_LABEL: Record<WorkspaceRole | 'none', string> = { none: 'None', viewer: 'Viewer', editor: 'Editor', admin: 'Admin' };
-  const CAP_LABEL: Record<Capability, string> = { none: 'None', view: 'View', edit: 'Edit', admin: 'Admin' };
   let matrixError = $state('');
 
   let matrixWs: string = $state('');
@@ -96,22 +75,29 @@
   // Reopening A after B must not join A’s superseded request.
   const readMembers = (id: string) => api.get<MemberEntry[]>(`/workspaces/${encodeURIComponent(id)}/members`, undefined, { noDedupe: true });
 
+  // Every loader below takes `background`: access changed elsewhere, so read
+  // again with no loading state, keep what is shown if that fails, and drop
+  // the answer if a save here changed the list meanwhile.
+
   /** Load every workspace's member list (by-user view needs them all). */
-  async function loadAllMembers(): Promise<void> {
+  async function loadAllMembers(background = false): Promise<void> {
+    const quiet = background && !allMembersLoading;
+    const before = quiet ? allMembers : null; // an effect calls this: read it only when needed
     const read = ++membershipRead;
-    allMembersLoading = true;
-    allMembersError = '';
+    if (!quiet) { allMembersLoading = true; allMembersError = ''; }
     try {
       const pairs = await Promise.all(
         ws.workspaces.map(async (w) =>
           [w.id, await readMembers(w.id)] as const,
         ),
       );
-      if (read === membershipRead) allMembers = Object.fromEntries(pairs);
+      if (read !== membershipRead || (quiet && allMembers !== before)) return;
+      allMembers = Object.fromEntries(pairs);
+      allMembersError = '';
     } catch (e) {
       // Membership updates replace the full list. Never substitute an empty
       // list for an unreadable workspace, or the next edit removes its users.
-      if (read === membershipRead) allMembersError = loadErrorText(e);
+      if (read === membershipRead && !quiet) allMembersError = loadErrorText(e);
     } finally {
       if (read === membershipRead) allMembersLoading = false;
     }
@@ -183,7 +169,7 @@
   );
 
   // ---- feature grant matrix -----------------------------------------------
-  import { FEATURE_LABELS, ALL_FEATURES, CAP_OPTIONS } from './featureGrants';
+  import { FEATURE_LABELS, ALL_FEATURES, CAP_LABEL, CAP_OPTIONS, ROLE_LABEL, roleOptions } from './featureGrants';
   /** Selected user for the grant matrix (non-root only). */
   let grantUserId: string = $state('');
   /** Working copy of grants for the selected user: feature → capability. */
@@ -210,7 +196,16 @@
 
   $effect(() => { void loadUsers(); });
   // Users added/changed/removed elsewhere; a picked user removed elsewhere falls back to the first one.
-  useResourceSync({ kinds: ['user'], refetch: loadUsers, openId: () => grantUserId || memberUserId, has: (id) => users.some((u) => u.id === id), onOpenDeleted: () => { grantUserId = ''; memberUserId = ''; } });
+  useResourceSync({ kinds: ['user'], refetch: () => loadUsers(true), openId: () => grantUserId || memberUserId, has: (id) => users.some((u) => u.id === id), onOpenDeleted: () => { grantUserId = ''; memberUserId = ''; } });
+
+  /** Grants or workspace roles changed elsewhere. */
+  async function refreshAccess(): Promise<void> {
+    if (grantUserId && auth.isRoot && !grantSaving) void loadGrants(grantUserId, true);
+    if (savingRoles) return;
+    if (membershipAxis === 'user') await loadAllMembers(true);
+    else if (matrixWs) await loadMatrix(matrixWs, true);
+  }
+  usePageLiveQuery({ run: refreshAccess, on: ['resource_access_changed'], fallbackMs: 60_000 });
 
   $effect(() => {
     if (matrixWs === '' && ws.workspaces.length > 0) matrixWs = ws.workspaces[0].id;
@@ -225,17 +220,19 @@
     return () => { membershipRead++; };
   });
 
-  async function loadMatrix(id: string): Promise<void> {
+  async function loadMatrix(id: string, background = false): Promise<void> {
+    const quiet = background && !matrixLoading;
+    const before = quiet ? members : null;
     const read = ++membershipRead;
-    matrixLoading = true;
-    matrixError = '';
+    if (!quiet) { matrixLoading = true; matrixError = ''; }
     try {
       const m = await readMembers(id);
-      if (read !== membershipRead || matrixWs !== id) return;
+      if (read !== membershipRead || matrixWs !== id || (quiet && members !== before)) return;
       members = m;
+      matrixError = '';
       if (allMembers[id]) allMembers = { ...allMembers, [id]: m };
     } catch (e) {
-      if (read === membershipRead && matrixWs === id) {
+      if (read === membershipRead && matrixWs === id && !quiet) {
         members = [];
         matrixError = loadErrorText(e);
       }
@@ -268,31 +265,37 @@
   });
 
   let grantRead = 0;
-  async function loadGrants(id: string): Promise<void> {
+  async function loadGrants(id: string, background = false): Promise<void> {
+    const quiet = background && !grantLoading;
     const read = ++grantRead;
     const active = () => grantUserId === id && grantRead === read;
-    grantLoading = true;
-    grantError = '';
-    grantMap = {};
+    if (!quiet) {
+      grantLoading = true;
+      grantError = '';
+      grantMap = {};
+    }
+    const before = quiet ? grantMap : null;
     try {
       const resp = await api.get<UserGrantsResp>(`/users/${encodeURIComponent(id)}/grants`, undefined, { noDedupe: true });
-      if (!active()) return;
+      if (!active() || (quiet && grantMap !== before)) return;
       const m: Record<string, Capability> = {};
       for (const g of resp.grants) m[g.feature] = g.capability as Capability;
       grantMap = m;
+      grantError = '';
     } catch (e) {
-      if (active()) grantError = loadErrorText(e);
+      if (active() && !quiet) grantError = loadErrorText(e);
     } finally {
       if (active()) grantLoading = false;
     }
   }
 
-  let usersSeq = 0; async function loadUsers(): Promise<void> {
-    const seq = ++usersSeq; loading = true;
+  let usersSeq = 0; async function loadUsers(background = false): Promise<void> {
+    const quiet = background && !loading;
+    const seq = ++usersSeq; if (!quiet) loading = true;
     try {
       const next = await api.get<User[]>('/users');
       if (seq === usersSeq) { users = next; loadError = ''; }
-    } catch (e) { if (seq === usersSeq) loadError = loadErrorText(e); }
+    } catch (e) { if (seq === usersSeq && !quiet) loadError = loadErrorText(e); }
     finally { if (seq === usersSeq) loading = false; }
   }
 

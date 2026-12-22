@@ -11,6 +11,7 @@
   import { announceShown } from '../../../lib/announce.svelte';
   import { loadErrorText } from '../../../lib/loadError';
   import { ws } from '../../../lib/stores/workspace.svelte';
+  import { useResourceSync } from '../../../lib/resourceSync.svelte';
   import type { Memory } from '../../../lib/api/types/memory';
   import { memoryReviewApi as mapi } from './memoryReviewApi';
   import {
@@ -36,30 +37,41 @@
   const inScope = () => ws.currentId === workspaceId;
 
   let loadReqId = 0;
-  async function load(): Promise<void> {
+  /** Changes made here; a background read from before one is out of date. */
+  let acts = 0;
+  /** `background`: repeats the search on screen (not one half typed) and keeps
+   *  the list when it fails. */
+  async function load(background = false): Promise<void> {
+    const quiet = background && rows !== null;
+    const before = acts;
     const reqId = ++loadReqId;
-    const query = q.trim();
-    loadErr = '';
+    const query = quiet ? searched : q.trim();
+    if (!quiet) loadErr = '';
     try {
       const next = query
         ? (await mapi.search(workspaceId, query)).map((h) => h.memory)
         : await mapi.list(workspaceId);
-      if (reqId !== loadReqId) return;
-      rows = next;
+      if (reqId !== loadReqId || (quiet && before !== acts)) return;
+      // The entry being edited keeps its place even if it is gone: saving says so.
+      const open = quiet && editing && !next.some((m) => m.id === editing) ? (rows ?? []).filter((m) => m.id === editing) : [];
+      rows = [...open, ...next];
       searched = query;
-    } catch (e) { if (reqId === loadReqId) loadErr = loadErrorText(e); }
+      loadErr = '';
+    } catch (e) { if (reqId === loadReqId && !quiet) loadErr = loadErrorText(e); }
   }
   $effect.pre(() => { if (rows === null && !loadErr) void load(); });
+  // Agents and other windows add, correct and forget entries too.
+  useResourceSync({ kinds: ['memory'], workspaceId: () => workspaceId, refetch: () => load(true) });
 
   const suggested = $derived((rows ?? []).filter((m) => m.state === 'suggested' && m.active));
   const live = $derived((rows ?? []).filter((m) => m.active && m.state !== 'suggested'));
 
   async function act<T>(fn: () => Promise<T>): Promise<T | null> {
     if (!inScope()) { message = 'This list belongs to another workspace. Switch back to it to change anything.'; return null; }
-    busy = true; message = ''; notice = '';
+    busy = true; acts++; message = ''; notice = '';
     try { return await fn(); }
     catch (e) { message = 'That change didn’t save: ' + loadErrorText(e); return null; }
-    finally { busy = false; }
+    finally { busy = false; acts++; }
   }
   const replace = (m: Memory) => { rows = (rows ?? []).map((r) => (r.id === m.id ? m : r)); };
 
