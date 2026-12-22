@@ -19,6 +19,8 @@
 
   let { item, focus = null }: { item: FactoryItemDetail; focus?: string | null } = $props();
   const files = $derived(item.changes.files);
+  /** Built, and still nothing to list: the daemon could not read the change. */
+  const unread = $derived(!files.length && !!item.branch && item.stages.find((s) => s.stage === 'build')?.status === 'done');
   const tree = $derived(fileTree(files));
   // The page is keyed by item id, so the ticks are read once per item.
   let viewed = $state(untrack(() => readViewed(item.id)));
@@ -76,7 +78,7 @@
     </span>
   </div>
   {#if !files.length}
-    <p class="dim">No files changed yet.</p>
+    <p class="dim" data-testid="build-empty">{#if unread}Otto can’t list the changed files of this run. Its work is on branch <code class="mono" dir="ltr">{item.branch}</code>.{:else}No files changed yet.{/if}</p>
   {:else}
     <div class="split">
       <nav class="tree" aria-label="Changed files">

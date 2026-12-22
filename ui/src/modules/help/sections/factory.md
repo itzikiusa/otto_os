@@ -22,16 +22,18 @@ Factory takes a piece of software work (a feature, a bug, a performance goal or 
 - **Flows**: a flow is the recipe an item follows: its steps, models, limits, behavior, checks and instructions. The **Flows** tab lists the built-in ones and yours. Choose **+** for a new flow, or duplicate one from its **⋯** menu. Every setting says what it does and its default.
 - **Customize…**: change any of those settings for one work item. Changed values are listed with **Reset**, and **Save as a new flow…** keeps them for next time.
 - **Settings**: the **Settings** tab shows what is in force right now (items running, agents open, disk and memory), the flow each kind of work starts with, the default models, how many items run at once, and where to look for repositories.
-- **Queue**: work items grouped by what they need: *Needs you*, *In progress*, *Waiting*, *Stopped or failed* and *Finished this week*. Each row says its state in a word, shows what is happening now, the six-step track, wall time and cost (≈ when it is an estimate). A waiting item shows its place and why it waits; **Start now** skips the wait. Filter by repository or to your own items, and search.
+- **Queue**: work items grouped by what they need: *Needs you*, *In progress*, *Waiting*, *On hold*, *Stopped or failed* and *Finished this week*. Each row says its state in a word, shows what is happening now, the six-step track, the time agents worked (hover for the whole time, waiting included) and cost (≈ when it is an estimate).
+- **Manage the queue**: a waiting item shows its place and why it waits. **Start now** skips the wait, and says so when it goes over the limit; **Run next** moves the item to the front; **Hold** (in **⋯**) takes it out of the queue until you choose **Put in the queue** or **Start now**. **Continue** on a failed item runs the failed step again and keeps the finished work.
+- **Filter**: by repository, to your own items, or by words in any order. The words also search **Earlier flow runs**.
 - **Board**: the same items in stage columns. Factory remembers which view you chose.
 - **Work item page**: the lifecycle on the left, the selected stage in the middle, and the agents working now with the activity log on the right.
   - **Spec**: your request word for word, what "done" means with the checks that prove each point, and the questions asked, with who answered them.
-  - **Plan**: the approach, the tasks with their files and owners, and the risks.
+  - **Plan**: the approach, the tasks with their files and owners, what has to pass, and the risks.
   - **Build**: the changed files with +/- counts and your own "viewed" ticks, and each file's diff. The page says honestly where the change is: on a branch, or in your checkout.
-  - **Verify**: every check with its command, exit code and time, and who ran it: *Run by Otto* or *Run by the agent, observed by Otto*. When a check fails, the attempts show what each try changed.
+  - **Verify**: every check with its command, exit code and time, and who ran it: *Run by Otto*, *Run by the agent, observed by Otto*, or *Judged by an agent* when there is no command to run. When a check fails, the attempts show what each try changed.
   - **Review**: findings grouped by status, with the code at the line, the claim and who raised it. Select a file and line to open it on Build.
-  - **Ship**: **Review pull request…** shows where the pull request goes, what is sent (you can edit the title and description), which files are held back, and who will see it, before anything is opened. Otto does not merge.
-  - **Result**: what was done, the criteria and checks that back it, known issues and how to try it. A failed or stopped item leads with what went wrong and lets you start it again.
+  - **Ship**: **Open pull request…** shows where the pull request goes, what is sent (you can edit the title and description), which files are held back, and who will see it, before anything is opened. Otto does not merge.
+  - **Result**: what was done, the criteria and checks that back it, known issues and how to try it. A failed item leads with what went wrong and **Continue**. A stopped item says who stopped it; it cannot be started again.
   - **Setup**: the flow, models and limits of this item. You can change them until it starts.
   - **Run details**: the whole run: checklist, tasks, steps, questions, findings and summary.
 - **Earlier flow runs**: runs that were not started from a work item, under the queue.
@@ -41,12 +43,13 @@ Factory takes a piece of software work (a feature, a bug, a performance goal or 
 
 ## Keyboard shortcuts
 
-⌘K → **New work item…**, **Show the queue**, **Show the board**. In a picker, type to search, then ↑ ↓ and Return. On the work item page, ↑ and ↓ move along the lifecycle.
+⌘K → **New work item…**, **Show the queue**, **Show the board**. In a picker, type to search, then ↑ ↓ and Return. In the queue, ↑ and ↓ move between items and Return opens one. On the work item page, they move along the lifecycle.
 
 ## Tips and limits
 
 - Cost is an estimate from token counts unless it says otherwise. With no known price, Factory shows tokens only.
 - Opening a pull request always asks first, even with **Hands-off until a PR is ready**.
+- With read-only access (the Viewer role in the workspace, or view-only Agents) you can follow everything; the controls are left out and the page says why.
 - Deploy is not offered yet.
 
 ## Related

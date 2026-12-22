@@ -26,6 +26,12 @@
   let { label, rows, value, onselect, lead = [], trail = [], orientation = 'vertical', testid }: Props = $props();
   let nav = $state<HTMLElement | null>(null);
 
+  // A rail longer than its column keeps the shown stage in view.
+  $effect(() => {
+    void value;
+    nav?.querySelector('.sr-row.selected')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  });
+
   function onkey(e: KeyboardEvent): void {
     if (!['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
     const btns = [...(nav?.querySelectorAll<HTMLButtonElement>('button.sr-row') ?? [])];

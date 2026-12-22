@@ -76,6 +76,7 @@ const RESULT = { criteria_met: 0, criteria_total: 0, checks_passed: 0, checks_to
 Object.assign(EXTRA, {
   // As the daemon reports a run that asked, planned and is stuck on a check.
   i9: {
+    changes: { base: 'main', files: [], additions: 0, deletions: 0 },
     questions: [
       { id: 'q1', text: 'Count the rows in a dry run?', why: 'It needs one query.', blocking: true, status: 'open', answer: null, answered_by: null, answered_by_name: null, asked_at: TS },
       { id: 'q2', text: 'Review the checklist, then continue', why: 'Pause after planning is on.', blocking: true, status: 'answered', answer: 'Continue', answered_by: 'you', answered_by_name: 'Dana', asked_at: TS },
@@ -414,6 +415,10 @@ test('a run with real content: each stage says what it holds, and why it asks', 
   await expect(plan.getByTestId('plan-checks')).toContainText('node test/export.test.js');
   await expect(plan).not.toContainText('lead');
   await expect(plan).toContainText('Any file of the repository');
+
+  // Built, but the daemon lists no files: never "nothing changed".
+  await page.getByTestId('stage-row-build').click();
+  await expect(page.getByTestId('build-empty')).toContainText('Its work is on branch factory/F-142');
 
   await page.getByTestId('stage-row-review').click();
   const review = page.getByTestId('view-review');
