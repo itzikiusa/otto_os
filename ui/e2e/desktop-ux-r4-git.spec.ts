@@ -244,10 +244,17 @@ test('local review disambiguates equal local and remote branch names', async ({p
   });
   await page.route('**/api/v1/reviews/review-4/findings*', r => r.fulfill({json: []}));
   await openRepo(page, 'review');
-  await page.getByLabel('Compare to').selectOption({label: 'origin/collision (local)'});
+  // This many branches open a menu with a filter; both same-named rows are in it.
+  const compareTo = async (label: string) => {
+    await page.getByLabel('Compare to').click();
+    await page.getByPlaceholder('Filter branches…').fill('origin/collision');
+    await page.locator('.ctx-menu').getByText(label, {exact: true}).click();
+    await expect(page.getByLabel('Compare to')).toContainText(label);
+  };
+  await compareTo('origin/collision (local)');
   await page.getByRole('button', {name: 'Review changes', exact: true}).click();
   await expect.poll(() => bases).toEqual(['refs/heads/origin/collision']);
-  await page.getByLabel('Compare to').selectOption({label: 'origin/collision (remote)'});
+  await compareTo('origin/collision (remote)');
   await page.getByRole('button', {name: 'Review again', exact: true}).click();
   await expect.poll(() => bases).toEqual(['refs/heads/origin/collision', 'refs/remotes/origin/collision']);
   expect(errors).toEqual([]);
