@@ -678,16 +678,16 @@ impl Store {
     /// Put a stopped or failed item in the start queue as if it had never
     /// run, to start for `who`; false when it is neither, or starting.
     pub async fn start_over(&self, id: &str, who: &StartAs) -> Result<bool> {
-        let done = sqlx::query(sqlx::AssertSqlSafe(format!(
+        let done = sqlx::query(
             "UPDATE factory_items SET flow_run_id = NULL, state = 'queued', stage = 'spec',
-               derived_json = '{{}}', error = NULL, finished_at = NULL, done_without_pr = 0,
+               derived_json = '{}', error = NULL, finished_at = NULL, done_without_pr = 0,
                auto_start = 1, enqueued_at = ?1, updated_at = ?1, rev = rev + 1,
                extras_json = json_remove(
-                 json_set(COALESCE(extras_json, '{{}}'), '$.start_as', json(?2)),
+                 json_set(COALESCE(extras_json, '{}'), '$.start_as', json(?2)),
                  '$.ran', '$.carried_on_at')
              WHERE id = ?3 AND archived_at IS NULL AND starting_run_id IS NULL
-               AND state IN ('stopped','failed')"
-        )))
+               AND state IN ('stopped','failed')",
+        )
         .bind(ts(Utc::now()))
         .bind(serde_json::to_string(who)?)
         .bind(id)

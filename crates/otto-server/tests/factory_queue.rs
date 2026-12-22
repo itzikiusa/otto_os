@@ -134,7 +134,7 @@ fn build(turn: &FlowTurn, second: Second) -> Value {
         AgentRole::Skeptic if has("Independently validate") => {
             let claims = turn.prompt.lines().filter(|l| l.starts_with("[{"));
             let claims = claims.filter_map(|l| serde_json::from_str::<Vec<Value>>(l).ok());
-            let claims = claims.last().expect("the findings");
+            let claims = claims.collect::<Vec<_>>().pop().expect("the findings");
             let verified = |c: &Value| json!({"id": c["id"], "status": "verified", "note": "seen"});
             json!({"verifications": claims.iter().map(verified).collect::<Vec<_>>()})
         }

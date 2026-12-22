@@ -279,7 +279,8 @@ fn request(path: &Path, steps: Vec<FlowStepSpec>, patch: Value) -> StartThreadFl
 }
 
 async fn until(service: &FlowsService, id: &Id, expected: RunStatus) -> FlowRunSnapshot {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    // Long enough for a busy machine; a wrong end fails at once below.
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let snap = service.snapshot(id).await.unwrap();
             if snap.run.status == expected {
