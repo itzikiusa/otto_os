@@ -334,7 +334,7 @@ impl Factory {
         snap: &FlowRunSnapshot,
     ) -> Result<Cached> {
         let id = &item.id;
-        let marks = self.store.marks(id).await?;
+        let marks = mapping::decisions(snap, self.store.marks(id).await?);
         let gates = self.store.gates(id).await?;
         let settled: HashSet<String> = (gates.iter())
             .filter(|g| {

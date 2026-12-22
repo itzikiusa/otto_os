@@ -75,6 +75,15 @@ that does the work.
    archives it: the run, branch and pull request are untouched, and its
    number is never reused.
 
+## When a task needs another file
+
+A task lists the files it may change. When its agent also changes a few that
+no other task lists (a test or a lock file beside them), Otto adds them to the
+task: they are reviewed and checked with the rest, and the task says so. It
+asks you first when a file belongs to another task, would be deleted, is
+hidden (CI, hooks, tool settings), or when there are more than ten. You can
+allow the change, have the task built again without it, or stop the item.
+
 ## Where an item works
 
 - **A repository of the workspace**, wherever its folder is.

@@ -1627,6 +1627,20 @@ impl FlowsService {
             .await
     }
 
+    /// `by` accepts finding `fid` of run `id`, settled or not, as a known
+    /// issue.
+    pub async fn accept_finding(&self, id: &str, fid: &str, by: &str) -> Result<()> {
+        self.store
+            .change(id, |snap, _| {
+                let finding = snap.findings.iter_mut().find(|f| f.id == fid);
+                finding
+                    .ok_or_else(|| Error::NotFound("flow finding".into()))?
+                    .accept(Some(by));
+                Ok(())
+            })
+            .await
+    }
+
     pub async fn update_finding(
         &self,
         id: &str,

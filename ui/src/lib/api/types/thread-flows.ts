@@ -324,6 +324,8 @@ export interface FlowOutcome {
   checks_failed: number;
   checks_pending: number;
   findings_open: number;
+  /** Standing, and accepted by a person as known issues. */
+  findings_accepted?: number;
   findings_fixed: number;
   work_paths: string[];
   lock_waits: { label: string; secs: number }[];

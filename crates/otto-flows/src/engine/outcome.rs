@@ -182,16 +182,18 @@ pub(crate) fn build(
         .filter(|c| matches!(c.status, CheckStatus::Pending | CheckStatus::NeedsDecision))
         .count();
     let live = snap.findings.iter().filter(|f| f.duplicate_of.is_none());
+    let findings_accepted = live.clone().filter(|f| f.accepted()).count();
     let findings_fixed = live
         .clone()
         .filter(|f| matches!(f.status, FindingStatus::Fixed | FindingStatus::Reverified))
         .count();
     let findings_open = live
         .filter(|f| {
-            matches!(
-                f.status,
-                FindingStatus::Unverified | FindingStatus::Verified | FindingStatus::Assigned
-            )
+            !f.accepted()
+                && matches!(
+                    f.status,
+                    FindingStatus::Unverified | FindingStatus::Verified | FindingStatus::Assigned
+                )
         })
         .count();
     let mut work_paths = vec![work_root(
@@ -241,6 +243,7 @@ pub(crate) fn build(
         checks_pending: pending,
         findings_open,
         findings_fixed,
+        findings_accepted,
         work_paths,
         lock_waits,
         written_by: "deterministic".into(),
@@ -311,11 +314,11 @@ fn markdown(snap: &FlowRunSnapshot, o: &FlowOutcome) -> String {
     {
         let _ = writeln!(md, "- ✗ {}", c.title);
     }
-    if o.findings_open + o.findings_fixed > 0 {
+    if o.findings_open + o.findings_fixed + o.findings_accepted > 0 {
         let _ = writeln!(
             md,
-            "\n### Findings\n{} fixed · {} open",
-            o.findings_fixed, o.findings_open
+            "\n### Findings\n{} fixed · {} open · {} accepted as known issues",
+            o.findings_fixed, o.findings_open, o.findings_accepted
         );
     }
     let _ = writeln!(md, "\n### Where the work is");

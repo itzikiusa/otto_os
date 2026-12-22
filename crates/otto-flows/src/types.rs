@@ -1074,8 +1074,24 @@ pub struct ThreadFlowFinding {
     #[serde(default)]
     pub verdict: Option<crate::security::Verdict>,
     /// A security finding's severity, CWE/CVE, target, request ids, engine.
+    /// `accepted` = `{by, at}`: a person took it as a known issue.
     #[serde(default, deserialize_with = "null_or_default")]
     pub meta: serde_json::Map<String, Value>,
+}
+
+impl ThreadFlowFinding {
+    /// A person accepted it as a known issue: nobody fixes it or asks again,
+    /// and every report lists it.
+    pub fn accepted(&self) -> bool {
+        self.meta.contains_key("accepted")
+    }
+
+    /// Record that `by` accepted it.
+    pub fn accept(&mut self, by: Option<&str>) {
+        self.updated_at = Utc::now();
+        let row = serde_json::json!({"by": by, "at": self.updated_at});
+        self.meta.insert("accepted".into(), row);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1358,6 +1374,8 @@ pub struct FlowOutcome {
     pub checks_pending: usize,
     pub findings_open: usize,
     pub findings_fixed: usize,
+    /// Standing, and accepted by a person as known issues.
+    pub findings_accepted: usize,
     /// Where the work is: the run's folder and its kept worktrees.
     pub work_paths: Vec<String>,
     /// Seconds agents waited for the heavy lock, by agent label.

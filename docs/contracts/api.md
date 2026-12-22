@@ -8996,6 +8996,17 @@ says so in its `context`. Quick depth skips the
 blueprint's coverage reviewer, and every depth sets aside a task's checks
 over `max_checks_per_task` (`not_relevant`, decided by `plan`).
 
+**Files outside a task's list.** Up to 10 files a task's agent changed beyond
+`owned_files` join it without a question (added to `owned_files`, named in
+`review_notes`). One that another task owns, a deletion, a hidden path or more
+than 10 files ask a blocking question of that task: `Allow the change` or
+`Retry the task without it` (also what a dismissal does).
+
+**Accepted findings.** `meta.accepted` = `{by, at}` on a finding: a person took
+it as a known issue, in the engine's question or in Factory. It is the one
+record the fix rounds, the outcome, Factory's gate, result and pull request
+read.
+
 **Stopped runs.** A run that stops is parked (`paused`) when Resume can fix
 it without changing the plan (the caller's branch moved, a provider limit, a
 missing tool, a timed-out, stalled or unstoppable agent, a heavy-lock wait, a
@@ -9004,6 +9015,7 @@ Every failed, cancelled or paused run gets `outcome` (`{kind, reason,
 next_action, resume, recoverable, tasks: [{task_id, seq, title, state,
 detail, fix_rounds_used, fix_round_cap, budget_exhausted}], files_changed,
 checks_passed, checks_failed, checks_pending, findings_open, findings_fixed,
+findings_accepted,
 work_paths, lock_waits: [{label, secs}], written_by, at}`) and, unless an
 agent already wrote one, a Markdown `summary_markdown` from the store. Resume
 clears both. A task whose builder finished stays `in_progress` when the run

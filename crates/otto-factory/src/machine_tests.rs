@@ -180,7 +180,7 @@ fn a_blocking_question_raises_a_question_gate_and_needs_you() {
     let gates = wanted_gates(&facts, &s, &marks, &settled);
     assert_eq!(kinds(&gates), [GateKind::Question]);
     let ids: Vec<_> = gates[0].actions.iter().map(|a| a.id.as_str()).collect();
-    assert_eq!(ids, ["option:0", "option:1", "answer", "skip"]);
+    assert_eq!(ids, ["option:0", "option:1", "answer", "skip", "stop"]);
     assert!(
         gates[0]
             .actions
@@ -377,20 +377,74 @@ fn reconcile_inserts_new_and_expires_stale_gates() {
 #[test]
 fn finding_status_map_and_cost() {
     let marks: HashMap<String, Mark> = [("m".to_string(), Mark::Accepted)].into();
-    let st = |s| mapping::finding_status(&finding("x", s), &marks).0;
+    let run = snap(RunStatus::Running);
+    let status = |f: &ThreadFlowFinding| mapping::finding_status(f, &run, &marks).0;
+    let st = |s| {
+        let mut f = finding("x", s);
+        f.assigned_task_id = (s == FindingStatus::Assigned).then(|| "t".into());
+        status(&f)
+    };
     assert_eq!(st(FindingStatus::Verified), "open");
     assert_eq!(st(FindingStatus::Assigned), "fixing");
     assert_eq!(st(FindingStatus::Fixed), "fixed");
     assert_eq!(st(FindingStatus::Reverified), "fixed");
     assert_eq!(st(FindingStatus::Refuted), "dismissed");
-    assert_eq!(
-        mapping::finding_status(&finding("m", FindingStatus::Verified), &marks).0,
-        "accepted"
-    );
+    assert_eq!(status(&finding("m", FindingStatus::Verified)), "accepted");
     let s = snap(RunStatus::Running);
     let c = mapping::cost(&s);
     assert_eq!((c.usd, c.estimated, c.tokens_in), (Some(0.0), true, 0));
     let _ = FlowPresetConfig::default();
+}
+
+/// "Accept as known issue" in the engine's own question is read everywhere:
+/// the gate, Review, the result and the pull request.
+#[test]
+fn an_accepted_finding_counts_everywhere_from_one_record() {
+    let mut s = snap(RunStatus::Completed);
+    let mut f = finding("f", FindingStatus::Verified);
+    f.assigned_task_id = Some("gone".into());
+    f.title = "Lost update".into();
+    s.findings.push(f);
+    let look = |s: &FlowRunSnapshot| {
+        let marks = mapping::decisions(s, HashMap::new());
+        let gates = wanted_gates(&ItemFacts::default(), s, &marks, &HashSet::new());
+        let derived = derive(&ItemFacts::default(), s, &[]);
+        let result = mapping::result(s, &derived, &marks).unwrap();
+        (
+            mapping::findings(s, &marks)[0].status.clone(),
+            gates[0].body.clone(),
+            (result.findings_accepted, result.findings_open),
+            mapping::pr_body("r", s, &marks).contains("## Known issues\n\n- Lost update"),
+        )
+    };
+    let (status, body, counts, listed) = look(&s);
+    assert_eq!(status, "open", "nobody fixes it once the run is over");
+    assert!(body.contains("0 known issues"), "{body}");
+    assert_eq!((counts, listed), ((0, 1), false));
+    s.findings[0].accept(Some("u"));
+    let (status, body, counts, listed) = look(&s);
+    assert_eq!(status, "accepted");
+    assert!(body.contains("1 known issue."), "{body}");
+    assert_eq!((counts, listed), ((1, 0), true));
+}
+
+/// Every engine error of the conflict class starts with "conflict: ".
+#[test]
+fn only_a_merge_conflict_is_called_one() {
+    let mut s = snap(RunStatus::Failed);
+    let gates = |s: &FlowRunSnapshot| {
+        kinds(&wanted_gates(
+            &ItemFacts::default(),
+            s,
+            &HashMap::new(),
+            &HashSet::new(),
+        ))
+    };
+    s.run.error_message = Some("conflict: task 3 still needs fixes after 2 attempts".into());
+    assert_eq!(gates(&s), []);
+    s.run.error_message =
+        Some("conflict: the checkout changed in the task's owned files since dispatch".into());
+    assert_eq!(gates(&s), [GateKind::Conflict]);
 }
 
 #[test]

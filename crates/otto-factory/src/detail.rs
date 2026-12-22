@@ -225,7 +225,10 @@ impl Factory {
     pub async fn detail(&self, item: &ItemRow) -> Result<FactoryItemDetail> {
         let snap = self.snapshot(item).await?;
         let gates = self.store.gates(&item.id).await?;
-        let marks = self.store.marks(&item.id).await?;
+        let mut marks = self.store.marks(&item.id).await?;
+        if let Some(snap) = &snap {
+            marks = mapping::decisions(snap, marks);
+        }
         let log = self.store.logs(&item.id).await?;
         let (changes, missing) = match self.changes(item).await {
             Ok(changes) => (changes, None),
@@ -357,7 +360,7 @@ impl Factory {
         let run = (item.flow_run_id.as_deref())
             .ok_or_else(|| Error::Conflict("the item has not started".into()))?;
         let snap = self.flows().snapshot(run).await?;
-        let marks = self.store.marks(&item.id).await?;
+        let marks = mapping::decisions(&snap, self.store.marks(&item.id).await?);
         let body = mapping::pr_body(&item.request, &snap, &marks);
         if let Some(folder) = &item.folder {
             return Ok(no_pr(

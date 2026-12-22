@@ -980,7 +980,7 @@ pub(crate) async fn apply_slice(
     for &path in &paths_changed {
         if !is_owned(path, paths) {
             return Err(Error::Conflict(format!(
-                "worktree changed unowned path '{path}'"
+                "the agent changed '{path}', which is outside the task's files"
             )));
         }
     }
