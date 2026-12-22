@@ -49,7 +49,11 @@ async function openRepo(page: Page, tab = 'graph') {
  *  the graph from its Branches list. */
 async function showHead(page: Page) {
   const row = page.locator(`.graph-row[data-sha="${secondSha}"]`);
-  if (page.viewportSize()!.width > 1024) return expect(row).toHaveClass(/graph-row-selected/);
+  if (page.viewportSize()!.width > 1024) {
+    // History lands on HEAD with its file list alone; choosing it reads the diff.
+    await expect(row).toHaveClass(/graph-row-selected/);
+    return row.locator('.graph-select').click();
+  }
   const current = page.locator('.refs-panel .ref-row.current');
   await expect(page.locator(`.graph-row[data-sha="${secondSha}"]:visible, .refs-panel .ref-row.current:visible`).first()).toBeVisible();
   if (await row.isHidden()) await current.click();

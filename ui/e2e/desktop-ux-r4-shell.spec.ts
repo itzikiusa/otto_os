@@ -54,7 +54,7 @@ test('terminal zoom changes the readable narrow grid and reset restores automati
   } })).json();
   await ctx.dispose();
   await boot(page);
-  await page.getByRole('button', { name: 'Collapse panel', exact: true }).click();
+  await page.getByRole('button', { name: 'Side panel', exact: true, expanded: true }).click();
   await page.goto(`/#/agents/${session.id}`);
   // A narrow terminal: two panes side by side (⌘D; the in-pane Split view is
   // retired). The font controls are the zoom keys in a focused terminal (the
@@ -275,7 +275,7 @@ test('a real restarted PTY epoch replaces a held old-process selection', async (
     });
   });
   await boot(page);
-  await page.getByRole('button', { name: 'Collapse panel', exact: true }).click();
+  await page.getByRole('button', { name: 'Side panel', exact: true, expanded: true }).click();
   await page.goto(`/#/agents/${id}`);
   await expect.poll(() => epochs.length).toBeGreaterThan(0);
   await page.waitForTimeout(1500); // settle the initial geometry before selecting output
@@ -298,7 +298,7 @@ test('a real restarted PTY epoch replaces a held old-process selection', async (
 
 test('phone terminal zoom starts at the rendered readability floor', async ({ page }, info) => {
   await boot(page);
-  await page.getByRole('button', { name: 'Collapse panel', exact: true }).click();
+  await page.getByRole('button', { name: 'Side panel', exact: true, expanded: true }).click();
   await page.setViewportSize({ width: 390, height: 844 });
   const size = () => page.locator('.term-host').evaluate(el => parseFloat(getComputedStyle(el.querySelector('.xterm-rows')!).fontSize));
   await expect.poll(size).toBe(15);

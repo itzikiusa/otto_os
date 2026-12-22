@@ -181,7 +181,7 @@ for (const scenario of ['empty', 'retry', 'close-pending'] as const) {
       await route.fulfill({ json: [{ trace_id: traceId, span_id: 'b'.repeat(16), parent_span_id: null, name: 'http.server', component: 'git', duration_ms: 3, status: 'ok' }] });
     });
     await page.goto('/#/usage/otto');
-    await page.getByRole('button', { name: 'Trace', exact: true }).click();
+    await page.getByRole('button', { name: 'Trace slowest git http.server call', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: 'Trace detail', exact: true });
     if (scenario === 'empty') {
       await expect(dialog).toContainText('This trace has expired or has not reached local storage yet.');
@@ -205,7 +205,7 @@ for (const scenario of ['empty', 'retry', 'close-pending'] as const) {
       await (await response).finished();
       await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
       await expect(dialog).toHaveCount(0);
-      await page.getByRole('button', { name: 'Trace', exact: true }).click();
+      await page.getByRole('button', { name: 'Trace slowest git http.server call', exact: true }).click();
       await expect(dialog.locator('.trace-list')).toContainText('http.server');
     }
     expect(calls).toBe(scenario === 'retry' ? 1 : 2);
