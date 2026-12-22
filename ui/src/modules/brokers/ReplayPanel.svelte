@@ -244,7 +244,7 @@
 
     {#if selectorType === 'latest'}
       <label>
-        Count
+        Count (1–5000)
         <input type="number" bind:value={count} min="1" max="5000" class="narrow" />
       </label>
     {:else if selectorType === 'offset_range'}
@@ -269,7 +269,7 @@
           <input type="datetime-local" bind:value={timestampMs} />
         </label>
         <label>
-          Limit
+          Limit (1–5000)
           <input type="number" bind:value={tsLimit} min="1" max="5000" class="narrow" />
         </label>
       </div>
@@ -370,11 +370,17 @@
   label input,
   label select {
     background: var(--bg);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     padding: 4px 6px;
     color: var(--text);
     font-size: var(--fs-m);
+  }
+  label select {
+    height: 28px;
+  }
+  .form > .btn {
+    align-self: flex-start;
   }
   .narrow {
     width: 100px;
