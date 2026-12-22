@@ -214,9 +214,10 @@ via `parent_id` (a collection inside a collection is shown as a "folder").
   format is auto-detected and parsed **client-side** into a new collection (with
   nested folders):
   - **Postman v2.1** (`info` + `item[]`)
-  - **OpenAPI 3 / Swagger** (`openapi`/`swagger`)
+  - **OpenAPI 3 / Swagger** (`openapi`/`swagger`), in JSON or YAML
   - **HAR** (`log.entries`)
-  Anything else throws "Unrecognized format".
+  Text that is neither JSON nor YAML is refused as "File is not valid JSON or
+  YAML"; any other document throws "Unrecognized format".
 - **Export as OpenAPI** — in a collection's row menu. Calls
   `GET …/collections/{id}/openapi` and saves the returned OpenAPI 3 JSON as
   `<name>.openapi.json`.
@@ -1015,7 +1016,7 @@ scripts it did not intend to change.
 | OAuth2 "Get token" fails | Check the **Token URL** and grant; for browser authorization register the displayed loopback callback, then use Authorization Code + PKCE. Expired, declined, or changed-request flows must be restarted. |
 | Streamed log seems to drop messages | The console caps at the **last 500** messages. |
 | Big response shows a "too large"/"truncated" banner | >25 MB isn't inlined; text >512 KB is truncated for display — use **Save** for the full body. |
-| Import says "Unrecognized format" | Only Postman v2.1, OpenAPI 3/Swagger, and HAR JSON are recognized. |
+| Import says "Unrecognized format" | Only Postman v2.1 and HAR (JSON) and OpenAPI 3/Swagger (JSON or YAML) are recognized. |
 
 ---
 

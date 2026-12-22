@@ -1,9 +1,9 @@
-// Import API collections from Postman (v2.1), OpenAPI 3, and HAR into Otto's
-// collection/request model. All parsing is client-side.
+// Import API collections from Postman (v2.1), OpenAPI 3 (JSON or YAML), and HAR
+// into Otto's collection/request model. All parsing is client-side.
 
 import type { ApiAuth, ApiBodyMode, ApiKeyVal, ApiCollection, ApiRequest, ApiRequestExtras } from './types';
 import { isSecretRef } from './types';
-import { safeJsonParseObject, safeJsonParseResult } from '../safeJson.ts';
+import { safeJsonParseResult } from '../safeJson.ts';
 
 export interface ImportedRequest {
   folderPath: string[];
@@ -57,17 +57,23 @@ export function isImportedEnvironment(d: ImportedDoc): d is ImportedEnvironment 
 
 const kv = (key: string, value: string): ApiKeyVal => ({ key, value, enabled: true });
 
-export function detectAndParse(input: string | Record<string, unknown>, filename: string): ImportedDoc {
-  let json: Record<string, unknown>;
-  if (typeof input === 'string') {
-    const parsed = safeJsonParseObject<Record<string, unknown> | null>(input, null);
-    if (!parsed) throw new Error('File is not valid JSON');
-    json = parsed;
-  } else if (input && typeof input === 'object' && !Array.isArray(input)) {
-    json = input;
-  } else {
-    throw new Error('File is not valid JSON');
+/** A file's text as JSON, else as YAML. The YAML parser loads only for text
+ *  that is not JSON; a failed load of it throws its own error. */
+async function parseText(text: string): Promise<unknown> {
+  const json = safeJsonParseResult(text);
+  if (json.ok) return json.value;
+  const { parse } = await import('yaml');
+  try {
+    return parse(text);
+  } catch {
+    return null;
   }
+}
+
+export async function detectAndParse(input: string | Record<string, unknown>, filename: string): Promise<ImportedDoc> {
+  const doc = typeof input === 'string' ? await parseText(input) : input;
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) throw new Error('File is not valid JSON or YAML');
+  const json = doc as Record<string, unknown>;
   if (json.info && Array.isArray(json.item)) return parsePostman(json);
   if (json.openapi || json.swagger) return parseOpenApi(json);
   if (json.log && (json.log as { entries?: unknown }).entries) return parseHar(json, filename);
@@ -298,12 +304,12 @@ function parseOpenApi(doc: Record<string, unknown>): ImportedCollection {
   const info = (doc.info ?? {}) as { title?: string };
   const servers = (doc.servers as { url?: string }[]) ?? [];
   const base = servers[0]?.url ?? '';
-  const paths = (doc.paths ?? {}) as Record<string, Record<string, unknown>>;
+  const paths = (doc.paths ?? {}) as Record<string, Record<string, unknown> | null>;
   const requests: ImportedRequest[] = [];
   const METHODS = ['get', 'post', 'put', 'patch', 'delete', 'head', 'options'];
   for (const [path, ops] of Object.entries(paths)) {
     for (const m of METHODS) {
-      const op = ops[m] as Record<string, unknown> | undefined;
+      const op = ops?.[m] as Record<string, unknown> | undefined;
       if (!op) continue;
       const headers: ApiKeyVal[] = [];
       const query: ApiKeyVal[] = [];
@@ -330,7 +336,8 @@ function parseOpenApi(doc: Record<string, unknown>): ImportedCollection {
       });
     }
   }
-  return { name: info.title ?? 'OpenAPI Import', format: 'openapi', requests };
+  // YAML reads an unquoted `title: 2026` as a number.
+  return { name: String(info.title ?? 'OpenAPI Import'), format: 'openapi', requests };
 }
 
 // ── HAR ─────────────────────────────────────────────────────────────────────
