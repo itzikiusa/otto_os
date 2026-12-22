@@ -82,6 +82,8 @@ export interface BriefingReviewScope {
   checkedLocalRepos: number;
   totalLocalRepos: number;
   truncatedPrRepos: number;
+  /** Pull request lists that couldn’t be read. */
+  failedPrRepos?: number;
   prPageSize: number;
 }
 

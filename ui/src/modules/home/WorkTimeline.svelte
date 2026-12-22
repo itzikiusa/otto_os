@@ -33,6 +33,8 @@
     resumeTimelineEvent,
   } from './timeline/sources';
   import { TIMELINE_PAGE_SIZE, timelineState } from './timeline/state.svelte';
+  import { liveQuery } from '../../lib/live';
+  import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
 
   interface Props { onclose: () => void }
   let { onclose }: Props = $props();
@@ -101,10 +103,12 @@
     const signal = ac.signal;
     refreshing = true;
     error = '';
+    prsAt = Date.now();
     try {
-      const next = await fetchTimelineData(wsId, signal);
+      const next = await fetchTimelineData(wsId, signal, snap);
       if (signal.aborted || mine !== seq || scopeKey !== expected) return;
       loaded = { scope: expected, data: next };
+      misses = 0;
       loading = false;
       if (announce) statusNotice = 'Work timeline refreshed.';
       if (!announce && timelineState.returning) await restorePosition(signal, caller);
@@ -115,6 +119,75 @@
       }
     }
   }
+
+  // The open timeline keeps itself current: commits, reviews, repositories and
+  // workflows when they change; pull requests come from a remote, rate-limited
+  // host, so at most every two minutes and never because of a local change.
+  const PR_GAP_MS = 120_000;
+  const REREAD_MS = 300_000;
+  let prsAt = 0;
+  let misses = 0;
+  let owed = $state(false);
+
+  /** A read behind the list: no busy state, no announcement, no lost place. */
+  async function follow(): Promise<boolean | void> {
+    if (!scope.user || !scope.workspace) return;
+    if (refreshing || timelineState.returning || loaded?.scope !== scopeKey) { owed = true; return; }
+    const expected = scopeKey;
+    const prev = loaded.data;
+    const mine = ++seq;
+    ac?.abort();
+    ac = new AbortController();
+    const signal = ac.signal;
+    const keepPrs = Date.now() - prsAt < PR_GAP_MS;
+    if (!keepPrs) prsAt = Date.now();
+    const next = await fetchTimelineData(scope.workspace, signal, prev, keepPrs);
+    if (signal.aborted || mine !== seq || scopeKey !== expected) return;
+    const failed = next.sources.some((s) => s.status === 'error' && prev.sources.find((p) => p.id === s.id)?.status !== 'error');
+    misses = failed ? misses + 1 : 0;
+    // One failed background read says nothing; the second shows its Retry.
+    if (!failed || misses > 1) await keepPlace(() => { loaded = { scope: expected, data: next }; });
+    return !failed;
+  }
+
+  /** Entries that arrive above the one being read must not push it away. */
+  async function keepPlace(apply: () => void): Promise<void> {
+    const list = listEl;
+    const top = list?.getBoundingClientRect().top ?? 0;
+    const row = list && list.scrollTop > 0
+      ? [...list.querySelectorAll<HTMLElement>('[data-timeline-event]')].find((el) => el.getBoundingClientRect().bottom > top)
+      : undefined;
+    const was = row?.getBoundingClientRect().top ?? 0;
+    apply();
+    if (!list || !row) return;
+    await tick();
+    const id = row.dataset.timelineEvent ?? '';
+    const now = list.querySelector<HTMLElement>(`[data-timeline-event="${CSS.escape(id)}"]`);
+    if (now) list.scrollTop += now.getBoundingClientRect().top - was;
+  }
+
+  $effect(() => {
+    if (!owed || refreshing || timelineState.returning) return;
+    untrack(() => { owed = false; void follow(); });
+  });
+  const pageActive = usePageActive();
+  $effect(() => {
+    const poller = liveQuery({
+      run: () => follow(),
+      on: ['repo_status_changed', 'review_changed', 'resource_changed'],
+      match: (ev) =>
+        ev.workspace_id === ws.currentId &&
+        (ev.type === 'review_changed' ||
+          (ev.type === 'repo_status_changed' && ev.refs === true) ||
+          (ev.type === 'resource_changed' && (ev.kind === 'repo' || ev.kind === 'workflow'))),
+      fallbackMs: REREAD_MS,
+      safetyMs: REREAD_MS,
+      minIntervalMs: 15_000,
+      immediate: false,
+    });
+    const off = syncPollerWithPageActive(poller, pageActive);
+    return () => { off(); poller.stop(); };
+  });
 
   async function restorePosition(signal: AbortSignal, caller: Element | null): Promise<void> {
     const id = timelineState.focusedEventId;

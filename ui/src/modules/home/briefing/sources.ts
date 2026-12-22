@@ -122,6 +122,8 @@ export async function fetchBriefingReviews(
   prev: BriefingSnapshots['reviews']['data'],
   signal: AbortSignal,
   full = false,
+  /** Read the local reviews only: the pull requests were read a moment ago. */
+  keepPrs = false,
 ): Promise<BriefingSnapshots['reviews']> {
   if (!wsId || !allowed) return { status: 'disabled', data: { repos: [], prs: [], localReviews: [] } };
   try {
@@ -133,9 +135,9 @@ export async function fetchBriefingReviews(
     const allCandidates = prCandidateRepos(scopedRepos, accounts);
     const candidates = full ? allCandidates : allCandidates.slice(0, MAX_REVIEW_REPOS);
     const localTargets = full ? scopedRepos : scopedRepos.slice(0, MAX_REVIEW_REPOS);
-    let failedPrs = 0, failedReviews = 0, truncatedPrRepos = 0;
+    let failedPrs = keepPrs ? (prev.scope?.failedPrRepos ?? 0) : 0, failedReviews = 0, truncatedPrRepos = keepPrs ? (prev.scope?.truncatedPrRepos ?? 0) : 0;
     const [prSettled, localSettled] = await Promise.all([
-      mapLimit(candidates, 2, async (repo): Promise<PrQueueRawItem[]> => {
+      keepPrs ? [prev.prs] : mapLimit(candidates, 2, async (repo): Promise<PrQueueRawItem[]> => {
         try {
           const page = await api.bg.get<PrListResp>(`/repos/${encodeURIComponent(repo.id)}/prs?state=open&page=1&per_page=${PR_PAGE_SIZE}`, signal);
           if (page.items.length >= PR_PAGE_SIZE || Boolean((page as { has_more?: boolean }).has_more)) {
@@ -144,7 +146,7 @@ export async function fetchBriefingReviews(
           return page.items.map((pr) => ({ repo, pr }));
         } catch {
           if (!signal.aborted) failedPrs++;
-          return [];
+          return prev.prs.filter((row) => row.repo.id === repo.id);
         }
       }),
       mapLimit(localTargets, 2, async (repo): Promise<LocalReviewRawItem | null> => {
@@ -155,7 +157,7 @@ export async function fetchBriefingReviews(
         } catch (e) {
           if (e instanceof ApiError && e.status === 404) return null;
           if (!signal.aborted) failedReviews++;
-          return null;
+          return prev.localReviews.find((row) => row.repo.id === repo.id) ?? null;
         }
       }),
     ]);
@@ -167,6 +169,7 @@ export async function fetchBriefingReviews(
       checkedLocalRepos: localTargets.length,
       totalLocalRepos: scopedRepos.length,
       truncatedPrRepos,
+      failedPrRepos: failedPrs,
       prPageSize: PR_PAGE_SIZE,
     };
     const parts: string[] = [];
@@ -181,7 +184,7 @@ export async function fetchBriefingReviews(
     }
     if (failedPrs > 0) parts.push(`${failedPrs} repository PR list(s) couldn’t be reached.`);
     if (failedReviews > 0) parts.push(`${failedReviews} local review check(s) didn’t answer.`);
-    const allFailed = candidates.length > 0 && failedPrs === candidates.length && localReviews.length === 0;
+    const allFailed = candidates.length > 0 && failedPrs >= candidates.length && localReviews.length === 0;
     const hasFailure = failedPrs > 0 || failedReviews > 0;
     const isPartial = candidates.length < allCandidates.length || localTargets.length < scopedRepos.length || truncatedPrRepos > 0;
     const status = allFailed ? 'error' : hasFailure ? 'stale' : isPartial ? 'partial' : 'ok';
