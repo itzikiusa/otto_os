@@ -24,10 +24,16 @@ that does the work.
    it). Kind picks the flow: bug → Bug Hunt & Fix, performance → Performance
    Optimization, otherwise Feature Implementation. The workspace settings can
    name another flow per kind, and an item can name its own. Depth sets the team and the rounds:
-   - `quick`: one agent, the correctness lens, no review-fix rounds;
-   - `standard`: the preset as it is;
-   - `deep`: up to four agents, three review-fix rounds, four verify-fix
-     rounds.
+   - `quick` only lowers: at most one agent and one worktree, two verify-fix
+     rounds and no review-fix rounds, with the correctness lens alone;
+   - `standard`: the flow as it is;
+   - `deep` only raises: at least four agents and four worktrees, three
+     review-fix rounds, four verify-fix rounds and two discovery passes. A
+     flow that already asks for more keeps its own numbers.
+
+   Depth also fills the budgets nobody set: 60 minutes and 5M tokens for
+   `quick`, 3 hours and 20M for `standard`, 8 hours and 60M for `deep`. A
+   budget set on the flow, the workspace or the item is a limit and stands.
 
    Autonomy:
    - `ask_every_gate` pauses after planning for your approval;
@@ -79,9 +85,19 @@ that does the work.
 
 Only a signed-in person can pick a folder. An agent creating an item is held
 to the workspace folder. Folders with credentials, Otto's own data, your home
-folder as a whole and `.git` folders are refused. A run's agents are confined
+folder as a whole and `.git` folders are refused, also when the repository is
+registered in the workspace. A run's agents are confined
 to the run's own folder, as in any session: for a repository outside the
 workspace that is the run's own worktree of it.
+
+## The base branch
+
+A base branch named by the item, or by the workspace settings, is what the run
+is built from and where its pull request goes. If the item names one that the
+repository does not have, the item is refused (or fails, when the branch went
+away while it waited). If the workspace's branch is not in this repository, its
+default branch is used; the preview and the item's log say so. When nobody
+names one, the run starts from what is checked out.
 
 ## How it runs
 
@@ -90,7 +106,13 @@ limits, budgets, skills, links, instructions and attachments. The flow comes
 first, then the workspace's defaults, depth, autonomy, the lead you picked,
 and last what the item sets itself. A number you set by hand is never
 overridden by "Quick". The preview uses the same code as the start, so what it
-shows is what runs. How an item runs can change until it starts.
+shows is what runs.
+
+How an item runs can change until it has a run, also after a start that
+failed: fix it and press **Try again**. The run starts for whoever last changed
+what runs, or pressed start, with their access and not the creator's; the log
+says so. Only a signed-in person can create, change or delete a flow, because
+waiting items run what it says.
 
 ## Workspace settings and the queue
 
@@ -99,13 +121,15 @@ models per role, the budgets, and how much runs at once:
 
 - **Items at once** (default 3). Further items wait with their place in the
   queue and start by themselves, oldest first, when an item finishes, stops
-  or pauses. An item that needs you keeps its slot, also while its finished
+  or is paused by a person. An item that a daemon restart paused keeps its
+  slot: resume or stop it. An item that needs you keeps its slot, also while its finished
   run waits for a pull request: open it or finish without one to free it.
 - **Agents at once** lowers the limit of every flow. A number set on the item
   itself still wins.
 - **Start automatically** off holds the whole queue.
 
-"Start now" ignores the limit. The queue survives a daemon restart; items
+"Start now" ignores the limit. **Run next** moves a waiting item to the front,
+and **Hold** takes it out of the queue until you queue or start it. The queue survives a daemon restart; items
 that were queued before this version stay where they are until you start them.
 
 ## API and events
@@ -158,7 +182,8 @@ See [api.md § Factory](../contracts/api.md#factory). Live updates come as
 - There are no acceptance criteria, risks or time estimates.
 - Cost is an estimate (tokens × model price) and is shown with "≈".
 - A pull request's state is not followed after it opens.
-- A run removed by Settings → Storage leaves the item with its last summary.
+- A run removed by Settings → Storage leaves a finished item with its last
+  summary. An item that was still open settles as stopped and frees its slot.
 
 ## Troubleshooting
 
@@ -169,7 +194,8 @@ See [api.md § Factory](../contracts/api.md#factory). Live updates come as
   automatic start is off). Without a reason it was created with
   `start: false`: start it, or put it in the queue.
 - **The item is `failed` right after create**: the run could not start;
-  `error` says why (for example, no agent CLI).
+  `error` says why (for example, no agent CLI). Change its Setup and try
+  again.
 - **`409` on a gate**: someone resolved it already; refetch the item.
 - **The preview cannot open**: `reason` says why. Most often, files mix your
   edits with the run's, or the run has not finished.
