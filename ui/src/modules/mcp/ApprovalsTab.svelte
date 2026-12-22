@@ -42,9 +42,10 @@
   import { userLabel } from '../../lib/userLabel';
   import { scrollBehavior } from '../../lib/motion';
   import { approvalTriageAction } from './approvalKeys';
-  import { canOfferRule, slackBotTool, workflowApproval } from '../../lib/mcpApprovals';
+  import { asPersonTeam, canOfferRule, slackBotTool, workflowApproval } from '../../lib/mcpApprovals';
   import { slackMessage } from '../../lib/slackMessage';
   import SlackMessage from './SlackMessage.svelte';
+  import SlackAsMeOffer from './SlackAsMeOffer.svelte';
   import SlackRuleCheck from './SlackRuleCheck.svelte';
   import type { MemberEntry } from '../../lib/api/types';
 
@@ -517,6 +518,8 @@
           {#if a.tool && a.workspace_id && slackBotTool(a.tool) && auth.can('mcp', 'admin') &&
             (canAlwaysAllow(a) || (a.status === 'pending' && a.kind === 'tool_call' && a.server_name === 'otto' &&
               !a.server_id && a.risk_label === 'sensitive' && a.requested_by === auth.me?.id))}
+            {@const team = asPersonTeam(a)}
+            {#if team}<SlackAsMeOffer tool={a.tool} {team} />{/if}
             <SlackRuleCheck tool={a.tool} approval={a} />
           {/if}
 

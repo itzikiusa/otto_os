@@ -612,9 +612,9 @@
       {:else}
         <label class="field">
           <span>Workflow</span>
-          <SearchSelect id="sched-workflow" value={fWorkflowId} onchange={(id) => (fWorkflowId = id)} disabled={wfLoading} noun="workflows" missing="deleted or in another workspace"
+          <SearchSelect id="sched-workflow" value={fWorkflowId} onchange={(id) => (fWorkflowId = id)} disabled={wfLoading} noun="workflows" missing={wfError ? 'couldn’t load workflows' : wfLoaded ? 'deleted or in another workspace' : 'loading workflows…'}
             invalid={fieldError?.id === 'sched-workflow'} describedby={fieldError?.id === 'sched-workflow' ? 'sched-workflow-err' : undefined}
-            empty={wfLoading ? 'Loading workflows…' : wfOptions.length ? 'Choose a workflow…' : 'No workflows in this workspace'}
+            empty={wfError ? 'Couldn’t load workflows' : !wfLoaded ? 'Loading workflows…' : wfOptions.length ? 'Choose a workflow…' : 'No workflows in this workspace'}
             options={wfOptions.map((w) => ({ value: w.id, label: w.name || 'Untitled workflow' }))} />
           {#if fieldError?.id === 'sched-workflow'}<small id="sched-workflow-err" class="field-hint bad" use:announceShown={{ text: fieldError.message, assertive: true }}>{fieldError.message}</small>{/if}
           {#if wfError}<LoadState what="workflows" variant="compact" error={wfError} empty onretry={() => void loadWorkflowOptions()} />{/if}

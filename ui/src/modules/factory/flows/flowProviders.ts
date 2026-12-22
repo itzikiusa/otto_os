@@ -5,7 +5,7 @@
 // default → claude → any) — on its FIRST (flagship) model, never a cheaper one.
 import type { FlowRoleAssignment } from '../../../lib/api/types';
 import { effortsForModel, formatEffortLabel, formatModelLabel, modelsForProvider } from '../../../lib/providerModels';
-import { agentProviders, defaultAgentProvider, harnessLabel, isRuntimeProvider, providerReadiness } from '../../../lib/providers';
+import { agentProviders, defaultAgentProvider, displayProvider, harnessLabel, isRuntimeProvider, providerReadiness } from '../../../lib/providers';
 import { auth } from '../../../lib/stores/auth.svelte';
 import { ws } from '../../../lib/stores/workspace.svelte';
 
@@ -38,12 +38,19 @@ export function flowEfforts(provider: string, model: string | null): string[] {
 
 export { formatEffortLabel as effortLabel };
 
+/** An agent by name; one set up as another account of an agent says so:
+ *  `Claude Code, account claude-work`. */
+export function agentLabel(provider: string): string {
+  const parent = displayProvider(provider, auth.meta);
+  return parent === provider ? harnessLabel(provider) : `${harnessLabel(parent)}, account ${provider}`;
+}
+
 /** What a role runs on: `Claude · Claude Opus` (defaults resolved). */
 export function roleLabel(a: FlowRoleAssignment | null | undefined): string {
   const provider = a?.provider || flowDefaultProvider();
   const model = a?.model || flowModels(provider)[0]?.id || null;
   const m = model ? formatModelLabel(provider, model, auth.meta) : null;
-  return m ? `${harnessLabel(provider)} · ${m}` : harnessLabel(provider);
+  return m ? `${agentLabel(provider)} · ${m}` : agentLabel(provider);
 }
 
 /** A model id as people read it (`claude-opus-4-6` → `Claude Opus 4.6`). */

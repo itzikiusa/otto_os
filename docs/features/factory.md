@@ -76,7 +76,9 @@ that does the work.
 
 - **A repository of the workspace**, wherever its folder is.
 - **Any other repository on this Mac.** The picker lists those of your other
-  workspaces and the ones it finds on disk; you can also type a path. Otto
+  workspaces and the ones it finds on disk; you can also paste an absolute or
+  `~` path there or in **Browse…**, and it says when the path does not exist,
+  is not allowed or is not in Git. Otto
   adds a repository it does not know to this workspace. One that belongs to
   another workspace stays there: only this item works in it.
 - **A folder outside Git.** Agents change its files directly, one at a time.
@@ -164,8 +166,12 @@ See [api.md § Factory](../contracts/api.md#factory). Live updates come as
 - **Setup** shows the same panel on the item. It can be edited until the item
   starts. After that it shows the settings the run was started with; the run
   does not record who chose each model, so none is named.
-- **Your own flow**: open Flows, then **+**, or duplicate a built-in flow.
-  An edited built-in flow can be reset to its default.
+- **Your own flow**: open Flows, then **New flow**, and choose the flow it
+  starts from. An edited built-in flow can be reset to its default.
+- **Shortcut**: a word such as `/feat` that starts the flow from a thread's
+  message. It is set on the flow and must be unique.
+- **The draft** of a new work item stays in this browser over a reload, per
+  workspace, until the item is created. Files are not kept.
 - `#/factory?new=1` opens New work item, prefilled when another page left a
   draft (`ui/src/lib/stores/factoryDraft.svelte.ts`).
 

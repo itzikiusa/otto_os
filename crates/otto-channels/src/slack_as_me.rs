@@ -162,6 +162,44 @@ pub async fn team_refusal(
     }
 }
 
+/// The signed-in person's OWN connected Slack account in `team` (id, name or
+/// subdomain; unnamed needs exactly one). For a rule that lets agents act as
+/// them, so only their own credential may ask, never while impersonated.
+pub async fn own_account(
+    secrets: &Arc<dyn otto_core::secrets::SecretStore>,
+    auth: &AuthContext,
+    team: Option<&str>,
+) -> Result<store::SlackMe> {
+    store::refuse_impersonation(auth)?;
+    if !is_human(auth) {
+        return Err(Error::Forbidden(
+            "only a person can let agents act as them in Slack".into(),
+        ));
+    }
+    let teams = store::list(secrets, &auth.effective_user.id).await?;
+    store::pick(&teams, team, &AsMe::All).cloned()
+}
+
+/// Refuse a rule naming a Slack account that is not the person's own.
+pub async fn require_own(
+    secrets: &Arc<dyn otto_core::secrets::SecretStore>,
+    auth: &AuthContext,
+    team_id: &str,
+    member_id: &str,
+) -> Result<()> {
+    store::refuse_impersonation(auth)?;
+    let teams = store::list(secrets, &auth.effective_user.id).await?;
+    if teams
+        .iter()
+        .any(|t| t.team_id == team_id && t.user_id == member_id)
+    {
+        return Ok(());
+    }
+    Err(Error::Forbidden(
+        "Choose your own connected Slack account.".into(),
+    ))
+}
+
 pub(crate) fn routes(r: Router<Arc<dyn ChannelsCtx>>) -> Router<Arc<dyn ChannelsCtx>> {
     r.route(
         "/personal-agents/{id}/slack-as-me",

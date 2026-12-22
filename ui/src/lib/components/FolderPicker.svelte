@@ -10,13 +10,15 @@
   import { untrack, onDestroy, onMount, tick } from 'svelte';
   import Skeleton from './Skeleton.svelte';
   import Badge from './Badge.svelte';
-  import { emptyHistory, settleFolder, historyTarget, folderCrumbs, emptyShortcuts, parseShortcuts, rememberFolder, toggleFavorite } from './folderNavigation';
+  import { emptyHistory, settleFolder, historyTarget, folderCrumbs, emptyShortcuts, parseShortcuts, rememberFolder, toggleFavorite, parentFolder } from './folderNavigation';
   import { auth } from '../stores/auth.svelte';
   import { api, baseUrl } from '../api/client';
   import type { FsBrowse, FsEntry } from '../api/types';
   import Modal from './Modal.svelte';
   import Icon from './Icon.svelte';
   import VirtualList from './VirtualList.svelte';
+  import { checkPath, pathProblem, typedPath, type PathCheck } from '../folderPath';
+  import { shortenHomePath } from '../homePath';
   import { formatBrowseError, moveGrid, gridAction, type BrowseErrorMessage } from './folderGrid';
 
   interface Props {
@@ -27,10 +29,14 @@
     /** When true, files are shown as selectable rows and the picker can return
      *  a file path. Directory navigation still works normally. Default false. */
     files?: boolean;
+    /** `start` is what is chosen now: open the folder it lies in, with it selected. */
+    selectStart?: boolean;
+    /** What choosing a folder would mean, said beside "Use this folder". */
+    inspect?: (path: string) => Promise<{ words: string; usable: boolean }>;
     onpick: (path: string) => void;
     onclose: () => void;
   }
-  let { title = 'Choose Folder', start = '', gitOnly = false, files = false, onpick, onclose }: Props = $props();
+  let { title = 'Choose Folder', start = '', gitOnly = false, files = false, selectStart = false, inspect, onpick, onclose }: Props = $props();
 
   let view: FsBrowse | null = $state.raw(null);
   let loading = $state(true);
@@ -48,7 +54,7 @@
 
   // A partial listing cannot answer "no matches". Keep the original page
   // for instant clearing and search that directory on the daemon instead.
-  const search = $derived.by(() => view?.truncated ? filter.trim() : '');
+  const search = $derived.by(() => view?.truncated && typedPath(filter, view.path) === null ? filter.trim() : '');
   let result = $state.raw<{ source: FsBrowse; search: string; listing?: FsBrowse; error?: BrowseErrorMessage } | null>(null);
   let retrySearch = $state(0);
   const current = $derived(result?.source === view && result?.search === search ? result : null);
@@ -97,7 +103,67 @@
   const backIndex = $derived(historyTarget(history, -1));
   const forwardIndex = $derived(historyTarget(history, 1));
 
+  // ── A typed or pasted path ────────────────────────────────────────────
+  // It is the target itself, listed here or not. Until it is known to be a
+  // folder nothing is: never the folder that happened to be open before.
+  const typed = $derived.by(() => typedPath(filter, view?.path));
+  let checked = $state.raw<{ path: string; at: PathCheck } | null>(null);
+  let recheck = $state(0);
+  const found = $derived(typed !== null && checked?.path === typed ? checked.at : null);
+  $effect(() => {
+    void recheck;
+    const path = typed;
+    checked = null;
+    if (path === null) return;
+    let stale = false;
+    const timer = setTimeout(() => void checkPath(path, (url) => api.get(url)).then((at) => { if (!stale) checked = { path, at }; }), 150);
+    return () => { stale = true; clearTimeout(timer); };
+  });
+  const foundProblem = $derived(found ? (pathProblem(found) ?? (gitOnly && found.state === 'folder' && !found.git ? 'This folder is not a Git repository.' : null)) : null);
+
+  /** The folder `start` named, selected in its parent's listing. */
+  let chosen = $state<string | null>(null);
+  const chosenHere = $derived(chosen !== null && shown.some((e) => e.path === chosen) ? chosen : null);
+  /** What "Use this folder" takes, or null when there is nothing to take. */
+  const target = $derived.by((): string | null => {
+    if (typed !== null) return found?.state === 'folder' && !foundProblem ? found.path : null;
+    if (!view || loading || error) return null;
+    if (chosenHere) return chosenHere;
+    return filter.trim() && !shown.length ? null : view.path;
+  });
+  const offers = $derived.by(() => !files && (!gitOnly || typed !== null || !!view?.is_git_repo));
+  let verdict = $state.raw<{ path: string; words: string; usable: boolean } | null>(null);
+  const said = $derived(target !== null && verdict?.path === target ? verdict : null);
+  $effect(() => {
+    const path = target;
+    const ask = inspect;
+    if (!ask || path === null) return;
+    let stale = false;
+    const timer = setTimeout(() => void ask(path).then((v) => { if (!stale) verdict = { path, ...v }; }, () => {}), 150);
+    return () => { stale = true; clearTimeout(timer); };
+  });
+  function openTyped(): void {
+    if (found?.state === 'folder') void load(found.path);
+    else if (files && found?.state === 'file') pick(found.path);
+  }
+  /** Open `path`'s parent with it selected; `path` itself when that can't be done. */
+  async function loadSelected(path: string): Promise<void> {
+    const parent = parentFolder(path);
+    if (parent === null) return load(path);
+    await load(parent);
+    if (lastAttempt.path !== parent) return;
+    const name = folderName(path);
+    const entry = view?.entries.find((e) => e.path === path) ?? view?.entries.find((e) => e.name === name);
+    if (error || !entry) return load(path);
+    if (name.startsWith('.')) showHidden = true;
+    chosen = entry.path;
+    await tick();
+    position = { index: Math.max(0, shown.findIndex((e) => e.path === entry.path)), action: 0 };
+    scrollVersion++;
+  }
+
   async function load(path: string, index?: number): Promise<void> {
+    chosen = null;
     const previousFilter = filter;
     const restoreFocus = !!gridElement && (document.activeElement === gridElement || gridElement.contains(document.activeElement));
     const parkedOn = restoreFocus ? (filterElement ?? null) : null;
@@ -170,6 +236,7 @@
     event.preventDefault(); event.stopPropagation();
     if (!gridAction(shown[next.index], next.action, gitOnly)) next.action = 0;
     position = next; scrollVersion++;
+    if (chosen) chosen = shown[next.index].is_dir ? shown[next.index].path : null;
   }
   $effect(() => {
     void filter; void showHidden; void view?.path;
@@ -239,7 +306,7 @@
       try { shortcuts = parseShortcuts(localStorage.getItem(key)); } catch { shortcuts = emptyShortcuts(); }
       history = emptyHistory();
       view = null;
-      void load(initial);
+      void (selectStart && initial ? loadSelected(initial) : load(initial));
     });
   });
   onDestroy(disposeRequest);
@@ -266,7 +333,7 @@
   {/if}
 
   <div class="pick-tools">
-    <input dir="ltr" class="input filter-input" placeholder="Filter…" aria-label="Filter folders" bind:this={filterElement} bind:value={filter} onkeydown={(e) => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) e.preventDefault(); }} data-autofocus />
+    <input dir="ltr" class="input filter-input" placeholder="Filter, or paste a path" aria-label="Filter folders" bind:this={filterElement} bind:value={filter} onkeydown={(e) => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); if (typed !== null) openTyped(); } }} data-autofocus />
     <label class="hidden-toggle" title="Show dotfiles (names starting with .)">
       <input type="checkbox" bind:checked={showHidden} />
       Show hidden
@@ -297,7 +364,19 @@
       </section>
     </aside>
   <div class="browser">
-    {#if loading}
+    {#if typed !== null}
+      <div class="typed" data-testid="folder-typed">
+        <div class="typed-path mono" dir="ltr"><Icon name={found?.state === 'folder' && found.git ? 'branch' : found?.state === 'file' ? 'file' : 'folder'} size={14} /><span>{shortenHomePath(found?.state === 'folder' ? found.path : typed)}</span></div>
+        {#if !found}
+          <p class="dim">Checking…</p>
+        {:else if foundProblem && !(files && found.state === 'file')}
+          <p class="err" use:announceShown={{ text: foundProblem, assertive: true }}>{foundProblem}</p>
+          {#if found.state === 'failed'}<button type="button" class="btn" onclick={() => recheck++}>Retry</button>{/if}
+        {:else}
+          <button type="button" class="btn" onclick={openTyped}>{found.state === 'file' ? 'Use this file' : 'Show what is in it'}</button>
+        {/if}
+      </div>
+    {:else if loading}
       <div class="pad"><Skeleton rows={4} height={28} label="folders" /></div>
     {:else if error}
       <div class="err-pane">
@@ -339,7 +418,7 @@
           <VirtualList items={shown} estimateHeight={32} pinnedIndex={position.index}
             scrollIndex={position.index} {scrollVersion} tabindex={-1} key={entry => entry.path} class="picker-rows">
             {#snippet row(e: FsEntry, index: number)}
-              <div class="row-wrap" role="row" aria-rowindex={index + 1}>
+              <div class="row-wrap" class:chosen={e.path === chosenHere} role="row" aria-rowindex={index + 1}>
                 <div class="entry-cell" role="gridcell" id={cellId(index, 0)} aria-colindex={1} aria-selected={position.index === index && position.action === 0}>
                   <button type="button" class="row" class:file-row={!e.is_dir} tabindex="-1" title={e.path}
                     onpointermove={(event) => hoverFolder(event, index)}
@@ -385,14 +464,16 @@
   </div>
 
   </div>
+  {#if said?.words}<p class="verdict" class:refused={!said.usable} use:announceShown={said.words} data-testid="folder-verdict">{said.words}</p>{/if}
 
   {#snippet footer()}
+    {#if offers && target}<span class="target mono" dir="rtl" title={target} data-testid="folder-target"><bdi dir="ltr">{shortenHomePath(target)}</bdi></span>{/if}
     <button type="button" class="btn" onclick={closePicker}>Cancel</button>
     <!-- Always selectable when picking a plain folder; in gitOnly mode, selectable
          once you've navigated INTO a git repo (so you're not forced to pick it
          from the parent listing). -->
-    {#if !files && (!gitOnly || view?.is_git_repo)}
-      <button type="button" class="btn primary" disabled={!view || loading || !!error} onclick={() => view && pick(view.path)}>
+    {#if offers}
+      <button type="button" class="btn primary" disabled={target === null || said?.usable === false} onclick={() => target !== null && pick(target)}>
         {gitOnly ? 'Use this repository' : 'Use this folder'}
       </button>
     {/if}
@@ -513,7 +594,7 @@
     text-align: start;
     min-width: 0;
   }
-  .row:hover {
+  .row-wrap:not(.chosen) .row:hover {
     background: var(--surface);
   }
   .file-row {
@@ -542,6 +623,51 @@
   .use:hover {
     border-color: var(--accent);
     color: var(--accent-text);
+  }
+  .row-wrap.chosen {
+    background: var(--accent-soft);
+  }
+  .typed {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--sp-4);
+    padding: var(--sp-6);
+    overflow-y: auto;
+    font-size: var(--fs-m);
+  }
+  .typed p {
+    margin: 0;
+  }
+  .typed-path {
+    display: flex;
+    align-items: baseline;
+    gap: var(--sp-4);
+    overflow-wrap: anywhere;
+  }
+  .typed-path :global(svg) {
+    flex: none;
+    align-self: center;
+  }
+  .verdict {
+    margin: var(--sp-4) 0 0;
+    font-size: var(--fs-s);
+    color: var(--text-dim);
+  }
+  .verdict.refused {
+    color: var(--danger);
+  }
+  /* The end of a long path tells folders apart: the … falls on its start. */
+  .target {
+    flex: 1 1 0;
+    align-self: center;
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    text-align: end;
+    font-size: var(--fs-s);
+    color: var(--text-dim);
   }
   .pad {
     padding: 16px;

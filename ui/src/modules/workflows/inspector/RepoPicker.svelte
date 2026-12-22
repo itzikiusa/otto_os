@@ -24,7 +24,7 @@
   const error = $derived(pickers.repos.error(wsId));
 </script>
 
-<SearchSelect {id} {value} disabled={loading && repos.length === 0} noun="repositories" missing="not in this workspace"
+<SearchSelect {id} {value} disabled={loading && repos.length === 0} noun="repositories" missing={error ? 'couldn’t load repositories' : pickers.repos.rows(wsId) ? 'not in this workspace' : 'loading repositories…'}
   empty={loading && repos.length === 0 ? 'Loading repositories…' : emptyLabel}
   options={repos.map((r) => ({ value: r.id, label: r.name, title: r.path }))} onchange={(v) => set('repo_id', v)} />
 {#if error}

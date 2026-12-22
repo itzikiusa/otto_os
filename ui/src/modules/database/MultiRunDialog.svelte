@@ -974,7 +974,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .mr-pvals {
+  .mr-param > .mr-pvals.grow {
     flex: 1 1 260px;
     min-inline-size: 0;
     resize: vertical;

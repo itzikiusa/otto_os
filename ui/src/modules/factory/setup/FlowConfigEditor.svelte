@@ -8,10 +8,12 @@
   import { changedPaths, FIELD_GROUPS, groupOf, sectionsOf, sameValue, type FieldGroup } from '../flowFields';
   import SecurityReviewSetup from '../flows/SecurityReviewSetup.svelte';
   import { setupSummary } from '../flows/securityReview';
+  import { checkFormPending, type CheckForm } from './checkDraft';
   import ChecksEditor from './ChecksEditor.svelte';
   import ChipList from './ChipList.svelte';
   import FlowFieldRow from './FlowFieldRow.svelte';
   import ModelsEditor from './ModelsEditor.svelte';
+  import SkillsField from './SkillsField.svelte';
   import StepsEditor from './StepsEditor.svelte';
 
   interface Props {
@@ -22,16 +24,18 @@
     forItem?: boolean;
     disabled?: boolean;
     tab?: FieldGroup;
+    /** The check being typed; the caller saves it with the rest. */
+    checkForm?: CheckForm | null;
     onchange: (path: string, value: unknown) => void;
   }
-  let { config, base, workspaceId, forItem = false, disabled = false, tab = $bindable('steps'), onchange }: Props = $props();
+  let { config, base, workspaceId, forItem = false, disabled = false, tab = $bindable('steps'), checkForm = $bindable(null), onchange }: Props = $props();
   const uid = $props.id();
 
   const LENSES = ['correctness', 'security', 'performance', 'architecture', 'tests', 'usability', 'accessibility', 'maintainability'];
   const changed = $derived(changedPaths(base, config));
   const tabs = $derived(
     FIELD_GROUPS.map((g) => {
-      const n = changed.filter((p) => groupOf(p) === g.id).length;
+      const n = changed.filter((p) => groupOf(p) === g.id).length + (g.id === 'checks' && !changed.includes('checks') && checkFormPending(checkForm, config.checks) ? 1 : 0);
       return { id: g.id, label: g.label, count: n || undefined, title: n ? `${n} changed` : undefined, testid: `flow-tab-${g.id}` };
     }),
   );
@@ -48,7 +52,7 @@
 
 {#snippet reset(key: string, name: string)}
   {#if isChanged(key)}
-    <p class="cfg-changed">Changed <button type="button" {disabled} aria-label="Reset {name}" data-testid="reset-{key}" onclick={() => onchange(key, (base as unknown as Record<string, unknown>)[key] ?? null)}>Reset</button></p>
+    <p class="cfg-changed">Changed <button type="button" {disabled} aria-label="Reset {name}" data-testid="reset-{key}" onclick={() => { if (key === 'checks') checkForm = null; onchange(key, (base as unknown as Record<string, unknown>)[key] ?? null); }}>Reset</button></p>
   {/if}
 {/snippet}
 
@@ -63,18 +67,18 @@
       <ModelsEditor {config} {base} {disabled} {onchange} />
     {:else if tab === 'instructions'}
       <div class="field"><span class="field-label">Skills every task uses</span>
-        <ChipList values={config.skills} label="Skills" placeholder="Type a skill name and press Return" {disabled} testid="flow-edit-skills" onchange={(v) => onchange('skills', v)} />
+        <SkillsField values={config.skills} {disabled} testid="flow-edit-skills" onchange={(v) => onchange('skills', v)} />
         {@render reset('skills', 'skills')}</div>
       <div class="field"><label for="{uid}-i">Instructions for every agent</label>
         <textarea id="{uid}-i" class="input grow" style:--min-rows={8} style:--max-rows={24} dir="auto" {disabled} placeholder="House rules, commands to run, things to leave alone" value={config.instructions} data-testid="flow-edit-instructions" oninput={(e) => onchange('instructions', e.currentTarget.value)}></textarea>
         {@render reset('instructions', 'instructions')}</div>
     {:else}
-      {#if tab === 'limits' && forItem}<p class="cfg-note">Depth is set on the work item. It fills in every budget left empty here.</p>{/if}
+      {#if tab === 'limits' && forItem}<p class="cfg-note">Depth is set on the work item: Quick only lowers these numbers, Deep only raises them, and each fills in the budgets left empty here.</p>{/if}
       {#if tab === 'checks'}
         <section>
           <h3 class="section-title">Checks every run starts with</h3>
           <p class="cfg-note">The plan links each to its tasks, and may set one aside with a reason.</p>
-          <ChecksEditor checks={config.checks} base={base.checks} {disabled} onchange={(v) => onchange('checks', v)} />
+          <ChecksEditor checks={config.checks} bind:form={checkForm} {disabled} onchange={(v) => onchange('checks', v)} />
           {@render reset('checks', 'checks')}
         </section>
       {/if}

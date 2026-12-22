@@ -391,11 +391,27 @@ A category's ⋯ menu offers **Auto-approve eligible _category_ writes** (a glob
 - With `mcp_require_approval_dangerous` off, ordinary writes run without a prompt
   (audited `allowed`). Sensitive actions and explicit agent rules can still require approval.
 - **Slack identity matters.** Agent posts and reactions as the bot can match a rule.
-  Agent calls acting as you ask by default. For `as=user` or `as=me`, a separate
-  rule can cover one action in one channel for your Slack account and Otto
-  workspace. Select **As you**, check the policy and confirm **Allow this channel
-  as you…**. This includes future replies in the channel. Direct messages, file uploads
-  (`slack_upload_file`) and `slack_mark_unread` always ask. Existing bot rules never grant personal access.
+  Agent calls acting as you (`as=user` or `as=me`) ask by default, even when the bot
+  runs without asking. Bot rules never grant personal access. A Slack tool's
+  **Details** has one switch for each sender.
+  - **As the bot: send without asking** covers the workspace's Slack bot.
+  - **As you: send without asking** covers every channel and direct message, from every
+    Otto workspace, for your own connected Slack account. It is off by default. Only you
+    can turn it on, signed in as an MCP admin, and it covers only calls that run as you.
+    With several Slack accounts there is one switch for each. If none is connected,
+    connect one in **Settings → Channels → Act as me in Slack** first. A waiting request
+    that acts as you offers the same choice.
+  - For less, open **Check Slack approval rules**, select **As you**, check the policy and
+    confirm **Allow this channel as you…**. That covers one action in one channel and one
+    Otto workspace, including future replies there.
+
+  The tool's state names who still asks, for example **Bot won’t ask · posts as you still
+  ask**. It says **Runs without asking** only when both are covered. File uploads
+  (`slack_upload_file`) and `slack_mark_unread` always ask. A personal agent's own rules
+  and allowed Slack workspaces still apply, and so do read-only sessions and token scopes.
+  A message that starts with a link or path to a sharing, password or members page counts as a
+  sensitive action and still asks, for the bot too. Disconnecting the Slack account stops
+  the calls, but the permission stays until you turn it off.
   To check either sender, open the Slack tool's **Details → Check Slack approval rules**.
   Choose the sender, channel and optional session, then **Check policy**. This can read
   Slack's directory but sends no message and creates no approval or rule.
@@ -1484,7 +1500,7 @@ the workspace role.
 | `GET /mcp/otto-server/enabled` (`?profiles=`) | **CP24a** — the light read the stdio bridges poll: enabled `otto.*` names, master switch, the calling session's `ui_granted`, and the resolved MCP profile filter when `?profiles=` is sent | View (or `mcp` token) |
 | `PATCH /mcp/otto-server` | Enable/disable and per-tool allow; legacy-token rotation affects only `otto-mcp-server`-labelled tokens (prefer CP37) | **Admin** |
 | `GET /mcp/auto-approve` | **CP40** — auto-approve rules + the categories / irreversible tools a rule can name | View |
-| `POST /mcp/auto-approve` | **CP41** — create a rule (`{scope, workspace_id?, session_id?, target_kind, target, allow_irreversible?, name?}`) | **Admin** (human credential) |
+| `POST /mcp/auto-approve` | **CP41** — create a rule (`{scope, workspace_id?, session_id?, target_kind, target, allow_irreversible?, name?, slack_as_me?}`) | **Admin** (human credential) |
 | `PATCH /mcp/auto-approve/{id}` · `DELETE …` | **CP42/CP43** — rename / enable / flip `allow_irreversible`; delete | **Admin** (human credential) |
 | `GET /mcp/profiles` | **CP44** — MCP profiles + the tool groups they are built from + `default_id` | View |
 | `POST /mcp/profiles` | **CP45** — create (`{name, description?, all_tools?, groups?, include_tools?, exclude_tools?}`) | **Admin** (human credential) |

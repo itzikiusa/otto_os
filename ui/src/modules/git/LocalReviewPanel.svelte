@@ -19,7 +19,7 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import Icon from '../../lib/components/Icon.svelte';
-  import SearchSelect from '../../lib/components/SearchSelect.svelte';
+  import SearchSelect from '../../lib/pick/SearchSelect.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { rel } from '../../lib/stores/now.svelte';
@@ -454,7 +454,7 @@
       <LoadState what="branches" error={refsError} empty variant="compact" onretry={() => void loadRefs(repoId)} />
     {:else}
       <div class="lrp-select">
-        <SearchSelect id="lrp-base" value={selectedBase} options={allBranches} noun="branches" disabled={starting} onchange={(v) => (selectedBase = v)} />
+        <SearchSelect id="lrp-base" value={selectedBase} options={allBranches} noun="branches" missing="not in this repository" disabled={starting} onchange={(v) => (selectedBase = v)} />
       </div>
     {/if}
     <!-- The view's one primary until a finished review offers "Send to agent". -->

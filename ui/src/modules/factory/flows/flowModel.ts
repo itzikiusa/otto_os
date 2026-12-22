@@ -25,7 +25,7 @@ import type {
   ThreadFlowStep,
 } from '../../../lib/api/types';
 import type { IconName } from '../../../lib/components/Icon.svelte'; import { getCollator } from '../../../lib/intlCache.ts';
-import { plural } from '../../../lib/plural'; import { safeJsonClone } from '../../../lib/safeJson.ts';
+import { plural } from '../../../lib/plural.ts'; import { safeJsonClone } from '../../../lib/safeJson.ts';
 
 /** A badge tone; each maps to one token pair in FlowBadge.svelte. */
 export type Tone = 'neutral' | 'info' | 'warning' | 'accent' | 'danger' | 'success' | 'muted';

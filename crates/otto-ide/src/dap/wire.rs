@@ -112,6 +112,34 @@ impl DapResponse {
             body: None,
         }
     }
+
+    /// Why the adapter refused, in full: DAP puts a short code in `message`
+    /// ("Failed to launch") and the readable reason in `body.error.format`,
+    /// with `{name}` placeholders filled from `body.error.variables`.
+    pub fn refusal(&self) -> Option<String> {
+        let error = self.body.as_ref().and_then(|b| b.get("error"));
+        let detail = error
+            .and_then(|e| e.get("format"))
+            .and_then(Value::as_str)
+            .map(|format| {
+                let vars = error.and_then(|e| e.get("variables")?.as_object());
+                vars.into_iter()
+                    .flatten()
+                    .fold(format.to_string(), |text, (name, value)| {
+                        let value = value.as_str().map_or_else(|| value.to_string(), Into::into);
+                        text.replace(&format!("{{{name}}}"), &value)
+                    })
+            })
+            .filter(|text| !text.trim().is_empty());
+        let short = self.message.clone().filter(|m| !m.trim().is_empty());
+        match (short, detail) {
+            (Some(short), Some(detail)) if !detail.contains(&short) && !short.contains(&detail) => {
+                Some(format!("{short}: {detail}"))
+            }
+            (Some(short), Some(detail)) if short.len() > detail.len() => Some(short),
+            (short, detail) => detail.or(short),
+        }
+    }
 }
 
 /// Asynchronous notification emitted by the debug adapter.
@@ -348,6 +376,26 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tokio::io::AsyncWriteExt;
+
+    #[test]
+    fn a_refusal_prefers_the_readable_reason_and_fills_its_variables() {
+        let reply = |message: &str, body: Value| DapResponse {
+            body: Some(body),
+            ..DapResponse::err(1, 2, "attach", message)
+        };
+        let filled = json!({"error": {"format": "cannot open {path} ({code})", "variables": {"path": "/x", "code": 2}}});
+        assert_eq!(
+            reply("attachFailed", filled).refusal().as_deref(),
+            Some("attachFailed: cannot open /x (2)")
+        );
+        assert_eq!(
+            reply("no such process: 7", json!({"error": {"format": ""}}))
+                .refusal()
+                .as_deref(),
+            Some("no such process: 7")
+        );
+        assert_eq!(reply(" ", json!({})).refusal(), None);
+    }
 
     #[tokio::test]
     async fn duplex_request_response_event_round_trip() {
