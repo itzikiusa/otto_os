@@ -16,7 +16,7 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
-  import { fmtAgo, roleFromArn, awsErrorText } from './util';
+  import { fmtAgo, roleFromArn, awsErrorText, SIGN_IN_POLL } from './util';
   import { createLimiter } from '../../lib/poll';
   import { onDestroy, untrack } from 'svelte';
   import { usePageActive } from '../../lib/pageActive.svelte';
@@ -91,8 +91,6 @@
   const probeGate = createLimiter(2);
   const probeLife = new AbortController();
   onDestroy(() => probeLife.abort());
-  // Past the daemon's 10 minutes even with the poller's -10% jitter.
-  const RECHECK_MS = 11.5 * 60_000;
   // While the page stays open, ask again once the daemon's snapshot is old (it
   // answers from it for 10 minutes): a sign-in expires without any event.
   const isPageActive = usePageActive();
@@ -101,7 +99,7 @@
       const due = aws.accounts.filter((a) => resourceAccess.can('aws_account', a.id, 'configure', 'aws', 'view') && !aws.permLoading[a.id]);
       await Promise.all(due.map((a) => probeGate(() => aws.loadPermissions(a.id), probeLife.signal).catch(() => null)));
       return !due.some((a) => aws.permFailed.has(a.id));
-    }, { ms: RECHECK_MS, immediate: false }, isPageActive));
+    }, SIGN_IN_POLL, isPageActive));
     return () => p.stop();
   });
   $effect(() => {

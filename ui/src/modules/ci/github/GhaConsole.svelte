@@ -55,7 +55,7 @@
   import { keepIfSame } from '../../../lib/quietRead';
   import { ghaApi } from '../../../lib/api/gha';
   import type { GhaActionResult, GhaConnection } from '../../../lib/api/types';
-  import { ghaStatus, isLive, landing, landingJob, paneRows, runUrl, wfKey, type PaneRow } from './ghaModel';
+  import { ghaStatus, isLive, landing, landingJob, paneRows, runUrl, wfKey, WORKFLOWS_POLL, type PaneRow } from './ghaModel';
   import { runCancel, runRerun } from './ghaActions';
   import { getGhaViewState, NO_HISTORY_FILTER, selectGha, setGhaViewState, type GhaHistoryFilter, type GhaSel, type GhaTab, type GhaViewState } from './ghaViewState';
   import GhaPane from './GhaPane.svelte';
@@ -220,7 +220,7 @@
     const p = untrack(() =>
       pagePollWhileVisible(
         () => Promise.all(wanted.map((r) => loadWorkflows(id, r, true))).then((ok) => ok.every(Boolean)),
-        { ms: 300_000, immediate: false },
+        WORKFLOWS_POLL,
         isPageActive,
       ),
     );

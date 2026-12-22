@@ -18,7 +18,7 @@ export function followAthena(o: {
   $effect(() => {
     const pollers = untrack(() => [
       pagePollWhileVisible(o.history, { ms: HISTORY_MS, immediate: false }, () => active() && o.historyShown()),
-      pagePollWhileVisible(o.catalog, { ms: CATALOG_MS, immediate: false }, active),
+      pagePollWhileVisible(o.catalog, { ms: CATALOG_MS, immediate: false, maxBackoff: 2 }, active),
     ]);
     return () => pollers.forEach((p) => p.stop());
   });

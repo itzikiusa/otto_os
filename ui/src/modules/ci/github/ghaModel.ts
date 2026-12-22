@@ -7,6 +7,9 @@ import type { StatusInfo } from '../../../lib/status';
 import type { GhaConclusion, GhaGraphNode, GhaJob, GhaPin, GhaRunSummary, GhaStatus, GhaStatusResp, GhaWorkflow } from '../../../lib/api/types';
 import type { GhaSel } from './ghaViewState';
 
+/** The workflow lists on screen: rarely (rate limited), and never more than about 10 minutes apart while GitHub fails. */
+export const WORKFLOWS_POLL = { ms: 5 * 60_000, immediate: false, maxBackoff: 2 };
+
 /** A run's, job's, node's or step's state in words and a tone (colour never alone). */
 export function ghaStatus(s: { status: GhaStatus | string; conclusion?: GhaConclusion }): StatusInfo {
   if (s.status === 'waiting') return { key: 'waiting', label: 'Waiting for approval', tone: 'warning' };
