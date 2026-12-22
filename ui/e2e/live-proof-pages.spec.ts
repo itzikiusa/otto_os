@@ -82,12 +82,16 @@ test('10: Vault: an open HTML file changed on disk', async ({ browser }) => {
   await open(a);
   await expect(frame).toHaveAttribute('srcdoc', /First version/);
   await prove({
+    // The frame is not reloaded under the reader: a line offers the new version.
     row: 'B/V1', what: 'the HTML file rewritten on disk', a, watchMs: 25_000,
     change: async () => { writeFileSync(file, '<h1>Second version</h1><p>longer than before</p>'); },
-    shows: async () => ((await frame.getAttribute('srcdoc', { timeout: 1_000 })) ?? '').includes('Second version'),
+    shows: () => a.page.getByTestId('vault-file-changed').isVisible(),
     reads: async () => (await frame.getAttribute('srcdoc', { timeout: 1_000 }).catch(() => null)) ?? '(not on screen)',
-    reopen: () => open(a),
   });
+  await expect(frame).toHaveAttribute('srcdoc', /First version/);
+  await a.page.getByTestId('vault-file-reload').click();
+  await expect(frame).toHaveAttribute('srcdoc', /Second version/);
+  await expect(a.page.getByTestId('vault-file-changed')).toHaveCount(0);
   await a.close();
 });
 

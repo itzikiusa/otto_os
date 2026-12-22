@@ -11,6 +11,7 @@
   import { rel } from '../../lib/stores/now.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import Icon from '../../lib/components/Icon.svelte';
+  import Notice from '../../lib/components/Notice.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
@@ -34,6 +35,8 @@
   let phoneOpen = $state(false);
   let currentHash = $state<string | null>(null);
   let currentContent = $state<string | null>(null);
+  /** The open edit's file as someone saved it since: not used until the person takes it. */
+  let moved = $state.raw<{ hash: string; raw: string | null } | null>(null);
   let compareWithCurrent = $state(false);
   let diffMode = $state<'line' | 'split'>('line');
   let trashQuery = $state('');
@@ -83,7 +86,7 @@
 
   async function load(id: number, path: string) {
     const request = ++seq, workspace = vault.wsId;
-    loading = true; error = ''; listFailed = false; selected = null; requestedRevisionId = null; detailLoading = false; autoSelectedSeq = -1; currentContent = null; compareWithCurrent = false; detailSeq++; trashVisibleLimit = 100;
+    loading = true; error = ''; listFailed = false; selected = null; requestedRevisionId = null; detailLoading = false; autoSelectedSeq = -1; currentContent = null; moved = null; compareWithCurrent = false; detailSeq++; trashVisibleLimit = 100;
     trash = []; revisions = []; more = false;
     try {
       if (mode === 'trash') {
@@ -121,11 +124,15 @@
       ({ rows: revisions, more } = joinHistory(data, revisions, more));
       const open = selected;
       const now = open && !detailLoading ? await readCurrent(workspace, id, open.path) : null;
-      // The hash guards a restore and the text is what the diff shows: together or not at all.
-      if (now && here() && selected === open) { currentHash = now.hash; currentContent = now.raw; }
+      // The hash guards a restore: it stays the one the person saw until they take the new version.
+      if (now && here() && selected === open) moved = now.hash === currentHash ? null : now;
     }
     if (listFailed) { error = ''; listFailed = false; }
     owed -= 1;
+  }
+  function useMoved(): void {
+    if (!moved) return;
+    currentHash = moved.hash; currentContent = moved.raw; moved = null;
   }
   $effect(() => {
     const poller = pagePollWhileVisible(follow, { ms: 5000, immediate: false }, isPageActive);
@@ -194,7 +201,7 @@
     const request = ++detailSeq, id = vault.current.id, workspace = vault.wsId;
     requestedRevisionId = entry.id;
     detailLoading = true;
-    error = ''; selected = null; currentHash = null; currentContent = null;
+    error = ''; selected = null; currentHash = null; currentContent = null; moved = null;
     try {
       const detail = await vaultRevision(workspace, id, entry.id);
       const { hash, raw: liveRaw } = await readCurrent(workspace, id, entry.path);
@@ -339,6 +346,11 @@
                 </div>
               </div>
             </div>
+            {#if moved}
+              <Notice announce="This file changed after you opened this edit." action={{ label: 'Use the current version', onclick: useMoved, testid: 'history-use-current' }} testid="history-moved">
+                This file {moved.hash ? 'changed' : 'was deleted'} after you opened this edit. A restore is refused until you use the current version.
+              </Notice>
+            {/if}
             <div class="actions">
               <button type="button" class="btn small" disabled={busy || selected.before === null || currentHash === null} onclick={() => void restoreRevision('before')}>Restore before version</button>
               <button type="button" class="btn small" disabled={busy || currentHash === null} onclick={() => void restoreRevision('after')}>Restore after version</button>

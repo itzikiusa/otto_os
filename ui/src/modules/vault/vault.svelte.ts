@@ -27,7 +27,7 @@ import {
   vaultBacklinks, vaultDir, vaultNote, vaultSearch, vaultStatus, vaultSwitcher, vaultTags, writeVaultNote,
 } from '../../lib/api/vault';
 import { ApiError } from '../../lib/api/client';
-import { readVaultFile } from './vaultFileRead';
+import { dropFileUpdate, readVaultFile, showFileRead, takeFileRead, type VaultFileRead } from './vaultFileRead';
 import type {
   OkfReport, Vault, VaultBacklink, VaultDirEntry, VaultDocsRun, VaultNote,
   VaultSearchHit, VaultStatus, VaultSwitchHit, VaultTagCount,
@@ -53,7 +53,6 @@ export interface VaultTab {
 /** Text files bigger than this lose the rich views (pretty JSON, OpenAPI,
  * syntax highlight) and render in the virtualized plain-text viewer instead. */
 export const RICH_TEXT_MAX = 2_000_000;
-/** Absolute ceiling for loading a text file into the webview at all (10 MB). */
 const SEARCH_PAGE_SIZE = 50;
 
 /** A row of the flattened, lazily-loaded file tree. */
@@ -140,6 +139,7 @@ class VaultStore {
   fileSize = $state(0);
   fileLoading = $state(false);
   fileError = $state('');
+  fileUpdate = $state.raw<VaultFileRead | null>(null); // a newer HTML page or PDF: shown when the reader asks
 
   // Search / tags panels.
   searchQuery = $state('');
@@ -243,7 +243,7 @@ class VaultStore {
   okfBusy = $state(false);
 
   private fileLoadSeq = 0;
-  private fileEtag: string | null = null; private fileSeen: string | null = null; // the bytes shown; the index generation they were read at
+  fileEtag: string | null = null; private fileSeen: string | null = null; // the bytes shown; the index generation they were read at
   private noteLoadSeq = 0;
   private openingPath = '';
   get noteNavigationVersion(): number { return this.noteLoadSeq; }
@@ -903,6 +903,7 @@ class VaultStore {
 
   private clearFileView(): void {
     if (this.fileBlobUrl) URL.revokeObjectURL(this.fileBlobUrl);
+    dropFileUpdate(this);
     this.filePath = null; this.fileText = null; this.fileBlobUrl = null;
     this.fileSize = 0; this.fileError = ''; this.fileLoading = false; this.fileEtag = this.fileSeen = null;
   }
@@ -918,15 +919,14 @@ class VaultStore {
     finally { if (current()) this.fileLoading = false; }
   }
 
-  /** Read the open file; what is shown is replaced once it is whole. */
+  /** Read the open file; what is shown is replaced once it is whole (a framed one: `fileUpdate`). */
   private async readFile(path: string, vaultId: number, current: () => boolean): Promise<void> {
     const seen = this.status?.generation ?? null;
-    const read = await readVaultFile(assetPath(this.wsId, vaultId, path), path, this.fileEtag, current);
+    const read = await readVaultFile(assetPath(this.wsId, vaultId, path), path, this.fileUpdate?.etag ?? this.fileEtag, current);
     if (read) this.fileSeen = seen;
-    if (!read || read === 'same') return;
-    if (this.fileBlobUrl) URL.revokeObjectURL(this.fileBlobUrl);
-    this.fileText = read.text; this.fileBlobUrl = read.blobUrl; this.fileSize = read.size; this.fileError = read.error; this.fileEtag = read.etag;
+    if (read && read !== 'same') takeFileRead(this, path, read);
   }
+  showFileUpdate(): void { if (this.fileUpdate) showFileRead(this, this.fileUpdate); }
 
   /** The index moved (any file) since the open file was read: read it again behind what is shown; a failed read keeps it and is tried again. */
   async refreshOpenFile(): Promise<void> {
