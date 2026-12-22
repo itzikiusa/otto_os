@@ -2,11 +2,13 @@ import { safeJsonParse } from '../../lib/safeJson.ts';
 // A worktree belongs to its main repository. Each linked worktree folder maps
 // to its main checkout (and branch), read with `GET /repos/{id}/worktrees`
 // once per repo a thread works in — never per row — again when its refs or
-// worktrees change, and remembered across reloads, so project names, badges, groups, the filter, ⌘K and project
-// scripts all resolve a worktree thread through its main checkout.
+// worktrees change, and remembered across reloads, so project names, badges,
+// groups, the filter, ⌘K and project scripts all resolve a worktree thread
+// through its main checkout.
 import { api } from '../../lib/api/client';
 import type { Repo, WorktreeInfo } from '../../lib/api/types';
 import { appLive, onLive } from '../../lib/live';
+import { mapLimit } from '../../lib/poll';
 import { lsGet, lsSet } from '../../lib/storage';
 
 const KEY = 'otto.threads.worktrees';
@@ -27,6 +29,9 @@ function load(): Record<string, Linked> {
 const WORKTREE_TTL_MS = 15_000;
 /** A fetch or a rebase moves many refs: one read after the burst. */
 const REREAD_DELAY_MS = 500;
+/** A reconnect names every repo: this many are read at once. */
+const REREADS_AT_ONCE = 2;
+const docHidden = (): boolean => typeof document !== 'undefined' && document.visibilityState === 'hidden';
 
 class WorktreeProjects {
   /** canonical linked-worktree path → its main checkout and branch. */
@@ -38,16 +43,18 @@ class WorktreeProjects {
   /** Repos to read again once the burst is over (or the read in flight ends). */
   private stale = new Set<string>();
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private rereading = false;
   /** Folders of threads no repo explains, as last seen. */
   private unexplained: Set<string> | null = null;
 
-  /** Deduplicated in-flight + short-TTL fetch of `/repos/{id}/worktrees?light=true`. */
-  fetchLight(repoId: string, opts?: { force?: boolean }): Promise<WorktreeInfo[]> {
+  /** Deduplicated in-flight + short-TTL fetch of `/repos/{id}/worktrees?light=true`.
+   *  `quiet`: nobody waits for it, so it goes in the background lane. */
+  fetchLight(repoId: string, opts?: { force?: boolean; quiet?: boolean }): Promise<WorktreeInfo[]> {
     const hit = this.cached.get(repoId);
     if (!opts?.force && hit && Date.now() - hit.at < WORKTREE_TTL_MS) return Promise.resolve(hit.list);
     const pending = this.inFlight.get(repoId);
     if (pending) return pending;
-    const p = api
+    const p = (opts?.quiet ? api.bg : api)
       .get<WorktreeInfo[]>(`/repos/${encodeURIComponent(repoId)}/worktrees?light=true`)
       .then((list) => {
         this.cached.set(repoId, { list, at: Date.now() });
@@ -109,22 +116,26 @@ class WorktreeProjects {
     if (this.stale.size === 0 || this.timer !== null) return;
     this.timer = setTimeout(() => {
       this.timer = null;
-      this.reread();
+      void this.reread();
     }, REREAD_DELAY_MS);
   }
 
-  private reread(): void {
-    for (const id of [...this.stale]) {
-      const pending = this.inFlight.get(id);
-      if (pending) {
-        // It may have looked before the change: once more when it is done.
-        const again = (): void => this.reread();
-        void pending.then(again, again);
-        continue;
-      }
-      this.stale.delete(id);
-      void this.fetchLight(id, { force: true }).then((list) => this.learn(list)).catch(() => {});
+  /** Read the stale repos again, a few at a time; a hidden window waits until it is shown. */
+  async reread(): Promise<void> {
+    if (this.rereading) return; // the loop below takes what was added
+    this.rereading = true;
+    // A burst that still runs (`timer`) reads when it is over.
+    while (this.stale.size > 0 && this.timer === null && !docHidden()) {
+      await mapLimit([...this.stale], REREADS_AT_ONCE, async (id) => {
+        // One in flight may have looked before the change: once more when it is done.
+        const pending = this.inFlight.get(id);
+        if (pending) await pending.catch(() => {});
+        if (docHidden()) return;
+        this.stale.delete(id);
+        await this.fetchLight(id, { force: true, quiet: true }).then((list) => this.learn(list)).catch(() => {});
+      });
     }
+    this.rereading = false;
   }
 
   /** The folders of threads that belong to no known repo or worktree. A new
@@ -151,4 +162,5 @@ if (typeof window !== 'undefined') {
     if (ev.refs === true && typeof ev.repo_id === 'string') worktreeProjects.changed(ev.repo_id);
   });
   appLive.onResync(() => worktreeProjects.changed());
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', () => void worktreeProjects.reread());
 }

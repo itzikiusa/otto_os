@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { deferred, loadSource } from './sourceHarness.ts';
 
+const { mapLimit } = loadSource(new URL('../src/lib/poll.ts', import.meta.url), { './api/lane': {} });
 const settle = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
 const src = (p: string) => new URL(`../src/${p}`, import.meta.url);
 
@@ -243,13 +244,19 @@ test('an event during the read is newer than the read', async () => {
 function worktrees() {
   const live = fakeLive();
   const gets: ReturnType<typeof deferred<any>>[] = [];
+  const lanes: string[] = [];
+  const read = (lane: string) => () => { const d = deferred<any>(); gets.push(d); lanes.push(lane); return d.promise; };
+  let shown = () => {};
+  const document = { visibilityState: 'visible', addEventListener: (_: string, fn: () => void) => { shown = fn; } };
   let timer: (() => void) | null = null;
   const { worktreeProjects } = loadSource(src('modules/threads/worktreeProjects.svelte.ts'), {
-    '../../lib/api/client': { api: { get: () => { const d = deferred<any>(); gets.push(d); return d.promise; } } },
+    '../../lib/api/client': { api: { get: read('int'), bg: { get: read('bg') } } },
     '../../lib/live': live.module,
+    '../../lib/poll': { mapLimit },
     '../../lib/storage': { lsGet: () => null, lsSet: () => {} },
-  }, { window: {}, setTimeout: (fn: () => void) => { timer = fn; return 1; }, clearTimeout: () => { timer = null; } });
-  return { wp: worktreeProjects, gets, live, tick: () => { const f = timer; timer = null; f?.(); } };
+  }, { window: {}, document, setTimeout: (fn: () => void) => { timer = fn; return 1; }, clearTimeout: () => { timer = null; } });
+  const look = (state: string) => { document.visibilityState = state; shown(); };
+  return { wp: worktreeProjects, gets, lanes, live, look, tick: () => { const f = timer; timer = null; f?.(); } };
 }
 const repo = { id: 'r1', path: '/w/harbor', name: 'harbor' };
 const main = { path: '/w/harbor', branch: 'main', is_main: true, prunable: false };
@@ -283,6 +290,43 @@ test('a worktree made, switched or removed elsewhere is learned', async () => {
   h.gets[3].resolve([main]);
   await settle();
   assert.equal(h.wp.of('/w/harbor-fix'), null);
+});
+
+test('a reconnect reads the worktrees of many repositories two at a time, in the background', async () => {
+  const h = worktrees();
+  for (const id of ['a', 'b', 'c', 'd', 'e']) h.wp.ensure({ id, path: `/w/${id}`, name: id });
+  for (const g of h.gets) g.resolve([]);
+  await settle();
+  h.live.resync();
+  h.tick();
+  assert.equal(h.gets.length - 5, 2);
+  h.gets[5].resolve([]);
+  await settle();
+  assert.equal(h.gets.length - 5, 3, 'the next one takes the free place');
+  // Another reconnect meanwhile does not start a second set beside it.
+  h.live.resync();
+  h.tick();
+  assert.equal(h.gets.length - 5, 3);
+  for (let i = 6; i < h.gets.length; i++) { h.gets[i].resolve([]); await settle(); }
+  assert.equal(h.gets.length - 5, 5 + 3, 'the three it had read before are read again');
+  assert.deepEqual(new Set(h.lanes.slice(5)), new Set(['bg']));
+});
+
+test('a hidden window reads no worktrees until it is shown', async () => {
+  const h = worktrees();
+  h.wp.ensure(repo);
+  h.gets[0].resolve([main]);
+  await settle();
+  h.look('hidden');
+  h.live.resync();
+  h.tick();
+  assert.equal(h.gets.length, 1);
+  h.look('visible');
+  assert.equal(h.gets.length, 2);
+  h.gets[1].resolve([main]);
+  await settle();
+  h.look('visible');
+  assert.equal(h.gets.length, 2, 'nothing is owed');
 });
 
 test('a change that lands while the worktrees are read is read again', async () => {
