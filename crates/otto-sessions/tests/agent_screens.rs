@@ -338,18 +338,41 @@ fn a_closing_question_is_the_last_line_of_the_reply() {
     }
 }
 
-#[test]
-fn text_typed_into_the_composer_is_not_a_closing_question() {
-    let typed = |family: &str, from: &str, to: &str| {
-        let mut rows = plain_with_reply(family, &["", "  Done."]);
-        let at = rows.iter().rposition(|r| r.trim_end() == from).unwrap();
-        rows[at] = to.to_string();
-        closing_question(family, &rows)
+/// `rows` with `draft` typed into `family`'s composer.
+fn with_draft(family: &str, mut rows: Vec<String>, draft: &[&str]) -> Vec<String> {
+    let is_input = |r: &String| match family {
+        "agy" => r.trim() == ">",
+        "grok" => r.contains('❯'),
+        _ => r.trim() == "┃",
     };
-    assert_eq!(typed("agy", ">", "> is it done?"), None);
-    assert_eq!(typed("opencode", "  ┃", "  ┃  is it done?"), None);
-    let mut grok = plain_with_reply("grok", &["", "  Done."]);
-    let at = grok.iter().rposition(|r| r.contains('❯')).unwrap();
-    grok[at] = "  │ ❯ is it done?   │".to_string();
-    assert_eq!(closing_question("grok", &grok), None);
+    let at = rows.iter().rposition(is_input).unwrap();
+    let typed = draft.iter().enumerate().map(|(i, text)| match family {
+        "agy" => format!("{} {text}", if i == 0 { ">" } else { " " }),
+        "grok" => format!("  │ {} {text}   │", if i == 0 { "❯" } else { " " }),
+        _ => format!("  ┃  {text}"),
+    });
+    rows.splice(at..=at, typed.collect::<Vec<_>>());
+    rows
+}
+
+#[test]
+fn a_draft_in_the_composer_neither_asks_nor_hides_the_question() {
+    for family in ["agy", "grok", "opencode"] {
+        for draft in [
+            &["some text"][..],
+            &["is it done?"],
+            &["Red, I think.", "", "Or is blue better?"],
+        ] {
+            let q = |reply: &str| {
+                let rows = plain_with_reply(family, &["", reply]);
+                closing_question(family, &with_draft(family, rows, draft))
+            };
+            assert_eq!(q("  Done."), None, "{family}: {draft:?}");
+            assert_eq!(
+                q("  Shall I push?").as_deref(),
+                Some("Shall I push?"),
+                "{family}: {draft:?}"
+            );
+        }
+    }
 }
