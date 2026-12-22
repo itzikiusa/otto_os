@@ -23,6 +23,14 @@ const PREEXISTING: &str = "preexisting-gate-failures";
 /// The checkpoint of findings the person accepted as known issues.
 /// Where runs from before a finding carried its own acceptance kept theirs.
 const KNOWN_ISSUES: &str = "known-issues";
+
+/// The skeptic's `note` on a line of its own; empty when there is none.
+fn skeptic_line(note: Option<&str>) -> String {
+    match note.map(str::trim) {
+        None | Some("") => String::new(),
+        Some(note) => format!("\nSkeptic: {note}"),
+    }
+}
 pub(crate) const FIX_MORE: &str = "Fix more";
 pub(crate) const ACCEPT: &str = "Accept as known issue";
 
@@ -849,9 +857,9 @@ impl Stage<'_> {
                                     .to_string(),
                                     context: clip(
                                         &format!(
-                                            "{}\n{place}\nSkeptic: {}",
+                                            "{}\n{place}{}",
                                             f.claim,
-                                            f.verifier_note.as_deref().unwrap_or_default()
+                                            skeptic_line(f.verifier_note.as_deref())
                                         ),
                                         4000,
                                     )
@@ -984,11 +992,11 @@ impl Stage<'_> {
                         .map(|&index| {
                             let f = &snap.findings[index];
                             format!(
-                                "{}: {}\nEvidence: {}\nSkeptic: {}",
+                                "{}: {}\nEvidence: {}{}",
                                 f.title,
                                 f.claim,
                                 f.evidence,
-                                f.verifier_note.as_deref().unwrap_or_default()
+                                skeptic_line(f.verifier_note.as_deref())
                             )
                         })
                         .collect::<Vec<_>>()
@@ -1710,5 +1718,16 @@ fn parse_simple_command(seg: &str) -> Option<(Vec<String>, Vec<String>)> {
         None
     } else {
         Some((env, argv))
+    }
+}
+
+#[cfg(test)]
+mod skeptic_tests {
+    #[test]
+    fn a_finding_without_a_note_has_no_empty_line() {
+        for none in [None, Some(""), Some("  ")] {
+            assert_eq!(super::skeptic_line(none), "");
+        }
+        assert_eq!(super::skeptic_line(Some("seen ")), "\nSkeptic: seen");
     }
 }

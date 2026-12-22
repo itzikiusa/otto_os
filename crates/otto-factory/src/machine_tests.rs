@@ -483,7 +483,15 @@ fn a_retry_shows_its_number_and_its_reason() {
         let task = mapping::plan(s).tasks.remove(0);
         (task.attempt, task.retry_reason)
     };
+    let most = |s: &FlowRunSnapshot| mapping::plan(s).tasks.remove(0).max_attempts;
     assert_eq!(shown(&s), (0, None));
+    let run = s.run.clone();
+    (s.steps).retain(|x| step_kind(&run, x) != Some(StepKind::TaskReview));
+    assert_eq!(most(&s), Some(1), "nothing can send it back");
+    let mut own = check("own", CheckStatus::Pending);
+    own.task_ids = vec!["t".into()];
+    s.checks.push(own);
+    assert_eq!(most(&s), Some(3), "its own checks can, twice");
     let build = |status, label, activity| turn(Some("t"), "implementer", status, label, activity);
     s.agents.push(build(
         "failed",
@@ -494,9 +502,11 @@ fn a_retry_shows_its_number_and_its_reason() {
     s.agents
         .push(build("done", "Build · task-t-0", "Turn settled"));
     assert_eq!(shown(&s), (2, Some("The network went away".into())));
+    assert_eq!(most(&s), Some(4), "an agent that stopped is no fix round");
     s.agents
         .push(build("done", "Build · task-t-0-own-1-fix", "Turn settled"));
     assert_eq!(shown(&s), (3, Some("Its own checks failed".into())));
+    assert_eq!(most(&s), Some(4));
     s.agents.push(turn(
         Some("t"),
         "task_reviewer",
@@ -507,6 +517,11 @@ fn a_retry_shows_its_number_and_its_reason() {
     s.agents
         .push(turn(Some("t"), "fixer", "running", "Build · task-t-1", ""));
     assert_eq!(shown(&s), (4, Some("Its review asked for changes".into())));
+    s.tasks[0].fix_attempts = 1;
+    assert_eq!(most(&s), Some(5), "the review can ask once more");
+    s.tasks[0].status = TaskStatus::Done;
+    assert_eq!(most(&s), None);
+    s.tasks[0].status = TaskStatus::InProgress;
     let (tries, why) = crate::attempts::of_stage(&s, FactoryStage::Build);
     assert_eq!(
         (tries, why.as_deref()),

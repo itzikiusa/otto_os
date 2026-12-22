@@ -1,9 +1,10 @@
 //! How often a task or a stage was tried, and why the last time.
 
+use otto_flows::factory_hooks::TASK_FIX_ROUNDS;
 use otto_flows::types::*;
 
 use crate::honest::clip;
-use crate::machine::step_stage;
+use crate::machine::{step_kind, step_stage};
 use crate::types::FactoryStage;
 
 fn failed(a: &ThreadFlowAgent) -> bool {
@@ -47,6 +48,48 @@ pub fn of_task(snap: &FlowRunSnapshot, id: &str) -> (u32, Option<String>) {
         "The earlier attempt was not used".into()
     };
     (builds.len() as u32, Some(reason))
+}
+
+/// How often task `id` can be built in all before Otto gives up on it: the
+/// first try, the fixes its own checks and its review may each ask for, and
+/// what was spent on other repeats (an agent that stopped, a Continue). Null
+/// once the task is over.
+pub fn most_of_task(snap: &FlowRunSnapshot, id: &str) -> Option<u32> {
+    let task = snap.tasks.iter().find(|t| t.id == id)?;
+    if matches!(task.status, TaskStatus::Done | TaskStatus::Skipped) {
+        return None;
+    }
+    let turns = || {
+        (snap.agents.iter()).filter(|a| {
+            a.task_id.as_deref() == Some(id)
+                && matches!(a.role, AgentRole::Implementer | AgentRole::Fixer)
+        })
+    };
+    // Only what a fix round asks for counts against its rounds.
+    let own = turns().filter(|a| a.label.ends_with("-fix")).count() as u32;
+    let reviewed = task.fix_attempts;
+    let used = turns().count() as u32;
+    let other = used.saturating_sub(own + reviewed).max(1);
+    let checked = (snap.checks.iter())
+        .any(|c| c.kind != CheckKind::Human && c.task_ids.len() == 1 && c.task_ids[0] == id);
+    let in_review = reviewed > 0
+        || matches!(
+            task.status,
+            TaskStatus::ReadyForReview | TaskStatus::InReview
+        );
+    let own = match checked && !in_review {
+        true => own.max(TASK_FIX_ROUNDS),
+        false => own,
+    };
+    // Continue grants a review its rounds again.
+    let has_review = (snap.steps.iter()).any(|s| {
+        step_kind(&snap.run, s) == Some(StepKind::TaskReview) && s.status != StepStatus::Skipped
+    });
+    let rounds = match has_review || in_review {
+        true => reviewed.max(1).next_multiple_of(TASK_FIX_ROUNDS),
+        false => 0,
+    };
+    Some(other + own + rounds)
 }
 
 /// The same for a stage: the most tries any of its jobs took, and why the

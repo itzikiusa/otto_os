@@ -15,7 +15,7 @@ use crate::token_opt::{
 };
 use crate::types::*;
 
-pub(super) const MAX_TASK_FIXES: u32 = 2;
+pub(crate) const MAX_TASK_FIXES: u32 = 2;
 /// The coverage turn's mark on a check whose test must fail with the change reverted.
 pub(super) const REVERT_CHECK: &str = "Revert check: confirm it fails with the change reverted.";
 /// The most checks a run holds (the store refuses more).

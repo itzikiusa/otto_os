@@ -6,6 +6,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// Fixes a task's own checks, and again its review, may each ask for.
+pub const TASK_FIX_ROUNDS: u32 = crate::engine::tasks::MAX_TASK_FIXES;
+
 use otto_core::{Error, Id, Result, domain::User};
 
 use crate::api::FlowsCtx;

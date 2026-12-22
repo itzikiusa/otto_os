@@ -68,6 +68,7 @@ pub fn plan(snap: &FlowRunSnapshot) -> FactoryPlan {
             let (attempt, retry_reason) = crate::attempts::of_task(snap, &t.id);
             FactoryTask {
                 attempt,
+                max_attempts: crate::attempts::most_of_task(snap, &t.id),
                 retry_reason,
                 id: t.id.clone(),
                 title: t.title.clone(),

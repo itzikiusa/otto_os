@@ -8705,7 +8705,9 @@ A detail's `pull_request` is `{can_open, reason}`: `reason` says why not (not
 in Git, no remote named `origin`, not registered, no Git account for its
 provider, not finished, open already). `stage_info[]` and `plan.tasks[]` carry
 `attempt` (1 = the first try, 0 = not started) and `retry_reason`, why the
-last try was needed. A check's `judged` is true when an agent decided it by
+last try was needed. A task also carries `max_attempts`, the most `attempt` can
+reach before Otto gives up on it (null once the task is over; Continue can
+raise it). A check's `judged` is true when an agent decided it by
 reading: no command ran, and the pull request says so.
 
 ### The start queue

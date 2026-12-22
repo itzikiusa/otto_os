@@ -8054,6 +8054,7 @@ async fn a_blocker_left_after_the_rounds_asks_the_person_fix_more_or_accept() {
         );
         assert_eq!(q.options, ["Fix more", "Accept as known issue"]);
         assert!(q.context.contains("a.txt:2"));
+        assert!(q.context.ends_with("\nSkeptic: a.txt:1 shows it"));
         let svc = svc.clone();
         let (id, text) = (id.clone(), text.to_string());
         async move {
