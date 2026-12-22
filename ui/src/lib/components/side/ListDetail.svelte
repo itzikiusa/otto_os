@@ -110,17 +110,24 @@
   let mainEl: HTMLDivElement | null = $state(null);
   let lastListFocus: HTMLElement | null = null;
   let prevPhoneOpen = untrack(() => phone && open);
+  let prevPhone = untrack(() => phone);
 
   // Phone push / Back focus management: hiding the previously focused pane
-  // must not leave keyboard focus stranded in a hidden subtree.
+  // must not leave keyboard focus stranded in a hidden subtree. A window that
+  // only became narrow opened nothing: focus elsewhere (a toolbar action)
+  // stays where the person left it.
   $effect(() => {
     const isPhoneOpen = phone && open && !empty;
     const prev = prevPhoneOpen;
     prevPhoneOpen = isPhoneOpen;
+    const narrowed = phone && !prevPhone;
+    prevPhone = phone;
     if (!phone || empty || prev === isPhoneOpen) return;
     void tick().then(() => {
       const destination = isPhoneOpen ? mainEl : listEl;
       if (!destination || !canAutoFocus(destination) || destination.contains(document.activeElement)) return;
+      const held = document.activeElement;
+      if (narrowed && held && held !== document.body && !listEl?.contains(held)) return;
       let target: HTMLElement | null;
       if (isPhoneOpen) {
         target = destination.querySelector<HTMLElement>('h1, h2, h3');
