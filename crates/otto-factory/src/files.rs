@@ -87,7 +87,7 @@ impl Factory {
         let _ = tokio::fs::remove_dir_all(self.files_dir(item)).await;
     }
 
-    /// Remove files whose item no longer waits (a crash between the two).
+    /// Remove files whose item can no longer start (a crash between the two).
     pub(crate) async fn sweep_files(&self) {
         let Ok(mut dirs) = tokio::fs::read_dir(hooks::attachments_dir(self.flows())).await else {
             return;
@@ -101,7 +101,7 @@ impl Factory {
                 continue;
             };
             let waits = match self.store.item(&id).await {
-                Ok(item) => item.waits() || item.starting_run_id.is_some(),
+                Ok(item) => item.startable() || item.starting_run_id.is_some(),
                 Err(Error::NotFound(_)) => false,
                 Err(_) => true,
             };

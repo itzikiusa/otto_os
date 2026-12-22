@@ -124,6 +124,7 @@ impl Factory {
             flow_name: flow_name(item, view),
             position,
             queue_reason,
+            held: item.held(),
         }
     }
 
@@ -155,9 +156,7 @@ impl Factory {
             return (Some(flow), Some(run.config.clone()));
         }
         let choices = crate::plan::choices_of(item);
-        let who = (item.extras.start_as.clone())
-            .or_else(|| item.extras.created_as.clone())
-            .unwrap_or_default();
+        let who = item.starts_for();
         let (wid, picked) = (&item.workspace_id, item.picked());
         match self
             .effective(wid, &view.settings, &choices, &who, picked)
@@ -206,7 +205,7 @@ impl Factory {
             branch: crate::honest::item_branch(snap.as_ref().map(|s| &s.run)),
             flow_run_id: item.flow_run_id.clone(),
             thread_session_id: snap.as_ref().and_then(|s| s.run.root_session_id.clone()),
-            error: item.error.clone().or_else(|| {
+            error: (item.error.as_deref().map(otto_flows::plain_reason)).or_else(|| {
                 let s = snap.as_ref()?;
                 (s.run.status == RunStatus::Failed)
                     .then(|| crate::honest::run_reason(&s.run))
@@ -237,6 +236,7 @@ impl Factory {
             links: item.extras.links.clone(),
             instructions: item.extras.instructions.clone(),
             folder: item.folder.clone(),
+            base_from: item.extras.base,
             attachments: (item.extras.attachments.iter())
                 .map(|a| AttachmentInfo {
                     name: a.name.clone(),

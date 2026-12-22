@@ -49,6 +49,14 @@ pub struct StartAs {
     pub human: bool,
 }
 
+/// Who named an item's base branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BaseFrom {
+    Item,
+    Workspace,
+}
+
 /// An attachment kept for a waiting item (`<dir>/<item>/<file>`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -70,10 +78,14 @@ pub struct Extras {
     pub attachments: Vec<KeptFile>,
     /// Who created the item (`None` on items from before 0318).
     pub created_as: Option<StartAs>,
+    /// Who last changed what will run, or asked for its start since.
     pub start_as: Option<StartAs>,
     /// A picked repository that is registered in another workspace (a
     /// checkout has one home), so only this item may work in it from here.
     pub picked: Option<String>,
+    /// Who named the base branch the run is built from (`None` = the one that
+    /// was checked out).
+    pub base: Option<BaseFrom>,
     /// The flow the run was started with.
     pub ran: Option<FlowRef>,
 }
@@ -121,11 +133,28 @@ impl ItemRow {
         self.folder.as_deref().or(self.extras.picked.as_deref())
     }
 
-    /// Not started, not being started and not settled: its set-up may change.
-    pub fn waits(&self) -> bool {
-        self.state == FactoryState::Queued
+    /// Has no run and none is being started: it waits, or its start failed.
+    /// Its set-up may change and it can (again) start.
+    pub fn startable(&self) -> bool {
+        matches!(self.state, FactoryState::Queued | FactoryState::Failed)
             && self.flow_run_id.is_none()
             && self.starting_run_id.is_none()
+    }
+
+    /// Queued, but not in the start queue: it starts only when a person says so.
+    pub fn held(&self) -> bool {
+        self.state == FactoryState::Queued && self.startable() && !self.auto_start
+    }
+
+    /// Who its run starts for: who last changed what runs or asked for the
+    /// start, else who created it.
+    pub fn starts_for(&self) -> StartAs {
+        (self.extras.start_as.clone())
+            .or_else(|| self.extras.created_as.clone())
+            .unwrap_or_else(|| StartAs {
+                user: self.created_by.clone(),
+                ..StartAs::default()
+            })
     }
 
     pub fn key(&self) -> String {
@@ -249,11 +278,18 @@ const FINISHED: &str = "('done','stopped','failed')";
 const WAITS: &str = "archived_at IS NULL AND auto_start = 1 AND state = 'queued'
      AND flow_run_id IS NULL AND starting_run_id IS NULL";
 const QUEUE_ORDER: &str = "enqueued_at, seq";
-/// Items that hold a slot: being started, or with a run that is not paused or
-/// settled.
-const HOLDS_SLOT: &str =
-    "archived_at IS NULL AND (starting_run_id IS NOT NULL OR (flow_run_id IS NOT NULL
-     AND state IN ('queued','running','needs_you','waiting','failing')))";
+/// Without a run: waiting, or its start failed.
+const STARTABLE: &str = "archived_at IS NULL AND state IN ('queued','failed')
+     AND flow_run_id IS NULL AND starting_run_id IS NULL";
+/// Items that hold a slot: being started, or with a run that is still there
+/// and neither settled nor paused by a person. A daemon restart is no
+/// person's pause ([`otto_flows::factory_hooks::INTERRUPTED`]): the item
+/// keeps its slot until somebody resumes or stops it.
+const HOLDS_SLOT: &str = "archived_at IS NULL AND (starting_run_id IS NOT NULL OR EXISTS (
+       SELECT 1 FROM thread_flow_runs r WHERE r.id = factory_items.flow_run_id
+         AND (factory_items.state IN ('queued','running','needs_you','waiting','failing')
+              OR (factory_items.state = 'paused' AND r.status = 'paused'
+                  AND r.error_message LIKE 'Daemon restarted%'))))";
 
 impl Store {
     pub fn new(pool: DbPool) -> Self {
@@ -421,14 +457,14 @@ impl Store {
             .map_err(db)
     }
 
-    /// Claim this item for `run`, whatever the limit; false when it does not
-    /// wait any more.
+    /// Claim this item for `run`, whatever the limit; false when it has a
+    /// run (or one is starting) or was stopped.
     pub async fn claim(&self, id: &str, run: &str) -> Result<bool> {
-        let done = sqlx::query(
-            "UPDATE factory_items SET starting_run_id = ?, rev = rev + 1, updated_at = ?
-             WHERE id = ? AND archived_at IS NULL AND state = 'queued'
-               AND flow_run_id IS NULL AND starting_run_id IS NULL",
-        )
+        let done = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE factory_items SET starting_run_id = ?, state = 'queued', error = NULL,
+               finished_at = NULL, rev = rev + 1, updated_at = ?
+             WHERE id = ? AND {STARTABLE}"
+        )))
         .bind(run)
         .bind(ts(Utc::now()))
         .bind(id)
@@ -448,16 +484,19 @@ impl Store {
         .await
     }
 
-    /// Put a waiting item at the end of the start queue (it keeps its place
-    /// when it is in it already); false when it does not wait.
-    pub async fn enqueue(&self, id: &str, extras: &Extras) -> Result<bool> {
-        let done = sqlx::query(
-            "UPDATE factory_items SET auto_start = 1, extras_json = ?, rev = rev + 1, updated_at = ?,
+    /// Put an item without a run at the end of the start queue (it keeps its
+    /// place when it is in it already), to start for `who`; false when it has
+    /// a run or was stopped.
+    pub async fn enqueue(&self, id: &str, who: &StartAs) -> Result<bool> {
+        let done = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE factory_items SET auto_start = 1, state = 'queued', error = NULL,
+               finished_at = NULL, rev = rev + 1,
+               extras_json = json_set(COALESCE(extras_json, '{{}}'), '$.start_as', json(?)),
+               updated_at = ?,
                enqueued_at = CASE WHEN auto_start = 1 THEN enqueued_at ELSE ? END
-             WHERE id = ? AND archived_at IS NULL AND state = 'queued'
-               AND flow_run_id IS NULL AND starting_run_id IS NULL",
-        )
-        .bind(serde_json::to_string(extras)?)
+             WHERE id = ? AND {STARTABLE}"
+        )))
+        .bind(serde_json::to_string(who)?)
         .bind(ts(Utc::now()))
         .bind(ts(Utc::now()))
         .bind(id)
@@ -465,6 +504,82 @@ impl Store {
         .await
         .map_err(db)?;
         Ok(done.rows_affected() == 1)
+    }
+
+    /// Put an item without a run at the front of the start queue. One that is
+    /// not in it yet joins it, to start for `who`; one that is keeps who it
+    /// starts for. False when it has a run or was stopped.
+    pub async fn put_first(&self, id: &str, who: &StartAs) -> Result<bool> {
+        // A whole second before the first one, so the stored text sorts first.
+        let done = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE factory_items SET
+               extras_json = CASE WHEN auto_start = 1 AND state = 'queued' THEN extras_json
+                 ELSE json_set(COALESCE(extras_json, '{{}}'), '$.start_as', json(?)) END,
+               auto_start = 1, state = 'queued', error = NULL, finished_at = NULL,
+               rev = rev + 1, updated_at = ?,
+               enqueued_at = COALESCE((
+                 SELECT strftime('%Y-%m-%dT%H:%M:%fZ', MIN(o.enqueued_at), '-1 second')
+                 FROM factory_items o WHERE o.workspace_id = factory_items.workspace_id
+                   AND o.id <> factory_items.id AND {WAITS}), ?)
+             WHERE id = ? AND {STARTABLE}"
+        )))
+        .bind(serde_json::to_string(who)?)
+        .bind(ts(Utc::now()))
+        .bind(ts(Utc::now()))
+        .bind(id)
+        .execute(self.pool.writer())
+        .await
+        .map_err(db)?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// Take a waiting item out of the start queue; false when it is not in it.
+    pub async fn hold(&self, id: &str) -> Result<bool> {
+        let done = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE factory_items SET auto_start = 0, enqueued_at = NULL, rev = rev + 1,
+               updated_at = ? WHERE id = ? AND {WAITS}"
+        )))
+        .bind(ts(Utc::now()))
+        .bind(id)
+        .execute(self.pool.writer())
+        .await
+        .map_err(db)?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// The run starts for `who`. Only that key: a set-up saved meanwhile stays.
+    pub async fn set_start_as(&self, id: &str, who: &StartAs) -> Result<u64> {
+        self.bump(
+            id,
+            "extras_json = json_set(COALESCE(extras_json, '{}'), '$.start_as', json(?))",
+            vec![Some(serde_json::to_string(who)?)],
+        )
+        .await
+    }
+
+    pub async fn set_base(&self, id: &str, branch: Option<String>) -> Result<u64> {
+        self.bump(id, "base_branch = ?", vec![branch]).await
+    }
+
+    /// Whether the run is still there (Settings → Storage deletes old ones).
+    pub async fn run_exists(&self, run: &str) -> Result<bool> {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM thread_flow_runs WHERE id = ?)")
+            .bind(run)
+            .fetch_one(self.pool.reader())
+            .await
+            .map_err(db)
+    }
+
+    /// Live items that are not settled though their run was deleted.
+    pub async fn orphans(&self) -> Result<Vec<Id>> {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT id FROM factory_items WHERE archived_at IS NULL AND flow_run_id IS NOT NULL
+               AND state NOT IN {FINISHED}
+               AND NOT EXISTS (SELECT 1 FROM thread_flow_runs r WHERE r.id = flow_run_id)"
+        )))
+        .fetch_all(self.pool.reader())
+        .await
+        .map_err(db)
     }
 
     /// The items whose start was cut short (a restart), with the run meant.
@@ -516,15 +631,14 @@ impl Store {
         self.bump(id, "error = error", Vec::new()).await
     }
 
-    /// Replace the set-up of an item that still waits; false when it started
+    /// Replace the set-up of an item without a run; false when it started
     /// meanwhile.
     pub async fn set_setup(&self, id: &str, setup: &Setup) -> Result<bool> {
-        let done = sqlx::query(
+        let done = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE factory_items SET kind = ?, depth = ?, autonomy = ?, flow_id = ?,
                config_json = ?, extras_json = ?, rev = rev + 1, updated_at = ?
-             WHERE id = ? AND archived_at IS NULL AND state = 'queued'
-               AND flow_run_id IS NULL AND starting_run_id IS NULL",
-        )
+             WHERE id = ? AND {STARTABLE}"
+        )))
         .bind(setup.kind.as_str())
         .bind(setup.depth.as_str())
         .bind(setup.autonomy.as_str())

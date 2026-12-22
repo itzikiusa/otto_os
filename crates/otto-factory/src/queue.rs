@@ -5,7 +5,6 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use otto_core::domain::{User, WorkspaceRole};
 use otto_core::event::Event;
@@ -23,6 +22,8 @@ pub struct QueueView {
     pub running: u32,
     pub max: u32,
     pub auto_start: bool,
+    /// Runs may start: the daemon's boot recovery is over.
+    pub open: bool,
     pub flow_names: HashMap<Id, String>,
     pub settings: FactorySettings,
 }
@@ -32,6 +33,8 @@ impl QueueView {
     pub fn reason(&self, position: u32) -> String {
         if !self.auto_start {
             "Automatic start is off for this workspace".into()
+        } else if !self.open {
+            "Otto is starting".into()
         } else if self.running >= self.max {
             format!(
                 "Waiting for a free slot: {} of {} running",
@@ -49,11 +52,13 @@ impl Factory {
     pub(crate) async fn queue_view(&self, wid: &Id) -> Result<QueueView> {
         let settings = self.store.settings(wid).await?;
         let waiting = self.store.waiting(wid).await?;
+        let open = *self.open.borrow();
         Ok(QueueView {
             positions: waiting.into_iter().zip(1..).collect(),
             running: self.store.holding(wid).await?,
             max: settings.max_running_items,
             auto_start: settings.auto_start,
+            open,
             flow_names: otto_flows::factory_hooks::flow_names(self.flows(), wid).await?,
             settings,
         })
@@ -63,7 +68,7 @@ impl Factory {
     /// own tasks; `wait_for` one of them to answer a person with its run.
     /// Nothing starts before the daemon's own recovery is over.
     pub(crate) async fn pump(self: &Arc<Self>, wid: &Id, wait_for: Option<&str>) -> Result<()> {
-        if !self.open.load(Ordering::Acquire) {
+        if !*self.open.borrow() {
             return Ok(());
         }
         let mut awaited = None;
@@ -73,10 +78,15 @@ impl Factory {
             if !settings.auto_start {
                 break;
             }
-            let run = new_id();
+            let run = self.new_run();
             let max = settings.max_running_items;
-            let Some(item) = self.store.claim_next(wid, &run, max).await? else {
-                break;
+            let item = match self.store.claim_next(wid, &run, max).await {
+                Ok(Some(item)) => item,
+                none => {
+                    self.started(&run);
+                    none?;
+                    break;
+                }
             };
             claimed = true;
             let mine = wait_for == Some(item.as_str());
@@ -108,8 +118,12 @@ impl Factory {
 
     /// Start this item now, whatever the limit.
     pub(crate) async fn start_now(self: &Arc<Self>, id: &str) -> Result<()> {
-        let run = new_id();
-        if !self.store.claim(id, &run).await? {
+        self.opened().await?;
+        let run = self.new_run();
+        let claimed = self.store.claim(id, &run).await;
+        if !matches!(claimed, Ok(true)) {
+            self.started(&run);
+            claimed?;
             return Err(Error::Conflict("the item already started".into()));
         }
         let item = self.store.item(id).await?;
@@ -119,12 +133,24 @@ impl Factory {
         Ok(())
     }
 
+    /// The id of a run about to be claimed, known as this process's own.
+    fn new_run(&self) -> Id {
+        let run = new_id();
+        self.starting.lock().unwrap().insert(run.clone());
+        run
+    }
+
+    fn started(&self, run: &str) {
+        self.starting.lock().unwrap().remove(run);
+    }
+
     fn spawn_start(self: &Arc<Self>, item: Id, run: Id) -> tokio::task::JoinHandle<()> {
         let f = self.clone();
         tokio::spawn(async move {
             if let Err(error) = f.start_claimed(&item, &run).await {
                 tracing::warn!(%item, %error, "starting a Factory item");
             }
+            f.started(&run);
         })
     }
 
@@ -148,6 +174,7 @@ impl Factory {
                         Some(FactoryStage::Spec),
                     )
                     .await?;
+                self.drop_files(id).await;
             }
             // The daemon is going down: the claim stays, and the next boot
             // puts the item back in the queue.
@@ -155,7 +182,8 @@ impl Factory {
                 return Ok(());
             }
             Err(error) => {
-                let reason = error.public_message();
+                // Its files stay: it can be tried again.
+                let reason = otto_flows::plain_reason(&error.public_message());
                 (self.store)
                     .settle_without_run(id, FactoryState::Failed, Some(reason.clone()))
                     .await?;
@@ -170,7 +198,6 @@ impl Factory {
                     .await?;
             }
         }
-        self.drop_files(id).await;
         let item = self.sync(id).await?;
         if item.state.finished() {
             self.pump_soon(&item.workspace_id);
@@ -181,12 +208,7 @@ impl Factory {
     /// Who the item's run starts for, checked again now: they may have lost
     /// the workspace since they asked.
     async fn starter(&self, item: &ItemRow) -> Result<(User, StartAs)> {
-        let who = (item.extras.start_as.clone())
-            .or_else(|| item.extras.created_as.clone())
-            .unwrap_or_else(|| StartAs {
-                user: item.created_by.clone(),
-                ..StartAs::default()
-            });
+        let who = item.starts_for();
         let gone = |_| Error::Forbidden("who asked for this item is no longer here".into());
         let user = (otto_state::UsersRepo::new(self.ctx.pool())
             .get(&who.user)
@@ -224,11 +246,13 @@ impl Factory {
             run_id: Some(run.to_string()),
             layers: Some(Box::new(choices.layers(&settings))),
         };
+        let cwd = self.item_folder(item, who.human).await?;
         let req = StartThreadFlowReq {
+            base: self.start_base(item, &cwd).await?,
             preset_id: flow.id.clone(),
             title: Some(item.title.clone()),
             prompt: item.request.clone(),
-            cwd: self.item_folder(item, who.human).await?,
+            cwd,
             skills: item.extras.skills.clone(),
             external_links: links_of(item.source.url.as_deref(), &item.extras.links),
             instructions: item.extras.instructions.clone(),
@@ -301,6 +325,9 @@ impl Factory {
     /// starts a stop cut short, then fill the free slots.
     pub(crate) async fn open_queues(self: &Arc<Self>) -> Result<()> {
         for (item, run) in self.store.claimed().await? {
+            if self.starting.lock().unwrap().contains(&run) {
+                continue;
+            }
             match self.flows().snapshot(&run).await {
                 Ok(_) => {
                     self.store.set_run(&item, &run).await?;
@@ -313,10 +340,12 @@ impl Factory {
                     continue;
                 }
             }
-            self.sync(&item).await?;
+            if let Err(error) = self.sync(&item).await {
+                tracing::warn!(%item, %error, "syncing a cut-short start");
+            }
         }
         self.sweep_files().await;
-        self.open.store(true, Ordering::Release);
+        self.open.send_replace(true);
         for wid in self.store.queues().await? {
             if let Err(error) = self.pump(&wid, None).await {
                 tracing::warn!(%wid, %error, "starting queued Factory items");

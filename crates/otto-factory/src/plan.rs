@@ -168,6 +168,11 @@ impl Factory {
             hooks::check_start(self.flows(), &start, &config).await?;
         }
         let mut warnings: Vec<String> = warning.into_iter().collect();
+        if let Some(place) = place.as_ref().filter(|p| p.folder.is_none()) {
+            let asked = req.base_branch.as_deref();
+            let base = crate::base::of_create(&place.cwd, &place.name, asked, &settings).await?;
+            warnings.extend(base.note);
+        }
         warnings.extend(place.as_ref().and_then(|p| place_warning(p, &config)));
         if let (Some(cap), true) = (
             settings.max_parallel_agents,
@@ -202,7 +207,7 @@ impl Factory {
             };
             let pick = hooks::pick(self.flows(), wid, assigned(&config.roles, from)).await;
             if let Some(problem) = pick.problem {
-                let warning = format!("{label}: {problem}");
+                let warning = format!("{label}: {}", otto_flows::plain_reason(&problem));
                 if !warnings.contains(&warning) {
                     warnings.push(warning);
                 }
@@ -224,7 +229,7 @@ impl Factory {
         let (starts, queue_reason) = if req.start == Some(false) {
             let reason = "It waits until you start it".to_string();
             (Starts::Queued, Some(reason))
-        } else if view.auto_start && view.running + ahead < view.max {
+        } else if view.auto_start && view.open && view.running + ahead < view.max {
             (Starts::Now, None)
         } else {
             (Starts::Queued, Some(view.reason(ahead + 1)))
@@ -237,6 +242,8 @@ impl Factory {
             limits,
             starts,
             queue_reason,
+            running: view.running,
+            max_running: view.max,
             warnings,
         })
     }

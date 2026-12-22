@@ -2,7 +2,7 @@
 //! source. otto-flows' `plan` folds the layers, for a preview and for a start
 //! alike.
 
-use otto_flows::plan::Layers;
+use otto_flows::plan::{Depth, Layers};
 use serde_json::{Value, json};
 
 use crate::types::{FactoryAutonomy, FactoryDepth, FactoryKind, FactorySettings};
@@ -18,30 +18,36 @@ pub fn preset_for(kind: FactoryKind) -> &'static str {
     }
 }
 
-/// What a depth sets over the flow.
+/// What a depth sets over the flow. Quick only lowers and Deep only raises: a
+/// flow that asks for less, or for more, keeps its own number. Each also is
+/// the run's engine depth, which fills every budget nobody named (a named one
+/// stands) and gives Quick its shape: one planner, no plan reviewers.
 ///
-/// * `quick`: no review-fix rounds, one agent and one worktree, the
-///   correctness lens only, two verify-fix rounds.
+/// * `quick`: at most no review-fix rounds, one agent and one worktree, two
+///   verify-fix rounds, and the correctness lens only (the flow's first lens
+///   when it has no such one).
 /// * `standard`: the flow as it is.
-/// * `deep`: three review-fix rounds, four verify-fix rounds, up to four
-///   agents, two discovery passes.
-pub fn depth_patch(depth: FactoryDepth) -> Value {
+/// * `deep`: at least three review-fix rounds, four verify-fix rounds, four
+///   agents and worktrees, two discovery passes.
+pub fn depth_patch(depth: FactoryDepth) -> Depth {
     match depth {
-        FactoryDepth::Quick => json!({
+        FactoryDepth::Quick => Depth::Ceiling(json!({
+            "depth": "quick",
             "review_fix_iterations": 0,
             "verify_fix_rounds": 2,
             "max_parallel_agents": 1,
             "max_worktrees": 1,
             "review_lenses": ["correctness"],
-        }),
-        FactoryDepth::Standard => json!({}),
-        FactoryDepth::Deep => json!({
+        })),
+        FactoryDepth::Standard => Depth::Floor(json!({"depth": "standard"})),
+        FactoryDepth::Deep => Depth::Floor(json!({
+            "depth": "deep",
             "review_fix_iterations": 3,
             "verify_fix_rounds": 4,
             "max_parallel_agents": 4,
             "max_worktrees": 4,
             "discovery_passes": 2,
-        }),
+        })),
     }
 }
 
@@ -154,19 +160,81 @@ mod tests {
     use super::*;
 
     #[test]
-    fn depth_sets_the_team_and_the_review_rounds() {
-        let quick = depth_patch(FactoryDepth::Quick);
-        assert_eq!(quick["review_fix_iterations"], 0);
-        assert_eq!(quick["max_parallel_agents"], 1);
-        assert_eq!(quick["review_lenses"], json!(["correctness"]));
-        assert_eq!(
-            depth_patch(FactoryDepth::Standard),
-            json!({}),
-            "the flow's own"
-        );
-        let deep = depth_patch(FactoryDepth::Deep);
-        assert_eq!(deep["review_fix_iterations"], 3);
-        assert_eq!(deep["max_parallel_agents"], 4);
+    fn quick_only_lowers_and_deep_only_raises() {
+        // (agents, worktrees, review-fix, verify-fix, discovery, lenses)
+        let run = |own: &Value, depth| {
+            let mut flow = otto_flows::types::FlowPresetConfig::default();
+            flow.max_parallel_agents = own[0].as_u64().unwrap() as usize;
+            flow.max_worktrees = own[1].as_u64().unwrap() as usize;
+            flow.review_fix_iterations = own[2].as_u64().unwrap() as u32;
+            flow.verify_fix_rounds = own[3].as_u64().unwrap() as u32;
+            flow.discovery_passes = own[4].as_u64().unwrap() as u32;
+            flow.review_lenses = serde_json::from_value(own[5].clone()).unwrap();
+            let patch = depth_patch(depth).over(&flow).unwrap();
+            let at = |key: &str, n: usize| patch.get(key).unwrap_or(&own[n]).clone();
+            json!([
+                at("max_parallel_agents", 0),
+                at("max_worktrees", 1),
+                at("review_fix_iterations", 2),
+                at("verify_fix_rounds", 3),
+                at("discovery_passes", 4),
+                at("review_lenses", 5)
+            ])
+        };
+        let usual = json!([3, 3, 2, 3, 1, ["security", "correctness"]]);
+        let small = json!([1, 1, 0, 1, 1, ["security"]]);
+        let big = json!([8, 8, 6, 6, 3, ["correctness"]]);
+        use FactoryDepth::*;
+        for (own, quick, deep) in [
+            (
+                &usual,
+                json!([1, 1, 0, 2, 1, ["correctness"]]),
+                json!([4, 4, 3, 4, 2, ["security", "correctness"]]),
+            ),
+            (&small, small.clone(), json!([4, 4, 3, 4, 2, ["security"]])),
+            (&big, json!([1, 1, 0, 2, 3, ["correctness"]]), big.clone()),
+        ] {
+            assert_eq!(run(own, Quick), quick);
+            assert_eq!(&run(own, Standard), own, "the flow's own");
+            assert_eq!(run(own, Deep), deep);
+        }
+    }
+
+    #[test]
+    fn a_depth_fills_the_budgets_nobody_named() {
+        use otto_flows::factory_hooks::budgets;
+        let flow = (otto_flows::presets::builtins().into_iter())
+            .find(|p| p.id == "feature-implementation")
+            .unwrap()
+            .config;
+        let run = |depth, settings: &FactorySettings, config: Value| {
+            let choices = Choices {
+                kind: FactoryKind::Feature,
+                depth,
+                autonomy: FactoryAutonomy::AskBeforeShip,
+                provider: None,
+                model: None,
+                flow_id: None,
+                config: Some(config),
+            };
+            budgets(&otto_flows::plan::fold(&flow, &choices.layers(settings)).unwrap())
+        };
+        let none = FactorySettings::default();
+        let capped = FactorySettings {
+            run_budget_secs: Some(7200),
+            ..FactorySettings::default()
+        };
+        for (depth, secs, tokens) in [
+            (FactoryDepth::Quick, 3600, 5_000_000),
+            (FactoryDepth::Standard, 10_800, 20_000_000),
+            (FactoryDepth::Deep, 28_800, 60_000_000),
+        ] {
+            assert_eq!(run(depth, &none, json!({})), (Some(secs), Some(tokens)));
+            // A limit somebody set is neither raised nor lowered.
+            assert_eq!(run(depth, &capped, json!({})), (Some(7200), Some(tokens)));
+            let own = json!({"run_budget_tokens": 9_000_000});
+            assert_eq!(run(depth, &none, own), (Some(secs), Some(9_000_000)));
+        }
     }
 
     #[test]
