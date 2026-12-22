@@ -10,13 +10,14 @@
 //! opens a pull request without a person's confirmation.
 //!
 //! `place` says where an item may work, `config` and `plan` what it runs
-//! with, `queue` when it starts, `settings` holds the workspace's defaults.
+//! with, `queue` when it starts (`hold` when nothing can), `settings` holds the workspace's defaults.
 
 mod actions;
 mod base;
 pub mod config;
 mod detail;
 mod files;
+mod hold;
 pub mod honest;
 mod http;
 pub mod machine;
@@ -47,6 +48,11 @@ pub trait FactoryCtx: Send + Sync + 'static {
     fn flows_ctx(&self) -> &dyn otto_flows::FlowsCtx;
     fn pool(&self) -> DbPool;
     fn events(&self) -> &broadcast::Sender<Event>;
+    /// The process is on its way out: a start cut short now is the next
+    /// boot's to finish or give back.
+    fn exiting(&self) -> bool {
+        false
+    }
 }
 
 /// The `/factory` routes; also starts following the flows broadcast.

@@ -426,13 +426,9 @@ impl Factory {
             || set.attachments.is_some();
         // The kind picks the flow and the autonomy its pauses: before the run
         // they are set-up too.
-        let runs_as = setup || (item.startable() && (req.kind.is_some() || req.autonomy.is_some()));
-        if runs_as {
-            if !item.startable() {
-                return Err(Error::Conflict(
-                    "the item already started; how it runs cannot change".into(),
-                ));
-            }
+        let steers = req.kind.is_some() || req.autonomy.is_some();
+        // While it is starting as well: its run may read them yet.
+        if (setup || steers) && item.flow_run_id.is_none() {
             // The run starts in the name of the person who asked for it: an
             // agent may not rewrite what it does.
             let persons = [&item.extras.start_as, &item.extras.created_as]
@@ -442,6 +438,13 @@ impl Factory {
             if !who.human && (persons || item.extras.created_as.is_none()) {
                 return Err(Error::Forbidden(
                     "only a signed-in person can change how this item runs".into(),
+                ));
+            }
+        }
+        if setup || (steers && item.startable()) {
+            if !item.startable() {
+                return Err(Error::Conflict(
+                    "the item already started; how it runs cannot change".into(),
                 ));
             }
             // It runs for whoever last changed what runs, with their access
@@ -492,6 +495,7 @@ impl Factory {
         }
         if let Some(config) = set.config {
             next.config = config;
+            next.extras.agent_config = !start_as.human;
         }
         let extras = &mut next.extras;
         if let Some(skills) = set.skills {

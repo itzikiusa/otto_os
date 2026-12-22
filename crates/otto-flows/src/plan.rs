@@ -63,6 +63,9 @@ pub struct Layers {
     pub lead: Value,
     /// What the item itself sets; an unknown key is refused.
     pub item: Value,
+    /// An agent wrote `item`: the workspace's cap on agents and its budgets
+    /// hold over it too, so it can only ask for less.
+    pub capped: bool,
 }
 
 impl Default for Layers {
@@ -75,6 +78,26 @@ impl Default for Layers {
             autonomy: none(),
             lead: none(),
             item: none(),
+            capped: false,
+        }
+    }
+}
+
+/// The workspace's limits over what an agent asked for: a larger number, and
+/// "no limit" (0 or none), become the workspace's own.
+fn cap(config: &mut FlowPresetConfig, layers: &Layers) {
+    if let Some(cap) = layers.max_parallel_agents {
+        config.max_parallel_agents = config.max_parallel_agents.min(cap.max(1));
+    }
+    for (key, own) in [
+        ("run_budget_secs", &mut config.run_budget_secs),
+        ("run_budget_tokens", &mut config.run_budget_tokens),
+    ] {
+        let limit = layers.workspace.get(key).and_then(Value::as_u64);
+        if let Some(limit) = limit.filter(|n| *n > 0)
+            && own.is_none_or(|n| n == 0 || n > limit)
+        {
+            *own = Some(limit);
         }
     }
 }
@@ -100,6 +123,9 @@ pub fn fold(flow: &FlowPresetConfig, layers: &Layers) -> Result<FlowPresetConfig
     config = presets::apply_layer(&config, &layers.item)?;
     if let Some(key) = presets::unknown_key(&layers.item, &config)? {
         return Err(Error::Invalid(format!("unknown flow setting `{key}`")));
+    }
+    if layers.capped {
+        cap(&mut config, layers);
     }
     presets::validate(&config)?;
     Ok(config)
@@ -292,6 +318,38 @@ mod tests {
         assert_eq!(fold(&flow(), &layers).unwrap().max_parallel_agents, 1);
         layers.item = json!({"max_parallel_agents": 5});
         assert_eq!(fold(&flow(), &layers).unwrap().max_parallel_agents, 5);
+    }
+
+    #[test]
+    fn an_agents_item_only_asks_for_less_than_the_workspace() {
+        let run = |workspace: Value, item: Value| {
+            let layers = Layers {
+                workspace,
+                max_parallel_agents: Some(2),
+                item,
+                capped: true,
+                ..Layers::default()
+            };
+            let c = fold(&flow(), &layers).unwrap();
+            (
+                c.max_parallel_agents,
+                c.run_budget_secs,
+                c.run_budget_tokens,
+            )
+        };
+        let limits = json!({"run_budget_secs": 600, "run_budget_tokens": 1000});
+        let more =
+            json!({"max_parallel_agents": 9, "run_budget_secs": 601, "run_budget_tokens": 0});
+        assert_eq!(run(limits.clone(), more), (2, Some(600), Some(1000)));
+        let none = json!({"run_budget_secs": null, "run_budget_tokens": null});
+        assert_eq!(run(limits.clone(), none), (2, Some(600), Some(1000)));
+        let less =
+            json!({"max_parallel_agents": 1, "run_budget_secs": 60, "run_budget_tokens": 10});
+        assert_eq!(run(limits, less), (1, Some(60), Some(10)));
+        // A workspace that says "no limit" sets none.
+        let open = json!({"run_budget_secs": 0});
+        let asked = json!({"run_budget_secs": 900, "run_budget_tokens": 7});
+        assert_eq!(run(open, asked), (2, Some(900), Some(7)));
     }
 
     #[test]

@@ -384,6 +384,9 @@ impl otto_flows::FlowsCtx for ServerCtx {
 }
 
 impl otto_factory::FactoryCtx for ServerCtx {
+    fn exiting(&self) -> bool {
+        crate::shutdown::is_shutting_down()
+    }
     fn flows_ctx(&self) -> &dyn otto_flows::FlowsCtx {
         self
     }

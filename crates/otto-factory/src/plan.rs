@@ -59,6 +59,7 @@ pub(crate) fn choices_of(item: &ItemRow) -> Choices {
         model: item.model.clone(),
         flow_id: item.flow_id.clone(),
         config: item.config.clone(),
+        by_agent: item.extras.agent_config || !item.starts_for().human,
     }
 }
 
@@ -152,7 +153,7 @@ impl Factory {
         let place = self
             .place(who, wid, req.repo_id.as_deref(), req.path.as_deref())
             .await?;
-        let mut choices = self.choices(wid, &settings, &req).await?;
+        let mut choices = self.choices(who, wid, &settings, &req).await?;
         choices.config = choices.config.filter(|c| !c.is_null());
         let picked = place.as_ref().and_then(|p| p.picked.clone());
         let as_who = StartAs {
@@ -229,7 +230,7 @@ impl Factory {
         let (starts, queue_reason) = if req.start == Some(false) {
             let reason = "It waits until you start it".to_string();
             (Starts::Queued, Some(reason))
-        } else if view.auto_start && view.open && view.running + ahead < view.max {
+        } else if view.starts_now() && view.running + ahead < view.max {
             (Starts::Now, None)
         } else {
             (Starts::Queued, Some(view.reason(ahead + 1)))
@@ -304,6 +305,7 @@ impl Factory {
     /// flow is stored by its id, whatever the caller called it.
     pub(crate) async fn choices(
         &self,
+        who: Asker<'_>,
         wid: &Id,
         settings: &FactorySettings,
         req: &CreateFactoryItemReq,
@@ -318,6 +320,7 @@ impl Factory {
                 .flow_id(wid, req.setup.flow_id.clone().flatten())
                 .await?,
             config: req.setup.config.clone().flatten(),
+            by_agent: !who.human,
         })
     }
 

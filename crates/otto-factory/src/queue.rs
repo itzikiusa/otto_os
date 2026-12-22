@@ -3,13 +3,15 @@
 //! the queue and the claims (one atomic statement each), so a restart, two
 //! items settling together or a second caller never start an item twice.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use otto_core::domain::{User, WorkspaceRole};
 use otto_core::{Error, Id, Result, new_id};
 use otto_flows::types::StartThreadFlowReq;
 
+use crate::hold::{Met, Shared, Turn};
 use crate::service::{Factory, run_branch};
 use crate::store::{ItemRow, StartAs};
 use crate::types::*;
@@ -23,17 +25,29 @@ pub struct QueueView {
     pub auto_start: bool,
     /// Runs may start: the daemon's boot recovery is over.
     pub open: bool,
+    /// Why nothing starts for now, whatever the item ([`crate::hold`]).
+    pub hold: Option<String>,
+    pub archived: bool,
     pub flow_names: HashMap<Id, String>,
     pub settings: FactorySettings,
 }
 
 impl QueueView {
+    /// A free slot is all a start needs.
+    pub fn starts_now(&self) -> bool {
+        self.auto_start && self.open && self.hold.is_none() && !self.archived
+    }
+
     /// Why an item at `position` waits.
     pub fn reason(&self, position: u32) -> String {
-        if !self.auto_start {
+        if self.archived {
+            "The workspace is archived".into()
+        } else if !self.auto_start {
             "Automatic start is off for this workspace".into()
         } else if !self.open {
             "Otto is starting".into()
+        } else if let Some(hold) = &self.hold {
+            hold.clone()
         } else if self.running >= self.max {
             format!(
                 "Waiting for a free slot: {} of {} running",
@@ -58,6 +72,8 @@ impl Factory {
             max: settings.max_running_items,
             auto_start: settings.auto_start,
             open,
+            hold: self.holds.reason(wid),
+            archived: self.store.archived(wid).await?,
             flow_names: otto_flows::factory_hooks::flow_names(self.flows(), wid).await?,
             settings,
         })
@@ -65,7 +81,8 @@ impl Factory {
 
     /// Start what the free slots allow, oldest first. The starts run in their
     /// own tasks; `wait_for` one of them to answer a person with its run.
-    /// Nothing starts before the daemon's own recovery is over.
+    /// Nothing starts before the daemon's own recovery is over; on hold, one
+    /// start at a time tries whether it works again.
     pub(crate) async fn pump(self: &Arc<Self>, wid: &Id, wait_for: Option<&str>) -> Result<()> {
         if !*self.open.borrow() {
             return Ok(());
@@ -79,11 +96,23 @@ impl Factory {
             }
             let run = self.new_run();
             let max = settings.max_running_items;
-            let item = match self.store.claim_next(wid, &run, max).await {
+            let (one, last) = match self.holds.turn(wid, &run) {
+                Turn::Go => (false, Vec::new()),
+                Turn::Try(failed) => (true, failed),
+                Turn::Wait => {
+                    self.started(&run);
+                    break;
+                }
+            };
+            let item = match self.store.claim_next(wid, &run, max, &last).await {
                 Ok(Some(item)) => item,
                 none => {
                     self.started(&run);
+                    self.holds.tried(&run);
                     none?;
+                    if one && self.store.waiting(wid).await?.is_empty() {
+                        self.resume_queue(wid, None).await;
+                    }
                     break;
                 }
             };
@@ -93,12 +122,22 @@ impl Factory {
             if mine {
                 awaited = Some(start);
             }
+            if one {
+                break;
+            }
         }
         if claimed {
             self.announce_queue(wid).await;
         }
         if let Some(start) = awaited {
             let _ = start.await;
+        } else if let Some(id) = wait_for {
+            // Another pump may have got to it first.
+            while (self.store.item(id).await?.starting_run_id)
+                .is_some_and(|run| self.is_starting(&run))
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
         }
         Ok(())
     }
@@ -118,6 +157,10 @@ impl Factory {
     /// Start this item now, whatever the limit.
     pub(crate) async fn start_now(self: &Arc<Self>, id: &str) -> Result<()> {
         self.opened().await?;
+        let item = self.store.item(id).await?;
+        if self.store.archived(&item.workspace_id).await? {
+            return Err(Error::Conflict("the workspace is archived".into()));
+        }
         let run = self.new_run();
         let claimed = self.store.claim(id, &run).await;
         if !matches!(claimed, Ok(true)) {
@@ -125,7 +168,6 @@ impl Factory {
             claimed?;
             return Err(Error::Conflict("the item already started".into()));
         }
-        let item = self.store.item(id).await?;
         // Dropping the request must not stop a claimed start.
         let _ = self.spawn_start(item.id, run).await;
         self.announce_queue(&item.workspace_id).await;
@@ -139,6 +181,10 @@ impl Factory {
         run
     }
 
+    fn is_starting(&self, run: &str) -> bool {
+        self.starting.lock().unwrap().contains(run)
+    }
+
     fn started(&self, run: &str) {
         self.starting.lock().unwrap().remove(run);
     }
@@ -146,19 +192,41 @@ impl Factory {
     fn spawn_start(self: &Arc<Self>, item: Id, run: Id) -> tokio::task::JoinHandle<()> {
         let f = self.clone();
         tokio::spawn(async move {
-            if let Err(error) = f.start_claimed(&item, &run).await {
+            // In a task of its own: a panic must not leave the run behind as
+            // one that is still starting.
+            let start = {
+                let (f, item, run) = (f.clone(), item.clone(), run.clone());
+                tokio::spawn(async move { f.start_claimed(&item, &run).await })
+            };
+            let result = start.await.unwrap_or_else(|panic| {
+                Err(Error::Internal(format!("starting the item: {panic}")))
+            });
+            // What it left claimed, `settle_claims` finishes or gives back.
+            if let Err(error) = result {
                 tracing::warn!(%item, %error, "starting a Factory item");
             }
             f.started(&run);
+            if let Some(wid) = f.holds.tried(&run) {
+                f.pump_soon(&wid);
+            }
         })
     }
 
-    /// Start the claimed item's run. A refused start settles the item as
-    /// failed (with the reason) and frees its slot for the next one.
+    /// Start the claimed item's run. A refusal of the item's own settles it
+    /// as failed (with the reason) and frees its slot for the next one; what
+    /// would stop every item puts it back and the queue on hold.
     async fn start_claimed(self: &Arc<Self>, id: &str, run: &str) -> Result<()> {
         let item = self.store.item(id).await?;
         self.emit(&item, item.rev, false);
-        match self.run_item(&item, run).await {
+        // In a task of its own: a panic fails this item, and it is not tried
+        // for ever.
+        let made = {
+            let (f, item, run) = (self.clone(), item.clone(), run.to_string());
+            tokio::spawn(async move { f.run_item(&item, &run).await })
+        };
+        let made = (made.await)
+            .unwrap_or_else(|e| Err(Error::Internal(format!("starting the item: {e}"))));
+        match made {
             Ok(flow) => {
                 self.store.set_run(id, run).await?;
                 let mut extras = item.extras.clone();
@@ -174,13 +242,25 @@ impl Factory {
                     )
                     .await?;
                 self.drop_files(id).await;
+                self.resume_queue(&item.workspace_id, Some(&item.id)).await;
             }
-            // The daemon is going down: the claim stays, and the next boot
-            // puts the item back in the queue.
-            Err(Error::Conflict(reason)) if reason == "the daemon is shutting down" => {
+            // Stored all the same, so never a second one: `settle_claims`
+            // gives the item its run.
+            Err(Error::Internal(_)) if self.flows().snapshot(run).await.is_ok() => {
                 return Ok(());
             }
             Err(error) => {
+                let shared = Shared::of(&error);
+                if shared.is_some() && self.ctx.exiting() {
+                    // The claim stays, and the next boot puts the item back.
+                    return Ok(());
+                }
+                if let Some(cause) = shared
+                    && self.put_back(&item, run, cause).await?
+                {
+                    return Ok(());
+                }
+                self.holds.forget(id);
                 // Its files stay: it can be tried again.
                 let reason = otto_flows::plain_reason(&error.public_message());
                 (self.store)
@@ -206,6 +286,53 @@ impl Factory {
             self.pump_soon(&item.workspace_id);
         }
         Ok(())
+    }
+
+    /// The start of `item` as `run` met `cause`, which would stop the next
+    /// ones too: put it back where it was and hold the queue, telling one
+    /// person once. False when the item has to fail on its own: others start,
+    /// or nobody would start it again.
+    async fn put_back(self: &Arc<Self>, item: &ItemRow, run: &str, cause: Shared) -> Result<bool> {
+        let (wid, run) = (&item.workspace_id, run.to_string());
+        let away = match &cause {
+            Shared::Away(_) => true,
+            Shared::Sweep => false,
+        };
+        if away && !self.store.settings(wid).await?.auto_start {
+            return Ok(false);
+        }
+        // On hold before the item is back, or another pump takes it at once.
+        let met = self.holds.met(wid, &item.id, &run, &cause);
+        if met == Met::Own {
+            return Ok(false);
+        }
+        self.store.requeue(&item.id, &run).await?;
+        if let Met::Again { after, first } = met {
+            let (weak, wid) = (self.me.clone(), wid.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(after).await;
+                if let Some(f) = weak.upgrade() {
+                    f.pump_soon(&wid);
+                }
+            });
+            if first && away {
+                self.tell_hold(item).await;
+            }
+        }
+        self.sync(&item.id).await?;
+        self.announce_queue(&item.workspace_id).await;
+        Ok(true)
+    }
+
+    /// Starts work again (`item`'s did), or nothing waits for one.
+    async fn resume_queue(&self, wid: &Id, item: Option<&Id>) {
+        if let Some(told) = self.holds.lift(wid, item) {
+            if let Some(user) = told {
+                self.untell_hold(wid, &user).await;
+            }
+            self.announce_queue(wid).await;
+            self.pump_soon(wid);
+        }
     }
 
     /// Who the item's run starts for, checked again now: they may have lost
@@ -301,6 +428,12 @@ impl Factory {
                 "the picked folder changed since the item was created".into(),
             ));
         }
+        // So must a repository's: its path may lead elsewhere by now.
+        if item.extras.cwd.as_ref().is_some_and(|then| *then != cwd) {
+            return Err(Error::Conflict(
+                "the item's folder changed since it was created; create it again".into(),
+            ));
+        }
         Ok(cwd)
     }
 
@@ -318,26 +451,7 @@ impl Factory {
     /// Boot, once the daemon's recovery is over: finish or give back the
     /// starts a stop cut short, then fill the free slots.
     pub(crate) async fn open_queues(self: &Arc<Self>) -> Result<()> {
-        for (item, run) in self.store.claimed().await? {
-            if self.starting.lock().unwrap().contains(&run) {
-                continue;
-            }
-            match self.flows().snapshot(&run).await {
-                Ok(_) => {
-                    self.store.set_run(&item, &run).await?;
-                }
-                Err(Error::NotFound(_)) => {
-                    self.store.requeue(&item).await?;
-                }
-                Err(error) => {
-                    tracing::warn!(%item, %error, "reading a cut-short start");
-                    continue;
-                }
-            }
-            if let Err(error) = self.sync(&item).await {
-                tracing::warn!(%item, %error, "syncing a cut-short start");
-            }
-        }
+        self.settle_claims().await?;
         self.sweep_files().await;
         self.open.send_replace(true);
         for wid in self.store.queues().await? {
@@ -346,6 +460,39 @@ impl Factory {
             }
         }
         Ok(())
+    }
+
+    /// Every claim nobody is starting any more (a stop, a panic or a database
+    /// error cut it short): the item takes its run when that was stored, and
+    /// waits again when it was not. Returns the workspaces that got a slot or
+    /// an item back.
+    ///
+    /// Never a second run: a run is in `starting` before its claim is written
+    /// and until nothing acts on it, so a claim read here whose run is not in
+    /// there is over; and it is released only while it is still that run's.
+    pub(crate) async fn settle_claims(&self) -> Result<HashSet<Id>> {
+        let mut moved = HashSet::new();
+        for (id, run) in self.store.claimed().await? {
+            if self.is_starting(&run) {
+                continue;
+            }
+            let settled = match self.flows().snapshot(&run).await {
+                Ok(_) => self.store.adopt(&id, &run).await?,
+                Err(Error::NotFound(_)) => self.store.requeue(&id, &run).await?,
+                Err(error) => {
+                    tracing::warn!(item = %id, %error, "reading a cut-short start");
+                    continue;
+                }
+            };
+            if !settled {
+                continue;
+            }
+            match self.sync(&id).await {
+                Ok(item) => drop(moved.insert(item.workspace_id)),
+                Err(error) => tracing::warn!(item = %id, %error, "syncing a cut-short start"),
+            }
+        }
+        Ok(moved)
     }
 }
 
