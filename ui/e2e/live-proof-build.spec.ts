@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { closeWindows, liveApi, openWindow, prove, text, type Api } from './live-proof';
+import { fixtureHomeFor } from './fixture-agent-env';
 import { daemonDataDir } from './insightsSeed';
 import { tempDir } from './seed';
 
@@ -236,7 +237,7 @@ test('Skills Lab: a skill put in an agent\'s folder', async ({ browser }) => {
   await prove({
     row: 'C/83', what: 'a skill folder written to the throwaway home', a, watchMs: 40_000,
     change: async () => {
-      const dir = join(`${daemonDataDir()}-home`, '.claude', 'skills', 'live-from-disk');
+      const dir = join(fixtureHomeFor(daemonDataDir()), '.claude', 'skills', 'live-from-disk');
       mkdirSync(dir, { recursive: true });
       writeFileSync(join(dir, 'SKILL.md'), '---\nname: live-from-disk\ndescription: Written by hand.\n---\nBody.\n');
     },

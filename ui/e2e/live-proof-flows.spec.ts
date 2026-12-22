@@ -256,6 +256,8 @@ test('Older goal loops: a history deleted elsewhere, from the list and while it 
   });
   await page.getByText('Loop two').first().click();
   await expect(a.page).toHaveURL(/loops\/two/);
+  // Deleted while it is shown, not while it is still loading.
+  await expect(page.getByRole('heading', { name: 'Loop two' })).toBeVisible({ timeout: 20_000 });
   await gone('two');
   await expect(page.getByText('History deleted')).toBeVisible({ timeout: 20_000 });
   await expect(page).toContainText('Loop three');

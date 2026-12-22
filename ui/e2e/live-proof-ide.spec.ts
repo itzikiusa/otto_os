@@ -34,8 +34,8 @@ test('IDE: a file changed on disk while this window was cut off', async ({ brows
   const a = await ide(browser);
   await expect(code(a)).toContainText('first line', { timeout: 40_000 });
   await prove({
-    row: 'B/I1, socket down', what: 'the file rewritten on disk with the event socket cut', a,
-    change: () => a.cutSocket().then(() => { writeFileSync(join(root, 'notes.txt'), 'second line\n'); }),
+    row: 'B/I1, socket down', what: 'the file rewritten on disk with the event socket cut, then back', a,
+    change: () => a.whileCut(async () => { writeFileSync(join(root, 'notes.txt'), 'second line\n'); }),
     shows: async () => (await code(a).innerText()).includes('second line'),
     reads: () => text(code(a)),
   });
