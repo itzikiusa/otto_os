@@ -222,7 +222,9 @@ pub(crate) fn build(
     let next_action = match kind {
         "cancelled" => format!("Start a new run; the integrated work stays {kept}."),
         _ if stop.resume.is_empty() => {
-            format!("Fix the cause above and start a new run; the integrated work stays {kept}.")
+            format!(
+                "Fix the cause above, then press Continue: the failed step runs again. The integrated work stays {kept}."
+            )
         }
         _ => stop.resume.clone(),
     };
@@ -448,7 +450,7 @@ pub(crate) async fn record(service: &FlowsService, id: &str, stop: Option<Stop>)
 /// not answer usably within [`AGENT_REWRITE`].
 async fn agent_rewrite(service: &FlowsService, snap: &FlowRunSnapshot, md: &str) -> Option<String> {
     let prompt = format!(
-        "Otto Thread Flow | {} | Result\nThis run failed. Rewrite the record below as a short report for the person: what was asked, what got done, what did not, why it stopped and the next action. Keep every number and path; invent nothing. Do not run commands or edit files. Return one JSON object {{\"summary\": \"Markdown\"}}.\n\n{md}",
+        "Otto Thread Flow | {} | Result\nThis run failed. Rewrite the record below as a short report for the person: what was asked, what got done, what did not, why it stopped and the next action. Keep every number and path; invent nothing. Do not run commands or edit files. Return one JSON object {{\"summary\": \"<the report, in Markdown>\"}}.\n\n{md}",
         snap.run.title
     );
     let turn = FlowTurn {
